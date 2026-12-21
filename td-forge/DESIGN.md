@@ -1775,21 +1775,29 @@ if the transport falls behind. Only the final ordinary frame supplies
 evidence. Missing or malformed reports still require reconciliation.
 
 Keep diagnostics outside the database and immutable object directory.
-Use 128 private files under `REPO/check-logs`, each with a 40-byte
-header and the most recent 16 MiB in a ring. Reserve another 16 KiB
-per ring to stage a frame outside the last published window. Bind
-each to SHA-256 of
-the store ID, epoch and claimed job ID, followed by the big-endian u64
-stream length. A directory lock protects replacement and page reads
-against concurrent overwrites. An exclusive file lock marks an active
-writer. A closed stream alone conveys no verdict. Ignore storage
-errors while receiving evidence. Never include logs in logical backups.
+Use 320 private files under `REPO/check-logs`, each with a 40-byte
+header, then the stream's first 8 MiB in place, then its most recent
+40 MiB in a ring. A stream of up to 48 MiB is kept whole: a full
+`ready` log is 15–21 MB. Past that the bytes between the head and the
+tail are elided, and the log page names their range, says what the
+forge keeps and marks the boundary in the output. Reserve another
+16 KiB per ring to stage a frame outside the last published window.
+Bind each to SHA-256 of a tag naming this layout, the store ID, epoch
+and claimed job ID, followed by the big-endian u64 stream length; a
+file of an earlier layout matches no job and ages out. A directory
+lock protects replacement and page reads against concurrent
+overwrites. An exclusive file lock marks an active writer. A closed
+stream alone conveys no verdict. Ignore storage errors while
+receiving evidence. Never include logs in logical backups.
 
 Expire closed logs seven days after close, using the last file write
 on an unclean exit. Enforce expiry on read. Reclaim files on admission
 and periodically in `prepare-live`. Evict the oldest inactive stream
-when full and skip capture if all slots are active. A restore changes
-the epoch and makes previous logs inaccessible.
+when full and skip capture if all slots are active. The slots hold a
+week of logs at up to 45 jobs a day. A file takes only the bytes its
+stream wrote, up to 48 MiB and 16 KiB, so the logs take at most
+15 GiB and about 4 GiB at 30 full `ready` runs a day. A restore
+changes the epoch and makes previous logs inaccessible.
 
 ### Persistent services
 
@@ -2645,7 +2653,8 @@ framing and scripts. Errors contain no database or path diagnostics.
 
 GET with `log=JOB` shows the latest 32 KiB as untrusted escaped text.
 While the stream is open request a two-second browser refresh. Append
-`&offset=N` to pause at a byte offset, clamped to the retained range.
+`&offset=N` to pause at a byte offset, clamped to the stream's end; an
+offset inside elided output starts the kept tail.
 Link from the PR page, builder list, report and decision history. History
 can page back through scheduled attempts with `&through=N`, showing
 up to 32 attempt numbers per stage. Superseded attempts keep their

@@ -1,30 +1,90 @@
 //! Disposable diagnostics. A repository restore invalidates every lookup.
 use super::*;
 use std::fs::{self, OpenOptions, TryLockError};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::time::{Duration, SystemTime};
 use td_db_client::wire::Ready;
 
-const SLOTS: usize = 128;
-const LIMIT: u64 = 16 << 20;
+// A week of logs at 45 jobs a day, more than the TTL's week at 30.
+const SLOTS: usize = 320;
+// A stream keeps its first HEAD bytes in place and its last TAIL in a
+// ring, so a log of up to 48 MiB, over twice a full ready's, is whole.
+pub(in crate::repository::integrate) const LOG_HEAD_BYTES: u64 = 8 << 20;
+pub(in crate::repository::integrate) const LOG_TAIL_BYTES: u64 = 40 << 20;
 // One frame of slack keeps a short or interrupted write entirely
 // outside the published window, even when the ring wraps.
-const RING: u64 = LIMIT + progress::CHUNK as u64;
+const RING: u64 = LOG_TAIL_BYTES + progress::CHUNK as u64;
 const TTL: Duration = Duration::from_secs(7 * 86400);
 const HEADER: u64 = 40;
+// Names the head-and-ring layout, so a file of an earlier one matches
+// no job and ages out.
+const LAYOUT: &[u8] = b"td-forge check log: head and ring\n";
 pub(in crate::repository::integrate) const LOG_PAGE_BYTES: usize = 32768;
 
 pub(in crate::repository::integrate) struct LogPage {
     pub data: Vec<u8>,
-    pub first: u64,
     pub start: u64,
     pub end: u64,
     pub active: bool,
 }
 
+impl LogPage {
+    /// The stream bytes the log did not keep, between head and tail.
+    pub fn elided(&self) -> Option<Range<u64>> {
+        elided(self.end)
+    }
+
+    fn next(&self) -> u64 {
+        self.start.saturating_add(self.data.len() as u64)
+    }
+
+    /// Where the page before this one starts, skipping what was elided.
+    pub fn earlier(&self) -> Option<u64> {
+        if self.start == 0 {
+            return None;
+        }
+        let prev = self.start.saturating_sub(LOG_PAGE_BYTES as u64);
+        Some(match self.elided() {
+            Some(gap) if self.start == gap.end => gap.start.saturating_sub(LOG_PAGE_BYTES as u64),
+            Some(gap) if self.start > gap.end => prev.max(gap.end),
+            _ => prev,
+        })
+    }
+
+    /// Where the page after this one starts, skipping what was elided.
+    pub fn later(&self) -> Option<u64> {
+        let next = self.next();
+        let next = match self.elided() {
+            Some(gap) if next == gap.start => gap.end,
+            _ => next,
+        };
+        (next < self.end).then_some(next)
+    }
+}
+
+fn elided(end: u64) -> Option<Range<u64>> {
+    let first = end.saturating_sub(LOG_TAIL_BYTES);
+    (first > LOG_HEAD_BYTES).then_some(LOG_HEAD_BYTES..first)
+}
+
+// Where stream bytes `pos..pos + len` lie in the file: the head in
+// place, then the ring up to its end and from its start.
+fn spans(pos: u64, len: usize) -> Option<[(Range<usize>, u64); 3]> {
+    let head = len.min(usize::try_from(LOG_HEAD_BYTES.saturating_sub(pos)).ok()?);
+    let at = pos.checked_add(head as u64)?.saturating_sub(LOG_HEAD_BYTES) % RING;
+    let wrap = head + (len - head).min(usize::try_from(RING - at).ok()?);
+    Some([
+        (0..head, HEADER + pos.min(LOG_HEAD_BYTES)),
+        (head..wrap, HEADER + LOG_HEAD_BYTES + at),
+        (wrap..len, HEADER + LOG_HEAD_BYTES),
+    ])
+}
+
 fn key(ready: &Ready, job: &[u8; 32]) -> [u8; 32] {
     let mut hash = Sha256::new();
+    hash.update(LAYOUT);
     hash.update(&ready.store_id);
     hash.update(&ready.store_epoch);
     hash.update(job);
@@ -143,12 +203,10 @@ impl Log {
         if bytes.len() > progress::CHUNK {
             return Err(invalid());
         }
-        let at = self.end % RING;
-        let (a, b) = bytes
-            .split_at_checked(bytes.len().min((RING - at) as usize))
-            .ok_or_else(invalid)?;
-        self.file.write_all_at(a, HEADER + at)?;
-        self.file.write_all_at(b, HEADER)?;
+        for (span, at) in spans(self.end, bytes.len()).ok_or_else(invalid)? {
+            self.file
+                .write_all_at(bytes.get(span).ok_or_else(invalid)?, at)?;
+        }
         self.end = self
             .end
             .checked_add(bytes.len() as u64)
@@ -213,22 +271,28 @@ fn page(
         let mut size = [0; 8];
         file.read_exact_at(&mut size, 32)?;
         let end = u64::from_be_bytes(size);
-        let first = end.saturating_sub(LIMIT);
-        let start = offset
+        let mut start = offset
             .unwrap_or_else(|| end.saturating_sub(LOG_PAGE_BYTES as u64))
-            .clamp(first, end);
-        let len = (end - start).min(LOG_PAGE_BYTES as u64) as usize;
+            .min(end);
+        // A page never spans the elided bytes: one inside them starts
+        // the tail, and one before them stops at the head's end.
+        let mut stop = end;
+        if let Some(gap) = elided(end) {
+            if gap.contains(&start) {
+                start = gap.end;
+            } else if start < gap.start {
+                stop = gap.start;
+            }
+        }
+        let len =
+            usize::try_from((stop - start).min(LOG_PAGE_BYTES as u64)).map_err(|_| invalid())?;
         let mut data =
             td_alloc::filled_vec(admission, len, 0).map_err(|_| refs::Error::Allocation)?;
-        let at = start % RING;
-        let (a, b) = data
-            .split_at_mut_checked(len.min((RING - at) as usize))
-            .ok_or_else(invalid)?;
-        file.read_exact_at(a, HEADER + at)?;
-        file.read_exact_at(b, HEADER)?;
+        for (span, at) in spans(start, len).ok_or_else(invalid)? {
+            file.read_exact_at(data.get_mut(span).ok_or_else(invalid)?, at)?;
+        }
         return Ok(Some(LogPage {
             data,
-            first,
             start,
             end,
             active,
@@ -244,32 +308,70 @@ mod tests {
     use td_alloc::Alloc;
     use td_fs::TempDir;
 
+    // Writes the stream's next `len` bytes in frames, each byte naming
+    // its position, so a misplaced byte shows on read.
+    fn fill(log: &mut Log, len: u64) {
+        let byte = |pos: u64| (pos % 251) as u8;
+        let stop = log.end + len;
+        while log.end < stop {
+            let n = (stop - log.end).min(progress::CHUNK as u64);
+            let frame: Vec<u8> = (log.end..log.end + n).map(byte).collect();
+            log.write_chunk(&frame).unwrap();
+        }
+    }
+
     #[test]
-    fn window_wrap_retention_and_active_lease() {
+    fn head_tail_elision_retention_and_active_lease() {
+        const CHUNK: u64 = progress::CHUNK as u64;
+        const PAGE: u64 = LOG_PAGE_BYTES as u64;
         let alloc = Alloc::UNLIMITED;
         let tmp = TempDir::new("forge-log").unwrap();
         let root = || logs(tmp.path(), true).unwrap();
         let id = &[3; 32];
         let mut log = Log::open(root(), id).unwrap();
         let read = |offset| page(&alloc, root(), id, offset).ok().unwrap().unwrap();
-        assert!(read(None).active);
+        let holds = |page: &LogPage| {
+            (page.start..)
+                .zip(&page.data)
+                .all(|(pos, &b)| b == (pos % 251) as u8)
+        };
+        let fresh = read(None);
+        assert!(fresh.active && fresh.data.is_empty() && fresh.elided().is_none());
         assert!(page(&alloc, root(), &[4; 32], None).ok().unwrap().is_none());
-        let buf = [b'x'; progress::CHUNK];
-        for _ in 1..(RING / progress::CHUNK as u64) {
-            log.write_chunk(&buf).unwrap();
-        }
-        log.write_chunk(buf.get(..buf.len() - 1).unwrap()).unwrap();
-        log.write_chunk(b"12345").unwrap();
+        // A short first frame puts a later one across the head's end.
+        fill(&mut log, 3);
+        // A log of exactly the head and the tail is whole.
+        fill(&mut log, LOG_HEAD_BYTES + LOG_TAIL_BYTES - 3);
+        let whole = read(Some(LOG_HEAD_BYTES - 5));
+        assert!(whole.elided().is_none() && whole.data.len() == LOG_PAGE_BYTES);
+        assert!(holds(&whole) && holds(&read(Some(0))) && holds(&read(None)));
+        // Five bytes into the slack frame, then two frames, the first of
+        // which wraps the ring.
+        fill(&mut log, 5);
+        fill(&mut log, 2 * CHUNK);
+        let end = LOG_HEAD_BYTES + LOG_TAIL_BYTES + 2 * CHUNK + 5;
+        let gap = LOG_HEAD_BYTES..end - LOG_TAIL_BYTES;
         let tail = read(None);
-        assert_eq!(tail.data.len(), LOG_PAGE_BYTES);
-        assert_eq!((tail.first, tail.end), (RING - LIMIT + 4, RING + 4));
-        assert!(tail.data.ends_with(b"x12345"));
-        assert_eq!(read(Some(0)).start, tail.first);
-        assert_eq!(read(Some(RING - 1)).data, b"12345");
+        assert_eq!((tail.start, tail.end), (end - PAGE, end));
+        assert_eq!(tail.elided(), Some(gap.clone()));
+        assert!(holds(&tail) && tail.later().is_none());
+        // The page across the ring's wrap.
+        assert!(holds(&read(Some(LOG_HEAD_BYTES + RING - PAGE / 2))));
+        let head = read(Some(0));
+        assert!(holds(&head) && head.data.len() == LOG_PAGE_BYTES);
+        assert_eq!((head.earlier(), head.later()), (None, Some(PAGE)));
+        let last = read(Some(LOG_HEAD_BYTES - 3));
+        assert!(holds(&last) && last.data.len() == 3);
+        assert_eq!(last.later(), Some(gap.end));
+        let first = read(Some(gap.start + 1));
+        assert!(holds(&first) && first.start == gap.end);
+        assert_eq!(first.earlier(), Some(LOG_HEAD_BYTES - PAGE));
+        assert_eq!(read(Some(gap.end + 7)).earlier(), Some(gap.end));
+        assert_eq!(read(Some(gap.end + PAGE + 7)).earlier(), Some(gap.end + 7));
         // Simulate losing the end update after overwriting a whole frame.
         log.write_chunk(&[b'y'; progress::CHUNK]).unwrap();
-        log.file.write_all_at(&tail.end.to_be_bytes(), 32).unwrap();
-        assert!(read(Some(0)).data.iter().all(|&b| b == b'x'));
+        log.file.write_all_at(&end.to_be_bytes(), 32).unwrap();
+        assert_eq!(read(Some(gap.end)).data, first.data);
         assert_eq!(read(None).data, tail.data);
         assert!(read(Some(u64::MAX)).data.is_empty());
         assert!(page(&Alloc::new(0), root(), id, None).is_err());
@@ -293,9 +395,16 @@ mod tests {
         let alloc = Alloc::UNLIMITED;
         let tmp = TempDir::new("forge-log-evict").unwrap();
         let root = || logs(tmp.path(), true).unwrap();
-        let _live = Log::open(root(), &[0; 32]).unwrap();
+        let id = |i: usize| {
+            let mut id = [0; 32];
+            for (b, n) in id.iter_mut().zip((i as u64).to_be_bytes()) {
+                *b = n;
+            }
+            id
+        };
+        let _live = Log::open(root(), &id(0)).unwrap();
         for i in 1..SLOTS {
-            drop(Log::open(root(), &[i as u8; 32]).unwrap());
+            drop(Log::open(root(), &id(i)).unwrap());
         }
         let r = root();
         let mut buf = [0; 96];
@@ -303,11 +412,11 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(10))
             .unwrap();
-        drop(Log::open(root(), &[255; 32]).unwrap());
-        let read = |i| page(&alloc, root(), &[i; 32], None).ok().unwrap();
+        drop(Log::open(root(), &id(SLOTS)).unwrap());
+        let read = |i| page(&alloc, root(), &id(i), None).ok().unwrap();
         assert!(read(0).unwrap().active);
-        assert!(read(1).is_some());
+        assert!(read(1).is_some() && read(SLOTS - 1).is_some());
         assert!(read(2).is_none());
-        assert!(read(255).is_some());
+        assert!(read(SLOTS).is_some());
     }
 }

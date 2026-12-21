@@ -159,28 +159,32 @@ impl View {
                 page.markup(format_args!(r#"<a href="?log={job}">Latest</a>"#))?;
             }
         }
-        if start > w.first {
-            let prev = start
-                .saturating_sub(ready::LOG_PAGE_BYTES as u64)
-                .max(w.first);
+        if let Some(prev) = w.earlier() {
             page.markup(format_args!(
                 r#"<a href="?log={job}&amp;offset={prev}">Earlier</a>"#
             ))?;
         }
-        if next < w.end {
+        if let Some(later) = w.later() {
             page.markup(format_args!(
-                r#"<a href="?log={job}&amp;offset={next}">Later</a>"#
+                r#"<a href="?log={job}&amp;offset={later}">Later</a>"#
             ))?;
         }
-        page.text("</nav><small>")?;
+        let gap = w.elided();
+        if let Some(gap) = &gap {
+            page.markup(format_args!(
+                "</nav><p><strong>Output elided:</strong> bytes {}–{} of {}, {} bytes from the middle of this log, were not kept. The forge keeps the first {} MiB and the last {} MiB of each job's output.</p><small>",
+                gap.start + 1,
+                gap.end,
+                w.end,
+                gap.end - gap.start,
+                ready::LOG_HEAD_BYTES >> 20,
+                ready::LOG_TAIL_BYTES >> 20,
+            ))?;
+        } else {
+            page.text("</nav><small>")?;
+        }
         if !w.data.is_empty() {
             page.markup(format_args!("Bytes {}–{next} of {}. ", start + 1, w.end))?;
-        }
-        if w.first != 0 {
-            page.markup(format_args!(
-                "The first {} bytes are no longer available. ",
-                w.first
-            ))?;
         }
         page.text("Worker output is untrusted and cannot establish a verdict.</small>")?;
         if w.data.is_empty() {
@@ -195,6 +199,12 @@ impl View {
                 page.text(r#"<div style="display:flex;flex-direction:column-reverse;max-height:60vh;overflow:auto" tabindex="0">"#)?;
             }
             page.text(r#"<pre class="commit" style="flex:none"><code>"#)?;
+            if let Some(g) = gap.as_ref().filter(|g| g.end == start) {
+                page.markup(format_args!(
+                    "<em>[forge: {} earlier bytes elided]</em>\n",
+                    g.end - g.start
+                ))?;
+            }
             // The guest console uses CRLF. Keep standalone carriage returns visible.
             for line in w.data.split_inclusive(|b| *b == b'\n') {
                 let crlf = line.strip_suffix(b"\r\n");
@@ -206,6 +216,15 @@ impl View {
                 if crlf.is_some() {
                     page.text("\n")?;
                 }
+            }
+            if let Some(g) = gap.as_ref().filter(|g| g.start == next) {
+                if !w.data.ends_with(b"\n") {
+                    page.text("\n")?;
+                }
+                page.markup(format_args!(
+                    "<em>[forge: {} later bytes elided]</em>",
+                    g.end - g.start
+                ))?;
             }
             page.text("</code></pre>")?;
             if self.offset.is_none() {
@@ -245,15 +264,13 @@ mod tests {
         let log = ready::LogPage {
             start: 125,
             end: 125 + data.len() as u64,
-            first: 100,
             data,
             active: true,
         };
         let html = render(log, None, true);
         for part in [
             "offset=125\">Pause",
-            "offset=100\">Earlier",
-            "first 100 bytes",
+            "offset=0\">Earlier",
             "\\x80&lt;/pre&gt;&lt;script&gt;λ",
             "U+202E",
             "\\x1b",
@@ -270,7 +287,6 @@ mod tests {
         let window = |active| ready::LogPage {
             start,
             end: start + 2 * ready::LOG_PAGE_BYTES as u64,
-            first: 0,
             data: vec![b'x'; ready::LOG_PAGE_BYTES],
             active,
         };
@@ -288,7 +304,6 @@ mod tests {
             let empty = ready::LogPage {
                 start: 0,
                 end: 0,
-                first: 0,
                 data: Vec::new(),
                 active,
             };
@@ -296,6 +311,51 @@ mod tests {
             assert_eq!(html.contains("Waiting for output"), active);
             assert!(!html.contains(">Earlier<") && !html.contains(">Later<"));
         }
+    }
+
+    #[test]
+    fn elided_output_is_announced_and_skipped() {
+        let head = ready::LOG_HEAD_BYTES;
+        let page = ready::LOG_PAGE_BYTES as u64;
+        let end = head + ready::LOG_TAIL_BYTES + 1000;
+        let window = |start, len| ready::LogPage {
+            start,
+            end,
+            data: vec![b'x'; len],
+            active: false,
+        };
+        let notice = format!(
+            "<strong>Output elided:</strong> bytes {}–{} of {end}, 1000 bytes",
+            head + 1,
+            head + 1000
+        );
+        let tail = render(window(head + 1000, 7), Some(head + 1000), false);
+        for part in [
+            notice.as_str(),
+            "first 8 MiB and the last 40 MiB",
+            "<code><em>[forge: 1000 earlier bytes elided]</em>\nxxxxxxx</code>",
+        ] {
+            assert!(tail.contains(part), "{part}");
+        }
+        assert!(tail.contains(&format!("offset={}\">Earlier", head - page)));
+        assert!(tail.contains(&format!("offset={}\">Later", head + 1007)));
+        let last = render(window(head - 3, 3), Some(head - 3), false);
+        assert!(last.contains(&notice));
+        assert!(last.contains("xxx\n<em>[forge: 1000 later bytes elided]</em></code>"));
+        assert!(last.contains(&format!("offset={}\">Later", head + 1000)));
+        let line = ready::LogPage {
+            data: b"xx\n".to_vec(),
+            ..window(head - 3, 0)
+        };
+        let line = render(line, Some(head - 3), false);
+        assert!(line.contains("<code>xx\n<em>[forge: 1000 later bytes elided]</em></code>"));
+        // A log within head and tail announces nothing.
+        let whole = ready::LogPage {
+            end: head + ready::LOG_TAIL_BYTES,
+            ..window(head, 7)
+        };
+        let html = render(whole, Some(head), false);
+        assert!(!html.contains("elided"), "{html}");
     }
 
     #[test]

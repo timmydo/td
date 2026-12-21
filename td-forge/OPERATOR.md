@@ -718,8 +718,12 @@ In td-web use **Refresh**. Find previous attempts in PR history.
 
 Logs are private, untrusted diagnostics. A closed log can mean a timeout
 or a lost connection. Check the job state and report before retrying.
-The forge keeps the last 16 MiB per attempt for seven days after close
-or until displaced by newer logs. Budget about 2 GiB for 128 attempts.
+The forge keeps up to 48 MiB per attempt, more than twice a full
+`ready` log, for seven days after close or until displaced by newer
+logs; its 320 slots hold a week at up to 45 attempts a day. A longer
+log keeps its first 8 MiB and last 40 MiB, and its page says which
+bytes were elided. Budget 15 GiB on `/var` for the worst case; 30
+full `ready` runs a day take about 4 GiB.
 The worker can omit output on congestion or after its streaming limit.
 The separate ready report and its output digest remain authoritative.
 

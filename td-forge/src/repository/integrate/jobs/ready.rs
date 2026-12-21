@@ -6,7 +6,11 @@ mod progress;
 pub(super) use kvm::limit as monitor_limit;
 pub(super) use kvm::size as guest_size;
 pub(crate) use kvm::{guest, init};
-pub(in crate::repository::integrate) use log::{expire_logs, read_log, LogPage, LOG_PAGE_BYTES};
+#[cfg(test)]
+pub(in crate::repository::integrate) use log::LOG_PAGE_BYTES;
+pub(in crate::repository::integrate) use log::{
+    expire_logs, read_log, LogPage, LOG_HEAD_BYTES, LOG_TAIL_BYTES,
+};
 mod record;
 mod sandbox;
 mod transfer;
