@@ -1,7 +1,7 @@
 //! Derived state for extending a previously verified immutable branch.
 use super::*;
 
-const MAGIC: &[u8; 8] = b"tdgit\0\0\x02";
+const MAGIC: &[u8; 8] = b"tdgit\0\0\x03";
 const HEADER: usize = MAGIC.len() + 32 + 3 * 4 + 8;
 const CHECKSUM: usize = 32;
 

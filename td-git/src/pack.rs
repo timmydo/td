@@ -22,7 +22,7 @@ const MAX_OBJECT: usize = 64 << 20;
 const MAX_INFLATED: usize = 512 << 20;
 const MAX_CHAIN_BYTES: usize = 256 << 20;
 const MAX_DEPTH: u8 = 64;
-const MAX_RECONSTRUCTED: u64 = 8 << 30;
+const MAX_RECONSTRUCTED: u64 = 32 << 30;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Id {
@@ -1109,6 +1109,9 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'a, A, H> {
 mod tests {
     use super::*;
     use td_alloc::Alloc;
+
+    #[allow(clippy::indexing_slicing)]
+    mod reconstruction;
 
     pub(super) const TIP: Tip<'static> = Tip {
         format: Format::Sha1,

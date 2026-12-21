@@ -91,7 +91,10 @@ Verification and individual lookups each share a limit of 1,048,576
 DEFLATE blocks across the entries they decode. Each entry and each
 reconstructed object is limited to 64 MiB. Delta depth
 is capped at 64 with at most 256 MiB of results along one active path.
-All final object bodies together may total 8 GiB. These are data limits.
+All final object bodies together may total 32 GiB. That total bounds
+the CPU time a verification spends applying deltas and hashing, not its
+memory: what stays resident is bounded by the inflated, object and
+chain limits. These are data limits.
 Allow additional memory for allocator capacity, indexes and hash scratch.
 
 `Tip::verify_with` and `Tip::snapshot_index_with` accept a caller's
@@ -103,7 +106,7 @@ independent job unit. The verifier reads the delta sizes first and
 balances these units across at most eight workers by total body bytes.
 It reduces concurrency so the sum of peak active delta bodies fits
 256 MiB and whole-blob hash buffers hold at most 64 MiB of bodies in
-total. All workers share the caller's allocation policy and one 8 GiB
+total. All workers share the caller's allocation policy and one 32 GiB
 body allowance. Packs with reference deltas resolve serially. The
 caller must finish every job before returning success. Missing results
 or a failed job abort verification. The verifier checks duplicates and
@@ -767,7 +770,7 @@ the file size as a big-endian u64, the 12-byte header and the raw
 Git trailer. Check these lengths and framing bytes on open. A hit
 does not authenticate unread entry bytes against storage decay.
 
-Version 2 begins with `tdgit`, two zero bytes and byte 2. Store the
+Version 3 begins with `tdgit`, two zero bytes and byte 3. Store the
 final binding, the branch tip in its Git format, three
 big-endian u32s (remaining inflated bytes, remaining DEFLATE blocks,
 links used) and a big-endian u64 (remaining reconstructed bytes).
@@ -2206,7 +2209,7 @@ promoting, since promotion requires the branch to share main's root.
 Each run adds the new pack's size to disk, less than the packs it
 replaces. Repacking changes how objects are stored, not main's
 closure: td-git charges the reconstructed size of every object body
-in a snapshot against its 8 GiB limit, however the objects are
+in a snapshot against its 32 GiB limit, however the objects are
 stored, so a repack does not move that limit.
 
 ### Export a completed landing
