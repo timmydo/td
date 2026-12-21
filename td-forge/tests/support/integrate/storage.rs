@@ -262,3 +262,179 @@ fn repack_main_consolidates_and_survives_a_crash() {
     f.run(&["fsck", "repo", MAIN, &main]);
     f.reject(&["repack-main", "repo"]);
 }
+
+/// Commits each editing a line of one page and adding a file of their
+/// own, so every commit's objects are new.
+fn grow(f: &Fixture, range: std::ops::Range<usize>) -> Vec<String> {
+    range
+        .map(|i| {
+            let page: String = (0..200)
+                .map(|l| match l == i % 200 {
+                    true => format!("line {l} edited by commit {i}\n"),
+                    false => format!("line {l} of a page\n"),
+                })
+                .collect();
+            fs::write(f.scratch.join("page"), page).unwrap();
+            let file = format!("file{i}");
+            fs::write(f.scratch.join(&file), format!("file {i}\n")).unwrap();
+            f.git(&["add", "page", &file]);
+            f.git(&["commit", "-q", "-m", &format!("commit {i}")]);
+            f.git(&["rev-parse", "HEAD"])
+        })
+        .collect()
+}
+
+/// Land the commits as one branch pushed whole, so main stores a
+/// boundary at the last only and a repack can shrink it.
+fn land_commits(f: &Fixture, range: std::ops::Range<usize>) -> Vec<String> {
+    let main = main_tip(f);
+    if !f
+        .run(&["show-ref", "repo"])
+        .contains(&format!(" {TOPIC}\n"))
+    {
+        f.run(&["fork-ref", "repo", MAIN, &main, TOPIC]);
+    }
+    let commits = grow(f, range);
+    let root = f.scratch.path();
+    let url = format!("file://{}/repo", root.display());
+    let options = ["-c", "core.compression=0", "-c", "pack.window=0"];
+    let push = [
+        &options[..],
+        &["push", RECEIVE, &url, &format!("HEAD:{TOPIC}")],
+    ];
+    git_run(root, &push.concat(), f.db.run());
+    let tip = commits.last().unwrap();
+    land_branch(f, TOPIC, tip);
+    assert_eq!(&main_tip(f), tip);
+    commits
+}
+
+/// A client holding `at` of the work tree's history, and many commits
+/// the forge never saw, newest first: its own branch, another mirror's
+/// unrelated history and a rebased copy of older commits.
+fn client(
+    f: &Fixture,
+    name: &str,
+    format: &str,
+    at: &str,
+    rebase: &[String],
+) -> std::path::PathBuf {
+    let dir = f.scratch.join(name);
+    let mark = format!("refs/heads/{name}");
+    f.git(&["update-ref", &mark, at]);
+    git(
+        f.scratch.path(),
+        &["init", "-q", "--bare", "--object-format", format, name],
+    );
+    git(
+        &dir,
+        &["fetch", "-q", "..", &format!("{mark}:refs/heads/main")],
+    );
+    let tree = git(&dir, &["rev-parse", &format!("{at}^{{tree}}")]);
+    let commit = |parent: Option<&str>, tree: &str, date: u64, message: &str| {
+        let mut args = vec!["commit-tree", tree.trim(), "-m", message];
+        if let Some(parent) = parent {
+            args.extend(["-p", parent]);
+        }
+        let out = git_command(&dir, Path::new(""))
+            .env("GIT_COMMITTER_DATE", format!("{date} +0000"))
+            .env("GIT_AUTHOR_DATE", format!("{date} +0000"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let mut lines = vec![("refs/heads/side", Some(at.to_owned()), 300, 1_900_000_000)];
+    lines.push(("refs/remotes/mirror/main", None, 40, 1_950_000_000));
+    for (r, mut parent, count, start) in lines {
+        for n in 0..count {
+            let message = format!("{r} {n}");
+            parent = Some(commit(parent.as_deref(), &tree, start + n, &message));
+        }
+        git(&dir, &["update-ref", r, parent.as_deref().unwrap()]);
+    }
+    if let Some((first, rest)) = rebase.split_first() {
+        let mut parent = git(&dir, &["rev-parse", &format!("{first}^")])
+            .trim()
+            .to_owned();
+        for old in rest {
+            let tree = git(&dir, &["rev-parse", &format!("{old}^{{tree}}")]);
+            parent = commit(Some(&parent), &tree, 1_960_000_000, "rebased");
+        }
+        git(&dir, &["update-ref", "refs/heads/rebased", &parent]);
+    }
+    dir
+}
+
+fn loose(dir: &Path) -> usize {
+    let counts = git(dir, &["count-objects", "-v"]);
+    let count = counts.lines().find_map(|l| l.strip_prefix("count: "));
+    count.unwrap().parse().unwrap()
+}
+
+/// Fetch main into `dir`, by SSH or the single-ref route, and return the
+/// objects received, all of them unpacked.
+fn fetch_into(f: &Fixture, dir: &Path, ssh: bool) -> usize {
+    let before = loose(dir);
+    let options = ["-c", "fetch.unpackLimit=1000000", "fetch"];
+    let refspec = format!("+{MAIN}:refs/remotes/origin/main");
+    let url = format!("file://{}/repo", f.scratch.path().display());
+    let upload = format!(r#"--upload-pack="$TD_FORGE_TEST" upload-ref {MAIN}"#);
+    let out = if ssh {
+        let args = [&options[..], &["host:td.git", &refspec]].concat();
+        channel(dir, f.db.run(), &f.scratch.join("repo"))
+            .args(args)
+            .output()
+            .unwrap()
+    } else {
+        let args = [&options[..], &[&upload, &url, &refspec]].concat();
+        git_output(dir, &args, f.db.run())
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(!stderr.contains("no common commits"), "{stderr}");
+    git(dir, &["fsck", "--connectivity-only", "--no-dangling"]);
+    assert_eq!(
+        git(dir, &["rev-parse", "refs/remotes/origin/main"]).trim(),
+        main_tip(f)
+    );
+    loose(dir) - before
+}
+
+/// The objects reachable from `tip` and not from `held`.
+fn lacking(f: &Fixture, held: &str, tip: &str) -> usize {
+    let range = format!("{held}..{tip}");
+    f.git(&["rev-list", "--objects", &range]).lines().count()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_client_holding_any_commit_of_main_fetches_only_what_it_lacks() {
+    for format in ["sha1", "sha256"] {
+        let (f, _) = start(format, "branch");
+        let mode = if format == "sha1" {
+            "trusted-sha1"
+        } else {
+            "write"
+        };
+        f.run(&["set-agent", "repo", "alpha", "0", TOPIC, mode]);
+        let mut c = Vec::new();
+        for n in 0..4 {
+            c.extend(land_commits(&f, n * 10..n * 10 + 10));
+        }
+        let at = |c: &[String], n: usize| c.get(n).unwrap().clone();
+        // Neither client's commit of main is a stored boundary.
+        let rebase = c.get(10..14).unwrap();
+        let a = client(&f, "a", format, &at(&c, 15), rebase);
+        let lacks = lacking(&f, &at(&c, 15), &at(&c, 39));
+        assert_eq!(fetch_into(&f, &a, true), lacks);
+        f.run(&["repack-main", "repo"]);
+        c.extend(land_commits(&f, 40..50));
+        let b = client(&f, "b", format, &at(&c, 25), &[]);
+        let lacks = lacking(&f, &at(&c, 25), &at(&c, 49));
+        assert_eq!(fetch_into(&f, &b, false), lacks);
+        let lacks = lacking(&f, &at(&c, 39), &at(&c, 49));
+        assert_eq!(fetch_into(&f, &a, true), lacks);
+    }
+}

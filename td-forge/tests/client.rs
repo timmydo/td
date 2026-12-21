@@ -2000,8 +2000,15 @@ fn topic_checkpoint(format: &str) {
     assert!(!stages.contains("landing-bundle-reuse"), "{stages}");
     assert!(rebuilt.stdout.ends_with(&suffix));
     verify("rebuilt", rebuilt.stdout);
+    // Without the cut table the held commit is still found in the
+    // topic's index, and what it lacks is selected object by object.
     let fallback = request_pack(hold_fetch(&db, root, topic), next.trim(), Some(id.trim()));
-    assert!(fallback.status.success() && fallback.stdout.windows(8).any(|w| w == b"NAK\nPACK"));
+    let ack = format!("ACK {}\nPACK", id.trim());
+    assert!(fallback.status.success());
+    assert!(fallback
+        .stdout
+        .windows(ack.len())
+        .any(|w| w == ack.as_bytes()));
     assert_eq!(current, across(checkpoint.trim()));
     fs::remove_file(cache).unwrap();
     git_run(

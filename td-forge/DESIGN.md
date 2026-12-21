@@ -776,7 +776,8 @@ the retained check reports with them.
   segment. Compute records only from verified fast-forwards. A fork
   sharing the root may use the same cuts.
   Missing or damaged records, including after logical restore, leave
-  only the current series available for negotiation.
+  only the current series' suffixes to reuse; negotiation still finds
+  held commits in the snapshot index.
 
 Write the private cache by atomic rename without a durability barrier.
 Concurrent readers keep their open inode. A crash may lose or tear
@@ -951,11 +952,11 @@ exclusive of AFTER. Join the generation with ref-log for the submitted
 edit.
 
 Reads advertise HEAD as a symref to main, main, then every branch, to
-every enabled grant. Negotiation acknowledges main's verified pack boundaries and
-its tip. Main travels as its suffix since an acknowledged boundary,
-nothing when the client holds its tip, or whole otherwise. Each other
-wanted branch adds, as whole objects and at most once, every object of
-its snapshot that main's snapshot lacks.
+every enabled grant. Negotiation acknowledges every commit of main's
+snapshot the client offers, and main travels as nothing, a stored
+suffix, the objects the client lacks or whole, as "Publication
+boundary" states. Each other wanted branch adds, as whole objects and
+at most once, every object of its snapshot that main's snapshot lacks.
 
 A push advertises the same refs with their current tips, so the
 client's own lease check works, and capabilities report-status,
@@ -2231,7 +2232,8 @@ stale the same way and is run again. Candidates stay valid, since
 main's tip does not move.
 
 Afterwards main has no pack boundaries, so a client holding an older
-main tip fetches main whole once. Branches forked before the repack
+main tip receives what it lacks selected object by object rather than
+a stored suffix. Branches forked before the repack
 keep their own packs. Their landings rebuild onto main instead of
 promoting, since promotion requires the branch to share main's root.
 Each run adds the new pack's size to disk, less than the packs it
@@ -3271,14 +3273,54 @@ Only that exact tip can be requested. A fetch needs an offset-delta
 capable client because the pack is precomputed. A standalone bundle
 or snapshot always sends its complete pack.
 
-For `upload-ref` with increments or cached checkpoint boundaries,
-offer `thin-pack`. Join each increment
+`upload-ref` and SSH reads offer `thin-pack` and `multi_ack_detailed`
+and negotiate as `git upload-pack` does, following
+[Git pack transfer](https://git-scm.com/docs/gitprotocol-pack). Pin the
+served ref's snapshot before advertising. Once the wants end, open its
+cached snapshot index over those pinned files. A have is common exactly
+when it names a commit in that index, since a verified snapshot holds
+exactly its tip's closure; no history is walked to decide it and no
+other index is stored. With `multi_ack_detailed`, answer each common
+have `ACK id common`. Close a round that brought common haves and no
+unknown ones with `ACK id ready` naming its last, then NAK. Answer
+an unknown have after any common one `ACK id ready`, and every other
+flush NAK. On `done`, send `ACK id` for the last common have, or NAK.
+Without `multi_ack_detailed`, acknowledge only the first common have,
+send NAK on a flush only before it and nothing on `done` after it. One
+round carries at most 16,384 haves and a selection keeps the first 256
+common commits. Without a readable cached index, as reading the
+snapshot back would authenticate every stored part, only the tip and,
+with thin packs, the stored boundaries below are recognized.
+
+The client then lacks one of four things. Holding the tip, it receives
+an empty pack. Holding no commit of the snapshot, it receives the whole
+snapshot. Holding a stored boundary whose suffix lacks no more commits
+than the client does, it receives that suffix. The newest held
+boundary, a current-series one before any checkpoint cut, qualifies
+when it is the only common commit or when walking from it finds no
+more missing commits than walking from all of them; when it is among
+the common commits, equality makes every other common commit its
+ancestor, so the suffix is exact. Otherwise td-git
+selects what it lacks from the index: Git's date-ordered walk from the
+tip, which paints every ancestor of a common commit held and stops once
+only held commits remain queued, plus a few more so a short clock skew
+cannot hide a held line, finds the unheld commits. Skew can only send
+more. Each such commit travels whole with its tree's objects that its
+first parent's tree lacks, as deltas against the same path where small
+and, in a thin pack, against objects the client holds. More than 512
+missing commits, or a selection crossing the reader's per-operation
+work or the pack limit, sends the whole snapshot instead, but a held
+boundary's suffix, even inexact, before that. Selection keeps about the
+ID width plus 24 bytes per visited commit, about 400 KB for a
+6,300-commit history, and nothing after the request.
+
+Stored suffixes come from the pinned series. Join each increment
 to its original advance event at position zero by generation, including
 those inherited through forks. Require the same root and an unbroken
 sequence of old and new IDs ending at the advertised tip. Each old ID
-identifies the exact closure just before that increment. Use only this
-pinned series and its root's verified checkpoint boundaries for
-negotiation. For a match within the checkpoint, verify the entire
+identifies the exact closure just before that increment. This pinned
+series and its root's verified checkpoint boundaries are the
+boundaries. For a match within the checkpoint, verify the entire
 newest segment against its SHA-256 and all subsequent increments, skip
 the already held entries and subtract their count before rebuilding
 the pack. Before sending any pack bytes verify
@@ -3286,20 +3328,11 @@ the raw SHA-256 of every file in the negotiated suffix, including
 headers and trailers. Damage to an omitted file can go undetected
 until a full fetch or scrub.
 
-If the client requests thin packs, acknowledge its first `have` at one
-of these boundaries. Follow the single-ACK rules in
-[Git pack transfer](https://git-scm.com/docs/gitprotocol-pack).
-Send NAK on a flush before a match. After ACK, consume further haves
-and flushes silently and send the pack on `done`. Without a match,
-send NAK and the complete pack on `done`. Tips outside the latest
-checkpoint and current series, and intermediate commits within a push,
-need this fallback unless the client offers another matching tip.
-
 Stream a single remaining increment unchanged. For several increments,
 assemble their compressed entries in order in memory within the pack
 limit and write a new count and Git trailer. Each offset delta still
 points within its original increment. Every external reference base
-is covered by the acknowledged commit. Never search another branch.
+is covered by the acknowledged boundary. Never search another branch.
 Stateful v0 offers no shallow, partial or sideband transfer. The
 request allows up to 1,048,576 packets of at most 1024 payload bytes
 each. A malformed request or I/O failure ends the session. Supervisors

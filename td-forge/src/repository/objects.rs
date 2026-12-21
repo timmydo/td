@@ -1,6 +1,6 @@
 //! Immutable Git packs and reports keyed by SHA-256 in both Git object formats.
 use super::*;
-use crate::{bundle, copy_exact, hash, negotiate, Transfer};
+use crate::{advertise, bundle, copy_exact, exchange, hash, Transfer};
 use std::fs;
 use std::io::{Read, Seek};
 use std::os::fd::AsRawFd;
@@ -1186,6 +1186,89 @@ impl Objects {
         }))
     }
 
+    /// Negotiate after the advertisement and return what the client
+    /// lacks of main, or None if it hung up before wanting anything.
+    /// Haves are looked up in main's cached snapshot index, read through
+    /// `pinned`; without one, only `bases`, the commits main stores a
+    /// suffix since, and the tip are recognized, as reading the index
+    /// back would authenticate every stored part.
+    fn negotiate_main<A: Reservations>(
+        &self,
+        admission: &A,
+        (head, tip, bases): (&Head, td_git::Tip<'_>, &[Id]),
+        (pinned, size): (&Snapshot, u64),
+        fetch: &mut td_git::Fetch<'_>,
+        (mut input, mut out): (impl Read, impl Write),
+    ) -> Result<Option<Main>, Failure> {
+        match exchange(
+            fetch,
+            &mut input,
+            &mut out,
+            |_| Ok::<_, Failure>(false),
+            true,
+        )? {
+            Transfer::Finish => return Ok(None),
+            Transfer::Haves => {}
+            Transfer::Send => return Err(invalid().into()),
+        }
+        let hash: fn(Format, &[u8]) -> Id = hash;
+        let cache = self.cache(admission, head, tip.reference(), pinned)?;
+        let read = |offset, dst: &mut [u8]| pinned.read_at(offset, dst);
+        let mut reader = match &cache {
+            Some(cache) => timed("indexed-reader", || {
+                tip.indexed_reader(admission, &pinned.prefix, size as usize, cache, &read, hash)
+            })?,
+            None => None,
+        };
+        // A stored suffix is thin.
+        let thin = fetch.thin();
+        let mut common = Vec::new();
+        let mut holds_tip = false;
+        // The newest held boundary, tracked apart from the capped list:
+        // the current series, then the older checkpoint cuts, each oldest
+        // first.
+        let mut boundary: Option<(usize, Id)> = None;
+        let rank = |i: usize| (i < head.bases.len(), i);
+        let transfer = exchange(
+            fetch,
+            &mut input,
+            &mut out,
+            |id| {
+                let at = bases.iter().position(|&b| thin && b == id);
+                let held = if id == head.id || at.is_some() {
+                    true
+                } else if let Some(reader) = reader.as_mut() {
+                    reader.holds_commit(id)?
+                } else {
+                    false
+                };
+                holds_tip |= id == head.id;
+                if let Some(i) = at.filter(|&i| boundary.is_none_or(|(j, _)| rank(i) > rank(j))) {
+                    boundary = Some((i, id));
+                }
+                if held && common.len() < td_git::MAX_COMMON && !common.contains(&id) {
+                    td_alloc::push_in(admission, &mut common, id).map_err(pack::Error::from)?;
+                }
+                Ok::<_, Failure>(held)
+            },
+            false,
+        )?;
+        if !matches!(transfer, Transfer::Send) {
+            return Err(invalid().into());
+        }
+        Ok(Some(if holds_tip {
+            Main::Held
+        } else if common.is_empty() {
+            Main::Whole
+        } else if let Some(reader) = reader.as_mut() {
+            select(reader, &common, boundary, thin)?
+        } else {
+            // Every common commit is a boundary; the newest's suffix
+            // holds what the client lacks.
+            boundary.map_or(Main::Whole, |(i, _)| Main::Since(i))
+        }))
+    }
+
     pub fn upload(
         &self,
         admission: &impl Reservations,
@@ -1207,16 +1290,34 @@ impl Objects {
         let bases = checkpoint
             .as_ref()
             .map_or(head.bases.as_slice(), |table| table.bases());
-        match negotiate(tip, bases, input, &mut out)? {
-            Transfer::Finish => Ok(()),
-            Transfer::Since(i) => Suffix {
-                snapshot,
-                head,
-                tip,
-                start: Boundary::at(head, checkpoint.as_ref(), i)?,
+        advertise(tip, true, &mut out)?;
+        let mut fetch = td_git::Fetch::negotiating(tip);
+        let missing = self.negotiate_main(
+            admission,
+            (head, tip, bases),
+            (&snapshot, size),
+            &mut fetch,
+            (input, &mut out),
+        )?;
+        let pack = match missing {
+            None => return Ok(()),
+            Some(Main::Missing(pack)) => pack,
+            Some(Main::Since(i)) => {
+                return Suffix {
+                    snapshot,
+                    head,
+                    tip,
+                    start: Boundary::at(head, checkpoint.as_ref(), i)?,
+                }
+                .send(admission, &[], &mut out)
             }
-            .send(admission, &[], &mut out),
-            Transfer::Full => {
+            // The tip itself is held: an empty pack.
+            Some(Main::Held) => {
+                let mut empty = Vec::new();
+                pack::Writer::new(admission, &mut empty, pack::MAX_PACK)?.finish(format, &hash)?;
+                empty
+            }
+            Some(Main::Whole) => {
                 if snapshot.bodies.0.len() == 1 {
                     let file = snapshot.bodies.0.first_mut().ok_or_else(invalid)?.get_mut();
                     timed("verify-full", || {
@@ -1225,17 +1326,18 @@ impl Objects {
                     file.rewind()?;
                     return Ok(copy_exact(file, size, &mut out)?);
                 }
-                let bytes = timed("assemble-full", || {
+                timed("assemble-full", || {
                     Self::assemble(admission, head, &mut snapshot, size)
-                })?;
-                out.write_all(&bytes)?;
-                Ok(out.flush()?)
+                })?
             }
-        }
+        };
+        out.write_all(&pack)?;
+        Ok(out.flush()?)
     }
 
-    /// Offer main first, then each other ref. Main travels as a suffix
-    /// or whole; each other wanted ref adds the objects main lacks.
+    /// Offer main first, then each other ref. Main travels as what the
+    /// client lacks of it, or whole; each other wanted ref adds the
+    /// objects main lacks.
     pub fn upload_refs(
         &self,
         admission: &impl Reservations,
@@ -1257,40 +1359,46 @@ impl Objects {
         if !tip.accepts_pack(&snapshot.prefix, size) {
             return Err(invalid().into());
         }
-        let checkpoint = self.read_cuts(head, &snapshot).ok();
-        let known = checkpoint
-            .as_ref()
-            .map_or(head.bases.as_slice(), |table| table.bases());
-        // A client holding main's tip needs no part of main.
-        let mut bases =
-            td_alloc::with_capacity_in(admission, known.len() + 1).map_err(pack::Error::from)?;
-        td_alloc::extend_from_slice_in(admission, &mut bases, known).map_err(pack::Error::from)?;
-        td_alloc::push_in(admission, &mut bases, head.id).map_err(pack::Error::from)?;
         let mut tips =
             td_alloc::with_capacity_in(admission, refs.len()).map_err(pack::Error::from)?;
         for r in refs {
             td_alloc::push_in(admission, &mut tips, r.head.id).map_err(pack::Error::from)?;
         }
+        let checkpoint = self.read_cuts(head, &snapshot).ok();
+        let bases = checkpoint
+            .as_ref()
+            .map_or(head.bases.as_slice(), |table| table.bases());
         advertise_refs(format, refs, &mut out)?;
-        let mut fetch =
-            td_git::Fetch::with_tips(format, &tips, &bases).ok_or(refs::Error::Limit)?;
-        let mut body = match crate::exchange(&mut fetch, input, &mut out)? {
-            Transfer::Finish => return Ok(()),
-            Transfer::Since(i) if i == known.len() => {
+        let mut fetch = td_git::Fetch::with_tips(format, &tips).ok_or(refs::Error::Limit)?;
+        let part = self.negotiate_main(
+            admission,
+            (head, tip, bases),
+            (&snapshot, size),
+            &mut fetch,
+            (input, &mut out),
+        )?;
+        let mut body = match part {
+            None => return Ok(()),
+            Some(Main::Held) => {
                 let mut empty =
                     td_alloc::with_capacity_in(admission, 12).map_err(pack::Error::from)?;
                 td_alloc::extend_from_slice_in(admission, &mut empty, b"PACK\0\0\0\x02\0\0\0\0")
                     .map_err(pack::Error::from)?;
                 empty
             }
-            Transfer::Since(i) => Suffix {
+            Some(Main::Missing(mut pack)) => {
+                let end = pack.len().checked_sub(format.width()).ok_or_else(invalid)?;
+                pack.truncate(end);
+                pack
+            }
+            Some(Main::Since(i)) => Suffix {
                 snapshot,
                 head,
                 tip,
                 start: Boundary::at(head, checkpoint.as_ref(), i)?,
             }
             .body(admission)?,
-            Transfer::Full => {
+            Some(Main::Whole) => {
                 let mut whole = timed("assemble-full", || {
                     Self::assemble(admission, head, &mut snapshot, size)
                 })?;
@@ -1304,26 +1412,86 @@ impl Objects {
         };
         let mut writer = pack::Writer::resume(admission, &mut body, 0, pack::MAX_PACK)?;
         let mut seen = pack::IdSet::default();
-        self.inspect(admission, head, tip, |main| {
-            let mut skip = |id| main.contains(id);
-            for (i, r) in refs.iter().enumerate().skip(1) {
-                if !fetch.wanted(i) || r.head.id == head.id {
-                    continue;
+        let branches = refs
+            .iter()
+            .enumerate()
+            .skip(1)
+            .any(|(i, r)| fetch.wanted(i) && r.head.id != head.id);
+        // Main is read again only to subtract it from wanted branches.
+        if branches {
+            self.inspect(admission, head, tip, |main| {
+                let mut skip = |id| main.contains(id);
+                for (i, r) in refs.iter().enumerate().skip(1) {
+                    if !fetch.wanted(i) || r.head.id == head.id {
+                        continue;
+                    }
+                    let mut buf = [0; 64];
+                    let id = format_into(&mut buf, format_args!("{}", r.head.id))
+                        .map_err(|_| invalid())?;
+                    let tip = td_git::Tip::from_ref(format, id, &r.name).ok_or_else(invalid)?;
+                    self.inspect(admission, &r.head, tip, |branch| {
+                        Ok(branch.export_closure(&mut skip, &mut seen, &mut writer)?)
+                    })?;
                 }
-                let mut buf = [0; 64];
-                let id =
-                    format_into(&mut buf, format_args!("{}", r.head.id)).map_err(|_| invalid())?;
-                let tip = td_git::Tip::from_ref(format, id, &r.name).ok_or_else(invalid)?;
-                self.inspect(admission, &r.head, tip, |branch| {
-                    Ok(branch.export_closure(&mut skip, &mut seen, &mut writer)?)
-                })?;
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+        }
         writer.finish(format, &hash)?;
         out.write_all(&body)?;
         Ok(out.flush()?)
     }
+}
+
+type MainReader<'a, A> = pack::Reader<'a, A, fn(Format, &[u8]) -> Id>;
+
+/// What a client lacks of main after negotiation.
+enum Main {
+    /// It holds main's tip.
+    Held,
+    /// No commit in common, or too many missing: the whole snapshot.
+    Whole,
+    /// Exactly the stored suffix since this boundary.
+    Since(usize),
+    /// A complete pack of what it lacks.
+    Missing(Vec<u8>),
+}
+
+// Past a work or size cap the whole snapshot still serves: it holds
+// everything the client lacks.
+fn capped<T>(r: Result<Option<T>, pack::Error>) -> Result<Option<T>, pack::Error> {
+    match r {
+        Err(pack::Error::Exceeds(_) | pack::Error::Limit) => Ok(None),
+        r => r,
+    }
+}
+
+// The newest held boundary's stored suffix serves when it is the only
+// common commit or lacks no more commits than `common` does (exactly
+// when it is among them, as every common commit is then its ancestor);
+// and, cheaper than the whole, when a selection is past a cap.
+fn select<A: Reservations>(
+    reader: &mut MainReader<'_, A>,
+    common: &[Id],
+    boundary: Option<(usize, Id)>,
+    thin: bool,
+) -> Result<Main, pack::Error> {
+    let fallback = boundary.map_or(Main::Whole, |(i, _)| Main::Since(i));
+    if let Some((i, base)) = boundary {
+        if common.len() == 1 {
+            return Ok(Main::Since(i));
+        }
+        let Some(missing) = timed("count-missing", || capped(reader.count_missing(common)))? else {
+            return Ok(fallback);
+        };
+        if capped(reader.count_missing(&[base]))?.is_some_and(|n| n <= missing) {
+            return Ok(Main::Since(i));
+        }
+    }
+    let mut pack = Vec::new();
+    let sent = timed("export-missing", || {
+        capped(reader.export_missing(common, thin, &mut pack))
+    })?;
+    Ok(sent.map_or(fallback, |_| Main::Missing(pack)))
 }
 
 // Main first, as HEAD too, then every other ref in table order.
@@ -1336,7 +1504,9 @@ fn advertise_refs(format: Format, refs: &[Ref], out: &mut impl Write) -> io::Res
                 out,
                 &[
                     id,
-                    " HEAD\0ofs-delta thin-pack symref=HEAD:",
+                    " HEAD\0ofs-delta ",
+                    td_git::NEGOTIATION,
+                    " symref=HEAD:",
                     &r.name,
                     " object-format=",
                     format.name(),

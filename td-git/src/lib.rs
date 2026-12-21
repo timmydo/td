@@ -240,11 +240,28 @@ pub fn request_length(prefix: &[u8; 4]) -> Option<usize> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
     ReadMore,
+    /// `ACK id`: the first common commit, without multi_ack_detailed.
     Ack(pack::Id),
-    Nak,
-    SendPack,
-    SendSince(usize),
+    /// `ACK id common`.
+    Common(pack::Id),
+    /// `ACK id ready`, to a have the server lacks once it can send.
+    Ready(pack::Id),
+    /// Close a round: `ACK id ready` first when given, then `NAK`.
+    Nak(Option<pack::Id>),
+    /// `done`: write the final line, then the pack.
+    Send(Final),
     Finish,
+}
+
+/// What precedes the pack after `done`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Final {
+    /// `ACK id` naming the last common commit (multi_ack_detailed).
+    Ack(pack::Id),
+    /// `NAK`: no common commit.
+    Nak,
+    /// Nothing: the single ACK was already sent.
+    Silent,
 }
 
 #[derive(Clone, Copy)]
@@ -265,45 +282,74 @@ enum Tips<'a> {
 /// The most tips one negotiation records wants for.
 pub const MAX_TIPS: usize = 1088;
 
-/// Single-ACK negotiation over a bounded list of verified pack boundaries.
-/// Even a long history of haves costs constant space.
+/// The most haves one round, between flushes, may carry. Stock Git's
+/// stateful client sends rounds of at most 32; a client that fills a
+/// round without reading its acknowledgements only stalls itself.
+pub const MAX_ROUND: usize = 16384;
+
+/// The most common commits a server need keep for one selection: Git
+/// sends one for each line of history it holds, newest first.
+pub const MAX_COMMON: usize = 256;
+
+/// The capabilities a negotiating advertisement offers beyond
+/// ofs-delta, which every fetch requires.
+pub const NEGOTIATION: &str = "thin-pack multi_ack_detailed";
+
+/// Upload-pack negotiation (gitprotocol-pack, gitprotocol-capabilities),
+/// answering as `git upload-pack` does. The caller's `known` decides
+/// each have and keeps the common ones; this state machine holds only
+/// the last, so even a long history of haves costs constant space.
+/// With multi_ack_detailed each common have is acknowledged, a round of
+/// common haves and no unknown ones closes with `ready` before its NAK,
+/// and an unknown have after a common one is answered `ready`: any
+/// common commit lets the caller send less than everything. Without it
+/// only the first common have is acknowledged, as Git's single-ACK mode
+/// does. multi_ack and no-done are not offered.
 pub struct Fetch<'a> {
     format: Format,
     tips: Tips<'a>,
     wanted: [u64; MAX_TIPS / 64],
-    bases: &'a [pack::Id],
+    offered: bool,
     thin: bool,
-    common: Option<usize>,
+    detailed: bool,
+    common: Option<pack::Id>,
+    round: usize,
+    round_common: bool,
+    round_other: bool,
     phase: Phase,
     remaining: usize,
 }
 
 impl<'a> Fetch<'a> {
+    /// Offer only the complete pack: no thin pack, no acknowledgement.
     pub fn new(tip: Tip<'a>) -> Self {
-        Self::with_bases(tip, &[])
+        Self::start(tip.format, Tips::One(tip.id), false)
     }
 
-    /// Each base must cover all objects omitted by sending the suffix
-    /// at that position. Only advertise thin-pack with nonempty bases.
-    pub fn with_bases(tip: Tip<'a>, bases: &'a [pack::Id]) -> Self {
-        Self::start(tip.format, Tips::One(tip.id), bases)
+    /// Offer one tip with NEGOTIATION. The caller must be able to send
+    /// what a client holding any common commit lacks.
+    pub fn negotiating(tip: Tip<'a>) -> Self {
+        Self::start(tip.format, Tips::One(tip.id), true)
     }
 
-    /// Offer several tips. A want must name one of them; `wanted`
-    /// reports the first position holding each wanted ID. Bases follow
-    /// the rule of `with_bases`.
-    pub fn with_tips(format: Format, tips: &'a [pack::Id], bases: &'a [pack::Id]) -> Option<Self> {
-        (tips.len() <= MAX_TIPS).then(|| Self::start(format, Tips::Many(tips), bases))
+    /// Offer several tips with NEGOTIATION. A want must name one of
+    /// them; `wanted` reports the first position holding each wanted ID.
+    pub fn with_tips(format: Format, tips: &'a [pack::Id]) -> Option<Self> {
+        (tips.len() <= MAX_TIPS).then(|| Self::start(format, Tips::Many(tips), true))
     }
 
-    fn start(format: Format, tips: Tips<'a>, bases: &'a [pack::Id]) -> Self {
+    fn start(format: Format, tips: Tips<'a>, offered: bool) -> Self {
         Self {
             format,
             tips,
             wanted: [0; MAX_TIPS / 64],
-            bases,
+            offered,
             thin: false,
+            detailed: false,
             common: None,
+            round: 0,
+            round_common: false,
+            round_other: false,
             phase: Phase::First,
             // Without a common base Git can send its entire local history.
             remaining: 1 << 20,
@@ -315,6 +361,16 @@ impl<'a> Fetch<'a> {
         self.wanted
             .get(i / 64)
             .is_some_and(|word| word & (1 << (i % 64)) != 0)
+    }
+
+    /// Whether the client accepts deltas against objects it holds.
+    pub fn thin(&self) -> bool {
+        self.thin
+    }
+
+    /// Whether the wants are complete and haves are being read.
+    pub fn negotiating_haves(&self) -> bool {
+        matches!(self.phase, Phase::Haves)
     }
 
     fn want(&mut self, id: &str) -> bool {
@@ -337,57 +393,115 @@ impl<'a> Fetch<'a> {
         }
     }
 
-    /// An empty slice denotes flush. None refuses the request.
-    pub fn receive(&mut self, packet: &[u8]) -> Option<Reply> {
+    /// An empty slice denotes flush. `known` reports whether the server
+    /// holds a have as a commit it may treat as common; it is called
+    /// once for each have. Ok(None) refuses the request.
+    pub fn receive<E>(
+        &mut self,
+        packet: &[u8],
+        known: impl FnOnce(pack::Id) -> Result<bool, E>,
+    ) -> Result<Option<Reply>, E> {
         let phase = core::mem::replace(&mut self.phase, Phase::Closed);
-        self.remaining = self.remaining.checked_sub(1)?;
+        let Some(left) = self.remaining.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.remaining = left;
         if packet.len() > MAX_PAYLOAD {
-            return None;
+            return Ok(None);
         }
         let (next, reply) = if packet.is_empty() {
             match phase {
                 Phase::First => (Phase::Closed, Reply::Finish),
                 Phase::Wants => (Phase::Haves, Reply::ReadMore),
-                Phase::Haves if self.common.is_some() => (Phase::Haves, Reply::ReadMore),
-                Phase::Haves => (Phase::Haves, Reply::Nak),
-                Phase::Closed => return None,
+                Phase::Haves => (Phase::Haves, self.flush()),
+                Phase::Closed => return Ok(None),
             }
         } else {
-            let line = str::from_utf8(packet.strip_suffix(b"\n").unwrap_or(packet)).ok()?;
+            let Some(line) = str::from_utf8(packet.strip_suffix(b"\n").unwrap_or(packet)).ok()
+            else {
+                return Ok(None);
+            };
             match phase {
                 Phase::First => {
-                    let (id, caps) = line.strip_prefix("want ")?.split_once(' ')?;
+                    let Some((id, caps)) =
+                        line.strip_prefix("want ").and_then(|l| l.split_once(' '))
+                    else {
+                        return Ok(None);
+                    };
                     if !self.accepts(caps) || !self.want(id) {
-                        return None;
+                        return Ok(None);
                     }
                     (Phase::Wants, Reply::ReadMore)
                 }
                 Phase::Wants if line.starts_with("want ") => {
-                    if !self.want(line.strip_prefix("want ")?) {
-                        return None;
+                    if !line.strip_prefix("want ").is_some_and(|id| self.want(id)) {
+                        return Ok(None);
                     }
                     (Phase::Wants, Reply::ReadMore)
                 }
-                Phase::Haves if line == "done" => (
-                    Phase::Closed,
-                    self.common.map_or(Reply::SendPack, Reply::SendSince),
-                ),
+                Phase::Haves if line == "done" => (Phase::Closed, Reply::Send(self.done())),
                 Phase::Haves => {
-                    let id = pack::Id::from_hex(self.format, line.strip_prefix("have ")?)?;
-                    let mut reply = Reply::ReadMore;
-                    if self.thin && self.common.is_none() {
-                        self.common = self.bases.iter().position(|&base| base == id);
-                        if self.common.is_some() {
-                            reply = Reply::Ack(id);
-                        }
+                    let Some(id) = line
+                        .strip_prefix("have ")
+                        .and_then(|id| pack::Id::from_hex(self.format, id))
+                    else {
+                        return Ok(None);
+                    };
+                    self.round += 1;
+                    if self.round > MAX_ROUND {
+                        return Ok(None);
                     }
-                    (Phase::Haves, reply)
+                    (Phase::Haves, self.have(id, known(id)?))
                 }
-                _ => return None,
+                _ => return Ok(None),
             }
         };
         self.phase = next;
-        Some(reply)
+        Ok(Some(reply))
+    }
+
+    fn have(&mut self, id: pack::Id, known: bool) -> Reply {
+        // A complete-pack offer acknowledges nothing.
+        if !known || !self.offered {
+            self.round_other = true;
+            // Git answers ready to a have it lacks once it can send.
+            return match self.common {
+                Some(_) if self.detailed => Reply::Ready(id),
+                _ => Reply::ReadMore,
+            };
+        }
+        self.round_common = true;
+        let first = self.common.is_none();
+        self.common = Some(id);
+        if self.detailed {
+            Reply::Common(id)
+        } else if first {
+            Reply::Ack(id)
+        } else {
+            Reply::ReadMore
+        }
+    }
+
+    fn flush(&mut self) -> Reply {
+        let ready = self
+            .common
+            .filter(|_| self.detailed && self.round_common && !self.round_other);
+        self.round = 0;
+        self.round_common = false;
+        self.round_other = false;
+        if self.detailed || self.common.is_none() {
+            Reply::Nak(ready)
+        } else {
+            Reply::ReadMore
+        }
+    }
+
+    fn done(&self) -> Final {
+        match self.common {
+            Some(id) if self.detailed => Final::Ack(id),
+            Some(_) => Final::Silent,
+            None => Final::Nak,
+        }
     }
 
     fn accepts(&mut self, caps: &str) -> bool {
@@ -396,8 +510,10 @@ impl<'a> Fetch<'a> {
         for cap in caps.split(' ') {
             if cap == "ofs-delta" && !offset {
                 offset = true;
-            } else if cap == "thin-pack" && !self.bases.is_empty() && !self.thin {
+            } else if cap == "thin-pack" && self.offered && !self.thin {
                 self.thin = true;
+            } else if cap == "multi_ack_detailed" && self.offered && !self.detailed {
+                self.detailed = true;
             } else if cap.strip_prefix("object-format=") == Some(self.format.name()) && !saw_format
             {
                 saw_format = true;
@@ -419,78 +535,185 @@ mod tests {
     const HEADER: &[u8] =
         b"# v2 git bundle\n0123456789012345678901234567890123456789 refs/heads/main\n\n";
 
+    // Answer a packet as a server holding exactly `held`.
+    fn say(fetch: &mut Fetch<'_>, held: &[pack::Id], line: &str) -> Option<Reply> {
+        fetch
+            .receive(line.as_bytes(), |id| Ok::<_, ()>(held.contains(&id)))
+            .unwrap()
+    }
+
     #[test]
-    fn single_ack_selects_only_the_first_negotiated_boundary() {
+    fn multi_ack_detailed_acknowledges_every_common_have_then_ready() {
         let tip = Tip::from_bundle(HEADER).unwrap();
-        let first = pack::Id::Sha1([1; 20]);
-        let last = pack::Id::Sha1([2; 20]);
-        let bases = [first, last];
-        let thin = format!("want {ID} ofs-delta thin-pack");
-        let full = format!("want {ID} ofs-delta");
-        let have = format!("have {last}");
-        let mut fetch = Fetch::with_bases(tip, &bases);
-        assert_eq!(fetch.receive(thin.as_bytes()), Some(Reply::ReadMore));
-        assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
+        let [old, older, lost, other] = [1, 2, 3, 4].map(|n| pack::Id::Sha1([n; 20]));
+        let held = [old, older];
+        let want = format!("want {ID} ofs-delta thin-pack multi_ack_detailed");
+        let mut fetch = Fetch::negotiating(tip);
+        assert_eq!(say(&mut fetch, &held, &want), Some(Reply::ReadMore));
+        assert!(!fetch.negotiating_haves());
+        assert_eq!(say(&mut fetch, &held, ""), Some(Reply::ReadMore));
+        assert!(fetch.negotiating_haves() && fetch.thin());
+        // Unknown haves alone close the round with a bare NAK.
         assert_eq!(
-            fetch.receive(format!("have {ID}").as_bytes()),
+            say(&mut fetch, &held, &format!("have {lost}")),
             Some(Reply::ReadMore)
         );
-        assert_eq!(fetch.receive(b""), Some(Reply::Nak));
-        assert_eq!(fetch.receive(have.as_bytes()), Some(Reply::Ack(last)));
+        assert_eq!(say(&mut fetch, &held, ""), Some(Reply::Nak(None)));
+        // A round mixing a common have with one the server lacks: Git
+        // answers that later have ready, and the NAK alone.
         assert_eq!(
-            fetch.receive(format!("have {first}").as_bytes()),
-            Some(Reply::ReadMore)
+            say(&mut fetch, &held, &format!("have {old}")),
+            Some(Reply::Common(old))
         );
-        assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
-        assert_eq!(fetch.receive(b"done"), Some(Reply::SendSince(1)));
-        assert_eq!(fetch.receive(b"done"), None);
-        for (request, claim) in [(&full, &have), (&thin, &format!("have {ID}"))] {
-            let mut fetch = Fetch::with_bases(tip, &bases);
-            assert_eq!(fetch.receive(request.as_bytes()), Some(Reply::ReadMore));
-            assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
-            assert_eq!(fetch.receive(claim.as_bytes()), Some(Reply::ReadMore));
-            assert_eq!(fetch.receive(b"done"), Some(Reply::SendPack));
+        assert_eq!(
+            say(&mut fetch, &held, &format!("have {other}")),
+            Some(Reply::Ready(other))
+        );
+        assert_eq!(say(&mut fetch, &held, ""), Some(Reply::Nak(None)));
+        // A round of only common haves ends ready, naming the last.
+        assert_eq!(
+            say(&mut fetch, &held, &format!("have {older}")),
+            Some(Reply::Common(older))
+        );
+        assert_eq!(say(&mut fetch, &held, ""), Some(Reply::Nak(Some(older))));
+        assert_eq!(
+            say(&mut fetch, &held, "done"),
+            Some(Reply::Send(Final::Ack(older)))
+        );
+        assert_eq!(say(&mut fetch, &held, "done"), None);
+        // Without a common have, done answers NAK.
+        let mut fetch = Fetch::negotiating(tip);
+        say(&mut fetch, &held, &want).unwrap();
+        say(&mut fetch, &held, "").unwrap();
+        say(&mut fetch, &held, &format!("have {lost}")).unwrap();
+        assert_eq!(
+            say(&mut fetch, &held, "done"),
+            Some(Reply::Send(Final::Nak))
+        );
+    }
+
+    #[test]
+    fn single_ack_acknowledges_only_the_first_common_have() {
+        let tip = Tip::from_bundle(HEADER).unwrap();
+        let [old, older, lost] = [1, 2, 3].map(|n| pack::Id::Sha1([n; 20]));
+        let held = [old, older];
+        let mut seen = Vec::new();
+        let mut fetch = Fetch::negotiating(tip);
+        for line in [format!("want {ID} ofs-delta"), String::new()] {
+            assert_eq!(say(&mut fetch, &held, &line), Some(Reply::ReadMore));
         }
-        assert_eq!(Fetch::new(tip).receive(thin.as_bytes()), None);
+        assert!(!fetch.thin());
+        let mut ask = |fetch: &mut Fetch<'_>, line: &str| {
+            fetch
+                .receive(line.as_bytes(), |id| {
+                    seen.push(id);
+                    Ok::<_, ()>(held.contains(&id))
+                })
+                .unwrap()
+        };
         assert_eq!(
-            Fetch::with_bases(tip, &bases).receive(format!("{thin} thin-pack").as_bytes()),
-            None
+            ask(&mut fetch, &format!("have {lost}")),
+            Some(Reply::ReadMore)
         );
+        assert_eq!(ask(&mut fetch, ""), Some(Reply::Nak(None)));
+        assert_eq!(
+            ask(&mut fetch, &format!("have {old}")),
+            Some(Reply::Ack(old))
+        );
+        // Later haves are still offered to the caller, silently.
+        assert_eq!(
+            ask(&mut fetch, &format!("have {older}")),
+            Some(Reply::ReadMore)
+        );
+        assert_eq!(
+            ask(&mut fetch, &format!("have {lost}")),
+            Some(Reply::ReadMore)
+        );
+        assert_eq!(ask(&mut fetch, ""), Some(Reply::ReadMore));
+        assert_eq!(ask(&mut fetch, "done"), Some(Reply::Send(Final::Silent)));
+        assert_eq!(seen, [lost, old, older, lost]);
+        // A complete-pack offer refuses the negotiating capabilities.
+        for caps in ["thin-pack", "multi_ack_detailed", "multi_ack"] {
+            let line = format!("want {ID} ofs-delta {caps}");
+            assert_eq!(say(&mut Fetch::new(tip), &held, &line), None, "{caps}");
+        }
+        for repeated in [
+            "thin-pack thin-pack",
+            "multi_ack_detailed multi_ack_detailed",
+        ] {
+            let line = format!("want {ID} ofs-delta {repeated}");
+            assert_eq!(say(&mut Fetch::negotiating(tip), &held, &line), None);
+        }
+    }
+
+    #[test]
+    fn a_failing_lookup_propagates_and_rounds_are_bounded() {
+        let tip = Tip::from_bundle(HEADER).unwrap();
+        let mut fetch = Fetch::negotiating(tip);
+        say(
+            &mut fetch,
+            &[],
+            &format!("want {ID} ofs-delta multi_ack_detailed"),
+        )
+        .unwrap();
+        say(&mut fetch, &[], "").unwrap();
+        let have = format!("have {}", pack::Id::Sha1([1; 20]));
+        assert_eq!(fetch.receive(have.as_bytes(), |_| Err("io")), Err("io"));
+        let mut fetch = Fetch::negotiating(tip);
+        say(
+            &mut fetch,
+            &[],
+            &format!("want {ID} ofs-delta multi_ack_detailed"),
+        )
+        .unwrap();
+        say(&mut fetch, &[], "").unwrap();
+        for _ in 0..2 {
+            for _ in 0..MAX_ROUND {
+                assert_eq!(say(&mut fetch, &[], &have), Some(Reply::ReadMore));
+            }
+            assert_eq!(say(&mut fetch, &[], ""), Some(Reply::Nak(None)));
+        }
+        for _ in 0..MAX_ROUND {
+            say(&mut fetch, &[], &have).unwrap();
+        }
+        assert_eq!(say(&mut fetch, &[], &have), None);
     }
 
     #[test]
     fn several_tips_record_each_want_and_refuse_others() {
         let [a, b, c, base] = [1, 2, 3, 4].map(|n| pack::Id::Sha1([n; 20]));
         let tips = [a, b, c];
-        let bases = [base];
-        let mut fetch = Fetch::with_tips(Format::Sha1, &tips, &bases).unwrap();
-        let first = format!("want {a} ofs-delta thin-pack");
-        assert_eq!(fetch.receive(first.as_bytes()), Some(Reply::ReadMore));
+        let mut fetch = Fetch::with_tips(Format::Sha1, &tips).unwrap();
+        let first = format!("want {a} ofs-delta thin-pack multi_ack_detailed");
+        assert_eq!(say(&mut fetch, &[base], &first), Some(Reply::ReadMore));
         assert_eq!(
-            fetch.receive(format!("want {c}\n").as_bytes()),
+            say(&mut fetch, &[base], &format!("want {c}\n")),
             Some(Reply::ReadMore)
         );
-        assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
+        assert_eq!(say(&mut fetch, &[base], ""), Some(Reply::ReadMore));
         assert_eq!(
-            fetch.receive(format!("have {base}").as_bytes()),
-            Some(Reply::Ack(base))
+            say(&mut fetch, &[base], &format!("have {base}")),
+            Some(Reply::Common(base))
         );
-        assert_eq!(fetch.receive(b"done"), Some(Reply::SendSince(0)));
+        assert_eq!(
+            say(&mut fetch, &[base], "done"),
+            Some(Reply::Send(Final::Ack(base)))
+        );
         assert!(fetch.wanted(0) && !fetch.wanted(1) && fetch.wanted(2));
         assert!(!fetch.wanted(MAX_TIPS));
         for unknown in [
             format!("want {base} ofs-delta"),
             format!("want {} ofs-delta", "A".repeat(40)),
         ] {
-            let mut fetch = Fetch::with_tips(Format::Sha1, &tips, &bases).unwrap();
-            assert_eq!(fetch.receive(unknown.as_bytes()), None);
+            let mut fetch = Fetch::with_tips(Format::Sha1, &tips).unwrap();
+            assert_eq!(say(&mut fetch, &[], &unknown), None);
         }
-        let mut fetch = Fetch::with_tips(Format::Sha1, &tips, &bases).unwrap();
-        assert_eq!(fetch.receive(first.as_bytes()), Some(Reply::ReadMore));
-        assert_eq!(fetch.receive(format!("want {base}").as_bytes()), None);
+        let mut fetch = Fetch::with_tips(Format::Sha1, &tips).unwrap();
+        assert_eq!(say(&mut fetch, &[], &first), Some(Reply::ReadMore));
+        assert_eq!(say(&mut fetch, &[], &format!("want {base}")), None);
         let many = [a; MAX_TIPS + 1];
-        assert!(Fetch::with_tips(Format::Sha1, &many, &bases).is_none());
-        assert!(Fetch::with_tips(Format::Sha1, many.get(..MAX_TIPS).unwrap(), &bases).is_some());
+        assert!(Fetch::with_tips(Format::Sha1, &many).is_none());
+        assert!(Fetch::with_tips(Format::Sha1, many.get(..MAX_TIPS).unwrap()).is_some());
     }
 
     #[test]
@@ -670,14 +893,25 @@ mod tests {
         let prefix = b"PACK\0\0\0\x03\0\0\0\x01";
         assert!(!tip.accepts_pack(prefix, 44));
         assert!(tip.accepts_pack(prefix, 45));
+        let held = pack::Id::Sha256([7; 32]);
         for caps in ["ofs-delta", "ofs-delta object-format=sha256"] {
-            let mut fetch = Fetch::new(tip);
+            let mut fetch = Fetch::negotiating(tip);
+            let want = format!("want {id} {caps} multi_ack_detailed");
+            assert_eq!(say(&mut fetch, &[held], &want), Some(Reply::ReadMore));
+            assert_eq!(say(&mut fetch, &[held], ""), Some(Reply::ReadMore));
+            // A SHA-1 spelling is refused; a SHA-256 have is weighed.
+            let mut short = Fetch::negotiating(tip);
+            say(&mut short, &[], &want).unwrap();
+            say(&mut short, &[], "").unwrap();
+            assert_eq!(say(&mut short, &[], &format!("have {ID}")), None);
             assert_eq!(
-                fetch.receive(format!("want {id} {caps}").as_bytes()),
-                Some(Reply::ReadMore)
+                say(&mut fetch, &[held], &format!("have {held}")),
+                Some(Reply::Common(held))
             );
-            assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
-            assert_eq!(fetch.receive(format!("have {ID}").as_bytes()), None);
+            assert_eq!(
+                say(&mut fetch, &[held], "done"),
+                Some(Reply::Send(Final::Ack(held)))
+            );
         }
     }
 
@@ -693,30 +927,26 @@ mod tests {
         }
         let mut fetch = Fetch::new(Tip::from_bundle(HEADER).unwrap());
         let want = format!("want {ID}");
-        fetch
-            .receive(format!("{want} ofs-delta").as_bytes())
-            .unwrap();
+        say(&mut fetch, &[], &format!("{want} ofs-delta")).unwrap();
         fetch.remaining = 1;
-        assert_eq!(fetch.receive(want.as_bytes()), Some(Reply::ReadMore));
-        assert_eq!(fetch.receive(b""), None);
+        assert_eq!(say(&mut fetch, &[], &want), Some(Reply::ReadMore));
+        assert_eq!(say(&mut fetch, &[], ""), None);
     }
 
     #[test]
     fn client_can_walk_a_long_history_without_a_common_base() {
         let mut fetch = Fetch::new(Tip::from_bundle(HEADER).unwrap());
-        fetch
-            .receive(format!("want {ID} ofs-delta").as_bytes())
-            .unwrap();
-        assert_eq!(fetch.receive(b""), Some(Reply::ReadMore));
+        say(&mut fetch, &[], &format!("want {ID} ofs-delta")).unwrap();
+        assert_eq!(say(&mut fetch, &[], ""), Some(Reply::ReadMore));
         for i in 1..=5000 {
             let have = format!("have {i:040x}\n");
-            assert_eq!(fetch.receive(have.as_bytes()), Some(Reply::ReadMore));
+            assert_eq!(say(&mut fetch, &[], &have), Some(Reply::ReadMore));
             if i % 32 == 0 {
-                assert_eq!(fetch.receive(b""), Some(Reply::Nak));
+                assert_eq!(say(&mut fetch, &[], ""), Some(Reply::Nak(None)));
             }
         }
-        assert_eq!(fetch.receive(b"done"), Some(Reply::SendPack));
-        assert_eq!(fetch.receive(b"done"), None);
+        assert_eq!(say(&mut fetch, &[], "done"), Some(Reply::Send(Final::Nak)));
+        assert_eq!(say(&mut fetch, &[], "done"), None);
     }
 
     #[test]
@@ -728,15 +958,26 @@ mod tests {
             &format!("want {} ofs-delta", "d".repeat(40)),
             &format!("want {ID} ofs-delta side-band"),
             &format!("want {ID} ofs-delta object-format=sha256"),
+            &format!("want {ID} ofs-delta multi_ack"),
+            &format!("want {ID} ofs-delta no-done"),
         ] {
-            let mut fetch = Fetch::new(Tip::from_bundle(HEADER).unwrap());
-            assert_eq!(fetch.receive(first.as_bytes()), None);
-            assert_eq!(fetch.receive(b""), None);
+            let mut fetch = Fetch::negotiating(Tip::from_bundle(HEADER).unwrap());
+            assert_eq!(say(&mut fetch, &[], first), None);
+            assert_eq!(say(&mut fetch, &[], ""), None);
         }
         let mut fetch = Fetch::new(Tip::from_bundle(HEADER).unwrap());
         let want = format!("want {ID} ofs-delta\n");
-        assert_eq!(fetch.receive(want.as_bytes()), Some(Reply::ReadMore));
-        assert_eq!(fetch.receive(b"done"), None);
-        assert_eq!(fetch.receive(want.as_bytes()), None);
+        assert_eq!(say(&mut fetch, &[], &want), Some(Reply::ReadMore));
+        assert_eq!(say(&mut fetch, &[], "done"), None);
+        assert_eq!(say(&mut fetch, &[], &want), None);
+        // A have before the wants' flush, and a shallow request, end it.
+        for line in [
+            format!("have {}", pack::Id::Sha1([1; 20])),
+            format!("shallow {ID}"),
+        ] {
+            let mut fetch = Fetch::negotiating(Tip::from_bundle(HEADER).unwrap());
+            say(&mut fetch, &[], &want).unwrap();
+            assert_eq!(say(&mut fetch, &[], &line), None);
+        }
     }
 }

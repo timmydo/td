@@ -17,6 +17,8 @@ use crate::object::TreeEntry;
 use td_alloc::push_back;
 use td_std::collections::VecDeque;
 
+mod upload;
+
 /// The deepest chain a written delta may end. Half the verifier's cap
 /// leaves a client's thin push room for its own chains on top.
 pub(crate) const DEPTH: u8 = MAX_DEPTH / 2;

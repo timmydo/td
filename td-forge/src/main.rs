@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use td_alloc::{filled_vec, Alloc, Reservations};
 use td_git::pack::{self, Id};
-use td_git::{request_length, Fetch, Format, Reply, Tip, MAX_PAYLOAD};
+use td_git::{request_length, Fetch, Final, Format, Reply, Tip, MAX_PAYLOAD};
 use td_primitives::sha::{sha1, Digest, Sha256};
 
 mod appliance;
@@ -119,10 +119,18 @@ fn serve(
     if !tip.accepts_pack(&prefix, pack_size) {
         return Err(invalid());
     }
-    match negotiate(tip, &[], input, &mut out)? {
+    advertise(tip, false, &mut out)?;
+    let mut fetch = Fetch::new(tip);
+    match exchange(
+        &mut fetch,
+        input,
+        &mut out,
+        |_| Ok::<_, io::Error>(false),
+        false,
+    )? {
         Transfer::Finish => Ok(()),
-        Transfer::Since(_) => Err(invalid()),
-        Transfer::Full => {
+        Transfer::Haves => Err(invalid()),
+        Transfer::Send => {
             out.write_all(&prefix)?;
             copy_exact(limited, pack_size - 12, &mut out)
         }
@@ -137,23 +145,24 @@ fn copy_exact(source: impl Read, size: u64, out: &mut impl Write) -> io::Result<
 }
 
 enum Transfer {
+    /// The client hung up after the advertisement.
     Finish,
-    Full,
-    Since(usize),
+    /// The wants are read and haves follow.
+    Haves,
+    /// The final line is written; the pack follows.
+    Send,
 }
 
-fn negotiate(
-    tip: Tip<'_>,
-    bases: &[Id],
-    input: impl Read,
-    mut out: impl Write,
-) -> io::Result<Transfer> {
+/// Advertise one tip as HEAD and its branch, with negotiation when the
+/// caller can send what a client holding any common commit lacks.
+fn advertise(tip: Tip<'_>, negotiating: bool, mut out: impl Write) -> io::Result<()> {
     packet(
         &mut out,
         &[
             tip.id(),
             " HEAD\0ofs-delta",
-            if bases.is_empty() { "" } else { " thin-pack" },
+            if negotiating { " " } else { "" },
+            if negotiating { td_git::NEGOTIATION } else { "" },
             " symref=HEAD:",
             tip.reference(),
             " object-format=",
@@ -162,39 +171,54 @@ fn negotiate(
     )?;
     packet(&mut out, &[tip.id(), " ", tip.reference()])?;
     out.write_all(b"0000")?;
-    out.flush()?;
-    exchange(&mut Fetch::with_bases(tip, bases), input, out)
+    out.flush()
 }
 
-/// Answer the client's wants and haves after the advertisement.
-fn exchange(
+fn ack(out: &mut impl Write, id: Id, kind: &str) -> io::Result<()> {
+    let mut buf = [0; 64];
+    let id = td_alloc::format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
+    packet(out, &["ACK ", id, kind])
+}
+
+/// Answer the client's wants and haves after the advertisement, asking
+/// `known` about each have. With `until_haves` return once the wants
+/// are complete, so the caller can open what `known` consults.
+fn exchange<E: From<io::Error>>(
     fetch: &mut Fetch<'_>,
     mut input: impl Read,
     mut out: impl Write,
-) -> io::Result<Transfer> {
+    mut known: impl FnMut(Id) -> Result<bool, E>,
+    until_haves: bool,
+) -> Result<Transfer, E> {
     let mut body = [0; MAX_PAYLOAD];
     loop {
+        if until_haves && fetch.negotiating_haves() {
+            return Ok(Transfer::Haves);
+        }
         let payload = read_packet(&mut input, &mut body)?;
-        match fetch.receive(payload).ok_or_else(invalid)? {
+        let reply = fetch.receive(payload, &mut known)?.ok_or_else(invalid)?;
+        match reply {
             Reply::Finish => return Ok(Transfer::Finish),
             Reply::ReadMore => continue,
-            Reply::Ack(id) => {
-                let mut buf = [0; 64];
-                let id =
-                    td_alloc::format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?;
-                packet(&mut out, &["ACK ", id])?;
-                out.flush()?;
-            }
-            Reply::Nak => {
+            Reply::Ack(id) => ack(&mut out, id, "")?,
+            Reply::Common(id) => ack(&mut out, id, " common")?,
+            Reply::Ready(id) => ack(&mut out, id, " ready")?,
+            Reply::Nak(ready) => {
+                if let Some(id) = ready {
+                    ack(&mut out, id, " ready")?;
+                }
                 out.write_all(b"0008NAK\n")?;
-                out.flush()?;
             }
-            Reply::SendPack => {
-                out.write_all(b"0008NAK\n")?;
-                return Ok(Transfer::Full);
+            Reply::Send(last) => {
+                match last {
+                    Final::Ack(id) => ack(&mut out, id, "")?,
+                    Final::Nak => out.write_all(b"0008NAK\n")?,
+                    Final::Silent => {}
+                }
+                return Ok(Transfer::Send);
             }
-            Reply::SendSince(i) => return Ok(Transfer::Since(i)),
         }
+        out.flush()?;
     }
 }
 
