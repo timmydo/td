@@ -86,6 +86,10 @@ The resulting in-memory index lists object
 IDs, types, pack offsets, sizes and delta depths in ID order.
 
 The verifier admits packs up to 256 MiB with at most 500,000 entries.
+The pack cap is also what a full transfer buffers, what a reader
+holds of a snapshot whose verified index is not cached, what
+`repack-main` builds in memory and what thin completion may hold, so
+raising it needs each of those to stream, not the transfer alone.
 These are limits of one snapshot's shape, together with the graph's
 link limit below, and they bound the memory of verifying it: the entry,
 object and ID tables and the graph. Work limits instead apply to one
@@ -700,10 +704,14 @@ leaving a client's thin push room for its own) and within the chain
 size cap. The base is in the target or earlier in the pack, so its
 depth and chain size are known: a target object reports them as its
 read walks the chain. Otherwise the object travels whole: as the
-submission stored it when that entry is whole, keeping the client's
-compression, else in stored DEFLATE blocks. A copied stream is first
-inflated and checked against the object. Delta programs are in
-stored DEFLATE too; td-git has no DEFLATE compressor. The encoder
+submission stored it when that entry is whole and its stream is
+shorter than the object, keeping the client's compression, else
+compressed afresh, so no stored-block entry is copied forward. A
+copied stream is first inflated and checked against the object.
+Fresh entries and every delta program are zlib streams of
+td-inflate's encoder at level 6 (td-inflate/DESIGN.md, "The
+encoder"), which compresses about as zlib's level 6 does; its 320
+KiB of scratch is held once per pack written. The delta encoder
 indexes the base at 16-byte blocks, a run of equal blocks at its
 start only, tries up to 64 candidates per target offset and extends
 the longest match both ways. Bodies written for one commit stay in
@@ -2198,17 +2206,27 @@ owner". A set ID is not a landing ticket: `landed-bundle` and
 
 ### Repack main
 
-Landings once stored every new object whole, and a promoted branch
-keeps the packs its client sent, so main's snapshot can hold far more
-pack bytes than its history needs, toward the 256 MiB pack limit that
-its full transfer and every advance check. The operator consolidates
-it with `repack-main REPO`, or `ssh operator repack-main` on the
-appliance. Only the operator reaches it. Run it once after deploying
-delta landings, and again when `push-refusals.log` shows a push
-refused over the pack size limit against a stored snapshot near
-256 MiB. It is a command, not a step of every landing: a landing's
-cost stays bounded by what it adds, and the rewrite, which reads all
-of main, runs only when the operator chooses.
+A promoted branch keeps the packs its client sent, and packs a forge
+wrote before its landings were delta-encoded and compressed stay as
+written, so main's snapshot can hold far more pack bytes than its
+history needs, toward the 256 MiB pack limit that its full transfer
+and every advance check. The operator consolidates it with
+`repack-main REPO`, or `ssh operator repack-main` on the appliance.
+Only the operator reaches it. Run it once after deploying a forge
+that writes landings smaller than the snapshot's, as delta landings
+and then compressed entries were, and again when `push-refusals.log`
+shows a push refused over the pack size limit against a stored
+snapshot near 256 MiB. Only what follows main's seed is rewritten
+(below). It is a command, not a step of every landing:
+a landing's cost stays bounded by what it adds, and the rewrite,
+which reads all of main, runs only when the operator chooses.
+
+Compressed landings cost main about 30% more than Git's own packing
+of the same commits, whose deltas may reach any earlier object, and
+about half what stored blocks cost; on td's own history a commit
+costs 23 KB on average (median 6.5 KB). Main therefore grows toward
+the cap at about the rate Git's history does, and the cap, not
+compression, is what a growing main eventually meets.
 
 The command rewrites main's snapshot as one standalone pack of the
 same closure and points main at it without moving its tip. It prints
@@ -2218,16 +2236,19 @@ one pack", and a repack that would not be smaller than main's packs
 with "a repack would not shrink main's packs"; neither stores
 anything.
 
-The new pack starts with main's root seed as stored, with its entries
-in place so the seed's own deltas still resolve, under a version 2
-header. Every object after it, from checkpoint segments and
-increments alike, is written as [exporting a
+The new pack starts with main's root seed as stored, which after a
+repack is that repack's own pack, with its entries in place so the
+seed's own deltas still resolve, under a version 2 header; what an
+earlier repack consolidated thus keeps the form it was stored in.
+Every object after the seed, from checkpoint segments and increments
+alike, is written as [exporting a
 candidate](#exporting-a-candidate-for-checks) writes a landing's
 objects: commits parents first, each whole, then what its root tree
 adds over its first parent's, as a delta of the same path where that
 is small and the chain stays short, else whole, copying a whole
-stored entry as stored. Objects main no longer reaches outside the
-seed are dropped. The pack is built in memory under the 256 MiB pack
+stored entry shorter than its object as stored and compressing any
+other afresh. Objects main no longer reaches outside the seed are
+dropped. The pack is built in memory under the 256 MiB pack
 limit. Main is read through one reader whose read budget, and the
 tree-entry walk, restart for each commit, as one request's would: a
 commit whose reads cross a verification cap refuses the repack with

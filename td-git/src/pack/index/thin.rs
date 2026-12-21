@@ -52,8 +52,8 @@ enum Packed {
 // How an object travels in the completed pack.
 #[derive(Clone, Copy)]
 enum Form {
-    // Whole in stored DEFLATE.
-    Stored,
+    // Whole, compressed afresh by the writer.
+    Fresh,
     // As its entry was: whole, or a delta at this depth and chain size
     // below a whole object of the completed pack.
     Copied { depth: u8, chain: usize },
@@ -772,7 +772,7 @@ impl<A: Reservations> Thin<'_, A> {
             (true, Some(b)) if hops < MAX_DEPTH && self.held.get(b).is_some_and(|h| h.seen) => {
                 *forms.get_mut(i).ok_or(Error::Index)? = Some(Form::Pending);
                 let (depth, chain) = match self.form(b, forms, hops + 1)? {
-                    Form::Stored => (0, Some(0)),
+                    Form::Fresh => (0, Some(0)),
                     Form::Copied { depth, chain } => (depth, Some(chain)),
                     Form::Pending => (MAX_DEPTH, None),
                 };
@@ -781,10 +781,10 @@ impl<A: Reservations> Thin<'_, A> {
                         depth: depth + 1,
                         chain,
                     },
-                    _ => Form::Stored,
+                    _ => Form::Fresh,
                 }
             }
-            _ => Form::Stored,
+            _ => Form::Fresh,
         };
         *forms.get_mut(i).ok_or(Error::Index)? = Some(form);
         Ok(form)
@@ -1278,7 +1278,17 @@ mod tests {
         assert_eq!(out.get(8..12), Some(&3u32.to_be_bytes()[..]));
         // Its base stays behind, so the delta's result travels whole and
         // the completion names nothing in the base.
-        assert!(out.windows(11).any(|w| w == b"hello world"));
+        let mut input = out.get(12..out.len() - 20).unwrap();
+        let mut whole = Vec::new();
+        while !input.is_empty() {
+            let offset = out.len() - 20 - input.len();
+            let budget = &mut Budget::bounded().inflation;
+            let (base, data) = entry(&a, Format::Sha1, &mut input, offset, budget).unwrap();
+            if matches!(base, Base::Whole(Kind::Blob)) {
+                whole.push(data);
+            }
+        }
+        assert!(whole.iter().any(|w| w == b"hello world"), "{whole:?}");
         let base = id("blob", b"hello");
         assert!(!out.windows(20).any(|w| w == base.as_bytes()));
     }

@@ -101,7 +101,8 @@ relocated implementation. td-web, td-mail and td-news do not change.
 
 ## The encoder
 
-`src/deflate.rs` is td's one DEFLATE encoder, public as `deflate`.
+`src/deflate.rs` is td's one DEFLATE encoder, public as `deflate`,
+through which td-git compresses the pack entries it writes.
 td-util's gzip, td-png's encoder and, through it, td-compositor's
 screenshots mount it by `#[path]` beside `gzip.rs`, and it names its
 heap types and the CRC the same way, so the root's test holds it to the

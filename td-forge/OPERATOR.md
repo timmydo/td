@@ -1533,10 +1533,11 @@ publisher once the mirror is no longer refused.
 ### Repack main
 
 Main's stored packs count against the 256 MiB pack limit. Landings
-before delta storage, and promoted branches pushed with weak
-compression, can leave far more bytes than main's history needs.
-`repack-main` rewrites them into one pack of the same history without
-moving main:
+written before delta storage or compressed entries, and promoted
+branches pushed with weak compression, can leave far more bytes than
+main's history needs. `repack-main` rewrites what follows main's
+first pack into one pack of the same history without moving main,
+compressing afresh any whole entry stored no smaller than its object:
 
 ```sh
 ssh operator repack-main
@@ -1545,11 +1546,14 @@ ssh operator ref-log
 
 It prints the bytes main's packs held and the new pack's size, and
 `ref-log` shows a main entry whose old and new tips are equal. Run it
-once after deploying a forge with delta landings, and again when
-`push-refusals.log` shows a push refused over the pack size limit. A
-main already in one pack is refused with `main is already one pack`,
-and a repack that would not shrink main with `a repack would not
-shrink main's packs`; neither stores anything.
+once after deploying a forge with delta landings or compressed
+entries, and again when `push-refusals.log` shows a push refused over
+the pack size limit. A main already in one pack is refused with
+`main is already one pack`, and a repack that would not shrink main
+with `a repack would not shrink main's packs`; neither stores
+anything. Main's first pack, which after a repack is that repack's
+own, is copied as it is, so what an earlier repack consolidated keeps
+the form it was stored in.
 
 The old packs stay on disk, so budget the new pack's size for each
 run. It is safe to interrupt: main changes only in the final

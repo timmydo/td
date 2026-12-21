@@ -9,9 +9,10 @@
 //! its read walks the chain, one inside carries what was written for
 //! it. A delta that would pass DEPTH or MAX_CHAIN_BYTES, or that is not
 //! at most half its object, is not written; the object travels whole,
-//! as the stored entry it came from when that entry is whole, which
-//! keeps a client's compression, and otherwise in stored DEFLATE. The
-//! pack is an ordinary one the caller verifies again.
+//! as the stored entry it came from when that entry is whole and its
+//! stream shorter than the object, which keeps a client's compression,
+//! and otherwise compressed afresh. The pack is an ordinary one the
+//! caller verifies again.
 use super::*;
 use crate::object::TreeEntry;
 use td_alloc::push_back;
@@ -47,8 +48,9 @@ pub(super) trait Objects {
     fn identify(&mut self, object: &[u8], body: usize) -> Result<Id, Error>;
 }
 
-// A delta entry costs its program plus about this much over a whole
-// entry's stream: a base ID, zlib framing and a stored block header.
+// A delta's program plus about this much, a base ID and zlib framing,
+// must undercut the stream that stores its object whole. The program is
+// compared before it is compressed, which errs toward the whole entry.
 const DELTA_OVERHEAD: usize = 43;
 
 // An object written to the pack: its shape there, and its body while
@@ -103,7 +105,7 @@ impl<'a, A: Reservations> Export<'a, A> {
     }
 
     /// Write a commit, whole: as the source stored it when that entry
-    /// is whole and inflates to `body`.
+    /// is whole, inflates to `body` and is shorter than it.
     pub(super) fn commit(
         &mut self,
         objects: &mut impl Objects,
@@ -297,6 +299,9 @@ impl<'a, A: Reservations> Export<'a, A> {
         base: Option<&(Id, (Vec<u8>, Shape))>,
     ) -> Result<(), Error> {
         let New { body, whole } = new;
+        // A stream no shorter than its object, as stored blocks are, is
+        // compressed afresh rather than copied.
+        let whole = whole.filter(|stream| stream.len() < body.len());
         let mut shape = Shape::default();
         let delta = base.filter(|(_, (_, s))| {
             s.depth < DEPTH && s.chain.saturating_add(body.len()) <= MAX_CHAIN_BYTES
@@ -743,18 +748,44 @@ mod tests {
         assert_eq!(written(&mut fake, new_root, Some(old_root))[0].1, Some(old));
     }
 
+    // A zlib stream at `level` under a header no Writer emits.
+    fn compressed_stream(body: &[u8], level: u8) -> Vec<u8> {
+        let mut scratch = vec![0; td_inflate::deflate::SCRATCH_WORDS];
+        let mut stream = vec![0x78, 0x01];
+        td_inflate::deflate::compress_into(&mut scratch, level, body, &mut |part: &[u8]| {
+            stream.extend_from_slice(part);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        stream.extend_from_slice(&crate::crc32::adler32(body).to_be_bytes());
+        stream
+    }
+
     #[test]
     fn a_whole_entry_keeps_its_stream_and_a_new_path_travels_whole() {
         let (mut fake, _, new, _, new_root) = edit(Shape::default());
         // Without a parent the edit has no base; the source's whole
-        // stream, here one final stored DEFLATE block, is copied.
+        // compressed stream is copied.
         let body = text(Some(100));
-        let mut stream = stored_stream(&body);
+        let mut stream = compressed_stream(&body, 1);
         fake.streams.push((new, stream.clone(), body.len()));
-        let entries = written(&mut fake, new_root, None);
+        let a = Alloc::UNLIMITED;
+        let mut out = Vec::new();
+        let mut export = Export::new(&a, Writer::new(&a, &mut out, MAX_PACK).unwrap());
+        export.root(&mut fake, new_root, None).unwrap();
+        export.finish(Format::Sha1, &hash).unwrap();
+        let entries = parse(&out);
         assert_eq!((entries[0].0, entries[0].1), (3, None));
         // A three-byte type and size header, then the copied stream.
         assert_eq!(entries[0].2, 3 + stream.len());
+        assert_eq!(&out[12 + 3..12 + 3 + stream.len()], stream.as_slice());
+        // A stored stream, no shorter than its object, is compressed
+        // afresh: an earlier landing's stored blocks do not survive a
+        // repack.
+        fake.streams[0].1 = stored_stream(&body);
+        let entries = written(&mut fake, new_root, None);
+        assert_eq!((entries[0].0, entries[0].1), (3, None));
+        assert!(entries[0].2 * 4 < body.len(), "{entries:?}");
         // A stream that does not inflate to its object is refused.
         let last = stream.len() - 1;
         stream[last] ^= 1;
@@ -824,7 +855,96 @@ mod tests {
                 (2, None)
             ]
         );
-        // The commit's stream was copied as stored.
-        assert_eq!(entries[0].2, 1 + stream.len());
+        // The commit's stored stream was compressed afresh.
+        assert!(entries[0].2 < 1 + stream.len(), "{entries:?}");
+    }
+
+    // Source-like text: indented lines of a small vocabulary.
+    fn source(seed: u32, lines: usize) -> Vec<u8> {
+        const WORDS: &[&str] = &[
+            "let", "mut", "self", "fn", "return", "Result", "Ok", "Err", "match", "if", "else",
+            "for", "in", "usize", "u32", "data", "len", "out", "get", "?", "=", "(", ")", "{", "}",
+            ";", "&", "::", ".",
+        ];
+        let mut x = seed.wrapping_mul(0x9e37_79b9) | 1;
+        let mut out = String::new();
+        for _ in 0..lines {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            out.push_str(&" ".repeat(4 * (x % 4) as usize));
+            for k in 0..3 + x % 7 {
+                out.push_str(WORDS[((x >> (k % 16)) as usize + k as usize * 7) % WORDS.len()]);
+                out.push(' ');
+            }
+            out.push('\n');
+        }
+        out.into_bytes()
+    }
+
+    /// Landings of a history that each edit one file and add another,
+    /// every object new to the source (no stream to copy): each stores
+    /// about what its change compresses to, a delta for the edit and the
+    /// new file compressed, not the new file's inflated size.
+    #[test]
+    fn each_landing_stores_its_new_objects_compressed() {
+        let a = Alloc::UNLIMITED;
+        let mut fake = Fake::default();
+        let mut files: Vec<(String, Id)> = Vec::new();
+        let tree_of = |files: &[(String, Id)]| {
+            let mut body = Vec::new();
+            for (name, id) in files {
+                body.extend_from_slice(format!("100644 {name}\0").as_bytes());
+                body.extend_from_slice(id.as_bytes());
+            }
+            body
+        };
+        let mut edited = source(1, 400);
+        let first = id_of(Kind::Blob, &edited);
+        fake.base
+            .push((first, Kind::Blob, edited.clone(), Shape::default()));
+        files.push(("a".to_string(), first));
+        let mut root = id_of(Kind::Tree, &tree_of(&files));
+        fake.base
+            .push((root, Kind::Tree, tree_of(&files), Shape::default()));
+        let mut stored = Vec::new();
+        for n in 0..6u32 {
+            let line = edited.iter().position(|&b| b == b'\n').unwrap() + 1;
+            edited.splice(line..line, format!("edit {n}\n").bytes());
+            let added = source(100 + n, 300);
+            let (edit_id, added_id) = (id_of(Kind::Blob, &edited), id_of(Kind::Blob, &added));
+            files[0].1 = edit_id;
+            files.push((format!("n{n}"), added_id));
+            let body = tree_of(&files);
+            let next = id_of(Kind::Tree, &body);
+            let commit = format!("tree {next}\nparent {n}\n\nlanding {n}\n").into_bytes();
+            let commit_id = id_of(Kind::Commit, &commit);
+            fake.new = vec![
+                (edit_id, Kind::Blob, edited.clone()),
+                (added_id, Kind::Blob, added.clone()),
+                (next, Kind::Tree, body),
+            ];
+            let mut out = Vec::new();
+            let mut export = Export::new(&a, Writer::new(&a, &mut out, MAX_PACK).unwrap());
+            export.commit(&mut fake, commit_id, commit).unwrap();
+            export.root(&mut fake, next, Some(root)).unwrap();
+            export.finish(Format::Sha1, &hash).unwrap();
+            let kinds: Vec<_> = parse(&out).iter().map(|e| e.0).collect();
+            assert_eq!(kinds.len(), 4);
+            assert!(kinds.contains(&7), "the edit is a delta: {kinds:?}");
+            stored.push((out.len(), added.len()));
+            for (id, kind, body) in core::mem::take(&mut fake.new) {
+                fake.base.push((id, kind, body, Shape::default()));
+            }
+            root = next;
+        }
+        // Stored blocks would cost each landing more than the file it
+        // adds; compressed, it is under a third of it.
+        for &(bytes, added) in &stored {
+            assert!(
+                bytes * 3 < added,
+                "landing bytes against new file: {stored:?}"
+            );
+        }
     }
 }

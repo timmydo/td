@@ -2,6 +2,7 @@
 use super::export::{Export, Landing};
 use super::*;
 use crate::object::Committer;
+use td_inflate::deflate::{compress_into, DeflateError, SCRATCH_WORDS};
 
 /// Format the candidate ref and its sole prerequisite for either pack encoding.
 pub fn candidate_header(
@@ -88,14 +89,22 @@ fn tag(kind: Kind) -> Result<u8, Error> {
     }
 }
 
-/// A pack written into caller storage: whole objects in stored DEFLATE,
-/// or entries copied from a verified pack.
+/// The level entries are compressed at: zlib's and Git's default.
+const LEVEL: u8 = 6;
+/// A zlib header naming a 32 KiB window and the default level.
+const ZLIB: [u8; 2] = [0x78, 0x9c];
+
+/// A pack written into caller storage: whole objects and delta programs
+/// compressed with td-inflate's encoder, or entries copied from a
+/// verified pack.
 pub struct Writer<'a, A> {
     admission: &'a A,
     bytes: &'a mut Vec<u8>,
     start: usize,
     limit: usize,
     count: u32,
+    // The encoder's tables, admitted with the first entry it writes.
+    scratch: Vec<u32>,
 }
 
 impl<'a, A: Reservations> Writer<'a, A> {
@@ -124,6 +133,7 @@ impl<'a, A: Reservations> Writer<'a, A> {
                 .checked_add(limit)
                 .ok_or(Error::Exceeds(Bound::Pack))?,
             count: 0,
+            scratch: Vec::new(),
         })
     }
 
@@ -160,6 +170,7 @@ impl<'a, A: Reservations> Writer<'a, A> {
             start,
             limit,
             count,
+            scratch: Vec::new(),
         })
     }
 
@@ -206,7 +217,7 @@ impl<'a, A: Reservations> Writer<'a, A> {
 
     fn header(&mut self, kind: Kind, len: usize) -> Result<(), Error> {
         self.entry_header(tag(kind)?, len)?;
-        self.emit(&[0x78, 0x01])
+        self.emit(&ZLIB)
     }
 
     /// Copy a whole object's zlib stream as a pack carried it, behind a
@@ -232,33 +243,33 @@ impl<'a, A: Reservations> Writer<'a, A> {
 
     pub fn object(&mut self, kind: Kind, body: &[u8]) -> Result<(), Error> {
         self.header(kind, body.len())?;
-        self.stored(body)
+        self.deflate(body)
     }
 
-    /// A REF delta naming `base`, its program in stored DEFLATE.
+    /// A REF delta naming `base`, its program compressed.
     pub(crate) fn delta(&mut self, base: Id, program: &[u8]) -> Result<(), Error> {
         self.entry_header(7, program.len())?;
         self.emit(base.as_bytes())?;
-        self.emit(&[0x78, 0x01])?;
-        self.stored(program)
+        self.emit(&ZLIB)?;
+        self.deflate(program)
     }
 
-    // A zlib stream of stored DEFLATE blocks after its header, closing
-    // the entry.
-    fn stored(&mut self, body: &[u8]) -> Result<(), Error> {
-        // Stored DEFLATE blocks, including a final block for empty blobs.
-        let mut input = body;
-        loop {
-            let n = input.len().min(u16::MAX as usize) as u16;
-            let (block, remaining) = input.split_at_checked(n as usize).ok_or(Error::Index)?;
-            self.emit(&[u8::from(remaining.is_empty())])?;
-            self.emit(&n.to_le_bytes())?;
-            self.emit(&(!n).to_le_bytes())?;
-            self.emit(block)?;
-            if remaining.is_empty() {
-                break;
-            }
-            input = remaining;
+    // The DEFLATE stream of `body` and its Adler-32 after the zlib
+    // header, closing the entry. The pack limit holds for every run of
+    // output as the encoder makes it.
+    fn deflate(&mut self, body: &[u8]) -> Result<(), Error> {
+        if self.scratch.len() < SCRATCH_WORDS {
+            self.scratch = td_alloc::filled_vec(self.admission, SCRATCH_WORDS, 0)?;
+        }
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let written = compress_into(&mut scratch, LEVEL, body, &mut |part: &[u8]| {
+            self.emit(part)
+        });
+        self.scratch = scratch;
+        match written {
+            Ok(()) => {}
+            Err(DeflateError::Sink(e)) => return Err(e),
+            Err(DeflateError::Scratch) => return Err(Error::Index),
         }
         self.emit(&crc32::adler32(body).to_be_bytes())?;
         self.count += 1;
@@ -411,13 +422,22 @@ mod tests {
     }
 
     #[test]
-    fn stored_objects_round_trip_header_and_block_boundaries() {
+    fn compressed_objects_round_trip_header_and_block_boundaries() {
         let a = Alloc::UNLIMITED;
         let tip = Id::Sha1([1; 20]);
-        for n in [0, 1, 15, 16, 2047, 2048, 65534, 65535, 65536, 131070] {
+        let mut x = 0x1234_5678u32;
+        let mut noise = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        };
+        let sizes = [0, 1, 15, 16, 2047, 2048, 65534, 65535, 65536, 131070];
+        for (n, flat) in sizes.into_iter().flat_map(|n| [(n, true), (n, false)]) {
             let mut bytes = Vec::new();
             let mut b = Writer::bundle(&a, Format::Sha1, tip, tip, &mut bytes).unwrap();
-            let body = vec![7; n];
+            // Runs compress; noise falls back to stored blocks.
+            let body: Vec<u8> = (0..n).map(|_| if flat { 7 } else { noise() }).collect();
             let offset = b.bytes.len();
             b.object(Kind::Blob, &body).unwrap();
             let mut input = b.bytes.get(offset..).unwrap();
@@ -450,6 +470,31 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn the_pack_limit_stops_an_entry_midstream_and_keeps_the_scratch() {
+        let a = Alloc::UNLIMITED;
+        let mut x = 0x9e37_79b9u32;
+        let body: Vec<u8> = (0..100_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        let mut b = Writer::bundle(&a, Format::Sha1, id(2), id(1), &mut bytes).unwrap();
+        b.limit = b.bytes.len() + 50_000;
+        let limit = b.limit;
+        assert_eq!(
+            b.object(Kind::Blob, &body),
+            Err(Error::Exceeds(Bound::Pack))
+        );
+        assert!(b.bytes.len() <= limit);
+        assert_eq!(b.scratch.len(), SCRATCH_WORDS);
+        assert_eq!(b.count, 0);
     }
 
     #[test]
