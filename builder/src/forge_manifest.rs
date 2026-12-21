@@ -1,0 +1,926 @@
+//! forge_manifest — the per-check manifest a forge-mode `ready` hands the
+//! forge's adapter (td-forge/WARM-CHECKS.md, "Verdicts in the guest";
+//! CHECKS.md, "Forge mode").
+//!
+//! Every process of the run that answers a check, the hosted ready, its
+//! `check` child, gate-run and the recipe-checks gate, appends one line per
+//! answer to a run file in the checkout, which only the client `ready`
+//! creates. The client assembles the lines under a header naming the
+//! candidate's tree, its base, the trusted builder and its recorder digest,
+//! and writes the result to the descriptor the adapter gave it. Code the
+//! candidate runs can write that file too; the provenance rule covers it,
+//! as it covers the exit status.
+
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::ExitCode;
+
+use td_engine::allocation::{self, Alloc};
+
+/// The run file, relative to the checkout.
+pub(crate) const ENTRIES: &str = ".td-build-cache/forge-manifest-entries";
+pub(crate) const MAGIC: &str = "td-ready-manifest 1\n";
+/// The manifest's bound, as the report's section carries it.
+pub(crate) const LIMIT: usize = 64 * 1024;
+/// Room kept for the closing line.
+const TRAILER: usize = 64;
+/// What the client reads of the run file.
+const ENTRIES_LIMIT: u64 = 1 << 20;
+const FIELD_LIMIT: usize = 512;
+const LINE_LIMIT: usize = 6 * FIELD_LIMIT;
+const SLOWEST: usize = 20;
+/// Linux `O_APPEND`, set as a flag: each entry lands
+/// whole at the end however many processes append.
+const O_APPEND: i32 = 0o2_000;
+
+pub(crate) fn active() -> bool {
+    crate::stage0::forge_mode()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Kind {
+    /// One Cargo preflight command.
+    Cargo,
+    /// One preflight step (`cargo-test` as a whole, `net-test`, ...).
+    Preflight,
+    /// One sandbox gate.
+    Gate,
+    /// One recipe check.
+    RecipeCheck,
+    /// A span of the run, timing only.
+    Phase,
+    /// A journal key other entries name.
+    Key,
+}
+
+const KINDS: &[(Kind, &str)] = &[
+    (Kind::Cargo, "cargo"),
+    (Kind::Preflight, "preflight"),
+    (Kind::Gate, "gate"),
+    (Kind::RecipeCheck, "recipe-check"),
+    (Kind::Phase, "phase"),
+    (Kind::Key, "key"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Answer {
+    Pass,
+    Fail,
+    Reused,
+    Deferred,
+    Skipped,
+    /// A phase or key, which answers nothing.
+    None,
+}
+
+const ANSWERS: &[(Answer, &str)] = &[
+    (Answer::Pass, "pass"),
+    (Answer::Fail, "fail"),
+    (Answer::Reused, "reused"),
+    (Answer::Deferred, "deferred"),
+    (Answer::Skipped, "skipped"),
+    (Answer::None, "-"),
+];
+
+fn word<T: PartialEq + Copy>(table: &[(T, &'static str)], value: T) -> &'static str {
+    table
+        .iter()
+        .find(|(v, _)| *v == value)
+        .map_or("-", |(_, w)| w)
+}
+
+fn lookup<T: Copy>(table: &[(T, &'static str)], text: &str) -> Option<T> {
+    table.iter().find(|(_, w)| *w == text).map(|(v, _)| *v)
+}
+
+/// One answer. `key` is a journal or memo key, a `Key` entry's name, or
+/// `-`; `detail` is `-` or timing words such as `compile=1234`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Entry<'a> {
+    pub kind: Kind,
+    pub name: &'a str,
+    pub answer: Answer,
+    pub key: &'a str,
+    pub millis: u64,
+    pub detail: &'a str,
+}
+
+/// Printable ASCII and spaces only: no tab, line break or escape.
+fn field_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= FIELD_LIMIT && s.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+}
+
+/// `value` where the grammar takes it as a field, else `-`.
+pub(crate) fn field_or_dash(value: Option<&str>) -> &str {
+    value.filter(|v| field_ok(v)).unwrap_or("-")
+}
+
+/// The entry as one tab-separated line. Its origin is always `this`: the
+/// run the header names. None for a field the grammar refuses.
+pub(crate) fn line<'b>(entry: &Entry<'_>, buf: &'b mut [u8]) -> Option<&'b [u8]> {
+    if !(field_ok(entry.name) && field_ok(entry.key) && field_ok(entry.detail)) {
+        return None;
+    }
+    let text = allocation::format_into(
+        buf,
+        format_args!(
+            "{}\t{}\t{}\t{}\t{}\t{}\tthis\n",
+            word(KINDS, entry.kind),
+            entry.name,
+            word(ANSWERS, entry.answer),
+            entry.key,
+            entry.millis,
+            entry.detail
+        ),
+    )
+    .ok()?;
+    Some(text.as_bytes())
+}
+
+/// One line read back, without its line break; None if it is not one
+/// `line` writes.
+pub(crate) fn parse_line(text: &str) -> Option<Entry<'_>> {
+    let mut fields = text.split('\t');
+    let mut next = || fields.next();
+    let kind = lookup(KINDS, next()?)?;
+    let name = next()?;
+    let answer = lookup(ANSWERS, next()?)?;
+    let key = next()?;
+    let millis = next()?;
+    let detail = next()?;
+    if next()? != "this" || next().is_some() {
+        return None;
+    }
+    if !millis.bytes().all(|b| b.is_ascii_digit()) || (millis.len() > 1 && millis.starts_with('0'))
+    {
+        return None;
+    }
+    let entry = Entry {
+        kind,
+        name,
+        answer,
+        key,
+        millis: millis.parse().ok()?,
+        detail,
+    };
+    let mut buf = [0; LINE_LIMIT];
+    line(&entry, &mut buf)?;
+    Some(entry)
+}
+
+/// Append an entry to the run file when forge mode is on. Best effort: a
+/// missing entry costs a later reuse, never a pass.
+pub(crate) fn record(root: &Path, entry: &Entry<'_>) {
+    if active() {
+        let _ = record_at(root, entry);
+    }
+}
+
+/// A phase's wall time since `started`.
+pub(crate) fn phase(root: &Path, name: &str, started: std::time::Instant) {
+    record(
+        root,
+        &Entry {
+            kind: Kind::Phase,
+            name,
+            answer: Answer::None,
+            key: "-",
+            millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            detail: "-",
+        },
+    );
+}
+
+/// `root/ENTRIES`, spelled into `buf` rather than allocated.
+fn entries_path<'a>(root: &Path, buf: &'a mut [u8; 4096]) -> std::io::Result<&'a Path> {
+    use std::os::unix::ffi::OsStrExt;
+    let root = root.as_os_str().as_bytes();
+    let parts: &[&[u8]] = &[root, b"/", ENTRIES.as_bytes()];
+    let mut used = 0;
+    for part in parts {
+        let end = used + part.len();
+        buf.get_mut(used..end)
+            .ok_or(std::io::ErrorKind::InvalidInput)?
+            .copy_from_slice(part);
+        used = end;
+    }
+    let path = buf.get(..used).ok_or(std::io::ErrorKind::InvalidInput)?;
+    Ok(Path::new(std::ffi::OsStr::from_bytes(path)))
+}
+
+/// The run file must be a regular file: a FIFO planted there opens without
+/// blocking (O_NONBLOCK) and is refused here.
+fn regular(file: &std::fs::File) -> std::io::Result<()> {
+    match file.metadata()?.is_file() {
+        true => Ok(()),
+        false => Err(std::io::ErrorKind::InvalidInput.into()),
+    }
+}
+
+fn record_at(root: &Path, entry: &Entry<'_>) -> std::io::Result<()> {
+    let mut buf = [0; LINE_LIMIT];
+    let bytes = line(entry, &mut buf).ok_or(std::io::ErrorKind::InvalidInput)?;
+    // Only the client creates the file, so a stray mode bit cannot grow it
+    // across runs.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32 | O_APPEND)
+        .open(entries_path(root, &mut [0; 4096])?)?;
+    regular(&file)?;
+    file.write_all(bytes)
+}
+
+/// Start the run file empty.
+pub(crate) fn reset(root: &Path) -> std::io::Result<()> {
+    let mut buf = [0; 4096];
+    let path = entries_path(root, &mut buf)?;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map(drop)
+}
+
+/// The run file's bytes, at most `ENTRIES_LIMIT` of them.
+pub(crate) fn read_entries(
+    admission: &Alloc,
+    root: &Path,
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::nar::O_NOFOLLOW | crate::sys::O_NONBLOCK as i32)
+        .open(entries_path(root, &mut [0; 4096])?)?;
+    regular(&file)?;
+    let mut chunk = [0; 8192];
+    let mut input = file.take(ENTRIES_LIMIT);
+    loop {
+        let n = match input.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let bytes = chunk.get(..n).ok_or(std::io::ErrorKind::InvalidData)?;
+        allocation::extend_from_slice_in(admission, out, bytes)
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    }
+}
+
+/// What binds a manifest to the run that wrote it.
+pub(crate) struct Header<'a> {
+    /// The candidate's tree, which every `this` origin names.
+    pub tree: &'a str,
+    /// The base the run measured against: the candidate's AGAINST.
+    pub against: &'a str,
+    /// SHA-256 of the trusted builder that ran `ready`. The checkout's own
+    /// builder judges and records the gate and recipe-check entries.
+    pub builder: &'a str,
+    /// Its `PREFLIGHT_RECORDER_DIGEST`.
+    pub recorder: &'a str,
+}
+
+/// The manifest: the header, every well-formed entry that fits in
+/// `LIMIT`, and `end KEPT OMITTED`.
+pub(crate) fn assemble(
+    admission: &Alloc,
+    header: &Header<'_>,
+    entries: &[u8],
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let oom = |_| std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+    for field in [header.tree, header.against, header.builder, header.recorder] {
+        if field.is_empty() || field.len() > 64 || !field.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+    }
+    let mut buf = [0; 512];
+    let head = allocation::format_into(
+        &mut buf,
+        format_args!(
+            "{MAGIC}tree {}\nagainst {}\nbuilder {}\nrecorder {}\n",
+            header.tree, header.against, header.builder, header.recorder
+        ),
+    )
+    .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    allocation::extend_from_slice_in(admission, out, head.as_bytes()).map_err(oom)?;
+    let (mut kept, mut omitted) = (0u64, 0u64);
+    // Phases first, so the run's own times survive a manifest that fills.
+    for phases in [true, false] {
+        for raw in entries.split(|b| *b == b'\n') {
+            if raw.is_empty() {
+                continue;
+            }
+            let entry = std::str::from_utf8(raw).ok().and_then(parse_line);
+            if entry.is_some_and(|e| (e.kind == Kind::Phase) != phases)
+                || (entry.is_none() && phases)
+            {
+                continue;
+            }
+            if entry.is_none() || out.len() + raw.len() + 1 + TRAILER > LIMIT {
+                omitted += 1;
+                continue;
+            }
+            allocation::extend_from_slice_in(admission, out, raw).map_err(oom)?;
+            allocation::push_in(admission, out, b'\n').map_err(oom)?;
+            kept += 1;
+        }
+    }
+    let tail = allocation::format_into(&mut buf, format_args!("end {kept} {omitted}\n"))
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    allocation::extend_from_slice_in(admission, out, tail.as_bytes()).map_err(oom)
+}
+
+fn entries_of(manifest: &str) -> impl Iterator<Item = Entry<'_>> {
+    manifest
+        .strip_prefix(MAGIC)
+        .unwrap_or_default()
+        .lines()
+        .skip(4)
+        .filter_map(parse_line)
+}
+
+/// A detail word's value in milliseconds: `compile=1234` as written, or a
+/// recipe check's `build=40.1`, in seconds with a decimal point.
+fn detail_millis(detail: &str, name: &str) -> Option<u64> {
+    let value = detail
+        .split(' ')
+        .find_map(|w| w.strip_prefix(name).and_then(|r| r.strip_prefix('=')))?;
+    match value.contains('.') {
+        true => seconds_millis(value),
+        false => value.parse().ok(),
+    }
+}
+
+/// `12.34` seconds as 12340.
+fn seconds_millis(value: &str) -> Option<u64> {
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let mut millis = whole.parse::<u64>().ok()?.checked_mul(1000)?;
+    let mut scale = 100;
+    for digit in fraction.bytes() {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        millis = millis.checked_add(u64::from(digit - b'0').saturating_mul(scale))?;
+        scale /= 10;
+    }
+    Some(millis)
+}
+
+fn secs(millis: u64) -> impl std::fmt::Display {
+    struct Secs(u64);
+    impl std::fmt::Display for Secs {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}.{}s", self.0 / 1000, (self.0 % 1000) / 100)
+        }
+    }
+    Secs(millis)
+}
+
+#[derive(Default)]
+struct Tally {
+    count: u64,
+    millis: u64,
+    part: u64,
+    /// The time of the entries that report `part`: what it is a share of.
+    timed: u64,
+}
+
+/// Where the run's time went, for the log the forge keeps: each phase, the
+/// Cargo, gate and recipe-check totals with Cargo's compile share, and the
+/// slowest checks. Summed times overlap where lanes ran in parallel.
+pub(crate) fn summarize(manifest: &str, out: &mut impl Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "forge timings (td-forge/WARM-CHECKS.md, \"Verdicts in the guest\"):"
+    )?;
+    for e in entries_of(manifest).filter(|e| e.kind == Kind::Phase) {
+        writeln!(out, "  phase {:<24} {:>9}", e.name, secs(e.millis))?;
+    }
+    let (mut cargo, mut gates, mut recipes, mut preflights) = (
+        Tally::default(),
+        Tally::default(),
+        Tally::default(),
+        Tally::default(),
+    );
+    let mut answers = [0u64; ANSWERS.len()];
+    let mut slowest: [Option<Entry<'_>>; SLOWEST] = [None; SLOWEST];
+    for e in entries_of(manifest) {
+        let tally = match e.kind {
+            Kind::Cargo => Some((&mut cargo, "compile")),
+            Kind::Gate => Some((&mut gates, "-")),
+            Kind::RecipeCheck => Some((&mut recipes, "build")),
+            Kind::Preflight => Some((&mut preflights, "-")),
+            Kind::Phase | Kind::Key => None,
+        };
+        let Some((tally, part)) = tally else {
+            continue;
+        };
+        if let Some(slot) = ANSWERS
+            .iter()
+            .position(|(a, _)| *a == e.answer)
+            .and_then(|i| answers.get_mut(i))
+        {
+            *slot = slot.saturating_add(1);
+        }
+        tally.count = tally.count.saturating_add(1);
+        tally.millis = tally.millis.saturating_add(e.millis);
+        if let Some(millis) = detail_millis(e.detail, part) {
+            tally.part = tally.part.saturating_add(millis);
+            tally.timed = tally.timed.saturating_add(e.millis);
+        }
+        if e.kind == Kind::Preflight {
+            continue;
+        }
+        // Insertion into the fixed table of the slowest, longest first.
+        let mut carry = Some(e);
+        for slot in slowest.iter_mut() {
+            match (carry, *slot) {
+                (Some(c), Some(s)) if c.millis > s.millis => {
+                    *slot = Some(c);
+                    carry = Some(s);
+                }
+                (Some(c), None) => {
+                    *slot = Some(c);
+                    carry = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    for (label, tally, part) in [
+        ("preflight steps", &preflights, ""),
+        ("cargo commands", &cargo, "compile"),
+        ("gates", &gates, ""),
+        ("recipe checks", &recipes, "build"),
+    ] {
+        if tally.count == 0 {
+            continue;
+        }
+        write!(
+            out,
+            "  {label}: {} answered, {} summed",
+            tally.count,
+            secs(tally.millis)
+        )?;
+        if !part.is_empty() {
+            let share = (u128::from(tally.part) * 100)
+                .checked_div(u128::from(tally.timed))
+                .unwrap_or(0);
+            write!(
+                out,
+                ", {part} {} ({share}% of the {} reporting it)",
+                secs(tally.part),
+                secs(tally.timed)
+            )?;
+        }
+        writeln!(out)?;
+    }
+    write!(out, "  answers:")?;
+    for ((_, w), n) in ANSWERS.iter().zip(answers) {
+        if n > 0 {
+            write!(out, " {w} {n}")?;
+        }
+    }
+    writeln!(out)?;
+    writeln!(out, "  slowest:")?;
+    for e in slowest.iter().flatten() {
+        writeln!(
+            out,
+            "    {:>9} {} {} {}",
+            secs(e.millis),
+            word(KINDS, e.kind),
+            e.name,
+            e.detail
+        )?;
+    }
+    Ok(())
+}
+
+/// Cargo's compile time from its `Finished ... in 1m 03s` line, for the
+/// manifest's `compile=` detail: what part of a command was compilation.
+pub(crate) fn cargo_compile_millis(output: &[u8]) -> Option<u64> {
+    let mut total = None::<u64>;
+    for raw in output.split(|b| *b == b'\n' || *b == b'\r') {
+        let Some(millis) = std::str::from_utf8(raw).ok().and_then(finished_millis) else {
+            continue;
+        };
+        total = Some(total.unwrap_or(0).saturating_add(millis));
+    }
+    total
+}
+
+/// One Cargo `Finished \`PROFILE\` ... in DURATION` line's duration.
+fn finished_millis(line: &str) -> Option<u64> {
+    let rest = line.trim_start().strip_prefix("Finished `")?;
+    let (_, took) = rest.rsplit_once(" in ")?;
+    let mut millis = 0u64;
+    for part in took.trim().split(' ') {
+        let value = |suffix: &str| part.strip_suffix(suffix);
+        let add = if let Some(s) = value("ms") {
+            s.parse::<u64>().ok()
+        } else if let Some(s) = value("s") {
+            seconds_millis(s)
+        } else if let Some(m) = value("m") {
+            m.parse::<u64>().ok().and_then(|m| m.checked_mul(60_000))
+        } else if let Some(h) = value("h") {
+            h.parse::<u64>().ok().and_then(|h| h.checked_mul(3_600_000))
+        } else {
+            None
+        };
+        millis = millis.checked_add(add?)?;
+    }
+    Some(millis)
+}
+
+/// `ready --forge` without `TD_CHECK_FORGE=1`: every process the run
+/// starts reads the mode from the environment, so the flag alone would
+/// leave them reusing. Some refusal to print, or None.
+pub(crate) fn refuse_flag(forge: bool) -> Option<&'static str> {
+    (forge && !active()).then_some("ready: --forge needs TD_CHECK_FORGE=1 in the environment")
+}
+
+/// The commit `base` names, as the run starts: the manifest's AGAINST.
+pub(crate) fn against(root: &Path, base: &str) -> Option<Hex> {
+    let mut spec = [0; 512];
+    let spec = allocation::format_into(&mut spec, format_args!("{base}^{{commit}}")).ok()?;
+    git_hex(root, &["rev-parse", "--verify", spec])
+}
+
+/// A full object id or digest in hex, held without allocating.
+pub(crate) struct Hex {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl Hex {
+    fn text(&self) -> &str {
+        self.bytes
+            .get(..self.len)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or_default()
+    }
+
+    fn of(text: &[u8]) -> Option<Self> {
+        let mut hex = Self {
+            bytes: [0; 64],
+            len: text.len(),
+        };
+        hex.bytes.get_mut(..text.len())?.copy_from_slice(text);
+        (matches!(text.len(), 40 | 64) && text.iter().all(u8::is_ascii_hexdigit)).then_some(hex)
+    }
+}
+
+fn git_hex(root: &Path, args: &[&str]) -> Option<Hex> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .ok()?;
+    let line = out.stdout.strip_suffix(b"\n")?;
+    out.status.success().then(|| Hex::of(line)).flatten()
+}
+
+/// A forge-mode run: the checks, then the manifest of how each was answered
+/// to the adapter's pipe on standard input. A pass whose manifest cannot be
+/// written is no verdict: exit 2, which the adapter reports as no result. A
+/// failure needs no manifest and stands.
+pub(crate) fn run(root: &Path, against: &Hex, checks: impl FnOnce() -> ExitCode) -> ExitCode {
+    let sink = match sink() {
+        Ok(sink) => sink,
+        Err(e) => {
+            eprintln!("ready: --forge: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = reset(root) {
+        eprintln!("ready: --forge: cannot start the manifest's run file: {e}");
+        return ExitCode::from(2);
+    }
+    let started = std::time::Instant::now();
+    let code = checks();
+    phase(root, "ready", started);
+    match write(root, against, sink) {
+        Ok(()) => code,
+        Err(e) => {
+            eprintln!("ready: --forge: the manifest was not written: {e}");
+            without_manifest(code)
+        }
+    }
+}
+
+fn without_manifest(code: ExitCode) -> ExitCode {
+    if code == ExitCode::SUCCESS {
+        return ExitCode::from(2);
+    }
+    code
+}
+
+/// The adapter's pipe: standard input, the one descriptor host-sandbox
+/// passes on. Duplicated close-on-exec, so nothing the run spawns inherits
+/// the copy written through; the check host, where every check runs,
+/// starts with standard input on /dev/null.
+fn sink() -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+    let file = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    if !file.metadata()?.file_type().is_fifo() {
+        return Err(std::io::Error::other(
+            "standard input is not a pipe to write the manifest to",
+        ));
+    }
+    Ok(file)
+}
+
+fn write(root: &Path, against: &Hex, mut sink: std::fs::File) -> std::io::Result<()> {
+    let tree = git_hex(root, &["rev-parse", "--verify", "HEAD^{tree}"])
+        .ok_or_else(|| std::io::Error::other("git cannot name HEAD's tree"))?;
+    let builder = self_digest()?;
+    let mut entries = Vec::new();
+    let admission = Alloc::UNLIMITED;
+    read_entries(&admission, root, &mut entries)?;
+    let mut manifest = Vec::new();
+    assemble(
+        &admission,
+        &Header {
+            tree: tree.text(),
+            against: against.text(),
+            builder: builder.text(),
+            recorder: crate::affected::PREFLIGHT_RECORDER_DIGEST,
+        },
+        &entries,
+        &mut manifest,
+    )?;
+    let text = std::str::from_utf8(&manifest)
+        .map_err(|_| std::io::Error::other("the manifest is not text"))?;
+    let mut out = std::io::stdout().lock();
+    writeln!(out)?;
+    summarize(text, &mut out)?;
+    let mut digest = crate::sha256::Sha256::new();
+    digest.update(&manifest);
+    writeln!(
+        out,
+        "forge manifest: {} bytes, sha256 {}",
+        manifest.len(),
+        Base16(&digest.finalize())
+    )?;
+    out.flush()?;
+    sink.write_all(&manifest)
+}
+
+struct Base16<'a>(&'a [u8]);
+
+impl std::fmt::Display for Base16<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+/// SHA-256 of this td-builder's executable, as the adapter hashes the
+/// trusted builder it mounted.
+fn self_digest() -> std::io::Result<Hex> {
+    let mut file = std::fs::File::open("/proc/self/exe")?;
+    let mut digest = crate::sha256::Sha256::new();
+    let mut chunk = [0; 65536];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => digest.update(chunk.get(..n).unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut hex = [0; 64];
+    let text = allocation::format_into(&mut hex, format_args!("{}", Base16(&digest.finalize())))
+        .map_err(|_| std::io::Error::other("digest"))?;
+    Hex::of(text.as_bytes()).ok_or_else(|| std::io::Error::other("digest"))
+}
+
+/// Run test `test`'s `body` in two children of this test binary, one in
+/// forge mode and one not, each with its own HOME and TD_CHECK_FULL unset:
+/// the modes are read from the environment, which a test must not set in
+/// its own process.
+#[cfg(test)]
+pub(crate) fn in_both_modes(test: &str, body: impl Fn(bool)) {
+    const CHILD: &str = "TD_TEST_FORGE_MODE";
+    if let Some(mode) = std::env::var_os(CHILD) {
+        body(mode == "1");
+        return;
+    }
+    for forge in [false, true] {
+        let home = crate::test_temp::TempDir::new("forge-mode-home").unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, if forge { "1" } else { "0" })
+            .env("HOME", &*home)
+            .env_remove("TD_CHECK_FULL")
+            .env_remove(td_engine::exit::CHECK_FORGE_ENV);
+        if forge {
+            cmd.env(td_engine::exit::CHECK_FORGE_ENV, "1");
+        }
+        let output = cmd.output().unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{test} (forge {forge}): {output:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header_field<'a>(manifest: &'a str, name: &str) -> Option<&'a str> {
+        let body = manifest.strip_prefix(MAGIC)?;
+        body.lines()
+            .take(4)
+            .find_map(|l| l.strip_prefix(name).and_then(|rest| rest.strip_prefix(' ')))
+    }
+
+    fn entry(kind: Kind, name: &str, answer: Answer, millis: u64) -> Entry<'_> {
+        Entry {
+            kind,
+            name,
+            answer,
+            key: "-",
+            millis,
+            detail: "-",
+        }
+    }
+
+    #[test]
+    fn a_line_round_trips_and_refuses_what_would_reframe_it() {
+        let mut buf = [0; LINE_LIMIT];
+        let e = Entry {
+            kind: Kind::Cargo,
+            name: "cargo test --frozen --manifest-path td-x/Cargo.toml",
+            answer: Answer::Pass,
+            key: "cargo-binary",
+            millis: 1234,
+            detail: "compile=1000",
+        };
+        let text = std::str::from_utf8(line(&e, &mut buf).unwrap()).unwrap();
+        assert_eq!(
+            text,
+            "cargo\tcargo test --frozen --manifest-path td-x/Cargo.toml\tpass\t\
+             cargo-binary\t1234\tcompile=1000\tthis\n"
+        );
+        assert_eq!(parse_line(text.trim_end()), Some(e));
+        for name in ["a\tb", "a\nb", "", "a\u{1b}b"] {
+            assert!(line(&Entry { name, ..e }, &mut buf).is_none(), "{name:?}");
+        }
+        for bad in [
+            "cargo\tx\tpass\t-\t1\t-",
+            "cargo\tx\tpass\t-\t1\t-\tthis\textra",
+            "cargo\tx\tpass\t-\t01\t-\tthis",
+            "cargo\tx\tmaybe\t-\t1\t-\tthis",
+            "cargo\tx\tpass\t-\t1\t-\tmain",
+        ] {
+            assert!(parse_line(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_manifest_names_its_run_and_drops_what_it_cannot_frame() {
+        let header = Header {
+            tree: "aa",
+            against: "bb",
+            builder: "cc",
+            recorder: "dd",
+        };
+        let mut buf = [0; LINE_LIMIT];
+        let mut entries = Vec::new();
+        entries.extend_from_slice(
+            line(&entry(Kind::Gate, "store-gc", Answer::Pass, 5), &mut buf).unwrap(),
+        );
+        entries.extend_from_slice(b"forged\tline\n");
+        entries.extend_from_slice(
+            line(&entry(Kind::Phase, "gates", Answer::None, 7), &mut buf).unwrap(),
+        );
+        let mut out = Vec::new();
+        assemble(&Alloc::UNLIMITED, &header, &entries, &mut out).unwrap();
+        let text = std::str::from_utf8(&out).unwrap();
+        assert_eq!(
+            text,
+            "td-ready-manifest 1\ntree aa\nagainst bb\nbuilder cc\nrecorder dd\n\
+             phase\tgates\t-\t-\t7\t-\tthis\ngate\tstore-gc\tpass\t-\t5\t-\tthis\nend 2 1\n"
+        );
+        assert_eq!(header_field(text, "tree"), Some("aa"));
+        assert_eq!(header_field(text, "builder"), Some("cc"));
+        assert_eq!(entries_of(text).count(), 2);
+        let bad = Header {
+            tree: "a\nb",
+            ..header
+        };
+        assert!(assemble(&Alloc::UNLIMITED, &bad, &entries, &mut Vec::new()).is_err());
+        // Past the bound entries are counted, not written.
+        let mut many = Vec::new();
+        for _ in 0..2000 {
+            many.extend_from_slice(
+                line(
+                    &entry(Kind::Cargo, &"c".repeat(100), Answer::Pass, 1),
+                    &mut buf,
+                )
+                .unwrap(),
+            );
+        }
+        // The run's last phase, written after every check, still survives.
+        many.extend_from_slice(
+            line(&entry(Kind::Phase, "ready", Answer::None, 9), &mut buf).unwrap(),
+        );
+        let mut out = Vec::new();
+        assemble(&Alloc::UNLIMITED, &header, &many, &mut out).unwrap();
+        assert!(out.len() <= LIMIT);
+        let text = std::str::from_utf8(&out).unwrap();
+        let kept = entries_of(text).count();
+        assert!(text.ends_with(&format!("end {kept} {}\n", 2001 - kept)));
+        assert!(entries_of(text).any(|e| e.kind == Kind::Phase && e.name == "ready"));
+    }
+
+    #[test]
+    fn only_the_client_creates_the_run_file() {
+        let root = crate::test_temp::TempDir::new("forge-manifest").unwrap();
+        let e = entry(Kind::Gate, "g", Answer::Pass, 1);
+        assert!(record_at(root.path(), &e).is_err());
+        reset(root.path()).unwrap();
+        record_at(root.path(), &e).unwrap();
+        record_at(root.path(), &e).unwrap();
+        let mut bytes = Vec::new();
+        read_entries(&Alloc::UNLIMITED, root.path(), &mut bytes).unwrap();
+        assert_eq!(
+            bytes
+                .split(|b| *b == b'\n')
+                .filter(|l| !l.is_empty())
+                .count(),
+            2
+        );
+        // A new run starts from nothing an earlier one, or its code, left.
+        reset(root.path()).unwrap();
+        let mut bytes = Vec::new();
+        read_entries(&Alloc::UNLIMITED, root.path(), &mut bytes).unwrap();
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn cargo_compile_time_comes_from_its_finished_line() {
+        let out = b"   Compiling x v0.1.0\n    Finished `test` profile [unoptimized] target(s) in 1m 03s\n     Running x\n";
+        assert_eq!(cargo_compile_millis(out), Some(63_000));
+        let out = b"    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.34s\n";
+        assert_eq!(cargo_compile_millis(out), Some(12_340));
+        assert_eq!(cargo_compile_millis(b"test result: ok\n"), None);
+        // A test's own `Finished` line, or a duration past u64, costs only
+        // itself.
+        let out = b"    Finished `dev` profile in 2s\nFinished setup in /tmp/x\n    Finished `test` profile in 999999999999999999h\n    Finished `release` profile in 1.5s\n";
+        assert_eq!(cargo_compile_millis(out), Some(3_500));
+    }
+
+    #[test]
+    fn only_a_pass_needs_its_manifest() {
+        assert_eq!(without_manifest(ExitCode::SUCCESS), ExitCode::from(2));
+        assert_eq!(without_manifest(ExitCode::from(1)), ExitCode::from(1));
+        assert_eq!(without_manifest(ExitCode::from(2)), ExitCode::from(2));
+    }
+
+    #[test]
+    fn the_summary_names_phases_shares_and_the_slowest() {
+        let mut text =
+            String::from("td-ready-manifest 1\ntree aa\nagainst bb\nbuilder cc\nrecorder dd\n");
+        text.push_str("phase\tready\t-\t-\t90000\t-\tthis\n");
+        text.push_str("cargo\tcargo test a\tpass\tcargo-binary\t40000\tcompile=30000\tthis\n");
+        text.push_str("cargo\tcargo test b\tfail\tcargo-binary\t10000\tcompile=10000\tthis\n");
+        text.push_str("cargo\tnative c\tpass\t-\t30000\t-\tthis\n");
+        text.push_str(
+            "recipe-check\tuutils#0\tpass\tk\t20000\tsetup=1.0 key=0.0 lock=0.0 build=15.5 test=3.5\tthis\n",
+        );
+        text.push_str("end 5 0\n");
+        let mut out = Vec::new();
+        summarize(&text, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("phase ready"), "{out}");
+        assert!(
+            out.contains(
+                "cargo commands: 3 answered, 80.0s summed, compile 40.0s (80% of the 50.0s reporting it)"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("recipe checks: 1 answered, 20.0s summed, build 15.5s (77% of the 20.0s reporting it)"),
+            "{out}"
+        );
+        assert!(out.contains("answers: pass 3 fail 1"), "{out}");
+        let slow = out.split("slowest:").nth(1).unwrap();
+        assert!(slow.find("cargo test a").unwrap() < slow.find("uutils#0").unwrap());
+    }
+}

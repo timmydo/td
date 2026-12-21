@@ -28,6 +28,10 @@ options:
   --record-only   scan the record only; do not run the checks (all a
                   trivial rebase after a passing ready needs:
                   DEVELOPMENT.md, `Rebasing after ready`)
+  --forge         a forge guest's run (needs TD_CHECK_FORGE=1): answer
+                  no check from a writable journal, memo or tool slot, and
+                  write the per-check manifest to the pipe on standard
+                  input (CHECKS.md, `Forge mode`)
   -h, --help      this text
 ";
 
@@ -175,6 +179,7 @@ fn run_at(
 ) -> ExitCode {
     let mut base = "origin/main".to_string();
     let mut record_only = false;
+    let mut forge = false;
 
     let mut i = 0;
     while let Some(arg) = args.get(i) {
@@ -190,6 +195,7 @@ fn run_at(
                 }
             }
             "--record-only" => record_only = true,
+            "--forge" => forge = true,
             "-h" | "--help" => {
                 print!("{HELP}");
                 return ExitCode::SUCCESS;
@@ -219,6 +225,31 @@ fn run_at(
         }
     }
 
+    if let Some(refusal) = affected::forge_refuse_flag(forge) {
+        eprintln!("{refusal}");
+        return ExitCode::from(2);
+    }
+    if !forge || hosted {
+        return gate(&root, args, hosted, forward, base, record_only);
+    }
+    let Some(against) = affected::forge_against(&root, &base) else {
+        eprintln!("ready: --forge: git cannot name the commit {base} is");
+        return ExitCode::from(2);
+    };
+    affected::forge_run(&root, &against, || {
+        gate(&root, args, hosted, forward, base, record_only)
+    })
+}
+
+/// The branch gate proper, once the base resolves.
+fn gate(
+    root: &Path,
+    args: &[String],
+    hosted: bool,
+    forward: impl FnOnce(&[String]) -> ExitCode,
+    base: String,
+    record_only: bool,
+) -> ExitCode {
     // The tree is read BEFORE the commit count: an empty branch with edits in
     // it is the "forgot to commit" case, and "nothing to land" is the one
     // answer that helps nobody.

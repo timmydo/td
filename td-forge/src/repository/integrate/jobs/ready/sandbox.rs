@@ -1,7 +1,7 @@
 //! Only the inner process touches Git or invokes ready on submitted code.
 use super::*;
 use std::fs;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
@@ -53,6 +53,7 @@ fn seed_vendor() -> io::Result<()> {
 
 fn copy_seed<'a>(inputs: impl IntoIterator<Item = &'a str>, dest: &str) -> io::Result<()> {
     let status = Command::new("cp")
+        .stdin(Stdio::null())
         .args(["-a", "--reflink=auto", "--"])
         .args(inputs)
         .arg(dest)
@@ -84,6 +85,7 @@ pub(super) struct Run {
     pub length: u64,
     pub millis: u64,
     pub log: Vec<u8>,
+    pub manifest: Vec<u8>,
 }
 
 pub(super) fn check(
@@ -119,10 +121,14 @@ pub(super) fn check(
     let mut names = [0; 4096];
     let hosts = child_path(dir, "hosts", &mut names)?;
     File::create_new(hosts)?.write_all(b"127.0.0.1 localhost\n")?;
+    // The builder writes the run's manifest to this pipe, host-sandbox's
+    // standard input: the one descriptor it passes on, which no file in /job
+    // stands in for.
+    let (manifest_reader, manifest_writer) = io::pipe()?;
     let mut cmd = Command::new(config.builder);
     cmd.current_dir(job)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(Stdio::from(OwnedFd::from(manifest_writer)))
         .args(["host-sandbox", "--job-cwd"]);
     crate::job_runtime::configure(&mut cmd)?;
     if let Some(cache) = config.cache.filter(|_| request.prior.is_none()) {
@@ -157,15 +163,28 @@ pub(super) fn check(
     cmd.stdout(Stdio::from(OwnedFd::from(writer.try_clone()?)))
         .stderr(Stdio::from(OwnedFd::from(writer)));
     let start = Instant::now();
+    let mut manifest = td_alloc::filled_vec(admission, record::MANIFEST + 1, 0u8)
+        .map_err(|_| refs::Error::Allocation)?;
     let mut child = cmd.spawn()?;
     drop(cmd);
     let mut hash = Sha256::new();
-    let read = capture(admission, &mut reader, &mut hash, progress);
-    if read.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
+    // The manifest is read beside the log, so a pipe the kernel sized below
+    // the manifest's bound never stalls the builder; the scope's end waits
+    // for the reader.
+    let mut kept = Err(io::Error::other("manifest reader did not run"));
+    let (read, status) = std::thread::scope(|scope| {
+        let manifest_thread = std::thread::Builder::new()
+            .name("ready-manifest".into())
+            .spawn_scoped(scope, || kept = fill(manifest_reader, &mut manifest));
+        let read = capture(admission, &mut reader, &mut hash, progress);
+        if read.is_err() || manifest_thread.is_err() {
+            let _ = child.kill();
+        }
+        (read, child.wait())
+    });
+    let status = status?;
     let (length, log) = read?;
+    manifest.truncate(kept?);
     let verdict = match status.code() {
         Some(0) => "pass",
         Some(code) if code == i32::from(REJECTED) => "fail",
@@ -181,7 +200,26 @@ pub(super) fn check(
             .try_into()
             .map_err(|_| invalid())?,
         log,
+        manifest,
     })
+}
+
+/// Read `input` to its end into `buf`, refusing to fill it: its length less
+/// one is the manifest's bound. The count read.
+fn fill(mut input: impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut used = 0;
+    loop {
+        let rest = match buf.get_mut(used..) {
+            Some(rest) if !rest.is_empty() => rest,
+            _ => return Err(io::Error::other("ready manifest over its bound")),
+        };
+        match input.read(rest) {
+            Ok(0) => return Ok(used),
+            Ok(n) => used += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn capture(
@@ -226,7 +264,8 @@ fn git(args: &[&str]) -> Command {
         .args(["-c", "core.hooksPath=/dev/null"])
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1");
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .stdin(Stdio::null());
     cmd
 }
 
@@ -305,11 +344,15 @@ pub(crate) fn child() -> Result<std::process::ExitCode, Failure> {
         fs::create_dir("repo/target/release")?;
         std::os::unix::fs::symlink(BUILDER, "repo/target/release/td-builder")?;
     }
+    // Standard input is the manifest pipe; only ready gets a copy of it.
+    let manifest = std::io::stdin().as_fd().try_clone_to_owned()?;
     let mut cmd = Command::new(BUILDER);
     cmd.env("RUSTC", "/toolchain/bin/rustc")
-        .env("TD_CHECK_FORGE_LIVE_LOG", "1");
+        .env("TD_CHECK_FORGE_LIVE_LOG", "1")
+        .env("TD_CHECK_FORGE", "1")
+        .stdin(Stdio::from(manifest));
     cmd.current_dir("repo")
-        .args(["ready", "--base", job.against]);
+        .args(["ready", "--forge", "--base", job.against]);
     if job.prior.is_some() {
         cmd.arg("--record-only");
     }

@@ -1828,6 +1828,7 @@ fn recipe_checks(root: &Path) -> Result<(), String> {
         );
     }
     let results = run_recipe_checks_concurrently(
+        root,
         &work,
         &order,
         width,
@@ -2058,6 +2059,8 @@ enum CheckOutcome {
 /// The verdict plus a bounded tail for grouped reporting. Forge streams
 /// bytes into the gate log as read and needs no replay at completion.
 struct FinishedCheck {
+    /// The forge line's `memo=KEY` and phase times, when the check ran.
+    forge: Option<CapturedLine>,
     outcome: CheckOutcome,
     output: Vec<u8>,
     output_truncated: bool,
@@ -2065,11 +2068,33 @@ struct FinishedCheck {
 
 const RECIPE_CHECK_OUTPUT_BYTES: usize = 1024 * 1024;
 
+/// What precedes the line a check that ran prints in forge mode.
+const FORGE_LINE: &[u8] = b"[td-check-forge] ";
+
+/// The last line a check printed after a given prefix, bounded.
+#[derive(Clone, Copy)]
+struct CapturedLine {
+    bytes: [u8; 512],
+    len: usize,
+}
+
+impl CapturedLine {
+    fn text(&self) -> &str {
+        self.bytes
+            .get(..self.len)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or_default()
+    }
+}
+
 struct CapturedCheckOutput {
     bytes: Vec<u8>,
     truncated: bool,
     /// Per sentinel asked for, in order: whether the stream carried it.
     saw: Vec<bool>,
+    /// What followed the line prefix asked for, on the last line that
+    /// started with it.
+    line: Option<CapturedLine>,
 }
 
 impl CapturedCheckOutput {
@@ -2083,12 +2108,20 @@ fn capture_check_output(
     sentinels: &[&[u8]],
     limit: usize,
     mut live: Option<&mut dyn std::io::Write>,
+    line_prefix: Option<&[u8]>,
 ) -> CapturedCheckOutput {
     let mut tail =
         std::collections::VecDeque::with_capacity(if live.is_some() { 0 } else { limit });
     let mut chunk = [0u8; 8192];
     let mut scan_tail = Vec::new();
     let mut truncated = false;
+    // The line being read, for the prefix; one longer than it holds is
+    // never captured.
+    let mut current = CapturedLine {
+        bytes: [0; 512],
+        len: 0,
+    };
+    let mut line = None;
     let mut saw = vec![false; sentinels.len()];
     // What a scan carries over a read boundary: one byte short of the
     // longest needle.
@@ -2118,6 +2151,32 @@ fn capture_check_output(
             scan_tail.clear();
             scan_tail.extend_from_slice(scan.get(scan.len().saturating_sub(keep)..).unwrap_or(&[]));
         }
+        if let Some(prefix) = line_prefix {
+            for &byte in bytes {
+                if byte != b'\n' {
+                    if let Some(slot) = current.bytes.get_mut(current.len) {
+                        *slot = byte;
+                    }
+                    current.len = current.len.saturating_add(1);
+                    continue;
+                }
+                if let Some(rest) = current
+                    .bytes
+                    .get(..current.len)
+                    .and_then(|text| text.strip_prefix(prefix))
+                {
+                    let mut kept = CapturedLine {
+                        bytes: [0; 512],
+                        len: rest.len(),
+                    };
+                    if let Some(dest) = kept.bytes.get_mut(..rest.len()) {
+                        dest.copy_from_slice(rest);
+                        line = Some(kept);
+                    }
+                }
+                current.len = 0;
+            }
+        }
         if let Some(log) = &mut live {
             let _ = log.write_all(bytes).and_then(|_| log.flush());
             continue;
@@ -2136,7 +2195,55 @@ fn capture_check_output(
         bytes: tail.into_iter().collect(),
         truncated,
         saw,
+        line,
     }
+}
+/// One recipe check's answer for the forge manifest: its outcome as this
+/// gate judged it, and the memo key and phase times its forge line gave.
+fn record_recipe_check(
+    root: &Path,
+    spec: &str,
+    index: usize,
+    done: Result<&FinishedCheck, &String>,
+    took: std::time::Duration,
+) {
+    use crate::forge_manifest::Answer;
+    let mut name = [0; 256];
+    let Ok(name) = td_engine::allocation::format_into(&mut name, format_args!("{spec}#{index}"))
+    else {
+        return;
+    };
+    let answer = match done.map(|d| d.outcome) {
+        Ok(CheckOutcome::Passed) => Answer::Pass,
+        Ok(CheckOutcome::Memoized) => Answer::Reused,
+        Ok(CheckOutcome::Deferred) => Answer::Deferred,
+        Ok(CheckOutcome::HostGap) => Answer::Skipped,
+        Ok(CheckOutcome::Failed) | Err(_) => Answer::Fail,
+    };
+    let line = done
+        .ok()
+        .and_then(|d| d.forge.as_ref())
+        .map(CapturedLine::text);
+    let (key, detail) = forge_line_fields(line.unwrap_or_default());
+    crate::forge_manifest::record(
+        root,
+        &crate::forge_manifest::Entry {
+            kind: crate::forge_manifest::Kind::RecipeCheck,
+            name,
+            answer,
+            key: crate::forge_manifest::field_or_dash(key),
+            millis: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            detail: crate::forge_manifest::field_or_dash(detail),
+        },
+    );
+}
+
+/// `memo=KEY setup=1.2 ...` as the key and the phase words.
+fn forge_line_fields(line: &str) -> (Option<&str>, Option<&str>) {
+    let (first, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let key = first.strip_prefix("memo=").filter(|k| !k.is_empty());
+    let detail = Some(rest.trim()).filter(|d| !d.is_empty());
+    (key, detail)
 }
 
 /// Print one check's block: banner, its captured output verbatim, verdict
@@ -2350,6 +2457,7 @@ impl Drop for Borrowed<'_> {
 /// checks are wildly uneven (a Rust toolchain build against a `hello` package), so
 /// a static split would leave workers idle behind one long straggler.
 fn run_recipe_checks_concurrently(
+    root: &Path,
     work: &[(String, usize)],
     order: &[usize],
     width: usize,
@@ -2407,6 +2515,7 @@ fn run_recipe_checks_concurrently(
             let _held = pen.lock().unwrap_or_else(|e| e.into_inner());
             report_finished_check(spec, *index, done.as_ref(), took);
         }
+        record_recipe_check(root, spec, *index, done.as_ref(), took);
         // Only the VERDICT and its wall time are kept. The output has
         // been printed, and 26 checks' captured logs held to the end of
         // the gate is exactly the memory the slot pool's admission is
@@ -2566,6 +2675,7 @@ fn run_recipe_check(
                     ],
                     RECIPE_CHECK_OUTPUT_BYTES,
                     live.then_some(&mut std::io::stderr()),
+                    Some(FORGE_LINE),
                 )
             })
             .ok()
@@ -2575,6 +2685,7 @@ fn run_recipe_check(
             bytes: Vec::new(),
             truncated: false,
             saw: Vec::new(),
+            line: None,
         },
         |err| {
             capture_check_output(
@@ -2582,17 +2693,19 @@ fn run_recipe_check(
                 &[td_engine::exit::UNPROVISIONED_SENTINEL.as_bytes()],
                 RECIPE_CHECK_OUTPUT_BYTES,
                 live.then_some(&mut std::io::stderr()),
+                None,
             )
         },
     );
     // Joined BEFORE the wait, so the child is never reaped with its stdout pipe
     // still filling. The two bounded tails are concatenated rather than
     // interleaved in time order.
-    let (mut memoized, mut deferred) = (false, false);
+    let (mut memoized, mut deferred, mut forge) = (false, false, None);
     if let Some(handle) = stdout_reader {
         if let Ok(mut stdout) = handle.join() {
             memoized = stdout.saw(0);
             deferred = stdout.saw(1);
+            forge = stdout.line;
             stderr.bytes.append(&mut stdout.bytes);
             stderr.truncated |= stdout.truncated;
         }
@@ -2619,6 +2732,7 @@ fn run_recipe_check(
         outcome,
         output: stderr.bytes,
         output_truncated: stderr.truncated,
+        forge,
     })
 }
 
@@ -4059,6 +4173,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_forge_line_gives_the_memo_key_and_phase_times() {
+        assert_eq!(
+            forge_line_fields("memo=abc setup=1.0 build=40.1"),
+            (Some("abc"), Some("setup=1.0 build=40.1"))
+        );
+        assert_eq!(forge_line_fields("memo="), (None, None));
+        assert_eq!(forge_line_fields(""), (None, None));
+        assert_eq!(forge_line_fields("key=abc"), (None, None));
+    }
+
+    #[test]
     fn a_store_base_is_a_base32_hash_dash_name() {
         assert!(is_store_base(
             "ina0rnnj9nzqwpgwm1yam7a4ixk1gp7n-td-builder-0.1.0"
@@ -4266,6 +4391,7 @@ mod tests {
             &[td_engine::exit::UNPROVISIONED_SENTINEL.as_bytes()],
             128,
             None,
+            None,
         );
         assert!(captured.truncated);
         assert!(captured.saw(0));
@@ -4277,6 +4403,7 @@ mod tests {
             &[td_engine::exit::UNPROVISIONED_SENTINEL.as_bytes()],
             128,
             Some(&mut live),
+            None,
         );
         assert_eq!(live, input);
         assert!(streamed.saw(0));
@@ -4292,14 +4419,15 @@ mod tests {
         let mut input = vec![b'x'; 8190];
         input.extend_from_slice(deferred);
         input.extend_from_slice(&vec![b'y'; 64]);
-        let captured = capture_check_output(input.as_slice(), &[memo, deferred, b"ab"], 128, None);
+        let captured =
+            capture_check_output(input.as_slice(), &[memo, deferred, b"ab"], 128, None, None);
         assert_eq!(captured.saw, vec![false, true, false]);
         assert!(!captured.saw(7), "an index past the needles is unseen");
         let mut input = vec![b'x'; 8191];
         input.extend_from_slice(b"ab");
-        let captured = capture_check_output(input.as_slice(), &[memo, b"ab"], 16, None);
+        let captured = capture_check_output(input.as_slice(), &[memo, b"ab"], 16, None, None);
         assert_eq!(captured.saw, vec![false, true]);
-        assert!(capture_check_output(&b"zz"[..], &[], 8, None)
+        assert!(capture_check_output(&b"zz"[..], &[], 8, None, None)
             .saw
             .is_empty());
     }
@@ -4338,8 +4466,17 @@ mod tests {
         // Started in REVERSE, so the results being in work order is the
         // pool's doing. The fixture must never borrow real host tokens.
         let reversed: Vec<usize> = (0..work.len()).rev().collect();
-        let got =
-            run_recipe_checks_concurrently(&work, &reversed, 4, 0, &script, "e", "s").unwrap();
+        let got = run_recipe_checks_concurrently(
+            Path::new("."),
+            &work,
+            &reversed,
+            4,
+            0,
+            &script,
+            "e",
+            "s",
+        )
+        .unwrap();
 
         assert_eq!(got.len(), work.len(), "one result per work item");
         for (i, (outcome, _took)) in got.iter().enumerate() {
@@ -4358,16 +4495,45 @@ mod tests {
         // And the verdict is width-INDEPENDENT: the same work at width 1 gives
         // the same answers in the same places.
         let in_order: Vec<usize> = (0..work.len()).collect();
-        let serial =
-            run_recipe_checks_concurrently(&work, &in_order, 1, 0, &script, "e", "s").unwrap();
+        let serial = run_recipe_checks_concurrently(
+            Path::new("."),
+            &work,
+            &in_order,
+            1,
+            0,
+            &script,
+            "e",
+            "s",
+        )
+        .unwrap();
         assert!(
-            run_recipe_checks_concurrently(&work, &in_order[1..], 1, 0, &script, "e", "s").is_err(),
+            run_recipe_checks_concurrently(
+                Path::new("."),
+                &work,
+                &in_order[1..],
+                1,
+                0,
+                &script,
+                "e",
+                "s"
+            )
+            .is_err(),
             "an order that leaves a check out must not run as a full list"
         );
         let mut doubled = in_order.clone();
         doubled[1] = 0;
         assert!(
-            run_recipe_checks_concurrently(&work, &doubled, 1, 0, &script, "e", "s").is_err(),
+            run_recipe_checks_concurrently(
+                Path::new("."),
+                &work,
+                &doubled,
+                1,
+                0,
+                &script,
+                "e",
+                "s"
+            )
+            .is_err(),
             "an order that starts one check twice must not run"
         );
         let verdicts = |r: &[(CheckOutcome, std::time::Duration)]| {

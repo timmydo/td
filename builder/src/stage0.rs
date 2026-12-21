@@ -1019,6 +1019,34 @@ fn ensure_builder_lineage(db: &Path, cb: &str, source_fp: &str) -> Result<(), St
     record_builder_lineage_in(&builder_lineage_dir()?, hash, cb, source_fp)
 }
 
+/// A forge guest's run (CHECKS.md, "Forge mode"): no check's tool placement
+/// answers from a memo or shared slot, which code the run executed could
+/// have written before the lookup.
+pub(crate) fn forge_mode() -> bool {
+    std::env::var_os(td_engine::exit::CHECK_FORGE_ENV).as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+const FORGE_MISS: &str = "forge mode answers from no placement memo";
+
+/// A check's stage0 memo lookup, which forge mode never makes.
+fn check_memo(
+    usage: Stage0Use,
+    hit: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    match usage {
+        Stage0Use::Check | Stage0Use::ColdBaseline if forge_mode() => Err(FORGE_MISS.into()),
+        _ => hit(),
+    }
+}
+
+/// A check's evaluator memo lookup (`share`), which forge mode never makes.
+fn eval_memo(share: bool, hit: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    if share && forge_mode() {
+        return Err(FORGE_MISS.into());
+    }
+    hit()
+}
+
 /// A valid memo: the recorded fingerprint matches AND the placement + db are
 /// present and intact. Returns the memoized canonical store path.
 #[derive(Clone, Copy)]
@@ -1256,7 +1284,7 @@ fn recipe_eval_inner(
 
     // Fast path: a valid memo needs no lock (warm loops skip the compile AND the
     // lock wait).
-    if let Ok(bin) = recipe_eval_memo_hit(&meta, &fp) {
+    if let Ok(bin) = eval_memo(share, || recipe_eval_memo_hit(&meta, &fp)) {
         ensure_recipe_eval_sentinel(base, &bin)?;
         *source = "local";
         return Ok(bin);
@@ -1276,7 +1304,7 @@ fn recipe_eval_inner(
         .lock()
         .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
     let fp = crate::tree_fingerprint(&recipe_eval_fp_roots(root)?)?;
-    let why = match recipe_eval_memo_hit(&meta, &fp) {
+    let why = match eval_memo(share, || recipe_eval_memo_hit(&meta, &fp)) {
         Ok(bin) => {
             ensure_recipe_eval_sentinel(base, &bin)?;
             *source = "waited";
@@ -1534,7 +1562,8 @@ pub(crate) fn stage0_place(root: &Path, base: &Path) -> Result<String, String> {
 
 /// Called by the warm builder only after entering the Guix-free namespace.
 pub(crate) fn cold_placement(root: &Path, base: &Path, resume: bool) -> Result<String, String> {
-    if shared::ColdBuild::prepare(root, resume, std::env::var_os("TD_CHECK_FULL").is_some())? {
+    let fresh = !shared::shared_tools_allowed();
+    if shared::ColdBuild::prepare(root, resume, fresh)? {
         stage0_inner(root, base, Stage0Use::ColdResume, &mut "")
     } else {
         stage0_place(root, base)
@@ -1587,7 +1616,7 @@ fn stage0_inner(
 
     // Fast path: a valid memo needs no lock (warm loops skip the compile AND
     // the lock wait).
-    if let Ok(cb) = stage0_memo_hit(&meta, &fp, &store, &db, usage) {
+    if let Ok(cb) = check_memo(usage, || stage0_memo_hit(&meta, &fp, &store, &db, usage)) {
         ensure_builder_lineage(&db, &cb, &fp)?;
         *source = "local";
         return Ok(cb);
@@ -1608,7 +1637,7 @@ fn stage0_inner(
     // Double-checked: a placer that waited for the lock may now find the
     // holder's fresh memo — reuse it rather than rebuild+re-place.
     let fp = builder_source_fingerprint(root)?;
-    let why = match stage0_memo_hit(&meta, &fp, &store, &db, usage) {
+    let why = match check_memo(usage, || stage0_memo_hit(&meta, &fp, &store, &db, usage)) {
         Ok(cb) => {
             ensure_builder_lineage(&db, &cb, &fp)?;
             *source = "waited";
@@ -1744,6 +1773,24 @@ fn stage0_inner(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn forge_mode_takes_no_check_tool_from_a_placement_memo() {
+        crate::forge_manifest::in_both_modes(
+            "stage0::tests::forge_mode_takes_no_check_tool_from_a_placement_memo",
+            |forge| {
+                let planted = || Ok("/td/store/planted".to_string());
+                for usage in [Stage0Use::Check, Stage0Use::ColdBaseline] {
+                    assert_eq!(check_memo(usage, planted).is_ok(), !forge);
+                }
+                for usage in [Stage0Use::Standalone, Stage0Use::ColdResume] {
+                    assert!(check_memo(usage, planted).is_ok());
+                }
+                assert_eq!(eval_memo(true, planted).is_ok(), !forge);
+                assert!(eval_memo(false, planted).is_ok());
+            },
+        );
+    }
 
     fn scratch(tag: &str) -> crate::test_temp::TempDir {
         crate::test_temp::TempDir::new(&format!("td-stage0-test-{tag}")).unwrap()

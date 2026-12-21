@@ -1163,7 +1163,8 @@ A second machine receives the verified full report when assigned
 a record check. It needs no access to the first worker's files.
 Use the private review page or retrieve the exact report by job.
 Treat the file as untrusted binary data, including the log. The
-report contains up to the last 256 KiB. The browser shows up to
+report contains up to the last 256 KiB and the run's per-check
+manifest, whose timings the page shows. The browser shows up to
 the last 96 KiB. The output hash covers every byte. A failed check
 can also mean the builder was missing a tool or cached input.
 

@@ -2,6 +2,10 @@
 use super::*;
 mod kvm;
 mod log;
+mod manifest;
+pub(in crate::repository::integrate) use manifest::{
+    entries as manifest_entries, totals as manifest_totals, Entry as ManifestEntry,
+};
 mod progress;
 pub(super) use kvm::limit as monitor_limit;
 pub(super) use kvm::size as guest_size;
@@ -375,6 +379,7 @@ fn execute(
     {
         return Err(invalid().into());
     }
+    manifest::log(report_fields.manifest);
     let evidence = reports::retain(admission, &config.reports, &report)?;
     Ok(bridge::Report {
         verdict: report_fields.verdict,

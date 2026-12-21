@@ -169,7 +169,14 @@ fn prove_td_shell_userland(
     // Held exclusively: checks share the ladder, and two `td shell`s must
     // not build into one cache. Emptied when the toolchain moves, since
     // every package's derivation moves with it.
-    let lw = runner.ladder_work_dir();
+    // In forge mode it lives in this run's scratch, so nothing an earlier
+    // step of the run wrote can answer for a package (CHECKS.md, "Forge
+    // mode").
+    let lw = if crate::check_runner::forge_mode() {
+        product.as_path()
+    } else {
+        runner.ladder_work_dir()
+    };
     let shell_cache = lw.join(SHELL_CACHE_DIR);
     let shell_cache_lock = lw.join(format!("{SHELL_CACHE_DIR}.lock"));
     // A peer's proof can hold it for a cold build; say so rather than sit

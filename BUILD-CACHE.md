@@ -137,7 +137,10 @@ rebuild; a miss rebuilds on an emptied `newstore`, never beside the build
 it replaces. The check holds it exclusively while it runs, saying so when
 it waits, and empties it when the toolchain the packages link changes, so
 it holds one toolchain's builds; two worktrees on different toolchains
-empty it in turn. `gc-store` leaves it and `clear-store` drops it.
+empty it in turn. `gc-store` leaves it and `clear-store` drops it. In
+forge mode (`CHECKS.md`, "Forge mode") the proof keeps the cache in the
+run's own scratch instead, so nothing an earlier step of the run wrote
+answers for a package.
 
 # Cargo registry archives
 

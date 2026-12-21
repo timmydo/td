@@ -1,9 +1,15 @@
-//! A retained ready report binds the exact claim and the trusted builder.
+//! A retained ready report binds the exact claim and the trusted builder,
+//! and from version 2 the per-check manifest the builder wrote for the run.
 use super::*;
 
-const MAGIC: &str = "td-forge ready 1\n";
+const MAGIC: &str = "td-forge ready 2\n";
+/// Reports retained before the manifest, still read for priors and pages.
+const MAGIC_V1: &str = "td-forge ready 1\n";
 pub(super) const LOG: usize = 256 * 1024;
-pub(super) const LIMIT: usize = LOG + 3072;
+/// The manifest section's bound (td-forge/WARM-CHECKS.md).
+pub(in crate::repository::integrate) const MANIFEST: usize = 64 * 1024;
+pub(super) const LIMIT: usize = LOG + 3072 + MANIFEST;
+const MANIFEST_MAGIC: &str = "td-ready-manifest 1\n";
 
 fn digest(s: &str) -> io::Result<[u8; 32]> {
     checks::digest(s).map_err(|_| invalid())
@@ -102,14 +108,21 @@ pub(in crate::repository::integrate) struct Record<'a> {
     pub bundle: [u8; 32],
     pub builder: [u8; 32],
     pub verdict: &'static str,
+    /// The run's per-check manifest; empty in a version 1 report and in a
+    /// failed run that wrote none.
+    pub manifest: &'a [u8],
 }
 
 impl<'a> Record<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, Failure> {
-        let mut lines = data
-            .strip_prefix(MAGIC.as_bytes())
-            .ok_or_else(invalid)?
-            .splitn(3, |b| *b == b'\n');
+        let (current, rest) = match data.strip_prefix(MAGIC.as_bytes()) {
+            Some(rest) => (true, rest),
+            None => (
+                false,
+                data.strip_prefix(MAGIC_V1.as_bytes()).ok_or_else(invalid)?,
+            ),
+        };
+        let mut lines = rest.splitn(3, |b| *b == b'\n');
         let mut next =
             || std::str::from_utf8(lines.next().ok_or_else(invalid)?).map_err(|_| invalid());
         let request = Request::parse(next()?)?;
@@ -125,12 +138,25 @@ impl<'a> Record<'a> {
         let output = digest(field()?)?;
         let length = number_field(field()?)?;
         let millis = number_field(field()?)?;
-        let log = lines.next().ok_or_else(invalid)?;
+        let (manifest_digest, manifest_length) = match current {
+            true => (Some(digest(field()?)?), number_field(field()?)?),
+            false => (None, 0),
+        };
+        let body = lines.next().ok_or_else(invalid)?;
+        let split = usize::try_from(manifest_length)
+            .ok()
+            .filter(|n| *n <= MANIFEST)
+            .ok_or_else(invalid)?;
+        let (manifest, log) = body.split_at_checked(split).ok_or_else(invalid)?;
         if fields.next().is_some()
             || log.len() as u64 != length.min(LOG as u64)
             || (length <= LOG as u64 && Sha256::digest(log) != output)
+            || manifest_digest.is_some_and(|d| Sha256::digest(manifest) != d)
         {
             return Err(invalid().into());
+        }
+        if current {
+            bound_to_run(manifest, verdict, &request, &builder)?;
         }
         Ok(Self {
             request,
@@ -141,6 +167,7 @@ impl<'a> Record<'a> {
             builder,
             bundle,
             verdict,
+            manifest,
         })
     }
 
@@ -158,6 +185,63 @@ impl<'a> Record<'a> {
     }
 }
 
+/// A manifest names the run that wrote it: the claim's tree and main, and
+/// the trusted builder the report names. A pass always carries one; a run
+/// that failed before writing it may not. Its entries are the builder's
+/// attestation and are not judged here.
+fn bound_to_run(
+    manifest: &[u8],
+    verdict: &str,
+    request: &Request<'_>,
+    builder: &[u8; 32],
+) -> Result<(), Failure> {
+    if manifest.is_empty() {
+        return match verdict {
+            "fail" => Ok(()),
+            _ => Err(invalid().into()),
+        };
+    }
+    // Text lines only: no carriage return or control byte reaches a page.
+    if !manifest
+        .iter()
+        .all(|b| matches!(b, b'\t' | b'\n' | b' '..=b'~'))
+    {
+        return Err(invalid().into());
+    }
+    let text = std::str::from_utf8(manifest).map_err(|_| invalid())?;
+    let mut lines = text
+        .strip_prefix(MANIFEST_MAGIC)
+        .ok_or_else(invalid)?
+        .split('\n');
+    let mut named = |name: &str| {
+        lines
+            .next()
+            .and_then(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.strip_prefix(' '))
+            .ok_or_else(invalid)
+    };
+    let mut hex = [0; 64];
+    let builder =
+        format_into(&mut hex, format_args!("{}", Id::Sha256(*builder))).map_err(|_| invalid())?;
+    if named("tree")? != request.tree
+        || named("against")? != request.against
+        || named("builder")? != builder
+    {
+        return Err(invalid().into());
+    }
+    digest(named("recorder")?)?;
+    let body = text.strip_suffix('\n').ok_or_else(invalid)?;
+    let (_, last) = body.rsplit_once('\n').ok_or_else(invalid)?;
+    let mut end = last.strip_prefix("end ").ok_or_else(invalid)?.split(' ');
+    for _ in 0..2 {
+        number_field(end.next().ok_or_else(invalid)?)?;
+    }
+    if end.next().is_some() {
+        return Err(invalid().into());
+    }
+    Ok(())
+}
+
 pub(super) fn encode(
     admission: &impl Reservations,
     request: &Request<'_>,
@@ -169,19 +253,21 @@ pub(super) fn encode(
     let header = format_into(
         &mut header,
         format_args!(
-            "{MAGIC}{}\n{} {} {} {} {} {}\n",
+            "{MAGIC}{}\n{} {} {} {} {} {} {} {}\n",
             request.line,
             run.verdict,
             Id::Sha256(builder),
             Id::Sha256(bundle),
             Id::Sha256(run.output),
             run.length,
-            run.millis
+            run.millis,
+            Id::Sha256(Sha256::digest(&run.manifest)),
+            run.manifest.len(),
         ),
     )
     .map_err(|_| invalid())?;
     let mut bytes = Vec::new();
-    for part in [header.as_bytes(), &run.log] {
+    for part in [header.as_bytes(), &run.manifest, &run.log] {
         td_alloc::extend_from_slice_in(admission, &mut bytes, part)
             .map_err(|_| refs::Error::Allocation)?;
     }
@@ -205,7 +291,7 @@ mod tests {
             .replace(" full ", " record ")
             .replace(" 0 -", &format!(" 1 {sha}"));
         let record = format!(
-            "{MAGIC}{claim}\npass {sha} {sha} {} 0 1\n",
+            "{MAGIC_V1}{claim}\npass {sha} {sha} {} 0 1\n",
             Id::Sha256(Sha256::digest(b""))
         );
         let covers = |full: &str, line: &str, builder: u8| {
@@ -227,5 +313,73 @@ mod tests {
             &current.replace(&format!("{tip} split"), &format!("{base} split")),
             0xaa
         ));
+    }
+
+    #[test]
+    fn a_report_carries_the_manifest_of_its_own_run() -> Result<(), &'static str> {
+        let sha = "a".repeat(64);
+        let tip = "b".repeat(40);
+        let base = "c".repeat(40);
+        let claim=format!("{sha} full {sha} refs/heads/work/example 1:{tip} {base} {tip} {base} {tip} {tip} split {sha} {sha} 1 0 -");
+        let request = Request::parse(&claim).map_err(|_| "claim")?;
+        let builder = [0xaa; 32];
+        let manifest = |tree: &str, against: &str, builder: &str| {
+            format!(
+                "{MANIFEST_MAGIC}tree {tree}\nagainst {against}\nbuilder {builder}\nrecorder {sha}\n\
+                 cargo\tcargo test\tpass\t-\t12\tcompile=7\tthis\nend 1 0\n"
+            )
+            .into_bytes()
+        };
+        let ours = manifest(&tip, &base, &"aa".repeat(32));
+        let encode_with = |verdict: &'static str, manifest: Vec<u8>| {
+            let run = sandbox::Run {
+                verdict,
+                output: Sha256::digest(b"log"),
+                length: 3,
+                millis: 5,
+                log: b"log".to_vec(),
+                manifest,
+            };
+            let admission = td_alloc::Alloc::UNLIMITED;
+            encode(&admission, &request, builder, [0xbb; 32], &run).map_err(|_| "encode")
+        };
+        let report = encode_with("pass", ours.clone())?;
+        let parsed = Record::parse(&report).map_err(|_| "parse")?;
+        assert_eq!(parsed.manifest, ours);
+        assert_eq!(parsed.log, b"log");
+        assert!(report.len() <= LIMIT);
+
+        // Another run's manifest: a different tree, main or builder.
+        for other in [
+            manifest(&base, &base, &"aa".repeat(32)),
+            manifest(&tip, &tip, &"aa".repeat(32)),
+            manifest(&tip, &base, &"cc".repeat(32)),
+        ] {
+            assert!(Record::parse(&encode_with("pass", other)?).is_err());
+        }
+        // A pass with no manifest; a failure may have none.
+        assert!(Record::parse(&encode_with("pass", Vec::new())?).is_err());
+        assert!(Record::parse(&encode_with("fail", Vec::new())?).is_ok());
+        // A manifest changed after the report bound its digest.
+        let mut tampered = report.clone();
+        let at = tampered
+            .windows(5)
+            .position(|w| w == b"\t12\tc")
+            .ok_or("entry")?;
+        *tampered.get_mut(at + 1).ok_or("entry")? = b'9';
+        assert!(Record::parse(&tampered).is_err());
+        // A carriage return, or an end line without its counts.
+        let with_cr = String::from_utf8_lossy(&ours).replace("cargo test", "cargo\rtest");
+        assert!(Record::parse(&encode_with("pass", with_cr.into_bytes())?).is_err());
+        let bare_end = String::from_utf8_lossy(&ours).replace("end 1 0", "end x");
+        assert!(Record::parse(&encode_with("pass", bare_end.into_bytes())?).is_err());
+        // Cut short, or over the bound.
+        let mut cut = ours.clone();
+        cut.truncate(cut.len().saturating_sub("end 1 0\n".len()));
+        assert!(Record::parse(&encode_with("pass", cut)?).is_err());
+        let mut big = ours;
+        big.resize(MANIFEST + 1, b'\n');
+        assert!(Record::parse(&encode_with("pass", big)?).is_err());
+        Ok(())
     }
 }

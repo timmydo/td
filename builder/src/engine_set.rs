@@ -59,6 +59,7 @@ pub const HOST_ONLY: &[&str] = &[
     "crypto_musl.rs",
     "crypto_policy.rs",
     "crypto_portable.rs",
+    "forge_manifest.rs",
     "gate_bodies.rs",
     "gate_defs/",
     "gate_timing.rs",

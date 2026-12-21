@@ -952,6 +952,8 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
         eprintln!("td-builder check: TD_CHECK_FULL is set — ignoring --resume");
         resume = false;
     }
+    // Nor in forge mode, which also keeps the cold-compile slot shut.
+    resume = crate::gates::journal_resume("td-builder check", resume);
     // The integration tier is no gate: it runs on the host, after the
     // gates, so it leaves the goals the sandbox is handed.
     let integration = goals.iter().any(|g| g == crate::integration::GOAL);
@@ -1003,25 +1005,37 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
     }
     let provision = start(Phase::Provision);
     guard_netns_probe()?;
+    let started = std::time::Instant::now();
     let (tb, stage0_canon) = provision_stage0(&root, plan.cold)?;
+    crate::forge_manifest::phase(&root, "stage0", started);
     let placed = if listing_only {
         String::new()
     } else {
-        crate::stage0::recipe_eval_for_check(&root, &eval_base).map_err(preparation_error)?
+        let started = std::time::Instant::now();
+        let placed =
+            crate::stage0::recipe_eval_for_check(&root, &eval_base).map_err(preparation_error)?;
+        crate::forge_manifest::phase(&root, "evaluator", started);
+        placed
     };
     drop(provision);
     let cold = if plan.cold {
         let _span = start(Phase::Preflight);
-        Some(crate::gate_bodies::prepare_cold_start(&root, resume)?)
+        let started = std::time::Instant::now();
+        let prepared = crate::gate_bodies::prepare_cold_start(&root, resume)?;
+        crate::forge_manifest::phase(&root, "stage0-cold-placement", started);
+        Some(prepared)
     } else {
         None
     };
     if plan.recipes {
         let _span = start(Phase::Preflight);
         println!(">> recipe-rs: test recipes for the static control-plane target");
+        let started = std::time::Instant::now();
         crate::stage0::test_recipe_eval(&root, &eval_base).map_err(preparation_error)?;
+        crate::forge_manifest::phase(&root, "recipe-rs", started);
     }
     let warm = start(Phase::Warm);
+    let warm_started = std::time::Instant::now();
     if plan.warm {
         warm_td_crate_closure(&root);
     }
@@ -1075,6 +1089,7 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
     }
 
     drop(warm);
+    crate::forge_manifest::phase(&root, "warm", warm_started);
     let host_jobs = crate::check_memory::hosted_gate_capacity();
     let jobs = jobs_flag.map_or(host_jobs, |requested| requested.min(host_jobs));
 
@@ -1117,10 +1132,12 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
     }
     crate::sandbox::die_with_parent(&mut cmd);
     let gates = start(Phase::Gates);
+    let gates_started = std::time::Instant::now();
     let st = cmd
         .status()
         .map_err(|e| fatal(&format!("could not start the loop sandbox: {e}")))?;
     drop(gates);
+    crate::forge_manifest::phase(&root, "gates", gates_started);
     drop(cold);
     let code = st.code().unwrap_or(1);
     let _ = std::io::stdout().flush();

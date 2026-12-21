@@ -61,7 +61,11 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, data: &[u8]) -> Resul
     ] {
         page.markup(format_args!("<dt>{title}</dt><dd><code>{id}</code></dd>"))?;
     }
-    page.text("</dl><h2>Check output</h2><p>Submitted code can print arbitrary text here.</p>")?;
+    page.text("</dl>")?;
+    if !record.manifest.is_empty() {
+        timings(page, record.manifest)?;
+    }
+    page.text("<h2>Check output</h2><p>Submitted code can print arbitrary text here.</p>")?;
     // Even an input of only carriage returns fits after escaping.
     let mut start = record.log.len().saturating_sub(96 * 1024);
     // Avoid turning a single split UTF-8 character into a binary log.
@@ -87,9 +91,119 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, data: &[u8]) -> Resul
     Ok(page.text("</pre>")?)
 }
 
+struct Secs(u64);
+
+impl std::fmt::Display for Secs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}&nbsp;s", self.0 / 1000, (self.0 % 1000) / 100)
+    }
+}
+
+const SLOWEST: usize = 15;
+/// The run names a dozen phases; more come from the code under check.
+const PHASES: usize = 32;
+
+/// Where the run's time went, from the builder's manifest: the totals per
+/// kind, each phase and the slowest checks.
+fn timings(page: &mut Page<'_, impl Reservations>, manifest: &[u8]) -> Result<(), Failure> {
+    let t = ready::manifest_totals(manifest);
+    page.text(
+        "<h2>Where the time went</h2><p>From the builder's manifest. Times of \
+         checks that ran side by side add up past the whole run.</p><dl>",
+    )?;
+    for (title, millis) in [
+        ("Whole ready", t.ready_ms),
+        ("Preflight steps", t.preflights_ms),
+        ("Cargo commands", t.cargo_ms),
+        ("Cargo compiling", t.cargo_compile_ms),
+        ("Gates", t.gates_ms),
+        ("Recipe checks", t.recipe_checks_ms),
+        ("Recipe builds", t.recipe_build_ms),
+    ] {
+        page.markup(format_args!("<dt>{title}</dt><dd>{}</dd>", Secs(millis)))?;
+    }
+    page.markup(format_args!(
+        "<dt>Checks</dt><dd>{} answered, {} kept, {} left to main</dd></dl>",
+        t.checks, t.reused, t.deferred
+    ))?;
+    let mut slowest: [Option<ready::ManifestEntry<'_>>; SLOWEST] = [None; SLOWEST];
+    page.text("<h3>Phases</h3><dl>")?;
+    let mut phases = 0;
+    for e in ready::manifest_entries(manifest) {
+        if e.kind == "phase" {
+            phases += 1;
+            if phases <= PHASES {
+                page.text("<dt>")?;
+                page.review_text(e.name.as_bytes(), false)?;
+                page.markup(format_args!("</dt><dd>{}</dd>", Secs(e.millis)))?;
+            }
+            continue;
+        }
+        if !matches!(e.kind, "cargo" | "gate" | "recipe-check") {
+            continue;
+        }
+        let mut carry = Some(e);
+        for slot in slowest.iter_mut() {
+            match (carry, *slot) {
+                (Some(c), Some(s)) if c.millis > s.millis => {
+                    *slot = Some(c);
+                    carry = Some(s);
+                }
+                (Some(c), None) => {
+                    *slot = Some(c);
+                    carry = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    page.text("</dl><h3>Slowest checks</h3><dl>")?;
+    for e in slowest.iter().flatten() {
+        page.text("<dt><code>")?;
+        page.review_text(e.name.as_bytes(), false)?;
+        page.text("</code></dt><dd>")?;
+        page.markup(format_args!("{} ", Secs(e.millis)))?;
+        page.review_text(e.kind.as_bytes(), false)?;
+        page.text(", ")?;
+        page.review_text(e.answer.as_bytes(), false)?;
+        if e.detail != "-" {
+            page.text(", ")?;
+            page.review_text(e.detail.as_bytes(), false)?;
+        }
+        page.text("</dd>")?;
+    }
+    Ok(page.text("</dl>")?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timings_come_from_the_manifest_escaped() {
+        let manifest = b"td-ready-manifest 1\ntree a\nagainst b\nbuilder c\nrecorder d\n\
+phase\tready\t-\t-\t90000\t-\tthis\n\
+cargo\tcargo test <b>\tpass\tcargo-binary\t40000\tcompile=30000\tthis\n\
+gate\tstore-gc\tpass\tk\t5000\t-\tthis\n\
+end 3 0\n";
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        let mut page = Page {
+            admission: &alloc,
+            body: Vec::new(),
+        };
+        assert!(timings(&mut page, manifest).is_ok());
+        let html = String::from_utf8_lossy(&page.body);
+        for part in [
+            "Whole ready</dt><dd>90.0&nbsp;s",
+            "Cargo compiling</dt><dd>30.0&nbsp;s",
+            "cargo test &lt;b&gt;",
+            "2 answered",
+        ] {
+            assert!(html.contains(part), "{part}: {html}");
+        }
+        let (slowest, next) = (html.find("cargo test"), html.find("store-gc"));
+        assert!(slowest.is_some() && next.is_some() && slowest < next);
+    }
 
     #[test]
     fn bounded_untrusted_output() {

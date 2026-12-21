@@ -1426,27 +1426,44 @@ A record check skips these mounts and copies. No scheduler decision depends on t
 Only the inner helper uses Git. Initialize a clean checkout with
 the pinned base, verify and unbundle even an already known tip,
 require descent from the base and verify HEAD and its tree. Run the
-trusted builder's `ready --base AGAINST`, adding `--record-only`
-only for a record job with a verified prior full pass. An exit of
-one means ready did not pass. This includes internal check host
-and provisioning errors which ready also maps to one. Inspect
-the log before attributing a failure to the submission. Refuse
-runner setup failures and abnormal ready exits without a verdict.
-No host fallback is allowed. Discard the workspace before reporting.
+trusted builder's `ready --forge --base AGAINST` with
+`TD_CHECK_FORGE=1`, adding `--record-only` only for a record job with
+a verified prior full pass. Forge mode answers no check from a
+journal, memo or tool slot the run could have written
+([CHECKS.md, "Forge mode"](../CHECKS.md#forge-mode)). The outer
+process passes a pipe as `host-sandbox`'s standard input, the one
+descriptor it passes on; the helper gives it to ready alone, with
+Git and `cp` reading `/dev/null`. Ready writes the run's per-check
+manifest there, at most 64 KiB, which the outer process reads beside
+the log and refuses past that bound. An exit of one means ready did
+not pass. This includes internal check host and provisioning errors
+which ready also maps to one. A passing run whose manifest ready could
+not write is an abnormal exit; a failing one still exits one. Inspect
+the log before attributing a failure to the submission. Refuse runner
+setup failures and abnormal ready exits without a verdict. No host
+fallback is allowed. Discard the workspace before reporting.
 
 Retain each report by its SHA-256 as an immutable file. It begins
-with `td-forge ready 1` and LF, the exact claim line and LF, then
-`VERDICT BUILDER_SHA256 BUNDLE_SHA256 OUTPUT_SHA256 BYTES MILLIS`
-and LF followed by the last 256 KiB or less of combined output.
-Hash and count the entire output stream. Elapsed time covers sandbox
-startup through exit. Treat the log as untrusted bytes. Only the
-trusted outer process creates the response. Prior evidence must
-match the full digest, passing stage, attempt, suite, builder binary,
-branch, revision, tip, source base and selection. On the same ticket
-also require the original main, result and tree. Across tickets the
-forge supplies the original pass only for a clean replay under the
-same check context. A standalone deployment shares the trusted
-report directory between workers. Keep it private and back it up.
+with `td-forge ready 2` and LF, the exact claim line and LF, then
+`VERDICT BUILDER_SHA256 BUNDLE_SHA256 OUTPUT_SHA256 BYTES MILLIS
+MANIFEST_SHA256 MANIFEST_BYTES` and LF, the manifest, and the last
+256 KiB or less of combined output. A passing report carries a
+manifest whose header names the claim's tree and AGAINST and the
+report's builder; a failed run may carry none. Its entries are the
+builder's attestation from inside the job and rest on the provenance
+rule like the verdict. Reports that begin `td-forge ready 1` carry no
+manifest fields and stay readable. Hash and count the entire output
+stream. Elapsed time covers sandbox startup through exit. Treat the
+log as untrusted bytes. Only the trusted outer process creates the
+response. Prior evidence must match the full digest, passing stage,
+attempt, suite, builder binary, branch, revision, tip, source base and
+selection. On the same ticket also require the original main, result
+and tree. Across tickets the forge supplies the original pass only for
+a clean replay under the same check context. A standalone deployment
+shares the trusted report directory between workers. Keep it private
+and back it up. The worker logs one `td-forge: timings` line per job
+from the manifest, and the report page shows where the run's time
+went.
 
 ### Disposable td guests
 
@@ -1809,8 +1826,10 @@ the retained report. Send only that prerequisite to the assigned
 worker. Verify its digest and contents independently on the worker.
 In response send optional [live log frames](#live-check-logs), then
 a u32 length, the new report and EOF. Bound each
-report to 256 KiB plus 3072 bytes. Verify the exact claim, bundle
-hash, output framing, builder continuity and digest of an uncut log.
+report to 256 KiB plus 3072 bytes plus the 64 KiB manifest. Upgrade the
+server before the workers: it accepts both report versions. Verify the
+exact claim, bundle hash, output framing, builder continuity, digest of
+an uncut log, and the manifest's digest and the run its header names.
 The authenticated worker attests execution and the complete log hash.
 
 Publish the immutable report in the private object directory first.

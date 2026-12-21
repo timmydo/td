@@ -197,7 +197,13 @@ pub fn cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String>
     // line that explains a surprising rerun, and the history keeps it.
     let why = match &last {
         Some(last) => explain_last_pass(last, &components),
-        None => format!("{CHECK_FULL_ENV} is set"),
+        None => {
+            let (what, state) = match forge_mode() {
+                true => ("forge mode", "answers from no memo"),
+                false => (CHECK_FULL_ENV, "is set"),
+            };
+            format!("{what} {state}")
+        }
     };
     println!(
         "   [memo] {stem}#{index} runs (key {}): {why}",
@@ -227,6 +233,13 @@ pub fn cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String>
     // Where this run's time went: the line that answers "why is this
     // check slow", beside the history that keeps it.
     println!("   [time] {stem}#{index}: {}", phases.describe());
+    if forge_mode() {
+        println!(
+            "{} memo={key} {}",
+            td_engine::exit::CHECK_FORGE_SENTINEL,
+            phases.record()
+        );
+    }
     if let Err(e) = result {
         let outcome = if e.starts_with(HOST_GAP) {
             "host-gap"
@@ -321,7 +334,15 @@ fn say_memoized(stem: &str, index: usize, key: &str) {
 pub(crate) const CHECK_FULL_ENV: &str = "TD_CHECK_FULL";
 
 fn check_memo_bypassed() -> bool {
-    env::var_os(CHECK_FULL_ENV).is_some()
+    env::var_os(CHECK_FULL_ENV).is_some() || forge_mode()
+}
+
+/// A forge guest's run (`CHECKS.md`, "Forge mode"): no check answers from
+/// the verdict memo, a deferral or the build-run memo, all of which code the
+/// run executed could have written; a check that runs prints its memo key
+/// and phase times on a `[td-check-forge]` line for the run's manifest.
+pub(crate) fn forge_mode() -> bool {
+    env::var_os(td_engine::exit::CHECK_FORGE_ENV).as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 /// `TD_CHECK_DEFER_ENGINE` (td_engine::exit), set to anything, is a branch
@@ -4372,8 +4393,12 @@ impl<'a> RecipeCheckRunner<'a> {
     ) -> Result<Vec<PathBuf>, String> {
         self.ensure_build_allowed(target)?;
         let fingerprint = self.evaluator_fingerprint(target)?;
-        if let Some(staged) = self.reuse_build_run(target, &fingerprint, outputs)? {
-            return Ok(staged);
+        // Forge mode climbs the ladder instead: the memo is writable by what
+        // the run executed.
+        if !forge_mode() {
+            if let Some(staged) = self.reuse_build_run(target, &fingerprint, outputs)? {
+                return Ok(staged);
+            }
         }
         {
             let _t = timed_phase("harness prepare/seed-inputs");
@@ -6915,6 +6940,40 @@ pub(crate) use tests::shared_test_runner;
 mod tests {
     use super::*;
     static TEST_ADMISSION: allocation::Alloc = allocation::Alloc::UNLIMITED;
+
+    /// Forge mode answers no check from the verdict memo, a deferral or the
+    /// build-run memo: run in a child each way, since the mode is read from
+    /// the environment.
+    #[test]
+    fn forge_mode_answers_from_no_memo() {
+        const CHILD: &str = "TD_TEST_FORGE_MODE";
+        if let Some(mode) = env::var_os(CHILD) {
+            let forge = mode == "1";
+            assert_eq!(forge_mode(), forge);
+            assert_eq!(check_memo_bypassed(), forge);
+            return;
+        }
+        for forge in ["0", "1"] {
+            let mut cmd = std::process::Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "check_runner::tests::forge_mode_answers_from_no_memo",
+                "--nocapture",
+            ])
+            .env(CHILD, forge)
+            .env_remove(CHECK_FULL_ENV)
+            .env_remove(td_engine::exit::CHECK_FORGE_ENV);
+            if forge == "1" {
+                cmd.env(td_engine::exit::CHECK_FORGE_ENV, "1");
+            }
+            let output = cmd.output().unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("1 passed"),
+                "{output:?}"
+            );
+        }
+    }
 
     #[test]
     fn native_usage_errors_spend_the_command_allowance() {

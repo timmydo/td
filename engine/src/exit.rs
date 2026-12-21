@@ -63,6 +63,15 @@ pub const CHECK_DEFERRED_SENTINEL: &str = "[td-check-memo:deferred]";
 /// it, the evaluator's check runner reads it.
 pub const CHECK_DEFER_ENV: &str = "TD_CHECK_DEFER_ENGINE";
 
+/// Set to `1` in a forge guest's run: no check answers from a writable
+/// journal, memo, tool slot or cold-compile slot (CHECKS.md, "Forge mode").
+pub const CHECK_FORGE_ENV: &str = "TD_CHECK_FORGE";
+
+/// The stdout line a `check-run` that ran prints in forge mode, after this
+/// token: `memo=KEY` and its phase times, which the gate copies into the
+/// run's manifest.
+pub const CHECK_FORGE_SENTINEL: &str = "[td-check-forge]";
+
 /// Did a child actually report a host gap? BOTH halves are required. The code
 /// alone is not proof — a tolerating caller re-emits the sentinel for whatever
 /// it believes, so accepting a bare 69 lets any other failure mint a skip and

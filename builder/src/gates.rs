@@ -1899,6 +1899,23 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
                 if cfg.remove_logs {
                     let _ = std::fs::remove_file(&log_path);
                 }
+                crate::forge_manifest::record(
+                    &cfg.root,
+                    &crate::forge_manifest::Entry {
+                        kind: crate::forge_manifest::Kind::Gate,
+                        name: &g.name,
+                        answer: match (outcome, partial) {
+                            (Outcome::Passed, false) => crate::forge_manifest::Answer::Pass,
+                            (Outcome::Passed, true) => crate::forge_manifest::Answer::Skipped,
+                            (Outcome::Failed, _) => crate::forge_manifest::Answer::Fail,
+                        },
+                        key: crate::forge_manifest::field_or_dash(
+                            tree_key.as_deref().filter(|_| reusable_gate(&g.name)),
+                        ),
+                        millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        detail: "-",
+                    },
+                );
                 if outcome == Outcome::Passed && !partial && reusable_gate(&g.name) {
                     if let Some(key) = tree_key {
                         gate_journal(&cfg.root).record(key, &g.name);
@@ -2011,6 +2028,17 @@ fn run_timing_report(root: &Path, heavy_gates: &[String]) {
 /// the report goal and the green-run epilogue cannot drift.
 fn long_gate_names(set: &GateSet) -> Vec<String> {
     set.names(Pool::Heavy)
+}
+
+/// Whether `--resume` may answer gates from the journal: never in forge
+/// mode, where code the run executed could have written the passes
+/// (`CHECKS.md`, "Forge mode").
+pub(crate) fn journal_resume(who: &str, resume: bool) -> bool {
+    if resume && crate::forge_manifest::active() {
+        eprintln!("{who}: forge mode answers from no gate journal — ignoring --resume");
+        return false;
+    }
+    resume
 }
 
 pub fn cli(args: &[String]) -> ExitCode {
@@ -2186,6 +2214,7 @@ pub fn cli(args: &[String]) -> ExitCode {
         );
         resume = false;
     }
+    resume = journal_resume("gate-run", resume);
     let gate_tree_mem_mib = gate_budget_mib;
     // TD_CHECK_GATE_TIMEOUT: the per-gate wall-clock floor (timeout(1) suffixes
     // s/m/h/d accepted; 0 disables). Four hours is far above every gate this
@@ -2272,6 +2301,17 @@ pub fn cli(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forge_mode_answers_no_gate_from_the_journal() {
+        crate::forge_manifest::in_both_modes(
+            "gates::tests::forge_mode_answers_no_gate_from_the_journal",
+            |forge| {
+                assert_eq!(super::journal_resume("test", true), !forge);
+                assert!(!super::journal_resume("test", false));
+            },
+        );
+    }
+
     #[test]
     fn host_preparation_follows_gate_selection_and_disables() {
         let set = load().unwrap();

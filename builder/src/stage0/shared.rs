@@ -290,9 +290,16 @@ impl<'a> ColdBuild<'a> {
     }
 }
 
+/// Whether a check may restore a tool from the host-wide slots: not under
+/// TD_CHECK_FULL, and never in forge mode, where code the run executed
+/// could have written the slot (`CHECKS.md`, "Forge mode").
+pub(super) fn shared_tools_allowed() -> bool {
+    std::env::var_os("TD_CHECK_FULL").is_none() && !super::forge_mode()
+}
+
 impl Slot {
     pub(super) fn for_check(root: &Path, env: &ProvisionEnv, tool: Tool) -> Option<Self> {
-        if std::env::var_os("TD_CHECK_FULL").is_some() || super::refuse_runtime_host(env).is_err() {
+        if !shared_tools_allowed() || super::refuse_runtime_host(env).is_err() {
             return None;
         }
         let home = PathBuf::from(std::env::var_os("HOME")?);
@@ -651,6 +658,14 @@ mod tests {
         fs::write(&binary, &bytes).unwrap();
         slot.publish(&d, &env, &binary).unwrap();
         assert_eq!(fs::read(slot.restore(&d).unwrap()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn forge_mode_restores_no_shared_check_tool() {
+        crate::forge_manifest::in_both_modes(
+            "stage0::shared::tests::forge_mode_restores_no_shared_check_tool",
+            |forge| assert_eq!(shared_tools_allowed(), !forge),
+        );
     }
 
     #[test]

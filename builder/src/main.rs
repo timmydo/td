@@ -49,6 +49,7 @@ mod native_tests;
 #[cfg(test)]
 mod engine_set;
 mod erofs;
+mod forge_manifest;
 mod gate_bodies;
 mod gate_inputs;
 mod gate_timing;

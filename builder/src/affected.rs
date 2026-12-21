@@ -2284,7 +2284,7 @@ fn format_output(
                 ));
             }
             if runs_recipe_checks(&sel.targets) {
-                if defers_engine(changed) {
+                if defers_engine(changed) && !crate::forge_manifest::active() {
                     o.push_str(&format!(
                         "  recipe-checks defers to main each check whose key differs from a \
                          pass here only in the builder engine or evaluator ({} on the \
@@ -2292,10 +2292,17 @@ fn format_output(
                         td_engine::exit::CHECK_DEFER_ENV
                     ));
                 } else {
-                    o.push_str(
-                        "  recipe-checks defers nothing: the change touches seed/, whose tables \
-                         a check's key holds only in its builder-engine component\n",
-                    );
+                    o.push_str(match crate::forge_manifest::active() {
+                        true => {
+                            "  recipe-checks defers nothing: forge mode weighs deferral \
+                                 against main's passes alone, and imports none yet\n"
+                        }
+                        false => {
+                            "  recipe-checks defers nothing: the change touches seed/, \
+                                  whose tables a check's key holds only in its builder-engine \
+                                  component\n"
+                        }
+                    });
                 }
             }
         }
@@ -4120,9 +4127,10 @@ fn self_check_command(root: &Path, selection: &Selection, changed: &[String]) ->
         cmd.env(crate::check_loop::CHECK_SCOPE_ENV, scope.join(" "));
     }
     // A branch run: an engine-only recipe check is left to main-integration,
-    // unless the branch itself changed what that component hides.
+    // unless the branch itself changed what that component hides. Forge mode
+    // weighs deferral against main's passes alone, and imports none yet.
     cmd.env_remove(td_engine::exit::CHECK_DEFER_ENV);
-    if defers_engine(changed) {
+    if defers_engine(changed) && !crate::forge_manifest::active() {
         cmd.env(td_engine::exit::CHECK_DEFER_ENV, "1");
     }
     Some(cmd)
@@ -4180,6 +4188,7 @@ fn cargo_group_key(cmd: &str) -> Option<String> {
 /// pass is recorded only on unchanged content, and TD_CHECK_FULL runs every
 /// one. `beside` is the build jobs the check targets running beside the
 /// preflights take, which the hosted lanes leave on the CPUs.
+/// Forge mode, like TD_CHECK_FULL, answers no command from the journal.
 fn run_cargo_groups(
     admission: &allocation::Alloc,
     root: &Path,
@@ -4190,7 +4199,7 @@ fn run_cargo_groups(
         admission,
         root,
         cmds,
-        std::env::var_os("TD_CHECK_FULL").is_none(),
+        preflight_reuse(),
         preflight_verdicts_dir().as_deref(),
         crate::check_timing::id(),
         crate::check_memory::request_job_budget().map(|base| CargoHost {
@@ -4211,6 +4220,19 @@ fn preflight_verdicts_dir() -> Option<PathBuf> {
         .filter(|home| !home.is_empty())
         .map(|home| Path::new(&home).join(".td/preflight-verdicts-v1"))
 }
+
+/// Whether a command may answer from the host journal: not under
+/// TD_CHECK_FULL, and never in forge mode, where code the run executes
+/// could have written the pass (`CHECKS.md`, "Forge mode").
+fn preflight_reuse() -> bool {
+    std::env::var_os("TD_CHECK_FULL").is_none() && !crate::forge_manifest::active()
+}
+
+// `ready --forge`'s steps: ready.rs reaches the builder only through this
+// module (`HOST_ONLY_ENGINE_SOURCES`).
+pub(crate) use crate::forge_manifest::{
+    against as forge_against, refuse_flag as forge_refuse_flag, run as forge_run,
+};
 
 /// Bytes a host-wide journal file is trimmed to once it holds twice this:
 /// some twenty thousand verdicts, a hundred-odd full runs, so an old
@@ -4362,6 +4384,33 @@ fn db_preflight(cmd: &str) -> bool {
     cmd.starts_with("cargo test ") && cmd_manifest_crate(cmd) == Some("td-db-server")
 }
 
+/// One Cargo command's answer for the forge manifest, with what part of
+/// its time Cargo spent compiling.
+fn record_cargo(
+    root: &Path,
+    line: &str,
+    answer: crate::forge_manifest::Answer,
+    key: &str,
+    elapsed: std::time::Duration,
+    compile: Option<u64>,
+) {
+    let mut buf = [0; 32];
+    let detail = compile
+        .and_then(|ms| allocation::format_into(&mut buf, format_args!("compile={ms}")).ok())
+        .unwrap_or("-");
+    crate::forge_manifest::record(
+        root,
+        &crate::forge_manifest::Entry {
+            kind: crate::forge_manifest::Kind::Cargo,
+            name: line,
+            answer,
+            key,
+            millis: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            detail,
+        },
+    );
+}
+
 // The scheduling estimate covers execution alone, even on a contended lane.
 fn time_preflight<T>(
     cmd: &str,
@@ -4488,6 +4537,27 @@ fn run_cargo_groups_on(
         true => engine_key.as_deref(),
         false => key.as_deref(),
     };
+    // The manifest names each command's key by these two entries.
+    let key_name = |line: &str| match (engine_keyed(line), &engine_key, &key) {
+        (true, Some(_), _) => "cargo-engine",
+        (false, _, Some(_)) => "cargo-binary",
+        _ => "-",
+    };
+    for (name, value) in [("cargo-binary", &key), ("cargo-engine", &engine_key)] {
+        if let Some(value) = value {
+            crate::forge_manifest::record(
+                root,
+                &crate::forge_manifest::Entry {
+                    kind: crate::forge_manifest::Kind::Key,
+                    name,
+                    answer: crate::forge_manifest::Answer::None,
+                    key: value,
+                    millis: 0,
+                    detail: "-",
+                },
+            );
+        }
+    }
     // Each measured tree's paths, kept for the selection that weighs it.
     let deltas = std::cell::RefCell::new(std::collections::HashMap::new());
     let mut misses = crate::check_timing::Misses::default();
@@ -4722,6 +4792,14 @@ fn run_cargo_groups_on(
                                  which differs here in nothing it reads) ================"
                                 );
                                 reused.fetch_add(1, Ordering::Relaxed);
+                                record_cargo(
+                                    root,
+                                    &line,
+                                    crate::forge_manifest::Answer::Reused,
+                                    key_name(&line),
+                                    std::time::Duration::ZERO,
+                                    None,
+                                );
                                 continue;
                             }
                         }
@@ -4757,6 +4835,17 @@ fn run_cargo_groups_on(
                             },
                         );
                         let got = crate::host_bin::preflight_status(cmd, status, &output);
+                        record_cargo(
+                            root,
+                            &line,
+                            match got {
+                                0 => crate::forge_manifest::Answer::Pass,
+                                _ => crate::forge_manifest::Answer::Fail,
+                            },
+                            key_name(&line),
+                            elapsed,
+                            crate::forge_manifest::cargo_compile_millis(&output),
+                        );
                         if let (Some(journal), Some(run)) = (timings, run_id) {
                             Attempt {
                                 lane,
@@ -5314,8 +5403,8 @@ impl Vouchers {
 /// `the_preflight_recorder_digest_is_pinned` holds to its sources. The
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
-const PREFLIGHT_RECORDER_DIGEST: &str =
-    "0b4a7d4b48730a300bcdface52f12c67530ebe80ea77f3937b3e62032597824a";
+pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
+    "a60a78cfb89929b9009bb63fb6ec2d0f4c6b41b8665a2d075e84094c7fa15f3a";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -8669,11 +8758,21 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
             let why = match ready {
                 Ok((output, lent)) => {
                     let span = start(Phase::Targets);
+                    let started = std::time::Instant::now();
                     let beside = overlap::beside(&mut cmd, output, || {
                         let failed = run_preflights(admission, root, &sel, &changed, lent.jobs);
                         drop(lent);
                         failed
                     });
+                    if beside.is_ok() {
+                        record_span(
+                            root,
+                            crate::forge_manifest::Kind::Phase,
+                            "targets-beside-preflights",
+                            crate::forge_manifest::Answer::None,
+                            started,
+                        );
+                    }
                     match beside {
                         Ok((Some((pre, failed)), code)) => {
                             drop(span);
@@ -8707,7 +8806,15 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
     // targets.
     if !sel.targets.is_empty() {
         let _span = start(Phase::Targets);
+        let started = std::time::Instant::now();
         let code = run_self_check(root, &sel, &changed);
+        record_span(
+            root,
+            crate::forge_manifest::Kind::Phase,
+            "targets",
+            crate::forge_manifest::Answer::None,
+            started,
+        );
         return RunOutcome::Complete(targets_outcome(&sel, code));
     }
 
@@ -8725,12 +8832,44 @@ fn run_preflights<'a>(
     use crate::check_timing::{start, Phase};
     for pre in sel.preflight_steps() {
         let _span = start(Phase::Preflight);
+        let started = std::time::Instant::now();
         let code = run_preflight(admission, root, pre, changed, beside);
+        record_span(
+            root,
+            crate::forge_manifest::Kind::Preflight,
+            pre,
+            match code {
+                0 => crate::forge_manifest::Answer::Pass,
+                _ => crate::forge_manifest::Answer::Fail,
+            },
+            started,
+        );
         if code != 0 {
             return Some((pre, code));
         }
     }
     None
+}
+
+/// A preflight step's or phase's wall time for the forge manifest.
+fn record_span(
+    root: &Path,
+    kind: crate::forge_manifest::Kind,
+    name: &str,
+    answer: crate::forge_manifest::Answer,
+    started: std::time::Instant,
+) {
+    crate::forge_manifest::record(
+        root,
+        &crate::forge_manifest::Entry {
+            kind,
+            name,
+            answer,
+            key: "-",
+            millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            detail: "-",
+        },
+    );
 }
 
 /// The targets' exit code as the run's.
@@ -8760,6 +8899,14 @@ fn targets_outcome(sel: &Selection, code: i32) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forge_mode_takes_no_preflight_pass_from_the_journal() {
+        crate::forge_manifest::in_both_modes(
+            "affected::tests::forge_mode_takes_no_preflight_pass_from_the_journal",
+            |forge| assert_eq!(super::preflight_reuse(), !forge),
+        );
+    }
+
     /// Whether a cargo-test command covers more than one crate: the workspace
     /// suites, and the format check, which covers every Rust tree.
     fn is_workspace_cmd(command: &str) -> bool {
@@ -15101,6 +15248,7 @@ mod tests {
         "fn cleared_engine_keyed",
         "fn each_crate_dir_named",
         "fn crate_reader_scope_inputs",
+        "fn record_cargo",
     ];
 
     /// An engine-keyed pass is shared by every builder with the same
@@ -15135,6 +15283,7 @@ mod tests {
         for file in [
             "builder/src/verdict_journal.rs",
             "builder/src/affected/source_reads.rs",
+            "builder/src/forge_manifest.rs",
         ] {
             h.update(&std::fs::read(root.join(file)).unwrap());
         }

@@ -218,7 +218,9 @@ copy must match its SHA-256 and pass the static
 ELF check. Stage0 also needs existing lineage for the copied tree before
 it may execute. Each checkout retains its own store, database, binaries
 and memos. A cache miss falls back to the normal build. Standalone
-placement commands and `TD_CHECK_FULL` do not consult the shared slots.
+placement commands, `TD_CHECK_FULL` and forge mode do not consult the
+shared slots, and forge mode does not consult the placement memos either
+("Forge mode").
 For `stage0-cold-start` both stage0 builds must come from this checkout.
 The warm baseline ignores shared slots and rebuilds any worktree memo
 whose origin is shared or unknown. This keeps toolchain and path
@@ -235,10 +237,10 @@ directories must be user-owned without group or world write access.
 Only a cold build identical to that builder can populate the slot.
 A hit needs matching bytes, a static ELF and prior
 builder lineage. Every run places into an empty store and database and
-runs the sandbox checks. Plain checks and `TD_CHECK_FULL=1` compile the
-cold leg from scratch, dropping the old binary before the attempt.
-Use the latter after host changes such as a sysroot update that may
-leave the compiler executables unchanged.
+runs the sandbox checks. Plain checks, forge mode and `TD_CHECK_FULL=1`
+compile the cold leg from scratch, dropping the old binary before the
+attempt. Use `TD_CHECK_FULL=1` after host changes such as a sysroot
+update that may leave the compiler executables unchanged.
 
 # Reusing passes
 
@@ -254,7 +256,7 @@ reads history or a message, so a run stopped to amend a commit message
 and started again runs only the gates it had not passed. A gate that
 runs first drops its pass under every key, so a rerun that fails or is
 stopped leaves nothing to resume, and a pass with unprovisioned checks
-inside it is not journaled.
+inside it is not journaled. Forge mode ignores `--resume` ("Forge mode").
 
 ## Preflight Cargo profiles
 
@@ -294,7 +296,8 @@ the run began. A command whose newest verdict on this tree is `fail`
 runs, and no pass on any tree answers for it. Trimming ages verdicts out
 oldest first, a `fail` with the rest. Otherwise it is not run again when it
 passed on this host on this tree, or on a comparable tree whose
-changed paths leave it out of the Cargo selection.
+changed paths leave it out of the Cargo selection. Forge mode reads no
+verdict from the journal ("Forge mode").
 
 For journal comparisons a `DESIGN.md` directly inside a roster crate
 counts as a whole-crate change, even when branch selection ignores it.
@@ -520,7 +523,8 @@ integration oracles, whose key holds them as `host-evaluator`, and no
 recipe check; a shared embed that would compile one in fails the build.
 The repo's cargo config is in that key; the host toolchain that compiles
 either binary is not. The gate says how many checks it answered that way
-and counts them apart from the ones it ran.
+and counts them apart from the ones it ran. In forge mode it answers no
+check from the memo ("Forge mode").
 
 A check that runs says why in its log, as `[memo] CHECK runs (key K):
 ...`: the key's components that changed since the pass it recorded last
@@ -615,6 +619,88 @@ recorded pass, or marks the preflight failed on this content, before it
 runs, so a failure leaves nothing to answer from.
 `td-recipe-eval clear-store` drops the memos with the rest of the ladder work
 dir.
+
+## Forge mode
+
+A forge guest runs `td-builder ready --forge` with `TD_CHECK_FORGE=1`
+(`td-forge/DESIGN.md`, "Optional ready runner"). The flag alone is
+refused: every process the run starts reads the mode from the
+environment. In forge mode nothing the run itself could have written
+answers for a check, because code under check runs as the same user
+before the lookup that would read it:
+
+- no preflight answers from the preflight verdict journal, and no
+  engine-only change defers recipe checks to main;
+- `--resume` is ignored, so no gate answers from the gate verdict
+  journal and the cold leg takes nothing from the cold-compile slot;
+- no recipe check answers from its verdict memo, a deferral or the
+  build-run memo, and the shell proof cache lives in the run's scratch;
+- the stage0 and evaluator placements a check uses take nothing from
+  the checkout's placement memos or the shared tool slots.
+
+Passes are still recorded where the run needs them; they are only never
+read. The preflights' Cargo commands run without `TD_CHECK_FORGE`: the
+tests they run exercise these lookups. The preflights run as shell lines
+keep it, so a td-builder or evaluator one starts stays in the mode. The
+sandbox gates and recipe checks run in the builder and evaluator stage0
+compiled from the checkout, so there the mode is the candidate's own
+code to honour, and the provenance rule is what covers it. No read-only
+set of passes exists yet, so every selected check runs
+(`td-forge/WARM-CHECKS.md`, "Verdicts in the guest").
+
+The run writes a manifest of how each check was answered and where its
+time went. Each process the run starts appends lines to
+`.td-build-cache/forge-manifest-entries`, which only the client creates,
+empty, as it starts; the client then assembles the manifest and writes
+it to the pipe on its standard input, the one descriptor `host-sandbox`
+passes on. The check host starts with standard input on `/dev/null`, so
+no check inherits the pipe. A pass whose manifest cannot be written is
+no verdict: `ready` exits 2. A failure stands without one. The manifest
+is ASCII text of at most 64 KiB:
+
+```text
+td-ready-manifest 1
+tree TREE
+against AGAINST
+builder BUILDER_SHA256
+recorder PREFLIGHT_RECORDER_DIGEST
+KIND<TAB>NAME<TAB>ANSWER<TAB>KEY<TAB>MILLIS<TAB>DETAIL<TAB>this
+...
+end KEPT OMITTED
+```
+
+TREE is HEAD's tree, AGAINST the commit `--base` named as the run
+started, BUILDER the SHA-256 of the running td-builder, and the recorder
+digest the `PREFLIGHT_RECORDER` pin; together they are the run every
+entry's `this` origin names. The running td-builder records the `cargo`
+and `preflight` entries. The checkout's stage0 builder judges and
+records the `gate` and `recipe-check` ones, so the header's BUILDER and
+recorder digest do not describe the code behind those. KIND is `cargo`,
+`preflight`, `gate`, `recipe-check`, `phase` or `key`; ANSWER is `pass`,
+`fail`, `reused`, `deferred`, `skipped` or `-`; a field that has no
+value is `-`. A `cargo` entry's KEY names the `key` entry holding its
+journal key, and its DETAIL is `compile=MILLIS`, the time Cargo's
+`Finished` line reports, which includes waiting for another command's
+build lock. A native-compositor command streams its output and reports
+none. A `recipe-check` entry's KEY is its memo key and its DETAIL its
+`setup`, `key`, `lock`, `build` and `test` seconds, which td-recipe-eval
+prints on a `[td-check-forge]` line. A `preflight` entry times one
+preflight step. `phase` entries time `ready` as a whole, the check
+targets (beside the preflights or after them), stage0 and evaluator
+placement, the cold placement, `recipe-rs`, the warm step and the
+sandbox gates. Fields are printable ASCII without tabs, at most 512
+bytes. OMITTED counts lines past the bound and malformed ones. A process
+writes no line at all for an answer whose fields break these rules, so
+that one is missing uncounted.
+
+Where the time went shows in three places. The end of `ready`'s output,
+and so of the report's log, carries a `forge timings` summary: each
+phase, the totals per kind with the compile share of Cargo commands and
+the build share of recipe checks, each of the time of the entries that
+report one, and the slowest checks. The forge worker logs one
+`td-forge: timings` line per job with the same totals; its `cargo_ms`
+also counts the commands that report no compile time. The report page
+shows them under "Where the time went".
 
 # Path scoping
 

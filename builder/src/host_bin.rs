@@ -26,6 +26,12 @@ pub(crate) fn live_cargo(
     use std::io::{ErrorKind, Read};
     let mut child = command.stdout(Stdio::piped()).spawn()?;
     let mut stdout = Vec::new();
+    // Unretained, Cargo's `Finished ... in` lines are still kept: how long
+    // a command compiled is what the forge's timings report. Bounded: a
+    // test can print such lines too.
+    const FINISHED_KEPT: usize = 16 * 1024;
+    let mut line = [0; 256];
+    let mut used = 0;
     let streamed = (|| {
         let mut pipe = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
         let mut buf = [0; 8192];
@@ -41,6 +47,26 @@ pub(crate) fn live_cargo(
             if retain {
                 td_engine::allocation::extend_from_slice_in(admission, &mut stdout, bytes)
                     .map_err(|_| ErrorKind::OutOfMemory)?;
+                continue;
+            }
+            for &byte in bytes {
+                if byte != b'\n' && byte != b'\r' {
+                    if let Some(slot) = line.get_mut(used) {
+                        *slot = byte;
+                    }
+                    used = used.saturating_add(1);
+                    continue;
+                }
+                let text = line.get(..used).unwrap_or_default();
+                let finished = text.trim_ascii_start().starts_with(b"Finished `");
+                if used <= line.len() && finished && stdout.len() < FINISHED_KEPT {
+                    td_engine::allocation::extend_from_slice_in(admission, &mut stdout, text)
+                        .and_then(|()| {
+                            td_engine::allocation::push_in(admission, &mut stdout, b'\n')
+                        })
+                        .map_err(|_| ErrorKind::OutOfMemory)?;
+                }
+                used = 0;
             }
         }
     })();
@@ -69,7 +95,10 @@ pub(crate) fn preflight_profiles(command: &mut Command) {
 pub(crate) fn preflight_environment(cmd: &mut Command, jobs: &str) {
     use std::io::IsTerminal;
     preflight_profiles(cmd);
+    // The mode governs the run's own lookups; the tests it runs exercise
+    // those lookups and must see a plain environment.
     cmd.env_remove(crate::check_timing::ID_ENV)
+        .env_remove(td_engine::exit::CHECK_FORGE_ENV)
         .env("CARGO_BUILD_JOBS", jobs);
     if std::io::stdout().is_terminal() && std::env::var_os("CARGO_TERM_COLOR").is_none() {
         cmd.env("CARGO_TERM_COLOR", "always");

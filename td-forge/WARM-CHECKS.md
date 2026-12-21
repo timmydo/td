@@ -1,9 +1,12 @@
 # Warm and durable forge checks
 
-Status: proposal. Nothing here is built. Until an increment below lands
-and amends the documents it names, `td-forge/DESIGN.md`, `CHECKS.md`,
-`BUILD-CACHE.md` and `TRUST.md` stay normative, and where this document
-differs from them, they win.
+Status: the first increment, forge-mode ready and the manifest, is
+built; `CHECKS.md` ("Forge mode") and `td-forge/DESIGN.md` ("Optional
+ready runner", "Shared ready reports") state it. Everything after it is
+a proposal. Until an increment below lands and amends the documents it
+names, `td-forge/DESIGN.md`, `CHECKS.md`, `BUILD-CACHE.md` and
+`TRUST.md` stay normative, and where this document differs from them,
+they win.
 
 This document proposes two things for td's forge builder checks. First,
 how a check starts warm without letting one PR's code poison another's
@@ -347,26 +350,37 @@ changes three things:
   PR's build script or recipe step can write a pass, a memo or a tool
   into those writable places before the lookup that reads it. Closing
   that hole costs nothing in a guest, where nothing earlier in the run
-  could legitimately have passed. td-recipe-eval needs the same change:
-  it reads its three memos from a separate read-only path, and its shell
-  proof cache no longer empties or replaces itself in place there.
+  could legitimately have passed. Until the warm image lands there is
+  no read-only set, so forge mode answers from none: every check it
+  selects runs. When the import lands, td-recipe-eval reads its three
+  memos from a separate read-only path, and its shell proof cache no
+  longer empties or replaces itself in place there; until then the
+  forge-mode shell proof cache lives in the run's own scratch.
 - **Each run emits a per-check manifest.** For each selected check it
   records:
   - the check's name;
   - its journal or memo key;
   - how it was answered: ran and passed, ran and failed, reused, or
     deferred to main;
+  - its wall time, and for a Cargo command the time Cargo reports
+    compiling, and for a recipe check its phase times;
   - for each answer, its origin. A main origin names the main commit
     the check ran on. A candidate origin names that candidate's tree
-    and its AGAINST. Either way it names the trusted builder's recorder
-    digest at execution.
+    and its AGAINST. Either way it names the recorder digest, at
+    execution, of the builder that judged the answer: the trusted
+    builder, or for a gate or recipe check the checkout's stage0 one.
+
+  The manifest also times each phase of the run (`CHECKS.md`, "Forge
+  mode"), so guest time is measured rather than estimated.
 
   An origin is always the run that executed the check. A run that
   reuses an entry copies its origin unchanged, and a warm job copies
   the origin of a pass it reused from an earlier link. It also records
   the candidate's tree and the builder hash. The manifest emitter and
   importer, and the recipe-checks gate's parsing of td-recipe-eval's
-  verdict, skip and deferral output, join `PREFLIGHT_RECORDER`.
+  verdict, skip and deferral output, join `PREFLIGHT_RECORDER`. While
+  nothing imports a manifest, every origin is the run itself, named
+  once in the manifest's header, and only the emitter has joined.
 - **The report carries the manifest.** `ready` writes the manifest to
   a descriptor that the adapter passes through `host-sandbox`, never to
   a file in `/job`. The adapter puts it in a bounded section of the
@@ -383,7 +397,7 @@ in the check must be code in the diff the reviewer sees. The manifest
 rests on the same rule. A forged entry in C1's manifest can carry only
 into later checks of that same diff, where the same code would run
 again. Running untrusted code under a separate guest account would
-strengthen both, and is listed under "Open decisions".
+strengthen both; it is the follow-up "Decisions" names.
 
 ## Verdicts across main moves
 
@@ -432,9 +446,11 @@ An origin carries only when all of these hold:
   trusted Git, not mere presence: the worker's mirror keeps objects from
   history a `set-main` rewrite removed.
 - **The origin's recorder digest equals the current builder's.** This
-  applies to recipe-check memo entries too, whose keys hold the
-  checkout-built engine and evaluator but not the trusted builder that
-  judged and recorded them.
+  covers the entries the trusted builder records. Gate and recipe-check
+  entries are judged and recorded by the stage0 builder compiled from
+  the origin's checkout, which the header's recorder digest does not
+  describe, so none of them carries until the entry names its own
+  recorder and that one is compared.
 - **Its tree can be rebuilt.**
   - A main origin's tree is its commit's tree.
   - A candidate origin's tree is rebuilt: the trusted builder replays
@@ -680,27 +696,31 @@ not.
 Each increment is listed in landing order. Each lands with tests and
 amends the documents named.
 
-- **Forge-mode ready and the verdict manifest.**
-  - td-builder: `ready --forge` answers only from imported read-only
-    sets. It never answers from the run's own journals, memos, shell
-    proof cache, tool slots, placement memos or cold-compile slot. It
-    writes the per-check manifest, with origins and recorder digests, to
-    an inherited descriptor. The manifest code and the recipe-checks
-    gate's parsing of td-recipe-eval's output join
+- **Forge-mode ready and the verdict manifest** (built).
+  - td-builder: `ready --forge`, under `TD_CHECK_FORGE=1`, answers from
+    none of the run's journals, memos, shell proof cache, tool slots,
+    placement memos or cold-compile slot. It writes the per-check
+    manifest, with each check's answer, key and times and each phase's
+    time, to the pipe on its standard input. The manifest code joins
     `PREFLIGHT_RECORDER`.
-  - td-recipe-eval: forge mode reads the recipe-check memo, build-run
-    memo and shell proof cache from a read-only path and never answers
-    from its writable copies.
-  - td-forge: the adapter passes that descriptor through `host-sandbox`
-    and stores the manifest in a new report section, `td-forge ready 2`,
-    whose verdict line carries the manifest digest.
-  - Tests: a journal pass, memo entry, placement memo or tool slot
-    planted mid-run is not used; the manifest framing and digest; the
-    report's bounds.
-  - Amends `CHECKS.md` ("Preflight verdict journal", "Gate verdict
-    journal", "Recipe-check verdict memo", "Host tool placement"),
-    `BUILD-CACHE.md` ("Shell proof cache") and `td-forge/DESIGN.md`
-    ("Optional ready runner", "Shared ready reports").
+  - td-recipe-eval: forge mode answers no check from the recipe-check
+    memo, a deferral or the build-run memo, keeps its shell proof cache
+    in the run's scratch, and prints each run check's key and phase
+    times for the manifest.
+  - td-forge: the adapter passes the pipe as `host-sandbox`'s standard
+    input and stores the manifest in a new report section, `td-forge
+    ready 2`, whose verdict line carries the manifest digest. The worker
+    logs the manifest's totals, and the report page shows where the
+    time went.
+  - Tests: forge mode reads no journal, memo, placement memo or tool
+    slot; a manifest names its run and refuses lines that would reframe
+    it; a report binds its manifest's digest, tree, AGAINST and builder;
+    the report's bounds.
+  - Amends `CHECKS.md` ("Forge mode", "Preflight verdict journal",
+    "Gate verdict journal", "Recipe-check verdict memo", "Host tool
+    placement"), `BUILD-CACHE.md` ("Shell proof cache") and
+    `td-forge/DESIGN.md` ("Optional ready runner", "Shared ready
+    reports").
 - **Warm images of main.**
   - td-builder: the warm verb.
   - td-forge: the worker's warm job, the two extra disks (the verdict
@@ -737,12 +757,19 @@ amends the documents named.
   - td-builder: forge mode imports the warm image's verdict half, and
     its deferral weighs only those passes. A scanned set of documents
     no test, build or check reads stops blocking journal comparisons.
+    The importer, and the recipe-checks gate's parsing of
+    td-recipe-eval's verdict, skip and deferral output, join
+    `PREFLIGHT_RECORDER`, and manifest entries gain main origins. Gate
+    and recipe-check entries name their own recorder digest.
+  - td-recipe-eval: forge mode reads the recipe-check memo, build-run
+    memo and shell proof cache from a read-only path and never answers
+    from its writable copies.
   - td-forge: no change.
   - Tests: a PR touching only the builder clears engine-keyed crate
     commands from main's passes; a planted journal on a PR's own disk
     is ignored; a landing touching only AGENTS.md keeps comparisons.
-  - Amends `CHECKS.md` ("Preflight verdict journal", "Deferral to
-    main").
+  - Amends `CHECKS.md` ("Forge mode", "Preflight verdict journal",
+    "Deferral to main") and `BUILD-CACHE.md` ("Shell proof cache").
 - **Incremental result check.**
   - td-builder: `ready --prior` takes reports and weighs each entry
     against its origin. It drops any origin whose main is not an
@@ -782,7 +809,7 @@ amends the documents named.
       each expire every ticket.
   - Amends `td-forge/DESIGN.md` ("Protecting main", "Operator check
     results", "Disposable td guests") and `td-forge/OPERATOR.md`.
-- **Cargo target reuse** (optional; see "Open decisions").
+- **Cargo target reuse** (decided on measurement; see "Decisions").
   - td-builder: anchored checkout times in the warm verb and in forge
     mode.
   - td-forge: the artifact half's target trees.
@@ -802,8 +829,9 @@ guest runs (4,829–8,780 s) and the local figures (17 minutes cold
 journal, 7.6 minutes with engine-keyed reuse). Guest overhead (boot,
 staging and report) is assumed at 2–4 minutes, and the 16-vCPU guest is
 assumed to compile at local speed once warm. How much of a cold guest
-check is Cargo compilation has not been measured, so the
-before-Cargo-targets figures are the least certain.
+check is Cargo compilation is not yet known, so the before-Cargo-targets
+figures are the least certain; a forge guest's manifest records it
+(`CHECKS.md`, "Forge mode").
 
 | After | Full check of a new PR | After main moves | After a builder or source refresh |
 | --- | --- | --- | --- |
@@ -819,45 +847,44 @@ The warm job's cost is the worker's idle time, not a PR's wait. It is
 paid once per main head the worker sees while idle, plus one cold warm
 job per chain restart.
 
-## Open decisions
+## Decisions
 
-- **The result check.**
-  - Make it the incremental check (sound within the reader graph,
-    3–14 minutes or more per main move); or
-  - keep `--record-only` (minutes, and it accepts the semantic-conflict
-    risk "Rebasing after ready" describes)?
+The owner settled the questions this proposal left open:
 
-  This proposal recommends the incremental check.
-- **Replacing `split`.** Should `incremental` replace `split` outright,
-  as principle 4 asks? Or should `split` stay as a generic forge policy
-  for repositories that are not td? td is its only user.
-- **Cargo target reuse.**
-  - Add the anchored-time increment; or
-  - stop at the ladder, tool slots and verdicts, and let rerun Cargo
-    commands build cold?
+- **The result check is incremental.** After main moves, the result
+  check is the incremental check, sound within the reader graph, not
+  `--record-only`.
+- **`incremental` replaces `split` outright** (principle 4). td is
+  `split`'s only user, so no generic copy stays.
+- **Cargo target reuse waits for measurement.** Everything else lands
+  first. Whether the anchored-time increment lands is decided from the
+  guest's measured Cargo share, which the first increment's manifest
+  records: a Cargo command's wall time and the compile time Cargo
+  reports.
+- **Deferral stays in forge mode**, weighed only against main's warm
+  passes, as proposed.
+- **Chains restart after seven days or 64 links**, whichever comes
+  first.
+- **A separate guest account for PR code is a separate follow-up**, not
+  part of these increments (see below).
 
-  The second is simpler and has fewer ways to go stale, at an
-  estimated 10–15 minutes per check that reaches the workspace. This
-  proposal recommends landing everything else first and deciding with
-  measurements.
-- **Deferral in forge checks.**
-  - Keep deferral in forge mode, weighed only against main's warm
-    passes, as proposed; or
-  - run forge checks undeferred? That makes engine-touching PRs slower,
-    because every recipe check reruns, but engine breakage would never
-    reach main.
-- **Chain restart cadence.** Seven days or 64 links, whichever comes
-  first, is proposed. Restarting more often bounds how long a defective
-  main commit's output survives, at one cold warm job per restart.
+### When fast checks are solved
 
-Two further points are noted but not decided here:
+Fast checks count as solved when, measured on the builder, a full check
+of a typical integration branch takes under 30 minutes and a check
+after main moves takes under 15 minutes, and both hold for a week. The
+manifest's phase and check times, the worker's per-job timing line and
+the report page's "Where the time went" are how those figures are read;
+`CHECKS.md`, "Forge mode", says where each appears.
+
+Two further points are noted here:
 - **Untrusted code shares an account with the builder.** PR code runs
   under the same guest account and PID namespace as the trusted builder
   and the adapter. The manifest and `ready`'s exit status therefore
   both rest on the provenance rule, not on isolation (see "Verdicts in
   the guest"). Running untrusted code under a separate guest account,
-  away from the builder and the adapter, would strengthen both. It is
-  separate work, and probably the most valuable hardening of the
+  away from the builder and the adapter, would strengthen both. It is a
+  separate follow-up, and probably the most valuable hardening of the
   landing gate.
 - **Fetching a PR's new pins.** A PR that adds a pin fails offline until
   the operator refreshes sources. The fetched bytes would be poison-proof
