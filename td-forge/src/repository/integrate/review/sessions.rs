@@ -575,6 +575,9 @@ pub(in super::super) fn listen(
         return Err(Failure::Usage);
     }
     let runtime = Runtime::lock(path, run)?;
+    // td-https waits 30 seconds for a response's head, less than a
+    // complete verification of a long history takes.
+    objects::defer_rebuilds();
     let mut table = Sessions::new();
     table.appliance = appliance;
     if let Some(dir) = keys {
@@ -598,7 +601,13 @@ pub(in super::super) fn listen(
         scgi::serve(
             &web,
             |stream| {
-                let _ = request(stream, path, host, actor, &sessions);
+                let started = Instant::now();
+                if let Err(e) = request(stream, path, host, actor, &sessions) {
+                    let mut err = io::stderr().lock();
+                    let ms = started.elapsed().as_millis();
+                    let _ = write!(err, "td-forge: review request failed after {ms} ms: ");
+                    let _ = crate::report(&e, &mut err);
+                }
             },
             4,
         )

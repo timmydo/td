@@ -75,10 +75,49 @@ pub(super) struct Installed {
     pub index: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy)]
 enum Slot<'a> {
     Root(&'a [u8; 32]),
     Branch(&'a str),
     Cuts(&'a [u8; 32]),
+}
+
+/// Where a snapshot's verified index is cached: a single pack by its
+/// digest, a branch of several by the branch's name.
+fn slot<'a>(base: &'a Head, name: &'a str, snapshot: &Snapshot) -> Slot<'a> {
+    if snapshot.bodies.0.len() == 1 {
+        Slot::Root(&base.digest)
+    } else {
+        Slot::Branch(name)
+    }
+}
+
+// Whether this process rebuilds a missing index in the background
+// rather than while its caller waits, and the bindings of the latest
+// snapshots whose last such rebuild failed.
+static DEFERRED: AtomicBool = AtomicBool::new(false);
+static FAILED: std::sync::Mutex<[Option<[u8; 32]>; 8]> = std::sync::Mutex::new([None; 8]);
+
+/// Make every later read that misses the index cache start its rebuild
+/// on another thread and fail with `Indexing` until it is published.
+/// For a server whose gateway waits a bounded time for each response.
+pub(crate) fn defer_rebuilds() {
+    DEFERRED.store(true, Ordering::Relaxed);
+}
+
+/// Whether `head` is still the snapshot of branch `name`. A failed
+/// lookup reads as no: publication is optional.
+fn current(admission: &impl Reservations, head: &Head, name: &str) -> bool {
+    let format = match head.id {
+        Id::Sha1(_) => Format::Sha1,
+        Id::Sha256(_) => Format::Sha256,
+    };
+    connect(|db| db.snapshot(|db| branch(admission, db, format, name)))
+        .ok()
+        .flatten()
+        .is_some_and(|now| {
+            now.id == head.id && now.digest == head.digest && now.parts == head.parts
+        })
 }
 
 impl std::fmt::Display for Slot<'_> {
@@ -455,12 +494,7 @@ impl Objects {
         snapshot: &Snapshot,
     ) -> Result<pack::CachedIndex, Failure> {
         let digest = snapshot.binding;
-        let slot = if snapshot.bodies.0.len() == 1 {
-            Slot::Root(&base.digest)
-        } else {
-            Slot::Branch(name)
-        };
-        let (mut file, meta) = self.open_cache(slot)?;
+        let (mut file, meta) = self.open_cache(slot(base, name, snapshot))?;
         if meta.len() > pack::SnapshotIndex::MAX_SIZE as u64 {
             return Err(invalid().into());
         }
@@ -876,25 +910,208 @@ impl Objects {
         tip: td_git::Tip<'_>,
         inspect: impl FnOnce(&mut pack::Reader<'_, A, fn(Format, &[u8]) -> Id>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
-        let (mut snapshot, size) =
-            timed("pin-inspect", || self.pin(admission, head, pack::MAX_PACK))?;
+        let (snapshot, size) = timed("pin-inspect", || self.pin(admission, head, pack::MAX_PACK))?;
         let hash: fn(Format, &[u8]) -> Id = hash;
-        if let Some(cache) = self.cache(admission, head, tip.reference(), &snapshot)? {
-            let prefix = snapshot.prefix;
-            let read = |offset, dst: &mut [u8]| snapshot.read_at(offset, dst);
-            if let Some(mut reader) = timed("indexed-reader", || {
-                tip.indexed_reader(admission, &prefix, size as usize, &cache, &read, hash)
-            })? {
-                return inspect(&mut reader);
+        let prefix = snapshot.prefix;
+        let read = |offset, dst: &mut [u8]| snapshot.read_at(offset, dst);
+        let mut lock = None;
+        loop {
+            if let Some(cache) = self.cache(admission, head, tip.reference(), &snapshot)? {
+                if let Some(mut reader) = timed("indexed-reader", || {
+                    tip.indexed_reader(admission, &prefix, size as usize, &cache, &read, hash)
+                })? {
+                    // A nested inspect takes the lock again.
+                    drop(lock);
+                    return inspect(&mut reader);
+                }
             }
+            if lock.is_some() {
+                break;
+            }
+            // Another rebuild may publish this index while this waits.
+            lock = Some(self.rebuild_lock()?);
         }
+        let lock = lock.ok_or_else(invalid)?;
+        if DEFERRED.load(Ordering::Relaxed) {
+            return Err(self.rebuild_later(admission, lock, head, tip, snapshot.binding));
+        }
+        let (cache, _) = self.rebuild(admission, head, tip)?;
+        drop(lock);
+        let mut reader = timed("indexed-reader", || {
+            tip.indexed_reader(admission, &prefix, size as usize, &cache, &read, hash)
+        })?
+        .ok_or_else(invalid)?;
+        inspect(&mut reader)
+    }
+
+    /// The repository's rebuild lock, once no other rebuild holds it. A
+    /// process whose callers cannot wait (`defer_rebuilds`) does not
+    /// wait: while another rebuild runs, its read fails with `Indexing`.
+    fn rebuild_lock(&self) -> Result<File, Failure> {
+        let mut buf = [0; 64];
+        let fd = self.packs.as_raw_fd();
+        let path =
+            format_into(&mut buf, format_args!("/proc/self/fd/{fd}")).map_err(|_| invalid())?;
+        // Its own open file description: the lock excludes other threads.
+        let lock = File::open(path)?;
+        if !DEFERRED.load(Ordering::Relaxed) {
+            timed("await-rebuild", || lock.lock())?;
+            return Ok(lock);
+        }
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => Err(Failure::Indexing),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// Rebuild a missing index on another thread holding `lock` and log
+    /// it. The read fails with `Indexing` meanwhile, or once with the
+    /// failure after the last rebuild of this snapshot failed, so a
+    /// broken one does not read as "indexing" forever.
+    fn rebuild_later(
+        &self,
+        admission: &impl Reservations,
+        lock: File,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+        binding: [u8; 32],
+    ) -> Failure {
+        let Ok(mut failed) = FAILED.lock() else {
+            return invalid().into();
+        };
+        if let Some(entry) = failed.iter_mut().find(|entry| **entry == Some(binding)) {
+            *entry = None;
+            return io::Error::other("the last rebuild of this index failed").into();
+        }
+        drop(failed);
+        match self.spawn_rebuild(admission, lock, head, tip, binding) {
+            Ok(()) => Failure::Indexing,
+            Err(e) => e,
+        }
+    }
+
+    fn spawn_rebuild(
+        &self,
+        admission: &impl Reservations,
+        lock: File,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+        binding: [u8; 32],
+    ) -> Result<(), Failure> {
+        let objects = Self {
+            packs: self.packs.try_clone()?,
+            root: self.root.try_clone()?,
+        };
+        let head = head.copy_in(admission)?;
+        let format = tip.format();
+        let (mut id, mut name) = (Vec::new(), Vec::new());
+        td_alloc::extend_from_slice_in(admission, &mut id, tip.id().as_bytes())
+            .and_then(|()| {
+                td_alloc::extend_from_slice_in(admission, &mut name, tip.reference().as_bytes())
+            })
+            .map_err(pack::Error::from)?;
+        let work = move || {
+            let label = name.escape_ascii();
+            let _ = writeln!(io::stderr(), "td-forge: indexing {label} in the background");
+            let started = std::time::Instant::now();
+            // As the deferring handler's own requests are, the work is
+            // bounded by its kind and time, not admission.
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let result = match (std::str::from_utf8(&id), std::str::from_utf8(&name)) {
+                (Ok(id), Ok(name)) => match td_git::Tip::from_ref(format, id, name) {
+                    // Publication is this rebuild's whole purpose.
+                    Some(tip) => objects
+                        .rebuild(&admission, &head, tip)
+                        .and_then(|(_, saved)| Ok(saved?)),
+                    None => Err(pack::Error::Tip.into()),
+                },
+                _ => Err(invalid().into()),
+            };
+            if let Ok(mut failed) = FAILED.lock() {
+                failed.iter_mut().for_each(|entry| {
+                    if *entry == Some(binding) {
+                        *entry = None;
+                    }
+                });
+                if result.is_err() {
+                    // Fill a free entry, or displace the oldest.
+                    let free = failed.iter().position(Option::is_none);
+                    let free = free.unwrap_or(failed.len().saturating_sub(1));
+                    if let Some(entries) = failed.get_mut(..=free) {
+                        entries.rotate_right(1);
+                    }
+                    if let Some(first) = failed.first_mut() {
+                        *first = Some(binding);
+                    }
+                }
+            }
+            let ms = started.elapsed().as_millis();
+            let mut err = io::stderr().lock();
+            let _ = match result {
+                Ok(()) => writeln!(err, "td-forge: indexed {label} in {ms} ms"),
+                Err(e) => {
+                    let _ = write!(err, "td-forge: indexing {label} failed after {ms} ms: ");
+                    crate::report(&e, &mut err)
+                }
+            };
+            drop(err);
+            drop(lock);
+        };
+        std::thread::Builder::new().spawn(work)?;
+        Ok(())
+    }
+
+    /// Verify a stored snapshot completely and publish its index: always
+    /// for a single pack, whose slot its digest names, and for a branch
+    /// only while it is the branch's current snapshot and its slot is
+    /// unchanged, so neither a read of an earlier revision nor one an
+    /// advance overtook replaces the current index. Returns the index
+    /// and whether publication succeeded; skipping it is success.
+    fn rebuild(
+        &self,
+        admission: &impl Reservations,
+        head: &Head,
+        tip: td_git::Tip<'_>,
+    ) -> Result<(pack::CachedIndex, io::Result<()>), Failure> {
+        let (mut snapshot, size) =
+            timed("pin-rebuild", || self.pin(admission, head, pack::MAX_PACK))?;
+        let slot = slot(head, tip.reference(), &snapshot);
+        let before = self.slot_state(slot);
         let bytes = timed("verify-and-assemble", || {
             Self::assemble(admission, head, &mut snapshot, size)
         })?;
         // The stored snapshot passed bounded admission one push at a time.
-        let tip = tip.time_bounded();
-        let mut reader = timed("reader", || tip.reader(admission, &bytes, None, hash))?;
-        inspect(&mut reader)
+        let index = timed("verify-snapshot", || {
+            tip.time_bounded().snapshot_index(admission, &bytes, hash)
+        })?;
+        drop(bytes);
+        let encoded = timed("encode-index", || {
+            index.encode(admission, &snapshot.binding, Sha256::digest)
+        })?;
+        let current = match slot {
+            Slot::Branch(name) => current(admission, head, name),
+            _ => true,
+        };
+        let saved = if current && self.slot_state(slot) == before {
+            timed("cache-rebuilt", || self.save_index(slot, &encoded))
+        } else {
+            Ok(())
+        };
+        let cache = pack::CachedIndex {
+            digest: snapshot.binding,
+            bytes: encoded,
+        };
+        Ok((cache, saved))
+    }
+
+    /// What identifies a slot's current file, if it has one.
+    fn slot_state(&self, slot: Slot<'_>) -> Option<(u64, u64, i64, i64, u64)> {
+        let mut buf = [0; 128];
+        let fd = self.root.as_raw_fd();
+        let path = format_into(&mut buf, format_args!("/proc/self/fd/{fd}/{slot}")).ok()?;
+        let m = Path::new(path).symlink_metadata().ok()?;
+        Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
     }
 
     fn cache(

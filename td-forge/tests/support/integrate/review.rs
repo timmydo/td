@@ -78,7 +78,13 @@ fn private_gateway_and_errors() {
         let query = format!("report={SUITE}");
         get(&mut request(&f, &query), 404);
         fs::rename(f.scratch.join("repo"), f.scratch.join("offline")).unwrap();
-        get(&mut request(&f, &query), 500);
+        // The page says only that the review is unavailable; the
+        // handler's log says what failed.
+        let output = request(&f, &query).output().unwrap();
+        let log = String::from_utf8(output.stderr.clone()).unwrap();
+        response(output, 500);
+        let line = format!("td-forge: review ?{query} failed after ");
+        assert!(log.starts_with(&line) && log.ends_with(")\n"), "{log}");
     }
     let (f, base) = start("sha1", "branch");
     f.reject(&["review-cgi", "repo", HOST]);
@@ -1353,4 +1359,78 @@ fn private_builder_controls() {
     f.db.restore(f.scratch.path());
     post(&f, &pre_restore, 409);
     assert_eq!(f.run(&["builders", "repo"]), "laptop.a_1-2 3 5 2 alex\n");
+}
+
+/// Remove every cached verified index, as an index layout change makes
+/// each one a miss.
+pub(super) fn drop_indexes(f: &Fixture) {
+    let repo = f.scratch.join("repo");
+    for entry in fs::read_dir(&repo).unwrap() {
+        let name = entry.unwrap().file_name();
+        if name.to_str().unwrap().starts_with("verified-") {
+            fs::remove_file(repo.join(name)).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_missed_index_is_verified_once_and_kept() {
+    let (f, base) = start("sha1", "branch");
+    let tip = f.submit("first");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    let key = format!("pr={}", p.ticket);
+    let stages = || {
+        let output = request(&f, &key)
+            .env("TD_FORGE_TIMINGS", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+        response(output, 200);
+        stderr
+    };
+    drop_indexes(&f);
+    // Both the branch and main verify completely, once each.
+    let first = stages();
+    assert_eq!(first.matches("stage verify-and-assemble ").count(), 2);
+    let second = stages();
+    assert!(!second.contains("verify"), "{second}");
+    assert_eq!(second.matches("stage indexed-reader ").count(), 2);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_rebuild_never_replaces_the_current_branch_index() {
+    let (f, _) = start("sha1", "branch");
+    fs::write(f.scratch.join("file"), "one\n").unwrap();
+    f.git(&["add", "file"]);
+    let first = f.submit("first");
+    fs::write(f.scratch.join("file"), "two\n").unwrap();
+    f.git(&["add", "file"]);
+    let second = f.submit("second");
+    let hex: String = Sha256::digest(TOPIC.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let slot = f.scratch.join("repo").join(format!("verified-ref-{hex}"));
+    let current = fs::read(&slot).unwrap();
+    let read = |pin: &str, want: &str| {
+        let output = f
+            .command(&["cat-path", "repo", TOPIC, pin, "file"])
+            .env("TD_FORGE_TIMINGS", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, want.as_bytes());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // The earlier revision misses the branch's index and is verified,
+    // but its index does not displace the current one.
+    let earlier = format!("3:{first}");
+    assert!(read(&earlier, "one\n").contains("stage verify-snapshot "));
+    assert_eq!(fs::read(&slot).unwrap(), current);
+    assert!(!read(&format!("4:{second}"), "two\n").contains("verify"));
+    // Each read of it still verifies, as before a rebuild published.
+    assert!(read(&earlier, "one\n").contains("stage verify-snapshot "));
 }

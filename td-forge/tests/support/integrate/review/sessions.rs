@@ -20,12 +20,23 @@ fn configured_at(
     actor: &str,
     options: &[&str],
 ) -> (schedule::Service, fs::File) {
+    logged_at(f, host, actor, options, std::process::Stdio::inherit())
+}
+
+fn logged_at(
+    f: &Fixture,
+    host: &str,
+    actor: &str,
+    options: &[&str],
+    log: std::process::Stdio,
+) -> (schedule::Service, fs::File) {
     let dir = f.scratch.join("gateway");
     fs::create_dir_all(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o2710)).unwrap();
     let mut child = schedule::Service(
         f.command(&["review-scgi", "repo", host, actor, "gateway"])
             .args(options)
+            .stderr(log)
             .spawn()
             .unwrap(),
     );
@@ -80,7 +91,7 @@ fn visit_at(
     send(fd, &head, form.as_bytes(), status)
 }
 
-fn send(fd: &fs::File, head: &str, form: &[u8], status: u16) -> String {
+fn exchange(fd: &fs::File, head: &str, form: &[u8]) -> String {
     let mut stream = socket(fd).unwrap();
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(30)))
@@ -90,6 +101,11 @@ fn send(fd: &fs::File, head: &str, form: &[u8], status: u16) -> String {
     stream.shutdown(std::net::Shutdown::Write).unwrap();
     let mut text = String::new();
     stream.read_to_string(&mut text).unwrap();
+    text
+}
+
+fn send(fd: &fs::File, head: &str, form: &[u8], status: u16) -> String {
+    let text = exchange(fd, head, form);
     assert!(text.starts_with(&format!("Status: {status} ")), "{text}");
     assert!(!text.contains("ticket="), "{text}");
     assert!(
@@ -191,6 +207,111 @@ fn paired_review_and_revoke() {
     drop(service);
     let (_next, fd) = handler(&f);
     visit(&fd, "", &key, "", HOST, 401);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_missed_index_is_rebuilt_in_the_background() {
+    let (f, base) = start("sha1", "branch");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let plan = prepare(&f, &pin, &base, &tip, "0");
+    let log = f.scratch.join("handler.log");
+    let (service, fd) = logged_at(&f, HOST, USER, &[], fs::File::create(&log).unwrap().into());
+    let token = pair(&f, &fd);
+    let query = format!("pr={}", plan.ticket);
+    visit(&fd, &query, &token, "", HOST, 200);
+    super::drop_indexes(&f);
+    // The gateway waits a bounded time for a head: the page answers at
+    // once while the branch, then main, is verified on another thread.
+    let head = format!("CONTENT_LENGTH\x000\0SCGI\x001\0REQUEST_METHOD\0GET\0PATH_INFO\0/\0QUERY_STRING\0{query}\0HTTPS\0on\0HTTP_HOST\0{HOST}\0HTTP_COOKIE\0{token}\0");
+    let mut indexing = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let text = exchange(&fd, &head, b"");
+        if text.starts_with("Status: 200 ") {
+            break;
+        }
+        assert!(text.starts_with("Status: 503 "), "{text}");
+        assert!(text.contains("\r\nRetry-After: 10\r\n"), "{text}");
+        assert!(text.contains(r#"<meta http-equiv="refresh" content="10">"#));
+        indexing += 1;
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(indexing >= 2);
+    // A rebuild publishes its index before it logs.
+    let done = format!("td-forge: indexed {MAIN} in ");
+    while !fs::read_to_string(&log).unwrap().contains(&done) {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(service);
+    let log = fs::read_to_string(log).unwrap();
+    for name in [TOPIC, MAIN] {
+        assert!(
+            log.contains(&format!("td-forge: indexing {name} in the background\n")),
+            "{log}"
+        );
+        assert!(
+            log.contains(&format!("td-forge: indexed {name} in ")),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_failed_background_rebuild_answers_once_then_retries() {
+    let (f, base) = start("sha1", "branch");
+    let root = packs(f.scratch.path()).pop().unwrap();
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let plan = prepare(&f, &pin, &base, &tip, "0");
+    let log = f.scratch.join("handler.log");
+    let (_service, fd) = logged_at(&f, HOST, USER, &[], fs::File::create(&log).unwrap().into());
+    let token = pair(&f, &fd);
+    let query = format!("pr={}", plan.ticket);
+    super::drop_indexes(&f);
+    // Damage the branch's increment past its header and trailer.
+    let increment = packs(f.scratch.path())
+        .into_iter()
+        .find(|file| file != &root)
+        .unwrap();
+    let original = fs::read(&increment).unwrap();
+    let mut bad = original.clone();
+    *bad.get_mut(12).unwrap() ^= 1;
+    fs::write(&increment, &bad).unwrap();
+    let head = format!("CONTENT_LENGTH\x000\0SCGI\x001\0REQUEST_METHOD\0GET\0PATH_INFO\0/\0QUERY_STRING\0{query}\0HTTPS\0on\0HTTP_HOST\0{HOST}\0HTTP_COOKIE\0{token}\0");
+    let status = || {
+        let text = exchange(&fd, &head, b"");
+        text.get(8..11).unwrap().to_owned()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let until = |want: &str| loop {
+        let got = status();
+        if got == want {
+            return;
+        }
+        assert_eq!(got, "503");
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(status(), "503");
+    // Once the rebuild fails, one read says so; the next tries again.
+    until("500");
+    fs::write(&increment, &original).unwrap();
+    assert_eq!(status(), "503");
+    until("200");
+    let log = fs::read_to_string(log).unwrap();
+    assert!(
+        log.contains(&format!("td-forge: indexing {TOPIC} failed after ")),
+        "{log}"
+    );
+    assert!(
+        log.contains("the last rebuild of this index failed"),
+        "{log}"
+    );
 }
 
 #[test]

@@ -22,20 +22,42 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
+/// Where forwarding a request failed: reading it from the client, or
+/// reaching the application.
+#[derive(Debug)]
+enum Forwarding {
+    Request(io::Error),
+    Application(io::Error),
+}
+
+impl Forwarding {
+    fn kind(&self) -> io::ErrorKind {
+        match self {
+            Self::Request(e) | Self::Application(e) => e.kind(),
+        }
+    }
+}
+
+impl From<io::Error> for Forwarding {
+    fn from(e: io::Error) -> Self {
+        Self::Request(e)
+    }
+}
+
 fn forward(
     mut stream: impl Read + Write,
     host: &str,
     port: u16,
     app: Application<'_>,
     alloc: &impl td_alloc::Reservations,
-) -> io::Result<UnixStream> {
+) -> Result<UnixStream, Forwarding> {
     let mut source = Scratch([0; QUANTUM]);
     let input = &mut source.0;
     let mut reader = HeadReader::gateway([0; HEAD_BYTES]);
     let mut rest = loop {
         let n = stream.read(input)?;
         if n == 0 {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         let part = input.get(..n).ok_or_else(invalid)?;
         let progress = reader.feed(part).map_err(|_| invalid())?;
@@ -54,20 +76,20 @@ fn forward(
     loop {
         let progress = decoder.feed(rest, &mut decoded.0).map_err(|_| invalid())?;
         if progress.consumed != rest.len() {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         td_alloc::extend_from_slice_in(
             alloc,
             &mut body.0,
             decoded.0.get(..progress.written).ok_or_else(invalid)?,
         )
-        .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         if progress.complete {
             break;
         }
         let n = stream.read(input)?;
         if n == 0 {
-            return Err(invalid());
+            return Err(invalid().into());
         }
         rest = input.get(..n).ok_or_else(invalid)?;
     }
@@ -75,14 +97,17 @@ fn forward(
     let buf = &mut scratch.0;
     let header = forward.header(body.0.len(), buf);
     let header = header.map_err(|_| invalid())?;
-    let mut app = UnixStream::connect(app.socket)?;
-    let timeout = Some(Duration::from_secs(30));
-    app.set_write_timeout(timeout)?;
-    app.set_read_timeout(timeout)?;
-    write!(app, "{}:{header},", header.len())?;
-    app.write_all(&body.0)?;
-    app.shutdown(std::net::Shutdown::Write)?;
-    Ok(app)
+    let send = || {
+        let mut app = UnixStream::connect(app.socket)?;
+        let timeout = Some(Duration::from_secs(30));
+        app.set_write_timeout(timeout)?;
+        app.set_read_timeout(timeout)?;
+        write!(app, "{}:{header},", header.len())?;
+        app.write_all(&body.0)?;
+        app.shutdown(std::net::Shutdown::Write)?;
+        Ok(app)
+    };
+    send().map_err(Forwarding::Application)
 }
 
 fn receive(app: &mut UnixStream, buf: &mut [u8]) -> io::Result<usize> {
@@ -94,26 +119,66 @@ fn receive(app: &mut UnixStream, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-fn response(app: &mut UnixStream, buf: &mut [u8]) -> io::Result<usize> {
-    let mut n = 0;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        let read = receive(app, buf.get_mut(n..).ok_or_else(invalid)?)?;
-        if read == 0 {
-            break;
+/// How long the application has to send a complete response head.
+const HEAD_WAIT: Duration = Duration::from_secs(30);
+
+/// Why an application's response head never arrived.
+#[derive(Debug, PartialEq, Eq)]
+enum Missing {
+    Late,
+    Closed,
+    Oversized,
+    Invalid,
+    Failed(io::ErrorKind),
+}
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Late => write!(f, "no response head within {} s", HEAD_WAIT.as_secs()),
+            Self::Closed => f.write_str("the application closed before a complete head"),
+            Self::Oversized => write!(f, "the response head exceeds {HEAD_BYTES} bytes"),
+            Self::Invalid => f.write_str("the response head is invalid"),
+            Self::Failed(kind) => write!(f, "reading the response failed: {kind}"),
         }
+    }
+}
+
+fn response(app: &mut UnixStream, buf: &mut [u8], wait: Duration) -> Result<usize, Missing> {
+    let mut n = 0;
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        let free = buf.get_mut(n..).filter(|b| !b.is_empty());
+        let read = match receive(app, free.ok_or(Missing::Oversized)?) {
+            Ok(0) => return Err(Missing::Closed),
+            Ok(read) => read,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(Missing::Late)
+            }
+            Err(e) => return Err(Missing::Failed(e.kind())),
+        };
         let previous = n;
         n += read;
-        let bytes = buf.get(..n).ok_or_else(invalid)?;
-        if crate::scgi::response(bytes, previous).map_err(|_| invalid())? {
+        let bytes = buf.get(..n).ok_or(Missing::Invalid)?;
+        if crate::scgi::response(bytes, previous).map_err(|_| Missing::Invalid)? {
             return Ok(n);
         }
     }
-    Err(invalid())
+    Err(Missing::Late)
 }
 
-fn unavailable(stream: &mut impl Write) -> io::Result<()> {
-    stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+const BAD_GATEWAY: &[u8] =
+    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+fn unavailable(stream: &mut impl Write, why: impl std::fmt::Display) -> io::Result<()> {
+    // The gateway's log is its stderr; a lost line changes no response.
+    let _ = writeln!(io::stderr(), "td-https: 502 Bad Gateway: {why}");
+    stream.write_all(BAD_GATEWAY)
 }
 
 pub(super) fn relay(
@@ -127,6 +192,9 @@ pub(super) fn relay(
     let buf = &mut scratch.0;
     let mut app = match forward(&mut *stream, host, port, app, alloc) {
         Ok(app) => app,
+        Err(Forwarding::Application(e)) => {
+            return unavailable(stream, format_args!("the application is unreachable: {e}"))
+        }
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             return stream.write_all(
                 b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
@@ -140,10 +208,12 @@ pub(super) fn relay(
         Err(e) if e.kind() == io::ErrorKind::OutOfMemory => return stream.write_all(
             b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
         ),
-        Err(_) => return unavailable(stream),
+        // The client's side failed; the application was not reached.
+        Err(Forwarding::Request(_)) => return stream.write_all(BAD_GATEWAY),
     };
-    let Ok(n) = response(&mut app, buf) else {
-        return unavailable(stream);
+    let n = match response(&mut app, buf, HEAD_WAIT) {
+        Ok(n) => n,
+        Err(why) => return unavailable(stream, why),
     };
     let first = buf
         .get(..n)
@@ -381,7 +451,63 @@ mod tests {
         ] {
             let (mut peer, mut app) = UnixStream::pair().unwrap();
             write!(peer, "Status: 200 OK\r\n{bad}\r\n\r\n").unwrap();
-            assert!(response(&mut app, &mut [0; 256]).is_err());
+            assert_eq!(
+                response(&mut app, &mut [0; 256], HEAD_WAIT),
+                Err(Missing::Invalid)
+            );
         }
+    }
+
+    #[test]
+    fn a_missing_response_head_says_why() {
+        let pair = || UnixStream::pair().unwrap();
+        let (_peer, mut app) = pair();
+        app.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let late = response(&mut app, &mut [0; 256], HEAD_WAIT).unwrap_err();
+        assert_eq!(late, Missing::Late);
+        assert_eq!(late.to_string(), "no response head within 30 s");
+        let (mut peer, mut app) = pair();
+        peer.write_all(b"Status: 200 OK\r\n").unwrap();
+        drop(peer);
+        assert_eq!(
+            response(&mut app, &mut [0; 256], HEAD_WAIT),
+            Err(Missing::Closed)
+        );
+        let (mut peer, mut app) = pair();
+        peer.write_all(&[b'a'; 64]).unwrap();
+        assert_eq!(
+            response(&mut app, &mut [0; 16], HEAD_WAIT),
+            Err(Missing::Oversized)
+        );
+        let (mut peer, mut app) = pair();
+        peer.write_all(b"Status: 200 OK\r\n\r\n").unwrap();
+        assert_eq!(response(&mut app, &mut [0; 256], HEAD_WAIT), Ok(18));
+        assert_eq!(
+            response(&mut app, &mut [0; 256], Duration::ZERO),
+            Err(Missing::Late)
+        );
+    }
+
+    #[test]
+    fn only_an_unreachable_application_is_its_failure() {
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        let send = |request: &[u8]| {
+            let (mut peer, mut tls) = UnixStream::pair().unwrap();
+            peer.write_all(request).unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            let app = Application::public(Path::new("/nonexistent/app"));
+            forward(&mut tls, "test", 443, app, &alloc).map(drop)
+        };
+        let complete = b"GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+        assert!(matches!(
+            send(complete),
+            Err(Forwarding::Application(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        // A request the client never finishes does not reach it.
+        assert!(matches!(
+            send(&complete[..20]),
+            Err(Forwarding::Request(e)) if e.kind() == io::ErrorKind::InvalidData
+        ));
     }
 }

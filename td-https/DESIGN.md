@@ -180,7 +180,13 @@ to the application.
 Use only a trusted handler that returns a CGI Status line first,
 ordinary CRLF headers and a raw body.
 The gateway supplies connection closure and streams the body. Handler
-socket reads and writes have 30-second inactivity limits. Monitor the
+socket reads and writes have 30-second inactivity limits, and the
+complete response head must arrive within 30 seconds. A handler that
+cannot be reached, sends no complete head in time, closes first or
+sends an invalid or oversized head yields an empty 502, and the
+gateway writes one stderr line saying which. A request the client
+fails to deliver also ends in an empty 502, unlogged, since the
+handler was never reached. Monitor the
 listener and bound resource use under the supervisor. Several sources can
 still occupy the entire pool. There is no HTTP keepalive.
 Keep private review on its separate authenticated origin.

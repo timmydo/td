@@ -880,22 +880,21 @@ fn inherit_full_snapshot_but_keep_independent_series() {
             before.iter().find(|file| !previous.contains(file)).unwrap(),
             &q,
         );
+        // A branch index for another snapshot is not promoted to main's.
+        let slot = |name: &str| {
+            let hex: String = Sha256::digest(name.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            f.scratch.join("repo").join(format!("verified-ref-{hex}"))
+        };
+        let main_index = fs::read(slot(MAIN)).ok();
         if format == "sha256" {
-            fs::write(repo_entry(f.scratch.path(), "verified-ref-"), bytes).unwrap();
+            fs::write(slot(TOPIC), bytes).unwrap();
         }
         f.run(&q.land());
         if format == "sha256" {
-            let count = fs::read_dir(f.scratch.join("repo"))
-                .unwrap()
-                .filter(|e| {
-                    e.as_ref()
-                        .unwrap()
-                        .file_name()
-                        .as_encoded_bytes()
-                        .starts_with(b"verified-ref-")
-                })
-                .count();
-            assert_eq!(count, 1);
+            assert_eq!(fs::read(slot(MAIN)).ok(), main_index);
         }
         assert_eq!(files(), before);
         f.run(&["fsck", "repo", MAIN, &next]);

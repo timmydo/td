@@ -105,6 +105,22 @@ struct Head {
     bases: Vec<Id>,
 }
 
+impl Head {
+    /// An owned copy, for work that outlives the caller.
+    fn copy_in(&self, admission: &impl Reservations) -> Result<Self, Failure> {
+        let (mut parts, mut bases) = (Vec::new(), Vec::new());
+        td_alloc::extend_from_slice_in(admission, &mut parts, &self.parts)
+            .and_then(|()| td_alloc::extend_from_slice_in(admission, &mut bases, &self.bases))
+            .map_err(td_git::pack::Error::from)?;
+        Ok(Self {
+            integrated: self.integrated,
+            parts,
+            bases,
+            ..*self
+        })
+    }
+}
+
 /// A branch as one session saw it. Lists of refs hold main first.
 struct Ref {
     name: String,

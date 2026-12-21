@@ -119,8 +119,9 @@ that keeps growing. The forge time-bounds an index rebuild on a cache
 miss, a reader's verification on a cache miss, fsck, a mirror's full
 send, a landed bundle, repack-main, `install`, `import` and
 `verify-bundle`. The SSH exchange's ten-minute limit bounds those it
-runs. A review page that misses the cache holds one handler worker
-for the verification. The operator's supervision bounds the rest.
+runs. The operator's supervision bounds the rest. A reader that
+misses the cache publishes the index it rebuilds ("Inspecting
+submitted files"), so each snapshot pays once.
 The shape and per-entry limits still hold.
 
 `Tip::verify_with` and `Tip::snapshot_index_with` accept a caller's
@@ -509,8 +510,27 @@ gitlink. A directory itself has no file contents.
 Pin the raw files and search the trusted index in place. Read the
 compressed extent of each requested entry and delta base directly
 from one file. No entry can span files. A cache miss requires full
-assembly and verification. A failed object read is fatal. Damage to
-unrelated bytes may remain undetected until a scrub.
+assembly and verification, after which the reader reads from the
+index it built and publishes it. A single pack's slot is named by its
+digest, so its index is always published. A branch's slot holds one
+snapshot's index, so a rebuild publishes it only when the database
+still names that snapshot as the branch's and the slot's file has not
+changed since the rebuild began: a read of an earlier revision, or one
+an advance overtook, never replaces the current index. One rebuild
+runs at a time per repository: a miss takes an exclusive lock on the
+pack directory, then looks again, so concurrent misses of one
+snapshot verify it once. The review handler cannot wait, since its
+gateway allows 30 seconds for a response head, and a complete
+verification of a long history on a small machine takes longer. On a
+miss it takes the lock without waiting and looks again; holding it,
+it starts the rebuild on another thread, and otherwise another
+rebuild is running. Either way the read answers 503 with
+`Retry-After` and a page that reloads itself. The handler logs each
+rebuild's start and outcome, a failure to publish included. After a
+snapshot's rebuild failed, its next miss answers 500 once before
+trying again. A failed
+object read is fatal. Damage to unrelated bytes may remain undetected
+until a scrub.
 For a path, walk from the commit through the selected trees to a blob.
 For an ID, look it up directly in the snapshot index. Verify each
 object ID and type before use. Share the packed byte, inflation, block
@@ -2531,7 +2551,13 @@ are HTTP_COOKIE, HTTP_ORIGIN, HTTP_SEC_FETCH_SITE and CONTENT_TYPE.
 Reject duplicates and other fields. GET takes no body. All POSTs
 including pairing require the same origin and form checks as CGI.
 Run at most four handler threads with 30 second socket inactivity
-limits. Never put request fields in the process environment.
+limits. Never put request fields in the process environment. A page
+must start within the gateway's 30 seconds, so a read that misses the
+index cache answers 503 while the index is rebuilt in the background
+("Inspecting submitted files"). Every failure the client sees only as
+an error page, a page cut short or a closed connection goes to stderr,
+the handler's log, as one line with the query, the time it ran and
+what failed; a refused request or a changed review does not.
 
 Only a same-origin POST starts pairing. Give the browser a random
 256-bit cookie and display an independent random 16-hex-digit code

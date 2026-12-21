@@ -217,6 +217,7 @@ fn dispatch(
     sessions: Option<&std::sync::Mutex<sessions::Sessions>>,
     out: impl Write,
 ) -> Result<(), Failure> {
+    let started = std::time::Instant::now();
     let paired = sessions.is_some();
     let post = form.is_some();
     let mut page = Page {
@@ -283,15 +284,31 @@ fn dispatch(
         page.text("</main></body></html>")?;
         Ok(status)
     });
+    if let Err(failure) = &result {
+        log(query, started, failure);
+    }
     match stream.state {
         Sending::Buffered => {}
         Sending::Started(_) => return stream.end(&page.body, result),
-        // The response is broken: nothing more can reach the client.
-        Sending::Failed => return result.map(drop),
+        // The response is broken: nothing more can reach the client,
+        // and the failure is logged.
+        Sending::Failed => return Ok(()),
     }
     let out = stream.out;
     match result {
         Ok(status) => respond(out, status, &page.body),
+        // A reload must not repeat a form.
+        Err(Failure::Indexing) if post => respond(
+            out,
+            "503 Service Unavailable",
+            b"The repository is being indexed. Reload the review before retrying.",
+        ),
+        Err(Failure::Indexing) => {
+            let mut out = out;
+            headers(&mut out, "503 Service Unavailable")?;
+            out.write_all(b"Retry-After: 10\r\n")?;
+            finish(out, INDEXING)
+        }
         Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
         Err(Failure::MissingCandidate) => respond(out, "404 Not Found", b"Not found."),
         Err(Failure::Refs(refs::Error::Stale) | Failure::StaleTip | Failure::CandidateMismatch) => {
@@ -334,6 +351,40 @@ fn dispatch(
         ),
         Err(_) => respond(out, "500 Internal Server Error", b"Review unavailable."),
     }
+}
+
+/// The page a read gets while the index it needs is rebuilt.
+const INDEXING: &[u8] = br#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="10"><title>Indexing</title></head><body><h1>Indexing the repository</h1><p>The forge is verifying this repository's history to rebuild its index, as it does once after an update. This page reloads in 10 seconds.</p></body></html>"#;
+
+/// Log a failure the client sees only as an error page, a cut page or
+/// a closed connection, with the query and how long it ran. A refused
+/// request or a changed review is the client's to see, not the log's.
+fn log(query: Option<&str>, started: std::time::Instant, failure: &Failure) {
+    if matches!(
+        failure,
+        Failure::Usage
+            | Failure::MissingCandidate
+            | Failure::Refs(refs::Error::Stale)
+            | Failure::StaleTip
+            | Failure::CandidateMismatch
+            | Failure::ChecksPass
+            | Failure::Indexing
+    ) {
+        return;
+    }
+    let query = query.unwrap_or_default();
+    let shown = query
+        .as_bytes()
+        .get(..query.len().min(160))
+        .unwrap_or_default();
+    let mut err = io::stderr().lock();
+    let _ = write!(
+        err,
+        "td-forge: review ?{} failed after {} ms: ",
+        shown.escape_ascii(),
+        started.elapsed().as_millis()
+    );
+    let _ = crate::report(failure, &mut err);
 }
 
 fn label(state: &str) -> &'static str {
