@@ -144,7 +144,7 @@ pub(super) fn times(
     end: u64,
 ) -> Render {
     if let Some(ms) = elapsed(eligible, claim) {
-        page.markup(format_args!("<br>Waited {} for a builder", Time(ms)))?;
+        page.markup(format_args!("<br>Waited {}", Time(ms)))?;
     }
     if let Some(ms) = elapsed(claim, end) {
         page.markup(format_args!("<br>Ran for {}", Time(ms)))?;

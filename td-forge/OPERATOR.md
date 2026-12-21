@@ -1659,14 +1659,15 @@ a disposable repository first.
 #### Make a decision
 
 1. Open the queue. Each branch shows its tip's short commit ID, when it
-   was prepared and its checks; each state links its log or what it
-   waits on. Choose a prepared push and check whether the
-   selection covers the entire branch or just a prefix. Preparation
-   and check reporting still use the commands above. **Repository details**
-   explains the active rules. In split mode a clean replay can reuse
-   the submission check. The result check still verifies the exact
-   commits proposed for main. The suite ID identifies which tools,
-   inputs and rules produced the checks.
+   was prepared and one status, for checks only the step that matters
+   now, such as **Check running** or **Result check waiting**, linking
+   its log or what it waits on. Choose a prepared push and check
+   whether the selection covers the entire branch or just a prefix.
+   Preparation and check reporting still use the commands above.
+   **Repository details** explains the active rules. In split mode a
+   clean replay can reuse the submission check. The result check
+   still verifies the exact commits proposed for main. The suite ID
+   identifies which tools, inputs and rules produced the checks.
 2. Review the PR page from the top. The change summary's counts cover
    the combined diff against main. Each of the first 200 commit
    subjects opens that commit's page, and **more in series** opens
@@ -1684,8 +1685,8 @@ a disposable repository first.
    page shows its message, diff stat and changes the same way, with
    **Previous commit**, **Next commit** and **Back to PR**. Below the
    changes, under **Checks**, compare retained reports to the evidence
-   digests in **Check details**. Follow **View ready report and log**
-   to see the tested inputs, elapsed time and output. For a reused
+   digests in **Check details**. Follow **Ready report** to see the
+   tested inputs, elapsed time and output. For a reused
    pass, compare the original PR with the new result and inspect
    the new record check. Open **Review details** for the main and
    result IDs. Use the CLI or worker checkout for binary content and

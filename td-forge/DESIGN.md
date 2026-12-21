@@ -2757,15 +2757,26 @@ preparation numbers, builder configuration versions and turns, main
 generations and job digests stay in URLs, collapsed details, the
 publication status page and the CLI.
 
-Each state names itself in plain words and leads to what explains
-it: a running, finished or canceled check to its log (a manual
-attempt, which has no log, to the PR's checks), a check waiting for
-a builder to Builders, a result check waiting on the submission
-check to that check, a check not run because the PR's checks were
-overridden to the decision, an approval to the decision and any
-other state to the PR's history. The queue shows each check's step
-the same way. Only a push not yet prepared, which has no page, shows
-plain text.
+Each state names itself in about three words and leads to what
+explains it: a running, finished or canceled check to its log (a
+manual attempt, which has no log, to the PR's checks), a check
+waiting for a builder to Builders, a result check waiting on the
+submission check to that check, a check not run because the PR's
+checks were overridden to the decision, an approval or override to
+the decision and any other state to the PR's history. Only a push
+not yet prepared, which has no page, shows plain text.
+
+A PR's status, on the queue, its page and its history, is one state.
+For checks it names only the step that matters now: "Waiting for a
+builder", "Check running", "Check failed" or "Check canceled" until
+the first check passes, then "Result check waiting", "Result check
+running", "Result check failed" or "Result check canceled", then
+"Checks passed"; or "Checks overridden".
+Under the candidate policy the first check is the result check and
+reads so. A check merely blocked behind an earlier one is not
+mentioned. The PR page's check list names each check with its own
+state ("Passed", "Running", "Not started" behind the submission
+check, "Not run" when overridden).
 
 GET with `history=TICKET` shows the original selection, recorded
 approval evidence, whether it landed and browser decisions.

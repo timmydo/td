@@ -1031,7 +1031,7 @@ fn browser_distinguishes_reused_check_inputs_from_the_current_result() {
         let q = latest(&f, &pin);
         assert_ne!(p.tip, q.tip);
         let page = review::view(&f, &format!("pr={}", q.ticket));
-        assert!(page.contains("Check started for another PR") && !page.contains("Reused"));
+        assert!(page.contains("Started for another PR") && !page.contains("Reused"));
         f.run(&[
             "finish-check",
             "repo",

@@ -616,7 +616,8 @@ fn record_on_another_machine_after_main_moves() {
     for value in [
         &format!("?report={job}"),
         &format!("?report={id}"),
-        "Reused check",
+        "<p>Reused check &middot; ",
+        ">Ready report</a>",
         "desktop",
         "portable",
     ] {

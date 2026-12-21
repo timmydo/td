@@ -135,8 +135,13 @@ fn scheduled_log_links_survive_retries_and_ticket_displacement() {
     // A running check's state leads to its live log, in the header
     // badge and the check list.
     let page = view(&f, &ticket);
-    let running = format!("<a href=\"?{log}\" class=\"badge\">Check running</a>");
+    // The candidate check is the result check.
+    let running = format!("<a href=\"?{log}\" class=\"badge\">Result check running</a>");
     assert!(page.contains(&running), "{page}");
+    assert!(page.contains("<strong>Result check</strong>"), "{page}");
+    let queue = get(&mut request(&f, ""), 200);
+    assert!(queue.contains(&running), "{queue}");
+    assert!(view(&f, &history).contains(&running));
     assert!(
         page.contains(&format!("<a href=\"?{log}\">Running</a>")),
         "{page}"
@@ -305,6 +310,11 @@ fn review_queue_and_pr() {
         let queue = get(&mut request(&f, ""), 200);
         assert!(queue.contains(&format!("href=\"?{key}\"")));
         assert!(queue.contains(" &middot; prepared "));
+        // One status per PR, its step now: the blocked result check is
+        // not mentioned.
+        let waiting = "<a href=\"?builders\" class=\"badge\">Waiting for a builder</a>";
+        assert!(queue.contains(waiting), "{queue}");
+        assert!(!queue.contains("Result check") && !queue.contains("Submission check"));
         let detail = get(&mut request(&f, &key), 200);
         for value in [
             &p.context,
@@ -323,16 +333,14 @@ fn review_queue_and_pr() {
         assert!(detail.contains(&tools), "{detail}");
         assert!(!detail.contains("Revision"));
         // Waiting states lead to what they wait on.
-        let waiting = "<a href=\"?builders\" class=\"badge\">Waiting for a builder</a>";
         assert!(detail.contains(waiting), "{detail}");
         assert!(detail.contains("<a href=\"?builders\">Waiting for a builder</a>"));
         // No builder claims the result check before the submission check
         // passes: it leads to that check.
-        assert!(detail.contains("<a href=\"?builders\">Waits for the submission check</a>"));
+        assert!(detail.contains("<a href=\"?builders\">Not started</a>"));
         p.pass(&f, &pin, 0);
         let detail = get(&mut request(&f, &key), 200);
-        let waiting =
-            "<a href=\"?builders\" class=\"badge\">Result check waiting for a builder</a>";
+        let waiting = "<a href=\"?builders\" class=\"badge\">Result check waiting</a>";
         assert!(
             detail.contains(EVIDENCE) && detail.contains(waiting),
             "{detail}"
@@ -343,12 +351,11 @@ fn review_queue_and_pr() {
         assert!(history.contains(&id) && history.contains(&format!("?{key}\">Current review")));
         assert!(history.contains(&format!("<p><code>{short}</code> &middot; 1st push</p>")));
         assert!(history.contains(waiting) && !history.contains("Revision"));
+        // The passed submission check is no longer the step: the queue
+        // names only the result check.
         let queue = get(&mut request(&f, ""), 200);
-        // A manual pass has no log: it leads to the PR's checks.
-        let passed = format!("<a href=\"?{key}#checks\">Submission check passed</a>");
-        assert!(queue.contains(&passed), "{queue}");
-        let pending = "<a href=\"?builders\">Result check waiting for a builder</a>";
-        assert!(queue.contains(pending), "{queue}");
+        assert!(queue.contains(waiting), "{queue}");
+        assert!(!queue.contains("Submission check"), "{queue}");
         assert!(!detail.contains("?report="));
         p.records().pass(&f, &pin, 0);
         let queue = get(&mut request(&f, ""), 200);

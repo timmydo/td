@@ -81,16 +81,10 @@ fn priority_draining_rotation_and_disconnect() {
     assert!(page.contains(&format!("?history={}", plan.ticket)) && page.contains("Passed"));
     assert!(page.contains("Full checks</strong> &middot; Completed in 24h &middot; 1"));
     assert!(page.contains("1 passed &middot; 0 failed"));
-    for label in [
-        "Mean queue",
-        "Mean run",
-        "<br>Waited ",
-        " for a builder",
-        "Ran for",
-    ] {
+    for label in ["Mean queue", "Mean run", "<br>Waited ", "Ran for"] {
         assert!(page.contains(label), "{page}");
     }
-    assert!(!page.contains("?report="));
+    assert!(!page.contains("?report=") && !page.contains(" for a builder"));
     plan.approve(&f, "1");
     assert!(review::view(&f, &format!("history={}", plan.ticket)).contains(builder));
     f.run(&["set-builder", "repo", "a", "1", "2", "1"]);

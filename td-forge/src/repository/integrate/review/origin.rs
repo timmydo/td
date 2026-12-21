@@ -88,15 +88,15 @@ pub(super) fn summary(
     log::link(page, o.job)?;
     if o.retained {
         page.markup(format_args!(
-            "<a href=\"?report={}\">View ready report and log</a>",
+            "<a href=\"?report={}\">Ready report</a>",
             o.job
         ))?;
     }
     if o.ticket != *token {
         let note = if passed {
-            "Reused check for the same selection and suite"
+            "Reused check"
         } else {
-            "Check started for another PR"
+            "Started for another PR"
         };
         page.markup(format_args!(
             "<p>{note} &middot; <a href=\"?history={}\">Original PR</a></p>",

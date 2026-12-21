@@ -346,7 +346,7 @@ fn label(state: &str) -> &'static str {
         "unchecked" => "Waiting for a builder",
         "running" => "Check running",
         "fail" => "Check failed",
-        "await-record" => "Result check waiting for a builder",
+        "await-record" => "Result check waiting",
         "overridden" => "Checks overridden",
         "canceled" => "Check canceled",
         "landed" => "Prefix landed",
@@ -403,8 +403,16 @@ impl Lead {
     }
 }
 
-/// A PR's state in plain words and where it leads.
-fn status(state: &str, ticket: Option<&[u8; 32]>, checks: Option<&Checks>) -> (&'static str, Lead) {
+/// A PR's state in plain words and where it leads. A check state names
+/// only the step that matters now: the first check until it passes,
+/// then the result check. `candidate` says the first check is itself
+/// the result check.
+fn status(
+    state: &str,
+    candidate: bool,
+    ticket: Option<&[u8; 32]>,
+    checks: Option<&Checks>,
+) -> (&'static str, Lead) {
     let key = ticket.map(|t| Id::Sha256(*t));
     let lead = |check: Option<&Check>| match check {
         Some(c) => Lead::check(c, ticket),
@@ -412,38 +420,35 @@ fn status(state: &str, ticket: Option<&[u8; 32]>, checks: Option<&Checks>) -> (&
     };
     let full = checks.map(|c| &c.full);
     let record = checks.and_then(|c| c.record.as_ref());
-    match state {
-        "approved" => (
-            label(state),
-            key.map_or(Lead::Nowhere, |k| Lead::Pr(k, "#decision")),
-        ),
-        "pass" => (label(state), lead(record.or(full))),
-        "running" | "canceled" | "unchecked" => (label(state), lead(full)),
-        // As classified: the result check fails only after a passing
-        // submission check.
-        "fail" => (
-            label(state),
-            lead(
-                record
-                    .filter(|r| r.state == "fail" && full.is_some_and(|f| f.state == "pass"))
-                    .or(full),
-            ),
-        ),
-        "await-record" => {
-            let words = match record.map(|r| r.state) {
-                Some("running") => "Result check running",
-                Some("canceled") => "Result check canceled",
-                _ => label(state),
-            };
-            (words, lead(record))
+    // As classified: the result check fails only after a passing
+    // submission check.
+    let failed = record.filter(|r| r.state == "fail" && full.is_some_and(|f| f.state == "pass"));
+    let (result, step, check) = match state {
+        "approved" | "overridden" => {
+            let decision = key.map_or(Lead::Nowhere, |k| Lead::Pr(k, "#decision"));
+            return (label(state), decision);
         }
-        _ => (label(state), key.map_or(Lead::Nowhere, Lead::History)),
-    }
+        "pass" => return (label(state), lead(record.or(full))),
+        "await-record" => (true, record.map_or("unchecked", |r| r.state), record),
+        "fail" if failed.is_some() => (true, state, failed),
+        "running" | "canceled" | "unchecked" | "fail" => (candidate, state, full),
+        _ => return (label(state), key.map_or(Lead::Nowhere, Lead::History)),
+    };
+    let words = match (result, step) {
+        (false, "running" | "fail" | "canceled") => label(step),
+        (false, _) => label("unchecked"),
+        (true, "running") => "Result check running",
+        (true, "fail") => "Result check failed",
+        (true, "canceled") => "Result check canceled",
+        (true, _) => label("await-record"),
+    };
+    (words, lead(check))
 }
 
 fn badge(
     page: &mut Page<'_, impl Reservations>,
     state: &str,
+    candidate: bool,
     ticket: Option<&[u8; 32]>,
     checks: Option<&Checks>,
 ) -> Render {
@@ -457,7 +462,7 @@ fn badge(
     } else {
         "badge"
     };
-    let (words, lead) = status(state, ticket, checks);
+    let (words, lead) = status(state, candidate, ticket, checks);
     lead.open(page)?;
     page.markup(format_args!(" class=\"{style}\">{words}"))?;
     page.text(lead.close())
@@ -492,59 +497,22 @@ fn status_of(item: &queue::Item) -> (&'static str, &'static str) {
     (group, state)
 }
 
-/// One of a PR's checks in plain words and where it leads: its log, or
-/// what it waits on. No builder claims a check whose PR's checks were
+/// One of a PR's checks in a word or two and where it leads: its log,
+/// or what it waits on. No builder claims a check whose PR's checks were
 /// overridden, or a result check before the submission check passed.
 fn progress(check: &Check, checks: &Checks, ticket: &[u8; 32]) -> (&'static str, Lead) {
     let lead = Lead::check(check, Some(ticket));
     match check.state {
-        "pass" => ("passed", lead),
-        "fail" => ("failed", lead),
-        "running" => ("running", lead),
-        "canceled" => ("canceled", lead),
-        _ if checks.overridden => (
-            "not run: checks overridden",
-            Lead::Pr(Id::Sha256(*ticket), "#decision"),
-        ),
-        _ if !std::ptr::eq(check, &checks.full) && checks.full.state != "pass" => (
-            "waits for the submission check",
-            Lead::check(&checks.full, Some(ticket)),
-        ),
-        _ => ("waiting for a builder", Lead::Builders),
-    }
-}
-
-/// Each check's state in plain words, leading to its log or to what it
-/// waits on.
-fn steps(
-    page: &mut Page<'_, impl Reservations>,
-    scope: Scope,
-    checks: &Checks,
-    ticket: &[u8; 32],
-) -> Render {
-    let first = if matches!(scope, Scope::Candidate) {
-        "Result check"
-    } else {
-        "Submission check"
-    };
-    let both = [
-        (first, Some(&checks.full)),
-        ("Result check", checks.record.as_ref()),
-    ];
-    for (i, (stage, check)) in both.into_iter().enumerate() {
-        let Some(check) = check else { continue };
-        if i > 0 {
-            page.text(" &middot; ")?;
+        "pass" => ("Passed", lead),
+        "fail" => ("Failed", lead),
+        "running" => ("Running", lead),
+        "canceled" => ("Canceled", lead),
+        _ if checks.overridden => ("Not run", Lead::Pr(Id::Sha256(*ticket), "#decision")),
+        _ if !std::ptr::eq(check, &checks.full) && checks.full.state != "pass" => {
+            ("Not started", Lead::check(&checks.full, Some(ticket)))
         }
-        let (words, lead) = progress(check, checks, ticket);
-        lead.open(page)?;
-        page.markup(format_args!(">{stage} {words}"))?;
-        if check.attempt > 1 {
-            page.markup(format_args!(", attempt {}", check.attempt))?;
-        }
-        page.text(lead.close())?;
+        _ => (label("unchecked"), Lead::Builders),
     }
-    Ok(())
 }
 
 fn branch(page: &mut Page<'_, impl Reservations>, name: &str) -> Render {
@@ -628,19 +596,18 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                     overrides::Utc(p.prepared_ms)
                 ))?;
             }
-            if let Some(p) = link {
-                page.text("<br>")?;
-                steps(page, queue.policy.scope, &p.checks, &p.ticket)?;
-            } else if let Some(p) = prepared {
+            if let Some(p) = prepared.filter(|_| link.is_none()) {
                 page.markup(format_args!(
                     r#"<br><a href="?history={}">Decision history</a>"#,
                     Id::Sha256(p.ticket)
                 ))?;
             }
             page.text("</small></div>")?;
+            // The badge is the row's one status, leading to its step.
             badge(
                 page,
                 state,
+                matches!(queue.policy.scope, Scope::Candidate),
                 prepared.map(|p| &p.ticket),
                 prepared.map(|p| &p.checks),
             )?;
@@ -726,9 +693,7 @@ fn check_info(
         r#"<article class="check"><div class="row"><strong>{heading}</strong>"#
     ))?;
     lead.open(page)?;
-    let mut chars = words.chars();
-    let first = chars.next().unwrap_or(' ').to_ascii_uppercase();
-    page.markup(format_args!(">{first}{}", chars.as_str()))?;
+    page.markup(format_args!(">{words}"))?;
     page.text(lead.close())?;
     page.text("</div>")?;
     if check.attempt > 0 {
@@ -892,7 +857,8 @@ fn detail<W: Write>(
     page.text(r#"<div class="row"><h1>"#)?;
     branch(page, &ticket.topic)?;
     page.text("</h1>")?;
-    badge(page, state, Some(token), Some(&checks))?;
+    let candidate = matches!(policy.scope, Scope::Candidate);
+    badge(page, state, candidate, Some(token), Some(&checks))?;
     page.text("</div>")?;
     let selection = if Some(ticket.through) == Id::from_hex(ticket.format, &ticket.tip) {
         "Full submission"
@@ -973,7 +939,7 @@ fn decision(
     check_info(
         page,
         if matches!(policy.scope, Scope::Candidate) {
-            "Candidate check"
+            "Result check"
         } else {
             "Submission check"
         },
@@ -1090,4 +1056,175 @@ fn destinations(
         ))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The first check's job is all 1s, the result check's all 2s.
+    fn check(state: &'static str, job: u8) -> Check {
+        let claimed = state != "unchecked";
+        Check {
+            state,
+            attempt: u64::from(claimed),
+            finished_ms: 0,
+            evidence: None,
+            job: claimed.then_some([job; 32]),
+            lost: 0,
+        }
+    }
+
+    #[test]
+    fn a_status_names_only_the_step_that_matters_now() {
+        let ticket = [9; 32];
+        let shown = |state, candidate, full, record: Option<&'static str>| {
+            let checks = Checks {
+                full: check(full, 1),
+                record: record.map(|r| check(r, 2)),
+                approval: None,
+                overridden: state == "overridden",
+            };
+            let (words, lead) = status(state, candidate, Some(&ticket), Some(&checks));
+            let to = match lead {
+                Lead::Log(Id::Sha256([1, ..])) => "full log",
+                Lead::Log(Id::Sha256([2, ..])) => "result log",
+                Lead::Log(_) => "other log",
+                Lead::Builders => "builders",
+                Lead::Pr(_, part) => part,
+                Lead::History(_) => "history",
+                Lead::Nowhere => "nowhere",
+            };
+            (words, to)
+        };
+        let waiting = Some("unchecked");
+        for (state, candidate, full, record, want) in [
+            (
+                "unchecked",
+                false,
+                "unchecked",
+                waiting,
+                ("Waiting for a builder", "builders"),
+            ),
+            (
+                "running",
+                false,
+                "running",
+                waiting,
+                ("Check running", "full log"),
+            ),
+            ("fail", false, "fail", waiting, ("Check failed", "full log")),
+            (
+                "canceled",
+                false,
+                "canceled",
+                None,
+                ("Check canceled", "full log"),
+            ),
+            (
+                "await-record",
+                false,
+                "pass",
+                waiting,
+                ("Result check waiting", "builders"),
+            ),
+            (
+                "await-record",
+                false,
+                "pass",
+                Some("running"),
+                ("Result check running", "result log"),
+            ),
+            (
+                "await-record",
+                false,
+                "pass",
+                Some("canceled"),
+                ("Result check canceled", "result log"),
+            ),
+            (
+                "fail",
+                false,
+                "pass",
+                Some("fail"),
+                ("Result check failed", "result log"),
+            ),
+            (
+                "pass",
+                false,
+                "pass",
+                Some("pass"),
+                ("Checks passed", "result log"),
+            ),
+            (
+                "unchecked",
+                true,
+                "unchecked",
+                None,
+                ("Result check waiting", "builders"),
+            ),
+            (
+                "running",
+                true,
+                "running",
+                None,
+                ("Result check running", "full log"),
+            ),
+            (
+                "fail",
+                true,
+                "fail",
+                None,
+                ("Result check failed", "full log"),
+            ),
+            (
+                "canceled",
+                true,
+                "canceled",
+                None,
+                ("Result check canceled", "full log"),
+            ),
+            ("pass", true, "pass", None, ("Checks passed", "full log")),
+            (
+                "overridden",
+                false,
+                "unchecked",
+                waiting,
+                ("Checks overridden", "#decision"),
+            ),
+            ("approved", false, "pass", None, ("Approved", "#decision")),
+            (
+                "changes",
+                false,
+                "pass",
+                None,
+                ("Changes requested", "history"),
+            ),
+        ] {
+            assert_eq!(shown(state, candidate, full, record), want, "{state}");
+        }
+    }
+
+    #[test]
+    fn each_check_on_the_pr_page_reads_in_a_word_or_two() {
+        let ticket = [1; 32];
+        // Any check other than the first is a later one.
+        let record = check("unchecked", 2);
+        let blocked = Checks {
+            full: check("running", 1),
+            record: None,
+            approval: None,
+            overridden: false,
+        };
+        let (words, lead) = progress(&record, &blocked, &ticket);
+        assert_eq!(words, "Not started");
+        assert!(matches!(lead, Lead::Log(Id::Sha256([1, ..]))));
+        let overridden = Checks {
+            overridden: true,
+            ..blocked
+        };
+        let (words, lead) = progress(&record, &overridden, &ticket);
+        assert_eq!(words, "Not run");
+        assert!(matches!(lead, Lead::Pr(_, "#decision")));
+    }
 }

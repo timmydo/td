@@ -195,7 +195,8 @@ fn render(
             "<p><a href=\"?pr={}\">Current review</a></p>",
             Id::Sha256(*token)
         ))?;
-        badge(page, state, Some(token), Some(&checks))?;
+        let candidate = policy(db)?.is_some_and(|p| matches!(p.scope, Scope::Candidate));
+        badge(page, state, candidate, Some(token), Some(&checks))?;
     }
     waiver(db, page, token)?;
     jobs(db, page, revision, token, &context, &checks, through)?;
