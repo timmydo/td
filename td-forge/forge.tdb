@@ -1,4 +1,4 @@
-store forge version 8;
+store forge version 9;
 
 role forge;
 abort moved = 1;
@@ -352,6 +352,9 @@ table mirrors {
     acknowledged u64 default 0,
     attempt u64 default 0,
     expected text(64),
+    -- When the destination last confirmed main, in milliseconds since
+    -- the epoch by the forge's clock; 0 before version 9 recorded it.
+    confirmed_ms u64 default 0,
     primary key (name),
     check (acknowledged = 0 or (expected != '-' and attempt > 0)),
     check (first_g > 0 and (acknowledged = 0 or acknowledged >= first_g)),
@@ -363,6 +366,16 @@ table deliveries {
     ticket bytes(32),
     outcome text(10),
     observed text(64),
+    -- When the attempt started and when it recorded an outcome, in
+    -- milliseconds since the epoch; 0 when not recorded: any time of an
+    -- attempt from before version 9, and the finish of one still
+    -- `sending` or marked `uncertain`.
+    started_ms u64 default 0,
+    finished_ms u64 default 0,
+    -- Why a `retry` failed: `transport` (the destination did not confirm),
+    -- `declined` (it refused main) or `local` (the forge could not send);
+    -- '' for other outcomes and attempts from before version 9.
+    cause text(10) default '',
     primary key (name, attempt),
     check (attempt > 0),
     -- A ticket names a landing or a main_sets entry. A destination that
@@ -999,7 +1012,8 @@ query job_origin(revision u64, context bytes(32), attempt u64) for forge {
 }
 
 query job_log(revision u64, context bytes(32), after u64) for forge {
-    select j.attempt, j.job, j.ticket, j.stage, a.state, a.evidence from check_jobs as j
+    select j.attempt, j.job, j.ticket, j.stage, a.state, a.evidence, a.finished_ms
+    from check_jobs as j
         join attempts as a on a.revision = j.revision and a.context = j.context and a.attempt = j.attempt
     where j.revision = $revision and j.context = $context and j.attempt > $after order by key limit 32
 }
@@ -1497,7 +1511,8 @@ query mirror_names(after text(64)) for forge {
 }
 
 query mirror(name text(64)) for forge {
-    select binding, epoch, first_g, acknowledged, expected, attempt from mirrors where name = $name
+    select binding, epoch, first_g, acknowledged, expected, attempt, confirmed_ms
+    from mirrors where name = $name
 }
 
 query next_landing(after u64) for forge {
@@ -1513,7 +1528,8 @@ query next_main_set(after u64) for forge {
 }
 
 query delivery(name text(64), n u64) for forge {
-    select outcome from deliveries where name = $name and attempt = $n
+    select outcome, started_ms, finished_ms, observed, cause from deliveries
+    where name = $name and attempt = $n
 }
 
 query delivery_log(name text(64), after u64) for forge {
@@ -1522,7 +1538,7 @@ query delivery_log(name text(64), after u64) for forge {
 }
 
 command start_delivery(name text(64), binding bytes(32), epoch bytes(16), previous u64,
-                       g u64, ticket bytes(32), last u64) for forge {
+                       g u64, ticket bytes(32), last u64, at_ms u64) for forge {
     require one mirrors where name = $name and binding = $binding and epoch = $epoch
         and acknowledged = $previous and attempt = $last and $g > $previous
         and ($previous > 0 or $g = first_g) else stale;
@@ -1535,16 +1551,19 @@ command start_delivery(name text(64), binding bytes(32), epoch bytes(16), previo
          or exists(select generation from main_sets where generation = $g and id = $ticket)) else stale;
     update deliveries set outcome = 'uncertain'
         where name = $name and attempt = $last and outcome = 'sending';
-    insert deliveries (name, attempt, ticket, outcome, observed)
-        values ($name, $last + 1, $ticket, 'sending', '-');
+    insert deliveries (name, attempt, ticket, outcome, observed, started_ms)
+        values ($name, $last + 1, $ticket, 'sending', '-', $at_ms);
     update mirrors set attempt = $last + 1 where name = $name;
 }
 
 command finish_delivery(name text(64), epoch bytes(16), n u64, ticket bytes(32),
-                        outcome text(10), observed text(64)) for forge {
+                        outcome text(10), observed text(64), at_ms u64, cause text(10)) for forge {
     require one mirrors where name = $name and epoch = $epoch and attempt = $n else stale;
     require one deliveries where name = $name and attempt = $n and ticket = $ticket
         and outcome = 'sending' else stale;
+    require one mirrors where name = $name and
+        (($outcome = 'retry' and $cause in ('transport', 'declined', 'local'))
+         or ($outcome != 'retry' and $cause = '')) else stale;
     require one mirrors where name = $name and
         ($outcome in ('retry', 'diverged') or
          ($outcome = 'refused' and exists(select generation from main_sets using by_id
@@ -1556,15 +1575,18 @@ command finish_delivery(name text(64), epoch bytes(16), n u64, ticket bytes(32),
                 where id = $ticket and new_tip = $observed)))) else stale;
     let l = select generation from landings where ticket = $ticket;
     for item in l {
-        update mirrors set acknowledged = item.generation, expected = $observed
+        update mirrors set acknowledged = item.generation, expected = $observed,
+            confirmed_ms = $at_ms
             where name = $name and $outcome in ('sent', 'observed');
     }
     let s = select generation from main_sets using by_id where id = $ticket;
     for item in s {
-        update mirrors set acknowledged = item.generation, expected = $observed
+        update mirrors set acknowledged = item.generation, expected = $observed,
+            confirmed_ms = $at_ms
             where name = $name and $outcome in ('sent', 'observed');
     }
-    update deliveries set outcome = $outcome, observed = $observed
+    update deliveries set outcome = $outcome, observed = $observed, finished_ms = $at_ms,
+        cause = $cause
         where name = $name and attempt = $n;
 }
 

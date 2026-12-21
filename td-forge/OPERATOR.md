@@ -1893,8 +1893,14 @@ and another independently for the backup.
 On a transient failure the next pass resumes at the first
 unconfirmed landing. Stop the service or timer and investigate an interrupted
 send, divergence or restore. The private review queue links to
-**Publication status** for each mirror's last confirmation and
-next landing. That page reads local records only.
+**Publication status**: for each mirror, "main at" the short commit
+it last confirmed and when, the latest attempt's time and outcome
+when it did not confirm ("Last try TIME, failed: ..."), "Sending
+since TIME" while one is in flight, and the next entry to send.
+Attempts and confirmations recorded before the store's version 9
+show "before times were recorded". Full commit IDs are under
+**Commit IDs**; the attempt number `publish` takes is in
+`mirror-status`. That page reads local records only.
 
 ### Catch up or recover
 

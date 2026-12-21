@@ -308,6 +308,13 @@ fn mirrors_publish_a_move_and_lease_a_rewrite() {
         )),
         "{status}"
     );
+    let strict = |page: String| page.split_once("<h2>strict</h2>").unwrap().1.to_owned();
+    let page = strict(review::view(&f, "mirrors="));
+    assert!(
+        page.contains(&format!("main at <code>{}</code>", &two[..12]))
+            && page.contains(", failed: the destination did not confirm the update</p>"),
+        "{page}"
+    );
     // A destination that refuses it needs the owner: nothing retries it,
     // and a live publisher stops.
     let mut live = f
@@ -346,6 +353,12 @@ fn mirrors_publish_a_move_and_lease_a_rewrite() {
             t = rewrite.ticket
         )),
         "{log}"
+    );
+    let page = strict(review::view(&f, "mirrors="));
+    assert!(
+        page.contains("Refused, needs the owner")
+            && page.contains(", refused: the destination would not accept the rewrite of main</p>"),
+        "{page}"
     );
     f.reject(&["publish-queue", "repo", "strict", "--", &recv, "strict"]);
     assert_eq!(f.run(&["mirror-log", "repo", "strict"]), log);
@@ -588,6 +601,15 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
             f.run(&["mirror-log", "repo", "peer"]),
             format!("1 3 {t} sent {base}\n")
         );
+        // A confirmation from before times were recorded invents none.
+        let page = review::view(&f, "mirrors=");
+        assert!(
+            page.contains(&format!(
+                "main at <code>{}</code> &middot; confirmed before times were recorded</p>",
+                &base[..12]
+            )) && !page.contains("Last try"),
+            "{page}"
+        );
         // New work moves main by set-main, and the mirror publishes it.
         f.run(&["fork-ref", "repo", MAIN, &base, TOPIC]);
         f.git(&["checkout", "-b", "work"]);
@@ -605,6 +627,14 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
         assert_eq!(
             f.run(&["mirror-log", "repo", "peer"]),
             format!("1 3 {t} sent {base}\n2 6 {id} sent {tip}\n")
+        );
+        let page = review::view(&f, "mirrors=");
+        assert!(
+            page.contains(&format!(
+                "main at <code>{}</code> &middot; confirmed 20",
+                &tip[..12]
+            )) && !page.contains("before times"),
+            "{page}"
         );
         assert_eq!(f.run(&["landing-log", "repo"]).lines().count(), 2);
         // The history the earlier build wrote lists after the migration

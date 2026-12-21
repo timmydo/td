@@ -2409,6 +2409,18 @@ its successor. This does not cancel a remote operation. Fence old
 processes before retrying. Reuse of an attempt number across a backup
 restore never authorizes an old publisher to finish.
 
+Each attempt records when it started and, with its outcome, when it
+finished, in milliseconds since the epoch by the forge's clock, as
+other forge times are; a `retry` also records its cause: `transport`
+(no confirmation from the destination: a lost connection, an unpack
+error, a failed exit or a missing readback), `declined` (a refused
+landing or fast-forward) or `local` (the forge could not read, verify
+or start the send). A confirmation sets the mirror's confirmation
+time to its finish. An attempt later marked `uncertain` keeps no
+finish time. Store version 9 added these columns; rows from before it
+read 0 and an empty cause, which mean not recorded. The publication
+status page shows them; `mirror-log` does not print them.
+
 `mirror-log REPO NAME [AFTER]` shows attempts in order, starting
 strictly after the supplied attempt number or at the beginning.
 Each line is `ATTEMPT GENERATION TICKET OUTCOME OBSERVED`. Discard
@@ -2689,13 +2701,20 @@ While the stream is open request a two-second browser refresh. Append
 offset inside elided output starts the kept tail.
 Link from the PR page, builder list, report and decision history. History
 can page back through scheduled attempts with `&through=N`, showing
-up to 32 attempt numbers per stage. Superseded attempts keep their
+up to 32 attempts per stage in order, each by its stage, state and,
+once it has a verdict, when it finished. Superseded attempts keep their
 own logs, even when they have no report.
 
 GET with `mirrors=` shows the first page of recorded publication
 progress. Append a mirror name for the next page as for `mirrors`.
-Show each destination independently, including its last confirmed
-generation and result, pending landing and any restore or retry state.
+Show each destination independently: its state in words; "main at"
+the short ID of the result it last confirmed and when it confirmed
+it; the latest attempt's start and outcome when that attempt is not
+the confirmation ("Sending since TIME", or "Last try TIME, failed:
+CAUSE"); and the next entry to send. An attempt or confirmation from
+before store version 9 has no time and reads "before times were
+recorded". Full commit IDs stay in collapsed details; attempt numbers
+and generations stay on the CLI.
 A page uses one local snapshot. Never contact a peer or include the
 transport binding or restore token. Link pending PRs to history.
 
@@ -2793,10 +2812,12 @@ which submitted push of its branch it was ("3rd push", counted over
 at most 1,024 earlier pushes, else omitted). A check is its stage of
 a branch at the short ID of the last commit it checks (the tip, or a
 prefix's end), on a builder, with ", attempt N" past the first and
-how long it waited, ran or has run. Submission revisions,
-preparation numbers, builder configuration versions and turns, main
-generations and job digests stay in URLs, collapsed details, the
-publication status page and the CLI.
+how long it waited, ran or has run. A destination's publication is
+the short ID it confirmed and when, and its latest attempt's time
+and outcome. Submission revisions, preparation numbers, builder
+configuration versions and turns, main generations, publication
+attempt numbers and job digests stay in URLs, collapsed details and
+the CLI.
 
 Each state names itself in about three words and leads to what
 explains it: a running, finished or canceled check to its log (a

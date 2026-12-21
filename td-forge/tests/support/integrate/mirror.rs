@@ -977,15 +977,22 @@ fn private_review_reports_each_destination_without_transport_data() {
         send(&f, "github", &p);
         let status = review::view(&f, "mirrors=");
         assert!(status.contains("github") && status.contains("claw1"));
-        assert!(status.contains("Current") && status.contains("Pending"));
+        assert!(status.contains("Up to date") && status.contains("Behind main, waiting to send"));
         assert!(status.contains(&format!("?history={}", p.ticket)));
-        assert!(status.contains(&p.tip));
+        // The full ID only in the collapsed details, the short one shown.
+        assert!(status.contains(&format!("<dd><code>{}</code></dd>", p.tip)));
+        let main_at = format!(
+            "main at <code>{}</code> &middot; confirmed 20",
+            &p.tip[..12]
+        );
+        assert!(status.contains(&main_at), "{status}");
+        assert!(status.contains(&format!("landing</a> of <code>{}</code>", &p.tip[..12])));
         assert!(!status.contains("<form"));
         assert!(!f.scratch.join("claw1").exists());
-        assert!(
-            status.contains("No confirmed landing.")
-                && status.contains("Last confirmed generation 4")
-        );
+        assert!(status.contains("Nothing confirmed yet."));
+        for counter in ["Attempt", "attempt", "eneration", "before times"] {
+            assert!(!status.contains(counter), "{status}");
+        }
         f.reject(&[
             "publish",
             "repo",
@@ -1001,12 +1008,19 @@ fn private_review_reports_each_destination_without_transport_data() {
         let next = review::view(&f, "mirrors=");
         let (backup, primary) = next.split_once("<h2>github</h2>").unwrap();
         assert!(
-            backup.contains("Retry needed")
-                && backup.contains("Attempt 1")
-                && backup.contains(&p.tip)
+            backup.contains("Last send failed, retry needed")
+                && backup.contains("Last try 20")
+                && backup.contains(", failed: the destination did not confirm the update</p>")
+                && !backup.contains("Attempt")
+                && backup.contains(&p.tip),
+            "{backup}"
         );
         assert!(
-            primary.contains("Pending") && primary.contains(&p.tip) && primary.contains(&q.tip)
+            primary.contains("Behind main, waiting to send")
+                && primary.contains(&p.tip)
+                && primary.contains(&q.tip)
+                && !primary.contains("Last try"),
+            "{primary}"
         );
         f.db.restore(f.scratch.path());
         let page = review::view(&f, "mirrors=");

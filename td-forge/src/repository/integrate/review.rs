@@ -1009,34 +1009,51 @@ fn destinations(
         })?;
     }
     for (name, mirror) in &entries {
-        let status = match mirror.state() {
-            "pending" => "Pending",
-            "current" => "Current",
+        let state = mirror.state();
+        let interrupted = mirror
+            .last
+            .as_ref()
+            .is_some_and(|last| last.outcome == "uncertain");
+        let status = match state {
+            "pending" => "Behind main, waiting to send",
+            "current" => "Up to date",
             "sending" => "Sending",
-            "retry" => "Retry needed",
-            "diverged" => "Diverged",
+            "retry" if interrupted => "Last send interrupted, retry needed",
+            "retry" => "Last send failed, retry needed",
+            "diverged" => "Diverged, needs the owner",
             "refused" => "Refused, needs the owner",
             "restore" => "Restore reconciliation needed",
             _ => return Err(invalid().into()),
         };
         page.text("<h2>")?;
         page.escape(name.as_bytes(), false)?;
-        page.markup(format_args!(
-            "</h2><p><strong>{status}</strong> &middot; Attempt {}</p>",
-            mirror.attempt
-        ))?;
-        if mirror.confirmed == 0 {
-            page.text("<p>No confirmed landing.</p>")?;
-        } else {
-            let id = mirror.expected.ok_or_else(invalid)?;
-            page.markup(format_args!(
-                "<p>Last confirmed generation {}<br><code>{id}</code></p>",
-                mirror.confirmed
-            ))?;
+        page.markup(format_args!("</h2><p><strong>{status}</strong></p>"))?;
+        let confirmed = mirror.expected.filter(|_| mirror.confirmed > 0);
+        if mirror.confirmed > 0 && confirmed.is_none() {
+            return Err(invalid().into());
+        }
+        match confirmed {
+            Some(id) => {
+                page.text("<p>main at ")?;
+                short(page, id)?;
+                page.markup(format_args!(
+                    " &middot; confirmed {}</p>",
+                    When(mirror.confirmed_ms)
+                ))?;
+            }
+            None => page.text("<p>Nothing confirmed yet.</p>")?,
+        }
+        if let Some(last) = &mirror.last {
+            last_attempt(page, last, state == "restore")?;
         }
         match mirror.next.as_ref().map(|next| (next, next.entry)) {
             Some((next, mirror::Entry::Landing)) => {
-                page.markup(format_args!("<p><a href=\"?history={}\">Next landing &middot; Generation {}</a><br><code>{}</code></p>",Id::Sha256(next.ticket),next.generation,next.result))?;
+                page.markup(format_args!(
+                    "<p>Next to send: <a href=\"?history={}\">landing</a> of ",
+                    Id::Sha256(next.ticket)
+                ))?;
+                short(page, next.result)?;
+                page.text("</p>")?;
             }
             Some((next, entry)) => {
                 let kind = if entry == mirror::Entry::Rewrite {
@@ -1044,9 +1061,35 @@ fn destinations(
                 } else {
                     "fast-forward"
                 };
-                page.markup(format_args!("<p>Next: main set by the owner ({kind}) &middot; Generation {}<br><code>{}</code></p>",next.generation,next.result))?;
+                page.text("<p>Next to send: ")?;
+                short(page, next.result)?;
+                page.markup(format_args!(", main set by the owner ({kind})</p>"))?;
             }
             None => {}
+        }
+        // Full IDs stay available, collapsed, for the operator's CLI.
+        let seen = mirror
+            .last
+            .as_ref()
+            .filter(|last| last.outcome == "diverged")
+            .and_then(|last| last.observed);
+        if confirmed.is_some() || mirror.next.is_some() || seen.is_some() {
+            page.text(r#"<details><summary>Commit IDs</summary><dl>"#)?;
+            if let Some(id) = confirmed {
+                page.markup(format_args!("<dt>Confirmed</dt><dd><code>{id}</code></dd>"))?;
+            }
+            if let Some(next) = &mirror.next {
+                page.markup(format_args!(
+                    "<dt>Next to send</dt><dd><code>{}</code></dd>",
+                    next.result
+                ))?;
+            }
+            if let Some(id) = seen {
+                page.markup(format_args!(
+                    "<dt>Destination's main</dt><dd><code>{id}</code></dd>"
+                ))?;
+            }
+            page.text("</dl></details>")?;
         }
     }
     if entries.len() == 32 {
@@ -1056,6 +1099,67 @@ fn destinations(
         ))?;
     }
     Ok(())
+}
+
+/// A recorded time, or that it predates the forge recording one.
+struct When(u64);
+
+impl std::fmt::Display for When {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == 0 {
+            f.write_str("before times were recorded")
+        } else {
+            overrides::Utc(self.0).fmt(f)
+        }
+    }
+}
+
+/// A mirror's latest attempt, unless it is the confirmation itself.
+/// `restored`: the store was restored from a backup, which nothing in
+/// flight survives until `resume-mirror` reconciles it.
+fn last_attempt(
+    page: &mut Page<'_, impl Reservations>,
+    last: &mirror::Attempt,
+    restored: bool,
+) -> Result<(), Failure> {
+    let at = When(if last.started_ms > 0 {
+        last.started_ms
+    } else {
+        last.finished_ms
+    });
+    let outcome = match (last.outcome, last.cause) {
+        ("sent" | "observed", _) => return Ok(()),
+        ("sending", _) if restored => {
+            return Ok(page.markup(format_args!(
+                "<p>Sending when the backup was taken, started {at}</p>"
+            ))?);
+        }
+        ("sending", _) if last.started_ms == 0 => {
+            return Ok(page.text("<p>Sending, started before times were recorded</p>")?);
+        }
+        ("sending", _) => {
+            return Ok(page.markup(format_args!("<p>Sending since {at}</p>"))?);
+        }
+        ("retry", "transport") => "failed: the destination did not confirm the update",
+        ("retry", "declined") => "failed: the destination declined the update of main",
+        ("retry", "local") => "failed: the forge could not send it",
+        ("retry", _) => "failed",
+        ("uncertain", _) => "outcome unknown: the send was interrupted",
+        ("refused", _) => "refused: the destination would not accept the rewrite of main",
+        ("diverged", _) => {
+            page.markup(format_args!("<p>Last try {at}, stopped: "))?;
+            match last.observed {
+                Some(id) => {
+                    page.text("the destination's main is at ")?;
+                    short(page, id)?;
+                }
+                None => page.text("the destination has no main")?,
+            }
+            return Ok(page.text("</p>")?);
+        }
+        _ => return Err(invalid().into()),
+    };
+    Ok(page.markup(format_args!("<p>Last try {at}, {outcome}</p>"))?)
 }
 
 #[cfg(test)]
@@ -1226,5 +1330,95 @@ mod tests {
         let (words, lead) = progress(&record, &overridden, &ticket);
         assert_eq!(words, "Not run");
         assert!(matches!(lead, Lead::Pr(_, "#decision")));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_last_attempt_reads_as_its_time_and_outcome() {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let seen = Id::Sha1([0xab; 20]);
+        let render = |last: &mirror::Attempt, restored| {
+            let mut page = Page {
+                admission: &admission,
+                body: Vec::new(),
+            };
+            last_attempt(&mut page, last, restored)
+                .ok()
+                .map(|()| page.body)
+        };
+        let attempt = |outcome, cause, started_ms, finished_ms, observed| mirror::Attempt {
+            outcome,
+            started_ms,
+            finished_ms,
+            observed,
+            cause,
+        };
+        let shown = |outcome, cause, started_ms, observed| {
+            let finished = if started_ms == 0 { 0 } else { started_ms + 1 };
+            let last = attempt(outcome, cause, started_ms, finished, observed);
+            String::from_utf8(render(&last, false).unwrap()).unwrap()
+        };
+        // 2026-12-21 14:02 UTC.
+        let at = 1_797_861_720_000;
+        let try_at = "<p>Last try 2026-12-21 14:02 UTC, ";
+        assert_eq!(shown("sent", "", at, Some(seen)), "");
+        assert_eq!(shown("observed", "", at, Some(seen)), "");
+        assert_eq!(
+            shown("sending", "", at, None),
+            "<p>Sending since 2026-12-21 14:02 UTC</p>"
+        );
+        for (cause, words) in [
+            (
+                "transport",
+                "failed: the destination did not confirm the update",
+            ),
+            (
+                "declined",
+                "failed: the destination declined the update of main",
+            ),
+            ("local", "failed: the forge could not send it"),
+        ] {
+            assert_eq!(
+                shown("retry", cause, at, None),
+                format!("{try_at}{words}</p>")
+            );
+        }
+        assert_eq!(
+            shown("uncertain", "", at, None),
+            format!("{try_at}outcome unknown: the send was interrupted</p>")
+        );
+        assert_eq!(
+            shown("refused", "", at, None),
+            format!("{try_at}refused: the destination would not accept the rewrite of main</p>")
+        );
+        assert_eq!(
+            shown("diverged", "", at, Some(seen)),
+            format!("{try_at}stopped: the destination's main is at <code>abababababab</code></p>")
+        );
+        assert_eq!(
+            shown("diverged", "", at, None),
+            format!("{try_at}stopped: the destination has no main</p>")
+        );
+        // Without a start, the finish dates the try.
+        let finished_only = attempt("retry", "transport", 0, at, None);
+        assert!(String::from_utf8(render(&finished_only, false).unwrap())
+            .unwrap()
+            .starts_with(try_at));
+        // A send in flight when the backup was taken is not running now.
+        let restored = attempt("sending", "", at, 0, None);
+        assert_eq!(
+            String::from_utf8(render(&restored, true).unwrap()).unwrap(),
+            "<p>Sending when the backup was taken, started 2026-12-21 14:02 UTC</p>"
+        );
+        // Rows from before times were recorded invent none.
+        assert_eq!(
+            shown("sending", "", 0, None),
+            "<p>Sending, started before times were recorded</p>"
+        );
+        assert_eq!(
+            shown("retry", "", 0, None),
+            "<p>Last try before times were recorded, failed</p>"
+        );
+        assert!(render(&attempt("bogus", "", at, at, None), false).is_none());
     }
 }

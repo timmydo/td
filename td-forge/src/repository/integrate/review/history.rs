@@ -123,7 +123,7 @@ pub(super) fn problem(
 
 fn evidence(page: &mut Page<'_, impl Reservations>, name: &str, pass: Pass) -> Render {
     page.markup(format_args!(
-        "<details><summary>{name} &middot; Attempt {}</summary><code>{}</code></details>",
+        "<details><summary>{name} evidence</summary>Attempt {}<br><code>{}</code></details>",
         pass.attempt,
         Id::Sha256(pass.evidence)
     ))
@@ -308,9 +308,15 @@ fn jobs(
                 let job = Id::Sha256(bytes(&row, 1)?);
                 let original = Id::Sha256(bytes(&row, 2)?);
                 let (stage, _, state) = capacity::labels(text(&row, 3)?, text(&row, 4)?)?;
+                // Attempts list in order; a finished one says when.
                 page.markup(format_args!(
-                    r#"<div class="tools"><span>{stage} · Attempt {attempt} · {state}</span>"#
+                    r#"<div class="tools"><span>{stage} · {state}"#
                 ))?;
+                match number(&row, 6)? {
+                    0 => {}
+                    ms => page.markup(format_args!(" · {}", overrides::Utc(ms)))?,
+                }
+                page.text("</span>")?;
                 log::link(page, job)?;
                 if original != ticket {
                     page.markup(format_args!(

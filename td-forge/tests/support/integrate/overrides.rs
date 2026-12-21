@@ -447,7 +447,10 @@ fn an_override_approval_keeps_its_canceled_job_visible() {
         .split_once("<h2>")
         .unwrap()
         .0;
-    assert!(jobs.contains("Attempt 1 · Canceled"), "{jobs}");
+    assert!(
+        jobs.contains("check · Canceled</span>") && !jobs.contains("Attempt"),
+        "{jobs}"
+    );
     assert!(jobs.contains(&job), "{jobs}");
     assert!(history.contains("Approved without check results"));
 }

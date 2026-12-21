@@ -93,14 +93,29 @@ pub(super) fn queued(
     Ok(items)
 }
 
+/// A mirror's latest publication attempt. Times are milliseconds since
+/// the epoch, 0 where none was recorded.
+pub(super) struct Attempt {
+    pub(super) outcome: &'static str,
+    pub(super) started_ms: u64,
+    pub(super) finished_ms: u64,
+    /// The destination's main as the attempt saw it, if it saw one.
+    pub(super) observed: Option<Id>,
+    /// Why a `retry` failed, or "" when not recorded.
+    pub(super) cause: &'static str,
+}
+
 pub(super) struct Mirror {
     binding: [u8; 32],
     restore: Option<[u8; 32]>,
     pub(super) confirmed: u64,
+    /// When the destination confirmed `confirmed`, 0 if not recorded.
+    pub(super) confirmed_ms: u64,
     pub(super) attempt: u64,
     pending: &'static str,
     pub(super) expected: Option<Id>,
     pub(super) next: Option<Landing>,
+    pub(super) last: Option<Attempt>,
 }
 
 impl Mirror {
@@ -135,10 +150,12 @@ impl Mirror {
                     binding,
                     restore,
                     confirmed: number(&r, 3)?,
+                    confirmed_ms: number(&r, 6)?,
                     attempt: number(&r, 5)?,
                     pending: "pending",
                     expected,
                     next: None,
+                    last: None,
                 },
             ));
             Ok(())
@@ -153,18 +170,43 @@ impl Mirror {
                 "delivery",
                 &[Arg::Value(Text(name)), Arg::Value(Uint(mirror.attempt))],
                 |r| {
-                    state = Some(match text(&r, 0)? {
-                        "sent" | "observed" => "pending",
-                        "diverged" => "diverged",
-                        "sending" => "sending",
-                        "retry" | "uncertain" => "retry",
-                        "refused" => "refused",
+                    let (outcome, pending) = match text(&r, 0)? {
+                        "sent" => ("sent", "pending"),
+                        "observed" => ("observed", "pending"),
+                        "diverged" => ("diverged", "diverged"),
+                        "sending" => ("sending", "sending"),
+                        "retry" => ("retry", "retry"),
+                        "uncertain" => ("uncertain", "retry"),
+                        "refused" => ("refused", "refused"),
                         _ => return Err(invalid().into()),
-                    });
+                    };
+                    let cause = match text(&r, 4)? {
+                        "" => "",
+                        "transport" => "transport",
+                        "declined" => "declined",
+                        "local" => "local",
+                        _ => return Err(invalid().into()),
+                    };
+                    let observed = match text(&r, 3)? {
+                        "-" => None,
+                        id => Some(parse(id)?),
+                    };
+                    state = Some((
+                        pending,
+                        Attempt {
+                            outcome,
+                            started_ms: number(&r, 1)?,
+                            finished_ms: number(&r, 2)?,
+                            observed,
+                            cause,
+                        },
+                    ));
                     Ok(())
                 },
             )?;
-            mirror.pending = state.ok_or_else(invalid)?;
+            let (pending, last) = state.ok_or_else(invalid)?;
+            mirror.pending = pending;
+            mirror.last = Some(last);
         }
         let after = mirror
             .confirmed

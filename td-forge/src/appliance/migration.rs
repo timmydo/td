@@ -13,6 +13,7 @@ pub(crate) const EARLIER: &[&[u8]] = &[
     include_bytes!("../../schema/forge-v5.tdb"),
     include_bytes!("../../schema/forge-v6.tdb"),
     include_bytes!("../../schema/forge-v7.tdb"),
+    include_bytes!("../../schema/forge-v8.tdb"),
 ];
 
 #[derive(Debug, PartialEq, Eq)]

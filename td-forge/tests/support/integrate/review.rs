@@ -978,8 +978,8 @@ fn approval_requires_origin_and_fresh_checks() {
     post(&f, &fresh, 409);
     let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
     assert!(history.contains("Landed on main") && !history.contains("Current review"));
-    assert!(history.contains("Full check &middot; Attempt 1"));
-    assert!(history.contains("Result check &middot; Attempt 2"));
+    assert!(history.contains("<summary>Full check evidence</summary>Attempt 1<br>"));
+    assert!(history.contains("<summary>Result check evidence</summary>Attempt 2<br>"));
     assert!(history.contains("<strong>Approved</strong><span>alex</span>"));
     assert_eq!(
         f.run(&["review-audit", "repo", &p.ticket]),

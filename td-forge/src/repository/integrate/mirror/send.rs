@@ -334,22 +334,26 @@ impl Peer<'_> {
                     Arg::Value(Uint(generation)),
                     Arg::Value(Bytes(ticket)),
                     Arg::Value(Uint(last)),
+                    Arg::Value(Uint(checks::timestamp_ms())),
                 ],
             )?;
             Ok((db.ready, source, tip, old, attempt, entry))
         })?;
         let reply = deliver(admission, argv, tip, old, &source);
         let mut buf = [0; 64];
-        let (outcome, observed) = match &reply {
-            Ok(sent) => (if *sent { "sent" } else { "observed" }, result),
+        let (outcome, observed, cause) = match &reply {
+            Ok(sent) => (if *sent { "sent" } else { "observed" }, result, ""),
             Err(Failure::MirrorDiverged(Some(id))) => (
                 "diverged",
                 format_into(&mut buf, format_args!("{id}")).map_err(|_| invalid())?,
+                "",
             ),
-            Err(Failure::MirrorDiverged(None)) => ("diverged", "-"),
+            Err(Failure::MirrorDiverged(None)) => ("diverged", "-", ""),
             // A refused rewrite needs the owner, so no batch retries it.
-            Err(Failure::MirrorRefused) if entry == Entry::Rewrite => ("refused", "-"),
-            Err(_) => ("retry", "-"),
+            Err(Failure::MirrorRefused) if entry == Entry::Rewrite => ("refused", "-", ""),
+            Err(Failure::MirrorRefused) => ("retry", "-", "declined"),
+            Err(Failure::MirrorTransport) => ("retry", "-", "transport"),
+            Err(_) => ("retry", "-", "local"),
         };
         connect(|db| {
             if db.ready.store_id != ready.store_id || db.ready.store_epoch != ready.store_epoch {
@@ -365,6 +369,8 @@ impl Peer<'_> {
                     Arg::Value(Bytes(ticket)),
                     Arg::Value(Text(outcome)),
                     Arg::Value(Text(observed)),
+                    Arg::Value(Uint(checks::timestamp_ms())),
+                    Arg::Value(Text(cause)),
                 ],
             )
         })?;

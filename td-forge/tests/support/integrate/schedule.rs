@@ -336,6 +336,14 @@ fn full_job_can_finish_after_main_moves() {
         f.run(&["job-log", "repo", TOPIC, &pin, &q.ticket]),
         format!("1 {record} {} record running -\n", q.ticket)
     );
+    // History lists the jobs in order, a finished one with its time.
+    let history = review::view(&f, &format!("history={}", q.ticket));
+    assert!(
+        history.contains("<span>Full check · Passed · 20")
+            && history.contains("<span>Result check · Running</span>")
+            && !history.contains("Attempt 1 ·"),
+        "{history}"
+    );
 }
 
 #[test]
