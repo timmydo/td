@@ -6343,7 +6343,7 @@ fn collect_root_steps(
         for (path, content) in [
             (
                 "{root}/real-root/etc/forge-db.conf",
-                "connections 16\ncache-frames 2048\nmax-size 256M\nrole forge group 980 quota 16\n",
+                "connections 16\ncache-frames 2048\nmax-size 8G\nrole forge group 980 quota 16\n",
             ),
             (
                 "{root}/real-root/etc/forge.tdb",

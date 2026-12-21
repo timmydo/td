@@ -321,6 +321,41 @@ after that leaves `forge-db` failed and the forge services down until
 the next boot, whose probe resumes at the version the store holds.
 Check `ssh operator main-policy` and `agents` afterward.
 
+### Watch the database's headroom
+
+The forge's database starts at 64 MiB and grows by itself up to 8 GiB
+([td server profile](DESIGN.md#td-server-profile)). Nothing deletes
+its history yet, so it only fills. Once ordinary writes find no room,
+every push, preparation, claim, approval and landing is refused, and
+deploying a larger cap needs an update the forge can still record.
+Read the store's space without reaching td-git's files:
+
+```sh
+ssh operator db-stats
+```
+
+It prints these `name value` lines of `td-db-server stats`, in bytes
+unless named otherwise: `size_bytes`, `size_max_bytes` (the cap),
+`prefix_bytes` (superblocks and log area), `used_bytes`,
+`pending_bytes` (free after the next checkpoint), `reserve_bytes`
+(kept for deletes and checkpoints), `usable_bytes` (what ordinary
+writes can take at the current size), `space_refusals` (writes refused
+for space since the server started), `grow_state` (`idle`, `filling`,
+`waiting` after the filesystem refused a growth, `at-max`, or `off`),
+`grow_target_bytes`, `grows`, `grow_failures`, and `log_used` and
+`log_capacity` (the commit log's ring). Two derived lines close it.
+`headroom_bytes` is `usable_bytes` plus what growth can still add,
+`size_max_bytes` less `size_bytes`. `full_percent` is the share of the
+cap's grid, `size_max_bytes` less `prefix_bytes`, that headroom no
+longer covers, rounded up; the reserve counts as full.
+
+Act at 75%, the [monitor](../td-infra/MONITOR.md)'s alert, which
+leaves 2 GiB to deploy a larger cap or retention. `waiting`, which the
+monitor also alerts on, with a nonzero `grow_failures` means `/var`
+could not hold a growth; free space there first. `waiting` with
+neither failures nor a target is the minute a restart waits after an
+interrupted growth.
+
 ## Deploy and replace a cloud VM
 
 1. Build a new persistent disk with the profile above. Use

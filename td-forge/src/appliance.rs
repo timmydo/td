@@ -147,6 +147,85 @@ fn host_key_blob<'o>(text: &str, out: &'o mut [u8; 68]) -> Option<&'o str> {
     crate::keys::Key::parse(key)?.base64(out)
 }
 
+/// The space, growth and log lines of `td-db-server stats`, in order.
+const DB_STATS: &[&str] = &[
+    "size_bytes",
+    "size_max_bytes",
+    "prefix_bytes",
+    "used_bytes",
+    "pending_bytes",
+    "reserve_bytes",
+    "usable_bytes",
+    "space_refusals",
+    "grow_state",
+    "grow_target_bytes",
+    "grows",
+    "grow_failures",
+    "log_used",
+    "log_capacity",
+];
+
+// The store's headroom, for an operator who cannot reach the admin socket.
+fn db_stats() -> io::Result<()> {
+    let mut buf = [0; 16384];
+    let stats = capture(
+        Command::new(DB).args(["stats", "--run", RUN]),
+        &[],
+        &mut buf,
+    )?;
+    let mut stdout = io::stdout().lock();
+    headroom(stats, &mut stdout)?;
+    stdout.flush()
+}
+
+fn stat<'a>(stats: &'a str, name: &str) -> Option<&'a str> {
+    let mut values = stats
+        .lines()
+        .filter_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+// The selected lines, then what ordinary writes can still take once the
+// store has grown to its maximum, and how full that makes it. The
+// reserve counts as full: inserts never take it. Every line is checked
+// before any is written.
+fn headroom(stats: &str, out: &mut impl Write) -> io::Result<()> {
+    for name in DB_STATS {
+        let value = stat(stats, name).ok_or_else(invalid)?;
+        let valid = match *name {
+            "grow_state" => matches!(value, "off" | "idle" | "filling" | "waiting" | "at-max"),
+            _ => value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok(),
+        };
+        if !valid {
+            return Err(invalid());
+        }
+    }
+    let number = |name| {
+        stat(stats, name)
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(invalid)
+    };
+    let max = number("size_max_bytes")?;
+    let grid = max
+        .checked_sub(number("prefix_bytes")?)
+        .filter(|grid| *grid > 0)
+        .ok_or_else(invalid)?;
+    let room = max
+        .checked_sub(number("size_bytes")?)
+        .and_then(|growth| growth.checked_add(number("usable_bytes").ok()?))
+        .filter(|room| *room <= grid)
+        .ok_or_else(invalid)?;
+    let full = (grid - room)
+        .checked_mul(100)
+        .ok_or_else(invalid)?
+        .div_ceil(grid);
+    for name in DB_STATS {
+        writeln!(out, "{name} {}", stat(stats, name).ok_or_else(invalid)?)?;
+    }
+    writeln!(out, "headroom_bytes {room}\nfull_percent {full}")
+}
+
 fn suite(buf: &mut [u8; 128]) -> io::Result<&str> {
     let value = field(&mut forge("main-policy"), 2, buf)?;
     if value.len() != 64 {
@@ -333,6 +412,7 @@ fn dispatch(request: &str) -> io::Result<()> {
                 .exec())
         }
         "import" if words.next().is_none() => import(),
+        "db-stats" if words.next().is_none() => db_stats(),
         "https-status" | "enable-https" | "set-review-host" => web::activation(op, words),
         "publish-key" => match (words.next(), words.next()) {
             (Some(name @ ("primary" | "backup")), None) => transport::public_key(name),
@@ -602,6 +682,7 @@ mod tests {
             "resume-mirror",
             "add-mirror",
             "publish",
+            "db-stats",
         ];
         let doc = include_str!("../OPERATOR.md");
         let words: Vec<&str> = doc
@@ -715,6 +796,64 @@ mod tests {
         assert_eq!(host_key_blob(&text, &mut out), Some(key));
         for bad in ["ssh-rsa AAAA\n", "ssh-ed25519 AAAA\n", ""] {
             assert_eq!(host_key_blob(bad, &mut [0; 68]), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn db_stats_reports_headroom_to_the_maximum() {
+        // Space lines as td-db-server writes them, amid others.
+        let stats = |size: u64, usable: u64, extra: &str| {
+            format!(
+                "version 8\ncommit_seq 9\nlog_used 4096\nlog_capacity 8388608\n\
+                 size_bytes {size}\nsize_max_bytes 1073741824\nprefix_bytes 16793600\n\
+                 used_bytes 40960\npending_bytes 0\nupload_bytes 0\nfree_bytes 1\n\
+                 reserve_bytes 8192\nusable_bytes {usable}\nspace_refusals 2\n\
+                 grow_state idle\ngrow_target_bytes 0\ngrow_filled_bytes 0\ngrows 3\n\
+                 grow_failures 0\n{extra}connections forge 1\n"
+            )
+        };
+        let read = |text: &str| {
+            let mut out = Vec::new();
+            let read = headroom(text, &mut out).map(|()| String::from_utf8(out.clone()).unwrap());
+            // A refusal writes nothing.
+            assert!(read.is_ok() || out.is_empty(), "{text}");
+            read
+        };
+        let grid: u64 = 1073741824 - 16793600;
+        let fresh = read(&stats(67108864, 1 << 20, "")).unwrap();
+        let room = 1073741824 - 67108864 + (1 << 20);
+        assert_eq!(
+            fresh,
+            format!(
+                "size_bytes 67108864\nsize_max_bytes 1073741824\nprefix_bytes 16793600\n\
+                 used_bytes 40960\npending_bytes 0\nreserve_bytes 8192\n\
+                 usable_bytes 1048576\nspace_refusals 2\ngrow_state idle\n\
+                 grow_target_bytes 0\ngrows 3\ngrow_failures 0\nlog_used 4096\n\
+                 log_capacity 8388608\nheadroom_bytes {room}\nfull_percent {}\n",
+                ((grid - room) * 100).div_ceil(grid)
+            )
+        );
+        // At its maximum only the usable bytes are left, and a quarter
+        // of the grid left reads 75% full.
+        let at_max = read(&stats(1073741824, grid / 4, "")).unwrap();
+        assert!(at_max.ends_with(&format!("headroom_bytes {}\nfull_percent 75\n", grid / 4)));
+        assert!(read(&stats(1073741824, 0, ""))
+            .unwrap()
+            .ends_with("full_percent 100\n"));
+        let base = stats(67108864, 0, "");
+        for bad in [
+            stats(1073741824, 0, "usable_bytes 1\n"),
+            stats(2147483648, 0, ""),
+            // More room than the grid holds.
+            stats(67108864, 1 << 30, ""),
+            base.replace("size_bytes 67108864\n", ""),
+            base.replace("usable_bytes 0", "usable_bytes -1"),
+            base.replace("used_bytes 40960", "used_bytes 4k"),
+            base.replace("log_capacity 8388608", "log_capacity +8388608"),
+            base.replace("grows 3", "grows "),
+            base.replace("grow_state idle", "grow_state idle extra"),
+        ] {
+            assert!(read(&bad).is_err(), "{bad}");
         }
     }
 

@@ -28,7 +28,7 @@ consume only its status output.
 Without `--apply` the command prints a plan and opens no connection.
 With it, each command uses a separate noninteractive SSH process with
 strict host key checking, no forwarding, bounded output and a 25-second
-deadline after spawn. Allow at least 150 seconds for a full sample.
+deadline after spawn. Allow at least 175 seconds for a full sample.
 There is no automatic retry or remediation. The probes are independent.
 A single line of JSON has `type` equal to `monitor` and contains the
 two aliases, thresholds and observations.
@@ -58,6 +58,19 @@ two aliases, thresholds and observations.
   Idle reports the slots that could take new work. Busy includes jobs
   finishing after a drain. The second threshold sets the minimum online
   slots (0 to 1024). Use zero when running without builders.
+- `database` reads the operator's `db-stats`
+  ([database headroom](../td-forge/OPERATOR.md#watch-the-databases-headroom)).
+  `full_percent` is the share of the store's grid at its cap,
+  `size_max_bytes` less the superblocks and log, that `headroom_bytes`
+  (what ordinary writes can take now plus what growth can still add)
+  no longer covers; the reserve counts as full. It alerts at
+  `max_full_percent`, 75, leaving a quarter of the cap to add
+  retention or to deploy a larger cap while the forge can still write.
+  A `grow_state` of `waiting`, the filesystem having refused a growth,
+  or `off` also alerts, whatever `full_percent` says: the store cannot
+  reach the cap its headroom counts on. `size_max_bytes` and
+  `space_refusals` are reported beside them. The refusals count since
+  the database started and do not alert.
 
 On a failed or malformed probe, the corresponding field is null or
 a service state is unknown. No raw remote diagnostics are included.

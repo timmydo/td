@@ -6,9 +6,10 @@ use crate::service_bundle::{Program, ServiceBundle};
 use crate::types::Recipe;
 
 /// The forge's td-db configuration, as the forge image writes it to
-/// `/etc/forge-db.conf`; group 980 is td-git's carried account.
+/// `/etc/forge-db.conf`; group 980 is td-git's carried account. The
+/// growth limit is sized in td-forge/DESIGN.md, "td server profile".
 const FORGE_DB_CONF: &str =
-    "connections 16\ncache-frames 2048\nmax-size 256M\nrole forge group 980 quota 16\n";
+    "connections 16\ncache-frames 2048\nmax-size 8G\nrole forge group 980 quota 16\n";
 
 pub const BUNDLE: ServiceBundle = ServiceBundle {
     service: "forge",

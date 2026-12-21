@@ -6,6 +6,9 @@ use std::time::Duration;
 const INVALID: &str =
     "expected distinct operator and observer aliases, minimum free MiB and minimum online slots";
 const OUTPUT: &str = "monitor output failed";
+/// The database alerts once three quarters of its grid at the maximum
+/// size, `size_max_bytes` less the prefix, is no longer headroom.
+const DB_FULL_PERCENT: u64 = 75;
 const UNITS: &[&str] = &[
     "sshd",
     "td-admin",
@@ -170,6 +173,41 @@ fn disk(text: &str) -> Option<u64> {
     Some(decimal(count.trim())? / 1024)
 }
 
+struct Database<'a> {
+    full_percent: u64,
+    headroom: u64,
+    size_max: u64,
+    refusals: u64,
+    grow_state: &'a str,
+}
+
+// `db-stats`: each line read once, by name.
+fn database(text: &str) -> Option<Database<'_>> {
+    let rows = text.strip_suffix('\n')?;
+    let value = |name: &str| {
+        let mut values = rows
+            .split('\n')
+            .filter_map(|row| row.strip_prefix(name)?.strip_prefix(' '));
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    let number = |name: &str| decimal(value(name)?);
+    let grow_state = value("grow_state")?;
+    if !matches!(
+        grow_state,
+        "off" | "idle" | "filling" | "waiting" | "at-max"
+    ) {
+        return None;
+    }
+    Some(Database {
+        full_percent: number("full_percent").filter(|n| *n <= 100)?,
+        headroom: number("headroom_bytes")?,
+        size_max: number("size_max_bytes")?,
+        refusals: number("space_refusals")?,
+        grow_state,
+    })
+}
+
 fn service_status<'a>(text: &'a str, unit: &str) -> Option<&'a str> {
     let mut rows = text
         .strip_suffix('\n')?
@@ -222,6 +260,7 @@ fn sample(
     let mut before = [0; 16385];
     let mut after = [0; 16385];
     let mut activity = [0; 8193];
+    let mut stats = [0; 2049];
     let services = read(
         config.observer,
         None,
@@ -257,7 +296,9 @@ fn sample(
         }
         slots(policy, live)
     })();
-    report(config, services, space, mirrors, builders, out)
+    let database =
+        read(config.operator, Some("td-git"), &["db-stats"], &mut stats).and_then(database);
+    report(config, services, space, mirrors, builders, database, out)
 }
 
 fn report(
@@ -266,6 +307,7 @@ fn report(
     space: Option<u64>,
     mirrors: Option<(Mirror<'_>, Mirror<'_>)>,
     builders: Option<Slots>,
+    database: Option<Database<'_>>,
     out: &mut impl Write,
 ) -> Result<()> {
     let mut healthy = true;
@@ -307,6 +349,15 @@ fn report(
             b.configured, b.online, b.idle, b.busy
         )
         .map_err(|_| OUTPUT)?;
+    } else {
+        healthy = false;
+        out.write_all(b"null").map_err(|_| OUTPUT)?;
+    }
+    out.write_all(br#","database":"#).map_err(|_| OUTPUT)?;
+    if let Some(d) = database {
+        // `waiting`: the filesystem refused a growth. `off`: no growth at all.
+        healthy &= d.full_percent < DB_FULL_PERCENT && !matches!(d.grow_state, "waiting" | "off");
+        write!(out,r#"{{"full_percent":{},"max_full_percent":{DB_FULL_PERCENT},"headroom_bytes":{},"size_max_bytes":{},"space_refusals":{},"grow_state":"{}"}}"#,d.full_percent,d.headroom,d.size_max,d.refusals,d.grow_state).map_err(|_|OUTPUT)?;
     } else {
         healthy = false;
         out.write_all(b"null").map_err(|_| OUTPUT)?;
@@ -356,6 +407,9 @@ mod tests {
 
     const POLICY: &str = "desktop 4 250 2 operator\nlaptop 2 10 0 operator\n";
     const ACTIVITY: &str = "desktop 5 1\nlaptop 1 2\n";
+    const DB_STATS: &str = "size_bytes 67108864\nsize_max_bytes 8589934592\n\
+        usable_bytes 46522368\nspace_refusals 0\ngrow_state idle\n\
+        log_used 0\nheadroom_bytes 8569348096\nfull_percent 1\n";
 
     fn fixture(replace: &str, value: &str) -> (bool, Json) {
         let config = Monitor {
@@ -382,6 +436,7 @@ mod tests {
                 "mirrors" => &mirrors,
                 "builders" => POLICY,
                 "builder-status" => ACTIVITY,
+                "db-stats" => DB_STATS,
                 _ => panic!("unexpected command"),
             };
             let observer = command.starts_with("/bin/");
@@ -412,7 +467,8 @@ mod tests {
                 "mirrors",
                 "builders",
                 "builder-status",
-                "builders"
+                "builders",
+                "db-stats"
             ]
         );
         let row = parse(std::str::from_utf8(&out).unwrap()).unwrap();
@@ -440,6 +496,44 @@ mod tests {
             fixture("/bin/td-svc status", "sshd down pid=- failures=0\n").1["services"]["forge-db"],
             json!("unknown")
         );
+    }
+
+    #[test]
+    fn a_database_three_quarters_full_alerts() {
+        let (ok, row) = fixture("", "");
+        assert!(ok);
+        assert_eq!(
+            row["database"],
+            json!({"full_percent":1,"max_full_percent":75,"headroom_bytes":8569348096u64,
+                "size_max_bytes":8589934592u64,"space_refusals":0,"grow_state":"idle"})
+        );
+        let filled = |percent: &str| DB_STATS.replace("full_percent 1", percent);
+        assert!(fixture("db-stats", &filled("full_percent 74")).0);
+        let (ok, row) = fixture("db-stats", &filled("full_percent 75"));
+        assert!(!ok);
+        assert_eq!(row["database"]["full_percent"], json!(75));
+        for (state, ok) in [
+            ("filling", true),
+            ("at-max", true),
+            ("waiting", false),
+            ("off", false),
+        ] {
+            let stats = DB_STATS.replace("grow_state idle", &format!("grow_state {state}"));
+            let (healthy, row) = fixture("db-stats", &stats);
+            assert_eq!(healthy, ok, "{state}");
+            assert_eq!(row["database"]["grow_state"], json!(state));
+        }
+        for bad in [
+            filled("full_percent 101"),
+            filled("full_percent 1\nfull_percent 2"),
+            DB_STATS.replace("grow_state idle", "grow_state \"x\""),
+            DB_STATS.replace("headroom_bytes 8569348096\n", ""),
+            DB_STATS.trim_end().to_owned(),
+        ] {
+            let (ok, row) = fixture("db-stats", &bad);
+            assert!(!ok, "{bad}");
+            assert_eq!(row["database"], json!(null));
+        }
     }
 
     #[test]

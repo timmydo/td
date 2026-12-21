@@ -3311,8 +3311,17 @@ activation use td's fixed paths.
   its report. A reader can fetch main. Every delegated session has one channel.
 * `/var/home/td-git` holds the database, repository and the derived
   delegated key file.
-  The database uses the packaged schema, a 64 MiB initial store, a
-  256 MiB growth limit and a private run directory at `/run/td-forge`.
+  The database uses the packaged schema, a 64 MiB initial store, an
+  8 GiB growth limit and a private run directory at `/run/td-forge`.
+  No table is pruned, so the limit is the store's lifetime: a push
+  with its preparation and checks adds a few KiB of rows, and every
+  re-preparation of an open branch adds a candidate and its attempts.
+  8 GiB is years of that at tens of landings a day, 8% of a 100 GiB
+  `/var`, and costs the server under 1 MiB of free-set bitmaps. The
+  store grows by doubling until its steps reach 1 GiB, and its log
+  area stays the size it was created with. `db-stats` and the
+  monitor ([database headroom](OPERATOR.md#watch-the-databases-headroom))
+  report how much of the limit is left.
   Database startup refuses to recreate a missing store beneath an
   existing repository. Preparation and workers read the active policy
   and use the same committer. They cannot approve. Publication starts
