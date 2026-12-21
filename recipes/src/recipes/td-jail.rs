@@ -108,7 +108,7 @@ fn declared_modules() -> Vec<&'static str> {
 
 /// td glibc's library directory, as every td glibc program's `RUNPATH`
 /// names it.
-const NATIVE_GLIBC_LIB: &str = "{in:glibc-x86-64}/stage/td/store/glibc-2.41-x86_64/lib";
+pub(crate) const NATIVE_GLIBC_LIB: &str = "{in:glibc-x86-64}/stage/td/store/glibc-2.41-x86_64/lib";
 
 /// The `libgcc_s.so.1` td's image ships in its runtime closure.
 pub(crate) const NATIVE_LIBGCC: &str = "{in:gcc-runtime}/lib/libgcc_s.so.1";

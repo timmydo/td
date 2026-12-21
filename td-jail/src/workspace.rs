@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 use crate::authority::{
     self, path_is_same_or_child, paths_overlap, FilesystemGrant, FilesystemSourceKind,
 };
-use crate::flathub_app::{self, FlathubRuntime};
+use crate::flathub_app::{
+    self, versioned_shared_object, FlathubRuntime, NATIVE_LIBGCC_NAME, NATIVE_LOADER,
+};
 use crate::workload_accounts::{canonical_decimal, KVM_SPEC_SUFFIX};
 use crate::workload_accounts::{Kind, WORKLOAD_UIDS, WORKSPACE_INTAKE, WORKSPACE_SPECS};
 
@@ -69,9 +71,6 @@ pub(crate) const NATIVE_ABI_TREES: &[&str] = &["lib", "lib64"];
 /// the target recipe names; a host build has neither.
 const NATIVE_GLIBC_LIB: Option<&str> = option_env!("TD_JAIL_NATIVE_GLIBC_LIB");
 const NATIVE_LIBGCC: Option<&str> = option_env!("TD_JAIL_NATIVE_LIBGCC");
-/// The interpreter a foreign x86-64 glibc program names, in `/lib64`.
-const NATIVE_LOADER: &str = "ld-linux-x86-64.so.2";
-const NATIVE_LIBGCC_NAME: &str = "libgcc_s.so.1";
 /// More entries than td's glibc library directory holds.
 const MAX_NATIVE_LIB_ENTRIES: usize = 256;
 /// The human whose directories root may expose through account views.
@@ -353,19 +352,6 @@ pub(crate) fn in_replaced_tree(path: &Path, runtime: bool, native: bool) -> bool
     replaced_trees(runtime, native)
         .iter()
         .any(|tree| path_is_same_or_child(path, &Path::new("/").join(tree)))
-}
-
-/// Whether `name` is a versioned shared object's, as `libc.so.6` or
-/// `ld-linux-x86-64.so.2` is: what a program's `DT_NEEDED` or interpreter
-/// names, not a link-time `libc.so`, an archive or an object.
-fn versioned_shared_object(name: &str) -> bool {
-    name.split_once(".so.").is_some_and(|(stem, version)| {
-        !stem.is_empty()
-            && !version.is_empty()
-            && version
-                .split('.')
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    })
 }
 
 /// The links a native workspace's `/lib` holds, by name in order: each
@@ -3977,32 +3963,6 @@ mod tests {
             let refused = native_abi(&crate::allocation::Alloc::new(8)).unwrap_err();
             assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
             assert!(refused.to_string().contains("native-glibc"), "{refused}");
-        }
-    }
-
-    #[test]
-    fn a_versioned_shared_object_is_what_a_program_names() {
-        for good in [
-            "libc.so.6",
-            "ld-linux-x86-64.so.2",
-            "libpthread.so.0",
-            "libgcc_s.so.1",
-            "libfoo.so.1.2.3",
-        ] {
-            assert!(versioned_shared_object(good), "{good}");
-        }
-        for bad in [
-            "libc.so",
-            "libc.a",
-            "crt1.o",
-            "gconv",
-            ".so.6",
-            "libc.so.",
-            "libc.so.6a",
-            "libc.so.6..1",
-            "libmemusage.so",
-        ] {
-            assert!(!versioned_shared_object(bad), "{bad}");
         }
     }
 

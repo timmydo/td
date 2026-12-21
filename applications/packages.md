@@ -1635,7 +1635,9 @@ refutations are what any attempt has to beat.
 
 *The argument.* A seed's `PT_INTERP` is `/lib64/ld-linux-x86-64.so.2`,
 which resolves only inside the jail, where mount step 5 links `/lib64`
-into the runtime at `/usr`. It does not resolve on td's image root:
+into the runtime at `/usr`. It does not resolve on td's image root
+(only a devbox's boot links a server's, td-forge/DEVBOXES.md, "Foreign
+glibc programs"):
 dynamically linked td userland and the on-demand Rust toolchain
 executables carry td glibc's store loader as `PT_INTERP`, never
 `/lib64`, so no seed's `/lib64` interpreter resolves on the image root.

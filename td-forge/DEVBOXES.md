@@ -11,10 +11,11 @@ review.
 
 This document is the target contract for devboxes. td-vmm's public
 network, inbound forward and power button exist, and so does the guest
-image except td-sandbox on the server ("The machine"), with its boot
-check (`native-boot-devbox`, [INTEGRATION.md](../INTEGRATION.md)); the
-builder and forge parts do not. "Increments" at the end orders the
-remaining work.
+image, coding agent CLIs included ("Coding agent CLIs"), with its boot
+check (`native-boot-devbox`, [INTEGRATION.md](../INTEGRATION.md));
+whether the server also carries td-sandbox is undecided ("The
+machine"), and the builder and forge parts do not exist. "Increments"
+at the end orders the remaining work.
 The rest of the forge, including check scheduling, is specified in
 [DESIGN.md](DESIGN.md).
 
@@ -86,18 +87,23 @@ devbox's ("Provisioning"). The development capabilities that
 image") requires, and remains the authority for, go into that image:
 td's Rust toolchain launchers and Cargo (`TRUST.md`, "Rust toolchain
 and dependencies"), the linker, Git, td-ssh's client and key tool,
-td-mux, and td-sandbox with the `native-glibc` runtime. td-builder is
-not shipped: the devbox builds it from its own checkout with the
-image's toolchain, as any clean checkout does. The owner chose this on
-2026-12-20. No graphical stack runs. No foreign agent payload ships in
-the image. The operator installs one inside a td-sandbox as on a td
-desktop (`td-sandbox/DESIGN.md`).
+td-mux, and td's glibc at the paths a foreign program names ("Foreign
+glibc programs"). td-builder is not shipped: the devbox builds it from
+its own checkout with the image's toolchain, as any clean checkout
+does. The owner chose this on 2026-12-20. No graphical stack runs. No
+foreign agent payload ships in the image: the operator installs the
+coding agent CLIs as the primary account ("Coding agent CLIs").
 
-The server image does not yet carry td-sandbox: on the desktop its
+The owner has said a devbox should not need td-sandbox and deferred
+whether the server image carries it; the coding agent CLIs run
+without it. On the desktop its
 workload accounts need the deployment's principals enrolled at first
 boot, root's workspace intake (`td-authd workspace-serve`) and the
-default sandbox's unit, and the server runs none of them. Until it
-does, `td-mux new NAME --here` starts a session without a sandbox.
+default sandbox's unit, and the server runs none of them, so
+`td-mux new NAME --here` starts a devbox's sessions, as the primary
+account. The guest itself is the isolation `--here` asks for
+(td-mux/DESIGN.md, "Already isolated Linux hosts"): the KVM boundary,
+the public network and no host shares ("Trust").
 
 The builder builds the devbox base image from its trusted checkout at
 the forge's current main, with the same recipe graph as any td image,
@@ -133,6 +139,90 @@ The sum of nominal sizes may exceed the free space.
 
 The default machine has 4 vCPUs and 8192 MiB. Creation and stopped
 resize accept other values within the builder's budget.
+
+### Foreign glibc programs
+
+A provider's prebuilt CLI built for a glibc distribution names
+`/lib64/ld-linux-x86-64.so.2` as its interpreter and finds `libc.so.6`
+by the loader's default search. td has neither path, and its own
+programs name td's glibc by store path. Every server root therefore
+carries td-sandbox's `native-glibc` layout (td-sandbox/DESIGN.md,
+"Runtime") under `/lib/native-glibc`: a link to each versioned shared
+object of td's glibc, the loader among them, and to gcc-runtime's
+`libgcc_s.so.1`. `/lib64` and `/lib/x86_64-linux-gnu`, glibc's first
+default directory, are links to `/run/native-glibc`. That name exists
+only after the `devbox-glibc` unit, which runs only on a volume
+carrying the devbox marker ("Provisioning"), links it to
+`/lib/native-glibc` on each boot. `devbox-keys` and rootcheck, and so
+td-sshd and every service after rootcheck, run after it. On any other
+server both links dangle: a foreign program's interpreter does not
+resolve, and td's programs, whose interpreter and run path name the
+store, search nothing they did not before. The image's shape check
+requires each link packed on a server and none of them on the desktop,
+and a server's rootcheck fails a boot that has `/run/native-glibc`
+without the marker.
+
+This grants an account nothing it lacked. Any account on any td server
+may already run a foreign program by naming td's store loader, and the
+layout names only files every td glibc program maps: the links are
+root's, in the read-only root or root's `/run`. What the links change is
+the ordinary path. A foreign program run by name works instead of
+failing, and a td program whose run path misses a library would find
+glibc's in the default directory instead of failing to start. So the
+marker gates them: the base server, the builder and the forge keep
+td's image-root property that a foreign interpreter does not resolve
+(`TRUST.md`, "Foreign application payloads"), and only the machine
+built for running the operator's foreign tools gives up that check.
+The desktop keeps `native-glibc` to its sandboxes.
+
+What the layout does not supply is a library td does not build,
+`libstdc++` among them, or a `/usr`.
+
+### Coding agent CLIs
+
+The operator installs Claude Code, OpenAI's Codex CLI and Google's
+Antigravity CLI (`agy`) as the primary account, each with its
+provider's documented Linux installer, from an SSH login shell or a
+td-mux session:
+
+```text
+curl -fsSL https://claude.ai/install.sh | bash
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+```
+
+Each installs its program under the account's home with a link or copy
+in `~/.local/bin`, and updates it there: `claude update` (Claude Code
+also updates itself), `codex update` and `agy update`. They are the
+operator's programs, not td inputs: no recipe names them and td neither
+ships nor pins them. Claude Code and agy are glibc programs and run
+through the devbox's glibc layout ("Foreign glibc programs"); Codex is
+statically linked. A server login's `PATH` (`/etc/profile`) and a
+td-mux session's end in `~/.local/bin`, so each runs by name. The
+installers' advice to edit `~/.bashrc` does not apply: td-sh does not
+read it.
+
+The installers need `bash` (td-sh), `curl` (td-curl), `tar`, `mktemp`,
+`uname`, `sha256sum`, the trust store at
+`/etc/ssl/certs/ca-certificates.crt` and a writable `/tmp`; none needs
+`unzip`, `gzip`, `xz`, `/usr/bin/env` or `ldd`, which the server lacks.
+`native-boot-devbox` ([INTEGRATION.md](../INTEGRATION.md)) proves that
+contract offline, fetching nothing: it installs a td-built glibc
+program reshaped as a foreign one, its interpreter
+`/lib64/ld-linux-x86-64.so.2` and its run path naming nothing, in
+`~/.local/bin` over SSH, and runs it by path and by name from a login
+shell. It checks `bash`'s `BASH_REMATCH`, those tools, the trust store
+and `/tmp`, and runs the program again on the next boot, after `/run`
+starts empty. It does not prove the providers' current builds: their
+libraries and installers change without td.
+
+Verified by hand on 2026-12-21, on a devbox image built from main under
+td-vmm with `--net public`: Claude Code 2.1.353, Codex CLI 0.179.0 and
+agy 1.6.1 installed with the commands above, printed their version and
+help, ran their update path (each was current; Codex reinstalled its
+version) and, started by name in a `td-mux new NAME --here` session,
+reached their sign-in screens. Nothing was signed in to, so what runs
+after sign-in, an agent's tool calls among it, is unverified.
 
 ### Network
 
@@ -262,9 +352,9 @@ Host *.devbox
 suffix.
 
 `ssh -t alex@issue-42.devbox td-mux attach issue-42` then attaches the
-td-mux session, or `td-mux new issue-42 tools` starts one in a sandbox
-(`td-mux/DESIGN.md`). The session survives disconnects. `scp`, `rsync`
-over SSH and Git remotes work the same way. The details view prints
+td-mux session, or `td-mux new issue-42 --here` starts one as the
+primary account (`td-mux/DESIGN.md`). The session survives
+disconnects. `scp`, `rsync` over SSH and Git remotes work the same way. The details view prints
 these commands with the devbox's names and its `known_hosts` line.
 
 ## Browser console
@@ -284,9 +374,9 @@ belongs here when that increment starts.
 ## Increments
 
 1. The devbox image: the server image on a volume marked a devbox's,
-   with td-sandbox brought to the server, and a boot check that
-   provisions from a seed, reports both keys and answers SSH through
-   the forward.
+   with td's glibc layout and PATH for the coding agent CLIs, and a
+   boot check that provisions from a seed, reports both keys, answers
+   SSH through the forward and proves the CLIs' runtime.
 2. Builder side: devbox budget in worker enrollment, the instance
    manager over td-vm, slot accounting, and `worker settings` output.
 3. Forge side: the devbox registry, the `serve-devboxes` control

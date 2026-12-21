@@ -263,7 +263,9 @@ is involved. Nothing is installed, so root checks no store for it. It
 grants nothing `native` does not: a native sandbox may already run any
 such program by naming td's store loader. What it does not supply is a
 library td does not build, `libstdc++` among them, or a `/usr`.
-`native` stays the plain choice, without these links.
+`native` stays the plain choice, without these links. A devbox's root
+links the same layout for its unconfined primary account, where the
+argument holds too (td-forge/DEVBOXES.md, "Foreign glibc programs").
 
 In native workspaces `bash`, `sh` and `ash` all run td-sh. Its extended
 conditionals set the indexed `BASH_REMATCH` array. The `bash` name lets

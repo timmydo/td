@@ -285,6 +285,26 @@ pub const WORKSPACE_RUNTIME_TREES: &[&str] = &["lib", "lib64", "usr"];
 /// (td-sandbox/DESIGN.md, "Runtime"). It is not a declared Flathub runtime
 /// and is never installed.
 pub const NATIVE_GLIBC: &str = "native-glibc";
+/// The interpreter a foreign x86-64 glibc program names, in `/lib64`.
+pub const NATIVE_LOADER: &str = "ld-linux-x86-64.so.2";
+/// gcc-runtime's unwinder, which td's glibc layout adds beside glibc's own.
+pub const NATIVE_LIBGCC_NAME: &str = "libgcc_s.so.1";
+
+/// Whether `name` is a versioned shared object's, as `libc.so.6` or
+/// `ld-linux-x86-64.so.2` is: what a program's `DT_NEEDED` or interpreter
+/// names, not a link-time `libc.so`, an archive or an object. td's glibc
+/// layout links these alone, in a `native-glibc` workspace's `/lib`
+/// (td-jail) and in a devbox's (td-forge/DEVBOXES.md, "Foreign glibc
+/// programs").
+pub fn versioned_shared_object(name: &str) -> bool {
+    name.split_once(".so.").is_some_and(|(stem, version)| {
+        !stem.is_empty()
+            && !version.is_empty()
+            && version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
 
 /// An application's cache, relative to its account's home.
 pub const CACHE_DIR: &str = ".td/flathub";
@@ -1496,6 +1516,32 @@ mod tests {
             .iter()
             .all(|source| source.name != NATIVE_GLIBC));
         assert_ne!(NATIVE_GLIBC, "native");
+    }
+
+    #[test]
+    fn a_versioned_shared_object_is_what_a_program_names() {
+        for good in [
+            "libc.so.6",
+            NATIVE_LOADER,
+            "libpthread.so.0",
+            NATIVE_LIBGCC_NAME,
+            "libfoo.so.1.2.3",
+        ] {
+            assert!(versioned_shared_object(good), "{good}");
+        }
+        for bad in [
+            "libc.so",
+            "libc.a",
+            "crt1.o",
+            "gconv",
+            ".so.6",
+            "libc.so.",
+            "libc.so.6a",
+            "libc.so.6..1",
+            "libmemusage.so",
+        ] {
+            assert!(!versioned_shared_object(bad), "{bad}");
+        }
     }
 
     #[test]

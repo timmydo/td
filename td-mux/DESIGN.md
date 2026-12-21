@@ -81,8 +81,10 @@ Arrange containment and cleanup separately, including any processes that
 could ignore a terminal hangup. Run all controls inside that same environment.
 Provide Linux devpts, procfs, a local Unix-socket capable filesystem and
 the td-term terminfo entry for full-screen programs. The launch environment
-contains only HOME, PATH (`/bin:/usr/bin`), TERM (`td-term`), TERMINFO
-(`/etc/terminfo`), COLORTERM and LANG. Configure other tools interactively.
+contains only HOME, PATH (`/bin:/usr/bin:$HOME/.local/bin`, without the
+last entry for a home that is `/`, not absolute or holds a `:`), TERM
+(`td-term`), TERMINFO (`/etc/terminfo`), COLORTERM and LANG. Configure
+other tools interactively.
 
 ## Ownership and transport
 

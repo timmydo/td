@@ -1968,8 +1968,11 @@ the server ships none. Its table is the desktop's units
 restricted to what a headless machine needs: hostname, td-firstboot,
 rootcheck, the profiler and its evidence, netup, network, td-admin, sshd and
 bootsuccess, plus the server's own server-setup, power-button, metadata,
-cloud-metadata, devbox-keys (skipped unless the volume is a devbox's,
-"Instance metadata") and healthwatch. The desktop's `zram` oneshot, which
+cloud-metadata, devbox-glibc and devbox-keys (skipped unless the volume
+is a devbox's; td-forge/DEVBOXES.md, "Foreign glibc programs", and
+"Instance metadata") and healthwatch. A server's rootcheck also follows
+devbox-glibc, so td-sshd never starts before a devbox's glibc layout.
+The desktop's `zram` oneshot, which
 turns on compressed swap
 in RAM (`unsafe/td-init.md`, `swapon(2)`), is not among them: a server has no
 swap. It shares the kernel, which has zram built in, and `/bin/zram-swap`,

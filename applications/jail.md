@@ -1497,7 +1497,12 @@ td's glibc searches `/lib` by default, so a program whose `PT_INTERP` is
 sonames there with no cache; the host's loader files are left out of
 `/etc`, and a host `/run` or `/etc` link into `/lib` or `/lib64` is not
 recreated. td's own programs are unaffected: their interpreter and
-`RUNPATH` name the same files in the store. Without persistent scratch,
+`RUNPATH` name the same files in the store. A server host's `/lib64` and
+`/lib/x86_64-linux-gnu` name `/run/native-glibc` (td-forge/DEVBOXES.md,
+"Foreign glibc programs"), which a jail's fresh `/run` lacks, so in a `native`
+workspace there they dangle, devbox or not, unless a workload
+given persistent scratch makes that name in its own `/run`, which grants
+it nothing td's store loader did not. Without persistent scratch,
 `/run` holds only a store-based host's `current-system` link, to its
 resolved target when that lies in a bound tree. `/etc` is a tmpfs
 holding synthesized account, group, host, hostname and NSS files, the

@@ -829,6 +829,7 @@ pub fn native_boot_cli(
                 &[
                     crate::checks::native_boot::server::STEM,
                     "td-ssh",
+                    "uutils",
                     "td-btrfs",
                 ],
                 crate::checks::native_boot::native_server::devbox,

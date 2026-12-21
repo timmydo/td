@@ -49,6 +49,21 @@ pub fn command(admission: &impl Reservations, target: &str) -> Result<ChildComma
     })
 }
 
+/// The session's `PATH`: the system's programs, then the account's own in
+/// `~/.local/bin`, where user-installed tools put theirs. A home that is
+/// `/`, not absolute, or holds a `:` that would split it into other entries,
+/// adds none.
+pub fn search_path(admission: &impl Reservations, home: &str) -> Result<String> {
+    let mut path = td_alloc::string_in(admission, "/bin:/usr/bin")?;
+    let home = home.trim_end_matches('/');
+    if home.starts_with('/') && !home.contains(':') {
+        for part in [":", home, "/.local/bin"] {
+            td_alloc::push_str_in(admission, &mut path, part)?;
+        }
+    }
+    Ok(path)
+}
+
 struct Shell(Child);
 impl Drop for Shell {
     fn drop(&mut self) {
@@ -89,9 +104,11 @@ impl Session {
         let pty = Pty::open()?;
         Pty::resize(&pty, rows, cols)?;
         let cmd = command(admission, target)?;
+        let home = home.to_str().ok_or("non-UTF-8 home")?;
+        let path = search_path(admission, home)?;
         let environment = [
-            ("HOME", home.to_str().ok_or("non-UTF-8 home")?),
-            ("PATH", "/bin:/usr/bin"),
+            ("HOME", home),
+            ("PATH", path.as_str()),
             ("TERM", "td-term"),
             ("TERMINFO", "/etc/terminfo"),
             ("COLORTERM", "truecolor"),
@@ -100,7 +117,7 @@ impl Session {
         let directory = if target == "--here" {
             Path::new(".")
         } else {
-            home
+            Path::new(home)
         };
         let shell = Shell(td_pty::spawn(&cmd, &environment, directory, pty.peer()?)?);
         let input = Input::new();
@@ -555,6 +572,27 @@ mod tests {
                 assert_eq!(cmd.arguments, ["shell", target]);
             }
         }
+    }
+
+    #[test]
+    fn the_search_path_ends_in_the_accounts_own_programs() {
+        let admission = Alloc::UNLIMITED;
+        assert_eq!(
+            search_path(&admission, "/home/ada").unwrap(),
+            "/bin:/usr/bin:/home/ada/.local/bin"
+        );
+        assert_eq!(
+            search_path(&admission, "/home/a:b").unwrap(),
+            "/bin:/usr/bin"
+        );
+        assert_eq!(
+            search_path(&admission, "/home/ada/").unwrap(),
+            "/bin:/usr/bin:/home/ada/.local/bin"
+        );
+        for home in ["", "/", "home/ada"] {
+            assert_eq!(search_path(&admission, home).unwrap(), "/bin:/usr/bin");
+        }
+        assert!(search_path(&Alloc::new(0), "/home/ada").is_err());
     }
 
     #[test]

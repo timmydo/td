@@ -184,11 +184,19 @@ volume's own provisioned key differs from the seed's. The first boot
 must report the seed's key kept and applied, a new host key and both
 `TD-DEVBOX-HOST-KEY` and `TD-DEVBOX-PUSH-KEY`. With that host key
 pinned, td-ssh must log in as the primary account through the forward
-with the seed's key. td-vmm's power button must then end the machine
-itself, after the guest's `power-button` line and td-svc's
+with the seed's key. A second session then installs a foreign-shaped
+glibc probe in the account's `~/.local/bin`: the image's uutils
+multicall with `/lib64/ld-linux-x86-64.so.2` as its interpreter and a
+run path that names nothing, so only the devbox's glibc layout loads it
+(td-forge/DEVBOXES.md, "Foreign glibc programs"). It must run by its
+path and by name from a login shell's `PATH`, `bash` must set
+`BASH_REMATCH`, the installers' tools and the trust store must be there
+and `/tmp` must take a file. td-vmm's power button must then end the
+machine itself, after the guest's `power-button` line and td-svc's
 `poweroff: stopping every service`. A second boot without the seed must
-report the stable host key and the same two keys, and the kept seed key
-must still log in.
+report the stable host key and the same two keys, the kept seed key must
+still log in, and the probe must run again through the link that boot
+made.
 Run it with `td-recipe-eval native-boot-devbox /absolute/path/to/td-vmm`.
 
 The `native-deploy-rollback` step boots a private two-deployment desktop

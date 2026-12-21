@@ -153,8 +153,11 @@ mounts its tree.
 The image asserts that a dynamic payload's `PT_INTERP` is absent from the
 image root, but this does not prove the bytes can execute only in a jail: an
 explicit store `ld.so` can load them, a `native-glibc` workspace names td's
-loader at that interpreter path inside its jail (`applications/jail.md`), and
-static payloads have no interpreter.
+loader at that interpreter path inside its jail (`applications/jail.md`), a
+devbox's boot completes a server root's links to it
+(td-forge/DEVBOXES.md, "Foreign glibc programs"), and static payloads have
+no interpreter. A server ships no application, and those links grant no
+account anything td's store loader did not.
 The claim is narrower and exact: no foreign application binary is a tool,
 compilation input, or execution input to a source-built output. td's supported
 run path puts applications behind td-owned namespace, seccomp, D-Bus, portal,

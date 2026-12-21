@@ -41,6 +41,7 @@ use crate::shared::{
 };
 use crate::types::{Recipe, Step};
 use td_engine::allocation;
+use td_engine::flathub_app;
 #[cfg(test)]
 static TEST_ALLOC: allocation::Alloc = allocation::Alloc::UNLIMITED;
 
@@ -1822,6 +1823,7 @@ const SERVER_TD_SVC_UNITS: &[&str] = &[
     "metadata",
     "hostname",
     "td-firstboot",
+    "devbox-glibc",
     "devbox-keys",
     "rootcheck",
     "profiler",
@@ -1861,6 +1863,7 @@ fn td_svc_units(sys: &SystemDef) -> &'static [&'static str] {
             "sshd",
             "td-admin",
             "td-firstboot",
+            "devbox-glibc",
             "devbox-keys",
             "rootcheck",
             "netup",
@@ -1894,6 +1897,8 @@ mod svc_timeouts {
     /// A devbox's push key: one ed25519 keygen as the primary account on the
     /// first boot, then two small reads.
     pub const DEVBOX_KEYS: u32 = 120;
+    /// A devbox's td glibc layout: one link made in /run.
+    pub const DEVBOX_GLIBC: u32 = 30;
     /// Dozens of greps over /proc/mounts, two `exec-primary` runs, and write probes.
     pub const ROOTCHECK: u32 = 120;
     /// Validates and assigns the display card and framebuffer plus the
@@ -2204,6 +2209,17 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
          after=hostname\n\
          timeout={firstboot}\n\
          \n\
+         # A devbox's foreign glibc programs (DEVBOXES.md, \"Foreign glibc\n\
+         # programs\"): on a volume its builder marked, /lib64 and glibc's\n\
+         # default directory reach the root's td glibc layout. devbox-keys\n\
+         # and rootcheck, and so sshd and every service after rootcheck,\n\
+         # follow it.\n\
+         [devbox-glibc]\n\
+         type=oneshot\n\
+         exec=/bin/ln -s -n -f {native_glibc_root} {native_glibc_run}\n\
+         condition-path={devbox_marker}\n\
+         timeout={devbox_glibc}\n\
+         \n\
          # A devbox's keys (DEVBOXES.md, \"Provisioning\"): on a\n\
          # volume its builder marked, the primary account's push key is made\n\
          # once, and both public keys go to the console on every boot.\n\
@@ -2211,14 +2227,14 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
          type=oneshot\n\
          exec=/bin/td-login exec-primary -- /bin/td-firstboot devbox-keys\n\
          condition-path={devbox_marker}\n\
-         after=td-firstboot\n\
+         after=td-firstboot,devbox-glibc\n\
          requires=td-firstboot\n\
          timeout={devbox_keys}\n\
          \n\
          [rootcheck]\n\
          type=oneshot\n\
          exec=/etc/rootcheck\n\
-         after=td-firstboot\n\
+         after=td-firstboot,devbox-glibc\n\
          timeout={rootcheck}\n\
          \n\
          [profiler]\n\
@@ -2298,6 +2314,9 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
         firstboot = svc_timeouts::FIRSTBOOT,
         devbox_marker = ssh_policy::DEVBOX_MARKER,
         devbox_keys = svc_timeouts::DEVBOX_KEYS,
+        devbox_glibc = svc_timeouts::DEVBOX_GLIBC,
+        native_glibc_root = NATIVE_GLIBC_ROOT,
+        native_glibc_run = NATIVE_GLIBC_RUN,
         rootcheck = svc_timeouts::ROOTCHECK,
         netup = svc_timeouts::NETUP,
         cloud_metadata = svc_timeouts::CLOUD_METADATA,
@@ -3928,9 +3947,15 @@ fn build_rootcheck(sys: &SystemDef) -> String {
          /bin/td-util rm -f /var/.tdwr-probe /var/root/.tdwr-probe || ok=0\n"
     ));
     // `/` is a read-only erofs mount (fields: <src> <mnt> <fstype> <opts> …; erofs is
-    //     always mounted `ro`, so the options field begins `ro`).
+    //     always mounted `ro`, so the options field begins `ro`). A server's
+    //     glibc layout stays unreachable without the devbox marker.
+    let devbox_glibc = if sys.desktop() {
+        ""
+    } else {
+        SERVER_GLIBC_ROOTCHECK
+    };
     s.push_str(&format!(
-        "if /bin/grep -Eq '^[^ ]+ / erofs ro[, ]' /proc/mounts; then echo {SYSTEM_ROOT_RO_MARKER}; else ok=0; fi\n"
+        "if /bin/grep -Eq '^[^ ]+ / erofs ro[, ]' /proc/mounts; then echo {SYSTEM_ROOT_RO_MARKER}; else ok=0; fi\n{devbox_glibc}"
     ));
     // Root runs this check, so a failed /etc write proves the filesystem rejects writes,
     // not merely that file modes deny an unprivileged process. Run the redirection in a
@@ -4979,6 +5004,11 @@ fn build_bootfail() -> String {
     )
 }
 
+/// A desktop login's `PATH`.
+const DESKTOP_LOGIN_PATH: &str = "export PATH=/bin\n";
+/// A server login's `PATH`: /bin, then the account's `~/.local/bin`.
+const SERVER_LOGIN_PATH: &str = "export PATH=/bin:$HOME/.local/bin\n";
+
 fn build_profile(sys: &SystemDef) -> String {
     // The login shell (td-sh, invoked as `-sh` by td-login) sources this. We print
     // the banner HERE via a literal here-doc rather than leaning on a `login` motd feature
@@ -4986,8 +5016,14 @@ fn build_profile(sys: &SystemDef) -> String {
     // program that hands out credentials — and set a sane PATH/PS1.
     let mut s = String::new();
     // Just /bin — the store-native symlink farm. There is no /usr or /sbin in this image
-    // (every /bin entry resolves into /td/store), so keep PATH honest and minimal.
-    s.push_str("export PATH=/bin\n");
+    // (every /bin entry resolves into /td/store), so keep PATH honest and minimal. A
+    // server adds the account's own programs after it, where the coding agents'
+    // installers put theirs (td-forge/DEVBOXES.md, "Coding agent CLIs").
+    s.push_str(if sys.desktop() {
+        DESKTOP_LOGIN_PATH
+    } else {
+        SERVER_LOGIN_PATH
+    });
     if !sys.desktop() {
         // A server's login shells are td-sshd's sessions: no compositor
         // runtime to name, no greeter to report and no session to park.
@@ -5988,6 +6024,86 @@ fn build_initramfs_spec(init: &str, phase: Phase) -> String {
     s
 }
 
+/// The Debian glibc roster the `glibc-x86-64` import copies: its versioned
+/// shared objects are what a server's td glibc layout links.
+const GLIBC_ROSTER: &str = include_str!("../../../builder/src/debian-glibc-files.txt");
+/// td's glibc layout on a server's root, inert until a devbox's boot links
+/// [`NATIVE_GLIBC_RUN`] to it (td-forge/DEVBOXES.md, "Foreign glibc
+/// programs").
+const NATIVE_GLIBC_ROOT: &str = "/lib/native-glibc";
+/// The one name `/lib64` and glibc's first default directory reach the
+/// layout through; only a boot on a volume marked a devbox's creates it.
+const NATIVE_GLIBC_RUN: &str = "/run/native-glibc";
+/// glibc's first default library directory, which its loader searches with
+/// no cache.
+const GLIBC_DEFAULT_DIR: &str = "/lib/x86_64-linux-gnu";
+/// A server's rootcheck refuses a boot that made [`NATIVE_GLIBC_RUN`]
+/// without the devbox marker, as only `devbox-glibc` may.
+const SERVER_GLIBC_ROOTCHECK: &str = "if [ ! -f /var/lib/td/devbox ] && \
+     { [ -e /run/native-glibc ] || [ -L /run/native-glibc ]; }; then \
+     echo 'rootcheck: /run/native-glibc exists without the devbox marker'; ok=0; fi\n";
+
+/// The versioned shared objects of td's glibc, by file name.
+fn native_glibc_objects() -> impl Iterator<Item = &'static str> {
+    GLIBC_ROSTER
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('\t'))
+        .filter_map(|(_, destination)| destination.strip_prefix("lib/"))
+        .filter(|name| !name.contains('/') && flathub_app::versioned_shared_object(name))
+}
+
+/// A server root's td glibc layout, `native-glibc`'s (td-sandbox/DESIGN.md,
+/// "Runtime"): one link per versioned shared object of td's glibc and
+/// `libgcc_s.so.1` under [`NATIVE_GLIBC_ROOT`], and `/lib64` and glibc's
+/// first default directory linked to [`NATIVE_GLIBC_RUN`]. Until a devbox's
+/// boot creates that name both links dangle, so a foreign program's
+/// `/lib64/ld-linux-x86-64.so.2` does not resolve and td's programs, whose
+/// interpreter and run path name the store, search nothing new.
+fn native_glibc_steps(admission: &allocation::Alloc) -> Result<Vec<Step>, RootError> {
+    let text = |args: std::fmt::Arguments<'_>| {
+        allocation::format_in(admission, args).map_err(|_| RootError::Storage)
+    };
+    let mut steps = Vec::new();
+    let mut add = |step| allocation::push_in(admission, &mut steps, step);
+    add(Step::MkDir {
+        path: text(format_args!("{{root}}/real-root{NATIVE_GLIBC_ROOT}"))?,
+    })?;
+    let mut loader = false;
+    for name in native_glibc_objects() {
+        if name == flathub_app::NATIVE_LIBGCC_NAME {
+            return Err(RootError::Policy(text(format_args!(
+                "td's glibc roster already holds {name}"
+            ))?));
+        }
+        loader |= name == flathub_app::NATIVE_LOADER;
+        add(Step::Symlink {
+            target: text(format_args!("{}/{name}", super::td_jail::NATIVE_GLIBC_LIB))?,
+            link: text(format_args!("{{root}}/real-root{NATIVE_GLIBC_ROOT}/{name}"))?,
+        })?;
+    }
+    if !loader {
+        return Err(RootError::Policy(text(format_args!(
+            "td's glibc roster has no {}",
+            flathub_app::NATIVE_LOADER
+        ))?));
+    }
+    add(Step::Symlink {
+        target: text(format_args!("{}", super::td_jail::NATIVE_LIBGCC))?,
+        link: text(format_args!(
+            "{{root}}/real-root{NATIVE_GLIBC_ROOT}/{}",
+            flathub_app::NATIVE_LIBGCC_NAME
+        ))?,
+    })?;
+    for link in ["/lib64", GLIBC_DEFAULT_DIR] {
+        add(Step::Symlink {
+            target: text(format_args!("{NATIVE_GLIBC_RUN}"))?,
+            link: text(format_args!("{{root}}/real-root{link}"))?,
+        })?;
+    }
+    Ok(steps)
+}
+
 #[derive(Debug)]
 enum RootError {
     Storage,
@@ -6054,6 +6170,11 @@ fn collect_root_steps(
             target: target.into(),
             link: format!("{{root}}/real-root{link}"),
         })?;
+    }
+    if !sys.desktop() {
+        for step in native_glibc_steps(admission)? {
+            add(step)?;
+        }
     }
     // td-netd is STATIC (empty runtime closure, like busybox), so copy its package
     // directly rather than through StageRuntimeClosure — scanning it as a runtime
@@ -6994,6 +7115,14 @@ fn render_shape_check(sys: &SystemDef, server_absent_bin: &str) -> String {
      [ \"$(readlink \"$root/bin/td-luks\" 2>/dev/null)\" = \"{in:td-luks}/bin/td-luks\" ] && [ -f \"$root{in:td-luks}/bin/td-luks\" ] && [ -x \"$root{in:td-luks}/bin/td-luks\" ] || { echo 'root tree: /bin/td-luks must link the static td-luks a live installer formats device-bound volumes with' >&2; exit 1; }; \
      [ ! -e \"$root/bin/cryptsetup\" ] && [ ! -L \"$root/bin/cryptsetup\" ] || { echo 'root tree: retired cryptsetup present' >&2; exit 1; }; \
      [ ! -e \"$root/usr\" ] && [ ! -L \"$root/usr\" ] || { echo 'root tree: /usr present - td has none, and td-builder refuses a td system that has one, taking it for a Flathub runtime' >&2; exit 1; }; \
+     @SERVER{@\
+     [ \"$(readlink \"$root/lib64\")\" = /run/native-glibc ] && [ \"$(readlink \"$root/lib/x86_64-linux-gnu\")\" = /run/native-glibc ] || { echo 'root tree: /lib64 and /lib/x86_64-linux-gnu must link /run/native-glibc, which only a devbox boot creates' >&2; exit 1; }; \
+     for l in ld-linux-x86-64.so.2 libc.so.6 libgcc_s.so.1; do [ -L \"$root/lib/native-glibc/$l\" ] || { echo \"root tree: the glibc layout lacks $l\" >&2; exit 1; }; done; \
+     for l in \"$root\"/lib/native-glibc/*; do t=$(readlink \"$l\"); case $t in /td/store/*) : ;; *) echo \"root tree: $l does not link into the store\" >&2; exit 1;; esac; [ -f \"$root$t\" ] || { echo \"root tree: $l links $t, which is not packed under the root - a devbox's foreign programs would not load\" >&2; exit 1; }; done; \
+     @}SERVER@\
+     @DESKTOP{@\
+     for l in lib64 lib/x86_64-linux-gnu lib/native-glibc; do if [ -e \"$root/$l\" ] || [ -L \"$root/$l\" ]; then echo \"root tree: /$l present - the desktop keeps native-glibc to its sandboxes\" >&2; exit 1; fi; done; \
+     @}DESKTOP@\
      for l in \"$selector_list\" \"$init_list\"; do if printf '%s\\n' \"$l\" | grep -qE '(^|/)cryptsetup([.]static)?$'; then echo 'initramfs: retired cryptsetup present' >&2; exit 1; fi; done; \
      [ -s \"$root{in:td-luks}/lib/debug/bin/td-luks.debug\" ] || { echo 'root tree: td-luks lacks its debug companion' >&2; exit 1; }; \
      printf '%s\\n' \"$selector_list\" | grep -q -x -F bin/td-luks || { echo 'selector initramfs: bin/td-luks missing - an installed selector could not open a device-bound volume after its release' >&2; exit 1; }; \
@@ -8049,6 +8178,10 @@ mod tests {
         }
     }
 
+    /// More allocation attempts than any profile's root plan makes; a
+    /// server's glibc layout is one per link.
+    const ROOT_ATTEMPTS: usize = 1024;
+
     #[test]
     fn the_system_root_step_plan_admits_its_backing_before_returning_it() {
         let snapshot = |steps| {
@@ -8059,7 +8192,7 @@ mod tests {
         };
         for sys in [&SYSTEM, &SERVER] {
             let expected = snapshot(real_root_steps(&TEST_ALLOC, sys).unwrap());
-            let first = (0..usize::BITS as usize).find(|count| {
+            let first = (0..=ROOT_ATTEMPTS).find(|count| {
                 match real_root_steps(&allocation::Alloc::new(*count), sys) {
                     Err(reason) => {
                         assert!(reason.is_empty(), "{reason}");
@@ -8080,7 +8213,7 @@ mod tests {
                 .unwrap()
                 .to_json()
                 .to_canonical();
-            let completed = (0..=128)
+            let completed = (0..=ROOT_ATTEMPTS)
                 .find(
                     |count| match try_system_recipe(&allocation::Alloc::new(*count), sys) {
                         Err(RootError::Storage) => false,
@@ -19858,9 +19991,30 @@ mod server_tests {
                     value(keys, "condition-path"),
                     Some(ssh_policy::DEVBOX_MARKER)
                 );
-                assert_eq!(value(keys, "after"), Some("td-firstboot"));
+                assert_eq!(
+                    value(keys, "after"),
+                    Some("td-firstboot,devbox-glibc"),
+                    "a devbox that reports its keys has its glibc layout"
+                );
                 assert_eq!(value(keys, "requires"), Some("td-firstboot"));
                 assert_eq!(value(keys, "log"), None, "its lines are the console's");
+                assert!(!desktop.iter().any(|(unit, _)| unit == name));
+                continue;
+            }
+            if name == "devbox-glibc" {
+                assert_eq!(value(keys, "type"), Some("oneshot"));
+                assert_eq!(
+                    value(keys, "exec"),
+                    Some(
+                        format!("/bin/ln -s -n -f {NATIVE_GLIBC_ROOT} {NATIVE_GLIBC_RUN}").as_str()
+                    )
+                );
+                assert_eq!(
+                    value(keys, "condition-path"),
+                    Some(ssh_policy::DEVBOX_MARKER)
+                );
+                assert_eq!(value(keys, "after"), None);
+                assert_eq!(value(keys, "requires"), None);
                 assert!(!desktop.iter().any(|(unit, _)| unit == name));
                 continue;
             }
@@ -19885,6 +20039,14 @@ mod server_tests {
                 "td-firstboot" => {
                     assert_eq!(value(keys, "exec"), Some("/bin/td-firstboot provision"));
                     assert_eq!(except(keys, &["exec"]), except(stock, &["exec"]));
+                }
+                "rootcheck" => {
+                    assert_eq!(
+                        value(keys, "after"),
+                        Some("td-firstboot,devbox-glibc"),
+                        "td-sshd and its kin follow a devbox's glibc layout"
+                    );
+                    assert_eq!(except(keys, &["after"]), except(stock, &["after"]));
                 }
                 "bootsuccess" => {
                     assert_eq!(value(keys, "requires"), Some("sshd,hostname"));
@@ -20179,6 +20341,102 @@ mod server_tests {
             );
             assert!(profile_inputs(sys, &["td-mux"]).contains(&"td-mux"));
         }
+    }
+
+    /// A server's root carries td's glibc layout and the two links a devbox's
+    /// boot completes; a desktop's carries none of it, and its sandboxes
+    /// keep `native-glibc` to themselves.
+    #[test]
+    fn a_server_root_reaches_its_glibc_layout_only_through_run() {
+        let names: Vec<&str> = native_glibc_objects().collect();
+        for needed in [
+            flathub_app::NATIVE_LOADER,
+            "libc.so.6",
+            "libm.so.6",
+            "libresolv.so.2",
+        ] {
+            assert!(names.contains(&needed), "{needed}");
+        }
+        assert!(!names.contains(&"libc.so"));
+        assert!(!names.contains(&flathub_app::NATIVE_LIBGCC_NAME));
+        let link = |steps: &[Step], at: &str| {
+            steps.iter().find_map(|step| match step {
+                Step::Symlink { target, link } if link == &format!("{{root}}/real-root{at}") => {
+                    Some(target.clone())
+                }
+                _ => None,
+            })
+        };
+        for sys in [&SERVER, &BUILDER, &FORGE] {
+            let steps = real_root_steps(&TEST_ALLOC, sys).unwrap();
+            for at in ["/lib64", GLIBC_DEFAULT_DIR] {
+                assert_eq!(link(&steps, at).as_deref(), Some(NATIVE_GLIBC_RUN), "{at}");
+            }
+            for name in &names {
+                assert_eq!(
+                    link(&steps, &format!("{NATIVE_GLIBC_ROOT}/{name}")),
+                    Some(format!(
+                        "{}/{name}",
+                        super::super::td_jail::NATIVE_GLIBC_LIB
+                    )),
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                link(
+                    &steps,
+                    &format!("{NATIVE_GLIBC_ROOT}/{}", flathub_app::NATIVE_LIBGCC_NAME)
+                )
+                .as_deref(),
+                Some(super::super::td_jail::NATIVE_LIBGCC)
+            );
+            let layout = steps
+                .iter()
+                .filter(|step| {
+                    matches!(step, Step::Symlink { link, .. }
+                        if link.contains(NATIVE_GLIBC_ROOT))
+                })
+                .count();
+            assert_eq!(layout, names.len() + 1, "{}", sys.stem);
+            assert!(build_profile(sys).starts_with(SERVER_LOGIN_PATH));
+        }
+        let desktop = real_root_steps(&TEST_ALLOC, &SYSTEM).unwrap();
+        for at in ["/lib64", GLIBC_DEFAULT_DIR, NATIVE_GLIBC_ROOT] {
+            assert!(
+                !desktop.iter().any(|step| matches!(step,
+                    Step::Symlink { link, .. } | Step::MkDir { path: link }
+                        if link.starts_with(&format!("{{root}}/real-root{at}")))),
+                "{at}"
+            );
+        }
+        assert!(build_profile(&SYSTEM).starts_with(DESKTOP_LOGIN_PATH));
+    }
+
+    /// The realized root and every boot check the layout: the shape check
+    /// that each link is packed on a server and absent on the desktop, and
+    /// a server's rootcheck that only the devbox marker makes the `/run`
+    /// name, after the unit that would.
+    #[test]
+    fn the_glibc_layout_is_checked_where_it_is_built_and_booted() {
+        let marker = format!("[ ! -f {} ]", ssh_policy::DEVBOX_MARKER);
+        let run = format!("[ -e {NATIVE_GLIBC_RUN} ] || [ -L {NATIVE_GLIBC_RUN} ]");
+        assert!(SERVER_GLIBC_ROOTCHECK.contains(&marker));
+        assert!(SERVER_GLIBC_ROOTCHECK.contains(&run));
+        for sys in [&SERVER, &BUILDER, &FORGE] {
+            assert!(build_rootcheck(sys).contains(SERVER_GLIBC_ROOTCHECK));
+            let shape = shape_check(&TEST_ALLOC, sys);
+            for link in ["lib64", "lib/x86_64-linux-gnu"] {
+                assert!(shape.contains(&format!(
+                    "[ \"$(readlink \"$root/{link}\")\" = {NATIVE_GLIBC_RUN} ]"
+                )));
+            }
+            assert!(shape.contains(&format!("\"$root\"{NATIVE_GLIBC_ROOT}/*")));
+            assert!(!shape.contains("the desktop keeps native-glibc"));
+        }
+        assert!(!build_rootcheck(&SYSTEM).contains(NATIVE_GLIBC_RUN));
+        let desktop = shape_check(&TEST_ALLOC, &SYSTEM);
+        assert!(desktop.contains("for l in lib64 lib/x86_64-linux-gnu lib/native-glibc;"));
+        assert!(!desktop.contains(NATIVE_GLIBC_RUN));
     }
 
     #[test]

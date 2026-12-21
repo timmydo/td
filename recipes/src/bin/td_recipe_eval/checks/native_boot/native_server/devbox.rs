@@ -2,9 +2,12 @@
 //! (td-forge/DEVBOXES.md, "Provisioning") boots directly with `--acpi` on
 //! td-vmm's public network. Its first boot takes a NoCloud seed's key, keeps
 //! it, reports the host and push keys and admits the seed key over SSH
-//! through the inbound forward; td-vmm's power button then powers it off
-//! in order. A second boot without the seed reports the same keys and still
-//! admits the kept key.
+//! through the inbound forward. A second session installs a foreign-shaped
+//! glibc probe in the account's `~/.local/bin` and proves the runtime the
+//! coding agents' CLIs need (td-forge/DEVBOXES.md, "Coding agent CLIs");
+//! td-vmm's power button then powers it off in order. A second boot
+//! without the seed reports the same keys, still admits the kept key and
+//! runs the probe again through that boot's glibc link.
 use super::{
     super::native_console::{Endpoints, FD_PATH_BYTES},
     child, create_persistent_volume_layout, error, keypair, line, message, output,
@@ -15,6 +18,7 @@ use super::{
 use std::cell::Cell;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, Shutdown, TcpListener};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -40,6 +44,43 @@ const LOGIN_DEADLINE: Duration = Duration::from_secs(180);
 const ATTEMPT_DEADLINE: Duration = Duration::from_secs(60);
 /// A press to the machine's end: every service stopped, then power off.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(180);
+/// A foreign glibc program's interpreter, where glibc distributions put it.
+const FOREIGN_INTERP: &str = "/lib64/ld-linux-x86-64.so.2";
+/// A run path no directory answers, in place of td-link's, so the probe
+/// finds its libraries by the loader's default search, as a foreign
+/// program does.
+const FOREIGN_RUNPATH: &str = "/nonexistent";
+/// The probe, uutils' multicall: it runs as itself only by this name, which
+/// no /bin entry has, so `PATH` can find it only in `~/.local/bin`.
+const PROBE: &str = "coreutils";
+/// The upload's shell: the probe arrives on standard input.
+const INSTALL: &str = "set -e; bin=\"$HOME/.local/bin\"; mkdir -p \"$bin\"; \
+     cat > \"$bin/coreutils.part\"; chmod 0755 \"$bin/coreutils.part\"; \
+     mv \"$bin/coreutils.part\" \"$bin/coreutils\"; ";
+/// What the CLIs' installers and the CLIs themselves need of the account's
+/// environment: the probe runs by its own path and by name from a login
+/// shell's `PATH`, `bash` names td-sh with its `BASH_REMATCH`, the tools the
+/// installers call are on `PATH`, the trust store is there and `/tmp` takes
+/// a file. Each step prints its line or ends the session.
+const RUNTIME: &str = "set -e; \
+     if [ -e /bin/coreutils ]; then echo TD-DEVBOX-PROBE-SHADOWED; exit 1; fi; \
+     \"$HOME/.local/bin/coreutils\" echo TD-DEVBOX-GLIBC-DIRECT; \
+     sh -l -c 'coreutils echo TD-DEVBOX-GLIBC-LOGIN'; \
+     bash -c '[[ devbox =~ ^dev(box)$ ]] && echo TD-DEVBOX-BASH-${BASH_REMATCH[1]}'; \
+     for tool in bash sh curl tar mktemp uname sha256sum sha512sum grep sed awk cut tr \
+     head chmod mkdir mv cp rm ln readlink id; do \
+     command -v \"$tool\" >/dev/null || { echo \"TD-DEVBOX-MISSING $tool\"; exit 1; }; done; \
+     [ -s /etc/ssl/certs/ca-certificates.crt ]; \
+     scratch=$(mktemp); rm \"$scratch\"; echo TD-DEVBOX-RUNTIME-OK";
+/// The lines [`RUNTIME`] prints, in order.
+const RUNTIME_LINES: &[&str] = &[
+    "TD-DEVBOX-GLIBC-DIRECT",
+    "TD-DEVBOX-GLIBC-LOGIN",
+    "TD-DEVBOX-BASH-box",
+    "TD-DEVBOX-RUNTIME-OK",
+];
+/// What a runtime session may print: a login shell's greeting and the lines.
+const RUNTIME_OUTPUT: usize = 8192;
 /// What the guest prints once the button is pressed, in order of need.
 const PRESSED: &[&str] = &[
     "td-svc power-button: pressed; requesting poweroff",
@@ -112,8 +153,22 @@ pub(super) struct Forward<'a> {
     pub(super) identity: &'a Path,
     pub(super) home: &'a Path,
     pub(super) press: bool,
+    /// What the session after the login proves of the runtime.
+    pub(super) runtime: Runtime<'a>,
     /// The keys this boot reported, for the next to compare.
     pub(super) reported: Cell<Keys>,
+}
+
+/// What a devbox session proves of the runtime its coding agents' CLIs
+/// need (td-forge/DEVBOXES.md, "Coding agent CLIs"), with nothing fetched.
+#[derive(Clone, Copy)]
+pub(super) enum Runtime<'a> {
+    /// Installs this foreign-shaped glibc probe in the account's
+    /// `~/.local/bin`, then runs it.
+    Install(&'a Path),
+    /// Runs the probe an earlier boot installed: `/run` starts empty on
+    /// every boot, so its glibc link must be made again.
+    Run,
 }
 
 impl Forward<'_> {
@@ -167,7 +222,9 @@ impl Forward<'_> {
             let drain = std::thread::Builder::new()
                 .spawn_scoped(scope, move || scan(&mut reader))
                 .map_err(|e| error(admission, "start devbox console drain", e))?;
-            let login = self.login(admission, &known);
+            let login = self
+                .login(admission, &known)
+                .and_then(|()| self.prove_runtime(admission, &known));
             let ended = match (&login, self.press) {
                 (Ok(()), true) => self.press_button(admission, guest),
                 _ => guest.stop().map_err(|e| error(admission, "cut power", e)),
@@ -202,21 +259,74 @@ impl Forward<'_> {
     /// answers; the session must name the account.
     fn login(&self, admission: &Alloc, known: &Path) -> Result<(), String> {
         let start = Instant::now();
+        let mut out = [0; 256];
         loop {
-            let said = self.attempt(admission, known)?;
-            match said {
-                Attempt::Admitted => return Ok(()),
-                Attempt::Refused(_) if start.elapsed() < LOGIN_DEADLINE => {
-                    std::thread::sleep(Duration::from_secs(2));
+            let refused = match self.attempt(admission, known, "id -un", None, &mut out)? {
+                Attempt::Ended(length) => {
+                    let said = out.get(..length).unwrap_or_default();
+                    if said.strip_suffix(b"\n").unwrap_or(said) == ACCOUNT.as_bytes() {
+                        return Ok(());
+                    }
+                    message(admission, "the session did not name the account")
                 }
-                Attempt::Refused(why) => {
-                    return Err(error(admission, "devbox SSH through the forward", why))
-                }
+                Attempt::Refused(why) => why,
+            };
+            if start.elapsed() >= LOGIN_DEADLINE {
+                return Err(error(admission, "devbox SSH through the forward", refused));
             }
+            std::thread::sleep(Duration::from_secs(2));
         }
     }
 
-    fn attempt(&self, admission: &Alloc, known: &Path) -> Result<Attempt, String> {
+    /// One session as the logged-in account that proves the runtime the
+    /// coding agents' CLIs need, installing the probe first when this boot
+    /// carries it.
+    fn prove_runtime(&self, admission: &Alloc, known: &Path) -> Result<(), String> {
+        let (command, input) = match self.runtime {
+            Runtime::Install(probe) => (
+                line(admission, format_args!("{INSTALL}{RUNTIME}"))?,
+                Some(probe),
+            ),
+            Runtime::Run => (message(admission, RUNTIME), None),
+        };
+        let mut out = [0; RUNTIME_OUTPUT];
+        let length = match self.attempt(admission, known, &command, input, &mut out)? {
+            Attempt::Ended(length) => length,
+            Attempt::Refused(why) => {
+                return Err(error(admission, "devbox runtime session", why));
+            }
+        };
+        let said = out.get(..length).unwrap_or_default();
+        let mut lines = said.split(|b| *b == b'\n');
+        for expected in RUNTIME_LINES {
+            if !lines.any(|said| said == expected.as_bytes()) {
+                return Err(error(
+                    admission,
+                    "devbox runtime session did not print",
+                    expected,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `command` as the account over one td-ssh session through the
+    /// forward, with `input` as its standard input, keeping what fits of its
+    /// output in `out`.
+    fn attempt(
+        &self,
+        admission: &Alloc,
+        known: &Path,
+        command: &str,
+        input: Option<&Path>,
+        out: &mut [u8],
+    ) -> Result<Attempt, String> {
+        let stdin = match input {
+            Some(path) => Stdio::from(
+                std::fs::File::open(path).map_err(|e| error(admission, "open devbox probe", e))?,
+            ),
+            None => Stdio::null(),
+        };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|e| error(admission, "bind forward relay", e))?;
         listener
@@ -255,17 +365,17 @@ impl Forward<'_> {
             .arg(line(admission, format_args!("HostKeyAlias={HOST_ALIAS}"))?)
             .args(["-o", "ConnectTimeout=30", "-p"])
             .arg(line(admission, format_args!("{port}"))?)
-            .args(["-l", ACCOUNT, "127.0.0.1", "id", "-un"])
-            .stdin(Stdio::null())
+            .args(["-l", ACCOUNT, "127.0.0.1", command])
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| error(admission, "start td-ssh", e))?;
         let done = AtomicBool::new(false);
-        let mut out = [0; 256];
         let mut err = [0; 1024];
         let mut stdout = ssh.stdout.take();
         let mut stderr = ssh.stderr.take();
+        let buffer = &mut *out;
         let joined = std::thread::scope(|scope| {
             let spawn = |what: &str, e: io::Error| error(admission, what, e);
             let spawned = std::thread::Builder::new()
@@ -282,10 +392,9 @@ impl Forward<'_> {
                         .map_err(|e| spawn("read td-ssh diagnostics", e))?;
                     let output = std::thread::Builder::new()
                         .spawn_scoped(scope, move || {
-                            let length = stdout
+                            stdout
                                 .as_mut()
-                                .map_or(0, |stdout| read_bounded(stdout, &mut out));
-                            (out, length)
+                                .map_or(0, |stdout| read_bounded(stdout, buffer))
                         })
                         .map_err(|e| spawn("read td-ssh output", e))?;
                     Ok((relay, reader, output))
@@ -316,29 +425,31 @@ impl Forward<'_> {
                 .map_err(|_| message(admission, "forward relay panicked"))?;
             let err = std::thread::ScopedJoinHandle::join(reader)
                 .map_err(|_| message(admission, "td-ssh reader panicked"))?;
-            let (out, length) = std::thread::ScopedJoinHandle::join(output)
+            let length = std::thread::ScopedJoinHandle::join(output)
                 .map_err(|_| message(admission, "td-ssh reader panicked"))?;
-            Ok::<_, String>((status?, out, length, relayed, err))
+            Ok::<_, String>((status?, length, relayed, err))
         });
-        let (status, out, length, relayed, err) = joined?;
+        let (status, length, relayed, err) = joined?;
         let Some(status) = status else {
             return Ok(Attempt::Refused(message(
                 admission,
                 "td-ssh did not finish",
             )));
         };
-        let said = out.get(..length).unwrap_or_default();
-        if status.success() && said.strip_suffix(b"\n").unwrap_or(said) == ACCOUNT.as_bytes() {
-            return Ok(Attempt::Admitted);
+        if status.success() {
+            return Ok(Attempt::Ended(length));
         }
         let diagnostic = err.split(|b| *b == 0).next().unwrap_or_default();
         let diagnostic = std::str::from_utf8(diagnostic).unwrap_or("non-UTF-8 diagnostics");
+        let said = out.get(..length).unwrap_or_default();
+        let said = std::str::from_utf8(said).unwrap_or("non-UTF-8 output");
         Ok(Attempt::Refused(line(
             admission,
             format_args!(
-                "{status}{}: {}",
+                "{status}{}: {} {}",
                 relayed.err().map_or("", |_| " (relay failed)"),
-                diagnostic.trim_end()
+                diagnostic.trim_end(),
+                said.trim_end()
             ),
         )?))
     }
@@ -370,8 +481,10 @@ impl Forward<'_> {
     }
 }
 
+/// How a td-ssh session through the forward ended.
 enum Attempt {
-    Admitted,
+    /// It succeeded, printing this many bytes into the caller's buffer.
+    Ended(usize),
     Refused(String),
 }
 
@@ -456,6 +569,38 @@ fn scan(reader: &mut impl Read) -> [bool; 2] {
     }
 }
 
+/// A td-built glibc program in the shape of a foreign one, from the image's
+/// own uutils: its interpreter is [`FOREIGN_INTERP`] and its run path names
+/// nothing, so it runs only where a devbox's glibc layout answers both, as a
+/// provider's prebuilt CLI does.
+fn foreign_probe(runner: &RecipeCheckRunner, root: &Path) -> Result<std::path::PathBuf, String> {
+    let admission = runner.admission;
+    let uutils = output(runner, "uutils")?;
+    let probe = child(admission, root, PROBE)?;
+    std::fs::copy(child(admission, &uutils, "bin/coreutils")?, &probe)
+        .map_err(|e| error(admission, "copy the devbox probe", e))?;
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| error(admission, "make the devbox probe writable", e))?;
+    td_engine::elf_edit::set_interp(&probe, FOREIGN_INTERP)?;
+    td_engine::elf_edit::set_rpath(&probe, FOREIGN_RUNPATH)?;
+    let interp = td_engine::elf::read_interp(&probe)?;
+    let runpath = td_engine::elf::read_rpath(&probe)?;
+    let needed = td_engine::elf::read_needed(&probe)?;
+    // Versioned library names, as a foreign build has (uutils names no path).
+    let soname = |name: &String| td_engine::flathub_app::versioned_shared_object(name);
+    if interp.as_deref() != Some(FOREIGN_INTERP)
+        || runpath.as_deref() != Some(FOREIGN_RUNPATH)
+        || !needed.iter().any(|name| name == "libc.so.6")
+        || !needed.iter().all(soname)
+    {
+        return Err(message(
+            admission,
+            "the devbox probe is not a foreign-shaped glibc program",
+        ));
+    }
+    Ok(probe)
+}
+
 /// The oracle: see the module's documentation.
 pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let admission = runner.admission;
@@ -468,6 +613,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
     let ssh = output(runner, "td-ssh")?;
     let keygen = child(admission, &ssh, "bin/td-ssh-keygen")?;
     let client = child(admission, &ssh, "bin/td-ssh")?;
+    let probe = foreign_probe(runner, root)?;
     // The volume's builder provisions one key; the operator's arrives in
     // the seed, and only it logs in.
     let baked = keypair(admission, &keygen, &child(admission, root, "baked")?)?;
@@ -543,7 +689,8 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
                 seed: Option<&Path>,
                 metadata: Option<&[&str]>,
                 markers: &[&str],
-                press: bool| {
+                press: bool,
+                runtime: Runtime| {
         let socket_name = line(admission, format_args!("{name}.ssh"))?;
         let control_name = line(admission, format_args!("{name}.ctl"))?;
         let socket = child(admission, sockets, &socket_name)?;
@@ -558,6 +705,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             identity: &seed_identity,
             home: home.path(),
             press,
+            runtime,
             reported: Cell::new(Keys::default()),
         };
         Machine {
@@ -593,6 +741,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             SERVER_HEALTH_STEADY_MARKER,
         ],
         true,
+        Runtime::Install(&probe),
     )?;
     let second = boot(
         "second",
@@ -606,6 +755,7 @@ pub(crate) fn run(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> 
             SERVER_HEALTH_STEADY_MARKER,
         ],
         false,
+        Runtime::Run,
     )?;
     if first != second {
         return Err(message(admission, "devbox keys changed across boots"));

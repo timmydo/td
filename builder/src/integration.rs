@@ -67,7 +67,7 @@ const STEPS: &[Step] = &[
     Step {
         name: NATIVE_DEVBOX,
         argv: &[],
-        proves: "the server image on a devbox volume boots directly with ACPI on td-vmm's public network, keeps a NoCloud seed's key, reports its host and push keys, admits the seed key over SSH through the inbound forward with the reported host key pinned, powers off in order on td-vmm's power button, and on a boot without the seed reports the same keys and still admits the kept key",
+        proves: "the server image on a devbox volume boots directly with ACPI on td-vmm's public network, keeps a NoCloud seed's key, reports its host and push keys, admits the seed key over SSH through the inbound forward with the reported host key pinned, runs a foreign-shaped glibc program from the account's ~/.local/bin by path and by a login shell's PATH with the shell, tools and trust store the coding agents' installers need, powers off in order on td-vmm's power button, and on a boot without the seed reports the same keys, still admits the kept key and runs that program again",
     },
     Step {
         name: NATIVE_UEFI,
