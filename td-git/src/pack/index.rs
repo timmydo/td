@@ -448,11 +448,13 @@ impl Work {
         Ok(())
     }
 
+    // Each read request has its own budget.
     fn new() -> Self {
+        let budget = Budget::bounded();
         Self {
             packed: MAX_PACK,
-            inflation: Inflation::new(),
-            remaining: MAX_RECONSTRUCTED,
+            inflation: budget.inflation,
+            remaining: budget.reconstructed,
         }
     }
 }

@@ -60,6 +60,7 @@ pub(super) fn import(
     let mut buf = [0; 512];
     let (tip, pack) = bundle(admission, file, meta.len(), &mut buf)?;
     let index = tip
+        .time_bounded()
         .verify_with(admission, &pack, hash, &crate::workers::Threads)?
         .encode_index(admission)?;
     let format = tip.format();

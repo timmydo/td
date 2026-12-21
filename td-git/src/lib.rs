@@ -48,14 +48,29 @@ pub struct Tip<'a> {
     format: Format,
     id: &'a str,
     reference: &'a str,
+    allowance: pack::Allowance,
 }
 
 impl<'a> Tip<'a> {
+    /// Verify this tip's complete closure without a total of inflated or
+    /// reconstructed bytes, for a snapshot this repository stored, each
+    /// part of which passed its own bounded admission, or a bundle the
+    /// operator chose. The caller bounds the time instead. The per-entry,
+    /// per-object and per-chain caps still apply, and advances and reads
+    /// keep their own bounded budgets. See td-forge/DESIGN.md.
+    pub fn time_bounded(self) -> Self {
+        Self {
+            allowance: pack::Allowance::Timed,
+            ..self
+        }
+    }
+
     pub fn from_ref(format: Format, id: &'a str, reference: &'a str) -> Option<Self> {
         (format.valid_id(id) && refs::valid_branch(reference)).then_some(Self {
             format,
             id,
             reference,
+            allowance: pack::Allowance::Bounded,
         })
     }
 
@@ -103,6 +118,7 @@ impl<'a> Tip<'a> {
             format,
             id,
             reference,
+            allowance: pack::Allowance::Bounded,
         })
     }
 

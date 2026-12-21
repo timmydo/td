@@ -1,8 +1,8 @@
 //! Derived state for extending a previously verified immutable branch.
 use super::*;
 
-const MAGIC: &[u8; 8] = b"tdgit\0\0\x03";
-const HEADER: usize = MAGIC.len() + 32 + 3 * 4 + 8;
+const MAGIC: &[u8; 8] = b"tdgit\0\0\x04";
+const HEADER: usize = MAGIC.len() + 32 + 4;
 const CHECKSUM: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -12,21 +12,12 @@ pub(super) struct Record {
     pub(super) offset: usize,
 }
 
-#[derive(Clone, Copy)]
+/// What a snapshot carries from one advance to the next: the links of
+/// its whole graph, which a complete verification holds at once. Work
+/// (inflation, reconstruction) is charged per operation instead.
+#[derive(Clone, Copy, Default)]
 pub(super) struct Limits {
-    pub inflation: Inflation,
-    pub remaining: u64,
     pub links: usize,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            inflation: Inflation::new(),
-            remaining: MAX_RECONSTRUCTED,
-            links: 0,
-        }
-    }
 }
 
 /// This cache must come from the trusted verifier, never from a sender.
@@ -88,17 +79,8 @@ impl<'a> View<'a> {
         {
             return Err(Error::Index);
         }
-        let inflation = Inflation {
-            bytes: u32::from_be_bytes(bytes(&mut input)?) as usize,
-            blocks: u32::from_be_bytes(bytes(&mut input)?) as usize,
-        };
         let links = u32::from_be_bytes(bytes(&mut input)?) as usize;
-        let remaining = u64::from_be_bytes(bytes(&mut input)?);
-        if inflation.bytes > MAX_INFLATED
-            || inflation.blocks > Inflation::new().blocks
-            || links > graph::MAX_LINKS
-            || remaining > MAX_RECONSTRUCTED
-        {
+        if links > graph::MAX_LINKS {
             return Err(Error::Index);
         }
 
@@ -109,11 +91,7 @@ impl<'a> View<'a> {
         }
         let view = Self {
             format,
-            limits: Limits {
-                inflation,
-                remaining,
-                links,
-            },
+            limits: Limits { links },
             records,
             order,
             end,
@@ -246,14 +224,7 @@ impl SnapshotIndex {
         add(MAGIC)?;
         add(digest)?;
         add(self.tip.as_bytes())?;
-        for n in [
-            self.limits.inflation.bytes,
-            self.limits.inflation.blocks,
-            self.limits.links,
-        ] {
-            add(&(n as u32).to_be_bytes())?;
-        }
-        add(&self.limits.remaining.to_be_bytes())?;
+        add(&(self.limits.links as u32).to_be_bytes())?;
         for r in &self.records {
             add(r.id.as_bytes())?;
             add(&[match r.kind {
@@ -317,15 +288,11 @@ impl SnapshotIndex {
         format: Format,
         source: Prior<'_>,
         entries: &mut Vec<Entry>,
+        remaining: &mut Inflation,
     ) -> Result<(), Error> {
         let mut seen = Vec::new();
         let mut scratch = Vec::new();
         let at = |i: &u32| self.records.get(*i as usize).map(|r| r.offset);
-        // Any subset must fit the work charged to the original closure.
-        let mut remaining = Inflation {
-            bytes: MAX_INFLATED - self.limits.inflation.bytes,
-            blocks: Inflation::new().blocks - self.limits.inflation.blocks,
-        };
         for i in 0..entries.len() {
             let Base::Reference(id) = entries.get(i).ok_or(Error::Index)?.base else {
                 continue;
@@ -352,19 +319,15 @@ impl SnapshotIndex {
                 td_alloc::resize_in(admission, &mut scratch, len, 0)?;
                 (source.read)(offset, &mut scratch)?;
                 let mut input = scratch.as_slice();
-                let (base, data) = entry(admission, format, &mut input, offset, &mut remaining)?;
+                let (base, data) = entry(admission, format, &mut input, offset, remaining)?;
                 if !input.is_empty() {
                     return Err(Error::Checksum);
                 }
                 push_in(
                     admission,
                     entries,
-                    Entry {
-                        offset,
-                        base,
-                        data,
-                        crc: 0,
-                    },
+                    // Old bases stay resident: they are outside this section.
+                    Entry::new(offset, base, data, 0, true),
                 )?;
                 offset = match base {
                     Base::Whole(_) => break,

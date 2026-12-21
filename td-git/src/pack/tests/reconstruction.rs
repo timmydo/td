@@ -1,8 +1,9 @@
-//! Reconstructed-byte budgets over a growing history.
+//! Per-operation work budgets over a growing history.
+use crate::pack::tests::Lower;
 use crate::pack::*;
 use td_alloc::Alloc;
 
-// Each file body; every later file is a delta of the seed's.
+// Each file body; later files are deltas of the seed's or whole.
 const SIZE: usize = 4096;
 const MAIN: &str = "refs/heads/main";
 
@@ -62,7 +63,9 @@ fn commit(tree: Id, parent: Option<Id>) -> Vec<u8> {
 // The sum of every object body in a snapshot's closure.
 fn bodies(pack: &[u8], tip: Id) -> u64 {
     let hex = tip.to_string();
-    let tip = Tip::from_ref(Format::Sha1, &hex, MAIN).unwrap();
+    let tip = Tip::from_ref(Format::Sha1, &hex, MAIN)
+        .unwrap()
+        .time_bounded();
     let a = Alloc::UNLIMITED;
     let rows = tip.verify_pack(&a, pack, hash).unwrap();
     rows.iter().map(|row| row.size as u64).sum()
@@ -104,14 +107,19 @@ impl History {
         }
     }
 
-    // One commit adding files `first..first + count`.
-    fn push(&self, a: &Alloc, first: u8, count: u8) -> (Id, Vec<u8>) {
+    // One commit adding files `first..first + count`, as deltas of the
+    // seed's file or whole.
+    fn push(&self, a: &Alloc, first: u8, count: u8, whole: bool) -> (Id, Vec<u8>) {
         let mut files = Vec::new();
         let mut pack = Vec::new();
         let mut writer = Writer::new(a, &mut pack, MAX_PACK).unwrap();
         for n in first..first + count {
             files.push((n, object_id(Kind::Blob, &file(n))));
-            writer.delta(self.seed, &program(n)).unwrap();
+            if whole {
+                writer.object(Kind::Blob, &file(n)).unwrap();
+            } else {
+                writer.delta(self.seed, &program(n)).unwrap();
+            }
         }
         let root = tree(&files);
         let body = commit(object_id(Kind::Tree, &root), Some(self.tip));
@@ -128,32 +136,61 @@ impl History {
         }
     }
 
-    fn advance(&mut self, a: &Alloc, new: Id, incoming: &[u8]) -> Result<(), Error> {
+    // Extend through the cached index, or on a miss by verifying the
+    // stored snapshot again under `old`'s allowance.
+    fn extend(&mut self, a: &Alloc, new: Id, incoming: &[u8], cached: bool) -> Result<(), Error> {
         let hex = new.to_string();
         let tip = Tip::from_ref(Format::Sha1, &hex, MAIN).unwrap();
-        let cache = self.cache(a);
+        let tip = if cached { tip } else { tip.time_bounded() };
+        let cache = cached.then(|| self.cache(a));
         let (pack, index) = tip.extend_snapshot(a, self.tip, incoming, hash, |_| {
-            Ok::<_, Error>((self.pack.clone(), Some(cache)))
+            Ok::<_, Error>((self.pack.clone(), cache))
         })?;
         (self.pack, self.index, self.tip) = (pack, index, new);
         Ok(())
     }
+
+    fn advance(&mut self, a: &Alloc, new: Id, incoming: &[u8]) -> Result<(), Error> {
+        self.extend(a, new, incoming, true)
+    }
+
+    fn tip(&self) -> String {
+        self.tip.to_string()
+    }
+}
+
+// Caps a few files cross: each advance below reconstructs at most two
+// files and inflates at most one.
+fn lower() -> Lower {
+    Lower::caps(|caps| {
+        caps.reconstructed = 3 * SIZE as u64;
+        caps.inflated = 2 * SIZE;
+    })
 }
 
 #[test]
-fn a_snapshot_charged_past_eight_gib_still_advances_and_reads() {
+fn each_advance_and_read_pays_only_for_its_own_objects() {
     let a = Alloc::UNLIMITED;
+    let _lower = lower();
     let mut history = History::seed(&a);
-    let seed = bodies(&history.pack, history.tip);
-    // Main as it stands once its bodies have cost 8 GiB to verify.
-    let left = MAX_RECONSTRUCTED.saturating_sub(8 << 30);
-    history.index.limits.remaining = left;
-    let (tip, incoming) = history.push(&a, 1, 1);
-    history.advance(&a, tip, &incoming).unwrap();
-    // The advance extended the cached budget by exactly its new bodies.
-    let added = bodies(&history.pack, history.tip) - seed;
-    assert_eq!(history.index.limits.remaining, left - added);
-    let hex = tip.to_string();
+    // Each delta advance reconstructs the seed's file and its own.
+    for n in 1..=6 {
+        let (tip, incoming) = history.push(&a, n, 1, false);
+        history.advance(&a, tip, &incoming).unwrap();
+    }
+    // Each whole advance inflates its own file.
+    for n in 7..=9 {
+        let (tip, incoming) = history.push(&a, n, 1, true);
+        history.advance(&a, tip, &incoming).unwrap();
+    }
+    // A cache miss verifies the stored snapshot again before the push.
+    let (tip, incoming) = history.push(&a, 10, 1, false);
+    history.extend(&a, tip, &incoming, false).unwrap();
+    // The history's bodies and whole files are far past both caps.
+    assert!(bodies(&history.pack, history.tip) > 10 * SIZE as u64);
+
+    // A fetch reads through the cached index and pays for its objects.
+    let hex = history.tip();
     let tip = Tip::from_ref(Format::Sha1, &hex, MAIN).unwrap();
     let cache = history.cache(&a);
     let read = |at: usize, dst: &mut [u8]| {
@@ -166,15 +203,98 @@ fn a_snapshot_charged_past_eight_gib_still_advances_and_reads() {
         .indexed_reader(&a, prefix, size, &cache, &read, hash)
         .unwrap()
         .unwrap();
-    let (_, body) = reader.read_path(RepoPath::new(b"f001").unwrap()).unwrap();
-    assert_eq!(body, file(1));
-    // A version 2 index recorded its budget against 8 GiB and is not
-    // reused: the next advance rebuilds it.
+    let path = |name: &'static [u8]| RepoPath::new(name).unwrap();
+    assert_eq!(reader.read_path(path(b"f010")).unwrap().1, file(10));
+    // A version 3 index carried work totals and is not reused: the next
+    // advance rebuilds it.
     let mut old = history.cache(&a);
-    *old.bytes.get_mut(7).unwrap() = 2;
+    *old.bytes.get_mut(7).unwrap() = 3;
     assert!(!old.matches_binding());
     assert!(tip
         .indexed_reader(&a, prefix, size, &old, &read, hash)
         .unwrap()
         .is_none());
+    // A cache miss verifies the whole stored history, bounded by time.
+    let mut reader = tip
+        .time_bounded()
+        .reader(&a, &history.pack, None, hash)
+        .unwrap();
+    let blob = |n| object_id(Kind::Blob, &file(n));
+    assert_eq!(reader.read_blob(blob(6)).unwrap(), file(6));
+    // A request pays for what it reads: a second whole file is past this
+    // one's inflation cap, and within the next request's.
+    assert_eq!(
+        reader.read_blob(blob(9)),
+        Err(Error::Exceeds(Bound::Inflated))
+    );
+    let mut reader = tip
+        .indexed_reader(&a, prefix, size, &cache, &read, hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reader.read_blob(blob(9)).unwrap(), file(9));
+    assert_eq!(
+        tip.time_bounded()
+            .verify_snapshot(&a, &history.pack, hash)
+            .map(|o| o.len()),
+        Ok(3 + 10 * 3)
+    );
+    // The same pack as a sender's has the byte totals.
+    assert_eq!(
+        tip.reader(&a, &history.pack, None, hash).err(),
+        Some(Error::Exceeds(Bound::Inflated))
+    );
+    let _inflated = Lower::caps(|caps| caps.inflated = MAX_INFLATED);
+    assert_eq!(
+        tip.verify_snapshot(&a, &history.pack, hash).err(),
+        Some(Error::Exceeds(Bound::Reconstructed))
+    );
+}
+
+#[test]
+fn a_small_push_buys_no_more_than_one_advance_of_work() {
+    let a = Alloc::UNLIMITED;
+    let _lower = lower();
+    let mut history = History::seed(&a);
+    // Three files of copies of the seed's: a few bytes each in the pack,
+    // a whole file each to reconstruct, past the advance's cap.
+    let (tip, bomb) = history.push(&a, 1, 3, false);
+    assert!(bomb.len() < SIZE / 8);
+    assert_eq!(
+        history.advance(&a, tip, &bomb),
+        Err(Error::Exceeds(Bound::Reconstructed))
+    );
+    // A time-bounded tip verifies only the stored base without a total,
+    // on a cache hit or a miss; the advance keeps its own.
+    let hex = tip.to_string();
+    let timed = Tip::from_ref(Format::Sha1, &hex, MAIN)
+        .unwrap()
+        .time_bounded();
+    for cache in [Some(history.cache(&a)), None] {
+        let pack = history.pack.clone();
+        let load = move |_| Ok::<_, Error>((pack, cache));
+        assert_eq!(
+            timed
+                .extend_snapshot(&a, history.tip, &bomb, hash, load)
+                .err(),
+            Some(Error::Exceeds(Bound::Reconstructed))
+        );
+    }
+    // The old base it decodes counts too: two deltas and their base
+    // are three files.
+    let (tip, two) = history.push(&a, 1, 2, false);
+    assert_eq!(
+        history.advance(&a, tip, &two),
+        Err(Error::Exceeds(Bound::Reconstructed))
+    );
+    // Its entries inflate against the advance's own cap.
+    let (tip, whole) = history.push(&a, 1, 2, true);
+    assert_eq!(
+        history.advance(&a, tip, &whole),
+        Err(Error::Exceeds(Bound::Inflated))
+    );
+    // One delta fits. Only the graph's links carry to the next advance:
+    // the seed's two and this commit's three.
+    let (tip, one) = history.push(&a, 1, 1, false);
+    history.advance(&a, tip, &one).unwrap();
+    assert_eq!(history.index.limits.links, 2 + 3);
 }

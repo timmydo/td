@@ -23,6 +23,80 @@ const MAX_INFLATED: usize = 512 << 20;
 const MAX_CHAIN_BYTES: usize = 256 << 20;
 const MAX_DEPTH: u8 = 64;
 const MAX_RECONSTRUCTED: u64 = 32 << 30;
+const MAX_BLOCKS: usize = 1 << 20;
+
+/// What one complete verification of a snapshot may inflate and
+/// reconstruct in all. An advance and a read always have their own
+/// bounded budget.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Allowance {
+    /// MAX_INFLATED bytes and MAX_BLOCKS blocks inflated and
+    /// MAX_RECONSTRUCTED bytes of bodies: a pack a sender supplied.
+    #[default]
+    Bounded,
+    /// No total: every part of a stored snapshot passed its own bounded
+    /// admission, and the caller bounds the time.
+    Timed,
+}
+
+// The per-operation caps. Tests lower them to cross them with small
+// histories.
+#[derive(Clone, Copy)]
+struct Caps {
+    inflated: usize,
+    blocks: usize,
+    reconstructed: u64,
+}
+
+const CAPS: Caps = Caps {
+    inflated: MAX_INFLATED,
+    blocks: MAX_BLOCKS,
+    reconstructed: MAX_RECONSTRUCTED,
+};
+
+#[cfg(not(test))]
+fn caps() -> Caps {
+    CAPS
+}
+
+#[cfg(test)]
+fn caps() -> Caps {
+    tests::LOWERED.with(core::cell::Cell::get)
+}
+
+/// One operation's own work: the entries it inflates and the bodies it
+/// reconstructs. Nothing carries from one operation to the next.
+#[derive(Clone, Copy)]
+struct Budget {
+    inflation: Inflation,
+    reconstructed: u64,
+}
+
+impl Budget {
+    fn bounded() -> Self {
+        let caps = caps();
+        Self {
+            inflation: Inflation {
+                bytes: caps.inflated,
+                blocks: caps.blocks,
+            },
+            reconstructed: caps.reconstructed,
+        }
+    }
+
+    fn of(allowance: Allowance) -> Self {
+        match allowance {
+            Allowance::Bounded => Self::bounded(),
+            Allowance::Timed => Self {
+                inflation: Inflation {
+                    bytes: usize::MAX,
+                    blocks: usize::MAX,
+                },
+                reconstructed: u64::MAX,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Id {
@@ -112,15 +186,15 @@ pub enum Bound {
     Entries,
     /// MAX_OBJECT bytes in one object or delta.
     Object,
-    /// MAX_INFLATED bytes of entry data across a snapshot.
+    /// MAX_INFLATED bytes of entry data in one operation.
     Inflated,
-    /// DEFLATE blocks across a snapshot.
+    /// MAX_BLOCKS DEFLATE blocks in one operation.
     Blocks,
     /// MAX_CHAIN_BYTES of objects reconstructed along one delta chain.
     Chain,
     /// MAX_DEPTH deltas in one chain, counted from its whole object.
     Depth,
-    /// MAX_RECONSTRUCTED bytes of objects across a snapshot.
+    /// MAX_RECONSTRUCTED bytes of objects in one operation.
     Reconstructed,
     /// Typed links recorded or walked.
     Links,
@@ -135,7 +209,7 @@ impl core::fmt::Display for Bound {
             Self::Entries => write!(f, "object count ({MAX_ENTRIES})"),
             Self::Object => write!(f, "object size ({} MiB)", MAX_OBJECT >> 20),
             Self::Inflated => write!(f, "inflated entry data ({} MiB)", MAX_INFLATED >> 20),
-            Self::Blocks => write!(f, "DEFLATE block count ({})", Inflation::new().blocks),
+            Self::Blocks => write!(f, "DEFLATE block count ({MAX_BLOCKS})"),
             Self::Chain => write!(f, "delta chain size ({} MiB)", MAX_CHAIN_BYTES >> 20),
             Self::Depth => write!(f, "delta chain depth ({MAX_DEPTH})"),
             Self::Reconstructed => {
@@ -239,15 +313,6 @@ struct Inflation {
     blocks: usize,
 }
 
-impl Inflation {
-    fn new() -> Self {
-        Self {
-            bytes: MAX_INFLATED,
-            blocks: 1 << 20,
-        }
-    }
-}
-
 fn inflate(
     admission: &impl Reservations,
     input: &mut &[u8],
@@ -278,7 +343,7 @@ fn inflate(
     if data.len() != len || u32::from_be_bytes(bytes(input)?) != crc32::adler32(&data) {
         return Err(Error::Zlib);
     }
-    // Entries stay live together until all bases have resolved.
+    // Retained bodies and kept entries hold no spare capacity.
     if data.capacity() > len {
         return td_alloc::copy_vec(admission, &data).map_err(Error::from);
     }
@@ -295,8 +360,43 @@ enum Base {
 struct Entry {
     offset: usize,
     base: Base,
+    // Empty unless kept: a resolver inflates an entry of its own section
+    // again when it visits it, so no more than one chain stays resident.
     data: Vec<u8>,
     crc: u32,
+    // The inflated length and a delta's declared base and result sizes,
+    // read before the data is released.
+    sizes: Result<(usize, usize), Error>,
+    inflated: usize,
+}
+
+impl Entry {
+    fn new(offset: usize, base: Base, mut data: Vec<u8>, crc: u32, keep: bool) -> Self {
+        let sizes = match base {
+            Base::Whole(_) => Ok((0, data.len())),
+            _ => delta_header(&mut data.as_slice()),
+        };
+        let inflated = data.len();
+        if !keep {
+            data = Vec::new();
+        }
+        Self {
+            offset,
+            base,
+            data,
+            crc,
+            sizes,
+            inflated,
+        }
+    }
+
+    // The result a delta declares over a base of `base_len` bytes.
+    fn target(&self, base_len: usize) -> Result<usize, Error> {
+        match self.sizes? {
+            (base, result) if base == base_len => Ok(result),
+            _ => Err(Error::Delta),
+        }
+    }
 }
 
 fn entry(
@@ -511,6 +611,7 @@ fn entries(
     section: Section<'_>,
     start: usize,
     remaining: &mut Inflation,
+    keep: bool,
 ) -> Result<Vec<Entry>, Error> {
     let mut entries = with_capacity_in(admission, section.count)?;
     let mut input = section.data;
@@ -525,13 +626,12 @@ fn entries(
         let packed = before
             .get(..before.len() - input.len())
             .ok_or(Error::Framing)?;
-        let item = Entry {
-            offset,
-            base,
-            data,
-            crc: if section.crc { crc32::crc32(packed) } else { 0 },
-        };
-        push_in(admission, &mut entries, item)?;
+        let crc = if section.crc { crc32::crc32(packed) } else { 0 };
+        push_in(
+            admission,
+            &mut entries,
+            Entry::new(offset, base, data, crc, keep),
+        )?;
     }
     if !input.is_empty() {
         return Err(Error::Framing);
@@ -549,20 +649,27 @@ fn copy_field(input: &mut &[u8], flags: u8, width: u32) -> Result<usize, Error> 
     Ok(value)
 }
 
-fn delta_length(input: &mut &[u8], base_len: usize) -> Result<usize, Error> {
+// A delta program's declared base and result sizes, leaving `input` at
+// its instructions.
+fn delta_header(input: &mut &[u8]) -> Result<(usize, usize), Error> {
     // Git patch-delta rejects instruction streams shorter than four bytes.
     if input.len() < 4 {
         return Err(Error::Delta);
     }
     let first = byte(input)?;
-    if size(input, first, 7)? != base_len {
-        return Err(Error::Delta);
-    }
+    let base = size(input, first, 7)?;
     let first = byte(input)?;
-    size(input, first, 7)
+    Ok((base, size(input, first, 7)?))
 }
 
-// The smaller of a chain's remaining bytes and the snapshot's remaining
+fn delta_length(input: &mut &[u8], base_len: usize) -> Result<usize, Error> {
+    match delta_header(input)? {
+        (base, result) if base == base_len => Ok(result),
+        _ => Err(Error::Delta),
+    }
+}
+
+// The smaller of a chain's remaining bytes and the operation's remaining
 // reconstruction work, named for the bound it is.
 fn tighter(chain: usize, reconstructed: usize) -> (usize, Bound) {
     if reconstructed < chain {
@@ -661,6 +768,13 @@ fn children(entries: &[Entry], key: Base) -> Result<impl Iterator<Item = &Entry>
         .take_while(move |e| e.base == key))
 }
 
+// The positions of `children`, for a resolver that tracks visits.
+fn child_positions(entries: &[Entry], key: Base) -> core::ops::Range<usize> {
+    let start = entries.partition_point(|e| e.base < key);
+    let end = entries.partition_point(|e| e.base <= key);
+    start..end.max(start)
+}
+
 struct Resolver<'a, A, H> {
     admission: &'a A,
     graph: Option<&'a mut graph::Graph>,
@@ -668,54 +782,84 @@ struct Resolver<'a, A, H> {
     format: Format,
     scratch: Vec<u8>,
     objects: Vec<Object>,
+    // This operation's reconstructed bytes left, for old bases and new
+    // objects alike.
     remaining: u64,
+    // Entries at or past `split` are this section's, stored from
+    // `section` on; earlier ones are old bases, kept resident.
     split: usize,
-    old_remaining: u64,
+    section: &'a [u8],
+    // One flag per entry, or none where every entry has a unique parent.
+    visited: Vec<bool>,
 }
 
 impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
+    // Inflate a section entry again. The scan charged and checked it.
+    fn load(&self, item: &Entry) -> Result<Vec<u8>, Error> {
+        let at = item.offset.checked_sub(self.split).ok_or(Error::Index)?;
+        let mut input = self.section.get(at..).ok_or(Error::Framing)?;
+        let (_, len) = entry_head(self.format, &mut input, item.offset)?;
+        let mut unmetered = Inflation {
+            bytes: len,
+            blocks: usize::MAX,
+        };
+        inflate(self.admission, &mut input, len, &mut unmetered)
+    }
+
     // Visit children by either key, including forward references. Only
     // reconstructed ancestors on this bounded path have to stay resident.
     fn visit(
         &mut self,
         entries: &[Entry],
-        item: &Entry,
+        at: usize,
         kind: Kind,
         parent: Option<&[u8]>,
         depth: u8,
         mut available: usize,
     ) -> Result<(), Error> {
+        let item = entries.get(at).ok_or(Error::Index)?;
         if self.objects.len() >= entries.len() {
             return Err(Error::Duplicate);
         }
+        // Reaching an entry twice needs a duplicate ID; refuse it before
+        // inflating the entry again.
+        if let Some(seen) = self.visited.get_mut(at) {
+            if *seen {
+                return Err(Error::Duplicate);
+            }
+            *seen = true;
+        }
         let offset = item.offset;
-        let remaining = if offset < self.split {
-            &mut self.old_remaining
-        } else {
-            &mut self.remaining
-        };
+        let lazy = offset >= self.split;
         let mut result = Vec::new();
         let (id, data) = if let Some(base) = parent {
-            let left = usize::try_from(*remaining).unwrap_or(usize::MAX);
+            let left = usize::try_from(self.remaining).unwrap_or(usize::MAX);
             let (cap, over) = tighter(available, left);
-            let start = reconstruct(
-                self.admission,
-                &item.data,
-                base,
-                cap,
-                over,
-                kind,
-                &mut result,
-            )?;
+            // Check the declared sizes before inflating the program.
+            if item.target(base.len())? > cap {
+                return Err(Error::Exceeds(over));
+            }
+            let loaded;
+            let program = if lazy {
+                loaded = self.load(item)?;
+                loaded.as_slice()
+            } else {
+                item.data.as_slice()
+            };
+            let start = reconstruct(self.admission, program, base, cap, over, kind, &mut result)?;
             let data = result.get(start..).ok_or(Error::Delta)?;
             available -= data.len();
-            *remaining -= data.len() as u64;
+            self.remaining -= data.len() as u64;
             ((self.hash)(self.format, &result), data)
         } else {
-            let data = item.data.as_slice();
-            *remaining = remaining
-                .checked_sub(data.len() as u64)
+            self.remaining = self
+                .remaining
+                .checked_sub(item.target(0)? as u64)
                 .ok_or(Error::Exceeds(Bound::Reconstructed))?;
+            if lazy {
+                result = self.load(item)?;
+            }
+            let data = if lazy { &result } else { &item.data };
             let id = identify(
                 self.admission,
                 &mut self.scratch,
@@ -724,9 +868,9 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
                 kind,
                 data,
             )?;
-            (id, data)
+            (id, data.as_slice())
         };
-        if let Some(graph) = self.graph.as_mut().filter(|_| offset >= self.split) {
+        if let Some(graph) = self.graph.as_mut().filter(|_| lazy) {
             graph.record(self.admission, self.format, id, kind, data)?;
         }
         push_in(
@@ -743,7 +887,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'_, A, H> {
         )?;
 
         for key in [Base::Offset(offset), Base::Reference(id)] {
-            for child in children(entries, key)? {
+            for child in child_positions(entries, key) {
                 if depth == MAX_DEPTH {
                     return Err(Error::Exceeds(Bound::Depth));
                 }
@@ -782,10 +926,12 @@ impl Tip<'_> {
     ) -> Result<Vec<Object>, Error> {
         let section = self.section(pack, &hash)?;
         let tip = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
-        self.verify_section(admission, section, tip, &hash, None, &mut Limits::default())
+        let budget = Budget::of(self.allowance);
+        let (objects, _) = self.verify_section(admission, section, tip, &hash, None, budget)?;
+        Ok(objects)
     }
 
-    /// Verify a complete branch and retain its typed closure and budgets.
+    /// Verify a complete branch and retain its typed closure and links.
     pub fn snapshot_index(
         self,
         admission: &impl Reservations,
@@ -804,9 +950,9 @@ impl Tip<'_> {
         tip: Id,
         hash: &impl Fn(Format, &[u8]) -> Id,
     ) -> Result<SnapshotIndex, Error> {
-        let mut limits = Limits::default();
-        let objects =
-            self.verify_section(admission, section.private(), tip, hash, None, &mut limits)?;
+        let budget = Budget::of(self.allowance);
+        let (objects, limits) =
+            self.verify_section(admission, section.private(), tip, hash, None, budget)?;
         Self::collect_index(admission, tip, limits, objects)
     }
 
@@ -826,6 +972,7 @@ impl Tip<'_> {
         Ok(index)
     }
 
+    // The graph's links carry from the base; the work budget does not.
     fn verify_section(
         self,
         admission: &impl Reservations,
@@ -833,13 +980,16 @@ impl Tip<'_> {
         tip: Id,
         hash: &impl Fn(Format, &[u8]) -> Id,
         base: Option<(&SnapshotIndex, Prior<'_>)>,
-        limits: &mut Limits,
-    ) -> Result<Vec<Object>, Error> {
-        let mut graph = graph::Graph::with_prior_links(limits.links);
-        let objects = self.resolve(admission, section, hash, Some(&mut graph), base, limits)?;
-        limits.links = graph.link_count();
+        budget: Budget,
+    ) -> Result<(Vec<Object>, Limits), Error> {
+        let prior = base.map_or(0, |(index, _)| index.limits.links);
+        let mut graph = graph::Graph::with_prior_links(prior);
+        let objects = self.resolve(admission, section, hash, Some(&mut graph), base, budget)?;
+        let limits = Limits {
+            links: graph.link_count(),
+        };
         graph.check(admission, tip, base.map(|(index, _)| index))?;
-        Ok(objects)
+        Ok((objects, limits))
     }
 
     /// Check the incoming envelope before opening any prior pack.
@@ -863,14 +1013,14 @@ impl Tip<'_> {
         hash: &impl Fn(Format, &[u8]) -> Id,
     ) -> Result<(), Error> {
         let new = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
-        let mut limits = index.limits;
-        let objects = self.verify_section(
+        let (objects, limits) = self.verify_section(
             admission,
             extra.private(),
             new,
             hash,
             Some((index, base)),
-            &mut limits,
+            // Only what this advance adds and the old bases it needs.
+            Budget::bounded(),
         )?;
         index.tip = new;
         index.limits = limits;
@@ -969,7 +1119,7 @@ impl Tip<'_> {
             &hash,
             None,
             None,
-            &mut Limits::default(),
+            Budget::of(self.allowance),
         )?;
         let id = Id::from_hex(self.format, self.id).ok_or(Error::Tip)?;
         if !objects.iter().any(|o| o.id == id && o.kind == Kind::Commit) {
@@ -1021,11 +1171,11 @@ impl Tip<'_> {
         hash: &impl Fn(Format, &[u8]) -> Id,
         graph: Option<&mut graph::Graph>,
         base: Option<(&SnapshotIndex, Prior<'_>)>,
-        limits: &mut Limits,
+        budget: Budget,
     ) -> Result<Vec<Object>, Error> {
         let (resolver, entries) =
-            Resolver::prepare(admission, self.format, section, hash, graph, base, limits)?;
-        resolver.finish(&entries, base, limits, false)
+            Resolver::prepare(admission, self.format, section, hash, graph, base, budget)?;
+        resolver.finish(&entries, base, false)
     }
 }
 
@@ -1033,16 +1183,17 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'a, A, H> {
     fn prepare(
         admission: &'a A,
         format: Format,
-        section: Section<'_>,
+        section: Section<'a>,
         hash: H,
         graph: Option<&'a mut graph::Graph>,
         base: Option<(&SnapshotIndex, Prior<'_>)>,
-        limits: &mut Limits,
+        mut budget: Budget,
     ) -> Result<(Self, Vec<Entry>), Error> {
         let split = base.map_or(12, |(_, old)| old.end);
-        let mut entries = entries(admission, format, section, split, &mut limits.inflation)?;
+        let inflation = &mut budget.inflation;
+        let mut entries = entries(admission, format, section, split, inflation, false)?;
         if let Some((index, old)) = base {
-            index.add_bases(admission, format, old, &mut entries)?;
+            index.add_bases(admission, format, old, &mut entries, inflation)?;
         }
         entries.sort_unstable_by_key(|entry| entry.base);
         let count = entries.len();
@@ -1053,9 +1204,10 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'a, A, H> {
             format,
             scratch: Vec::new(),
             objects: with_capacity_in(admission, count)?,
-            remaining: limits.remaining,
+            remaining: budget.reconstructed,
             split,
-            old_remaining: MAX_RECONSTRUCTED - limits.remaining,
+            section: section.data,
+            visited: td_alloc::filled_vec(admission, count, false)?,
         };
         Ok((resolver, entries))
     }
@@ -1064,18 +1216,16 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Resolver<'a, A, H> {
         mut self,
         entries: &[Entry],
         base: Option<(&SnapshotIndex, Prior<'_>)>,
-        limits: &mut Limits,
         blobs_done: bool,
     ) -> Result<Vec<Object>, Error> {
-        for entry in entries {
+        for (at, entry) in entries.iter().enumerate() {
             if let Base::Whole(kind) = entry.base {
                 if blobs_done && kind == Kind::Blob {
                     continue;
                 }
-                self.visit(entries, entry, kind, None, 0, MAX_CHAIN_BYTES)?;
+                self.visit(entries, at, kind, None, 0, MAX_CHAIN_BYTES)?;
             }
         }
-        limits.remaining = self.remaining;
         let mut objects = self.objects;
         if objects.len() != entries.len() {
             return Err(Error::Delta);
@@ -1113,10 +1263,34 @@ mod tests {
     #[allow(clippy::indexing_slicing)]
     mod reconstruction;
 
+    std::thread_local! {
+        pub(super) static LOWERED: core::cell::Cell<Caps> = const { core::cell::Cell::new(CAPS) };
+    }
+
+    // This thread's per-operation caps, as changed, until dropped.
+    pub(super) struct Lower(Caps);
+
+    impl Lower {
+        pub(super) fn caps(change: impl FnOnce(&mut Caps)) -> Self {
+            let previous = LOWERED.with(core::cell::Cell::get);
+            let mut caps = previous;
+            change(&mut caps);
+            LOWERED.with(|c| c.set(caps));
+            Self(previous)
+        }
+    }
+
+    impl Drop for Lower {
+        fn drop(&mut self) {
+            LOWERED.with(|c| c.set(self.0));
+        }
+    }
+
     pub(super) const TIP: Tip<'static> = Tip {
         format: Format::Sha1,
         id: "0101010101010101010101010101010101010101",
         reference: "refs/heads/main",
+        allowance: Allowance::Bounded,
     };
 
     // A stored DEFLATE block inside a standard zlib stream.
@@ -1755,23 +1929,15 @@ mod tests {
         let initial = index.limits;
         for i in 0..4 {
             index.limits = initial;
-            let bound = match i {
-                0 => {
-                    index.limits.remaining = 0;
-                    Bound::Reconstructed
-                }
+            // Work caps are the advance's own; only links carry.
+            let (_lower, bound) = match i {
+                0 => (Lower::caps(|c| c.reconstructed = 0), Bound::Reconstructed),
                 1 => {
                     index.limits.links = graph::MAX_LINKS;
-                    Bound::Links
+                    (Lower::caps(|_| {}), Bound::Links)
                 }
-                2 => {
-                    index.limits.inflation.blocks = 0;
-                    Bound::Blocks
-                }
-                _ => {
-                    index.limits.inflation.bytes = 0;
-                    Bound::Inflated
-                }
+                2 => (Lower::caps(|c| c.blocks = 0), Bound::Blocks),
+                _ => (Lower::caps(|c| c.inflated = 0), Bound::Inflated),
             };
             assert_eq!(
                 cached(encode(&index), &incoming).err(),
@@ -2096,7 +2262,7 @@ mod tests {
                 &Alloc::new(0),
                 &mut data.as_slice(),
                 MAX_OBJECT,
-                &mut Inflation::new()
+                &mut Budget::bounded().inflation
             ),
             Err(Error::Zlib)
         );
@@ -2151,10 +2317,54 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_to_copies_is_inflated_once() {
+        // Copies of one whole object and a delta referring to its ID.
+        let fanout = |copies: usize| {
+            let mut object = vec![0x11];
+            object.extend(stream(b"a"));
+            let mut data = object.repeat(copies);
+            data.push(0x76);
+            data.extend([1; 20]);
+            data.extend(stream(&[1, 2, 0x90, 1, 1, b'b']));
+            pack(u32::try_from(copies + 1).unwrap(), &data)
+        };
+        let least = |works: &dyn Fn(&Alloc) -> bool| (0..512).find(|&n| works(&Alloc::new(n)));
+        let verify = |copies| {
+            let data = fanout(copies);
+            least(&|a| {
+                let result = TIP.verify_pack(a, &data, hash).err();
+                assert_ne!(result, None);
+                result != Some(Error::Allocation)
+            })
+        };
+        let scan = |copies| {
+            let data = fanout(copies);
+            let section = TIP.frame(&data).unwrap();
+            least(&|a| {
+                let mut inflation = Budget::bounded().inflation;
+                entries(a, TIP.format, section, 12, &mut inflation, false).is_ok()
+            })
+        };
+        let data = fanout(40);
+        let unlimited = Alloc::UNLIMITED;
+        assert_eq!(
+            TIP.verify_pack(&unlimited, &data, hash).err(),
+            Some(Error::Duplicate)
+        );
+        // The second visit of the delta fails before inflating it again:
+        // more copies cost only their scan.
+        let more = |f: &dyn Fn(usize) -> Option<usize>| f(40).unwrap() - f(2).unwrap();
+        assert_eq!(more(&verify), more(&scan));
+    }
+
+    #[test]
     fn growing_deltas_need_only_one_result_buffer_each() {
         let data = mixed();
-        // Pay for the input tables, inflated entries, object table,
-        // whole-object scratch and one allocation per delta.
+        // Pay for the input tables and the scan's transient entries, then
+        // the object table, visit flags, whole-object scratch, and one
+        // allocation per delta result. Inflating an entry again on its
+        // visit costs what the scan paid for it: the output and the
+        // inflater's state.
         let section = TIP.frame(&data).unwrap();
         let input_cost = (0..32)
             .find(|&n| {
@@ -2163,36 +2373,40 @@ mod tests {
                     TIP.format,
                     section,
                     12,
-                    &mut Inflation::new(),
+                    &mut Budget::bounded().inflation,
+                    false,
                 )
                 .is_ok()
             })
             .unwrap();
         let rows = TIP
-            .verify_pack(&Alloc::new(input_cost + 4), &data, hash)
+            .verify_pack(&Alloc::new(input_cost + 11), &data, hash)
             .unwrap();
         assert!(rows.iter().map(|row| row.size).eq([1, 2, 3]));
-        // Leave no allocation for the second delta. Its byte budget
-        // must be checked before attempting to reserve the result.
-        let resolve = |remaining| {
-            let admission = Alloc::new(input_cost + 3);
-            let mut limits = Limits {
-                remaining,
-                ..Limits::default()
+        assert_eq!(
+            TIP.verify_pack(&Alloc::new(input_cost + 10), &data, hash)
+                .err(),
+            Some(Error::Allocation)
+        );
+        // Leave no allocation for the second delta's result. Its byte
+        // budget must be checked before attempting to reserve it.
+        let resolve = |admission: &Alloc, reconstructed| {
+            let budget = Budget {
+                reconstructed,
+                ..Budget::bounded()
             };
-            TIP.resolve(&admission, section, &hash, None, None, &mut limits)?;
-            Ok(limits.remaining)
+            TIP.resolve(admission, section, &hash, None, None, budget)
+                .map(|_| ())
         };
-        assert_eq!(resolve(6), Err(Error::Allocation));
-        assert_eq!(resolve(5), Err(Error::Exceeds(Bound::Reconstructed)));
-        let mut limits = Limits {
-            remaining: 6,
-            ..Limits::default()
-        };
-        let admission = Alloc::UNLIMITED;
-        TIP.resolve(&admission, section, &hash, None, None, &mut limits)
-            .unwrap();
-        assert_eq!(limits.remaining, 0);
+        let short = Alloc::new(input_cost + 10);
+        assert_eq!(resolve(&short, 6), Err(Error::Allocation));
+        let short = Alloc::new(input_cost + 10);
+        assert_eq!(
+            resolve(&short, 5),
+            Err(Error::Exceeds(Bound::Reconstructed))
+        );
+        let unlimited = Alloc::UNLIMITED;
+        assert_eq!(resolve(&unlimited, 6), Ok(()));
     }
 
     #[test]

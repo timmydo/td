@@ -86,16 +86,42 @@ The resulting in-memory index lists object
 IDs, types, pack offsets, sizes and delta depths in ID order.
 
 The verifier admits packs up to 256 MiB with at most 500,000 entries.
-Inflated entries, including delta programs, may total 512 MiB.
-Verification and individual lookups each share a limit of 1,048,576
-DEFLATE blocks across the entries they decode. Each entry and each
-reconstructed object is limited to 64 MiB. Delta depth
-is capped at 64 with at most 256 MiB of results along one active path.
-All final object bodies together may total 32 GiB. That total bounds
-the CPU time a verification spends applying deltas and hashing, not its
-memory: what stays resident is bounded by the inflated, object and
-chain limits. These are data limits.
+These are limits of one snapshot's shape, together with the graph's
+link limit below, and they bound the memory of verifying it: the entry,
+object and ID tables and the graph. Work limits instead apply to one
+operation, charged for the bytes it decodes. Inflated entries,
+including delta programs, may total 512 MiB in one operation, across
+at most 1,048,576 DEFLATE blocks. All object bodies the operation
+reconstructs, including old bases decoded again, may total 32 GiB.
+Each entry and each reconstructed object is limited to 64 MiB. Delta
+depth is capped at 64 with at most 256 MiB of results along one active
+path. The verifier scans the entries once to check their streams and
+delta sizes, keeps none of their data, and inflates each again when
+its turn comes, so only the active chain of bodies and one delta
+program stay resident. An entry reached twice, which takes a duplicate
+ID, fails before it is inflated again.
+The per-operation totals bound CPU time, not memory, and the entry,
+object and chain limits bound every operation however large its
+history is. These are data limits.
 Allow additional memory for allocator capacity, indexes and hash scratch.
+
+Operations are the bounded kind by default. A push's verification is
+charged only its incoming entries and the old bases they reach ("Local
+branch pushes"). Each reader or repack commit has its own budget
+("Inspecting submitted files"). A complete verification of a sender's
+snapshot, as an initial push, also takes the per-operation totals, so
+a small pack cannot buy unbounded work. A complete verification of a
+snapshot this repository stored, each part of which passed bounded
+admission, or of a bundle the operator chose, is time-bounded instead
+(`Tip::time_bounded`). It reconstructs every body in the closure, in
+time proportional to the history, so no fixed byte total fits a branch
+that keeps growing. The forge time-bounds an index rebuild on a cache
+miss, a reader's verification on a cache miss, fsck, a mirror's full
+send, a landed bundle, repack-main, `install`, `import` and
+`verify-bundle`. The SSH exchange's ten-minute limit bounds those it
+runs. A review page that misses the cache holds one handler worker
+for the verification. The operator's supervision bounds the rest.
+The shape and per-entry limits still hold.
 
 `Tip::verify_with` and `Tip::snapshot_index_with` accept a caller's
 scheduler. Both verify the same closure. Only the former generates
@@ -104,12 +130,13 @@ the private snapshot index stores none. In a full pack with
 only offset deltas, each whole blob and all its descendants form an
 independent job unit. The verifier reads the delta sizes first and
 balances these units across at most eight workers by total body bytes.
-It reduces concurrency so the sum of peak active delta bodies fits
-256 MiB and whole-blob hash buffers hold at most 64 MiB of bodies in
-total. All workers share the caller's allocation policy and one 32 GiB
-body allowance. Packs with reference deltas resolve serially. The
-caller must finish every job before returning success. Missing results
-or a failed job abort verification. The verifier checks duplicates and
+It reduces concurrency so the sum of peak active delta bodies, each
+with the inflated program being applied, fits 256 MiB, and whole-blob
+bodies with their hash input hold at most 64 MiB in total. All workers
+share the caller's allocation policy and the operation's body
+allowance. Packs with reference deltas resolve serially. The caller
+must finish every job before returning success. Missing results or a
+failed job abort verification. The verifier checks duplicates and
 reachability across all workers together.
 
 For initial pushes, complete bundle verification or installation and
@@ -770,10 +797,9 @@ the file size as a big-endian u64, the 12-byte header and the raw
 Git trailer. Check these lengths and framing bytes on open. A hit
 does not authenticate unread entry bytes against storage decay.
 
-Version 3 begins with `tdgit`, two zero bytes and byte 3. Store the
-final binding, the branch tip in its Git format, three
-big-endian u32s (remaining inflated bytes, remaining DEFLATE blocks,
-links used) and a big-endian u64 (remaining reconstructed bytes).
+Version 4 begins with `tdgit`, two zero bytes and byte 4. Store the
+final binding, the branch tip in its Git format and the links its
+graph uses as a big-endian u32: the only total an advance carries.
 For each pack entry in ascending object ID order store its raw ID,
 resolved Git type byte (1 through 4) and big-endian u32 offset in the
 complete pack. Append one big-endian u32 per entry in physical order,
@@ -826,8 +852,9 @@ objects, including thin packs whose reference deltas use objects in the
 advertised pack. No other branch supplies bases. Check the incoming
 header and trailer before reading the stored pack. Enforce both
 counts and entry boundaries separately.
-Offset deltas must point inside their own input. Apply the limits of
-a single snapshot across both sets of entries. Reject duplicate
+Offset deltas must point inside their own input. Apply one snapshot's
+entry, pack and link limits across both sets of entries; the work
+limits are the advance's own. Reject duplicate
 IDs, including a sender resending an object from the old snapshot.
 
 Require the old commit in the stored input and the new commit in the
@@ -848,8 +875,9 @@ advance over damage to unrelated bytes in retained packs. Schedule
 Resolve new entries with
 just the old bases needed by reference deltas, following both kinds
 of delta and decoding each shared ancestor once per resolution.
-Reconstructing these bases must fit within the work already charged
-to the old snapshot. Apply the usual depth and chain byte limits
+The advance pays for these bases and its new objects from one
+per-operation budget ("Offline snapshot verification"), however much
+the old snapshot used. Apply the usual depth and chain byte limits
 through the old and new entries together. Match links into the old
 closure by ID and type. Reaching the old tip proves reachability of
 the entire old closure. Walk every new object from the new tip.
@@ -2208,9 +2236,10 @@ keep their own packs. Their landings rebuild onto main instead of
 promoting, since promotion requires the branch to share main's root.
 Each run adds the new pack's size to disk, less than the packs it
 replaces. Repacking changes how objects are stored, not main's
-closure: td-git charges the reconstructed size of every object body
-in a snapshot against its 32 GiB limit, however the objects are
-stored, so a repack does not move that limit.
+closure. No work limit counts main's whole history: a full
+verification of the repacked snapshot takes time proportional to it,
+as any full verification of main does. Its pack size, entry and link
+limits still apply.
 
 ### Export a completed landing
 

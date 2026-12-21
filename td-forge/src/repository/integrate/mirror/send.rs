@@ -43,7 +43,8 @@ impl Source {
         let pack = self
             .objects
             .load_snapshot(admission, &self.head, pack::MAX_PACK)?;
-        tip.verify_with(admission, &pack, crate::hash, &crate::workers::Threads)?;
+        tip.time_bounded()
+            .verify_with(admission, &pack, crate::hash, &crate::workers::Threads)?;
         out.write_all(header).map_err(transport_error)?;
         out.write_all(&pack).map_err(transport_error)?;
         out.flush().map_err(transport_error)

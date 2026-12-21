@@ -82,25 +82,26 @@ impl<'a> Tip<'a> {
             hash,
             Some(&mut graph),
             None,
-            &mut limits,
+            Budget::of(self.allowance),
         )?;
         let blobs_done = resolver.blobs(&entries, workers, workers.parallelism(size))?;
-        let objects = resolver.finish(&entries, None, &mut limits, blobs_done)?;
+        let objects = resolver.finish(&entries, None, blobs_done)?;
         limits.links = graph.link_count();
         graph.check(admission, tip, None)?;
         Ok((tip, objects, limits))
     }
 }
 
-struct Family<'a> {
-    root: &'a Entry,
+struct Family {
+    root: usize,
     bytes: u64,
     count: usize,
 }
 
 // OFS edges point strictly backward to a unique parent. Walk each
 // reachable edge once, reading only the two size fields of each delta.
-impl Family<'_> {
+// The peak counts the live chain, the result and its inflated program.
+impl Family {
     fn measure(
         &mut self,
         entries: &[Entry],
@@ -117,11 +118,12 @@ impl Family<'_> {
             if depth == MAX_DEPTH {
                 return Err(Error::Exceeds(Bound::Depth));
             }
-            let n = delta_length(&mut child.data.as_slice(), len)?;
+            let n = child.target(len)?;
             let next = live
                 .checked_add(n)
                 .filter(|&x| x <= MAX_CHAIN_BYTES)
                 .ok_or(Error::Exceeds(Bound::Chain))?;
+            *peak = (*peak).max(next.saturating_add(child.inflated));
             self.measure(entries, child, n, depth + 1, next, peak)?;
         }
         Ok(())
@@ -129,20 +131,21 @@ impl Family<'_> {
 }
 
 #[derive(Default)]
-struct Job<'a> {
-    roots: Vec<&'a Entry>,
+struct Job {
+    roots: Vec<usize>,
     bytes: u64,
     count: usize,
     result: Option<Result<Vec<Object>, Error>>,
 }
 
-impl Job<'_> {
+impl Job {
     fn resolve(
         &self,
         admission: &impl Reservations,
         format: Format,
         hash: &impl Fn(Format, &[u8]) -> Id,
         entries: &[Entry],
+        section: &[u8],
     ) -> Result<Vec<Object>, Error> {
         let mut resolver = Resolver {
             admission,
@@ -153,9 +156,11 @@ impl Job<'_> {
             objects: with_capacity_in(admission, self.count)?,
             remaining: self.bytes,
             split: 12,
-            old_remaining: 0,
+            section,
+            // Only offset deltas reach this path: each entry has one parent.
+            visited: Vec::new(),
         };
-        for root in &self.roots {
+        for &root in &self.roots {
             resolver.visit(entries, root, Kind::Blob, None, 0, MAX_CHAIN_BYTES)?;
         }
         if resolver.remaining != 0 || resolver.objects.len() != self.count {
@@ -166,13 +171,14 @@ impl Job<'_> {
 }
 
 // Bound both live delta results and retained whole-object hash
-// buffers across all jobs, even when their peaks coincide.
+// buffers across all jobs, even when their peaks coincide. A job holds
+// its root's body and that body's hash input.
 fn concurrency(requested: usize, roots: usize, peak: usize, scratch: usize) -> usize {
     requested
         .min(MAX_WORKERS)
         .min(roots)
         .min(MAX_CHAIN_BYTES / peak.max(1))
-        .min(MAX_OBJECT / scratch.max(1))
+        .min(MAX_OBJECT / scratch.saturating_mul(2).max(1))
 }
 
 impl<A: Reservations + Sync, H: Fn(Format, &[u8]) -> Id + Sync> Resolver<'_, A, H> {
@@ -189,7 +195,7 @@ impl<A: Reservations + Sync, H: Fn(Format, &[u8]) -> Id + Sync> Resolver<'_, A, 
         {
             return Ok(false);
         }
-        let roots = children(entries, Base::Whole(Kind::Blob))?;
+        let roots = child_positions(entries, Base::Whole(Kind::Blob));
         let mut families = Vec::new();
         let mut peak = 0;
         let mut scratch = 0;
@@ -200,8 +206,10 @@ impl<A: Reservations + Sync, H: Fn(Format, &[u8]) -> Id + Sync> Resolver<'_, A, 
                 bytes: 0,
                 count: 0,
             };
-            scratch = scratch.max(root.data.len());
-            family.measure(entries, root, root.data.len(), 0, 0, &mut peak)?;
+            let entry = entries.get(root).ok_or(Error::Index)?;
+            let len = entry.target(0)?;
+            scratch = scratch.max(len);
+            family.measure(entries, entry, len, 0, 0, &mut peak)?;
             remaining = remaining
                 .checked_sub(family.bytes)
                 .ok_or(Error::Exceeds(Bound::Reconstructed))?;
@@ -211,7 +219,7 @@ impl<A: Reservations + Sync, H: Fn(Format, &[u8]) -> Id + Sync> Resolver<'_, A, 
         if n < 2 {
             return Ok(false);
         }
-        let mut slots: [Job<'_>; MAX_WORKERS] = core::array::from_fn(|_| Job::default());
+        let mut slots: [Job; MAX_WORKERS] = core::array::from_fn(|_| Job::default());
         let jobs = slots.get_mut(..n).ok_or(Error::Worker)?;
         families.sort_unstable_by_key(|f| core::cmp::Reverse(f.bytes));
         for family in families {
@@ -224,9 +232,10 @@ impl<A: Reservations + Sync, H: Fn(Format, &[u8]) -> Id + Sync> Resolver<'_, A, 
             job.count += family.count;
         }
         let (admission, format, hash) = (self.admission, self.format, &self.hash);
+        let section = self.section;
         workers.run(jobs, |job| {
             if job.result.is_none() {
-                job.result = Some(job.resolve(admission, format, hash, entries));
+                job.result = Some(job.resolve(admission, format, hash, entries, section));
             }
         })?;
         // A graph reservation must not mask a failed or missing job.
@@ -379,31 +388,24 @@ mod tests {
         assert_eq!(concurrency(20, 2, 0, 0), 2);
         for (peak, scratch, n) in [
             (MAX_CHAIN_BYTES / 4, 0, 4),
-            (0, MAX_OBJECT / 2, 2),
+            (0, MAX_OBJECT / 4, 2),
             (MAX_CHAIN_BYTES / 2 + 1, 0, 1),
-            (0, MAX_OBJECT / 2 + 1, 1),
+            (0, MAX_OBJECT / 4 + 1, 1),
         ] {
             assert_eq!(concurrency(20, 20, peak, scratch), n);
         }
-        let root = Entry {
-            offset: 12,
-            base: Base::Whole(Kind::Blob),
-            data: vec![1],
-            crc: 0,
-        };
-        let children = [Entry {
-            offset: 30,
-            base: Base::Offset(12),
-            data: vec![1, 1, 1, 2],
-            crc: 0,
-        }];
+        let root = Entry::new(12, Base::Whole(Kind::Blob), vec![1], 0, false);
+        let children = [Entry::new(30, Base::Offset(12), vec![1, 1, 1, 2], 0, false)];
         let measure = |len, depth, live| {
             let mut family = Family {
-                root: &root,
+                root: 0,
                 count: 0,
                 bytes: 0,
             };
-            family.measure(&children, &root, len, depth, live, &mut 0)
+            let mut peak = 0;
+            family
+                .measure(&children, &root, len, depth, live, &mut peak)
+                .map(|()| peak)
         };
         assert_eq!(measure(1, MAX_DEPTH, 0), Err(Error::Exceeds(Bound::Depth)));
         assert_eq!(
@@ -411,6 +413,8 @@ mod tests {
             Err(Error::Exceeds(Bound::Chain))
         );
         assert_eq!(measure(2, 0, 0), Err(Error::Delta));
+        // The child's one-byte result and its four-byte program.
+        assert_eq!(measure(1, 0, 0), Ok(1 + 4));
     }
 
     #[test]
@@ -469,7 +473,7 @@ mod tests {
             digest,
             Some(&mut graph),
             None,
-            &mut Limits::default(),
+            Budget::bounded(),
         )
         .unwrap();
         resolver.remaining = 3;

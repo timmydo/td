@@ -968,7 +968,8 @@ pub(super) fn fsck(
     let (objects, format, head) = timed("select", || selected(admission, path, name, None))?;
     let tip = checked_tip(format, name, expected, &head)?;
     let pack = objects.load_snapshot(admission, &head, td_git::pack::MAX_PACK)?;
-    tip.verify_with(admission, &pack, crate::hash, &crate::workers::Threads)?;
+    tip.time_bounded()
+        .verify_with(admission, &pack, crate::hash, &crate::workers::Threads)?;
     Ok(())
 }
 

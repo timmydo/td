@@ -426,7 +426,7 @@ mod tests {
             let len = size(&mut input, header, 4).unwrap();
             assert_eq!(len, n);
             assert_eq!(
-                inflate(&a, &mut input, len, &mut Inflation::new()).unwrap(),
+                inflate(&a, &mut input, len, &mut Budget::bounded().inflation).unwrap(),
                 body
             );
             assert!(input.is_empty());

@@ -349,7 +349,8 @@ pub(super) fn bundle(
     mut out: impl Write,
 ) -> Result<(), Failure> {
     let (tip, bytes) = materialize(admission, path, ticket, expected)?;
-    tip.verify_with(admission, &bytes, crate::hash, &crate::workers::Threads)?;
+    tip.time_bounded()
+        .verify_with(admission, &bytes, crate::hash, &crate::workers::Threads)?;
     let mut buf = [0; 128];
     out.write_all(header(tip, &mut buf)?)?;
     out.write_all(&bytes)?;

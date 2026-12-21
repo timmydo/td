@@ -641,7 +641,7 @@ mod tests {
         fn inflate(&mut self, stream: &[u8], len: usize) -> Result<Vec<u8>, Error> {
             let mut input = stream;
             let a = Alloc::UNLIMITED;
-            inflate(&a, &mut input, len, &mut Inflation::new())
+            inflate(&a, &mut input, len, &mut Budget::bounded().inflation)
         }
         fn identify(&mut self, object: &[u8], _: usize) -> Result<Id, Error> {
             Ok(hash(Format::Sha1, object))
@@ -673,7 +673,14 @@ mod tests {
         while !input.is_empty() {
             let tag = (input[0] >> 4) & 7;
             let start = input.len();
-            let (base, _) = entry(&a, Format::Sha1, &mut input, 12, &mut Inflation::new()).unwrap();
+            let (base, _) = entry(
+                &a,
+                Format::Sha1,
+                &mut input,
+                12,
+                &mut Budget::bounded().inflation,
+            )
+            .unwrap();
             let base = match base {
                 Base::Reference(id) => Some(id),
                 _ => None,

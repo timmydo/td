@@ -298,7 +298,10 @@ fn verify(
 ) -> Result<(), Failure> {
     let mut buf = [0; 512];
     let (tip, bytes) = bundle(admission, source, size, &mut buf)?;
-    let verified = tip.verify_with(admission, &bytes, hash, &workers::Threads)?;
+    // The operator chose this file; the per-entry caps still apply.
+    let verified = tip
+        .time_bounded()
+        .verify_with(admission, &bytes, hash, &workers::Threads)?;
     let objects = verified.objects();
     let deltas = objects.iter().filter(|o| o.depth > 0).count();
     writeln!(

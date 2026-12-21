@@ -196,7 +196,14 @@ impl Tip<'_> {
             Vec::new()
         } else {
             let section = self.section(incoming, hash)?.private();
-            entries(admission, self.format, section, 12, &mut Inflation::new())?
+            entries(
+                admission,
+                self.format,
+                section,
+                12,
+                &mut Budget::bounded().inflation,
+                true,
+            )?
         };
         let mut offsets = with_capacity_in(admission, entries.len())?;
         for entry in &entries {
@@ -940,6 +947,7 @@ mod tests {
             format: Format::Sha1,
             id,
             reference: "refs/heads/work",
+            allowance: Allowance::Bounded,
         }
     }
 

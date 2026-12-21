@@ -781,7 +781,8 @@ impl Objects {
         if tip.format() != format || tip.reference() != name {
             return Err(pack::Error::Tip.into());
         }
-        self.install_pack(admission, tip, &bytes)
+        // The operator chose this bundle; the per-entry caps still apply.
+        self.install_pack(admission, tip.time_bounded(), &bytes)
     }
 
     fn install_pack(
@@ -890,6 +891,8 @@ impl Objects {
         let bytes = timed("verify-and-assemble", || {
             Self::assemble(admission, head, &mut snapshot, size)
         })?;
+        // The stored snapshot passed bounded admission one push at a time.
+        let tip = tip.time_bounded();
         let mut reader = timed("reader", || tip.reader(admission, &bytes, None, hash))?;
         inspect(&mut reader)
     }
@@ -924,7 +927,10 @@ impl Objects {
                 index: None,
             });
         };
-        let update = tip.increment(incoming, hash)?;
+        // A rebuild verifies the stored base again; the incoming pack is
+        // an advance, charged its own bounded budget regardless.
+        let timed_tip = tip.time_bounded();
+        let update = timed_tip.increment(incoming, hash)?;
         let (mut snapshot, size) = timed("pin-base", || {
             self.pin(admission, base, update.base_limit())
         })?;
@@ -1131,7 +1137,7 @@ impl Objects {
         if out.len() as u64 >= replaced {
             return Err(Failure::NoGain);
         }
-        let (_, pack) = self.install_pack(admission, tip, &out)?;
+        let (_, pack) = self.install_pack(admission, tip.time_bounded(), &out)?;
         Ok(Some((pack, replaced)))
     }
 

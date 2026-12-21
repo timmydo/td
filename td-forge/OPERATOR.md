@@ -1558,9 +1558,9 @@ while the repack runs, the repack fails stale and changes nothing;
 run it again. A landing that starts during the repack may fail stale
 the same way; run `land` again. Approved candidates stay valid, since
 main's tip does not move. Clients holding an older main fetch main
-whole once afterwards. Repacking does not reduce main's reconstructed
-size, which counts every object's full body against a 32 GiB limit
-however it is stored ([Repack main](DESIGN.md#repack-main)).
+whole once afterwards. Repacking does not shrink main's closure; no
+work limit counts it whole, but its pack size, entry and link
+limits apply ([Repack main](DESIGN.md#repack-main)).
 
 ### Review in a browser
 
