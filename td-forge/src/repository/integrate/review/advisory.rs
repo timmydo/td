@@ -311,13 +311,14 @@ pub(super) fn show(
     Ok(())
 }
 
+/// Queue or cancel a request; the brief page then shows its state.
 pub(super) fn request(
-    page: &mut Page<'_, impl Reservations>,
+    admission: &impl Reservations,
     path: &Path,
     actor: &str,
     requested: &mut Target,
     value: &str,
-) -> Result<(), Failure> {
+) -> Result<After, Failure> {
     let cancel = value.strip_prefix("cancel.");
     let mut parts = cancel.unwrap_or(value).split('.');
     let (Some(token), Some(version), Some(digest), None) =
@@ -330,21 +331,18 @@ pub(super) fn request(
     let digest = checks::digest(digest)?;
     let key = Id::Sha256(token);
     *requested = Target::Ticket(key);
-    let (op, result) = if cancel.is_some() {
-        ("cancel_briefing", "canceled")
+    let op = if cancel.is_some() {
+        "cancel_briefing"
     } else {
-        let (ticket, selected, advice) = selection(page.admission, path, &token)?;
+        let (ticket, selected, advice) = selection(admission, path, &token)?;
         if advice.request.is_some()
             || advice.advisor.version != version
-            || Sha256::digest(&diff::briefing(page.admission, &ticket, selected)?) != digest
+            || Sha256::digest(&diff::briefing(admission, &ticket, selected)?) != digest
         {
             return Err(refs::Error::Stale.into());
         }
-        ("request_briefing", "queued")
+        "request_briefing"
     };
-    page.markup(format_args!(
-        "<h1>Advisory review {result}</h1><a href=\"?brief={key}\">Check status</a>"
-    ))?;
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         guarded(
@@ -358,5 +356,6 @@ pub(super) fn request(
                 Arg::Value(Bytes(&digest)),
             ],
         )
-    })
+    })?;
+    Ok(After::Brief(key))
 }

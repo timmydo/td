@@ -199,13 +199,14 @@ fn position(s: &str) -> Result<usize, Failure> {
     usize::try_from(previous_number(s)?).map_err(|_| Failure::Usage)
 }
 
+/// Save a draft; its file page then lists it.
 pub(super) fn submit(
-    page: &mut Page<'_, impl Reservations>,
+    admission: &impl Reservations,
     path: &Path,
     actor: &str,
     requested: &mut Target,
     value: &str,
-) -> Result<(), Failure> {
+) -> Result<After, Failure> {
     let (key, fields) = value.split_once("&side=").ok_or(Failure::Usage)?;
     let (side, fields) = fields.split_once("&line=").ok_or(Failure::Usage)?;
     let (line, note) = fields.split_once("&note=").ok_or(Failure::Usage)?;
@@ -232,8 +233,12 @@ pub(super) fn submit(
         line: revision_number(line)?,
         message: ssh::task::note(decode(note, &mut scratch)?, MESSAGE)?,
     };
-    page.markup(format_args!(r#"<h1>Draft saved</h1><p>Only reviewers can see it.</p><a href="?pr={key}">Review drafts and request changes</a> &middot; <a href="?pr={key}&amp;step={step}&amp;file={file}">Back to file</a>"#))?;
-    draft.save(page.admission, path, &token, actor)
+    draft.save(admission, path, &token, actor)?;
+    Ok(After::File(
+        Id::Sha256(token),
+        draft.file.step,
+        draft.file.file,
+    ))
 }
 
 pub(in crate::repository::integrate) fn run(

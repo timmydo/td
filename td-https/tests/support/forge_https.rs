@@ -260,6 +260,13 @@ impl Host {
         );
         response
     }
+    /// A POST that succeeds, answered by a redirect to the page showing it.
+    fn submit(&self, cookie: &str, body: &str, target: &str) {
+        let response = self.page("/", cookie, body, 303);
+        let location = response.split_once("\r\nLocation: ").unwrap().1;
+        let location = location.split_once("\r\n").unwrap().0;
+        assert_eq!(location, target.trim_start_matches('/'));
+    }
 }
 
 fn session(page: &str) -> &str {
@@ -438,17 +445,17 @@ fn exercise(format: &str) {
             assert!(preview.contains("vendor/reviewer-1") && preview.contains(&name));
             let consent = form(&preview, "brief");
             review.page("/", "", &consent, 401);
-            review.page("/", auth, &consent, 200);
+            review.submit(auth, &consent, &target);
             review.page("/", auth, &consent, 409);
             let cancel = form(&review.page(&target, auth, "", 200), "brief");
             assert!(cancel.starts_with("brief=cancel."));
-            review.page("/", auth, &cancel, 200);
+            review.submit(auth, &cancel, &target);
             assert!(review
                 .page(&target, auth, "", 200)
                 .contains("Canceled by alex"));
         }
         let land = form(&page, "approve-land");
-        review.page("/", auth, &land, 200);
+        review.submit(auth, &land, &format!("/?history={ticket}"));
         review.page("/", auth, &land, 409);
         assert!(f(&["show-ref", "repo"])
             .lines()

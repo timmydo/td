@@ -6350,7 +6350,10 @@ refuses one without an exact `Origin: https://HOST` (a present
 `__Host-td-review` cookie, `Path=/; Secure; HttpOnly; SameSite=Strict`,
 set with `Max-Age` and expired by an empty value at `Max-Age=0`. Pages
 answer `400`, `401`, `403`, `404`, `405`, `409`, `422`, `500` and `503`
-with bodies, which td-web shows (§5). Only the passkey
+with bodies, which td-web shows (§5). A successful decision, comment,
+brief or builder POST answers `303` with a query-only relative
+`Location`, with a fragment for `share`, which td-web follows as a GET.
+Only the passkey
 challenge page carries script, one inline classic admitted by its
 SHA-256 in `script-src`.
 

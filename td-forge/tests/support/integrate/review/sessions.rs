@@ -200,7 +200,12 @@ fn paired_review_and_revoke() {
     visit(&fd, &log, &second, "", HOST, 401);
     visit(&fd, "", &second, &land, HOST, 401);
     let key = pair(&f, &fd);
-    visit(&fd, "", &key, &land, HOST, 200);
+    let landed = visit(&fd, "", &key, &land, HOST, 303);
+    let history = format!("history={}", plan.ticket);
+    assert!(landed.contains(&format!("\r\nLocation: ?{history}\r\n")));
+    assert!(
+        visit(&fd, &history, &key, "", HOST, 200).contains("<strong>Landed on main</strong> as")
+    );
     visit(&fd, "", &key, &land, HOST, 409);
     let audit = f.run(&["review-audit", "repo", &plan.ticket]);
     assert!(audit.contains(" approve alex\n") && audit.contains(" land alex\n"));
@@ -356,14 +361,18 @@ fn paired_line_comments_are_private_until_sent() {
     );
     visit(&fd, "", "", &draft, HOST, 401);
     visit(&fd, "", &token, &draft, "other.example", 403);
-    visit(&fd, "", &token, &draft, HOST, 200);
+    let saved = visit(&fd, "", &token, &draft, HOST, 303);
+    let file = format!("{ticket}&step=1&file=1");
+    assert!(saved.contains(&format!("\r\nLocation: ?{file}\r\n")));
+    assert!(visit(&fd, &file, &token, "", HOST, 200).contains("Check the parser"));
     assert_eq!(ssh::read(&f, "feedback td.git", true), "none\n");
     let page = visit(&fd, &ticket, &token, "", HOST, 200);
     let release = form(&page, "share");
     visit(&fd, "", "", &release, HOST, 401);
     visit(&fd, "", &token, &release, "other.example", 403);
-    let receipt = visit(&fd, "", &token, &release, HOST, 200);
-    assert!(receipt.contains(&format!("?history={}#handoff", plan.ticket)));
+    let receipt = visit(&fd, "", &token, &release, HOST, 303);
+    let to = format!("\r\nLocation: ?history={}#handoff\r\n", plan.ticket);
+    assert!(receipt.contains(&to));
     let history = format!("history={}", plan.ticket);
     visit(&fd, &history, "", "", HOST, 401);
     let handoff = visit(&fd, &history, &token, "", HOST, 200);
@@ -416,7 +425,11 @@ fn paired_owner_lands_without_checks() {
     assert!(!page.contains("name=\"override\""));
     let both = form(&page, "approve-land");
     visit(&fd, "", "", &both, HOST, 401);
-    visit(&fd, "", &key, &both, HOST, 200);
+    let landed = visit(&fd, "", &key, &both, HOST, 303);
+    let history = format!("history={}", plan.ticket);
+    assert!(landed.contains(&format!("\r\nLocation: ?{history}\r\n")));
+    let page = visit(&fd, &history, &key, "", HOST, 200);
+    assert!(page.contains("<strong>Landed on main without checks</strong> as"));
     visit(&fd, "", &key, &both, HOST, 409);
     let audit = f.run(&["review-audit", "repo", &plan.ticket]);
     assert!(audit.starts_with("3 override operator "));

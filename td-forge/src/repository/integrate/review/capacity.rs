@@ -198,12 +198,8 @@ fn machine(
     Ok(())
 }
 
-pub(super) fn edit(
-    page: &mut Page<'_, impl Reservations>,
-    path: &Path,
-    actor: &str,
-    body: &str,
-) -> Result<(), Failure> {
+/// Save one machine's settings; Builders then shows them and the editor.
+pub(super) fn edit(path: &Path, actor: &str, body: &str) -> Result<(), Failure> {
     let (key, rest) = body.split_once("&priority=").ok_or(Failure::Usage)?;
     let (priority, capacity) = rest.split_once("&capacity=").ok_or(Failure::Usage)?;
     let (key, digest) = key.rsplit_once('.').ok_or(Failure::Usage)?;
@@ -213,10 +209,6 @@ pub(super) fn edit(
     if edit.previous == 0 {
         return Err(Failure::Usage);
     }
-    page.markup(format_args!(
-        r#"<h1>Saved {name}</h1><p>Priority {priority} &middot; Slot limit {capacity}</p>
-        <a href="?builders">Return to builders</a>"#
-    ))?;
     edit.configure(path, actor, |db| {
         if binding(&db.ready, name, edit.previous) != token {
             return Err(refs::Error::Stale.into());

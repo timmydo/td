@@ -25,6 +25,30 @@ enum Target {
     Builders,
 }
 
+/// The page that shows what a POST changed, where its 303 sends the
+/// browser. `{:#}` writes it for an HTML attribute.
+#[derive(Clone, Copy)]
+enum After {
+    History(Id),
+    Handoff(Id),
+    File(Id, usize, usize),
+    Brief(Id),
+    Builders,
+}
+
+impl std::fmt::Display for After {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let and = if f.alternate() { "&amp;" } else { "&" };
+        match self {
+            Self::History(key) => write!(f, "?history={key}"),
+            Self::Handoff(key) => write!(f, "?history={key}#handoff"),
+            Self::File(key, step, file) => write!(f, "?pr={key}{and}step={step}{and}file={file}"),
+            Self::Brief(key) => write!(f, "?brief={key}"),
+            Self::Builders => f.write_str("?builders"),
+        }
+    }
+}
+
 fn valid_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
@@ -83,6 +107,20 @@ fn page_headers(mut out: impl Write, status: &str, script: Option<&str>) -> io::
         .as_bytes(),
     )?;
     Ok(())
+}
+
+/// Send the browser to the page showing a POST's result, so a reload
+/// reads that page again instead of repeating the form.
+fn redirect(mut out: impl Write, to: After) -> Result<(), Failure> {
+    headers(&mut out, "303 See Other")?;
+    write!(out, "Location: {to}\r\n")?;
+    let mut buf = [0; 256];
+    let body = format_into(
+        &mut buf,
+        format_args!("<a href=\"{to:#}\">See the result</a>"),
+    )
+    .map_err(|_| invalid())?;
+    finish(out, body.as_bytes())
 }
 
 fn finish(mut out: impl Write, body: &[u8]) -> Result<(), Failure> {
@@ -225,10 +263,16 @@ fn dispatch(
         body: Vec::new(),
     };
     let mut requested = Target::Queue;
+    let mut after = None;
     let mut stream = Stream::new(out);
     let result = query.ok_or(Failure::Usage).and_then(|query| {
         if post && !query.is_empty() {
             return Err(Failure::Usage);
+        }
+        if let Some(body) = form {
+            let to = actions::submit(admission, path, actor, &mut requested, body, paired)?;
+            after = Some(to);
+            return Ok("303 See Other");
         }
         let log = query.strip_prefix("log=")
             .map(|s| log::View::read(admission, path, s)).transpose()?;
@@ -248,12 +292,7 @@ fn dispatch(
         }
         page.text("</header><main>")?;
         let mut status = "200 OK";
-        if let Some(body) = form {
-            actions::submit(&mut page, path, actor, &mut requested,body,paired)?;
-            if let Target::Ticket(key) = requested {
-                history::link(&mut page, key)?;
-            }
-        } else if query == "keys" {
+        if query == "keys" {
             sessions::inventory(&mut page, sessions.ok_or(Failure::Usage)?)?;
         } else if query == "builders" {
             capacity::show(&mut page, path,paired)?;
@@ -295,6 +334,9 @@ fn dispatch(
         Sending::Failed => return Ok(()),
     }
     let out = stream.out;
+    if let (Ok(_), Some(to)) = (&result, after) {
+        return redirect(out, to);
+    }
     match result {
         Ok(status) => respond(out, status, &page.body),
         // A reload must not repeat a form.

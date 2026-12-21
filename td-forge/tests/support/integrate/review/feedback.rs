@@ -58,7 +58,11 @@ fn send_review_comments_to_own_grant_only() {
         post(&f, &bad, 400);
     }
     let body = submit_note("new", "2", "fix+%3Cinput%3E+%26+%2B");
-    post(&f, &body, 200);
+    // A saved draft leads back to its file, which lists it.
+    let saved = done(&f, &body);
+    assert_eq!(saved, file);
+    let listed = follow(&f, &saved);
+    assert!(listed.contains("Private draft comments") && listed.contains("fix &lt;input&gt;"));
     post(&f, &body, 409);
     let detail = get(&mut request(&f, &key), 200);
     assert!(detail.contains("fix &lt;input&gt; &amp; +") && detail.contains("a&amp;b"));
@@ -77,8 +81,12 @@ fn send_review_comments_to_own_grant_only() {
     assert!(!approved.contains("ssh agent resume"));
     ssh::read(&f, &resume, false);
     let share = form(&approved, "share");
-    let receipt = post(&f, &share, 200);
-    assert!(receipt.contains(&format!("?history={}#handoff", p.ticket)));
+    let handoff = done(&f, &share);
+    assert_eq!(handoff, format!("history={}#handoff", p.ticket));
+    let page = follow(&f, &handoff);
+    assert!(page.contains("Sent to the task &middot; delivery 1"));
+    assert!(page.contains(&format!("ssh agent {resume}")));
+    assert!(page.contains("<strong>Changes requested</strong>. This PR did not land."));
     post(&f, &share, 409);
     f.reject(&p.land());
     f.db.restart();
@@ -195,14 +203,14 @@ fn feedback_anchors_and_nonsharing_decisions() {
     for target in ["3.1", "3.0", "3.3", "4.1"] {
         post(&f, &body.replace(".3.2&", &format!(".{target}&")), 400);
     }
-    post(&f, &body, 200);
+    done(&f, &body);
     let draft = f.run(&["feedback", "repo", &p.ticket]);
     assert!(
         draft.contains("line\\n\\x1btest") && !draft.contains('\u{1b}'),
         "{draft:?}"
     );
     let detail = get(&mut request(&f, &key), 200);
-    post(&f, &form(&detail, "changes"), 200);
+    done(&f, &form(&detail, "changes"));
     assert_eq!(ssh::read(&f, "feedback td.git", true), "none\n");
     assert_eq!(f.run(&["feedback", "repo", &p.ticket]), draft);
 }

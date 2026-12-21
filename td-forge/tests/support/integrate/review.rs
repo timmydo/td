@@ -804,6 +804,73 @@ fn post(f: &Fixture, body: &str, status: u16) -> String {
     response(send(&mut submit(f, body), body), status)
 }
 
+/// A POST that changed state answers 303 with no page of its own, so a
+/// reload repeats the read of where it leads, never the form. Returns
+/// that same-origin query, with any fragment.
+pub(super) fn see_other(output: std::process::Output) -> String {
+    let text = String::from_utf8(output.stdout.clone()).unwrap();
+    let (headers, _) = text.split_once("\r\n\r\n").unwrap();
+    let location = headers
+        .split("\r\n")
+        .find_map(|l| l.strip_prefix("Location: "));
+    assert!(location.is_some_and(|l| l.starts_with('?')), "{text}");
+    let query = location.unwrap().strip_prefix('?').unwrap().to_owned();
+    let body = response(output, 303);
+    let href = query.replace('&', "&amp;");
+    assert_eq!(body, format!("<a href=\"?{href}\">See the result</a>"));
+    query
+}
+
+/// Post a form that succeeds and return where it leads.
+fn done(f: &Fixture, body: &str) -> String {
+    see_other(send(&mut submit(f, body), body))
+}
+
+/// The page a redirect leads to, as the browser then reads it.
+pub(super) fn follow(f: &Fixture, query: &str) -> String {
+    let query = query.split_once('#').map_or(query, |(q, _)| q);
+    get(&mut request(f, query), 200)
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_landing_answers_see_other_and_a_reload_lands_nothing() {
+    let (f, base) = start("sha1", "branch");
+    let tip = f.submit("one");
+    let pin = format!("3:{tip}");
+    let p = prepare(&f, &pin, &base, &tip, "0");
+    p.pass(&f, &pin, 0);
+    let land = form(
+        &get(&mut request(&f, &format!("pr={}", p.ticket)), 200),
+        "approve-land",
+    );
+    let output = send(&mut submit(&f, &land), &land);
+    let head = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(head.starts_with("Status: 303 See Other\r\n"), "{head}");
+    assert!(!head.contains("<main>"), "{head}");
+    let history = see_other(output);
+    assert_eq!(history, format!("history={}", p.ticket));
+    // The history says what the POST did, from stored state.
+    let page = follow(&f, &history);
+    let short = &p.tip[..12];
+    assert!(page.contains(&format!(
+        "<strong>Landed on main</strong> as <code>{short}</code>"
+    )));
+    assert!(page.contains(&format!(
+        "<summary>Commit ID</summary><code>{}</code>",
+        p.tip
+    )));
+    assert!(page.contains("<strong>Landed on main</strong><span>alex</span>"));
+    // Resubmitting the form, as a reload of a POST would, is refused.
+    let before = f.run(&["ref-log", "repo"]);
+    post(&f, &land, 409);
+    assert_eq!(f.run(&["ref-log", "repo"]), before);
+    assert_eq!(
+        f.run(&["review-audit", "repo", &p.ticket]),
+        "3 approve alex\n3 land alex\n"
+    );
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn one_click_lands_only_the_displayed_checks_once() {
@@ -892,7 +959,12 @@ fn land_existing_cli_approval_from_the_browser() {
         assert!(p.status(&f).starts_with("approved "));
         assert_eq!(f.run(&["ref-log", "repo"]), before);
         let land = form(&get(&mut request(&f, &key), 200), "land");
-        assert!(post(&f, &land, 200).contains(&p.tip));
+        let history = done(&f, &land);
+        assert_eq!(history, format!("history={}", p.ticket));
+        assert!(follow(&f, &history).contains(&format!(
+            "<strong>Landed on main</strong> as <code>{}</code>",
+            &p.tip[..12]
+        )));
         f.db.restart();
         post(&f, &land, 409);
         assert_eq!(f.run(&audit), "3 land alex\n");
@@ -971,16 +1043,13 @@ fn approval_requires_origin_and_fresh_checks() {
     post(&f, &old, 409);
     assert_eq!(f.run(&["review-audit", "repo", &p.ticket]), "");
     let fresh = form(&get(&mut request(&f, &key), 200), "approve-land");
-    response(
-        send(
-            submit(&f, &fresh)
-                .env("HTTP_SEC_FETCH_SITE", "same-origin")
-                .env("CONTENT_TYPE", "Application/X-WWW-Form-Urlencoded")
-                .env("HTTP_CONTENT_ENCODING", "identity"),
-            &fresh,
-        ),
-        200,
-    );
+    see_other(send(
+        submit(&f, &fresh)
+            .env("HTTP_SEC_FETCH_SITE", "same-origin")
+            .env("CONTENT_TYPE", "Application/X-WWW-Form-Urlencoded")
+            .env("HTTP_CONTENT_ENCODING", "identity"),
+        &fresh,
+    ));
     post(&f, &fresh, 409);
     let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
     assert!(history.contains("Landed on main") && !history.contains("Current review"));
@@ -1045,7 +1114,8 @@ fn land_without_checks_from_the_browser() {
             "{}&{WHY}",
             form(&get(&mut request(&f, &key), 200), "override")
         );
-        race(&f, &fresh);
+        let landed = race(&f, &fresh);
+        assert_eq!(landed, format!("history={}", p.ticket));
         f.db.restart();
         post(&f, &fresh, 409);
         let log = f.run(&audit);
@@ -1064,14 +1134,21 @@ fn land_without_checks_from_the_browser() {
             format!("{before}4 {MAIN} {base} {tip}\n4 {TOPIC} {tip} -\n")
         );
         assert!(f.run(&["landing-log", "repo"]).ends_with(" 0 - override\n"));
-        let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
+        let history = follow(&f, &landed);
+        assert!(history.contains(&format!(
+            "<strong>Landed on main without checks</strong> as <code>{}</code>",
+            &tip[..12]
+        )));
+        assert!(history.contains(&format!("<summary>Commit ID</summary><code>{tip}</code>")));
         assert!(history.contains(
             "<strong>Checks overridden:</strong> Landed on the old forge: &lt;b&gt; (by alex, "
         ));
         assert!(history.contains("Approved without check results"));
     }
 }
-fn race(f: &Fixture, body: &str) {
+/// Send one form twice at once: one applies, the other is stale. Returns
+/// where the one that applied leads.
+fn race(f: &Fixture, body: &str) -> String {
     let mut a = submit(f, body);
     let mut b = submit(f, body);
     std::thread::scope(|s| {
@@ -1080,9 +1157,9 @@ fn race(f: &Fixture, body: &str) {
         let mut results = [one.join().unwrap(), two];
         results.sort_by(|l, r| l.stdout.cmp(&r.stdout));
         let [ok, stale] = results;
-        response(ok, 200);
         response(stale, 409);
-    });
+        see_other(ok)
+    })
 }
 
 #[test]
@@ -1166,8 +1243,16 @@ fn web_dispositions_are_bound_to_the_review() {
             ]);
             post(&f, &form(&html, action), 409);
         }
+        let expected = match action {
+            "changes" => "Changes requested",
+            "deferred" => "Deferred",
+            _ => "Rejected",
+        };
+        let outcome = format!("<strong>{expected}</strong>. This PR did not land.");
         let body = decision();
-        post(&f, &body, 200);
+        let history = done(&f, &body);
+        assert_eq!(history, format!("history={}", p.ticket));
+        assert!(follow(&f, &history).contains(&outcome));
         post(&f, &body, 409);
         assert_eq!(
             f.run(&["review-log", "repo", TOPIC, &pin]),
@@ -1191,14 +1276,10 @@ fn web_dispositions_are_bound_to_the_review() {
         let stale = form(&html, action);
         f.submit("new work");
         post(&f, &stale, 409);
+        // The decision still names itself once the branch moved on.
         let history = get(&mut request(&f, &format!("history={}", p.ticket)), 200);
-        assert!(history.contains("No longer eligible") && !history.contains("Current review"));
-        let expected = match action {
-            "changes" => "Changes requested",
-            "deferred" => "Deferred",
-            _ => "Rejected",
-        };
-        assert!(history.contains(expected) && history.contains("<span>alex</span>"));
+        assert!(history.contains(&outcome) && !history.contains("Current review"));
+        assert!(history.contains(&format!("<strong>{expected}</strong><span>alex</span>")));
         let displaced = get(&mut request(&f, &format!("history={}", q.ticket)), 200);
         assert!(displaced.contains("No longer eligible") && displaced.contains("No approval"));
         assert_eq!(f.run(&["review-audit", "repo", &q.ticket]), "");
@@ -1233,7 +1314,7 @@ fn history_recovers_a_lost_landing_response() {
         500,
     );
     assert!(error.contains(&history) && !error.contains("TD_FORGE_RUN"));
-    assert!(post(&f, &land, 200).contains(&history));
+    assert_eq!(done(&f, &land), history);
     f.db.restart();
     assert!(post(&f, &land, 409).contains(&history));
     assert!(get(&mut request(&f, &key), 409).contains(&history));
@@ -1344,8 +1425,13 @@ fn private_builder_controls() {
         .split('"')
         .next()
         .unwrap();
-    let confirm = post(&f, &format!("builder={key}&priority=5&capacity=2"), 200);
-    assert!(confirm.contains("Saved") && confirm.contains(name));
+    let saved = done(&f, &format!("builder={key}&priority=5&capacity=2"));
+    assert_eq!(saved, "builders");
+    // Builders shows the saved settings and who saved them.
+    let page = follow(&f, &saved);
+    for expected in [name, "value=\"5\"", "value=\"2\"", "Last edited by alex"] {
+        assert!(page.contains(expected), "{page}");
+    }
     assert_eq!(f.run(&["builders", "repo"]), "laptop.a_1-2 3 5 2 alex\n");
     let page = get(&mut request(&f, "builders"), 200);
     let key = page

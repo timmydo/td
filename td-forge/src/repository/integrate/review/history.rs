@@ -1,11 +1,6 @@
 //! Read a ticket after it has left the actionable queue.
 use super::*;
-
-pub(super) fn link(page: &mut Page<'_, impl Reservations>, key: Id) -> Render {
-    page.markup(format_args!(
-        "<p><a href=\"?history={key}\">Decision history</a></p>"
-    ))
-}
+use td_alloc::SmallText;
 
 /// The persistent note for a ticket the owner exempted from checks.
 pub(super) fn waiver(
@@ -155,7 +150,12 @@ fn render(
     let args = [Arg::Value(Bytes(token))];
     page.text("<h1>Decision history</h1>")?;
     let push = push_number(page.admission, db, token)?;
+    let mut result = None;
     db.query("ticket", &args, |row| {
+        let proposed = text(&row, 4)?;
+        result = [Format::Sha1, Format::Sha256]
+            .into_iter()
+            .find_map(|f| Id::from_hex(f, proposed));
         page.text("<h2>")?;
         branch(page, text(&row, 0)?)?;
         page.text("</h2><p>")?;
@@ -186,10 +186,52 @@ fn render(
     task(db, page, revision, token, sent)?;
     let checks = Checks::read(db, revision, &context, token, split)?;
     let state = classify(db, token, current, &checks)?;
+    // At most an approval and a landing, or one disposition.
+    let mut decisions: [Option<Decision>; 2] = [None, None];
+    let mut count = 0;
+    db.query("web_history", &args, |row| {
+        let (label, closes) = match text(&row, 1)? {
+            "approve" => ("Approved", false),
+            "land" => ("Landed on main", false),
+            name @ ("deferred" | "changes" | "rejected") => (label(name), true),
+            _ => return Err(invalid().into()),
+        };
+        let actor = SmallText::copy(text(&row, 2)?).ok_or_else(invalid)?;
+        *decisions.get_mut(count).ok_or_else(invalid)? = Some(Decision {
+            label,
+            closes,
+            actor,
+        });
+        count += 1;
+        Ok(())
+    })?;
+    // Say the outcome here: a decision's POST redirects to this page.
     if state == "landed" {
-        page.text("<p>Landed on main.</p>")?;
+        let result = result.ok_or_else(invalid)?;
+        let waived = checks
+            .approval
+            .as_ref()
+            .is_some_and(|a| a.full == Pass::NONE);
+        let how = if waived {
+            "Landed on main without checks"
+        } else {
+            "Landed on main"
+        };
+        page.markup(format_args!(
+            "<p class=\"overview\"><strong>{how}</strong> as "
+        ))?;
+        short(page, result)?;
+        page.markup(format_args!(
+            "</p><details><summary>Commit ID</summary><code>{result}</code></details>"
+        ))?;
     } else if state == "stale" {
-        page.text("<p>No longer eligible. This PR did not land.</p>")?;
+        match decisions.iter().flatten().find(|d| d.closes) {
+            Some(d) => page.markup(format_args!(
+                "<p class=\"overview\"><strong>{}</strong>. This PR did not land.</p>",
+                d.label
+            ))?,
+            None => page.text("<p>No longer eligible. This PR did not land.</p>")?,
+        }
     } else {
         page.markup(format_args!(
             "<p><a href=\"?pr={}\">Current review</a></p>",
@@ -237,25 +279,24 @@ fn render(
         page.text("<p>No approval recorded.</p>")?;
     }
     page.text("<h2>Browser decisions</h2>")?;
-    let mut any = false;
-    db.query("web_history", &args, |row| {
-        any = true;
-        let decision = match text(&row, 1)? {
-            "approve" => "Approved",
-            "land" => "Landed on main",
-            name @ ("deferred" | "changes" | "rejected") => label(name),
-            _ => return Err(invalid().into()),
-        };
-        page.markup(format_args!("<article><strong>{decision}</strong><span>"))?;
-        page.escape(text(&row, 2)?.as_bytes(), false)?;
+    for d in decisions.iter().flatten() {
+        page.markup(format_args!("<article><strong>{}</strong><span>", d.label))?;
+        page.escape(d.actor.as_bytes(), false)?;
         page.text("</span></article>")?;
-        Ok(())
-    })?;
-    if !any {
+    }
+    if count == 0 {
         page.text("<p>No browser decisions.</p>")?;
     }
     page.text("<p>CLI actions have no browser identity.</p>")?;
     Ok(())
+}
+
+/// One browser action on a PR, read before the page says its outcome.
+struct Decision {
+    label: &'static str,
+    // A disposition, which closes the submission.
+    closes: bool,
+    actor: SmallText<64>,
 }
 
 fn jobs(

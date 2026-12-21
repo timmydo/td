@@ -1740,7 +1740,8 @@ a disposable repository first.
 3. Choose **Approve and land on main** to accept the displayed commits
    and advance main together. For a prefix, later commits stay queued.
    If the PR already has an approval, choose **Land on main**.
-   Publication to mirrors is separate.
+   The browser then opens the PR's decision history, which says it
+   landed and names the commit. Publication to mirrors is separate.
 4. To stop a review, open **Other decisions**. Deferring, requesting
    changes and rejecting apply to the entire submission and withdraw
    approval. They leave refs unchanged. To send saved comments, use
@@ -1803,11 +1804,11 @@ For a portable deployment use `"$forge" comment "$repo" ...`,
 `"$forge" request-changes "$repo" ...`. After a lost reply check
 `feedback` or the browser's decision history before retrying.
 
-After sending comments, choose **Open task handoff** or open the
-PR's **Decision history**. Confirm the assigned builder, workspace
-and session before attaching. At a shell prompt inside that workspace,
-run the second command shown under **Resume task**. For delivery 1,
-with `ticket` set to the ticket you reviewed, it looks like this.
+Sending comments opens the PR's **Decision history** at **Resume
+task**. Confirm the assigned builder, workspace and session before
+attaching. At a shell prompt inside that workspace, run the second
+command shown under **Resume task**. For delivery 1, with `ticket` set
+to the ticket you reviewed, it looks like this.
 
 ```sh
 ssh agent resume td.git 1 "$ticket"

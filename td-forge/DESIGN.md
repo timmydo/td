@@ -2829,6 +2829,20 @@ framing, and provide the exact Content-Length. Accept at most 1024
 bytes of `application/x-www-form-urlencoded` input without compression
 or transfer encoding.
 
+A POST that changes state answers `303 See Other` with a relative
+`Location` naming the page that shows what it changed, and no page of
+its own, so a reload reads that page again and never repeats the form.
+A landing, check override or disposition leads to the PR's history,
+sending drafts to the history's task handoff (`#handoff`), a saved
+draft to its file page, an advisory request or cancellation to its
+`brief` page and a builder edit to Builders. Each shows the result
+from stored state; no query flag or cookie carries it. A POST refused
+with a 4xx, or a 503 while indexing, answers its error page and has
+changed nothing. A 500 leaves the outcome unknown, since the reply to a
+commit can be lost: read the history, or `builder-log` for a builder
+edit, before retrying. A form, resubmitted, is checked afresh against
+the same binding, which a completed action has made stale.
+
 A builder edit accepts exactly
 `builder=NAME.VERSION.DIGEST&priority=P&capacity=C` in that order.
 The digest binds the store, restore epoch, name and version. Require
@@ -2909,8 +2923,12 @@ state ("Passed", "Running", "Not started" behind the submission
 check, "Not run" when overridden).
 
 GET with `history=TICKET` shows the original selection, recorded
-approval evidence, whether it landed and browser decisions.
-Link this read-only view from the review, receipt and stale responses.
+approval evidence, whether it landed and browser decisions. A landed
+PR says "Landed on main", or "Landed on main without checks" when its
+approval was the override's, as the short ID of the commit that
+landed, with the full ID in details. A PR a browser disposition closed
+names it ("Rejected. This PR did not land.").
+Link this read-only view from the review and stale responses.
 Keep it usable after a check retry, new push or completed landing.
 
 On a PR page and in history, link to the previous preparation and
@@ -3808,8 +3826,8 @@ builder and session labels before displaying the attach command. The
 submission alias and project are examples for the td disk configuration.
 When the ticket has a delivery, offer its pinned `resume` request.
 Otherwise offer only the assignment read. After a grant change keep
-the original assignment visible and omit the commands. The share
-receipt links back to history so the read rechecks the current grant.
+the original assignment visible and omit the commands. Sharing leads
+to the history's handoff, so the read rechecks the current grant.
 No link runs a command, connects to the builder or verifies a session.
 
 The [td-mux workflow](../td-mux/DESIGN.md)

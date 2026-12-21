@@ -76,7 +76,10 @@ fn opt_in_exact_selection_and_private_report() {
     let mut poll = run;
     poll[2] = "104";
     f.reject(&poll);
-    assert!(post(&f, &consent, 200).contains("Advisory review queued"));
+    // The brief page then shows the queued request.
+    let status = done(&f, &consent);
+    assert_eq!(status, brief);
+    assert!(follow(&f, &status).contains("Queued for review"));
     post(&f, &consent, 409);
     f.reject(&poll);
     poll[2] = "103";
@@ -144,7 +147,7 @@ fn opt_in_exact_selection_and_private_report() {
     get(&mut request(&f, &brief), 500);
     p.pass(&f, &pin, 0);
     let approval = form(&get(&mut request(&f, &key), 200), "approve-land");
-    post(&f, &approval, 200);
+    done(&f, &approval);
     assert!(p.status(&f).starts_with("landed "));
 }
 
@@ -162,21 +165,21 @@ fn stale_and_failed_requests_are_single_use() {
     f.run(&["set-advisor", "repo", "1", "critic", MODEL, "105"]);
     post(&f, &old, 409);
     let consent = form(&preview(&f, &first), "brief");
-    post(&f, &consent, 200);
+    done(&f, &consent);
     f.run(&["set-advisor", "repo", "2", "critic", MODEL, "0"]);
     f.reject(&run);
     f.run(&["set-advisor", "repo", "3", "critic", MODEL, "103"]);
     assert_eq!(f.run(&run), "idle\n");
     assert!(preview(&f, &first).contains("Canceled"));
     let next = prepare(&f, &pin, &base, &tip, "1");
-    post(&f, &form(&preview(&f, &next), "brief"), 200);
+    done(&f, &form(&preview(&f, &next), "brief"));
     for (mode, prev) in [("fail", "2"), ("empty", "3"), ("oversize", "4")] {
         let p = prepare(&f, &pin, &base, &tip, prev);
         get(&mut request(&f, &format!("brief={}", next.ticket)), 409);
         assert_eq!(f.run(&run), "idle\n");
         fs::write(f.scratch.join("mode"), mode).unwrap();
         let body = form(&preview(&f, &p), "brief");
-        post(&f, &body, 200);
+        done(&f, &body);
         f.reject(&run);
         assert_eq!(f.run(&run), "idle\n");
         post(&f, &body, 409);
@@ -205,7 +208,7 @@ fn approval_during_advisory_discards_late_result() {
     let p = prepare(&f, &pin, &base, &tip, "0");
     enable(&f);
     p.pass(&f, &pin, 0);
-    post(&f, &form(&preview(&f, &p), "brief"), 200);
+    done(&f, &form(&preview(&f, &p), "brief"));
     let cancel = form(&preview(&f, &p), "brief");
     fs::write(f.scratch.join("mode"), "wait").unwrap();
     let mut child = f
@@ -243,9 +246,9 @@ fn cancel_and_disconnected_claim_never_disclose_twice() {
     let p = prepare(&f, &pin, &base, &tip, "0");
     enable(&f);
     let consent = form(&preview(&f, &p), "brief");
-    post(&f, &consent, 200);
+    done(&f, &consent);
     let cancel = form(&preview(&f, &p), "brief");
-    post(&f, &cancel, 200);
+    assert_eq!(done(&f, &cancel), format!("brief={}", p.ticket));
     post(&f, &cancel, 409);
     post(&f, &consent, 409);
     assert!(preview(&f, &p).contains("Canceled by alex"));
@@ -274,7 +277,7 @@ fn cancel_and_disconnected_claim_never_disclose_twice() {
     assert!(idle.status.success());
     assert_eq!(idle.stdout, [MAGIC, &[0; 4]].concat());
     let p = prepare(&f, &pin, &base, &tip, "1");
-    post(&f, &form(&preview(&f, &p), "brief"), 200);
+    done(&f, &form(&preview(&f, &p), "brief"));
     let interrupted = poll();
     assert!(!interrupted.status.success());
     assert!(String::from_utf8_lossy(&interrupted.stdout).contains("private-text"));
@@ -310,7 +313,7 @@ fn damaged_first_branch_does_not_starve_next_request() {
         "0",
     );
     for p in [&next, &first] {
-        post(&f, &form(&preview(&f, p), "brief"), 200);
+        done(&f, &form(&preview(&f, p), "brief"));
     }
     fs::write(first_pack, "corrupt").unwrap();
     f.reject(&run);

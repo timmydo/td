@@ -272,26 +272,28 @@ fn snapshot(path: &Path, token: &[u8; 32]) -> Result<(Id, Checks, &'static str),
     })
 }
 
+/// Apply one POST and name the page that shows its result.
 pub(super) fn submit(
-    page: &mut Page<'_, impl Reservations + Sync>,
+    admission: &(impl Reservations + Sync),
     path: &Path,
     actor: &str,
     requested: &mut Target,
     body: &str,
     paired: bool,
-) -> Result<(), Failure> {
+) -> Result<After, Failure> {
     if let Some(value) = body.strip_prefix("builder=") {
         if paired {
             return Err(Failure::Usage);
         }
         *requested = Target::Builders;
-        return capacity::edit(page, path, actor, value);
+        capacity::edit(path, actor, value)?;
+        return Ok(After::Builders);
     }
     if let Some(value) = body.strip_prefix("brief=") {
-        return advisory::request(page, path, actor, requested, value);
+        return advisory::request(admission, path, actor, requested, value);
     }
     if let Some(value) = body.strip_prefix("comment=") {
-        return feedback::submit(page, path, actor, requested, value);
+        return feedback::submit(admission, path, actor, requested, value);
     }
     if let Some(value) = body.strip_prefix("override=") {
         let (value, raw) = value.split_once("&reason=").ok_or(Failure::Usage)?;
@@ -307,14 +309,14 @@ pub(super) fn submit(
         }
         let mut id = [0; 64];
         let result = format_into(&mut id, format_args!("{proposed}")).map_err(|_| invalid())?;
-        page.markup(format_args!("<h1>Landed on main without checks</h1><a href=\"?\">Return to queue</a><details><summary>Commit ID</summary><code>{result}</code></details>"))?;
-        return land::run(
-            page.admission,
+        land::run(
+            admission,
             path,
             &token,
             result,
             land::Intent::OverrideAndLand { actor, reason },
-        );
+        )?;
+        return Ok(After::History(Id::Sha256(token)));
     }
     let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
     if !matches!(
@@ -337,6 +339,7 @@ pub(super) fn submit(
     }
     let mut id = [0; 64];
     let result = format_into(&mut id, format_args!("{}", proposed)).map_err(|_| invalid())?;
+    let key = Id::Sha256(token);
     match (action, state) {
         ("approve-land", "pass" | "overridden") | ("land", "approved") => {
             let intent = if state == "overridden" {
@@ -354,21 +357,16 @@ pub(super) fn submit(
             } else {
                 land::Intent::Approved(Some(actor))
             };
-            page.markup(format_args!("<h1>Landed on main</h1><a href=\"?\">Return to queue</a><details><summary>Commit ID</summary><code>{result}</code></details>"))?;
-            land::run(page.admission, path, &token, result, intent)
+            land::run(admission, path, &token, result, intent)?;
+            Ok(After::History(key))
         }
         ("changes" | "rejected" | "deferred", _) if !matches!(state, "stale" | "landed") => {
-            page.markup(format_args!(
-                "<h1>{}</h1><p>Main is unchanged.</p><a href=\"?\">Return to queue</a>",
-                label(action)
-            ))?;
-            if drafts.is_some() {
-                page.markup(format_args!(
-                    r#"<p>Comments are available to the original task. <a href="?history={}#handoff">Open task handoff</a></p>"#,
-                    Id::Sha256(token)
-                ))?;
-            }
-            disposition(path, &token, Some(actor), action, &checks, drafts)
+            disposition(path, &token, Some(actor), action, &checks, drafts)?;
+            // Shared comments lead to the task's handoff.
+            Ok(match drafts {
+                Some(_) => After::Handoff(key),
+                None => After::History(key),
+            })
         }
         _ => Err(refs::Error::Stale.into()),
     }
