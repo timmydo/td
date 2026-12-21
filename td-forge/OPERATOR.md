@@ -5,7 +5,9 @@ operator access. Substitute your appliance's SSH hostname. If SSH
 uses a different address, port or identity than the review site,
 use your configured operator destination instead. In examples with
 `ssh operator`, the word `operator` stands for that whole destination.
-The next word is the command. To select a particular operator key, use
+The next word is the command. The appliance refuses a command it does
+not take over SSH with `unrecognized operator request`. To select a
+particular operator key, use
 `ssh -o IdentitiesOnly=yes -i ~/.ssh/forge-key td-git@review.example.org main-policy`.
 
 ## Build a td forge disk

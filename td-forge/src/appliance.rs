@@ -266,6 +266,7 @@ const FORWARDED: &[&str] = &[
     "main-policy",
     "protect-main",
     "show-ref",
+    "ref-log",
     "queue",
     "candidate-status",
     "candidate-log",
@@ -275,6 +276,8 @@ const FORWARDED: &[&str] = &[
     "request-changes",
     "feedback",
     "review-log",
+    "review-audit",
+    "triage",
     "mark-review",
     "inbox",
     "candidate-diff",
@@ -309,8 +312,17 @@ fn forwarded(request: &str) -> Option<Command> {
 
 fn operator(request: &str) -> io::Result<()> {
     std::env::set_current_dir(HOME)?;
+    dispatch(request)
+}
+
+// A refused request must not read as a failure of a command that ran.
+fn unrecognized() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "unrecognized operator request")
+}
+
+fn dispatch(request: &str) -> io::Result<()> {
     let mut words = request.split(' ');
-    let op = words.next().ok_or_else(invalid)?;
+    let op = words.next().ok_or_else(unrecognized)?;
     match op {
         op if KEY_CHANGES.contains(&op) => change_keys(op, words),
         "host-key" if words.next().is_none() => host_key(),
@@ -323,14 +335,14 @@ fn operator(request: &str) -> io::Result<()> {
         "import" if words.next().is_none() => import(),
         "https-status" | "enable-https" | "set-review-host" => web::activation(op, words),
         "publish-key" => match (words.next(), words.next()) {
-            (Some(name), None) => transport::public_key(name),
-            _ => Err(invalid()),
+            (Some(name @ ("primary" | "backup")), None) => transport::public_key(name),
+            _ => Err(unrecognized()),
         },
         "resume-mirror" => {
             let (Some(name @ ("primary" | "backup")), Some(token), None) =
                 (words.next(), words.next(), words.next())
             else {
-                return Err(invalid());
+                return Err(unrecognized());
             };
             Err(forge(op)
                 .args([name, token, "--", BIN, "appliance", name])
@@ -344,13 +356,13 @@ fn operator(request: &str) -> io::Result<()> {
                 words.next(),
                 words.next(),
             ) else {
-                return Err(invalid());
+                return Err(unrecognized());
             };
             Err(forge(op)
                 .args([name, ticket, result, old, "--", BIN, "appliance", name])
                 .exec())
         }
-        _ => forwarded(request).map_or_else(|| Err(invalid()), |mut cli| Err(cli.exec())),
+        _ => forwarded(request).map_or_else(|| Err(unrecognized()), |mut cli| Err(cli.exec())),
     }
 }
 
@@ -555,6 +567,95 @@ mod tests {
             assert!(forwarded(refused).is_none(), "{refused}");
         }
         assert!(forwarded("approve t r 0 -").is_some());
+    }
+
+    #[test]
+    fn operator_listings_reach_the_cli() {
+        let ticket = "a".repeat(64);
+        for request in ["ref-log", "triage c", &format!("review-audit {ticket}")] {
+            assert_eq!(route("operator", request), Some(Route::Operator));
+            let cli = forwarded(request).unwrap();
+            let mut words = request.split(' ');
+            let op = words.next().unwrap();
+            let want: Vec<&str> = [op, REPO].into_iter().chain(words).collect();
+            assert!(cli.get_args().eq(want), "{request}");
+        }
+    }
+
+    // Every request OPERATOR.md shows over SSH, `ssh operator WORD` or
+    // `ssh td-git@HOST WORD`, wrapped or not, is one the forced command
+    // dispatches. OWN is exactly the documented requests the appliance
+    // runs itself.
+    #[test]
+    fn every_documented_operator_request_dispatches() {
+        const OWN: &[&str] = &[
+            "host-key",
+            "pair-review",
+            "revoke-review",
+            "register-passkey",
+            "revoke-passkeys",
+            "import",
+            "https-status",
+            "enable-https",
+            "set-review-host",
+            "publish-key",
+            "resume-mirror",
+            "add-mirror",
+            "publish",
+        ];
+        let doc = include_str!("../OPERATOR.md");
+        let words: Vec<&str> = doc
+            .split_whitespace()
+            .map(|w| w.trim_start_matches(['`', '(']))
+            .collect();
+        let mut seen = 0;
+        let mut own = Vec::new();
+        for w in words.windows(3) {
+            let [ssh, to, request] = w else { continue };
+            if *ssh != "ssh" || !matches!(*to, "operator" | "td-git@review.example.org") {
+                continue;
+            }
+            let end = request
+                .find(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+                .unwrap_or(request.len());
+            let op = request.get(..end).unwrap();
+            seen += 1;
+            if OWN.contains(&op) {
+                own.push(op);
+            } else {
+                assert!(
+                    FORWARDED.contains(&op) || KEY_CHANGES.contains(&op),
+                    "ssh {to} {op}"
+                );
+            }
+        }
+        assert!(seen > 40, "{seen}");
+        own.sort_unstable();
+        own.dedup();
+        let mut want = OWN.to_vec();
+        want.sort_unstable();
+        assert_eq!(own, want);
+    }
+
+    #[test]
+    fn an_unknown_operator_request_says_so() {
+        for request in [
+            "ref-logs",
+            "",
+            "host-key extra",
+            "import extra",
+            "publish-key",
+            "publish-key bogus",
+            "publish-key primary extra",
+            "resume-mirror bogus token",
+            "resume-mirror primary",
+            "add-mirror bogus t r o",
+            "publish primary t r",
+        ] {
+            let e = dispatch(request).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{request}");
+            assert_eq!(e.to_string(), "unrecognized operator request", "{request}");
+        }
     }
 
     #[test]

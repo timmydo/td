@@ -607,6 +607,25 @@ fn landings_and_mirrors_survive_the_set_main_migration() {
             format!("1 3 {t} sent {base}\n2 6 {id} sent {tip}\n")
         );
         assert_eq!(f.run(&["landing-log", "repo"]).lines().count(), 2);
+        // The history the earlier build wrote lists after the migration
+        // beside deletions, past one query's 16 generations, and a
+        // repack's equal-tip entry.
+        let mut history = format!(
+            "1 {MAIN} - {base}\n2 {OLD} - {base}\n3 {MAIN} {base} {base}\n3 {OLD} {base} -\n\
+             4 {TOPIC} - {base}\n5 {TOPIC} {base} {tip}\n6 {MAIN} {base} {tip}\n6 {TOPIC} {tip} -\n"
+        );
+        let rewound = rewind_branch(&f, &base, "rewound");
+        f.run(&["update-refs", "repo", REWIND, &rewound, "-"]);
+        for g in (7..17).step_by(2) {
+            if g > 7 {
+                f.run(&["update-refs", "repo", REWIND, "-", "rewind.bundle"]);
+                f.run(&["update-refs", "repo", REWIND, &rewound, "-"]);
+            }
+            history += &format!("{g} {REWIND} - {rewound}\n{} {REWIND} {rewound} -\n", g + 1);
+        }
+        f.run(&["repack-main", "repo"]);
+        history += &format!("17 {MAIN} {tip} {tip}\n");
+        assert_eq!(f.run(&["ref-log", "repo"]), history);
     }
 }
 
