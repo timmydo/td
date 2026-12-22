@@ -288,9 +288,7 @@ fn leaf_listener() {
     println!("LEAF-ACCEPTED {} {byte:?}", listener.local_addr().unwrap());
 }
 
-/// A loopback listener, or `None` where there is no loopback to bind: the
-/// recipe's build sandbox has no network at all, so these legs run under
-/// host `cargo test` alone.
+/// A loopback listener, or `None` where the address cannot be bound.
 fn loopback() -> Option<std::net::TcpListener> {
     match std::net::TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => Some(listener),
@@ -301,9 +299,18 @@ fn loopback() -> Option<std::net::TcpListener> {
     }
 }
 
-/// A port the kernel just gave out and nothing holds now.
+/// A port the kernel just gave out and nothing holds now, or `None` where
+/// loopback cannot be reached, as in the recipe's build sandbox. Linux may
+/// bind the address while loopback is down, and only a connection then
+/// fails, so one is made.
 fn free_port() -> Option<u16> {
-    Some(loopback()?.local_addr().unwrap().port())
+    let listener = loopback()?;
+    let address = listener.local_addr().unwrap();
+    if let Err(error) = std::net::TcpStream::connect(address) {
+        eprintln!("no loopback to connect over ({error}); skipped");
+        return None;
+    }
+    Some(address.port())
 }
 
 /// `listen=`: the trampoline binds nothing before the grant, then hands the

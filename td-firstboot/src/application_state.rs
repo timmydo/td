@@ -919,17 +919,21 @@ mod tests {
 
     /// Logical owners for a scratch tree, keyed by inode: an inode nobody
     /// gave an owner is root's, as everything root creates is. Every path
-    /// then runs as any user, with no real chown.
+    /// then runs as any user, with no real chown. Each entry holds its inode
+    /// open: a freed number, which ext4 gives to the next file, would bring
+    /// that file the old owner.
     struct Logical {
         root: Owner,
-        owners: std::cell::RefCell<std::collections::HashMap<(u64, u64), Owner>>,
+        owners: std::cell::RefCell<std::collections::HashMap<(u64, u64), (Owner, File)>>,
     }
 
     impl Logical {
-        fn set(&self, metadata: &Metadata, owner: Owner) {
+        fn set(&self, held: File, owner: Owner) -> io::Result<()> {
+            let metadata = held.metadata()?;
             self.owners
                 .borrow_mut()
-                .insert((metadata.dev(), metadata.ino()), owner);
+                .insert((metadata.dev(), metadata.ino()), (owner, held));
+            Ok(())
         }
     }
 
@@ -938,18 +942,21 @@ mod tests {
             self.owners
                 .borrow()
                 .get(&(metadata.dev(), metadata.ino()))
-                .copied()
-                .unwrap_or(self.root)
+                .map_or(self.root, |(owner, _)| *owner)
         }
 
         fn give(&self, file: &File, owner: Owner) -> io::Result<()> {
-            self.set(&file.metadata()?, owner);
-            Ok(())
+            self.set(file.try_clone()?, owner)
         }
 
         fn give_link(&self, path: &Path, owner: Owner) -> io::Result<()> {
-            self.set(&fs::symlink_metadata(path)?, owner);
-            Ok(())
+            // O_PATH, with NOFOLLOW: the link itself, whatever it names.
+            const PATH_ONLY: i32 = 0x20_0000;
+            let link = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(PATH_ONLY | NOFOLLOW)
+                .open(path)?;
+            self.set(link, owner)
         }
     }
 
@@ -1131,7 +1138,7 @@ mod tests {
         }
 
         fn set(&self, path: &Path, owner: Owner) {
-            self.ids.set(&fs::symlink_metadata(path).unwrap(), owner);
+            self.ids.give_link(path, owner).unwrap();
         }
 
         /// A directory at `path` owned by `owner`, as a crashed run left it.
