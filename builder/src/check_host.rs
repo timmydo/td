@@ -443,8 +443,8 @@ pub fn should_forward(args: &[String]) -> bool {
 }
 
 /// Why a `build-with-budget` outside the host runs unhosted: on a machine
-/// too small for the host's token pool it builds with one compiler job, as a
-/// build without a grant always has, rather than failing.
+/// too small for the host's token pool it builds with one compiler job rather
+/// than failing.
 fn unhosted_build(args: &[String]) -> Option<String> {
     unhosted_build_reason(
         args,
@@ -595,8 +595,8 @@ pub fn build_with_budget(args: &[String], acquire: bool) -> ExitCode {
     }
 }
 
-/// The admitted build: sized by its grant, or, unhosted with none, at one
-/// compiler job.
+/// The admitted build: sized by its grant, or, unhosted, at the one compiler
+/// job it is told it holds, so nothing below asks or sizes itself again.
 fn budgeted_command(program: &str, args: &[String], grant: Option<u64>) -> io::Result<Command> {
     let mut command = Command::new(program);
     command.args(args);
@@ -612,13 +612,19 @@ fn budgeted_command(program: &str, args: &[String], grant: Option<u64>) -> io::R
         return Ok(command);
     }
     // `should_forward` declined: report its reason, best-effort.
+    let mut text = [0; 32];
+    let one_job = td_engine::allocation::format_into(
+        &mut text,
+        format_args!("{}", check_memory::BUILD_JOB_TOKEN_BYTES),
+    )
+    .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
     let why = check_memory::HostBudget::discover()
         .err()
         .unwrap_or_else(|| "no check host".into());
     eprintln!("td-builder: build-with-budget: unhosted ({why}); building with one compiler job");
     command
-        .env_remove(check_memory::JOB_BUDGET_ENV)
-        .env_remove("CARGO_BUILD_JOBS")
+        .env(check_memory::JOB_BUDGET_ENV, one_job)
+        .env("CARGO_BUILD_JOBS", "1")
         // A feed daemon started in the namespace would die with it.
         .env(FEED_NO_DAEMON_ENV, "1");
     // `stop` signals this recorded wrapper: its PID namespace, armed to die
@@ -4196,7 +4202,7 @@ mod tests {
         assert_eq!(output.status.code(), Some(3), "{output:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "jobs=none budget=none pid=2 feed=1\n"
+            "jobs=1 budget=2147483648 pid=2 feed=1\n"
         );
         let output = budgeted_command("/bin/sh", &script, Some(4 * check_memory::GIB))
             .unwrap()

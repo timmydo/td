@@ -379,10 +379,19 @@ fn default_keys(ssh: &Path) -> Result<DefaultKeys, String> {
 }
 
 /// A key file's text, holding at least one key line. Only a regular file
-/// is opened, so a FIFO named `*.pub` cannot hang the run.
+/// is opened, so a FIFO named `*.pub` cannot hang the run. The granted build
+/// reads it again without this process's descriptors, so no `/dev/stdin`.
 fn read_key_file(path: &Path) -> Result<String, String> {
     let metadata =
         fs::metadata(path).map_err(|error| format!("inspect {}: {error}", path.display()))?;
+    // The hosted build reads the file again, and this process's descriptors
+    // are not there.
+    if ["/dev/stdin", "/dev/fd", "/proc"]
+        .iter()
+        .any(|own| path.starts_with(own))
+    {
+        return Err("a key file must be named, not an open descriptor".into());
+    }
     if !metadata.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }

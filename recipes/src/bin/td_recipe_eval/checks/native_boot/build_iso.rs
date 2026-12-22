@@ -344,14 +344,22 @@ pub(crate) fn live_medium(
     })
 }
 
-/// A sibling of `out`, so publishing is a link in one directory.
+/// A sibling of `out`, so publishing is a link in one directory. A granted
+/// build runs in its own PID namespace, where every run has the same low pid,
+/// so the time tells runs apart; it is read once, to name one file.
 pub(super) fn staged_path(out: &Path) -> Result<PathBuf, String> {
     let name = out
         .file_name()
         .ok_or_else(|| format!("{} names no file", out.display()))?;
     let mut staged = std::ffi::OsString::from(".");
     staged.push(name);
-    staged.push(format!(".{}.partial", std::process::id()));
+    static STARTED: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    let started = STARTED.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    });
+    staged.push(format!(".{}-{started}.partial", std::process::id()));
     Ok(out.with_file_name(staged))
 }
 
@@ -460,6 +468,10 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .starts_with(".td.iso."));
+        // One run names one file; its pid alone would not tell runs apart.
+        assert_eq!(staged, staged_path(Path::new("dist/td.iso")).unwrap());
+        let pid_only = format!(".td.iso.{}.partial", std::process::id());
+        assert_ne!(staged.file_name().unwrap().to_string_lossy(), pid_only);
         assert!(staged_path(Path::new("/")).is_err());
     }
 

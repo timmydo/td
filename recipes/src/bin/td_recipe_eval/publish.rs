@@ -428,19 +428,17 @@ pub(crate) fn build_cli(
     )
 }
 
-fn build_image(builder: &Path, iso: &Path, deployment: &Path) -> Result<(), String> {
-    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    let executable =
-        fs::canonicalize(executable).map_err(|e| format!("resolve build evaluator: {e}"))?;
-    run(
+fn build_image(
+    admission: &td_engine::allocation::Alloc,
+    builder: &Path,
+    iso: &Path,
+    deployment: &Path,
+) -> Result<(), String> {
+    crate::check_runner::run_with_grant(
+        admission,
         builder,
-        &[
-            "build-with-budget".into(),
-            path_text(&executable),
-            "publish-build".into(),
-            path_text(iso),
-            path_text(deployment),
-        ],
+        "publish-build",
+        &[path_text(iso), path_text(deployment)],
     )
 }
 
@@ -603,7 +601,7 @@ pub(crate) fn cli(admission: &td_engine::allocation::Alloc, args: &[String]) -> 
             ));
         }
         crate::check_runner::warm_cli(admission, &[PROFILE.into()])?;
-        build_image(&builder, &iso, &deployment)?;
+        build_image(admission, &builder, &iso, &deployment)?;
         boot_info_source::finish(&repo, &source)?;
         atomic(&built, &fingerprint(&dir, &iso)?)?;
     }

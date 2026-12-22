@@ -911,12 +911,15 @@ available to older clients.
 
 # Image build parallelism
 
-`./publish` runs its image-build child, and `./update build` its
-`build-run` (td-update/DESIGN.md), through `td-builder
-build-with-budget ABSOLUTE-PROGRAM [ARGUMENT...]`. The wrapper joins the
-per-user check host and claims available memory tokens before starting
-the child, hence before the evaluator takes its build-cache lock. It
-uses two GiB per compiler job, up to the available CPU count.
+Every command that writes an image takes a memory grant by itself.
+`./build-server-image`, `./build-iso`, `./build-vm` and `./publish` warm
+their inputs, then run the build again through `td-builder
+build-with-budget ABSOLUTE-PROGRAM [ARGUMENT...]`, unless they already
+run under a grant; `./update build` runs its `build-run` the same way
+(td-update/DESIGN.md). The wrapper joins the per-user check host and
+claims available memory tokens before starting the child, hence before
+the evaluator takes its build-cache lock. It uses two GiB per compiler
+job, up to the available CPU count.
 
 Image builds normally reserve a base and a gate for another check.
 Only UID 985 in exactly `/system/td-admin/build` on cgroup v2 skips
@@ -933,18 +936,17 @@ its admitted base. On a shared 32 GiB pool the build can use its four GiB
 base plus up to 16 GiB in loans for ten jobs, leaving 12 GiB free.
 Peers can still compete for that capacity.
 
-On smaller pools the build waits for a separate compiler grant of
-at least two GiB and takes up to two GiB per CPU from the remaining
+On smaller pools the build waits for a separate compiler grant of at
+least two GiB and takes up to two GiB per CPU from the remaining
 capacity. The wrapper says when it starts waiting and prints the
 compiler job count and grant. Where the client cannot size a host (fewer
 than three tokens, or unreadable memory figures), the wrapper runs its
-child unhosted with no grant, one compiler job, in a PID namespace that
-dies with the wrapper, and says why. An idle host lingers fifteen minutes
-and serves the account's later requests.
-The grant is held until the child exits; client loss cancels the hosted
-process tree. Requests and loans share the existing admission and
-memory-pressure checks. The wrapper is recorded for `td-builder stop` in
-its checkout.
+child unhosted, granted one compiler job, in a PID namespace that dies
+with the wrapper, and says why. An idle host lingers fifteen minutes and
+serves the account's later requests. The grant is held until the child
+exits; client loss cancels the hosted process tree. Requests and loans
+share the existing admission and memory-pressure checks. The wrapper is
+recorded for `td-builder stop` in its checkout.
 
 The evaluator passes the grant through its cleared environment.
 `build-plan --auto` shares the compiler jobs among independent recipes.
@@ -961,11 +963,15 @@ Only transitive producers supply recipe output databases, in plan order.
 On failure the coordinator stops scheduling and waits for the other
 workers before returning.
 
-A nested wrapper reuses an inherited grant.
-Lower-level build-plan commands acquire no further memory while holding cache locks. The publisher
-releases its build grant before optional checks, signing or uploads.
-This allocation is per user, like the check host; it does not coordinate
-separate accounts' concurrent builds.
+A nested wrapper reuses an inherited grant. Lower-level build-plan
+commands acquire no further memory while holding cache locks. One
+started with no grant, such as `./start`'s, sizes itself from the CPUs
+and the memory free past the host's reserve, at two GiB a job, and
+prints the count. That reserves nothing, so two of them can overcommit.
+In the check host a missing grant is one job. The publisher releases its
+build grant before optional checks, signing or uploads. This allocation
+is per user, like the check host; it does not coordinate separate
+accounts' concurrent builds.
 
 # When something td-builder ran was killed
 

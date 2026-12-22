@@ -10,6 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use td_engine::allocation;
 
 /// The CPUs this process may run on, 1 when the count cannot be read: what a
 /// job budget is divided over. Engine-side, since a build's hosted job count
@@ -571,6 +572,26 @@ pub fn build_jobs() -> usize {
         .unwrap_or(1)
 }
 
+/// Size a build started with no grant from the memory free now, past the
+/// check host's reserve, and pass that on as its grant, so every step and
+/// worker of the plan reads one figure. Nothing is reserved: two such builds
+/// can overcommit, which is why the image commands ask the host instead.
+pub fn adopt_standalone_budget() {
+    if request_job_budget().is_some() || std::env::var_os(HOST_CHILD_ENV).is_some() {
+        return;
+    }
+    let free = physical_memory()
+        .ok()
+        .and_then(|physical| memory_admission_bytes((physical / 4).max(MIN_RESERVE_BYTES)));
+    let jobs = jobs_for_budget(free.unwrap_or(0), nproc());
+    eprintln!("td-builder: no memory grant; {jobs} compiler job(s) from the CPUs and free memory");
+    let mut text = [0; 32];
+    let bytes = (jobs as u64).saturating_mul(BUILD_JOB_TOKEN_BYTES);
+    if let Ok(text) = allocation::format_into(&mut text, format_args!("{bytes}")) {
+        std::env::set_var(JOB_BUDGET_ENV, text);
+    }
+}
+
 /// The live cancellation backstop keeps a proportional emergency margin from
 /// host-wide MemAvailable and a fixed 2-GiB margin inside each nested finite
 /// envelope. Taking one minimum and comparing it with the host margin would
@@ -866,6 +887,7 @@ mod tests {
     fn jobs_follow_memory_before_cpu() {
         assert_eq!(jobs_for_budget(1, 16), 1);
         assert_eq!(jobs_for_budget(4 * GIB, 16), 2);
+        assert_eq!(jobs_for_budget(0, 16), 1);
         // The 32-token host: a request's 4+8 held and 4+8 left free leave
         // room for two 4-token borrows; a smaller pool for none.
         assert_eq!(borrowable_grants_for(32, 12, 4), 2);

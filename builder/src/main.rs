@@ -11663,6 +11663,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             let (target, recipe_dir, map_file, seed_store, seed_db, scratch) =
                 (&args[3], &args[4], &args[5], &args[6], &args[7], &args[8]);
             let local_seed_db = args.get(9).map(String::as_str);
+            check_memory::adopt_standalone_budget();
             let bov = match builder_store_env() {
                 Ok(b) => b,
                 Err(e) => {

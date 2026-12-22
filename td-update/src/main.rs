@@ -449,7 +449,7 @@ fn build_with_tools(
         "warm system",
     )?;
     eprintln!("td-update: building the system image");
-    // Without a check-host memory grant every compiler step runs one job.
+    // The check host's memory grant sizes the build and reserves its memory.
     let builder = bin.join("td-builder");
     let mut child = io(
         command(&builder, root, home)

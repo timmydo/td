@@ -16,11 +16,65 @@ use td_recipe::{
 
 pub(crate) const TD_STORE_DIR: &str = "/td/store";
 const JOB_BUDGET_ENV: &str = "TD_CHECK_JOB_BUDGET_BYTES";
+const HOST_CHILD_ENV: &str = "TD_CHECK_HOST_CHILD";
 
 fn forward_inherited_check_policy(command: &mut Command) {
-    if let Some(value) = env::var_os(JOB_BUDGET_ENV) {
+    if let Some(value) = build_plan_budget(
+        env::var_os(JOB_BUDGET_ENV).as_deref(),
+        env::var_os(HOST_CHILD_ENV).is_some(),
+    ) {
         command.env(JOB_BUDGET_ENV, value);
     }
+}
+
+/// The grant `build-plan` is told of. With none it sizes itself from free
+/// memory, which a hosted run must not: its memory is the host's to lend, so
+/// a grant missing there means one job.
+fn build_plan_budget(grant: Option<&OsStr>, hosted: bool) -> Option<&OsStr> {
+    grant.or_else(|| hosted.then(|| OsStr::new("1")))
+}
+
+/// Whether an image command must run its build through `run_with_grant`. The
+/// wrapper always passes a grant on, one job's where the host cannot run, so
+/// the build it starts never asks again.
+fn wants_grant() -> bool {
+    env::var_os(JOB_BUDGET_ENV).is_none() && env::var_os(HOST_CHILD_ENV).is_none()
+}
+
+/// Run this evaluator's `verb` under a compiler memory grant (CHECKS.md,
+/// "Image build parallelism"). The child has no terminal, so the caller warms
+/// first, and holds no ladder lock while the child waits for its grant.
+pub(crate) fn run_with_grant(
+    admission: &allocation::Alloc,
+    builder: &Path,
+    verb: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let failed = |cause: &dyn std::fmt::Display| {
+        allocation::format_in(admission, format_args!("{verb} under a grant: {cause}"))
+            .unwrap_or_default()
+    };
+    let executable = env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| failed(&e))?;
+    let status = grant_command(builder, &executable, verb, args)
+        .status()
+        .map_err(|e| failed(&e))?;
+    if !status.success() {
+        return Err(failed(&status));
+    }
+    Ok(())
+}
+
+fn grant_command(builder: &Path, executable: &Path, verb: &str, args: &[String]) -> Command {
+    let mut command = Command::new(builder);
+    command
+        .arg("build-with-budget")
+        .arg(executable)
+        .arg(verb)
+        .args(args)
+        .stdin(Stdio::null());
+    command
 }
 
 /// Opt-in warm-run profiling (TD_TIMING=1): time a harness phase and print
@@ -1114,6 +1168,9 @@ pub fn vm_template_cli(admission: &allocation::Alloc, args: &[String]) -> Result
     let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     let manager = crate::checks::vm_template::prepare(&runner, &options.name)?;
     crate::warm::preflight(&runner, &targets)?;
+    if wants_grant() {
+        return run_with_grant(admission, &runner.tb, "vm-template", args);
+    }
     let lock = lock_ladder_for_run(&runner)?;
     crate::checks::vm_template::run(manager, &runner, lock, &options, &source)
 }
@@ -1145,6 +1202,10 @@ pub fn build_iso_cli(
         }
     }
     crate::warm::preflight(&runner, &[STEM])?;
+    // A retained deployment is `publish-build`, which `publish` starts granted.
+    if retain.is_none() && wants_grant() {
+        return run_with_grant(admission, &runner.tb, "build-iso", args);
+    }
     let lock = lock_ladder_for_run(&runner)?;
     match retain {
         Some(path) => crate::checks::native_boot::build_iso::run_retaining(
@@ -1176,6 +1237,9 @@ pub fn server_image_cli(admission: &allocation::Alloc, args: &[String]) -> Resul
     server_image::check_out(&options.out)?;
     crate::checks::vm_template::check_outside_ladder(&options.out, runner.ladder_work_dir())?;
     crate::warm::preflight(&runner, &targets)?;
+    if wants_grant() {
+        return run_with_grant(admission, &runner.tb, "server-image", args);
+    }
     let lock = lock_ladder_for_run(&runner)?;
     server_image::run(&runner, lock, &options, &account)
 }
@@ -12247,6 +12311,42 @@ chmod 755 '{}'
         assert_eq!(
             a,
             build_run_memo_temp_name("system-x86-64", "same-fp", "check-system-1-1")
+        );
+    }
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    #[test]
+    fn a_granted_build_reruns_the_same_command() {
+        let command = grant_command(
+            Path::new("/b/td-builder"),
+            Path::new("/b/eval"),
+            "server-image",
+            &["--out".into(), "/x".into()],
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "build-with-budget",
+                "/b/eval",
+                "server-image",
+                "--out",
+                "/x"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hosted_plan_without_a_grant_is_told_one_job() {
+        assert_eq!(build_plan_budget(None, false), None);
+        assert_eq!(build_plan_budget(None, true), Some(OsStr::new("1")));
+        assert_eq!(
+            build_plan_budget(Some(OsStr::new("4")), true),
+            Some(OsStr::new("4"))
         );
     }
 }
