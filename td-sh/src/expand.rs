@@ -1015,7 +1015,7 @@ mod tests {
     /// The single word `src` lexes to, for the cases that assert an ERROR --
     /// `fields` swallows one to keep the passing assertions readable.
     fn word(src: &str) -> Word {
-        crate::lexer::tokenize(&crate::exec::ShellAllowance::default(), src, 1)
+        crate::lexer::tokenize(&crate::exec::ShellAllowance::default(), src, 1, false)
             .ok()
             .and_then(|l| {
                 l.toks.into_iter().find_map(|p| match p.tok {
@@ -1027,7 +1027,7 @@ mod tests {
     }
 
     fn fields(sh: &mut Shell, src: &str) -> Vec<String> {
-        let words = crate::lexer::tokenize(&crate::exec::ShellAllowance::default(), src, 1)
+        let words = crate::lexer::tokenize(&crate::exec::ShellAllowance::default(), src, 1, false)
             .ok()
             .map(|l| {
                 l.toks
@@ -1137,7 +1137,7 @@ mod tests {
     /// Expand one source word, KEEPING the error -- `fields` swallows it, and
     /// whether an expansion fails is exactly what these assertions are about.
     fn try_expand(sh: &mut Shell, src: &str) -> R<Vec<String>> {
-        let toks = crate::lexer::tokenize(&crate::exec::ShellAllowance::default(), src, 1)
+        let toks = crate::lexer::tokenize(&crate::exec::ShellAllowance::default(), src, 1, false)
             .map_err(|e| sh.fatal(&e.msg, 2))?;
         let mut out = Vec::new();
         for p in toks.toks {

@@ -126,6 +126,12 @@ pub enum Local {
     /// site is what makes "undo everything that unwind deferred" one operation, and
     /// what gets the OUTERMOST frame's value when several nest.
     Depth(u32),
+    /// What a prefix assignment on `builtin` displaced, in the frame it runs in
+    /// and only while it does. A `local` beneath it must save THIS, since the
+    /// prefix is gone before the frame is.
+    Prefix(String, Option<Var>),
+    /// A `Prefix` that a `local` took over, holding its place until then.
+    Claimed,
 }
 
 /// The `set -o` flags the interpreter honours.
@@ -178,6 +184,9 @@ pub struct Shell {
     pub refusal_probe: Option<Arc<AtomicBool>>,
     /// This environment reached its terminal allocation failure.
     pub allocation_refused: bool,
+    /// Invoked as `bash`: `time`, `builtin` and `PIPESTATUS` exist, which
+    /// neither ash nor dash has. Fixed at startup and carried into clones.
+    pub bash: bool,
     /// The enclosing command substitution, including while a job redirects stdout.
     pub capture: Option<Arc<std::sync::Mutex<process::CaptureBuffer>>>,
     pub vars: HashMap<String, Var>,
@@ -371,7 +380,7 @@ pub struct Shell {
 /// substitution). Deep shell recursion is almost always a bug; this fires well
 /// past any legitimate script but well before the native stack overflows (which
 /// would SIGABRT — there is no unsafe/stack-probe escape hatch here).
-const MAX_RUN_DEPTH: u32 = 256;
+pub const MAX_RUN_DEPTH: u32 = 256;
 
 /// A value the kernel publishes as an ordinary file: the whole contents less the
 /// terminating newline when `key` is `None`, else the remainder of the first line
@@ -491,6 +500,7 @@ impl Shell {
             #[cfg(test)]
             refusal_probe: None,
             allocation_refused: false,
+            bash: false,
             capture: None,
             vars,
             funcs: crate::funcs::Funcs::default(),
@@ -623,6 +633,7 @@ impl Shell {
             allowance: ShellAllowance::default(),
             refusal_probe: None,
             allocation_refused: false,
+            bash: false,
             capture: None,
             vars: HashMap::new(),
             funcs: crate::funcs::Funcs::default(),
@@ -1155,6 +1166,40 @@ impl Shell {
         Ok(())
     }
 
+    /// bash's `PIPESTATUS`: the statuses of the stages just waited for, or the
+    /// one status of a command that was no pipeline. Written past a readonly
+    /// mark, and not at all where a script or `local` has made the name
+    /// something other than an array, both as bash does.
+    pub fn set_pipestatus(&mut self, codes: impl Iterator<Item = i32>) -> R<()> {
+        const NAME: &str = "PIPESTATUS";
+        if !self.bash {
+            return Ok(());
+        }
+        if let Some(var) = self.vars.get(NAME) {
+            if var.array.is_none() && (var.value.is_some() || var.localised) {
+                return Ok(());
+            }
+        }
+        let mut first = None;
+        let mut rest = Vec::new();
+        for (at, code) in codes.enumerate() {
+            let text = crate::allocation::format_in(&self.allowance, format_args!("{code}"))
+                .map_err(|_| Sig::Allocation)?;
+            if at == 0 {
+                first = Some(text);
+            } else {
+                crate::allocation::push_in(&self.allowance, &mut rest, (at, text)).map_err(oom)?;
+            }
+        }
+        // Not an assignment of the script's, so `set -a` leaves it alone.
+        let exported = self.vars.get(NAME).is_some_and(|var| var.exported);
+        let var = self.array_entry(NAME)?;
+        var.exported = exported;
+        var.value = first;
+        var.array = Some(rest);
+        Ok(())
+    }
+
     /// `name=(…)`: the elements replaced by `list`, which is sorted by index
     /// with no index twice.
     pub fn set_elements(&mut self, name: &str, list: Vec<(usize, String)>) -> R<()> {
@@ -1321,7 +1366,7 @@ fn run_exit_trap(sh: &mut Shell, status: i32) -> i32 {
 /// visible to the next line but not to the rest of its own line. A syntax error
 /// stops the run with status 2, reported as `$0: {what}{error}`.
 pub fn run_source(sh: &mut Shell, src: &str) -> R<()> {
-    let mut units = parser::Units::new(&sh.allowance, src);
+    let mut units = parser::Units::new(&sh.allowance, src, sh.bash);
     loop {
         match units.next_unit(&sh.aliases) {
             None => return Ok(()),
@@ -1507,7 +1552,26 @@ fn maybe_errexit(sh: &mut Shell) -> R<()> {
     Ok(())
 }
 
+/// One pipeline, under bash's `time` where the source asked for it. The report
+/// is written however the pipeline ended, an `exit` or `set -e` inside it
+/// included, and `$?` stays the pipeline's.
 fn run_pipeline(sh: &mut Shell, pipe: &Pipeline) -> R<()> {
+    let Some(format) = pipe.time else {
+        return run_untimed(sh, pipe);
+    };
+    let watch = builtin::Stopwatch::start();
+    let result = run_untimed(sh, pipe);
+    if matches!(result, Err(Sig::Allocation)) {
+        return result;
+    }
+    // First: the only error a report has is a refused allocation, which
+    // outranks whatever signal the pipeline left by.
+    watch.report(sh, format)?;
+    result?;
+    epipe_pending(sh)
+}
+
+fn run_untimed(sh: &mut Shell, pipe: &Pipeline) -> R<()> {
     if pipe.cmds.len() == 1 {
         if let Some(stage) = pipe.cmds.first() {
             sh.set_lineno(stage.line);
@@ -1518,6 +1582,15 @@ fn run_pipeline(sh: &mut Shell, pipe: &Pipeline) -> R<()> {
     }
     if pipe.bang {
         sh.set_status(i32::from(sh.status == 0));
+    }
+    // After the `!`, where every other command's is before it: bash records a
+    // `[[ ]]` once its status is final.
+    if let [Stage {
+        cmd: Cmd::Cond { .. },
+        ..
+    }] = pipe.cmds.as_slice()
+    {
+        sh.set_pipestatus(std::iter::once(sh.status))?;
     }
     Ok(())
 }
@@ -1590,17 +1663,30 @@ fn run_command_inner(sh: &mut Shell, cmd: &Cmd) -> R<()> {
     outcome
 }
 
+/// The commands that set `PIPESTATUS` themselves are bash's: a simple command
+/// (function calls and bare assignments among them), a subshell, a `[[ ]]`
+/// (`run_untimed`) and a pipeline. A brace group, `if`, loop, `case` or
+/// definition leaves what ran inside it standing.
 fn run_command_dispatch(sh: &mut Shell, cmd: &Cmd) -> R<()> {
     match cmd {
         Cmd::Simple {
             assigns,
             words,
             redirs,
-        } => run_simple(sh, assigns, words, redirs),
+        } => {
+            let result = run_simple(sh, assigns, words, redirs);
+            // `break` and `continue` are builtins that answered 0, however
+            // their loop is reached.
+            if matches!(result, Ok(()) | Err(Sig::Break(_) | Sig::Continue(_))) {
+                sh.set_pipestatus(std::iter::once(sh.status))?;
+            }
+            result
+        }
         Cmd::Subshell { body, redirs } => {
             let list = body.clone();
             let redirs = redirs.clone();
-            process::run_subshell(sh, &list, &redirs)
+            process::run_subshell(sh, &list, &redirs)?;
+            sh.set_pipestatus(std::iter::once(sh.status))
         }
         Cmd::Group { body, redirs } => with_redirs(sh, redirs, |sh| run_list(sh, body)),
         Cmd::Cond { expr, redirs } => with_redirs(sh, redirs, |sh| run_cond(sh, expr)),
@@ -2001,8 +2087,8 @@ fn trace(sh: &mut Shell, parts: &[String], errout: Option<Option<&process::Fd>>)
     let expanded = (|| {
         // `fatal` here is only a way to get the diagnostic onto stderr: the `Sig` it
         // builds is dropped with the rest of the error below, so the status is inert.
-        let word =
-            crate::lexer::word_from_str(&sh.allowance, &ps4).map_err(|e| sh.syntax_error(e))?;
+        let word = crate::lexer::word_from_str(&sh.allowance, &ps4, sh.bash)
+            .map_err(|e| sh.syntax_error(e))?;
         expand::expand_single(sh, &word)
     })();
     sh.in_ps4 = false;
@@ -2313,7 +2399,10 @@ fn run_simple(
     let framed = argv.first().is_some_and(|w| {
         // Resolved the way `dispatch_simple` resolves it below: a function shadowing
         // a special builtin's NAME is still a function, and ash gives it a frame.
-        sh.funcs.get(w).is_some() || !builtin::is_ash_special_word(w)
+        // bash's `builtin` gets none either: what it runs is where it would be
+        // without it, so `builtin local` outside a function stays an error.
+        sh.funcs.get(w).is_some()
+            || !(builtin::is_ash_special_word(w) || (sh.bash && w == "builtin"))
     });
     if framed {
         sh.localvar_depth = sh.localvar_depth.saturating_add(1);
@@ -2358,7 +2447,7 @@ fn dispatch_simple(
         return call_function(sh, &func, argv, assigns, redirs);
     }
 
-    if let Some(bi) = builtin::lookup(argv.first().map(String::as_str).unwrap_or("")) {
+    if let Some(bi) = builtin::resolve(sh, argv.first().map(String::as_str).unwrap_or_default()) {
         return run_builtin(sh, bi, argv, assigns, redirs);
     }
 
@@ -2470,6 +2559,10 @@ fn run_builtin(
     // abort undoes exactly that and leaves an outer unwind's frames alone.
     let pending_mark = sh.pending_unwind.len();
     let mut saved_vars: Vec<(String, Option<Var>)> = Vec::with_capacity(assigns.len());
+    // `builtin` opens no frame of its own, so a `local` it runs declares into
+    // the caller's. Its displaced bindings wait there, where `local` finds them.
+    let wraps = matches!(bi, builtin::Builtin::Direct);
+    let frame_mark = sh.locals.len();
     // Redirections FIRST, then the assignments -- ash's order (`redirectsafe` at
     // ash.c:10477, the assignment loop at 10490), and already what the special
     // branch above does. It is observable both ways: a target that NAMES one of
@@ -2500,7 +2593,14 @@ fn run_builtin(
                         continue;
                     }
                     let value = transient_value(sh, a)?;
-                    saved_vars.push((a.name.clone(), sh.vars.get(&a.name).cloned()));
+                    let displaced = (a.name.clone(), sh.vars.get(&a.name).cloned());
+                    if wraps {
+                        let entry = Local::Prefix(displaced.0, displaced.1);
+                        crate::allocation::push_in(&sh.allowance, &mut sh.locals, entry)
+                            .map_err(oom)?;
+                    } else {
+                        saved_vars.push(displaced);
+                    }
                     bind_temporary(sh, &a.name, &value)?;
                 }
                 Ok(())
@@ -2529,6 +2629,9 @@ fn run_builtin(
     // references show the frame already gone by the time the trap runs.
     if result.as_ref().err().is_some_and(terminating) {
         defer_vars(sh, saved_vars);
+        if wraps {
+            end_prefixes(sh, frame_mark, true)?;
+        }
     } else {
         // As in `command`'s scratch frame, and load-bearing for the same reason: a
         // builtin run from an EXIT trap has the dying frame deferred beneath it, so
@@ -2537,6 +2640,9 @@ fn run_builtin(
         // this frame's saved values are stale.
         unwind_pending_to(sh, pending_mark);
         restore_vars(sh, saved_vars);
+        if wraps {
+            end_prefixes(sh, frame_mark, false)?;
+        }
     }
     result
 }
@@ -2570,7 +2676,7 @@ pub fn terminating(sig: &Sig) -> bool {
 /// write goes into the map rather than through `set_var`: a name made `readonly`
 /// inside the frame must not block the restore of what preceded it.
 fn undo_binding(sh: &mut Shell, entry: Local) {
-    if let Local::Var(name, saved) = &entry {
+    if let Local::Var(name, saved) | Local::Prefix(name, saved) = &entry {
         if name == "BASH_REMATCH" && !saved.as_ref().is_some_and(|v| v.localised) {
             if let (Some(slot), Some(global)) = (sh.vars.get_mut(name), sh.pending_rematch.take()) {
                 *slot = global;
@@ -2579,7 +2685,7 @@ fn undo_binding(sh: &mut Shell, entry: Local) {
         }
     }
     match entry {
-        Local::Var(name, Some(var)) => {
+        Local::Var(name, Some(var)) | Local::Prefix(name, Some(var)) => {
             // Bypassing `set_var` still owes the hook, which dash runs on the
             // RESTORE too (`poplocalvars` calls the var's `func`): a frame that
             // displaced OPTIND has to put the hidden cursor back with it, or
@@ -2597,7 +2703,7 @@ fn undo_binding(sh: &mut Shell, entry: Local) {
                 None => sh.unset_hook(&name),
             }
         }
-        Local::Var(name, None) => {
+        Local::Var(name, None) | Local::Prefix(name, None) => {
             sh.unset_hook(&name);
             // ash's restore is `unsetvar` = `setvar(s, NULL, 0)` (ash.c:2525),
             // whose `setvareq` ORs `VEXPORT` in under `set -a` (ash.c:2417).
@@ -2620,6 +2726,7 @@ fn undo_binding(sh: &mut Shell, entry: Local) {
         }
         Local::Opts(opts) => sh.opts = opts,
         Local::Depth(was) => sh.localvar_depth = was,
+        Local::Claimed => {}
     }
 }
 
@@ -2644,6 +2751,52 @@ fn ash_seeds_entry(name: &str) -> bool {
             | "EPOCHREALTIME"
             | "HISTFILE"
     )
+}
+
+/// `local name` beneath `name=value builtin …`: take over what the prefix
+/// displaced, `Some(None)` for a name that did not exist. The live binding is
+/// left alone: it is the one being declared, with whatever the commands
+/// beneath the prefix have made of it.
+pub fn claim_prefix(sh: &mut Shell, name: &str) -> Option<Option<Var>> {
+    let mut displaced = None;
+    // Nested prefixes may bind one name; the oldest holds what preceded all.
+    for entry in sh.locals.iter_mut().rev() {
+        match entry {
+            Local::Prefix(n, saved) if n == name => displaced = Some(saved.take()),
+            _ => continue,
+        }
+        *entry = Local::Claimed;
+    }
+    displaced
+}
+
+/// End the prefix assignments a `builtin` left in the frame from `mark` on:
+/// undo them, or where the shell is on its way out hand them to
+/// `sh.pending_unwind`, newest first either way.
+fn end_prefixes(sh: &mut Shell, mark: usize, defer: bool) -> R<()> {
+    let mut at = sh.locals.len();
+    while at > mark {
+        at -= 1;
+        let Some(entry) = sh.locals.get_mut(at) else {
+            break;
+        };
+        if !matches!(entry, Local::Prefix(..)) {
+            continue;
+        }
+        let entry = std::mem::replace(entry, Local::Claimed);
+        if defer {
+            crate::allocation::push_in(&sh.allowance, &mut sh.pending_unwind, entry)
+                .map_err(oom)?;
+        } else {
+            undo_binding(sh, entry);
+        }
+    }
+    let mut seen = 0usize;
+    sh.locals.retain(|entry| {
+        seen += 1;
+        seen <= mark || !matches!(entry, Local::Claimed)
+    });
+    Ok(())
 }
 
 /// Undo a frame's `local`s, newest first -- a function's on return, or the
@@ -3852,6 +4005,63 @@ mod tests {
         "#);
         assert_eq!(code, 0, "{err}");
         assert_eq!(out, "ab:ab:\n123:3:2\n0\n");
+    }
+
+    /// `PIPESTATUS` follows bash: every stage of a pipeline, the one status of
+    /// a command that was none, and nothing from the compounds around them.
+    #[test]
+    fn pipestatus_holds_the_last_pipelines_statuses() {
+        use crate::process::run_capturing_bash;
+        for (src, out) in [
+            ("echo \"[${PIPESTATUS[@]}]\"", "[]\n"),
+            (
+                "(exit 3) | true | (exit 5); echo ${PIPESTATUS[0]} ${PIPESTATUS[2]} ${#PIPESTATUS[@]} $PIPESTATUS",
+                "3 5 3 3\n",
+            ),
+            ("false; echo ${PIPESTATUS[@]}; echo ${PIPESTATUS[@]}", "1\n0\n"),
+            ("(exit 7); echo ${PIPESTATUS[@]}", "7\n"),
+            ("exit 256 | (exit 257); echo ${PIPESTATUS[@]}", "0 1\n"),
+            ("f() { false | true; return 4; }; f; echo ${PIPESTATUS[@]}", "4\n"),
+            ("eval 'false | true'; echo ${PIPESTATUS[@]}", "0\n"),
+            ("x=$(exit 6); echo ${PIPESTATUS[@]}", "6\n"),
+            // The `!` is applied after the status is recorded, but before it
+            // for a `[[ ]]`.
+            ("! false; echo $? ${PIPESTATUS[@]}", "0 1\n"),
+            ("! false | true; echo $? ${PIPESTATUS[@]}", "1 1 0\n"),
+            ("[[ a == b ]]; echo ${PIPESTATUS[@]}", "1\n"),
+            ("! [[ a == b ]]; echo ${PIPESTATUS[@]}", "0\n"),
+            ("{ false | true; }; echo ${PIPESTATUS[@]}", "1 0\n"),
+            ("while :; do false | break; break; done; echo ${PIPESTATUS[@]}", "0\n"),
+            ("false | true; (echo ${PIPESTATUS[@]}); echo ${PIPESTATUS[@]}", "1 0\n0\n"),
+            ("false | true; echo $(echo ${PIPESTATUS[@]})", "1 0\n"),
+            ("set -o pipefail; (exit 3) | true; echo $? ${PIPESTATUS[@]}", "3 3 0\n"),
+            // Only a job waited for in the foreground is recorded.
+            ("false | true; true & echo ${PIPESTATUS[@]}; wait", "1 0\n"),
+            ("false | true; true | false & echo ${PIPESTATUS[@]}; wait", "1 0\n"),
+            ("false | true & wait; echo ${PIPESTATUS[@]}", "0\n"),
+            // Recreated after an unset, and out of a script's way once it is
+            // a string.
+            ("unset PIPESTATUS; false | true; echo ${PIPESTATUS[@]}", "1 0\n"),
+            ("PIPESTATUS=x; false | true; echo ${PIPESTATUS[@]}", "x\n"),
+        ] {
+            let (_, o, e) = run_capturing_bash(src);
+            assert_eq!((o.as_str(), e.as_str()), (out, ""), "{src}");
+        }
+    }
+
+    /// `set -a` exports what a script assigns, which `PIPESTATUS` never is.
+    /// An export the script asked for stands.
+    #[test]
+    fn pipestatus_is_not_exported_by_allexport() {
+        use crate::process::run_capturing_bash;
+        for (src, listed) in [
+            ("set -a; false | true; export -p", false),
+            ("true; set -a; false | true; export -p", false),
+            ("export PIPESTATUS; false | true; export -p", true),
+        ] {
+            let (_, out, _) = run_capturing_bash(src);
+            assert_eq!(out.contains("PIPESTATUS"), listed, "{src}: {out}");
+        }
     }
 
     #[test]

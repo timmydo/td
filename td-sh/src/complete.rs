@@ -8,7 +8,10 @@ pub use crate::completion::{complete, listing, Source};
 /// and duplicates do not matter; the policy sorts and dedups.
 pub fn commands(sh: &crate::exec::Shell, prefix: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for n in crate::builtin::NAMES {
+    let builtins = crate::builtin::NAMES.iter();
+    // The name only a shell invoked as `bash` resolves.
+    let bash: &[&str] = if sh.bash { &["builtin"] } else { &[] };
+    for n in builtins.chain(bash) {
         if n.starts_with(prefix) {
             out.push((*n).to_string());
         }

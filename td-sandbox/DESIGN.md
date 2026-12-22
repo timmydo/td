@@ -268,14 +268,32 @@ links the same layout for its unconfined primary account, where the
 argument holds too (td-forge/DEVBOXES.md, "Foreign glibc programs").
 
 In native workspaces `bash`, `sh` and `ash` all run td-sh. Its extended
-conditionals set the indexed `BASH_REMATCH` array. The `bash` name lets
-installers request that subset without implying full Bash compatibility.
-When invoked as `bash`, td-sh accepts leading `--login`, `--noprofile`
-and `--norc` options. It never reads `.bashrc`. Login shells can read
-the sandbox's `~/.profile` unless suppressed. The host's `/etc/profile`
-is absent from the sandbox, preserving its initial `PATH`.
-The native tools include `diff`, `sha256sum`, `sha512sum` and named-member
-extraction with `tar -xzf`.
+conditionals set the indexed `BASH_REMATCH` array under every name. The
+`bash` name lets installers request the bash subset without implying full
+Bash compatibility.
+
+When invoked as `bash`, and only then, td-sh also:
+
+- accepts leading `--login`, `--noprofile` and `--norc` options;
+- reads `time [-p] [--]` as a reserved word before a pipeline, reporting
+  real, user and system time on the shell's stderr in bash's default
+  format, or POSIX's after either option, and keeping the pipeline's
+  status. Processor time comes from `/proc/self/stat`, so its resolution
+  is 10 ms. `TIMEFORMAT` is not read;
+- has the `builtin` builtin, which skips functions and answers 1 for a
+  name that is not a builtin;
+- sets the indexed `PIPESTATUS` array to the statuses of the last
+  pipeline, or to the one status of a simple command, subshell or `[[ ]]`.
+
+A script without `#!` runs under the name of the shell that started it,
+`bash` or otherwise `sh`. Under any other name the conformance corpus
+holds td-sh to ash's and dash's answers.
+
+td-sh never reads `.bashrc`. Login shells can read the sandbox's
+`~/.profile` unless suppressed. The host's `/etc/profile` is absent from
+the sandbox, preserving its initial `PATH`. The native tools include
+`diff`, `sha256sum`, `sha512sum` and named-member extraction with
+`tar -xzf`.
 
 The jail binds the runtime store's `current` tree read-only at `/usr`,
 with `/lib` and `/lib64` links into it, and takes the runtime's

@@ -13,7 +13,7 @@ use td_std::sync::Arc;
 
 use crate::ast::{
     is_name, AndOr, ArithCmp, Assign, CaseItem, Cmd, CondExpr, CondOp, Conn, IfArm, List, Pipeline,
-    Redir, RedirKind, Seg, Sep, Stage, Syn, SynErr, Word,
+    Redir, RedirKind, Seg, Sep, Stage, Syn, SynErr, TimeFormat, Word,
 };
 use crate::lexer::{tokenize, Op, Placed, Scan, Tok};
 
@@ -35,7 +35,7 @@ pub fn parse_aliased_at(
     aliases: &Aliases,
     line: u32,
 ) -> Syn<List> {
-    drain(Units::at(allowance, src, line), aliases)
+    drain(Units::at(allowance, src, line, false), aliases)
 }
 
 /// The same for a command-substitution BODY. `backtick` is which spelling wrote
@@ -75,8 +75,9 @@ pub fn parse_subst_body(
     aliases: &Aliases,
     line: u32,
     backtick: bool,
+    bash: bool,
 ) -> Syn<List> {
-    let mut units = Units::at(allowance, src, line);
+    let mut units = Units::at(allowance, src, line, bash);
     units.end_at_closer = backtick;
     drain(units, aliases)
 }
@@ -87,9 +88,10 @@ pub fn prompt_unit(
     allowance: &ShellAllowance,
     aliases: &Aliases,
     line: u32,
+    bash: bool,
     source: &mut dyn FnMut() -> More,
 ) -> Syn<List> {
-    let mut units = Units::over(Scan::new_at(allowance, "", line), Some(source));
+    let mut units = Units::over(Scan::new_at(allowance, "", line, bash), Some(source));
     let mut list = List { items: Vec::new() };
     // Read the first editor submission. It may contain several pasted lines.
     let _ = units.peek();
@@ -272,13 +274,13 @@ pub enum More {
 }
 
 impl<'input> Units<'input> {
-    pub fn new(allowance: &ShellAllowance, src: &str) -> Self {
-        Units::at(allowance, src, 1)
+    pub fn new(allowance: &ShellAllowance, src: &str, bash: bool) -> Self {
+        Units::at(allowance, src, 1, bash)
     }
 
     /// A whole-string source whose first line is numbered `line`.
-    pub fn at(allowance: &ShellAllowance, src: &str, line: u32) -> Self {
-        let mut scan = Scan::new_at(allowance, src, line);
+    pub fn at(allowance: &ShellAllowance, src: &str, line: u32, bash: bool) -> Self {
+        let mut scan = Scan::new_at(allowance, src, line, bash);
         scan.seal();
         Units::over(scan, None)
     }
@@ -286,8 +288,12 @@ impl<'input> Units<'input> {
     /// A source read a line at a time, parsed ONCE however many lines a unit
     /// spans: running off the end of the tokens asks `source` for another line
     /// and resumes, rather than re-lexing and re-parsing everything before it.
-    pub fn streaming(allowance: &ShellAllowance, source: &'input mut dyn FnMut() -> More) -> Self {
-        Units::over(Scan::new(allowance, ""), Some(source))
+    pub fn streaming(
+        allowance: &ShellAllowance,
+        bash: bool,
+        source: &'input mut dyn FnMut() -> More,
+    ) -> Self {
+        Units::over(Scan::new(allowance, "", bash), Some(source))
     }
 
     /// Nothing is pulled here. Every token this parse sees arrives through
@@ -539,8 +545,9 @@ impl<'input> Units<'input> {
         // replacement, so the unit loop must stop rather than read on. Both go
         // through `From<String>`, which clears the flag whatever the wrapped
         // message says.
+        let bash = self.scan.bash();
         let allowance = self.scan.allowance();
-        let lexed = tokenize(allowance, value, line).map_err(|e| {
+        let lexed = tokenize(allowance, value, line, bash).map_err(|e| {
             if e.is_out_of_memory() {
                 return e;
             }
@@ -923,19 +930,72 @@ impl<'input> Units<'input> {
         // loop (ash.c:11957). A second reaches a command position, which
         // `parse_command_inner` refuses -- the word after the `!` is a command
         // word, which is why the alias check runs on both sides of it.
+        //
+        // bash's `time` stands here too, on either side of the `!`, and
+        // repeating it changes nothing: the pipeline is timed once.
         self.check_alias(Chk::Command)?;
-        let bang = self.peek_reserved() == Some("!");
-        if bang {
-            self.bump();
+        let mut bang = false;
+        let mut time = None;
+        loop {
+            if !bang && self.peek_reserved() == Some("!") {
+                self.bump();
+                bang = true;
+            } else if self.scan.bash() && self.peek_reserved() == Some("time") {
+                self.bump();
+                time = Some(self.time_options()?).max(time);
+            } else {
+                break;
+            }
             self.check_alias(Chk::Command)?;
         }
-        let mut cmds = vec![self.staged()?];
+        // `time` with nothing after it times nothing, successfully.
+        let first = if time.is_some() && self.at_list_terminator() {
+            self.nothing()
+        } else {
+            self.staged()?
+        };
+        let mut cmds = vec![first];
         while self.peek_op() == Some(Op::Pipe) {
             self.bump();
             self.open_command()?;
             cmds.push(self.staged()?);
         }
-        Ok(Pipeline { bang, cmds })
+        Ok(Pipeline { bang, time, cmds })
+    }
+
+    /// `time`'s own words: `-p` if it is next, then a `--`. What follows is
+    /// the pipeline, a `-p` after the `--` included. Either word asks for the
+    /// POSIX format, as in bash's grammar, and an alias may supply either.
+    fn time_options(&mut self) -> Syn<TimeFormat> {
+        self.check_alias(Chk::Command)?;
+        let mut format = TimeFormat::Bash;
+        if self.peek_reserved() == Some("-p") {
+            self.bump();
+            format = TimeFormat::Posix;
+            self.check_alias(Chk::Command)?;
+        }
+        if self.peek_reserved() == Some("--") {
+            self.bump();
+            format = TimeFormat::Posix;
+        }
+        Ok(format)
+    }
+
+    /// bash's `list_terminator`: the tokens a bare `time` may stand before.
+    fn at_list_terminator(&mut self) -> bool {
+        self.at_eof() || matches!(self.peek(), Some(Tok::Newline | Tok::Op(Op::Semi)))
+    }
+
+    /// A command with no words, assignments or redirections.
+    fn nothing(&mut self) -> Stage {
+        Stage {
+            line: self.line(),
+            cmd: Cmd::Simple {
+                assigns: Vec::new(),
+                words: Vec::new(),
+                redirs: Vec::new(),
+            },
+        }
     }
 
     /// One command with the line it opens on, read BEFORE the command is
@@ -1695,6 +1755,147 @@ mod tests {
         Ok(())
     }
 
+    /// bash's `time` is a reserved word at the head of a pipeline and only in
+    /// a source read as bash's.
+    #[test]
+    fn time_heads_a_pipeline_only_in_bash() -> Syn<()> {
+        let read = |src: &str, bash: bool| -> Syn<Pipeline> {
+            let policy = ShellAllowance::default();
+            let list = drain(Units::at(&policy, src, 1, bash), &Aliases::new())?;
+            let (and_or, _) = list
+                .items
+                .into_iter()
+                .next()
+                .ok_or_else(|| SynErr::from(format!("{src}: parsed to no commands")))?;
+            Ok(and_or.first)
+        };
+        let words = |p: &Pipeline| match p.cmds.first().map(|s| &s.cmd) {
+            Some(Cmd::Simple { words, .. }) => words.len(),
+            _ => usize::MAX,
+        };
+        for (src, format, bang, left) in [
+            ("time a b", Some(TimeFormat::Bash), false, 2),
+            ("time -p a", Some(TimeFormat::Posix), false, 1),
+            ("time -p -- a", Some(TimeFormat::Posix), false, 1),
+            ("time -- -p a", Some(TimeFormat::Posix), false, 2),
+            ("time -p time a", Some(TimeFormat::Posix), false, 1),
+            ("! time a", Some(TimeFormat::Bash), true, 1),
+            ("time ! a", Some(TimeFormat::Bash), true, 1),
+            ("time", Some(TimeFormat::Bash), false, 0),
+            ("time; a", Some(TimeFormat::Bash), false, 0),
+            ("time -p\na", Some(TimeFormat::Posix), false, 0),
+            ("'time' a", None, false, 2),
+            ("a time", None, false, 2),
+            ("time=1 a", None, false, 1),
+        ] {
+            let p = read(src, true)?;
+            assert_eq!((p.time, p.bang, words(&p)), (format, bang, left), "{src}");
+        }
+        for src in ["time | a", "time && a", "time & a", "(time)", "time ! ! a"] {
+            assert!(read(src, true).is_err(), "{src}");
+        }
+        let p = read("time -p a", false)?;
+        assert_eq!((p.time, words(&p)), (None, 3));
+        // The scanner takes the command after it for one: a `case` pattern's
+        // paren, a regular expression's bar, a compound assignment.
+        for src in ["x=$(time -p case a in a) b;; esac)", "time a=(1 2)"] {
+            read(src, true)?;
+            assert!(read(src, false).is_err(), "{src}");
+        }
+        let cond = "time [[ a =~ b|c ]]";
+        assert_eq!(read(cond, true)?.cmds.len(), 1);
+        assert_eq!(read(cond, false)?.cmds.len(), 2);
+        Ok(())
+    }
+
+    /// The scanner takes `time` and its options exactly where the grammar
+    /// does, so what follows is scanned as the grammar will read it.
+    #[test]
+    fn the_scanner_takes_times_words_where_the_grammar_does() -> Syn<()> {
+        let policy = ShellAllowance::default();
+        let read = |src: &str| drain(Units::at(&policy, src, 1, true), &Aliases::new());
+        // Stages of the last pipeline: a `[[` at a command's start holds the
+        // regular expression's bar, and as an argument leaves it a pipe.
+        for (src, stages) in [
+            ("time [[ a =~ b|c ]]", 1),
+            ("time -p [[ a =~ b|c ]]", 1),
+            ("time -- [[ a =~ b|c ]]", 1),
+            ("time -p -- [[ a =~ b|c ]]", 1),
+            ("time -p time -- ! time [[ a =~ b|c ]]", 1),
+            ("a || time [[ a =~ b|c ]]", 1),
+            ("if [[ a ]] then time [[ a =~ b|c ]]; fi", 1),
+            // No `time` is open after a separator.
+            ("time; -p [[ a =~ b|c ]]", 2),
+            ("time -p; -- [[ a =~ b|c ]]", 2),
+            ("time\n-p [[ a =~ b|c ]]", 2),
+            ("time >-p [[ a =~ b|c ]]", 2),
+            // One `-p`, then one `--`.
+            ("time -p -p [[ a =~ b|c ]]", 2),
+            ("time -- -p [[ a =~ b|c ]]", 2),
+            ("time -- -- [[ a =~ b|c ]]", 2),
+            ("time ! -p [[ a =~ b|c ]]", 2),
+            // Within a pipeline `time` is a command.
+            ("a | time [[ a =~ b|c ]]", 3),
+            ("a |\ntime [[ a =~ b|c ]]", 3),
+            ("a | time -p [[ a =~ b|c ]]", 3),
+        ] {
+            let list = read(src)?;
+            let last = list.items.last().map(|(and_or, _)| {
+                let pipe = and_or.rest.last().map_or(&and_or.first, |(_, pipe)| pipe);
+                pipe.cmds.len()
+            });
+            assert_eq!(last, Some(stages), "{src}");
+        }
+        // The walk to a substitution's `)` follows the same words.
+        for (head, opens) in [
+            ("time", true),
+            ("time -p --", true),
+            ("time -- !", true),
+            ("a | { time", true),
+            ("time; -p", false),
+            ("time\n-p", false),
+            ("time -p -p", false),
+            ("time -- -p", false),
+            ("a | time", false),
+            ("a |\ntime", false),
+        ] {
+            let tail = if head.contains('{') { "; }" } else { "" };
+            let src = format!("x=$({head} case a in a) b;; esac{tail})");
+            assert_eq!(read(&src).is_ok(), opens, "{src}");
+        }
+        Ok(())
+    }
+
+    /// An alias may supply `time`'s options, as bash's reader expands one
+    /// after each of its words.
+    #[test]
+    fn an_alias_supplies_times_options() -> Syn<()> {
+        let aliases: Aliases = [("t", "time "), ("p", "-p"), ("d", "--"), ("e", "echo")]
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        let policy = ShellAllowance::default();
+        for (src, format, first) in [
+            ("t p a b", TimeFormat::Posix, "a"),
+            ("time p a b", TimeFormat::Posix, "a"),
+            ("time d a b", TimeFormat::Posix, "a"),
+            ("time -p d a b", TimeFormat::Posix, "a"),
+            ("t p d a b", TimeFormat::Posix, "a"),
+            ("t e b", TimeFormat::Bash, "echo"),
+            ("time -- p b", TimeFormat::Posix, "-p"),
+        ] {
+            let list = drain(Units::at(&policy, src, 1, true), &aliases)?;
+            let pipe = list.items.first().map(|(and_or, _)| &and_or.first);
+            assert_eq!(pipe.and_then(|p| p.time), Some(format), "{src}");
+            let word = match pipe.and_then(|p| p.cmds.first()).map(|s| &s.cmd) {
+                Some(Cmd::Simple { words, .. }) => words.first().and_then(Word::plain),
+                _ => None,
+            };
+            assert_eq!(word, Some(first), "{src}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn prompt_continuations_spend_one_parse_and_leave_the_next_command_unread() {
         let aliases = Aliases::new();
@@ -1703,7 +1904,7 @@ mod tests {
         for attempts in 0..64 {
             let policy = || ShellAllowance(Some(Arc::new(crate::allocation::Alloc::new(attempts))));
             let mut reads = 0;
-            let parsed = prompt_unit(&policy(), &aliases, 11, &mut || {
+            let parsed = prompt_unit(&policy(), &aliases, 11, false, &mut || {
                 let text = *lines.get(reads).expect("read beyond this prompt unit");
                 reads += 1;
                 More::Line(text.into())
@@ -1728,7 +1929,7 @@ mod tests {
         let aliases = Aliases::new();
         let parse = |policy: &ShellAllowance, text: &str| {
             let mut first = Some(text);
-            prompt_unit(policy, &aliases, 1, &mut || {
+            prompt_unit(policy, &aliases, 1, false, &mut || {
                 More::Line(first.take().expect("read another prompt").into())
             })
         };
@@ -1751,7 +1952,7 @@ mod tests {
             let aliases = Aliases::from([("nop".into(), replacement.into())]);
             for (line, count) in [("nop\n", 0), ("echo hi; nop\n", 1), ("echo hi & nop\n", 1)] {
                 let mut first = Some(line);
-                let list = prompt_unit(&ShellAllowance::default(), &aliases, 1, &mut || {
+                let list = prompt_unit(&ShellAllowance::default(), &aliases, 1, false, &mut || {
                     More::Line(first.take().expect("read past an empty alias").into())
                 })
                 .unwrap();
@@ -1764,9 +1965,13 @@ mod tests {
     fn an_empty_prompt_returns_without_reading_a_second_line() {
         for line in ["\n", "# comment\n"] {
             let mut first = Some(line);
-            let list = prompt_unit(&ShellAllowance::default(), &Aliases::new(), 4, &mut || {
-                More::Line(first.take().expect("read past a blank prompt").into())
-            })
+            let list = prompt_unit(
+                &ShellAllowance::default(),
+                &Aliases::new(),
+                4,
+                false,
+                &mut || More::Line(first.take().expect("read past a blank prompt").into()),
+            )
             .unwrap();
             assert!(list.items.is_empty());
         }
@@ -2010,7 +2215,7 @@ mod tests {
     fn first_prompt(src: &str, aliases: &Aliases) -> (Syn<List>, bool) {
         let mut first = Some(src);
         let mut requested_more = false;
-        let parsed = prompt_unit(&ShellAllowance::default(), aliases, 1, &mut || {
+        let parsed = prompt_unit(&ShellAllowance::default(), aliases, 1, false, &mut || {
             if let Some(line) = first.take() {
                 More::Line(line.into())
             } else {

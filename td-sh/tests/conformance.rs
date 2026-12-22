@@ -5348,3 +5348,39 @@ fn resource_limit_changes_require_an_unshared_shell_process() -> std::io::Result
     );
     Ok(())
 }
+
+/// `time`, `builtin` and `PIPESTATUS` come with the name `bash` and with no
+/// other, and a script without `#!` keeps the name of the shell that ran it.
+#[test]
+fn the_bash_name_brings_its_own_words() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = td_fs::TempDir::new("td-sh-bash-words")?;
+    write_executable(
+        &dir.path().join("script"),
+        "false | true\necho \"${PIPESTATUS[@]}\"\n",
+    )?;
+    let run = |name: &str, src: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+            .arg0(name)
+            .current_dir(dir.path())
+            .env("PATH", dir.path())
+            .args(["-c", src])
+            .output()
+    };
+    let words = "time -p builtin echo a; false | true; echo \"${PIPESTATUS[@]}\"; ./script";
+    for name in ["bash", "-bash", "/bin/bash"] {
+        let out = run(name, words)?;
+        assert_eq!(out.stdout, b"a\n1 0\n1 0\n", "{name}: {out:?}");
+        assert!(out.stderr.starts_with(b"real "), "{name}: {out:?}");
+    }
+    for name in ["sh", "/bin/ash", "td-sh"] {
+        let out = run(name, words)?;
+        assert_eq!(out.stdout, b"\n\n", "{name}: {out:?}");
+        assert_eq!(
+            out.stderr,
+            format!("{name}: time: not found\n").as_bytes(),
+            "{name}"
+        );
+        assert_eq!(run(name, "builtin echo")?.status.code(), Some(127));
+    }
+    Ok(())
+}

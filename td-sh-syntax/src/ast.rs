@@ -641,9 +641,19 @@ pub struct Stage {
     pub cmd: Cmd,
 }
 
+/// How bash's `time` reports: its own three lines, or `-p`'s POSIX ones.
+/// Ordered so that among repeated `time`s one `-p` decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TimeFormat {
+    Bash,
+    Posix,
+}
+
 #[derive(Clone, Debug)]
 pub struct Pipeline {
     pub bang: bool,
+    /// Only a source read as bash's sets this.
+    pub time: Option<TimeFormat>,
     pub cmds: Vec<Stage>,
 }
 
@@ -1038,6 +1048,9 @@ pub mod builtin {
         Trap,
         Local,
         Type,
+        /// bash's `builtin`. Not in `names!`: only a shell invoked as
+        /// `bash` has it, so the executor resolves it.
+        Direct,
     }
 
     // Generate both consumers from the same spellings. The original

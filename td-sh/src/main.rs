@@ -133,6 +133,7 @@ struct Startup {
     next: usize,
     login: bool,
     no_profile: bool,
+    bash: bool,
 }
 
 fn startup(args: &[String]) -> Startup {
@@ -143,8 +144,9 @@ fn startup(args: &[String]) -> Startup {
         next: 1,
         login: login_name.is_some(),
         no_profile: false,
+        bash: login_name.unwrap_or(name).rsplit('/').next() == Some("bash"),
     };
-    if login_name.unwrap_or(name).rsplit('/').next() == Some("bash") {
+    if options.bash {
         // Bash takes long options before short ones. td-sh never sources .bashrc.
         while let Some(arg) = args.get(options.next) {
             match arg.as_str() {
@@ -170,6 +172,7 @@ mod startup_tests {
         let options = parse(&["/bin/bash", "--norc", "--noprofile", "-lc", "--login"]);
         assert_eq!(options.next, 3);
         assert!(options.no_profile && !options.login);
+        assert!(options.bash);
         for args in [
             &["bash", "--login", "--noprofile"],
             &["-bash", "--noprofile", "--norc"],
@@ -177,12 +180,14 @@ mod startup_tests {
             let options = parse(args);
             assert_eq!(options.next, 3);
             assert!(options.login && options.no_profile);
+            assert!(options.bash);
         }
         for name in ["sh", "/bin/ash", "-sh", "td-sh", "mybash"] {
             let options = parse(&[name, "--norc", "--noprofile", "--login"]);
             assert_eq!(options.next, 1);
             assert_eq!(options.login, name == "-sh");
             assert!(!options.no_profile);
+            assert!(!options.bash);
         }
         assert_eq!(parse(&["bash", "--", "--norc"]).next, 1);
         assert_eq!(parse(&["bash", "--unknown"]).next, 1);
@@ -213,7 +218,9 @@ fn run(
         next: mut i,
         mut login,
         no_profile,
+        bash,
     } = startup(args);
+    sh.bash = bash;
 
     // Leading options, parsed as dash's `options(cmdline=1)` does.
     while let Some(arg) = args.get(i) {
@@ -537,7 +544,7 @@ fn stdin_script(sh: &mut Shell) -> i32 {
     // lines is lexed and parsed once rather than from the top per line, and the
     // shell consumes no more of a shared stdin than the commands it has run.
     let mut input = next_stdin_line;
-    let mut units = parser::Units::streaming(&sh.allowance, &mut input);
+    let mut units = parser::Units::streaming(&sh.allowance, sh.bash, &mut input);
     loop {
         let unit = units.next_unit(&sh.aliases);
         // A script whose input FAILED did not end, it broke. Checked before the
@@ -697,7 +704,7 @@ fn read_complete(editor: &mut line::Editor, sh: &mut Shell, line: u32) -> (ReadR
             }
         }
     };
-    let unit = parser::prompt_unit(&sh.allowance, &sh.aliases, line, &mut input);
+    let unit = parser::prompt_unit(&sh.allowance, &sh.aliases, line, sh.bash, &mut input);
     let outcome = if refused {
         ReadResult::Unit(Err(crate::ast::SynErr::out_of_memory()))
     } else if interrupted {
@@ -816,7 +823,7 @@ mod confinement {
         let read = src.split_once(concat!("fn ", "read_complete(")).unwrap().1;
         assert!(squeeze(read).contains(concat!(
             "parser::",
-            "prompt_unit(&sh.allowance,&sh.aliases,line,&mutinput)"
+            "prompt_unit(&sh.allowance,&sh.aliases,line,sh.bash,&mutinput)"
         )));
     }
 

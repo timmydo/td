@@ -6,6 +6,7 @@
 //! table (`process::write_fd`), never straight to `println!`, so a builtin obeys
 //! the redirections in force.
 
+use crate::ast::TimeFormat;
 use crate::exec::{Local, Shell, Sig, R};
 use crate::process::{self, write_fd};
 use crate::{ast, exec};
@@ -25,7 +26,8 @@ pub fn run(sh: &mut Shell, bi: Builtin, argv: &[String]) -> R<()> {
         // no name behind. What it runs names itself, or -- for an external --
         // nothing does, and `command nosuchcmd` reports as the bare command
         // would. Those two arms set it themselves, inside `command`.
-        Builtin::Command => sh.commandname.clone(),
+        // bash's `builtin` is the same kind of wrapper.
+        Builtin::Command | Builtin::Direct => sh.commandname.clone(),
         _ => argv.first().cloned(),
     };
     let saved = std::mem::replace(&mut sh.commandname, name);
@@ -61,6 +63,7 @@ fn run_named(sh: &mut Shell, bi: Builtin, argv: &[String]) -> R<()> {
         Builtin::Dot => dot(sh, argv),
         Builtin::Times => times(sh),
         Builtin::Command => command(sh, argv),
+        Builtin::Direct => builtin(sh, argv),
         Builtin::Type => type_of(sh, argv),
         Builtin::Wait => wait(sh, argv),
         Builtin::Jobs => jobs(sh, argv),
@@ -713,8 +716,8 @@ fn unset_element(sh: &mut Shell, name: &str, sub: &str) -> R<bool> {
             false => sh.unset_var(name),
         }
     } else {
-        let word =
-            crate::lexer::subscript_word(&sh.allowance, sub).map_err(|e| sh.syntax_error(e))?;
+        let word = crate::lexer::subscript_word(&sh.allowance, sub, sh.bash)
+            .map_err(|e| sh.syntax_error(e))?;
         let text = crate::expand::expand_single(sh, &word)?;
         let at = crate::arith::eval(sh, &text)?;
         let Some(at) = sh.resolve_index(name, at) else {
@@ -912,6 +915,9 @@ fn local(sh: &mut Shell, argv: &[String]) -> R<()> {
             // can name again. td-sh rejects both rather than store that.)
             return special_usage_error(sh, &format!("{name}: bad variable name"));
         }
+        // bash's local starts from the prefix's binding, export mark included.
+        let prefix = exec::claim_prefix(sh, name);
+        let inherits = prefix.is_some();
         // First declaration of this name in this frame, which is the only one that
         // does anything: ash walks the frame and skips a name already in it. A
         // frame a terminating unwind DEFERRED counts as well -- an EXIT trap runs
@@ -922,20 +928,20 @@ fn local(sh: &mut Shell, argv: &[String]) -> R<()> {
         let deferred = sh.pending_unwind.get(sh.pending_floor..).unwrap_or(&[]);
         let fresh = !sh.locals.iter().any(declared) && !deferred.iter().any(declared);
         if fresh {
-            sh.locals
-                .push(Local::Var(name.to_string(), sh.vars.get(name).cloned()));
+            let saved = prefix.unwrap_or_else(|| sh.vars.get(name).cloned());
+            sh.locals.push(Local::Var(name.to_string(), saved));
             // After the save, so the restore puts back the flag as it was.
             sh.mark_local(name);
         }
         // Readonly is answered here for BOTH forms rather than left to `set_var`,
         // so each names the builtin as both references do; `set_var`'s own message
         // is shared with plain assignment, which must NOT grow a `local:` prefix.
+        let readonly = sh.vars.get(name).is_some_and(|live| live.readonly);
         let rejected = match value {
             // `local x=v` keeps the attributes of the name it shadows, since
             // set_var writes through the existing entry -- but not an array's
             // other elements: a fresh `local x=v` is the string v, as in bash.
             Some(v) => {
-                let readonly = sh.vars.get(name).is_some_and(|old| old.readonly);
                 if !readonly {
                     if fresh {
                         sh.drop_array(name);
@@ -948,6 +954,7 @@ fn local(sh: &mut Shell, argv: &[String]) -> R<()> {
             // words ("local VAR unsets VAR") and dash, alone, leaves the outer value
             // showing through instead. The repeat declaration is what ash skips, so
             // `local x=1; local x` is still 1.
+            None if fresh && inherits => readonly,
             None if fresh => !sh.unset_value(name),
             None => false,
         };
@@ -2646,12 +2653,99 @@ fn times_out(sh: &mut Shell, ticks: Option<[u64; 4]>) -> R<()> {
 }
 
 fn times(sh: &mut Shell) -> R<()> {
+    let ticks = process_ticks();
+    times_out(sh, ticks)
+}
+
+/// This process's four clock fields, read now.
+fn process_ticks() -> Option<[u64; 4]> {
     // Bytes, not `read_to_string`: field 2 is the executable's own name copied
     // verbatim, so a binary renamed with a stray 0xFF makes the whole file
     // invalid UTF-8 -- and the numbers this wants are pure ASCII either way.
     let stat = std::fs::read("/proc/self/stat").ok();
     let stat = stat.as_deref().map(String::from_utf8_lossy);
-    times_out(sh, stat.as_deref().and_then(cpu_ticks))
+    stat.as_deref().and_then(cpu_ticks)
+}
+
+/// What `time` measures between: a pipeline's wall clock, and the processor
+/// time of this process and the children it has reaped, which is bash's pair of
+/// `getrusage` calls at the resolution `/proc` has.
+pub struct Stopwatch {
+    began: std::time::Instant,
+    ticks: Option<[u64; 4]>,
+}
+
+impl Stopwatch {
+    pub fn start() -> Stopwatch {
+        Stopwatch {
+            began: std::time::Instant::now(),
+            ticks: process_ticks(),
+        }
+    }
+
+    /// Write the report to the shell's stderr, leaving `$?` alone. Without
+    /// `/proc` the processor lines are missing rather than zero, as `times`
+    /// has it.
+    pub fn report(&self, sh: &mut Shell, format: TimeFormat) -> R<()> {
+        let real = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let cpu = self.ticks.zip(process_ticks()).map(|(from, to)| {
+            let [ut, st, cut, cst] = from;
+            let [ut2, st2, cut2, cst2] = to;
+            let millis =
+                |from: u64, to: u64| to.saturating_sub(from).saturating_mul(1000) / USER_HZ;
+            [
+                millis(ut.saturating_add(cut), ut2.saturating_add(cut2)),
+                millis(st.saturating_add(cst), st2.saturating_add(cst2)),
+            ]
+        });
+        if cpu.is_none() {
+            err_line(sh, "time: cannot read /proc/self/stat");
+        }
+        let mut storage = [0u8; 160];
+        let text = time_text(&mut storage, real, cpu, format).unwrap_or_default();
+        match exec::note_epipe(sh, write_fd(sh, 2, text.as_bytes())) {
+            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => Err(Sig::Allocation),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `time`'s report, from milliseconds. bash's default is a blank line and then
+/// minutes and seconds to three places; POSIX's is seconds to two. Digits past
+/// the last place are dropped, not rounded.
+fn time_text(
+    storage: &mut [u8],
+    real: u64,
+    cpu: Option<[u64; 2]>,
+    format: TimeFormat,
+) -> Option<&str> {
+    struct Span(u64, TimeFormat);
+    impl std::fmt::Display for Span {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let Span(ms, format) = *self;
+            let (secs, frac) = (ms / 1000, ms % 1000);
+            match format {
+                TimeFormat::Bash => write!(f, "{}m{}.{frac:03}s", secs / 60, secs % 60),
+                TimeFormat::Posix => write!(f, "{secs}.{:02}", frac / 10),
+            }
+        }
+    }
+    let (lead, tab) = match format {
+        TimeFormat::Bash => ("\n", '\t'),
+        TimeFormat::Posix => ("", ' '),
+    };
+    let real = Span(real, format);
+    match cpu {
+        Some([user, sys]) => {
+            let (user, sys) = (Span(user, format), Span(sys, format));
+            crate::allocation::format_into(
+                storage,
+                format_args!("{lead}real{tab}{real}\nuser{tab}{user}\nsys{tab}{sys}\n"),
+            )
+        }
+        None => crate::allocation::format_into(storage, format_args!("{lead}real{tab}{real}\n")),
+    }
+    .ok()
 }
 
 fn dot(sh: &mut Shell, argv: &[String]) -> R<()> {
@@ -2788,7 +2882,9 @@ fn describe_one(sh: &Shell, name: &str, verbose: bool, path: Option<&str>) -> (S
     if verbose {
         text.push_str(name);
     }
-    if crate::parser::is_reserved(name) {
+    // An alias comes before bash's `time`, which the grammar expands if it can.
+    let time = sh.bash && name == "time" && !sh.aliases.contains_key(name);
+    if time || crate::parser::is_reserved(name) {
         text.push_str(if verbose { " is a shell keyword" } else { name });
     } else if let Some(value) = sh.aliases.get(name) {
         if !verbose {
@@ -2800,7 +2896,7 @@ fn describe_one(sh: &Shell, name: &str, verbose: bool, path: Option<&str>) -> (S
         text.push_str(value);
     } else if sh.funcs.get(name).is_some() {
         text.push_str(if verbose { " is a function" } else { name });
-    } else if lookup(name).is_some() {
+    } else if resolve(sh, name).is_some() {
         if verbose {
             text.push_str(if is_ash_special_word(name) {
                 " is a special shell builtin"
@@ -2863,6 +2959,72 @@ fn type_of(sh: &mut Shell, argv: &[String]) -> R<()> {
     describe(sh, argv.get(i..).unwrap_or(&[]), verbose, None)
 }
 
+/// The builtin a command word names in THIS shell: `lookup`'s, and `builtin`
+/// itself where the shell was invoked as `bash`.
+pub fn resolve(sh: &Shell, name: &str) -> Option<Builtin> {
+    if sh.bash && name == "builtin" {
+        return Some(Builtin::Direct);
+    }
+    lookup(name)
+}
+
+/// An error of `command`'s or `builtin`'s own, which `run` leaves unnamed for the
+/// sake of what they run.
+fn wrapper_error(sh: &mut Shell, wrapper: &str, what: &str) {
+    let outer = sh.commandname.replace(wrapper.to_string());
+    err_line(sh, what);
+    sh.commandname = outer;
+}
+
+/// bash's `builtin [--] name args`: run the builtin `name`, whatever function
+/// has taken the name, and refuse one that is not a builtin with status 1.
+///
+/// Unlike `command` it adds no `local` frame: `builtin local x` in a function
+/// declares into that function, and outside one is the error `local` is there.
+/// Nor is it transparent to a declaration builtin's operands, which bash
+/// splits: `builtin export x=$y` is two operands where `$y` holds a blank.
+/// Its redirections are its own, so a bare `builtin exec` has them undone, as
+/// in bash.
+fn builtin(sh: &mut Shell, argv: &[String]) -> R<()> {
+    let mut rest = argv.get(1..).unwrap_or_default();
+    match rest.first().map(String::as_str) {
+        Some("--") => rest = rest.get(1..).unwrap_or_default(),
+        Some(w) => {
+            if let Some(bad) = w.strip_prefix('-').and_then(|o| o.chars().next()) {
+                let why = crate::allocation::format_in(
+                    &sh.allowance,
+                    format_args!("illegal option -{bad}"),
+                )
+                .map_err(|_| Sig::Allocation)?;
+                wrapper_error(sh, "builtin", &why);
+                return status(sh, 2);
+            }
+        }
+        None => {}
+    }
+    let Some(name) = rest.first() else {
+        return ok(sh);
+    };
+    let Some(bi) = resolve(sh, name) else {
+        let why = crate::allocation::format_in(
+            &sh.allowance,
+            format_args!("{name}: not a shell builtin"),
+        )
+        .map_err(|_| Sig::Allocation)?;
+        wrapper_error(sh, "builtin", &why);
+        return status(sh, 1);
+    };
+    // `builtin builtin …` nests one call per word, below the guard every
+    // command passes, so it is charged to the same bound here.
+    if sh.run_depth >= exec::MAX_RUN_DEPTH {
+        return Err(sh.fatal("maximum recursion depth exceeded", 2));
+    }
+    sh.run_depth += 1;
+    let result = run(sh, bi, rest);
+    sh.run_depth -= 1;
+    result
+}
+
 /// `command name args`: run `name` as an external/builtin, bypassing functions.
 /// The `-v`/`-V` query forms are supported enough for scripts that probe.
 fn command(sh: &mut Shell, argv: &[String]) -> R<()> {
@@ -2911,9 +3073,7 @@ fn command(sh: &mut Shell, argv: &[String]) -> R<()> {
             if let Some(c) = bad {
                 // One of the two arms that DOES reach `commandcmd`, so this is
                 // where the wrapper names itself.
-                let outer = sh.commandname.replace("command".to_string());
-                err_line(sh, &format!("illegal option -{c}"));
-                sh.commandname = outer;
+                wrapper_error(sh, "command", &format!("illegal option -{c}"));
                 return status(sh, 2);
             }
         }
@@ -2939,7 +3099,7 @@ fn command(sh: &mut Shell, argv: &[String]) -> R<()> {
     // together at one level, or `command -pv` describes what `command -p` will not
     // run.
     let path = exec_path.then_some(crate::process::DEFAULT_UTILITY_PATH);
-    if let Some(bi) = lookup(name) {
+    if let Some(bi) = resolve(sh, name) {
         // POSIX: `command` strips a builtin's special properties, which in dash
         // means the builtin runs inside a scratch local frame -- which is why
         // `command local s=1` leaves `s` as it was while a bare `local s=1` does
@@ -3320,7 +3480,7 @@ impl TestParser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::process::{run_capturing, run_capturing_bytes};
+    use crate::process::{run_capturing, run_capturing_bash, run_capturing_bytes};
 
     /// `/proc/<pid>/stat`'s clock fields, which `times` reads. The offsets are
     /// pinned against a real line because getting them wrong is not a crash: it
@@ -3470,6 +3630,290 @@ mod tests {
         // hardcoded success -- `times >&-` is 1 in ash and was 0 here.
         let (st, out, _) = run_capturing("times >&-; echo st=$?");
         assert_eq!((st, out.as_str()), (0, "st=1\n"));
+    }
+
+    /// `time`'s two formats, whose digits are cut rather than rounded, and the
+    /// wall clock alone where the processor's fields could not be read.
+    #[test]
+    fn time_reports_in_bashs_format_and_in_posixs() {
+        use crate::ast::TimeFormat::{Bash, Posix};
+        let text = |real, cpu, format| {
+            let mut storage = [0u8; 160];
+            super::time_text(&mut storage, real, cpu, format).map(str::to_string)
+        };
+        assert_eq!(
+            text(62_019, Some([1_230, 7]), Bash).as_deref(),
+            Some("\nreal\t1m2.019s\nuser\t0m1.230s\nsys\t0m0.007s\n")
+        );
+        assert_eq!(
+            text(62_019, Some([1_239, 7]), Posix).as_deref(),
+            Some("real 62.01\nuser 1.23\nsys 0.00\n")
+        );
+        assert_eq!(text(5, None, Bash).as_deref(), Some("\nreal\t0m0.005s\n"));
+        // The longest report there can be still fits.
+        assert!(text(u64::MAX, Some([u64::MAX; 2]), Bash).is_some());
+    }
+
+    /// `time` keeps the pipeline's status and writes to the SHELL's stderr,
+    /// however the pipeline ends.
+    #[test]
+    fn time_keeps_the_status_and_reports_to_the_shells_stderr() {
+        let bash = "\nreal\t0m0.000s\nuser\t0m0.000s\nsys\t0m0.000s\n";
+        let posix = "real 0.00\nuser 0.00\nsys 0.00\n";
+        let zeroed = |s: &str| -> String {
+            s.chars()
+                .map(|c| if c.is_ascii_digit() { '0' } else { c })
+                .collect()
+        };
+        for (src, status, out, err) in [
+            ("time echo a", 0, "a\n", bash),
+            ("time -p echo a", 0, "a\n", posix),
+            ("time { echo a; false; }", 1, "a\n", bash),
+            ("time true | (exit 3)", 3, "", bash),
+            ("time ! true", 1, "", bash),
+            ("false; time", 0, "", bash),
+            ("time false 2>/dev/null", 1, "", bash),
+            ("{ time false; } 2>/dev/null", 1, "", ""),
+            ("time exit 3", 3, "", bash),
+            ("set -e; time -p false; echo no", 1, "", posix),
+            ("x=$(time -p echo a); echo \"<$x>\"", 0, "<a>\n", posix),
+            ("f() { time -p return 4; }; f", 4, "", posix),
+            ("{ time -p :; } >/dev/null & wait", 0, "", posix),
+            ("time -p { :; } >/dev/null & wait", 0, "", posix),
+        ] {
+            let (st, o, e) = run_capturing_bash(src);
+            assert_eq!((st, o.as_str()), (status, out), "{src}");
+            assert_eq!(zeroed(&e), err, "{src}");
+        }
+        // Work inside the pipeline shows in `real`.
+        let (_, _, err) =
+            run_capturing_bash("i=0; time -p while [ $i -lt 20000 ]; do i=$((i+1)); done");
+        assert!(!err.starts_with("real 0.00\n"), "{err:?}");
+    }
+
+    /// `builtin` passes over a function, runs what it names in place, and
+    /// refuses anything that is not a builtin.
+    #[test]
+    fn builtin_runs_a_builtin_past_functions() {
+        for (src, status, out) in [
+            ("echo() { :; }; builtin echo a; echo b", 0, "a\n"),
+            ("builtin; echo $?; builtin --; echo $?", 0, "0\n0\n"),
+            ("builtin -- false", 1, ""),
+            ("builtin builtin command echo a", 0, "a\n"),
+            ("f() { builtin return 3; echo no; }; f", 3, ""),
+            ("for i in 1 2; do echo $i; builtin break; done", 0, "1\n"),
+            (
+                "v=x; f() { builtin local v=1; echo $v; }; f; echo $v",
+                0,
+                "1\nx\n",
+            ),
+            ("command builtin exit 5; echo no", 5, ""),
+            // Neither a prefix nor a declaration's operand gets what the
+            // builtin's own name would give it.
+            ("z=1 builtin :; echo \"[$z]\"", 0, "[]\n"),
+            ("y='a b'; builtin export z=$y; echo $z", 0, "a\n"),
+        ] {
+            let (st, o, e) = run_capturing_bash(src);
+            assert_eq!((st, o.as_str(), e.as_str()), (status, out, ""), "{src}");
+        }
+        for (src, status, err) in [
+            (
+                "builtin ls",
+                1,
+                "td-sh: builtin: line 1: ls: not a shell builtin\n",
+            ),
+            (
+                "builtin -x",
+                2,
+                "td-sh: builtin: line 1: illegal option -x\n",
+            ),
+            (
+                "builtin local v=1",
+                2,
+                "td-sh: local: line 1: not in a function\n",
+            ),
+        ] {
+            let (st, o, e) = run_capturing_bash(src);
+            assert_eq!((st, o.as_str(), e.as_str()), (status, "", err), "{src}");
+        }
+        // Each word nests a call, so a long run of them is bounded.
+        let deep = "builtin ".repeat(5000);
+        let (st, _, e) = run_capturing_bash(&format!("{deep} :"));
+        assert_eq!(st, 2);
+        assert!(e.contains("maximum recursion depth exceeded"), "{e:?}");
+    }
+
+    /// The three bash words are absent from a shell under any other name.
+    #[test]
+    fn bash_words_are_not_ashs() {
+        let src = "type time builtin; false | true; echo \"[${PIPESTATUS[@]}]\"";
+        assert_eq!(
+            run_capturing_bash(src).1,
+            "time is a shell keyword\nbuiltin is a shell builtin\n[1 0]\n"
+        );
+        let (_, out, _) = run_capturing(&format!("PATH=; {src}"));
+        assert_eq!(out, "time: not found\nbuiltin: not found\n[]\n");
+        for src in ["PATH=; time true", "PATH=; builtin true"] {
+            assert_eq!(run_capturing(src).0, 127, "{src}");
+        }
+    }
+
+    /// An alias stands before bash's `time`, which the grammar expands first.
+    #[test]
+    fn an_alias_of_time_is_what_is_described() {
+        let src = "alias time='echo hi'\ntype time\ncommand -v time\ntime x\n\
+                   unalias time\ntype time";
+        assert_eq!(
+            run_capturing_bash(src).1,
+            "time is an alias for echo hi\nalias time='echo hi'\nhi x\n\
+             time is a shell keyword\n"
+        );
+    }
+
+    /// bash leaves `exec`'s redirections in force for `exec` itself and not
+    /// for one reached through `builtin`.
+    #[test]
+    fn builtin_exec_takes_its_redirections_back() {
+        for src in [
+            "builtin exec >/dev/null; echo a",
+            "builtin -- exec >/dev/null; echo a",
+            "builtin builtin exec >/dev/null; echo a",
+        ] {
+            assert_eq!(run_capturing_bash(src).1, "a\n", "{src}");
+        }
+        assert_eq!(run_capturing_bash("exec >/dev/null; echo a").1, "");
+    }
+
+    /// A prefix assignment on `builtin` is `local`'s starting point and not
+    /// the binding a function's return puts back.
+    #[test]
+    fn local_under_builtins_prefix_assignment_belongs_to_the_function() {
+        let dir = td_fs::TempDir::new("td-sh-builtin-prefix").expect("a directory");
+        let file = dir.path().join("declare");
+        std::fs::write(&file, "local x=inner").expect("a file");
+        let sourced = format!("x=temp builtin . {}", file.display());
+        for (body, within) in [
+            ("x=temp builtin local x=inner", "inner"),
+            ("x=temp builtin builtin local x=inner", "inner"),
+            ("x=temp builtin eval 'local x=inner'", "inner"),
+            ("x=1 builtin eval 'x=2 builtin local x=inner'", "inner"),
+            ("x=1 builtin eval 'y=2 builtin local x=inner'", "inner"),
+            (sourced.as_str(), "inner"),
+            ("x=temp builtin local x", "temp"),
+            ("local x=0; x=temp builtin local x=inner", "inner"),
+            ("local x=0; x=temp builtin eval :", "0"),
+            // Another name's prefix, and another frame's `local`.
+            ("y=temp builtin local x=inner", "inner"),
+            ("x=temp builtin eval 'g; echo $x'", "temp\nouter"),
+            ("x=temp builtin command local x=inner", "outer"),
+        ] {
+            for (before, after) in [("x=outer", "outer"), ("", "unset")] {
+                let src = format!(
+                    "{before}; g() {{ local x=g; }}; f() {{ {body}; echo ${{x-unset}}; }}; f\n\
+                     echo ${{x-unset}} ${{y-unset}}; echo --; export -p"
+                );
+                let src = src.trim_start_matches(';');
+                let within = within.replace("outer", after);
+                let (_, out, err) = run_capturing_bash(src);
+                let (out, exports) = out.split_once("--\n").unwrap_or((out.as_str(), " x"));
+                assert_eq!(out, format!("{within}\n{after} unset\n"), "{src}: {err}");
+                assert!(!exports.contains(" x"), "{src}: {exports}");
+            }
+        }
+        // bash's local inherits the prefix's export, and an EXIT trap sees the
+        // frame the shell died in.
+        let (_, out, _) = run_capturing_bash("f() { x=t builtin local x=i; export -p; }; f");
+        assert!(out.contains("export x='i'"), "{out}");
+        let (_, out, _) = run_capturing_bash(
+            "x=outer; trap 'echo $x' EXIT; f() { x=t builtin eval 'local x=i; exit'; }; f",
+        );
+        assert_eq!(out, "i\n");
+    }
+
+    /// The prefix's binding is the one the function's commands see and change,
+    /// so `local` declares that one as it stands.
+    #[test]
+    fn local_under_a_prefix_declares_the_binding_as_it_stands() {
+        for (body, within) in [
+            ("x=temp builtin eval 'unset x; local x'", "unset"),
+            ("x=temp builtin eval 'unset x; local x=inner'", "inner"),
+            ("x=temp builtin eval 'x=(a b); local x'", "a b"),
+            ("x=temp builtin eval 'x=(a b); local -a x'", "a b"),
+            ("x=temp builtin eval 'x=(a b); local x=inner'", "inner"),
+            ("x=temp builtin eval 'local x=(a b)'", "a b"),
+            (
+                "x=1 builtin eval 'x=2 builtin eval \"unset x; local x\"'",
+                "unset",
+            ),
+            ("local x=0; x=temp builtin eval 'unset x; local x'", "unset"),
+            ("local x=0; x=temp builtin eval 'x=(a b); local x'", "a b"),
+            (
+                "local x=0; x=temp builtin eval 'readonly x; local x'",
+                "temp",
+            ),
+        ] {
+            // `set -a` turned off inside: the return must not find a name the
+            // declaration left behind.
+            for (before, after) in [
+                ("x=outer", "outer"),
+                ("x=(o p)", "o p"),
+                ("unset x", "unset"),
+                ("unset x; set -a", "unset"),
+            ] {
+                let src = format!(
+                    "{before}; f() {{ {body}; set +a; echo ${{x[@]-unset}}; }}; f\n\
+                     echo ${{x[@]-unset}}; echo --; export -p; readonly -p"
+                );
+                let (_, out, err) = run_capturing_bash(&src);
+                let (out, marks) = out.split_once("--\n").unwrap_or((out.as_str(), " x"));
+                assert_eq!(out, format!("{within}\n{after}\n"), "{src}: {err}");
+                assert!(!marks.contains(" x"), "{src}: {marks}");
+            }
+        }
+        let (_, out, _) =
+            run_capturing_bash("f() { x=t builtin eval 'export -n x; local x=i'; export -p; }; f");
+        assert!(!out.contains(" x"), "{out}");
+        for body in [
+            "x=temp builtin eval 'readonly x; local x=inner'",
+            "x=temp builtin eval 'readonly x; local x'",
+            "local x=0; x=temp builtin eval 'readonly x; local x=inner'",
+        ] {
+            for (before, after) in [("x=outer", "outer"), ("unset x", "unset")] {
+                let src = format!(
+                    "{before}; f() {{ {body}; echo $? $x; }}; f\n\
+                     echo ${{x-unset}}; readonly -p"
+                );
+                let (_, out, err) = run_capturing_bash(&src);
+                assert_eq!(out, format!("2 temp\n{after}\n"), "{src}");
+                assert!(
+                    err.contains("local: line 1: x: is read only"),
+                    "{src}: {err}"
+                );
+            }
+        }
+    }
+
+    /// `builtin` names itself in its own errors alone, as `command` does.
+    #[test]
+    fn builtin_leaves_no_name_on_what_it_runs() {
+        for (src, err) in [
+            ("command nosuch", "td-sh: nosuch: not found\n"),
+            ("builtin command nosuch", "td-sh: nosuch: not found\n"),
+            (
+                "builtin builtin command nosuch",
+                "td-sh: nosuch: not found\n",
+            ),
+            (
+                "builtin builtin nosuch",
+                "td-sh: builtin: line 1: nosuch: not a shell builtin\n",
+            ),
+            (
+                "builtin command -x",
+                "td-sh: command: line 1: illegal option -x\n",
+            ),
+        ] {
+            assert_eq!(run_capturing_bash(&format!("PATH=; {src}")).2, err, "{src}");
+        }
     }
 
     #[test]

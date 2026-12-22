@@ -1021,6 +1021,7 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
     } else {
         outcomes.last().map_or(0, status_of)
     };
+    sh.set_pipestatus(outcomes.iter().map(status_of))?;
     if let Some(code) = interrupted {
         if dies_of_interrupt() {
             return Err(Sig::Interrupt(code));
@@ -1139,7 +1140,9 @@ pub fn run_background_operand(sh: &mut Shell, and_or: &AndOr) -> R<()> {
 fn bare_redirected_compound(and_or: &AndOr) -> Option<(Cmd, Vec<Redir>, u32)> {
     let mut current = and_or;
     let stage = loop {
-        if !current.rest.is_empty() || current.first.bang {
+        // A timed pipeline is wrapped too, so that `run_pipeline` is what runs
+        // it and there is a report.
+        if !current.rest.is_empty() || current.first.bang || current.first.time.is_some() {
             return None;
         }
         let [stage] = current.first.cmds.as_slice() else {
@@ -1632,6 +1635,7 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
         #[cfg(test)]
         refusal_probe: sh.refusal_probe.as_ref().map(Arc::clone),
         allocation_refused: false,
+        bash: sh.bash,
         capture: sh.capture.as_ref().map(Arc::clone),
         vars: sh.vars.clone(),
         funcs: sh.funcs.clone(),
@@ -1728,11 +1732,17 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
 /// `$(code)`: run `code` in a subshell with stdout captured to a buffer, and
 /// return the captured bytes as text.
 pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> R<String> {
-    let list =
-        match crate::parser::parse_subst_body(&sh.allowance, code, &sh.aliases, line, backtick) {
-            Ok(l) => l,
-            Err(e) => return Err(sh.syntax_error(e)),
-        };
+    let list = match crate::parser::parse_subst_body(
+        &sh.allowance,
+        code,
+        &sh.aliases,
+        line,
+        backtick,
+        sh.bash,
+    ) {
+        Ok(l) => l,
+        Err(e) => return Err(sh.syntax_error(e)),
+    };
     // ash makes no child for an empty body: `evalbackcmd` returns at
     // `if (n == NULL)` (ash.c:6608) before it forks. So a substitution that ran
     // NOTHING answers 0, where the subshell would otherwise report the status
@@ -1939,8 +1949,14 @@ impl Drop for ProcSub {
 pub fn open_procsub(sh: &mut Shell, code: &str, write: bool, line: u32) -> R<String> {
     // `false`: there is no backtick spelling of a process substitution, and ash
     // refuses a closing word in one (`echo <(fi)` is a syntax error there).
-    let list = match crate::parser::parse_subst_body(&sh.allowance, code, &sh.aliases, line, false)
-    {
+    let list = match crate::parser::parse_subst_body(
+        &sh.allowance,
+        code,
+        &sh.aliases,
+        line,
+        false,
+        sh.bash,
+    ) {
         Ok(l) => l,
         Err(e) => return Err(sh.syntax_error(e)),
     };
@@ -2512,7 +2528,8 @@ fn run_external(
     // this binary even when the path it was started from has since been
     // replaced. A `--` goes
     // first, where ash has none, so a script found under an empty PATH
-    // entry and named like an option (`-c`) is still a script.
+    // entry and named like an option (`-c`) is still a script. A shell
+    // started as `bash` keeps that name, for a script written to it.
     if spawned
         .as_ref()
         .is_err_and(|e| e.raw_os_error() == Some(ENOEXEC))
@@ -2521,7 +2538,15 @@ fn run_external(
         let name = script_name(sh, program, path, &resolved);
         let mut script: Vec<&OsStr> = vec![OsStr::new("--"), OsStr::new(&name)];
         script.extend(args.iter().copied());
-        (spawned, gate) = launch(sh, program, OsStr::new(SELF_EXE), "sh", &script, controlled)?;
+        let shell = if sh.bash { "bash" } else { "sh" };
+        (spawned, gate) = launch(
+            sh,
+            program,
+            OsStr::new(SELF_EXE),
+            shell,
+            &script,
+            controlled,
+        )?;
     }
 
     let mut child = match spawned {
@@ -2719,10 +2744,22 @@ fn is_executable(m: &std::fs::Metadata) -> bool {
 /// recursed as deep as the guards ALLOW took the test binary down with it.
 #[cfg(test)]
 pub fn run_capturing(src: &str) -> (i32, String, String) {
+    run_capturing_as(src, false)
+}
+
+/// The same for a shell invoked as `bash`.
+#[cfg(test)]
+pub fn run_capturing_bash(src: &str) -> (i32, String, String) {
+    run_capturing_as(src, true)
+}
+
+#[cfg(test)]
+fn run_capturing_as(src: &str, bash: bool) -> (i32, String, String) {
     on_shell_stack(|| {
         let out = Arc::new(Mutex::new(CaptureBuffer::default()));
         let err = Arc::new(Mutex::new(CaptureBuffer::default()));
         let mut sh = Shell::new_for_test();
+        sh.bash = bash;
         sh.fds.set(1, Fd::WriteBuf(out.clone()));
         sh.fds.set(2, Fd::WriteBuf(err.clone()));
         let status = exec::run_program(&mut sh, src);
@@ -3052,6 +3089,26 @@ mod tests {
         }
     }
 
+    /// A `time` report the allowance refused ends the shell, however the
+    /// pipeline itself left.
+    #[test]
+    fn a_refused_time_report_outranks_the_pipelines_signal() {
+        for src in ["time exit 3", "time true", "f() { time return 4; }; f"] {
+            let mut sh = exec::Shell::new_for_test();
+            sh.bash = true;
+            let full = super::CaptureBuffer {
+                refused: true,
+                ..Default::default()
+            };
+            let full = std::sync::Arc::new(std::sync::Mutex::new(full));
+            sh.fds.set(2, super::Fd::WriteBuf(full));
+            assert!(
+                matches!(exec::run_source(&mut sh, src), Err(exec::Sig::Allocation)),
+                "{src}"
+            );
+        }
+    }
+
     #[test]
     fn a_backtick_closer_preserves_heredoc_refusal() {
         let tools = externals();
@@ -3062,10 +3119,18 @@ mod tests {
         sh.allowance =
             exec::ShellAllowance(Some(std::sync::Arc::new(crate::allocation::Alloc::new(0))));
         assert!(
-            matches!(crate::parser::parse_subst_body(&sh.allowance, body, &sh.aliases, 1, true), Err(error) if error.is_out_of_memory())
+            matches!(crate::parser::parse_subst_body(&sh.allowance, body, &sh.aliases, 1, true, sh.bash), Err(error) if error.is_out_of_memory())
         );
         sh.allowance = exec::ShellAllowance::default();
-        assert!(crate::parser::parse_subst_body(&sh.allowance, body, &sh.aliases, 1, true).is_ok());
+        assert!(crate::parser::parse_subst_body(
+            &sh.allowance,
+            body,
+            &sh.aliases,
+            1,
+            true,
+            sh.bash
+        )
+        .is_ok());
         let code = format!("{} <<EOF; )\nword\nEOF\n", tools.cat);
         assert_eq!(
             super::capture_stdout(&mut sh, &code, 1, true).unwrap(),
