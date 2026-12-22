@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Child;
 use std::sync::mpsc::{sync_channel, Receiver};
@@ -9,6 +10,8 @@ use td_pty as pty;
 
 /// Ctrl-Z, the line discipline's default VSUSP character.
 const SUSPEND: &[u8] = &[0x1a];
+/// Ctrl-C, its default VINTR character.
+const INTERRUPT: &[u8] = &[0x03];
 
 struct Session(Child);
 
@@ -51,16 +54,25 @@ impl Transcript {
     }
 }
 
-#[test]
-fn terminal_suspend_and_resume() -> Result<(), Box<dyn std::error::Error>> {
+/// An interactive shell on its own terminal, in a directory where `child` is
+/// another td-sh.
+struct Fixture {
+    transcript: Transcript,
+    terminal: pty::Pty,
+    _session: Session,
+    directory: td_fs::TempDir,
+}
+
+/// `setup` runs in a shell that then becomes the interactive one.
+fn interactive(setup: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
     let directory = td_fs::TempDir::new("td-sh-job-control")?;
     let shell = Path::new(env!("CARGO_BIN_EXE_td-sh"));
     std::os::unix::fs::symlink(shell, directory.path().join("child"))?;
     let terminal = pty::Pty::open()?;
-    let _session = Session(pty::spawn(
+    let session = Session(pty::spawn(
         &pty::ChildCommand {
             program: shell.into(),
-            arguments: vec![],
+            arguments: vec!["-c".into(), format!("{setup}; exec ./child").into()],
             leads_session: true,
         },
         &[("PS1", "PROMPT "), ("HISTFILE", "")],
@@ -73,8 +85,275 @@ fn terminal_suspend_and_resume() -> Result<(), Box<dyn std::error::Error>> {
         output,
         pending: vec![],
     };
-    let mut input = terminal.master();
     transcript.until(b"PROMPT ");
+    Ok(Fixture {
+        transcript,
+        terminal,
+        _session: session,
+        directory,
+    })
+}
+
+#[test]
+fn terminal_suspend_and_resume() -> Result<(), Box<dyn std::error::Error>> {
+    suspend_and_resume(":")
+}
+
+/// The ignores a shell inherits are not its jobs' to keep: a job that ignores
+/// SIGTTIN reads EIO in the background instead of stopping.
+#[test]
+fn jobs_stop_under_inherited_ignores() -> Result<(), Box<dyn std::error::Error>> {
+    suspend_and_resume("trap '' TSTP TTIN TTOU")
+}
+
+/// A command owns the terminal from its first instruction, so a key typed at
+/// its first output reaches it. Each asks the kernel at once: field 5 of its
+/// stat is its process group and field 8 the terminal's foreground group.
+#[test]
+fn a_command_starts_in_the_foreground() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    std::fs::write(
+        shell.directory.path().join("ask"),
+        "read -r stat < /proc/self/stat\nset -- $stat\n\
+         if [ $5 = $8 ]; then echo fore''ground; else echo back''ground; fi\n",
+    )?;
+    // Neither an ENOEXEC retry nor an interpreter gives the terminal up.
+    for (name, start) in [("plain", ""), ("interpreted", "#!./child\n")] {
+        let path = shell.directory.path().join(name);
+        std::fs::write(&path, format!("{start}. ./ask\n"))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // Nor does a program its user may execute but not read.
+    let child = std::fs::read(shell.directory.path().join("child"))?;
+    executable(&shell, "unreadable", &child, 0o111)?;
+    let mut input = shell.terminal.master();
+    // The descriptors a launch borrows are not the ones a command is given.
+    for command in [
+        "./child ask",
+        "./plain",
+        "./interpreted",
+        "./unreadable ask",
+        "./child ask 3<ask 4<&- 5<ask 9<ask",
+        "./child ask < /dev/null",
+    ]
+    .into_iter()
+    .cycle()
+    .take(72)
+    {
+        writeln!(input, "{command}; echo ran=$?")?;
+        shell.transcript.until(b"foreground\r\n");
+        shell.transcript.until(b"ran=0\r\n");
+    }
+    Ok(())
+}
+
+/// Ctrl-C at a command's first output ends the command and not the shell.
+#[test]
+fn an_interrupt_reaches_a_command_that_just_started() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let mut input = shell.terminal.master();
+    for _ in 0..20 {
+        input.write_all(b"./child -c 'echo REA''DY; read line; echo missed'\n")?;
+        shell.transcript.until(b"READY\r\n");
+        input.write_all(INTERRUPT)?;
+        shell.transcript.until(b"PROMPT ");
+        input.write_all(b"echo status=$?\n")?;
+        shell.transcript.until(b"status=130\r\n");
+    }
+    Ok(())
+}
+
+fn executable(shell: &Fixture, name: &str, body: &[u8], mode: u32) -> std::io::Result<()> {
+    let path = shell.directory.path().join(name);
+    std::fs::write(&path, body)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+}
+
+/// An x86-64 ELF file of one program header, a PT_INTERP naming `interpreter`.
+fn elf(interpreter: &str) -> Vec<u8> {
+    let mut file = b"\x7fELF\x02\x01\x01".to_vec();
+    file.resize(16, 0);
+    for half in [2u16, 62, 1, 0] {
+        file.extend(half.to_le_bytes());
+    }
+    // e_entry, e_phoff, e_shoff, then e_flags and the sizes and counts.
+    for word in [0u64, 64, 0] {
+        file.extend(word.to_le_bytes());
+    }
+    for half in [0u16, 0, 64, 56, 1, 0, 0, 0] {
+        file.extend(half.to_le_bytes());
+    }
+    let size = interpreter.len() as u64 + 1;
+    for word in [4u64 << 32 | 3, 120, 0, 0, size, size, 1] {
+        file.extend(word.to_le_bytes());
+    }
+    file.extend(interpreter.as_bytes());
+    file.push(0);
+    file
+}
+
+/// What runs is what the shell would have started, and a refusal is told in
+/// the shell's words, by the launcher for an ELF file and by the shell for
+/// whatever the kernel may answer with `ENOEXEC`. A regression that opens the
+/// FIFO blocks the shell, and the transcript's deadline ends the test.
+#[test]
+fn a_launched_command_is_the_one_asked_for() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let program = elf("/nonexistent/loader");
+    let script = b"echo \"script $0 $# $2\"\nexit 5\n";
+    for (name, body, mode) in [
+        ("script", script.as_slice(), 0o755),
+        ("nested", b"#!./script\necho \"nested $0\"\n", 0o755),
+        ("bare", b"#!\necho \"bare $0\"\n", 0o755),
+        ("orphan", b"#!/nonexistent/interpreter\n", 0o755),
+        ("binary", b"\x7fELF\0\n", 0o755),
+        ("program", &program, 0o755),
+        ("truncated", program.get(..64).ok_or("short")?, 0o755),
+        ("unreadable", b": > ran\n", 0o111),
+    ] {
+        executable(&shell, name, body, mode)?;
+    }
+    let made = std::process::Command::new("mkfifo")
+        .args(["-m", "755"])
+        .arg(shell.directory.path().join("fifo"))
+        .status()?;
+    assert!(made.success());
+    let mut input = shell.terminal.master();
+    for (command, shown, status) in [
+        ("./script 'a b' 'c  d'", "script ./script 2 c  d\r\n", 5),
+        ("PATH=. script x y", "script ./script 2 y\r\n", 5),
+        ("./nested", "nested ./nested\r\n", 0),
+        ("./bare", "bare ./bare\r\n", 0),
+        ("./orphan", "./child: ./orphan: not found\r\n", 127),
+        ("./binary", "./child: ./binary: Exec format error\r\n", 126),
+        ("./program", "./child: ./program: not found\r\n", 127),
+        (
+            "./truncated",
+            "./child: ./truncated: Exec format error\r\n",
+            126,
+        ),
+        ("./fifo", "./child: ./fifo: Permission denied\r\n", 126),
+        // Exactly the descriptors asked for: neither gate nor listing.
+        (
+            "./child -c 'echo /proc/self/fd/*'",
+            "/proc/self/fd/0 /proc/self/fd/1 /proc/self/fd/2\r\n",
+            0,
+        ),
+        (
+            "./child -c 'echo /proc/self/fd/*' 7<orphan 3<&-",
+            "/proc/self/fd/0 /proc/self/fd/1 /proc/self/fd/2 /proc/self/fd/7\r\n",
+            0,
+        ),
+        (
+            "./child -c 'read a <&7; echo got=$a' 7<orphan",
+            "got=#!/nonexistent/interpreter\r\n",
+            0,
+        ),
+        (
+            "H=hidden; X='a  b' PATH=. child -c 'echo \"[$0][$X][$H]\"'",
+            "[child][a  b][]\r\n",
+            0,
+        ),
+        (
+            "./child -c 'echo \"[$0][$1][$2][$#]\"' n 'a  b' ''",
+            "[n][a  b][][2]\r\n",
+            0,
+        ),
+    ] {
+        writeln!(input, "{command}; echo status=$?")?;
+        shell.transcript.until(shown.as_bytes());
+        shell
+            .transcript
+            .until(format!("status={status}\r\n").as_bytes());
+    }
+    // A script its user may not read is refused in some shell's words, and
+    // none of it runs. Root reads it whatever its mode.
+    let path = shell.directory.path();
+    let readable = std::fs::File::open(path.join("unreadable")).is_ok();
+    input.write_all(b"./unreadable && echo status=ra''n || echo status=refu''sed\n")?;
+    let end = if readable { "ran" } else { "refused" };
+    shell
+        .transcript
+        .until(format!("status={end}\r\n").as_bytes());
+    assert_eq!(path.join("ran").exists(), readable);
+    Ok(())
+}
+
+/// A launcher is a job like any other before its exec. One started by hand,
+/// behind a gate the test holds, stays there long enough to be stopped,
+/// killed, or let go of unopened.
+#[test]
+fn a_launcher_can_be_stopped_or_killed_before_its_exec() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let gate = shell.directory.path().join("gate");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&gate)
+        .status()?
+        .success());
+    let mut input = shell.terminal.master();
+    for end in ["stop", "kill", "close"] {
+        let mut go = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&gate)?;
+        executable(
+            &shell,
+            "start",
+            b"echo $$ > pid\nexec 3<gate\nexec -a td-sh-launcher ./child \\\n\
+              3 report ./child child -c 'echo RAN; exit 7'\n",
+            0o644,
+        )?;
+        let pid = shell.directory.path().join("pid");
+        let _ = std::fs::remove_file(&pid);
+        input.write_all(b"./child start; echo status=$?\n")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let id = std::fs::read_to_string(&pid).unwrap_or_default();
+            let line = std::fs::read(format!("/proc/{}/cmdline", id.trim())).unwrap_or_default();
+            if line.starts_with(b"td-sh-launcher\0") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no launcher");
+            std::thread::yield_now();
+        }
+        match end {
+            "stop" => {
+                input.write_all(SUSPEND)?;
+                shell.transcript.until(b"PROMPT ");
+                go.write_all(b"\n")?;
+                input.write_all(b"fg; echo status=$?\n")?;
+                shell.transcript.until(b"RAN\r\n");
+                shell.transcript.until(b"status=7\r\n");
+            }
+            "kill" => {
+                input.write_all(INTERRUPT)?;
+                shell.transcript.until(b"PROMPT ");
+                input.write_all(b"echo status=$?\n")?;
+                shell.transcript.until(b"status=130\r\n");
+            }
+            _ => {
+                drop(go);
+                shell.transcript.until(b"status=126\r\n");
+            }
+        }
+    }
+    // Operands no shell would pass are named, not met with silence.
+    input.write_all(b"./child -c 'exec -a td-sh-launcher ./child x'; echo status=$?\n")?;
+    shell
+        .transcript
+        .until(b"td-sh-launcher: bad launcher operands\r\n");
+    shell.transcript.until(b"status=2\r\n");
+    Ok(())
+}
+
+fn suspend_and_resume(setup: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let Fixture {
+        mut transcript,
+        terminal,
+        directory,
+        _session,
+    } = interactive(setup)?;
+    let mut input = terminal.master();
     input.write_all(b"./child -c 'echo REA''DY; read line; echo got=$line; exit 7'\n")?;
     transcript.until(b"READY\r\n");
     input.write_all(SUSPEND)?;

@@ -15,7 +15,7 @@
 //! Process substitution names its pipe by PID (see `dev_fd_path`).
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -28,6 +28,7 @@ use crate::ast::{plan_redirection, AndOr, Cmd, List, Plan, PlanError, Redir, Sep
 use crate::exec::{
     self, Shell, Sig, EACCES, EEXIST, ELOOP, ENAMETOOLONG, ENOENT, ENOEXEC, ENOTDIR, R,
 };
+use crate::fd_exec::Gate;
 
 /// One entry in the shell's descriptor table. Everything shareable is behind an
 /// `Arc` so a subshell or pipeline stage inherits the same open file (and its
@@ -141,6 +142,13 @@ impl Fds {
             // An opened `/dev/tty` is one too, which `read -p` turns on.
             Some(Fd::File(f)) => f.is_terminal(),
             _ => false,
+        }
+    }
+
+    fn take_file(&mut self, fd: u32) -> Option<Arc<File>> {
+        match self.map.remove(&fd) {
+            Some(Fd::File(file)) => Some(file),
+            _ => None,
         }
     }
 
@@ -1280,7 +1288,18 @@ pub(crate) struct InterruptibleChild {
 ///
 /// The shell is briefly exposed while this window is open, which is the same
 /// exposure the guard already documents between commands rather than a new one.
-fn spawn_uninherited(sh: &mut Shell, cmd: &mut Command) -> std::io::Result<crate::fd_exec::Child> {
+///
+/// A `controlled` child starts with `JOB_STOPS` at default even where the shell
+/// was started with them ignored. Job control is this shell's to provide, and a
+/// job that kept the ignore could not be suspended, or would have its reads
+/// from the background fail with EIO instead of stopping it. ash and dash
+/// likewise do not treat these three as ignored for good. `trap ''` still does.
+fn spawn_uninherited(
+    sh: &mut Shell,
+    cmd: &mut Command,
+    controlled: bool,
+    gate: Option<&Gate>,
+) -> std::io::Result<crate::fd_exec::Child> {
     // What THIS shell wants its child to have, which is POSIX's rule: a signal
     // it ignores is inherited ignored, and everything else is default -- a
     // trapped signal included, since the handler is the shell's and the child
@@ -1294,9 +1313,12 @@ fn spawn_uninherited(sh: &mut Shell, cmd: &mut Command) -> std::io::Result<crate
         .filter(|sig| !HELD.contains(sig))
         .collect();
     let mut want: Vec<(u8, crate::sys::Disposition)> =
-        Vec::with_capacity(HELD.len() + touched.len());
-    for sig in HELD.iter().copied().chain(touched) {
-        if want.iter().any(|(s, _)| *s == sig) || !crate::builtin::may_install(sh, sig) {
+        Vec::with_capacity(HELD.len() + JOB_STOPS.len() + touched.len());
+    let stops = if controlled { JOB_STOPS } else { &[] };
+    for sig in HELD.iter().chain(stops).copied().chain(touched) {
+        if want.iter().any(|(s, _)| *s == sig)
+            || !(stops.contains(&sig) || crate::builtin::may_install(sh, sig))
+        {
             continue;
         }
         want.push(if sh.traps.get(&sig).is_some_and(String::is_empty) {
@@ -1309,7 +1331,7 @@ fn spawn_uninherited(sh: &mut Shell, cmd: &mut Command) -> std::io::Result<crate
     // Under the guard's lock, so two stages cannot interleave here and neither
     // can race a guard being taken or given back.
     let Ok(_guard) = GUARD.lock() else {
-        return crate::fd_exec::spawn(&sh.allowance, &sh.fds, cmd);
+        return crate::fd_exec::spawn(&sh.allowance, &sh.fds, cmd, gate);
     };
     let mut saved = Vec::with_capacity(want.len());
     for (sig, want) in &want {
@@ -1320,7 +1342,7 @@ fn spawn_uninherited(sh: &mut Shell, cmd: &mut Command) -> std::io::Result<crate
             _ => {}
         }
     }
-    let spawned = crate::fd_exec::spawn(&sh.allowance, &sh.fds, cmd);
+    let spawned = crate::fd_exec::spawn(&sh.allowance, &sh.fds, cmd, gate);
     for (sig, was) in saved {
         let _ = crate::sys::signal_set(sig, was);
     }
@@ -1445,6 +1467,9 @@ impl Drop for InterruptibleChild {
 /// that survived one and died on the other would be a coin toss from the
 /// keyboard; dash and bash both outlive both.
 const HELD: &[u8] = &[SIGINT, SIGQUIT];
+
+/// The signals that stop a job: SIGTSTP, SIGTTIN and SIGTTOU.
+const JOB_STOPS: &[u8] = &[20, 21, 22];
 
 /// The signal a terminal's interrupt character raises. The one definition in
 /// the crate: `main.rs` reads it to decide whether the editor may treat Ctrl-C
@@ -2239,6 +2264,188 @@ pub fn exec_external(
     run_external(sh, argv, path, arg0, false)
 }
 
+/// Spawn `file` as argv[0] `word` for `run_external`. A `controlled` command
+/// leads its own process group, and one that is `launchable` runs behind a
+/// gate; `program` is the name a refusal is reported under.
+fn launch(
+    sh: &mut Shell,
+    program: &str,
+    file: &OsStr,
+    word: &str,
+    args: &[&OsStr],
+    controlled: bool,
+) -> R<(std::io::Result<crate::fd_exec::Child>, Option<Gate>)> {
+    if controlled && !cfg!(test) && launchable(sh, std::path::Path::new(file)) {
+        if let Some((child, gate)) = launch_gated(sh, program, file, word, args)? {
+            return Ok((Ok(child), Some(gate)));
+        }
+    }
+    let mut cmd = external_command(sh, file, word, args.iter().copied());
+    if controlled {
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    }
+    Ok((spawn_uninherited(sh, &mut cmd, controlled, None), None))
+}
+
+/// Whether a launcher may exec `file`: an x86-64 ELF program, or a `#!` naming
+/// one. A launcher's exec is libc's `execvp`, which answers `ENOEXEC` by
+/// running `/bin/sh`, so whatever this cannot vouch for is spawned directly,
+/// where the error comes back. The exception is a file, or a `#!` interpreter,
+/// this user may not read: a program such as a setuid one that asks for a
+/// password needs the gate, and `/bin/sh` could not read that file either.
+/// What else slips through to `/bin/sh` is a `#!` file whose unreadable
+/// interpreter is no program, an ELF whose interpreter name or property note
+/// is malformed, and a file replaced after this look at it.
+fn launchable(sh: &Shell, file: &std::path::Path) -> bool {
+    let mut head = [0u8; 256];
+    let (n, len) = match read_head(file, &mut head) {
+        Ok(read) => read,
+        Err(e) => return e.raw_os_error() == Some(EACCES),
+    };
+    let head = head.get(..n).unwrap_or(&[]);
+    let Some(line) = head.strip_prefix(b"#!") else {
+        return is_elf_program(head, len);
+    };
+    let Some(end) = line.iter().position(|b| matches!(b, b'\n' | 0)) else {
+        return false;
+    };
+    let mut words = line
+        .get(..end)
+        .unwrap_or(&[])
+        .split(|b| matches!(b, b' ' | b'\t'));
+    let name = words.find(|word| !word.is_empty());
+    let Some(name) = name.and_then(|name| std::str::from_utf8(name).ok()) else {
+        return false;
+    };
+    let mut head = [0u8; 256];
+    match read_head(&sh.resolve(name), &mut head) {
+        Ok((n, len)) => is_elf_program(head.get(..n).unwrap_or(&[]), len),
+        Err(e) => e.raw_os_error() == Some(EACCES),
+    }
+}
+
+/// The start of a regular file, and its length. Nothing else is opened: a
+/// FIFO would block the shell and a device may act on it. `O_NONBLOCK` is for
+/// a file that became one after the check. `EACCES` is a regular file's alone.
+fn read_head(file: &std::path::Path, head: &mut [u8]) -> std::io::Result<(usize, u64)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NONBLOCK: i32 = 0o4000;
+    let regular = |meta: std::io::Result<std::fs::Metadata>| {
+        meta.ok()
+            .filter(std::fs::Metadata::is_file)
+            .ok_or(std::io::ErrorKind::InvalidInput)
+    };
+    regular(std::fs::metadata(file))?;
+    let mut opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(file)?;
+    let len = regular(opened.metadata())?.len();
+    Ok((opened.read(head)?, len))
+}
+
+/// The header fields the kernel answers with `ENOEXEC`: class, byte order,
+/// e_type EXEC or DYN, e_machine, e_phentsize, and program headers that are
+/// there, fit its one-page limit and end within the file.
+fn is_elf_program(head: &[u8], len: u64) -> bool {
+    let half = |at: usize| match head.get(at..at + 2) {
+        Some(&[low, high]) => u16::from_le_bytes([low, high]),
+        _ => 0,
+    };
+    let headers = u64::from(half(56)) * 56;
+    let offset = head
+        .get(32..40)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_le_bytes);
+    head.starts_with(b"\x7fELF\x02\x01")
+        && matches!(half(16), 2 | 3)
+        && half(18) == 62
+        && half(54) == 56
+        && (56..=4096).contains(&headers)
+        && offset
+            .and_then(|at| at.checked_add(headers))
+            .is_some_and(|end| end <= len)
+}
+
+/// Start a foreground job's launcher: this shell again, which holds the job's
+/// process group and becomes `file` once `TerminalJob::foreground` has given
+/// that group the terminal. `None` where it will not start (no `/proc`, an
+/// argument list with no room for its own operands), and the command is then
+/// spawned directly, open to the race the gate closes.
+fn launch_gated(
+    sh: &mut Shell,
+    program: &str,
+    file: &OsStr,
+    word: &str,
+    args: &[&OsStr],
+) -> R<Option<(crate::fd_exec::Child, Gate)>> {
+    let Ok(gate) = Gate::new(&sh.fds) else {
+        return Ok(None);
+    };
+    let number = crate::allocation::format_in(&sh.allowance, format_args!("{}", gate.number()))
+        .map_err(|_| Sig::Allocation)?;
+    let report = exec::diag_text(sh, program);
+    let operands = [
+        OsStr::new(&number),
+        OsStr::new(&report),
+        file,
+        OsStr::new(word),
+    ];
+    let mut cmd = external_command(
+        sh,
+        OsStr::new(SELF_EXE),
+        crate::fd_exec::LAUNCHER,
+        operands.into_iter().chain(args.iter().copied()),
+    );
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    match spawn_uninherited(sh, &mut cmd, true, Some(&gate)) {
+        Ok(child) => Ok(Some((child, gate))),
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => Err(Sig::Allocation),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The launcher `launch_gated` starts, or `None` when argv[0] does not ask for
+/// one. It keeps its PID across the exec, so the job is the program from then
+/// on. A refused exec is reported here, in the words and with the status the
+/// shell would have used.
+pub(super) fn launched(
+    mut args: impl Iterator<Item = OsString>,
+    fds: &mut Fds,
+    allowance: &exec::ShellAllowance,
+) -> Option<u8> {
+    (args.next()? == crate::fd_exec::LAUNCHER).then(|| {
+        run_launched(args, fds, allowance).unwrap_or_else(|| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}: bad launcher operands",
+                crate::fd_exec::LAUNCHER
+            );
+            2
+        })
+    })
+}
+
+fn run_launched(
+    mut args: impl Iterator<Item = OsString>,
+    fds: &mut Fds,
+    allowance: &exec::ShellAllowance,
+) -> Option<u8> {
+    use std::os::unix::process::CommandExt;
+    let gate = fds.take_file(args.next()?.to_str()?.parse().ok()?)?;
+    let report = args.next()?;
+    let mut cmd = Command::new(args.next()?);
+    cmd.arg0(args.next()?).args(args);
+    if !crate::fd_exec::await_gate(&gate) {
+        return Some(126);
+    }
+    drop(gate);
+    let error = crate::fd_exec::replace(allowance, fds, &mut cmd);
+    let (why, code) = exec_failure(&error);
+    let _ = writeln!(std::io::stderr(), "{}: {why}", report.display());
+    u8::try_from(code).ok()
+}
+
 fn run_external(
     sh: &mut Shell,
     argv: &[String],
@@ -2264,20 +2471,14 @@ fn run_external(
     // `Command`'s default is the program path. `exec -a` overrides the word.
     let word = arg0.unwrap_or(program);
     let args: Vec<&OsStr> = argv.iter().skip(1).map(OsStr::new).collect();
-    let mut cmd = external_command(sh, resolved.as_os_str(), word, args.iter().copied());
     let controlled = sh.interactive && !sh.cloned && !replacing && crate::sys::owns_terminal();
     if controlled {
         sh.jobs
             .reserve_terminal(&sh.allowance)
             .map_err(|_| Sig::Allocation)?;
     }
-    let launch = |sh: &mut Shell, cmd: &mut Command| {
-        if controlled {
-            std::os::unix::process::CommandExt::process_group(cmd, 0);
-        }
-        spawn_uninherited(sh, cmd)
-    };
-    let mut spawned = launch(sh, &mut cmd);
+    let (mut spawned, mut gate) =
+        launch(sh, program, resolved.as_os_str(), word, &args, controlled)?;
     // A file the kernel will not execute -- no `#!`, not an ELF -- is a
     // script for THIS shell, as POSIX asks and ash does: `tryexec`
     // (ash.c:8267) re-executes its own binary with the script as its first
@@ -2296,8 +2497,7 @@ fn run_external(
         let name = script_name(sh, program, path, &resolved);
         let mut script: Vec<&OsStr> = vec![OsStr::new("--"), OsStr::new(&name)];
         script.extend(args.iter().copied());
-        cmd = external_command(sh, OsStr::new(SELF_EXE), "sh", script.iter().copied());
-        spawned = launch(sh, &mut cmd);
+        (spawned, gate) = launch(sh, program, OsStr::new(SELF_EXE), "sh", &script, controlled)?;
     }
 
     let mut child = match spawned {
@@ -2326,7 +2526,7 @@ fn run_external(
     let interrupt_guard = InterruptibleChild::hold(sh);
 
     let status = if controlled {
-        let mut task = crate::fd_exec::TerminalJob::new(child);
+        let mut task = crate::fd_exec::TerminalJob::new(child, gate);
         let result = task.foreground(false);
         if task.exited.is_none() {
             sh.jobs.remember_terminal(task);

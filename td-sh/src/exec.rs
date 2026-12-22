@@ -2889,6 +2889,12 @@ pub fn write_stderr(sh: &Shell, msg: &str) -> std::io::Result<()> {
 /// dropped, and both it and the line are gated on `commandname`, so a `-c`
 /// command that never enters a builtin reports neither.
 pub fn diag(sh: &Shell, msg: &str) -> std::io::Result<()> {
+    let out = diag_text(sh, msg);
+    write_stderr(sh, &out)
+}
+
+/// What `diag` writes, for a launcher to report a refused exec with.
+pub fn diag_text(sh: &Shell, msg: &str) -> String {
     let mut out = format!("{}: ", sh.arg0);
     if let Some(cmd) = sh.commandname.as_deref() {
         if cmd != sh.arg0 {
@@ -2902,7 +2908,7 @@ pub fn diag(sh: &Shell, msg: &str) -> std::io::Result<()> {
         }
     }
     out.push_str(msg);
-    write_stderr(sh, &out)
+    out
 }
 
 /// The libbb class: `$0` and the message, with neither component nor line.

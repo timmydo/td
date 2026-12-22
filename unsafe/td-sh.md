@@ -34,6 +34,25 @@ negative group ID of an owned unreaped child whose PID exceeds one.
 Pipelines, shell clones and asynchronous lists run on interpreter threads
 and retain their shared-group behavior.
 
+That command starts only once its group owns the terminal. `Command`
+returns after the child has executed, so the shell spawns itself,
+through `/proc/self/exe` and with `td-sh-launcher` as argv[0], in the
+new group. The launcher waits for a byte on a pipe whose number is its
+first operand; the shell writes it after `TIOCSPGRP`, and closing the
+pipe unwritten ends the launcher. It then executes the command in place,
+keeping the PID, and reports a refused exec itself. The pipe's end
+crosses the spawn as one more descriptor mapping, and the launcher
+adopts what it inherits through the same startup import as any td-sh, so
+the handshake adds no system call, request or adoption. Where the
+launcher cannot start, as without procfs, or the shell cannot vouch that
+the file is an x86-64 ELF program or a `#!` naming one, the command is
+spawned directly and may run before the handover. A file or interpreter
+the shell may not read still goes to the launcher. A script found out by
+`ENOEXEC` is then started behind the gate. A `pre_exec` hook that took
+the terminal in the child would need new `unsafe` and be wrong: Ctrl-Z
+between the handover and the exec would stop a child whose exec
+`Command` is still waiting for, and hang the shell.
+
 At startup, before starting an evaluator thread, the shell adopts
 inherited descriptors above stderr into its numbered table. It checks
 `F_GETFD` (1) for zero flags, sets `FD_CLOEXEC` (1) with `F_SETFD`
@@ -176,7 +195,12 @@ defaults on kills the shell at the moment the script was written to
 survive it. THIRD, td-sh only ever changes a signal it found at `SIG_DFL`,
 asked ONCE per signal and cached (dash's `sigmode`, and for dash's reason:
 after the first change the process can no longer be asked what it started
-with). Every signal is asked at STARTUP rather than on first use, because
+with). The one exception is SIGTSTP, SIGTTIN and SIGTTOU around the spawn
+of a job with its own terminal group: an inherited ignore gives way to
+`SIG_DFL` for the child, unless `trap ''` asked for it, and is put back
+after the spawn. The shell provides that job's control itself, and a job
+ignoring SIGTTIN would read `EIO` in the background instead of stopping.
+Every signal is asked at STARTUP rather than on first use, because
 lazily is too late once stages run at once: a sibling's guard is an
 ignore, and so is the one a sibling's spawn installs for the length of a
 `fork`, and a stage resolving a signal inside either window would cache

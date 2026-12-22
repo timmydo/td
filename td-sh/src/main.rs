@@ -23,7 +23,8 @@
 //! refinement rather than a syscall question. Async lists (`&`) now stream too,
 //! on threads of the same shape, with a real `$!` and a `wait` that answers for
 //! them (`jobs.rs`). A foreground external command in an interactive terminal
-//! gets a process group. A stopped group is a job for `fg`, `bg` and `wait`.
+//! gets a process group, and starts once that group owns the terminal
+//! (`process::launched`). A stopped group is a job for `fg`, `bg` and `wait`.
 //! Pipelines and asynchronous lists still run as shell threads.
 #![deny(unsafe_code)]
 
@@ -81,6 +82,16 @@ fn main() -> ExitCode {
     // mask means briefly clearing it, so the one place that is safe to do is
     // here, while this thread is the only one.
     process::prime_umask();
+    let allowance = exec::ShellAllowance::default();
+    let mut fds = process::Fds::new();
+    if let Err(e) = fds.import_inherited(&allowance) {
+        let _ = writeln!(std::io::stderr(), "td-sh: inherited descriptors: {e}");
+        return ExitCode::from(2);
+    }
+    // Ahead of the decoding: a program's directory need not be UTF-8.
+    if let Some(code) = process::launched(std::env::args_os(), &mut fds, &allowance) {
+        return ExitCode::from(code);
+    }
     // Reject undecodable input before execution: lossy conversion could run a
     // different command or open a different script than the caller supplied.
     let args: Vec<String> = match std::env::args_os().map(|arg| arg.into_string()).collect() {
@@ -98,12 +109,6 @@ fn main() -> ExitCode {
     // ending the shell: that is what every version before this ran on, and a
     // guard that may sit above the end of a small stack beats a `/bin/sh` that
     // exits before reading the script.
-    let allowance = exec::ShellAllowance::default();
-    let mut fds = process::Fds::new();
-    if let Err(e) = fds.import_inherited(&allowance) {
-        let _ = writeln!(std::io::stderr(), "td-sh: inherited descriptors: {e}");
-        return ExitCode::from(2);
-    }
     let started = process::on_shell_stack(|| run(&args, &mut fds, &allowance))
         .unwrap_or_else(|_| run(&args, &mut fds, &allowance));
     let code = match started {

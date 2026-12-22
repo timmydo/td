@@ -6,12 +6,62 @@ use crate::exec::ShellAllowance;
 use crate::process::{CaptureBuffer, Fd, Fds};
 use crate::sys;
 use std::fs::OpenOptions;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
+
+/// The argv[0] that makes a re-executed shell a launcher (`process::launched`).
+pub(super) const LAUNCHER: &str = "td-sh-launcher";
+
+/// What a launcher waits on until its group owns the terminal. `Command`
+/// returns only once the child has executed, so a program spawned directly
+/// is running before the shell can hand the terminal over, and a Ctrl-Z or
+/// Ctrl-C it invites then goes to the shell's group. Taking the terminal
+/// before the exec instead, in the child, would let that Ctrl-Z stop a child
+/// `spawn` is still waiting for, and the shell with it.
+pub(super) struct Gate {
+    hold: sys::Transfer,
+    go: io::PipeWriter,
+}
+
+impl Gate {
+    pub(super) fn new(fds: &Fds) -> io::Result<Self> {
+        let (reader, go) = io::pipe()?;
+        let hold = spare_copy(reader.as_fd(), fds, &mut 3)?;
+        Ok(Self { hold, go })
+    }
+
+    /// The descriptor the launcher finds its end at.
+    pub(super) fn number(&self) -> i32 {
+        self.hold.fd().as_raw_fd()
+    }
+
+    /// A launcher that is already dead reports through its status.
+    fn open(mut self) {
+        let _ = self.go.write_all(b"\n");
+    }
+}
+
+/// The launcher's side: true once the gate opens, false if the shell let go
+/// of it unopened.
+pub(super) fn await_gate(mut gate: &std::fs::File) -> bool {
+    gate.read_exact(&mut [0]).is_ok()
+}
+
+/// A copy of `source` at a number no live destination uses.
+fn spare_copy(source: BorrowedFd<'_>, fds: &Fds, floor: &mut i32) -> io::Result<sys::Transfer> {
+    loop {
+        let copy = sys::Transfer::new(source, *floor)?;
+        let raw = copy.fd().as_raw_fd();
+        *floor = raw.checked_add(1).ok_or(io::ErrorKind::InvalidInput)?;
+        if matches!(fds.get(raw as u32), None | Some(Fd::Closed)) {
+            return Ok(copy);
+        }
+    }
+}
 
 fn oom(_: allocation::Error) -> io::Error {
     io::ErrorKind::OutOfMemory.into()
@@ -186,14 +236,7 @@ impl<'a> Io<'a> {
                 {
                     Some(index) => index,
                     None => {
-                        let copy = loop {
-                            let copy = sys::Transfer::new(source, floor)?;
-                            let raw = copy.fd().as_raw_fd();
-                            floor = raw.checked_add(1).ok_or(io::ErrorKind::InvalidInput)?;
-                            if matches!(fds.get(raw as u32), None | Some(Fd::Closed)) {
-                                break copy;
-                            }
-                        };
+                        let copy = spare_copy(source, fds, &mut floor)?;
                         let index = io.copies.len();
                         allocation::push_in(allowance, &mut io.copies, (key, copy)).map_err(oom)?;
                         index
@@ -292,15 +335,18 @@ pub(super) struct TerminalJob {
     pub stopped: Option<i32>,
     pub exited: Option<ExitStatus>,
     modes: Option<[u8; sys::TERMIOS_LEN]>,
+    /// Shut until the first handover; dropping it unopened ends the launcher.
+    gate: Option<Gate>,
 }
 
 impl TerminalJob {
-    pub fn new(child: Child) -> Self {
+    pub fn new(child: Child, gate: Option<Gate>) -> Self {
         Self {
             child,
             stopped: None,
             exited: None,
             modes: None,
+            gate,
         }
     }
 
@@ -335,6 +381,7 @@ impl TerminalJob {
 
     pub fn foreground(&mut self, resume: bool) -> io::Result<ExitStatus> {
         use std::os::unix::process::ExitStatusExt;
+        let gate = self.gate.take();
         let mut shell_modes = [0; sys::TERMIOS_LEN];
         sys::termios_get(0, &mut shell_modes).map_err(io::Error::other)?;
         if let Some(modes) = self.modes.as_ref().filter(|_| resume) {
@@ -344,13 +391,17 @@ impl TerminalJob {
             sys::termios_set(0, &shell_modes).map_err(io::Error::other)?;
             return Err(error);
         }
+        if let Some(gate) = gate {
+            gate.open();
+        }
         let result = (|| {
             if resume {
                 self.resume()?;
             }
             let mut status = self.observe(false)?.ok_or(io::ErrorKind::Other)?;
-            // A newly spawned (or running background) reader may have reached
-            // the tty just before handoff and already stopped for tty I/O.
+            // A running background reader, or a program launched without a
+            // gate, may have reached the tty just before the handover and
+            // already stopped for tty I/O.
             if matches!(status.stopped_signal(), Some(21 | 22)) {
                 self.resume()?;
                 status = self.observe(false)?.ok_or(io::ErrorKind::Other)?;
@@ -373,8 +424,21 @@ impl TerminalJob {
     }
 }
 
-pub(super) fn spawn(allowance: &ShellAllowance, fds: &Fds, cmd: &mut Command) -> io::Result<Child> {
+pub(super) fn spawn(
+    allowance: &ShellAllowance,
+    fds: &Fds,
+    cmd: &mut Command,
+    gate: Option<&Gate>,
+) -> io::Result<Child> {
     let mut io = Io::prepare(allowance, fds, cmd)?;
+    if let Some(gate) = gate {
+        // Last, so that it outlives a closed destination of the same number.
+        let mapping = Mapping {
+            dest: gate.number(),
+            source: Source::Borrowed(gate.hold.fd()),
+        };
+        allocation::push_in(allowance, &mut io.mappings, mapping).map_err(oom)?;
+    }
     let mut drains = allocation::with_capacity_in(allowance, io.captures.len()).map_err(oom)?;
     let result = (|| {
         for capture in std::mem::take(&mut io.captures) {
@@ -420,7 +484,6 @@ pub(super) fn replace(allowance: &ShellAllowance, fds: &Fds, cmd: &mut Command) 
 mod tests {
     use super::*;
     use crate::allocation::{Alloc, Reservations};
-    use std::io::Write;
 
     #[test]
     fn a_capture_worker_spends_the_shells_allowance() {
