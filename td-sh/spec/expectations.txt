@@ -651,7 +651,7 @@ xfail command_.test.sh::hash without args prints the cache
 xfail dbracket.test.sh::(( array1 == array2 )) doesn't work
 xfail dbracket.test.sh::[[ ]] with redirect
 xfail dbracket.test.sh::[[ over multiple lines is OK
-xfail divergence.test.sh::builtin cat crashes a subshell (#2530)
+xfail-without=/usr/bin/cat divergence.test.sh::builtin cat crashes a subshell (#2530)
 xfail dparen.test.sh::(( ))
 xfail dparen.test.sh::(( )) in if statement
 xfail dparen.test.sh::(( )) result

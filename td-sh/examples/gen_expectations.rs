@@ -478,6 +478,10 @@ const SYSTEM_UTILITIES: &[(&str, &str)] = &[
         "/bin/echo",
     ),
     ("command_.test.sh::Command block", "/bin/which,/bin/ls"),
+    (
+        "divergence.test.sh::builtin cat crashes a subshell (#2530)",
+        "/usr/bin/cat",
+    ),
     ("errexit.test.sh::More && ||", "/bin/false"),
 ];
 
