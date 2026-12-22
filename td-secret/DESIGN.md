@@ -1651,10 +1651,10 @@ answers that the state could not be read, and its next refresh runs the
 directory-and-name predicate again, which decides those states without
 the helper. td's writer publishes by rename, and the store's read
 refuses an inode that is replaced between inspection and open, or whose
-size, mtime or ctime changes while it is read, and reads an inspected
-name whose inode has no links as that race too, so a race with that
-writer answers no result or one whole record, never a mix of two and
-never `1a 00`.
+link count, size, mtime or ctime changes while it is read, and reads an
+inspected name whose inode has no links as that race too, so a race with
+that writer answers no result or one whole record, never a mix of two
+and never `1a 00`.
 
 Host tests cover each state and every damaged-record kind (a link, a
 second link, a directory, a socket, a wrong mode, oversized, zeroed,
@@ -2037,14 +2037,14 @@ already unlinked inode, which reads as unreadable, never damaged; two or
 more links stay damage, since td's writer never hard-links. The file is
 then opened `O_NOFOLLOW | O_NONBLOCK`, must be the inode inspected and
 pass the same owner, mode, link and size checks through its descriptor,
-is read through a `MAX_RECORD + 1` bound, and must keep its inode, size,
-mtime and ctime across the read; a failure at any of these steps is a
-race and reads as unreadable, and the next read shows what the name
-settled on. The bytes decode with the
-expected UID, and a refusal is a damaged record. `State::Enrolled` keeps
-the decoded record and so its exact-bytes digest. `State::baseline` is
-`Absent` or `Digest` for the two valid states and none for unavailable,
-so no write starts from an unavailable state.
+is read through a `MAX_RECORD + 1` bound, and must keep its inode, link
+count, size, mtime and ctime across the read; a failure at any of these
+steps is a race and reads as unreadable, and the next read shows what
+the name settled on. The bytes decode with the expected UID, and a
+refusal is a damaged record. `State::Enrolled` keeps the decoded record
+and so its exact-bytes digest. `State::baseline` is `Absent` or `Digest`
+for the two valid states and none for unavailable, so no write starts
+from an unavailable state.
 
 Publication and removal first unlink every `tmp-` entry, syncing the
 directory if any went, and compare the current state with the baseline.

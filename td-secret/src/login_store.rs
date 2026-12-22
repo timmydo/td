@@ -73,8 +73,11 @@ enum Stage {
     DirectorySynced,
 }
 
+// A rename over the record leaves its times alone when it falls in the
+// clock tick of the last change, but always takes the inode's link.
 fn unchanged_during_read(before: &Metadata, after: &Metadata) -> bool {
     same_inode(before, after)
+        && before.nlink() == after.nlink()
         && before.len() == after.len()
         && before.mtime() == after.mtime()
         && before.mtime_nsec() == after.mtime_nsec()
