@@ -1,6 +1,7 @@
 //! A devbox's keys (td-forge/DEVBOXES.md, "Provisioning"): the seed keys
 //! `metadata` keeps past the boot that offered them, and the console lines
-//! that report the machine's host key and the primary account's push key.
+//! that report the machine's host key and the primary account's push key;
+//! and the grant of `/dev/kvm` to that account ("KVM").
 //! A machine is a devbox when its volume carries root's marker, which only
 //! the volume's builder writes.
 
@@ -46,7 +47,28 @@ fn child<'a>(
 /// Whether the volume under `root` carries the devbox marker, held to the
 /// rule of the server's provisioned keys: absent, or root's alone.
 pub(crate) fn marked(root: &Path) -> Result<bool, String> {
-    ssh_render::check_provisioned_keys(root, login_state::Owner::ROOT, ssh_policy::DEVBOX_MARKER)
+    marked_by(root, login_state::Owner::ROOT)
+}
+
+fn marked_by(root: &Path, owner: login_state::Owner) -> Result<bool, String> {
+    ssh_render::check_provisioned_keys(root, owner, ssh_policy::DEVBOX_MARKER)
+}
+
+/// Run as root on a devbox: grants the primary account's group the KVM
+/// device at `node`, and says whether there is one. `owner` is whose marker
+/// under `root` counts.
+pub(crate) fn grant_kvm(
+    admission: &Alloc,
+    root: &Path,
+    owner: login_state::Owner,
+    node: &Path,
+) -> Result<bool, String> {
+    if !marked_by(root, owner)? {
+        return Err(text(admission, format_args!("this machine is no devbox")));
+    }
+    // The account's group is its uid (primary_account.rs refuses another).
+    td_kvm_node::assign(node, principals::primary_account::UID)
+        .map_err(|error| text(admission, format_args!("{}: {error}", node.display())))
 }
 
 /// On a devbox, `keys`, the seed's file, replaces the kept keys the
@@ -244,6 +266,73 @@ mod tests {
 
     fn uid(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().uid()
+    }
+
+    /// Only a valid marker reaches the node: an absent or invalid one is
+    /// refused first. With one, an absent node is no error and a node that
+    /// is not KVM's is refused.
+    #[test]
+    fn kvm_is_granted_only_under_a_valid_marker_and_only_the_kvm_device() {
+        let scratch = td_fs::TempDir::new("td-firstboot-devbox-kvm").unwrap();
+        let root = scratch.path();
+        let meta = std::fs::metadata(root).unwrap();
+        let owner = login_state::Owner {
+            uid: meta.uid(),
+            gid: meta.gid(),
+        };
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(root, 0o755);
+        let marker = root.join(ssh_policy::DEVBOX_MARKER.trim_start_matches('/'));
+        let absent = root.join("kvm");
+        let grant = |node: &Path| grant_kvm(&Alloc::UNLIMITED, root, owner, node);
+        // Every refusal below names the marker, never the node.
+        let wrong = Path::new("/dev/null");
+        let unmarked = |why: &str| {
+            for node in [wrong, &absent] {
+                let error = grant(node).unwrap_err();
+                assert!(!error.contains(node.to_str().unwrap()), "{why}: {error}");
+            }
+        };
+
+        unmarked("no state directory");
+        let mut directory = root.to_path_buf();
+        for part in ["var", "lib", "td"] {
+            directory.push(part);
+            std::fs::create_dir(&directory).unwrap();
+            mode(&directory, 0o755);
+        }
+        unmarked("no marker");
+        assert!(grant(&absent).unwrap_err().contains("no devbox"));
+
+        std::os::unix::fs::symlink("/etc/passwd", &marker).unwrap();
+        unmarked("a link");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        mode(&marker, 0o644);
+        unmarked("a directory");
+        std::fs::remove_dir(&marker).unwrap();
+
+        std::fs::write(&marker, "td-devbox\n").unwrap();
+        for bits in [0o600, 0o664, 0o666, 0o755] {
+            mode(&marker, bits);
+            unmarked("another mode");
+        }
+        mode(&marker, 0o644);
+        let second = marker.with_extension("second");
+        std::fs::hard_link(&marker, &second).unwrap();
+        unmarked("two links");
+        std::fs::remove_file(&second).unwrap();
+        let other = login_state::Owner {
+            uid: owner.uid.wrapping_add(1),
+            ..owner
+        };
+        assert!(grant_kvm(&Alloc::UNLIMITED, root, other, &absent).is_err());
+
+        assert_eq!(grant(&absent), Ok(false));
+        let error = grant(wrong).unwrap_err();
+        assert!(error.contains("/dev/null"), "{error}");
     }
 
     /// The report prints the key alone, and refuses a file that is not one

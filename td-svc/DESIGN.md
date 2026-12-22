@@ -1968,10 +1968,12 @@ the server ships none. Its table is the desktop's units
 restricted to what a headless machine needs: hostname, td-firstboot,
 rootcheck, the profiler and its evidence, netup, network, td-admin, sshd and
 bootsuccess, plus the server's own server-setup, power-button, metadata,
-cloud-metadata, devbox-glibc and devbox-keys (skipped unless the volume
-is a devbox's; td-forge/DEVBOXES.md, "Foreign glibc programs", and
-"Instance metadata") and healthwatch. A server's rootcheck also follows
-devbox-glibc, so td-sshd never starts before a devbox's glibc layout.
+cloud-metadata, devbox-glibc, devbox-kvm and devbox-keys (skipped unless
+the volume is a devbox's; td-forge/DEVBOXES.md, "Foreign glibc
+programs", "KVM", and "Instance metadata") and healthwatch. A server's
+rootcheck also follows devbox-glibc and devbox-kvm, so td-sshd never
+starts before a devbox's glibc layout and KVM grant are settled. Both
+edges are ordering only: either unit's failure delays nothing further.
 The desktop's `zram` oneshot, which
 turns on compressed swap
 in RAM (`unsafe/td-init.md`, `swapon(2)`), is not among them: a server has no
@@ -1988,6 +1990,13 @@ the desktop's `td-seatd assign-kvm 1000`. This grants the primary
 account access to a present KVM character device (10:232, root:1000,
 0660), including all SSH sessions admitted to that account. A machine
 without KVM can boot and must be checked before running guests.
+Any other server grants the node only on a devbox, where the
+`devbox-kvm` unit runs `td-firstboot devbox-kvm`: the same grant,
+through td-kvm-node, after that command validates the marker. A missing
+node is success. td-svc skips the unit when the marker is absent or its
+path is untrusted (a link, not a regular file, not root's, or writable
+by others); a marker that only the command's stricter check refuses, or
+another device at that path, fails the unit. Neither changes anything.
 Neither the ordinary server nor the forge grants this access. The
 builder image starts no worker and cannot also select `--forge`.
 

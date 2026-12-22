@@ -9,7 +9,11 @@ pub fn recipe() -> Recipe {
     let [directory, facade, compile_facade] = crate::shared::direct_td_std(rustc);
     let [power_source, power_library] =
         crate::shared::direct_td_power(rustc, include_str!("../../../td-power/src/lib.rs"));
+    let [kvm_source, kvm_library] =
+        crate::shared::direct_td_kvm_node(rustc, include_str!("../../../td-kvm-node/src/lib.rs"));
     let steps = vec![
+        kvm_source,
+        kvm_library,
         power_source,
         power_library,
         directory,
@@ -79,6 +83,8 @@ pub fn recipe() -> Recipe {
                 "--extern",
                 "td_backlight={src}/libtd_backlight.rlib",
                 "--extern",
+                "td_kvm_node={src}/libtd_kvm_node.rlib",
+                "--extern",
                 "td_power={src}/libtd_power.rlib",
                 "--extern",
                 "td_std={root}/libtd_std.rlib",
@@ -138,6 +144,7 @@ mod tests {
         assert!(production.contains("#![forbid(unsafe_code)]"));
         assert!(steps.iter().any(|step| matches!(step, Step::Run { argv, .. }
             if argv.iter().any(|arg| arg == "{out}/bin/td-seatd")
+                && argv.windows(2).any(|pair| pair == ["--extern", "td_kvm_node={src}/libtd_kvm_node.rlib"])
                 && argv.windows(2).any(|pair| pair == ["--extern", "td_power={src}/libtd_power.rlib"])
                 && argv.windows(2).any(|pair| pair == ["--extern", "td_std={root}/libtd_std.rlib"])
                 && argv.windows(2).any(|pair| pair == ["--cfg", "feature=\"target-recipe\""])

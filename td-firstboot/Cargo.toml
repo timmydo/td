@@ -24,8 +24,10 @@ path = "src/main.rs"
 [workspace]
 
 # The TPM 2.0 client under td-secret's shared sealed-store module, and the
-# heap facade the mounted td-encoding names (td-std/DESIGN.md).
+# heap facade the mounted td-encoding names (td-std/DESIGN.md), and the KVM
+# node grant td-seatd shares.
 [dependencies]
+td-kvm-node = { path = "../td-kvm-node" }
 td-std = { path = "../td-std" }
 td-tpm = { path = "../td-tpm" }
 

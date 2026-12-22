@@ -177,7 +177,14 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let mut steps = Vec::new();
-    steps.extend(crate::shared::direct_td_std(rustc));
+    // The KVM node grant td-seatd shares.
+    let kvm_node =
+        crate::shared::direct_td_kvm_node(rustc, include_str!("../../../td-kvm-node/src/lib.rs"));
+    steps.extend(
+        crate::shared::direct_td_std(rustc)
+            .into_iter()
+            .chain(kvm_node),
+    );
     for directory in [
         "{out}/bin",
         "{src}/td-firstboot/src",
@@ -385,6 +392,8 @@ pub fn recipe() -> Recipe {
                 "td_tpm={root}/libtd_tpm.rlib",
                 "--extern",
                 "td_std={root}/libtd_std.rlib",
+                "--extern",
+                "td_kvm_node={src}/libtd_kvm_node.rlib",
                 // td-tpm's own dependency, td-fido, is found here.
                 "-L",
                 "dependency={root}",
@@ -580,6 +589,7 @@ mod tests {
         for (flag, value) in [
             ("--extern", "td_tpm={root}/libtd_tpm.rlib"),
             ("--extern", "td_std={root}/libtd_std.rlib"),
+            ("--extern", "td_kvm_node={src}/libtd_kvm_node.rlib"),
             ("-L", "dependency={root}"),
         ] {
             let at = mine

@@ -48,9 +48,6 @@ const MAX_CARDS: usize = 64;
 const VGEM: &str = "vgem";
 const INPUT_DIR: &str = "/dev/input";
 const SOUND_DIR: &str = "/dev/snd";
-const KVM_DEVICE: &str = "/dev/kvm";
-const KVM_MAJOR: u64 = 10;
-const KVM_MINOR: u64 = 232;
 const MAX_PLAYBACK_DEVICES: usize = 64;
 /// ALSA's most cards (`SNDRV_CARDS`), each with one control node.
 const MAX_CONTROL_DEVICES: usize = 32;
@@ -593,22 +590,6 @@ fn render_access(
         return Err(Node("device or permissions changed at readback"));
     }
     Ok(())
-}
-
-fn assign_kvm(path: &Path, gid: u32) -> io::Result<()> {
-    // PID 1 runs this on root-owned devtmpfs before any login can start.
-    let node = match fs::symlink_metadata(path) {
-        Ok(node) => node,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if !node.file_type().is_char_device()
-        || (device_major(node.rdev()), device_minor(node.rdev())) != (KVM_MAJOR, KVM_MINOR)
-    {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    unix_fs::lchown(path, Some(0), Some(gid))?;
-    fs::set_permissions(path, Permissions::from_mode(0o660))
 }
 
 fn kvm_gid(args: &[String]) -> Option<u32> {
@@ -1597,8 +1578,8 @@ fn main() {
             eprintln!("usage: td-seatd assign-kvm GID (a valid non-root group ID)");
             process::exit(2);
         };
-        if let Err(error) = assign_kvm(Path::new(KVM_DEVICE), gid) {
-            eprintln!("td-seatd: assign-kvm {KVM_DEVICE}: {error}");
+        if let Err(error) = td_kvm_node::assign(Path::new(td_kvm_node::DEVICE), gid) {
+            eprintln!("td-seatd: assign-kvm {}: {error}", td_kvm_node::DEVICE);
             process::exit(1);
         }
         return;
@@ -1672,19 +1653,6 @@ mod tests {
         verify_owner_mode(&old, owner, 0o660).unwrap();
         assert!(render_access(&path, true, owner, same).is_err());
         verify_owner_mode(&path, owner, 0o600).unwrap();
-    }
-
-    #[test]
-    fn kvm_assignment_accepts_absence_and_refuses_non_kvm_nodes() {
-        let root = td_fs::TempDir::new("td-seat-kvm").unwrap();
-        let path = root.path().join("kvm");
-        assign_kvm(&path, 1000).unwrap();
-        for wrong in [Path::new("/dev/null"), root.path()] {
-            assert!(assign_kvm(wrong, 1000).is_err());
-        }
-        unix_fs::symlink(root.path().join("absent"), &path).unwrap();
-        assert!(assign_kvm(&path, 1000).is_err());
-        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
     }
 
     #[test]

@@ -378,6 +378,7 @@ fn usage() -> String {
          td-firstboot hostname prepares and activates the persistent hostname\n  \
          td-firstboot metadata applies an attached NoCloud seed's hostname and Ed25519 keys on a server, and keeps the keys on a devbox\n  \
          td-firstboot devbox-keys, as a devbox's primary account, makes its push key when absent and prints the host and push keys\n  \
+         td-firstboot devbox-kvm grants a devbox's primary account a present /dev/kvm\n  \
          td-firstboot cloud-metadata applies the hostname and Ed25519 keys of the metadata service DMI names, once the network is up\n  \
          td-firstboot check-principals ROOT [--applications] validates staged deployment identities without writing; --applications requires ROOT's application declarations, which a root without it must lack\n  \
          td-firstboot check-primary-name ROOT NAME checks a proposed human name without writing\n  \
@@ -495,6 +496,21 @@ fn run_with_primary(
                 (DEVBOX_HOST_KEY_PREFIX, DEVBOX_PUSH_KEY_PREFIX),
             )
             .map_err(Failure::Failed)
+        }
+        Invocation::DevboxKvm => {
+            let granted = devbox::grant_kvm(
+                admission,
+                Path::new("/"),
+                login_state::Owner::ROOT,
+                Path::new(td_kvm_node::DEVICE),
+            )
+            .map_err(Failure::Failed)?;
+            return emit(if granted {
+                "td-firstboot: the primary account may open /dev/kvm\n"
+            } else {
+                "td-firstboot: no /dev/kvm to grant\n"
+            })
+            .map_err(Failure::Failed);
         }
         Invocation::CloudMetadata => return apply_cloud_metadata(),
         Invocation::CheckPrincipals(root, applications) => {
@@ -736,6 +752,7 @@ enum Invocation {
     Hostname,
     Metadata,
     DevboxKeys,
+    DevboxKvm,
     CloudMetadata,
     /// A staged root, and whether it must declare applications (a
     /// desktop's) or must not (a server's).
@@ -1042,6 +1059,16 @@ fn parse_in(admission: &allocation::Alloc, args: &[String]) -> Result<Invocation
         } else {
             Err(Failure::Usage(
                 allocation::string_in(admission, "devbox-keys takes no operands")
+                    .unwrap_or_default(),
+            ))
+        };
+    }
+    if args.first().is_some_and(|arg| arg == "devbox-kvm") {
+        return if args.len() == 1 {
+            Ok(Invocation::DevboxKvm)
+        } else {
+            Err(Failure::Usage(
+                allocation::string_in(admission, "devbox-kvm takes no operands")
                     .unwrap_or_default(),
             ))
         };
@@ -2234,6 +2261,11 @@ mod hostname_tests {
         ));
         assert!(parse(&["devbox-keys".into(), "unexpected".into()]).is_err());
         assert!(matches!(
+            parse(&["devbox-kvm".into()]),
+            Ok(Invocation::DevboxKvm)
+        ));
+        assert!(parse(&["devbox-kvm".into(), "1000".into()]).is_err());
+        assert!(matches!(
             parse(&["cloud-metadata".into()]),
             Ok(Invocation::CloudMetadata)
         ));
@@ -2254,6 +2286,7 @@ mod tests {
             | Invocation::Hostname
             | Invocation::Metadata
             | Invocation::DevboxKeys
+            | Invocation::DevboxKvm
             | Invocation::CloudMetadata
             | Invocation::CheckPrincipals(..)
             | Invocation::CheckPrimaryName(_, _)

@@ -191,12 +191,17 @@ run path that names nothing, so only the devbox's glibc layout loads it
 (td-forge/DEVBOXES.md, "Foreign glibc programs"). It must run by its
 path and by name from a login shell's `PATH`, `bash` must set
 `BASH_REMATCH`, the installers' tools and the trust store must be there
-and `/tmp` must take a file. td-vmm's power button must then end the
+and `/tmp` must take a file. That session also reads `/dev/kvm`'s type,
+device number, owner, group and mode with `stat` and opens it for
+reading and writing as the account (td-forge/DEVBOXES.md, "KVM"). On a
+host without nested virtualization the guest's CPU has neither `vmx` nor
+`svm`; the step then requires no node, and says on standard error that
+the grant went unproven. td-vmm's power button must then end the
 machine itself, after the guest's `power-button` line and td-svc's
 `poweroff: stopping every service`. A second boot without the seed must
 report the stable host key and the same two keys, the kept seed key must
-still log in, and the probe must run again through the link that boot
-made.
+still log in, the probe must run again through the link that boot made, and
+the KVM node must be granted again.
 Run it with `td-recipe-eval native-boot-devbox /absolute/path/to/td-vmm`.
 
 The `native-deploy-rollback` step boots a private two-deployment desktop

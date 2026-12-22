@@ -178,6 +178,31 @@ The desktop keeps `native-glibc` to its sandboxes.
 What the layout does not supply is a library td does not build,
 `libstdc++` among them, or a `/usr`.
 
+### KVM
+
+A devbox whose host gives its guests a virtualization extension has
+`/dev/kvm`, and its primary account may open it, so the operator can run
+td's VM checks there. On each boot the `devbox-kvm` unit, which runs
+only on a volume carrying the devbox marker ("Provisioning"), runs
+`td-firstboot devbox-kvm` as root. That validates the marker itself, as
+strictly as the seed's keys do, and makes the node `root:1000`, mode
+0660, only if it is character device 10:232. rootcheck, and so td-sshd,
+starts after the unit, so a login finds the node granted. Nothing
+requires the unit: without a node it succeeds and says so, and a
+failure is logged, leaves the node root's alone and does not keep the
+operator out. A server without the marker leaves the node root's, except
+the builder variant, which grants it on every boot (`td-svc/DESIGN.md`).
+
+The grant covers the whole primary group, the coding agent CLIs and
+everything else the account runs. With it the account can create virtual
+machines, run guest code on the CPU's virtualization extension, pin
+memory for them, and call the devbox kernel's KVM interface, a large
+attack surface toward the devbox's root and, through the host's nested
+virtualization, the host. It gives no other device, file or network
+access, and a guest reaches only what its VMM, running as the account,
+reaches. The host decides whether to offer nested virtualization; the
+KVM boundary around the devbox ("Trust") is then the host's nested one.
+
 ### Coding agent CLIs
 
 The operator installs Claude Code, OpenAI's Codex CLI and Google's

@@ -11,6 +11,10 @@ name = "td-fs"
 version = "0.1.0"
 
 [[package]]
+name = "td-kvm-node"
+version = "0.1.0"
+
+[[package]]
 name = "td-power"
 version = "0.1.0"
 
@@ -20,6 +24,7 @@ version = "0.1.0"
 dependencies = [
  "td-backlight",
  "td-fs",
+ "td-kvm-node",
  "td-power",
  "td-std",
 ]

@@ -71,7 +71,12 @@ const RUNTIME: &str = "set -e; \
      head chmod mkdir mv cp rm ln readlink id; do \
      command -v \"$tool\" >/dev/null || { echo \"TD-DEVBOX-MISSING $tool\"; exit 1; }; done; \
      [ -s /etc/ssl/certs/ca-certificates.crt ]; \
-     scratch=$(mktemp); rm \"$scratch\"; echo TD-DEVBOX-RUNTIME-OK";
+     scratch=$(mktemp); rm \"$scratch\"; echo TD-DEVBOX-RUNTIME-OK; \
+     if [ -e /dev/kvm ]; then \
+     stat -c 'TD-DEVBOX-KVM %F %t:%T %u:%g %a' /dev/kvm; \
+     (: <> /dev/kvm) && echo TD-DEVBOX-KVM-OPENED; \
+     elif grep -Eq '^flags.* (vmx|svm)( |$)' /proc/cpuinfo; then echo TD-DEVBOX-KVM-MISSING; \
+     else echo TD-DEVBOX-KVM-ABSENT; fi";
 /// The lines [`RUNTIME`] prints, in order.
 const RUNTIME_LINES: &[&str] = &[
     "TD-DEVBOX-GLIBC-DIRECT",
@@ -79,6 +84,16 @@ const RUNTIME_LINES: &[&str] = &[
     "TD-DEVBOX-BASH-box",
     "TD-DEVBOX-RUNTIME-OK",
 ];
+/// What [`RUNTIME`] prints of a KVM node the primary account was granted:
+/// character device 10:232 in hexadecimal, root's and the account's group's,
+/// mode 0660, and that the account opened it for reading and writing.
+const KVM_GRANTED: &[&str] = &[
+    "TD-DEVBOX-KVM character special file a:e8 0:1000 660",
+    "TD-DEVBOX-KVM-OPENED",
+];
+/// What it prints instead where the host gives its guests no virtualization
+/// extension, and so the guest's kernel makes no node.
+const KVM_ABSENT: &str = "TD-DEVBOX-KVM-ABSENT";
 /// What a runtime session may print: a login shell's greeting and the lines.
 const RUNTIME_OUTPUT: usize = 8192;
 /// What the guest prints once the button is pressed, in order of need.
@@ -86,6 +101,17 @@ const PRESSED: &[&str] = &[
     "td-svc power-button: pressed; requesting poweroff",
     "poweroff: stopping every service",
 ];
+
+/// Whether a runtime session's output shows the KVM node granted, or a guest
+/// that can have none; nothing when it shows neither.
+fn kvm_granted(said: &[u8]) -> Option<bool> {
+    let printed = |wanted: &str| said.split(|b| *b == b'\n').any(|l| l == wanted.as_bytes());
+    if KVM_GRANTED.iter().all(|line| printed(line)) {
+        Some(true)
+    } else {
+        printed(KVM_ABSENT).then_some(false)
+    }
+}
 
 /// The two keys a devbox reports, each the blob of an `ssh-ed25519` key.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -305,6 +331,19 @@ impl Forward<'_> {
                     "devbox runtime session did not print",
                     expected,
                 ));
+            }
+        }
+        match kvm_granted(said) {
+            Some(true) => eprintln!("native-boot-devbox: the account opened /dev/kvm"),
+            Some(false) => eprintln!(
+                "native-boot-devbox: no nested virtualization here: the /dev/kvm grant is unproven"
+            ),
+            None => {
+                return Err(error(
+                    admission,
+                    "devbox did not grant its account /dev/kvm; the session printed",
+                    said.escape_ascii(),
+                ))
             }
         }
         Ok(())
@@ -768,6 +807,25 @@ mod tests {
     use super::*;
 
     const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
+
+    #[test]
+    fn a_kvm_node_is_granted_absent_or_a_failure() {
+        let granted = KVM_GRANTED.join("\n");
+        assert_eq!(kvm_granted(granted.as_bytes()), Some(true));
+        assert_eq!(
+            kvm_granted(format!("x\n{KVM_ABSENT}\n").as_bytes()),
+            Some(false)
+        );
+        for refused in [
+            "",
+            KVM_GRANTED[0],
+            KVM_GRANTED[1],
+            "TD-DEVBOX-KVM-MISSING",
+            "TD-DEVBOX-KVM character special file a:e8 0:0 600",
+        ] {
+            assert_eq!(kvm_granted(refused.as_bytes()), None, "{refused}");
+        }
+    }
 
     #[test]
     fn a_devbox_key_record_is_one_ed25519_blob_reported_once() {

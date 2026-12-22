@@ -1824,6 +1824,7 @@ const SERVER_TD_SVC_UNITS: &[&str] = &[
     "hostname",
     "td-firstboot",
     "devbox-glibc",
+    "devbox-kvm",
     "devbox-keys",
     "rootcheck",
     "profiler",
@@ -1864,6 +1865,7 @@ fn td_svc_units(sys: &SystemDef) -> &'static [&'static str] {
             "td-admin",
             "td-firstboot",
             "devbox-glibc",
+            "devbox-kvm",
             "devbox-keys",
             "rootcheck",
             "netup",
@@ -1899,6 +1901,9 @@ mod svc_timeouts {
     pub const DEVBOX_KEYS: u32 = 120;
     /// A devbox's td glibc layout: one link made in /run.
     pub const DEVBOX_GLIBC: u32 = 30;
+    /// A devbox's KVM node: one check of the marker and one node's group and
+    /// mode.
+    pub const DEVBOX_KVM: u32 = 30;
     /// Dozens of greps over /proc/mounts, two `exec-primary` runs, and write probes.
     pub const ROOTCHECK: u32 = 120;
     /// Validates and assigns the display card and framebuffer plus the
@@ -2220,6 +2225,15 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
          condition-path={devbox_marker}\n\
          timeout={devbox_glibc}\n\
          \n\
+         # A devbox's KVM device (DEVBOXES.md, \"KVM\"): on a volume its\n\
+         # builder marked, the primary account may open /dev/kvm. rootcheck,\n\
+         # and so sshd, follows it; its failure stops neither.\n\
+         [devbox-kvm]\n\
+         type=oneshot\n\
+         exec=/bin/td-firstboot devbox-kvm\n\
+         condition-path={devbox_marker}\n\
+         timeout={devbox_kvm}\n\
+         \n\
          # A devbox's keys (DEVBOXES.md, \"Provisioning\"): on a\n\
          # volume its builder marked, the primary account's push key is made\n\
          # once, and both public keys go to the console on every boot.\n\
@@ -2234,7 +2248,7 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
          [rootcheck]\n\
          type=oneshot\n\
          exec=/etc/rootcheck\n\
-         after=td-firstboot,devbox-glibc\n\
+         after=td-firstboot,devbox-glibc,devbox-kvm\n\
          timeout={rootcheck}\n\
          \n\
          [profiler]\n\
@@ -2315,6 +2329,7 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
         devbox_marker = ssh_policy::DEVBOX_MARKER,
         devbox_keys = svc_timeouts::DEVBOX_KEYS,
         devbox_glibc = svc_timeouts::DEVBOX_GLIBC,
+        devbox_kvm = svc_timeouts::DEVBOX_KVM,
         native_glibc_root = NATIVE_GLIBC_ROOT,
         native_glibc_run = NATIVE_GLIBC_RUN,
         rootcheck = svc_timeouts::ROOTCHECK,
@@ -20018,6 +20033,18 @@ mod server_tests {
                 assert!(!desktop.iter().any(|(unit, _)| unit == name));
                 continue;
             }
+            if name == "devbox-kvm" {
+                assert_eq!(value(keys, "type"), Some("oneshot"));
+                assert_eq!(value(keys, "exec"), Some("/bin/td-firstboot devbox-kvm"));
+                assert_eq!(
+                    value(keys, "condition-path"),
+                    Some(ssh_policy::DEVBOX_MARKER)
+                );
+                assert_eq!(value(keys, "after"), None);
+                assert_eq!(value(keys, "requires"), None);
+                assert!(!desktop.iter().any(|(unit, _)| unit == name));
+                continue;
+            }
             if name == "healthwatch" {
                 assert_eq!(value(keys, "type"), Some("oneshot"));
                 assert_eq!(value(keys, "exec"), Some("/etc/healthwatch"));
@@ -20043,8 +20070,8 @@ mod server_tests {
                 "rootcheck" => {
                     assert_eq!(
                         value(keys, "after"),
-                        Some("td-firstboot,devbox-glibc"),
-                        "td-sshd and its kin follow a devbox's glibc layout"
+                        Some("td-firstboot,devbox-glibc,devbox-kvm"),
+                        "td-sshd and its kin follow a devbox's glibc layout and KVM grant"
                     );
                     assert_eq!(except(keys, &["after"]), except(stock, &["after"]));
                 }
@@ -20686,8 +20713,42 @@ mod server_tests {
         }
     }
 
+    /// A builder's PID 1 grants the primary account KVM on every boot. Every
+    /// other server grants it only through `devbox-kvm`, which a volume
+    /// without the devbox marker skips, before td-sshd starts and with
+    /// nothing requiring it.
     #[test]
-    fn only_the_builder_server_grants_kvm_to_the_primary_account() {
+    fn a_server_grants_kvm_only_on_a_builder_or_under_the_devbox_marker() {
+        for sys in [&SERVER, &BUILDER, &FORGE] {
+            let table = tests::parse_table(&build_td_svc_conf(sys));
+            let unit = |name: &str| {
+                table
+                    .iter()
+                    .find(|(unit, _)| unit == name)
+                    .map(|(_, keys)| keys)
+                    .unwrap()
+            };
+            assert_eq!(
+                value(unit("devbox-kvm"), "condition-path"),
+                Some(ssh_policy::DEVBOX_MARKER)
+            );
+            let follows = |name: &str, earlier: &str| {
+                value(unit(name), "after")
+                    .is_some_and(|after| after.split(',').any(|unit| unit == earlier))
+            };
+            assert!(follows("sshd", "rootcheck") && follows("rootcheck", "devbox-kvm"));
+            for (name, keys) in &table {
+                assert!(
+                    !value(keys, "requires")
+                        .is_some_and(|units| units.split(',').any(|unit| unit == "devbox-kvm")),
+                    "{name}"
+                );
+                let exec = value(keys, "exec").unwrap_or_default();
+                assert!(!exec.contains("assign-kvm"), "{name}");
+                assert_eq!(exec.contains("devbox-kvm"), name == "devbox-kvm", "{name}");
+            }
+        }
+        assert!(!build_td_svc_conf(&SYSTEM).contains("devbox-kvm"));
         let entry = "::sysinit:/bin/td-seatd assign-kvm 1000\n";
         let boot = build_inittab(&BUILDER);
         assert_eq!(boot.matches(entry).count(), 1);

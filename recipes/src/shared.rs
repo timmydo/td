@@ -27,9 +27,31 @@ fn td_std_sources() -> [Step; 2] {
 
 /// The same read-only machine selection for directly compiled consumers.
 pub fn direct_td_power(rustc: &str, source: &str) -> [Step; 2] {
+    direct_library(
+        rustc,
+        source,
+        "td_power",
+        "{src}/td_power.rs",
+        "{src}/libtd_power.rlib",
+    )
+}
+
+/// The KVM node grant for directly compiled consumers.
+pub fn direct_td_kvm_node(rustc: &str, source: &str) -> [Step; 2] {
+    direct_library(
+        rustc,
+        source,
+        "td_kvm_node",
+        "{src}/td_kvm_node.rs",
+        "{src}/libtd_kvm_node.rlib",
+    )
+}
+
+/// A one-file std library, written at `path` and compiled to `library`.
+fn direct_library(rustc: &str, source: &str, name: &str, path: &str, library: &str) -> [Step; 2] {
     [
         Step::WriteFile {
-            path: "{src}/td_power.rs".into(),
+            path: path.into(),
             content: source.into(),
             exec: false,
         },
@@ -42,7 +64,7 @@ pub fn direct_td_power(rustc: &str, source: &str) -> [Step; 2] {
                 "--crate-type",
                 "rlib",
                 "--crate-name",
-                "td_power",
+                name,
                 "--target",
                 "x86_64-unknown-linux-gnu",
                 "-C",
@@ -52,8 +74,8 @@ pub fn direct_td_power(rustc: &str, source: &str) -> [Step; 2] {
                 "-C",
                 "relocation-model=static",
                 "-o",
-                "{src}/libtd_power.rlib",
-                "{src}/td_power.rs",
+                library,
+                path,
             ],
         )
         .env("SOURCE_DATE_EPOCH", "1"),
