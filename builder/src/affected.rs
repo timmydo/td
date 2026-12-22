@@ -468,6 +468,10 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-tpm/src", "recipes/src/recipes/td-secret.rs"),
     ("td-tpm/src", "recipes/src/recipes/td-firstboot.rs"),
     ("td-kvm-node/src", "recipes/src/recipes/td-firstboot.rs"),
+    ("td-alloc/src", "recipes/src/recipes/td-firstboot.rs"),
+    ("td-calendar/src", "recipes/src/recipes/td-firstboot.rs"),
+    ("td-civil/src", "recipes/src/recipes/td-firstboot.rs"),
+    ("td-json/src", "recipes/src/recipes/td-firstboot.rs"),
     ("td-tpm/src", "recipes/src/recipes/td-boot.rs"),
     ("td-tpm/src", "recipes/src/recipes/td-install.rs"),
     (

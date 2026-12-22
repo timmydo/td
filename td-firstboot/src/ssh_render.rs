@@ -60,7 +60,7 @@ pub(crate) fn boot_render(
         check_provisioned_keys(root, owner, ssh_policy::SSHD_PROVISIONED_AUTHORIZED_KEYS)?;
     }
     if provisioned == ssh_policy::Provisioned::Forge {
-        check_provisioned_keys(root, owner, "/var/lib/td/forge-key")?;
+        forge_enrolled(root, owner)?;
     }
     if provisioned == ssh_policy::Provisioned::Devbox {
         check_provisioned_keys(root, owner, ssh_policy::SSHD_DEVBOX_AUTHORIZED_KEYS)?;
@@ -73,6 +73,13 @@ pub(crate) fn boot_render(
         owner.gid,
     )?;
     Ok(form)
+}
+
+/// Whether the volume under `root` carries a forge enrollment, held to the
+/// rule of the provisioned keys: its operator key is absent, or `owner`'s
+/// alone to write.
+pub(crate) fn forge_enrolled(root: &Path, owner: login_state::Owner) -> Result<bool, String> {
+    check_provisioned_keys(root, owner, "/var/lib/td/forge-key")
 }
 
 /// A server whose volume carries the devbox marker renders the devbox's

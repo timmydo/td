@@ -5,9 +5,10 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, SocketAddrV4, TcpStream};
 use std::time::{Duration, Instant};
 
-/// A response's whole size, head and body.
-const MAX_RESPONSE: usize = 256 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
+/// A response's whole size: its head, and a body as long as the largest
+/// value a metadata service serves, GCE's 256 KiB attribute.
+const MAX_RESPONSE: usize = MAX_HEAD + 256 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Response {
@@ -260,6 +261,36 @@ mod tests {
         );
         assert_eq!(response(404).text_or_absent("x").unwrap(), None);
         assert!(response(500).text_or_absent("x").is_err());
+    }
+
+    /// The largest attribute GCE serves is read whole, and a service that
+    /// goes on past the bound is refused.
+    #[test]
+    fn a_response_is_bounded() {
+        let ask = |length: usize| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
+                panic!("an IPv4 listener has an IPv4 address");
+            };
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                let mut buffer = [0; 512];
+                while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    seen.extend_from_slice(&buffer[..read]);
+                }
+                // The client hangs up on the one it refuses.
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\n\r\n")
+                    .and_then(|()| stream.write_all(&vec![b'k'; length]));
+            });
+            let response = request(address, "GET", "/", &[], b"", Duration::from_secs(20));
+            server.join().unwrap();
+            response
+        };
+        assert_eq!(ask(256 * 1024).unwrap().body.len(), 256 * 1024);
+        assert!(ask(MAX_RESPONSE).unwrap_err().contains("response past"));
     }
 
     /// Against a local listener, as a metadata service answers, but keeping

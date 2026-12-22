@@ -467,7 +467,7 @@ fn run_with_primary(
             })
             .map_err(Failure::Failed);
         }
-        Invocation::CloudMetadata => return apply_cloud_metadata(),
+        Invocation::CloudMetadata => return apply_cloud_metadata(admission),
         Invocation::CheckPrincipals(root, applications) => {
             let registry = principals::check_deployment(&root).map_err(Failure::Failed)?;
             let declarations =
@@ -1534,19 +1534,24 @@ fn set_kernel_hostname(name: &hostname::Hostname) -> Result<(), Failure> {
 /// once the network is up: the service the firmware's DMI names gives the
 /// hostname, saved and then set, which td-netd's daemon renders into
 /// `/etc/hosts`, and Ed25519 keys for the file a NoCloud seed would have
-/// written. An attached seed, or a machine no cloud's DMI names, changes
-/// nothing. On Azure the VM then reports ready, whatever its metadata
+/// written. An attached seed, a machine no cloud's DMI names, or a forge on
+/// GCE changes nothing. On Azure the VM then reports ready, whatever its metadata
 /// gave, since it booted and has its image's way in; a failure of both is
 /// reported whole.
-fn apply_cloud_metadata() -> Result<(), Failure> {
-    if Path::new(metadata::NOCLOUD_MARKER).exists() {
-        return emit("TD-CLOUD-METADATA-SKIPPED nocloud\n").map_err(Failure::Failed);
-    }
-    let Some(cloud) = cloud::detect(Path::new(cloud::DMI)) else {
-        return emit("TD-CLOUD-METADATA-NONE\n").map_err(Failure::Failed);
+fn apply_cloud_metadata(admission: &allocation::Alloc) -> Result<(), Failure> {
+    let cloud = match cloud::source(
+        Path::new(metadata::NOCLOUD_MARKER),
+        Path::new(cloud::DMI),
+        Path::new("/"),
+        login_state::Owner::ROOT,
+    )
+    .map_err(Failure::Failed)?
+    {
+        cloud::Source::Cloud(cloud) => cloud,
+        cloud::Source::Nowhere(reason) => return emit(reason).map_err(Failure::Failed),
     };
     let deadline = std::time::Instant::now() + cloud::BUDGET;
-    let applied = cloud::fetch(cloud, cloud::IMDS, deadline)
+    let applied = cloud::fetch(admission, cloud, cloud::IMDS, deadline)
         .map_err(|error| Failure::Failed(format!("{} metadata: {error}", cloud.name())))
         .and_then(|request| apply_cloud_request(cloud, &request));
     if cloud == cloud::Cloud::Azure {

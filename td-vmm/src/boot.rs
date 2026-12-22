@@ -178,6 +178,7 @@ pub(super) fn load(
 pub(super) enum Cloud {
     Azure,
     Ec2,
+    Gce,
 }
 
 /// SMBIOS 3 entry point in the legacy scan window and its table, both
@@ -185,9 +186,11 @@ pub(super) enum Cloud {
 pub(super) fn cloud_identity(ram: &mut [u8], cloud: Cloud) -> io::Result<()> {
     const ENTRY: usize = 0xf0000;
     const TABLE: usize = ENTRY + 0x100;
-    let system: &[u8] = match cloud {
-        Cloud::Azure => b"Microsoft Corporation\0\0",
-        Cloud::Ec2 => b"Amazon EC2\0\0",
+    // The Type 1 strings, and which of them is the product name.
+    let (system, product): (&[u8], u8) = match cloud {
+        Cloud::Azure => (b"Microsoft Corporation\0\0", 0),
+        Cloud::Ec2 => (b"Amazon EC2\0\0", 0),
+        Cloud::Gce => (b"Google\0Google Compute Engine\0\0", 2),
     };
     let mut cursor = TABLE;
     let mut append = |data: &[u8]| -> io::Result<()> {
@@ -196,7 +199,7 @@ pub(super) fn cloud_identity(ram: &mut [u8], cloud: Cloud) -> io::Result<()> {
         Ok(())
     };
     let mut info = [0; 27];
-    put(&mut info, 0, &[1, 27, 1, 0, 1])?;
+    put(&mut info, 0, &[1, 27, 1, 0, 1, product])?;
     append(&info)?;
     append(system)?;
     if matches!(cloud, Cloud::Azure) {
@@ -224,9 +227,15 @@ mod tests {
     #[test]
     #[allow(clippy::indexing_slicing)]
     fn cloud_entry_describes_its_table_in_reserved_memory() -> io::Result<()> {
-        for (cloud, vendor, chassis) in [
-            (Cloud::Ec2, b"Amazon EC2".as_slice(), false),
-            (Cloud::Azure, b"Microsoft Corporation".as_slice(), true),
+        for (cloud, vendor, product, chassis) in [
+            (Cloud::Ec2, b"Amazon EC2".as_slice(), 0, false),
+            (Cloud::Azure, b"Microsoft Corporation".as_slice(), 0, true),
+            (
+                Cloud::Gce,
+                b"Google\0Google Compute Engine".as_slice(),
+                2,
+                false,
+            ),
         ] {
             let mut memory = vec![0; HIGH_RAM];
             cloud_identity(&mut memory, cloud)?;
@@ -237,7 +246,7 @@ mod tests {
             let address = u64::from_le_bytes(field(entry, 16)?) as usize;
             let size = u32::from_le_bytes(field(entry, 12)?) as usize;
             let table = &memory[address..address + size];
-            assert_eq!(&table[..5], &[1, 27, 1, 0, 1]);
+            assert_eq!(&table[..6], &[1, 27, 1, 0, 1, product]);
             let strings = &table[27..];
             assert!(strings.starts_with(vendor));
             let tail = &strings[vendor.len() + 2..];

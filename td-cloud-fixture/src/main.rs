@@ -21,8 +21,19 @@ const GOAL: &str = concat!(
 enum Reply {
     Text(&'static str),
     Key,
+    Lines(&'static [Line]),
     Absent,
     Ready,
+}
+
+/// One of GCE's `ssh-keys` lines.
+enum Line {
+    /// The server's account and the key it must admit.
+    Admitted,
+    /// The server's account and a key that has expired.
+    Expired,
+    /// Another user's key.
+    Other(&'static str),
 }
 
 struct Exchange {
@@ -86,6 +97,45 @@ const AZURE: &[Exchange] = &[
         header: ("x-ms-version", "2012-11-30"),
         reply: Reply::Ready,
     },
+];
+
+const fn gce(request: &'static str, reply: Reply) -> Exchange {
+    Exchange {
+        request,
+        header: ("Metadata-Flavor", "Google"),
+        reply,
+    }
+}
+/// A key the server must admit under none of its lines.
+const REFUSED: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+const EXPIRY: &str =
+    "google-ssh {\"userName\":\"a@example.invalid\",\"expireOn\":\"2020-01-01T00:00:00+0000\"}";
+const GCE: &[Exchange] = &[
+    gce(
+        "GET /computeMetadata/v1/instance/hostname HTTP/1.1",
+        Reply::Text("td-gce-host.us-central1-a.c.td-oracle.internal"),
+    ),
+    gce(
+        "GET /computeMetadata/v1/instance/attributes/enable-oslogin HTTP/1.1",
+        Reply::Absent,
+    ),
+    gce(
+        "GET /computeMetadata/v1/project/attributes/enable-oslogin HTTP/1.1",
+        Reply::Text("FALSE"),
+    ),
+    gce(
+        "GET /computeMetadata/v1/instance/attributes/ssh-keys HTTP/1.1",
+        Reply::Lines(&[Line::Other("root"), Line::Expired]),
+    ),
+    gce(
+        "GET /computeMetadata/v1/instance/attributes/block-project-ssh-keys HTTP/1.1",
+        Reply::Absent,
+    ),
+    gce(
+        "GET /computeMetadata/v1/project/attributes/ssh-keys HTTP/1.1",
+        Reply::Lines(&[Line::Other("stranger"), Line::Admitted]),
+    ),
 ];
 
 fn invalid(s: &'static str) -> io::Error {
@@ -210,15 +260,39 @@ impl Sequence {
     }
 }
 
+/// `lines` as the attribute holds them, written into `buf`.
+fn ssh_keys<'a>(
+    buf: &'a mut [u8],
+    lines: &[Line],
+    key: &str,
+    account: &str,
+) -> io::Result<&'a str> {
+    let (key, account) = (key.trim_end(), account.trim_end());
+    let mut out = io::Cursor::new(&mut *buf);
+    for line in lines {
+        match line {
+            Line::Admitted => writeln!(out, "{account}:{key}")?,
+            Line::Expired => writeln!(out, "{account}:{REFUSED} {EXPIRY}")?,
+            Line::Other(user) => writeln!(out, "{user}:{REFUSED} {user}")?,
+        }
+    }
+    let used = usize::try_from(out.position()).map_err(|_| invalid("ssh-keys size"))?;
+    buf.get(..used)
+        .and_then(|text| std::str::from_utf8(text).ok())
+        .ok_or_else(|| invalid("ssh-keys text"))
+}
+
 fn run() -> io::Result<()> {
     let profile = std::env::args().nth(1);
     let exchanges = match profile.as_deref() {
         Some("azure") => AZURE,
         Some("ec2") => EC2,
-        _ => return Err(invalid("expected azure or ec2")),
+        Some("gce") => GCE,
+        _ => return Err(invalid("expected azure, ec2 or gce")),
     };
     address::configure(profile.as_deref() == Some("azure"))?;
     let key = fs::read_to_string("/root/metadata.pub")?;
+    let account = fs::read_to_string("/root/account")?;
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 80))?;
     println!("TD-CLOUD-PEER-LISTENING");
     let mut buf = [0; 8192];
@@ -232,8 +306,10 @@ fn run() -> io::Result<()> {
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         let (head, body) = request(&mut stream, &mut buf)?;
         let exchange = sequence.accept(stream.local_addr()?.ip(), head, body)?;
+        let mut named = [0; 1024];
         let (status, reply) = match exchange.reply {
             Reply::Key => ("200 OK", key.trim_end()),
+            Reply::Lines(lines) => ("200 OK", ssh_keys(&mut named, lines, &key, &account)?),
             Reply::Absent => ("404 Not Found", ""),
             Reply::Text(text) => ("200 OK", text),
             Reply::Ready => ("200 OK", ""),
@@ -280,7 +356,7 @@ mod tests {
 
     #[test]
     fn metadata_requires_the_destination_and_provider_authorization() -> io::Result<()> {
-        for exchange in EC2.iter().chain(AZURE.iter().take(3)) {
+        for exchange in EC2.iter().chain(GCE).chain(AZURE.iter().take(3)) {
             let valid = head(exchange, IMDS);
             assert!(matches(exchange, IMDS.into(), &valid, "")?);
             assert!(!matches(exchange, WIRE.into(), &valid, "")?);
@@ -296,6 +372,24 @@ mod tests {
             .is_err());
         }
         assert!(!matches(&EC2[0], IMDS.into(), &head(&EC2[1], IMDS), "")?);
+        Ok(())
+    }
+
+    #[test]
+    fn gce_offers_one_key_to_admit_among_those_to_refuse() -> io::Result<()> {
+        let mut buf = [0; 1024];
+        let mut offered = |exchange: &Exchange| match exchange.reply {
+            Reply::Lines(lines) => ssh_keys(&mut buf, lines, "KEY\n", "ada\n").map(str::to_owned),
+            _ => Err(invalid("not ssh-keys")),
+        };
+        assert_eq!(
+            offered(&GCE[3])?,
+            format!("root:{REFUSED} root\nada:{REFUSED} {EXPIRY}\n")
+        );
+        assert_eq!(
+            offered(&GCE[5])?,
+            format!("stranger:{REFUSED} stranger\nada:KEY\n")
+        );
         Ok(())
     }
 

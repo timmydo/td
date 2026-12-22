@@ -749,6 +749,16 @@ impl Machine<'_> {
                     "TD-CLOUD-METADATA-APPLIED ec2 hostname=td-ec2-host keys=1",
                 ][..],
             ),
+            (
+                "gce",
+                TD_FIRSTBOOT_STABLE_MARKER,
+                &[
+                    "TD-METADATA-NONE",
+                    "TD-CLOUD-METADATA-SKIPPED 2 ssh-keys line(s) not for ada",
+                    "TD-CLOUD-METADATA-SKIPPED 1 expired google-ssh key(s)",
+                    "TD-CLOUD-METADATA-APPLIED gce hostname=td-gce-host keys=1",
+                ][..],
+            ),
         ] {
             let dir = TempDir::new_in(root, cloud)
                 .map_err(|e| error(runner.admission, "create peer fixture", e))?;

@@ -102,6 +102,10 @@ firmware's DMI names EC2 takes them from the instance metadata service instead
 ("Cloud metadata"): the account that launched the instance admits one with its
 key pair, fixed for the instance's life. On Azure, whose firmware's chassis
 asset tag names it, whoever set the SSH keys the VM was created with admits one.
+On GCE, which its product name names, whoever may set the instance's metadata or,
+unless the instance blocks it, its project's admits one, by naming the image's
+primary account; a key for any other user, an expired one and, where OS Login is
+on, every one is refused. A forge there takes none.
 The boot-health login uses a fresh volatile key for the unprivileged UI account,
 but its root-owned authorization line is constrained by `restrict` and
 `from="127.0.0.1"`; possession of that key cannot create a network-reachable

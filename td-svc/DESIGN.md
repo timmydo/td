@@ -2087,8 +2087,8 @@ finds the volume on any of their disks (`sd*`, `nvme*`, `vd*`), and
 td-netd's watcher leases an address on any Ethernet interface backed
 by a device and renews it at half its lifetime. The console is `ttyS0`
 at 115200 baud, the serial port all three expose. `native-boot-server`
-cold-boots the published disk on virtio under OVMF. Azure and EC2
-metadata interoperability runs against private fixtures.
+cold-boots the published disk on virtio under OVMF. Azure, EC2 and
+GCE metadata interoperability runs against private fixtures.
 
 Each cloud takes the image as a UEFI disk with Secure Boot off, since
 the EFI-stub kernel is unsigned. Azure: upload the `--vhd` image as a
@@ -2115,9 +2115,8 @@ stop that presses it ends cleanly. Hyper-V's integration services
 (shutdown, heartbeat, KVP and time sync, which need CONNECTOR) are not
 built, so a stop through Hyper-V's shutdown service instead waits out
 its grace period and then cuts power. A NoCloud
-seed's, EC2's and Azure's metadata are read ("Instance metadata",
-"Cloud metadata"); GCE's service is not, so there the keys and
-hostname are the image's own.
+seed's, EC2's, Azure's and GCE's metadata are read ("Instance
+metadata", "Cloud metadata"), so one image serves every machine.
 
 ### Instance metadata
 
@@ -2236,7 +2235,8 @@ whose connection fails, or that is answered 5xx, 429 or 410, until one
 deadline 150 seconds after the first: long enough for the network
 daemon to take the lease when netup's DHCP gave up. Each attempt
 connects, sends and reads to the response's end within two seconds,
-and each response is bounded at 256 KiB. `local-hostname` gives the
+and each response is bounded at 272 KiB, a 16 KiB head and GCE's
+largest value. `local-hostname` gives the
 hostname and each
 `public-keys/N/openssh-key` a key, both held to the seed's rules
 ("Instance metadata"). EC2's key pairs are often RSA, which is
@@ -2247,7 +2247,7 @@ holds, and the network daemon, `td-netd watch`, which alone writes
 `/etc/hosts` once netup has run, renders it for the kernel's new name
 at its next poll, normally within a quarter second, and retries a
 render that fails. Once a token is issued its GETs have at least 30
-seconds, however late it came.
+seconds, however late it came, as GCE's requests after the hostname do.
 On the first boot the `hostname` unit has already applied the image's
 default, before the network was up. The console reports each skip as
 `TD-CLOUD-METADATA-SKIPPED` and then `TD-CLOUD-METADATA-APPLIED ec2
@@ -2285,16 +2285,47 @@ the VM booted and its image's account is reachable: Azure then shows
 the VM provisioned though its keys were not applied, which the
 console's failure says.
 
+GCE is a product name of `Google Compute Engine`; the vendor `Google`
+alone is also a Chromebook's. Its metadata server, at the same address,
+answers only a request that says `Metadata-Flavor: Google`, and the
+retries and rules are the same. Below `/computeMetadata/v1/`,
+`instance/hostname` gives the hostname, whose first label is the VM's
+name. The keys are the lines of the `ssh-keys` attribute, the
+instance's and then, unless the instance's `block-project-ssh-keys`
+says otherwise, its project's. Each line is `USER:KEY`. Only a line
+whose user is exactly the image's primary account is taken; every other
+is skipped and counted, because a project's keys name whoever may enter
+any of its machines, and this image has one account for them all to
+share. So a VM is created with `ssh-keys` naming the account its image
+was composed with. A key whose comment begins `google-ssh`, as Google's
+tools write a temporary one, is skipped once the `expireOn` of the JSON
+that follows has passed or cannot be read. Expiry is judged once, at
+boot: a key admitted then admits the account until the next boot. Where
+`enable-oslogin` is set, on the instance or, where that says nothing, on
+its project, no key
+is taken, as Google's own agent takes none; td does not implement OS
+Login. A set `enable-oslogin` or `block-project-ssh-keys` counts as yes
+unless it is empty or says `0`, `f`, `false`, `n` or `no` in any case,
+so a misspelled one admits nobody.
+
+A forge on GCE, a server whose volume carries `/var/lib/td/forge-key`,
+asks for nothing and reports `TD-CLOUD-METADATA-SKIPPED forge`: its name
+and keys are those td-infra composed it with, and whoever may edit its
+project's metadata is not thereby its administrator. A `forge-key` that
+is not root's alone to write fails the unit, which then changes nothing.
+
 Whoever controls the metadata service can admit a key: on EC2, the
 account that launched the instance with its key pair, which is fixed
-for the instance's life, and on Azure, whoever set the SSH keys the
-VM was created with, which Azure's access control governs. A machine that is not
+for the instance's life, on Azure, whoever set the SSH keys the
+VM was created with, which Azure's access control governs, and on GCE,
+whoever may set the instance's metadata or, unless the instance blocks
+it, the project's, at any time before a boot. A machine that is not
 that cloud but whose firmware claims to be, and whose network answers
 at 169.254.169.254, is one whose hypervisor or physical holder chose
 that (`td-login/threat-model/assets-and-adversaries.md`).
 
-The Azure and EC2 boots in `native-boot-server` share a provisioned disk
-and a host identity. Each boot detects its provider through SMBIOS and
+The Azure, EC2 and GCE boots in `native-boot-server` share a provisioned
+disk and a host identity. Each boot detects its provider through SMBIOS and
 contacts a diskless peer at the provider's actual IPv4 addresses over a
 private Ethernet link. On Azure the peer requires the IMDS metadata
 header, serves the hostname and one key, then returns 404 for the
@@ -2302,13 +2333,16 @@ second key. At the wireserver address it requires the protocol version
 and accepts the ready report only with the goal state's incarnation,
 container and instance IDs. On EC2 it requires a token request followed
 by token-bearing reads of the full hostname, key index and selected key.
+On GCE it requires the flavor header, offers an expired key and keys for
+two other users, and gives the account's key in the project's attribute.
 The server must report the expected hostname's first label and one key,
 the exact installed key digest, and Azure's ready incarnation. A client
 logs in as the named account with both the baked key and the current
 provider's key, verifies the host fingerprint and checks refusal of root
 and an unrelated key. The peer protocol is in `td-cloud-fixture/DESIGN.md`.
 
-Not yet: GCE's metadata server, EC2's and Azure's user-data, EC2's
+Not yet: GCE's OS Login, its deprecated `sshKeys` attribute and a change
+of its metadata while a machine runs, EC2's and Azure's user-data, EC2's
 IPv6 endpoint and Xen instance types, whose DMI names `Xen`, Azure's
 provisioning medium (`ovf-env.xml`), the wireserver's other reports
 (extension and failure states), and a goal state that changes between

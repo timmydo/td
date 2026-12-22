@@ -49,8 +49,9 @@ quotas, API access and the project's inherited policies independently.
 Choose a machine and disk large enough for a source build if testing
 updates. Limit SSH to the test operator's address. Use a fresh VM name,
 image, empty test repositories, identities and test-only hostnames.
-Provision the keys in the image. td does not read GCE instance metadata
-for them. Keep the disk private and unbooted.
+Provision the keys in the image. A forge does not read GCE instance
+metadata for them ([Cloud metadata](../td-svc/DESIGN.md#cloud-metadata)).
+Keep the disk private and unbooted.
 
 Use the [cloud driver](DESIGN.md#cloud-driver). Set PROFILE to the
 isolated profile and TD_INFRA_NET to the absolute path of the matching

@@ -50,9 +50,9 @@ with a read-only NoCloud disk verifies the hostname and the exact installed
 Ed25519 key. It also checks the DHCP lease and DNS lookup over an isolated
 virtio NIC, reaches steady health and leaves the seed unchanged. A diskless KVM
 client logs in over the paired Ethernet link with the metadata key, checks the
-server fingerprint and verifies that sshd refuses a different key. The Azure and EC2 boots reuse one provisioned disk.
+server fingerprint and verifies that sshd refuses a different key. The Azure, EC2 and GCE boots reuse one provisioned disk.
 A private peer verifies the metadata requests, including Azure’s ready report
-and EC2’s token. SSH checks both the baked and metadata keys. On a fresh disk
+and EC2’s token, and offers GCE keys the server must refuse. SSH checks both the baked and metadata keys. On a fresh disk
 it installs a signed release fixture. On a private copy a guest replays the
 Btrfs log and unmounts without selecting a deployment. With that copy attached
 read-only, the selector must report unavailable bookkeeping and select the

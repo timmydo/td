@@ -29,7 +29,8 @@ use crate::types::{Recipe, Step};
 // rlib with the binary's profile and passed by `--extern`, after td-fido,
 // whose P-256, AES and HMAC-SHA256 td-tpm's sessions use; the link finds
 // td-fido by `-L dependency`. td-std, the heap facade the mounted
-// td-encoding names, is an rlib passed the same way.
+// td-encoding names, is an rlib passed the same way, as are td-json and
+// td-civil, which read a GCE key's expiry.
 //
 // Every source below is written out with a WriteFile, which the ladder
 // `no_bootstrap_step_invokes_host_find_or_xargs` guard scans as a command
@@ -161,6 +162,76 @@ const MODULES: &[(&str, &str)] = &[
     (
         "principal_store",
         include_str!("../../../td-firstboot/src/principal_store.rs"),
+    ),
+];
+
+/// td-json and td-civil, which read a GCE key's expiry, with the td-alloc
+/// and td-calendar each is built over: every production file but
+/// td-alloc's `lib.rs`, which MODULES stages.
+const EXPIRY: &[(&str, &str)] = &[
+    (
+        "{src}/td-alloc/src/budget.rs",
+        include_str!("../../../td-alloc/src/budget.rs"),
+    ),
+    (
+        "{src}/td-alloc/src/owned.rs",
+        include_str!("../../../td-alloc/src/owned.rs"),
+    ),
+    (
+        "{src}/td-alloc/src/raw.rs",
+        include_str!("../../../td-alloc/src/raw.rs"),
+    ),
+    (
+        "{src}/td-alloc/src/storage.rs",
+        include_str!("../../../td-alloc/src/storage.rs"),
+    ),
+    (
+        "{src}/td-calendar/src/gregorian.rs",
+        include_str!("../../../td-calendar/src/gregorian.rs"),
+    ),
+    (
+        "{src}/td-calendar/src/lib.rs",
+        include_str!("../../../td-calendar/src/lib.rs"),
+    ),
+    (
+        "{src}/td-calendar/src/monotonic.rs",
+        include_str!("../../../td-calendar/src/monotonic.rs"),
+    ),
+    (
+        "{src}/td-civil/src/lib.rs",
+        include_str!("../../../td-civil/src/lib.rs"),
+    ),
+    (
+        "{src}/td-civil/src/tzif.rs",
+        include_str!("../../../td-civil/src/tzif.rs"),
+    ),
+    (
+        "{src}/td-json/src/arena.rs",
+        include_str!("../../../td-json/src/arena.rs"),
+    ),
+    (
+        "{src}/td-json/src/arena_emit.rs",
+        include_str!("../../../td-json/src/arena_emit.rs"),
+    ),
+    (
+        "{src}/td-json/src/lib.rs",
+        include_str!("../../../td-json/src/lib.rs"),
+    ),
+    (
+        "{src}/td-json/src/retain.rs",
+        include_str!("../../../td-json/src/retain.rs"),
+    ),
+    (
+        "{src}/td-json/src/scan.rs",
+        include_str!("../../../td-json/src/scan.rs"),
+    ),
+    (
+        "{src}/td-json/src/string.rs",
+        include_str!("../../../td-json/src/string.rs"),
+    ),
+    (
+        "{src}/td-json/src/string_array.rs",
+        include_str!("../../../td-json/src/string_array.rs"),
     ),
 ];
 
@@ -320,7 +391,10 @@ pub fn recipe() -> Recipe {
             "{src}/td-tpm/src/tests/emulator.rs",
             include_str!("../../../td-tpm/src/tests/emulator.rs"),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(EXPIRY.iter().copied())
+    {
         steps.push(Step::WriteFile {
             path: path.into(),
             content: content.into(),
@@ -333,6 +407,32 @@ pub fn recipe() -> Recipe {
             "td_tpm",
             &["--extern", "td_fido={root}/libtd_fido.rlib"][..],
             "{src}/td-tpm/src/lib.rs",
+        ),
+        ("td_calendar", &[], "{src}/td-calendar/src/lib.rs"),
+        (
+            "td_civil",
+            &[
+                "--extern",
+                "td_calendar={root}/libtd_calendar.rlib",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
+            ],
+            "{src}/td-civil/src/lib.rs",
+        ),
+        (
+            "td_alloc",
+            &["--extern", "td_std={root}/libtd_std.rlib"],
+            "{src}/td-alloc/src/owned.rs",
+        ),
+        (
+            "td_json",
+            &[
+                "--extern",
+                "td_alloc={root}/libtd_alloc.rlib",
+                "--extern",
+                "td_std={root}/libtd_std.rlib",
+            ],
+            "{src}/td-json/src/lib.rs",
         ),
     ] {
         let output = format!("{{root}}/lib{name}.rlib");
@@ -384,7 +484,11 @@ pub fn recipe() -> Recipe {
                 "td_std={root}/libtd_std.rlib",
                 "--extern",
                 "td_kvm_node={src}/libtd_kvm_node.rlib",
-                // td-tpm's own dependency, td-fido, is found here.
+                "--extern",
+                "td_civil={root}/libtd_civil.rlib",
+                "--extern",
+                "td_json={root}/libtd_json.rlib",
+                // The libraries' own dependencies are found here.
                 "-L",
                 "dependency={root}",
                 "-o",
@@ -573,13 +677,15 @@ mod tests {
         );
         // The ONLY differences may be the output path, the crate root,
         // each binary's named `--extern` and the `-L dependency` that finds
-        // td-tpm's td-fido; every other argument is toolchain/link configuration and
+        // their own dependencies; every other argument is toolchain/link configuration and
         // must match.
         let mut mine = mine;
         for (flag, value) in [
             ("--extern", "td_tpm={root}/libtd_tpm.rlib"),
             ("--extern", "td_std={root}/libtd_std.rlib"),
             ("--extern", "td_kvm_node={src}/libtd_kvm_node.rlib"),
+            ("--extern", "td_civil={root}/libtd_civil.rlib"),
+            ("--extern", "td_json={root}/libtd_json.rlib"),
             ("-L", "dependency={root}"),
         ] {
             let at = mine

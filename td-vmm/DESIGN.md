@@ -1008,12 +1008,12 @@ Ed25519 key file digest, steady health and unchanged seed bytes. A separate
 diskless client boots on the paired segment, logs in with the seed key,
 compares its accepted host key with the server console fingerprint, and must
 receive a public-key refusal with an unrelated key.
-With `--cloud azure|ec2`, a paired server advertises the client address
+With `--cloud azure|ec2|gce`, a paired server advertises the client address
 as its DHCP router. The VM writes a checksum-valid SMBIOS 3 entry point
 and structure table in the reserved legacy firmware region. Linux reads
-the Type 1 system manufacturer and, for Azure, the Type 3 chassis asset
-tag through its normal DMI scan. The diskless peer owns the metadata
-addresses on its own loopback and answers HTTP across the link. Both
+the Type 1 system manufacturer, for GCE its product name and, for Azure,
+the Type 3 chassis asset tag through its normal DMI scan. The diskless peer owns the metadata
+addresses on its own loopback and answers HTTP across the link. The
 providers boot the same provisioned disk, reach steady health and admit
 the baked and current metadata keys over SSH. The native oracle also cold-boots the raw disk composed by
 `server-image` from the pinned guest firmware. It requires the expected

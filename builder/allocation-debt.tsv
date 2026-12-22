@@ -1810,7 +1810,7 @@ td-firstboot/src/application_runtime.rs	allocating-conversion	2
 td-firstboot/src/application_runtime.rs	allocation-macro	7
 td-firstboot/src/application_state.rs	allocating-conversion	1
 td-firstboot/src/application_state.rs	allocation-macro	2
-td-firstboot/src/cloud.rs	allocating-conversion	7
+td-firstboot/src/cloud.rs	allocating-conversion	6
 td-firstboot/src/cloud.rs	allocation-macro	14
 td-firstboot/src/cloud.rs	unchecked-growth-or-clone	5
 td-firstboot/src/credentials.rs	allocating-conversion	13

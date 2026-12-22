@@ -1,14 +1,14 @@
 //! Cloud metadata a server reads once its network is up (td-svc/DESIGN.md
-//! §10, "Cloud metadata"): EC2's IMDSv2 or Azure's IMDS, recognised by DMI,
-//! for the same hostname and Ed25519 keys a NoCloud seed may offer, and
-//! Azure's ready report to its wireserver.
+//! §10, "Cloud metadata"): EC2's IMDSv2, Azure's IMDS or GCE's metadata
+//! server, recognised by DMI, for the same hostname and Ed25519 keys a
+//! NoCloud seed may offer, and Azure's ready report to its wireserver.
 
 use std::net::SocketAddrV4;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::http;
 use crate::metadata::{self, Request};
+use crate::{allocation, http, login_state, principals, ssh_render};
 
 pub(crate) const DMI: &str = "/sys/class/dmi/id";
 /// The link-local metadata address every cloud td recognises serves.
@@ -19,6 +19,10 @@ pub(crate) const WIRESERVER: SocketAddrV4 =
     SocketAddrV4::new(std::net::Ipv4Addr::new(168, 63, 129, 16), 80);
 /// The chassis asset tag every Azure VM's firmware carries.
 const AZURE_ASSET_TAG: &str = "7783-7084-3265-9085-8269-3286-77";
+/// The product name a GCE instance's firmware carries.
+const GCE_PRODUCT: &str = "Google Compute Engine";
+/// The comment that marks an `ssh-keys` entry as one that expires.
+const GCE_EXPIRING: &str = "google-ssh";
 const AZURE_API: &str = "api-version=2021-02-01&format=text";
 /// How long one attempt has, and whether an absent answer (404) is one
 /// the service gives while it settles.
@@ -57,14 +61,16 @@ pub(crate) const BUDGET: Duration = Duration::from_secs(150);
 /// The least time Azure's ready report has, however late the fetch ended.
 const REPORT_FLOOR: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(1);
-/// The least time the token's GETs have, however late it was issued.
-const AFTER_TOKEN: Duration = Duration::from_secs(30);
+/// The least time the requests after a service's first answer have, however
+/// late it came.
+const AFTER_FIRST: Duration = Duration::from_secs(30);
 const MAX_TOKEN: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cloud {
     Ec2,
     Azure,
+    Gce,
 }
 
 impl Cloud {
@@ -72,13 +78,15 @@ impl Cloud {
         match self {
             Cloud::Ec2 => "ec2",
             Cloud::Azure => "azure",
+            Cloud::Gce => "gce",
         }
     }
 }
 
 /// The cloud the firmware's DMI names, read from `dmi`: EC2's Nitro
-/// instances call their system vendor `Amazon EC2`, and Azure's VMs carry
-/// its chassis asset tag.
+/// instances call their system vendor `Amazon EC2`, Azure's VMs carry its
+/// chassis asset tag, and GCE's instances its product name; the vendor
+/// `Google` alone is also a Chromebook's.
 pub(crate) fn detect(dmi: &Path) -> Option<Cloud> {
     let field = |name: &str| {
         std::fs::read_to_string(dmi.join(name))
@@ -89,13 +97,46 @@ pub(crate) fn detect(dmi: &Path) -> Option<Cloud> {
         Some(Cloud::Ec2)
     } else if field("chassis_asset_tag").as_deref() == Some(AZURE_ASSET_TAG) {
         Some(Cloud::Azure)
+    } else if field("product_name").as_deref() == Some(GCE_PRODUCT) {
+        Some(Cloud::Gce)
     } else {
         None
     }
 }
 
+/// Where a machine takes its cloud metadata from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    Cloud(Cloud),
+    /// None, for the reason this console line gives.
+    Nowhere(&'static str),
+}
+
+/// The metadata source of the machine under `root`, whose keys `owner`
+/// holds: no cloud's once `nocloud` says a seed was found, or when `dmi`
+/// names none. On GCE a forge takes none either: whoever may edit its
+/// project's metadata is not thereby its administrator.
+pub(crate) fn source(
+    nocloud: &Path,
+    dmi: &Path,
+    root: &Path,
+    owner: login_state::Owner,
+) -> Result<Source, String> {
+    if nocloud.exists() {
+        return Ok(Source::Nowhere("TD-CLOUD-METADATA-SKIPPED nocloud\n"));
+    }
+    Ok(match detect(dmi) {
+        None => Source::Nowhere("TD-CLOUD-METADATA-NONE\n"),
+        Some(Cloud::Gce) if ssh_render::forge_enrolled(root, owner)? => {
+            Source::Nowhere("TD-CLOUD-METADATA-SKIPPED forge\n")
+        }
+        Some(cloud) => Source::Cloud(cloud),
+    })
+}
+
 /// What `cloud`'s metadata service at `address` asks for, by `deadline`.
 pub(crate) fn fetch(
+    admission: &allocation::Alloc,
     cloud: Cloud,
     address: SocketAddrV4,
     deadline: Instant,
@@ -103,7 +144,24 @@ pub(crate) fn fetch(
     match cloud {
         Cloud::Ec2 => ec2(address, deadline),
         Cloud::Azure => azure(address, deadline),
+        Cloud::Gce => {
+            let account = principals::primary_account::load().map_err(|error| {
+                allocation::format_in(admission, format_args!("the primary account: {error}"))
+                    .unwrap_or_default()
+            })?;
+            gce(admission, address, deadline, account.name(), unix_now())
+        }
     }
+}
+
+/// The clock's Unix time; one set before 1970 cannot say an expiry is
+/// still ahead, so it reads as past them all.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|now| i64::try_from(now.as_secs()).ok())
+        .unwrap_or(i64::MAX)
 }
 
 /// One request, retried until `deadline` while the service cannot be
@@ -156,6 +214,11 @@ fn send(
     }
 }
 
+/// The hostname a service gives, empty when it gives none.
+fn offered_name(name: Option<String>) -> String {
+    name.map(|name| name.trim().to_owned()).unwrap_or_default()
+}
+
 /// IMDSv2: a session token from a PUT, then token-bearing GETs; IMDSv1's
 /// tokenless GETs are never made.
 fn ec2(address: SocketAddrV4, deadline: Instant) -> Result<Request, String> {
@@ -176,7 +239,7 @@ fn ec2(address: SocketAddrV4, deadline: Instant) -> Result<Request, String> {
         }
         _ => return Err("IMDSv2 issued no usable token".into()),
     };
-    let deadline = deadline.max(Instant::now() + AFTER_TOKEN);
+    let deadline = deadline.max(Instant::now() + AFTER_FIRST);
     let get = |path: &str| {
         ask(
             address,
@@ -187,9 +250,7 @@ fn ec2(address: SocketAddrV4, deadline: Instant) -> Result<Request, String> {
         )?
         .text_or_absent(path)
     };
-    let hostname = get("/latest/meta-data/local-hostname")?
-        .map(|name| name.trim().to_owned())
-        .unwrap_or_default();
+    let hostname = offered_name(get("/latest/meta-data/local-hostname")?);
     let mut offered = Vec::new();
     let mut skipped = Vec::new();
     let listing = get("/latest/meta-data/public-keys/")?.unwrap_or_default();
@@ -227,12 +288,10 @@ fn azure(address: SocketAddrV4, deadline: Instant) -> Result<Request, String> {
     let get = |path: &str, patience| {
         send(address, "GET", path, &metadata, b"", patience, deadline)?.text_or_absent(path)
     };
-    let hostname = get(
+    let hostname = offered_name(get(
         &format!("/metadata/instance/compute/osProfile/computerName?{AZURE_API}"),
         SETTLING,
-    )?
-    .map(|name| name.trim().to_owned())
-    .unwrap_or_default();
+    )?);
     let mut offered = Vec::new();
     let mut skipped = Vec::new();
     for index in 0..=metadata::MAX_KEYS {
@@ -261,6 +320,126 @@ fn azure(address: SocketAddrV4, deadline: Instant) -> Result<Request, String> {
         offered,
         skipped,
     ))
+}
+
+/// GCE's metadata server, which answers only a request that says
+/// `Metadata-Flavor: Google`: the instance's hostname, its own `ssh-keys`
+/// and, unless it blocks them, its project's. Each line is `USER:KEY`, and
+/// only `account`'s keys are taken: a project's name everyone who may enter
+/// any of its machines. An entry expired at `now` is left out, and where OS
+/// Login is on, as Google's guest agent does, every one is.
+fn gce(
+    admission: &allocation::Alloc,
+    address: SocketAddrV4,
+    deadline: Instant,
+    account: &str,
+    now: i64,
+) -> Result<Request, String> {
+    let ask_by = |path: &str, deadline| {
+        ask(
+            address,
+            "GET",
+            path,
+            &[("Metadata-Flavor", "Google")],
+            deadline,
+        )?
+        .text_or_absent(path)
+    };
+    let hostname = offered_name(ask_by("/computeMetadata/v1/instance/hostname", deadline)?);
+    let deadline = deadline.max(Instant::now() + AFTER_FIRST);
+    let get = |path: &str| ask_by(path, deadline);
+    let keep = |list: &mut Vec<String>, text: std::fmt::Arguments<'_>| {
+        allocation::format_in(admission, text)
+            .ok()
+            .and_then(|text| allocation::push_in(admission, list, text).ok())
+            .ok_or_else(String::new)
+    };
+    let mut offered = Vec::new();
+    let mut skipped = Vec::new();
+    // The instance's own answer, unless blank, comes before its project's.
+    let os_login = match get("/computeMetadata/v1/instance/attributes/enable-oslogin")? {
+        Some(own) if !own.trim().is_empty() => Some(own),
+        _ => get("/computeMetadata/v1/project/attributes/enable-oslogin")?,
+    };
+    if os_login.is_some_and(|value| !is_false(&value)) {
+        keep(
+            &mut skipped,
+            format_args!("ssh-keys, as enable-oslogin is set"),
+        )?;
+    } else {
+        let instance = get("/computeMetadata/v1/instance/attributes/ssh-keys")?;
+        let blocked = get("/computeMetadata/v1/instance/attributes/block-project-ssh-keys")?
+            .is_some_and(|value| !is_false(&value));
+        let project = if blocked {
+            None
+        } else {
+            get("/computeMetadata/v1/project/attributes/ssh-keys")?
+        };
+        let (mut others, mut expired) = (0, 0);
+        for line in [&instance, &project]
+            .into_iter()
+            .flatten()
+            .flat_map(|keys| keys.lines())
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            match line.split_once(':') {
+                Some((user, key)) if user == account => {
+                    if gce_expired(key, now) {
+                        expired += 1;
+                    } else {
+                        keep(&mut offered, format_args!("{key}"))?;
+                    }
+                }
+                _ => others += 1,
+            }
+        }
+        if others > 0 {
+            keep(
+                &mut skipped,
+                format_args!("{others} ssh-keys line(s) not for {account}"),
+            )?;
+        }
+        if expired > 0 {
+            keep(
+                &mut skipped,
+                format_args!("{expired} expired {GCE_EXPIRING} key(s)"),
+            )?;
+        }
+    }
+    Ok(metadata::admit(
+        &[("GCE hostname", hostname)],
+        offered,
+        skipped,
+    ))
+}
+
+/// Whether a metadata boolean says no. Anything else a set
+/// `block-project-ssh-keys` or `enable-oslogin` holds counts as yes, so a
+/// misspelled one admits nobody.
+fn is_false(value: &str) -> bool {
+    ["", "0", "f", "false", "n", "no"]
+        .iter()
+        .any(|no| value.trim().eq_ignore_ascii_case(no))
+}
+
+/// Whether `key` (`TYPE BLOB google-ssh {"expireOn": TIME, ...}`) has
+/// expired by `now`. One so marked that gives no time td can read counts
+/// as expired, as Google's guest agent refuses it.
+fn gce_expired(key: &str, now: i64) -> bool {
+    /// `text`'s first field, and what follows it.
+    fn field(text: &str) -> (&str, &str) {
+        let text = text.trim_start();
+        text.split_once(char::is_whitespace).unwrap_or((text, ""))
+    }
+    let (_, blob) = field(key);
+    let (_, comment) = field(blob);
+    let (mark, expiry) = field(comment);
+    mark == GCE_EXPIRING
+        && td_json::parse(expiry.trim())
+            .ok()
+            .and_then(|expiry| td_civil::parse_rfc3339(expiry.get("expireOn")?.as_str()?))
+            .is_none_or(|expiry| expiry <= now)
 }
 
 /// Tells Azure's wireserver at `address` the VM is ready, as its goal
@@ -405,7 +584,7 @@ mod tests {
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGmTjqOMdHoPzoqbE+wEE5Q4aNmEGC0tgJbQOkxqdgUi";
 
     #[test]
-    fn ec2_is_its_dmi_system_vendor() {
+    fn each_cloud_is_its_dmi_field() {
         let dir = td_fs::TempDir::new("td-firstboot-dmi").unwrap();
         assert_eq!(detect(dir.path()), None);
         std::fs::write(dir.path().join("sys_vendor"), "Amazon EC2\n").unwrap();
@@ -420,6 +599,11 @@ mod tests {
         assert_eq!(detect(dir.path()), Some(Cloud::Azure));
         std::fs::write(dir.path().join("chassis_asset_tag"), "7783\n").unwrap();
         assert_eq!(detect(dir.path()), None);
+        std::fs::write(dir.path().join("sys_vendor"), "Google\n").unwrap();
+        std::fs::write(dir.path().join("product_name"), "Octopus\n").unwrap();
+        assert_eq!(detect(dir.path()), None);
+        std::fs::write(dir.path().join("product_name"), format!("{GCE_PRODUCT}\n")).unwrap();
+        assert_eq!(detect(dir.path()), Some(Cloud::Gce));
     }
 
     /// A loopback service answering each request by `answer`, which sees
@@ -520,6 +704,265 @@ mod tests {
             "GET /metadata/instance/compute/publicKeys/2/keyData\
              ?api-version=2021-02-01&format=text HTTP/1.1"
         );
+    }
+
+    const OTHER: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+    /// 2026-01-01T00:00:00Z.
+    const NOW: i64 = 1_767_225_600;
+
+    /// A metadata server whose instance and project hold `attributes`, each
+    /// a path below `/computeMetadata/v1/` and its value.
+    fn gce_server(head: &str, attributes: &[(&str, String)]) -> (&'static str, String) {
+        if !head.contains("\r\nMetadata-Flavor: Google\r\n") {
+            return ("403 Forbidden", String::new());
+        }
+        let path = head.split(' ').nth(1).unwrap();
+        let name = path.strip_prefix("/computeMetadata/v1/").unwrap();
+        if name == "instance/hostname" {
+            return ("200 OK", "td-vm.us-central1-a.c.example.internal".into());
+        }
+        attributes
+            .iter()
+            .find(|(at, _)| *at == name)
+            .map_or(("404 Not Found", String::new()), |(_, value)| {
+                ("200 OK", value.clone())
+            })
+    }
+
+    const OS_LOGIN: &str = "instance/attributes/enable-oslogin";
+    const PROJECT_OS_LOGIN: &str = "project/attributes/enable-oslogin";
+    const BLOCK: &str = "instance/attributes/block-project-ssh-keys";
+
+    /// Keys for both scopes, and one more attribute.
+    fn gce_keys(head: &str, name: &'static str, value: &str) -> (&'static str, String) {
+        gce_server(
+            head,
+            &[
+                (
+                    "instance/attributes/ssh-keys",
+                    format!(
+                        "ada:{KEY} ada@example: laptop\n\n\
+                         ada:{OTHER} google-ssh {{\"userName\":\"ada@example.com\",\
+                         \"expireOn\":\"2025-12-31T23:59:59+0000\"}}\r\n\
+                         {KEY} nobody\n:{OTHER} unnamed\nroot:{OTHER} root\n\
+                         Ada:{OTHER} case\nada :{OTHER} space\n\
+                         ada:ssh-rsa AAAAB3NzaC1yc2E= rsa"
+                    ),
+                ),
+                (
+                    "project/attributes/ssh-keys",
+                    format!("grace:{OTHER} grace\nada:{OTHER} project\nada:{KEY} again\n"),
+                ),
+                (name, value.to_owned()),
+            ],
+        )
+    }
+
+    type Answer = fn(&str, &str) -> (&'static str, String);
+
+    #[test]
+    fn gce_gives_the_hostname_and_the_accounts_instance_and_project_keys() {
+        let admission = allocation::Alloc::UNLIMITED;
+        for (requests, answer) in [
+            (6, (|head, _| gce_keys(head, "", "")) as Answer),
+            (6, |head, _| gce_keys(head, BLOCK, "FALSE\n")),
+            (6, |head, _| gce_keys(head, PROJECT_OS_LOGIN, "false")),
+            // The instance's answer stands, so the project's is not asked for.
+            (5, |head, _| gce_keys(head, OS_LOGIN, "FALSE")),
+        ] {
+            let (address, server) = answering(requests, answer);
+            let asked = gce(&admission, address, soon(), "ada", NOW).unwrap();
+            assert_eq!(asked.hostname.unwrap().name(), "td-vm");
+            assert_eq!(
+                asked.keys,
+                [
+                    format!("{KEY} ada@example: laptop"),
+                    format!("{OTHER} project")
+                ]
+            );
+            assert_eq!(
+                asked.skipped,
+                [
+                    "6 ssh-keys line(s) not for ada",
+                    "1 expired google-ssh key(s)",
+                    "1 key(s) other than plain ssh-ed25519"
+                ]
+            );
+            assert_eq!(server.join().unwrap().len(), requests);
+        }
+    }
+
+    #[test]
+    fn a_gce_instance_that_blocks_project_keys_never_asks_for_them() {
+        let admission = allocation::Alloc::UNLIMITED;
+        for answer in [
+            (|head, _| gce_keys(head, BLOCK, "TRUE")) as Answer,
+            |head, _| gce_keys(head, BLOCK, "yes please"),
+        ] {
+            let (address, server) = answering(5, answer);
+            let asked = gce(&admission, address, soon(), "ada", NOW).unwrap();
+            assert_eq!(asked.keys, [format!("{KEY} ada@example: laptop")]);
+            assert!(server
+                .join()
+                .unwrap()
+                .iter()
+                .all(|(line, _)| !line.contains("/project/attributes/ssh-keys")));
+        }
+    }
+
+    #[test]
+    fn os_login_on_gce_admits_no_metadata_key() {
+        let admission = allocation::Alloc::UNLIMITED;
+        for (requests, answer) in [
+            (2, (|head, _| gce_keys(head, OS_LOGIN, "TRUE")) as Answer),
+            (2, |head, _| gce_keys(head, OS_LOGIN, "treu")),
+            (3, |head, _| gce_keys(head, PROJECT_OS_LOGIN, "true\n")),
+            (3, |head, _| {
+                if head.contains(OS_LOGIN) {
+                    ("200 OK", " \n".into())
+                } else {
+                    gce_keys(head, PROJECT_OS_LOGIN, "TRUE")
+                }
+            }),
+        ] {
+            let (address, server) = answering(requests, answer);
+            let asked = gce(&admission, address, soon(), "ada", NOW).unwrap();
+            assert_eq!(asked.hostname.unwrap().name(), "td-vm");
+            assert!(asked.keys.is_empty());
+            assert_eq!(asked.skipped, ["ssh-keys, as enable-oslogin is set"]);
+            assert_eq!(server.join().unwrap().len(), requests);
+        }
+    }
+
+    #[test]
+    fn a_late_gce_hostname_leaves_time_for_the_keys() {
+        let (address, server) = answering(6, |head, _| {
+            if head.contains("/instance/hostname ") {
+                std::thread::sleep(Duration::from_millis(500));
+            } else if head.contains(OS_LOGIN) {
+                std::thread::sleep(Duration::from_millis(1100));
+            }
+            gce_keys(head, "", "")
+        });
+        let admission = allocation::Alloc::UNLIMITED;
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let asked = gce(&admission, address, deadline, "ada", NOW).unwrap();
+        assert_eq!(asked.keys.len(), 2);
+        assert_eq!(server.join().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn gce_without_storage_for_a_key_or_a_reason_asks_for_nothing() {
+        for allowance in 0.. {
+            let (address, _server) = answering(6, |head, _| gce_keys(head, "", ""));
+            let admission = allocation::Alloc::new(allowance);
+            match gce(&admission, address, soon(), "ada", NOW) {
+                Err(error) => assert_eq!(error, ""),
+                Ok(asked) => {
+                    assert!(allowance > 0);
+                    assert_eq!((asked.keys.len(), asked.skipped.len()), (2, 3));
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_cloud_without_a_seed_or_a_forge_is_asked() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = td_fs::TempDir::new("td-firstboot-source").unwrap();
+        let root = dir.path();
+        let meta = std::fs::metadata(root).unwrap();
+        let owner = login_state::Owner {
+            uid: meta.uid(),
+            gid: meta.gid(),
+        };
+        let state = root.join("var/lib/td");
+        std::fs::create_dir_all(&state).unwrap();
+        for part in ["var", "var/lib", "var/lib/td"] {
+            std::fs::set_permissions(root.join(part), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let at = || source(&root.join("nocloud"), root, root, owner);
+        assert_eq!(at(), Ok(Source::Nowhere("TD-CLOUD-METADATA-NONE\n")));
+        std::fs::write(root.join("product_name"), format!("{GCE_PRODUCT}\n")).unwrap();
+        assert_eq!(at(), Ok(Source::Cloud(Cloud::Gce)));
+        let forge = state.join("forge-key");
+        std::fs::write(&forge, format!("{KEY}\n")).unwrap();
+        std::fs::set_permissions(&forge, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            at(),
+            Ok(Source::Nowhere("TD-CLOUD-METADATA-SKIPPED forge\n"))
+        );
+        // An enrollment another account could have written decides nothing.
+        std::fs::set_permissions(&forge, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(at().is_err());
+        std::fs::write(root.join("sys_vendor"), "Amazon EC2\n").unwrap();
+        assert_eq!(at(), Ok(Source::Cloud(Cloud::Ec2)));
+        std::fs::write(root.join("nocloud"), "/dev/sr0\n").unwrap();
+        assert_eq!(
+            at(),
+            Ok(Source::Nowhere("TD-CLOUD-METADATA-SKIPPED nocloud\n"))
+        );
+    }
+
+    #[test]
+    fn a_gce_instance_without_keys_asks_for_none() {
+        let admission = allocation::Alloc::UNLIMITED;
+        let (address, _server) = answering(6, |head, _| {
+            if head.contains("/hostname ") {
+                ("200 OK", "td-vm".to_owned())
+            } else {
+                ("404 Not Found", String::new())
+            }
+        });
+        let asked = gce(&admission, address, soon(), "ada", NOW).unwrap();
+        assert_eq!(asked.hostname.unwrap().name(), "td-vm");
+        assert!(asked.keys.is_empty() && asked.skipped.is_empty());
+    }
+
+    #[test]
+    fn a_google_ssh_key_expires_when_it_says_or_cannot() {
+        let entry = |comment: &str| gce_expired(&format!("{KEY} {comment}"), NOW);
+        for kept in [
+            "",
+            "ada@example",
+            "google-sshd {}",
+            "ada google-ssh {}",
+            "google-ssh {\"expireOn\":\"2026-01-01T00:00:01+0000\"}",
+            "google-ssh  {\"userName\":\"a b\",\"expireOn\":\"2026-01-01T00:00:01Z\"} ",
+            "google-ssh {\"expireOn\":\"2026-01-01T00:00:00-0100\"}",
+        ] {
+            assert!(!entry(kept), "{kept}");
+        }
+        for lapsed in [
+            "google-ssh",
+            "google-ssh {}",
+            "google-ssh soon",
+            "google-ssh {\"expireOn\":1767225601}",
+            "google-ssh {\"expireOn\":\"next year\"}",
+            "google-ssh {\"expireOn\":\"2026-01-01T00:00:00+0000\"}",
+            "google-ssh\t{\"expireOn\":\"2020-01-01T00:00:00+0000\"}",
+            " google-ssh {\"expireOn\":\"2020-01-01T00:00:00+0000\"}",
+        ] {
+            assert!(entry(lapsed), "{lapsed}");
+        }
+        // A clock that cannot be read admits no key that expires.
+        assert!(gce_expired(
+            &format!("{KEY} google-ssh {{\"expireOn\":\"9999-12-31T23:59:59Z\"}}"),
+            i64::MAX
+        ));
+    }
+
+    #[test]
+    fn only_a_metadata_boolean_that_says_no_is_false() {
+        for no in ["", " \n", "0", "f", "FALSE", "False\n", "n", "No"] {
+            assert!(is_false(no), "{no}");
+        }
+        for yes in ["1", "TRUE", "true", "Y", "yes", "on", "flase"] {
+            assert!(!is_false(yes), "{yes}");
+        }
     }
 
     const GOAL: &str = "<?xml version=\"1.0\"?>\n<GoalState><Version>2012-11-30</Version>\
