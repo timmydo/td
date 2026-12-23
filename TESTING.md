@@ -213,14 +213,22 @@ outer process. Setup failure fails the test invocation, never skips it or
 falls back to an uncontained execution. The opt-in is read only for test
 artifacts; ordinary `cargo run` is unaffected even if the variable is set.
 
+On an installed td every such root leaves out `/etc/td-app.conf` and
+binds the other entries of `/etc` one by one, in a directory that takes
+no new entries. Programs know an installed td by that file and then ask
+root's services for workspace accounts, so their tests would depend on
+the machine they run on. The installed image's own oracles cover that
+side.
+
 This is an ownership fixture, not a new filesystem security sandbox. Ambient
 resolvable top-level paths remain bound with their existing access; `/proc` and `/dev`
 use the existing host-sandbox private/minimal implementations. The working
 directory and executable remain available, including when located below
 `/tmp`. `/tmp` itself cannot be the working directory; the host's `/oldroot`
 is omitted because that name is reserved for pivot cleanup. Dangling
-top-level symlinks are logged and omitted; other lookup failures refuse.
-Resolvable top-level symlink aliases become mountpoints, not symlinks, so
+symlinks at the top level, or in an `/etc` bound entry by entry, are
+logged and omitted; other lookup failures refuse. Resolvable symlinks
+there become mountpoints, not symlinks, so
 this fixture is not an exact replica of host pathname identity.
 The helper requires UTF-8 paths/environment and replaces
 `TMPDIR` with `/tmp`. The caller's temporary directory backs this private

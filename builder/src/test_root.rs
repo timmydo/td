@@ -83,7 +83,7 @@ fn resolvable(path: &Path) -> io::Result<bool> {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 eprintln!(
-                    "trusted test root: omitting dangling root link {}",
+                    "trusted test root: omitting dangling link {}",
                     path.display()
                 );
                 return Ok(false);
@@ -122,11 +122,35 @@ fn temporary_source_root(cwd: &Path) -> io::Result<PathBuf> {
     Ok(cwd.to_owned())
 }
 
+const PROFILE: &str = "/etc/profile";
+const PRODUCT: &str = td_engine::flathub_app::PRODUCT_CONFIG;
+
+/// The host's files in `/etc` a test must not see. A login shell would run
+/// the host's interactive startup. Programs tell an installed td by its
+/// application configuration and then need root's services for workspaces;
+/// under test they are on a development host, whatever this machine is.
+fn omissions(shell: bool, installed: bool) -> &'static [&'static str] {
+    match (shell, installed) {
+        (false, false) => &[],
+        (true, false) => &[PROFILE],
+        (false, true) => &[PRODUCT],
+        (true, true) => &[PROFILE, PRODUCT],
+    }
+}
+
+fn present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn bindings<'a>(
     cwd: &Path,
     programs: impl IntoIterator<Item = &'a PathBuf>,
     temporary: &Path,
-    shell: bool,
+    omit: &[&str],
 ) -> io::Result<Vec<Bind>> {
     if cwd == Path::new("/tmp") {
         return Err(io::Error::other(
@@ -134,13 +158,17 @@ fn bindings<'a>(
         ));
     }
     let mut paths = Vec::new();
-    // A login shell must not run the host's interactive startup during conformance.
-    let dirs: &[&str] = if shell { &["/", "/etc"] } else { &["/"] };
+    // Something in `/etc` is left out: bind its other entries one by one.
+    let split = !omit.is_empty();
+    let dirs: &[&str] = if split { &["/", "/etc"] } else { &["/"] };
     for dir in dirs {
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
             // host_shell supplies private procfs, minimal /dev and scratch /tmp.
-            if shell && matches!(path.to_str(), Some("/etc" | "/etc/profile")) {
+            if path
+                .to_str()
+                .is_some_and(|path| (split && path == "/etc") || omit.contains(&path))
+            {
                 continue;
             }
             if !matches!(path.to_str(), Some("/proc" | "/dev" | "/tmp" | "/oldroot"))
@@ -229,13 +257,24 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
     } else {
         [None, None]
     };
+    let omit = omissions(
+        mode.as_deref() == Some("shell".as_ref()),
+        present(Path::new(PRODUCT))?,
+    );
+    // A split `/etc` is the caller's own directory; keep it as unwritable as
+    // the host's.
+    let etc = (!omit.is_empty())
+        .then(|| td_engine::allocation::string_in(&td_engine::allocation::Alloc::UNLIMITED, "/etc"))
+        .transpose()
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    let locked = etc.as_slice();
     let binds = bindings(
         &cwd,
         [&program, &supervisor]
             .into_iter()
             .chain(helpers.iter().flatten()),
         &temporary,
-        mode.as_deref() == Some("shell".as_ref()),
+        omit,
     )?;
     let mut env = Vec::new();
     for (key, value) in std::env::vars_os() {
@@ -265,7 +304,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
         &std::env::var("HOME").unwrap_or_else(|_| "/".into()),
         &text(&cwd)?,
         Some(&env),
-        &[],
+        locked,
         &scratch.0,
         private_kvm || mode.as_deref() == Some("kvm".as_ref()),
     )
@@ -342,13 +381,49 @@ mod tests {
 
     #[test]
     fn shell_fixture_omits_the_system_profile_but_keeps_account_data() {
-        let binds = bindings(Path::new("/"), &[], Path::new("/tmp"), true).unwrap();
+        let binds = bindings(
+            Path::new("/"),
+            &[],
+            Path::new("/tmp"),
+            omissions(true, false),
+        )
+        .unwrap();
         assert!(!binds
             .iter()
             .any(|bind| matches!(bind.src.as_str(), "/etc" | "/etc/profile")));
         if Path::new("/etc/passwd").exists() {
             assert!(binds.iter().any(|bind| bind.src == "/etc/passwd"));
         }
+    }
+
+    #[test]
+    fn an_installed_tds_configuration_is_hidden_and_the_rest_of_etc_kept() {
+        assert!(omissions(false, false).is_empty());
+        assert_eq!(omissions(false, true), [PRODUCT]);
+        assert_eq!(omissions(true, true), [PROFILE, PRODUCT]);
+        for shell in [false, true] {
+            let omit = omissions(shell, true);
+            let binds = bindings(Path::new("/"), &[], Path::new("/tmp"), omit).unwrap();
+            let has = |path: &str| binds.iter().any(|bind| bind.src == path);
+            assert!(!has("/etc") && !has(PRODUCT));
+            assert_eq!(has("/etc/passwd"), Path::new("/etc/passwd").exists());
+            assert_eq!(has(PROFILE), !shell && Path::new(PROFILE).exists());
+        }
+        // Nothing to hide: `/etc` stays one mount.
+        let whole = bindings(Path::new("/"), &[], Path::new("/tmp"), &[]).unwrap();
+        assert!(whole.iter().any(|bind| bind.src == "/etc"));
+    }
+
+    #[test]
+    fn presence_counts_a_dangling_link_and_refuses_an_unreadable_path() {
+        let directory = crate::test_temp::TempDir::new("test-root-present").unwrap();
+        let at = |name: &str| present(&directory.path().join(name));
+        assert!(!at("file").unwrap());
+        fs::write(directory.path().join("file"), b"").unwrap();
+        assert!(at("file").unwrap());
+        symlink("missing", directory.path().join("link")).unwrap();
+        assert!(at("link").unwrap());
+        assert!(at("file/below").is_err());
     }
 
     #[test]
@@ -359,7 +434,7 @@ mod tests {
             PathBuf::from("/tmp/artifacts/test"),
             PathBuf::from("/tmp/runner"),
         ];
-        let binds = bindings(cwd, &programs, temporary, false).unwrap();
+        let binds = bindings(cwd, &programs, temporary, &[]).unwrap();
         assert_eq!(binds.first().unwrap().dest.as_deref(), Some("/tmp"));
         assert_eq!(binds.first().unwrap().src, "/tmp/fixture/tmp");
         for path in ["/tmp/project", "/tmp/artifacts/test", "/tmp/runner"] {
@@ -368,8 +443,8 @@ mod tests {
         assert!(!binds
             .iter()
             .any(|b| matches!(b.src.as_str(), "/tmp" | "/proc" | "/dev" | "/oldroot")));
-        assert!(bindings(Path::new("/tmp"), &programs, temporary, false).is_err());
-        assert!(bindings(Path::new("/"), &programs, temporary, false)
+        assert!(bindings(Path::new("/tmp"), &programs, temporary, &[]).is_err());
+        assert!(bindings(Path::new("/"), &programs, temporary, &[])
             .unwrap()
             .iter()
             .any(|b| b.src == "/tmp/artifacts/test"));
@@ -395,7 +470,7 @@ mod tests {
             Path::new("/"),
             helpers.iter(),
             Path::new("/tmp/private"),
-            false,
+            &[],
         )
         .unwrap();
         assert!(!binds.iter().any(|b| Path::new(&b.src) == profile));
@@ -433,7 +508,7 @@ mod tests {
         fs::write(tree.join(".git"), b"gitdir: trusted external admin\n").unwrap();
         let source = sibling.join("source.rs");
         fs::write(&source, b"shared source").unwrap();
-        let binds = bindings(&cwd, &[], &directory.path().join("tmp"), false).unwrap();
+        let binds = bindings(&cwd, &[], &directory.path().join("tmp"), &[]).unwrap();
         assert!(binds.iter().any(|bind| bind.src == tree.to_str().unwrap()));
         assert!(!binds.iter().any(|bind| bind.src == cwd.to_str().unwrap()));
         let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/release/td-builder");
@@ -482,7 +557,7 @@ mod tests {
             &cwd,
             &[executable.clone()],
             &directory.path().join("tmp"),
-            false,
+            &[],
         )
         .unwrap();
         assert!(!binds
@@ -527,6 +602,16 @@ mod tests {
             assert!(std::env::var_os(ENV).is_none());
             assert_eq!(std::env::var("TMPDIR").unwrap(), "/tmp");
             assert!(!Path::new("/dev/kvm").exists());
+            let hidden = fs::symlink_metadata(PRODUCT).unwrap_err();
+            assert_eq!(hidden.kind(), io::ErrorKind::NotFound);
+            // Whole or split, `/etc` refuses new entries. Only the shell mode
+            // splits it on every host.
+            let refused = fs::write("/etc/td-test-root-probe", b"").unwrap_err();
+            if mode == "shell" {
+                assert_eq!(refused.kind(), io::ErrorKind::ReadOnlyFilesystem);
+                let profile = fs::symlink_metadata(PROFILE).unwrap_err();
+                assert_eq!(profile.kind(), io::ErrorKind::NotFound);
+            }
             if mode != "empty" {
                 let backing = fs::read_dir("backing").unwrap().next().unwrap().unwrap();
                 let outer = fs::metadata(backing.path().join("tmp")).unwrap();
@@ -577,6 +662,7 @@ mod tests {
             ("signal", 143),
             ("private", 0),
             ("empty", 0),
+            ("shell", 0),
         ] {
             let dir = crate::test_temp::TempDir::new_in(Path::new("/tmp"), "td-test-root").unwrap();
             let backing = dir.path().join("backing");
@@ -598,7 +684,14 @@ mod tests {
                     "--nocapture",
                 ])
                 .current_dir(dir.path())
-                .env(ENV, if mode == "private" { "private" } else { "1" })
+                .env(
+                    ENV,
+                    if matches!(mode, "private" | "shell") {
+                        mode
+                    } else {
+                        "1"
+                    },
+                )
                 .env("TD_RUN_CAPPED_MIB", "32")
                 .env("TD_TEST_ROOT_PROBE", mode)
                 .env("TD_TEST_ROOT_CWD", dir.path())
