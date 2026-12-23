@@ -1513,6 +1513,11 @@ fn mark_of(
     Mark::None
 }
 
+// A combining mark can share an interior pen of a right-to-left run.
+fn joins_highlight(from: i64, to: i64, x: i64, end: i64) -> bool {
+    x == to || end == from || (x == end && (from..=to).contains(&x))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_text(
     p: &mut Painter,
@@ -1639,6 +1644,10 @@ fn paint_text(
             return;
         }
     }
+    let isolated = text::isolated(laid, f);
+    if isolated && !p.work(text::fragment_text(laid, f).len()) {
+        return;
+    }
     // Taken past every return but the replay's end, so it goes back.
     let mut resolver = measure.resolver(font);
     let ok = text::extents_until(laid, measure, line, f, |e| {
@@ -1649,7 +1658,7 @@ fn paint_text(
         let end = frame.x(e.x + e.width);
         // Pens only go right but for a negative advance: past the clip's
         // right edge, the rest of the fragment is past it too.
-        if x > right_edge && e.width >= 0.0 {
+        if !isolated && x > right_edge && e.width >= 0.0 {
             return ControlFlow::Break(());
         }
         if end < left_edge || x > right_edge {
@@ -1665,7 +1674,17 @@ fn paint_text(
             Mark::None
         };
         match run {
-            Some((from, _, m)) if m == mark && pending < glyphs.len() => run = Some((from, end, m)),
+            Some((from, to, m))
+                if m == mark
+                    && pending < glyphs.len()
+                    && (!isolated || joins_highlight(from, to, x, end)) =>
+            {
+                run = Some(if isolated {
+                    (from.min(x), to.max(end), m)
+                } else {
+                    (from, end, m)
+                });
+            }
             _ => {
                 flush(p, run, glyphs.get(..pending).unwrap_or(&[]));
                 pending = 0;
@@ -4455,6 +4474,23 @@ mod tests {
             text.contains("12 files") && !text.contains("notes"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn forge_bdi_highlights_include_interior_marks_without_bridging_gaps() {
+        assert!(joins_highlight(8, 32, 24, 24));
+        assert!(joins_highlight(8, 32, 0, 8));
+        assert!(joins_highlight(8, 32, 32, 40));
+        assert!(!joins_highlight(8, 32, 0, 0));
+        assert!(!joins_highlight(8, 32, 0, 4));
+    }
+
+    #[test]
+    fn forge_bdi_paints_each_name_within_its_own_span() {
+        let (out, _) = draws("<p>X<bdi>אב</bdi>→<bdi>גד</bdi>Y", Marks::default());
+        let mut glyphs = glyph_draws(&out);
+        glyphs.sort_by_key(|g| g.1);
+        assert_eq!(glyphs.iter().map(|g| g.0).collect::<String>(), "Xבא→דגY");
     }
 
     #[test]

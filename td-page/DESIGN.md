@@ -9,6 +9,24 @@ Replaced controls use td-ui palette keys for normal and dual CSS color
 schemes. A single inherited light or dark scheme fixes the control face,
 frame, placeholder and text colours. Focus and selection follow td-ui.
 
+## Isolated names
+
+For a direct text child of HTML `bdi` containing Hebrew or Arabic
+letters, resolve direction within each laid source fragment. Use
+an explicit ltr or rtl direction, otherwise its first alphabetic
+character. Group adjacent right-to-left letters and keep digits
+and embedded left-to-right words in reading order. Surrounding text,
+including the arrow between two file names, stays in place.
+
+One preliminary replay measures advances into fixed stack buffers
+bounded by td-layout's MAX_FRAGMENT_SCALARS. Reverse index ranges
+for embedded left-to-right runs and then for right-to-left spans.
+The normal replay visits source places in logical order with those
+visual positions. Paint, hit halves and caret positions agree. Copy
+and find remain logical. This subset does not shape Arabic letters,
+mirror brackets, implement embeddings or reorder across markup or
+fragment boundaries.
+
 ## 1. What it is
 
 A page made, laid out and painted, and the places over it:

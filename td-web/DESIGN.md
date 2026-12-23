@@ -6422,9 +6422,9 @@ SHA-256 in `script-src`.
 | Sending comments with changes requested (`share`); advisory review consent and cancel (`brief`) | named submit buttons in POST forms | qualified through delivery to the task and cancellation before dispatch |
 | Builder edit (the CGI profile's `?builders` form; the paired site shows none) | hidden input, `type=number` with `min`, `max` and `required`, POST | qualified for invalid input, a save and a stale edit |
 
-**Gaps that need no design decision.**
-
-- A `<bdi>` is not isolated.
+Plain text in `<bdi>` isolates Hebrew and Arabic runs within each
+source fragment. The arrow between names stays outside. Copy keeps
+source order (td-page/DESIGN.md, "Isolated names").
 
 The forge declares `color-scheme:light dark`. Replaced controls follow
 the td-ui palette, including after a live theme change. An explicit

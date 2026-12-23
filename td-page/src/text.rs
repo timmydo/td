@@ -6,6 +6,7 @@
 //! takes is the fragments' displayed text in tree order with the white
 //! space a `Wrap` leaves between lines put back.
 
+mod isolate;
 use core::ops::ControlFlow;
 
 use crate::page::{Laid, Span, CHUNK};
@@ -793,11 +794,10 @@ impl<'a, F: FnMut(Event<'a>) -> ControlFlow<()>> Walker<'a, '_, F> {
                     let mut flow = ControlFlow::Continue(());
                     let mut reported = false;
                     let each = &mut self.each;
-                    extents(laid, measure, line, f, |e| {
+                    plain(laid, measure, line, f, |e| {
                         reported = true;
-                        if flow.is_continue() {
-                            flow = each(Event::Scalar(e.shown, e.start, e.end, e.width == 0.0));
-                        }
+                        flow = each(Event::Scalar(e.shown, e.start, e.end, e.width == 0.0));
+                        flow
                     });
                     flow?;
                     // A replay refused before any scalar gives them
@@ -1656,6 +1656,34 @@ pub fn extents_until(
     measure: &mut (impl FontMetrics + ?Sized),
     line: &Line,
     f: &TextFragment,
+    mut each: impl FnMut(Extent) -> ControlFlow<()>,
+) -> bool {
+    directed(laid, measure, line, f, |e, _| each(e))
+}
+
+pub(crate) fn isolated(laid: &Laid, f: &TextFragment) -> bool {
+    isolate::base(laid, f).is_some()
+}
+
+fn directed(
+    laid: &Laid,
+    measure: &mut (impl FontMetrics + ?Sized),
+    line: &Line,
+    f: &TextFragment,
+    mut each: impl FnMut(Extent, bool) -> ControlFlow<()>,
+) -> bool {
+    if let Some(rtl) = isolate::base(laid, f) {
+        isolate::replay(laid, measure, line, f, rtl, each)
+    } else {
+        plain(laid, measure, line, f, |e| each(e, false))
+    }
+}
+
+fn plain(
+    laid: &Laid,
+    measure: &mut (impl FontMetrics + ?Sized),
+    line: &Line,
+    f: &TextFragment,
     each: impl FnMut(Extent) -> ControlFlow<()>,
 ) -> bool {
     td_layout::source::extents_until(
@@ -1940,28 +1968,26 @@ fn place_on(
                     continue;
                 }
                 let mut found = item.end;
-                let mut done = false;
                 // Whether a scalar with an advance came before: a mark of
                 // none after it is its, and `settle` keeps them together.
                 let mut based = false;
-                extents(laid, measure, line, f, |e| {
-                    if done {
-                        return;
-                    }
+                directed(laid, measure, line, f, |e, rtl| {
                     if e.width > 0.0 {
                         based = true;
-                        if x < e.x + e.width / 2.0 {
-                            found = e.start;
-                            done = true;
-                        } else if x < e.x + e.width {
-                            found = e.end;
-                            done = true;
+                        if x >= e.x && x < e.x + e.width {
+                            found = if (x < e.x + e.width / 2.) != rtl {
+                                e.start
+                            } else {
+                                e.end
+                            };
+                            return ControlFlow::Break(());
                         }
-                    } else if !based && x <= e.x {
+                    } else if !based && !rtl && x <= e.x {
                         // A line beginning with marks still has a start.
                         found = e.start;
-                        done = true;
+                        return ControlFlow::Break(());
                     }
+                    ControlFlow::Continue(())
                 });
                 return Some((settle(laid, measure, at, found), Some(item)));
             }
@@ -2030,15 +2056,26 @@ pub fn locate(laid: &Laid, measure: &mut dyn FontMetrics, place: Place) -> Optio
                     continue;
                 };
                 x = f.x + f.width;
-                if place < item.end {
-                    let mut found = f.x;
-                    extents(laid, measure, line, f, |e| {
-                        if e.start < place {
-                            found = e.x + e.width;
+                if place < item.end || (place == item.end && isolated(laid, f)) {
+                    let mut based = false;
+                    directed(laid, measure, line, f, |e, rtl| {
+                        if place <= e.start {
+                            // Marks draw at the glyph pen. The RTL caret
+                            // after their base stays on its left edge.
+                            if !rtl || !based || e.width != 0. {
+                                x = if rtl { e.x + e.width } else { e.x };
+                            }
+                            return ControlFlow::Break(());
                         }
+                        if e.width != 0. {
+                            based = true;
+                            x = if rtl { e.x } else { e.x + e.width };
+                        }
+                        ControlFlow::Continue(())
                     });
-                    x = found;
-                    break;
+                    if place < item.end {
+                        break;
+                    }
                 }
             }
             Piece::Replaced(i) => {
@@ -3385,6 +3422,116 @@ mod tests {
             ControlFlow::Continue(())
         });
         assert_eq!(out, "1. first\n2.\n");
+    }
+
+    #[test]
+    fn forge_bdi_keeps_logical_copy_and_maps_rtl_hit_halves() {
+        let laid = laid("<p>X<bdi>אב12</bdi>→<bdi>abגד</bdi>Y");
+        assert_eq!(all(&laid), "Xאב12→abגדY");
+        let mut m = crate::pipeline::tests::measure(crate::page::tests::WANT);
+        let mut visual = Vec::new();
+        for line in laid.lines() {
+            for f in &line.fragments {
+                assert!(extents(&laid, &mut m, line, f, |e| visual.push(e)));
+            }
+        }
+        visual.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert_eq!(
+            visual.iter().map(|e| e.shown).collect::<String>(),
+            "X12בא→abדגY"
+        );
+        let e = visual.iter().find(|e| e.shown == 'ב').unwrap();
+        let y = laid.lines()[0].y + 2.;
+        assert_eq!(
+            place_at(&laid, &mut m, e.x + e.width * 0.25, y).unwrap().0,
+            e.end
+        );
+        assert_eq!(
+            place_at(&laid, &mut m, e.x + e.width * 0.75, y).unwrap().0,
+            e.start
+        );
+        assert_eq!(locate(&laid, &mut m, e.start).unwrap().1, e.x + e.width);
+    }
+
+    #[test]
+    fn forge_bdi_numbers_and_separators_follow_their_word() {
+        for (html, expected) in [
+            ("<bdi>dir1/אב</bdi>", "dir1/בא"),
+            ("<bdi dir=LtR>12/אב</bdi>", "12/בא"),
+            ("<bdi>אב/foo1.rs</bdi>", "foo1.rs/בא"),
+            ("<bdi dir=RTL>אב/foo-1.rs</bdi>", "foo-1.rs/בא"),
+            ("<bdi>بج/foo1/bar</bdi>", "foo1/bar/جب"),
+        ] {
+            let laid = laid(html);
+            let mut m = crate::pipeline::tests::measure(crate::page::tests::WANT);
+            let mut visual = Vec::new();
+            for line in laid.lines() {
+                for f in &line.fragments {
+                    assert!(extents(&laid, &mut m, line, f, |e| visual.push(e)));
+                }
+            }
+            visual.sort_by(|a, b| a.x.total_cmp(&b.x));
+            assert_eq!(visual.iter().map(|e| e.shown).collect::<String>(), expected);
+        }
+    }
+
+    #[test]
+    fn forge_bdi_caret_at_a_continuing_space_follows_the_next_fragment() {
+        let laid = laid("<bdi>אב\nגד</bdi>");
+        let mut m = crate::pipeline::tests::measure(crate::page::tests::WANT);
+        let line = &laid.lines()[0];
+        let space = &line.fragments[1];
+        assert_eq!(space.display, DisplayText::Space);
+        let start = place_at(&laid, &mut m, space.x + 0.1, line.y + 2.)
+            .unwrap()
+            .0;
+        assert_eq!(locate(&laid, &mut m, start).unwrap().1, space.x);
+    }
+
+    #[test]
+    fn forge_bdi_a_combining_mark_keeps_the_pen_after_its_base() {
+        for (html, rtl) in [
+            ("<bdi>ae&#x301;גב</bdi>", false),
+            ("<bdi>א&#x301;ב</bdi>", true),
+            ("<bdi>בא&#x301;</bdi>", true),
+        ] {
+            let laid = laid(html);
+            // The default test face assigns a cell to every scalar.
+            // Give the base both cells to preserve the laid width.
+            struct WithMark;
+            impl FontMetrics for WithMark {
+                fn advance(&mut self, _: &td_css::ComputedStyle, c: char) -> u32 {
+                    match c {
+                        '\u{301}' => 0,
+                        'א' | 'e' => 16 * td_layout::inline::UNIT,
+                        _ => 8 * td_layout::inline::UNIT,
+                    }
+                }
+                fn line(&mut self, _: &td_css::ComputedStyle) -> td_layout::inline::FontLine {
+                    td_layout::inline::FontLine {
+                        height: 16 * td_layout::inline::UNIT,
+                        baseline: 12 * td_layout::inline::UNIT,
+                    }
+                }
+            }
+            let mut m = WithMark;
+            let line = &laid.lines()[0];
+            let mut base = None;
+            let mut mark = None;
+            assert!(extents(&laid, &mut m, line, &line.fragments[0], |e| {
+                if e.shown == '\u{301}' {
+                    mark = Some(e);
+                } else if mark.is_none() {
+                    base = Some(e);
+                }
+            }));
+            let base = base.unwrap();
+            let mark = mark.unwrap();
+            assert_eq!(mark.width, 0.);
+            assert_eq!(mark.x, base.x + base.width);
+            let caret = locate(&laid, &mut m, mark.start).unwrap().1;
+            assert_eq!(caret, if rtl { base.x } else { mark.x });
+        }
     }
 
     /// `extents_until` stops where it is told, the rest unreplayed.
