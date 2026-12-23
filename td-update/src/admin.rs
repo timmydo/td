@@ -13,6 +13,8 @@ use std::time::Duration;
 
 #[path = "publisher_recovery.rs"]
 mod recovery;
+#[path = "services.rs"]
+mod services;
 
 pub(crate) const ADMIN_UID: u32 = 986;
 pub(crate) const BUILD_UID: u32 = 985;
@@ -44,7 +46,7 @@ const OFFICIAL_ROOT: &str = include_str!("official.root");
 const HELP: &str = "td-admin update [--no-reboot] | update-from-source [--no-reboot] | rollback [--no-reboot] | status [JOB] | logs [JOB] | cancel | reboot\nSSH: ssh td-admin@HOST update [--no-reboot]\nUpdates download a valid signed release and reboot by default. Jobs survive disconnects.\nUse update-from-source explicitly to build trusted upstream main.\nLocally, update and update-from-source queue a request; approve H on secure attention.\nAt the machine, Ctrl+Alt+Escape then U builds and installs main with no prompt or reboot.\nLocally, the primary account also reads status and logs; cancel, rollback and reboot stay with the admin key.\nInitial setup: td-admin enroll-key PUBLIC_KEY_FILE, then approve H on secure attention.\nKey recovery: td-admin trust-publisher ROOT_FILE SHA256, then approve H; trusts future releases.\nOne image only: td-update trust-image DIRECTORY SHA256, then approve I.\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Request {
+enum Request<'a> {
     Update { reboot: bool },
     SourceUpdate { reboot: bool },
     Rollback { reboot: bool },
@@ -52,9 +54,10 @@ enum Request {
     Logs(Option<u64>),
     Cancel,
     Reboot,
+    Service(services::Verb<'a>),
 }
 
-fn parse(words: &[&str]) -> Result<Request> {
+fn parse<'a>(words: &[&'a str]) -> Result<Request<'a>> {
     match words {
         ["update"] => Ok(Request::Update { reboot: true }),
         ["update", "--no-reboot"] => Ok(Request::Update { reboot: false }),
@@ -68,7 +71,7 @@ fn parse(words: &[&str]) -> Result<Request> {
         ["logs", job] => Ok(Request::Logs(Some(job_id(job)?))),
         ["cancel"] => Ok(Request::Cancel),
         ["reboot"] => Ok(Request::Reboot),
-        _ => Err(HELP.into()),
+        _ => services::parse(words).map(Request::Service),
     }
 }
 
@@ -776,6 +779,10 @@ fn rollback(shared: &Shared, reboot: bool) -> Result<()> {
 }
 
 fn request(shared: &Shared, request: Request) -> Result<String> {
+    if let Some(answer) = services::answer(&request) {
+        return answer;
+    }
+    let mut service = None;
     let mut job = shared.lock().map_err(|_| "admin state lock poisoned")?;
     match request {
         Request::Status(id) => {
@@ -832,11 +839,14 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
             return Ok(job.text.clone())
         }
         Request::Update { .. } | Request::SourceUpdate { .. } | Request::Rollback { .. } => {}
+        Request::Service(_) if job.active => return Err(services::BUSY.into()),
+        Request::Service(verb) => service = Some(services::Job::new(&verb)?),
     }
     let (reboot, operation) = match request {
         Request::Update { reboot } => (reboot, "update"),
         Request::SourceUpdate { reboot } => (reboot, "source-update"),
         Request::Rollback { reboot } => (reboot, "rollback"),
+        Request::Service(verb) => verb.queued(),
         _ => return Err("invalid job request".into()),
     };
     let (id, log) = allocate_log(&Path::new(STATE).join("jobs"), job.id)?;
@@ -860,7 +870,9 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
             let result = (|| {
                 let _lease = enrollment_lease(Path::new(STATE))?;
                 recovery::finish(Path::new(STATE))?;
-                if operation == "update" {
+                if let Some(service) = service {
+                    services::run(service, &worker, &log)
+                } else if operation == "update" {
                     update(&worker, reboot, &log)
                 } else if operation == "source-update" {
                     update_source(&worker, reboot, &log)
@@ -925,6 +937,7 @@ fn serve() -> Result<()> {
     directory(&Path::new(STATE).join("jobs"), 0, 0, 0o700)?;
     directory(Path::new(BUILD_HOME), BUILD_UID, BUILD_UID, 0o700)?;
     directory(Path::new("/run/td-admin"), 0, ADMIN_UID, 0o710)?;
+    directory(Path::new(services::INCOMING), ADMIN_UID, ADMIN_UID, 0o700)?;
     let lease = io(
         OpenOptions::new()
             .read(true)
@@ -966,7 +979,7 @@ fn serve() -> Result<()> {
     };
     let status = Path::new(STATE).join("status");
     let text = if crate::present(&status)? {
-        let text = recovered_status(id, &read(&status, 16384)?);
+        let text = services::recovered(recovered_status(id, &read(&status, 16384)?));
         publish(
             &Path::new(STATE).join("jobs").join(format!("{id}.status")),
             &text,
@@ -1151,6 +1164,9 @@ fn local_read(words: &[&str]) -> Result<bool> {
 }
 
 fn client(words: &[&str]) -> Result<()> {
+    if let Request::Service(verb) = parse(words)? {
+        return show(&mut std::io::stdout(), services::client(words, &verb)?);
+    }
     show(&mut std::io::stdout(), exchange(SOCKET, words)?)
 }
 
@@ -1460,6 +1476,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             join_group(OPERATION_GROUP)?;
             crate::success(fixed("/bin/td-svc").arg("reboot"), "request orderly reboot")
         }
+        ["service-state-child", args @ ..] => services::state_child(args),
         ["git-child", args @ ..] => git_child(args),
         ["build-child", revision] => build_child(revision),
         ["build-worker", revision] => build_worker(revision),
@@ -1489,7 +1506,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         ["trust-publisher", source, digest] => recovery::request(Path::new(source), digest),
         ["accept-publisher", digest] => recovery::accept(digest),
         ["--help" | "-h"] | [] => io(
-            std::io::stdout().write_all(HELP.as_bytes()),
+            std::io::stdout().write_all(services::help().as_bytes()),
             "write admin help",
         ),
         ["-c", "/bin/td-admin ssh"] => {
@@ -1735,6 +1752,7 @@ mod tests {
                 .count(),
             2
         );
+        assert!(source.contains("show(&mut std::io::stdout(), services::client("));
         assert_eq!(source.matches("write_all(&printable(").count(), 1);
     }
 

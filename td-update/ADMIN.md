@@ -11,11 +11,18 @@ approving each on secure attention ("Local consent"), and the attention
 menu's `U` starts trusted main's without a prompt ("The attention menu's
 U").
 
+On a generic server the same key also installs, updates, rolls back,
+removes and configures service bundles ("Service bundles"). Those bytes
+are the caller's, unlike an update's: td-built code from the operator's
+own builder, named by its digest and run only as the bundle's own
+unprivileged service accounts.
+
 Whoever controls a trusted release key can authorize bytes for that policy's
 profile; a signed source commit is the publisher's assertion, not a proof of
 reproducibility or Git ancestry. The source path separately trusts upstream
 main over HTTPS and adds no commit-signature claim. Neither path admits a
-caller-selected source, command or deployment pathname.
+caller-selected source, command or deployment pathname, and no service
+verb accepts a pathname, a command or a revision.
 
 This is an explicit alternative to the local checkout's per-deployment
 secure-attention approval, not a remembered approval from that path. The
@@ -73,8 +80,8 @@ td-login. td-sshd accepts only Ed25519 public-key authentication, from the
 root-owned `/var/lib/td-admin/authorized_keys`. Its Match block forces
 `/bin/td-admin ssh` and disables PTYs; td-sshd has no forwarding or user
 startup files to disable. The shell accepts that exact `-c` invocation and parses
-`SSH_ORIGINAL_COMMAND` as the fixed command vocabulary; it never evaluates
-shell syntax. Another executable and extra arguments cannot bypass it, and
+`SSH_ORIGINAL_COMMAND` as the fixed command vocabulary, the service verbs
+included; it never evaluates shell syntax. Another executable and extra arguments cannot bypass it, and
 td-sshd refuses a subsystem request from every account.
 This explicitly remains available in both login-key policy forms. Root SSH
 stays disabled and the primary account's ordinary keys confer no admin grant;
@@ -195,6 +202,46 @@ digit, `-` or space the menu does not bind ends that lifetime unchosen,
 so a password such a key types past a failed exclusion reaches no later
 `u`; only one whose first character is `u`, arriving after the half
 second, could start this job.
+
+## Service bundles
+
+`SERVICES.md` owns what a bundle is, the service verbs ("Operations") and
+each step of their jobs ("Install and update"). This section says how they
+sit in td-admin.
+
+- **Bytes.** `service-install`, `service-update` and `service-config`
+  read the caller's bytes from the SSH channel's stdin. The UID-986
+  client writes them to one fixed name in `/var/lib/td-admin/incoming`,
+  its own mode-0700 directory, under a lock, and refuses more than 1 GiB
+  for a bundle or 64 KiB for a config file. Any other caller, root too,
+  is refused there: its lock would shut the account out. The request to
+  the root service carries only the words. Root opens that name once
+  without following links, takes it out of the directory, and copies it
+  into a private file without a name while hashing; only bytes with the
+  requested digest are used, and nothing reads the client's copy again.
+  Bytes left by a client that lost its connection are replaced by the
+  next.
+- **Jobs.** The five verbs that change something are ordinary jobs under
+  "Job lifetime": one at a time with updates, a persisted ID, status and
+  log, and cancellation until the job begins to change the service. A
+  service verb asked for while any job runs is refused, not answered
+  with that job's status. `service-status` and `service-logs` read and
+  start nothing; the primary account's status socket answers neither.
+- **What root runs.** Only the image's fixed tools: td-firstboot to
+  record accounts, and td-svc to check, reload, stop, start and restart
+  units. The bundle's own code runs as its units, and as its declared
+  backup and restore commands, which td-login starts as the bundle's
+  first account in the drained `operation` group under a time bound. No
+  bundle byte is executed as root.
+- **Reboots.** A job that brings an account the running system does not
+  know requests the orderly reboot that publishes it. `--no-reboot`
+  withholds the request from an install or update; a rollback always
+  makes it. No other service job reboots.
+- **Interruption.** At startup td-admin names every service whose
+  `selection` record says a job stopped between two bundles or a restore
+  did not finish, and changes nothing.
+- **Images.** An image without `/etc/td-service-interface` runs no
+  bundles, and refuses to install or configure one.
 
 ## Release policy and download boundary
 

@@ -37,6 +37,7 @@ it in the same landing.
     document;
   - login or credentials: `td-login/THREAT-MODEL.md`;
   - trusted-main remote administration: `td-update/ADMIN.md`;
+  - service bundles: `SERVICES.md`;
   - operating the Google Cloud forge with td-infra: `td-infra/OPERATING.md`;
   - disk encryption or session unlock: `td-install/ENCRYPTION.md`;
   - target compiler flags, ELF debug handling, profiler code or profiler
@@ -134,7 +135,8 @@ keeps these invariants:
    graph, without changing its target trust roots. System deployments retain
    `current` and `previous` and boot
    one; the future application tier retains versions side by side and selects
-   one with a pointer. The system runs one thing; applications run many.
+   one with a pointer, as installed service bundles do (`SERVICES.md`). The
+   system runs one thing; applications run many.
 7. **Passwordless, not authorization-less.** Human authentication defaults to
    TPM plus PIN, with FIDO2 plus PIN as an alternative. PINs authorize
    hardware-protected keys; TPM possession alone is device binding, not user
@@ -149,19 +151,21 @@ keeps these invariants:
    this ships. Other secrets require a second recovery token or an explicit
    unrecoverability decision.
 
-Principle 7 has four explicit exceptions. Trusted live-media installation
+Principle 7 has four exceptions. Trusted live-media installation
 needs no secure attention: its isolated wizard and ordinary input are
-trusted to confirm the exact reviewed disk and erase/preserve mode, which
-is neither installed-session elevation nor authentication
+trusted to confirm the exact reviewed disk and erase/preserve mode,
+neither installed-session elevation nor authentication
 (`td-install/INSTALLER.md`). The designated remote administrator's
 separately provisioned SSH key may request signed-release or fixed-main
-installation, rollback to the retained deployment and orderly reboot
-without another prompt; the source revision is pinned per job, builds use a
-separate unprivileged identity, and no caller-supplied command or source is
-admitted (`td-update/ADMIN.md`). The trusted password notebook's window
-takes its key's approval and PIN in its own prompt; root owns the token
-slot and binds each step to the window's admitted operation
-(`td-pass/DESIGN.md`, "Trusted td backend", states what this exposes).
+installation, rollback and reboot without another prompt; the source
+revision is pinned per job, builds run unprivileged, and no
+caller-supplied command or source is admitted (`td-update/ADMIN.md`). The
+same key may install, update, roll back and remove service bundles
+(`SERVICES.md`): td-built code from the operator's own builder, run only
+as the bundle's own unprivileged service accounts. The trusted password
+notebook's window takes its key's approval and PIN in its own prompt;
+root owns the token slot and binds each step to the window's admitted
+operation (`td-pass/DESIGN.md`, "Trusted td backend").
 The attention menu's `U` starts a no-reboot fixed-main installation without
 a prompt (`td-update/ADMIN.md`).
 

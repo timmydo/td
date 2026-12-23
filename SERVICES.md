@@ -5,9 +5,10 @@ listed under "Decisions". The manifest model
 (`engine/src/service_bundle.rs`), the `forge-bundle` recipe and the
 `td-builder bundle` export are built ("Building a bundle"), and so are
 service accounts' ledger rows, table and boot publication ("Accounts"),
-and td-svc's bundle table, bundle rules, `listen=` and `services-prepare`
-with the manifest's renderer ("Listening ports", "Boot");
-nothing installs a bundle yet. The normative documents it names
+td-svc's bundle table, bundle rules, `listen=` and `services-prepare`
+with the manifest's renderer ("Listening ports", "Boot"), and td-admin's
+service verbs ("Operations"). The forge still runs from its own image
+("Moving the live forge"). The normative documents it names
 (`TRUST.md`, `td-svc/DESIGN.md`, `td-update/ADMIN.md`, `AGENTS.md`) are
 amended in the increments that build each part, not by this document.
 
@@ -385,7 +386,11 @@ update that changes the state version needs `--forward-only`.
   and `[::]` to one port would fail.
 - **Dependencies**: `after=` and `requires=` may name the bundle's own
   units and the base units `hostname`, `td-firstboot`, `rootcheck`,
-  `netup` and `network`. A database such as td-db is the bundle's own
+  `netup` and `network`. `after=` alone is ordering: an update stops the
+  units it keeps, and td-svc counts a stopped unit as settled, so a new
+  unit with only `after=` starts beside them. One that must not run before
+  another is ready, because it migrates the state for instance, names it
+  in `requires=` too. A database such as td-db is the bundle's own
   unit, as `forge-db` is.
 - **Image tools** (`image-tools=`): the image executables the bundle
   runs, each `/bin/NAME`. The installer requires each to exist and be
@@ -488,8 +493,8 @@ so the table cannot name a home, a shell or a keys path of its own:
   when first published; an existing one must be a real directory the
   account owns, and keeps its contents.
 
-td-firstboot's operations stand in for the installer until td-admin's
-verbs exist: `record-service-accounts MANIFEST` takes or matches every
+td-admin records accounts through two td-firstboot operations:
+`record-service-accounts MANIFEST` takes or matches every
 account's ledger row and replaces the service's table rows under the
 principal lock, publishing the ledger first, and reports each account
 `published` or `pending`; `drop-service-accounts SERVICE` removes a
@@ -639,8 +644,8 @@ the SSH channel's stdin.
 
 | Command | Effect |
 | --- | --- |
-| `service-install NAME SHA256` | Install a service that is not installed. |
-| `service-update NAME SHA256 [--forward-only]` | Replace an installed service's bundle. |
+| `service-install NAME SHA256 [--no-reboot]` | Install a service that is not installed. |
+| `service-update NAME SHA256 [--forward-only] [--no-reboot]` | Replace an installed service's bundle. |
 | `service-rollback NAME [--restore]` | Swap `current` and `previous` and restart. |
 | `service-remove NAME` | Stop the units and delete the bundles. State, config and accounts stay. |
 | `service-status [NAME]` | Services, their current and previous IDs and commits, state versions and each unit's td-svc state. |
@@ -653,29 +658,53 @@ mode 0700, up to 1 GiB for a bundle and 64 KiB for a config file. They
 then submit a job to the root service and return its ID. Job lifetime,
 `status`, `logs`, `cancel` and the one-job-at-a-time rule are
 td-admin's existing ones (`td-update/ADMIN.md`, "Job lifetime"). A
-service job and a system update never run together. A lost reply is
-resolved with `status`.
+service job and a system update never run together: a service verb asked
+for while a job runs is refused. A lost reply is resolved with `status`.
+
+`service-config` replaces the file and restarts nothing: a unit reads it
+when it next starts. A service that is not installed has no manifest to
+declare the file, so any valid config name is accepted for it. The two
+verbs that only read, `service-status` and `service-logs`, are answered
+at once and start no job. `service-status` lists installed services, not
+what a removal or a `service-config` left in place, and says so when
+td-svc cannot be asked for the units.
 
 ### Install and update
 
-The root service runs one job as follows:
+The root service runs one job as follows. It refuses at once on an image
+that runs no bundles, and while any installed service, the named one
+included, has accounts that wait for a boot to publish them (it was
+installed or updated with `--no-reboot`). Which wait is td-firstboot's
+answer: the job has it record each current manifest's accounts again.
+td-svc admits every service's units or none, so nothing new could start
+until that reboot, and which of the waiting service's units run now is
+not what its pointers say. A rollback is refused alike; `service-remove`
+never is.
 
 1. **Admit.** Open the staged file without following links, copy it
-   into root-private staging while hashing, and require the digest the
-   request named. The UID-986 copy is never read twice.
+   into a root-private file without a name while hashing, and require the
+   digest the request named. The UID-986 copy is never read twice.
 2. **Unpack.** Unpack the NAR into
    `/var/opt/NAME/bundles/.<sha256>.partial`, make it root-owned and
    read-only, hash the tree again, and parse and validate the manifest
-   and `provenance`. Check every ELF, the interface version and the
-   image tools. Run `td-svc check -f /etc/td-svc.conf --bundles` over
-   the bundle table as it would be rendered. Rename the tree to its
-   digest. Up to this point nothing running has changed.
-3. **Prepare.** Allocate or match the ledger rows, create the declared
-   state directories, and compare `state-version` with the installed
-   one ("State versions and migrations").
+   and `provenance`. Check every ELF, the interface version, the image
+   tools and that no runtime directory takes a name the image uses
+   (`td-update/src/image-runtime.txt`, which a recipe test holds to what
+   the images name), and rename the tree to its digest.
+3. **Prepare.** Compare `state-version` with the installed one ("State
+   versions and migrations"), allocate or match the ledger rows, refuse
+   a runtime directory that exists other than as declared (unless a boot
+   comes first, which empties `/run`) and a state directory another
+   account owns, and run `td-svc check -f
+   /etc/td-svc.conf --bundles` over the bundle table as it would be
+   rendered, with the passwd the next boot would publish. Up to this
+   point nothing running has changed.
 4. **Stop.** On an update, ask td-svc to stop the service's units and
    wait for each to settle `stopped` (a `stop=leaf` stop proves its
-   leaf empty).
+   leaf empty), then run a declared backup the update needs, create the
+   declared state directories, and run the restore a rollback asked for.
+   When an account waits for the next boot, the units are stopped only
+   for a backup or a restore.
 5. **Switch.** Record `selection` as `pending <new> after <old>`, move
    `previous` to the old `current`, rename the new `current` into
    place, and render `/var/lib/td-svc/bundles.conf` from every
@@ -686,11 +715,18 @@ The root service runs one job as follows:
    ready even if an earlier table was refused. Then send td-svc
    `reload`. td-svc reloads transactionally, so a refused table changes
    nothing, and it starts the new units as soon as they are admitted.
+   When an account waits for the next boot, the table is only
+   published, step 6 is skipped, and after step 7 the job requests the
+   reboot unless `--no-reboot` was given.
 6. **Wait.** Start any admitted unit the reload left stopped, and poll
    td-svc's status until every daemon reports ready and every oneshot
    has exited 0, or until `install-timeout` passes (default 300
-   seconds). A unit that fails, is skipped, or falls into the capped
-   hold fails the job at once.
+   seconds), and until all of them have stayed so for three seconds. A
+   unit with `condition=config/NAME` may stay skipped while that file is
+   absent: it waits for its enrollment. A unit skipped for any other
+   reason, its file being there or none being declared, one that fails,
+   such as one that requires a waiting unit, and one that falls into the
+   capped hold fail the job at once.
 7. **Commit.** Record `selection` as `current <new> previous <old>`,
    prune the other trees, and record the job's outcome with service,
    digest, commit, previous digest and state versions.
@@ -700,22 +736,40 @@ and syncing the directory, as td-admin's job records are written.
 
 ### Failure handling
 
-- **Before the switch** (admission, unpacking, validation, preparation):
-  nothing running has changed. The partial tree is removed and the job
-  fails.
-- **After the switch, state version unchanged**: the job rolls back by
-  itself. It stops the new units, renames `current` back, re-renders,
-  prepares and reloads as in step 5, and waits for the old units as in
-  step 6. The job then fails with `restored <old>`, or `restore failed`
-  if the old version also does not come up. Either way it says what is
-  running.
-- **After the switch, state version changed**: the job does **not**
-  roll back by itself. The migration may already have committed, and an
-  older binary must refuse a newer state. The new bundle stays
-  `current`, its units stay as td-svc left them, and the job fails with
-  `failed after state change`. The operator either installs a fixed
-  bundle (`service-update`) or restores (`service-rollback --restore`,
-  below).
+What a failing job does follows from how far it got, whichever step
+failed. A step counts as reached from just before it, so a lost answer
+reads as the later row:
+
+| Reached | State version unchanged | State version changed | `--restore` |
+| --- | --- | --- | --- |
+| Nothing that runs has changed: steps 1 to 3 | undo | undo | undo |
+| Units stopped, state untouched: step 4 | undo, start the old units | the same | the same |
+| Pointers or table moved, or a restore begun; no new unit has run | go back | go back | stay down |
+| td-svc loaded the table, so a new unit may have run | go back | stay | stay |
+| The new bundle runs, or waits for its boot: step 7 | stay, done | stay, done | stay, done |
+
+- **Undo.** The new tree is removed and the account rows are recorded as
+  the installed bundle needs them. The job fails, saying `nothing
+  changed` once units had been stopped.
+- **Go back.** The job stops the new units, renames `current` back,
+  re-renders, prepares and reloads as in step 5, and waits for the old
+  units as in step 6. It then fails with `restored <old>`, or `restore
+  failed` if the old version also does not come up. A first install has
+  nothing to go back to: its bundle, table section and account rows are
+  removed, and the job fails with `restored none`. `services-prepare`
+  failing and a reload td-svc refuses are here whatever the state
+  versions, for neither starts a new unit.
+- **Stay down.** The old bundle must not meet the state from before it.
+  The pointers and the table are put back, nothing is started, and the
+  job fails with `restore failed`; the same command can be tried again.
+- **Stay.** The migration may already have committed, and an older binary
+  must refuse a newer state; after a restore, the restored units may have
+  written to theirs. The new bundle stays `current`, its units stay as td-svc
+  left them, and the job fails with `failed after state change`. The
+  operator either installs a fixed bundle (`service-update`) or restores
+  (`service-rollback --restore`, below).
+- **Stay, done.** Only the record, the pruning or the reboot request
+  failed, and the job says so.
 - **Interrupted** (td-admin, td-svc or the machine restarted mid-job):
   as for system updates, nothing retries. At startup td-admin reads
   `selection`. If it finds `pending`, it reports the job as interrupted
@@ -742,14 +796,35 @@ An update that changes `state-version` needs one of the following:
 - **a declared `backup`.** After stopping the old units and before the
   switch, the installer runs the *old* bundle's `backup` command as a
   oneshot, as the first declared account, with one argument: a fresh
-  directory `/var/opt/NAME/backups/<old-sha256>/`. It keeps only the
-  latest backup. `service-rollback --restore` stops the units, switches
-  back, runs the old bundle's `restore` with that directory, and starts
-  the old units;
+  directory `/var/opt/NAME/backups/<old-sha256>/` that account owns, mode
+  0700. Once the new bundle is current it keeps only this backup, so an
+  update that fails before that leaves the earlier one to go back to. A
+  bundle that runs again makes its own backup stale, and its next
+  replacement removes that one, so `--restore` never puts back a state
+  from before the bundle last ran. A backup serves the bundle that
+  wrote it and no other. `service-rollback --restore` stops the units,
+  runs the old bundle's `restore` with that directory, switches back, and
+  starts the old units. `selection` says `pending` from before the
+  restore until the units have started, so `service-status` names an
+  unfinished one. A reboot before the retry starts the newer bundle's
+  units on whatever state is there. Both commands are bounded by the old
+  bundle's `install-timeout`. The account can change the backup at any
+  time, so root removes one only through descriptors, following no link,
+  and gives up on a tree more than 600 directories deep or of more than
+  16 million entries.
+
+  A limit: the restore runs as the old bundle's first account. An update
+  that drops that account or changes its SSH entry goes ahead, and does
+  not say that once the machine has rebooted, `--restore` is refused and
+  changes nothing, so that td-admin can no longer put the backup back;
 - **`--forward-only`**, by which the operator accepts that no automatic
   route back exists. The service's own documentation states the
   recovery, as `td-forge/OPERATOR.md` does today for a whole-disk
-  backup.
+  backup. A declared `backup` is not run.
+
+An update to a lower `state-version` is refused. An install over the
+state a removal kept compares no version: td-admin does not know which
+one wrote it, and the bundle itself must refuse a newer one.
 
 `service-rollback` without `--restore` refuses whenever the versions of
 `current` and `previous` differ.
@@ -865,68 +940,17 @@ build root, its imported glibc and libgcc, and the upstream Rust
 toolchain compile and link every bundle exactly as they do every image.
 No foreign payload, upstream data class or unbuilt code enters. What is
 new is a delivery path, and a statement of what td records and what it
-does not establish. The proposed section follows, as it would be added
-to `TRUST.md` after "td store on a foreign deployment host":
+does not establish: `TRUST.md`, "Service bundles", is that statement.
 
-> ## Service bundles
->
-> A service bundle (`SERVICES.md`) is a zone-one recipe output delivered
-> outside a system deployment. td-builder builds it from the pinned
-> recipe graph, on a machine the operator trusts, with the same pins,
-> Debian build root and Rust toolchain as any image, so it adds no trust
-> root and no class of foreign output or code. Its ELFs are static PIEs
-> with debug companions, under the profiling contract below; a bundle
-> recipe refuses an ELF that is not a static PIE, an executable or ELF
-> outside `bin/`, and any symlink or special file, and `td-builder
-> bundle` refuses a closure holding a marked foreign payload.
->
-> - Provenance: `td-builder bundle` writes into the bundle the source
->   commit and whether its tree was clean, the recipe output's NAR hash
->   and the closure query's provenance claims for that output. The
->   bundle's identity is the SHA-256 of its NAR, which binds that
->   record. The commit is the build machine's assertion, as a
->   source-built deployment's is. The recipe output hash lets a second
->   builder confirm the build; td does not require one.
-> - Entry: only td-admin's root service writes `/var/opt`, and only for
->   a job the designated admin SSH key requested
->   (`td-update/ADMIN.md`). It admits a bundle only at the digest the
->   request names, unpacks it into a root-owned read-only tree, hashes
->   the tree again, refuses any ELF that is not a static PIE, and renames
->   the tree whole into place. `/td/store` is never written, and no
->   bundle byte enters a deployment, an image or a closure.
-> - Execution: bundle programs run only as td-svc units, as the service
->   accounts their manifest declares and the account ledger allocates,
->   never as root or as an account the image names; `@var` is `nosuid`.
->   They execute the image tools their manifest names and nothing else
->   of the image's.
-> - Record: each install, update, rollback and removal is a retained
->   td-admin job recording the service, digest, commit, previous digest,
->   state versions and outcome.
->
-> td establishes that the bytes that run are the bytes the operator
-> named, built from the graph by the operator's builder. It does not
-> establish that the builder was honest or that the commit claim is
-> true, which is the same limit `td-update trust-image` states for an
-> unsigned deployment. An image's closure and provenance claims never
-> include a bundle; each bundle's claims are its own.
+Other normative text about bundles:
 
-Other normative text the increments amend:
-
-- **AGENTS.md, principle 7's remote administrator exception.** Today
-  the admin key may request signed-release or fixed-main installation,
-  rollback and reboot, and "no caller-supplied command or source is
-  admitted". Bundles give that key a new authority: running code the
-  operator's builder produced, as unprivileged service accounts with the
-  ports the manifest declares. The proposed added sentence: "The same
-  key may install, update, roll back and remove service bundles
-  (`SERVICES.md`): td-built code from the operator's own builder, run
-  only as the bundle's own unprivileged service accounts."
-  `td-update/ADMIN.md`'s introduction and its "Interface and identities"
-  section change to match. The owner accepted this (see "Decisions").
-- **AGENTS.md, principle 6.** "the future application tier retains
-  versions side by side" gains "as installed service bundles do
-  (`SERVICES.md`)", and the routing list gains one line for this
-  document. Both stay within the word budget.
+- **AGENTS.md, principle 7's remote administrator exception** gives the
+  admin key a second authority beside updating the system: running code
+  the operator's builder produced, as unprivileged service accounts with
+  the ports the manifest declares. `td-update/ADMIN.md`, "Service
+  bundles", describes it.
+- **AGENTS.md, principle 6** names installed bundles as the tier that
+  keeps versions side by side.
 - **Principle 5 is unchanged.** Bundles travel over the admin SSH
   channel only. The release site serves no bundles: serving them would
   be a third thing it hosts, which the principle does not allow.
@@ -1131,9 +1155,8 @@ off systemd. All of that is work on a backend td-mta is leaving.
 - **This document**, `SERVICES.md` at the repository root. It sits
   beside `APPLICATIONS.md` and `WORKLOADS.md` because, like them, it
   spans several crates (td-svc, td-update, td-firstboot, td-login and
-  the builder) and amends `TRUST.md`. It becomes normative, with a
-  routing line in `AGENTS.md`, in the first increment that builds a
-  part.
+  the builder) and amends `TRUST.md`. It is normative for the parts that
+  are built.
 - **The manifest and bundle model**: shared source in
   `engine/src/service_bundle.rs`, as `engine/src/workload_accounts.rs`
   is shared today. That covers the parser and the validator, the
@@ -1159,8 +1182,9 @@ off systemd. All of that is work on a backend td-mta is leaving.
 - **td-svc**: the bundle table, its bundle rules and `services-prepare`
   in `td-svc/src/bundles.rs`, and the `listen=` key in `table.rs` and
   the `leaf-exec` trampoline in `pair.rs`.
-- **td-update** (td-admin): the `service-*` verbs, the installer, the
-  `selection` record and the job kinds.
+- **td-update** (td-admin): the `service-*` verbs and their jobs in
+  `td-update/src/services.rs`, and the trees, pointers, `selection`
+  record and rendered table in `td-update/src/service_store.rs`.
 - **td-firstboot**: the `service` ledger kind, the account projection
   and the SSH render. **td-login** reads the projected tables as it
   does today.
@@ -1231,9 +1255,7 @@ The owner settled these on review:
 - **The admin key's authority.** Accepted as proposed: the admin key
   may install, update, roll back and remove bundles that the operator's
   own builder produced from the pinned graph, run only as the bundle's
-  unprivileged service accounts. No bundle signing. Principle 7's
-  remote-administrator exception and `td-update/ADMIN.md` are amended
-  with the increment that adds the td-admin verbs.
+  unprivileged service accounts. No bundle signing.
 - **td-mta's database.** td-mta waits for its td-db backend; no
   PostgreSQL bundle. The manifest, state-version and backup contracts
   are designed so that an `mta` bundle with td-db state fits them
@@ -1248,7 +1270,17 @@ The owner settled these on review:
   offers direct 80 and 443 only.
 - **Names and location.** Services `forge` and `mta` under `/var/opt`,
   and the service UID range 50000 to 59999.
+- **Waiting for a boot.** While any installed service waits for one,
+  installs, updates and rollbacks are refused; a removal never is.
+- **Recording again.** A service may record its own published account
+  again before a reboot ("Accounts").
+- **Backups.** Only the latest is kept, for the bundle that wrote it, and
+  it is removed once that bundle has run again and is replaced.
 
-Open: **the forge cutover's downtime**, a minute or two between reboot
-and `service-install` (recommended), or an "image shadows bundle" rule
-to install first.
+Open:
+
+- **The forge cutover's downtime**, a minute or two between reboot and
+  `service-install` (recommended), or an "image shadows bundle" rule to
+  install first.
+- **An update that strands its backup** by dropping or changing the
+  account the restore runs as: whether it needs `--forward-only`.

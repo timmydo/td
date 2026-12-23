@@ -16,6 +16,10 @@ path = "src/main.rs"
 
 [workspace]
 
+# The heap facade the mounted td-alloc names (td-std/DESIGN.md).
+[dependencies]
+td-std = { path = "../td-std" }
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"

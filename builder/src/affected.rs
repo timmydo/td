@@ -354,7 +354,7 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
     ),
     (
         "td-alloc/src/lib.rs",
-        "td-builder source extraction, raw inflate consumers, image decoders and UI picture fitting",
+        "td-builder source extraction, raw inflate consumers, image decoders, UI picture fitting and td-update's bundle installer",
     ),
     (
         "td-calendar/src/gregorian.rs",
@@ -382,7 +382,15 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
     ),
     (
         "engine/src/service_bundle.rs",
-        "td-builder's bundle validation and export, target-static td-firstboot's service account recording, which reads a bundle manifest's accounts, and target-static td-svc's bundle table admission",
+        "td-builder's bundle validation and export, target-static td-firstboot's service account recording, which reads a bundle manifest's accounts, target-static td-svc's bundle table admission, and target-static td-update's bundle installer",
+    ),
+    (
+        "engine/src/bundle_tree.rs",
+        "td-builder's bundle validation and export, and target-static td-update's bundle installer",
+    ),
+    (
+        "engine/src/nar.rs",
+        "td-builder's store hashing and unpacking and bundle export, and target-static td-update's bundle installer",
     ),
 ];
 
@@ -494,6 +502,7 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-std/src", "recipes/src/recipes/td-seatd.rs"),
     ("td-vm-guest/src", "recipes/src/recipes/td-vm-guest.rs"),
     ("td-update/src", "recipes/src/recipes/td-update.rs"),
+    ("td-std/src", "recipes/src/recipes/td-update.rs"),
     ("td-sh/src", "recipes/src/recipes/td-sh.rs"),
     ("td-sh-syntax/src", "recipes/src/recipes/td-sh.rs"),
     ("td-std/src", "recipes/src/recipes/td-sh.rs"),
@@ -2903,6 +2912,13 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "engine/src/service_bundle.rs",
         "target-static td-svc's bundle table admission"
     );
+    for shared in [
+        "engine/src/service_bundle.rs",
+        "engine/src/bundle_tree.rs",
+        "engine/src/nar.rs",
+    ] {
+        assert_contains!(shared, "target-static td-update's bundle installer");
+    }
 
     assert_contains!("engine/src/flathub_app.rs", "td-software's status reader");
     assert_contains!("engine/src/flathub_app.rs", "target-static td-firstboot");
@@ -2938,6 +2954,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "engine/src/cpio.rs",
         "engine/src/fat.rs",
         "engine/src/service_bundle.rs",
+        "engine/src/bundle_tree.rs",
+        "engine/src/nar.rs",
     ];
     let actual_target_included: Vec<&str> = TARGET_INCLUDED_ENGINE_SOURCES
         .iter()

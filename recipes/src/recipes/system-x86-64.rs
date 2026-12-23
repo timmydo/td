@@ -5757,7 +5757,18 @@ fn build_bus_application_policy(sys: &SystemDef) -> Result<String, String> {
 /// (written under `{root}/real-root/etc`) and the shape check (which asserts they landed).
 fn etc_files(sys: &SystemDef) -> Result<Vec<(&'static str, String, bool)>, String> {
     if !sys.desktop() {
-        return Ok(server_etc_files(sys));
+        let mut files = server_etc_files(sys);
+        // The bundle interface the installer holds a bundle to; an image
+        // without the file takes no bundle.
+        if hosts_bundles(sys) {
+            td_engine::allocation::push_in(
+                &td_engine::allocation::Alloc::UNLIMITED,
+                &mut files,
+                ("td-service-interface", "1\n".into(), false),
+            )
+            .map_err(|_| String::new())?;
+        }
+        return Ok(files);
     }
     Ok(vec![
         (
@@ -20115,6 +20126,54 @@ mod server_tests {
         }
     }
 
+    /// td-admin's list of the `/run` names a bundle may not declare holds
+    /// every one an image that runs bundles spells: any in its own recipe,
+    /// and the `td-` ones in the programs built into it, whose tests spell
+    /// others.
+    #[test]
+    fn a_bundle_may_declare_no_run_name_of_the_image() {
+        let held: Vec<&str> = include_str!("../../../td-update/src/image-runtime.txt")
+            .lines()
+            .collect();
+        assert!(held.windows(2).all(|pair| pair[0] < pair[1]), "unsorted");
+        let mut missing = std::collections::BTreeSet::new();
+        let mut look = |recipe: &Recipe, prefix: &str| {
+            for part in recipe.to_json().to_canonical().split("/run/").skip(1) {
+                let name = part
+                    .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.{".contains(c))
+                    .next()
+                    .unwrap();
+                // A name with another character is none a manifest can declare.
+                if td_engine::service_bundle::is_service_name(name)
+                    && name.starts_with(prefix)
+                    && !held.contains(&name)
+                {
+                    missing.insert(name.to_owned());
+                }
+            }
+        };
+        for sys in [&SYSTEM, &SERVER, &BUILDER, &FORGE] {
+            if !hosts_bundles(sys) {
+                continue;
+            }
+            let recipe = system_recipe(&TEST_ALLOC, sys);
+            look(&recipe, "");
+            for input in recipe.native_inputs.iter().flatten() {
+                if let Some(input) = crate::catalog::lookup(input) {
+                    look(&input, "td-");
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+        let manifest = include_str!("forge-bundle.manifest");
+        for name in manifest
+            .lines()
+            .filter_map(|line| line.strip_prefix("[runtime-dir ")?.strip_suffix(']'))
+        {
+            assert!(!held.contains(&name), "{name} is the forge bundle's");
+        }
+    }
+
     /// The forge's committed manifest, rendered as the installer renders
     /// it, fits the generic server's table: every base unit it names is
     /// there, services-prepare first among them, none of its units or
@@ -20542,6 +20601,26 @@ mod server_tests {
         }
         // td-jail ships, so its product configuration does too.
         assert!(names.contains(&application_etc_name(APPLICATION_CONFIG)));
+        // Only an image that runs bundles says which interface it has.
+        for (sys, hosts) in [
+            (&SERVER, true),
+            (&BUILDER, true),
+            (&FORGE, false),
+            (&SYSTEM, false),
+        ] {
+            let interface = etc_files(sys)
+                .unwrap()
+                .into_iter()
+                .find(|(name, _, _)| *name == "td-service-interface")
+                .map(|(_, content, exec)| (content, exec));
+            let expected = format!("{}\n", td_engine::service_bundle::INTERFACE);
+            assert_eq!(
+                interface,
+                hosts.then_some((expected, false)),
+                "{}",
+                sys.stem
+            );
+        }
         let healthwatch = build_healthwatch();
         assert!(healthwatch.contains("exec /bin/td-svc reboot"));
         assert!(healthwatch.contains(SERVER_HEALTH_REBOOT_MARKER));
