@@ -1938,6 +1938,25 @@ table issues {
         or (open = false and reason = '' and landed != '')),
 }
 
+-- The issues a candidate's commits finish, each with the commit that would
+-- be on main. `more` says its commits name others, which are ignored.
+table candidate_issues {
+    ticket bytes(32),
+    number u64,
+    landing text(64),
+    more bool,
+    primary key (ticket, number),
+    check (landing != ''),
+}
+
+-- The last landing whose issues are closed.
+table issue_pass {
+    singleton u8,
+    landing u64,
+    primary key (singleton),
+    check (singleton = 1),
+}
+
 query issue_areas() for forge {
     select name from issue_areas order by key limit 64
 }
@@ -2031,6 +2050,81 @@ command close_issue(number u64, version u64, reason text(256), actor text(64)) f
     update issue_counts set open = open - 1,
             closed = case when closed >= 4096 then closed else closed + 1 end
         where singleton = 1;
+}
+
+command name_issue(ticket bytes(32), number u64, landing text(64), more bool) for forge {
+    insert candidate_issues (ticket, number, landing, more)
+        values ($ticket, $number, $landing, $more);
+}
+
+-- Whether a candidate's commits name issues at all, and more than are kept.
+query names_issues(ticket bytes(32)) for forge {
+    select more from candidate_issues where ticket = $ticket order by key limit 1
+}
+
+query named_issues(ticket bytes(32)) for forge {
+    select i.number, i.title from candidate_issues as n
+        join issues as i on i.number = n.number and i.open = true
+    where n.ticket = $ticket order by key limit 32
+}
+
+-- The branches whose current candidate names an open issue. Current is as
+-- in `eligibility`, so that each has a page.
+query naming_issue(number u64, epoch bytes(16)) for forge {
+    select b.name, c.ticket from branches as b
+        join candidates as c on c.revision = b.submission and c.sequence = b.prepared
+        join candidate_issues as n on n.ticket = c.ticket and n.number = $number
+    where b.submission > 0 and b.prepared > 0 and b.disposition = 'pending'
+        and b.tip = c.tip and b.decision = c.decision and c.epoch = $epoch
+        and exists(select number from issues where number = $number and open = true)
+        and exists(select m.name from branches as m where m.name = 'refs/heads/main'
+            and m.tip = c.against)
+        and exists(select p.version from protection as p where p.singleton = 1
+            and p.version = c.policy)
+        and not exists(select ticket from landings where ticket = c.ticket)
+        order by key limit 1024 scan 1025
+}
+
+query issue_pass() for forge {
+    select landing from issue_pass where singleton = 1
+}
+
+query last_landing() for forge {
+    select generation from landings using by_generation order by key desc limit 1
+}
+
+query landing_issues(ticket bytes(32)) for forge {
+    select number, landing from candidate_issues where ticket = $ticket
+        order by key limit 32
+}
+
+command begin_issue_pass(landing u64) for forge {
+    insert issue_pass (singleton, landing) values (1, $landing) on conflict ignore;
+}
+
+command advance_issue_pass(landing u64, next u64) for forge {
+    require one issue_pass where singleton = 1 and landing = $landing else stale;
+    update issue_pass set landing = $next where singleton = 1;
+}
+
+-- Nothing if the issue is closed already or was never filed.
+command close_landed(number u64, landing text(64)) for forge {
+    let closing = select number from issues where number = $number and open = true;
+    for i in closing {
+        let c = select closed from issue_counts where singleton = 1;
+        let old = select number from issues using closed
+            where open = false and c.closed >= 4096 order by key desc limit 1;
+        for o in old {
+            delete from issues where number = o.number;
+        }
+        update issues set version = version + 1, open = false, landed = $landing,
+                changed_by = 'forge', changed_at = now()
+            where number = i.number;
+        update issue_counts set open = open - 1,
+                closed = case when closed >= 4096 then closed else closed + 1 end
+            where singleton = 1;
+    }
+    return closing;
 }
 
 command reopen_issue(number u64, version u64, actor text(64)) for forge {

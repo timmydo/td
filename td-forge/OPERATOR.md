@@ -1917,6 +1917,11 @@ echo 'No longer needed' | ssh td-git@review.example.org issue-close 1001 2
 ssh td-git@review.example.org issues-closed
 ```
 
+A commit that says `Fixes #1001` above its review trailers closes that
+issue once it has landed. `prepare-live` does this; without it, run
+`td-forge close-landed REPO` after landing. The first run only marks where
+to start, so run it once before the first such landing.
+
 On the review site, **Issues** on the queue page opens the same list, to
 file, sort, search, edit and close in the browser.
 

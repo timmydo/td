@@ -3545,6 +3545,35 @@ description may hold line feeds and tabs. Every change, the owner's
 sorting included, makes a new version. A closed issue takes no change but
 being reopened.
 
+A commit names the issues it finishes in a paragraph of its own, right
+above its review trailers, or above the `Next:` block if it has one. The
+paragraph holds nothing but lines of this form:
+
+```text
+Fixes #1001
+```
+
+The form is exact, so that a message quoting or reverting such a commit
+closes nothing. Preparing a PR reads these lines from the commits
+selected for landing and stores the numbers with the candidate in the
+transaction that prepares it, each with the commit that will be on main,
+the first of several. A candidate names up to 32 different ones; more are
+ignored, and the PR page says so. A number that names no issue does
+nothing. The PR page shows the open issues its candidate names, and an
+issue's page the branches whose current candidate names it, so no link
+outlives a push, a landing or a deleted branch.
+
+Closing is separate from landing, which neither waits for it nor fails
+because of it. `close-landed REPO` follows the landing log from its own
+place in it, one landing at a time. One transaction closes the open
+issues that landing's candidate names and advances the place, so a pass
+that was cut short is finished by the next one and closes nothing twice.
+An issue reopened after its pass stays open. It prints
+`closed NUMBER COMMIT` for each. `prepare-live` runs it after each
+landing pass. The first pass closes nothing and takes the log's end as
+its place, which `prepare-live` does before it lands anything. `set-main`
+has no candidate and closes nothing.
+
 At most 1,024 issues are open; filing or reopening one more is refused.
 At most 4,096 closed ones are kept, and then the one closed longest ago
 is deleted. Nothing is lost by that which git should have had.

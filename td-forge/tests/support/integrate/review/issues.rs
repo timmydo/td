@@ -1,13 +1,13 @@
 //! The issue pages through the session handler.
 use super::*;
 
-struct Site {
+pub(super) struct Site {
     fd: fs::File,
     token: String,
 }
 
 impl Site {
-    fn get(&self, query: &str, status: u16) -> String {
+    pub(super) fn get(&self, query: &str, status: u16) -> String {
         visit(&self.fd, query, &self.token, "", HOST, status)
     }
 
@@ -23,7 +23,7 @@ impl Site {
     }
 }
 
-fn site(f: &Fixture) -> (schedule::Service, Site) {
+pub(super) fn site(f: &Fixture) -> (schedule::Service, Site) {
     let (service, fd) = handler(f);
     let token = pair(f, &fd);
     (service, Site { fd, token })

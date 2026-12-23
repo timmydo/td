@@ -4,6 +4,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 
+#[path = "fixes.rs"]
+mod fixes;
 #[path = "issues.rs"]
 mod issues;
 #[path = "passkeys.rs"]

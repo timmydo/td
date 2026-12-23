@@ -692,6 +692,11 @@ columns; let genuinely unbreakable commands, paths, and diagnostics run long.
 
 If a `Next:` block is needed, it belongs above the closing review trailers.
 
+A commit that finishes an issue says so in a paragraph of its own above the
+review trailers, and above a `Next:` block, holding only lines of the form
+`Fixes #1001`. The forge closes the issue once the commit has landed. The
+message must make sense without the issue.
+
 # Design documents
 
 A design document states the current contract, not how it came to be. What an

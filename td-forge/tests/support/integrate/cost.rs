@@ -851,3 +851,99 @@ fn issue_pages_are_bounded() {
     }
     limits.finish();
 }
+
+/// Closing the 32 issues a landing names, with the closed list full, so
+/// that each also deletes one, fits one transaction.
+#[test]
+#[ignore = "requires host Git"]
+fn closing_landed_issues_is_bounded() {
+    use td_db_types::Value::{self, Text, Uint};
+    const SCHEMA: &[u8] = include_bytes!("../../../forge.tdb");
+    let f = forge();
+    let (title, text) = ("t".repeat(120), "d".repeat(4096));
+    let args: &[Value<'_>] = &[Text("other"), Text(&title), Text(&text), Text("operator")];
+    let numbers: Vec<u64> = (1001..=5096).collect();
+    for part in numbers.chunks(32) {
+        assert!(f.db.txn_as(SCHEMA, &vec![("file_issue", args); 32]).1);
+        let close: Vec<[Value<'_>; 4]> = part
+            .iter()
+            .map(|n| [Uint(*n), Uint(1), Text("done"), Text("operator")])
+            .collect();
+        let calls: Vec<(&str, &[Value<'_>])> = close
+            .iter()
+            .map(|a| ("close_issue", a.as_slice()))
+            .collect();
+        assert!(f.db.txn_as(SCHEMA, &calls).1);
+    }
+    for _ in 0..2 {
+        assert!(f.db.txn_as(SCHEMA, &vec![("file_issue", args); 32]).1);
+    }
+    f.run(&["close-landed", "repo"]);
+
+    let base = main_tip(&f);
+    branch(&f, "a");
+    let names: Vec<_> = (5097..=5129).map(|n| format!("Fixes #{n}")).collect();
+    let message = format!("a\n\n{}\n\nReviewed-by: a", names.join("\n"));
+    f.git(&[
+        "-C",
+        "client",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        &message,
+    ]);
+    let tip = f.git(&["-C", "client", "rev-parse", "HEAD"]);
+    push(&f);
+    let mut limits = Limits::new("landed-issues");
+    let (pr, w) = prepare_pr(&f, "a", &tip, &base, 0);
+    limits.warm_read("preparation", w);
+    let handler = Handler::start(&f);
+    let mut before = handler.totals();
+    for (name, query, queries, rows) in [
+        ("PR", format!("pr={pr}"), 31, 50),
+        ("issue", "issue=5097".to_owned(), 4, 8),
+        ("other issue", "issue=5160".to_owned(), 4, 5),
+    ] {
+        let page = handler.load(&query);
+        assert_eq!(page.contains("name more than 32 issues"), name == "PR");
+        assert_eq!(page.contains("Closed when this lands"), name == "issue");
+        let after = handler.totals();
+        let w = after.zip(before, |a, b| a - b);
+        before = after;
+        limits.at_most(name, "queries", w.queries, queries);
+        limits.at_most(name, "rows", w.rows, rows);
+    }
+    let p = plan_on(
+        &f,
+        "refs/heads/work/a",
+        &pin(&f, "a", &tip),
+        &base,
+        &tip,
+        "1",
+    );
+    p.pass_on(&f, "refs/heads/work/a", &pin(&f, "a", &tip), 0);
+    p.approve(&f, "1");
+    f.run(&p.land());
+    for (closed, transactions) in [(32, 1), (0, 0)] {
+        let out = f
+            .command(&["close-landed", "repo"])
+            .env("TD_FORGE_WORK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().lines().count(),
+            closed
+        );
+        let w = Work::parse(&out.stderr);
+        limits.at_most("pass", "queries", w.queries, 5);
+        limits.at_most("pass", "transactions", w.transactions, transactions);
+    }
+    assert_eq!(f.run(&["issues", "repo"]).lines().count(), 32);
+    limits.finish();
+}

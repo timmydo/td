@@ -1004,7 +1004,13 @@ fn two_passes_land_once() {
 #[test]
 #[ignore = "requires host Git"]
 fn the_preparation_loop_lands_every_ready_branch() {
-    let (f, base, p) = approved("branch");
+    let (f, base) = world("branch", RULES);
+    super::issues::file(&f, "other", "One");
+    fs::write(f.scratch.join("a/x.rs"), lines("a/x.rs", 10)).unwrap();
+    f.git(&["add", "a/x.rs"]);
+    f.submit("a/x.rs\n\nFixes #1001\n\nReviewed-by: a/b");
+    let p = ready(&f);
+    stand(&f, &p);
     let q = other(&f, &base, "b/y.rs", "other\n");
     stand(&f, &q);
     p.pass(&f, &pin(&f), 0);
@@ -1030,6 +1036,15 @@ fn the_preparation_loop_lands_every_ready_branch() {
     let mut results = log.lines().map(|l| l.split(' ').nth(7).unwrap());
     assert_eq!(results.next(), Some(&*p.tip));
     assert_eq!(results.next(), Some(&*main_id(&f)));
+    // The first landed on the first pass, and its issue is closed too.
+    for _ in 0..200 {
+        if f.run(&["issues", "repo"]).is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let shown = f.run(&["issue", "repo", "1001"]);
+    assert!(shown.contains(&format!("\nlanded {}\n", p.tip)), "{shown}");
     drop(service);
     assert!(standing(&f).is_empty());
 }

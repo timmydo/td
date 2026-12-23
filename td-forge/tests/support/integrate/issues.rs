@@ -16,7 +16,7 @@ fn with_input(f: &Fixture, args: &[&str], input: &str) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
-fn write(f: &Fixture, args: &[&str], input: &str) -> String {
+pub(super) fn write(f: &Fixture, args: &[&str], input: &str) -> String {
     let r = with_input(f, args, input);
     let error = String::from_utf8_lossy(&r.stderr);
     assert!(r.status.success(), "{args:?} {error}");
@@ -30,7 +30,7 @@ fn refuse(f: &Fixture, args: &[&str], input: &str, why: &str) {
     assert!(error.contains(why), "{args:?} {error}");
 }
 
-fn file(f: &Fixture, area: &str, text: &str) -> String {
+pub(super) fn file(f: &Fixture, area: &str, text: &str) -> String {
     write(f, &["issue-new", "repo", area], text)
         .trim_end()
         .to_owned()

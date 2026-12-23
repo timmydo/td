@@ -232,6 +232,9 @@ pub(crate) fn run(
         let mut sweep = None;
         let mut retries = standing::Retries::default();
         return schedule::repeat(command, arg(&seconds)?, || {
+            if sweep.is_none() {
+                issues::begin_landed()?;
+            }
             loop {
                 schedule::prepare(
                     admission,
@@ -250,7 +253,7 @@ pub(crate) fn run(
                 pool::sweep(path);
                 sweep = Some(std::time::Instant::now());
             }
-            Ok(())
+            issues::close_landed(&mut out)
         });
     }
     if command == "prepare-queue" {
@@ -549,12 +552,16 @@ impl Request<'_> {
                 return Err(refs::Error::Stale.into());
             }
         }
-        let (base, id, tree) = pair.inspect(admission, |topic, target| {
+        let (base, id, tree, named) = pair.inspect(admission, |topic, target| {
             let mut commits = Vec::new();
             let base = topic.landing_series(target, last, who, &mut commits)?;
             let rev = commits.last().ok_or_else(invalid)?;
             let commit = Commit::parse(pair.tip.format(), &rev.body).ok_or_else(invalid)?;
-            Ok((base, rev.id, commit.tree))
+            let mut named = issues::Named::new();
+            for rev in &commits {
+                named.commit(rev.id, &rev.body);
+            }
+            Ok((base, rev.id, commit.tree, named))
         })?;
         let mut hash = Sha256::new();
         hash.update(b"td-forge suite v1\0");
@@ -581,28 +588,32 @@ impl Request<'_> {
         let [topic, revision, tip] = lease;
         connect(|db| {
             same_store(&db.ready, &pair)?;
-            apply(
-                db,
-                "prepare",
-                &[
-                    topic,
-                    revision,
-                    tip,
-                    Arg::Value(Uint(self.previous)),
-                    Arg::Value(Bytes(&token)),
-                    Arg::Value(Bytes(&pair.ready.store_epoch)),
-                    Arg::Value(Text(self.through)),
-                    Arg::Value(Text(self.against)),
-                    Arg::Value(Text(result)),
-                    Arg::Value(Text(tree)),
-                    Arg::Value(Bytes(self.who)),
-                    Arg::Value(Uint(decision)),
-                    Arg::Value(Uint(policy.version)),
-                    Arg::Value(Bytes(&context)),
-                    Arg::Value(Text(source)),
-                    Arg::Value(Uint(checks::timestamp_ms())),
-                ],
-            )
+            let args = [
+                topic,
+                revision,
+                tip,
+                Arg::Value(Uint(self.previous)),
+                Arg::Value(Bytes(&token)),
+                Arg::Value(Bytes(&pair.ready.store_epoch)),
+                Arg::Value(Text(self.through)),
+                Arg::Value(Text(self.against)),
+                Arg::Value(Text(result)),
+                Arg::Value(Text(tree)),
+                Arg::Value(Bytes(self.who)),
+                Arg::Value(Uint(decision)),
+                Arg::Value(Uint(policy.version)),
+                Arg::Value(Bytes(&context)),
+                Arg::Value(Text(source)),
+                Arg::Value(Uint(checks::timestamp_ms())),
+            ];
+            let prepare = CallIn {
+                statement: db.statement("prepare")?,
+                args: &args,
+            };
+            if !named.txn(db, &token, prepare)? {
+                return Err(refs::Error::Stale.into());
+            }
+            Ok(())
         })?;
         writeln!(
             out,

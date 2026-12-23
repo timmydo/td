@@ -429,7 +429,22 @@ fn one(
 ) -> Result<(), Failure> {
     let mut found = false;
     connect(|db| {
+        db.snapshot(|db| {
         let areas = Areas::read(page.admission, db)?;
+        let mut prs = Page {
+            admission: page.admission,
+            body: Vec::new(),
+        };
+        let epoch = db.ready.store_epoch;
+        let naming = [Arg::Value(Uint(id)), Arg::Value(Bytes(&epoch))];
+        db.query("naming_issue", &naming, |r| {
+            let ticket = Id::Sha256(bytes::<32>(&r, 1)?);
+            prs.markup(format_args!(
+                r#"<p>Closed when this lands: <a href="/?pr={ticket}">"#
+            ))?;
+            branch(&mut prs, text(&r, 0)?)?;
+            Ok(prs.text("</a></p>")?)
+        })?;
         db.query("issue", &[Arg::Value(Uint(id))], |r| {
             found = true;
             let (version, open, rank) = (number(&r, 0)?, store::flag(&r, 1)?, number(&r, 2)?);
@@ -451,6 +466,7 @@ fn one(
                 }
                 (_, commit) => page.markup(format_args!("<p>Landed in <code>{commit}</code></p>"))?,
             }
+            page.add(&prs.body)?;
             if !description.is_empty() {
                 page.text(r#"<pre class="commit">"#)?;
                 page.escape(description.as_bytes(), true)?;
@@ -480,6 +496,7 @@ fn one(
             }
         })?;
         Ok(())
+    })
     })?;
     if !found {
         return Err(Refused::Missing.into());
@@ -528,6 +545,38 @@ fn forms(
     ))?;
     page.escape(reason.as_bytes(), true)?;
     Ok(page.text(r#""></label><button>Close issue</button></form></details>"#)?)
+}
+
+/// The open issues a landing of this PR closes.
+pub(super) fn named(
+    page: &mut Page<'_, impl Reservations>,
+    db: &mut Db<'_>,
+    ticket: &[u8; 32],
+) -> Result<(), Failure> {
+    let mut more = None;
+    db.query("names_issues", &[Arg::Value(Bytes(ticket))], |r| {
+        more = Some(store::flag(&r, 0)?);
+        Ok(())
+    })?;
+    let Some(more) = more else {
+        return Ok(());
+    };
+    let mut lead = "<p>Closes when it lands: ";
+    db.query("named_issues", &[Arg::Value(Bytes(ticket))], |r| {
+        page.text(lead)?;
+        lead = "<br>";
+        let number = number(&r, 0)?;
+        page.markup(format_args!(r#"<a href="/?issue={number}">#{number} "#))?;
+        page.escape(text(&r, 1)?.as_bytes(), true)?;
+        Ok(page.text("</a>")?)
+    })?;
+    if lead == "<br>" {
+        page.text("</p>")?;
+    }
+    if more {
+        page.text("<p>Its commits name more than 32 issues. Only the first 32 can be closed.</p>")?;
+    }
+    Ok(())
 }
 
 /// The queue page's link, with how many issues wait for the owner.

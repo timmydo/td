@@ -332,6 +332,219 @@ pub(super) fn reopen((number, version): (u64, u64), actor: &str) -> Result<(), F
     connect(|db| change(db, "reopen_issue", &args, named, None, &mut |_| {}))
 }
 
+/// How many different issues one candidate may name.
+const MAX_NAMED: usize = 32;
+
+/// The issues a candidate's commits finish, each with its commit on main.
+pub(super) struct Named {
+    list: [Option<(u64, Id)>; MAX_NAMED],
+    more: bool,
+}
+
+impl Named {
+    pub(super) fn new() -> Self {
+        Self {
+            list: [None; MAX_NAMED],
+            more: false,
+        }
+    }
+
+    pub(super) fn commit(&mut self, id: Id, body: &[u8]) {
+        fixes(body, |number| {
+            for slot in &mut self.list {
+                match slot {
+                    Some((named, _)) if *named == number => return,
+                    Some(_) => {}
+                    None => {
+                        *slot = Some((number, id));
+                        return;
+                    }
+                }
+            }
+            self.more = true;
+        });
+    }
+
+    /// Run `prepare` and name the issues in the same transaction.
+    pub(super) fn txn(
+        &self,
+        db: &mut Db<'_>,
+        ticket: &[u8; 32],
+        prepare: CallIn<'_>,
+    ) -> Result<bool, Failure> {
+        let statement = db.statement("name_issue")?;
+        let mut names = [[0; 64]; MAX_NAMED];
+        let mut args = [[Arg::Value(Uint(0)); 4]; MAX_NAMED];
+        for ((name, args), (number, id)) in names
+            .iter_mut()
+            .zip(&mut args)
+            .zip(self.list.iter().flatten())
+        {
+            let name = format_into(name, format_args!("{id}")).map_err(|_| invalid())?;
+            *args = [
+                Arg::Value(Bytes(ticket)),
+                Arg::Value(Uint(*number)),
+                Arg::Value(Text(name)),
+                Arg::Value(Value::Bool(self.more)),
+            ];
+        }
+        let calls = calls(prepare, statement, &args);
+        let n = self.list.iter().flatten().count();
+        db.txn(calls.get(..=n).ok_or_else(invalid)?)
+    }
+}
+
+/// `first`, then `statement` with each of `args`.
+fn calls<'a, const N: usize>(
+    first: CallIn<'a>,
+    statement: u16,
+    args: &'a [[Arg<'a>; N]; MAX_NAMED],
+) -> [CallIn<'a>; MAX_NAMED + 1] {
+    let mut args = args.iter();
+    std::array::from_fn(|i| match i {
+        0 => CallIn {
+            statement: first.statement,
+            args: first.args,
+        },
+        _ => CallIn {
+            statement,
+            args: args.next().map_or(&[], |args| args.as_slice()),
+        },
+    })
+}
+
+/// The key of a trailer line, as td-review reads them.
+fn trailer(line: &str) -> Option<&str> {
+    let (key, _) = line.split_once(':')?;
+    let named = key.starts_with(|c: char| c.is_ascii_alphabetic())
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    named.then_some(key)
+}
+
+/// The numbers a commit says it finishes: lines `Fixes #1001` alone in a
+/// paragraph right above the review trailers, or above a `Next:` block
+/// before those. Quoted or anywhere else they are only text.
+fn fixes(body: &[u8], mut take: impl FnMut(u64)) {
+    let Some(at) = body.windows(2).position(|pair| pair == b"\n\n") else {
+        return;
+    };
+    let message = std::str::from_utf8(body.get(at + 2..).unwrap_or_default()).unwrap_or_default();
+    let mut blocks = message
+        .trim_end()
+        .rsplit("\n\n")
+        .map(|block| block.trim_matches('\n'))
+        .filter(|block| !block.is_empty());
+    let trailers = |block: &str| {
+        let key = |line| trailer(line).unwrap_or_default();
+        let review = ["Reviewed-by", "Review-waiver"];
+        block.split('\n').all(|line| trailer(line).is_some())
+            && block.split('\n').any(|line| {
+                review
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(key(line)))
+            })
+    };
+    if !blocks.next().is_some_and(trailers) {
+        return;
+    }
+    let mut block = blocks.next();
+    if block.is_some_and(|block| block.starts_with("Next:")) {
+        block = blocks.next();
+    }
+    // The first paragraph is the subject.
+    let (Some(block), Some(_)) = (block, blocks.next()) else {
+        return;
+    };
+    let number = |line: &str| {
+        line.strip_prefix("Fixes #")
+            .and_then(|digits| whole(digits).ok())
+    };
+    if block.split('\n').all(|line| number(line).is_some()) {
+        block.split('\n').filter_map(number).for_each(&mut take);
+    }
+}
+
+/// Where the pass over the landings is. The first call only marks where
+/// the log ends.
+fn place(db: &mut Db<'_>) -> Result<Option<u64>, Failure> {
+    let mut after = None;
+    db.query("issue_pass", &[], |r| {
+        after = Some(number(&r, 0)?);
+        Ok(())
+    })?;
+    if after.is_none() {
+        let mut last = 0;
+        db.query("last_landing", &[], |r| {
+            last = number(&r, 0)?;
+            Ok(())
+        })?;
+        let begin = CallIn {
+            statement: db.statement("begin_issue_pass")?,
+            args: &[Arg::Value(Uint(last))],
+        };
+        db.txn(&[begin])?;
+    }
+    Ok(after)
+}
+
+/// Mark that place before anything lands that the pass must see.
+pub(super) fn begin_landed() -> Result<(), Failure> {
+    connect(|db| place(db).map(drop))
+}
+
+/// Close the issues each landing since the last pass finished, one landing
+/// at a time.
+pub(super) fn close_landed(mut out: impl Write) -> Result<(), Failure> {
+    connect(|db| loop {
+        let Some(after) = place(db)? else {
+            return Ok(());
+        };
+        let mut next = None;
+        db.query("next_landing", &[Arg::Value(Uint(after))], |r| {
+            next = Some((number(&r, 0)?, bytes::<32>(&r, 1)?));
+            Ok(())
+        })?;
+        let Some((generation, ticket)) = next else {
+            return Ok(());
+        };
+        let mut names = [(0, td_alloc::SmallText::<64>::new()); MAX_NAMED];
+        let mut n = 0;
+        db.query("landing_issues", &[Arg::Value(Bytes(&ticket))], |r| {
+            let commit = td_alloc::SmallText::copy(text(&r, 1)?).ok_or_else(invalid)?;
+            *names.get_mut(n).ok_or_else(invalid)? = (number(&r, 0)?, commit);
+            n += 1;
+            Ok(())
+        })?;
+        let mut args = [[Arg::Value(Uint(0)); 2]; MAX_NAMED];
+        for (args, (number, commit)) in args.iter_mut().zip(&names) {
+            *args = [Arg::Value(Uint(*number)), Arg::Value(Text(commit.as_str()))];
+        }
+        let advance = CallIn {
+            statement: db.statement("advance_issue_pass")?,
+            args: &[Arg::Value(Uint(after)), Arg::Value(Uint(generation))],
+        };
+        let calls = calls(advance, db.statement("close_landed")?, &args);
+        let mut closed = [0; MAX_NAMED];
+        let mut slots = closed.iter_mut();
+        let result = db.returning(calls.get(..=n).ok_or_else(invalid)?, &mut |r| {
+            if let (Ok(number), Some(slot)) = (number(&r, 0), slots.next()) {
+                *slot = number;
+            }
+        });
+        match result {
+            // Another pass was here first.
+            Err(Failure::Refs(refs::Error::Stale)) => return Ok(()),
+            result => result?,
+        };
+        for (number, commit) in names.iter().filter(|(number, _)| closed.contains(number)) {
+            if *number != 0 {
+                writeln!(out, "closed {number} {}", commit.as_str())?;
+            }
+        }
+        out.flush()?;
+    })
+}
+
 fn add_area(name: &str) -> Result<(), Failure> {
     if name == "other" {
         return Err(Refused::KnownArea.into());
@@ -629,6 +842,7 @@ pub(crate) fn run(
         }
         ("issue-reopen", [number, version]) => reopen((whole(number)?, whole(version)?), ACTOR),
         ("issue-areas", []) => areas(out),
+        ("close-landed", []) => close_landed(out),
         ("issue-area", ["add", name]) => add_area(area(name)?),
         ("issue-area", ["remove", name]) => remove_area(area(name)?),
         _ => write(op, words, By::person(ACTOR), out),
@@ -646,6 +860,7 @@ pub(crate) const COMMANDS: &[&str] = &[
     "issue-close",
     "issue-reopen",
     "issue-areas",
+    "close-landed",
     "issue-area",
 ];
 
@@ -717,5 +932,92 @@ mod tests {
         for bad in ["", "0", "01", "+1", "#1001", "18446744073709551616"] {
             assert!(whole(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_a_paragraph_above_the_trailers_finishes_issues() {
+        const END: &str = "Reviewed-by: a/b\nChecks: all\n";
+        let found = |message: &str| {
+            let mut numbers = Vec::new();
+            let body = format!("tree 1\nauthor A\n\n{message}");
+            fixes(body.as_bytes(), |n| numbers.push(n));
+            numbers
+        };
+        let ends = |text: &str| found(&format!("Subject\n\n{text}\n\n{END}"));
+        assert_eq!(ends("Why.\n\nFixes #1001"), [1001]);
+        assert_eq!(
+            ends("Fixes #1001\nFixes #1002\nFixes #1001"),
+            [1001, 1002, 1001]
+        );
+        assert_eq!(ends("Why.\n\n\nFixes #7\n\n"), [7]);
+        assert_eq!(ends("Fixes #1001\n\nNext: the rest\nof it"), [1001]);
+        assert_eq!(
+            found("Subject\n\nFixes #1001\n\nSigned-off-by: A <a>\nreviewed-by: a/b\n"),
+            [1001]
+        );
+        assert_eq!(
+            found("Subject\n\nFixes #1001\n\nReview-waiver: docs-only\nChecks: a\n \n"),
+            [1001]
+        );
+        for text in [
+            "Fixes #1001\n\nWhy.",
+            "Why.\nFixes #1001",
+            "Fixes #1001\nand more",
+            "Fixes #1001, #1002",
+            "Fixes #1001.",
+            "fixes #1001",
+            "Fixes: #1001",
+            "    Fixes #1001",
+            "> Fixes #1001",
+            "Fixes #1001\r",
+            "Fixes #01001",
+            "Fixes #",
+            "Next: the rest\n\nFixes #1001\n\nNext: more\n\nand more",
+        ] {
+            assert_eq!(ends(text), [], "{text:?}");
+        }
+        for message in [
+            "Fixes #1001\n",
+            "Subject\n\nFixes #1001\n",
+            "Fixes #1001\n\nReviewed-by: a/b\n",
+            "Subject\n\nFixes #1001\n\nChecks: all\n",
+            "Subject\n\nFixes #1001\n\nIt says\nReviewed-by: a/b\n",
+            "Subject\n\nReviewed-by: a/b\n\nFixes #1001\n",
+            "",
+        ] {
+            assert_eq!(found(message), [], "{message:?}");
+        }
+        let mut none = 0;
+        fixes(b"no message", |n| none += n);
+        let mut one = 0;
+        fixes(b"author \xff\n\nS\n\nFixes #1\n\nReviewed-by: a", |n| {
+            one += n
+        });
+        assert_eq!(one, 1);
+        fixes(b"a\n\nb\xff\n\nFixes #1\n\nReviewed-by: a", |n| none += n);
+        assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn a_candidate_names_32_issues_once_each() {
+        let id = |byte| Id::Sha1([byte; 20]);
+        let mut named = Named::new();
+        let body = |from: u64, to: u64| {
+            let lines: Vec<_> = (from..=to).map(|n| format!("Fixes #{n}")).collect();
+            format!("t\n\nS\n\n{}\n\nReviewed-by: a", lines.join("\n"))
+        };
+        named.commit(id(1), body(1, 20).as_bytes());
+        named.commit(id(2), body(15, 32).as_bytes());
+        assert!(!named.more);
+        let list: Vec<_> = named.list.iter().flatten().copied().collect();
+        let first = (1..=20).map(|n| (n, id(1)));
+        assert_eq!(
+            list,
+            first
+                .chain((21..=32).map(|n| (n, id(2))))
+                .collect::<Vec<_>>()
+        );
+        named.commit(id(3), body(32, 33).as_bytes());
+        assert!(named.more);
     }
 }

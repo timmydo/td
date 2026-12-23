@@ -350,7 +350,7 @@ fn dispatch(
         } else {
             let (token, view) = diff::parse(query)?;
             requested = Target::Ticket(Id::Sha256(token));
-            detail(&mut page, path, &token, view, &mut stream)?;
+            detail(&mut page, path, &token, view, paired, &mut stream)?;
         }
         page.text("</main></body></html>")?;
         Ok(status)
@@ -945,6 +945,7 @@ fn detail<W: Write>(
     path: &Path,
     token: &[u8; 32],
     view: diff::View,
+    paired: bool,
     stream: &mut Stream<W>,
 ) -> Result<(), Failure> {
     let mut advice = None;
@@ -1053,6 +1054,9 @@ fn detail<W: Write>(
     if matches!(view, diff::View::Pr) {
         let (mark, pause) = connect(|db| {
             db.snapshot(|db| {
+                if paired {
+                    issues::named(page, db, token)?;
+                }
                 let mark = standing::mark(page.admission, db, &ticket.topic, token)?;
                 Ok((mark, standing::pause(db)?))
             })
