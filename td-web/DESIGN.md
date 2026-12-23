@@ -6426,8 +6426,7 @@ SHA-256 in `script-src`.
 
 **Gaps that need the owner's decision.**
 
-- Passkeys still need `atob` and `btoa`,
-  a writable `disabled`; a script-writable hidden input; `form.submit()`
+- Passkeys still need `form.submit()`
   after an `await`, which td-web drops today as it takes only a
   trusted click's submission (td-js-web/DESIGN.md, "Form validation and
   requests"); and

@@ -204,7 +204,14 @@ impl Dom {
             } else if is(b"name") {
                 r.attribute_name
             } else if is(b"old") {
-                r.old_value
+                r.old_value.filter(|_| {
+                    r.attribute_name.is_none_or(|name| {
+                        self.tree
+                            .node(r.target)
+                            .and_then(Node::element)
+                            .is_some_and(|e| self.controls.visible(r.target, e, name))
+                    })
+                })
             } else {
                 return Err(Termination::Fault(Fault::Corrupt).into());
             };
@@ -522,7 +529,12 @@ impl Dom {
                             | "stop-color"
                             | "stop-opacity"
                     );
-                if !writable(name) && !canvas_size && !drawing {
+                let disabled = name == "disabled"
+                    && (self.controls.read(id).is_some()
+                        || self.tree.node(id).and_then(Node::element).is_some_and(|e| {
+                            e.namespace == Namespace::Html && e.name.as_str() == "button"
+                        }));
+                if !writable(name) && !canvas_size && !drawing && !disabled {
                     return Err(BindingError::Type("Unsupported attribute mutation"));
                 }
                 if matches!(action, RemoveAttribute) {

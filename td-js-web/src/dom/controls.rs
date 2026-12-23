@@ -186,6 +186,9 @@ impl Controls {
 }
 
 impl StateProvider for Controls {
+    fn input_value_visible(&self, node: NodeId) -> bool {
+        self.read(node).is_some()
+    }
     fn state(&self, id: NodeId, state: State) -> bool {
         state == State::Checked && self.read(id) == Some(Control::Checkbox(true))
     }
@@ -207,7 +210,7 @@ impl super::Dom {
         if matches!(op, Field::IsInput) {
             return Ok(Reply::Bool(e.is_some()));
         }
-        e.ok_or(BindingError::Type("Expected an input"))?;
+        let e = e.ok_or(BindingError::Type("Expected an input"))?;
         match op {
             Field::Value => {
                 return Ok(Reply::Text(match self.controls.read(id) {
@@ -234,12 +237,21 @@ impl super::Dom {
                     .write(id, Control::Checkbox(call.number(2)? != 0.0), false)?;
             }
             Field::SetValue => {
-                if let Some(control) = self.controls.read(id) {
-                    let checkbox = matches!(control, Control::Checkbox(_));
-                    let result = self.set_control_value(host, call, id, checkbox);
-                    self.trim();
-                    result?;
-                }
+                call.charge(e.attributes.len() as u32);
+                let attribute = match self.controls.read(id) {
+                    Some(Control::Checkbox(_)) => true,
+                    Some(Control::Text(_)) => false,
+                    None if e
+                        .attribute("type")
+                        .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden")) =>
+                    {
+                        true
+                    }
+                    None => return Ok(Reply::Undefined),
+                };
+                let result = self.set_control_value(host, call, id, attribute);
+                self.trim();
+                result?;
             }
             Field::IsInput => return Err(Termination::Fault(td_js::Fault::Corrupt).into()),
         }
@@ -251,14 +263,14 @@ impl super::Dom {
         host: &mut dyn Host,
         call: &mut Binding<'_>,
         id: NodeId,
-        checkbox: bool,
+        attribute: bool,
     ) -> Result<(), BindingError> {
         let input = call.text(2)?;
         if !super::bounded_string(host, &mut self.scratch, input, MAX_ATTRIBUTE_BYTES)? {
             return Err(BindingError::Range("Input value limit"));
         }
         call.charge(3 * self.scratch.len() as u32);
-        if checkbox {
+        if attribute {
             let mut fuel = super::Fuel::new(super::MAX_WORK);
             let result = self
                 .tree

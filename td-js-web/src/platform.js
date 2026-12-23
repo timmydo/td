@@ -2509,7 +2509,7 @@
     };
     const blobs=installBlobs(native,eventAPI);
     forms=installForms(native,root,wrap,receiver,inputId,select,lengthOf,contains,constant,
-        Event,dispatch,HTMLElement,HTMLInputElement,blobs.lookup,id=>{
+        Event,dispatch,HTMLElement,HTMLInputElement,blobs.lookup,edit,id=>{
             const parent=native("parent",id);
             if(parent!==null)return parent;
             const host=shadowHost(id);

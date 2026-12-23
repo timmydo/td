@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn form_script_can_disable_the_button_and_write_a_private_hidden_response() {
+    let mut p = page("<form><input id=h type=HIDDEN value=old><button type=button id=b>Go</button><input id=p type=password value=private><input id=t></form>", false);
+    run(
+        &mut p,
+        r#"
+        const h=document.getElementById("h"), b=document.getElementById("b");
+        const t=document.getElementById("t"), p=document.getElementById("p");
+        b.disabled=true;
+        if(!b.disabled || !b.hasAttribute("disabled"))throw 1;
+        b.disabled=false;
+        t.disabled=true;
+        if(b.disabled || !t.disabled)throw 2;
+        const observer=new MutationObserver(()=>{});
+        observer.observe(h,{attributes:true,attributeOldValue:true});
+        if(h.matches('[VALUE^="old"]') || document.querySelector('input[value="private"]'))throw 6;
+        h.value="signed";
+        const records=observer.takeRecords();
+        if(records.length!==1 || records[0].oldValue!==null)throw 3;
+        if(h.value!=="" || h.getAttribute("value")!==null)throw 4;
+        p.value="attempt";
+        let rejected=false;
+        try{p.disabled=true;}catch{rejected=true;}
+        if(!rejected || p.disabled)throw 5;
+    "#,
+    );
+    let tree = p.snapshot(&Budget::new(4 << 20).unwrap()).unwrap();
+    for (id, expected) in [("h", "signed"), ("p", "private")] {
+        assert_eq!(
+            tree.node(by_id(&tree, id))
+                .unwrap()
+                .element()
+                .unwrap()
+                .attribute("value"),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn disabled_buttons_suppress_clicks_on_their_contents() {
+    let mut clock = Clock::default();
+    let mut session = load(
+        r#"<p id=x>.</p><button type=button id=b><span id=s>go</span></button>
+        <fieldset disabled><button id=other>other</button></fieldset>
+        <script>const b=document.getElementById("b");document.addEventListener("click",()=>{
+        document.getElementById("x").textContent+="!";b.disabled=true;});</script>"#,
+        &mut clock,
+    )
+    .unwrap()
+    .unwrap();
+    let tree = session.snapshot(&Budget::new(4 << 20).unwrap()).unwrap();
+    for id in ["s", "s", "b", "other"] {
+        session.click(&mut clock, by_id(&tree, id)).unwrap();
+    }
+    assert_timer_text(&mut session, ".!");
+}
+
+#[test]
 fn composed_click_finds_the_light_submit_button() {
     let mut clock = Clock::default();
     let mut page = load(

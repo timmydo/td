@@ -1,7 +1,7 @@
 // Public controls only. No chooser handles, browser editors or paths
 // enter this closure. The window separately admits a pending request.
 ((native,root,wrap,receiver,inputId,select,lengthOf,contains,constant,Event,dispatch,
-    Element,Input,lookup,activationParent)=>{
+    Element,Input,lookup,edit,activationParent)=>{
     "use strict";
     const get=WeakMap.prototype.get,put=WeakMap.prototype.set,apply=Reflect.apply,
         create=Object.create,define=Object.defineProperty,describe=Object.getOwnPropertyDescriptor,
@@ -46,11 +46,11 @@
         if(name!=="input" && name!=="button")throw new Bad("Expected a form control");
         return id;
     }
-    function barred(id){
+    function barred(id,validation=true){
         if(has(id,"disabled"))return true;
         for(let child=id,p=parent(id);p!==null;child=p,p=parent(p)){
             const name=tag(p);
-            if(name==="datalist")return true;
+            if(validation && name==="datalist")return true;
             if(name!=="fieldset" || !has(p,"disabled"))continue;
             let legend=native("firstChild",p,1);
             while(legend!==null && tag(legend)!=="legend")legend=native("next",legend,1);
@@ -226,6 +226,11 @@
         }finally{apply(put,submitting,[self,false]);}
     }
     function click(id,event,activation){
+        for(let p=id;p!==null;p=activationParent(p)){
+            if(native("kind",p)!==1)continue;
+            const name=tag(p);
+            if((name==="button" || name==="input") && barred(p,false))return true;
+        }
         clicking=true;requested=false;
         try{
             if(dispatch(wrap(id),event,true) || requested)return true;
@@ -269,6 +274,11 @@
         get type(){return kind(control(this));}
         get name(){return attr(control(this),"name")??"";}
         get disabled(){return has(control(this),"disabled");}
+        set disabled(value){
+            const id=control(this);
+            if(value)edit("setAttribute",id,"disabled","");
+            else edit("removeAttribute",id,"disabled");
+        }
         get required(){return has(control(this),"required");}
         get readOnly(){return has(control(this),"readonly");}
         get willValidate(){return candidate(control(this));}

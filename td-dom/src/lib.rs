@@ -33,6 +33,11 @@ impl From<BudgetError> for Error {
 pub trait StateProvider {
     fn state(&self, node: NodeId, state: State) -> bool;
 
+    /// Script queries can withhold private input defaults.
+    fn input_value_visible(&self, _node: NodeId) -> bool {
+        true
+    }
+
     /// The native disclosure state. None keeps the parsed attribute.
     fn details_open(&self, _node: NodeId) -> Option<bool> {
         None
@@ -347,6 +352,12 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
     fn attribute(&self, name: &str) -> Option<&str> {
         if self.element.namespace != Namespace::Html {
             return self.element.attribute(name);
+        }
+        if self.element.name == "input"
+            && name.eq_ignore_ascii_case("value")
+            && !self.tree.state.input_value_visible(self.id)
+        {
+            return None;
         }
         if self.element.name == "details" && name.eq_ignore_ascii_case("open") {
             if let Some(open) = self.tree.state.details_open(self.id) {

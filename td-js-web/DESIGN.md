@@ -1023,7 +1023,10 @@ nonces and value on inputs outside the public control set below.
 An overlong name cannot be stored, so reads report absence and
 removal is a no-op. Setting or toggling it throws RangeError.
 Mutations admit id, class, style, title, hidden, lang, dir, role, v-cloak,
-data-* and aria-*. Other mutations throw TypeError. In particular, the
+data-* and aria-*. HTML buttons and public inputs also reflect the
+boolean disabled attribute and admit its mutation. Host clicks on a
+disabled button or input, including its descendants, are suppressed.
+Other mutations throw TypeError. In particular, the
 binding keeps input type and autocomplete fixed and cannot set
 handlers or change resource and navigation targets this way.
 Writes and toggles check the DOM Standard's
@@ -1405,7 +1408,10 @@ The control API admits HTML input elements of type text (including
 a missing type), search and checkbox only. An autocomplete purpose
 other than on or off excludes the field. Password, file and other
 excluded inputs keep no host state, receive no key or edit events,
-read empty and unchecked, and ignore setter writes. Textarea,
+read empty and unchecked, and ignore setter writes with one exception.
+An HTML hidden input accepts a bounded value assignment into the
+submission snapshot. Attribute reads, selector queries and
+mutation records withhold this value. Textarea,
 select and option targets also receive no keys. Public page keys
 can target the document or other HTML elements. The host must
 choose the actual target, without redirecting a private key to the
