@@ -1240,6 +1240,29 @@ pub fn build_iso_cli(
     }
 }
 
+/// Build the server `stem` into the new directory `retain`: `publish-build
+/// --server`, which `publish` starts granted.
+pub(crate) fn server_deployment_cli(
+    admission: &allocation::Alloc,
+    stem: &str,
+    retain: &Path,
+) -> Result<(), String> {
+    ensure_targets_provenance(&[stem])?;
+    let root = env::current_dir().map_err(|_| "no current directory")?;
+    let runner = RecipeCheckRunner::new(admission, root, &scratch_name("publish-server", &[stem]))?
+        .with_streamed_progress();
+    crate::checks::vm_template::check_outside_ladder(retain, runner.ladder_work_dir())?;
+    if retain
+        .try_exists()
+        .map_err(|_| "inspect the retained deployment")?
+    {
+        return Err("retained deployment already exists".into());
+    }
+    crate::warm::preflight(&runner, &[stem])?;
+    let lock = lock_ladder_for_run(&runner)?;
+    crate::checks::native_boot::build_iso::retain_server(&runner, lock, stem, retain)
+}
+
 /// `server-image`: the server deployment on a UEFI disk image that admits
 /// one account over SSH (td-svc/DESIGN.md §10, "Profiles").
 pub fn server_image_cli(admission: &allocation::Alloc, args: &[String]) -> Result<(), String> {
@@ -11495,6 +11518,7 @@ chmod 755 '{}'
             "run_cli",
             "test_iso_cli",
             "server_image_cli",
+            "server_deployment_cli",
             "native_desktop_cli",
             // Called from those commands alone.
             "native_fixture",

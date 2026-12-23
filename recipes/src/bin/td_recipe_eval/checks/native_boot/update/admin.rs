@@ -237,41 +237,42 @@ fn prepare(
     Ok((first, second))
 }
 
-pub(crate) fn from_checkout(admission: &Alloc, builder: &Path) -> Result<()> {
+pub(crate) fn from_checkout(admission: &Alloc, builder: &Path, oracle: &str) -> Result<()> {
     let failed = |e: std::io::Error| {
-        td_engine::allocation::format_in(admission, format_args!("native-admin-update: {e}"))
+        td_engine::allocation::format_in(admission, format_args!("{oracle}: {e}"))
             .unwrap_or_default()
     };
     let eval = std::env::current_exe().map_err(failed)?;
     let status = std::process::Command::new(builder)
-        .args(["native-boot", "native-admin-update"])
+        .args(["native-boot", oracle])
         .arg(eval)
         .status()
         .map_err(failed)?;
 
-    checkout_status(admission, status)
+    checkout_status(admission, oracle, status)
 }
 
-fn checkout_status(admission: &Alloc, status: std::process::ExitStatus) -> Result<()> {
+fn checkout_status(
+    admission: &Alloc,
+    oracle: &str,
+    status: std::process::ExitStatus,
+) -> Result<()> {
     use crate::check_runner::{command_diagnostic, HOST_GAP, PROVENANCE_REJECTED};
     match status.code() {
         Some(0) => Ok(()),
         Some(td_engine::exit::EXIT_UNPROVISIONED) => Err(command_diagnostic(
             admission,
-            &[HOST_GAP, "native-admin-update prerequisite unavailable"],
+            &[HOST_GAP, oracle, " prerequisite unavailable"],
         )),
         Some(td_engine::exit::EXIT_PROVENANCE_REJECTED) => Err(command_diagnostic(
             admission,
-            &[PROVENANCE_REJECTED, "native-admin-update input rejected"],
+            &[PROVENANCE_REJECTED, oracle, " input rejected"],
         )),
         _ => {
             let mut buffer = [0; 128];
             let value = td_engine::allocation::format_into(&mut buffer, format_args!("{status}"))
                 .map_err(|_| String::new())?;
-            Err(command_diagnostic(
-                admission,
-                &["native-admin-update: ", value],
-            ))
+            Err(command_diagnostic(admission, &[oracle, ": ", value]))
         }
     }
 }
@@ -411,37 +412,40 @@ mod tests {
     #[test]
     fn native_builder_status_keeps_the_exit_class_under_pressure() {
         use td_engine::exit::{EXIT_PROVENANCE_REJECTED, EXIT_UNPROVISIONED};
+        // Not the oracle this module is.
+        const ORACLE: &str = "native-boot-forge";
         (|| {
             let status = |code| std::process::ExitStatus::from_raw(code << 8);
-            assert_eq!(checkout_status(&Alloc::new(0), status(0)), Ok(()));
+            assert_eq!(checkout_status(&Alloc::new(0), ORACLE, status(0)), Ok(()));
             for (code, expected) in [
                 (
                     EXIT_UNPROVISIONED,
-                    "host gap: native-admin-update prerequisite unavailable",
+                    "host gap: native-boot-forge prerequisite unavailable",
                 ),
                 (
                     EXIT_PROVENANCE_REJECTED,
-                    "provenance rejected: native-admin-update input rejected",
+                    "provenance rejected: native-boot-forge input rejected",
                 ),
-                (1, "native-admin-update: exit status: 1"),
+                (1, "native-boot-forge: exit status: 1"),
             ] {
                 assert_eq!(
-                    checkout_status(&Alloc::new(0), status(code)),
+                    checkout_status(&Alloc::new(0), ORACLE, status(code)),
                     Err(String::new())
                 );
                 assert_eq!(
-                    checkout_status(&Alloc::new(1), status(code)).unwrap_err(),
+                    checkout_status(&Alloc::new(1), ORACLE, status(code)).unwrap_err(),
                     expected
                 );
                 assert_eq!(
-                    checkout_status(&Alloc::UNLIMITED, status(code)).unwrap_err(),
+                    checkout_status(&Alloc::UNLIMITED, ORACLE, status(code)).unwrap_err(),
                     expected
                 );
             }
-            let failed = |admission: &Alloc| from_checkout(admission, Path::new("")).unwrap_err();
+            let failed =
+                |admission: &Alloc| from_checkout(admission, Path::new(""), ORACLE).unwrap_err();
             assert!(failed(&Alloc::new(0)).is_empty());
             let expected = failed(&Alloc::UNLIMITED);
-            assert!(expected.starts_with("native-admin-update: "));
+            assert!(expected.starts_with("native-boot-forge: "));
             for count in 1..=16 {
                 let diagnostic = failed(&Alloc::new(count));
                 if !diagnostic.is_empty() {

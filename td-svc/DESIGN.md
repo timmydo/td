@@ -2219,12 +2219,12 @@ Neither reaches the machine, whose td-admin trusts the root and endpoint
 it bundles. To follow another publisher, run `configure-release` on the
 machine's trusted console (td-update/ADMIN.md).
 
-`./publish` publishes only the desktop. A server release is staged and
-promoted with `td-net release` ("Local operator workflow" in
-net/RELEASES.md), and the command fails where the repository has none; it
-never falls back to a source build. A release is the provider-neutral
-deployment, never a disk in a provider's format. `--vhd` and `td-infra package` make those from the
-composed image on this host.
+`./publish --server` publishes the server and forge releases
+(net/OPERATIONS.md, "Server deployments"). The command fails where the
+repository has none; it never falls back to a source build. A release is
+the provider-neutral deployment, never a disk in a provider's format.
+`--vhd` and `td-infra package` make those from the composed image on this
+host.
 
 ### Cloud images
 

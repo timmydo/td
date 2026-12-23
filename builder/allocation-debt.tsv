@@ -576,9 +576,9 @@ recipes/src/bin/td_recipe_eval/gc_roots.rs	unchecked-growth-or-clone	21
 recipes/src/bin/td_recipe_eval/iso_image.rs	allocating-conversion	13
 recipes/src/bin/td_recipe_eval/iso_image.rs	allocation-macro	24
 recipes/src/bin/td_recipe_eval/iso_image.rs	unchecked-growth-or-clone	4
-recipes/src/bin/td_recipe_eval/publish.rs	allocating-conversion	61
+recipes/src/bin/td_recipe_eval/publish.rs	allocating-conversion	57
 recipes/src/bin/td_recipe_eval/publish.rs	allocation-macro	36
-recipes/src/bin/td_recipe_eval/publish.rs	unchecked-growth-or-clone	29
+recipes/src/bin/td_recipe_eval/publish.rs	unchecked-growth-or-clone	27
 recipes/src/bin/td_recipe_eval/seed_digests.rs	allocating-conversion	4
 recipes/src/bin/td_recipe_eval/seed_digests.rs	allocation-macro	5
 recipes/src/bin/td_recipe_eval/seed_digests.rs	unchecked-growth-or-clone	6

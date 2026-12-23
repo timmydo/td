@@ -98,11 +98,14 @@ own one-hour deadline. `s3 put` refuses keys under `sources/`.
 
 ## Retention
 
-Each publish records the digests it mirrored in the bucket's ISO catalog
-and then deletes every `sources/` object that none of the releases the
-catalog still lists pins (`release retire-s3`; `OPERATIONS.md`, "Storage
-retention"). A branch's pin that no listed
-release names is fetched upstream:
+Each desktop publish records the digests it mirrored in the bucket's ISO
+catalog and then deletes every `sources/` object that none of the
+releases the catalog still lists pins (`release retire-s3`;
+`OPERATIONS.md`, "Storage retention"). `./publish --server` mirrors its
+commit's pins but neither records their digests nor cleans the mirror, so
+the next desktop publish deletes those that no listed release pins. A pin
+of a branch or server release that no listed release names is fetched
+upstream. To clean the mirror by hand:
 
 ```text
 net/target/release/td-net s3 sources-gc KEEP ENDPOINT auto td-releases CREDENTIALS td-releases

@@ -33,7 +33,7 @@
 //!                         stream built inputs into a retained hybrid ISO;
 //!                         no build, signing, device access or live-profile creation
 //!   test-iso ISO [--usb]  interactively boot an ISO and disposable install disk
-//!   publish [--test] [--config FILE]  build, sign and upload a release
+//!   publish [--server] [--test] [--config FILE]  build, sign and upload a release
 //!   build-iso [--out FILE] [--force]  write a bootable td installation ISO
 //!   server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... [--admin-key FILE] [--builder | --forge DIR | --devbox] [--size GIB] [--vhd | --iso] [--from-release [--release-url URL] [--release-root FILE]]
 //!                         write server-x86-64 to a UEFI disk image, or with

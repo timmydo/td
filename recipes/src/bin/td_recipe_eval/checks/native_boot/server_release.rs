@@ -381,6 +381,115 @@ pub(super) fn fetch(
     fetch_with(&host_tools(repo, account)?, home, source, stem, account)
 }
 
+/// `dir`, empty and private, removed on drop.
+pub(super) fn fresh_work(dir: &Path) -> Result<Scratch, String> {
+    let work = Scratch { dir: dir.into() };
+    match fs::remove_dir_all(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(failed("remove", dir, error));
+        }
+        _ => {}
+    }
+    private_dir(dir)?;
+    Ok(work)
+}
+
+/// Sign `deployment` as `commit` with throwaway keys into a repository in
+/// `work`, and fetch it from there. The publisher's own keys sign nothing
+/// here. Also answers the bytes fetched: the objects, the index and the head.
+pub(super) fn rehearse(
+    repo: &Path,
+    work: &Path,
+    stem: &str,
+    commit: &str,
+    deployment: &Path,
+    account: &ProvisionedAccount,
+) -> Result<(Fetched, u64), String> {
+    let path = |name: &str| fixture_path(&Alloc::UNLIMITED, work, name);
+    let tools = host_tools(repo, account)?;
+    let release = |arguments: &[&std::ffi::OsStr]| {
+        let out = Command::new(&tools.net)
+            .arg("release")
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|error| failed("run", &tools.net, error))?;
+        if !out.status.success() {
+            return Err(failed("sign the rehearsal with", &tools.net, out.status));
+        }
+        String::from_utf8(out.stdout).map_err(|error| failed("read", &tools.net, error))
+    };
+    let (root_key, root_pub) = (path("root.key")?, path("root.pub")?);
+    let (key, public) = (path("release.key")?, path("release.pub")?);
+    let (root, repository) = (path("root")?, path("repository")?);
+    let (root_key, key) = (root_key.as_os_str(), key.as_os_str());
+    release(&["keygen".as_ref(), root_key, root_pub.as_ref()])?;
+    release(&["keygen".as_ref(), key, public.as_ref()])?;
+    let one = "1".as_ref();
+    let public = public.as_ref();
+    release(&[
+        "root".as_ref(),
+        one,
+        root_key,
+        public,
+        root_key,
+        root.as_ref(),
+    ])?;
+    let stream = [repository.as_os_str(), root.as_ref(), key, stem.as_ref()];
+    let [at, trust, signer, profile] = stream;
+    let index = release(&[
+        "publish-next".as_ref(),
+        at,
+        trust,
+        signer,
+        profile,
+        commit.as_ref(),
+        deployment.as_ref(),
+    ])?;
+    let index = index.trim_end();
+    // What publishing holds the release key's own index to.
+    crate::publish::check_index(&repository, index, stem, commit, deployment)?;
+    release(&[
+        "promote-next".as_ref(),
+        at,
+        trust,
+        signer,
+        profile,
+        index.as_ref(),
+    ])?;
+    let size = |path: &Path| {
+        fs::metadata(path)
+            .map(|metadata| metadata.len())
+            .map_err(|error| failed("inspect", path, error))
+    };
+    let within = |dir: &str, name: &str| {
+        fixture_path(
+            &Alloc::UNLIMITED,
+            &fixture_path(&Alloc::UNLIMITED, &repository, dir)?,
+            name,
+        )
+    };
+    let mut bytes =
+        size(&within("heads", stem)?)?.saturating_add(size(&within("releases", index)?)?);
+    let objects = fixture_path(&Alloc::UNLIMITED, &repository, "objects")?;
+    for object in fs::read_dir(&objects).map_err(|error| failed("read", &objects, error))? {
+        let object = object.map_err(|error| failed("read", &objects, error))?;
+        bytes = bytes.saturating_add(size(&object.path())?);
+    }
+    let url = format_in(
+        &Alloc::UNLIMITED,
+        format_args!("file:{}", repository.display()),
+    )
+    .map_err(|_| String::new())?;
+    let source = Source {
+        url: Some(url),
+        root: Some(root),
+    };
+    let fetched = fetch_with(&tools, work, &source, stem, account)?;
+    Ok((fetched, bytes))
+}
+
 /// Run `command`, passing its errors through as they come. Answers the last
 /// line of them if it fails.
 fn refusal(mut command: Command) -> std::io::Result<Option<String>> {
@@ -434,16 +543,7 @@ pub(super) fn fetch_with(
     let lock = lock_profile(&releases, stem)?;
     let base = state_base(&releases, stem, &trust)?;
     private_dir(&base)?;
-    let work = Scratch {
-        dir: path(&base, "work")?,
-    };
-    match fs::remove_dir_all(&work.dir) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(failed("remove", &work.dir, error));
-        }
-        _ => {}
-    }
-    private_dir(&work.dir)?;
+    let work = fresh_work(&path(&base, "work")?)?;
 
     let release = |arguments: &[&std::ffi::OsStr]| {
         let mut command = Command::new(net);

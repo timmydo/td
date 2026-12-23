@@ -296,6 +296,28 @@ pub(crate) fn run_retaining(
     Ok(())
 }
 
+/// Build the server `stem` and retain its deployment, carrying this checkout's
+/// build identity as an installer's does.
+pub(crate) fn retain_server(
+    runner: &RecipeCheckRunner,
+    lock: fs::File,
+    stem: &str,
+    retain: &Path,
+) -> Result<(), String> {
+    let source = td_engine::boot_info_source::capture(runner.repo_root())?;
+    let (_, _, deployment) = super::build_system_stem(runner, stem)?;
+    let info = td_engine::boot_info_source::finish(runner.repo_root(), &source)?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let scratch = Scratch {
+        dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
+    };
+    let assembled = super::fixture_path(runner.admission, &scratch.dir, "deployment")?;
+    td_engine::boot_info_source::assemble(&deployment, &assembled, &info)?;
+    retain_deployment(&assembled, retain)?;
+    drop(lock);
+    Ok(())
+}
+
 fn retain_deployment(deployment: &Path, retain: &Path) -> Result<(), String> {
     fs::create_dir(retain).map_err(|e| format!("create retained deployment: {e}"))?;
     for (_, name) in MEDIA_DEPLOYMENT_FILES {

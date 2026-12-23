@@ -538,6 +538,45 @@ pub(crate) fn run_released(
     Ok(())
 }
 
+/// Compose and discard a disk from `deployment` by the path `--from-release`
+/// takes, out of a repository in `work` signed with throwaway keys: what an
+/// operator would get, before anything selects the real release. Answers the
+/// bytes a host with an empty object cache downloads, metadata included.
+pub(crate) fn rehearse(
+    admission: &Alloc,
+    repo: &Path,
+    stem: &str,
+    commit: &str,
+    deployment: &Path,
+    work: &Path,
+) -> Result<u64, String> {
+    let account = ProvisionedAccount::rehearsal(stem)?;
+    let _work = super::server_release::fresh_work(work)?;
+    let (fetched, bytes) =
+        super::server_release::rehearse(repo, work, stem, commit, deployment, &account)?;
+    let options = ServerImageOptions {
+        out: super::fixture_path(admission, work, "server.img")?,
+        user: None,
+        keys: Vec::new(),
+        profile: ServerProfile::Standard,
+        admin_key: None,
+        devbox: false,
+        disk_gib: DEFAULT_DISK_GIB,
+        format: Format::Raw,
+        release: None,
+    };
+    let (_, id) = stage(
+        admission,
+        &fetched.inputs,
+        &fetched.identity,
+        &options,
+        &account,
+        &fetched.work.dir,
+    )?;
+    fetched.is_deployment(&id)?;
+    Ok(bytes)
+}
+
 /// Compose the image beside its destination, returning it and its
 /// deployment ID.
 fn stage(

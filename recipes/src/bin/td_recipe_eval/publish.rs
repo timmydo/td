@@ -6,11 +6,17 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::checks::native_boot::{fixture_path, server_image};
 use td_engine::{boot_info, boot_info_source, json, sha256};
 
 const PROFILE: &str = "system-x86-64";
-const HELP: &str = "usage: ./publish [--test] [--config FILE]\n\
+/// What `--server` publishes, each to its own stream.
+const SERVERS: &[&str] = &[server_image::STEM, server_image::FORGE];
+const HELP: &str = "usage: ./publish [--server] [--test] [--config FILE]\n\
 Build and publish the current clean checkout. Tests are opt-in.\n\
+--server publishes the server and forge deployments, which\n\
+./build-server-image --from-release composes disks from, instead of the\n\
+desktop and its ISO.\n\
 Configuration: $XDG_CONFIG_HOME/td-publisher/publish.json (otherwise\n\
 ~/.config/td-publisher/publish.json). See net/OPERATIONS.md.\n\
 Always verifies signatures and payloads. Keeps the newest `retain` ISOs\n\
@@ -22,6 +28,7 @@ Retry the same command after an interrupted upload or cleanup.";
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Options {
     test: bool,
+    server: bool,
     config: Option<PathBuf>,
 }
 
@@ -31,6 +38,7 @@ fn options(args: &[String]) -> Result<Options, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--test" if !result.test => result.test = true,
+            "--server" if !result.server => result.server = true,
             "--config" if result.config.is_none() => {
                 result.config = Some(PathBuf::from(args.next().ok_or("--config needs a path")?));
             }
@@ -299,13 +307,18 @@ fn read_head(path: &Path) -> Result<String, String> {
 
 // A lost promotion reply can leave our own index selected. Signature validation
 // still belongs to upload-s3; this check only prevents an unintended new promotion.
-fn check_selection(head: &str, baseline: &str, index: Option<&str>) -> Result<bool, String> {
+fn check_selection(
+    profile: &str,
+    head: &str,
+    baseline: &str,
+    index: Option<&str>,
+) -> Result<bool, String> {
     if head == baseline {
         return Ok(false);
     }
     if let Some(index) = index {
         if head.lines().next() == Some("td-release-head-v1")
-            && head.lines().nth(5) == Some(PROFILE)
+            && head.lines().nth(5) == Some(profile)
             && head.lines().nth(6) == Some(index)
         {
             return Ok(true);
@@ -314,17 +327,278 @@ fn check_selection(head: &str, baseline: &str, index: Option<&str>) -> Result<bo
     Err("selected head changed since this release began; refusing a superseded retry".into())
 }
 
-fn fingerprint(dir: &Path, iso: &Path) -> Result<String, String> {
+/// One profile's place in the release history while `commit` is published:
+/// the head it began from, the index it staged and the head it promoted.
+/// They are kept in the profile's directory, so an interrupted run resumes.
+struct Selection<'a> {
+    profile: &'a str,
+    commit: &'a str,
+    head: PathBuf,
+    baseline: PathBuf,
+    index: PathBuf,
+    promoted: PathBuf,
+}
+
+impl<'a> Selection<'a> {
+    fn begin(
+        config: &Config,
+        dir: &Path,
+        profile: &'a str,
+        commit: &'a str,
+    ) -> Result<Self, String> {
+        let selection = Self {
+            profile,
+            commit,
+            head: config.repository.join("heads").join(profile),
+            baseline: dir.join("selected-head-before"),
+            index: dir.join("index"),
+            promoted: dir.join("promoted-head"),
+        };
+        // Removing the baseline before anything is staged is the operator's way
+        // to publish this commit over a release selected since; the build stays.
+        if !selection.baseline.exists() {
+            if selection.started() {
+                return Err(
+                    "retained publication lacks its original selected-head baseline".into(),
+                );
+            }
+            atomic(&selection.baseline, &read_head(&selection.head)?)?;
+        }
+        selection.check()?;
+        Ok(selection)
+    }
+
+    fn started(&self) -> bool {
+        self.index.exists() || self.promoted.exists()
+    }
+
+    fn staged(&self) -> Result<Option<String>, String> {
+        self.index
+            .exists()
+            .then(|| read(&self.index, 128))
+            .transpose()
+    }
+
+    /// Whether this commit's own index is selected; an error where another
+    /// release was selected since the baseline.
+    fn selected(&self) -> Result<bool, String> {
+        check_selection(
+            self.profile,
+            &read_head(&self.head)?,
+            &read(&self.baseline, 16384)?,
+            self.staged()?.as_deref().map(str::trim),
+        )
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.selected().map_err(|error| {
+            if self.started() {
+                error
+            } else {
+                format!(
+                    "{error}; another release was selected since this one began. To publish {} over it anyway, remove {} and rerun",
+                    self.commit,
+                    self.baseline.display()
+                )
+            }
+        })?;
+        if self.promoted.exists() && read(&self.promoted, 16384)? != read_head(&self.head)? {
+            return Err(
+                "another release is selected; refusing to republish a superseded release".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn arguments(&self, verb: &str, config: &Config) -> Vec<String> {
+        release_args(
+            verb,
+            vec![
+                path_text(&config.repository),
+                path_text(&config.root),
+                path_text(&config.key),
+                self.profile.into(),
+            ],
+        )
+    }
+
+    /// Sign `deployment` into the local repository; nothing selects it yet.
+    /// An index staged by an earlier run must name this same deployment.
+    fn stage(&self, net: &Path, config: &Config, deployment: &Path) -> Result<(), String> {
+        if !self.index.exists() {
+            self.sign(net, config, deployment)?;
+        }
+        let digest = self.staged()?.ok_or("no release is staged")?;
+        check_index(
+            &config.repository,
+            digest.trim(),
+            self.profile,
+            self.commit,
+            deployment,
+        )
+        .map_err(|error| {
+            td_engine::allocation::format_in(
+                &td_engine::allocation::Alloc::UNLIMITED,
+                format_args!(
+                    "{error}; refusing to select it. If it was not promoted, remove {} and rerun",
+                    self.index.display()
+                ),
+            )
+            .unwrap_or_default()
+        })
+    }
+
+    fn sign(&self, net: &Path, config: &Config, deployment: &Path) -> Result<(), String> {
+        let mut args = self.arguments("publish-next", config);
+        args.extend([self.commit.into(), path_text(deployment)]);
+        let hash = capture(net, &args)?;
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err("publisher returned an invalid index hash".into());
+        }
+        atomic(&self.index, &(hash + "\n"))
+    }
+
+    /// Select the staged release in the local repository.
+    fn promote(&self, net: &Path, config: &Config) -> Result<(), String> {
+        let index = self.staged()?.ok_or("no release is staged")?;
+        let already_selected = self.selected()?;
+        if !self.promoted.exists() {
+            if !already_selected {
+                let mut args = self.arguments("promote-next", config);
+                args.push(index.trim().into());
+                run(net, &args)?;
+            }
+            atomic(&self.promoted, &read(&self.head, 16384)?)?;
+        } else if read(&self.promoted, 16384)? != read_head(&self.head)? {
+            return Err(
+                "another release is selected; refusing to republish a superseded release".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Upload the selected release: objects first, its head last.
+    fn upload(&self, net: &Path, config: &Config) -> Result<(), String> {
+        let mut args = vec![
+            path_text(&config.repository),
+            path_text(&config.root),
+            self.profile.into(),
+        ];
+        args.extend(config.upload_args());
+        run(net, &release_args("upload-s3", args))
+    }
+
+    /// Record the finished publication beside its artifacts.
+    fn record(&self, dir: &Path) -> Result<(), String> {
+        atomic(
+            &dir.join("published"),
+            &format!("{}\n{}\n", self.commit, read(&self.index, 128)?.trim()),
+        )
+    }
+}
+
+/// td-net's bound on a release index (net/src/release/format.rs).
+const MAX_INDEX: u64 = 16 * 1024 * 1024;
+
+/// That `repository` holds the release index `digest`, undamaged, and that it
+/// is for `profile` at `commit` and the retained `deployment`.
+pub(crate) fn check_index(
+    repository: &Path,
+    digest: &str,
+    profile: &str,
+    commit: &str,
+    deployment: &Path,
+) -> Result<(), String> {
+    let within =
+        |dir: &Path, name: &str| fixture_path(&td_engine::allocation::Alloc::UNLIMITED, dir, name);
+    let index = read(
+        &within(&within(repository, "releases")?, digest)?,
+        MAX_INDEX,
+    )?;
+    let manifest = read(&within(deployment, "manifest")?, 4096)?;
+    if sha256::hex_digest(index.as_bytes()) != digest {
+        Err("the staged release index is damaged")?;
+    }
+    if !names_release(&index, profile, commit, &manifest) {
+        Err("the staged release index names another deployment")?;
+    }
+    Ok(())
+}
+
+/// Whether a release index is for `profile` at `commit` and holds `manifest`,
+/// in the fields td-net writes (net/src/release/publisher.rs).
+fn names_release(index: &str, profile: &str, commit: &str, manifest: &str) -> bool {
+    let mut lines = index.lines();
+    lines.next() == Some("td-release-image-v1")
+        // The root version, sequence, issue time and expiry come first.
+        && lines.nth(4) == Some(profile)
+        && lines.next() == Some(commit)
+        && lines.next().is_some_and(|held| {
+            held.len() == manifest.len().saturating_mul(2)
+                && held
+                    .as_bytes()
+                    .chunks_exact(2)
+                    .zip(manifest.bytes())
+                    .all(|(pair, byte)| {
+                        std::str::from_utf8(pair)
+                            .ok()
+                            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                            == Some(byte)
+                    })
+        })
+}
+
+/// That the retained deployment was built from `source`.
+fn check_identity(deployment: &Path, source: &boot_info::Info) -> Result<(), String> {
+    let mut initramfs = File::open(deployment.join("initramfs.cpio")).map_err(|e| e.to_string())?;
+    let info = boot_info::read(&mut initramfs)
+        .map_err(|e| e.to_string())?
+        .ok_or("deployment lacks build identity")?;
+    if info.commit != source.commit || info.dirty {
+        return Err("retained deployment has the wrong source identity".into());
+    }
+    Ok(())
+}
+
+/// Mirror every pin of this commit before anything is signed or promoted,
+/// so a published release never leaves a source build of it to upstream
+/// alone (net/MIRROR.md). The image's warm covers only its closure; these
+/// two cover every roster `s3 sources` reads, on every run.
+fn mirror(
+    net: &Path,
+    repo: &Path,
+    builder: &Path,
+    home: &Path,
+    config: &Config,
+) -> Result<(), String> {
+    for roster in ["sources", "build-root"] {
+        crate::warm::run_warm(net, repo, builder, &["warm".into(), roster.into()]);
+    }
+    let mut sources = vec![
+        "s3".into(),
+        "sources".into(),
+        path_text(&crate::check_runner::shared_sources_dir(Some(home))),
+    ];
+    sources.extend(config.upload_args());
+    run(net, &sources)
+}
+
+fn fingerprint(deployment: &Path, iso: Option<&Path>) -> Result<String, String> {
     let mut text = String::new();
-    for path in [
-        dir.join("deployment/manifest"),
-        dir.join("deployment/bzImage"),
-        dir.join("deployment/initramfs.cpio"),
-        dir.join("deployment/root.erofs"),
-        iso.to_owned(),
-    ] {
-        text.push_str(&sha256::sha256_file(&path).map_err(|e| e.to_string())?);
+    let mut add = |path: &Path| -> Result<(), String> {
+        text.push_str(&sha256::sha256_file(path).map_err(|e| e.to_string())?);
         text.push('\n');
+        Ok(())
+    };
+    for name in ["manifest", "bzImage", "initramfs.cpio", "root.erofs"] {
+        add(&deployment.join(name))?;
+    }
+    if let Some(iso) = iso {
+        add(iso)?;
     }
     Ok(text)
 }
@@ -418,14 +692,21 @@ pub(crate) fn build_cli(
     admission: &td_engine::allocation::Alloc,
     args: &[String],
 ) -> Result<(), String> {
-    let [iso, deployment] = args else {
-        return Err("usage: publish-build ISO DEPLOYMENT-DIRECTORY".into());
-    };
-    crate::check_runner::build_iso_cli(
-        admission,
-        &["--out".into(), iso.clone()],
-        Some(Path::new(deployment)),
-    )
+    match args {
+        [server, stem, deployment] if server == "--server" => {
+            let stem = SERVERS
+                .iter()
+                .find(|server| *server == stem)
+                .ok_or("publish-build --server names a server deployment")?;
+            crate::check_runner::server_deployment_cli(admission, stem, Path::new(deployment))
+        }
+        [iso, deployment] => crate::check_runner::build_iso_cli(
+            admission,
+            &["--out".into(), iso.clone()],
+            Some(Path::new(deployment)),
+        ),
+        _ => Err("usage: publish-build (ISO | --server PROFILE) DEPLOYMENT-DIRECTORY".into()),
+    }
 }
 
 fn build_image(
@@ -440,6 +721,125 @@ fn build_image(
         "publish-build",
         &[path_text(iso), path_text(deployment)],
     )
+}
+
+/// What `--server` publishes with, settled by `cli`.
+struct Servers<'a> {
+    repo: &'a Path,
+    home: &'a Path,
+    config: &'a Config,
+    /// This commit's artifacts; each profile's are a directory in it.
+    dir: &'a Path,
+    source: &'a boot_info::Info,
+    builder: &'a Path,
+    net: &'a Path,
+    test: bool,
+}
+
+/// Publish the server deployments. The release key signs nothing until all of
+/// them are built and each has composed a disk as an operator would.
+/// They have no installer, so no catalog row and no retirement.
+fn publish_servers(
+    admission: &td_engine::allocation::Alloc,
+    to: &Servers<'_>,
+) -> Result<(), String> {
+    let commit = to.source.commit.as_str();
+    println!(
+        "[publish] source {commit} ({}); servers",
+        to.source.commit_date
+    );
+    let dir = |stem: &str| fixture_path(admission, to.dir, stem);
+    let deployment = |stem: &str| fixture_path(admission, &dir(stem)?, "deployment");
+    for stem in SERVERS {
+        let dir = dir(stem)?;
+        directory(&dir)?;
+        Selection::begin(to.config, &dir, stem, commit)?;
+        build_server(admission, to, stem, &dir, &deployment(stem)?)?;
+    }
+    if to.test {
+        run(to.builder, &["check".into()])?;
+        for oracle in ["native-boot-server", "native-boot-forge"] {
+            crate::checks::native_boot::update::admin::from_checkout(
+                admission, to.builder, oracle,
+            )?;
+        }
+        for stem in SERVERS {
+            atomic(
+                &fixture_path(admission, &dir(stem)?, "tests-passed")?,
+                "td-builder check\nnative-boot-server\nnative-boot-forge\n",
+            )?;
+        }
+    }
+    for stem in SERVERS {
+        let (dir, deployment) = (dir(stem)?, deployment(stem)?);
+        // The marker names the bytes composed, which a rebuild may change.
+        let composed = fixture_path(admission, &dir, "composed")?;
+        let bytes = read(&fixture_path(admission, &dir, "built")?, 1024)?;
+        if !composed.exists() || read(&composed, 1024)? != bytes {
+            let work = fixture_path(admission, &dir, "rehearsal")?;
+            let size =
+                server_image::rehearse(admission, to.repo, stem, commit, &deployment, &work)?;
+            println!("[publish] {stem} composed a disk; a first download is {size} bytes");
+            atomic(&composed, &bytes)?;
+        }
+    }
+    boot_info_source::finish(to.repo, to.source)?;
+    mirror(to.net, to.repo, to.builder, to.home, to.config)?;
+    // As for the desktop, the builds took hours.
+    pull(to.net, to.config)?;
+    for stem in SERVERS {
+        let dir = dir(stem)?;
+        let deployment = deployment(stem)?;
+        Selection::begin(to.config, &dir, stem, commit)?.stage(to.net, to.config, &deployment)?;
+    }
+    for stem in SERVERS {
+        let dir = dir(stem)?;
+        let selection = Selection::begin(to.config, &dir, stem, commit)?;
+        selection.promote(to.net, to.config)?;
+        selection.upload(to.net, to.config)?;
+        selection.record(&dir)?;
+        println!(
+            "[publish] published {stem} {commit}; records in {}",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Build and retain one server deployment, or check the retained one.
+fn build_server(
+    admission: &td_engine::allocation::Alloc,
+    to: &Servers<'_>,
+    stem: &str,
+    dir: &Path,
+    deployment: &Path,
+) -> Result<(), String> {
+    let built = fixture_path(admission, dir, "built")?;
+    if !built.exists() {
+        if deployment.exists() {
+            return Err(td_engine::allocation::format_in(
+                admission,
+                format_args!(
+                    "incomplete build at {}; remove its deployment, then retry",
+                    dir.display()
+                ),
+            )
+            .unwrap_or_default());
+        }
+        crate::check_runner::warm_cli(admission, &[stem.into()])?;
+        crate::check_runner::run_with_grant(
+            admission,
+            to.builder,
+            "publish-build",
+            &["--server".into(), stem.into(), path_text(deployment)],
+        )?;
+        boot_info_source::finish(to.repo, to.source)?;
+        atomic(&built, &fingerprint(deployment, None)?)?;
+    }
+    if read(&built, 1024)? != fingerprint(deployment, None)? {
+        return Err("retained release bytes changed; refusing to sign or upload".into());
+    }
+    check_identity(deployment, to.source)
 }
 
 pub(crate) fn cli(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<(), String> {
@@ -537,49 +937,25 @@ pub(crate) fn cli(admission: &td_engine::allocation::Alloc, args: &[String]) -> 
         return Err("publishing requires td-net built from this checkout, not the deployed fallback; use a host with a C toolchain".into());
     }
     pull(&net, &config)?;
+    if options.server {
+        return publish_servers(
+            admission,
+            &Servers {
+                repo: &repo,
+                home: &home,
+                config: &config,
+                dir: &dir,
+                source: &source,
+                builder: &builder,
+                net: &net,
+                test: options.test,
+            },
+        );
+    }
     // Seeds the bucket once from a host that published before the catalog
     // moved, and refuses here, not after the build, when neither has one.
     import_catalog(&net, &config, &dir)?;
-    let head = config.repository.join("heads").join(PROFILE);
-    let baseline = dir.join("selected-head-before");
-    let index_path = dir.join("index");
-    let promoted = dir.join("promoted-head");
-    // Removing the baseline before anything is staged is the operator's way
-    // to publish this commit over a release selected since; the build stays.
-    if !baseline.exists() {
-        if index_path.exists() || promoted.exists() {
-            return Err("retained publication lacks its original selected-head baseline".into());
-        }
-        atomic(&baseline, &read_head(&head)?)?;
-    }
-    let superseded = |error: String| {
-        if index_path.exists() || promoted.exists() {
-            error
-        } else {
-            format!(
-                "{error}; another release was selected since this one began. To publish {} over it anyway, remove {} and rerun",
-                source.commit,
-                baseline.display()
-            )
-        }
-    };
-    let previous_head = read(&baseline, 16384)?;
-    let saved_index = if index_path.exists() {
-        Some(read(&index_path, 128)?)
-    } else {
-        None
-    };
-    check_selection(
-        &read_head(&head)?,
-        &previous_head,
-        saved_index.as_deref().map(str::trim),
-    )
-    .map_err(superseded)?;
-    if promoted.exists() && read(&promoted, 16384)? != read_head(&head)? {
-        return Err(
-            "another release is selected; refusing to republish a superseded release".into(),
-        );
-    }
+    let selection = Selection::begin(&config, &dir, PROFILE, &source.commit)?;
     println!(
         "[publish] source {} ({}); tests {}",
         source.commit,
@@ -603,70 +979,32 @@ pub(crate) fn cli(admission: &td_engine::allocation::Alloc, args: &[String]) -> 
         crate::check_runner::warm_cli(admission, &[PROFILE.into()])?;
         build_image(admission, &builder, &iso, &deployment)?;
         boot_info_source::finish(&repo, &source)?;
-        atomic(&built, &fingerprint(&dir, &iso)?)?;
+        atomic(&built, &fingerprint(&deployment, Some(&iso))?)?;
     }
-    if read(&built, 1024)? != fingerprint(&dir, &iso)? {
+    if read(&built, 1024)? != fingerprint(&deployment, Some(&iso))? {
         return Err("retained release bytes changed; refusing to sign or upload".into());
     }
-    let mut initramfs = File::open(deployment.join("initramfs.cpio")).map_err(|e| e.to_string())?;
-    let info = boot_info::read(&mut initramfs)
-        .map_err(|e| e.to_string())?
-        .ok_or("deployment lacks build identity")?;
-    if info.commit != source.commit || info.dirty {
-        return Err("retained deployment has the wrong source identity".into());
-    }
+    check_identity(&deployment, &source)?;
     if options.test {
         run(&builder, &["check".into()])?;
-        crate::checks::native_boot::update::admin::from_checkout(admission, &builder)?;
+        crate::checks::native_boot::update::admin::from_checkout(
+            admission,
+            &builder,
+            "native-admin-update",
+        )?;
         atomic(
             &dir.join("tests-passed"),
             "td-builder check\nnative-admin-update\n",
         )?;
     }
     boot_info_source::finish(&repo, &source)?;
-    // Mirror every pin of this commit before anything is signed or promoted,
-    // so a published release never leaves a source build of it to upstream
-    // alone (net/MIRROR.md). The image's warm covers only its closure; these
-    // two cover every roster `s3 sources` reads, on every run.
-    for roster in ["sources", "build-root"] {
-        crate::warm::run_warm(&net, &repo, &builder, &["warm".into(), roster.into()]);
-    }
-    let mut sources = vec![
-        "s3".into(),
-        "sources".into(),
-        path_text(&crate::check_runner::shared_sources_dir(Some(&home))),
-    ];
-    sources.extend(config.upload_args());
-    run(&net, &sources)?;
+    mirror(&net, &repo, &builder, &home, &config)?;
     record_source_digests(&dir)?;
-    let common = vec![
-        path_text(&config.repository),
-        path_text(&config.root),
-        path_text(&config.key),
-        PROFILE.into(),
-    ];
     // The build took hours. A release selected meanwhile refuses below rather
     // than be superseded by this commit; one only staged is numbered above.
     pull(&net, &config)?;
-    check_selection(
-        &read_head(&head)?,
-        &previous_head,
-        saved_index.as_deref().map(str::trim),
-    )
-    .map_err(superseded)?;
-    if !index_path.exists() {
-        let mut args = common.clone();
-        args.extend([source.commit.clone(), path_text(&deployment)]);
-        let hash = capture(&net, &release_args("publish-next", args))?;
-        if hash.len() != 64
-            || !hash
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        {
-            return Err("publisher returned an invalid index hash".into());
-        }
-        atomic(&index_path, &(hash + "\n"))?;
-    }
+    selection.check()?;
+    selection.stage(&net, &config, &deployment)?;
     let signature_path = dir.join("signature-path");
     if !signature_path.exists() {
         let signature = capture(
@@ -700,35 +1038,12 @@ pub(crate) fn cli(admission: &td_engine::allocation::Alloc, args: &[String]) -> 
     )?;
     // Before promotion: the bucket's catalog must take this release.
     list_iso(&net, &config, &dir, &signature, &iso, true)?;
-    let index = read(&index_path, 128)?;
-    let selected = read_head(&head)?;
-    let already_selected = check_selection(&selected, &previous_head, Some(index.trim()))?;
-    if !promoted.exists() {
-        if !already_selected {
-            let mut args = common;
-            args.push(index.trim().into());
-            run(&net, &release_args("promote-next", args))?;
-        }
-        atomic(&promoted, &read(&head, 16384)?)?;
-    } else if read(&promoted, 16384)? != selected {
-        return Err(
-            "another release is selected; refusing to republish a superseded release".into(),
-        );
-    }
-    let mut upload = vec![
-        path_text(&config.repository),
-        path_text(&config.root),
-        PROFILE.into(),
-    ];
-    upload.extend(config.upload_args());
-    run(&net, &release_args("upload-s3", upload))?;
+    selection.promote(&net, &config)?;
+    selection.upload(&net, &config)?;
     // The bucket's catalog records the listing and what it retires before
     // the page; a rerun rebuilds a lost page from it.
     list_iso(&net, &config, &dir, &signature, &iso, false)?;
-    atomic(
-        &dir.join("published"),
-        &format!("{}\n{}\n", source.commit, read(&index_path, 128)?.trim()),
-    )?;
+    selection.record(&dir)?;
     println!(
         "[publish] published {}\n[publish] records and retry artifacts: {}",
         source.commit,
@@ -759,6 +1074,114 @@ mod tests {
         ] {
             assert!(options(&args).is_err());
         }
+    }
+
+    #[test]
+    fn a_server_publication_is_explicit_and_names_its_deployments() {
+        assert!(!options(&[]).unwrap().server);
+        assert!(
+            options(&["--server".into(), "--test".into()])
+                .unwrap()
+                .server
+        );
+        assert!(options(&["--server".into(), "--server".into()]).is_err());
+        assert_eq!(SERVERS, ["server-x86-64", "forge-server-x86-64"]);
+        for stem in SERVERS {
+            crate::checks::provisioned_account::ProvisionedAccount::rehearsal(stem).unwrap();
+        }
+        let admission = td_engine::allocation::Alloc::UNLIMITED;
+        for stem in ["system-x86-64", "builder-server-x86-64"] {
+            let args = ["--server".into(), stem.into(), "/nowhere".into()];
+            assert!(build_cli(&admission, &args)
+                .unwrap_err()
+                .contains("names a server"));
+        }
+    }
+
+    /// One profile's steps against a stand-in td-net that signs nothing: what
+    /// each asks for, that a rerun signs nothing twice, and that the other
+    /// profile's head is not consulted.
+    #[test]
+    fn a_profile_is_staged_selected_and_uploaded_once() {
+        let owner = crate::test_temp::TempDir::new("td-publish-selection").unwrap();
+        let base = owner.path();
+        let config = Config::parse(
+            r#"{"endpoint":"http://127.0.0.1:1","bucket":"b","repository":"repo"}"#,
+            base,
+            base,
+            base,
+        )
+        .unwrap();
+        let (net, log) = (base.join("net"), base.join("log"));
+        let heads = config.repository.join("heads");
+        fs::create_dir_all(&heads).unwrap();
+        fs::write(heads.join(PROFILE), "a desktop head\n").unwrap();
+        let releases = config.repository.join("releases");
+        fs::create_dir_all(&releases).unwrap();
+        let stem = server_image::STEM;
+        let manifest = "a manifest\n";
+        let hex: String = manifest.bytes().map(|b| format!("{b:02x}")).collect();
+        let index = format!("td-release-image-v1\n1\n1\n0\n0\n{stem}\nc0\n{hex}\nfile\n");
+        let hash = sha256::hex_digest(index.as_bytes());
+        fs::write(releases.join(&hash), &index).unwrap();
+        crate::check_runner::write_fake_cargo(
+            &net,
+            &format!(
+                "echo \"$2 $6 $7\" >> '{}'\ncase $2 in\n\
+                 publish-next) echo {hash};;\n\
+                 promote-next) printf 'td-release-head-v1\\n1\\n1\\n1\\n0\\n%s\\n%s\\n' \"$6\" \"$7\" > '{}'/\"$6\";;\n\
+                 esac\n",
+                log.display(),
+                heads.display()
+            ),
+        );
+        // Writing the script started it once.
+        fs::write(&log, "").unwrap();
+        let dir = base.join("artifacts");
+        let deployment = dir.join("deployment");
+        fs::create_dir_all(&deployment).unwrap();
+        fs::write(deployment.join("manifest"), manifest).unwrap();
+        for _ in 0..2 {
+            let selection = Selection::begin(&config, &dir, stem, "c0").unwrap();
+            selection.stage(&net, &config, &deployment).unwrap();
+            selection.promote(&net, &config).unwrap();
+            selection.upload(&net, &config).unwrap();
+            selection.record(&dir).unwrap();
+        }
+        let asked = read(&log, 4096).unwrap();
+        let verbs: Vec<_> = asked
+            .lines()
+            .map(|l| l.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(
+            verbs,
+            ["publish-next", "promote-next", "upload-s3", "upload-s3"]
+        );
+        assert!(asked.starts_with(&format!(
+            "publish-next {stem} c0\npromote-next {stem} {hash}\n"
+        )));
+        assert_eq!(
+            read(&dir.join("published"), 4096).unwrap(),
+            format!("c0\n{hash}\n")
+        );
+        // A staged index is for this deployment, commit and profile, or none.
+        let begun = Selection::begin(&config, &dir, stem, "c0").unwrap();
+        let remedy = format!("remove {} and rerun", begun.index.display());
+        fs::write(deployment.join("manifest"), "a rebuild!\n").unwrap();
+        let refused = begun.stage(&net, &config, &deployment).unwrap_err();
+        assert!(refused.contains("another deployment"), "{refused}");
+        assert!(refused.contains(&remedy), "{refused}");
+        assert!(names_release(&index, stem, "c0", manifest));
+        assert!(!names_release(&index, stem, "c1", manifest));
+        assert!(!names_release(&index, PROFILE, "c0", manifest));
+        fs::write(deployment.join("manifest"), manifest).unwrap();
+        fs::write(releases.join(&hash), format!("{index}more\n")).unwrap();
+        let refused = begun.stage(&net, &config, &deployment).unwrap_err();
+        assert!(refused.contains("damaged"), "{refused}");
+        assert!(refused.contains(&remedy), "{refused}");
+        // Another release selected since is not published over.
+        fs::write(heads.join(stem), "another head\n").unwrap();
+        assert!(Selection::begin(&config, &dir, stem, "c0").is_err());
     }
 
     #[test]
@@ -828,11 +1251,11 @@ mod tests {
         let ours = "td-release-head-v1\n2\n3\n0\n0\nsystem-x86-64\nours\nsig\n";
         // A crash after signing but before saving its index must not allocate a
         // fresh sequence over a release selected by another checkout meanwhile.
-        assert!(check_selection(other, before, None).is_err());
-        assert!(check_selection(other, before, Some("ours")).is_err());
-        assert!(!check_selection(before, before, None).unwrap());
+        assert!(check_selection(PROFILE, other, before, None).is_err());
+        assert!(check_selection(PROFILE, other, before, Some("ours")).is_err());
+        assert!(!check_selection(PROFILE, before, before, None).unwrap());
         // A crash after our own promotion can finish upload without re-promotion.
-        assert!(check_selection(ours, before, Some("ours")).unwrap());
+        assert!(check_selection(PROFILE, ours, before, Some("ours")).unwrap());
     }
 
     #[test]
@@ -845,12 +1268,12 @@ mod tests {
         }
         let iso = dir.join("image.iso");
         fs::write(&iso, b"iso").unwrap();
-        let before = fingerprint(dir, &iso).unwrap();
+        let before = fingerprint(&dir.join("deployment"), Some(&iso)).unwrap();
         atomic(&dir.join("built"), &before).unwrap();
         fs::write(dir.join("deployment/root.erofs"), b"changed").unwrap();
         assert_ne!(
             read(&dir.join("built"), 1024).unwrap(),
-            fingerprint(dir, &iso).unwrap()
+            fingerprint(&dir.join("deployment"), Some(&iso)).unwrap()
         );
         atomic(&dir.join("built"), "replacement").unwrap();
         assert_eq!(read(&dir.join("built"), 1024).unwrap(), "replacement");

@@ -53,8 +53,9 @@ implementation, never through a recipe's `PATH` or argv. It is not a recipe
 tool, target artifact, or runtime input, and no other host-built program may be
 exposed to recipe steps.
 
-`./build-server-image --from-release` also runs the checkout's `td-btrfs`
-and `td-https`, built by the host's cargo from their locks. They write and
+`./build-server-image --from-release`, and `./publish --server` when it
+composes a disk before signing, also run the checkout's `td-btrfs` and
+`td-https`, built by the host's cargo from their locks. They write and
 check an operator's disk image after the release is verified. They enter
 no recipe, and neither they nor any other host-built program is copied
 into the image.

@@ -312,9 +312,9 @@ echo "PASS: start, build-vm, build-iso, build-server-image and test-iso require 
 publish_log=$work/publish.log
 (
     cd "$work"
-    run_entry_point "$fixture" "$publish_log" publish --test --config config/publish.json
+    run_entry_point "$fixture" "$publish_log" publish --server --test --config config/publish.json
 )
 assert_isolated_runner_build "$(sed -n '1p' "$publish_log")" "$fixture" publish
-test "$(sed -n '2p' "$publish_log")" = "$ambient_target|wrong-target|$ambient_home|$fixture|run --release --locked --manifest-path recipes/Cargo.toml --bin td-recipe-eval -- publish --test --config $work/config/publish.json"
+test "$(sed -n '2p' "$publish_log")" = "$ambient_target|wrong-target|$ambient_home|$fixture|run --release --locked --manifest-path recipes/Cargo.toml --bin td-recipe-eval -- publish --server --test --config $work/config/publish.json"
 test -z "$(sed -n '3p' "$publish_log")"
-echo "PASS: publish bootstraps from another checkout and preserves --config and --test"
+echo "PASS: publish bootstraps from another checkout and preserves --config, --server and --test"

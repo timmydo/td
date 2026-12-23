@@ -22,6 +22,7 @@ From a clean, reviewed checkout, run:
 ```text
 ./publish
 ./publish --test
+./publish --server
 ./publish --config /absolute/path/to/publish.json
 ```
 
@@ -40,17 +41,59 @@ what that trim retired ([Storage retention](#storage-retention)). A pin it canno
 stops the run, naming it, before anything is signed or promoted; rerun
 once its upstream serves it. All three host tools come from that
 checkout; target builds retain their normal pinned input rules.
-Only the desktop `system-x86-64` profile is supported by this convenience
-command. The lower-level [release commands](RELEASES.md#local-operator-workflow)
-remain available for other operator workflows.
+Without `--server` it publishes the desktop `system-x86-64`. The
+lower-level [release commands](RELEASES.md#local-operator-workflow) remain
+available for other operator workflows.
 
 Tests are opt-in: `--test` runs `td-builder check` and the installed
 `native-admin-update` oracle before promotion. Missing test prerequisites or a
 failed test stop publication. Without that flag, no test pass is claimed.
+With `--server` the oracles are `native-boot-server` and
+`native-boot-forge` instead.
 Signature, manifest, full-payload and ISO verification always run; they cannot
 be disabled. Tests are separate from those integrity checks. The public HTTPS
 oracle and an interactive `./test-iso ISO` installation remain separate checks;
 this command does not claim a tested installation or public guest upgrade.
+
+### Server deployments
+
+`./publish --server` publishes `server-x86-64` and `forge-server-x86-64`
+from the same clean checkout, each to its own release stream.
+`./build-server-image --from-release` composes disks from them
+(`td-svc/DESIGN.md`, "An image from a signed release"). A desktop
+publication does not include them, and this one publishes no desktop.
+
+It pulls the bucket's history and builds both deployments. It then
+composes a disk from each by the path `--from-release` takes. For that it
+signs a temporary repository with throwaway keys, provisions an account
+nobody holds a key for, and prints how many bytes a first download takes,
+metadata included. It deletes the disk and the repository. Only when both
+have composed does it mirror the commit's pins, sign each release with the
+release key, then select and upload them. Without `--test` neither has
+been booted.
+
+What it uploads is the deployment and signed metadata: no ISO, no catalog
+row or page entry, no disk image and no provider's format. Operators make
+those from the composed disk on their own machine, with `--vhd` or
+`td-infra package`.
+
+Its records are in a directory for each profile beside the commit's desktop
+artifacts, with `tests-passed` in each after a complete `--test`. Rerun the
+same command after an interruption. It skips a composition already made
+from the same bytes, and refuses to select a signed index that names
+another deployment. If that release was not promoted, remove the `index`
+file that the refusal names and rerun. The two uploads are separate, so a
+failure between them leaves the server published and the forge not, until
+the rerun.
+
+`retain` counts ISO releases, so it does not reach server releases.
+`gc-s3` collects superseded ones by age ([Storage
+retention](#storage-retention)). Mirror cleanup keeps only the pins of
+listed ISO releases: once a later desktop publication cleans the mirror, a
+pin that only a server release used is fetched from its upstream again.
+
+The first forge release ends publishing and collection from checkouts whose
+td-net does not know the forge profile ([RELEASES.md](RELEASES.md)).
 
 ### Per-user setup
 

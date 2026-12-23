@@ -78,6 +78,34 @@ impl ProvisionedAccount {
         Self::with_roles(stem, name, public_keys, None, None, false)
     }
 
+    /// An account no one holds a key for, with every setting `stem` takes but
+    /// `--devbox`, a marker file that nothing composing the disk reads:
+    /// what `./publish --server` composes a disk with and then deletes.
+    pub(crate) fn rehearsal(stem: &str) -> Result<Self, String> {
+        // 32 bytes of 7: a key's shape, whose private half nobody has.
+        const KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH";
+        let mut account = Self::new(stem, "rehearsal", KEY)?;
+        account.enroll_admin(KEY, false)?;
+        if stem == super::native_boot::server_image::FORGE {
+            account.enroll_forge(
+                KEY,
+                "local sha1".into(),
+                "local sha1".into(),
+                "local".into(),
+            )?;
+            account.forge_web(
+                Some(
+                    "review.example.invalid ops@example.invalid https://ca.invalid/directory \
+                     --defer-acme"
+                        .into(),
+                ),
+                Some("direct"),
+            )?;
+        }
+        Ok(account)
+    }
+
     pub(crate) fn with_roles(
         stem: &str,
         name: &str,
