@@ -386,6 +386,14 @@ impl StyleSet {
         result
     }
 
+    /// Whether any compiled selector, including a logical argument,
+    /// uses this state. Inspect once when installing a style set.
+    pub fn uses_state(&self, state: crate::selectors::State) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.selectors.uses_state(state))
+    }
+
     /// Whether any rule selects a `pseudo`-element: without one, no
     /// element's `compute_pseudo` can answer a style.
     pub fn has_pseudo_rules(&self, pseudo: PseudoElement) -> bool {
@@ -1256,6 +1264,19 @@ mod pseudo_tests {
         assert!(!plain.has_pseudo_rules(Before) && !plain.has_pseudo_rules(After));
         let only_after = StyleSet::new(&[(Origin::Author, "p:after { content:'a' }")]).unwrap();
         assert!(!only_after.has_pseudo_rules(Before) && only_after.has_pseudo_rules(After));
+    }
+
+    #[test]
+    fn dynamic_selector_dependencies_include_logical_arguments() {
+        use crate::selectors::State;
+        let set = StyleSet::new(&[(
+            Origin::Author,
+            "a:not(:where(:hover))::before{content:'a'} @media print{p:focus{color:red}}",
+        )])
+        .unwrap();
+        assert!(set.uses_state(State::Hover));
+        assert!(!set.uses_state(State::Focus));
+        assert!(!set.uses_state(State::FocusVisible));
     }
 
     /// Every positioning scheme computes, on an element and on a

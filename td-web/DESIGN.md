@@ -4865,9 +4865,13 @@ focused link, else from the screen: `Tab` the first link on a line
 shown or after it and `Shift+Tab` the last on a line shown or before
 it, each going round the page; a link's place
 being its first. td-web draws the focused link itself (below,
-"Painting") and never tells the cascade, so `:focus` and `:hover` match
-nothing and neither the pointer nor the focus costs a cascade; a page
-that shows a menu or a focus ring by them shows neither. A URL's
+"Painting"). On native markup, input also updates `:hover` on the
+pointed element and its ancestors and `:focus` on the focused ring
+entry. `:focus-visible` follows keyboard focus and editable fields.
+Only a state the compiled sheets use asks for a fresh cascade. As with
+a disclosure, the window keeps showing the old layout until the new
+one comes. A layout change alone never starts a pointer feedback loop.
+These states are absent from scripted snapshots. A URL's
 `#fragment` scrolls to the element whose `id` it names, else to an `a`
 whose `name` it names, td-html's tree keeping both. If neither matches,
 try again after percent-decoding a valid UTF-8 name. If the target lays
@@ -6400,11 +6404,10 @@ SHA-256 in `script-src`.
 
 **Gaps that need no design decision.**
 
-- td-css drops rules whose selectors use `:target` or
-  `:focus-visible`, and declarations using `clamp()`, `min()` or
+- td-css drops rules whose selectors use `:target`, and declarations using `clamp()`, `min()` or
   `max()` in a property value; it ignores `color-scheme`,
   `user-select`, `scroll-margin-top`, `text-underline-offset` and
-  `tab-size`. `:hover` parses but never matches.
+  `tab-size`.
 - A `<bdi>` is not isolated.
 
 **Gaps that need the owner's decision.**
@@ -6493,7 +6496,7 @@ order; each is its own design amendment when it starts:
   (`dense`, baseline self-alignment, `order`, subgrid);
   the rest of generated content (counters, `quotes`,
   `::marker`); element state (`:hover`, `:focus`) reported to the
-  cascade.
+  cascade for scripted snapshots.
 - **Pictures.** A lower candidate tried for a fetched body past
   `MAX_PICTURE_BODY`, once td-fetch-client refuses a limit by type;
   AVIF sources once its coverage is whole; navigated SVG. For inline

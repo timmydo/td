@@ -123,6 +123,11 @@ node for the new immutable toggle map. A different tree handle forces
 a fresh cascade. Passive `markup_page` callers and script snapshots
 keep their fully expanded content.
 
+The style set records use of hover and focus selectors. Native markup
+can project focus and the pointer's ancestor path with the same tree
+sharing as a disclosure. The hover map takes a byte per node while
+present and answers selector queries in constant time.
+
 td-web/DESIGN.md is the contract for what these do: §10's "Pipeline
 and threads" (the steps; the threads are the caller's), "Memory" (a
 page's terms), "Sources", "Subresources" (gathering and cascade order;

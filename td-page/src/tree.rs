@@ -34,7 +34,16 @@ pub enum Source {
     Own,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Interaction {
+    pub hover: Option<NodeId>,
+    pub focus: Option<NodeId>,
+    pub visible: bool,
+}
+
 pub struct Tree {
+    interaction: Interaction,
+    hovered: Option<BudgetShared<BudgetVec<u8>>>,
     document: BudgetShared<Document>,
     pub(crate) scripting: bool,
     tables: BudgetShared<Tables>,
@@ -470,8 +479,14 @@ fn next(document: &Document, id: NodeId, skip: bool) -> Option<NodeId> {
 }
 
 impl td_layout::StateProvider for Tree {
-    fn state(&self, _node: NodeId, _state: td_css::selectors::State) -> bool {
-        false
+    fn state(&self, node: NodeId, state: td_css::selectors::State) -> bool {
+        use td_css::selectors::State;
+        match state {
+            State::Hover => self.hovered.as_ref().and_then(|v| v.get(node.index())) == Some(&1),
+            State::Focus => self.interaction.focus == Some(node),
+            State::FocusVisible => self.interaction.visible && self.interaction.focus == Some(node),
+            State::Checked => false,
+        }
     }
 
     fn details_open(&self, node: NodeId) -> Option<bool> {
@@ -493,6 +508,38 @@ impl td_layout::StateProvider for Tree {
 }
 
 impl Tree {
+    pub fn interaction(&self) -> Interaction {
+        self.interaction
+    }
+
+    /// Project the pointer path once, never during selector matching.
+    pub fn interacting(
+        &self,
+        state: Interaction,
+        page: &Budget,
+    ) -> Result<BudgetShared<Self>, BudgetError> {
+        if self.scripting || self.source() != Source::Markup {
+            return Err(BudgetError::Limit);
+        }
+        let mut next = self.without_canvases()?;
+        if state.hover != self.interaction.hover {
+            next.hovered = match state.hover {
+                None => None,
+                Some(node) => {
+                    let mut path = BudgetVec::filled(page, self.document.len(), 0u8)?;
+                    let mut at = Some(node);
+                    while let Some(id) = at {
+                        *path.get_mut(id.index()).ok_or(BudgetError::Limit)? = 1;
+                        at = self.document.node(id).and_then(|n| n.parent());
+                    }
+                    Some(BudgetShared::new(page, path)?)
+                }
+            };
+        }
+        next.interaction = state;
+        BudgetShared::new(page, next)
+    }
+
     pub(crate) fn disclosures(&self) -> bool {
         self.tables.disclosures
     }
@@ -754,6 +801,8 @@ impl Tree {
             scripting,
             tables: BudgetShared::new(page, tables)?,
             toggles: None,
+            interaction: Interaction::default(),
+            hovered: None,
             public: if public.is_empty() {
                 None
             } else {
@@ -768,6 +817,12 @@ impl Tree {
             document: self.shared()?,
             scripting: self.scripting,
             tables: self.tables.try_clone()?,
+            interaction: self.interaction,
+            hovered: self
+                .hovered
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()?,
             toggles: self
                 .toggles
                 .as_ref()
@@ -804,6 +859,12 @@ impl Tree {
             document: self.shared()?,
             scripting: self.scripting,
             tables: self.tables.try_clone()?,
+            interaction: self.interaction,
+            hovered: self
+                .hovered
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()?,
             toggles: self
                 .toggles
                 .as_ref()

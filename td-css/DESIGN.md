@@ -76,8 +76,10 @@ ASCII-insensitive matching (`s` explicitly requests sensitive matching).
 Host-language enumerated attribute-value folding is not implemented.
 There are no namespace selectors, language selectors or shadow trees,
 and of the pseudo-elements only `::before` and `::after` (below,
-"Pseudo-elements"). :hover, :focus and :checked use caller-reported
-state.
+"Pseudo-elements"). :hover, :focus, :focus-visible and :checked use
+independent caller-reported state. `StyleSet::uses_state` examines
+compiled selectors including logical arguments so a caller can skip
+updates to states the sheets never query.
 
 Supported forms are the universal and type selectors, ID and class,
 attribute presence and `=`, `~=`, `|=`, `^=`, `$=`, `*=`, descendant,

@@ -17,6 +17,7 @@ pub const MAX_NTH_COEFFICIENT: i64 = 1_000_000_000;
 pub enum State {
     Hover,
     Focus,
+    FocusVisible,
     Checked,
 }
 
@@ -314,6 +315,18 @@ fn compound_keys<'a>(part: &'a Part, keys: &mut BudgetVec<IndexKey<'a>>) -> Resu
     Ok(true)
 }
 impl SelectorList {
+    pub(crate) fn uses_state(&self, state: State) -> bool {
+        self.selectors.iter().any(|selector| {
+            selector.parts.iter().any(|part| {
+                part.simples.iter().any(|simple| match simple {
+                    Simple::State(value) => *value == state,
+                    Simple::Logical { list, .. } => list.uses_state(state),
+                    _ => false,
+                })
+            })
+        })
+    }
+
     fn append_index_keys<'a>(&'a self, keys: &mut BudgetVec<IndexKey<'a>>) -> Result<bool, Error> {
         for selector in &self.selectors {
             if let Some(part) = selector.parts.last() {
@@ -691,6 +704,7 @@ fn pseudo_class(
                     "visited",
                     "hover",
                     "focus",
+                    "focus-visible",
                     "checked",
                     "first-child",
                     "last-child",
@@ -709,6 +723,7 @@ fn pseudo_class(
                 "visited" => Simple::Visited,
                 "hover" => Simple::State(State::Hover),
                 "focus" => Simple::State(State::Focus),
+                "focus-visible" => Simple::State(State::FocusVisible),
                 "checked" => Simple::State(State::Checked),
                 "first-child" | "last-child" | "first-of-type" | "last-of-type" => Simple::Nth {
                     a: 0,

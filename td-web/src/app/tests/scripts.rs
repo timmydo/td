@@ -476,6 +476,7 @@ fn a_relayout_to_text_or_the_resource_notice_releases_the_session() {
             focused: None,
             want: app.want(),
             let_go: refused,
+            states: None,
         });
         app.poll(0);
         assert!(!app.current.doc.script.as_ref().is_some_and(|s| s.running()));

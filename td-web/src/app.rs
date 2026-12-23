@@ -618,6 +618,7 @@ struct Relayout {
     want: Want,
     /// The old layout was let go first.
     let_go: bool,
+    states: Option<(bool, bool)>,
 }
 
 impl Drop for Relayout {
@@ -814,7 +815,8 @@ struct Current {
     /// was laid for: the old layout's copies, let go ahead of it on the
     /// lane, leave room for those refused.
     refitting: bool,
-    disclosure: Option<BudgetShared<td_page::tree::Tree>>,
+    pending_style: Option<BudgetShared<td_page::tree::Tree>>,
+    keyboard_focus: bool,
     /// What the person changed of the page's form controls.
     forms: Forms,
     /// The focused text field's editor.
@@ -884,7 +886,8 @@ impl Current {
             relay_after: false,
             refit: None,
             refitting: false,
-            disclosure: None,
+            pending_style: None,
+            keyboard_focus: false,
         }
     }
 
@@ -2025,6 +2028,8 @@ impl App {
             self.current.posted = here.and_then(|here| here.posted);
             self.title = kept.title;
             self.focus = Focus::Page;
+            self.track_field();
+            self.interaction_changed();
             self.relayout();
             self.show_address();
             self.refresh_hover();
@@ -3749,7 +3754,7 @@ impl App {
     fn let_go_current(&self, old: Current) {
         // The worker dropping the document may be busy with another page.
         script::cancel_request(&old.doc);
-        drop(old.disclosure);
+        drop(old.pending_style);
         let Current {
             doc,
             task,
@@ -4273,7 +4278,7 @@ impl App {
             (had, have) => had.is_some() != have.is_some(),
         });
         if !refitting
-            && self.current.disclosure.is_none()
+            && self.current.pending_style.is_none()
             && !new_fonts
             && laid.is_some_and(|laid| pipeline::redo(laid.want, want) == pipeline::Redo::Nothing)
         {
@@ -4298,7 +4303,7 @@ impl App {
         let root = self.renderer.budget();
         let headroom = root.limit().saturating_sub(root.used());
         // None shown: a relayout that let it go first was cancelled.
-        let keep = self.current.disclosure.is_some()
+        let keep = self.current.pending_style.is_some()
             || laid.is_some_and(|laid| pipeline::fits_beside(laid, want, headroom));
         let parts = self.renderer.relayout_parts(&self.window_budget);
         let Some(page) = self.current.doc.page_mut() else {
@@ -4306,7 +4311,7 @@ impl App {
         };
         let (Ok(tree), Ok(budget), Ok((fonts, cancel, answer)), Ok(pictures)) = (
             self.current
-                .disclosure
+                .pending_style
                 .as_ref()
                 .unwrap_or(&page.tree)
                 .try_clone(),
@@ -4325,6 +4330,10 @@ impl App {
         let sheets = page.sheets.as_ref().and_then(|s| s.try_clone().ok());
         // Kept beside: a reference goes with the request. Else the window
         // gives its own up and paints paper until the new one comes.
+        let states = page
+            .laid
+            .as_ref()
+            .map(|l| (l.styled().uses_hover(), l.styled().uses_focus()));
         let old = if keep {
             page.laid.as_ref().and_then(|laid| laid.try_clone().ok())
         } else {
@@ -4368,6 +4377,7 @@ impl App {
                     focused,
                     want,
                     let_go: !keep,
+                    states,
                 });
             }
             Err(item) => {
@@ -4430,14 +4440,20 @@ impl App {
                 // A step down makes another tree: its places are not the
                 // old one's.
                 let same = std::ptr::eq(shown.tree.document(), page.tree.document());
-                if let Some(wanted) = &self.current.disclosure {
+                if let Some(wanted) = &self.current.pending_style {
                     if !same || BudgetShared::ptr_eq(wanted, &page.tree) {
-                        self.current.disclosure = None;
+                        self.current.pending_style = None;
                     } else {
                         self.current.again = true;
                     }
                 }
                 let old = std::mem::replace(shown, page);
+                let states = |page: &td_page::pipeline::Page| {
+                    page.laid
+                        .as_ref()
+                        .map(|l| (l.styled().uses_hover(), l.styled().uses_focus()))
+                };
+                let changed = running.states != states(shown);
                 self.current.excerpt = None;
                 // Copies refused while the old layout held its own are
                 // made again, once a want, the layout shown kept beside:
@@ -4495,6 +4511,10 @@ impl App {
                     self.remark();
                 }
                 self.refresh_hover();
+                if same && self.current.pending_style.is_none() {
+                    self.track_field();
+                    self.update_interaction(changed);
+                }
             }
             Err(Refusal::Cancelled) => {
                 if running.let_go || self.current.relay_after {
@@ -4503,15 +4523,16 @@ impl App {
                 }
             }
             Err(Refusal::Limit(_)) if !running.let_go => {
-                if running.cancel.load(Ordering::SeqCst) && self.current.disclosure.is_some() {
+                if running.cancel.load(Ordering::SeqCst) && self.current.pending_style.is_some() {
                     self.current.again = true;
                 } else {
-                    self.current.disclosure = None;
+                    self.current.pending_style = None;
                     self.current.kept = true;
                 }
             }
             Err(Refusal::Limit(_)) => {
                 self.stop_script();
+                self.current.pending_style = None;
                 let old = std::mem::replace(&mut self.current.doc.body, Body::Resources);
                 if let Body::Page(page) = old {
                     self.renderer.let_go(Dropped::Page(page));
@@ -4759,6 +4780,75 @@ impl App {
         };
         let dx = columns.saturating_mul(pane.inset);
         self.current.view.scroll(&laid, &pane, 0, dx);
+    }
+
+    fn interaction_changed(&mut self) {
+        self.update_interaction(true);
+    }
+
+    fn update_interaction(&mut self, hit_test: bool) {
+        let Some(laid) = self.current.laid() else {
+            return;
+        };
+        let hover = laid.styled().uses_hover();
+        let focus = laid.styled().uses_focus();
+        if !hover
+            && !focus
+            && self.current.pending_style.is_none()
+            && laid.tree().interaction() == td_page::tree::Interaction::default()
+        {
+            return;
+        }
+        let pane = self.pane();
+        let point = self.pointer.filter(|&(x, y)| {
+            hit_test
+                && hover
+                && pane.rect.contains(x, y)
+                && self.menu.is_none()
+                && self.switcher.is_none()
+                && self.pointed().is_none()
+        });
+        let hovered = point.and_then(|(x, y)| {
+            let (laid, measure) =
+                measure_of(&self.current.doc, &mut self.current.measure, &self.renderer)?;
+            let id = self.current.view.node_at(&laid, measure, &pane, x, y)?;
+            let node = laid.tree().document().node(id)?;
+            if node.element().is_some() {
+                Some(id)
+            } else {
+                node.parent()
+            }
+        });
+        let focus = if focus && self.focus == Focus::Page {
+            self.focused()
+        } else {
+            None
+        };
+        let Some(page) = self.current.doc.page() else {
+            return;
+        };
+        let tree = self.current.pending_style.as_ref().unwrap_or(&page.tree);
+        let state = td_page::tree::Interaction {
+            hover: if !hover {
+                None
+            } else if hit_test {
+                hovered
+            } else {
+                tree.interaction().hover
+            },
+            focus,
+            visible: focus.is_some()
+                && (self.current.keyboard_focus || self.current.field.is_some()),
+        };
+        if tree.interaction() != state {
+            if let Ok(next) = tree.interacting(state, &page.budget) {
+                if let Some(running) = &self.current.relayout {
+                    running.cancel.store(true, Ordering::SeqCst);
+                }
+                self.current.pending_style = Some(next);
+                self.relayout();
+            }
+        }
     }
 
     fn refresh_hover(&mut self) {
@@ -5566,13 +5656,13 @@ impl App {
         };
         let document = page.tree.document();
         if page.tree.is_summary(node) {
-            let tree = self.current.disclosure.as_ref().unwrap_or(&page.tree);
+            let tree = self.current.pending_style.as_ref().unwrap_or(&page.tree);
             match tree.toggled(node, &page.budget) {
                 Ok(next) => {
                     if let Some(running) = &self.current.relayout {
                         running.cancel.store(true, Ordering::SeqCst);
                     }
-                    self.current.disclosure = Some(next);
+                    self.current.pending_style = Some(next);
                     self.current.view.selection = None;
                     self.relayout();
                 }
@@ -5717,6 +5807,7 @@ impl App {
             // A focused link lets the selection go.
             "Tab" | "S-Tab" => {
                 view.selection = None;
+                self.current.keyboard_focus = true;
                 view.step_link(&laid, measure, &pane, chord == "Tab");
             }
             "n" | "N" | "S-n" => step_hit(view, &laid, measure, &pane, chord == "n"),
@@ -6802,12 +6893,14 @@ impl App {
     fn activate(&mut self, click: Click<Target>, x: i64, y: i64) {
         match click {
             Click::Activate(Target::Label(node)) => {
+                self.current.keyboard_focus = false;
                 self.focus_control(node);
                 if self.focused() == Some(node) && !self.press_button(node) {
                     self.act_on_control(node, ControlAct::Toggle);
                 }
             }
             Click::Activate(Target::Link(link, behind)) => {
+                self.current.keyboard_focus = false;
                 // A control clicked is focused and acted on, not followed.
                 let control = self.current.laid().and_then(|laid| {
                     let &(node, _) = self.current.view.ring(laid).get(link)?;
@@ -7254,6 +7347,7 @@ impl Handler for App {
             || self.menu_input(input, clipboard)
             || self.switcher_input(input, clipboard)
         {
+            self.interaction_changed();
             return self.flow();
         }
         // The editor as the focus stands before this input, whatever moved
@@ -7417,6 +7511,7 @@ impl Handler for App {
         if self.focus != Focus::Address {
             self.let_suggestions_go();
         }
+        self.interaction_changed();
         self.redraw = true;
         self.flow()
     }
@@ -7564,6 +7659,7 @@ impl Handler for App {
         self.discard_draft();
         if self.menu.take().is_some() || self.switcher.take().is_some() {
             self.refresh_hover();
+            self.interaction_changed();
             self.redraw = true;
             return self.flow();
         }
@@ -7597,6 +7693,7 @@ impl Handler for App {
             self.message = Some(Cow::Borrowed("the form is not sent"));
         }
         self.track_field();
+        self.interaction_changed();
         self.redraw = true;
         self.flow()
     }
@@ -7612,6 +7709,7 @@ impl Handler for App {
         }
         let hover = (self.hover, self.hover_image);
         self.refresh_hover();
+        self.interaction_changed();
         if before != self.pointed() || hover != (self.hover, self.hover_image) {
             self.redraw = true;
         }
@@ -12163,6 +12261,7 @@ mod tests {
             focused: None,
             want: app.want(),
             let_go: true,
+            states: None,
         });
         let entry = app.entry().unwrap();
         assert_eq!(entry.top.map(|top| top.place), Some(anchor.place));
@@ -12227,6 +12326,7 @@ mod tests {
             focused: None,
             want: app.want(),
             let_go: false,
+            states: None,
         });
         app.poll(0);
         assert!(app.current.relayout.is_none());
@@ -13098,6 +13198,54 @@ mod tests {
         ));
         typed(&mut app, "example.org/f");
         assert_eq!(app.current.refresh, None);
+    }
+
+    #[test]
+    fn native_interaction_matches_ancestors_and_keyboard_focus() {
+        let markup="<style>article:is(:hover) #h, a:focus-visible ~ #k, a:focus ~ #f {display:none}</style><article><a href=#here>link</a> <span id=h>hover</span> <span id=k>keys</span> <span id=f>focus</span></article><button id=here>next</button>";
+        let mut app = app(site().page("https://example.org/f", "text/html", markup));
+        typed(&mut app, "example.org/f");
+        assert!(page_text(&app).contains("hover"));
+        app.motion(Some(point(&app, 0, 1)));
+        relaid(&mut app);
+        assert!(!page_text(&app).contains("hover"));
+        key(&mut app, "F9");
+        relaid(&mut app);
+        app.motion(None);
+        key(&mut app, "F9");
+        relaid(&mut app);
+        assert!(page_text(&app).contains("hover"));
+        app.motion(None);
+        relaid(&mut app);
+        assert!(page_text(&app).contains("keys"));
+        key(&mut app, "Tab");
+        relaid(&mut app);
+        let text = page_text(&app);
+        assert!(
+            !text.contains("keys") && !text.contains("focus") && text.contains("hover"),
+            "{text}"
+        );
+        key(&mut app, "Tab");
+        relaid(&mut app);
+        assert!(page_text(&app).contains("keys"));
+        app.click_at(point(&app, 0, 1), 100);
+        relaid(&mut app);
+        let text = page_text(&app);
+        assert!(text.contains("keys") && !text.contains("focus"), "{text}");
+        key(&mut app, "PageDown");
+        relaid(&mut app);
+        assert!(page_text(&app).contains("keys"));
+    }
+
+    #[test]
+    fn native_interaction_removes_stale_focus_when_a_link_disappears() {
+        let markup="<style>a:focus,a:focus-visible + span{display:none}</style><a href=#here>link</a><span>hint</span>";
+        let mut app = app(site().page("https://example.org/f", "text/html", markup));
+        typed(&mut app, "example.org/f");
+        key(&mut app, "Tab");
+        relaid(&mut app);
+        assert!(app.focused().is_none());
+        assert!(page_text(&app).contains("hint"));
     }
 
     #[test]
@@ -23165,6 +23313,7 @@ mod tests {
                 focused: None,
                 want: app.want(),
                 let_go: refused,
+                states: None,
             });
             app.poll(0);
             assert!(app.current.pictures.is_none(), "refused {refused}");
@@ -23706,6 +23855,7 @@ mod tests {
             focused: None,
             want: app.want(),
             let_go: true,
+            states: None,
         });
         app.poll(0);
         assert!(matches!(app.current.doc.body, Body::Resources));

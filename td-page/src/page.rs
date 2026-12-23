@@ -85,6 +85,8 @@ pub struct Styled {
 }
 
 struct Cascade {
+    hover: bool,
+    focus: bool,
     /// Each node's first box, by node index; `NONE` for none.
     node_box: BudgetVec<u32>,
     /// Each box's text decorations, its own and its ancestors'.
@@ -214,8 +216,11 @@ impl Styled {
             canvas: tree.canvases.is_some(),
             ..limits
         };
-        let state = tree
-            .disclosures()
+        use td_css::selectors::State;
+        let native = !tree.scripting && tree.source() == crate::tree::Source::Markup;
+        let hover = native && set.uses_state(State::Hover);
+        let focus = native && (set.uses_state(State::Focus) || set.uses_state(State::FocusVisible));
+        let state = (tree.disclosures() || hover || focus)
             .then_some(&*tree as &dyn td_layout::StateProvider);
         let styled = StyledDocument::shared_with_state(
             tree.shared()?,
@@ -250,6 +255,8 @@ impl Styled {
             cascade: BudgetShared::new(
                 page,
                 Cascade {
+                    hover,
+                    focus,
                     node_box,
                     decorations,
                     bases,
@@ -278,6 +285,13 @@ impl Styled {
 
     pub fn style(&self, id: StyleId) -> Option<&ComputedStyle> {
         self.styled.style(id)
+    }
+
+    pub fn uses_hover(&self) -> bool {
+        self.cascade.hover
+    }
+    pub fn uses_focus(&self) -> bool {
+        self.cascade.focus
     }
 
     /// A box by its index.

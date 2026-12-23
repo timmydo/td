@@ -515,9 +515,11 @@ fn interaction_states_are_caller_reported_and_history_stays_absent() {
     use super::State;
     let mut nodes = tree();
     nodes[3].states = vec![State::Hover, State::Focus];
-    nodes[6].states = vec![State::Checked];
+    nodes[6].states = vec![State::Checked, State::FocusVisible];
     for (selector, index, expected) in [
         (":hover:focus", 3, true),
+        (":focus-visible", 3, false),
+        (":focus-visible", 6, true),
         (":hover", 6, false),
         (":checked", 6, true),
         (":visited", 6, false),
