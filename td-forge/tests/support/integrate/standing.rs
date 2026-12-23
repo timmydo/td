@@ -1,4 +1,5 @@
 //! Landing by itself under the owner's standing approval.
+use super::review::{done, form, post, view, visible};
 use super::*;
 
 const POLICY: &str = "auto-land.policy";
@@ -475,7 +476,8 @@ fn the_owner_pauses_and_cancels() {
     p.pass(&f, &pin(&f), 0);
     f.reject(&["resume-landing", "repo"]);
     f.run(&["pause-landing", "repo"]);
-    f.reject(&["pause-landing", "repo"]);
+    // Stopping twice is no error.
+    f.run(&["pause-landing", "repo"]);
     let list = f.run(&["standing-approvals", "repo"]);
     assert!(list.starts_with("paused operator 1"), "{list}");
     // Weighed for the owner to see, but not landed.
@@ -1063,4 +1065,445 @@ fn a_store_from_before_standing_approvals_takes_them() {
         stand(&f, &p);
         assert_eq!(outcome(&f), minor(0));
     }
+}
+
+fn pr(f: &Fixture, p: &Plan) -> String {
+    view(f, &format!("pr={}", p.ticket))
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_site_approves_a_pr_to_land_by_itself() {
+    let (f, base) = world("branch", RULES);
+    change(&f);
+    let p = ready(&f);
+    let page = pr(&f, &p);
+    assert!(!page.contains("id=\"standing\""), "{page}");
+    let body = form(&page, "stand");
+    for (bad, status) in [
+        (format!("{body}.extra"), 400),
+        (body.replace(&p.tip, &base), 409),
+        (body.replace("stand=", "cancel="), 400),
+        (format!("cancel={}", p.ticket), 400),
+        (format!("cancel={}.{}", p.ticket, p.ticket), 409),
+        ("pause=01".to_owned(), 400),
+        ("pause=1".to_owned(), 400),
+        ("resume=0".to_owned(), 400),
+    ] {
+        post(&f, &bad, status);
+    }
+    assert!(standing(&f).is_empty());
+    let key = format!("pr={}", p.ticket);
+    assert_eq!(done(&f, &body), key);
+    let page = pr(&f, &p);
+    assert!(
+        page.contains("<strong>Lands when checks pass</strong>"),
+        "{page}"
+    );
+    assert!(page.contains("Approved to land when ready by alex, "));
+    assert!(!page.contains("name=\"stand\"") && !page.contains("?since="));
+    let queue = view(&f, "");
+    assert!(queue.contains("Landing when ready</h2>") && queue.contains("Lands when checks pass"));
+    // A minor push keeps it, and says what changed.
+    edit(&f, "a/x.rs", lines("a/x.rs", 12));
+    let q = ready(&f);
+    assert!(pr(&f, &q).contains("Comparing with what you approved"));
+    assert_eq!(f.run(LAND), format!("minor {TOPIC} 3\n"));
+    let page = pr(&f, &q);
+    let more = "about 3 lines are in commits you have not approved, messages included.";
+    assert!(
+        page.contains("Lands when checks pass") && page.contains(more),
+        "{page}"
+    );
+    let since = view(&f, &format!("since={}", q.ticket));
+    assert!(
+        since.contains("<ins>+a/x.rs 10\n+a/x.rs 11\n</ins>"),
+        "{since}"
+    );
+    assert!(!since.contains("+a/x.rs 9\n") && since.contains(" a/x.rs 9\n"));
+    // It lands, and history says how.
+    q.pass(&f, &pin(&f), 0);
+    assert!(f.run(LAND).contains("landed "));
+    let history = view(&f, &format!("history={}", q.ticket));
+    let short = q.tip.get(..12).unwrap();
+    for part in [
+        "<strong>Landed automatically</strong> under alex's approval of ",
+        &format!("<a href=\"?history={}\">an earlier push</a>", p.ticket),
+        &format!(" as <code>{short}</code>"),
+        "No browser decisions.",
+    ] {
+        assert!(history.contains(part), "{part} {history}");
+    }
+    let history = view(&f, &format!("history={}", p.ticket));
+    assert!(history.contains("<h2>Approved to land when ready</h2>"));
+    assert!(history.contains("Ended by a landing."), "{history}");
+    assert!(!history.contains("No browser decisions."), "{history}");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_site_brings_a_larger_change_back_to_the_owner() {
+    let (f, base, p) = approved("branch");
+    edit(&f, "a/x.rs", lines("a/x.rs", 30));
+    edit(&f, "b/<y>.rs", "one\n");
+    let q = ready(&f);
+    assert_eq!(f.run(LAND), format!("untouched {TOPIC} 0\n"));
+    let page = pr(&f, &q);
+    assert!(page.contains(
+        "<strong>Needs you: a file outside what you approved changed</strong>: <bdi>b/&lt;y&gt;.rs</bdi>"
+    ), "{page}");
+    let since = view(&f, &format!("since={}", q.ticket));
+    assert!(since.contains("+a/x.rs 29\n") && since.contains("b/&lt;y&gt;.rs"));
+    rewrite(&f, &base, &lines("a/x.rs", 30));
+    let q = ready(&f);
+    assert_eq!(f.run(LAND), format!("lines {TOPIC} 22\n"));
+    let needs = "Needs you: about 22 lines are in commits you have not approved, messages included";
+    let queue = view(&f, "");
+    assert!(queue.contains("Changed since you approved</h2>") && queue.contains(needs));
+    let page = pr(&f, &q);
+    assert!(page.contains(needs), "{page}");
+    // Approving what is there now replaces the first approval.
+    done(&f, &form(&page, "stand"));
+    assert!(pr(&f, &q).contains("Lands when checks pass"));
+    let history = view(&f, &format!("history={}", p.ticket));
+    assert!(history.contains("Replaced by a later approval."));
+    // Only forms, links and closed panels hold an ID.
+    let consent = standing(&f).first().unwrap().clone();
+    edit(&f, "a/x.rs", lines("a/x.rs", 29));
+    let r = ready(&f);
+    f.run(LAND);
+    let since = format!("since={}", r.ticket);
+    for page in [view(&f, ""), pr(&f, &r), view(&f, &since)] {
+        let shown = visible(&page);
+        for id in [&q.ticket, &r.ticket, &consent, &r.context] {
+            assert!(!shown.contains(&**id), "{shown}");
+        }
+        assert!(page.contains(&r.ticket), "{page}");
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_since_page_names_every_difference() {
+    let (f, base) = world("candidate", RULES);
+    // Approved: a changed file, a new one that is empty and a deletion.
+    let file = |name: &str| f.scratch.join(name);
+    fs::write(file("a/x.rs"), lines("a/x.rs", 10)).unwrap();
+    fs::write(file("a/empty"), "").unwrap();
+    fs::write(file("a/bin"), b"\0one").unwrap();
+    f.git(&["rm", "-q", "b/y.rs"]);
+    f.git(&["add", "a"]);
+    f.submit("change");
+    let p = ready(&f);
+    stand(&f, &p);
+    let page = |p: &Plan| view(&f, &format!("since={}", p.ticket));
+    assert!(page(&p).contains("Nothing: these are the commits you approved."));
+    // The same commit made again, then under another message and author.
+    let date = "2001-01-01T00:00:00Z";
+    f.git(&["commit", "-q", "--amend", "--no-edit", "--date", date]);
+    push(&f);
+    let same = page(&ready(&f));
+    assert!(
+        same.contains("Every file is as you approved it, and every commit"),
+        "{same}"
+    );
+    assert!(!same.contains("Commits you have not approved"), "{same}");
+    f.git(&[
+        "commit",
+        "-q",
+        "--amend",
+        "--author",
+        "E <e@example.test>",
+        "--no-edit",
+    ]);
+    push(&f);
+    let q = ready(&f);
+    let taken = page(&q);
+    let by = "</a> by <bdi>E &lt;e@example.test&gt;</bdi>, changes what one you approved did, under another author.</li>";
+    assert!(taken.contains(by), "{taken}");
+    let reason = "Needs you: the files are as you approved, but a commit names a different author than you approved";
+    f.run(LAND);
+    let weighed = page(&q);
+    assert!(weighed.contains(reason), "{weighed}");
+    let who = f.git(&["log", "-1", "--format=%an <%ae>", &p.tip]);
+    let words = "Another <message>\n\nWhy.";
+    f.git(&["commit", "-q", "--amend", "--author", &who, "-m", words]);
+    push(&f);
+    let same = page(&ready(&f));
+    for part in [
+        "Every file is as you approved it, but not every commit is one you approved",
+        "Commit 1: <bdi>Another &lt;message&gt;</bdi></a> by <bdi>",
+        "</bdi>, changes what one you approved did, under another message.</li>",
+        "The order of commits, their dates and who committed them are not compared",
+    ] {
+        assert!(same.contains(part), "{part} {same}");
+    }
+    // Undone, added empty, deleted empty, binary, mode only, and a commit
+    // that another undoes.
+    f.git(&["checkout", "-q", &base, "--", "b/y.rs"]);
+    fs::write(file("a/none"), "").unwrap();
+    f.git(&["rm", "-q", "a/empty"]);
+    fs::write(file("a/bin"), b"\0two").unwrap();
+    fs::write(file("a/leak"), "leak\n").unwrap();
+    f.git(&["add", "a"]);
+    f.git(&["update-index", "--chmod=+x", "a/x.rs"]);
+    f.git(&["commit", "-q", "-m", "more"]);
+    f.git(&["rm", "-q", "--cached", "a/leak"]);
+    f.git(&["commit", "-q", "-m", "less"]);
+    f.git(&["commit", "-q", "--allow-empty", "-m", "nothing"]);
+    push(&f);
+    let q = ready(&f);
+    let html = page(&q);
+    let part = |from: &str, to: &str| {
+        let (_, rest) = html.split_once(from).unwrap();
+        rest.split_once(to).unwrap().0.to_owned()
+    };
+    let commits = part("Commits you have not approved</h3>", "<h3 id=\"files\">");
+    let link = |n| format!("<a href=\"?pr={}&amp;commit={n}\">", q.ticket);
+    let one = format!("{}Commit 1: <bdi>Another &lt;message&gt;</bdi>", link(1));
+    assert!(commits.contains(&one), "{commits}");
+    assert_eq!(commits.matches(&link(1)).count(), 1, "{commits}");
+    let none = "Commit 4: <bdi>nothing</bdi></a> by <bdi>";
+    assert!(commits.contains(none), "{commits}");
+    assert!(
+        commits.contains("</bdi>, changes no files.</li>"),
+        "{commits}"
+    );
+    for (n, status) in [(2, "Added"), (3, "Deleted")] {
+        let leak = format!("{}<bdi>a/leak</bdi></a> {status}<", link(n));
+        assert!(commits.contains(&leak), "{leak} {commits}");
+    }
+    let files = part("<h3 id=\"files\">", "<section");
+    for (n, name, status, shown) in [
+        (1, "a/bin", "Modified", "Binary content."),
+        (2, "a/empty", "Deleted", "An empty file."),
+        (3, "a/none", "Added", "An empty file."),
+        (
+            4,
+            "a/x.rs",
+            "Modified · regular file → executable",
+            "Same content.",
+        ),
+        (5, "b/y.rs", "Added", "+b/y.rs 0\n"),
+    ] {
+        let row = format!("<a href=\"#f{n}\"><bdi>{name}</bdi></a> {status}<");
+        assert!(files.contains(&row), "{row} {files}");
+        let section = part(
+            &format!("<section class=\"file\" id=\"f{n}\">"),
+            "</section>",
+        );
+        assert!(
+            section.contains(status) && section.contains(shown),
+            "{section}"
+        );
+    }
+    assert!(!html.contains("Its file page"), "{html}");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_since_page_says_when_main_moved() {
+    let (f, base, _) = approved("candidate");
+    let theirs = "first\n".to_owned() + &lines("a/x.rs", 9);
+    let onto = land_other(&f, &base, "a/x.rs", &theirs);
+    rewrite(&f, &onto, &("first\n".to_owned() + &lines("a/x.rs", 10)));
+    let p = ready(&f);
+    let html = view(&f, &format!("since={}", p.ticket));
+    assert!(html.contains("Main has changed <bdi>a/x.rs</bdi> too since you approved"));
+    assert_eq!(f.run(LAND), format!("moved {TOPIC} 0\n"));
+    let page = pr(&f, &p);
+    assert!(page.contains("main changed a file you approved</strong>: <bdi>a/x.rs"));
+    // There is nothing to compare, so nothing links to a comparison.
+    assert!(!page.contains("?since="), "{page}");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_cut_since_page_still_lists_every_file() {
+    let (f, ..) = approved("branch");
+    // Each of these files escapes to about half a megabyte.
+    let text = ("&".repeat(99) + "\n").repeat(1000);
+    fs::create_dir_all(f.scratch.join("a/docs")).unwrap();
+    for n in 1..=6 {
+        fs::write(f.scratch.join(format!("a/docs/{n}.md")), &text).unwrap();
+    }
+    f.git(&["add", "a/docs"]);
+    f.submit("docs");
+    let p = ready(&f);
+    let html = view(&f, &format!("since={}", p.ticket));
+    let (_, cut) = html.split_once("<p class=\"cut\">").unwrap();
+    assert!(
+        cut.contains("in <a href=\"#files\">the list</a> are not shown"),
+        "{cut}"
+    );
+    for n in 1..=6 {
+        let row = format!("<a href=\"#f{n}\"><bdi>a/docs/{n}.md</bdi></a> Added<");
+        assert!(html.contains(&row), "{row}");
+        assert_eq!(html.matches(&format!(" id=\"f{n}\"")).count(), 1);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_site_says_what_an_approval_waits_for() {
+    let (f, base, _) = approved("branch");
+    check(&f, "pass");
+    land_other(&f, &base, "b/y.rs", "other\n");
+    let p = ready(&f);
+    f.run(LAND);
+    let wait = "Waiting for checks on the current main";
+    let page = pr(&f, &p);
+    assert!(page.contains(wait) && page.contains("Approve and land on main"));
+    assert!(view(&f, "").contains(wait));
+    let section = "Submission check on the current main</strong>";
+    assert!(page.contains(section) && !page.contains("id=\"failed-on-main\""));
+    let job = check(&f, "fail").first().unwrap().clone();
+    let failed = "Check failed on the current main: lands once a new push or a retry passes";
+    let log = format!("<a href=\"?log={job}\"");
+    let page = pr(&f, &p);
+    assert!(page.contains(failed), "{page}");
+    // The check, its state and log are among the checks, and the button
+    // that lands it regardless has a warning beside it.
+    let (_, rest) = page.split_once(section).unwrap();
+    let (shown, rest) = rest.split_once("id=\"decision\"").unwrap();
+    assert!(shown.contains(&format!("{log}>Failed</a>")), "{shown}");
+    let (_, warning) = rest.split_once("id=\"failed-on-main\"").unwrap();
+    assert!(warning.contains("Approve and land on main"), "{warning}");
+    let words = "The submission check passed on an older main, but failed on the current one.";
+    assert!(warning.contains(words), "{warning}");
+    let queue = view(&f, "");
+    assert!(
+        queue.contains("Failed checks</h2>") && queue.contains(failed),
+        "{queue}"
+    );
+    assert!(!queue.contains("Landing when ready</h2>"), "{queue}");
+    assert!(queue.contains(&format!(
+        "{log} class=\"badge del\">Failed on the current main</a>"
+    )));
+    // It stays in sight when no approval waits for it any more.
+    let id = standing(&f).first().unwrap().clone();
+    f.run(&["cancel-landing", "repo", &id]);
+    let page = pr(&f, &p);
+    assert!(
+        page.contains(section) && page.contains("id=\"failed-on-main\""),
+        "{page}"
+    );
+    stand(&f, &p);
+    f.run(LAND);
+    // The owner's own approval of this very PR leaves the rest standing.
+    p.approve(&f, "1");
+    let yours = "Yours to land; later pushes still land when ready";
+    for page in [pr(&f, &p), view(&f, "")] {
+        assert!(page.contains(yours) && !page.contains(failed), "{page}");
+        form(&page, "cancel");
+    }
+    // A check that failed on the first main says so too.
+    let (f, _, p) = approved("branch");
+    f.run(LAND);
+    check(&f, "fail");
+    assert!(pr(&f, &p).contains("Check failed: lands once a new push or a retry passes"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_offer_needs_a_policy_and_not_a_still_check() {
+    for (rules, why) in [
+        ("", "line 0"),
+        ("auto-land 1\nlines 6\nsurprise\n", "line 3 of main's"),
+    ] {
+        let (f, _) = world("branch", rules);
+        change(&f);
+        let page = pr(&f, &ready(&f));
+        assert!(!page.contains("name=\"stand\""), "{page}");
+        assert!(page.contains("Automatic landing is off: "), "{page}");
+        let whole = why == "line 0" && page.contains("main's <code>auto-land.policy</code> is");
+        assert!(whole || page.contains(why), "{page}");
+    }
+    let (f, _) = world("branch", RULES);
+    f.run(&["pause-landing", "repo"]);
+    change(&f);
+    let p = ready(&f);
+    let page = pr(&f, &p);
+    assert!(page.contains("Automatic landing is paused, so it waits until"));
+    // A check that starts or fails meanwhile changes nothing here.
+    let stand = form(&page, "stand");
+    check(&f, "fail");
+    assert_eq!(done(&f, &stand), format!("pr={}", p.ticket));
+    // The owner's approval, or a push, does.
+    let (f, _) = world("branch", RULES);
+    change(&f);
+    let p = ready(&f);
+    let stand = form(&pr(&f, &p), "stand");
+    p.pass(&f, &pin(&f), 0);
+    p.approve(&f, "1");
+    post(&f, &stand, 409);
+    edit(&f, "a/x.rs", lines("a/x.rs", 11));
+    post(&f, &stand, 409);
+    assert!(standing(&f).is_empty());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_cancellation_that_comes_too_late_says_that_the_pr_landed() {
+    let (f, _, p) = approved("branch");
+    p.pass(&f, &pin(&f), 0);
+    let cancel = form(&pr(&f, &p), "cancel");
+    assert!(f.run(LAND).contains("landed "));
+    let refused = post(&f, &cancel, 409);
+    assert!(refused.contains("The PR has just landed"), "{refused}");
+    assert!(!refused.contains("none left"), "{refused}");
+    // The branch goes on, and its next approval is there to cancel.
+    fs::write(f.scratch.join("a/x.rs"), "next\n").unwrap();
+    f.git(&["commit", "-q", "-am", "next"]);
+    push(&f);
+    stand(&f, &ready(&f));
+    let refused = post(&f, &cancel, 409);
+    assert!(
+        refused.contains("A later approval replaced this one"),
+        "{refused}"
+    );
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_site_cancels_and_pauses() {
+    let (f, base, p) = approved("branch");
+    p.pass(&f, &pin(&f), 0);
+    let pause = form(&view(&f, ""), "pause");
+    assert_eq!(done(&f, &pause), "");
+    // Stopping always works, also from a page shown before.
+    assert_eq!(done(&f, &pause), "");
+    let queue = view(&f, "");
+    assert!(queue.contains("<strong>Automatic landing is paused</strong> (by alex, "));
+    assert!(pr(&f, &p).contains("<strong>Automatic landing is paused</strong>"));
+    f.run(LAND);
+    assert_eq!(main_id(&f), base);
+    let resume = form(&queue, "resume");
+    assert_eq!(done(&f, &resume), "");
+    assert!(post(&f, &resume, 409).contains("had already been resumed. It is on."));
+    assert_eq!(done(&f, &pause), "");
+    assert!(post(&f, &resume, 409).contains("It is still paused."));
+    assert_eq!(done(&f, &form(&view(&f, ""), "resume")), "");
+    let cancel = form(&pr(&f, &p), "cancel");
+    assert_eq!(done(&f, &cancel), "");
+    assert!(post(&f, &cancel, 409).contains("This approval had already ended."));
+    assert_eq!(f.run(LAND), "");
+    assert_eq!(main_id(&f), base);
+    let history = view(&f, &format!("history={}", p.ticket));
+    assert!(history.contains("Canceled by alex, "), "{history}");
+    // A branch without a current candidate cancels from the queue.
+    stand(&f, &p);
+    assert!(post(&f, &cancel, 409).contains("A later approval replaced this one"));
+    // The candidate it names may be displaced by then.
+    let shown = form(&pr(&f, &p), "cancel");
+    edit(&f, "a/x.rs", lines("a/x.rs", 12));
+    f.run(PREPARE);
+    assert_eq!(done(&f, &shown), "");
+    let p = ready(&f);
+    stand(&f, &p);
+    edit(&f, "a/x.rs", lines("a/x.rs", 11));
+    let queue = view(&f, "");
+    assert!(queue.contains("Approved to land when ready"), "{queue}");
+    assert_eq!(done(&f, &form(&queue, "cancel")), "");
+    assert!(standing(&f).is_empty());
 }

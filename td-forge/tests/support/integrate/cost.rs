@@ -709,9 +709,11 @@ fn warm_clone_and_review_pages_are_bounded() {
 
     let base = main_tip(&f);
     let mut prs = Vec::new();
+    let mut tips = Vec::new();
     for name in ["a", "b", "c", "d", "e", "f"] {
         let (tip, _) = branch(&f, name);
         prs.push(prepare_pr(&f, name, &tip, &base, 0).0);
+        tips.push((name, tip));
     }
     f.run(&["set-builder", "repo", "laptop", "0", "10", "2"]);
     let claimed = f.run(&["claim-check", "repo", SUITE]);
@@ -723,10 +725,10 @@ fn warm_clone_and_review_pages_are_bounded() {
     // per PR in the queue (six) or per check would add. The queue already
     // queries each PR's state.
     for (name, query, status, queries, rows) in [
-        ("queue", String::new(), 200, 45, 28),   // (42, 23)
-        ("PR", format!("pr={pr}"), 200, 30, 18), // (27, 15)
+        ("queue", String::new(), 200, 45, 28),   // (44, 23)
+        ("PR", format!("pr={pr}"), 200, 30, 18), // (28, 15)
         ("commit", format!("pr={pr}&commit=1"), 200, 19, 16), // (16, 13)
-        ("history", format!("history={pr}"), 200, 25, 13), // (22, 10)
+        ("history", format!("history={pr}"), 200, 25, 13), // (23, 10)
         ("builders", "builders".to_owned(), 200, 6, 4), // (4, 2)
         ("publication", "mirrors=".to_owned(), 200, 5, 4), // (3, 2)
         // A claimed job with no output yet: the page says so.
@@ -739,5 +741,57 @@ fn warm_clone_and_review_pages_are_bounded() {
         // A page view changes nothing.
         limits.at_most(name, "transactions", w.transactions, 0);
     }
+    // Every PR under a standing approval, weighed: one query more, for
+    // all of the verdicts.
+    let queue = f.run(&["queue", "repo"]);
+    for line in queue.lines().skip(1) {
+        let fields: Vec<_> = line.split(' ').collect();
+        let (ticket, result) = (fields.get(6).unwrap(), fields.get(8).unwrap());
+        f.run(&["land-when-ready", "repo", ticket, result]);
+    }
+    assert_eq!(f.run(&["land-ready", "repo"]).lines().count(), 6);
+    let (html, w) = page(&f, "", 200);
+    assert_eq!(html.matches("Needs you: ").count(), 6);
+    limits.at_most("queue of approved PRs", "queries", w.queries, 46); // 45
+
+    // Every one minor and passing, but prepared again on a moved main,
+    // whose own check failed for one: four queries more for each PR.
+    let end = |line: &str, verdict| {
+        let job = line.split_whitespace().next().unwrap();
+        f.run(&["complete-check", "repo", job, verdict, EVIDENCE]);
+    };
+    end(&claimed, "pass");
+    for _ in 1..6 {
+        end(&f.run(&["claim-check", "repo", SUITE]), "pass");
+    }
+    branch(&f, "rules");
+    let rules = "auto-land 1\nlines 0\n";
+    fs::write(f.scratch.join("client/auto-land.policy"), rules).unwrap();
+    f.git(&["-C", "client", "add", "auto-land.policy"]);
+    f.git(&["-C", "client", "commit", "-q", "-m", "rules"]);
+    push(&f);
+    let rules = f.git(&["-C", "client", "rev-parse", "HEAD"]);
+    let moved = land(&f, "rules", &rules, &base);
+    let mut prs = Vec::new();
+    for (name, tip) in &tips {
+        prs.push(prepare_pr(&f, name, tip, &moved, 1).0);
+    }
+    let weighed = f.run(&["land-ready", "repo"]);
+    assert_eq!(weighed.matches("minor ").count(), 6, "{weighed}");
+    let line = f.run(&["claim-check", "repo", SUITE]);
+    let failed = line.split_whitespace().nth(2).unwrap().to_owned();
+    assert!(prs.contains(&failed), "{line}");
+    end(&line, "fail");
+    let (html, w) = page(&f, "", 200);
+    assert_eq!(
+        html.matches("Waiting for checks on the current main")
+            .count(),
+        5
+    );
+    assert_eq!(html.matches("Check failed on the current main").count(), 1);
+    limits.at_most("queue on a moved main", "queries", w.queries, 74); // 69
+    let (html, w) = page(&f, &format!("pr={failed}"), 200);
+    assert!(html.contains("id=\"failed-on-main\""));
+    limits.at_most("PR on a moved main", "queries", w.queries, 50); // 47
     limits.finish();
 }

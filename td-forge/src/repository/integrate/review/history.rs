@@ -108,6 +108,11 @@ pub(super) fn problem(
                 "{message} <a href=\"?history={key}\">Decision history</a> &middot; {queue}"
             ),
         ),
+        Target::Notice(text, Some(key)) => format_into(
+            &mut buf,
+            format_args!("{text} <a href=\"?history={key}\">Decision history</a> &middot; {queue}"),
+        ),
+        Target::Notice(text, None) => format_into(&mut buf, format_args!("{text} {queue}")),
         Target::Queue | Target::Builders => {
             format_into(&mut buf, format_args!("Review unavailable. {queue}"))
         }
@@ -217,9 +222,11 @@ fn render(
         } else {
             "Landed on main"
         };
-        page.markup(format_args!(
-            "<p class=\"overview\"><strong>{how}</strong> as "
-        ))?;
+        if !automatic::landed(db, page, token)? {
+            page.markup(format_args!(
+                "<p class=\"overview\"><strong>{how}</strong> as "
+            ))?;
+        }
         short(page, result)?;
         page.markup(format_args!(
             "</p><details><summary>Commit ID</summary><code>{result}</code></details>"
@@ -241,6 +248,7 @@ fn render(
         badge(page, state, candidate, Some(token), Some(&checks))?;
     }
     waiver(db, page, token)?;
+    let stood = automatic::history(db, page, token)?;
     jobs(db, page, revision, token, &context, &checks, through)?;
     page.text("<h2>Approval record</h2>")?;
     if checks
@@ -285,7 +293,11 @@ fn render(
         page.text("</span></article>")?;
     }
     if count == 0 {
-        page.text("<p>No browser decisions.</p>")?;
+        page.text(if stood {
+            "<p>None but the approvals to land when ready above.</p>"
+        } else {
+            "<p>No browser decisions.</p>"
+        })?;
     }
     page.text("<p>CLI actions have no browser identity.</p>")?;
     Ok(())

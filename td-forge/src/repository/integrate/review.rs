@@ -2,6 +2,7 @@
 use super::*;
 mod actions;
 pub(crate) mod advisory;
+mod automatic;
 mod capacity;
 pub(super) use actions::{audit, commit, commit_both};
 mod diff;
@@ -17,6 +18,7 @@ mod sessions;
 mod stat;
 use crate::html::{Page, Render};
 pub(super) use sessions::{control, listen};
+use standing::{Main, Mark};
 use std::env;
 use td_git::pack::Error;
 
@@ -25,6 +27,9 @@ enum Target {
     Queue,
     Ticket(Id),
     Builders,
+    /// What a refused form finds instead, and the PR whose history says
+    /// more.
+    Notice(&'static str, Option<Id>),
 }
 
 /// The page that shows what a POST changed, where its 303 sends the
@@ -36,6 +41,8 @@ enum After {
     File(Id, usize, usize),
     Brief(Id),
     Builders,
+    Pr(Id),
+    Queue,
 }
 
 impl std::fmt::Display for After {
@@ -47,6 +54,8 @@ impl std::fmt::Display for After {
             Self::File(key, step, file) => write!(f, "?pr={key}{and}step={step}{and}file={file}"),
             Self::Brief(key) => write!(f, "?brief={key}"),
             Self::Builders => f.write_str("?builders"),
+            Self::Pr(key) => write!(f, "?pr={key}"),
+            Self::Queue => f.write_str("?"),
         }
     }
 }
@@ -304,6 +313,10 @@ fn dispatch(
             let token = checks::digest(id)?;
             requested = Target::Ticket(Id::Sha256(token));
             advisory::show(&mut page, path, &token)?;
+        } else if let Some(id) = query.strip_prefix("since=") {
+            let token = checks::digest(id)?;
+            requested = Target::Ticket(Id::Sha256(token));
+            automatic::since(&mut page, path, &token)?;
         } else if let Some(id) = query.strip_prefix("report=") {
             let job = checks::digest(id)?;
             let data = match ready::read_report(admission, path, &job) {
@@ -564,8 +577,10 @@ fn badge(
 }
 
 const GROUPS: &[(&str, &str)] = &[
+    ("again", "Changed since you approved"),
     ("land", "Ready to land"),
     ("approve", "Ready to approve"),
+    ("standing", "Landing when ready"),
     ("failed", "Failed checks"),
     ("blocked", "Preparation blocked"),
     ("checks", "Waiting for checks"),
@@ -573,7 +588,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("held", "Prior decisions"),
 ];
 
-fn status_of(item: &queue::Item) -> (&'static str, &'static str) {
+fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static str, &'static str) {
     let state = if item.disposition != "pending" {
         item.disposition
     } else {
@@ -588,6 +603,13 @@ fn status_of(item: &queue::Item) -> (&'static str, &'static str) {
         "running" | "await-record" | "unchecked" | "canceled" => "checks",
         "changes" | "deferred" | "rejected" => "held",
         _ => "prepare",
+    };
+    let group = match mark {
+        Some(mark) if mark.asks() && matches!(state, "pass" | "fail") => "again",
+        Some(mark) if mark.asks() && group == "checks" => "again",
+        Some(mark) if mark.waits.as_ref().is_some_and(Main::failed) => "failed",
+        Some(_) if state == "pass" || group == "checks" => "standing",
+        _ => group,
     };
     (group, state)
 }
@@ -640,12 +662,15 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
     if queue.items.is_empty() {
         page.text("<p>No submissions.</p>")?;
     }
+    let (pause, marks) = standing::marks(page.admission, path, &queue.items)?;
+    let mark = |item: &queue::Item| marks.iter().find(|m| m.consent.topic == item.name);
+    automatic::switch(page, &pause)?;
     page.text(r#"<nav class="groups" aria-label="Submissions by status">"#)?;
     for &(group, heading) in GROUPS {
         let count = queue
             .items
             .iter()
-            .filter(|item| status_of(item).0 == group)
+            .filter(|item| status_of(item, mark(item)).0 == group)
             .count();
         if count != 0 {
             page.markup(format_args!(
@@ -657,7 +682,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
     for &(group, heading) in GROUPS {
         let mut shown = false;
         for item in &queue.items {
-            let (section, state) = status_of(item);
+            let (section, state) = status_of(item, mark(item));
             if group != section {
                 continue;
             }
@@ -697,15 +722,26 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                     Id::Sha256(p.ticket)
                 ))?;
             }
+            if let Some(mark) = mark(item) {
+                automatic::note(page, mark, &pause, state, link.is_some())?;
+            }
             page.text("</small></div>")?;
             // The badge is the row's one status, leading to its step.
-            badge(
-                page,
-                state,
-                matches!(queue.policy.scope, Scope::Candidate),
-                prepared.map(|p| &p.ticket),
-                prepared.map(|p| &p.checks),
-            )?;
+            let failed = mark(item).and_then(|m| m.waits.as_ref());
+            if let Some(main) = failed.filter(|m| m.failed()) {
+                let lead = Lead::check(&main.check, prepared.map(|p| &p.ticket));
+                lead.open(page)?;
+                page.text(" class=\"badge del\">Failed on the current main")?;
+                page.text(lead.close())?;
+            } else {
+                badge(
+                    page,
+                    state,
+                    matches!(queue.policy.scope, Scope::Candidate),
+                    prepared.map(|p| &p.ticket),
+                    prepared.map(|p| &p.checks),
+                )?;
+            }
             page.text("</article>")?;
         }
     }
@@ -899,6 +935,8 @@ fn detail<W: Write>(
         admission: page.admission,
         body: Vec::new(),
     };
+    // The check on the current main, where the others passed on another.
+    let mut main = None;
     let (ticket, selected, (context, checks, state, policy, full_origin, record_origin)) =
         Ticket::load(
             page.admission,
@@ -945,6 +983,14 @@ fn detail<W: Write>(
                     token,
                     checks.record.as_ref().map_or(0, |c| c.attempt),
                 )?;
+                if matches!(state, "pass" | "approved") {
+                    if let Some(m) = standing::on_main(db, token, &checks)? {
+                        let (key, attempt) = (&m.key, m.check.attempt);
+                        let origin =
+                            origin::read(page.admission, db, format, m.revision, key, attempt)?;
+                        main = Some((m, origin));
+                    }
+                }
                 Ok((context, checks, state, policy, full, record))
             },
         )?;
@@ -979,6 +1025,26 @@ fn detail<W: Write>(
     if drafts.is_some() {
         page.text(r##"<p><a href="#handoff">Resume task</a></p>"##)?;
     }
+    // Whether landing is paused, where the PR offers to land when ready.
+    let mut offered = None;
+    if matches!(view, diff::View::Pr) {
+        let (mark, pause) = connect(|db| {
+            db.snapshot(|db| {
+                let mark = standing::mark(page.admission, db, &ticket.topic, token)?;
+                Ok((mark, standing::pause(db)?))
+            })
+        })?;
+        if let Some(mark) = &mark {
+            automatic::panel(page, token, mark, &pause, state)?;
+        }
+        // Unless it ran, only an automatic landing makes it due.
+        let due = mark.as_ref().is_some_and(|m| m.waits.is_some());
+        main = main.filter(|(m, _)| due || m.check.attempt > 0);
+        // Only these states show the offer.
+        if actions::OVERRIDABLE.contains(&state) && mark.is_none_or(|m| m.asks()) {
+            offered = Some(pause.paused);
+        }
+    }
     let choice = match view {
         diff::View::File(choice) => choice,
         diff::View::Commit(step) => {
@@ -987,28 +1053,36 @@ fn detail<W: Write>(
         diff::View::Pr => {
             // What follows the changes is rendered first, so a failure
             // still chooses the status before any of the page is sent.
-            let mut tail = Page {
-                admission: page.admission,
-                body: Vec::new(),
-            };
-            decision(
-                &mut tail,
-                &ticket,
-                token,
-                (&checks, &context, full_origin, record_origin),
-                state,
-                &policy,
-                selection,
-                advice,
-                &notes.body,
-                drafts,
-            )?;
-            return diff::pr(page, &ticket, selected, key, &tail.body, stream);
+            return diff::pr(page, &ticket, selected, key, stream, |tail, onto| {
+                let offer = match offered {
+                    None => automatic::Offer::No,
+                    Some(paused) => match standing::policy_of(onto)? {
+                        standing::Policy::Valid => automatic::Offer::Yes { paused },
+                        other => automatic::Offer::Off(other),
+                    },
+                };
+                decision(
+                    tail,
+                    &ticket,
+                    token,
+                    (&checks, &context, full_origin, record_origin, main),
+                    state,
+                    &policy,
+                    selection,
+                    advice,
+                    &notes.body,
+                    drafts,
+                    &offer,
+                )
+            });
         }
     };
     diff::file(page, &ticket, selected, key, choice, drafts)?;
     Ok(page.add(&notes.body)?)
 }
+
+/// The full check on the current main, and who started it.
+type OnMain = (Main, Option<origin::Origin>);
 
 /// The PR page after its changes: checks, any advisory review, drafts
 /// and the task, the decision, then the review's details.
@@ -1017,11 +1091,12 @@ fn decision(
     page: &mut Page<'_, impl Reservations>,
     ticket: &Ticket,
     token: &[u8; 32],
-    (checks, context, full_origin, record_origin): (
+    (checks, context, full_origin, record_origin, main): (
         &Checks,
         &[u8; 32],
         Option<origin::Origin>,
         Option<origin::Origin>,
+        Option<OnMain>,
     ),
     state: &str,
     policy: &Policy,
@@ -1029,15 +1104,17 @@ fn decision(
     advice: Option<advisory::Advice>,
     notes: &[u8],
     drafts: Option<u64>,
+    offer: &automatic::Offer,
 ) -> Result<(), Failure> {
     page.text("<h2 id=\"checks\">Checks</h2>")?;
+    let (name, passed) = if matches!(policy.scope, Scope::Candidate) {
+        ("Result check", "result check")
+    } else {
+        ("Submission check", "submission check")
+    };
     check_info(
         page,
-        if matches!(policy.scope, Scope::Candidate) {
-            "Result check"
-        } else {
-            "Submission check"
-        },
+        name,
         &checks.full,
         checks,
         context,
@@ -1055,6 +1132,22 @@ fn decision(
             record_origin,
         )?;
     }
+    let failed = main.as_ref().is_some_and(|(m, _)| m.failed());
+    if let Some((main, origin)) = main {
+        check_info(
+            page,
+            if matches!(policy.scope, Scope::Candidate) {
+                "Result check on the current main"
+            } else {
+                "Submission check on the current main"
+            },
+            &main.check,
+            checks,
+            &main.key,
+            token,
+            origin,
+        )?;
+    }
     if checks.full.attempt > 1 || checks.record.as_ref().is_some_and(|r| r.attempt > 1) {
         page.markup(format_args!(
             r#"<p><a href="?history={}#jobs">Check attempts and logs</a></p>"#,
@@ -1070,7 +1163,12 @@ fn decision(
     ))?;
     branch(page, &ticket.topic)?;
     page.text(" → main</p>")?;
-    actions::buttons(page, token, ticket.result, state, checks, drafts)?;
+    if failed {
+        page.markup(format_args!(
+            r##"<p id="failed-on-main"><strong>The {passed} passed on an older main, but failed on the current one.</strong> <a href="#checks">See the checks</a> before you land this.</p>"##
+        ))?;
+    }
+    actions::buttons(page, token, ticket.result, state, checks, drafts, offer)?;
     page.text(r#"</section><details class="meta"><summary>Review details</summary><dl><dt>Branch</dt><dd><code>"#)?;
     page.review_text(ticket.topic.as_bytes(), false)?;
     page.markup(format_args!(

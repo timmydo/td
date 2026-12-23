@@ -101,7 +101,7 @@ pub(in crate::repository::integrate) struct Change<'a> {
     pub(in crate::repository::integrate) old: Side<'a>,
     pub(in crate::repository::integrate) new: Side<'a>,
     pub(in crate::repository::integrate) path: &'a [u8],
-    status: &'static str,
+    pub(super) status: &'static str,
 }
 
 impl<'a> Change<'a> {
@@ -139,15 +139,30 @@ impl<'a> Change<'a> {
         })
     }
 
+    /// The change from one state of a file to another.
+    pub(super) fn between(path: &'a [u8], old: Side<'a>, new: Side<'a>) -> Self {
+        let status = match (old.mode, new.mode) {
+            ("000000", _) => "Added",
+            (_, "000000") => "Deleted",
+            _ => "Modified",
+        };
+        Self {
+            old,
+            new,
+            path,
+            status,
+        }
+    }
+
     /// Whether the change involves a file type other than a regular file.
-    fn typed(&self) -> bool {
+    pub(super) fn typed(&self) -> bool {
         !matches!(
             (self.old.mode, self.new.mode),
             ("000000" | "100644", "100644") | ("100644", "000000")
         )
     }
 
-    fn describe(&self, page: &mut Page<'_, impl Reservations>, status: &str) -> Render {
+    pub(super) fn describe(&self, page: &mut Page<'_, impl Reservations>, status: &str) -> Render {
         page.text(status)?;
         let kind = |mode| match mode {
             "100644" => "regular file",
@@ -203,7 +218,7 @@ impl<'a> Change<'a> {
 
     /// Both sides' submodule IDs, when either side is one: they are the
     /// change. Says whether it wrote them.
-    fn submodule(&self, page: &mut Page<'_, impl Reservations>) -> Result<bool, Error> {
+    pub(super) fn submodule(&self, page: &mut Page<'_, impl Reservations>) -> Result<bool, Error> {
         if self.old.mode != "160000" && self.new.mode != "160000" {
             return Ok(false);
         }
@@ -548,10 +563,16 @@ const SERIES_LINKS: usize = 200;
 const SUBJECT_BYTES: usize = 96;
 const SUBJECT_ESCAPED: usize = 256;
 
+/// A commit's subject, or words for one that is blank or no text.
+pub(super) fn subject(line: Option<&str>) -> &str {
+    line.filter(|s| !s.trim().is_empty())
+        .unwrap_or("(no text subject)")
+}
+
 /// Escape a subject excerpt, ending it with an ellipsis where either
 /// bound cuts it. Markers for CR and directional controls take 15
 /// bytes each, so the escaped bound is what keeps a row small.
-fn excerpt(page: &mut Page<'_, impl Reservations>, subject: &str) -> Render {
+pub(super) fn excerpt(page: &mut Page<'_, impl Reservations>, subject: &str) -> Render {
     let start = page.body.len();
     let n = subject.floor_char_boundary(SUBJECT_BYTES);
     let mut buf = [0; 4];
@@ -828,7 +849,7 @@ fn summary(
             plural(modules)
         ))?;
     }
-    page.text("<ol>")?;
+    page.text("<ol id=\"commits\">")?;
     for (i, revision) in series.iter().take(SERIES_LINKS).enumerate() {
         page.markup(format_args!(
             r#"<li><a href="?pr={key}&amp;commit={}"><bdi>"#,
@@ -836,10 +857,8 @@ fn summary(
         ))?;
         let subject = message(&revision.body)
             .ok()
-            .and_then(|m| m.split('\n').next())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("(no text subject)");
-        excerpt(page, subject)?;
+            .and_then(|m| m.split('\n').next());
+        excerpt(page, self::subject(subject))?;
         page.text("</bdi></a></li>")?;
     }
     page.text("</ol>")?;
@@ -1045,8 +1064,8 @@ pub(super) fn pr<A: Reservations, W: Write>(
     ticket: &Ticket,
     selected: Selected,
     key: Id,
-    tail: &[u8],
     stream: &mut Stream<W>,
+    tail: impl FnOnce(&mut Page<'_, A>, &mut Reader<'_, A>) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let pair = ticket.pair(selected)?;
     let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
@@ -1084,7 +1103,7 @@ pub(super) fn pr<A: Reservations, W: Write>(
         ending.markup(format_args!(
             "<details><summary>Source base and result tree</summary><dl><dt>Source base</dt><dd><code>{base}</code></dd><dt>Result tree</dt><dd><code>{tree}</code></dd></dl></details>"
         ))?;
-        ending.add(tail)?;
+        tail(&mut ending, counter.source.onto)?;
         full(
             page,
             &listing,
@@ -1319,6 +1338,10 @@ mod tests {
     fn subject_excerpts_bound_raw_and_escaped_bytes() {
         let show = |s: &str| rendered(|page| Ok(excerpt(page, s)?));
         assert_eq!(show(&"a".repeat(96)), "a".repeat(96));
+        for blank in [None, Some(""), Some(" \t")] {
+            assert_eq!(show(subject(blank)), "(no text subject)");
+        }
+        assert_eq!(show(subject(Some("a"))), "a");
         let wide = format!("{}界end", "a".repeat(95));
         assert_eq!(show(&wide), format!("{}…", "a".repeat(95)));
         let marked = show(&format!("x{}", "\r".repeat(95)));
@@ -1347,7 +1370,7 @@ mod tests {
             let combined = Listing::read(page.admission, Format::Sha1, &mut raw)?;
             summary(page, &combined, &series, Id::Sha256([0; 32]))
         });
-        let (_, list) = html.split_once("<ol>").unwrap();
+        let (_, list) = html.split_once("<ol id=\"commits\">").unwrap();
         let (list, rest) = list.split_once("</ol>").unwrap();
         assert_eq!(list.matches("<li>").count(), 200);
         assert_eq!(list.matches("…</bdi>").count(), 200);

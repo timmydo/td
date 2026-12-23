@@ -215,34 +215,36 @@ fn displaced_approval_is_unlinked() {
     }
 }
 
+/// A page's text without attributes (links and the exact POST binding
+/// among them) and closed panels.
+pub(super) fn visible(html: &str) -> String {
+    let mut body = html.split_once("<main>").unwrap().1;
+    let mut shown = String::new();
+    let mut depth = 0_u32;
+    let mut summary = false;
+    while let Some((text, tail)) = body.split_once('<') {
+        if depth == 0 || (depth == 1 && summary) {
+            shown.push_str(text);
+        }
+        let (tag, rest) = tail.split_once('>').unwrap();
+        if tag == "details" || tag.starts_with("details ") {
+            depth += 1;
+        } else if tag == "/details" {
+            depth -= 1;
+        } else if tag == "summary" {
+            summary = true;
+        } else if tag == "/summary" {
+            summary = false;
+        }
+        body = rest;
+    }
+    assert_eq!(depth, 0);
+    shown
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn identifiers_stay_out_of_the_review_path() {
-    // Ignore attributes (including links and the exact POST binding) and closed panels.
-    fn visible(html: &str) -> String {
-        let mut body = html.split_once("<main>").unwrap().1;
-        let mut shown = String::new();
-        let mut depth = 0_u32;
-        let mut summary = false;
-        while let Some((text, tail)) = body.split_once('<') {
-            if depth == 0 || (depth == 1 && summary) {
-                shown.push_str(text);
-            }
-            let (tag, rest) = tail.split_once('>').unwrap();
-            if tag == "details" || tag.starts_with("details ") {
-                depth += 1;
-            } else if tag == "/details" {
-                depth -= 1;
-            } else if tag == "summary" {
-                summary = true;
-            } else if tag == "/summary" {
-                summary = false;
-            }
-            body = rest;
-        }
-        assert_eq!(depth, 0);
-        shown
-    }
     let (f, base) = start("sha1", "split");
     fs::write(f.scratch.join("guide"), "draft\n").unwrap();
     f.git(&["add", "guide"]);
@@ -450,7 +452,7 @@ fn reviewed_commits_and_paths_are_the_replay() {
             page.find(mark).unwrap()
         };
         let order = [
-            "<ol>",
+            "<ol id=\"commits\">",
             "<h2 id=\"files\">",
             "<ul class=\"files\"><li><a href=\"#f1\"><bdi>x&lt;&amp;.txt</bdi></a>",
             "<h2 id=\"changes\">",
@@ -771,7 +773,7 @@ fn retargeted_review_uses_proposed_ids() {
     assert!(file.contains("+local") && file.contains("No final LF"));
 }
 
-fn form(html: &str, name: &str) -> String {
+pub(super) fn form(html: &str, name: &str) -> String {
     let (_, value) = html
         .split_once(&format!("name=\"{name}\" value=\""))
         .unwrap();
@@ -800,7 +802,7 @@ pub(super) fn send(c: &mut Command, body: &str) -> std::process::Output {
     }
     child.wait_with_output().unwrap()
 }
-fn post(f: &Fixture, body: &str, status: u16) -> String {
+pub(super) fn post(f: &Fixture, body: &str, status: u16) -> String {
     response(send(&mut submit(f, body), body), status)
 }
 
@@ -822,7 +824,7 @@ pub(super) fn see_other(output: std::process::Output) -> String {
 }
 
 /// Post a form that succeeds and return where it leads.
-fn done(f: &Fixture, body: &str) -> String {
+pub(super) fn done(f: &Fixture, body: &str) -> String {
     see_other(send(&mut submit(f, body), body))
 }
 

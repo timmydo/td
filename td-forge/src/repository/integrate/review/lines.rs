@@ -440,6 +440,21 @@ pub(super) fn hunks(
     budget: &mut stat::PageBudget,
     file: usize,
 ) -> Render {
+    use super::diff::{REPLACED, SPENT};
+    hunks_saying(page, old, new, budget, file, REPLACED, SPENT)
+}
+
+/// `hunks`, with what to say of a change too large to compare and of one
+/// past the page's budget.
+pub(super) fn hunks_saying(
+    page: &mut Page<'_, impl Reservations>,
+    old: &[u8],
+    new: &[u8],
+    budget: &mut stat::PageBudget,
+    file: usize,
+    replaced: &str,
+    spent: &str,
+) -> Render {
     let (old, new) = match preview(old, new) {
         Ok(pair) => pair,
         Err(msg) => return page.text(msg),
@@ -449,10 +464,10 @@ pub(super) fn hunks(
     split(page.admission, new, &mut b)?;
     let span = Span::new(&a, &b)?;
     if !span.exact() {
-        return page.text(super::diff::REPLACED);
+        return page.text(replaced);
     }
     if !budget.compare(span.cells, span.work) {
-        return page.text(super::diff::SPENT);
+        return page.text(spent);
     }
     let mut script = Script {
         admission: page.admission,

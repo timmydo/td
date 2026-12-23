@@ -54,7 +54,7 @@ pub(in crate::repository::integrate) enum Verdict {
 }
 
 impl Verdict {
-    const ALL: &[(Self, &str)] = &[
+    pub(in crate::repository::integrate) const ALL: &[(Self, &str)] = &[
         (Self::Minor, "minor"),
         (Self::Lines, "lines"),
         (Self::Files, "files"),
@@ -160,6 +160,8 @@ fn find<'a>(list: &[Change<'a>], path: &[u8]) -> Option<Change<'a>> {
 /// One commit of a replayed change.
 #[derive(Clone, Copy)]
 pub(in crate::repository::integrate) struct Step<'a> {
+    /// Its place in the candidate, from 1.
+    pub(in crate::repository::integrate) at: usize,
     /// What it changes against the commit below it.
     raw: &'a [u8],
     /// Its author's name and address.
@@ -167,6 +169,32 @@ pub(in crate::repository::integrate) struct Step<'a> {
     /// Its message, after the blank line and any header a replay would
     /// refuse.
     text: &'a [u8],
+}
+
+impl<'a> Step<'a> {
+    pub(in crate::repository::integrate) fn changes(
+        &self,
+        admission: &impl Reservations,
+    ) -> Result<Vec<Change<'a>>, Failure> {
+        records(admission, self.raw)
+    }
+
+    /// Its author's name and address, if they are text.
+    pub(in crate::repository::integrate) fn author(&self) -> Option<&'a str> {
+        std::str::from_utf8(self.author).ok()
+    }
+
+    /// The first line of its message, if it is text.
+    pub(in crate::repository::integrate) fn subject(&self) -> Option<&'a str> {
+        let mut rest = self.text;
+        // A header a replay would refuse comes before the blank line.
+        while !rest.starts_with(b"\n") {
+            let end = rest.iter().position(|&b| b == b'\n')?;
+            rest = rest.get(end + 1..)?;
+        }
+        let line = rest.get(1..)?.split(|&b| b == b'\n').next()?;
+        std::str::from_utf8(line).ok()
+    }
 }
 
 /// What a message is compared with when there is none to compare.
@@ -213,7 +241,13 @@ pub(super) fn series<'a>(
         field(&mut rest)?;
         let raw = run(&mut rest)?;
         let (author, text) = described(bodies.next().ok_or_else(invalid)?)?;
-        let step = Step { raw, author, text };
+        let at = steps.len() + 1;
+        let step = Step {
+            at,
+            raw,
+            author,
+            text,
+        };
         td_alloc::push_in(admission, &mut steps, step).map_err(Error::from)?;
     }
     if bodies.next().is_some() {
@@ -223,10 +257,24 @@ pub(super) fn series<'a>(
 }
 
 /// A candidate's commit that is not an approved one as it was.
-pub(super) struct Fresh<'a> {
-    step: Step<'a>,
+pub(in crate::repository::integrate) struct Fresh<'a> {
+    pub(in crate::repository::integrate) step: Step<'a>,
     /// The approved commit whose changes it makes under other words.
     was: Option<Step<'a>>,
+}
+
+impl Fresh<'_> {
+    /// What differs from the approved commit that makes its changes.
+    pub(in crate::repository::integrate) fn reworded(&self) -> Option<&'static str> {
+        let was = self.was?;
+        Some(
+            match (was.author == self.step.author, was.text == self.step.text) {
+                (true, _) => "message",
+                (_, true) => "author",
+                _ => "author and message",
+            },
+        )
+    }
 }
 
 /// The candidate's commits that are not among those approved. A commit is
@@ -323,7 +371,7 @@ impl<'a> Approved<'a> {
 
 /// Where contents are read, by the ID a raw record names. `None` when no
 /// closure at hand holds it.
-pub(super) trait Contents {
+pub(in crate::repository::integrate) trait Contents {
     fn read(&mut self, id: &str) -> Result<Option<Vec<u8>>, Failure>;
 }
 
@@ -459,10 +507,10 @@ fn covered(approved: &[Change<'_>], path: &[u8]) -> Option<Cover> {
 
 /// One path whose content is not what replaying the approval would give.
 #[derive(Clone, Copy)]
-pub(super) struct Delta<'a> {
-    pub(super) path: &'a [u8],
-    pub(super) expected: Side<'a>,
-    pub(super) actual: Side<'a>,
+pub(in crate::repository::integrate) struct Delta<'a> {
+    pub(in crate::repository::integrate) path: &'a [u8],
+    pub(in crate::repository::integrate) expected: Side<'a>,
+    pub(in crate::repository::integrate) actual: Side<'a>,
 }
 
 /// Compare, path by path, the candidate with a clean replay of the
@@ -659,7 +707,7 @@ pub(super) fn weigh(
         if commit.was.is_some() {
             continue;
         }
-        for change in records(admission, commit.step.raw)? {
+        for change in commit.step.changes(admission)? {
             files += 1;
             if files > MAX_FILES {
                 return ask(Verdict::Files, commits, b"");
@@ -1017,6 +1065,7 @@ mod tests {
             let body = commit(AUTHOR, message);
             let (author, text) = described(&body).ok().unwrap();
             let step = Step {
+                at: 1,
                 raw: &two,
                 author,
                 text,

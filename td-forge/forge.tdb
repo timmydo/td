@@ -1594,6 +1594,25 @@ query weighing(consent bytes(32), ticket bytes(32)) for forge {
     select verdict, lines, path, basis from weighings where consent = $consent and ticket = $ticket
 }
 
+-- Every standing approval's verdict on its branch's current candidate.
+query standing_weights() for forge {
+    select s.id, w.ticket, w.verdict, w.lines, w.path, w.basis from consents as s using by_age
+        join branches as b on b.name = s.topic
+        join candidates as c on c.revision = b.submission and c.sequence = b.prepared
+        join weighings as w on w.consent = s.id and w.ticket = c.ticket
+    where s.active = true order by key limit 1025
+}
+
+query standing_for(topic text(211)) for forge {
+    select id, ticket, topic, epoch, actor, at_ms, change, size from consents using standing
+    where topic = $topic and active = true
+}
+
+query consents_on(ticket bytes(32)) for forge {
+    select actor, at_ms, ended, ended_by, ended_ms, epoch, id from consents using by_ticket
+    where ticket = $ticket order by key desc limit 8
+}
+
 query landing_pause() for forge {
     select version, paused, actor, at_ms from landing_pause where singleton = 1
 }

@@ -1450,8 +1450,9 @@ ssh operator pause-landing
 ssh operator resume-landing
 ```
 
-A pause keeps every standing approval and ends the checks that only an
-automatic landing waits for. `landing-policy` shows whether
+The [review site](#make-a-decision) does all of this too. A pause keeps
+every standing approval and ends the checks that only an automatic
+landing waits for. `landing-policy` shows whether
 main has a valid policy; without one nothing lands automatically.
 `review-audit` says whose standing approval landed a candidate.
 
@@ -1788,7 +1789,21 @@ a disposable repository first.
    If the PR already has an approval, choose **Land on main**.
    The browser then opens the PR's decision history, which says it
    landed and names the commit. Publication to mirrors is separate.
-4. To stop a review, open **Other decisions**. Deferring, requesting
+4. To approve before the checks finish, choose **Land when ready**. The
+   PR lands by itself once they pass, with any [minor
+   fixes](#land-when-ready) pushed meanwhile. The PR page and the queue
+   say what it waits for, such as **Lands when checks pass** or
+   **Waiting for checks on the current main**. After a larger push they
+   say **Needs you** and why; **What changed since you approved** shows
+   only that difference and the commits you have not approved, whose
+   messages count as well. If the full check failed on the current main,
+   the PR is under **Failed checks** and warns you beside **Approve and
+   land on main**. Choose **Land when ready** again to accept it, or any
+   other decision. **Cancel automatic landing** takes the approval back,
+   and **Pause automatic landing** on the queue stops all of them until
+   you resume. The decision history says **Landed automatically** and
+   under whose approval.
+5. To stop a review, open **Other decisions**. Deferring, requesting
    changes and rejecting apply to the entire submission and withdraw
    approval. They leave refs unchanged. To send saved comments, use
    [the task feedback action](#return-line-comments-to-a-workspace).

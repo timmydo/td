@@ -4,7 +4,7 @@ use super::*;
 use td_git::object::Mode;
 use td_git::pack;
 
-pub(super) const NAME: &str = "auto-land.policy";
+pub(in crate::repository::integrate) const NAME: &str = "auto-land.policy";
 const HEADER: &str = "auto-land 1";
 const MAX_BYTES: usize = 64 << 10;
 const MAX_LIMIT: u64 = 10_000;
@@ -177,6 +177,26 @@ pub(super) fn read<A: Reservations>(reader: &mut Reader<'_, A>) -> Result<Found,
     Ok(match id {
         Some(id) => Found::File(reader.read_blob(id)?),
         None => Found::Missing,
+    })
+}
+
+/// Whether a main lets anything land by itself.
+pub(in crate::repository::integrate) enum State {
+    Valid,
+    Missing,
+    /// The line that is wrong, 0 for the file as a whole.
+    Malformed(usize),
+}
+
+pub(in crate::repository::integrate) fn state<A: Reservations>(
+    main: &mut Reader<'_, A>,
+) -> Result<State, Failure> {
+    Ok(match read(main)? {
+        Found::Missing => State::Missing,
+        Found::File(data) => match Policy::parse(&data) {
+            Ok(_) => State::Valid,
+            Err(line) => State::Malformed(line),
+        },
     })
 }
 

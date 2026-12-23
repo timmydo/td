@@ -2327,12 +2327,12 @@ several branches ready at once one lands and the others check again, and
 an automatic landing waits for as long as main keeps moving faster than
 a full check runs. The owner can still land by hand on the reusable pass.
 
-`pause-landing REPO` stops all automatic landing and `resume-landing
-REPO` allows it again, each recorded with actor and time. Weighing and
-standing approvals continue while paused. `land-ready REPO` runs one
-pass by hand, for a repository without `prepare-live`. It prints
-`VERDICT BRANCH LINES` for each candidate it weighs, `landed BRANCH
-TICKET` and `moved BRANCH`.
+`pause-landing REPO` stops all automatic landing, also when it is
+stopped already, and `resume-landing REPO` allows it again, each
+recorded with actor and time. Weighing and standing approvals continue
+while paused. `land-ready REPO` runs one pass by hand, for a repository
+without `prepare-live`. It prints `VERDICT BRANCH LINES` for each
+candidate it weighs, `landed BRANCH TICKET` and `moved BRANCH`.
 
 `standing-approvals REPO` prints `running` or `paused`, the last actor
 and time (`-` and 0 before any), then one line per standing approval:
@@ -2969,6 +2969,11 @@ previously decided submissions in that order. Jump links count each
 group. Show the applicable check stages and mark retries for eligible
 PRs, including prefixes. Displaced or decided PRs link to
 history only.
+A PR under a standing approval has a second line, such as "Lands when
+checks pass", and groups of its own: "Landing when ready", or "Changed
+since you approved" when it needs the owner. One whose full check failed
+on the current main is under "Failed checks", and its badge says so and
+leads to that check's log.
 The web surface calls a prepared submission a PR: its URLs name the
 ticket `pr=TICKET` and its pages say "PR", while the CLI, database
 and wire keep "ticket". No `ticket=` query is accepted.
@@ -3055,17 +3060,18 @@ or transfer encoding.
 
 A POST that changes state answers `303 See Other` with a relative
 `Location` naming the page that shows what it changed, and no page of
-its own, so a reload reads that page again and never repeats the form.
-A landing, check override or disposition leads to the PR's history,
-sending drafts to the history's task handoff (`#handoff`), a saved
-draft to its file page, an advisory request or cancellation to its
-`brief` page and a builder edit to Builders. Each shows the result
-from stored state; no query flag or cookie carries it. A POST refused
-with a 4xx, or a 503 while indexing, answers its error page and has
-changed nothing. A 500 leaves the outcome unknown, since the reply to a
-commit can be lost: read the history, or `builder-log` for a builder
-edit, before retrying. A form, resubmitted, is checked afresh against
-the same binding, which a completed action has made stale.
+its own, so a reload reads that page again and never repeats the form. A
+landing, check override or disposition leads to the PR's history,
+sending drafts to the history's task handoff (`#handoff`), a saved draft
+to its file page, an advisory request or cancellation to its `brief`
+page, a builder edit to Builders, a standing approval to the PR and its
+cancellation, a pause or a resumption to the queue. Each shows the
+result from stored state; no query flag or cookie carries it. A POST
+refused with a 4xx, or a 503 while indexing, answers its error page and
+has changed nothing. A 500 leaves the outcome unknown, since the reply
+to a commit can be lost: read the history, or `builder-log` for a
+builder edit, before retrying. A form, resubmitted, is checked afresh
+against the same binding, which a completed action has made stale.
 
 A builder edit accepts exactly
 `builder=NAME.VERSION.DIGEST&priority=P&capacity=C` in that order.
@@ -3105,6 +3111,55 @@ generation guard, the override, the approval, the landing and both
 audit entries in one transaction. An overridden PR offers "Approve
 and land on main" without check results. The review and its history
 show "Checks overridden: REASON (by ACTOR, TIME)".
+
+The same reviews offer "Land when ready", which records a
+[standing approval](#standing-approval) under the generation guard. The
+form binds the PR and its result, not its checks, since it waits for
+them: a check that starts or fails meanwhile refuses nothing, while a
+push, a main move, an approval or an override does. Where main has no
+valid landing policy the page says that automatic landing is off and why
+instead, and beside the button it says when automatic landing is paused.
+A passing PR offers "Approve and land on main" instead, which needs no
+waiting.
+
+The PR page then says what the approval waits for: "Lands when checks
+pass", "Waiting for checks on the current main", a failed check and that
+a new push or a retry lands it, "Automatic landing is paused" or, when a
+later push was not minor, "Needs you:" with the reason, such as "about
+312 lines changed since you approved", and the file that decided it. The
+words follow the basis of the verdict: where commits decided it the
+reason speaks of a commit the owner has not approved, and says when the
+files are as they approved. A count reads "about", since long lines
+raise it. An approved or overridden PR says "Yours to land; later pushes
+still land when ready". It names who approved and when, counts the lines
+a minor push changed, offers "Cancel automatic landing" and, when the PR
+needs the owner, "Land when ready" again for what is there now. A branch
+without a current PR, and one that is the owner's to land, is also
+canceled from its queue row.
+
+Where the required checks passed on another main, the Checks section also
+shows the full check on the current one, under the name of the one that
+passed, with its state and log, once it ran or while an automatic landing
+waits for it. If it failed, a warning beside the button that lands the PR
+on the earlier pass says so by the same name.
+
+The queue pauses and resumes automatic landing. A pause always succeeds,
+from however old a page. Resuming binds the pause it was shown. A stale
+resumption or cancellation answers 409 and says what stands now, also
+that the PR has just landed; what it could not look up it does not claim.
+
+GET with `since=TICKET` shows what a current PR changed since the owner
+approved. It names each commit that is not an approved one replayed by
+its subject and author, with the files it changes or that it changes
+none, or that only its message or author is another, then every file
+that differs from a clean replay of the approved change onto the PR's
+main, as added, deleted or modified, then each in hunks, from the
+approval's own record where the branch no longer holds the file. The
+lists stay when the page has no room for all hunks. It is what the
+weighing compares, so main's own changes are left out, and it says that
+the order of commits, their dates and committers are not compared. It
+says so when main changed the same file, or was rewritten, and there is
+nothing to compare with; the PR page then links no comparison.
 
 Defer, request changes or reject from a current review, including
 one with an existing approval. Check the decision number, preparation,
@@ -3150,7 +3205,10 @@ state ("Passed", "Running", "Not started" behind the submission
 check, "Not run" when overridden).
 
 GET with `history=TICKET` shows the original selection, recorded
-approval evidence, whether it landed and browser decisions. A landed
+approval evidence, whether it landed and browser decisions. An
+automatic landing reads "Landed automatically under ACTOR's approval of
+TIME", and each of the latest eight standing approvals given on the PR
+says who gave it, when and what ended it. A landed
 PR says "Landed on main", or "Landed on main without checks" when its
 approval was the override's, as the short ID of the commit that
 landed, with the full ID in details. A PR a browser disposition closed
