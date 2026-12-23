@@ -505,8 +505,11 @@ impl<'h, H: Handler> Window<'h, H> {
     /// choice there. No file is the default theme; a file that cannot be
     /// read or names no theme is the default too, with a notice, and the
     /// chord's next choice replaces it.
-    pub fn with_theme_file(mut self, path: PathBuf) -> Self {
-        let (theme, notice) = Kept::load(path);
+    pub fn with_theme_file(self, path: PathBuf) -> Self {
+        self.with_kept_theme(Kept::load(path))
+    }
+
+    fn with_kept_theme(mut self, (theme, notice): (Kept, Option<String>)) -> Self {
         if let Some(notice) = notice {
             self.session.handler.notice(&notice);
         }
@@ -630,7 +633,20 @@ pub fn run_with_renderer<'a, H: Handler>(
     prose: Option<Faces>,
     renderer: Option<&'a mut dyn TextRenderer>,
 ) -> Result<()> {
-    let theme_path = crate::theme_file::host_path(handler.app_id());
+    let kept = Kept::host(handler.app_id());
+    run_with_kept_theme(handler, stream, temporary, typeface, prose, renderer, kept)
+}
+
+/// Like run_with_renderer when the handler needed its palette at startup.
+pub fn run_with_kept_theme<'a, H: Handler>(
+    handler: &'a mut H,
+    stream: UnixStream,
+    temporary: PathBuf,
+    typeface: Option<Typeface>,
+    prose: Option<Faces>,
+    renderer: Option<&'a mut dyn TextRenderer>,
+    kept: (Kept, Option<String>),
+) -> Result<()> {
     let mut window = Window::new(handler, stream, temporary)?;
     if let Some(driver) = renderer {
         window = window.with_renderer(driver);
@@ -641,9 +657,7 @@ pub fn run_with_renderer<'a, H: Handler>(
     if let Some(prose) = prose {
         window = window.with_prose(prose);
     }
-    if let Some(path) = theme_path {
-        window = window.with_theme_file(path);
-    }
+    window = window.with_kept_theme(kept);
     crate::client::run(&mut window)
 }
 #[cfg(test)]

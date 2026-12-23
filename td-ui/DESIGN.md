@@ -563,7 +563,7 @@ to `PathBuf`, handles file I/O and owns the display connection.
   The key list shares the row iterator. The toolkit adapter wraps
   td-pass's prompt, td-setup's welcome page and each line of
   td-pinentry's dialog text.
-- `theme`: `Theme` (`name`, `colors` in `KEYS` order; `map`, a colour
+- `theme`: `Theme` (`name`, `colors` in `KEYS` order, `prefers_dark`, `map`, a colour
   as the theme draws it; `primitive`, a draw's colours mapped; `next`),
   `ROLES` and `KEYS`, the shared palette's colour for each role; the six
   themes `SAND`, `HARBOR`, `MOSS`, `ROSE`, `DUSK` and `EMBER`, and
@@ -3511,7 +3511,12 @@ would escape the map, and the map's tests would not see it.
 
 The themes are `SAND`, the palette as it is and the default; the light
 `HARBOR` (blue-grey), `MOSS` (green) and `ROSE` (blush); and the dark
-`DUSK` (blue-slate) and `EMBER` (warm brown). A dark theme's selection
+`DUSK` (blue-slate) and `EMBER` (warm brown). `Theme::prefers_dark` identifies
+those two dark themes. The window calls `Handler::theme_changed` after
+advancing the palette, even when saving fails, before polling the
+handler. A client needing its palette before launch can pass the
+choice returned by `Kept::host` into `run_with_kept_theme`.
+A dark theme's selection
 and status inks are light, since selected text and a banded status row
 are drawn in paper over them. Each theme is held, by test, to WCAG
 contrast floors at or under the default's own for the pairs the widgets

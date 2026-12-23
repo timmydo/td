@@ -30,7 +30,7 @@ A page made, laid out and painted, and the places over it:
   painter draws with the same measure. Supplying UI metrics transfers
   their font data and cache together to the page. The pipeline takes
   that measure through parsing, refusal fallbacks, text fitting and
-  relayout for a new viewport, scale, zoom, face or styles;
+  relayout for a new viewport, scale, zoom, face, colour scheme or styles;
 - `faces`: a page's own fonts, matched to a computed style and a
   scalar, measured and painted in, and those its text wants
   (td-web/DESIGN.md, "Web fonts");
@@ -237,7 +237,7 @@ caller brings:
   td's callers share, each at its own limits. `Inline::from_painted` moves
   a painted SVG's charged pixels and blank state into the page and selects
   placement by its natural dimensions or its ratio alone;
-- a `page::Want` (viewport, window scale, zoom, body face, styles, pictures) and
+- a `page::Want` (viewport, window scale, zoom, body face, styles, colour scheme, pictures) and
   `fonts::Measure` over the caller's prose metrics, given the page's
   own fonts, if any, with `set_fonts`.
 

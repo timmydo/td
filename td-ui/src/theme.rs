@@ -39,8 +39,7 @@ mod tests {
     use td_draw::palette::{CHROME, DISABLED, INK, PAPER, SELECTED_ROW};
     use td_draw::{GlyphStyle, Primitive};
 
-    /// WCAG 2 contrast between two colours, times 100.
-    fn contrast(a: u32, b: u32) -> u32 {
+    fn luminance(color: u32) -> f64 {
         fn linear(channel: u32) -> f64 {
             let c = f64::from(channel & 255) / 255.0;
             if c <= 0.04045 {
@@ -49,9 +48,24 @@ mod tests {
                 ((c + 0.055) / 1.055).powf(2.4)
             }
         }
-        let luminance = |color: u32| {
-            0.2126 * linear(color >> 16) + 0.7152 * linear(color >> 8) + 0.0722 * linear(color)
-        };
+
+        0.2126 * linear(color >> 16) + 0.7152 * linear(color >> 8) + 0.0722 * linear(color)
+    }
+
+    #[test]
+    fn each_preference_matches_the_paper_and_ink() {
+        for theme in THEMES {
+            assert_eq!(
+                theme.prefers_dark(),
+                luminance(theme.map(PAPER)) < luminance(theme.map(INK)),
+                "{}",
+                theme.name
+            );
+        }
+    }
+
+    /// WCAG 2 contrast between two colours, times 100.
+    fn contrast(a: u32, b: u32) -> u32 {
         let (a, b) = (luminance(a), luminance(b));
         ((a.max(b) + 0.05) / (a.min(b) + 0.05) * 100.0) as u32
     }

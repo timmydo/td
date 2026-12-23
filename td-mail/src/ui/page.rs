@@ -455,6 +455,7 @@ fn want(rect: Rect, scale: i64) -> Option<Want> {
         zoom: Default::default(),
         body: TextFamily::Sans,
         styles: true,
+        dark: false,
         pictures: 0,
     })
 }

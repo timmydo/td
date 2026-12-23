@@ -119,6 +119,10 @@ pub static EMBER: Theme = Theme {
 pub static THEMES: &[&Theme] = &[&SAND, &HARBOR, &MOSS, &ROSE, &DUSK, &EMBER];
 
 impl Theme {
+    pub fn prefers_dark(&self) -> bool {
+        matches!(self.name, "dusk" | "ember")
+    }
+
     /// `color` as this theme draws it: a palette colour becomes the
     /// theme's for its role, its top byte kept; any other passes through.
     pub fn map(&self, color: u32) -> u32 {

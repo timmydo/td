@@ -1160,6 +1160,7 @@ pub struct App {
     hover_image: Option<NodeId>,
     title: String,
     desktop: desktop::Snapshot,
+    dark: bool,
     redraw: bool,
     quit: bool,
     show_keys: bool,
@@ -1601,6 +1602,7 @@ impl App {
             hover_image: None,
             title: "td-web".into(),
             desktop: desktop::Snapshot::default(),
+            dark: false,
             redraw: true,
             quit: false,
             show_keys: false,
@@ -1719,6 +1721,7 @@ impl App {
                 self.surface.scale,
                 self.body(),
                 self.zoom_level(),
+                self.dark,
             )
         }
     }
@@ -1728,6 +1731,7 @@ impl App {
         scale: Scale,
         body: TextFamily,
         zoom: td_layout::viewport::Zoom,
+        dark: bool,
     ) -> Want {
         let percent = scale.value() as i64 * i64::from(zoom.percent());
         let inset = (CELL_WIDTH as i64 * percent + 50) / 100;
@@ -1739,8 +1743,17 @@ impl App {
             zoom,
             scale: u8::try_from(scale.value()).unwrap_or(1),
             body,
+            dark,
             styles: true,
             pictures: 0,
+        }
+    }
+
+    fn follow_theme(&mut self, theme: &td_ui::theme::Theme) {
+        let dark = theme.prefers_dark();
+        if self.dark != dark {
+            self.dark = dark;
+            self.relayout();
         }
     }
 
@@ -2818,7 +2831,9 @@ impl App {
         // redirected page can measure its viewport during script startup.
         let zooms = self.zooms;
         let (rect, scale, body) = (self.page_rect(), self.surface.scale, self.body());
-        let layout_for = move |url: &Url| Self::page_size(rect, scale, body, zooms.get(Some(url)));
+        let dark = self.dark;
+        let layout_for =
+            move |url: &Url| Self::page_size(rect, scale, body, zooms.get(Some(url)), dark);
         self.workers.fetch_add(1, Ordering::SeqCst);
         let worker = Worker(Arc::clone(&self.workers));
         let spawned = subresource::fetch_thread(budget, "td-web fetch").spawn(move || {
@@ -3227,7 +3242,7 @@ impl App {
     }
 
     /// The page's pictures chosen again for the layout shown, as it was
-    /// laid for its width, height and scale (DESIGN.md §10, "Choosing
+    /// laid for its width, height, scheme and scale (DESIGN.md §10, "Choosing
     /// again").
     fn rechoose(&mut self) {
         let Some(want) = self.current.laid().map(|laid| laid.want) else {
@@ -4642,7 +4657,7 @@ impl App {
         }
         // No relayout out, the newest asked come or nothing left to redo:
         // the pictures chosen again for the layout shown, if its width,
-        // height or scale is another than they were chosen for.
+        // height, scale or colour scheme has changed.
         if self.current.relayout.is_none() && !self.current.again {
             self.rechoose();
         }
@@ -7404,6 +7419,10 @@ const BROWSER_KEYS: &[(&str, &str)] = &[
 ];
 
 impl Handler for App {
+    fn theme_changed(&mut self, theme: &'static td_ui::theme::Theme) {
+        self.follow_theme(theme);
+    }
+
     fn app_id(&self) -> &str {
         "td-web"
     }
@@ -8199,15 +8218,18 @@ fn run_window(
     );
     static PORTAL: std::sync::OnceLock<pick::Portal> = std::sync::OnceLock::new();
     app.picker = PORTAL.get_or_init(|| pick::Portal::at(bus.as_deref()));
+    let kept = td_ui::theme_file::Kept::host(app.app_id());
+    app.dark = kept.0.theme().prefers_dark();
     app.launch(start.as_deref());
     let mut renderer = BrowserRenderer::default();
-    let ran = td_ui::window::run_with_renderer(
+    let ran = td_ui::window::run_with_kept_theme(
         &mut app,
         stream,
         std::env::temp_dir(),
         typeface,
         prose,
         Some(&mut renderer),
+        kept,
     )
     .map_err(|why| why.to_string());
     app.finish_saving();
@@ -15800,6 +15822,42 @@ mod tests {
             "copy-bench {case} ms={elapsed} cpu_ms={cpu_ms} bytes={count} root={} {peak}",
             app.renderer.budget().used()
         );
+    }
+
+    #[test]
+    fn forge_theme_reselects_picture_sources() {
+        let table=Arc::new(Table::default().page("https://example.org/m","text/html",
+            "<picture><source media='(prefers-color-scheme: dark)' srcset=/dark.png><img src=/light.png></picture>")
+            .picture("https://example.org/light.png", &png(4,4,[255,0,0]))
+            .picture("https://example.org/dark.png", &png(12,4,[0,255,0])));
+        let mut app = app_over(table.clone());
+        typed(&mut app, "example.org/m");
+        pictured(&mut app);
+        assert_eq!(fits(&app)[0].1, 4);
+        app.theme_changed(&td_ui::theme::DUSK);
+        relaid(&mut app);
+        pictured(&mut app);
+        assert_eq!(fits(&app)[0].1, 12);
+    }
+
+    #[test]
+    fn forge_theme_follows_light_and_dark_changes() {
+        use td_ui::theme::{DUSK, EMBER, SAND};
+        let markup = "<style>@media (prefers-color-scheme:dark){#a{display:none}} @media (prefers-color-scheme:light){#b{display:none}}</style><p id=a>light</p><p id=b>dark</p>";
+        let mut app = app(site().page("https://example.org/d", "text/html", markup));
+        app.follow_theme(&DUSK);
+        typed(&mut app, "example.org/d");
+        for (theme, word) in [
+            (&DUSK, "dark"),
+            (&EMBER, "dark"),
+            (&SAND, "light"),
+            (&DUSK, "dark"),
+        ] {
+            app.theme_changed(theme);
+            relaid(&mut app);
+            assert_eq!(laid(&app).lines().len(), 1);
+            assert_eq!(line_text(&app, 0), word);
+        }
     }
 
     #[test]

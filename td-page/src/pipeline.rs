@@ -843,6 +843,7 @@ pub fn redo(was: Want, want: Want) -> Redo {
         || was.scale != want.scale
         || was.zoom != want.zoom
         || was.styles != want.styles
+        || was.dark != want.dark
     {
         Redo::Cascade
     } else if was.height != want.height || was.body != want.body || was.pictures != want.pictures {
@@ -1560,6 +1561,7 @@ pub(crate) mod tests {
             ..WANT
         };
         assert_eq!(redo(WANT, taller), Redo::Layout);
+        assert_eq!(redo(WANT, Want { dark: true, ..WANT }), Redo::Cascade);
         assert_eq!(
             redo(
                 WANT,

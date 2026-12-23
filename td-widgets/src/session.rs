@@ -363,6 +363,7 @@ impl<'a, H: Handler, C: Host, T: Themes> Session<'a, H, C, T> {
         if let Err(why) = self.theme.advance() {
             self.handler.notice(&why);
         }
+        self.handler.theme_changed(self.theme.current());
     }
 
     fn act(&mut self, action: Action<'_>) -> Result<()> {
@@ -655,6 +656,9 @@ mod tests {
         quit: bool,
     }
     impl Handler for App {
+        fn theme_changed(&mut self, theme: &'static crate::theme::Theme) {
+            self.calls.push(theme.name);
+        }
         fn retry_live_pool_writes(&self) -> bool {
             self.retry
         }
@@ -1055,7 +1059,7 @@ mod tests {
                 assert_eq!(window.client.armed, armed);
                 assert_eq!(window.view.help().is_open(), help);
                 assert_eq!(window.client.closed, quit);
-                assert_eq!(window.handler.calls, ["notice", "key"]);
+                assert_eq!(window.handler.calls, ["notice", "sand", "key"]);
                 Ok(())
             })?;
         }

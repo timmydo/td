@@ -110,6 +110,7 @@ impl Document {
                 zoom: Default::default(),
                 body: TextFamily::Sans,
                 styles: true,
+                dark: false,
                 pictures: 0,
             };
             self.display = Some(

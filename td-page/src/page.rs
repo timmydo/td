@@ -50,6 +50,8 @@ pub struct Want {
     pub body: TextFamily,
     /// With the page's own sheets and `style` attributes; `F9` clears it.
     pub styles: bool,
+    /// The host palette's preferred CSS colour scheme.
+    pub dark: bool,
     /// The page's inline pictures come by its last settle, which it lays
     /// at their size (td-web/DESIGN.md §10, "Subresources").
     pub pictures: u32,
@@ -63,6 +65,11 @@ impl Want {
     pub fn environment(self) -> td_css::conditions::Environment {
         td_css::conditions::Environment {
             resolution_dppx: self.density(),
+            color_scheme: if self.dark {
+                td_css::conditions::ColorScheme::Dark
+            } else {
+                td_css::conditions::ColorScheme::Light
+            },
             ..crate::sheets::environment(self.width, self.height, u32::from(self.scale))
         }
     }
@@ -2886,6 +2893,7 @@ pub(crate) mod tests {
         zoom: td_layout::viewport::Zoom::NORMAL,
         body: TextFamily::Sans,
         styles: true,
+        dark: false,
         pictures: 0,
     };
 

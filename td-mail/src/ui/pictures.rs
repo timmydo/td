@@ -2017,6 +2017,7 @@ pub(crate) mod tests {
             zoom: Default::default(),
             body: TextFamily::Sans,
             styles: true,
+            dark: false,
             pictures: 0,
         };
         let metrics = td_ui::prose::Metrics::new(None, td_ui::raster::Scale::default());

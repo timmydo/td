@@ -2027,10 +2027,7 @@ fn paint_picture(
 }
 
 /// A control's ground, a button's face, the frame about either, its text
-/// and a placeholder's: td-ui's palette keys, as the rest of td-web's own
-/// sheet is (`page.css`), so a theme maps them on a page that sets no
-/// colours, and a page's own colours, which a control does not take, as
-/// browsers' do not, never hide its text.
+/// and a placeholder use the theme keys even on a page with its own colours.
 const FIELD: u32 = PAPER;
 const BUTTON_FACE: u32 = td_draw::palette::CHROME;
 const CONTROL_FRAME: u32 = BORDER;
@@ -2096,19 +2093,15 @@ fn paint_control(
         Control::Button { .. } | Control::File => BUTTON_FACE,
         _ => FIELD,
     };
-    let ground = p.colour(face);
+    let ground = face;
     p.fill(rect, ground, clip);
-    let edge = if focused {
-        SELECTED
-    } else {
-        p.colour(CONTROL_FRAME)
-    };
+    let edge = if focused { SELECTED } else { CONTROL_FRAME };
     frame_sides(p, rect, one, edge, clip);
     // A disabled control's text and marks are greyed, as a placeholder's.
     let ink = if crate::controls::disabled(tree, r.node) {
-        p.colour(PLACEHOLDER)
+        PLACEHOLDER
     } else {
-        p.colour(CONTROL_INK)
+        CONTROL_INK
     };
     let font = measure.font(style);
     let line = measure.line(style);
@@ -2275,7 +2268,7 @@ fn paint_control(
             }
             let end = shown.scalars().count();
             if end == 0 {
-                let shade = p.colour(PLACEHOLDER);
+                let shade = PLACEHOLDER;
                 text(p, measure, &mut placeholder.chars(), left, baseline, shade);
             }
             let band = (r.y + inset.1, (r.height - 2.0 * inset.1).max(0.0), baseline);
@@ -2328,7 +2321,7 @@ fn paint_control(
             // The rule down the text's band, within the padding as the
             // text is.
             if let (Some(rule), Some(inside)) = (frame.rect(rule_x, r.y, 1.0, r.height), inside) {
-                let colour = p.colour(CONTROL_FRAME);
+                let colour = CONTROL_FRAME;
                 p.fill(rule, colour, inside);
             }
             let choice = state.and_then(|s| controls::file_choice(s, r.node));
@@ -2339,11 +2332,7 @@ fn paint_control(
             if !p.work(counted + shown.chars().take(controls::MAX_LABEL).count()) {
                 return;
             }
-            let ink = if choice.is_some() {
-                ink
-            } else {
-                p.colour(PLACEHOLDER)
-            };
+            let ink = if choice.is_some() { ink } else { PLACEHOLDER };
             let x = rule_x + 1.0 + f64::from(BUTTON_PADDING.0);
             let mut scalars = shown.chars().take(controls::MAX_LABEL);
             text(p, measure, &mut scalars, x, baseline, ink);
@@ -2442,7 +2431,7 @@ fn paint_control(
                     }
                 }
             };
-            let shade = p.colour(PLACEHOLDER);
+            let shade = PLACEHOLDER;
             let Some(e) = editing else {
                 // Unedited, its markup's rows from the top, each line
                 // bounded alone; its placeholder's if it has no text.
@@ -4462,29 +4451,39 @@ mod tests {
     }
 
     /// A control's text is td's ink on its ground whatever the page's
-    /// colours, never the page's white on its white field: on a page
-    /// that sets colours, the palette's keys as they are, no theme
-    /// mapping them.
+    /// colours. Native controls retain the theme keys even on a styled page.
     #[test]
     fn a_control_on_a_dark_page_keeps_its_own_ink() {
         let (out, _) = draws(
             "<body style='margin:0;background:#111;color:#fff'><p><input value=hello> \
              <select><option>one</select> <textarea>area</textarea> \
-             <input type=submit value=Go> <button>push</button>",
+             <input type=submit value=Go> <button>x</button><input placeholder=q>",
             Marks::default(),
         );
         let drawn = glyph_draws(&out);
-        for word in ["hello", "one", "area", "Go", "push"] {
+        for word in ["hello", "one", "area", "Go", "x"] {
             for scalar in word.chars() {
                 let ink = drawn
                     .iter()
                     .find(|&&(c, ..)| c == scalar)
                     .map(|&(.., ink)| ink);
-                assert_eq!(ink, Some(CONTROL_INK ^ 1), "{word}: {scalar}");
+                assert_eq!(
+                    ink,
+                    Some(if word == "x" {
+                        CONTROL_INK ^ 1
+                    } else {
+                        CONTROL_INK
+                    }),
+                    "{word}: {scalar}"
+                );
             }
         }
         let colours: Vec<u32> = fills(&out).iter().map(|&(_, c)| c).collect();
-        assert!(colours.contains(&(FIELD ^ 1)), "{colours:x?}");
+        assert!(colours.contains(&FIELD), "{colours:x?}");
+        assert!(colours.contains(&BUTTON_FACE));
+        assert!(drawn
+            .iter()
+            .any(|&(c, .., ink)| c == 'q' && ink == PLACEHOLDER));
     }
 
     /// A `button` is td-page's sheet's inline-block: its face, its frame
@@ -4764,7 +4763,7 @@ mod tests {
             !colours.contains(&0xf8_f8f8) && !colours.contains(&0xcc_cccc),
             "{colours:x?}"
         );
-        assert!(colours.contains(&(CONTROL_FRAME ^ 1)), "{colours:x?}");
+        assert!(colours.contains(&CONTROL_FRAME), "{colours:x?}");
     }
 
     /// A translucent box is blended over its nearest opaque ancestor's

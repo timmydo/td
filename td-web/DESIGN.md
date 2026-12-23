@@ -2271,7 +2271,7 @@ a time:
    first, and dropped once the cascade is done: the styled document
    holds none and layout takes none. The environment is screen, the
    viewport's width and height in CSS pixels, the page's scale as
-   its resolution, light, and reduced motion, since nothing in td-web
+   its resolution, the window's colour scheme, and reduced motion, since nothing in td-web
    moves.
 4. **Cascade**: a `td_layout::StyledDocument`, parents before children
    through td-dom's projection, `style` attributes inline, computed
@@ -3457,8 +3457,12 @@ any colour, td-web draws those defaults in their fixed light values,
 each moved off its key by one in its lowest byte so no theme maps it,
 and moves the page's own colours off the keys the same way: a page
 partly styled for light ground stays legible under a dark theme, as it
-does wholly styled. td-web reports `light` to media queries, since
-td-ui's theme map gives a handler no theme to report.
+does wholly styled. For `prefers-color-scheme`, td-web starts with
+its saved td-ui palette and follows each palette change. Dusk and
+Ember report dark and the other themes report light. Crossing between
+the two triggers a fresh cascade. Native controls always use palette
+keys. An HTML `button` on a page that sets colours keeps its CSS face and
+text together off the palette keys.
 
 **Without the page's styles.** `F9` shows the page with the user-agent
 sheets alone and no `style` attributes, cascading it again, for a page
@@ -3628,12 +3632,12 @@ returned, given the layout as the set's `Shown::at`), so a `w`
 candidate's CSS size follows its `sizes` with no fetch, as a
 browser's does; the set is made only for a relayout asked, not for a
 resize while one runs. Once no relayout is out, its layout laid for a
-width, height or scale other than the pictures were last chosen for,
+width, height, scheme or scale other than the pictures were last chosen for,
 each picture is chosen again for that environment: a height too, as a
 `sizes` or `media` in `vh`, `height` or `orientation` follows it. The
 relayout's own coalescing is the debounce: a step of a resize another
 overtook, though its layout came, chooses nothing, so each settled
-relayout at a new size or scale chooses once, `select` for each of at
+relayout at a new size, scheme or scale chooses once, `select` for each of at
 most `MAX_PICTURES` pictures, a picture's sources walked once. A page
 with no candidates chooses nothing and asks nothing. A `sizes` or
 `media` td-css is refused the term's memory for, the state a page
@@ -5630,10 +5634,9 @@ ASCII white space stripped and collapsed to single spaces (HTML
 control characters passed by; a text field's value as its editor holds
 it (below).
 
-A control is painted in td's palette, as the rest of td-page's own
-sheet (`page.css`) is, so a theme maps it on a page that sets no
-colours, and a page's own colours, which a control does not take, as
-browsers' do not, never hide its text: a field on `PAPER` framed in
+A replaced control always uses td's current palette, even on
+a page with its own colours. This keeps a field's text legible on its
+ground. A field on `PAPER` framed in
 `BORDER`, its text in `INK`, a placeholder in `LINE_NUMBER`; a submit,
 reset or plain button `input` on `CHROME`, its label centred (its
 `value`, else `Submit` or `Reset`; an image button its `alt`); a file
@@ -6420,9 +6423,6 @@ SHA-256 in `script-src`.
 
 **Gaps that need the owner's decision.**
 
-- The page's `prefers-color-scheme: dark` never applies: td-page styles
-  every page light. Following td-ui's theme is a choice about how page
-  colours meet td's palette.
 - Passkeys need, in order: CSP admission that enforces `base-uri` and
   `form-action` rather than disabling script for them
   (td-js-web/DESIGN.md, "Policy-aware admission"); `atob` and `btoa`;

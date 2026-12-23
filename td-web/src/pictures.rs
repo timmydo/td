@@ -1022,7 +1022,7 @@ impl Pictures {
     }
 
     /// Each picture chosen again for `env`, `tree` the page's, when a
-    /// relayout for another width, height or resolution than the last
+    /// relayout for another width, height, scheme or resolution than the last
     /// choice's has come; nothing for a page with no candidates, or
     /// stopped. What `worth` takes is wanted, to replace the picture
     /// shown once it comes; one out or come is chosen again against it.
@@ -1032,8 +1032,7 @@ impl Pictures {
         let was = &self.environment;
         if self.choices.as_slice().is_empty()
             || self.inbox.gone.load(Ordering::SeqCst)
-            || (was.width, was.height, was.resolution_dppx)
-                == (env.width, env.height, env.resolution_dppx)
+            || was == env
         {
             return;
         }

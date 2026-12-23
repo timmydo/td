@@ -352,6 +352,8 @@ impl NativeAction {
 /// window's inputs, is polled each turn, and paints the surface when it
 /// says it must.
 pub trait Handler {
+    /// The window changed palette, including an unsaved choice.
+    fn theme_changed(&mut self, _theme: &'static crate::theme::Theme) {}
     fn desktop_actions(&self) -> &'static [NativeAction] {
         &[]
     }
