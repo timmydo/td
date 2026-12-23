@@ -567,6 +567,27 @@ pub(crate) fn navigate_with_cache(
     .map(|(loaded, _)| loaded)
 }
 
+/// Repeat this GET once, without following a new destination.
+pub(crate) fn refresh(
+    screen: &Screen<'_>,
+    fetcher: &dyn Fetcher,
+    cookies: &Cookies,
+    url: Url,
+    first: Resent,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Loaded, String> {
+    follow(
+        screen,
+        fetcher,
+        cookies,
+        url,
+        first,
+        stopped,
+        Journey::Refresh,
+    )
+    .map(|(loaded, _)| loaded)
+}
+
 pub fn download(
     screen: &Screen<'_>,
     fetcher: &dyn Fetcher,
@@ -588,6 +609,7 @@ pub fn download(
 }
 
 enum Journey<'a> {
+    Refresh,
     Navigation(Option<Post<'a>>, Option<&'a cache::Access>),
     Download(Instant),
 }
@@ -601,7 +623,9 @@ fn follow(
     stopped: &dyn Fn() -> bool,
     journey: Journey<'_>,
 ) -> Result<(Loaded, Option<td_fetch_client::Download>), String> {
+    let refresh = matches!(journey, Journey::Refresh);
     let (post, download, cache) = match journey {
+        Journey::Refresh => (None, None, None),
         Journey::Navigation(post, cache) => (post, None, cache),
         Journey::Download(deadline) => (None, Some(deadline), None),
     };
@@ -715,6 +739,9 @@ fn follow(
                 ))
             }
         };
+        if refresh {
+            return Err("automatic refresh redirected".into());
+        }
         // A POST redirected by a 303, 301 or 302 goes on as a GET with
         // no body (WHATWG's fetch, "HTTP-redirect fetch"); by a 307 or
         // 308 it is sent again.
@@ -1518,6 +1545,19 @@ pub mod tests {
 
     fn url(text: &str) -> Url {
         Url::parse(text).unwrap()
+    }
+
+    #[test]
+    fn automatic_refresh_keeps_public_reach_and_refuses_redirects() {
+        let at = "https://example.org/log";
+        let table = Table::default().redirect(at, "/next");
+        let first = Resent {
+            context: Context::CrossSiteNavigation,
+            public: true,
+            tainted: false,
+        };
+        assert!(refresh(&Screen::NONE, &table, &jar(), url(at), first, &going).is_err());
+        assert_eq!(table.reach(), [(at.to_owned(), true)]);
     }
 
     #[test]

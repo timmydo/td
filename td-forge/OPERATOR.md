@@ -719,7 +719,8 @@ Choose **Live log** there or on a PR page to follow a ready check.
 For a VM this includes its boot and shutdown console. Use **Pause**
 to read earlier output and **Follow live** to return to the tail.
 Browsers that support automatic refresh update every two seconds.
-In td-web use **Refresh**. Find previous attempts in PR history.
+In td-web the active log refreshes automatically. **Stop** or Escape
+cancels it. Use **Refresh** to resume. Find previous attempts in PR history.
 
 Logs are private, untrusted diagnostics. A closed log can mean a timeout
 or a lost connection. Check the job state and report before retrying.

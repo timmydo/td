@@ -23,7 +23,7 @@ impl App {
         let surface = self.surface;
         let scale = surface.scale.value();
         let wide = surface.width >= 400 * scale;
-        let stop = self.loading.is_some();
+        let stop = self.loading.is_some() || self.current.refresh.is_some();
         let widths = if wide { [56, 80, 72] } else { [28, 28, 32] };
         let show = surface.width >= 176 * scale && surface.height >= 2 * ROW * scale;
         let mut x = 0;
@@ -104,7 +104,7 @@ impl App {
                 !self.forward.is_empty() || self.script_delta(Motion::Forward).is_some()
             }
             Hit::Reload => self.current.visible_url().is_some() || self.current.held.is_some(),
-            Hit::Stop => self.loading.is_some(),
+            Hit::Stop => self.loading.is_some() || self.current.refresh.is_some(),
             Hit::Suggestion(_) => true,
             Hit::Address { .. } | Hit::Tab(_) | Hit::Disabled => false,
         }

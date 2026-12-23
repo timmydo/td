@@ -165,7 +165,7 @@ impl core::fmt::Debug for Forms {
 }
 
 impl Forms {
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.changed.as_ref().map_or(0, |list| list.len())
             + self.picked.as_ref().map_or(0, |list| list.len())
             + self.typed.as_ref().map_or(0, |list| list.len())

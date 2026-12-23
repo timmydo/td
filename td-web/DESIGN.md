@@ -489,9 +489,15 @@ by who chose them:
 - A **subresource** is a request the document chose: a stylesheet, and
   later an inline image or a frame. It is always sent `public`, so a
   page on the internet cannot make td-web touch a device on the local
-  network. Without script td-web makes no request the person did not
-  cause by navigating. A `<meta http-equiv=refresh>` is neither
-  followed nor shown.
+  network.
+- **Automatic refresh** repeats only the displayed HTTPS GET, with its
+  cookie context and reach, bypassing the navigation cache and refusing
+  redirects. The first `meta http-equiv=refresh` directly in the HTML
+  head must give just positive whole seconds. Source, reader, internal
+  and scripted pages do not schedule it. A parked tab issues no refresh.
+  Editing, pending prompts, selection and active gestures inhibit it.
+  Stop or Escape cancels it. Each fresh reply sets its own timer without
+  adding a back entry.
 - A parser-inserted **script source** or any of its static imports
   (§10, "Page scripts") stays on the HTTPS origin of the final
   document at every hop except for a pinned anonymous classic,
@@ -1276,7 +1282,7 @@ put in a link, are in the history as in the address row. A visit is
 recorded when a page arrives, by any navigation, reload or history
 step, whose answer a site gave with a 2xx status: an error page of
 td-web's own, a failed fetch and a 4xx or 5xx answer are not recorded,
-nor is a page's source (§8, "Source").
+nor is a page's source (§8, "Source") or an automatic refresh.
 A visit again counts one more and takes the latest title and time. The
 window's thread makes the commit, its `fdatasync` included, as the page
 arrives: a few milliseconds on a local disk, once a page. The table
@@ -1613,7 +1619,8 @@ link go, places of the old tree naming nothing in the new.
 
 **Navigation controls.** Back and Forward to the left of the address
 field include the live document's History API entries. The third button
-reloads the page or stops a pending navigation. A release activates only
+reloads the page or stops a pending navigation or automatic refresh.
+A release activates only
 the same enabled action pressed. Below 400 logical pixels the controls
 use shorter labels. Below 176 the address field takes the whole row.
 At 480 logical pixels and above, a `+` opens a tab and `Menu` opens
@@ -6374,7 +6381,7 @@ SHA-256 in `script-src`.
 | Decisions (approve and land, land, defer, changes, reject) | named submit buttons in POST forms | qualified for each decision, including land after CLI approval |
 | Line comments | hidden input, `select`, `type=number` and `required` text, POST | works: filled, validated and sent |
 | Builders (`?builders`), keys (`?keys`), reports, history, mirrors | GET pages | shown |
-| Live log (`?log=`) | `<meta http-equiv=refresh content=2>` | not followed (§4, "Reach"); its Refresh link works |
+| Live log (`?log=`) | `<meta http-equiv=refresh content=2>` | timed reload while shown (§4, "Reach"), Stop or Escape to cancel |
 | Passkeys (`passkey=register`, `passkey=signin`) | script under the hash policy, WebAuthn | no |
 | Sending comments with changes requested (`share`); advisory review consent and cancel (`brief`) | named submit buttons in POST forms | qualified through delivery to the task and cancellation before dispatch |
 | Builder edit (the CGI profile's `?builders` form; the paired site shows none) | hidden input, `type=number` with `min`, `max` and `required`, POST | qualified for invalid input, a save and a stale edit |
@@ -6397,8 +6404,6 @@ SHA-256 in `script-src`.
 - The page's `prefers-color-scheme: dark` never applies: td-page styles
   every page light. Following td-ui's theme is a choice about how page
   colours meet td's palette.
-- A live log's `<meta http-equiv=refresh>`: td-web follows no refresh
-  (§4, "Reach").
 - Passkeys need, in order: CSP admission that enforces `base-uri` and
   `form-action` rather than disabling script for them
   (td-js-web/DESIGN.md, "Policy-aware admission"); `atob` and `btoa`;

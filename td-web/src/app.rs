@@ -474,6 +474,7 @@ enum Motion {
     Back,
     Forward,
     Reload,
+    Refresh,
     /// The page shown's reader view, made beside it (DESIGN.md,
     /// "Reader view").
     Reader,
@@ -576,6 +577,7 @@ enum Chooser {
 /// What a navigation's fetch thread fetches its page and its sheets with,
 /// and how its first hop stands to the site that led to it.
 struct Sheets {
+    refresh: bool,
     cache: Option<fetch::cache::Access>,
     behind: Option<behind::Job>,
     script: Option<script_sites::Permit>,
@@ -773,6 +775,7 @@ fn refill(entry: &mut EntryModel, value: &str, area: bool) {
 }
 
 struct Current {
+    refresh: Option<u64>,
     doc: Document,
     task: Option<script::PageTask>,
     fragment: Option<String>,
@@ -849,6 +852,7 @@ impl Current {
             None => fragment,
         };
         Self {
+            refresh: None,
             doc,
             task: None,
             fragment,
@@ -1256,6 +1260,15 @@ fn arrive(
             return None;
         }
         job.receive(&gone)?
+    } else if sheets.refresh {
+        fetch::refresh(
+            &screen,
+            fetcher,
+            &sheets.cookies,
+            copy_url(renderer.budget(), &url)?,
+            sheets.request,
+            &gone,
+        )
     } else {
         fetch::navigate_with_cache(
             &screen,
@@ -2632,7 +2645,7 @@ impl App {
         } = entry;
         let request = fetch::Resent {
             context,
-            public: restores && resume.is_some_and(|r| r.public),
+            public: (restores || motion == Motion::Refresh) && resume.is_some_and(|r| r.public),
             tainted: false,
         };
         let refused = |app: &mut Self, url: Url, fragment: Option<String>, top, posted| {
@@ -2657,20 +2670,22 @@ impl App {
         if posted.is_some() || behind.is_some() {
             fetch::cache::Cache::retire(&mut self.page_cache);
         }
-        let cache =
-            if !self.private && posted.is_none() && behind.is_none() && held.is_none() && !source {
-                if self.page_cache.is_none() {
-                    self.page_cache = fetch::cache::Cache::new(self.renderer.budget());
-                }
-                self.page_cache.as_ref().and_then(|cache| {
-                    fetch::cache::Access::new(
-                        cache,
-                        matches!(motion, Motion::Back | Motion::Forward),
-                    )
-                })
-            } else {
-                None
-            };
+        let cache = if motion != Motion::Refresh
+            && !self.private
+            && posted.is_none()
+            && behind.is_none()
+            && held.is_none()
+            && !source
+        {
+            if self.page_cache.is_none() {
+                self.page_cache = fetch::cache::Cache::new(self.renderer.budget());
+            }
+            self.page_cache.as_ref().and_then(|cache| {
+                fetch::cache::Access::new(cache, matches!(motion, Motion::Back | Motion::Forward))
+            })
+        } else {
+            None
+        };
         let budget = &self.window_budget;
         let prepare = || {
             let renderer = self.renderer.try_clone().ok()?;
@@ -2679,6 +2694,7 @@ impl App {
                 None => Tally::new(budget).ok()?,
             };
             let sheets = Sheets {
+                refresh: motion == Motion::Refresh,
                 cache,
                 behind,
                 script: None,
@@ -2818,6 +2834,18 @@ impl App {
     }
 
     fn settle(&mut self) {
+        // The person may have started editing while a refresh was out.
+        if self
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.motion == Motion::Refresh)
+            && self.current.held.is_none()
+            && self.refresh_busy()
+        {
+            self.end_loading();
+            self.arm_refresh();
+            return;
+        }
         if self
             .loading
             .as_ref()
@@ -2891,12 +2919,15 @@ impl App {
                     push_bounded(&mut self.back, here);
                 }
             }
-            Motion::Reload | Motion::Reader => {}
+            Motion::Reload | Motion::Refresh | Motion::Reader => {}
         }
         let posted = loading.posted;
         self.install(doc, fragment, loading.top, reader);
-        // A reader view is no visit: its page was one as it arrived.
-        if !reader {
+        if !reader && !loading.source && self.current.doc.posted.is_none() {
+            self.arm_refresh();
+        }
+        // Neither reading nor following live output is a new visit.
+        if !reader && loading.motion != Motion::Refresh {
             self.remember_visit();
         }
         // The encoding the person chose stays with the page it decoded.
@@ -3370,7 +3401,7 @@ impl App {
         match motion {
             Motion::Back => self.back.last(),
             Motion::Forward => self.forward.last(),
-            Motion::New | Motion::Reload | Motion::Reader => None,
+            Motion::New | Motion::Reload | Motion::Refresh | Motion::Reader => None,
         }
     }
 
@@ -3385,7 +3416,7 @@ impl App {
         let entry = match motion {
             Motion::Back => self.back.pop(),
             Motion::Forward => self.forward.pop(),
-            Motion::New | Motion::Reload | Motion::Reader => None,
+            Motion::New | Motion::Reload | Motion::Refresh | Motion::Reader => None,
         };
         let Some(entry) = entry else {
             return;
@@ -3438,6 +3469,94 @@ impl App {
             Some(Some(entry)) => self.load_restoring(entry, motion, false, Context::SameSite),
             Some(None) => self.message = Some(Cow::Borrowed("not gone: no memory")),
             None => {}
+        }
+    }
+
+    // Only a timer, never a URL. Discover it once in the parsed head.
+    fn refresh_delay(doc: &Document) -> Option<u64> {
+        if doc.source
+            || doc.own_list
+            || doc.script.is_some()
+            || doc.posted.is_some()
+            || doc.resume.is_none()
+            || !doc.url.as_ref()?.https
+        {
+            return None;
+        }
+        use td_html::document::Namespace;
+        let tree = &doc.page()?.tree;
+        if tree.source() != Source::Markup {
+            return None;
+        }
+        let d = tree.document();
+        let child = |parent, name: &str| {
+            d.children(parent)
+                .find(|(_, node)| {
+                    node.element()
+                        .is_some_and(|e| e.namespace == Namespace::Html && e.name == name)
+                })
+                .map(|(id, _)| id)
+        };
+        let head = child(child(d.root(), "html")?, "head")?;
+        let tag = d
+            .children(head)
+            .filter_map(|(_, node)| node.element())
+            .find(|e| {
+                e.namespace == Namespace::Html
+                    && e.name == "meta"
+                    && e.attribute("http-equiv")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
+            })?;
+        let seconds = tag.attribute("content")?.trim_ascii();
+        if !seconds.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let delay = seconds.parse::<u64>().ok()?;
+        (delay > 0).then_some(delay)?.checked_mul(1000)
+    }
+
+    fn arm_refresh(&mut self) {
+        self.current.refresh = Self::refresh_delay(&self.current.doc)
+            .and_then(|delay| self.clock.now().checked_add(delay));
+    }
+
+    fn refresh_busy(&self) -> bool {
+        self.current.held.is_some()
+            || self.reading.is_some()
+            || self.current.field.is_some()
+            || self.current.forms.count() != 0
+            || self.current.pending.is_some()
+            || self.current.picking.is_some()
+            || self.importing.is_some()
+            || self.focus != Focus::Page
+            || self.menu.is_some()
+            || self.switcher.is_some()
+            || self.gesture.held()
+            || self.pressed.is_some()
+            || self.current.view.selection.is_some()
+            || self.current.relayout.is_some()
+            || self.current.again
+    }
+
+    fn refresh_wait(&self) -> Option<u64> {
+        let due = self.current.refresh?;
+        if self.loading.is_some() || self.refresh_busy() {
+            return None;
+        }
+        Some(due.saturating_sub(self.clock.now()))
+    }
+
+    fn refresh_due(&mut self) {
+        if self.refresh_wait() != Some(0) {
+            return;
+        }
+        self.redraw = true;
+        self.current.refresh = None;
+        if let (Some(entry), Some(resume)) = (self.entry(), self.current.doc.resume) {
+            self.load_restoring(entry, Motion::Refresh, false, resume.context);
+            if self.loading.is_none() {
+                self.arm_refresh();
+            }
         }
     }
 
@@ -3672,6 +3791,10 @@ impl App {
     }
 
     fn stop(&mut self) -> bool {
+        if self.loading.is_none() && self.current.refresh.take().is_some() {
+            self.message = Some(Cow::Borrowed("automatic refresh stopped"));
+            return true;
+        }
         if self.stop_task() {
             self.message = Some(Cow::Borrowed("script stopped"));
             return true;
@@ -7314,6 +7437,7 @@ impl Handler for App {
         self.poll_behind();
         self.checkpoint(self.clock.now());
         self.schedule_timer();
+        self.refresh_due();
         let slow = self.warn_script();
         self.redraw |= self.slow != slow;
         self.slow = slow;
@@ -7353,6 +7477,9 @@ impl Handler for App {
             IDLE_WAIT_MS
         };
         self.timer_wait()
+            .into_iter()
+            .chain(self.refresh_wait())
+            .min()
             .map_or(wait, |timer| wait.min(timer.max(1)))
     }
 
@@ -11048,6 +11175,7 @@ mod tests {
         });
         let app = app_over(fetcher.clone());
         let mut sheets = Sheets {
+            refresh: false,
             cache: None,
             behind: None,
             script: None,
@@ -12824,6 +12952,106 @@ mod tests {
         let surface = app.surface;
         app.frame(surface, &mut recorded);
         recorded.0
+    }
+
+    #[test]
+    fn automatic_refresh_repeats_only_the_visible_get_until_stopped() {
+        let url = "https://example.org/?log=9";
+        let table = Arc::new(site().page(
+            url,
+            "text/html",
+            "<meta http-equiv=refresh content=2><p>Live log",
+        ));
+        let mut app = app_over(table.clone());
+        app.clock.fixed = Some(100);
+        typed(&mut app, url);
+        assert_eq!(app.current.refresh, Some(2100));
+        app.clock.fixed = Some(2099);
+        app.poll(0);
+        assert_eq!(table.urls(), [url]);
+        app.clock.fixed = Some(2100);
+        app.poll(0);
+        settle(&mut app);
+        assert_eq!(table.urls(), [url, url]);
+        assert!(app.back.is_empty());
+        assert!(app.new_tab(false));
+        app.clock.fixed = Some(5000);
+        app.poll(0);
+        assert_eq!(table.urls(), [url, url]);
+        app.close_tab();
+        key(&mut app, "Escape");
+        app.clock.fixed = Some(9000);
+        app.poll(0);
+        settle(&mut app);
+        assert_eq!(table.urls(), [url, url]);
+    }
+
+    #[test]
+    fn automatic_refresh_preserves_an_edit_during_the_fetch() {
+        use td_page::controls::State;
+        let url = "https://example.org/f";
+        let mut app = app(site().page(
+            url,
+            "text/html",
+            "<meta http-equiv=refresh content=2><input id=q>",
+        ));
+        app.clock.fixed = Some(0);
+        typed(&mut app, url);
+        app.clock.fixed = Some(2000);
+        app.poll(0);
+        assert!(app.loading.is_some());
+        let field = by_id(&app, "q");
+        app.focus_control(field);
+        key(&mut app, "z");
+        settle(&mut app);
+        assert_eq!(app.current.forms.typed(field), Some("z"));
+        assert_eq!(app.current.refresh, Some(4000));
+        assert!(app.refresh_wait().is_none());
+    }
+
+    #[test]
+    fn automatic_refresh_pauses_for_the_switcher_and_stop_survives_poll() {
+        use crate::app::navigation::Hit;
+        let url = "https://example.org/log";
+        let mut app = app(site().page(
+            url,
+            "text/html",
+            "<meta http-equiv=Refresh content=2><p>Live",
+        ));
+        app.clock.fixed = Some(0);
+        typed(&mut app, url);
+        key(&mut app, "C-S-a");
+        assert!(app.switcher.is_some());
+        app.clock.fixed = Some(2000);
+        app.poll(0);
+        assert!(app.loading.is_none());
+        key(&mut app, "Escape");
+        app.poll(0);
+        assert!(app.loading.is_some());
+        app.mouse(PointerPhase::Press, (160, 10), false);
+        app.poll(0);
+        assert_eq!(app.navigation_hit(160, 10), Some(Hit::Stop));
+        app.mouse(PointerPhase::Release, (160, 10), false);
+        assert_eq!(app.navigation_hit(160, 10), Some(Hit::Reload));
+        assert_eq!(app.status_text(), "automatic refresh stopped");
+        assert!(app.loading.is_none());
+    }
+
+    #[test]
+    fn automatic_refresh_ignores_urls_zero_body_markup_and_overflow() {
+        for content in ["0", "1;url=/a", "1.5", "-1", "18446744073709551615"] {
+            let page = format!("<meta http-equiv=refresh content='{content}'><p>Static");
+            let mut app = app(site().page("https://example.org/f", "text/html", &page));
+            typed(&mut app, "example.org/f");
+            assert_eq!(app.current.refresh, None, "{content}");
+        }
+        let mut app = app(site().page(
+            "https://example.org/f",
+            "text/html",
+            "<body><meta http-equiv=refresh content=2>",
+        ));
+        typed(&mut app, "example.org/f");
+        assert_eq!(app.current.refresh, None);
     }
 
     #[test]
