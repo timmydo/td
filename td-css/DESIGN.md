@@ -495,7 +495,7 @@ property range.
 | color, background-color | CSS Color 4's 148 named colours, transparent, currentcolor, #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba(), hsl()/hsla() (below) | black / transparent; color only |
 | font-family | comma-separated quoted strings or identifier sequences, including generic families | serif; yes |
 | font-size | lengths, percentages, xx-small through xx-large, smaller, larger | 16px; yes |
-| font-weight | normal, bold, bolder, lighter, integers 100 through 900 in steps of 100 | 400; yes |
+| font-weight | normal, bold, bolder, lighter, numbers 1 through 1000 rounded to the nearest integer as for font faces | 400; yes |
 | font-style | normal, italic, oblique | normal; yes |
 | text-decoration | none or a nonrepeating combination of underline, overline, line-through | none; no |
 | white-space | normal, pre, nowrap, pre-wrap, pre-line, break-spaces | normal; yes |

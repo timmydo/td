@@ -348,7 +348,7 @@ fn weight_range(value: &[Component]) -> Option<(u16, u16)> {
     Some((low.min(high), low.max(high)))
 }
 
-fn absolute_weight(item: &Component) -> Option<u16> {
+pub(crate) fn absolute_weight(item: &Component) -> Option<u16> {
     match item {
         Component::Token(Token::Ident(name)) => match syntax::keyword(name, &["normal", "bold"])? {
             "bold" => Some(700),

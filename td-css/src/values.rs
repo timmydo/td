@@ -1704,26 +1704,12 @@ fn length_property(property: Property, value: &Component) -> Option<Specified> {
 }
 
 fn weight(values: &[Component]) -> Option<Specified> {
-    if let Some(name) = single_ident(values) {
-        return Some(
-            match syntax::keyword(name, &["normal", "bold", "bolder", "lighter"])? {
-                "normal" => Specified::Ready(ComputedValue::Weight(400)),
-                "bold" => Specified::Ready(ComputedValue::Weight(700)),
-                "bolder" => Specified::RelativeWeight(true),
-                "lighter" => Specified::RelativeWeight(false),
-                _ => return None,
-            },
-        );
+    let [one] = values else { return None };
+    if let Some(w) = crate::fonts::absolute_weight(one) {
+        return Some(Specified::Ready(ComputedValue::Weight(w)));
     }
-    let [Component::Token(Token::Number(number))] = values else {
-        return None;
-    };
-    if !number.integer {
-        return None;
-    }
-    let value = number.representation.parse::<u16>().ok()?;
-    ((100..=900).contains(&value) && value % 100 == 0)
-        .then_some(Specified::Ready(ComputedValue::Weight(value)))
+    syntax::keyword(one.ident()?, &["bolder", "lighter"])
+        .map(|k| Specified::RelativeWeight(k == "bolder"))
 }
 
 fn decoration(values: &[Component]) -> Option<Decoration> {
@@ -1896,14 +1882,16 @@ pub(crate) fn compute_value(
             let parent = parent.map(ComputedStyle::weight).unwrap_or(400);
             let weight = if *bolder {
                 match parent {
-                    0..=300 => 400,
-                    301..=500 => 700,
+                    0..=349 => 400,
+                    350..=549 => 700,
+                    900.. => parent,
                     _ => 900,
                 }
             } else {
                 match parent {
-                    0..=500 => 100,
-                    501..=700 => 400,
+                    0..=99 => parent,
+                    100..=549 => 100,
+                    550..=749 => 400,
                     _ => 700,
                 }
             };

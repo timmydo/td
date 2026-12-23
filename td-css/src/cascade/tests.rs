@@ -534,7 +534,15 @@ fn unsupported_or_invalid_values_do_not_erase_valid_ones() {
             "{invalid}"
         );
     }
-    for invalid in ["350", "1000", "1e2", "100.0", "bolder lighter"] {
+    for invalid in [
+        "0",
+        "0.99",
+        "1000.01",
+        "-1",
+        "auto",
+        "300 700",
+        "bolder lighter",
+    ] {
         assert_eq!(
             compute("", &format!("font-weight:bold;font-weight:{invalid}"))
                 .get(Property::FontWeight),
@@ -618,11 +626,39 @@ fn lengths_resolve_absolute_units_and_clamp_finite_overflow() {
 }
 
 #[test]
+fn forge_weights_use_the_same_numeric_range_as_font_faces() {
+    for (decl, weight) in [
+        ("font-weight:550", 550),
+        ("font:650 1rem/1.55 system-ui,sans-serif", 650),
+        ("font-weight:750", 750),
+        ("font-weight:749.5", 750),
+        ("font-weight:1e2", 100),
+        ("font-weight:1000", 1000),
+    ] {
+        assert_eq!(
+            compute("", decl).get(Property::FontWeight),
+            Some(&V::Weight(weight)),
+            "{decl}"
+        );
+    }
+}
+
+#[test]
 fn relative_font_weights_and_keyword_sizes_follow_ua_tables() {
     let nodes = tree();
     let set = StyleSet::new(&[]).unwrap();
     for (weight, bolder, lighter) in [
+        (1, 400, 1),
+        (99, 400, 99),
         (100, 400, 100),
+        (101, 400, 100),
+        (349, 400, 100),
+        (350, 700, 100),
+        (549, 700, 100),
+        (550, 900, 400),
+        (749, 900, 400),
+        (750, 900, 700),
+        (1000, 1000, 700),
         (200, 400, 100),
         (300, 400, 100),
         (400, 700, 100),
@@ -630,7 +666,9 @@ fn relative_font_weights_and_keyword_sizes_follow_ua_tables() {
         (600, 900, 400),
         (700, 900, 400),
         (800, 900, 700),
+        (899, 900, 700),
         (900, 900, 700),
+        (901, 901, 700),
     ] {
         let parent = compute("", &format!("font-weight:{weight}"));
         for (keyword, expected) in [("bolder", bolder), ("lighter", lighter)] {
