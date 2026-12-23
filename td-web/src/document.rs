@@ -92,8 +92,8 @@ pub struct Document {
     /// The answer to a form's POST (DESIGN.md §11, "Forms"): not fetched
     /// again unasked, as a save or a reload would.
     pub posted: Option<crate::fetch::Resent>,
-    /// Cookie context and reach of an answered GET. Error documents
-    /// synthesized after a failed POST must never turn into GETs.
+    /// GET context and redirect restrictions. Failed local POSTs keep
+    /// the latter for retries but are never saved for session restore.
     pub resume: Option<crate::fetch::Resent>,
     pub body: Body,
     /// A reply td-web does not show, kept as it arrived for a save or for

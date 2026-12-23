@@ -275,6 +275,9 @@ impl Forge {
         Self::prepared(large, tls, true)
     }
     fn prepared(large: bool, tls: Option<&std::path::Path>, passing: bool) -> Self {
+        Self::session(large, tls, passing, false)
+    }
+    fn session(large: bool, tls: Option<&std::path::Path>, passing: bool, keys: bool) -> Self {
         let tool = input("TD_TEST_FORGE");
         let db = input("TD_TEST_DB_SERVER");
         let schema = input("TD_TEST_FORGE_SCHEMA");
@@ -412,7 +415,12 @@ impl Forge {
                 .env_clear()
                 .env("TD_FORGE_RUN", root.join("run"))
                 .args(["review-scgi", "repo", HOST, "alex"])
-                .arg(&private),
+                .arg(&private)
+                .args(if keys {
+                    &["--passkeys", "keys"][..]
+                } else {
+                    &[]
+                }),
             || socket.exists(),
         );
         Self {
@@ -506,6 +514,7 @@ fn qualify_forge_review_site() {
         qualify_decision("approve-land", Some(&root));
         return;
     }
+    qualify_passkey();
     qualify_log();
     qualify_builder();
     for decision in [
@@ -518,6 +527,92 @@ fn qualify_forge_review_site() {
     ] {
         qualify_decision(decision, None);
     }
+}
+
+// A throwaway authenticator at the browser boundary. The server supplies
+// its own script and challenge, checks the proof and consumes the POST.
+fn qualify_passkey() {
+    use td_primitives::ec::p256::SecretKey;
+    use td_primitives::sha::{Digest, Sha256};
+    let forge = Forge::session(false, None, true, true);
+    let mut app = app_over(Arc::new(Gateway::Session(
+        forge.dir.path().join("private/review.sock"),
+    )));
+    app.script = true;
+    typed(&mut app, &format!("https://{HOST}/"));
+    let secret = SecretKey::generate().unwrap();
+    let mut handle = None;
+    let id = [41; 64];
+    for action in ["register", "signin"] {
+        let submit = button(&app, "passkey", action);
+        press(&mut app, submit);
+        wait(&mut app, |a| a.current.task.is_none());
+        relaid(&mut app);
+        let start = element(&app, |e| {
+            named(e, "button") && e.attribute("type") == Some("button")
+        });
+        let hit = on_control(&app, start);
+        app.click_at(hit, 5000);
+        wait(&mut app, |a| a.current.task.is_none());
+        assert!(app.passkey.is_some(), "{}: {}", action, page_text(&app));
+        let _ = window_pixels(&mut app);
+        let prompt = app.passkey.as_ref().unwrap();
+        let site = prompt.ceremony().unwrap();
+        assert_eq!(site.host, HOST);
+        let mut auth = Sha256::digest(HOST.as_bytes()).to_vec();
+        let signature;
+        let (user, sig): (&[u8], &[u8]) = if action == "register" {
+            handle = Some(site.handle.unwrap());
+            auth.extend_from_slice(&[0x45, 0, 0, 0, 0]);
+            auth.extend_from_slice(&[0; 16]);
+            auth.extend_from_slice(&[0, 64]);
+            auth.extend_from_slice(&id);
+            let public = secret.public_key().unwrap();
+            auth.extend_from_slice(&[0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 32]);
+            auth.extend_from_slice(&public[1..33]);
+            auth.extend_from_slice(&[0x22, 0x58, 32]);
+            auth.extend_from_slice(&public[33..]);
+            (&[], &[])
+        } else {
+            assert!(site.handle.is_none());
+            auth.extend_from_slice(&[5, 0, 0, 0, 1]);
+            let mut message = auth.clone();
+            message.extend_from_slice(&site.client_hash);
+            signature = secret.sign_sha256(&message).unwrap();
+            (handle.as_ref().unwrap(), &signature)
+        };
+        let answer = prompt
+            .simulated(
+                td_fido::fido_pin::SiteReply {
+                    authenticator: &auth,
+                    raw_id: &id,
+                    user,
+                    signature: sig,
+                },
+                &app.window_budget,
+            )
+            .unwrap();
+        app.finish_key_prompt(Some(answer));
+        wait(&mut app, |a| a.current.task.is_none());
+        settle(&mut app);
+        assert!(app.current.posted.as_ref().unwrap().body.is_none());
+        if action == "register" {
+            assert!(
+                page_text(&app).contains("Approve this passkey"),
+                "{}",
+                page_text(&app)
+            );
+            let code = code_text(&app);
+            forge.run(&[
+                "register-passkey",
+                "private",
+                code.split_ascii_whitespace().last().unwrap(),
+            ]);
+        }
+    }
+    assert!(page_text(&app).contains("Signed in"), "{}", page_text(&app));
+    follow(&mut app, "/");
+    assert_eq!(app.title(), "Review · td-forge - td-web");
 }
 
 // A real local worker channel with a test-owned log and no verdict.

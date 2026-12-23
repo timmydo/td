@@ -6415,7 +6415,7 @@ SHA-256 in `script-src`.
 | Line comments | hidden input, `select`, `type=number` and `required` text, POST | works: filled, validated and sent |
 | Builders (`?builders`), keys (`?keys`), reports, history, mirrors | GET pages | shown |
 | Live log (`?log=`) | `<meta http-equiv=refresh content=2>` | timed reload while shown (§4, "Reach"), Stop or Escape to cancel |
-| Passkeys (`passkey=register`, `passkey=signin`) | script under the hash policy, WebAuthn | no |
+| Passkeys (`passkey=register`, `passkey=signin`) | script under the hash policy, WebAuthn | external USB FIDO2 key on installed td, with the browser prompt below |
 | Sending comments with changes requested (`share`); advisory review consent and cancel (`brief`) | named submit buttons in POST forms | qualified through delivery to the task and cancellation before dispatch |
 | Builder edit (the CGI profile's `?builders` form; the paired site shows none) | hidden input, `type=number` with `min`, `max` and `required`, POST | qualified for invalid input, a save and a stale edit |
 
@@ -6424,16 +6424,39 @@ SHA-256 in `script-src`.
 - td-css ignores `color-scheme`.
 - A `<bdi>` is not isolated.
 
-**Gaps that need the owner's decision.**
+### Website key prompt
 
-- Passkeys still need `form.submit()`
-  after an `await`, which td-web drops today as it takes only a
-  trusted click's submission (td-js-web/DESIGN.md, "Form validation and
-  requests"); and
-  `navigator.credentials.create` and `get` over an authenticator,
-  whose backing, prompt path and relying-party binding are a design
-  decision under AGENTS.md principle 7. SSH pairing does not need
-  them.
+The installed browser supports the forge's single discoverable ES256
+credential flow (td-js-web/DESIGN.md, td-fido/DESIGN.md). Plug in
+one external USB key with a configured PIN and scoped permissions
+before launching the browser. Restart it to change keys. To register,
+approve the proposal separately through the forge operator command.
+SSH pairing remains available.
+
+A live button click on a scripted HTTPS page with local form policy
+can propose a request. Bind it to the exact DNS host at the default
+port. Require the form's challenge and optional user handle and a
+single hidden passkey response field. The browser constructs and hashes
+the client data. A page cannot supply its own origin or sign for a
+parent domain. The .invalid namespace is reserved.
+
+The window replaces the page and chrome with an opaque prompt naming
+the operation and full host. Only after painting can Return proceed.
+Show retries before taking one printable ASCII PIN of 4 to 63 bytes.
+Page input pauses and driven input cannot operate the prompt.
+Escape, focus loss or a two-minute deadline cancels the request.
+This is a browser prompt, outside the site's process. It has no
+system secure-attention privilege. The installed browser can access
+the admitted keys directly (WORKLOADS.md, "Browser hardware security
+keys"). Its HID worker runs in the browser jail. The page process has
+no device access. Never type the PIN into the web page.
+
+Only the public result goes to the site. At the successful promise
+checkpoint, accept form.submit() for the original live form with the
+exact encoded reply as its sole field. Require a same-origin POST
+to / within 1024 bytes and drop the body after navigation. The
+qualification fixture uses the real script and server with a
+temporary test key in place of hardware.
 
 ## 11. Roadmap (not normative)
 

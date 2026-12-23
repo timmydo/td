@@ -57,7 +57,21 @@ impl Drop for Secret {
 pub struct Pin(Secret);
 impl Pin {
     pub fn new(bytes: Box<[u8]>) -> Result<Self, String> {
-        let pin = Self(Secret(bytes));
+        Self::validate(Secret(bytes))
+    }
+
+    /// Reserve the final secret before copying. Never shrink a plaintext PIN.
+    pub fn copy(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > 63 {
+            return Err("oversized PIN".into());
+        }
+        let mut secret = Secret::zeroed(bytes.len());
+        secret.0.copy_from_slice(bytes);
+        Self::validate(secret)
+    }
+
+    fn validate(bytes: Secret) -> Result<Self, String> {
+        let pin = Self(bytes);
         if !(4..=63).contains(&pin.0 .0.len())
             || !pin.0 .0.iter().all(|byte| (0x20..=0x7e).contains(byte))
         {
@@ -1431,7 +1445,7 @@ pub struct SiteReply<'a> {
 }
 
 impl<'a> Website<'a> {
-    pub(super) fn valid_host(self) -> bool {
+    pub fn valid_host(self) -> bool {
         let host = self.host;
         host.len() <= 253
             && host.contains('.')
@@ -1541,7 +1555,7 @@ impl<'a> Website<'a> {
         if value
             .map()?
             .iter()
-            .any(|(key, _)| !matches!(key,Value::Unsigned(n) if (1..=last).contains(n)))
+            .any(|(key, _)| !matches!(key, Value::Unsigned(n) if (1..=last).contains(n)))
         {
             return Err("unexpected website output".into());
         }

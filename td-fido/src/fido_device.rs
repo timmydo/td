@@ -35,6 +35,7 @@ pub trait Program {
     const PATH: &'static str;
     const ROOT: &'static str;
     const DESKTOP: &'static str;
+    const BROWSER: &'static str = "";
 }
 
 /// The root console's admission: every user ID of this process is 0.
@@ -49,6 +50,8 @@ pub(crate) enum Admission {
     /// world access whose group or ACL grants the account, as decided by the
     /// kernel at open; the lock lives under the account's runtime directory.
     Desktop,
+    /// Installed td-web inside its one-entry user namespace.
+    Browser,
 }
 
 impl Admission {
@@ -72,6 +75,26 @@ impl Admission {
     fn require(self) -> Result<(), String> {
         match self {
             Self::Root => require_root(),
+            Self::Browser => {
+                if Self::desktop_identity()? != (1000, 1000) {
+                    return Err("browser identity mismatch".into());
+                }
+                for path in ["/proc/self/uid_map", "/proc/self/gid_map"] {
+                    let mut data = [0; 128];
+                    let n = File::open(path)
+                        .and_then(|mut f| f.read(&mut data))
+                        .map_err(|_| "read browser identity map")?;
+                    if n == data.len()
+                        || !data
+                            .get(..n)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .is_some_and(browser_map)
+                    {
+                        return Err("browser mapping mismatch".into());
+                    }
+                }
+                Ok(())
+            }
             Self::Desktop => Self::desktop_identity().map(|_| ()),
         }
     }
@@ -83,12 +106,16 @@ pub fn desktop_account() -> Result<u32, String> {
     Admission::desktop_identity().map(|(uid, _)| uid)
 }
 
+fn browser_map(text: &str) -> bool {
+    text.split_ascii_whitespace().eq(["1000", "65540", "1"])
+}
+
 fn node_admitted(admission: Admission, char_device: bool, uid: u32, gid: u32, mode: u32) -> bool {
     char_device
-        && uid == 0
         && match admission {
-            Admission::Root => key_mode(gid, mode),
-            Admission::Desktop => mode & 0o7117 == 0 && mode & 0o600 == 0o600,
+            Admission::Browser => uid == 65534 && gid == 65534 && mode & 0o7777 == 0o660,
+            Admission::Root => uid == 0 && key_mode(gid, mode),
+            Admission::Desktop => uid == 0 && mode & 0o7117 == 0 && mode & 0o600 == 0o600,
         }
 }
 
@@ -154,6 +181,25 @@ impl Device {
         Ok(found)
     }
 
+    /// Stage 1 pins the USB descriptor and the node across unplug.
+    /// Stage 2 checks the complete private /dev and sysfs view.
+    pub fn sole_browser() -> Result<Self, String> {
+        Admission::Browser.require()?;
+        let mut found = None;
+        for index in 0..=u8::MAX {
+            let meta = match fs::symlink_metadata(node_path(index)) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return Err("browser key metadata".into()),
+            };
+            if found.is_some() {
+                return Err("connect just one key before browser launch".into());
+            }
+            found = Some(Self::inspect(index, &meta, Admission::Browser)?);
+        }
+        found.ok_or_else(|| "no browser key".into())
+    }
+
     fn open(index: u8, admission: Admission) -> Result<(Self, File), String> {
         let file = OpenOptions::new()
             .read(true)
@@ -168,6 +214,7 @@ impl Device {
     fn inspect(index: u8, meta: &fs::Metadata, admission: Admission) -> Result<Self, String> {
         if !admission.node(meta) {
             return Err(match admission {
+                Admission::Browser => "invalid browser key node",
                 Admission::Root => {
                     "token device must be a root-owned character device with admitted permissions"
                 }
@@ -176,6 +223,17 @@ impl Device {
                 }
             }
             .into());
+        }
+        if admission == Admission::Browser {
+            if device_numbers(meta.rdev()).1 != u64::from(index) {
+                return Err("wrong browser key index".into());
+            }
+            return Ok(Self {
+                index,
+                inode: meta.ino(),
+                rdev: meta.rdev(),
+                admission,
+            });
         }
         let (event_path, descriptor_path) = metadata_paths(meta.rdev());
         let event = bounded_file(&event_path, 4096)?;
@@ -230,6 +288,8 @@ fn worker_command<P: Program>(
     ];
     let role = match device.admission {
         Admission::Root => P::ROOT,
+        Admission::Browser if !P::BROWSER.is_empty() => P::BROWSER,
+        Admission::Browser => return Err("no browser worker".into()),
         Admission::Desktop => {
             // The worker rechecks it; a relative path is refused before spawn.
             let runtime = runtime
@@ -400,7 +460,7 @@ impl<P: Program> Session<P> {
             return Err("token operation exceeds lifetime limit".into());
         }
         let runtime = match device.admission {
-            Admission::Root => None,
+            Admission::Root | Admission::Browser => None,
             Admission::Desktop => std::env::var("XDG_RUNTIME_DIR").ok(),
         };
         let (role, args) = worker_command::<P>(device, runtime)?;
@@ -703,6 +763,10 @@ pub fn desktop_worker(index: &str, inode: &str, rdev: &str, runtime: &str) -> Re
     serve(Admission::Desktop, index, inode, rdev, Some(runtime))
 }
 
+pub fn browser_worker(index: &str, inode: &str, rdev: &str) -> Result<(), String> {
+    serve(Admission::Browser, index, inode, rdev, None)
+}
+
 fn serve(
     admission: Admission,
     index: &str,
@@ -716,15 +780,19 @@ fn serve(
     let expected_rdev: u64 = canonical(rdev)?;
     let deadline = Instant::now() + MAX_LIFETIME;
     arm_watchdog(MAX_LIFETIME)?;
-    let _operation = match operation_lock(admission, runtime) {
-        Ok(lock) => lock,
-        Err(error) => {
-            io::stdout()
-                .write_all(&[LOCK_REFUSED])
-                .and_then(|()| io::stdout().flush())
-                .map_err(|_| "report token lock refusal")?;
-            return Err(error);
-        }
+    let _operation = if admission == Admission::Browser {
+        None
+    } else {
+        Some(match operation_lock(admission, runtime) {
+            Ok(lock) => lock,
+            Err(error) => {
+                io::stdout()
+                    .write_all(&[LOCK_REFUSED])
+                    .and_then(|()| io::stdout().flush())
+                    .map_err(|_| "report token lock refusal")?;
+                return Err(error);
+            }
+        })
     };
     let (device, mut file) = match Device::open(index, admission) {
         Ok(opened) => opened,
@@ -740,6 +808,9 @@ fn serve(
     };
     if device.inode != expected_inode || device.rdev != expected_rdev {
         return Err("token device changed before opening".into());
+    }
+    if admission == Admission::Browser {
+        file.try_lock().map_err(|_| "browser key busy")?;
     }
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
@@ -1308,6 +1379,19 @@ pub(crate) mod tests {
     #[test]
     fn admission_modes_accept_only_their_node_policy() {
         use hid_descriptor::BROWSER_KEY_GROUP;
+        assert!(browser_map(" 1000 65540 1\n"));
+        for bad in ["1000 65536 1", "1000 65540 2", "1000 65540 1\n1001 2 1"] {
+            assert!(!browser_map(bad));
+        }
+        assert!(node_admitted(Admission::Browser, true, 65534, 65534, 0o660));
+        assert!(!node_admitted(Admission::Browser, true, 0, 978, 0o660));
+        assert!(!node_admitted(
+            Admission::Browser,
+            true,
+            65534,
+            65534,
+            0o666
+        ));
         use Admission::{Desktop, Root};
         const CHAR: u32 = 0o020000;
         for (admission, char_device, uid, gid, mode, admitted) in [
@@ -1366,6 +1450,18 @@ pub(crate) mod tests {
             rdev: 9,
             admission,
         };
+        struct Web;
+        impl Program for Web {
+            const PATH: &'static str = "/app/bin/td-web";
+            const DESKTOP: &'static str = "";
+            const ROOT: &'static str = "";
+            const BROWSER: &'static str = "key-worker";
+        }
+        assert!(worker_command::<Fixture>(device(Admission::Browser), None).is_err());
+        assert_eq!(
+            worker_command::<Web>(device(Admission::Browser), None),
+            Ok(("key-worker", vec!["3".into(), "7".into(), "9".into()]))
+        );
         let runtime = Some("/run/user/1000".to_string());
         assert_eq!(
             worker_command::<Fixture>(device(Admission::Root), runtime.clone()),
@@ -1450,6 +1546,7 @@ pub(crate) mod tests {
         assert_eq!(source.matches("Command::new(").count(), 1);
         assert_eq!(source.matches("Command::new(P::PATH)").count(), 1);
         assert_eq!(source.matches("P::ROOT").count(), 1);
+        assert_eq!(source.matches("P::BROWSER").count(), 2);
         assert_eq!(source.matches("P::DESKTOP").count(), 1);
     }
 
@@ -1468,10 +1565,21 @@ pub(crate) mod tests {
             .next()
             .unwrap();
         let lock = worker
-            .find("let _operation = match operation_lock(admission, runtime)")
+            .find("let _operation = if admission == Admission::Browser")
             .unwrap();
         let open = worker.find("match Device::open(index, admission)").unwrap();
-        assert!(lock < open);
+        assert!(
+            lock < worker
+                .find("Some(match operation_lock(admission, runtime)")
+                .unwrap()
+        );
+        assert!(
+            worker
+                .find("Some(match operation_lock(admission, runtime)")
+                .unwrap()
+                < open
+        );
+        assert!(worker.find("file.try_lock()").unwrap() < worker.find("let mut input =").unwrap());
         assert_eq!(worker.matches("_operation").count(), 1);
         assert!(worker.starts_with("\n    admission: Admission,"));
         assert!(worker.contains(") -> Result<(), String> {\n    admission.require()?;"));
@@ -1485,6 +1593,7 @@ pub(crate) mod tests {
             1
         );
         for entry in [
+            "-> Result<(), String> {\n    serve(Admission::Browser, index, inode, rdev, None)\n}",
             "pub fn worker(index: &str, inode: &str, rdev: &str) -> Result<(), String> {\n    serve(Admission::Root, index, inode, rdev, None)\n}",
             "-> Result<(), String> {\n    serve(Admission::Desktop, index, inode, rdev, Some(runtime))\n}",
         ] {

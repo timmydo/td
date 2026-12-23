@@ -434,6 +434,7 @@ impl Key {
 }
 
 pub enum Event {
+    Passkey(Option<BudgetShared<crate::app::passkey::Answer>>),
     Click(NodeId, Option<NodeId>),
     Key(NodeId, Key),
     Text(NodeId, BudgetString, Option<char>),
@@ -454,6 +455,8 @@ pub enum Event {
 pub struct Update {
     pub controls_only: bool,
     pub submission: Option<td_js_web::FormRequest>,
+    pub passkey: Option<td_js_web::PasskeyRequest>,
+    pub direct: Option<(NodeId, BudgetShared<crate::app::passkey::Answer>)>,
     pub watch: Watch,
     pub history: Option<Position>,
     pub sockets: Sockets,
@@ -706,7 +709,17 @@ impl Task {
         host.disk = grant.disk();
         // Discard anything offered outside this click, including setup.
         let _ = session.take_submission();
+        let mut direct = None;
         let prevented = grant.with(|storage, _| match &self.event {
+            Event::Passkey(answer) => {
+                let form = session
+                    .finish_passkey(storage, &mut host, answer.as_ref().and_then(|a| a.fields()))
+                    .ok()?;
+                if let (Some(form), Some(answer)) = (form, answer) {
+                    direct = Some((form, answer.try_clone().ok()?));
+                }
+                Some(false)
+            }
             Event::Click(target, activation) => session
                 .click_with_activation(storage, &mut host, *target, *activation)
                 .ok(),
@@ -778,6 +791,9 @@ impl Task {
             }
         })?;
         let layout = host.layout.take();
+        let passkey = session
+            .take_passkey()
+            .filter(|_| matches!(self.event, Event::Click(..)));
         let submission = session
             .take_submission()
             .filter(|_| matches!(self.event, Event::Click(..)));
@@ -831,6 +847,8 @@ impl Task {
             return Some(Update {
                 controls_only,
                 submission,
+                passkey,
+                direct,
                 watch,
                 history,
                 sockets,
@@ -877,6 +895,8 @@ impl Task {
             return Some(Update {
                 controls_only,
                 submission,
+                passkey,
+                direct,
                 watch,
                 history,
                 sockets,
@@ -973,6 +993,8 @@ impl Task {
         (page.tree.source() == Source::Markup).then_some(Update {
             controls_only,
             submission,
+            passkey,
+            direct,
             watch,
             history,
             sockets,

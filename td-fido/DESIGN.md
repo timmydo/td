@@ -94,7 +94,7 @@ prerequisites" onward):
   `opt-level = "s"` and 185 ms at `opt-level = 3` on a Ryzen 7 5700G,
   which is why td-luks builds at `opt-level = 3` (td-luks/DESIGN.md
   "Cost").
-- `fido_device`: root and desktop hidraw admission, the operation lock
+- `fido_device`: root, desktop and browser hidraw admission, the operation lock
   under `/run/td-fido` (or the desktop runtime directory), the Session
   that drives a token through a HID worker, and that worker.
 - `digest(bytes)`: the engine's SHA-256, exported for td-luks's header
@@ -143,6 +143,16 @@ that reach it only through td-secret or td-tpm, as td-pass does, are
 not dependents. td-luks is one: its header reader takes `digest`, and
 its keyslots are to take `pbkdf2_sha256` and `fido_aes`'s XTS
 (td-luks/DESIGN.md "Cryptography").
+
+td-web uses the website transaction and its own browser worker.
+Only the installed web identity (a single 1000 to 65540 mapping for
+both uid and gid) accepts the jail's device view. The jail verifies
+the physical device profile and pins the admitted nodes and minor
+numbers through unplug. Require one node, mode 0660, with both
+owners unmapped. Recheck the identity and node in the worker before
+HID I/O. Browser workers take a nonblocking lock on that node, which
+serializes these workers only. They cannot access the system lock.
+The browser and any other raw client can compete for a touch.
 
 Five crates compile some of its files as shared source instead:
 td-protector compiles `hmac.rs` for its PIN's authValue and its lockout

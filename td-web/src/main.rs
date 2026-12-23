@@ -165,9 +165,23 @@ fn parse(args: Vec<OsString>) -> Option<Command> {
     })
 }
 
+const KEY_WORKER: &str = "--website-key-worker";
+
 fn main() -> ExitCode {
     realms::enter();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let [verb, index, inode, rdev] = args.as_slice() {
+        if verb == KEY_WORKER {
+            if let (Some(i), Some(n), Some(r)) = (index.to_str(), inode.to_str(), rdev.to_str()) {
+                if std::env::vars_os().next().is_none()
+                    && td_fido::fido_device::browser_worker(i, n, r).is_ok()
+                {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            return ExitCode::FAILURE;
+        }
+    }
     let (start, control, private, script) = match parse(args) {
         Some(Command::Run {
             start,

@@ -118,6 +118,7 @@ struct Follow {
 }
 
 struct Hit {
+    driven: bool,
     target: NodeId,
     action: Action,
     x: i64,
@@ -197,6 +198,7 @@ impl App {
             Click::Activate(Target::Image(..) | Target::Label(_)) => Action::Plain,
         };
         let click = Hit {
+            driven: self.driven,
             target: hit,
             action,
             x,
@@ -344,7 +346,10 @@ impl App {
     }
 
     fn blocked_by_prompt(&self) -> bool {
-        self.current.pending.is_some() || self.current.picking.is_some() || self.importing.is_some()
+        self.passkey.is_some()
+            || self.current.pending.is_some()
+            || self.current.picking.is_some()
+            || self.importing.is_some()
     }
 
     pub(super) fn warn_script(&self) -> bool {
@@ -467,6 +472,15 @@ impl App {
         self.post_background(event, Follow::default())
     }
 
+    pub(super) fn finish_key_prompt(
+        &mut self,
+        answer: Option<td_alloc::BudgetShared<super::passkey::Answer>>,
+    ) {
+        self.passkey = None;
+        self.redraw = true;
+        self.post_background(Event::Passkey(answer), Follow::default());
+    }
+
     fn post_background(&mut self, event: Event, follow: Follow) {
         let Some(script) = self.current.doc.script.as_ref() else {
             return;
@@ -538,6 +552,8 @@ impl App {
         let Ok(Update {
             controls_only,
             submission,
+            passkey,
+            direct,
             watch,
             history,
             sockets,
@@ -577,6 +593,7 @@ impl App {
                 });
         }
         let submission = submission.filter(|_| history.is_none());
+        let stable = history.is_none();
         // Public writes cannot remove the editor. Keep it during a
         // direct request so a synthetic blur cannot consume the click.
         let keep_editor = controls_only
@@ -643,7 +660,11 @@ impl App {
                 };
             let safe = self.publish(
                 page,
-                if form_click { &Action::Plain } else { action },
+                if form_click || passkey.is_some() {
+                    &Action::Plain
+                } else {
+                    action
+                },
                 background || keep_editor,
             );
             if images_changed {
@@ -681,6 +702,23 @@ impl App {
             .is_some_and(|h| h.queued.is_some())
         {
             // A browser traversal supersedes queued keys and default clicks.
+            return;
+        }
+        if let Some(request) = passkey {
+            let offer = click
+                .as_ref()
+                .filter(|c| !c.driven && safe && stable && submission.is_none())
+                .filter(|c| self.script_hit(c.x, c.y) == Some(c.target))
+                .and_then(|c| self.offer_key(request, c.target));
+            if offer.is_none() {
+                self.finish_key_prompt(None);
+            }
+            return;
+        }
+        if let Some((form, answer)) = direct {
+            if safe && stable {
+                let _ = self.key_post(form, &answer);
+            }
             return;
         }
         if !safe && background {

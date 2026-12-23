@@ -6462,6 +6462,7 @@ fn manifest_path_dependencies(
 
 /// The crates td-fido/DESIGN.md ("Consumers") lets depend on td-fido.
 const FIDO_DEPENDENTS: &[&str] = &[
+    "td-web",
     "td-secret",
     "td-tpm",
     "td-protector",

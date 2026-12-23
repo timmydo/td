@@ -110,6 +110,10 @@ name = "td-fetch-client"
 version = "0.1.0"
 
 [[package]]
+name = "td-fido"
+version = "0.1.0"
+
+[[package]]
 name = "td-font"
 version = "0.1.0"
 dependencies = [
@@ -361,6 +365,7 @@ dependencies = [
  "td-css",
  "td-encoding",
  "td-fetch-client",
+ "td-fido",
  "td-fs",
  "td-gpu-linux",
  "td-html",

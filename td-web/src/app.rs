@@ -76,6 +76,7 @@ mod desktop;
 mod find;
 mod menu;
 mod navigation;
+pub(crate) mod passkey;
 mod script;
 mod script_sites;
 mod search;
@@ -148,12 +149,21 @@ struct Entry {
 /// A form's POST kept for its history entry: its body in its encoding,
 /// in the window's budget (history outlives the page that sent it), and
 /// how the POST that answered went, which sending it again keeps. A body
-/// that carried chosen files' bytes is not kept (`body` none): its answer
+/// that carried chosen files or a passkey reply is not kept (`body` none): its answer
 /// is not sent again, its files to be chosen again.
 #[derive(Debug, PartialEq)]
 struct Posted {
+    once: bool,
     body: Option<BudgetShared<crate::submit::Body>>,
     resent: fetch::Resent,
+}
+
+fn unavailable_post(post: Option<&Posted>) -> &'static str {
+    if post.is_some_and(|p| p.once) {
+        "Use a new passkey challenge to submit again"
+    } else {
+        FILES_NOT_KEPT
+    }
 }
 
 impl Posted {
@@ -165,6 +175,7 @@ impl Posted {
         };
         Some(Self {
             body,
+            once: self.once,
             resent: self.resent,
         })
     }
@@ -181,11 +192,11 @@ impl Posted {
         })
     }
 
-    /// The POST as its answer keeps it: a body that carried files' bytes
-    /// let go, zeroed as it drops.
+    /// Drop file and passkey bodies when their answer arrives.
     fn kept(self) -> Self {
         Self {
-            body: self.body.filter(|body| !body.holds_files()),
+            once: self.once,
+            body: self.body.filter(|body| !self.once && !body.holds_files()),
             resent: self.resent,
         }
     }
@@ -1078,6 +1089,7 @@ pub struct App {
     suggested: Option<usize>,
     suggestion_hint: Option<Cow<'static, str>>,
     window_blurred: bool,
+    passkey: Option<passkey::Prompt>,
     pressed: Option<navigation::Hit>,
     menu: Option<menu::Menu>,
     switcher: Option<tab_tools::Switcher>,
@@ -1552,6 +1564,7 @@ impl App {
             suggested: None,
             suggestion_hint: None,
             window_blurred: false,
+            passkey: None,
             pressed: None,
             menu: None,
             switcher: None,
@@ -2066,7 +2079,9 @@ impl App {
                 self.current.held = Some(entry);
                 self.show_address();
                 self.focus = Focus::Page;
-                self.message = Some(Cow::Borrowed(FILES_NOT_KEPT));
+                self.message = Some(Cow::Borrowed(unavailable_post(
+                    self.current.held.as_ref().and_then(|e| e.posted.as_ref()),
+                )));
             }
             Some(entry) if entry.posted.is_some() => {
                 self.current.held = Some(entry);
@@ -3026,9 +3041,10 @@ impl App {
         // how the POST that answered went; one a redirect made a GET's
         // does not.
         if let Some(resent) = self.current.doc.posted {
-            // A body that carried files' bytes is let go here, sent once.
+            // Release file and passkey bodies after this navigation.
             self.current.posted = posted.map(|posted| {
                 Posted {
+                    once: posted.once,
                     body: posted.body,
                     resent,
                 }
@@ -3537,14 +3553,15 @@ impl App {
             encoding,
             ..
         } = entry;
-        let doc = self.renderer.error(Some(url), FILES_NOT_KEPT, self.want());
+        let notice = unavailable_post(posted.as_ref());
+        let doc = self.renderer.error(Some(url), notice, self.want());
         self.install(doc, fragment, None, false);
         // The entry stays the answer's: its body's absence and its
         // encoding, for the step that leaves it; its place is the notice
         // page's, the answer's own not shown.
         self.current.posted = posted;
         self.current.encoding = encoding;
-        self.message = Some(Cow::Borrowed(FILES_NOT_KEPT));
+        self.message = Some(Cow::Borrowed(notice));
     }
 
     /// A history step: to a POST's answer, its form sent again only once
@@ -3644,6 +3661,9 @@ impl App {
     }
 
     fn refresh_due(&mut self) {
+        if self.passkey.is_some() {
+            return;
+        }
         if self.refresh_wait() != Some(0) {
             return;
         }
@@ -3669,7 +3689,7 @@ impl App {
             None => self.current.posted.as_ref(),
         };
         if posted.is_some_and(|posted| posted.body.is_none()) {
-            self.message = Some(Cow::Borrowed(FILES_NOT_KEPT));
+            self.message = Some(Cow::Borrowed(unavailable_post(posted)));
             return;
         }
         if posted.is_some() {
@@ -3752,6 +3772,7 @@ impl App {
     /// Lets what waited on the person go, and its prompt with it where
     /// the status row still says it: the page it waited on is left.
     fn let_pending_go(&mut self) {
+        self.passkey = None;
         self.discard_draft();
         self.redraw |= self.current.excerpt.take().is_some();
         if let Some((_, prompt)) = self.current.pending.take() {
@@ -5789,6 +5810,7 @@ impl App {
                     fragment,
                     top: None,
                     posted: Some(Posted {
+                        once: false,
                         body: Some(body),
                         resent,
                     }),
@@ -7527,6 +7549,10 @@ impl Handler for App {
     }
 
     fn input(&mut self, input: Input<'_>, clipboard: &mut dyn Clipboard) -> Flow {
+        if self.passkey.is_some() {
+            self.key_input(input);
+            return self.flow();
+        }
         if self.stale_search_paste(input, clipboard)
             || self.menu_input(input, clipboard)
             || self.switcher_input(input, clipboard)
@@ -7705,7 +7731,14 @@ impl Handler for App {
         // the room a parked tab's page holds.
         self.evict_kept(self.keep_reserve);
         self.renderer.release();
+        if self.passkey.is_some() {
+            self.key_poll();
+            return self.flow();
+        }
         self.settle_task();
+        if self.passkey.is_some() {
+            return self.flow();
+        }
         if self.loading.is_some() {
             self.settle();
             self.redraw = true;
@@ -7774,6 +7807,9 @@ impl Handler for App {
     }
 
     fn wait_ms(&self, now: u64) -> u64 {
+        if self.passkey.is_some() {
+            return 40;
+        }
         if self
             .current
             .doc
@@ -7817,7 +7853,9 @@ impl Handler for App {
     }
 
     fn desktop_search(&mut self, query: &str, out: &mut td_ui::window::FrameText) {
-        self.desktop_request(query, out);
+        if self.passkey.is_none() {
+            self.desktop_request(query, out);
+        }
     }
 
     fn paint(&mut self, raster: &mut Raster<'_, '_>, surface: Surface) -> Result<(), String> {
@@ -7830,7 +7868,16 @@ impl Handler for App {
         surface: Surface,
         text: Option<&mut td_ui::window::FrameText>,
     ) -> Result<(), String> {
-        self.describe_frame(surface, raster, text);
+        if let Some(prompt) = self.passkey.as_mut() {
+            let bounds = surface.bounds();
+            fill(bounds, CHROME, bounds, &mut |d| raster.draw(d));
+            if prompt.present(surface, raster).is_none() {
+                self.finish_key_prompt(None);
+                return Ok(());
+            }
+        } else {
+            self.describe_frame(surface, raster, text);
+        }
         self.redraw = false;
         Ok(())
     }
@@ -7840,6 +7887,9 @@ impl Handler for App {
     /// closes that tab; elsewhere it does nothing, pasting no primary
     /// selection (DESIGN.md, "Tabs").
     fn middle(&mut self, x: i64, y: i64) -> Flow {
+        if self.passkey.is_some() {
+            return self.flow();
+        }
         self.discard_draft();
         if self.menu.take().is_some() || self.switcher.take().is_some() {
             self.refresh_hover();
@@ -7883,6 +7933,9 @@ impl Handler for App {
     }
 
     fn motion(&mut self, at: Option<(i64, i64)>) {
+        if self.passkey.is_some() {
+            return;
+        }
         let before = self.pointed();
         self.pointer = at;
         if self.menu.is_some() {
@@ -7963,6 +8016,11 @@ impl App {
         canvas: &mut dyn Canvas,
         report: Option<&mut dyn FnMut(paint::PageChar) -> bool>,
     ) -> bool {
+        if self.passkey.is_some() {
+            let bounds = surface.bounds();
+            fill(bounds, CHROME, bounds, &mut |d| canvas.draw(d));
+            return false;
+        }
         let mut description_cut = false;
         if surface != self.surface {
             self.menu = None;

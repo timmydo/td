@@ -9,7 +9,7 @@ use crate::types::Recipe;
 /// td-picture, the picture path it decodes through, and td-js-web
 /// with td-js and td-h1 for script, td-web-content for process
 /// confinement, td-primitives and
-/// td-encoding for inline source hashes), td-compositor for
+/// td-encoding for inline source hashes), td-fido for website keys, td-compositor for
 /// the font and wire sources td-widgets mounts, engine for td-png's
 /// checksums, td-inflate for its decoder and DEFLATE
 /// encoder, td-woff for a page's own fonts' containers, td-civil for
@@ -60,6 +60,7 @@ pub fn recipe() -> Recipe {
             "td-widgets",
             "td-keyboard",
             "td-encoding",
+            "td-fido",
             "td-ui",
             "td-font",
             "td-coverage",
@@ -132,6 +133,7 @@ mod tests {
                 "td-widgets".into(),
                 "td-keyboard".into(),
                 "td-encoding".into(),
+                "td-fido".into(),
                 "td-ui".into(),
                 "td-font".into(),
                 "td-coverage".into(),
@@ -185,6 +187,7 @@ mod tests {
                 "td-ecma-regex",
                 "td-encoding",
                 "td-fetch-client",
+                "td-fido",
                 "td-font",
                 "td-fs",
                 "td-gif",

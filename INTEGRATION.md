@@ -386,6 +386,12 @@ and a stale save. A local worker sends log frames for a pending job
 then disconnects without a verdict. The browser checks timer updates,
 pause, resume, stop and stream closure. The fixture checks the queue,
 builder and log pages in narrow dark and wide light windows.
+A separate local handler enables passkeys. Its own script and hash
+policy exercise the browser prompt for registration and sign-in.
+A test-only key supplies the public key and signs the assertion.
+The fixture approves registration by local operator command and
+checks that the new session opens the queue. This covers the browser
+and forge exchange. Physical USB and PIN entry need a device run.
 The test reads the page's DOM, text and the forge's
 CLI. It checks a streamed PR and commit near the 2 MiB limit, plus
 painted glyphs and pointer targeting of the approval button in narrow

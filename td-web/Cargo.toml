@@ -66,6 +66,7 @@ td-charset = { path = "../td-charset" }
 td-civil = { path = "../td-civil" }
 td-css = { path = "../td-css" }
 td-encoding = { path = "../td-encoding" }
+td-fido = { path = "../td-fido" }
 td-fetch-client = { path = "../td-fetch-client" }
 td-fs = { path = "../td-fs" }
 td-gpu-linux = { path = "../td-gpu-linux" }

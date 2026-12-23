@@ -1,5 +1,155 @@
 use super::*;
 
+#[test]
+fn passkey_script_returns_only_the_prompt_answer_to_the_live_form() {
+    let script = r#"
+const f = document.querySelector("form"), b = f.querySelector("button");
+const bytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const encode = d => btoa(String.fromCharCode(...new Uint8Array(d))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+b.addEventListener("click", async () => {
+  b.disabled = true;
+  try {
+    const challenge = bytes(f.dataset.challenge), id = location.hostname;
+    const userVerification = "required", timeout = 120000;
+    const c = f.dataset.handle
+      ? await navigator.credentials.create({publicKey:{challenge,timeout,rp:{id,name:"td-forge"},
+          user:{id:bytes(f.dataset.handle),name:"Integrator",displayName:"Integrator"},
+          authenticatorSelection:{residentKey:"required",requireResidentKey:true,userVerification},
+          pubKeyCredParams:[{type:"public-key",alg:-7}],attestation:"none"}})
+      : await navigator.credentials.get({publicKey:{challenge,rpId:id,userVerification,timeout}});
+    const r = c.response;
+    const fields = f.dataset.handle ? [r.clientDataJSON,r.getAuthenticatorData()]
+      : [r.clientDataJSON,r.authenticatorData,c.rawId,r.userHandle,r.signature];
+    f.querySelector("input").value = fields.map(encode).join(".");
+    f.submit();
+  } catch {
+    b.disabled = false;
+    document.getElementById("status").textContent="unavailable";
+  }
+});"#;
+    let challenge = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    for handle in ["", challenge] {
+        let html = format!(
+            r#"<form method=post action="/" id=passkey data-challenge="{challenge}" data-handle="{handle}">
+        <input type=hidden name=passkey><button type=button id=b>Go</button></form>
+        <p id=status></p><script>{script}</script>"#
+        );
+        let (mut app, table) = visit(
+            true,
+            200,
+            &[
+                ("content-type", "text/html"),
+                (
+                    "content-security-policy",
+                    "base-uri 'none'; form-action 'self'",
+                ),
+            ],
+            &html,
+        );
+        click_button(&mut app);
+        assert!(app.passkey.is_some(), "{}", page_text(&app));
+        assert!(table.posts.lock().unwrap().is_empty());
+        key(&mut app, "Return");
+        assert!(app.passkey.is_some());
+        let _ = window_pixels(&mut app);
+        assert!(app.passkey.is_some());
+        let (links, window) = mpsc::sync_channel(1);
+        app.links = Some(window);
+        links.send(format!("{HERE}#passkey")).unwrap();
+        app.poll(0);
+        assert!(app.passkey.is_some());
+        assert!(links.try_send(String::new()).is_err());
+        app.links = None;
+        app.driven = true;
+        key(&mut app, "Escape");
+        assert!(app.passkey.is_some());
+        app.driven = false;
+        let (cancel, pin, _reply) = app.passkey.as_mut().unwrap().simulate_pin();
+        key(&mut app, "1");
+        let _ = window_pixels(&mut app);
+        for chord in ["2", "3", "5", "Backspace", "4", "Return"] {
+            key(&mut app, chord);
+        }
+        assert!(pin.try_recv().is_err());
+        key(&mut app, "5");
+        key(&mut app, "Return");
+        assert!(pin.try_recv().is_ok());
+        app.input(Input::Focus(false), &mut Board::default());
+        assert!(cancel.cancelled());
+        assert!(app.passkey.is_none());
+        assert!(table.posts.lock().unwrap().is_empty());
+        app.input(Input::Focus(true), &mut Board::default());
+        wait(&mut app, |app| app.current.task.is_none());
+        relaid(&mut app);
+        click_button(&mut app);
+        assert!(app.passkey.is_some());
+        if handle.is_empty() {
+            key(&mut app, "Escape");
+        } else {
+            app.passkey.as_mut().unwrap().expire();
+            app.key_poll();
+        }
+        wait(&mut app, |app| app.current.task.is_none());
+        relaid(&mut app);
+        assert!(
+            page_text(&app).contains("unavailable"),
+            "{}",
+            page_text(&app)
+        );
+        assert!(table.posts.lock().unwrap().is_empty());
+        click_button(&mut app);
+        let mut data = [0; 1024];
+        let mut out = data.as_mut_slice();
+        let (user, sig): (&[u8], &[u8]) = if handle.is_empty() {
+            (b"user", b"sig")
+        } else {
+            (b"", b"")
+        };
+        for part in [b"auth".as_slice(), b"key", user, sig] {
+            out.write_all(&(part.len() as u16).to_be_bytes()).unwrap();
+            out.write_all(part).unwrap();
+        }
+        let answer = app
+            .passkey
+            .as_ref()
+            .unwrap()
+            .answer(data, &app.window_budget)
+            .unwrap();
+        let client = std::str::from_utf8(answer.fields().unwrap().client).unwrap();
+        let op = if handle.is_empty() { "get" } else { "create" };
+        assert_eq!(
+            client,
+            format!(
+                r#"{{"type":"webauthn.{op}","challenge":"{}","origin":"https://example.org","crossOrigin":false}}"#,
+                challenge.trim_end_matches('=')
+            )
+        );
+        assert!(answer.matches(b"passkey=modified").is_none());
+        app.finish_key_prompt(Some(answer));
+        wait(&mut app, |app| app.current.task.is_none());
+        settle(&mut app);
+        let posts = table.posts.lock().unwrap();
+        assert_eq!(posts.len(), 1, "{}", page_text(&app));
+        assert_eq!(posts[0].0, "https://example.org/");
+        let value = std::str::from_utf8(&posts[0].1).unwrap();
+        assert!(value.starts_with("passkey="));
+        assert!(value.ends_with(if handle.is_empty() {
+            ".YXV0aA.a2V5.dXNlcg.c2ln"
+        } else {
+            ".YXV0aA"
+        }));
+        assert!(app.current.posted.as_ref().unwrap().body.is_none());
+        drop(posts);
+        key(&mut app, "C-r");
+        assert!(
+            app.status_text().contains("passkey"),
+            "{}",
+            app.status_text()
+        );
+        assert_eq!(table.posts.lock().unwrap().len(), 1);
+    }
+}
+
 fn click_button(app: &mut App) {
     app.click_at(on_control(app, by_id(app, "b")), 5000);
     wait(app, |app| app.current.task.is_none());
