@@ -1,5 +1,41 @@
 use super::*;
 
+#[test]
+fn binary_strings_use_latin1_and_forgiving_base64() {
+    let mut p = page("", false);
+    run(
+        &mut p,
+        r#"
+        if(atob("")!==""||btoa("")!==""||atob(" \tQ\rQ=\n=\f")!=="A")throw 1;
+        if(atob("YQ")!=="a" || atob("YR==")!=="a" || atob("Zm9")!=="fo")throw 2;
+        if(btoa("\x00\xff\xfe")!=="AP/+" || atob("AP/+")!=="\x00\xff\xfe")throw 3;
+        for(const bad of ["Y","Y=","YQ=","YQ===","=","AA=A","AA-_","AA\v","AA\u00a0","ABCD="]){
+            let ok=false;
+            try { atob(bad); } catch(e) { ok=e.name==="InvalidCharacterError" && !(e instanceof TypeError); }
+            if(!ok)throw bad;
+        }
+        for(const bad of ["\u0100","\ud800"]){
+            let ok=false;
+            try { btoa(bad); } catch(e) {ok=e.name==="InvalidCharacterError" && !(e instanceof TypeError);}
+            if(!ok)throw 4;
+        }
+        if(atob(" ").length || atob("Zm8=")!=="fo" || btoa(0)!=="MA==")throw 7;
+        for(const f of [atob,btoa]) {
+            for(const args of [[], [Symbol()]]) {
+                let ok=false;
+                try{f(...args);}catch(e){ok=e instanceof TypeError;}
+                if(!ok)throw 8;
+            }
+        }
+        const binary="abc".repeat(256)+"\xff";
+        if(atob(btoa(binary))!==binary)throw 5;
+        const bytes=text=>Uint8Array.from(atob(text),c=>c.charCodeAt(0));
+        const encode=data=>btoa(String.fromCharCode(...new Uint8Array(data)));
+        if(encode(bytes("AP/+").buffer)!=="AP/+")throw 6;
+    "#,
+    );
+}
+
 fn reads(js: &str, stress: bool) {
     let mut p = page("", stress);
     run(

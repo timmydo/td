@@ -63,6 +63,43 @@ pub(super) fn call<'a>(
         copy(host, source, &mut bytes)?;
         return Ok(Reply::ArrayBuffer(bytes));
     }
+    let decode64 = is(b"atob");
+    if decode64 || is(b"btoa") {
+        let len = call.text(2)?.len();
+        if len > MAX_BLOB {
+            return Err(LIMIT);
+        }
+        call.charge((len * 2) as u32);
+        let input = call.text(2)?;
+        let mut size = 0;
+        if decode64 {
+            if !atob(host, input, |part| {
+                size += part.len();
+                Ok(())
+            })? {
+                return Ok(Reply::Null);
+            }
+        } else {
+            if let StrView::Utf16(units) = input {
+                for chunk in units.chunks(1024) {
+                    check(host)?;
+                    if chunk.iter().any(|&unit| unit > 255) {
+                        return Ok(Reply::Null);
+                    }
+                }
+            }
+            size = len.div_ceil(3) * 4;
+        }
+        call.charge(size as u32);
+        prepare(call, out, size)?;
+        let input = call.text(2)?;
+        let valid = if decode64 {
+            atob(host, input, |part| Ok(out.push_str_within_capacity(part)?))?
+        } else {
+            btoa(host, input, out)?
+        };
+        return Ok(if valid { Reply::Text(out) } else { Reply::Null });
+    }
     let base64 = is(b"base64");
     if base64 || is(b"binary") {
         let source = call
@@ -112,6 +149,74 @@ pub(super) fn call<'a>(
         return Ok(Reply::Text(out));
     }
     Err(BindingError::Type("Invalid Blob operation"))
+}
+
+// HTML's forgiving decoder ignores ASCII whitespace and unused low bits.
+fn atob(
+    host: &mut dyn Host,
+    text: StrView<'_>,
+    mut write: impl FnMut(&str) -> Result<(), Termination>,
+) -> Result<bool, Termination> {
+    let mut bits = 0u8;
+    let mut rest = 0u8;
+    let mut padding = 0;
+    let mut buf = [0; 4];
+    for (i, unit) in text.units().enumerate() {
+        if i % 1024 == 0 {
+            check(host)?;
+        }
+        let Ok(b) = u8::try_from(unit) else {
+            return Ok(false);
+        };
+        let value = match b {
+            b' ' | b'\t' | b'\r' | b'\n' | 12 => continue,
+            b'=' if padding < 2 => {
+                padding += 1;
+                continue;
+            }
+            _ if padding != 0 => return Ok(false),
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Ok(false),
+        };
+        let joined = (u16::from(rest) << 6) | u16::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            let byte = (joined >> bits) as u8;
+            write(char::from(byte).encode_utf8(&mut buf))?;
+        }
+        rest = joined as u8;
+    }
+    Ok(bits != 6 && (padding == 0 || bits == 2 * padding))
+}
+
+fn btoa(
+    host: &mut dyn Host,
+    text: StrView<'_>,
+    out: &mut BudgetString,
+) -> Result<bool, Termination> {
+    let mut part = [0; 768];
+    let mut units = text.units();
+    loop {
+        let mut count = 0;
+        for slot in &mut part {
+            let Some(unit) = units.next() else { break };
+            let Ok(byte) = u8::try_from(unit) else {
+                return Ok(false);
+            };
+            *slot = byte;
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(true);
+        }
+        let bytes = part.get(..count).ok_or(td_js::Fault::Corrupt)?;
+        reader_write(host, bytes, true, out)?;
+    }
 }
 
 fn reader_size(host: &mut dyn Host, source: &[u8], base64: bool) -> Result<usize, Termination> {
@@ -312,6 +417,17 @@ mod tests {
             assert_eq!(copy(&mut start(), &buf, &mut out), Err(error));
             assert_eq!(out.len(), 4096);
             assert_eq!(reader_size(&mut start(), &buf, false), Err(error));
+            assert_eq!(
+                atob(&mut start(), StrView::Latin1(&buf), |_| Ok(())),
+                Err(error)
+            );
+            {
+                let mut text = td_alloc::BudgetString::with_capacity(&budget, 8192)?;
+                assert_eq!(
+                    btoa(&mut start(), StrView::Latin1(&buf), &mut text),
+                    Err(error)
+                );
+            }
             for base64 in [false, true] {
                 let mut text = td_alloc::BudgetString::with_capacity(&budget, 8192)?;
                 assert_eq!(

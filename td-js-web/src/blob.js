@@ -8,7 +8,7 @@
     const Buffer=ArrayBuffer, Bytes=Uint8Array, write=Bytes.prototype.set;
     const stringify=String, well=String.prototype.toWellFormed;
     const code=String.prototype.charCodeAt, lower=String.prototype.toLowerCase;
-    const Bad=TypeError, Limit=RangeError, make=Promise, now=Date.now;
+    const Bad=TypeError, Failure=Error, Limit=RangeError, make=Promise, now=Date.now;
     const floor=Math.floor, round=Math.round, trunc=Math.trunc, min=Math.min, max=Math.max;
     const limit=native("blob","limit");
     function data(object,file=false) {
@@ -22,6 +22,20 @@
         if(text.length>limit) throw new Limit("Blob input too large");
         return text;
     }
+    function convert(op,value,count) {
+        if(!count) throw new Bad("Missing input");
+        const result=native("blob",op,string(value));
+        if(result!==null)return result;
+        const error=new Failure("Invalid binary string");
+        define(error,"name",{__proto__:null,value:"InvalidCharacterError",configurable:true});
+        throw error;
+    }
+    const binary={
+        atob(data){return convert("atob",data,arguments.length);},
+        btoa(data){return convert("btoa",data,arguments.length);}
+    };
+    for(const name of ["atob","btoa"])
+        define(globalThis,name,{value:binary[name],writable:true,configurable:true,enumerable:true});
     function mime(value) {
         if(value===undefined) return "";
         const text=string(value);
@@ -132,7 +146,7 @@
     }
     setProto(File,Blob);
     setProto(File.prototype,Blob.prototype);
-    const readers=new WeakMap(), Failure=Error;
+    const readers=new WeakMap();
     function reader(object) {
         const s=apply(get,readers,[object]);
         if(!s) throw new Bad("Illegal invocation");

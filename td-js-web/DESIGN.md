@@ -425,6 +425,15 @@ and resets the decoder on malformed input. The ignoreBOM option keeps
 the initial BOM. The host measures UTF-8 output before reserving it
 and polls for interruption during conversion.
 
+## Binary strings
+
+In page realms, `btoa` encodes code units up to 255 with standard
+padded base64. `atob` accepts the standard alphabet with optional
+padding, ASCII whitespace and discarded low bits. Invalid input
+throws an error named InvalidCharacterError. Both limit input to
+4,194,304 UTF-16 code units, charge conversion work and
+use the host's budgeted text scratch.
+
 ## In-memory Blob and File
 
 The page can construct Blob and File objects from an iterable of
