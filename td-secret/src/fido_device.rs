@@ -61,7 +61,7 @@ pub(crate) mod vm_tests {
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     use std::sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
     use std::thread::{self, JoinHandle};
@@ -87,7 +87,14 @@ pub(crate) mod vm_tests {
             keepalive: bool,
             mut reply: impl FnMut(&[u8], usize) -> Vec<u8> + Send + 'static,
         ) -> Self {
-            let mut device = Uhid::create("td FIDO fixture", FIDO_PRODUCT, FIDO_DESCRIPTOR);
+            // Two may be plugged at once; `admitted` finds its node by name.
+            static PLUGGED: AtomicUsize = AtomicUsize::new(0);
+            let name = format!(
+                "td FIDO fixture {}",
+                PLUGGED.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut device = Uhid::create(&name, FIDO_PRODUCT, FIDO_DESCRIPTOR);
+            device.admitted(&name);
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
             let worker = thread::spawn(move || {
@@ -1046,7 +1053,6 @@ pub(crate) mod vm_tests {
         }
         use std::os::unix::fs::{chown, PermissionsExt};
         use std::path::Path;
-        use std::sync::atomic::AtomicUsize;
 
         pub(crate) struct Diagnostics;
         impl Drop for Diagnostics {

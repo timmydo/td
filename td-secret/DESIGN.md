@@ -2266,13 +2266,18 @@ caller's name, product and report descriptor; `input` sends INPUT2 and
 `output` returns the next queued 64-byte output report after its
 leading zero report ID, passing over START, STOP, OPEN and CLOSE and
 refusing anything else. Reads are nonblocking; closing the descriptor
-destroys the device. The scripted HID guests' token and the desktop guest's keyboard
-use it; both check `/dev/uhid`'s owner, group and mode.
+destroys the device. The kernel publishes a device's hidraw node before its
+driver's probe returns, and until then silently drops the device's input;
+`admitted` opens the node named for the device and repeats an INIT reply
+to no session's nonce until the node delivers it, so no key answers a
+session before its answer can arrive. The scripted HID guests' token and
+the desktop guest's keyboard use the module; both check `/dev/uhid`'s
+owner, group and mode.
 
 `Plugged` presents a virtual key as a FIDO device with the descriptor
-`Device::discover` admits, and waits until a hidraw node whose
-`HID_NAME` is the caller's exists; its thread speaks CTAPHID (CTAP 2.1
-section 11.2). A broadcast INIT allocates a fresh channel, answered with
+`Device::discover` admits, and waits until the hidraw node whose
+`HID_NAME` is the caller's delivers its input; its thread speaks
+CTAPHID (CTAP 2.1 section 11.2). A broadcast INIT allocates a fresh channel, answered with
 the nonce, protocol 2 and the CBOR and NMSG capabilities: a CTAP2-only
 key, which td's sessions are the only clients of. They allocate no other
 way and send no CTAPHID_MSG; a report on any channel but the last

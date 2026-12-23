@@ -105,6 +105,47 @@ impl Uhid {
         Self { file, event }
     }
 
+    /// Waits until the kernel delivers this device's input to its hidraw
+    /// node. The node is published from inside the driver's probe, and until
+    /// that probe returns the kernel silently drops every report: a session
+    /// opened in between would never see the key's first reply, and CTAPHID
+    /// sends it once. A session already open skips the report sent here, an
+    /// INIT reply to no one's nonce.
+    pub(crate) fn admitted(&mut self, name: &str) {
+        let mut found = None;
+        wait(
+            || {
+                found = node(name);
+                found.is_some()
+            },
+            "virtual key node to appear",
+        );
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW | NONBLOCK)
+            .open(found.unwrap())
+            .unwrap();
+        let mut report = [0; REPORT_SIZE];
+        report[..4].copy_from_slice(&hid::BROADCAST.to_be_bytes());
+        report[4..7].copy_from_slice(&[INIT, 0, 17]);
+        let mut received = [0; REPORT_SIZE];
+        wait(
+            || {
+                self.input(&report);
+                match reader.read(&mut received) {
+                    Ok(size) => {
+                        assert_eq!(received[..size], report);
+                        true
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => false,
+                    Err(error) => panic!("read virtual key node: {error}"),
+                }
+            },
+            "virtual key input to be delivered",
+        );
+    }
+
     /// One input report.
     pub(crate) fn input(&mut self, report: &[u8]) {
         let mut event = vec![0; 6 + report.len()];
@@ -172,15 +213,15 @@ pub(crate) struct Plugged {
 }
 
 impl Plugged {
-    /// Creates the device and waits until its hidraw node exists. `name`
-    /// tells concurrently plugged keys apart.
+    /// Creates the device and waits until its hidraw node delivers input.
+    /// `name` tells concurrently plugged keys apart.
     pub(crate) fn insert(key: &Virtual, name: &str) -> Self {
         let mut device = Uhid::create(name, FIDO_PRODUCT, FIDO_DESCRIPTOR);
+        device.admitted(name);
         let key = key.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = thread::spawn(move || serve(&mut device, &key, &stopped));
-        wait(|| node(name), "virtual key node to appear");
         Self {
             name: name.into(),
             stop,
@@ -192,7 +233,10 @@ impl Plugged {
     pub(crate) fn remove(mut self) -> Served {
         self.stop.store(true, Ordering::Relaxed);
         let served = self.thread.take().unwrap().join().unwrap();
-        wait(|| !node(&self.name), "virtual key node to disappear");
+        wait(
+            || node(&self.name).is_none(),
+            "virtual key node to disappear",
+        );
         served
     }
 }
@@ -214,15 +258,19 @@ fn wait(mut done: impl FnMut() -> bool, what: &str) {
     }
 }
 
-/// Whether a hidraw node of the HID device `name` exists.
-fn node(name: &str) -> bool {
+/// The hidraw node of the HID device `name`, once it exists.
+fn node(name: &str) -> Option<String> {
     let wanted = format!("HID_NAME={name}");
-    fs::read_dir("/sys/class/hidraw").unwrap().any(|entry| {
-        let entry = entry.unwrap();
-        fs::read_to_string(entry.path().join("device/uevent"))
-            .is_ok_and(|uevent| uevent.lines().any(|line| line == wanted))
-            && fs::symlink_metadata(format!("/dev/{}", entry.file_name().to_str().unwrap())).is_ok()
-    })
+    fs::read_dir("/sys/class/hidraw")
+        .unwrap()
+        .find_map(|entry| {
+            let entry = entry.unwrap();
+            let node = format!("/dev/{}", entry.file_name().to_str().unwrap());
+            (fs::read_to_string(entry.path().join("device/uevent"))
+                .is_ok_and(|uevent| uevent.lines().any(|line| line == wanted))
+                && fs::symlink_metadata(&node).is_ok())
+            .then_some(node)
+        })
 }
 
 fn serve(device: &mut Uhid, key: &Virtual, stop: &AtomicBool) -> Served {

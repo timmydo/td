@@ -352,6 +352,7 @@ impl Drop for SystemDiagnostics {
             "/run/td-portal.log",
             "/run/desktop-set.log",
             "/var/log/svc/td-profiler.log",
+            "/var/log/svc/td-svc.log",
         ] {
             if let Ok(file) = File::open(path) {
                 let mut bytes = Vec::new();
