@@ -11,7 +11,7 @@ cargo build --locked --release --manifest-path td-vmm/Cargo.toml
 td-vmm/target/release/td-vmm /path/to/bzImage /path/to/initramfs.cpio 'console=ttyS0 panic=-1 rdinit=/init'
 ```
 
-The diskless kernel recipe's initramfs writes `TD-USERLAND-OK` from td-sh
+The `kernel-probe-initramfs` userland writes `TD-USERLAND-OK` from td-sh
 and reboots. The caller owns the wall-time and output bounds and checks
 the guest's evidence. A process exit alone establishes no guest verdict.
 

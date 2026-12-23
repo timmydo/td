@@ -2457,6 +2457,7 @@ const BOOT_CRATES: &[&str] = &[
 const BOOT_FILES: &[&str] = &[
     "recipes/src/recipes/linux-x86-64.rs",
     "recipes/src/recipes/linux-x86-64.config",
+    "recipes/src/recipes/kernel-probe-initramfs.rs",
     "recipes/src/recipes/system-x86-64.rs",
     "recipes/src/recipes/server-x86-64.rs",
     "recipes/src/recipes/builder-server-x86-64.rs",
@@ -9473,6 +9474,7 @@ mod tests {
             "recipes/src/recipes/td-install-vm-test.rs",
             "recipes/src/recipes/linux-x86-64.rs",
             "recipes/src/recipes/linux-x86-64.config",
+            "recipes/src/recipes/kernel-probe-initramfs.rs",
             "recipes/src/recipes/system-x86-64.rs",
             "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
             "recipes/src/bin/td_recipe_eval/checks/native_boot/live.rs",

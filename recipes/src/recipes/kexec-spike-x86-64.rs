@@ -47,7 +47,7 @@ pub fn recipe() -> Recipe {
     // gen_init_cpio writes the newc cpio to stdout (a shell handles the `>` redirect). `-t 1`
     // pins a fixed mtime on every entry so the cpio is reproducible (the /init files
     // are written fresh by this build, so their stat mtime would otherwise be the
-    // wall-clock build time — see linux-x86-64.rs).
+    // wall-clock build time).
     steps.push(
         Step::run(
             "{root}",

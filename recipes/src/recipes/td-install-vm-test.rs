@@ -52,6 +52,7 @@ pub fn recipe() -> Recipe {
     )
     .inputs(&[
         "linux-x86-64",
+        "kernel-probe-initramfs",
         "td-install",
         "td-firstboot",
         "td-init",

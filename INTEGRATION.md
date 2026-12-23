@@ -61,9 +61,10 @@ On the original power-cut disk, three guest-requested reboots lead to unattended
 to a healthy previous deployment with the same machine identity.
 Three standalone kernel probes use the same runner. Run
 `td-recipe-eval native-boot-kernel /absolute/path/to/td-vmm` to boot
-the kernel recipe's initramfs. Substitute `native-boot-erofs` to read
-the sentinel from a td-built read-only filesystem or `native-boot-kexec`
-to boot the two-kernel handoff fixture. `native-boot-kernel` boots the
+the kernel on `kernel-probe-initramfs`. Substitute `native-boot-erofs`
+to read the sentinel from a td-built read-only filesystem or
+`native-boot-kexec` to boot the two-kernel handoff fixture.
+`native-boot-kernel` boots the
 initramfs a second time with direct-boot ACPI and td's TPM, and Linux
 must bind `tpm_tis` to it then and only then. A third boot suspends to
 RAM: its `/init` enters S3 (deep), the host waits 5 seconds after the
@@ -471,6 +472,7 @@ script of td-boot, td-btrfs, td-btrfs-format, td-desktop-peer, td-firstboot,
 td-init, td-install, td-install-consent, td-install-plan,
 td-install-vm-test, td-json, td-kexec, td-login, td-protector, td-sh, td-sh-syntax,
 td-svc, td-svc-model, td-tpm, td-vmm or td-vtpm, or the recipe of the same name; the linux-x86-64,
+kernel-probe-initramfs,
 system-x86-64, server-x86-64, builder-server-x86-64 or
 forge-server-x86-64 recipe; the
 oracles' code, td-nocloud's seed writer among it; or the integration and native test dispatch in `builder/src/`. The cost is that a

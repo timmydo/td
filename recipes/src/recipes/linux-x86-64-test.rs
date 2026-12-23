@@ -1,4 +1,4 @@
-use crate::shared::{initramfs_cpio_shape_check, BUILD_ROOT_PATH as PATH, BUILD_ROOT_SH as SH};
+use crate::shared::{BUILD_ROOT_PATH as PATH, BUILD_ROOT_SH as SH};
 use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 
 // linux-x86-64-test: behavioral validation of the source-built kernel (#529).
@@ -23,15 +23,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 //   5. bzImage has PE32+ x86-64 EFI application headers and a file-backed
 //      executable entry point, checked by the bounded Rust header reader.
 //      This is a format check, not a firmware boot or Secure Boot proof.
-//   6. initramfs.cpio is a real, COMPLETE newc cpio carrying the whole bootable
-//      userland — via the shared `initramfs_cpio_shape_check` helper (shared.rs)
-//      that the producer rung runs too, so the two cannot drift. It parses the
-//      archive with td-util `cpio -t` (a real newc walk that reds on a truncated/
-//      corrupt stream) and asserts init, bin/td-sh, bin/sh, bin/td-init,
-//      bin/td-util and dev/console are all present plus the `TD-USERLAND-OK`
-//      /init marker. The behavioural proof that it actually boots is the
-//      `td-recipe-eval native-boot-kernel TD-VMM` probe on KVM.
-//   7. The linked vmlinux contains dm-crypt, generic/accelerated AES-XTS,
+//   6. The linked vmlinux contains dm-crypt, generic/accelerated AES-XTS,
 //      HMAC and SHA-256, and no AF_ALG entry points. Checking the ELF
 //      rejects a kernel that violates either condition even if
 //      a recipe or stale .config claims they were selected. This is structural
@@ -39,7 +31,6 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck, Step};
 pub fn recipe() -> Recipe {
     let vmlinux = "{in:linux-x86-64}/vmlinux";
     let bzimage = "{in:linux-x86-64}/bzImage";
-    let initramfs = "{in:linux-x86-64}/initramfs.cpio";
     let readelf = "/usr/bin/readelf";
     let nm = "/usr/bin/nm";
     let mut steps = Vec::new();
@@ -108,8 +99,6 @@ pub fn recipe() -> Recipe {
     steps.push(Step::AssertEfiApplication {
         path: bzimage.into(),
     });
-    let initramfs_check = initramfs_cpio_shape_check(initramfs, "{in:td-util}/bin/td-util");
-    steps.push(Step::run("{root}", &[SH, "-c", &initramfs_check]).env("PATH", PATH));
 
     steps.push(
         Step::run(
@@ -134,7 +123,7 @@ pub fn recipe() -> Recipe {
     });
     steps.push(Step::WriteFile {
         path: "{out}/result".into(),
-        content: "PASS: Linux 7.3.1, source-built in the Debian build root — vmlinux is a well-formed ELF64 x86-64 image carrying the Linux banner and built-in dm-crypt with generic/accelerated AES-XTS and no AF_ALG userspace interfaces, bzImage carries the x86 boot-setup header (0xAA55 + HdrS) and x86-64 PE headers, and initramfs.cpio is a newc cpio carrying the static td-sh, td-init and td-util userland\n".into(),
+        content: "PASS: Linux 7.3.1, source-built in the Debian build root — vmlinux is a well-formed ELF64 x86-64 image carrying the Linux banner and built-in dm-crypt with generic/accelerated AES-XTS and no AF_ALG userspace interfaces, and bzImage carries the x86 boot-setup header (0xAA55 + HdrS) and x86-64 PE headers\n".into(),
         exec: false,
     });
     steps.push(Step::Require {
@@ -144,11 +133,11 @@ pub fn recipe() -> Recipe {
 
     Recipe::mesboot("linux-x86-64-test", "1.0")
         .build_root()
-        .native_inputs(&["linux-x86-64", "td-util"])
+        .native_inputs(&["linux-x86-64"])
         .steps(steps)
         .checks(vec![RecipeCheck::new(
             r#"
-echo ">> recipe-check linux-x86-64-test: build-plan --auto builds linux-x86-64 (Linux 7.3.1 vmlinux + bzImage + td-sh initramfs, source-built in the Debian build root) and asserts a well-formed ELF64 x86-64 vmlinux with the Linux banner and built-in dm-crypt with generic/accelerated AES-XTS and no AF_ALG userspace interfaces, a bzImage carrying x86 boot-setup and EFI application headers, and a newc initramfs.cpio carrying the static td-sh, td-init and td-util userland"
+echo ">> recipe-check linux-x86-64-test: build-plan --auto builds linux-x86-64 (Linux 7.3.1 vmlinux + bzImage, source-built in the Debian build root) and asserts a well-formed ELF64 x86-64 vmlinux with the Linux banner and built-in dm-crypt with generic/accelerated AES-XTS and no AF_ALG userspace interfaces, and a bzImage carrying x86 boot-setup and EFI application headers"
 : "${TD_RECIPE_EVAL:=$PWD/target/release/td-recipe-eval}"
 exec "$TD_RECIPE_EVAL" check-run linux-x86-64-test 1
 "#,

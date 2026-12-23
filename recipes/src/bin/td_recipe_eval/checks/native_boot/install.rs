@@ -162,6 +162,7 @@ fn image_fingerprint(path: &Path) -> Result<(u64, String), String> {
 const OUTPUTS: &[&str] = &[
     "td-install-vm-test",
     "linux-x86-64",
+    PROBE_USERLAND,
     "td-install",
     "td-firstboot",
     "td-init",
@@ -267,13 +268,13 @@ pub(super) struct LiveInstaller {
 impl LiveInstaller {
     pub(super) fn load(runner: &RecipeCheckRunner) -> Result<Self, String> {
         let outputs = runner.build_and_stage("td-install-vm-test", OUTPUTS)?;
-        let [probe, linux, installer, firstboot, init, boot, kexec, btrfs, tzdata] =
+        let [probe, linux, userland, installer, firstboot, init, boot, kexec, btrfs, tzdata] =
             outputs.as_slice()
         else {
             return Err("installation fixture output roster mismatch".into());
         };
         let kernel = linux.join("bzImage");
-        let base = read(&linux.join("initramfs.cpio"))?;
+        let base = read(&userland.join("initramfs.cpio"))?;
         let mut common = Vec::new();
         for (name, source) in [
             ("init", probe.join("bin/td-install-vm-test")),
@@ -3830,6 +3831,10 @@ mod tests {
         assert!(!system.iter().any(|node| node.stem == "td-install-vm-test"));
         let recipe = td_recipe::catalog::lookup("td-install-vm-test").unwrap();
         assert!(recipe.checks.is_none());
+        let built = crate::check_runner::recipe_closure(&["td-install-vm-test"]).unwrap();
+        for output in OUTPUTS {
+            assert!(built.iter().any(|node| node.stem == *output), "{output}");
+        }
     }
 
     /// td-vmm's installer boots take their source media read-only, and an

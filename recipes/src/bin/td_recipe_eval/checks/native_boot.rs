@@ -45,13 +45,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 use td_engine::allocation::Alloc;
 
-use crate::check_runner::{is_executable, RecipeCheckRunner};
+use crate::check_runner::{is_executable, RecipeCheckRunner, PROBE_USERLAND};
 
 use td_recipe::td_boot_protocol;
 
 /// The initramfs /init prints this exact line on ttyS0 once the kernel has reached
 /// userspace and executed its static td-sh. Sourced from the SHARED
-/// `shared::USERLAND_MARKER` const so the /init script (linux-x86-64.rs), the cpio
+/// `shared::USERLAND_MARKER` const so the /init script (kernel-probe-initramfs.rs), the cpio
 /// shape check (shared.rs), and this boot oracle can never disagree on the string.
 const MARKER: &str = td_recipe::shared::USERLAND_MARKER;
 
@@ -4134,23 +4134,27 @@ pub(crate) fn run_kexec(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), St
     Ok(())
 }
 
-/// Build the `linux-x86-64` producer and return its `(bzImage, initramfs.cpio)` —
-/// shared by both boot modes so they build the kernel identically.
+/// Build the kernel and the probes' userland and return
+/// `(bzImage, initramfs.cpio)`, which every direct kernel boot starts from.
 fn build_kernel(runner: &RecipeCheckRunner) -> Result<(PathBuf, PathBuf), String> {
-    runner.prepare_recipe_target("linux-x86-64")?;
-    let build_out = runner.build_plan("linux-x86-64")?;
-    let tree = runner.ladder_out_from(&build_out, "linux-x86-64")?;
-    let bzimage = tree.join("bzImage");
-    let initramfs = tree.join("initramfs.cpio");
-    for (label, path) in [("bzImage", &bzimage), ("initramfs.cpio", &initramfs)] {
-        if !path.is_file() {
-            return Err(format!(
-                "linux-x86-64 output is missing {label} ({}) — the boot check needs both the kernel and its userland",
-                path.display()
-            ));
+    let build = |recipe: &str, file: &str| {
+        runner.prepare_recipe_target(recipe)?;
+        let build_out = runner.build_plan(recipe)?;
+        let path = runner.ladder_out_from(&build_out, recipe)?.join(file);
+        if path.is_file() {
+            Ok(path)
+        } else {
+            Err(native_console::error(
+                runner.admission,
+                "the boot check needs a file its recipe did not build",
+                path.display(),
+            ))
         }
-    }
-    Ok((bzimage, initramfs))
+    };
+    Ok((
+        build("linux-x86-64", "bzImage")?,
+        build(PROBE_USERLAND, "initramfs.cpio")?,
+    ))
 }
 
 /// Build the `kexec-spike-x86-64` producer and return its

@@ -710,8 +710,8 @@ pub fn post_rust_inputs<'a>(extras: &[&'a str]) -> Vec<&'a str> {
 
 /// The exact line the bootable-kernel rung's td-sh `/init` prints on ttyS0 once
 /// the kernel has reached userspace, and that the `native-boot-kernel` command asserts
-/// on. SINGLE SOURCE OF TRUTH shared by the `/init` script, both initramfs shape
-/// checks, and the boot tool (`checks/native_boot.rs`, via `td_recipe::shared`), so the
+/// on. SINGLE SOURCE OF TRUTH shared by the `/init` script, the initramfs shape
+/// check, and the boot tool (`checks/native_boot.rs`, via `td_recipe::shared`), so the
 /// producer, the gated shape check, and the boot oracle can never silently desync.
 pub const USERLAND_MARKER: &str = "TD-USERLAND-OK";
 
@@ -1887,8 +1887,7 @@ pub const KEXEC_STAGE1_MARKER: &str = "TD-KEXEC-BOOT1";
 pub const KEXEC_STAGE2_MARKER: &str = "TD-KEXEC-BOOT2";
 
 /// Shell (for `sh -c`) asserting that `initramfs` is a COMPLETE, well-formed newc cpio
-/// carrying the bootable td-sh userland. Shared by the `linux-x86-64` producer rung
-/// and the `linux-x86-64-test` rung so the two checks cannot drift.
+/// carrying the bootable td-sh userland, for `kernel-probe-initramfs`.
 ///
 /// Uses td-util `cpio -t` for a REAL newc parse whose listing is exact MEMBER NAMES,
 /// not payload greps, which strings embedded in a packed binary can satisfy. td-util
@@ -2280,7 +2279,7 @@ mod tests {
 
     const RECIPE_SHEBANG_INTERPRETERS: &[&str] = &[super::POST_RUST_SH];
     const GUEST_LITERAL_SHEBANGS: &[(&str, &str)] = &[
-        ("linux-x86-64", "{root}/initramfs/init"),
+        ("kernel-probe-initramfs", "{root}/initramfs/init"),
         ("kexec-spike-x86-64", "{root}/inner-init"),
         ("kexec-spike-x86-64", "{root}/outer-init"),
         (

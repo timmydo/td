@@ -1,7 +1,4 @@
-use crate::shared::{
-    initramfs_cpio_shape_check, unpack_into, BUILD_ROOT_PATH as PATH, BUILD_ROOT_SH as SH,
-    EROFS_MARKER, EROFS_PROBE_CONTENT, EROFS_PROBE_SENTINEL, USERLAND_MARKER,
-};
+use crate::shared::{unpack_into, BUILD_ROOT_PATH as PATH, BUILD_ROOT_SH as SH};
 use crate::types::{Recipe, Step, TextEdit};
 
 /// ath11k_pci_power_up's failed start, and the same with the link put back.
@@ -480,18 +477,16 @@ fn config_script() -> String {
 // bc, perl, libelf and gzip, all at /usr/bin. Nothing of the root ships: vmlinux
 // and bzImage are freestanding (`-nostdinc`, linked by `ld`, no interpreter),
 // and the build-root output gate refuses an output that names the root or a
-// non-store interpreter. Three artifacts land in {out}: the uncompressed
-// `vmlinux` ELF, the compressed, bootable `bzImage`, and a tiny `initramfs.cpio`
-// userland (see BOOTABLE below). bzImage's self-extracting payload is gzip
+// non-store interpreter. {out} holds the uncompressed `vmlinux` ELF with its
+// System.map, the compressed, bootable `bzImage`, and
+// `modules.builtin.modinfo`. bzImage's self-extracting payload is gzip
 // (kbuild's `cat vmlinux.bin | $(KGZIP) -n -f -9 > vmlinux.bin.gz`);
 // CONFIG_KERNEL_GZIP is pinned so the compressor is always gzip.
 //
 // BOOTABLE (re #529): the config also turns on the 8250 serial console
 // (SERIAL_8250 + SERIAL_8250_CONSOLE, PRINTK/TTY), ELF + #! exec (BINFMT_ELF,
-// BINFMT_SCRIPT), and initramfs load (BLK_DEV_INITRD), and the recipe packs a
-// tiny EXTERNAL initramfs (gen_init_cpio) holding td's STATIC td-sh, td-init and
-// td-util plus a /init that prints a marker on ttyS0 and reboots. A THIRD {out} artifact
-// (initramfs.cpio) lands alongside vmlinux/bzImage.
+// BINFMT_SCRIPT), and initramfs load (BLK_DEV_INITRD). Every initramfs is an
+// external file of another recipe; kernel-probe-initramfs is the smallest.
 //
 // USABLE (re #541): the config also turns on the pseudo-filesystems a real
 // userland needs — PROC_FS (/proc), SYSFS (/sys), DEVTMPFS (the /dev filesystem
@@ -514,8 +509,9 @@ fn config_script() -> String {
 // on: the kernel still boots via a minimal initramfs that then mounts and
 // switch_roots into the erofs disk (the switch_root itself is #550). The
 // operator command `td-recipe-eval native-boot-kernel TD-VMM` boots the
-// kernel and initramfs on KVM and checks the userland marker. The producer
-// rung and linux-x86-64-test check the artifacts in the recipe sandbox.
+// kernel with kernel-probe-initramfs on KVM and checks the userland marker.
+// The producer rung and linux-x86-64-test check the kernel in the recipe
+// sandbox.
 //
 // NETWORKING (link-up + DHCP, re the td-netd bring-up daemon): the config turns
 // on the networking stack the static `td-netd` needs — NET (the whole stack),
@@ -539,8 +535,6 @@ fn config_script() -> String {
 // (audited): openssl (no module signing / trusted keys), pahole (BTF off),
 // python and kmod; perl, python3, cpio and rsync are in the root but this
 // config runs none of them. INITRAMFS_SOURCE stays "" and IKHEADERS/modules stay off.
-// The external initramfs below is packed by td-util's gen_init_cpio, the same
-// packer system-x86-64 uses.
 pub fn recipe() -> Recipe {
     // A recipe's own source lands in TD_INPUT_MAP under the LOCAL name `{name}-source`
     // (`linux-x86-64-source`), synthesized from the recipe NAME — NOT under its
@@ -1173,96 +1167,7 @@ pub fn recipe() -> Recipe {
         .env("MAKELEVEL", ""),
     );
 
-    // ---- Bootable userland: a static td-sh initramfs (re #529) ----
-    // The kernel is now serial-console + initramfs capable (the config deltas
-    // above add the 8250 console, BINFMT_ELF/SCRIPT, and BLK_DEV_INITRD). Pack a
-    // tiny initramfs whose /init prints a marker on ttyS0, optionally mounts an
-    // attached erofs disk read-only (re #549) and prints a second marker, then
-    // reboots — so the native boot probes can prove the source-built
-    // kernel both reaches a real userland AND mounts the read-only erofs root. The
-    // initramfs is an external boot artifact, keeping bzImage a pure
-    // kernel — INITRAMFS_SOURCE stays "".
-    //
-    // td-util's gen_init_cpio packs the newc cpio from a spec WITHOUT needing
-    // mknod privilege: the `nod /dev/console` entry
-    // is written straight into the archive, which the unprivileged host-free
-    // sandbox could not create on a real filesystem. td-sh, td-init and td-util
-    // are STATIC, so the initramfs is self-contained — no glibc closure, no host
-    // bytes.
-
-    // The /init the kernel execs (rdinit=/init): a #! script (BINFMT_SCRIPT) that
-    // prints the userland marker the boot check greps for, THEN — if a virtio-blk
-    // erofs disk is attached (the `native-boot-erofs` tool, re #549) — mounts it
-    // read-only and prints a second marker on success, then resets with `reboot -f`. echo is a td-sh builtin, so the userland
-    // marker prints even if the reboot were unavailable (the boot check's
-    // wall-clock ceiling then bounds the run).
-    //
-    // Applet reachability: this initramfs packs td-sh (as /bin/sh), td-init and
-    // td-util and no per-applet symlinks, so every applet is reached explicitly:
-    // `mount` and `reboot` as `/bin/td-init <applet>`, `mkdir`, `sleep` and `cat`
-    // as `/bin/td-util <applet>`. `echo` and `[` are td-sh builtins.
-    //
-    // Disk probe (gated on /dev/vda so a diskless boot is unaffected — the plain
-    // `native-boot-kernel` check stops on USERLAND_MARKER, printed first, before this
-    // runs): mount devtmpfs so the virtio-blk node appears, settle briefly for the
-    // async probe, then mount /dev/vda READ-ONLY as erofs and read the sentinel the
-    // image was built with. The sentinel's CONTENT is read back with `cat` and
-    // string-compared (not just `test -f`), so a corrupt/missing DATA block cannot
-    // green — EROFS_MARKER prints only when the mount AND the data read-back both
-    // succeed, making it a true read-only-erofs-mount proof. mount stderr is left on
-    // the console (no `2>/dev/null`) so a mount failure is visible in the boot
-    // oracle's captured serial log. This is the seed of the #550 two-stage boot,
-    // where the `reboot -f` becomes the switch_root into the mounted root.
-    steps.push(Step::WriteFile {
-        path: "{root}/initramfs/init".into(),
-        content: format!(
-            "#!/bin/sh\n\
-             echo {USERLAND_MARKER}\n\
-             /bin/td-util mkdir -p /mnt\n\
-             /bin/td-init mount -t devtmpfs dev /dev\n\
-             n=0\n\
-             while [ \"$n\" -lt 5 ] && ! [ -b /dev/vda ]; do /bin/td-util sleep 1; n=$((n+1)); done\n\
-             if [ -b /dev/vda ]; then \
-             if /bin/td-init mount -t erofs -o ro /dev/vda /mnt; then \
-             if [ \"$(/bin/td-util cat /mnt/{EROFS_PROBE_SENTINEL})\" = {EROFS_PROBE_CONTENT} ]; then echo {EROFS_MARKER}; fi; \
-             fi; \
-             fi\n\
-             exec /bin/td-init reboot -f\n"
-        ),
-        exec: true,
-    });
-    // gen_init_cpio spec: /dev/console for init's stdio, static td-sh with a
-    // /bin/sh -> td-sh symlink for the #! interpreter, td-init, td-util, and /init.
-    steps.push(Step::WriteFile {
-        path: "{root}/initramfs/spec".into(),
-        content: "dir /dev 0755 0 0\n\
-                  nod /dev/console 0600 0 0 c 5 1\n\
-                  dir /bin 0755 0 0\n\
-                  file /bin/td-sh {in:td-sh}/bin/td-sh 0755 0 0\n\
-                  slink /bin/sh /bin/td-sh 0777 0 0\n\
-                  file /bin/td-init {in:td-init}/bin/td-init 0755 0 0\n\
-                  file /bin/td-util {in:td-util}/bin/td-util 0755 0 0\n\
-                  file /init {root}/initramfs/init 0755 0 0\n"
-            .into(),
-        exec: false,
-    });
-    // Pack the initramfs. `-t 1` pins every entry's mtime (1s past the epoch):
-    // /init is written fresh by this build, so a stat mtime would differ across
-    // otherwise-identical builds of this content-addressed artifact.
-    steps.push(
-        Step::run(
-            "{src}",
-            &[
-                SH,
-                "-c",
-                "'{in:td-util}/bin/td-util' gen_init_cpio -t 1 {root}/initramfs/spec > {root}/initramfs.cpio",
-            ],
-        )
-        .env("PATH", PATH),
-    );
-
-    // Land the uncompressed ELF + its symbol map + the bootable bzImage + the
-    // external initramfs.
+    // Land the uncompressed ELF, its symbol map and the bootable bzImage.
     steps.push(Step::MkDir {
         path: "{out}".into(),
     });
@@ -1274,7 +1179,6 @@ pub fn recipe() -> Recipe {
             // say, from any Linux system, whether this kernel fits that machine.
             "{src}/modules.builtin.modinfo".into(),
             "{src}/arch/x86/boot/bzImage".into(),
-            "{root}/initramfs.cpio".into(),
         ],
         dest: "{out}".into(),
     });
@@ -1283,7 +1187,6 @@ pub fn recipe() -> Recipe {
             "{out}/vmlinux".into(),
             "{out}/bzImage".into(),
             "{out}/modules.builtin.modinfo".into(),
-            "{out}/initramfs.cpio".into(),
         ],
         exec: false,
     });
@@ -1346,25 +1249,11 @@ pub fn recipe() -> Recipe {
     steps.push(Step::AssertEfiApplication {
         path: "{out}/bzImage".into(),
     });
-    // [initramfs] the packed userland must be a real, COMPLETE newc cpio carrying
-    // the whole bootable userland — not merely a well-formed header. The shared
-    // `initramfs_cpio_shape_check` helper (recipes/src/shared.rs) parses the archive
-    // with td-util `cpio -t` — a real newc walk that reds on a truncated/corrupt
-    // stream and yields the exact member names — then asserts init, bin/td-sh,
-    // bin/sh, bin/td-init, bin/td-util and dev/console are all present and the
-    // `TD-USERLAND-OK` /init marker is
-    // packed. The producer rung and the fast `linux-x86-64-test` tier run the SAME
-    // check so they cannot drift. The native kernel probe is the behavioural proof
-    // (it boots this cpio); this is the fast producer-rung shape check.
-    let initramfs_check =
-        initramfs_cpio_shape_check("{out}/initramfs.cpio", "{in:td-util}/bin/td-util");
-    steps.push(Step::run("{out}", &[SH, "-c", &initramfs_check]).env("PATH", PATH));
 
-    // td-sh, td-init and td-util are initramfs contents; td-util also packs it.
+    // td's own programs are no input: a change to one would rebuild the kernel.
     Recipe::mesboot("linux-x86-64", "7.3.1")
         .source_input("linux-kernel-source")
         .build_root()
-        .native_inputs(&["td-sh", "td-init", "td-util"])
         .steps(steps)
 }
 
@@ -2121,6 +2010,10 @@ mod tests {
     fn wcn6855_wifi_is_builtin_with_its_firmware_outside_the_kernel() {
         let recipe = recipe();
         assert_eq!(recipe.inputs, None, "the kernel names no firmware");
+        assert_eq!(
+            recipe.native_inputs, None,
+            "a change to another td recipe would rebuild the kernel"
+        );
         let steps = recipe.steps.unwrap_or_default();
         let text = steps
             .iter()

@@ -792,6 +792,24 @@ fn oracle_reach(targets: &[&str]) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
+/// The recipe of the small userland `native_boot::build_kernel` gives a td
+/// kernel.
+pub(crate) const PROBE_USERLAND: &str = "kernel-probe-initramfs";
+
+/// A boot command's `targets` and `PROBE_USERLAND`. Most commands boot it,
+/// some through a peer guest, so every one may build it.
+fn oracle_targets<'a>(
+    admission: &allocation::Alloc,
+    targets: &[&'a str],
+) -> Result<Vec<&'a str>, String> {
+    let refused = |_| command_diagnostic(admission, &["boot targets: out of memory"]);
+    let mut all = allocation::with_capacity_in(admission, targets.len().saturating_add(1))
+        .map_err(refused)?;
+    allocation::extend_from_slice_in(admission, &mut all, targets).map_err(refused)?;
+    allocation::push_in(admission, &mut all, PROBE_USERLAND).map_err(refused)?;
+    Ok(all)
+}
+
 fn native_desktop_cli(
     admission: &allocation::Alloc,
     vmm: &Path,
@@ -811,6 +829,7 @@ fn native_desktop_cli(
         "glibc-x86-64",
     ];
     crate::checks::native_boot::require_native_kvm(admission)?;
+    let targets = &oracle_targets(admission, targets)?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
         allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
@@ -1072,6 +1091,7 @@ fn native_fixture(
     run: impl FnOnce(&RecipeCheckRunner) -> Result<(), String>,
 ) -> Result<(), String> {
     crate::checks::native_boot::require_native_kvm(admission)?;
+    let targets = &oracle_targets(admission, targets)?;
     ensure_targets_provenance(targets)?;
     let root = env::current_dir().map_err(|e| {
         allocation::format_in(admission, format_args!("current dir: {e}")).unwrap_or_default()
@@ -11629,6 +11649,26 @@ chmod 755 '{}'
             Some(verdict_key_of(&parts))
         );
         let _ = fs::remove_dir_all(&lw);
+    }
+
+    /// `build_kernel` refuses a recipe its command may not build, and only a
+    /// host with KVM gets that far.
+    #[test]
+    fn every_kernel_boot_command_may_build_the_probe_userland() {
+        let all = oracle_targets(&allocation::Alloc::UNLIMITED, &["ovmf-test-firmware"]).unwrap();
+        assert_eq!(all, ["ovmf-test-firmware", "kernel-probe-initramfs"]);
+        let reach = oracle_reach(&all).unwrap();
+        for stem in ["ovmf-test-firmware", "kernel-probe-initramfs", "td-sh"] {
+            assert!(reach.contains(stem), "{stem}");
+        }
+        assert!(oracle_targets(&allocation::Alloc::new(0), &["td-btrfs"]).is_err());
+        let text = include_str!("check_runner.rs");
+        for name in ["native_fixture", "native_desktop_cli"] {
+            let (_, body) = text.split_once(&format!("\nfn {name}(")).unwrap();
+            let (body, _) = body.split_once("\n}\n").unwrap();
+            let added = body.find("let targets = &oracle_targets(").unwrap();
+            assert!(added < body.find("ensure_targets_provenance(").unwrap());
+        }
     }
 
     /// Every boot command asks for KVM before it

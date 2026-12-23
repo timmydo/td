@@ -22,13 +22,14 @@ Recording under td-vmm. From the repository root, with td-vmm built:
     target/release/td-recipe-eval record-eventlog /absolute/path/to/td-vmm OUT-DIR
 
 builds linux-x86-64 (Linux 7.3.1; ovmf.txt's chain a kernel-sha256 is
-3fa89bbc...42fe0a0), td-install and ovmf-test-firmware, QEMU 10.2.1's
+3fa89bbc...42fe0a0), kernel-probe-initramfs, td-install and
+ovmf-test-firmware, QEMU 10.2.1's
 bundled edk2-stable202408 firmware (pc-bios/edk2-x86_64-code.fd and
 edk2-i386-vars.fd, so Secure Boot off). It boots each chain under td-vmm
 on KVM: `--ovmf` with a fresh copy of the variables, td-install's EFI
 layout on a read-only disk holding the chain's kernel as
 EFI/BOOT/BOOTX64.EFI and its EFI/BOOT/INITRD, and a fresh td-vtpm state
-(`--tpm`). Each INITRD is linux-x86-64's initramfs followed by an archive
+(`--tpm`). Each INITRD is kernel-probe-initramfs followed by an archive
 whose /init mounts securityfs and prints the log and the PCRs on the serial
 console, so each log was read from
 /sys/kernel/security/tpm0/binary_bios_measurements by the kernel td ships,
