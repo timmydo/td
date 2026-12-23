@@ -329,6 +329,51 @@ impl Session {
             .transpose()
     }
 
+    /// Take the click's intent. The host must still admit the prompt.
+    pub fn take_passkey(&mut self) -> Option<crate::PasskeyRequest> {
+        self.page
+            .dom
+            .passkey
+            .take()
+            .filter(|_| self.page.stopped.is_none())
+    }
+
+    /// Settle the outstanding prompt in this same realm. Only a successful
+    /// reply's checkpoint may offer a direct submission to the host.
+    pub fn finish_passkey(
+        &mut self,
+        host: &mut dyn PageHost,
+        reply: Option<crate::PasskeyResponse<'_>>,
+    ) -> Result<Option<NodeId>, Termination> {
+        use td_js::Argument::{Bytes, Text};
+        let answer;
+        let args: &[td_js::Argument<'_>] = if let Some(r) = reply {
+            answer = [
+                Text("passkey"),
+                Bytes(r.client),
+                Bytes(r.authenticator),
+                Bytes(r.raw_id),
+                Bytes(r.user),
+                Bytes(r.signature),
+            ];
+            &answer
+        } else {
+            &[Text("passkey")]
+        };
+        self.page.dom.passkey = None;
+        self.page.dom.direct = None;
+        self.page.dom.completing = reply.is_some();
+        let result = self
+            .page
+            .step(host, Task::Reply(args), SLICE)
+            .and_then(|out| self.finish(host, out));
+        self.page.dom.completing = false;
+        if result? != Outcome::Normal {
+            return Err(self.stop(Fault::Corrupt.into()));
+        }
+        Ok(self.page.dom.direct.take())
+    }
+
     /// A request must pass host policy before opening a transport.
     pub fn take_socket(&mut self) -> Option<super::SocketRequest> {
         self.page.dom.sockets.as_mut()?.take()
@@ -872,8 +917,13 @@ impl Session {
 
     /// Returns whether the dispatch cancelled the default action.
     pub fn click(&mut self, host: &mut dyn PageHost, target: NodeId) -> Result<bool, Termination> {
-        let out = self.page.click(host, target, SLICE)?;
-        self.dispatched(host, out)
+        self.page.dom.activating = true;
+        let result = self
+            .page
+            .click(host, target, SLICE)
+            .and_then(|out| self.dispatched(host, out));
+        self.page.dom.activating = false;
+        result
     }
 
     /// Dispatch to the hit element with the window's separate default
@@ -891,8 +941,13 @@ impl Session {
             Argument::Number(hit.index() as f64),
             Argument::Number(activation.map_or(-1.0, |id| id.index() as f64)),
         ];
-        let out = self.page.step(host, Task::Reply(&args), SLICE)?;
-        self.dispatched(host, out)
+        self.page.dom.activating = true;
+        let result = self
+            .page
+            .step(host, Task::Reply(&args), SLICE)
+            .and_then(|out| self.dispatched(host, out));
+        self.page.dom.activating = false;
+        result
     }
 
     /// Current public edit state. HTML snapshots preserve default attributes.

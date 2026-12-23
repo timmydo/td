@@ -378,6 +378,20 @@ impl StoredSession {
         self.inner.edited_text(target)
     }
 
+    pub fn take_passkey(&mut self) -> Option<crate::PasskeyRequest> {
+        self.inner.take_passkey()
+    }
+
+    pub fn finish_passkey(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+        reply: Option<crate::PasskeyResponse<'_>>,
+    ) -> Result<Option<NodeId>, Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.finish_passkey(&mut access, reply)
+    }
+
     /// See `Session::take_submission`.
     pub fn take_submission(&mut self) -> Option<crate::FormRequest> {
         self.inner.take_submission()

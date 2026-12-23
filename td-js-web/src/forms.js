@@ -253,7 +253,60 @@
             return false;
         }finally{clicking=false;}
     }
+    // One prompt per browser click. The host independently binds the RP
+    // to the fetched origin and decides whether to offer the request.
+    const Future=Promise, Failure=Error;
+    let prompt=null;
+    function denied(){
+        const e=new Failure("Credential unavailable");
+        define(e,"name",{__proto__:null,value:"NotAllowedError"});
+        return e;
+    }
+    function credential(createKey,options){
+        return new Future((resolve,reject)=>{
+            if(!clicking || prompt || requested)throw denied();
+            const key=options.publicKey;
+            const rp=createKey?key.rp.id:key.rpId;
+            const choice=createKey?key.authenticatorSelection:key;
+            if(typeof rp!=="string" || choice.userVerification!=="required" ||
+               key.timeout!==120000 || options.signal!==undefined ||
+               options.mediation!==undefined || key.extensions!==undefined)throw denied();
+            if(createKey){
+                const params=key.pubKeyCredParams;
+                if(params.length!==1 || params[0].type!=="public-key" || params[0].alg!==-7 ||
+                   key.attestation!=="none" || choice.residentKey!=="required" ||
+                   choice.authenticatorAttachment!==undefined || key.excludeCredentials!==undefined ||
+                   key.user.name!=="Integrator" || key.user.displayName!=="Integrator")throw denied();
+            }else if(key.allowCredentials!==undefined)throw denied();
+            const challenge=key.challenge, handle=createKey?key.user.id:undefined;
+            if(prompt || requested || !native("passkey",rp,challenge,createKey?1:0,handle))throw denied();
+            prompt={__proto__:null,resolve,reject,createKey};
+            requested=true;
+        });
+    }
+    const credentials={
+        create(options){return credential(true,options);},
+        get(options){return credential(false,options);}
+    };
+    define(globalThis,"navigator",{__proto__:null,value:{credentials},configurable:true});
+    function finish(clientDataJSON,authenticatorData,rawId,userHandle,signature){
+        const p=prompt;
+        if(!p)return false;
+        prompt=null;
+        if(!clientDataJSON){
+            p.reject(denied());
+        }else{
+            const response=p.createKey
+                ? {clientDataJSON,getAuthenticatorData(){return authenticatorData;}}
+                : {clientDataJSON,authenticatorData,userHandle,signature};
+            p.resolve({type:"public-key",rawId,response});
+        }
+        return false;
+    }
     class HTMLFormElement extends Element {
+        submit(){
+            if(!native("directSubmit",form(this)))throw denied();
+        }
         get elements(){return elements(this);}
         get length(){return controls(form(this)).length;}
         get method(){return apply(lower,attr(form(this),"method")??"get",[]);}
@@ -397,5 +450,5 @@
         define(type.prototype,Symbol.toStringTag,{value:type.name,configurable:true});
         define(globalThis,type.name,{value:type,writable:true,configurable:true});
     }
-    return {form:HTMLFormElement.prototype,button:HTMLButtonElement.prototype,click};
+    return {form:HTMLFormElement.prototype,button:HTMLButtonElement.prototype,click,finish};
 })

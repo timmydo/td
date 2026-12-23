@@ -1463,9 +1463,10 @@ action to the browser. The window supplies the default action target
 separately from the event hit. Require it on the composed path and
 check only that target for submission. Without window hit testing,
 stop at the first actionable element. Reentry on that form is ignored. Keyboard
-submission stays with the window. No submit method bypasses checks.
+submission stays with the window. Direct submit is limited to the website
+credential completion described below.
 
-Only during host click dispatch may a successful explicit request
+Only during host click dispatch may a successful requestSubmit
 leave a pending navigation intent. A failed explicit request leaves
 the click's normal default action alone. An ordinary submit click can
 ask for feedback on the first public control or submit button whose
@@ -1482,6 +1483,24 @@ name. An empty assignment clears this synthetic selection. Neither
 the selection nor any File data crosses into the browser's file
 chooser, painted selection or submission. Files selected by the
 person remain entirely private. There is no drag event bridge.
+
+## Website credentials
+
+The navigator.credentials subset accepts a single discoverable ES256
+credential request from a host click. The HTTPS host must exactly match
+the RP ID. Parent domains, IP literals, .invalid, lists, extensions, optional user
+verification and alternate timeouts are outside this subset. Challenges
+and registration handles each occupy 32 bytes. Creation uses no
+attestation and a fixed Integrator account. The timeout is 120 seconds.
+
+The binding passes only the challenge and optional user handle to the
+host. It confers no device authority. The browser must validate the
+gesture and current document, derive the origin from the fetch, require
+consent and answer only that session. A refusal rejects the promise.
+A successful reply copies output fields into fresh ArrayBuffers. Only
+its own task through the microtask checkpoint can return one direct
+form.submit intent. The browser must recheck the form, controls and
+origin before sending it.
 
 ## HTML canvas
 

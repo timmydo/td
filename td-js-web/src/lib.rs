@@ -30,6 +30,24 @@ pub struct Canvas<'a> {
     pub revision: u64,
 }
 pub use dom::controls::{Control, KeyEvent, KeyKind};
+/// Untrusted WebAuthn intent. Only the browser supplies the origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasskeyRequest {
+    pub challenge: [u8; 32],
+    /// Present for creating a discoverable credential.
+    pub handle: Option<[u8; 32]>,
+}
+
+/// WebAuthn output fields copied into fresh page buffers.
+#[derive(Clone, Copy)]
+pub struct PasskeyResponse<'a> {
+    pub client: &'a [u8],
+    pub authenticator: &'a [u8],
+    pub raw_id: &'a [u8],
+    pub user: &'a [u8],
+    pub signature: &'a [u8],
+}
+
 /// A page intent without authority to navigate or read private controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FormRequest {

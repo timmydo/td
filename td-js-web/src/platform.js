@@ -2516,7 +2516,8 @@
             return host?receiver(host):null;
         });
     const reply=installFetch && installFetch(eventAPI,installSocket,blobs);
-    return (type,id,payload,code,flags)=>{
+    return (type,id,payload,code,flags,signature)=>{
+        if(type==="passkey")return forms.finish(id,payload,code,flags,signature);
         if(typeof type==="number") return reply.fetch(type,id,payload,code,flags);
         if(type==="socket") return reply.socket(id,payload,code,flags);
         if(type==="worker") return workerReply(id,payload);

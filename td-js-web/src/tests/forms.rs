@@ -1,6 +1,157 @@
 use super::*;
 
 #[test]
+fn passkey_registration_requires_a_host_click_and_retires_cancelled_intents() {
+    let html = r#"<p id=x>.</p><form id=f><button id=b type=button>Make</button></form><script>
+        const f=document.getElementById("f"), x=document.getElementById("x");
+        try{f.submit();}catch{x.textContent="blocked";}
+        document.getElementById("b").addEventListener("click",async ()=>{
+            try{
+                const result=await navigator.credentials.create({publicKey:{
+                    challenge:new Uint8Array(32),timeout:120000,attestation:"none",
+                    rp:{id:location.hostname,name:"td-forge"},
+                    user:{id:new Uint8Array(32),name:"Integrator",displayName:"Integrator"},
+                    pubKeyCredParams:[{type:"public-key",alg:-7}],
+                    authenticatorSelection:{userVerification:"required",residentKey:"required"}
+                }});
+                x.textContent=btoa(String.fromCharCode(...new Uint8Array(result.response.getAuthenticatorData())));
+                f.submit();
+            }catch{x.textContent="cancelled";}
+        });
+    </script>"#;
+    let mut clock = Clock::default();
+    let budget = Budget::new(32 << 20).unwrap();
+    let mut s = Session::prepare_scripts(html, &budget, &mut clock, false, "https://example.org/")
+        .unwrap()
+        .unwrap()
+        .start(
+            EngineOptions {
+                hash_key: [21, 22],
+                stress: false,
+                verify: false,
+                print: false,
+            },
+            &mut clock,
+        )
+        .unwrap();
+    let tree = s.snapshot(&budget).unwrap();
+    let b = by_id(&tree, "b");
+    assert_timer_text(&mut s, "blocked");
+    s.click(&mut clock, b).unwrap();
+    assert_eq!(s.finish_passkey(&mut clock, None).unwrap(), None);
+    assert!(s.take_passkey().is_none());
+    assert_timer_text(&mut s, "cancelled");
+    s.click(&mut clock, b).unwrap();
+    assert_eq!(s.take_passkey().unwrap().handle, Some([0; 32]));
+    let reply = PasskeyResponse {
+        client: b"{}",
+        authenticator: b"abc",
+        raw_id: b"id",
+        user: &[],
+        signature: &[],
+    };
+    assert_eq!(
+        s.finish_passkey(&mut clock, Some(reply)).unwrap(),
+        Some(by_id(&tree, "f"))
+    );
+    assert_timer_text(&mut s, "YWJj");
+    assert_eq!(s.errors(), 0);
+}
+
+#[test]
+fn passkey_intents_bind_the_host_and_submit_only_at_success() {
+    let html = r#"<form id=f><input type=hidden id=h><button type=button id=b>Sign</button></form>
+    <p id=x>.</p><script>
+    const f=document.getElementById("f"), b=document.getElementById("b"), x=document.getElementById("x");
+    b.addEventListener("click",async ()=>{
+        try{
+            b.disabled=true;
+            const a=await navigator.credentials.get({publicKey:{
+                challenge:new Uint8Array(32),rpId:location.hostname,timeout:120000,userVerification:"required"}});
+            document.getElementById("h").value=btoa(String.fromCharCode(...new Uint8Array(a.response.signature)));
+            f.submit();
+            x.textContent="ok";
+        }catch{b.disabled=false;x.textContent="rejected";}
+    });
+    </script>"#;
+    let mut clock = Clock::default();
+    for (url, rp, allowed) in [
+        ("https://sub.example.org/", "location.hostname", true),
+        ("https://sub.example.org/", "'example.org'", false),
+        ("http://sub.example.org/", "location.hostname", false),
+        ("https://192.0.2.1/", "location.hostname", false),
+        ("https://[::1]/", "location.hostname", false),
+        ("https://[::ffff:192.0.2.1]/", "location.hostname", false),
+    ] {
+        let budget = Budget::new(32 << 20).unwrap();
+        let mut session = Session::prepare_scripts(
+            &html.replace("location.hostname", rp),
+            &budget,
+            &mut clock,
+            false,
+            url,
+        )
+        .unwrap()
+        .unwrap()
+        .start(
+            EngineOptions {
+                hash_key: [21, 22],
+                stress: false,
+                verify: false,
+                print: false,
+            },
+            &mut clock,
+        )
+        .unwrap();
+        let tree = session.snapshot(&budget).unwrap();
+        let b = by_id(&tree, "b");
+        session
+            .click_with_activation(&mut clock, b, Some(b))
+            .unwrap();
+        assert_eq!(
+            session.take_passkey(),
+            allowed.then_some(PasskeyRequest {
+                challenge: [0; 32],
+                handle: None
+            })
+        );
+        assert!(session.take_submission().is_none());
+        if allowed {
+            assert_eq!(session.finish_passkey(&mut clock, None).unwrap(), None);
+            assert_timer_text(&mut session, "rejected");
+            session
+                .click_with_activation(&mut clock, b, Some(b))
+                .unwrap();
+            assert!(session.take_passkey().is_some());
+            let reply = PasskeyResponse {
+                client: b"{}",
+                authenticator: b"auth",
+                raw_id: b"key",
+                user: b"id",
+                signature: b"sig",
+            };
+            assert_eq!(
+                session.finish_passkey(&mut clock, Some(reply)).unwrap(),
+                Some(by_id(&tree, "f"))
+            );
+            assert_timer_text(&mut session, "ok");
+            let next = session.snapshot(&budget).unwrap();
+            assert_eq!(
+                next.node(by_id(&next, "h"))
+                    .unwrap()
+                    .element()
+                    .unwrap()
+                    .attribute("value"),
+                Some("c2ln")
+            );
+        } else {
+            assert_timer_text(&mut session, "rejected");
+        }
+        assert_eq!(session.errors(), 0);
+    }
+}
+
+#[test]
 fn form_script_can_disable_the_button_and_write_a_private_hidden_response() {
     let mut p = page("<form><input id=h type=HIDDEN value=old><button type=button id=b>Go</button><input id=p type=password value=private><input id=t></form>", false);
     run(

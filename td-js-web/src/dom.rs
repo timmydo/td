@@ -38,6 +38,10 @@ pub(super) struct Dom {
     timer_origin: Option<u64>,
     pub next_timer: Option<u64>,
     pub observations: Option<bool>,
+    pub activating: bool,
+    pub completing: bool,
+    pub direct: Option<NodeId>,
+    pub passkey: Option<crate::PasskeyRequest>,
     pub submission: Option<crate::FormRequest>,
     pub timer_level: u32,
     pub pending_scripts: BudgetVec<NodeId>,
@@ -184,6 +188,10 @@ impl Dom {
             timer_origin: None,
             next_timer: None,
             observations: None,
+            activating: false,
+            completing: false,
+            direct: None,
+            passkey: None,
             submission: None,
             timer_level: 0,
             pending_scripts,
@@ -703,6 +711,52 @@ impl Host for Environment<'_> {
                 Err(td_css::Error::Memory(e)) => return Err(Termination::from(e).into()),
                 Err(_) => false,
             }));
+        }
+        if is(b"passkey") {
+            if !dom.activating || dom.passkey.is_some() {
+                return Ok(Reply::Bool(false));
+            }
+            let Some(address) = dom.address.as_deref() else {
+                return Ok(Reply::Bool(false));
+            };
+            call.charge((address.len() + 512) as u32);
+            let Some(url) = crate::url::canonical_document(address) else {
+                return Ok(Reply::Bool(false));
+            };
+            let host = url.destination.host.as_str();
+            if !url.https
+                || !host.contains('.')
+                || host.starts_with('[')
+                || host.ends_with('.')
+                || host.ends_with(".invalid")
+                || host.parse::<core::net::IpAddr>().is_ok()
+                || !call.text(1)?.same(StrView::Latin1(host.as_bytes()))
+            {
+                return Ok(Reply::Bool(false));
+            }
+            let field = |i| -> Result<Option<[u8; 32]>, BindingError> {
+                Ok(call.buffer_source(i)?.and_then(|v| v.try_into().ok()))
+            };
+            let Some(challenge) = field(2)? else {
+                return Ok(Reply::Bool(false));
+            };
+            let handle = if call.number(3)? == 1.0 {
+                let Some(handle) = field(4)? else {
+                    return Ok(Reply::Bool(false));
+                };
+                Some(handle)
+            } else {
+                None
+            };
+            dom.passkey = Some(crate::PasskeyRequest { challenge, handle });
+            return Ok(Reply::Bool(true));
+        }
+        if is(b"directSubmit") {
+            if dom.completing && dom.direct.is_none() {
+                dom.direct = Some(dom.resolve(call.number(1)?)?);
+                return Ok(Reply::Bool(true));
+            }
+            return Ok(Reply::Bool(false));
         }
         if is(b"publicField") {
             let node = dom.resolve(call.number(1)?)?;
