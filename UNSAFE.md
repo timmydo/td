@@ -10,8 +10,8 @@ record and the code disagree, one of them is a bug.
 ## The rule
 
 In the control-plane engine `unsafe` is confined to the raw-syscall layer
-in `builder/src/sys.rs` and the low-level conversions in `nar.rs` and
-`sandbox.rs`. Those three files carry `#![allow(unsafe_code)]` so builder
+in `builder/src/sys.rs` and the low-level conversions in
+`sandbox.rs`. Those two files carry `#![allow(unsafe_code)]` so builder
 can stay `libc`-free. Every other
 engine crate (the shared `engine` lib and
 `recipes`/`fetch`/`feed`/`subst`) `forbid`s `unsafe_code`.

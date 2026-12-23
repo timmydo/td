@@ -7,22 +7,51 @@
 //!     appear: read_dir does not yield them);
 //!   - a regular file is "executable" iff (mode & 0o100);
 //!   - symlink targets are written verbatim (readlink, no resolution).
+//!
 //! The serialization streams into any Write — the nar-hash CLI wires it to
 //! the SHA-256 hasher so file contents are never buffered whole.
+//!
+//! td-builder hashes and unpacks store paths with it, and td-admin's service
+//! bundle installer includes it by path (SERVICES.md, "Install and update").
+//! A crate that does mounts `crate::allocation` as here and, for the tests
+//! below, td-fs's `TempDir` module as `crate::test_temp` under `cfg(test)`.
+//!
+//! The reservations are the caller's: `write_nar_in` and `read_nar_in` take
+//! the allowance, and `write_nar` and `read_nar` have none to keep to.
 
-#![allow(clippy::indexing_slicing)] // grandfathered: pre-dates the rust-lint rules (AGENTS.md); remove when cleaned
-#![allow(unsafe_code)] // confined raw-syscall / low-level layer (UNSAFE.md)
-
+use crate::allocation::{self, Alloc};
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
+/// A refused reservation, without a diagnostic that would need another.
+fn exhausted<E>(_: E) -> io::Error {
+    io::ErrorKind::OutOfMemory.into()
+}
+
+fn invalid(admission: &Alloc, what: fmt::Arguments<'_>) -> io::Error {
+    match allocation::format_in(admission, what) {
+        Ok(text) => io::Error::new(io::ErrorKind::InvalidData, text),
+        Err(error) => exhausted(error),
+    }
+}
+
+/// The zero bytes that pad a `len`-byte frame to its 8-byte boundary.
+fn padding(len: u64) -> &'static [u8] {
+    const ZEROS: &[u8] = &[0; 7];
+    let pad = usize::try_from(len.wrapping_neg() % 8).unwrap_or(0);
+    ZEROS.get(..pad).unwrap_or(&[])
+}
+
 fn write_framed(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    out.write_all(&(bytes.len() as u64).to_le_bytes())?;
+    let len = bytes.len() as u64;
+    out.write_all(&len.to_le_bytes())?;
     out.write_all(bytes)?;
-    let pad = (8 - bytes.len() % 8) % 8;
-    out.write_all(&[0u8; 8][..pad])
+    out.write_all(padding(len))
 }
 
 fn write_token(out: &mut impl Write, s: &str) -> io::Result<()> {
@@ -30,38 +59,47 @@ fn write_token(out: &mut impl Write, s: &str) -> io::Result<()> {
 }
 
 /// Frame a regular file's contents: length header, streamed bytes, padding.
-fn write_contents(out: &mut impl Write, path: &Path, len: u64) -> io::Result<()> {
+fn write_contents(
+    admission: &Alloc,
+    out: &mut impl Write,
+    path: &Path,
+    len: u64,
+) -> io::Result<()> {
     write_token(out, "contents")?;
     out.write_all(&len.to_le_bytes())?;
-    let mut file = fs::File::open(path)?;
+    // The length was framed before streaming; a file that changed since it
+    // was inspected would silently corrupt the archive, and one that became
+    // a device might never end — refuse instead.
+    let changed = || {
+        invalid(
+            admission,
+            format_args!("{}: changed while it was read", path.display()),
+        )
+    };
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(changed());
+    }
     let mut buf = [0u8; 65536];
-    let mut copied: u64 = 0;
+    let mut left = len;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        copied += n as u64;
-        out.write_all(&buf[..n])?;
+        left = left.checked_sub(n as u64).ok_or_else(changed)?;
+        out.write_all(buf.get(..n).unwrap_or(&buf))?;
     }
-    // The length was framed before streaming; a file that changed size under
-    // us would silently corrupt the archive — refuse instead.
-    if copied != len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{}: size changed during read ({} != {})",
-                path.display(),
-                copied,
-                len
-            ),
-        ));
+    if left != 0 {
+        return Err(changed());
     }
-    let pad = (8 - (len % 8) as usize) % 8;
-    out.write_all(&[0u8; 8][..pad])
+    out.write_all(padding(len))
 }
 
-fn write_node(out: &mut impl Write, path: &Path) -> io::Result<()> {
+fn write_node(admission: &Alloc, out: &mut impl Write, path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     write_token(out, "(")?;
     let ft = meta.file_type();
@@ -69,24 +107,22 @@ fn write_node(out: &mut impl Write, path: &Path) -> io::Result<()> {
         write_token(out, "type")?;
         write_token(out, "symlink")?;
         write_token(out, "target")?;
-        let target = fs::read_link(path)?;
-        write_framed(out, target.as_os_str().as_encoded_bytes())?;
+        write_framed(out, fs::read_link(path)?.as_os_str().as_bytes())?;
     } else if ft.is_dir() {
         write_token(out, "type")?;
         write_token(out, "directory")?;
-        let mut entries: Vec<Vec<u8>> = fs::read_dir(path)?
-            .map(|e| e.map(|e| e.file_name().as_encoded_bytes().to_vec()))
-            .collect::<io::Result<_>>()?;
-        entries.sort();
+        let mut entries: Vec<OsString> = Vec::new();
+        for entry in fs::read_dir(path)? {
+            allocation::push_in(admission, &mut entries, entry?.file_name()).map_err(exhausted)?;
+        }
+        entries.sort_unstable();
         for name in entries {
             write_token(out, "entry")?;
             write_token(out, "(")?;
             write_token(out, "name")?;
-            write_framed(out, &name)?;
+            write_framed(out, name.as_bytes())?;
             write_token(out, "node")?;
-            // OsStr round-trip keeps non-UTF-8 names intact.
-            let child = path.join(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&name) });
-            write_node(out, &child)?;
+            write_node(admission, out, &child(admission, path, &name)?)?;
             write_token(out, ")")?;
         }
     } else if ft.is_file() {
@@ -96,50 +132,72 @@ fn write_node(out: &mut impl Write, path: &Path) -> io::Result<()> {
             write_token(out, "executable")?;
             write_token(out, "")?;
         }
-        write_contents(out, path, meta.len())?;
+        write_contents(admission, out, path, meta.len())?;
     } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: unsupported file type for NAR", path.display()),
+        return Err(invalid(
+            admission,
+            format_args!("{}: unsupported file type for NAR", path.display()),
         ));
     }
     write_token(out, ")")
 }
 
+/// `path/name`. `name` is one entry's own name, never absolute, so the join
+/// stays below `path`.
+fn child(admission: &Alloc, path: &Path, name: &OsStr) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let (path, name) = (path.as_os_str().as_bytes(), name.as_bytes());
+    let size = path.len().saturating_add(name.len()).saturating_add(1);
+    let mut bytes = allocation::with_capacity_in(admission, size).map_err(exhausted)?;
+    for part in [path, b"/", name] {
+        allocation::extend_from_slice_in(admission, &mut bytes, part).map_err(exhausted)?;
+    }
+    Ok(OsString::from_vec(bytes).into())
+}
+
 /// Serialize PATH as a NAR into OUT.
 pub fn write_nar(out: &mut impl Write, path: &Path) -> io::Result<()> {
+    write_nar_in(&Alloc::UNLIMITED, out, path)
+}
+
+/// `write_nar` within `admission`'s allowance.
+pub fn write_nar_in(admission: &Alloc, out: &mut impl Write, path: &Path) -> io::Result<()> {
     write_token(out, "nix-archive-1")?;
-    write_node(out, path)
+    write_node(admission, out, path)
 }
 
 // ---- read side: restore a NAR stream back onto disk (the inverse of write_nar) ----
-// Used by the substitute consumer to unpack a fetched NAR into the store. The reader is
-// the exact mirror of the writer above: same little-endian length + zero-pad framing,
-// same node grammar. It is strict on purpose — a truncated or garbled archive (a
-// corrupted download) must ERROR, never restore a partial tree, so the caller can fall
-// back to building. The NAR hash is verified by the caller against the signed metadata
-// before this runs; the bounds here are defence-in-depth against a malformed stream.
+// Used by the substitute consumer to unpack a fetched NAR into the store, and by the
+// service bundle installer. The reader is the exact mirror of the writer above: same
+// little-endian length + zero-pad framing, same node grammar. It is strict on purpose — a
+// truncated or garbled archive (a corrupted download) must ERROR, never restore a partial
+// tree, so the caller can fall back to building. Each of them verifies the NAR hash before
+// this runs; the bounds here are defence-in-depth against a malformed stream.
 
 /// Cap on a framed token/name/symlink-target read (file contents stream separately, so
 /// they are never bound by this): a larger frame means a corrupt or hostile archive.
 const MAX_NAR_TOKEN: u64 = 1 << 20;
 
 /// `O_NOFOLLOW` on Linux/x86-64 (asm-generic `fcntl.h`), spelled here because the engine
-/// is `libc`-free. Only ever ORed into an `O_CREAT|O_EXCL` open, which already refuses an
-/// existing symlink — so a wrong value would cost the belt, never the braces. It is
-/// nonetheless pinned behaviorally by a test, since a bit the kernel merely ignored is
-/// indistinguishable from the belt working.
-pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
+/// is `libc`-free. In an `O_CREAT|O_EXCL` open, which already refuses an existing symlink,
+/// it is only the belt; opening a directory or a bundle's file relies on it. It is pinned
+/// behaviorally by a test, since a bit the kernel merely ignored is indistinguishable from
+/// the belt working.
+pub const O_NOFOLLOW: i32 = 0o400_000;
+
+/// `O_NONBLOCK` on Linux/x86-64: opening what was a regular file never waits
+/// on what replaced it.
+pub const O_NONBLOCK: i32 = 0o4_000;
+
+/// `O_DIRECTORY` on Linux/x86-64, beside `O_NOFOLLOW` where a directory this
+/// made is opened to set its mode, and pinned by a test as that is.
+const O_DIRECTORY: i32 = 0o200_000;
 
 /// Cap on directory nesting. Without it the only bound on the reader's recursion is
 /// `PATH_MAX` failing a `create_dir` around 1300 levels down — arithmetic over two
 /// unrelated constants rather than a stated limit, and a stack overflow is not a failure
 /// this crate can return. No real store path is near this.
 const MAX_NAR_DEPTH: u32 = 512;
-
-fn invalid(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg.into())
-}
 
 fn read_u64(input: &mut impl Read) -> io::Result<u64> {
     let mut b = [0u8; 8];
@@ -149,38 +207,53 @@ fn read_u64(input: &mut impl Read) -> io::Result<u64> {
 
 /// Consume the zero padding that follows a `len`-byte frame, asserting it is zero (a
 /// non-zero pad is a malformed archive).
-fn read_padding(input: &mut impl Read, len: u64) -> io::Result<()> {
-    let pad = (8 - (len % 8) as usize) % 8;
-    if pad > 0 {
-        let mut b = [0u8; 8];
-        input.read_exact(&mut b[..pad])?;
-        if b[..pad].iter().any(|&x| x != 0) {
-            return Err(invalid("non-zero NAR frame padding"));
-        }
+fn read_padding(admission: &Alloc, input: &mut impl Read, len: u64) -> io::Result<()> {
+    let want = padding(len);
+    let mut b = [0u8; 7];
+    let got = b.get_mut(..want.len()).unwrap_or(&mut []);
+    input.read_exact(got)?;
+    if got != want {
+        return Err(invalid(
+            admission,
+            format_args!("non-zero NAR frame padding"),
+        ));
     }
     Ok(())
 }
 
 /// Read one framed token/name/target (small, capped). EOF mid-frame errors.
-fn read_framed(input: &mut impl Read) -> io::Result<Vec<u8>> {
+fn read_framed(admission: &Alloc, input: &mut impl Read) -> io::Result<Vec<u8>> {
     let len = read_u64(input)?;
     if len > MAX_NAR_TOKEN {
-        return Err(invalid(format!("NAR token of {len} bytes exceeds cap")));
+        return Err(invalid(
+            admission,
+            format_args!("NAR token of {len} bytes exceeds cap"),
+        ));
     }
-    let mut buf = vec![0u8; len as usize];
+    let size = usize::try_from(len).map_err(exhausted)?;
+    let mut buf = allocation::filled_vec(admission, size, 0u8).map_err(exhausted)?;
     input.read_exact(&mut buf)?;
-    read_padding(input, len)?;
+    read_padding(admission, input, len)?;
     Ok(buf)
 }
 
+/// Bytes an archive supplied, shown in a refusal: lossy, so never load-bearing.
+struct Shown<'a>(&'a [u8]);
+
+impl fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{}\"", self.0.escape_ascii())
+    }
+}
+
 /// Read a framed token and require it to equal WANT.
-fn expect(input: &mut impl Read, want: &str) -> io::Result<()> {
-    let got = read_framed(input)?;
+fn expect(admission: &Alloc, input: &mut impl Read, want: &str) -> io::Result<()> {
+    let got = read_framed(admission, input)?;
     if got != want.as_bytes() {
-        return Err(invalid(format!(
-            "expected NAR token {want:?}, got {:?}",
-            String::from_utf8_lossy(&got)
-        )));
+        return Err(invalid(
+            admission,
+            format_args!("expected NAR token {want:?}, got {}", Shown(&got)),
+        ));
     }
     Ok(())
 }
@@ -190,93 +263,131 @@ fn expect(input: &mut impl Read, want: &str) -> io::Result<()> {
 fn copy_n(input: &mut impl Read, out: &mut impl Write, mut n: u64) -> io::Result<()> {
     let mut buf = [0u8; 65536];
     while n > 0 {
-        let want = n.min(buf.len() as u64) as usize;
-        input.read_exact(&mut buf[..want])?;
-        out.write_all(&buf[..want])?;
-        n -= want as u64;
+        let want = usize::try_from(n).unwrap_or(usize::MAX).min(buf.len());
+        let chunk = buf.get_mut(..want).unwrap_or(&mut []);
+        input.read_exact(chunk)?;
+        out.write_all(chunk)?;
+        n = n.saturating_sub(want as u64);
     }
     Ok(())
 }
 
 /// Create a regular file at PATH, refusing an existing path rather than writing through
 /// it. `O_EXCL` refuses one of any type, a symlink included wherever it points, and
-/// `O_NOFOLLOW` says so independently of that.
+/// `O_NOFOLLOW` says so independently of that. It is the creator's alone until its final
+/// mode is set, whatever the umask, so no one else holds a descriptor that could still
+/// write it once it is published.
 fn create_regular(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .custom_flags(O_NOFOLLOW)
         .open(path)
 }
 
-/// Restore one node at PATH. Sets CREATED once PATH itself exists, which is what tells
+/// A restored file or directory, still its owner's alone, and the mode it is to have.
+/// Set whatever the umask and through the DESCRIPTOR (fchmod): resolving the name a second
+/// time would follow a symlink swapped in since the create and hand the mode to whatever
+/// it points at — undoing the fail-closed create.
+struct Closed(fs::File, u32);
+
+impl Closed {
+    /// Open it up, once what must follow it in the archive has.
+    fn publish(self) -> io::Result<()> {
+        self.0.set_permissions(fs::Permissions::from_mode(self.1))
+    }
+}
+
+/// Restore one node at PATH, and return what its caller is to open up; a symlink has no
+/// mode. Sets CREATED once PATH itself exists, which is what tells
 /// `read_nar` whether a failure left work of its own to remove; DEPTH counts directory
 /// nesting against `MAX_NAR_DEPTH`.
-fn read_node(input: &mut impl Read, path: &Path, created: &mut bool, depth: u32) -> io::Result<()> {
+fn read_node(
+    admission: &Alloc,
+    input: &mut impl Read,
+    path: &Path,
+    created: &mut bool,
+    depth: u32,
+) -> io::Result<Option<Closed>> {
     if depth > MAX_NAR_DEPTH {
-        return Err(invalid(format!("NAR nested deeper than {MAX_NAR_DEPTH}")));
+        return Err(invalid(
+            admission,
+            format_args!("NAR nested deeper than {MAX_NAR_DEPTH}"),
+        ));
     }
-    expect(input, "(")?;
-    expect(input, "type")?;
-    match read_framed(input)?.as_slice() {
+    expect(admission, input, "(")?;
+    expect(admission, input, "type")?;
+    match read_framed(admission, input)?.as_slice() {
         b"regular" => {
             // Optional ["executable", ""] precedes "contents".
-            let mut tok = read_framed(input)?;
+            let mut tok = read_framed(admission, input)?;
             let exec = tok == b"executable";
             if exec {
-                if !read_framed(input)?.is_empty() {
-                    return Err(invalid("NAR 'executable' not followed by empty token"));
+                if !read_framed(admission, input)?.is_empty() {
+                    return Err(invalid(
+                        admission,
+                        format_args!("NAR 'executable' not followed by empty token"),
+                    ));
                 }
-                tok = read_framed(input)?;
+                tok = read_framed(admission, input)?;
             }
             if tok != b"contents" {
-                return Err(invalid("expected NAR 'contents' token"));
+                return Err(invalid(
+                    admission,
+                    format_args!("expected NAR 'contents' token"),
+                ));
             }
             let len = read_u64(input)?;
             let mut f = create_regular(path)?;
             *created = true;
             copy_n(input, &mut f, len)?;
-            read_padding(input, len)?;
-            // Restore only what NAR encodes: the executable bit (mode & 0o100). Through
-            // the DESCRIPTOR (fchmod) rather than the path: resolving the name a second
-            // time would follow a symlink swapped in since the create and hand the mode
-            // to whatever it points at — undoing the fail-closed open three lines up.
-            let mode = if exec { 0o755 } else { 0o644 };
-            f.set_permissions(fs::Permissions::from_mode(mode))?;
-            expect(input, ")")
+            read_padding(admission, input, len)?;
+            expect(admission, input, ")")?;
+            // Only what NAR encodes: the executable bit (mode & 0o100).
+            Ok(Some(Closed(f, if exec { 0o755 } else { 0o644 })))
         }
         b"symlink" => {
-            expect(input, "target")?;
-            let target = read_framed(input)?;
+            expect(admission, input, "target")?;
+            let target = read_framed(admission, input)?;
             // Same argument as an entry name's NUL: `symlink(2)` refuses both of these,
             // but only a check here says which archive and which field.
             if target.is_empty() || target.contains(&0) {
-                return Err(invalid("unsafe NAR symlink target"));
+                return Err(invalid(
+                    admission,
+                    format_args!("unsafe NAR symlink target"),
+                ));
             }
-            // OsStr round-trip keeps a non-UTF-8 target intact (mirror of write_node).
-            let target = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&target) };
-            std::os::unix::fs::symlink(target, path)?;
+            std::os::unix::fs::symlink(OsStr::from_bytes(&target), path)?;
             *created = true;
-            expect(input, ")")
+            expect(admission, input, ")")?;
+            Ok(None)
         }
         b"directory" => {
-            fs::create_dir(path)?;
+            // Its owner's alone until it is whole, as a file is.
+            fs::DirBuilder::new().mode(0o700).create(path)?;
             *created = true;
             let mut prev: Option<Vec<u8>> = None;
             loop {
-                match read_framed(input)?.as_slice() {
-                    b")" => return Ok(()),
+                match read_framed(admission, input)?.as_slice() {
+                    b")" => {
+                        let whole = fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(O_NOFOLLOW | O_DIRECTORY)
+                            .open(path)?;
+                        return Ok(Some(Closed(whole, 0o755)));
+                    }
                     b"entry" => {}
                     other => {
-                        return Err(invalid(format!(
-                            "expected NAR 'entry' or ')', got {:?}",
-                            String::from_utf8_lossy(other)
-                        )))
+                        return Err(invalid(
+                            admission,
+                            format_args!("expected NAR 'entry' or ')', got {}", Shown(other)),
+                        ))
                     }
                 }
-                expect(input, "(")?;
-                expect(input, "name")?;
-                let name = read_framed(input)?;
+                expect(admission, input, "(")?;
+                expect(admission, input, "name")?;
+                let name = read_framed(admission, input)?;
                 // Reject any name that could escape the directory.
                 // NUL is rejected HERE rather than left to `CString`'s conversion deep in
                 // `std`: it fails either way, but only this one names the archive.
@@ -286,7 +397,7 @@ fn read_node(input: &mut impl Read, path: &Path, created: &mut bool, depth: u32)
                     || name.contains(&b'/')
                     || name.contains(&0)
                 {
-                    return Err(invalid("unsafe NAR entry name"));
+                    return Err(invalid(admission, format_args!("unsafe NAR entry name")));
                 }
                 // Strictly increasing, as the writer emits them and as Nix's reader
                 // requires. Two entries of one name are two nodes at one path — the
@@ -295,28 +406,31 @@ fn read_node(input: &mut impl Read, path: &Path, created: &mut bool, depth: u32)
                 // and a different hash than the one that admitted it.
                 if let Some(p) = &prev {
                     if name.as_slice() <= p.as_slice() {
-                        return Err(invalid(format!(
-                            "NAR entry names not strictly increasing: {:?} after {:?}",
-                            String::from_utf8_lossy(&name),
-                            String::from_utf8_lossy(p)
-                        )));
+                        return Err(invalid(
+                            admission,
+                            format_args!(
+                                "NAR entry names not strictly increasing: {} after {}",
+                                Shown(&name),
+                                Shown(p)
+                            ),
+                        ));
                     }
                 }
-                expect(input, "node")?;
-                let child =
-                    path.join(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&name) });
+                expect(admission, input, "node")?;
+                let child = child(admission, path, OsStr::from_bytes(&name))?;
                 // A child's own flag: this node's CREATED is already true, and what the
                 // caller needs to know is whether PATH exists, not how much is under it.
                 let mut child_created = false;
-                read_node(input, &child, &mut child_created, depth + 1)?;
-                expect(input, ")")?;
+                let node = read_node(admission, input, &child, &mut child_created, depth + 1)?;
+                expect(admission, input, ")")?;
+                node.map_or(Ok(()), Closed::publish)?;
                 prev = Some(name);
             }
         }
-        other => Err(invalid(format!(
-            "unknown NAR node type {:?}",
-            String::from_utf8_lossy(other)
-        ))),
+        other => Err(invalid(
+            admission,
+            format_args!("unknown NAR node type {}", Shown(other)),
+        )),
     }
 }
 
@@ -336,13 +450,21 @@ pub fn remove_any(path: &Path) -> io::Result<()> {
 /// the ordering check's own argument reached from the other side: an archive with anything
 /// appended is not canonical, so it would not re-serialize to the bytes that arrived — and
 /// the `nar-restore` CLI verifies no hash, so nothing else would notice.
-fn read_top(input: &mut impl Read, dest: &Path, created: &mut bool) -> io::Result<()> {
-    read_node(input, dest, created, 0)?;
+fn read_top(
+    admission: &Alloc,
+    input: &mut impl Read,
+    dest: &Path,
+    created: &mut bool,
+) -> io::Result<()> {
+    let node = read_node(admission, input, dest, created, 0)?;
     let mut extra = [0u8; 1];
     if input.read(&mut extra)? != 0 {
-        return Err(invalid("trailing bytes after the NAR's top-level node"));
+        return Err(invalid(
+            admission,
+            format_args!("trailing bytes after the NAR's top-level node"),
+        ));
     }
-    Ok(())
+    node.map_or(Ok(()), Closed::publish)
 }
 
 /// Restore a NAR stream from INPUT onto DEST (which must not already exist). The inverse
@@ -354,19 +476,24 @@ fn read_top(input: &mut impl Read, dest: &Path, created: &mut bool) -> io::Resul
 /// reached by construction — an out-of-order or truncated archive fails part way through —
 /// and until now only the consumer that remembered to clean up got it.
 pub fn read_nar(input: &mut impl Read, dest: &Path) -> io::Result<()> {
-    if read_framed(input)? != b"nix-archive-1" {
-        return Err(invalid("not a NAR (bad magic)"));
+    read_nar_in(&Alloc::UNLIMITED, input, dest)
+}
+
+/// `read_nar` within `admission`'s allowance.
+pub fn read_nar_in(admission: &Alloc, input: &mut impl Read, dest: &Path) -> io::Result<()> {
+    if read_framed(admission, input)? != b"nix-archive-1" {
+        return Err(invalid(admission, format_args!("not a NAR (bad magic)")));
     }
     // Enforced rather than merely documented, so that a refusal is reported as one instead
     // of arriving as a bare EEXIST from whichever create happened to run first.
     if fs::symlink_metadata(dest).is_ok() {
-        return Err(invalid(format!(
-            "restore destination already exists: {}",
-            dest.display()
-        )));
+        return Err(invalid(
+            admission,
+            format_args!("restore destination already exists: {}", dest.display()),
+        ));
     }
     let mut created = false;
-    match read_top(input, dest, &mut created) {
+    match read_top(admission, input, dest, &mut created) {
         Ok(()) => Ok(()),
         // Gated on having CREATED dest, not on the error kind. Either side of that is a
         // way to be wrong: cleaning up unconditionally would delete a path this call never
@@ -380,16 +507,21 @@ pub fn read_nar(input: &mut impl Read, dest: &Path) -> io::Result<()> {
         // later restore of it is refused.
         Err(e) => Err(match remove_any(dest) {
             Ok(()) => e,
-            Err(c) => io::Error::new(
-                e.kind(),
-                format!("{e}; and {} could not be removed: {c}", dest.display()),
-            ),
+            Err(c) => match allocation::format_in(
+                admission,
+                format_args!("{e}; and {} could not be removed: {c}", dest.display()),
+            ) {
+                Ok(text) => io::Error::new(e.kind(), text),
+                Err(_) => e,
+            },
         }),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
     use super::*;
 
     fn framed(s: &[u8]) -> Vec<u8> {
@@ -890,5 +1022,219 @@ mod tests {
             "read_nar deleted a pre-existing dest it had refused"
         );
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn restored_modes_are_exact_whatever_the_umask() {
+        // The umask is the process's, so each one gets this test in a process of its own.
+        const CHILD: &str = "TD_NAR_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, test) = concat!(
+                module_path!(),
+                "::restored_modes_are_exact_whatever_the_umask"
+            )
+            .split_once("::")
+            .unwrap();
+            for umask in ["000", "077"] {
+                let output = std::process::Command::new("/bin/sh")
+                    .args(["-c", "umask \"$1\" && exec \"$2\" --exact \"$3\"", "sh"])
+                    .arg(umask)
+                    .arg(std::env::current_exe().unwrap())
+                    .arg(test)
+                    .env(CHILD, umask)
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && said.contains("1 passed"),
+                    "umask {umask}: {said}"
+                );
+            }
+            return;
+        }
+        let _base_cleanup = crate::test_temp::TempDir::new("td-nar-mode").unwrap();
+        let base = _base_cleanup.join("fixture");
+        let src = base.join("src");
+        build_tree(&src);
+        let mut nar = Vec::new();
+        write_nar(&mut nar, &src).unwrap();
+        let dst = base.join("dst");
+        read_nar(&mut nar.as_slice(), &dst).unwrap();
+        for (name, expected) in [
+            ("", 0o755),
+            ("sub", 0o755),
+            ("run", 0o755),
+            ("a", 0o644),
+            ("sub/nested", 0o644),
+        ] {
+            assert_eq!(mode(&dst.join(name)), expected, "{name:?}");
+        }
+        create_regular(&base.join("fresh")).unwrap();
+        assert_eq!(mode(&base.join("fresh")), 0o600);
+    }
+
+    #[test]
+    fn a_refused_reservation_is_an_error_that_leaves_nothing() {
+        let _base_cleanup = crate::test_temp::TempDir::new("td-nar-alloc").unwrap();
+        let base = _base_cleanup.join("fixture");
+        let src = base.join("src");
+        build_tree(&src);
+        let mut nar = Vec::new();
+        write_nar(&mut nar, &src).unwrap();
+
+        let step = |run: &mut dyn FnMut(&Alloc) -> io::Result<()>| {
+            (0..500)
+                .find(|attempts| match run(&Alloc::new(*attempts)) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        assert_eq!(e.kind(), io::ErrorKind::OutOfMemory, "{attempts}: {e}");
+                        false
+                    }
+                })
+                .unwrap()
+        };
+        let mut again = Vec::new();
+        assert!(
+            step(&mut |admission| {
+                again.clear();
+                write_nar_in(admission, &mut again, &src)
+            }) > 0
+        );
+        assert_eq!(again, nar);
+        let dst = base.join("dst");
+        assert!(
+            step(&mut |admission| {
+                let read = read_nar_in(admission, &mut nar.as_slice(), &dst);
+                assert_eq!(read.is_ok(), fs::symlink_metadata(&dst).is_ok());
+                read
+            }) > 0
+        );
+        // A diagnostic is a reservation too, and one entry's path is one.
+        let e = read_nar_in(&Alloc::new(1), &mut framed(b"no archive").as_slice(), &src)
+            .expect_err("read_nar_in accepted bad magic");
+        assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(
+            child(&Alloc::new(1), Path::new("/a"), OsStr::new("b")).unwrap(),
+            Path::new("/a/b")
+        );
+    }
+
+    #[test]
+    fn o_directory_is_the_value_the_kernel_reads_as_o_directory() {
+        const ENOTDIR: i32 = 20;
+        let base = crate::test_temp::TempDir::new("td-nar-directory").unwrap();
+        let file = base.path().join("file");
+        fs::write(&file, b"f").unwrap();
+        let open = |flags| {
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(&file)
+        };
+        let e = open(O_DIRECTORY).expect_err("O_DIRECTORY opened a file");
+        assert_eq!(e.raw_os_error(), Some(ENOTDIR), "{e:?}");
+        open(0).unwrap();
+    }
+
+    /// Reads an archive and looks at what it is unpacked to on the way:
+    /// each path is its owner's alone while more than so much is unread.
+    struct Watched<'a> {
+        nar: &'a [u8],
+        paths: &'a [(std::path::PathBuf, usize)],
+        seen: usize,
+        ended: bool,
+    }
+
+    impl Read for Watched<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let left = self.nar.len() + usize::from(!self.ended);
+            self.ended = self.nar.is_empty();
+            for (path, until) in self.paths {
+                if left > *until && path.exists() {
+                    assert_eq!(mode(path) & 0o077, 0, "{} is open early", path.display());
+                    self.seen += 1;
+                }
+            }
+            self.nar.read(buf)
+        }
+    }
+
+    #[test]
+    fn a_node_is_its_owners_alone_until_what_follows_it_is_read() {
+        let base = crate::test_temp::TempDir::new("td-nar-early").unwrap();
+        let src = base.path().join("src");
+        build_tree(&src);
+        let mut nar = Vec::new();
+        write_nar(&mut nar, &src).unwrap();
+        let dst = base.path().join("dst");
+        // After `sub`'s entry comes only the `)` of `dst`, 16 bytes, and
+        // after that the archive's end.
+        let paths = [(dst.clone(), 0), (dst.join("sub"), 17)];
+        let mut watched = Watched {
+            nar: &nar,
+            paths: &paths,
+            seen: 0,
+            ended: false,
+        };
+        read_nar(&mut watched, &dst).unwrap();
+        assert!(watched.ended && watched.seen > 2);
+        assert_eq!((mode(&dst), mode(&dst.join("sub"))), (0o755, 0o755));
+
+        let mut nar = Vec::new();
+        write_nar(&mut nar, &src.join("run")).unwrap();
+        let file = base.path().join("file");
+        let mut watched = Watched {
+            nar: &nar,
+            paths: &[(file.clone(), 0)],
+            seen: 0,
+            ended: false,
+        };
+        read_nar(&mut watched, &file).unwrap();
+        assert!(watched.ended && watched.seen > 2);
+        assert_eq!(mode(&file), 0o755);
+    }
+
+    /// Counts what it is given.
+    struct Counted(u64);
+
+    impl Write for Counted {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What was a regular file when it was inspected is not read once it is
+    /// a link, and one that grows is not read to its end.
+    #[test]
+    fn a_file_that_changed_since_it_was_inspected_is_not_streamed() {
+        let base = crate::test_temp::TempDir::new("td-nar-change").unwrap();
+        let file = base.path().join("file");
+        fs::write(&file, b"four").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        for (path, len, said) in [
+            (&file, 4, "changed"),
+            (&link, 64 << 20, "symbolic link"),
+            (&base.path().to_path_buf(), 4, "changed"),
+        ] {
+            let mut out = Counted(0);
+            let error = write_contents(&Alloc::UNLIMITED, &mut out, path, len).unwrap_err();
+            assert!(error.to_string().contains(said), "{error}");
+            assert!(out.0 < 1 << 20, "{} bytes", out.0);
+        }
     }
 }

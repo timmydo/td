@@ -43,9 +43,10 @@
 //! one implementation, since td-recipe-eval interns those bytes and
 //! td-builder independently re-derives their identity from the checkout —
 //! a divergence here would let the two sides silently disagree about what
-//! "the same tree" means. It does no hashing of its own: this crate is
-//! `unsafe`-forbidding and dependency-free, and the NAR hash stays
-//! td-builder's confined syscall surface (`nar.rs`).
+//! "the same tree" means. It does no hashing of its own: `nar` serializes a
+//! tree, and only td-builder hashes and registers a store path with it. `nar`
+//! and `bundle_tree`, a service bundle's layout rules, are here for their
+//! second reader, td-admin's bundle installer (SERVICES.md), which mounts them.
 // `cpio` writes selector appendices without parameterizing recipes: host
 // harnesses provision optional volume identities, while target td-install
 // binds the chosen identity in the live environment.
@@ -54,6 +55,7 @@ pub mod application;
 pub mod application_spec;
 pub mod boot_info;
 pub mod boot_info_source;
+pub mod bundle_tree;
 pub mod bzip2;
 pub mod cpio;
 pub mod crc32;
@@ -113,6 +115,7 @@ pub mod workload_grants;
 // `mount_identity` derives mount identities from mountinfo text: td-jail
 // admits mounts by it and td-authd publishes grant views by it.
 pub mod mount_identity;
+pub mod nar;
 pub mod xz;
 
 #[cfg(test)]

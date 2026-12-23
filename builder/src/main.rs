@@ -65,7 +65,7 @@ mod install_mta;
 mod integration;
 mod lock;
 mod main_integration;
-mod nar;
+use td_engine::nar;
 mod oci;
 mod plan;
 mod ready;

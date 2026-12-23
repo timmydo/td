@@ -423,7 +423,8 @@ update that changes the state version needs `--forward-only`.
   dependency on any base unit outside the list above, a dependency on
   another bundle's unit, and a dependency cycle among the bundle's own
   units. Each service stands alone.
-- Any ELF in the tree that is not a static PIE.
+- Any ELF in the tree that is not a static PIE, and a program over
+  128 MiB, which every check of the tree reads whole.
 - An `interface` newer than the image supports.
 
 No base unit can depend on a bundle unit, and `bootsuccess` never waits
@@ -1141,10 +1142,11 @@ off systemd. All of that is work on a backend td-mta is leaving.
   and it fills caller storage without allocating. td-builder uses it at
   build time and td-update at install time, without a new crate
   dependency in the zero-dependency workspace.
-- **NAR reading**: `builder/src/nar.rs`'s reader moves into engine as
-  shared source, so td-update can unpack without td-builder. Nothing
-  reads a bundle's NAR before the installer, so the move comes with it.
-- **td-builder**: the tree rules both stages share in
+- **NAR and tree rules**: the NAR serializer and reader in
+  `engine/src/nar.rs`, and the tree rules every stage shares in
+  `engine/src/bundle_tree.rs`, both shared source, so td-update unpacks
+  and checks a bundle without td-builder.
+- **td-builder**: the tree rules with the whole debug-companion check in
   `builder/src/bundle_tree.rs`, run by the `validateServiceBundle` step
   in `builder/src/build.rs`, and the host-only `bundle` verb in
   `builder/src/bundle_export.rs`.

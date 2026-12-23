@@ -303,11 +303,7 @@ Two properties of NAR are worth stating. It encodes **one permission
 bit** (`mode & 0o100`) and no ownership, mtime, hardlink or xattr, so
 extraction produces 0644/0755 — half a security property, in that a
 setuid bit and a device node are *unrepresentable* rather than merely
-rejected, and half a limitation. And `nar.rs`'s three `unsafe` blocks
-are all `OsStr::from_encoded_bytes_unchecked`, for which Unix has the
-safe stable `OsStrExt::from_bytes`; converting them would let the file
-drop its `#![allow(unsafe_code)]`, which is a reduction in td's unsafe
-surface available for free.
+rejected, and half a limitation.
 
 ## An unjailed installed launch
 

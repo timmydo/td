@@ -22,9 +22,9 @@ td-engine = { path = "../engine" }
 # grandfather header (remove it when the file is cleaned). The cargo-test gate's clippy leg
 # runs `cargo clippy` over this crate offline; a denied lint reds the gate.
 [lints.rust]
-# unsafe is confined to the raw-syscall layer (src/sys.rs) and its two callers
-# (nar.rs, sandbox.rs), which each carry `#![allow(unsafe_code)]`. No other file
-# may add unsafe — deny (not forbid) so those three can opt back in.
+# unsafe is confined to the raw-syscall layer (src/sys.rs) and its one caller
+# (sandbox.rs), which each carry `#![allow(unsafe_code)]`. No other file
+# may add unsafe — deny (not forbid) so those two can opt back in.
 unsafe_code = "deny"
 
 [lints.clippy]

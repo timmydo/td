@@ -7262,7 +7262,7 @@ impl ReaderGraphMemo {
 /// the from-source behavioural tier the rest of that directory does.
 ///
 /// `builder/src/*` is otherwise one blanket rule, correctly: `sandbox.rs`,
-/// `nar.rs`, the store and recipe evaluation are exactly what the from-source
+/// the store and recipe evaluation are exactly what the from-source
 /// rungs exercise. `ready.rs` is a branch gate — it parses commit messages and
 /// shells out to git, is reached only from `td-builder ready`, and imports one
 /// engine module. Nothing a rung runs can observe it.

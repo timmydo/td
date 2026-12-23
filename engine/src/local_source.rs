@@ -9,8 +9,7 @@
 //! what lets the two sides agree on a NAR hash without maintaining two
 //! copies of the same list: a divergence here would silently make one
 //! side's "identity" a different set of bytes than the other's. The actual
-//! NAR hashing stays td-builder's own (`nar.rs`'s confined syscall surface,
-//! which this dependency-free, `unsafe`-forbidding crate cannot carry); both
+//! NAR hashing stays td-builder's own, over the serializer in `nar.rs`; both
 //! sides reach it either through `td-builder` (recipes, by subprocess) or
 //! in-process (builder, calling its own `nar_hash`).
 
