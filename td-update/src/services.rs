@@ -280,6 +280,11 @@ fn take_staged(directory: &Path, limit: u64) -> Result<File> {
     Ok(file)
 }
 
+/// Name the service `text` reports on, in a line of its own.
+pub(super) fn name_in(text: &mut String, name: &str) -> Result<()> {
+    append(text, format_args!("service {name}\n"))
+}
+
 /// One job, holding what its thread needs.
 #[derive(Debug)]
 pub(super) struct Job {
@@ -299,6 +304,10 @@ enum Kind {
 }
 
 impl Job {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// The job `verb` asks for, taking the file its client staged.
     pub(super) fn new(verb: &Verb<'_>) -> Result<Self> {
         let (name, digest, kind) = match *verb {
@@ -728,15 +737,15 @@ impl Change<'_> {
             }
             (Reached::Stopped, state) => {
                 let rows = self.old_rows(host, places);
+                let started = self.old.map_or(Ok(()), |old| start(host, old));
                 // A restore that was about to begin had said so.
                 let selected = match self.old_digest() {
-                    Some(old) if state == State::Restored => {
+                    Some(old) if state == State::Restored && started.is_ok() => {
                         store::select(self.service, false, old, self.previous)
                     }
                     _ => Ok(()),
                 };
-                let started = self.old.map_or(Ok(()), |old| start(host, old));
-                match rows.and(selected).and(started).and(self.prune_new()) {
+                match rows.and(started).and(selected).and(self.prune_new()) {
                     Ok(()) => say(format_args!("{error}\nnothing changed")),
                     Err(second) => say(format_args!(
                         "{error}\ngoing on with the old bundle failed too: {second}"
@@ -748,6 +757,8 @@ impl Change<'_> {
                 let stopped = stop(host, [Some(self.new), self.old]);
                 let rows = self.old_rows(host, places);
                 let (served, previous) = self.point_back(places);
+                // Every other service's units require services-prepare too.
+                let served = served.and_then(|()| prepare_runtime(host));
                 let back = match stopped.and(rows).and(served).and(previous) {
                     Ok(()) => String::new(),
                     Err(second) => say(format_args!("\nputting the old bundle back: {second}")),
@@ -866,7 +877,10 @@ impl Change<'_> {
             return Ok(());
         };
         let command = old.backup.as_ref().ok_or("the bundle has no backup")?;
-        host.note("backing up", &say(format_args!("bundle {}", old.digest)))?;
+        host.note(
+            "backing up",
+            &say(format_args!("service {}\nbundle {}", self.name, old.digest)),
+        )?;
         let uid = store::published_uid(places, &old.first_account)?;
         let directory = store::fresh_backup(places, self.service, &old.digest, uid)?;
         let limit = Duration::from_secs(old.install_timeout.into());
@@ -886,7 +900,10 @@ impl Change<'_> {
             .ok_or("the bundle has no restore")?;
         host.note(
             "restoring state",
-            &say(format_args!("bundle {}", self.new.digest)),
+            &say(format_args!(
+                "service {}\nbundle {}",
+                self.name, self.new.digest
+            )),
         )?;
         let directory = store::backup_path(self.service, &self.new.digest)?;
         let limit = Duration::from_secs(self.new.install_timeout.into());
@@ -932,19 +949,25 @@ impl Change<'_> {
         let rows = self.old_rows(host, places);
         let (served, previous) = self.point_back(places);
         served?;
+        // What failed may be services-prepare, which every service's units
+        // require. It runs on the table that is back.
+        let prepared = prepare_runtime(host);
+        let started = match self.old {
+            Some(old) => prepared
+                .and_then(|()| host.tool(&[SVC, "reload"]))
+                .and_then(|_| start(host, old)),
+            None => host.tool(&[SVC, "reload"]).and(prepared),
+        };
+        // A restart must find the change unfinished until it is undone.
+        let undone = started.is_ok() && (self.old.is_some() || stopped.is_ok());
         let selected = match self.old_digest() {
+            _ if !undone => Ok(()),
             Some(old) => store::select(self.service, false, old, self.previous),
             None => store::unselect(self.service),
         };
-        let started = match self.old {
-            Some(old) => prepare_runtime(host)
-                .and_then(|()| host.tool(&[SVC, "reload"]))
-                .and_then(|_| start(host, old)),
-            None => host.tool(&[SVC, "reload"]).map(drop),
-        };
         let pruned = self.prune_new();
-        let back = stopped.and(rows).and(previous).and(selected);
-        back.and(started).and(pruned)
+        let back = stopped.and(rows).and(previous).and(started);
+        back.and(selected).and(pruned)
     }
 
     /// The pointers and the table as they were before the switch, each tried
@@ -1112,12 +1135,11 @@ fn start(host: &mut impl Host, bundle: &Bundle) -> Result<()> {
     let end = host
         .now()
         .saturating_add(Duration::from_secs(bundle.install_timeout.into()));
-    let first = status(host)?;
     for unit in &bundle.units {
-        // A unit that kept its name keeps the stop it was given, and one
-        // that needs it has then failed; each is asked after the units it
-        // depends on.
-        match unit_state(&first, unit) {
+        // A unit that kept its name keeps the stop it was given, and td-svc
+        // may fail one that needs it at any moment until it is started. So
+        // each is asked after the units it depends on, by its state then.
+        match unit_state(&status(host)?, unit) {
             Some(("stopping", _)) => {
                 // It starts when its stop is over. Until then td-svc fails
                 // whatever needs it.
@@ -1192,7 +1214,12 @@ fn start(host: &mut impl Host, bundle: &Bundle) -> Result<()> {
 }
 
 /// The report of `service-status`: `units` is td-svc's own status.
-fn report(places: &Places, only: Option<&str>, units: &str) -> Result<String> {
+fn report(
+    places: &Places,
+    only: Option<&str>,
+    units: &str,
+    running: &dyn Fn(&str) -> bool,
+) -> Result<String> {
     let mut out = String::new();
     for name in store::services(places)? {
         if only.is_some_and(|only| only != name) {
@@ -1200,14 +1227,18 @@ fn report(places: &Places, only: Option<&str>, units: &str) -> Result<String> {
         }
         let service = places.service(&name)?;
         let held = Pointers::read(&service)?;
+        // A job may begin or end around the look at its record.
+        let ran = running(&name);
         let unfinished = store::unfinished(&service)?;
+        let runs = ran || running(&name);
         // Not installed: removed, or only configured.
         if held == Pointers::default() && unfinished.is_none() {
             continue;
         }
         append(&mut out, format_args!("{name}\n"))?;
         if let Some(line) = unfinished {
-            append(&mut out, format_args!("  interrupted: {line}\n"))?;
+            let how = if runs { "in progress" } else { "interrupted" };
+            append(&mut out, format_args!("  {how}: {line}\n"))?;
         }
         for (label, digest) in [("current", &held.current), ("previous", &held.previous)] {
             let Some(digest) = digest else {
@@ -1250,8 +1281,9 @@ fn described(
     places: &Places,
     only: Option<&str>,
     (known, status): (bool, String),
+    running: &dyn Fn(&str) -> bool,
 ) -> Result<String> {
-    let mut text = report(places, only, if known { &status } else { "" })?;
+    let mut text = report(places, only, if known { &status } else { "" }, running)?;
     if !known {
         append(
             &mut text,
@@ -1310,15 +1342,19 @@ fn newest(path: &Path) -> Result<String> {
 }
 
 /// Answer a verb that only reads, without a job; none for any other.
-pub(super) fn answer(request: &super::Request<'_>) -> Option<Result<String>> {
+/// `running` says whether a job on that service runs now.
+pub(super) fn answer(
+    request: &super::Request<'_>,
+    running: &dyn Fn(&str) -> bool,
+) -> Option<Result<String>> {
     let super::Request::Service(verb) = request else {
         return None;
     };
     let places = Places::live();
     match *verb {
-        Verb::Status { name } => {
-            Some(run_tool(&[SVC, "status"]).and_then(|status| described(&places, name, status)))
-        }
+        Verb::Status { name } => Some(
+            run_tool(&[SVC, "status"]).and_then(|status| described(&places, name, status, running)),
+        ),
         Verb::Logs { name, unit } => {
             Some(log_path(&places, name, unit).and_then(|path| newest(&path)))
         }

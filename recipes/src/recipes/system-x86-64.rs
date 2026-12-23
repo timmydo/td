@@ -20128,8 +20128,8 @@ mod server_tests {
 
     /// td-admin's list of the `/run` names a bundle may not declare holds
     /// every one an image that runs bundles spells: any in its own recipe,
-    /// and the `td-` ones in the programs built into it, whose tests spell
-    /// others.
+    /// and in the programs built into it the `td-` ones and any that is a
+    /// constant. Their tests spell others.
     #[test]
     fn a_bundle_may_declare_no_run_name_of_the_image() {
         let held: Vec<&str> = include_str!("../../../td-update/src/image-runtime.txt")
@@ -20137,15 +20137,22 @@ mod server_tests {
             .collect();
         assert!(held.windows(2).all(|pair| pair[0] < pair[1]), "unsorted");
         let mut missing = std::collections::BTreeSet::new();
-        let mut look = |recipe: &Recipe, prefix: &str| {
-            for part in recipe.to_json().to_canonical().split("/run/").skip(1) {
-                let name = part
+        let mut look = |recipe: &Recipe, own: bool| {
+            let text = recipe.to_json().to_canonical();
+            for (at, _) in text.match_indices("run/") {
+                // `/run/`, or `"run/` below a root the program is given.
+                let before = text[..at].strip_suffix('/').unwrap_or(&text[..at]);
+                if before.len() == at && !before.ends_with('"') {
+                    continue;
+                }
+                let name = text[at + "run/".len()..]
                     .split(|c: char| !c.is_ascii_alphanumeric() && !"-_.{".contains(c))
                     .next()
                     .unwrap();
+                let named = own || name.starts_with("td-") || before.ends_with(r#"&str = \""#);
                 // A name with another character is none a manifest can declare.
-                if td_engine::service_bundle::is_service_name(name)
-                    && name.starts_with(prefix)
+                if named
+                    && td_engine::service_bundle::is_service_name(name)
                     && !held.contains(&name)
                 {
                     missing.insert(name.to_owned());
@@ -20157,10 +20164,10 @@ mod server_tests {
                 continue;
             }
             let recipe = system_recipe(&TEST_ALLOC, sys);
-            look(&recipe, "");
+            look(&recipe, true);
             for input in recipe.native_inputs.iter().flatten() {
                 if let Some(input) = crate::catalog::lookup(input) {
-                    look(&input, "td-");
+                    look(&input, false);
                 }
             }
         }

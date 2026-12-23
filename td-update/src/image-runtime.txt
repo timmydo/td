@@ -1,3 +1,6 @@
+cryptsetup
+dbus
+flatpak
 hosts
 lock
 media
@@ -32,7 +35,9 @@ td-metadata-authorized-keys
 td-metadata-nocloud
 td-metadata-seed
 td-netd
+td-os-release
 td-portal
+td-primary
 td-reinstalled-id
 td-rolled-current
 td-rolled-id

@@ -778,8 +778,24 @@ fn rollback(shared: &Shared, reboot: bool) -> Result<()> {
     Ok(())
 }
 
+/// The first report of a job. A service job's names the service in a line
+/// of its own, as every later one does.
+fn first_report(mut text: String, service: Option<&str>) -> Result<String> {
+    if let Some(name) = service {
+        services::name_in(&mut text, name)?;
+    }
+    Ok(text)
+}
+
+/// Whether a job on that service runs now.
+fn works_on(job: &Job, name: &str) -> bool {
+    let named = |line: &str| line.strip_prefix("service ") == Some(name);
+    job.active && job.text.lines().any(named)
+}
+
 fn request(shared: &Shared, request: Request) -> Result<String> {
-    if let Some(answer) = services::answer(&request) {
+    let running = |name: &str| shared.lock().is_ok_and(|job| works_on(&job, name));
+    if let Some(answer) = services::answer(&request, &running) {
         return answer;
     }
     let mut service = None;
@@ -852,6 +868,7 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
     let (id, log) = allocate_log(&Path::new(STATE).join("jobs"), job.id)?;
     publish(&Path::new(STATE).join("sequence"), &format!("{id}\n"))?;
     let text = format!("job {id}: queued {operation}\nreboot {reboot}\n");
+    let text = first_report(text, service.as_ref().map(services::Job::name))?;
     publish(
         &Path::new(STATE).join("jobs").join(format!("{id}.status")),
         &text,
@@ -1524,6 +1541,23 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn a_service_job_is_known_from_its_first_report() {
+        let mut job = Job {
+            active: true,
+            text: first_report("job 4: queued service-rollback\n".into(), Some("forge")).unwrap(),
+            ..Job::default()
+        };
+        assert!(works_on(&job, "forge"));
+        assert!(!works_on(&job, "for"));
+        job.active = false;
+        assert!(!works_on(&job, "forge"));
+        job.active = true;
+        job.text = first_report("job 5: queued update\n".into(), None).unwrap();
+        assert_eq!(job.text, "job 5: queued update\n");
+        assert!(!works_on(&job, "forge"));
+    }
+
     #[test]
     fn bundled_publisher_is_the_reviewed_nonexpiring_public_root() {
         assert_eq!(OFFICIAL_ENDPOINT, "https://releases.tdlinux.org");

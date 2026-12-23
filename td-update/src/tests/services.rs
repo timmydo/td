@@ -95,8 +95,12 @@ const WRITTEN: &[(&str, &str)] = &[
 struct Machine {
     dir: TempDir,
     places: Places,
-    /// td-svc's units, from the table it last read.
+    /// td-svc's units, from the table it last read, and what each that is
+    /// starting comes to. Time passes at a status and before a start.
     units: BTreeMap<String, String>,
+    coming: BTreeMap<String, String>,
+    /// The bundle whose runtime directories cannot be made.
+    unprepared: Option<String>,
     calls: Vec<String>,
     notes: Vec<String>,
     clock: Duration,
@@ -164,6 +168,8 @@ impl Machine {
             dir,
             places,
             units: BTreeMap::from([("services-prepare".to_owned(), "ready".to_owned())]),
+            coming: BTreeMap::new(),
+            unprepared: None,
             calls: Vec::new(),
             notes: Vec::new(),
             clock: Duration::ZERO,
@@ -246,12 +252,15 @@ impl Machine {
             run: self.places.run.clone(),
             owner: self.places.owner,
         };
-        Job {
+        let result = Job {
             name: "demo".into(),
             input: input.map(|(digest, path)| (digest, File::open(path).unwrap())),
             kind,
         }
-        .run(self, &places)
+        .run(self, &places);
+        // What the job left under way goes on without it.
+        while self.turn() {}
+        result
     }
 
     fn install(&mut self, fixture: Fixture<'_>) -> Result<()> {
@@ -434,17 +443,31 @@ impl Machine {
                 digest = value.into();
             } else if let Some(path) = line.strip_prefix("condition-path=") {
                 units.last_mut().unwrap().condition = Some(path.into());
+            } else if let Some(names) = line.strip_prefix("after=") {
+                units.last_mut().unwrap().after = names.split(',').map(str::to_owned).collect();
+            } else if let Some(names) = line.strip_prefix("requires=") {
+                units.last_mut().unwrap().requires = names.split(',').map(str::to_owned).collect();
             } else if let Some(unit) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 if !unit.starts_with("bundle ") {
                     units.push(TableUnit {
                         name: unit.into(),
                         digest: digest.clone(),
                         condition: None,
+                        after: Vec::new(),
+                        requires: Vec::new(),
                     });
                 }
             }
         }
         units
+    }
+
+    /// No unit of the service runs or is about to.
+    fn idle(&self) -> bool {
+        let runs = ["down", "starting", "ready", "stopping"];
+        self.units
+            .iter()
+            .all(|(name, state)| name == "services-prepare" || !runs.contains(&state.as_str()))
     }
 
     fn all(&self, state: &str) -> bool {
@@ -459,21 +482,73 @@ struct TableUnit {
     name: String,
     digest: String,
     condition: Option<String>,
+    /// The units it is ordered after, and those it requires.
+    after: Vec<String>,
+    requires: Vec<String>,
 }
 
 impl Machine {
+    /// One turn of td-svc: what is starting comes to its end, and what is
+    /// down starts once all it waits for has settled, or fails if a unit it
+    /// requires is not up. Whether anything moved.
+    fn turn(&mut self) -> bool {
+        let mut moved = !self.coming.is_empty();
+        for (unit, state) in std::mem::take(&mut self.coming) {
+            self.units.insert(unit, state);
+        }
+        for unit in self.table() {
+            if self
+                .units
+                .get(&unit.name)
+                .is_none_or(|state| state != "down")
+            {
+                continue;
+            }
+            let is = |name: &String, states: &[&str]| {
+                self.units
+                    .get(name)
+                    .is_some_and(|state| states.contains(&state.as_str()))
+            };
+            let mut needs = unit.after.iter().chain(&unit.requires);
+            if needs.any(|name| is(name, &["down", "starting"])) {
+                continue;
+            }
+            moved = true;
+            let down = ["failed", "held", "stopped", "stopping"];
+            let state = if unit.requires.iter().any(|name| is(name, &down)) {
+                "failed".to_owned()
+            } else {
+                match self.launch(&unit) {
+                    skipped if skipped == "skipped" => skipped,
+                    end => {
+                        self.coming.insert(unit.name.clone(), end);
+                        "starting".into()
+                    }
+                }
+            };
+            self.units.insert(unit.name, state);
+        }
+        moved
+    }
+
+    fn set(&mut self, unit: &str, state: &str) {
+        self.coming.remove(unit);
+        self.units.insert(unit.into(), state.into());
+    }
+
     fn act(&mut self, argv: &[&str]) -> Result<String> {
         if argv == [SVC, "status"] {
             match (self.polls, self.stuck) {
                 (Some(0), Some(unit)) => {
                     (self.polls, self.stuck) = (None, None);
-                    let table = self.table().into_iter().find(|held| held.name == unit);
-                    let state = self.launch(&table.unwrap());
-                    self.units.insert(unit.into(), state);
+                    self.set(unit, "down");
                 }
                 (Some(left), _) => self.polls = Some(left - 1),
                 _ => {}
             }
+        }
+        if matches!(argv, [SVC, "status"] | [SVC, "start", _]) {
+            self.turn();
         }
         if argv != [SVC, "status"] {
             self.calls.push(argv[1..].join(" "));
@@ -484,42 +559,38 @@ impl Machine {
                 .iter()
                 .map(|(name, state)| format!("{name} {state} pid=1 failures=0\n"))
                 .collect()),
-            [SVC, "stop", unit] if self.stuck == Some(*unit) => {
-                *self.units.get_mut(*unit).unwrap() = "stopping".into();
-                Ok(String::new())
-            }
             [SVC, "stop", unit] => {
-                *self.units.get_mut(*unit).unwrap() = "stopped".into();
+                let stuck = self.stuck == Some(*unit);
+                self.set(unit, if stuck { "stopping" } else { "stopped" });
                 Ok(String::new())
             }
             [SVC, "start", unit] if self.stuck == Some(*unit) => {
                 self.polls = Some(2);
                 Ok(String::new())
             }
-            // As td-svc has it: what is still stopping is no requirement met.
-            [SVC, "start", "demo-front"] if self.units["demo-db"] == "stopping" => {
-                self.units.insert("demo-front".into(), "failed".into());
-                Ok(String::new())
-            }
             [SVC, "start", unit] => {
-                let named = self.table().into_iter().find(|held| held.name == *unit);
-                let state = self.launch(&named.unwrap());
-                self.units.insert((*unit).into(), state);
+                assert!(self.units.contains_key(*unit), "td-svc knows no {unit}");
+                self.set(unit, "down");
                 Ok(String::new())
             }
-            [SVC, "restart", "services-prepare"] => Ok(String::new()),
+            [SVC, "restart", "services-prepare"] => {
+                let table = self.table();
+                let refused = |digest: &String| table.iter().any(|unit| unit.digest == *digest);
+                let failed = self.unprepared.as_ref().is_some_and(refused);
+                self.set("services-prepare", if failed { "failed" } else { "ready" });
+                Ok(String::new())
+            }
             [SVC, "reload"] => {
                 let table = self.table();
                 self.loaded
                     .extend(table.iter().map(|unit| unit.digest.clone()));
-                self.units.retain(|name, _| {
+                let kept = |name: &String| {
                     name == "services-prepare" || table.iter().any(|unit| unit.name == *name)
-                });
+                };
+                self.units.retain(|name, _| kept(name));
+                self.coming.retain(|name, _| kept(name));
                 for unit in table {
-                    if !self.units.contains_key(&unit.name) {
-                        let state = self.launch(&unit);
-                        self.units.insert(unit.name, state);
-                    }
+                    self.units.entry(unit.name).or_insert("down".into());
                 }
                 Ok(String::new())
             }
@@ -568,7 +639,7 @@ impl Machine {
     }
 
     fn act_on_state(&mut self, argv: &[String], directory: &Path) -> Result<()> {
-        assert!(!self.all("ready"), "the state's users still run");
+        assert!(self.idle(), "the state's users still run");
         assert!(directory.is_dir());
         assert_eq!(
             argv[..4],
@@ -623,7 +694,12 @@ impl Host for Machine {
         let result = self.act_on_state(argv, directory);
         told(late, &call, result)
     }
-    fn note(&mut self, phase: &str, _: &str) -> Result<()> {
+    fn note(&mut self, phase: &str, detail: &str) -> Result<()> {
+        // service-status knows a running job by it.
+        assert!(
+            detail.lines().any(|line| line == "service demo"),
+            "{phase}: {detail}"
+        );
         let (refused, late) = self.meet(format!("note {phase}"));
         if refused {
             return Err(format!("note {phase} refused"));
@@ -836,6 +912,8 @@ fn a_failed_start_rolls_itself_back() {
         "{error}"
     );
     machine.holds(Some(V2), Some(V1));
+    // Nobody took it from there, and a restart must still say so.
+    assert!(machine.selection().starts_with("pending "));
 }
 
 #[test]
@@ -850,6 +928,28 @@ fn a_failed_first_install_leaves_the_service_uninstalled() {
     machine.broken.clear();
     machine.install(V1).unwrap();
     machine.holds(Some(V1), None);
+}
+
+/// A first install that could not be taken back stays on record too.
+#[test]
+fn a_first_install_that_is_not_undone_is_not_forgotten() {
+    let machine = || {
+        let mut machine = Machine::new();
+        machine.unprepared = Some(machine.digest(V1));
+        machine
+    };
+    let mut plain = machine();
+    plain.install(V1).unwrap_err();
+    let mut machine = machine();
+    let reload = plain.trace.iter().position(|call| call == "reload");
+    machine.fault = Some(Fault::Refused(reload.unwrap()));
+    let error = machine.install(V1).unwrap_err();
+    assert!(error.contains("restore failed: reload refused"), "{error}");
+    assert!(machine.selection().starts_with("pending "));
+    (machine.fault, machine.unprepared) = (None, None);
+    machine.install(V1).unwrap();
+    machine.holds(Some(V1), None);
+    assert!(machine.selection().starts_with("current "));
 }
 
 #[test]
@@ -1076,6 +1176,68 @@ fn a_blocked_previous_does_not_keep_the_old_bundle_down() {
     machine.holds(Some(V2), Some(V1));
 }
 
+/// While the kept units are asked to start, td-svc already runs the new
+/// ones, and fails one that needs a kept unit still stopped.
+#[test]
+fn a_unit_that_fails_before_what_it_needs_is_started_is_asked_again() {
+    const GROWN: Fixture<'static> = Fixture {
+        marker: "grown",
+        rest: "[unit demo-front]\ntype=daemon\naccount=demo\nexec=bin/demo front\n\
+               requires=demo-db\n\n\
+               [unit demo-db]\ntype=daemon\naccount=demo\nexec=bin/demo db\n\n\
+               [unit demo-new]\ntype=daemon\naccount=demo\nexec=bin/demo new\n\n\
+               [unit demo-last]\ntype=daemon\naccount=demo\nexec=bin/demo last\n\
+               requires=demo-db,demo-new\n",
+        ..V1
+    };
+    let mut machine = Machine::new();
+    machine.install(V1).unwrap();
+    machine.update(GROWN, false).unwrap();
+    machine.holds(Some(GROWN), Some(V1));
+    assert!(machine.units.values().all(|state| state == "ready"));
+}
+
+/// Every service's units require services-prepare, so a job that made it
+/// fail and went back must not leave it so.
+#[test]
+fn going_back_leaves_services_prepare_ready() {
+    let mut machine = Machine::new();
+    machine.unprepared = Some(machine.digest(V1));
+    let error = machine.install(V1).unwrap_err();
+    assert!(error.contains("services-prepare is failed"), "{error}");
+    assert!(error.ends_with("restored none"), "{error}");
+    assert_eq!(machine.units["services-prepare"], "ready");
+    machine.holds(None, None);
+
+    machine.unprepared = None;
+    machine.install(V1).unwrap();
+    machine.update(MIGRATED, false).unwrap();
+    machine.unprepared = Some(machine.digest(V1));
+    let error = machine.rollback(true).unwrap_err();
+    assert!(error.contains("--restore tries again"), "{error}");
+    assert_eq!(machine.units["services-prepare"], "ready");
+    assert!(machine.all("stopped"));
+    machine.holds(Some(MIGRATED), Some(V1));
+}
+
+/// Until the old units run again a restart must find the job unfinished.
+#[test]
+fn going_back_is_recorded_once_the_old_units_run() {
+    let mut machine = Machine::new();
+    machine.install(V1).unwrap();
+    machine.broken = vec![machine.digest(V2)];
+    machine.update(V2, false).unwrap_err();
+    let from = |call: &String| call == "note restoring";
+    let at = machine.trace.iter().position(from).unwrap();
+    let selection = |marks: &Vec<Option<(u64, i64, i64)>>| marks[0];
+    let pending = selection(&machine.written[at]);
+    assert!(machine.written[at..]
+        .iter()
+        .all(|marks| selection(marks) == pending));
+    assert_ne!(selection(&machine.marks()), pending);
+    assert!(machine.selection().starts_with("current "));
+}
+
 /// What a failed preparation leaves is its tree, whatever else failed.
 #[test]
 fn a_failed_preparation_removes_the_tree_even_without_td_firstboot() {
@@ -1189,7 +1351,7 @@ fn removal_keeps_what_the_operator_and_service_wrote() {
 fn status_names_bundles_units_and_an_interrupted_job() {
     let mut machine = Machine::new();
     assert_eq!(
-        report(&machine.places, None, "").unwrap(),
+        report(&machine.places, None, "", &|_| false).unwrap(),
         "No service is installed.\n"
     );
     machine.install(V1).unwrap();
@@ -1197,7 +1359,7 @@ fn status_names_bundles_units_and_an_interrupted_job() {
     let (one, two) = (machine.digest(V1), machine.digest(V2));
     let units = "demo-db ready pid=3 failures=0\ndemo-front held pid=- failures=9\n";
     assert_eq!(
-        report(&machine.places, Some("demo"), units).unwrap(),
+        report(&machine.places, Some("demo"), units, &|_| false).unwrap(),
         format!(
             "demo\n  current {} commit {COMMIT} state-version 1\n  unit demo-db ready\n  \
              unit demo-front held\n  previous {} commit {COMMIT} state-version 1\n",
@@ -1205,7 +1367,7 @@ fn status_names_bundles_units_and_an_interrupted_job() {
             &one[..12]
         )
     );
-    assert!(report(&machine.places, Some("other"), units).is_err());
+    assert!(report(&machine.places, Some("other"), units, &|_| false).is_err());
     assert_eq!(interrupted(&machine.places).unwrap(), "");
     store::select(&machine.service(), true, &one, Some(&two)).unwrap();
     assert_eq!(
@@ -1215,6 +1377,11 @@ fn status_names_bundles_units_and_an_interrupted_job() {
              left them\n"
         )
     );
+    for (runs, how) in [(false, "interrupted"), (true, "in progress")] {
+        let text = report(&machine.places, None, units, &|name| runs && name == "demo").unwrap();
+        let line = format!("demo\n  {how}: pending {one} after {two}\n");
+        assert!(text.starts_with(&line), "{text}");
+    }
     assert_eq!(
         log_path(&machine.places, "demo", "demo-db").unwrap(),
         machine.places.logs.join("demo-db.log")
@@ -1518,18 +1685,24 @@ fn status_names_only_what_is_installed_and_says_when_td_svc_fails() {
     store::configure(&machine.places, "demo", "keys", b"key\n").unwrap();
     fs::write(machine.places.services.join("stray"), "").unwrap();
     let none = "No service is installed.\n";
-    assert_eq!(report(&machine.places, None, "").unwrap(), none);
-    let error = report(&machine.places, Some("demo"), "").unwrap_err();
+    assert_eq!(report(&machine.places, None, "", &|_| false).unwrap(), none);
+    let error = report(&machine.places, Some("demo"), "", &|_| false).unwrap_err();
     assert_eq!(error, "demo is not installed");
     machine.install(V1).unwrap();
-    let text = described(&machine.places, None, (false, "no control socket\n".into())).unwrap();
+    let text = described(
+        &machine.places,
+        None,
+        (false, "no control socket\n".into()),
+        &|_| false,
+    )
+    .unwrap();
     assert!(text.contains("unit demo-db unknown"), "{text}");
     assert!(
         text.ends_with("td-svc status failed: no control socket\n"),
         "{text}"
     );
     machine.job(Kind::Remove, None).unwrap();
-    assert_eq!(report(&machine.places, None, "").unwrap(), none);
+    assert_eq!(report(&machine.places, None, "", &|_| false).unwrap(), none);
 }
 
 #[test]

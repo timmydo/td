@@ -667,7 +667,8 @@ declare the file, so any valid config name is accepted for it. The two
 verbs that only read, `service-status` and `service-logs`, are answered
 at once and start no job. `service-status` lists installed services, not
 what a removal or a `service-config` left in place, and says so when
-td-svc cannot be asked for the units.
+td-svc cannot be asked for the units. A change that has not finished is
+`in progress` while its job runs and `interrupted` after that.
 
 ### Install and update
 
@@ -754,14 +755,16 @@ reads as the later row:
 - **Go back.** The job stops the new units, renames `current` back,
   re-renders, prepares and reloads as in step 5, and waits for the old
   units as in step 6. It then fails with `restored <old>`, or `restore
-  failed` if the old version also does not come up. A first install has
+  failed` if the old version also does not come up; the change then stays
+  recorded as unfinished. A first install has
   nothing to go back to: its bundle, table section and account rows are
   removed, and the job fails with `restored none`. `services-prepare`
   failing and a reload td-svc refuses are here whatever the state
   versions, for neither starts a new unit.
 - **Stay down.** The old bundle must not meet the state from before it.
-  The pointers and the table are put back, nothing is started, and the
-  job fails with `restore failed`; the same command can be tried again.
+  The pointers and the table are put back, `services-prepare` runs on
+  them, and no unit of the service is started. The job fails with
+  `restore failed`; the same command can be tried again.
 - **Stay.** The migration may already have committed, and an older binary
   must refuse a newer state; after a restore, the restored units may have
   written to theirs. The new bundle stays `current`, its units stay as td-svc
