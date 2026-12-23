@@ -227,11 +227,8 @@ mod tests {
         let instructions = Instructions::shared(Some(dir)).unwrap();
         let a = td_alloc::Alloc::UNLIMITED;
         let step = |serial, round| {
-            let mut context = format!("Navigation choices\nRound {round}/9\nResult ok 0\n");
-            instructions
-                .system(&a, root, serial, round, &mut context)
-                .unwrap();
-            context
+            let context = format!("Navigation choices\nRound {round}/9\nResult ok 0\n");
+            instructions.view(&a, root, serial, round, context)
         };
         let call = |serial: u64, arguments: &str| {
             let response = crate::client::Completion {
@@ -276,7 +273,9 @@ mod tests {
         std::fs::remove_file(skill.join("SKILL.md")).unwrap();
         assert!(call(4, r#"{"name":"setup"}"#).is_err());
         assert_eq!(call(5, "{}").unwrap(), "MORE CONTINUE");
-        assert_eq!(step(6, 6).matches("setup: arrange tiles").count(), 1);
+        let listed = step(6, 6);
+        let (_, result) = listed.rsplit_once("skill - ").unwrap();
+        assert_eq!(result.matches("setup: arrange tiles").count(), 1);
         let fresh = step(7, 1);
         assert!(!fresh.contains("setup") && !fresh.contains("Mail above"));
         assert_eq!(

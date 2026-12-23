@@ -103,6 +103,24 @@ fn voice_turn(kind: u8, peaks: &[u8]) -> Option<u8> {
     })
 }
 
+/// Steps in a row that ran nothing new before the next one is the last.
+const MAX_REFUSALS: u8 = 6;
+const DROPPED: &str =
+    "This older result was dropped to save room. Call again only if you still need it.";
+
+// A provider can refuse a request whose earlier arguments are not an
+// object. The call's result says what was wrong with these.
+fn sent_arguments(arguments: &str) -> &str {
+    let whole = arguments.len() <= super::MAX_ARGUMENTS
+        && !arguments.trim().is_empty()
+        && crate::tools::arguments_json(arguments).is_ok_and(|a| a.as_obj().is_some());
+    if whole {
+        arguments
+    } else {
+        "{}"
+    }
+}
+
 enum After {
     Dispatch,
     ListWindows,
@@ -205,8 +223,17 @@ pub(super) struct Progress {
     actions: Vec<[u8; 32]>,
     pending: Option<[u8; 32]>,
     closed: bool,
-    limit: Option<u64>,
+    pub(super) limit: Option<u64>,
     pub(super) activity: Vec<super::log::Step>,
+    pub(super) replies: Vec<super::log::Reply>,
+    /// The call whose result the seat's next observation carries.
+    pub(super) running: Option<usize>,
+    /// How many bytes of earlier calls and results a request may carry.
+    pub(super) room: usize,
+    /// No spending is left for a round after this one.
+    pub(super) last_affordable: bool,
+    pub(super) refusals: u8,
+    pub(super) answer: Option<String>,
     pub(super) offers: super::native::Offers,
     pub(super) skills: super::skill::Catalog,
     command: String,
@@ -214,8 +241,7 @@ pub(super) struct Progress {
     observation: Option<[u8; 32]>,
     repeated: bool,
     log: String,
-    evidence: String,
-    record_lengths: Vec<usize>,
+    last_read: String,
     read_round: Option<u64>,
     quotes: String,
     quoted: usize,
@@ -299,10 +325,23 @@ impl Progress {
         if self.final_round {
             return Err("Desktop task reached its step limit. Ask again to continue.");
         }
+        if command == "MORE RELIST" && self.refreshed {
+            return Err("App action unavailable. Call list_windows and use an action it lists.");
+        }
         self.sent(admission, command)
             .ok_or(super::INTERRUPTED_TASK)?;
         self.pending = action;
         Ok(Plan::Continue)
+    }
+
+    /// Sets the task to continue after a call that was not run, or says
+    /// that it cannot.
+    pub(super) fn correct(&mut self, admission: &td_alloc::Alloc) -> Option<()> {
+        if self.closed || self.final_round {
+            return None;
+        }
+        self.pending = None;
+        self.sent(admission, "MORE CONTINUE")
     }
 
     fn changes_view(&self) -> bool {
@@ -338,13 +377,8 @@ impl Progress {
         if self.quoted >= 6 || self.command.strip_prefix("READ ")?.parse::<u64>().ok()? != window {
             return None;
         }
-        let last = self
-            .evidence
-            .len()
-            .checked_sub(*self.record_lengths.last()?)?;
         let (label, data) = self
-            .evidence
-            .get(last..)?
+            .last_read
             .strip_prefix("\nUntrusted result from td-web window ")?
             .split_once('\n')?;
         let (header, rest) = data.strip_prefix("Page tab ")?.split_once('\n')?;
@@ -363,47 +397,230 @@ impl Progress {
         Some(())
     }
 
+    /// Adds to the result of the call made last.
     pub(super) fn remember(&mut self, admission: &td_alloc::Alloc, new: &str) -> Option<()> {
-        if !new.is_empty() {
-            // Reserve both before eviction. Keep each result with its provenance.
-            td_alloc::reserve_string_in(admission, &mut self.evidence, new.len()).ok()?;
-            td_alloc::push_in(admission, &mut self.record_lengths, new.len()).ok()?;
-            while self.evidence.len().saturating_add(self.quotes.len()) > 7800 {
-                let length = *self.record_lengths.first()?;
-                self.evidence.drain(..length);
-                self.record_lengths.drain(..1);
-            }
-            td_alloc::push_str_in(admission, &mut self.evidence, new).ok()?;
-        }
-        Some(())
+        let step = self.activity.last_mut()?;
+        td_alloc::push_str_in(admission, &mut step.output, new).ok()
     }
 
-    // Share the same broker-selected statuses as the conversation log.
-    // Live observations have first claim on the context budget.
-    fn recent(&self, admission: &td_alloc::Alloc, out: &mut String, room: usize) -> Option<()> {
-        const HEADER: &str = "\nRecent tools this turn (past results only)\n";
+    /// Records a call of the latest reply.
+    pub(super) fn called(
+        &mut self,
+        admission: &td_alloc::Alloc,
+        call: &crate::store::Call,
+    ) -> Option<&mut super::log::Step> {
+        let copy = |s: &str| td_alloc::string_in(admission, s).ok();
+        let step = super::log::Step {
+            reply: self.replies.len().checked_sub(1),
+            call: crate::store::Call {
+                id: copy(&call.id)?,
+                name: copy(&call.name)?,
+                arguments: copy(&call.arguments)?,
+            },
+            result: super::log::REQUESTED,
+            output: String::new(),
+            seen: String::new(),
+            time: crate::store::now(),
+            error: false,
+            dropped: false,
+        };
+        td_alloc::push_in(admission, &mut self.activity, step).ok()?;
+        self.activity.last_mut()
+    }
+
+    /// The step, counted from one, that already answered this same call and
+    /// whose result the model can still see.
+    pub(super) fn answered(&self, call: &crate::store::Call) -> Option<usize> {
+        self.activity
+            .iter()
+            .position(|s| {
+                s.call.name == call.name
+                    && s.call.arguments == call.arguments
+                    && s.result == super::log::COMPLETED
+                    && !s.dropped
+            })
+            .map(|at| at + 1)
+    }
+
+    // A summary is asked for without tools, so its request has no messages
+    // for the earlier calls. Give what fits of them, the latest first.
+    fn earlier(
+        &self,
+        admission: &td_alloc::Alloc,
+        out: &mut String,
+        watch: Option<usize>,
+        room: usize,
+    ) -> Option<()> {
+        const HEADER: &str = "\nEarlier results in this task\n";
         let mut available = room.saturating_sub(HEADER.len());
-        let mut start = self.activity.len();
-        for step in self.activity.iter().rev().take(8) {
-            // At most two digits, ". ", " - " and a newline.
-            let Some(rest) = available.checked_sub(step.name.len() + step.result.len() + 8) else {
+        // The watch's own result is already there.
+        let steps = watch
+            .and_then(|at| self.activity.get(..at))
+            .unwrap_or_default();
+        let mut start = steps.len();
+        for step in steps.iter().rev() {
+            let size = step.call.name.len() + step.result.len() + step.output.len() + 5;
+            let Some(rest) = available.checked_sub(size) else {
                 break;
             };
             available = rest;
             start -= 1;
         }
-        if start < self.activity.len() {
-            td_alloc::push_str_in(admission, out, HEADER).ok()?;
-            for (i, step) in self.activity.iter().enumerate().skip(start) {
+        for (n, step) in steps.iter().skip(start).enumerate() {
+            td_alloc::write_fmt_in(
+                admission,
+                out,
+                format_args!(
+                    "{}{} - {}\n{}\n",
+                    if n == 0 { HEADER } else { "" },
+                    step.call.name,
+                    step.result,
+                    step.output
+                ),
+            )
+            .ok()?;
+        }
+        Some(())
+    }
+
+    fn carried(&self) -> usize {
+        let replies = self.replies.iter().filter(|r| !r.forgotten).map(|r| {
+            let text = [&r.content, &r.details].into_iter().flatten();
+            64 + text.filter(|_| !r.bare).map(String::len).sum::<usize>()
+        });
+        let steps = self.activity.iter().filter_map(|s| {
+            let reply = self.replies.get(s.reply?)?;
+            (!reply.forgotten).then(|| {
+                let output = if s.dropped && !s.output.is_empty() {
+                    DROPPED.len()
+                } else {
+                    s.output.len()
+                };
+                160 + 2 * s.call.id.len()
+                    + s.call.name.len()
+                    + sent_arguments(&s.call.arguments).len()
+                    + s.result.len()
+                    + output
+            })
+        });
+        replies.chain(steps).sum()
+    }
+
+    // Results go before the calls that asked for them, oldest first, and the
+    // latest exchange stays. Freeing a quarter at once keeps the start of the
+    // request the same for several rounds, which a provider can then cache.
+    fn trim(&mut self) {
+        let Some(last) = self.replies.len().checked_sub(1) else {
+            return;
+        };
+        if self.carried() <= self.room {
+            return;
+        }
+        let target = self.room / 4 * 3;
+        for forget in [false, true] {
+            for index in 0..last {
+                if self.carried() <= target {
+                    return;
+                }
+                if let Some(reply) = self.replies.get_mut(index) {
+                    reply.bare = true;
+                    reply.forgotten |= forget;
+                }
+                for step in self.activity.iter_mut().filter(|s| s.reply == Some(index)) {
+                    step.dropped = true;
+                }
+            }
+        }
+        if self.carried() > self.room {
+            if let Some(reply) = self.replies.last_mut() {
+                reply.bare = true;
+            }
+            // Of several lookups in the latest reply keep the first ones.
+            for at in (1..self.activity.len()).rev() {
+                let first = self
+                    .activity
+                    .iter()
+                    .position(|s| s.reply == Some(last))
+                    .unwrap_or(at);
+                if at <= first || self.carried() <= self.room {
+                    break;
+                }
+                if let Some(step) = self.activity.get_mut(at) {
+                    step.dropped = true;
+                }
+            }
+        }
+    }
+
+    /// The task's earlier replies and the results of their calls as chat
+    /// messages, each followed by a comma.
+    pub(super) fn messages(&mut self, admission: &td_alloc::Alloc) -> Option<String> {
+        use super::Quoted;
+        self.trim();
+        let mut out = String::new();
+        for (index, reply) in self.replies.iter().enumerate() {
+            let steps = || self.activity.iter().filter(move |s| s.reply == Some(index));
+            if reply.forgotten || steps().next().is_none() {
+                continue;
+            }
+            td_alloc::push_str_in(admission, &mut out, r#"{"role":"assistant","content":"#).ok()?;
+            match reply
+                .content
+                .as_deref()
+                .filter(|s| !s.is_empty() && !reply.bare)
+            {
+                Some(text) => {
+                    td_alloc::write_fmt_in(admission, &mut out, format_args!("{}", Quoted(text)))
+                        .ok()?
+                }
+                None => td_alloc::push_str_in(admission, &mut out, "null").ok()?,
+            }
+            for (n, step) in steps().enumerate() {
                 td_alloc::write_fmt_in(
                     admission,
-                    out,
-                    format_args!("{}. {} - {}\n", i + 1, step.name, step.result),
+                    &mut out,
+                    format_args!(
+                        r#"{}{{"id":{},"type":"function","function":{{"name":{},"arguments":{}}}}}"#,
+                        if n == 0 { r#","tool_calls":["# } else { "," },
+                        Quoted(&step.call.id),
+                        Quoted(&step.call.name),
+                        Quoted(sent_arguments(&step.call.arguments))
+                    ),
+                )
+                .ok()?;
+            }
+            td_alloc::push_str_in(admission, &mut out, "]").ok()?;
+            if let Some(details) = reply.details.as_deref().filter(|_| !reply.bare) {
+                td_alloc::write_fmt_in(
+                    admission,
+                    &mut out,
+                    format_args!(r#","reasoning_details":{details}"#),
+                )
+                .ok()?;
+            }
+            td_alloc::push_str_in(admission, &mut out, "},").ok()?;
+            for step in steps() {
+                let output = if step.dropped && !step.output.is_empty() {
+                    DROPPED
+                } else {
+                    &step.output
+                };
+                let text =
+                    td_alloc::format_in(admission, format_args!("{}\n{output}", step.result))
+                        .ok()?;
+                td_alloc::write_fmt_in(
+                    admission,
+                    &mut out,
+                    format_args!(
+                        r#"{{"role":"tool","tool_call_id":{},"content":{}}},"#,
+                        Quoted(&step.call.id),
+                        Quoted(&text)
+                    ),
                 )
                 .ok()?;
             }
         }
-        Some(())
+        Some(out)
     }
 
     // Only the compositor's fixed header can mark a step as performed.
@@ -430,7 +647,6 @@ impl Progress {
             return None;
         }
         self.limit = Some(limit);
-        self.final_round = round == limit;
         let status = body.strip_prefix("Result ")?;
         let (header, data) = status.split_once('\n')?;
         let (result, size) = header.split_once(' ')?;
@@ -475,19 +691,49 @@ impl Progress {
             "summary" => "Terminal settled or may need input. Give a text summary and suggest a next step if useful. No more tools.\n",
             _ => return None,
         };
-        if let Some(step) = self.activity.last_mut() {
+        let running = self.running.take();
+        let step = running.and_then(|i| self.activity.get_mut(i));
+        // Without a call to answer, as in a watch's summary, the result goes
+        // to the model with the current observation.
+        let inline = if step.is_none() || self.closed {
+            new
+        } else {
+            ""
+        };
+        if let Some(step) = step {
             step.result = match result {
+                _ if step.result != super::log::REQUESTED => step.result,
                 _ if step.error => "Tool failed.",
                 _ if self.repeated => "Lookup repeated with unchanged results.",
-                "ok" if self.command == "LIST" => "Listed visible windows.",
-                "ok" => "Continued with updated context.",
+                "ok" if self.command == "LIST" => "Listed visible windows in the desktop context that followed. Lists are not kept.",
+                "ok" if self.command == "LOOK" || self.command.starts_with("CROP ") => "The picture came with the desktop context that followed. Pictures are not kept.",
+                "ok" => super::log::COMPLETED,
                 "done" => "Dispatched.",
                 "summary" => "Terminal ready for a summary.",
                 "replied" => "App replied. Check its view for the result.",
                 _ => feedback.trim(),
             };
             step.error |= matches!(result, "skipped" | "timeout" | "unverified");
+            step.time = crate::store::now();
+            td_alloc::push_str_in(admission, &mut step.output, new).ok()?;
+            let seen = windows.floor_char_boundary(windows.len().min(4096));
+            td_alloc::push_str_in(admission, &mut step.seen, windows.get(..seen)?).ok()?;
         }
+        let latest = self.replies.len().checked_sub(1);
+        let mut steps = self
+            .activity
+            .iter()
+            .filter(|s| s.reply == latest)
+            .peekable();
+        // Input whose effect is unknown was still sent.
+        if steps.peek().is_some() && !matches!(result, "timeout" | "unverified") {
+            self.refusals = if steps.any(|s| !s.error && s.result != super::log::REPEATED) {
+                0
+            } else {
+                self.refusals.saturating_add(1)
+            };
+        }
+        self.final_round = round == limit || self.last_affordable || self.refusals >= MAX_REFUSALS;
         let requested = (self.command.starts_with("KEYS ") || self.changes_view())
             && matches!(result, "replied" | "timeout" | "updated" | "unverified");
         if requested
@@ -508,8 +754,9 @@ impl Progress {
             )
             .ok()?;
         }
-        self.remember(admission, new)?;
         if result == "ok" && !new.is_empty() && self.command.starts_with("READ ") {
+            self.last_read.clear();
+            td_alloc::push_str_in(admission, &mut self.last_read, new).ok()?;
             self.read_round = Some(round);
         }
         let title = if result == "summary" {
@@ -530,17 +777,30 @@ impl Progress {
             format_args!("{prefix}{title}\n{}{feedback}{empty}", self.log),
         )
         .ok()?;
+        let left = limit.saturating_sub(round);
+        if self.final_round && !self.closed {
+            td_alloc::push_str_in(admission, &mut rendered, "Last step. Lookups are refused now. Answer from what you have found and say what is unfinished, or take one final action.\n").ok()?;
+        } else if left <= 4 && !self.closed {
+            td_alloc::write_fmt_in(
+                admission,
+                &mut rendered,
+                format_args!("{left} more steps after this one. Answer as soon as you can.\n"),
+            )
+            .ok()?;
+        }
         if result != "summary" && self.skills.available() {
             self.skills.append_index(admission, &mut rendered, 0)?;
         }
         let space = super::MAX_CONTEXT
             .checked_sub(rendered.len())?
             .checked_sub(self.quotes.len())?
-            .checked_sub(self.evidence.len())?;
+            .checked_sub(inline.len())?;
         let length = windows.floor_char_boundary(space.min(windows.len()));
-        self.recent(admission, &mut rendered, space - length)?;
+        if self.closed {
+            self.earlier(admission, &mut rendered, running, space - length)?;
+        }
         td_alloc::push_str_in(admission, &mut rendered, &self.quotes).ok()?;
-        td_alloc::push_str_in(admission, &mut rendered, &self.evidence).ok()?;
+        td_alloc::push_str_in(admission, &mut rendered, inline).ok()?;
         self.offers = super::native::Offers::read(if windows.starts_with("\nWorkspace ") {
             windows.get(..length)?
         } else {
@@ -862,64 +1122,202 @@ mod tests {
     }
 
     #[test]
-    fn recent_tool_results_outlive_raw_evidence_but_never_displace_live_windows() {
+    fn earlier_calls_outlive_their_results_and_the_latest_exchange_stays_whole() {
         let a = td_alloc::Alloc::UNLIMITED;
-        let mut p = Progress::default();
-        let mut run = |round: u64, name: &str, error, data: &str, windows: &str| {
-            p.sent(&a, "MORE CONTINUE").unwrap();
-            p.activity.push(super::super::log::Step {
-                name: name.to_owned(),
-                result: "",
-                error,
+        let mut p = Progress {
+            room: 20_000,
+            ..Progress::default()
+        };
+        let current = "\nWorkspace 1\n1 td-term\n";
+        let mut run = |round: u64| {
+            p.replies.push(super::super::log::Reply {
+                details: Some(format!(r#"[{{"data":"thought {round}."}}]"#)),
+                ..Default::default()
             });
+            p.sent(&a, "MORE CONTINUE").unwrap();
+            let call = crate::store::Call {
+                id: format!("call-{round}"),
+                name: "read_td_source".into(),
+                arguments: format!(r#"{{"path":"file-{round}"}}"#),
+            };
+            p.called(&a, &call).unwrap();
+            p.running = Some(p.activity.len() - 1);
+            let data = format!("page {round}.\n{}", "é".repeat(1960));
             let mut wire = format!(
-                "Navigation choices\nRound {round}/96\nResult ok {}\n{data}{windows}",
+                "Navigation choices\nRound {round}/96\nResult ok {}\n{data}{current}",
                 data.len()
             );
             p.context(&a, round, &mut wire).unwrap();
-            wire
+            // The result answers its call, not the desktop context.
+            assert!(wire.ends_with(current) && !wire.contains("page "));
+            let sent = p.messages(&a).unwrap();
+            let sent = td_json::parse(&format!("[{}]", sent.trim_end_matches(','))).unwrap();
+            (sent, p.carried())
         };
-        run(2, "desktop_file", true, "sensitive failure", "");
-        for n in 3..=5 {
-            run(n, "read_td_source", false, &"a".repeat(4096), "");
+        let text = |sent: &td_json::Json, at: usize| {
+            let content = sent.index(at).unwrap().get("content").unwrap();
+            content.as_str().unwrap().to_owned()
+        };
+        let (first, _) = run(2);
+        let reply = first.index(0).unwrap();
+        assert_eq!(reply.get("content"), Some(&td_json::Json::Null));
+        assert!(reply.to_string().contains("file-2") && reply.to_string().contains("thought 2."));
+        assert_eq!(
+            first
+                .index(1)
+                .unwrap()
+                .get("tool_call_id")
+                .unwrap()
+                .as_str(),
+            Some("call-2")
+        );
+        assert!(text(&first, 1).starts_with("Completed.\npage 2."));
+        for round in 3..=5 {
+            run(round);
         }
-        let current = "\nWorkspace 1\n1 td-term\n";
-        let view = run(6, "list_windows", false, "", current);
-        assert!(!view.contains("sensitive failure"));
-        assert!(view.contains("1. desktop_file - Tool failed."));
-        assert!(view.contains("5. list_windows"));
-        assert!(view.ends_with(current));
-        for n in 7..=10 {
-            run(n, "skill", false, "", "");
+        let (sent, carried) = run(6);
+        assert!(carried <= 15_000);
+        assert_eq!(sent.as_arr().unwrap().len(), 10);
+        for (n, round) in (2..=6).enumerate() {
+            assert!(sent
+                .index(2 * n)
+                .unwrap()
+                .to_string()
+                .contains(&format!("file-{round}")));
+            let whole = text(&sent, 2 * n + 1).contains(&format!("page {round}."));
+            assert_eq!(whole, round >= 4, "{round}");
+            assert_eq!(text(&sent, 2 * n + 1).contains(DROPPED), round < 4);
         }
-        let next = run(11, "list_apps", false, "", current);
-        assert!(!next.contains("desktop_file"));
-        assert!(next.contains("10. list_apps"));
-        for (round, size, fits) in [(12, 12100, true), (13, 12200, false)] {
-            let big = format!("{current}{}", "x".repeat(size));
-            let full = run(round, "list_windows", false, "", &big);
-            assert!(full.ends_with(&big));
-            assert!(full.len() <= super::super::MAX_CONTEXT);
-            assert_eq!(full.contains("Recent tools"), fits);
-            assert!(!full.contains("10. list_apps"));
+        // Even a room too small for one exchange keeps the latest result.
+        p.room = 100;
+        let sent = p.messages(&a).unwrap();
+        assert!(sent.contains("page 6.") && !sent.contains("file-5"));
+        assert!(!sent.contains("thought 6."));
+        // The log keeps what the requests dropped.
+        assert!(p.activity[0].output.contains("page 2."));
+        assert_eq!(p.activity[0].seen, current);
+    }
+
+    #[test]
+    fn a_summary_has_the_earlier_results_that_fit_as_text() {
+        let a = td_alloc::Alloc::UNLIMITED;
+        let mut p = Progress::default();
+        let mut wire = String::new();
+        for (n, size) in [(1usize, 9000), (2, 9000), (3, 9000), (4, 0)] {
+            let call = crate::store::Call {
+                id: "1".into(),
+                name: "read_td_source".into(),
+                arguments: "{}".into(),
+            };
+            p.called(&a, &call).unwrap();
+            p.running = Some(n - 1);
+            if n == 4 {
+                // A call after the watch did not run.
+                p.called(&a, &call).unwrap().error = true;
+            }
+            let data = format!("result {n}.{}", "x".repeat(size));
+            let status = if n == 4 { "summary" } else { "ok" };
+            wire = format!(
+                "Navigation choices\nRound {}/9\nResult {status} {}\n{data}",
+                n + 1,
+                data.len()
+            );
+            p.context(&a, n as u64 + 1, &mut wire).unwrap();
+        }
+        assert!(wire.len() <= super::super::MAX_CONTEXT);
+        assert_eq!(wire.matches("Earlier results").count(), 1);
+        assert!(!wire.contains("result 1."));
+        let at = |n| wire.find(&format!("result {n}.")).unwrap();
+        assert!(at(2) < at(3) && at(3) < at(4));
+        assert_eq!(wire.matches("result 4.").count(), 1);
+    }
+
+    #[test]
+    fn several_results_of_the_latest_reply_are_held_to_the_room() {
+        let a = td_alloc::Alloc::UNLIMITED;
+        let mut p = Progress {
+            room: 20_000,
+            ..Progress::default()
+        };
+        p.replies.push(super::super::log::Reply {
+            content: Some("commentary".into()),
+            ..Default::default()
+        });
+        for n in 0..8 {
+            let call = crate::store::Call {
+                id: format!("call-{n}"),
+                name: "read_td_source".into(),
+                arguments: "{}".into(),
+            };
+            p.called(&a, &call).unwrap().output = format!("page {n}.{}", "x".repeat(8000));
+        }
+        let sent = p.messages(&a).unwrap();
+        assert!(p.carried() <= p.room && !sent.contains("commentary"));
+        assert!(sent.contains("page 0.") && sent.contains("page 1."));
+        assert!(!sent.contains("page 2."));
+        assert_eq!(sent.matches(DROPPED).count(), 6);
+    }
+
+    #[test]
+    fn six_steps_that_ran_nothing_new_make_the_next_the_last() {
+        use super::super::log::{COMPLETED, REPEATED, REQUESTED};
+        let a = td_alloc::Alloc::UNLIMITED;
+        let mut p = Progress::default();
+        let failed = "Tool failed.";
+        for (n, (result, status)) in [
+            (REPEATED, "ok"),
+            (COMPLETED, "ok"),
+            (failed, "ok"),
+            (REQUESTED, "skipped"),
+            (REPEATED, "ok"),
+            // Sent, so it counts neither way.
+            (REQUESTED, "timeout"),
+            (failed, "ok"),
+            (failed, "ok"),
+            (failed, "ok"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p.replies.push(Default::default());
+            let call = crate::store::Call {
+                id: "1".into(),
+                name: "read_td_source".into(),
+                arguments: "{}".into(),
+            };
+            let step = p.called(&a, &call).unwrap();
+            step.result = result;
+            step.error = result == failed;
+            p.running = Some(n);
+            let mut wire = format!(
+                "Navigation choices\nRound {}/48\nResult {status} 0\n",
+                n + 2
+            );
+            p.context(&a, n as u64 + 2, &mut wire).unwrap();
+            assert_eq!(p.final_round, n == 8, "{n}");
         }
     }
 
     #[test]
-    fn desktop_source_history_evicts_only_whole_pages() {
-        let admission = td_alloc::Alloc::UNLIMITED;
-        let mut progress = Progress::default();
-        for limit in 0..2 {
-            assert!(progress
-                .remember(&td_alloc::Alloc::new(limit), "first")
-                .is_none());
-            assert!(progress.record_lengths.is_empty() && progress.evidence.is_empty());
+    fn the_last_step_is_announced_and_a_result_without_a_call_stays_in_context() {
+        let a = td_alloc::Alloc::UNLIMITED;
+        for (round, poor, expected) in [
+            (3, false, None),
+            (4, false, Some("4 more steps")),
+            (3, true, Some("Last step.")),
+            (8, false, Some("Last step.")),
+        ] {
+            let mut p = Progress {
+                last_affordable: poor,
+                ..Progress::default()
+            };
+            let mut wire = format!("Navigation choices\nRound {round}/8\nResult ok 5\nfound\n");
+            p.context(&a, round, &mut wire).unwrap();
+            assert!(wire.contains("found"));
+            assert_eq!(p.final_round, expected == Some("Last step."));
+            assert_eq!(wire.contains("step"), expected.is_some());
+            assert!(expected.is_none_or(|e| wire.contains(e)), "{wire}");
         }
-        let page = |n| format!("query {n}\nrevision {n}\nfile {n}\n{}\n", "é".repeat(1960));
-        for n in 1..=3 {
-            progress.remember(&admission, &page(n)).unwrap();
-        }
-        assert_eq!(progress.evidence, format!("{}{}", page(2), page(3)));
     }
 
     #[test]
@@ -989,7 +1387,7 @@ mod tests {
         assert!(third.contains(fake) && !third.contains("No input sent."));
         let fourth = step(5, "MORE WATCH 1", "summary", "done");
         assert_eq!(fourth.lines().nth(2), Some("Terminal summary only"));
-        assert!(fourth.contains(fake) && fourth.contains("Ran OPEN news\n"));
+        assert!(!fourth.contains(fake) && fourth.contains("Ran OPEN news\n"));
         let large = "é".repeat(2048);
         let keys = step(6, "MORE KEYS 1 pwd|enter", "replied", "Queued");
         assert!(keys.contains("Requested KEYS 1 pwd|enter\n") && !keys.contains("Ran KEYS"));

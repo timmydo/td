@@ -1,5 +1,5 @@
 //! Desktop turns use the conversation transcript and tool activity view.
-//! Persist only broker-selected names and status, never the tool payload.
+//! A turn is saved when it ends, each event with the time it happened.
 
 use super::{connect, ENDPOINT};
 use crate::book::{Row, RowState};
@@ -10,21 +10,69 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use td_agent_prompt::{History, RECORD};
 
+pub(super) const REQUESTED: &str = "Requested. No separate result received.";
+pub(super) const COMPLETED: &str = "Completed.";
+pub(super) const REPEATED: &str = "Not run again. You already have this result.";
+
+/// One tool call and what came of it.
 pub(super) struct Step {
-    pub name: String,
+    /// The reply that made it, by its place in the turn's.
+    pub reply: Option<usize>,
+    pub call: store::Call,
     pub result: &'static str,
+    /// What the tool returned to the model.
+    pub output: String,
+    /// The window list that came with it, for the log alone.
+    pub seen: String,
+    pub time: u64,
     pub error: bool,
+    /// Its output is no longer sent.
+    pub dropped: bool,
+}
+
+/// One model request and what came back.
+#[derive(Default)]
+pub(super) struct Reply {
+    pub round: u64,
+    pub sent_at: u64,
+    pub time: u64,
+    pub took: Duration,
+    pub bytes: usize,
+    pub outcome: String,
+    pub usage: Option<crate::client::Usage>,
+    pub cost: u64,
+    pub content: Option<String>,
+    pub reasoning: Option<String>,
+    pub details: Option<String>,
+    /// Its reasoning details are no longer sent.
+    pub bare: bool,
+    /// Neither it nor its calls are sent any longer.
+    pub forgotten: bool,
+}
+
+/// What the log keeps of one submission beyond the seat's record.
+#[derive(Default)]
+struct Turn {
+    model: String,
+    limit: u64,
+    replies: Vec<Reply>,
+    steps: Vec<Step>,
+    answer: Option<String>,
 }
 
 impl super::Instructions {
-    fn take_activity(&self, first: u64) -> Vec<Step> {
+    fn take_activity(&self, first: u64) -> Turn {
         self.current
             .lock()
             .ok()
             .and_then(|mut slot| {
-                slot.as_mut()
-                    .filter(|s| s.first == first)
-                    .map(|s| std::mem::take(&mut s.progress.activity))
+                slot.as_mut().filter(|s| s.first == first).map(|s| Turn {
+                    model: std::mem::take(&mut s.model),
+                    limit: s.progress.limit.unwrap_or_default(),
+                    replies: std::mem::take(&mut s.progress.replies),
+                    steps: std::mem::take(&mut s.progress.activity),
+                    answer: s.progress.answer.take(),
+                })
             })
             .unwrap_or_default()
     }
@@ -104,7 +152,7 @@ impl Receipt {
         if count == self.shown {
             return None;
         }
-        let name = &s.progress.activity.last()?.name;
+        let name = &s.progress.activity.last()?.call.name;
         self.shown = count;
         let admission = td_alloc::Alloc::UNLIMITED;
         td_alloc::format_in(&admission, format_args!("Desktop step {count} · {name}")).ok()
@@ -160,10 +208,10 @@ impl Receipt {
         if record.bytes.get(1..33) != Some(record.session.as_slice()) {
             return Some(Err(String::new()));
         }
-        let steps = instructions
+        let turn = instructions
             .map(|i| i.take_activity(record.first))
             .unwrap_or_default();
-        Some(save(state, &record.bytes, &steps))
+        Some(save(state, &record.bytes, turn))
     }
 }
 
@@ -175,7 +223,41 @@ fn field(bytes: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(value).map_err(|_| String::new())
 }
 
-fn save(state: &StateDir, bytes: &[u8; RECORD], steps: &[Step]) -> Result<Row, String> {
+fn describe(admission: &td_alloc::Alloc, turn: &Turn, reply: &Reply) -> Option<String> {
+    let mut text = td_alloc::format_in(
+        admission,
+        format_args!(
+            "Desktop step {}/{}: {}, {}. Sent {} bytes, waited {:.1} s.",
+            reply.round,
+            turn.limit,
+            turn.model,
+            reply.outcome,
+            reply.bytes,
+            reply.took.as_secs_f32()
+        ),
+    )
+    .ok()?;
+    let cost = crate::cost::display(reply.cost);
+    match reply.usage.map(|u| u.tokens) {
+        Some(t) => td_alloc::write_fmt_in(
+            admission,
+            &mut text,
+            format_args!(
+                " {} prompt tokens ({} cached), {} completion ({} reasoning), {cost}.",
+                t.prompt, t.cached, t.completion, t.reasoning
+            ),
+        ),
+        None => td_alloc::write_fmt_in(
+            admission,
+            &mut text,
+            format_args!(" No usage reported, charged {cost}."),
+        ),
+    }
+    .ok()?;
+    Some(text)
+}
+
+fn save(state: &StateDir, bytes: &[u8; RECORD], mut turn: Turn) -> Result<Row, String> {
     let admission = td_alloc::Alloc::UNLIMITED;
     let ([flags], rest) = bytes.split_first_chunk::<1>().ok_or_else(String::new)?;
     let (name, rest) = rest.split_first_chunk::<32>().ok_or_else(String::new)?;
@@ -206,76 +288,122 @@ fn save(state: &StateDir, bytes: &[u8; RECORD], steps: &[Step]) -> Result<Row, S
         text: copy(question)?,
         pictures: Vec::new(),
     };
-    let content = copy(answer)?;
+    // The seat's record holds only what its prompt could show.
+    let content = match turn.answer.take().filter(|_| success) {
+        Some(whole) => whole,
+        None => copy(answer)?,
+    };
+    let began = turn.replies.first().map_or_else(store::now, |r| r.sent_at);
     let finish = copy(if success { "stop" } else { "status" })?;
     let outcome = copy(if success { "ok" } else { "status" })?;
-    let of = Conversation::append(&mut log, user)?.seq;
-    let started = Conversation::append(
-        &mut log,
-        Kind::Started {
-            effect: Effect::Turn,
-            of,
-        },
-    )?
-    .seq;
-    for (index, step) in steps.iter().enumerate() {
-        let id = td_alloc::format_in(&admission, format_args!("desktop-{started}-{index}"))
-            .map_err(|_| String::new())?;
-        let mut calls = Vec::new();
-        td_alloc::push_in(
-            &admission,
-            &mut calls,
-            store::Call {
-                id: copy(&id)?,
-                name: copy(&step.name)?,
-                arguments: copy("{}")?,
+    let of = log.append_at(began, user)?.seq;
+    let started = log
+        .append_at(
+            began,
+            Kind::Started {
+                effect: Effect::Turn,
+                of,
             },
+        )?
+        .seq;
+    let mut replies = std::mem::take(&mut turn.replies);
+    let mut reasoning = None;
+    let mut steps = std::mem::take(&mut turn.steps).into_iter().peekable();
+    let mut index = 0;
+    for (at, reply) in replies.iter_mut().enumerate() {
+        let notice = describe(&admission, &turn, reply).ok_or_else(String::new)?;
+        log.append_at(reply.time, Kind::Notice { text: notice })?;
+        let mut made = Vec::new();
+        while let Some(step) = steps.next_if(|s| s.reply.is_none_or(|r| r <= at)) {
+            td_alloc::push_in(&admission, &mut made, step).map_err(|_| String::new())?;
+        }
+        if made.is_empty() {
+            // The last reply's reasoning goes with the turn's answer.
+            reasoning = reply.reasoning.take();
+            continue;
+        }
+        let mut calls = Vec::new();
+        for (n, step) in made.iter().enumerate() {
+            let id =
+                td_alloc::format_in(&admission, format_args!("desktop-{started}-{}", index + n))
+                    .map_err(|_| String::new())?;
+            let call = store::Call {
+                id,
+                name: copy(&step.call.name)?,
+                arguments: copy(&step.call.arguments)?,
+            };
+            td_alloc::push_in(&admission, &mut calls, call).map_err(|_| String::new())?;
+        }
+        let asked = log
+            .append_at(
+                reply.time,
+                Kind::Assistant {
+                    request: started,
+                    content: reply.content.take(),
+                    reasoning: reply.reasoning.take(),
+                    details: None,
+                    finish: copy(&reply.outcome)?,
+                    incomplete: false,
+                    calls,
+                },
+            )?
+            .seq;
+        for step in made {
+            let id = td_alloc::format_in(&admission, format_args!("desktop-{started}-{index}"))
+                .map_err(|_| String::new())?;
+            index += 1;
+            let call = log
+                .append_at(
+                    reply.time,
+                    Kind::ToolCall {
+                        reply: asked,
+                        id: copy(&id)?,
+                        name: copy(&step.call.name)?,
+                    },
+                )?
+                .seq;
+            let content =
+                td_alloc::format_in(&admission, format_args!("{}\n{}", step.result, step.output))
+                    .map_err(|_| String::new())?;
+            log.append_at(
+                step.time,
+                Kind::ToolResult {
+                    reply: asked,
+                    id,
+                    name: step.call.name,
+                    call,
+                    content,
+                    error: step.error,
+                    kept: (!step.seen.is_empty()).then_some(step.seen),
+                    digest: None,
+                    digests: Vec::new(),
+                    pictures: Vec::new(),
+                },
+            )?;
+        }
+    }
+    if !replies.is_empty() {
+        let cost = replies
+            .iter()
+            .fold(0u64, |sum, r| sum.saturating_add(r.cost));
+        let text = td_alloc::format_in(
+            &admission,
+            format_args!(
+                "Desktop turn: {} model requests, {index} tool calls, {} s, {}.",
+                replies.len(),
+                store::now().saturating_sub(began),
+                crate::cost::display(cost)
+            ),
         )
         .map_err(|_| String::new())?;
-        let reply = Conversation::append(
-            &mut log,
-            Kind::Assistant {
-                request: started,
-                content: None,
-                reasoning: None,
-                details: None,
-                finish: copy("tool_calls")?,
-                incomplete: false,
-                calls,
-            },
-        )?
-        .seq;
-        let call = Conversation::append(
-            &mut log,
-            Kind::ToolCall {
-                reply,
-                id: copy(&id)?,
-                name: copy(&step.name)?,
-            },
-        )?
-        .seq;
-        Conversation::append(
-            &mut log,
-            Kind::ToolResult {
-                reply,
-                id,
-                name: copy(&step.name)?,
-                call,
-                content: copy(step.result)?,
-                error: step.error,
-                kept: None,
-                digest: None,
-                digests: Vec::new(),
-                pictures: Vec::new(),
-            },
-        )?;
+        Conversation::append(&mut log, Kind::Notice { text })?;
     }
     Conversation::append(
         &mut log,
         Kind::Assistant {
             request: started,
             content: Some(content),
-            reasoning: None,
+            reasoning,
             details: None,
             finish,
             incomplete: false,
@@ -319,14 +447,18 @@ fn history(events: &[Event]) -> History {
                 let Some(q) = question.take() else {
                     continue;
                 };
-                let Some(a) = content.as_deref().map(str::as_bytes) else {
+                let Some(whole) = content.as_deref() else {
                     continue;
                 };
-                let printable = |field: &[u8]| {
-                    field.iter().all(|b| (32..=126).contains(b))
-                        && field.iter().any(u8::is_ascii_graphic)
-                };
-                if finish != "stop" || a.len() > 512 || !printable(q) || !printable(a) {
+                // A longer answer goes on as far as the seat's field holds.
+                let shown = super::field(whole);
+                let a = shown.split(|b| *b == 0).next().unwrap_or_default();
+                let graphic = |field: &[u8]| field.iter().any(u8::is_ascii_graphic);
+                if finish != "stop"
+                    || !q.iter().all(|b| (32..=126).contains(b))
+                    || !graphic(q)
+                    || !graphic(a)
+                {
                     continue;
                 }
                 td_agent_prompt::remember(&mut turns, q, a);
@@ -480,7 +612,7 @@ pub(crate) fn dispatch(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
 
     // A child forked by another test can keep the previous writer's
@@ -514,10 +646,10 @@ mod tests {
         record[1..33].fill(b'a');
         record[33..38].copy_from_slice(b"Hello");
         record[545..547].copy_from_slice(b"Hi");
-        let a = save(&state, &record, &[]).unwrap();
+        let a = save(&state, &record, Turn::default()).unwrap();
         record[5..33].fill(b'b');
         record[33..38].copy_from_slice(b"Other");
-        let b = save(&state, &record, &[]).unwrap();
+        let b = save(&state, &record, Turn::default()).unwrap();
         let mut archived = a.clone();
         archived.archived = true;
         let mut chat = a.clone();
@@ -569,7 +701,7 @@ mod tests {
         record[1..33].fill(b'a');
         record[33..38].copy_from_slice(b"Hello");
         record[545..547].copy_from_slice(b"Hi");
-        let row = save(&state, &record, &[]).unwrap();
+        let row = save(&state, &record, Turn::default()).unwrap();
         assert_eq!(row.state, RowState::Closed);
         assert!(row.title.contains("Desktop") && row.title.contains("Hello"));
         assert!(state.desktop(&row.id).unwrap());
@@ -580,7 +712,7 @@ mod tests {
         let (writer, _) = Conversation::open(&state, &row.id, None, store::LOCK_WAIT).unwrap();
         let mut held = Some(writer);
         reopen(&record, |bytes| {
-            let result = save(&state, bytes, &[]);
+            let result = save(&state, bytes, Turn::default());
             if held.take().is_some() {
                 assert!(result.is_err());
             }
@@ -590,7 +722,7 @@ mod tests {
         record[0] = 2;
         record[33..545].fill(b'x');
         record[545..550].copy_from_slice(b"Again");
-        reopen(&record, |bytes| save(&state, bytes, &[])).unwrap();
+        reopen(&record, |bytes| save(&state, bytes, Turn::default())).unwrap();
         let events = store::read_log(&state, &row.id).unwrap();
         assert_eq!(events.len(), 12);
         assert!(
@@ -598,7 +730,7 @@ mod tests {
         );
         let prior = history(&events);
         record[545..].fill(b' ');
-        reopen(&record, |bytes| save(&state, bytes, &[])).unwrap();
+        reopen(&record, |bytes| save(&state, bytes, Turn::default())).unwrap();
         assert_eq!(history(&store::read_log(&state, &row.id).unwrap()), prior);
         assert_eq!(prior[0], [0; 768]);
         assert_eq!(&prior[1][..5], b"Hello");
@@ -606,15 +738,15 @@ mod tests {
         assert_eq!(&prior[2][..15], b"[Voice request]");
         assert_eq!(&prior[2][256..261], b"Again");
         state.delete(&row.id).unwrap();
-        assert!(save(&state, &record, &[]).is_err());
+        assert!(save(&state, &record, Turn::default()).is_err());
         assert!(state.list().0.is_empty());
         Conversation::open(&state, &row.id, Some(Role::Conversation), Duration::ZERO).unwrap();
-        assert!(save(&state, &record, &[]).is_err());
+        assert!(save(&state, &record, Turn::default()).is_err());
         assert!(store::read_log(&state, &row.id).unwrap().is_empty());
     }
 
     #[test]
-    fn desktop_activity_is_bound_to_its_turn_and_excludes_arguments_and_results() {
+    fn desktop_activity_is_bound_to_its_turn_and_logs_what_each_step_did() {
         let tmp = td_fs::TempDir::new("desktop-activity").unwrap();
         let state = StateDir::at(tmp.path().to_path_buf());
         state.ensure().unwrap();
@@ -624,15 +756,45 @@ mod tests {
         instructions
             .system(&admission, state.root(), 17, 1, &mut first)
             .unwrap();
-        assert!(instructions
+        let reply = |cost, finish: &str, content: Option<&str>, reasoning: &str| Reply {
+            sent_at: 1000,
+            time: 1002,
+            took: Duration::from_millis(1500),
+            bytes: 4321,
+            outcome: finish.into(),
+            usage: Some(crate::client::Usage {
+                tokens: crate::cost::Tokens {
+                    prompt: 900,
+                    cached: 800,
+                    completion: 70,
+                    reasoning: 60,
+                    ..Default::default()
+                },
+                cost: Some(cost),
+            }),
+            cost,
+            content: content.map(Into::into),
+            reasoning: Some(reasoning.into()),
+            ..Default::default()
+        };
+        let asked = reply(crate::cost::ONE, "tool_calls", None, "look it up");
+        instructions
+            .replied(&admission, 17, "maker/model", asked)
+            .unwrap();
+        let call = store::Call {
+            id: "provider-id".into(),
+            name: "app_search".into(),
+            arguments: r#"{"window":1,"query":"the query"}"#.into(),
+        };
+        instructions
             .admit(
                 &admission,
                 17,
-                "app_search",
-                "MORE APP 1 42 search private-query|",
-                Instant::now()
+                &call,
+                "MORE APP 1 42 search the query|",
+                Instant::now(),
             )
-            .is_ok());
+            .unwrap();
         let (socket, mut sender) = UnixStream::pair().unwrap();
         let mut receipt = Receipt {
             first: 17,
@@ -653,11 +815,18 @@ mod tests {
             .contains("app_search"));
         assert!(receipt.progress(&id, &instructions).is_none());
         let mut next =
-            "Navigation choices\nRound 2/3\nResult replied 14\nprivate-result".to_owned();
+            "Navigation choices\nRound 2/3\nResult replied 10\nthe result\nWorkspace 1\n1 td-mail\n"
+                .to_owned();
         instructions
             .system(&admission, state.root(), 18, 2, &mut next)
             .unwrap();
-        assert!(instructions.take_activity(18).is_empty());
+        assert!(instructions.take_activity(18).steps.is_empty());
+        let long = format!("Hi é {}", "more ".repeat(200));
+        let done = reply(crate::cost::ONE, "stop", Some(&long), "say so");
+        instructions
+            .replied(&admission, 18, "maker/model", done)
+            .unwrap();
+        instructions.answered(&admission, 18, &long);
         let mut bytes = [0; RECORD];
         bytes[0] = 3;
         bytes[1..33].fill(b'a');
@@ -673,16 +842,32 @@ mod tests {
         .unwrap();
         assert!(!extra);
         let events = store::read_log(&state, &row.id).unwrap();
-        assert_eq!(events.len(), 7);
+        assert_eq!(events.len(), 10);
+        assert_eq!((events[0].time, events[2].time), (1000, 1002));
+        let notice = |at: usize| match &events[at].kind {
+            Kind::Notice { text } => text.as_str(),
+            other => panic!("{other:?}"),
+        };
+        for part in [
+            "step 1/3: maker/model, tool_calls.",
+            "Sent 4321 bytes, waited 1.5 s.",
+            "900 prompt tokens (800 cached), 70 completion (60 reasoning), $1",
+        ] {
+            assert!(notice(2).contains(part), "{}", notice(2));
+        }
         assert!(
-            matches!(&events[2].kind,Kind::Assistant {calls,..} if calls[0].name=="app_search" && calls[0].arguments=="{}")
+            matches!(&events[3].kind,Kind::Assistant {calls,reasoning,..} if calls[0].name=="app_search" && calls[0].arguments==call.arguments && reasoning.as_deref()==Some("look it up"))
         );
         assert!(
-            matches!(&events[4].kind,Kind::ToolResult{reply,call,content,error:false,..} if *reply==events[2].seq && *call==events[3].seq && content.contains("App replied"))
+            matches!(&events[5].kind,Kind::ToolResult{reply,call,content,kept,error:false,..} if *reply==events[3].seq && *call==events[4].seq && content.contains("App replied") && content.ends_with("the result") && kept.as_deref()==Some("\nWorkspace 1\n1 td-mail\n"))
         );
-        assert!(!format!("{events:?}").contains("private-"));
+        assert!(notice(6).contains("step 2/3: maker/model, stop."));
+        assert!(notice(7).contains("2 model requests, 1 tool calls"));
+        assert!(
+            matches!(&events[8].kind,Kind::Assistant {content,reasoning,..} if content.as_deref()==Some(&long) && reasoning.as_deref()==Some("say so"))
+        );
         assert_eq!(&history(&events)[2][256..258], b"Hi");
-        assert!(instructions.take_activity(17).is_empty());
+        assert!(instructions.take_activity(17).steps.is_empty());
     }
 
     #[test]

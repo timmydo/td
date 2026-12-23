@@ -3233,16 +3233,17 @@ impl Conversation {
     /// Appends one event, written whole in a single write; not synced
     /// until `sync`.
     pub fn append(&mut self, kind: Kind) -> Result<&Event, String> {
+        self.append_at(now(), kind)
+    }
+
+    /// `append`, for an event that happened at `time`.
+    pub fn append_at(&mut self, time: u64, kind: Kind) -> Result<&Event, String> {
         let seq = self
             .events
             .last()
             .map_or(Some(1), |last| last.seq.checked_add(1))
             .ok_or("the log's sequence is exhausted")?;
-        let event = Event {
-            seq,
-            time: now(),
-            kind,
-        };
+        let event = Event { seq, time, kind };
         let mut line = event.to_json().to_string().into_bytes();
         if line.len() > MAX_LINE {
             return Err(format!(

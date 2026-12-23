@@ -504,16 +504,19 @@ mod tests {
         assert_eq!(command, "MORE CONTINUE");
         let mut context = String::from("Navigation choices\nRound 2/4\nResult ok 0\n");
         state.system(&a, root, 121, 2, &mut context).unwrap();
-        assert!(context
-            .contains("Window 7 tab 13 active=true title=\"Same\" url=\"https://one.test/\""));
-        assert!(context
-            .contains("Window 4 tab 9 active=false title=\"Same\" url=\"https://two.test/\""));
+        assert!(!context.contains("one.test"));
         {
             let lock = state.current.lock().unwrap();
             let activity = &lock.as_ref().unwrap().progress.activity;
             assert_eq!(activity.len(), 1);
-            assert_eq!(activity[0].name, "firefox_tabs");
-            assert!(!activity[0].result.contains("one.test"));
+            assert_eq!(activity[0].call.name, "firefox_tabs");
+            assert_eq!(activity[0].result, "Completed.");
+            for tab in [
+                "Window 7 tab 13 active=true title=\"Same\" url=\"https://one.test/\"",
+                "Window 4 tab 9 active=false title=\"Same\" url=\"https://two.test/\"",
+            ] {
+                assert!(activity[0].output.contains(tab));
+            }
         }
         let mut fresh = String::from("Navigation choices\nRound 1/4\nResult ok 0\n");
         state.system(&a, root, 150, 1, &mut fresh).unwrap();

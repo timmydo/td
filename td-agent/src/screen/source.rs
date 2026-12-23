@@ -9,7 +9,7 @@ use std::time::Duration;
 const REPOSITORY: &str = "/var/lib/td-admin/repository.git";
 const UNAVAILABLE: &str = "td source unavailable on this machine. No readable local commit. Do not claim to have checked the source.";
 pub(super) const RESOURCE: &str = "Could not allocate td source result.";
-const MAX_RESULT: usize = 4000;
+const MAX_RESULT: usize = 8000;
 
 #[derive(Clone, Copy)]
 pub(super) enum Query<'a> {
@@ -78,6 +78,11 @@ fn search_hit<'a>(raw: &'a str, id: &str) -> Option<(&'a str, &'a str, &'static 
 }
 
 impl<'a> Query<'a> {
+    /// Whether `name` is one of the source tools.
+    pub(super) fn names(name: &str) -> bool {
+        matches!(name, "search_td_source" | "read_td_source")
+    }
+
     pub(super) fn parse(name: &str, args: &'a td_json::Json) -> Option<Self> {
         let fields = args.as_obj()?.len();
         let path = match args.get("path") {
@@ -540,7 +545,7 @@ mod tests {
         std::fs::create_dir(root.join(".cargo")).unwrap();
         std::fs::write(
             root.join(".cargo/config.toml"),
-            format!("{}MixedCase phrase\n", "界".repeat(2200)),
+            format!("{}MixedCase phrase\n", "界".repeat(4400)),
         )
         .unwrap();
         run(&["add", "."]);
@@ -602,7 +607,7 @@ mod tests {
         assert!(tail.contains("MixedCase phrase"));
         assert_eq!(
             first_page.matches('界').count() + tail.matches('界').count(),
-            2200
+            4400
         );
         assert!(repo
             .lookup(
@@ -728,11 +733,8 @@ mod tests {
         // leaves td-agent; source lines remain in its task context.
         let instructions = super::super::Instructions::default();
         let step = |serial: u64, round: u64| {
-            let mut context = format!("Navigation choices\nRound {round}/3\nResult ok 0\n");
-            instructions
-                .system(&a, root, serial, round, &mut context)
-                .unwrap();
-            context
+            let context = format!("Navigation choices\nRound {round}/3\nResult ok 0\n");
+            instructions.view(&a, root, serial, round, context)
         };
         let cancel = std::cell::Cell::new(false);
         let call = |round: u64, name: &str, arguments: &str| {
@@ -798,7 +800,7 @@ mod tests {
             "MORE CONTINUE"
         );
         let last = step(7, 3);
-        assert!(last.contains("2. read_td_source - Tool failed."));
+        assert!(last.contains("read_td_source - Tool failed."));
         assert!(
             last.contains(r#"read_td_source "absent" from line 4"#)
                 && last.contains("Source path unavailable")
@@ -807,5 +809,33 @@ mod tests {
                     .count()
                     == 2
         );
+
+        // Lookups after the first run in the same round. One whose result
+        // the model still has is not run again.
+        step(8, 1);
+        call(8, "read_td_source", r#"{"path":"audio.md"}"#).unwrap();
+        let more = [
+            ("search_td_source", r#"{"query":"mute"}"#),
+            ("read_td_source", r#"{"path":"audio.md"}"#),
+            ("read_td_source", r#"{"path":"/etc"}"#),
+            ("list_windows", "{}"),
+        ]
+        .map(|(name, arguments)| crate::store::Call {
+            id: arguments.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        });
+        instructions
+            .rest(&a, 8, &repo, &more, true, || true)
+            .unwrap();
+        let both = step(9, 2);
+        assert!(both.contains(r#"search_td_source "mute""#), "{both}");
+        assert!(both.contains("result of tool call 1 of this task"));
+        assert_eq!(both.matches(r#"read_td_source "audio.md""#).count(), 1);
+        assert!(both.contains("list_windows - Not run."));
+        assert!(both.contains("read_td_source - Arguments outside"));
+        assert!(instructions
+            .rest(&a, 9, &repo, &more, true, || false)
+            .is_none());
     }
 }

@@ -247,7 +247,7 @@ impl Record {
 }
 
 /// `text` with every non-empty key in `keys` replaced by `REDACTED`.
-fn scrubbed(mut text: String, keys: &[String]) -> String {
+pub(crate) fn scrubbed(mut text: String, keys: &[String]) -> String {
     for key in keys {
         if !key.is_empty() && text.contains(key.as_str()) {
             text = text.replace(key.as_str(), REDACTED);

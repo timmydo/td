@@ -1041,9 +1041,10 @@ in the seat process for input and painting so the first key works
 before the broker wakes. The broker supplies the instruction for a
 voice request only when it receives the marker with an audio clip.
 
-A desktop text answer needs a nonblank reply with a stop finish
-that fits the 512-character prompt wire field.
-On truncation, filtering, interruption or an empty reply the broker
+A desktop text answer needs a nonblank reply with a stop finish.
+The prompt's wire field holds 512 characters. It shows the start of a
+longer answer and says that td-agent has all of it, and the log keeps
+the whole answer as the model wrote it. On truncation, filtering, interruption or an empty reply the broker
 returns a diagnostic. A task then waits for input. Do not expose
 private reasoning or automatically repeat earlier actions.
 
@@ -1058,13 +1059,20 @@ terminal record or disconnect cancels pending collection. Every
 subscribed collection supplies the first serial, including when
 reporting a model configuration or budget error. While
 that row is open, show the latest requested tool in the window.
-Store the tool name with an empty argument object and a short status
-in the conversation's ordinary call and result events. These events
+Store each call in the conversation's ordinary call and result events
+with the arguments the model wrote, the broker's status, the text the
+tool returned and, as what the log alone keeps, the window list that
+followed. Give every model request a notice with its step and step
+limit, model, finish reason or failure, body size, duration, token
+counts and cost, and the turn a closing one with its totals. Keep the
+reply's text and reasoning. Each event has the time it happened,
+although the turn is saved when it ends. Replace every form of the
+provider key (Wire records, §6) in what a provider sent. These events
 describe the completed turn after the fact. They never cause execution
 or enter the three exchanges sent on resume. A dispatch or app reply
-does not verify its effect. Save no partial streams, images, audio,
-window context, raw results or tool arguments.
-The saved text can itself reveal screen contents. A crash, storage
+does not verify its effect. Save no partial streams, images or audio.
+The log therefore holds what the task read from windows, terminals and
+files, and an export of the conversation carries it. A crash, storage
 failure or lost connection can leave a turn missing. If the first save
 fails, close the card and start another session. A continuation cannot
 create a missing log, even after a deletion. Never retry a
@@ -1287,8 +1295,8 @@ or 20 minutes by default. Set top-level `desktop_rounds` (2–96)
 and `desktop_timeout` (30–3600 seconds) to adjust these bounds.
 Spending limits still apply. WAIT N with more set checks for a window
 update without input. Local feedback distinguishes a changed target,
-an unchanged one and a skipped step. Repeating the same command against
-an unchanged target stops the task. The conversation records the
+an unchanged one and a skipped step. The same command against an
+unchanged target is refused. The conversation records the
 question, tool activity and final text or status.
 
 The broker keeps task progress with the desktop instruction snapshot.
@@ -1297,12 +1305,36 @@ limit at the first observation and reserves the last round for a final
 answer or action. A terminal summary closes tool admission. The broker
 decides whether a command finishes the task or requests another round
 before sending it to the seat. It builds the running command
-log from confirmed actions, adds feedback for the latest step and
-carries bounded, untrusted application results forward. With the space
-left after the current observations, include up to eight recent tool
-names and statuses in order from this submission's activity log. These
-summaries survive eviction of raw results. They confer no authority,
-contain no arguments and never carry over to a new turn.
+log from confirmed actions and adds feedback for the latest step.
+
+Every request of a task repeats its earlier exchanges as chat messages
+between the person's request and the current desktop context: each
+reply with its calls, arguments and reasoning details, then one tool
+message per call with its status and untrusted result. Pictures and
+window lists belong to the step that asked for them and are not
+repeated. Exchanges take up to 96 KiB, less when the model's context or
+a spending limit has no room for it, and at least 12 KiB. Past that,
+drop the oldest results, reasoning details and commentary first, then the oldest
+exchanges, down to three quarters of the room so that a provider can
+cache the start of the next requests. The latest exchange always stays,
+if need be without its reasoning and commentary and with only the first
+of its results.
+A source lookup whose result the model still has is not run again. A
+terminal summary is asked for without tools, so its request gives the
+earlier results that fit as text. Exchanges confer no authority and
+never carry over to a new turn.
+
+A call that cannot run is answered with the reason and the task goes on
+to its next round: malformed or out-of-range arguments, an unknown
+tool, a gesture without a picture, a repeated action or lookup, or a
+worker that failed. Nothing is dispatched for it. The reason goes to
+the person and ends the task when no round is left, or when a reply's calls cannot be answered at all, as with a
+missing or shared id or more than 32 calls. After six rounds in a row
+that brought nothing new, only refused or failed calls and repeated
+source lookups, the next is the last. Input whose effect is unknown does
+not count. The context counts down the last four steps and
+says when a step is the last, which can only answer or take one final
+action. Ask again after a rate limit as a conversation does (§5).
 
 For each desktop observation the broker receives opaque comparison
 keys for the layout and the numbered windows. They never enter a
@@ -1352,8 +1384,8 @@ not be verified. Pin the selected commit for the task. A machine
 without either source reports it unavailable. The tools never fetch,
 clone or require a development checkout. The configured provider sees
 the requested excerpts as untrusted context. Limit each result to
-4000 bytes, reading regular UTF-8 files up to 4 MiB, and offer the next
-line for longer reads. Each call consumes a normal task round. No
+8000 bytes, reading regular UTF-8 files up to 4 MiB, and offer the next
+line for longer reads. The lookups of one reply share a task round. No
 screenshot, window listing or source text is sent to the compositor
 by these tools.
 
@@ -1376,12 +1408,14 @@ Each round is a fresh Chat Completions request. Offer `skill`, `search_td_source
 `app_navigate`, `app_search`, `mail_draft`,
 `list_apps`, `tile_windows`, `switch_workspace`, `save_layout`, `load_layout`,
 `td-term-read-window-text`, `td-term-watch`, `td-term-send-keystrokes`,
-`get_screen`, `move_mouse`, `click`, `browser_action` and `desktop_action` as function tools. Accept
-one complete call per step. A blank line and label separate desktop
+`get_screen`, `move_mouse`, `click`, `browser_action` and `desktop_action` as function tools.
+Run the first call of a reply. After a source lookup, run the source
+lookups that follow it in the same reply too, up to eight in all.
+Answer every other call as not run. A blank line and label separate desktop
 context even when a provider joins the text parts. The broker spells out
 an empty workspace list. Two consecutive identical successful window or
 app lists, text reads or searches with unchanged results prompt a change
-of strategy. A third identical request stops the turn before dispatch.
+of strategy. A third identical request is refused before dispatch.
 Intervening tools, including deliberate waits, reset this count.
 A screen call supplies the next round's
 image and numbered windows. Pointer and desktop gestures require that view.
@@ -1426,8 +1460,8 @@ tabs across windows. Skip private and hidden tabs and URLs with
 credentials. Strip URL queries and fragments. Titles and paths can
 still be sensitive. Report the browser's own window and tab IDs,
 active state per window, title and address as untrusted context for
-the current task. Activity stores the tool name and status. Text the
-model includes in its answer can enter history. No browser ID is a
+the current task. The conversation log keeps them with the call's
+result. Text the model includes in its answer can enter history. No browser ID is a
 desktop window number. This interface gives no new file grants to
 the separately confined Firefox account.
 
@@ -1482,14 +1516,15 @@ An invitation read from td-web contains no page or field contents.
 Only `draft` can answer, with one printable ASCII suggestion within
 the stated byte limit. Require the person's request, omit `quote`
 and finish after offering the suggestion. The receipt and operation
-log omit its text. Insertion needs a separate keyboard action in
+log omit its text. The conversation log keeps it with the call's
+arguments. Insertion needs a separate keyboard action in
 td-web. Never use gestures to fill a form.
 
 A browser action can keep an optional `quote` for research across
 pages and tabs. The broker requires a literal single-line substring
 of the preceding td-web read's page text for that window, up to
-240 UTF-8 bytes. Charge up to six such excerpts against the retained
-evidence allowance. Keep the read round, window and tab numbers and
+240 UTF-8 bytes. Charge up to six such excerpts against the desktop
+context's bound. Keep the read round, window and tab numbers and
 vertical offset with each untrusted quote. These describe the past
 view and grant no action. As with other evidence the next task starts
 empty. Only visible excerpts are available for summaries. Ask about
@@ -1509,7 +1544,7 @@ ASCII bytes go to the foreground job at the current caret. Set
 commands and interactive programs can act on individual characters.
 Read the viewport again to check the result of queued input. The model gets
 a separate instruction and the request, with no general agent tools,
-other chats, workspace, classifier or automatic retry.
+other chats, workspace or classifier. Only a rate limit is retried.
 
 The compositor queues the fixed Agent launch on initial submission,
 reusing any outstanding launch that has yet to check in.
@@ -1519,11 +1554,14 @@ td-compositor/DESIGN.md. This wake carries no content and takes over
 no window. Each step reserves one turn against the desktop model's
 listed prices and all three spending limits, using the maximum desktop
 pixel count divided by 750 plus 28672 input tokens (including 2048 for
-desktop preferences) and at most 4096 output tokens, reasoning included,
+desktop preferences), a token for each byte of the room for earlier
+exchanges, the latest reply's own output and at most 4096 output tokens, reasoning included,
 capped by the model. Models listing audio input reserve another 4096
 prompt tokens for a possible clip. This is an estimate. Separate
 provider audio charges can differ. For a task both the turn and conversation
-limits must also cover the current reservation times the round number.
+limits must also cover what the task has spent and the current
+reservation. When they would not cover another round after this one, it
+is the last.
 The model must support tools and max_tokens. A missing
 model waits for endpoint lookup. A later question retries a failed lookup.
 Two worker slots let a replacement question proceed while a canceled
