@@ -143,7 +143,10 @@ mod tests {
         let mut d = tree(1024);
         let b = Budget::new(8 << 20).unwrap();
         let before = b.used();
-        let original = d.snapshot_over(&b, None).unwrap();
+        let mut original = d.snapshot_over(&b, None).unwrap();
+        original.suppress_base().unwrap();
+        assert_eq!(original.projected_base(), Some(None));
+        assert!(!original.in_shadow_tree(original.root()));
         let full = b.used() - before;
         let (id, _) = original.nodes().find(|(_, n)| n.text().is_some()).unwrap();
         d.set_data(id, "changed", &mut Fuel::new(1000)).unwrap();

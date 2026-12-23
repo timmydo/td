@@ -142,6 +142,8 @@ pub struct Body<'a> {
 /// POST or restoring a GET from a saved session preserves both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resent {
+    /// Keep the form's redirect restriction across retries and parking.
+    pub local_form: bool,
     pub context: Context,
     pub public: bool,
     /// A POST a redirect tainted, which names `null` sent again.
@@ -152,6 +154,7 @@ impl From<Context> for Resent {
     fn from(context: Context) -> Self {
         Self {
             context,
+            local_form: false,
             public: false,
             tainted: false,
         }
@@ -725,11 +728,13 @@ fn follow(
                         reply,
                         off_site: false,
                         posted: post.map(|_| Resent {
+                            local_form: first.local_form,
                             context,
                             public,
                             tainted,
                         }),
                         resume: post.is_none().then_some(Resent {
+                            local_form: false,
                             context: hop,
                             public,
                             tainted: false,
@@ -763,6 +768,9 @@ fn follow(
                 // A later reload may expose this address to a script even
                 // when scripting is disabled on the first visit.
                 if next.origin() != url.origin() {
+                    if first.local_form {
+                        return Err("form redirect blocked by content security policy".into());
+                    }
                     inherit_fragment = false;
                     fragment = None;
                 }
@@ -1552,6 +1560,7 @@ pub mod tests {
         let at = "https://example.org/log";
         let table = Table::default().redirect(at, "/next");
         let first = Resent {
+            local_form: false,
             context: Context::CrossSiteNavigation,
             public: true,
             tainted: false,
@@ -1912,6 +1921,7 @@ pub mod tests {
         assert_eq!(
             loaded.posted,
             Some(Resent {
+                local_form: false,
                 context: Context::CrossSiteNavigation,
                 public: true,
                 tainted: false,
@@ -1933,6 +1943,7 @@ pub mod tests {
         assert_eq!(
             loaded.posted,
             Some(Resent {
+                local_form: false,
                 context: Context::SameSite,
                 public: false,
                 tainted: false,

@@ -276,8 +276,13 @@ offers integrity-bearing sources.
 A denied element stays out of both queues. If connect-src or its
 default disallows the origin, no Fetch binding is installed. String
 compilation requires the host grant and unsafe-eval when script-src
-or its default is present. A base-uri rule, a sandbox header,
-Trusted Types, form-action, require-sri-for or a
+or its default is present. The exact directive `base-uri 'none'` suppresses the base for
+startup requests, script URL resolution and every published snapshot,
+including one that acquires a base dynamically. For `form-action 'self'`
+the browser must apply `Prepared::local_forms` to the initial target
+and all redirects for the life of the script document. Both directives
+use the first occurrence in each policy. Other lists for either,
+a sandbox header, Trusted Types, require-sri-for or a
 transport upgrade or mixed-content rule disables script for this
 page. A script can change the link base even when no base element
 exists at startup. A meta sandbox is ignored. Unsupported syntax can refuse the

@@ -99,6 +99,10 @@ impl App {
             let Some((url, fragment, request)) = address else {
                 continue;
             };
+            // The session format cannot carry a form's redirect restriction.
+            if request.local_form {
+                continue;
+            }
             let mut flags = if self.tabs.pinned(at) { PIN } else { 0 };
             if tab.is_none() {
                 flags |= ACTIVE;
@@ -237,6 +241,7 @@ fn restored(budget: &Budget, value: &[u8], flags: u8) -> Option<Parked> {
         encoding: None,
         context,
         resume: Some(fetch::Resent {
+            local_form: false,
             context,
             public: flags & PUBLIC != 0,
             tainted: false,

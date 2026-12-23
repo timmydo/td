@@ -228,6 +228,19 @@ impl Document {
             .unwrap_or(0)
     }
 
+    /// Suppress a publication's base without copying its immutable blocks.
+    pub fn suppress_base(&mut self) -> Result<(), td_alloc::BudgetError> {
+        if let Some(projection) = &mut self.projection {
+            projection.base = None;
+        } else {
+            self.projection = Some(Projection {
+                shadow: BudgetVec::new(self.budget())?,
+                base: None,
+            });
+        }
+        Ok(())
+    }
+
     /// The base selected before replacing the host's light children.
     pub fn projected_base(&self) -> Option<Option<NodeId>> {
         self.projection.as_ref().map(|p| p.base)

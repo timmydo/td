@@ -211,6 +211,83 @@ fn nonce_only_async_still_resolves_against_the_original_base() {
 }
 
 #[test]
+fn forge_policy_blocks_bases_and_foreign_form_destinations() {
+    for method in ["get", "post"] {
+        for (action, allowed) in [
+            ("https://example.org:444/x", false),
+            ("http://example.org/x", false),
+            ("/hop", true),
+        ] {
+            let html = format!(
+                r#"<base id=earlier href="https://other.example/"><base href="https://changed.example/"><form method={method} id=f action="{action}"><button id=b>send</button></form><p id=x></p>
+                <script>const before=document.baseURI;document.getElementById('earlier').remove();if(before===document.baseURI)document.getElementById('x').textContent=document.baseURI;</script>"#
+            );
+            let (mut app, table) = visit(
+                Table::default()
+                    .reply(
+                        DOC,
+                        200,
+                        &[MIME, (CSP, "base-uri 'none'; form-action 'self'")],
+                        html.as_bytes(),
+                    )
+                    .redirect("https://example.org/hop", "https://other.example/stolen")
+                    .redirect("https://example.org/hop?", "https://other.example/stolen"),
+            );
+            assert!(app.current.doc.script.is_some());
+            assert!(page_text(&app).contains(DOC), "{}", page_text(&app));
+            assert_eq!(laid(&app).tree().base(), None);
+            app.submit_form(by_id(&app, "f"), Some(by_id(&app, "b")));
+            assert!(app.current.pending.is_none());
+            if allowed {
+                assert!(app.loading.as_ref().unwrap().request.local_form);
+            }
+            settle(&mut app);
+            if allowed {
+                assert!(app.current.doc.resume.unwrap().local_form);
+                app.reload();
+                settle(&mut app);
+                assert_eq!(table.urls().len(), 3);
+                assert!(table
+                    .urls()
+                    .iter()
+                    .all(|u| u.starts_with("https://example.org/")));
+                continue;
+            }
+            let urls = table.urls();
+            assert_eq!(urls.len(), 1, "{urls:?}");
+            assert!(
+                urls.iter()
+                    .all(|url| url.starts_with("https://example.org/")),
+                "{urls:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn interrupted_local_form_keeps_its_redirect_rule_across_tabs() {
+    let (mut app, table) = visit(
+        Table::default()
+            .reply(
+                DOC,
+                200,
+                &[MIME, (CSP, "form-action 'self'")],
+                b"<form action=/hop id=f><button id=b>go</button></form><script>1</script>",
+            )
+            .redirect("https://example.org/hop?", "https://other.example/stop"),
+    );
+    app.submit_form(by_id(&app, "f"), Some(by_id(&app, "b")));
+    assert!(app.new_tab(false));
+    app.show_tab(0);
+    settle(&mut app);
+    assert!(app.current.doc.resume.unwrap().local_form);
+    assert!(table
+        .urls()
+        .iter()
+        .all(|u| u.starts_with("https://example.org/")));
+}
+
+#[test]
 fn policy_refusal_precedes_any_external_request() {
     let html = br#"<base href="/"><p id=x>.</p><script src="/main.js"></script>
         <script nonce=A>document.getElementById('x').textContent='ran'</script>"#;
@@ -218,7 +295,7 @@ fn policy_refusal_precedes_any_external_request() {
     let many = "script-src *, ".repeat(33);
     for extra in [
         "sandbox allow-scripts",
-        "base-uri 'none'",
+        "base-uri 'self'",
         "trusted-types",
         "form-action 'none'",
         "",

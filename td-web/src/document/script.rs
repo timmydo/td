@@ -220,6 +220,7 @@ pub struct Watch {
 }
 
 pub struct Script {
+    pub local_forms: bool,
     pub site: Option<crate::sites::Document>,
     #[cfg(test)]
     pub refit_work: Option<u64>,
@@ -289,6 +290,7 @@ pub(super) fn start(
     url: &td_url::Url,
     encoding: Encoding,
 ) -> Option<(Script, BudgetShared<Tree>)> {
+    let local_forms = prepared.local_forms();
     let (route, site, _scope) = if let Some(pool) = grant.sites.take() {
         let navigation = grant.navigation.take()?;
         if navigation.load(Ordering::SeqCst) {
@@ -377,6 +379,7 @@ pub(super) fn start(
     .ok()?;
     Some((
         Script {
+            local_forms,
             site,
             #[cfg(test)]
             refit_work: Some(crate::pictures::FIT_WORK),

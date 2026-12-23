@@ -513,6 +513,10 @@ so no other document's charges survive by matching text. The test
 compares all node data, including the last block's length, independent
 of mutation records. No block references a prior
 document. Sharing cannot keep an old chain of documents alive.
+A caller can suppress the base of a read-only publication with
+suppress_base. An empty scope table leaves an ordinary snapshot
+entirely in the light tree and retains its block sharing. An existing
+fragment projection keeps its scope table.
 
 A mutable document can create a hosted fragment for an element.
 It has no ordinary parent. Host-including ancestor checks still

@@ -471,6 +471,8 @@ const FORGOT_NOT_REWRITTEN: &str =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Motion {
     New,
+    /// Converted to New when starting the fetch.
+    LocalForm,
     Back,
     Forward,
     Reload,
@@ -1774,6 +1776,10 @@ impl App {
 
     /// Goes where `reference` names, as `by` chose it.
     fn follow(&mut self, reference: Reference, by: Chooser) {
+        self.follow_as(reference, by, Motion::New);
+    }
+
+    fn follow_as(&mut self, reference: Reference, by: Chooser, motion: Motion) {
         match reference {
             Reference::Fetch { url, fragment } => {
                 let shown = self.current.visible_url();
@@ -1795,7 +1801,7 @@ impl App {
                     self.focus = Focus::Page;
                 } else {
                     let context = self.context_for(&url, by);
-                    self.load(url, fragment, Motion::New, None, context);
+                    self.load(url, fragment, motion, None, context);
                 }
             }
             Reference::Other { scheme } => {
@@ -2689,6 +2695,14 @@ impl App {
         held: Option<(Vec<u8>, u16)>,
         behind: Option<behind::Job>,
     ) {
+        let local_form = motion == Motion::LocalForm
+            || entry.resume.is_some_and(|r| r.local_form)
+            || entry.posted.as_ref().is_some_and(|p| p.resent.local_form);
+        let motion = if motion == Motion::LocalForm {
+            Motion::New
+        } else {
+            motion
+        };
         // The page it makes may want the room a parked tab's page holds.
         self.stop_task();
         self.evict_kept(self.keep_reserve);
@@ -2711,6 +2725,7 @@ impl App {
             source,
         } = entry;
         let request = fetch::Resent {
+            local_form,
             context,
             public: (restores || motion == Motion::Refresh) && resume.is_some_and(|r| r.public),
             tainted: false,
@@ -2958,7 +2973,12 @@ impl App {
         let reader = loading.motion == Motion::Reader;
         // The fetch-error page has the initial URL. Keep it through an
         // offline restart, without ever turning a failed POST into a GET.
-        if !reader && loading.posted.is_none() && doc.resume.is_none() {
+        // A failed local POST can be retried as a GET. Keep the redirect
+        // rule even though no body is retained on the error page.
+        if !reader
+            && doc.resume.is_none()
+            && (loading.posted.is_none() || (loading.request.local_form && doc.posted.is_none()))
+        {
             doc.resume = Some(loading.request);
         }
         let here = if reader {
@@ -2970,7 +2990,7 @@ impl App {
             }
         };
         match loading.motion {
-            Motion::New => {
+            Motion::New | Motion::LocalForm => {
                 if let Some(here) = here {
                     push_bounded(&mut self.back, here);
                 }
@@ -3474,7 +3494,9 @@ impl App {
         match motion {
             Motion::Back => self.back.last(),
             Motion::Forward => self.forward.last(),
-            Motion::New | Motion::Reload | Motion::Refresh | Motion::Reader => None,
+            Motion::New | Motion::LocalForm | Motion::Reload | Motion::Refresh | Motion::Reader => {
+                None
+            }
         }
     }
 
@@ -3489,7 +3511,9 @@ impl App {
         let entry = match motion {
             Motion::Back => self.back.pop(),
             Motion::Forward => self.forward.pop(),
-            Motion::New | Motion::Reload | Motion::Refresh | Motion::Reader => None,
+            Motion::New | Motion::LocalForm | Motion::Reload | Motion::Refresh | Motion::Reader => {
+                None
+            }
         };
         let Some(entry) = entry else {
             return;
@@ -4102,6 +4126,7 @@ impl App {
             None => None,
         };
         let first = fetch::Resent {
+            local_form: doc.resume.is_some_and(|r| r.local_form),
             context: Context::SameSite,
             public: doc.resume.is_some_and(|request| request.public),
             tainted: false,
@@ -4115,6 +4140,7 @@ impl App {
             return;
         }
         let first = fetch::Resent {
+            local_form: false,
             context: self.context_for(&url, by),
             public: by == Chooser::Page
                 && self
@@ -5598,6 +5624,19 @@ impl App {
             (url, &base),
             (self.renderer.budget(), self.current.forms.files_total()),
         );
+        if self.local_forms() {
+            if let Ok(
+                crate::submit::Submission::Get(reference, _)
+                | crate::submit::Submission::Post(reference, _, _),
+            ) = &made
+            {
+                if !matches!(reference, Reference::Fetch {url: to,..} if to.origin() == url.origin())
+                {
+                    self.message = Some(Cow::Borrowed("form blocked by content security policy"));
+                    return;
+                }
+            }
+        }
         let downgrade = url.https && self.current.doc.script.is_some();
         let exposed = |entries: &td_page::controls::Entries, to: &Url| {
             !to.https && (downgrade || (entries.password && !crate::submit::local(to)))
@@ -5700,13 +5739,47 @@ impl App {
         self.redraw = true;
     }
 
+    fn local_forms(&self) -> bool {
+        self.current
+            .doc
+            .script
+            .as_ref()
+            .is_some_and(|s| s.local_forms)
+    }
+
+    fn form_get(&mut self, reference: Reference) {
+        if self.local_forms() {
+            if !matches!(&reference, Reference::Fetch{url,..} if self.current.doc.url.as_ref().is_some_and(|from| from.origin()==url.origin()))
+            {
+                self.message = Some(Cow::Borrowed("form blocked by content security policy"));
+                return;
+            }
+            self.follow_as(reference, Chooser::Page, Motion::LocalForm);
+        } else {
+            self.follow(reference, Chooser::Page);
+        }
+    }
+
     /// Does what waited on the person.
     fn do_pending(&mut self, pending: Pending) {
         match pending {
-            Pending::Get(reference) => self.follow(reference, Chooser::Page),
+            Pending::Get(reference) => self.form_get(reference),
             Pending::Post(url, fragment, body, context) => {
+                let local_form = self.local_forms();
+                if local_form
+                    && self
+                        .current
+                        .doc
+                        .url
+                        .as_ref()
+                        .is_none_or(|from| from.origin() != url.origin())
+                {
+                    self.message = Some(Cow::Borrowed("form blocked by content security policy"));
+                    return;
+                }
                 // Its first hop asked as a link the page followed is.
                 let resent = fetch::Resent {
+                    local_form,
                     context,
                     public: false,
                     tainted: false,

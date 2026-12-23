@@ -46,6 +46,7 @@ pub(super) struct Dom {
     pub document_cookie: bool,
     pub history: Option<super::history::History>,
     pub address: Option<BudgetString>,
+    pub no_base: bool,
     pub sockets: Option<super::socket::Queue>,
     pub workers: Option<super::workers::Pool>,
     pub fetch: Option<super::fetch::Queue>,
@@ -194,6 +195,7 @@ impl Dom {
             document_cookie: false,
             history: None,
             address: None,
+            no_base: false,
         })
     }
 
@@ -228,21 +230,29 @@ impl Dom {
         previous: Option<&Document>,
         shared: bool,
     ) -> Result<Document, MutationError> {
-        if !self.shadows.is_empty() {
-            let base = walk(self.tree.document(), self.tree.root(), true).find_map(|(id, node)| {
-                let e = node.element()?;
-                (e.namespace == Namespace::Html
-                    && e.name.as_str() == "base"
-                    && e.attribute("href").is_some())
-                .then_some(id)
-            });
+        let mut publication = if !self.shadows.is_empty() {
+            let base = if self.no_base {
+                None
+            } else {
+                walk(self.tree.document(), self.tree.root(), true).find_map(|(id, node)| {
+                    let e = node.element()?;
+                    (e.namespace == Namespace::Html
+                        && e.name.as_str() == "base"
+                        && e.attribute("href").is_some())
+                    .then_some(id)
+                })
+            };
             self.tree
                 .snapshot_with_fragments(memory, &self.shadows, base, &mut Fuel::new(MAX_WORK))
         } else if shared {
             self.tree.snapshot_over(memory, previous)
         } else {
             self.tree.snapshot(memory)
+        }?;
+        if self.no_base && self.shadows.is_empty() {
+            publication.suppress_base()?;
         }
+        Ok(publication)
     }
 
     pub fn composed_parent(&self, id: NodeId) -> Option<NodeId> {
@@ -784,6 +794,9 @@ impl Host for Environment<'_> {
             let Some(address) = address else {
                 return Ok(Reply::Null);
             };
+            if dom.no_base {
+                return Ok(Reply::Text(address));
+            }
             if let Some((_, href)) = page_base(dom.tree.document(), self.host, |n| call.charge(n))?
             {
                 return super::url::base(address, href, call, &mut dom.scratch);

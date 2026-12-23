@@ -2371,8 +2371,11 @@ and writes standard padded base64 with td-encoding into a stack buffer
 of 44, 64 or 88 bytes respectively.
 The ordinary origin, redirect, blocking, MIME and decoding checks
 still apply. A policy cannot enable string compilation or override
-the site switch. An unsupported directive such as form-action can
-disable script. This subset does not enforce CSP on ordinary browsing.
+the site switch. On a scripted page, `base-uri 'none'` suppresses the link base
+even after DOM changes. With `form-action 'self'` the browser checks
+the target against the document origin and refuses every redirect
+outside that origin, including when resending a retained POST. Other
+lists for either directive disable script. This subset does not enforce CSP on ordinary browsing.
 
 See td-js-web/DESIGN.md for the script queue,
 exceptions, DOMContentLoaded and promise checkpoints. If admission,
@@ -6423,9 +6426,7 @@ SHA-256 in `script-src`.
 
 **Gaps that need the owner's decision.**
 
-- Passkeys need, in order: CSP admission that enforces `base-uri` and
-  `form-action` rather than disabling script for them
-  (td-js-web/DESIGN.md, "Policy-aware admission"); `atob` and `btoa`;
+- Passkeys still need `atob` and `btoa`,
   a writable `disabled`; a script-writable hidden input; `form.submit()`
   after an `await`, which td-web drops today as it takes only a
   trusted click's submission (td-js-web/DESIGN.md, "Form validation and

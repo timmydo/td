@@ -129,7 +129,7 @@ impl App {
         if !entries.password
             && matches!(&reference,Reference::Fetch{url:to,..} if to.origin()==url.origin())
         {
-            self.follow(reference, crate::app::Chooser::Page);
+            self.form_get(reference);
         }
     }
 }

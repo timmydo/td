@@ -153,7 +153,28 @@ fn hash_fallback_first_duplicate_and_keyword_rules() {
         "<svg><foreignObject><base href=/></foreignObject></svg><script>1</script>",
         "<script>document.body.append(document.createElement('base'))</script>",
     ] {
-        assert!(prepare(html, &["base-uri 'none'"]).is_none());
+        let q = prepare(html, &["base-uri 'none'"]).unwrap();
+        assert!(q.base().is_none());
+    }
+}
+
+#[test]
+fn forge_navigation_policy_is_intersected_before_script_release() {
+    let html = r#"<base href="/wrong/"><meta http-equiv=Content-Security-Policy content="FORM-ACTION 'self'"><script>void 0</script>"#;
+    let hash = format!(
+        "default-src 'none'; script-src 'sha256-{}'; BASE-uri 'NONE'; base-uri *",
+        "+".repeat(44)
+    );
+    let q = prepare(html, &[&hash]).unwrap();
+    assert!(q.local_forms());
+    assert!(q.base().is_none());
+    for extra in [
+        "form-action 'self' *",
+        "base-uri 'self'",
+        "base-uri",
+        "form-action https:",
+    ] {
+        assert!(prepare(html, &[&hash, extra]).is_none(), "{extra}");
     }
 }
 

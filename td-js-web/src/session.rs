@@ -42,6 +42,8 @@ pub struct Prepared {
     graph: Option<Graph>,
     address: Option<BudgetString>,
     base: Option<NodeId>,
+    no_base: bool,
+    local_forms: bool,
     cursor: usize,
     requested: Option<usize>,
     external: bool,
@@ -135,6 +137,11 @@ impl Prepared {
     /// binding on this page and every later event or completion task.
     pub fn enable_document_cookie(&mut self) {
         self.document_cookie = true;
+    }
+
+    /// The host must restrict form navigations and every redirect to this origin.
+    pub fn local_forms(&self) -> bool {
+        self.local_forms
     }
 
     /// Unresolved, untrusted base reference from the original document.
@@ -548,12 +555,14 @@ impl Session {
             }
             has_base |= e.name.as_str() == "base";
         }
-        let base = if has_base {
+        let policies = [header, Some(&meta)];
+        let no_base = policies.iter().flatten().any(|p| p.no_base());
+        let local_forms = policies.iter().flatten().any(|p| p.local_forms());
+        let base = if has_base && !no_base {
             dom::page_base(&doc, host, |_| {})?.map(|(id, _)| id)
         } else {
             None
         };
-        let policies = [header, Some(&meta)];
         let hashes = policies
             .iter()
             .flatten()
@@ -687,6 +696,8 @@ impl Session {
             graph,
             address: url.map(|s| BudgetString::copy(script, s)).transpose()?,
             base,
+            no_base,
+            local_forms,
             cursor: 0,
             requested: None,
             external: has_external,
@@ -744,6 +755,7 @@ impl Session {
             importing: None,
             exceptions: 0,
         };
+        session.page.dom.no_base = page.no_base;
         session.page.dom.strings = strings;
         if let Some(queue) = &mut session.page.dom.fetch {
             queue.same_origin_only = page.has_policy;

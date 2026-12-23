@@ -13,6 +13,8 @@ pub struct Policy {
     bytes_left: usize,
     keys_left: usize,
     strings: bool,
+    no_base: bool,
+    local_forms: bool,
     connect: bool,
     images: bool,
     fonts: bool,
@@ -105,6 +107,8 @@ impl Policy {
             bytes_left: MAX_BYTES,
             keys_left: MAX_KEYS,
             strings: true,
+            no_base: false,
+            local_forms: false,
             connect: true,
             images: true,
             fonts: true,
@@ -149,6 +153,8 @@ impl Policy {
 
     fn rule(&mut self, policy: &str, meta: bool) -> Option<()> {
         let mut default = None;
+        let mut base = None;
+        let mut forms = None;
         let mut script = None;
         let mut element = None;
         let mut connect = None;
@@ -184,12 +190,14 @@ impl Policy {
                 style.get_or_insert(list);
             } else if name.eq_ignore_ascii_case("style-src-elem") {
                 style_element.get_or_insert(list);
+            } else if name.eq_ignore_ascii_case("base-uri") {
+                base.get_or_insert(list);
+            } else if name.eq_ignore_ascii_case("form-action") {
+                forms.get_or_insert(list);
             } else if name.eq_ignore_ascii_case("sandbox") && !meta
                 || [
                     "require-trusted-types-for",
                     "trusted-types",
-                    "base-uri",
-                    "form-action",
                     "require-sri-for",
                     "upgrade-insecure-requests",
                     "block-all-mixed-content",
@@ -200,6 +208,13 @@ impl Policy {
                 return None;
             }
         }
+        if base.is_some_and(|v| !v.eq_ignore_ascii_case("'none'"))
+            || forms.is_some_and(|v| !v.eq_ignore_ascii_case("'self'"))
+        {
+            return None;
+        }
+        self.no_base |= base.is_some();
+        self.local_forms |= forms.is_some();
         self.strings &= script
             .or(default)
             .is_none_or(|list| has(list, "'unsafe-eval'"));
@@ -293,6 +308,12 @@ impl Policy {
 
     pub(crate) fn valid(&self) -> bool {
         self.valid
+    }
+    pub(crate) fn no_base(&self) -> bool {
+        self.no_base
+    }
+    pub(crate) fn local_forms(&self) -> bool {
+        self.local_forms
     }
     pub(crate) fn strings(&self) -> bool {
         self.valid && self.strings
