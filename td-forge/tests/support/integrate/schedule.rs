@@ -4,7 +4,11 @@ const IDENTITY: &str = "Scheduler <s@example.test>";
 const PREPARE: &[&str] = &["prepare-queue", "repo", IDENTITY];
 
 pub(super) fn latest(f: &Fixture, pin: &str) -> Plan {
-    let log = f.run(&["candidate-log", "repo", TOPIC, pin]);
+    latest_on(f, TOPIC, pin)
+}
+
+pub(super) fn latest_on(f: &Fixture, topic: &str, pin: &str) -> Plan {
+    let log = f.run(&["candidate-log", "repo", topic, pin]);
     let row: Vec<_> = log.lines().last().unwrap().split_whitespace().collect();
     let [_, ticket, source, _, _, tip, _, _, _, _, _, context]: [&str; 12] =
         row.try_into().unwrap();

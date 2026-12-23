@@ -17,6 +17,8 @@ mod schedule;
 mod set_main;
 #[path = "integrate/ssh.rs"]
 mod ssh;
+#[path = "integrate/standing.rs"]
+mod standing;
 #[path = "integrate/storage.rs"]
 mod storage;
 

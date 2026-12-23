@@ -1181,6 +1181,13 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         return;
     }
 
+    // The forge's landing policy: td-forge's tests parse this very file, and
+    // this crate's hold it against the tree.
+    if p == "auto-land.policy" {
+        sel.add_preflight("cargo-test");
+        return;
+    }
+
     // The font and install entry points and the test that drives them
     // through fake tools: they bootstrap the runner and exec `td-builder
     // install-fonts` or `install-apps`, whose own logic the builder's cargo
@@ -1558,7 +1565,8 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     // and td-review displays it, from separate implementations that cannot
     // depend on each other. Editing a case must run BOTH suites, which the one
     // cargo-test preflight does.
-    if p == "tests/review-record.cases" {
+    // The automatic landing cases are the same, for the forge and the builder.
+    if matches!(p, "tests/review-record.cases" | "tests/auto-land.cases") {
         sel.add_preflight("cargo-test");
         return;
     }
@@ -3690,6 +3698,8 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     // The record fixture is read by the builder AND td-review suites; the one
     // cargo-test preflight runs both, and it must not escalate to the full check.
     assert_preflight!("tests/review-record.cases", "cargo-test");
+    assert_preflight!("auto-land.policy", "cargo-test");
+    assert_preflight!("tests/auto-land.cases", "cargo-test");
     assert_no_target!("tests/review-record.cases", "check");
     // Recipe-owned source pins route through the recipe-engine gate and the build gates.
     assert_target!("recipes/src/source_pins.rs", "recipe-rs");

@@ -1,0 +1,476 @@
+# What a push after the owner's "Land when ready" may change and still land
+# by itself. The forge reads this file from main, never from the change it
+# weighs. td-forge/DESIGN.md, "Landing policy", states the rules and this
+# grammar. A line the forge does not know turns automatic landing off.
+#
+#   lines N          the most lines added plus removed since the approval
+#   open N           what this file or directory of the root holds may change;
+#                    any other entry of the root always asks, a new one too
+#   path P           always ask about this file or directory
+#   name N           always ask about a file or directory of this name
+#   part T           always ask when a file or directory name contains T
+#   text T           always ask when an added or removed line contains T
+#   word SUFFIX W    always ask about a file SUFFIX that holds the word W
+
+auto-land 1
+lines 200
+
+# Applications, their libraries and picture, font and page decoders. A new
+# crate is reserved until it is listed here, and what is compiled into a
+# reserved crate is reserved with it.
+open README.md
+open KERNEL-POWER.md
+open REMOTE-DESKTOP.md
+open td-adblock
+open td-agent
+open td-audio
+open td-av1
+open td-avif
+open td-awk
+open td-charset
+open td-css
+open td-dom
+open td-dua
+open td-dua-model
+open td-ecma-regex
+open td-editor
+open td-editor-model
+open td-gif
+open td-header
+open td-html
+open td-jpeg
+open td-js
+open td-js-web
+open td-kv
+open td-kv-format
+open td-layout
+open td-mail
+open td-markdown
+open td-mime
+open td-mixer
+open td-mixer-model
+open td-mta
+open td-mta-pg2db
+open td-news
+open td-nfc
+open td-page
+open td-pdf
+open td-pdf-paint
+open td-pdf-view
+open td-photo
+open td-photo-core
+open td-picture
+open td-png
+open td-regex
+open td-svg
+open td-svg-paint
+open td-taskmgr
+open td-taskmgr-model
+open td-term
+open td-toml
+open td-txt
+open td-txt-model
+open td-unicode
+open td-web
+open td-web-site
+open td-webp
+open td-woff
+open www
+
+# Login, secrets and encryption.
+path td-acme
+path td-authd
+path td-boot
+path td-crypto
+path td-fido
+path td-firstboot
+path td-install
+path td-install-consent
+path td-install-plan
+path td-setup
+path td-setup-model
+path td-kexec
+path td-login
+path td-luks
+path td-netd
+path td-pass
+path td-pinentry
+path td-postgres
+path td-primitives
+path td-protector
+path td-secret
+path td-ssh
+path td-tls-provider
+path td-tpm
+path td-vtpm
+path td-compositor
+path td-init
+part account
+part acme
+part attention
+part auth
+part cert
+part cookie
+part cred
+part crypt
+part dkim
+part login
+part passk
+part passw
+part recovery
+part scram
+part secret
+part tls
+name THREAT-MODEL.md
+word .rs Credential
+word .rs Credentials
+word .rs DevicePassword
+word .rs PasswordSource
+word .rs Presented
+word .rs Secret
+
+# What those programs are made of besides the crates above.
+path td-agent-prompt
+path td-draw
+path td-gpu
+path td-json
+path td-math
+path td-pixels
+path td-png/src/encode.rs
+path td-pulse
+path td-pulse-protocol
+path td-ui
+path td-widgets
+
+# The agent's key, its search for credentials, the prompts that bound it
+# and the git, workspace and account handling that keep them from a model.
+path td-agent/prompt
+path td-agent/src/access.rs
+path td-agent/src/calibrate.rs
+path td-agent/src/client.rs
+path td-agent/src/config.rs
+path td-agent/src/confirm.rs
+path td-agent/src/conversation.rs
+path td-agent/src/git.rs
+path td-agent/src/key.rs
+path td-agent/src/keydialog.rs
+path td-agent/src/live.rs
+path td-agent/src/main.rs
+path td-agent/src/peer.rs
+path td-agent/src/prompt.rs
+path td-agent/src/prompts.rs
+path td-agent/src/repo.rs
+path td-agent/src/review_environment.rs
+path td-agent/src/review_workspace.rs
+path td-agent/src/scan.rs
+path td-agent/src/supervisor.rs
+path td-agent/src/toolhost.rs
+path td-agent/src/tools.rs
+path td-agent/src/wire.rs
+path td-agent/src/workspace.rs
+path td-agent/src/workspace_slot.rs
+
+# Mail passwords, keys and relay credentials, and who reaches the server.
+path td-mail/src/config.rs
+path td-mail/src/jmap/client.rs
+path td-mail/src/jmap/events.rs
+path td-mail/src/main.rs
+path td-mta-pg2db/src
+path td-mta/CONFIG.md
+path td-mta/DEPLOYMENT.md
+path td-mta/PRODUCTION.md
+path td-mta/REPLICA-OPERATIONS.md
+path td-mta/production-overrides.conf
+path td-mta/src/config
+path td-mta/src/config.rs
+path td-mta/src/control.rs
+path td-mta/src/https.rs
+path td-mta/src/https_api.rs
+path td-mta/src/https_download.rs
+path td-mta/src/https_upload.rs
+path td-mta/src/listener_sys.rs
+path td-mta/src/main.rs
+path td-mta/src/migration.rs
+path td-mta/src/migration/archive.rs
+path td-mta/src/migration/deletions.rs
+path td-mta/src/migration/inventory.rs
+path td-mta/src/migration/reconcile.rs
+path td-mta/src/migration/source.rs
+path td-mta/src/operator_files.rs
+path td-mta/src/postgres.rs
+path td-mta/src/postgres/device_create.rs
+path td-mta/src/postgres/device_list.rs
+path td-mta/src/postgres/device_revoke.rs
+path td-mta/src/postgres/material.rs
+path td-mta/src/postgres/replica
+path td-mta/src/postgres/replica.rs
+path td-mta/src/postgres_bootstrap.rs
+path td-mta/src/postgres_device_list.rs
+path td-mta/src/postgres_devices.rs
+path td-mta/src/postgres_devices.sql
+path td-mta/src/postgres_email_set
+path td-mta/src/postgres_email_set.rs
+path td-mta/src/postgres_materials.rs
+path td-mta/src/postgres_materials.sql
+path td-mta/src/postgres_probe.rs
+path td-mta/src/postgres_probe/framing.rs
+path td-mta/src/postgres_profile_materials.rs
+path td-mta/src/postgres_relay_connect.rs
+path td-mta/src/postgres_relay_worker.rs
+path td-mta/src/postgres_runtime_access
+path td-mta/src/postgres_runtime_access.rs
+path td-mta/src/postgres_runtime_profile.rs
+path td-mta/src/postgres_schema_acl.rs
+path td-mta/src/postgres_service_materials.rs
+path td-mta/src/postgres_service_materials.sql
+path td-mta/src/postgres_submission_input.rs
+path td-mta/src/replica_copy.rs
+path td-mta/src/replica_source
+path td-mta/src/serve.rs
+path td-mta/src/signal_sys.rs
+path td-mta/src/smtp_relay_ehlo.rs
+path td-mta/src/unix_listener.rs
+part postgres_http
+
+# Passwords typed into a page, cookies, what a site stores or sends to stay
+# signed in, and what keeps one site from another's.
+path td-js-web/src/content/sites.rs
+path td-js-web/src/dom.rs
+path td-js-web/src/dom/controls.rs
+path td-js-web/src/fetch.js
+path td-js-web/src/fetch.rs
+path td-js-web/src/forms.js
+path td-js-web/src/history.rs
+path td-js-web/src/indexed.js
+path td-js-web/src/isolate
+path td-js-web/src/isolate.rs
+path td-js-web/src/lib.rs
+path td-js-web/src/platform.js
+path td-js-web/src/script.rs
+path td-js-web/src/script/policy.rs
+path td-js-web/src/session.rs
+path td-js-web/src/socket.js
+path td-js-web/src/socket.rs
+path td-js-web/src/storage
+path td-js-web/src/storage.js
+path td-js-web/src/storage.rs
+path td-js-web/src/url.js
+path td-js-web/src/url.rs
+path td-js-web/src/xhr.js
+path td-page/src/controls.rs
+path td-page/src/paint.rs
+path td-page/src/validity.rs
+path td-web/src/app.rs
+path td-web/src/app/behind.rs
+path td-web/src/app/control.rs
+path td-web/src/app/desktop
+path td-web/src/app/desktop.rs
+path td-web/src/app/menu
+path td-web/src/app/menu.rs
+path td-web/src/app/saving.rs
+path td-web/src/app/script
+path td-web/src/app/script.rs
+path td-web/src/app/script_sites.rs
+path td-web/src/app/session.rs
+path td-web/src/cookies
+path td-web/src/cookies.rs
+path td-web/src/document
+path td-web/src/document.rs
+path td-web/src/fetch
+path td-web/src/fetch.rs
+path td-web/src/fonts.rs
+path td-web/src/forms.rs
+path td-web/src/links.rs
+path td-web/src/main.rs
+path td-web/src/pictures.rs
+path td-web/src/profile.rs
+path td-web/src/realms.rs
+path td-web/src/sites
+path td-web/src/sites.rs
+path td-web/src/submit.rs
+path td-web/src/subresource
+path td-web/src/subresource.rs
+
+# Confinement and grants to workloads.
+path APPLICATIONS.md
+path WORKLOADS.md
+path applications
+path td-agent/src/bench.rs
+path td-agent/src/broker.rs
+path td-agent/src/egress.rs
+path td-agent/src/intake.rs
+path td-agent/src/proxy.rs
+path td-agent/src/rules.rs
+path td-agent/src/workspace_oracle.rs
+path td-busd
+path td-jail
+path td-portal
+path td-sandbox
+part classifier
+part consent
+part jev-
+part policy
+part grant
+part jail
+part privilege
+part sandbox
+
+# What boots, runs and supervises the system, and what reaches another
+# machine or another account.
+path td-backlight
+path td-btrfs
+path td-btrfs-format
+path td-desktop
+path td-desktop-peer
+path td-desktop-protocol
+path td-disks
+path td-disks-model
+path td-dmabuf-copy
+path td-fat
+path td-fat-format
+path td-fetch-client
+path td-fetch-protocol
+path td-gpu-linux
+path td-http
+path td-http-model
+path td-keyboard
+path td-kvm-node
+path td-mux
+path td-mux-core
+path td-open
+path td-power
+path td-pty
+path td-remote
+path td-seatd
+path td-settings
+path td-sh
+path td-sh-syntax
+path td-software
+path td-software-model
+path td-svc
+path td-svc-model
+path td-time
+path td-transport
+path td-util
+path td-util-model
+path td-web-content
+
+# Unsafe code. The word rule also covers the safe lines around an unsafe
+# block, on which its soundness depends.
+path UNSAFE.md
+path unsafe
+path td-source-scan
+word .rs unsafe
+text unsafe
+text asm!
+text global_asm
+text no_mangle
+text export_name
+text link_section
+
+# Dependencies, pins and what enters a build or an image. A recipe names
+# its inputs, its pins and what ships, so every recipe asks.
+path LICENSE
+path LICENSES
+path THIRD-PARTY.md
+path UPDATING.md
+path engine
+path recipes
+path seed
+path td-link
+name Cargo.lock
+name Cargo.toml
+name build.rs
+name vendor
+name .cargo
+name .gitattributes
+name .gitignore
+name .gitmodules
+
+# Trust documents and agent instructions.
+path TRUST.md
+path SERVICES.md
+name DESIGN.md
+name .claude
+part AGENTS
+part CLAUDE
+part GEMINI
+
+# The update path, releases and the network code that verifies downloads.
+path build-iso
+path build-server-image
+path build-vm
+path install-apps
+path install-fonts
+path install-td-mta
+path net
+path publish
+path td-infra
+path td-update
+path www/upload
+path td-mta/deploy
+path td-mta/src/bin/td-mta-deploy
+path update
+
+# The checks themselves.
+path BUILD-CACHE.md
+path CHECKS.md
+path DEVELOPMENT.md
+path INTEGRATION.md
+path TESTING.md
+path builder
+path ci
+path host-preflight.sh
+path start
+path test-iso
+path tests
+name clippy.toml
+name rustfmt.toml
+name rust-toolchain
+name rust-toolchain.toml
+text #[ignore
+text cfg_attr
+text ignore)
+text ignore =
+
+# Code compiled into the checks and the recipes, and what their guests and
+# fixtures run.
+path td-alloc
+path td-alloc-std
+path td-calendar
+path td-civil
+path td-civil-std
+path td-cloud-fixture
+path td-coverage
+path td-dmabuf-probe
+path td-encoding
+path td-font
+path td-fs
+path td-h1
+path td-h2
+path td-image-transfer
+path td-inflate
+path td-install-vm-test
+path td-mta-schema
+path td-nocloud
+path td-profiler
+path td-review
+path td-ssh-interop
+path td-std
+path td-test-compositor
+path td-url
+path td-vm
+path td-vm-guest
+path td-vmm
+path td-vmm-viewer
+
+# The forge: who may push, what is checked and what lands. Its store holds
+# every guard of a landing, so the database asks too.
+path td-db
+path td-db-client
+path td-db-plan
+path td-db-server
+path td-db-types
+path td-forge
+path td-git
+path td-https

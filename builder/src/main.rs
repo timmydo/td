@@ -18,6 +18,8 @@
 
 mod affected;
 mod allocation_guard;
+#[cfg(test)]
+mod auto_land;
 mod build;
 mod build_daemon;
 mod build_root;

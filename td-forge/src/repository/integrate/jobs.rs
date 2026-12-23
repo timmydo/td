@@ -40,6 +40,7 @@ struct Job<'a> {
     item: &'a queue::Item,
     prepared: &'a queue::Prepared,
     prerequisite: Option<Pass>,
+    exact: Option<&'a standing::Wanted>,
 }
 
 impl Job<'_> {
@@ -54,6 +55,8 @@ impl Job<'_> {
     fn context(&self) -> &[u8; 32] {
         if self.prerequisite.is_some() {
             &self.prepared.ticket
+        } else if let Some(exact) = self.exact {
+            &exact.key
         } else {
             &self.prepared.context
         }
@@ -84,6 +87,7 @@ impl Job<'_> {
                 Arg::Value(Uint(self.attempt - 1)),
                 Arg::Value(Bytes(&self.prior)),
                 Arg::Value(Text(self.expected)),
+                Arg::Value(Bytes(self.exact.map_or(&[0; 32], |e| &e.consent))),
             ];
             if let Some(slot) = slot {
                 let root = directory(path)?;
@@ -152,6 +156,7 @@ enum Dispatch<'a> {
     One(&'a [OsString]),
     AllFull(&'a [OsString]),
     AllRecords(&'a [OsString]),
+    AllExact(&'a [OsString]),
 }
 
 fn claim(
@@ -170,7 +175,12 @@ fn claim(
     if &queue.policy.suite != suite {
         return Err(refs::Error::Stale.into());
     }
-    for item in &queue.items {
+    let wanted = standing::wanted(admission, &queue.items)?;
+    // A check that only an automatic landing needs comes after every check
+    // a PR needs at all.
+    let turns = [false, true].into_iter();
+    let turns = turns.flat_map(|last| queue.items.iter().map(move |item| (last, item)));
+    for (last, item) in turns {
         let Some(prepared) = item
             .prepared
             .as_ref()
@@ -195,7 +205,14 @@ fn claim(
                 |r| check.state == r.state,
             )
         };
-        let (selected, prerequisite) = if claimable(&checks.full) {
+        let exact = wanted
+            .iter()
+            .find(|w| last && w.ticket == prepared.ticket && claimable(&w.check));
+        let (selected, prerequisite) = if let Some(exact) = exact {
+            (&exact.check, None)
+        } else if last {
+            continue;
+        } else if claimable(&checks.full) {
             (&checks.full, None)
         } else if let Some(record) = checks
             .record
@@ -216,8 +233,9 @@ fn claim(
         let program = match dispatch {
             Dispatch::Print | Dispatch::Offer | Dispatch::Pool(..) => None,
             Dispatch::One(argv) => Some(argv),
-            Dispatch::AllFull(argv) if prerequisite.is_none() => Some(argv),
+            Dispatch::AllFull(argv) if prerequisite.is_none() && !last => Some(argv),
             Dispatch::AllRecords(argv) if prerequisite.is_some() => Some(argv),
+            Dispatch::AllExact(argv) if last => Some(argv),
             _ => continue,
         };
         let mut id = [0; 32];
@@ -231,6 +249,7 @@ fn claim(
             item,
             prepared,
             prerequisite,
+            exact,
         };
         let mut buf = [0; pull::HEADER];
         let proof = if matches!(dispatch, Dispatch::Pool(_, true)) {
@@ -442,7 +461,11 @@ fn watch(
             schedule::Mode::Automatic(&suite),
             &mut out,
         )?;
-        for dispatch in [Dispatch::AllFull(&argv), Dispatch::AllRecords(&argv)] {
+        for dispatch in [
+            Dispatch::AllFull(&argv),
+            Dispatch::AllRecords(&argv),
+            Dispatch::AllExact(&argv),
+        ] {
             claim(admission, path, &suite, None, dispatch, &mut out)?;
         }
         let Some(interval) = interval else {

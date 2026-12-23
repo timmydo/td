@@ -2,9 +2,8 @@
 
 td-review reviews and lands the branches pushed to a plain Git remote,
 from a clone of its own, as one integrator. td's own repository does not
-land this way: its agents push to the td forge, where the owner lands
-each pull request in the browser (`DEVELOPMENT.md`, "Push" and
-"Landing"). td-review remains for a repository whose remote is ordinary
+land this way: its agents push to the td forge, where each pull request
+lands on the owner's approval (`DEVELOPMENT.md`, "Push" and "Landing"). td-review remains for a repository whose remote is ordinary
 Git, such as a td-vm host origin (`td-vm/DESIGN.md`).
 
 `ready` reads review records with td-review's parser (`src/reviewer.rs`,

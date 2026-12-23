@@ -72,7 +72,7 @@ pub(in super::super) fn audit(
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
-            eligibility(db, ticket)?;
+            let (revision, ..) = eligibility(db, ticket)?;
             // An override precedes the approval it permits.
             overrides::read(db, ticket, |revision, actor, reason, at_ms| {
                 writeln!(out, "{revision} override {actor} {at_ms} {reason}")?;
@@ -85,6 +85,18 @@ pub(in super::super) fn audit(
                     number(&row, 0)?,
                     text(&row, 1)?,
                     text(&row, 2)?
+                )?;
+                Ok(())
+            })?;
+            // Nobody acts at an automatic landing: name the approval.
+            standing::landed(db, ticket, |by| {
+                writeln!(
+                    out,
+                    "{revision} standing {} {} {} {}",
+                    by.actor,
+                    by.approved_ms,
+                    Id::Sha256(by.ticket),
+                    by.landed_ms
                 )?;
                 Ok(())
             })?;

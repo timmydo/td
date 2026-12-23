@@ -1,0 +1,1066 @@
+//! Landing by itself under the owner's standing approval.
+use super::*;
+
+const POLICY: &str = "auto-land.policy";
+
+/// Commit `change` to the checkout and make it the unprotected main.
+fn update_main(f: &Fixture, change: impl FnOnce(&Path)) -> String {
+    let old = f.git(&["rev-parse", "HEAD"]);
+    change(f.scratch.path());
+    f.git(&["add", "-A", POLICY]);
+    f.git(&["commit", "--allow-empty", "-m", "policy"]);
+    f.git(&["bundle", "create", "policy.bundle", MAIN]);
+    f.run(&["update-refs", "repo", MAIN, &old, "policy.bundle"]);
+    f.git(&["rev-parse", "HEAD"])
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn main_s_landing_policy_is_a_regular_file_in_the_exact_grammar() {
+    let f = Fixture::new("sha1");
+    let show = ["landing-policy", "repo"];
+    assert_eq!(f.run(&show), "missing\n");
+    f.reject(&["landing-policy", "repo", "extra"]);
+    f.reject(&["landing-policy", "/dev/null"]);
+    let write = |text: &'static str| {
+        update_main(&f, |root| {
+            let _ = fs::remove_file(root.join(POLICY));
+            fs::write(root.join(POLICY), text).unwrap();
+        })
+    };
+    write("auto-land 1\nlines 20\npath keep\n");
+    assert_eq!(f.run(&show), "valid 20 1\n");
+    write("auto-land 1\nlines 20\nallow all\n");
+    assert_eq!(f.run(&show), "malformed 3\n");
+    update_main(&f, |root| {
+        fs::write(root.join("elsewhere"), "auto-land 1\nlines 20\n").unwrap();
+        fs::remove_file(root.join(POLICY)).unwrap();
+        std::os::unix::fs::symlink("elsewhere", root.join(POLICY)).unwrap();
+    });
+    assert_eq!(f.run(&show), "missing\n");
+}
+
+const RULES: &str =
+    "auto-land 1\nlines 6\nopen a\nopen b\npath a/key\nname Cargo.toml\ntext unsafe\n";
+const PREPARE: &[&str] = &["prepare-queue", "repo", "Scheduler <s@example.test>"];
+const LAND: &[&str] = &["land-ready", "repo"];
+
+fn lines(name: &str, n: usize) -> String {
+    (0..n).map(|i| format!("{name} {i}\n")).collect()
+}
+
+/// A protected forge whose main holds a policy and a few files, with the
+/// checkout on a topic branch.
+fn world(scope: &str, rules: &str) -> (Fixture, String) {
+    let f = Fixture::new("sha1");
+    let files = ["a/x.rs", "a/key", "a/Cargo.toml", "b/y.rs"];
+    let base = update_main(&f, |root| {
+        for dir in ["a", "b"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        fs::write(root.join(POLICY), rules).unwrap();
+        for file in files {
+            fs::write(root.join(file), lines(file, 9)).unwrap();
+        }
+        f.git(&["add", "a", "b"]);
+    });
+    f.run(&["protect-main", "repo", &base, "0", scope, SUITE]);
+    f.run(&["set-agent", "repo", "alpha", "0", TOPIC, "trusted-sha1"]);
+    f.run(&["fork-ref", "repo", MAIN, &base, TOPIC]);
+    f.git(&["checkout", "-b", "work"]);
+    (f, base)
+}
+
+/// Write one file, commit it and push the branch.
+fn edit(f: &Fixture, file: &str, text: impl AsRef<[u8]>) {
+    let path = f.scratch.join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+    f.git(&["add", file]);
+    f.submit(file);
+}
+
+/// Rewrite the branch as one commit on `base` and push it.
+fn rewrite(f: &Fixture, base: &str, text: &str) {
+    f.git(&["reset", "--hard", base]);
+    fs::write(f.scratch.join("a/x.rs"), text).unwrap();
+    f.git(&["add", "a/x.rs"]);
+    f.git(&["commit", "-m", "rewritten"]);
+    push(f);
+}
+
+/// Push the checkout's commits over whatever the branch holds.
+fn push(f: &Fixture) {
+    let to = format!("+HEAD:{TOPIC}");
+    ssh::git_ssh(f, &["push", "host:td.git", &to], true);
+}
+
+/// Push a commit that writes one file and another that undoes it.
+fn undone(f: &Fixture, file: &str, text: &str) {
+    fs::write(f.scratch.join(file), text).unwrap();
+    f.git(&["add", file]);
+    f.git(&["commit", "-m", "more"]);
+    f.git(&["revert", "--no-edit", "HEAD"]);
+    ssh::git_ssh(f, &["push", "host:td.git", &format!("HEAD:{TOPIC}")], true);
+}
+
+/// The approved change: `a/x.rs` with one line more.
+fn change(f: &Fixture) {
+    edit(f, "a/x.rs", lines("a/x.rs", 10));
+}
+
+fn pin(f: &Fixture) -> String {
+    let inbox = f.run(&["inbox", "repo"]);
+    let line = inbox.lines().find(|l| l.contains(TOPIC)).unwrap();
+    let fields: Vec<_> = line.split(' ').collect();
+    format!("{}:{}", fields.first().unwrap(), fields.last().unwrap())
+}
+
+/// Prepare the branch as the loop does, if it needs it.
+fn ready(f: &Fixture) -> Plan {
+    f.run(PREPARE);
+    schedule::latest(f, &pin(f))
+}
+
+fn stand(f: &Fixture, p: &Plan) {
+    assert_eq!(f.run(&["land-when-ready", "repo", &p.ticket, &p.tip]), "");
+}
+
+/// An approved change whose checks have not run.
+fn approved(scope: &str) -> (Fixture, String, Plan) {
+    let (f, base) = world(scope, RULES);
+    change(&f);
+    let p = ready(&f);
+    stand(&f, &p);
+    (f, base, p)
+}
+
+/// The active approval's fields, its ID first and its extra check last.
+fn standing(f: &Fixture) -> Vec<String> {
+    let list = f.run(&["standing-approvals", "repo"]);
+    let line = list.lines().nth(1).unwrap_or_default();
+    line.split(' ')
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn main_id(f: &Fixture) -> String {
+    let refs = f.run(&["show-ref", "repo"]);
+    refs.lines()
+        .find_map(|l| l.strip_suffix(&format!(" {MAIN}")))
+        .unwrap()
+        .to_owned()
+}
+
+/// Weigh the prepared candidate, pass its checks and run a landing pass:
+/// the verdict, and whether it landed.
+fn outcome(f: &Fixture) -> (String, bool) {
+    let p = ready(f);
+    let weighed = f.run(LAND);
+    let main = main_id(f);
+    if p.status(f).starts_with("unchecked ") {
+        p.pass(f, &pin(f), 0);
+    }
+    let landed = f.run(LAND);
+    assert_eq!(landed.contains("landed "), main_id(f) != main, "{landed}");
+    if landed.contains("landed ") {
+        assert_eq!(main_id(f), p.tip);
+    }
+    (weighed, landed.contains("landed "))
+}
+
+fn minor(n: u64) -> (String, bool) {
+    (format!("minor {TOPIC} {n}\n"), true)
+}
+
+fn asks(verdict: &str, n: u64) -> (String, bool) {
+    (format!("{verdict} {TOPIC} {n}\n"), false)
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_approved_branch_lands_once_every_check_passes() {
+    for scope in ["branch", "split", "candidate"] {
+        let (mut f, base, p) = approved(scope);
+        f.reject(&["land-when-ready", "repo", &p.ticket]);
+        f.reject(&["land-when-ready", "repo", &p.ticket, &base]);
+        f.reject(&["land-when-ready", "/dev/null", &p.ticket, &p.tip]);
+        f.reject(&["land-ready", "repo", "extra"]);
+        // Weighed at once, landed only when the checks pass.
+        assert_eq!(f.run(LAND), format!("minor {TOPIC} 0\n"));
+        assert_eq!(f.run(LAND), "");
+        let pin = pin(&f);
+        p.pass(&f, &pin, 0);
+        if scope == "split" {
+            assert_eq!(f.run(LAND), "");
+            p.records().pass(&f, &pin, 0);
+        }
+        f.db.restart();
+        assert_eq!(main_id(&f), base);
+        assert_eq!(f.run(LAND), format!("landed {TOPIC} {}\n", p.ticket));
+        assert_eq!(main_id(&f), p.tip);
+        assert_eq!(f.run(LAND), "");
+        assert!(p.status(&f).starts_with("landed "));
+        assert_eq!(f.run(&["standing-approvals", "repo"]), "running - 0\n");
+        let audit = f.run(&["review-audit", "repo", &p.ticket]);
+        let fields: Vec<_> = audit.trim_end().split(' ').collect();
+        let [_, how, who, at, ticket, landed]: [&str; 6] = fields.try_into().unwrap();
+        assert_eq!((how, who, ticket), ("standing", "operator", &*p.ticket));
+        assert!(at.parse::<u64>().unwrap() <= landed.parse().unwrap());
+        // The approval still binds the exact passing attempts.
+        let log = f.run(&["landing-log", "repo"]);
+        assert!(log.contains(&format!(" 1 {EVIDENCE}")), "{log}");
+        assert!(!log.contains("override"));
+        f.run(&["fsck", "repo", MAIN, &p.tip]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn minor_pushes_land_without_asking_again() {
+    let x = |n| lines("a/x.rs", n);
+    // Up to the limit, in the file the change touched. Each commit here
+    // has one line of message.
+    let (f, ..) = approved("branch");
+    edit(&f, "a/x.rs", x(15));
+    assert_eq!(outcome(&f), minor(6));
+    // Its tests and documents.
+    let (f, ..) = approved("branch");
+    edit(&f, "a/tests/x.rs", "one\n");
+    edit(&f, "a/DESIGN.md", "one\ntwo\n");
+    assert_eq!(outcome(&f), minor(5));
+    // A rewritten branch: the forge kept what the owner approved.
+    let (f, base, p) = approved("branch");
+    rewrite(&f, &base, &x(12));
+    assert_ne!(p.tip, f.git(&["rev-parse", "HEAD"]));
+    f.run(PREPARE);
+    assert_eq!(f.run(LAND), format!("minor {TOPIC} 4\n"));
+    assert_eq!(standing(&f).get(9).unwrap(), "commits");
+    assert_eq!(outcome(&f), (String::new(), true));
+    // A rewrite back within the limit after a push past it.
+    let (f, base, _) = approved("branch");
+    edit(&f, "a/x.rs", x(30));
+    assert_eq!(outcome(&f), asks("lines", 21));
+    rewrite(&f, &base, &x(11));
+    assert_eq!(outcome(&f), minor(3));
+    // The approved commit under another message: the old and the new line.
+    let (f, base, _) = approved("branch");
+    rewrite(&f, &base, &x(10));
+    f.run(PREPARE);
+    assert_eq!(f.run(LAND), format!("minor {TOPIC} 2\n"));
+    assert_eq!(standing(&f).get(9).unwrap(), "rewrite");
+    // The same commit made again at another time is nothing.
+    let (f, base, p) = approved("branch");
+    f.git(&[
+        "commit",
+        "--amend",
+        "--no-edit",
+        "--date",
+        "2001-01-01T00:00:00Z",
+    ]);
+    assert_ne!(p.tip, f.git(&["rev-parse", "HEAD"]));
+    push(&f);
+    assert_eq!(outcome(&f), minor(0));
+    assert_ne!(main_id(&f), base);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_push_that_is_not_minor_comes_back_to_the_owner() {
+    type Push = fn(&Fixture);
+    let cases: &[(&str, u64, Push)] = &[
+        ("lines", 8, |f| edit(f, "a/x.rs", lines("a/x.rs", 17))),
+        ("untouched", 0, |f| edit(f, "b/y.rs", lines("b/y.rs", 10))),
+        ("untouched", 0, |f| edit(f, "b/tests/y.rs", "one\n")),
+        ("untouched", 0, |f| edit(f, "a/new.rs", "one\n")),
+        ("untouched", 0, |f| edit(f, "a/tests/other.rs", "one\n")),
+        ("protected", 0, |f| edit(f, "c/new.rs", "one\n")),
+        ("long", 0, |f| {
+            edit(f, "a/x.rs", lines("a/x.rs", 10) + &"y".repeat(401))
+        }),
+        ("lines", 9, |f| {
+            let long = "y".repeat(399) + "\n";
+            edit(f, "a/x.rs", lines("a/x.rs", 10) + &long + &long)
+        }),
+        // Undone by the next commit, but main would keep both.
+        ("protected", 0, |f| {
+            undone(f, "a/key", "leak\n");
+        }),
+        ("untouched", 0, |f| {
+            undone(f, "a/new.rs", "leak\n");
+        }),
+        // Both messages count, too, four lines between them.
+        ("lines", 44, |f| {
+            undone(f, "a/x.rs", &lines("a/x.rs", 30));
+        }),
+        ("protected", 0, |f| edit(f, "a/key", lines("a/key", 10))),
+        ("protected", 0, |f| {
+            edit(f, "a/Cargo.toml", "[dependencies]\n")
+        }),
+        ("protected", 0, |f| {
+            edit(f, POLICY, "auto-land 1\nlines 10000\n")
+        }),
+        ("text", 0, |f| {
+            edit(f, "a/x.rs", lines("a/x.rs", 10) + "unsafe {}\n")
+        }),
+        ("contents", 0, |f| edit(f, "a/x.rs", b"\0\x01")),
+        // What a commit says and who it names stays on main as well.
+        ("lines", 7, |f| {
+            fs::write(f.scratch.join("a/x.rs"), lines("a/x.rs", 11)).unwrap();
+            let text = "One\n\nTwo\nthree\nfour\nfive\n";
+            f.git(&["commit", "-a", "-m", text]);
+            push(f);
+        }),
+        ("author", 0, |f| {
+            let who = "Someone Else <e@example.test>";
+            f.git(&["commit", "--amend", "--no-edit", "--author", who]);
+            push(f);
+        }),
+        ("empty", 0, |f| {
+            f.git(&["commit", "--allow-empty", "-m", "Say more"]);
+            push(f);
+        }),
+        ("mode", 0, |f| {
+            f.git(&["update-index", "--chmod=+x", "a/x.rs"]);
+            f.submit("mode");
+        }),
+        ("mode", 0, |f| {
+            fs::create_dir_all(f.scratch.join("a/tests")).unwrap();
+            std::os::unix::fs::symlink("../x.rs", f.scratch.join("a/tests/x.rs")).unwrap();
+            f.git(&["add", "a/tests/x.rs"]);
+            f.submit("symlink");
+        }),
+    ];
+    for (verdict, n, push) in cases {
+        let (f, base, first) = approved("branch");
+        push(&f);
+        assert_eq!(outcome(&f), asks(verdict, *n));
+        // It stays with the owner, whose approval of the new candidate
+        // replaces the earlier one.
+        assert_eq!(f.run(LAND), "");
+        assert_eq!(main_id(&f), base);
+        let fields = standing(&f);
+        assert_eq!(fields.get(2), Some(&first.ticket));
+        assert_eq!(fields.get(7).map(String::as_str), Some(*verdict));
+        let now = ready(&f);
+        stand(&f, &now);
+        assert_eq!(standing(&f).get(2), Some(&now.ticket));
+        assert_eq!(
+            f.run(LAND),
+            format!("minor {TOPIC} 0\nlanded {TOPIC} {}\n", now.ticket)
+        );
+        assert_eq!(main_id(&f), now.tip);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn only_a_valid_policy_on_main_allows_an_automatic_landing() {
+    for rules in ["", "auto-land 1\n", "auto-land 1\nlines 6\nsurprise\n"] {
+        let (f, _) = world("branch", rules);
+        change(&f);
+        // The candidate's own policy is never read.
+        edit(&f, POLICY, RULES);
+        let p = ready(&f);
+        stand(&f, &p);
+        assert_eq!(outcome(&f), asks("policy", 0), "{rules:?}");
+    }
+}
+
+const OTHER: &str = "refs/heads/work/other";
+
+/// Push a branch of its own that changes `file`: its pin and tip.
+fn pushed(f: &Fixture, base: &str, file: &str, text: &str) -> (String, String) {
+    f.run(&["fork-ref", "repo", MAIN, base, OTHER]);
+    f.git(&["checkout", "-B", "other", base]);
+    fs::write(f.scratch.join(file), text).unwrap();
+    f.git(&["add", file]);
+    f.git(&["commit", "-m", "other"]);
+    let root = f.scratch.path();
+    let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {OTHER}"#);
+    let url = format!("file://{}/repo", root.display());
+    let to = format!("HEAD:{OTHER}");
+    git_run(root, &["push", &receive, &url, &to], f.db.run());
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    let inbox = f.run(&["inbox", "repo"]);
+    let line = inbox.lines().find(|l| l.contains(OTHER)).unwrap();
+    let pin = format!("{}:{tip}", line.split(' ').next().unwrap());
+    f.git(&["checkout", "work"]);
+    (pin, tip)
+}
+
+/// A branch of its own that changes `file`, with its checks passed.
+fn other(f: &Fixture, base: &str, file: &str, text: &str) -> Plan {
+    let (pin, tip) = pushed(f, base, file, text);
+    let p = plan_on(f, OTHER, &pin, base, &tip, "0");
+    p.pass_on(f, OTHER, &pin, 0);
+    p
+}
+
+/// Land `file` on main from a branch of its own.
+fn land_other(f: &Fixture, base: &str, file: &str, text: &str) -> String {
+    let p = other(f, base, file, text);
+    if f.run(&["main-policy", "repo"]).contains(" split ") {
+        f.run(&["override-checks", "repo", &p.ticket, &p.tip, "why"]);
+        f.run(&["approve", "repo", &p.ticket, &p.tip, "0", "-"]);
+    } else {
+        p.approve(f, "1");
+    }
+    f.run(&p.land());
+    p.tip
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_clean_replay_lands_and_a_shared_file_asks() {
+    // Main moved elsewhere: the same commits land on it, with or without
+    // a minor push on top.
+    for push in [false, true] {
+        let (f, base, p) = approved("candidate");
+        let onto = land_other(&f, &base, "b/y.rs", "other\n");
+        if push {
+            edit(&f, "a/x.rs", lines("a/x.rs", 11));
+        }
+        let q = ready(&f);
+        assert_ne!(p.ticket, q.ticket);
+        assert_eq!(outcome(&f), minor(2 * u64::from(push)));
+        f.git(&["fetch", "-q", ".", "other"]);
+        let log = f.run(&["landing-log", "repo"]);
+        assert!(log.lines().last().unwrap().contains(&onto), "{log}");
+    }
+    // The author rebased onto the moved main and changed nothing.
+    let (f, base, p) = approved("candidate");
+    let onto = land_other(&f, &base, "b/y.rs", "other\n");
+    f.git(&["rebase", "--committer-date-is-author-date", &onto]);
+    push(&f);
+    assert_ne!(ready(&f).tip, p.tip);
+    assert_eq!(outcome(&f), minor(0));
+    // Main changed the approved file, so the author rebased onto it.
+    let (f, base, _) = approved("candidate");
+    let theirs = "first\n".to_owned() + &lines("a/x.rs", 9);
+    let onto = land_other(&f, &base, "a/x.rs", &theirs);
+    assert!(f.run(PREPARE).starts_with("conflict "));
+    assert_eq!(f.run(LAND), "");
+    rewrite(&f, &onto, &("first\n".to_owned() + &lines("a/x.rs", 10)));
+    assert_eq!(outcome(&f), asks("moved", 0));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_rewound_main_asks() {
+    let (f, base, _) = approved("branch");
+    f.git(&["checkout", "-B", "rewind", &format!("{base}~1")]);
+    fs::write(f.scratch.join(POLICY), RULES).unwrap();
+    f.git(&["add", POLICY]);
+    f.git(&["commit", "-m", "rewound"]);
+    f.git(&["bundle", "create", "rewind.bundle", "refs/heads/rewind"]);
+    f.run(&[
+        "update-refs",
+        "repo",
+        "refs/heads/rewind",
+        "-",
+        "rewind.bundle",
+    ]);
+    f.run(&["set-main", "repo", "refs/heads/rewind", &base, "rewind"]);
+    f.git(&["checkout", "work"]);
+    // The commits are those approved, but they now bring main's old ones.
+    assert_eq!(outcome(&f), asks("moved", 0));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_owner_pauses_and_cancels() {
+    let (f, base, p) = approved("branch");
+    p.pass(&f, &pin(&f), 0);
+    f.reject(&["resume-landing", "repo"]);
+    f.run(&["pause-landing", "repo"]);
+    f.reject(&["pause-landing", "repo"]);
+    let list = f.run(&["standing-approvals", "repo"]);
+    assert!(list.starts_with("paused operator 1"), "{list}");
+    // Weighed for the owner to see, but not landed.
+    assert_eq!(f.run(LAND), format!("minor {TOPIC} 0\n"));
+    assert_eq!(f.run(LAND), "");
+    assert_eq!(main_id(&f), base);
+    f.run(&["resume-landing", "repo"]);
+    let id = standing(&f).first().unwrap().clone();
+    f.reject(&["cancel-landing", "repo", &p.ticket]);
+    f.run(&["cancel-landing", "repo", &id]);
+    f.reject(&["cancel-landing", "repo", &id]);
+    assert_eq!(f.run(LAND), "");
+    assert_eq!(main_id(&f), base);
+    // The passing checks remain, and a new approval lands them.
+    stand(&f, &p);
+    assert!(f.run(LAND).contains("landed "));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_decision_ends_the_approval() {
+    for state in ["deferred", "changes", "rejected"] {
+        let (f, base, p) = approved("branch");
+        p.pass(&f, &pin(&f), 0);
+        f.run(&["mark-review", "repo", TOPIC, &pin(&f), "0", state]);
+        assert!(standing(&f).is_empty());
+        f.run(&["mark-review", "repo", TOPIC, &pin(&f), "1", "pending"]);
+        ready(&f);
+        assert_eq!(f.run(LAND), "");
+        assert_eq!(main_id(&f), base);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn failed_checks_wait_and_other_exceptions_stay_the_owner_s() {
+    let (f, base, p) = approved("branch");
+    let pin = pin(&f);
+    let check = |n: &str, state: &str| {
+        let previous = (n.parse::<u64>().unwrap() - 1).to_string();
+        f.run(&["start-check", "repo", TOPIC, &pin, &p.context, &previous]);
+        assert_eq!(
+            f.run(LAND),
+            if n == "1" {
+                format!("minor {TOPIC} 0\n")
+            } else {
+                String::new()
+            }
+        );
+        f.run(&[
+            "finish-check",
+            "repo",
+            TOPIC,
+            &pin,
+            &p.context,
+            n,
+            state,
+            EVIDENCE,
+        ]);
+    };
+    check("1", "fail");
+    assert_eq!(f.run(LAND), "");
+    assert_eq!(main_id(&f), base);
+    check("2", "pass");
+    assert!(f.run(LAND).starts_with("landed "));
+    // An override neither lands by itself nor takes a standing approval.
+    let (f, base, p) = approved("branch");
+    f.run(&["override-checks", "repo", &p.ticket, &p.tip, "why"]);
+    assert_eq!(f.run(LAND), "");
+    f.reject(&["land-when-ready", "repo", &p.ticket, &p.tip]);
+    assert_eq!(main_id(&f), base);
+    // The owner's own approval is theirs to land.
+    let (f, base, p) = approved("branch");
+    p.pass(&f, &self::pin(&f), 0);
+    p.approve(&f, "1");
+    assert_eq!(f.run(LAND), "");
+    f.reject(&["land-when-ready", "repo", &p.ticket, &p.tip]);
+    assert_eq!(main_id(&f), base);
+    f.run(&p.land());
+    assert!(standing(&f).is_empty());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_approval_binds_a_current_selection_and_store() {
+    let (mut f, base) = world("candidate", RULES);
+    change(&f);
+    let first = f.git(&["rev-parse", "HEAD"]);
+    edit(&f, "a/x.rs", lines("a/x.rs", 30));
+    let pin = pin(&f);
+    // Approving a prefix approves none of the commits after it.
+    let p = prepare(&f, &pin, &base, &first, "0");
+    stand(&f, &p);
+    let last = f.git(&["rev-parse", "HEAD"]);
+    let q = prepare(&f, &pin, &base, &last, "1");
+    assert_eq!(f.run(LAND), format!("lines {TOPIC} 21\n"));
+    f.reject(&["land-when-ready", "repo", &p.ticket, &p.tip]);
+    stand(&f, &q);
+    q.pass(&f, &pin, 0);
+    // A restored store is another epoch: nothing before it authorizes.
+    f.db.restore(f.scratch.path());
+    assert!(standing(&f).is_empty());
+    f.reject(&["land-when-ready", "repo", &q.ticket, &q.tip]);
+    let r = ready(&f);
+    r.pass(&f, &pin, 0);
+    assert_eq!(f.run(LAND), "");
+    assert_eq!(main_id(&f), base);
+    stand(&f, &r);
+    assert!(f.run(LAND).contains("landed "));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_removed_or_replaced_branch_loses_its_approval() {
+    let (f, base, p) = approved("branch");
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    f.run(&["update-refs", "repo", TOPIC, &tip, "-"]);
+    assert!(standing(&f).is_empty());
+    f.run(&["fork-ref", "repo", MAIN, &base, TOPIC]);
+    f.push();
+    let q = ready(&f);
+    assert_eq!(p.tip, q.tip);
+    q.pass(&f, &pin(&f), 0);
+    assert_eq!(f.run(LAND), "");
+    assert_eq!(main_id(&f), base);
+    // The operator's replacement of the branch is not a push.
+    stand(&f, &q);
+    f.git(&["checkout", "--detach"]);
+    f.git(&["branch", "-D", "work"]);
+    f.git(&["branch", "work/topic", &format!("{tip}~1")]);
+    f.git(&["bundle", "create", "old.bundle", TOPIC]);
+    f.run(&["update-refs", "repo", TOPIC, &tip, "old.bundle"]);
+    assert!(standing(&f).is_empty());
+    // So does making the branch main.
+    let (f, base, _) = approved("branch");
+    f.run(&["set-main", "repo", TOPIC, &base, "why"]);
+    assert!(standing(&f).is_empty());
+}
+
+fn id32(hex: &str) -> [u8; 32] {
+    let mut out = [0; 32];
+    for (byte, pair) in out.iter_mut().zip(hex.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+    }
+    out
+}
+
+/// Every condition holds again inside the landing's transaction, however
+/// late it changed after the pass read it.
+#[test]
+#[ignore = "requires host Git"]
+fn the_landing_transaction_rechecks_every_condition() {
+    use td_db_types::Value::{Bytes, Text, Uint};
+    use td_primitives::sha::{Digest, Sha256};
+    type Late = fn(&Fixture, &Plan, &str);
+    let cases: &[(&str, Late)] = &[
+        ("nothing", |_, _, _| {}),
+        ("push", |f, _, _| edit(f, "a/x.rs", lines("a/x.rs", 11))),
+        ("pause", |f, _, _| {
+            f.run(&["pause-landing", "repo"]);
+        }),
+        ("cancel", |f, _, id| {
+            f.run(&["cancel-landing", "repo", id]);
+        }),
+        ("decision", |f, _, _| {
+            f.run(&["mark-review", "repo", TOPIC, &pin(f), "0", "deferred"]);
+        }),
+        ("retry", |f, p, _| {
+            f.run(&["start-check", "repo", TOPIC, &pin(f), &p.context, "1"]);
+        }),
+        ("policy", |f, _, _| {
+            let main = main_id(f);
+            f.run(&["protect-main", "repo", &main, "1", "branch", SUITE]);
+        }),
+        ("replaced", |f, p, _| stand(f, p)),
+    ];
+    for (name, late) in cases {
+        let (f, base, p) = approved("branch");
+        assert_eq!(f.run(LAND), format!("minor {TOPIC} 0\n"));
+        let first = pin(&f);
+        p.pass(&f, &first, 0);
+        let id = standing(&f).first().unwrap().clone();
+        late(&f, &p, &id);
+        let (consent, ticket, evidence) = (id32(&id), id32(&p.ticket), id32(EVIDENCE));
+        let log = f.run(&["ref-log", "repo"]);
+        let last = log.lines().last().unwrap().split(' ').next().unwrap();
+        let previous: u64 = last.parse().unwrap();
+        let g = previous + 1;
+        // The branch's first push extends main's pack in its own series.
+        let revision: u64 = first.split_once(':').unwrap().0.parse().unwrap();
+        let bundle = fs::read(f.scratch.join("policy.bundle")).unwrap();
+        let start = bundle.windows(2).position(|w| w == b"\n\n").unwrap() + 2;
+        let root = Sha256::digest(bundle.get(start..).unwrap());
+        let ready =
+            f.db.call_as(support::SCHEMA, "guard_generation", &[Uint(previous)]);
+        let epoch = ready.store_epoch;
+        let zero = [0; 32];
+        let pass = [
+            Bytes(&ticket),
+            Bytes(&epoch),
+            Text(&p.tip),
+            Uint(1),
+            Bytes(&evidence),
+        ];
+        let approve = [&pass[..], &[Uint(0), Bytes(&zero)]].concat();
+        let land = [
+            &pass[..],
+            &[
+                Uint(g),
+                Bytes(&root),
+                Uint(0),
+                Bytes(&root),
+                Uint(0),
+                Uint(g),
+                Uint(revision),
+                Bytes(&zero),
+                Uint(0),
+            ],
+        ]
+        .concat();
+        let (_, committed) = f.db.txn_as(
+            support::SCHEMA,
+            &[
+                ("advance", &[Uint(previous)]),
+                (
+                    "land_standing",
+                    &[
+                        Bytes(&consent),
+                        Bytes(&ticket),
+                        Bytes(&epoch),
+                        Uint(1),
+                        Bytes(&zero),
+                        Uint(0),
+                        Bytes(&ticket),
+                    ],
+                ),
+                ("approve", &approve),
+                ("land", &land),
+            ],
+        );
+        assert_eq!(committed, *name == "nothing", "{name}");
+        let main = if committed { &p.tip } else { &base };
+        assert_eq!(&main_id(&f), main, "{name}");
+        // A refused transaction leaves no approval behind.
+        let log = f.run(&["candidate-status", "repo", &p.ticket]);
+        assert_eq!(log.starts_with("landed "), committed, "{name}: {log}");
+        assert!(committed || log.ends_with(" 0 -\n"), "{name}: {log}");
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn one_pass_lands_one_candidate_oldest_approval_first() {
+    let (f, base, p) = approved("branch");
+    let q = other(&f, &base, "b/y.rs", "other\n");
+    stand(&f, &q);
+    p.pass(&f, &pin(&f), 0);
+    let log = f.run(LAND);
+    assert_eq!(log.matches("landed ").count(), 1, "{log}");
+    assert_eq!(main_id(&f), p.tip);
+    // The other is displaced until it is prepared on the new main, and
+    // checked there.
+    assert_eq!(f.run(LAND), "");
+    f.run(PREPARE);
+    assert_eq!(f.run(LAND), "minor refs/heads/work/other 0\n");
+    check(&f, "pass");
+    let log = f.run(LAND);
+    assert!(log.contains("landed refs/heads/work/other "), "{log}");
+}
+
+const CLAIM: &[&str] = &["claim-check", "repo", SUITE];
+
+/// Claim the next check, end it and return its fields.
+fn check(f: &Fixture, verdict: &str) -> Vec<String> {
+    let line = f.run(CLAIM);
+    let fields: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+    let job = fields.first().unwrap();
+    f.run(&["complete-check", "repo", job, verdict, EVIDENCE]);
+    fields
+}
+
+/// The state column of the approval's line.
+fn state(f: &Fixture) -> String {
+    standing(f).get(5).unwrap().clone()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_moved_main_needs_the_full_check_on_the_exact_candidate() {
+    use td_db_types::Value::{Bytes, Uint};
+    for scope in ["split", "branch"] {
+        let (f, base, first) = approved(scope);
+        assert_eq!(check(&f, "pass").get(1).unwrap(), "full");
+        let onto = land_other(&f, &base, "b/y.rs", "other\n");
+        let p = ready(&f);
+        assert_eq!(p.context, first.context);
+        assert_eq!(f.run(LAND), format!("minor {TOPIC} 0\n"));
+        if scope == "split" {
+            assert_eq!(check(&f, "pass").get(1).unwrap(), "record");
+        }
+        // The old pass still lets the owner land, but nothing by itself.
+        assert!(p.status(&f).starts_with("pass "));
+        assert_eq!(state(&f), "await-main");
+        assert_eq!(f.run(LAND), "");
+        assert_eq!(main_id(&f), onto);
+        // The transaction refuses what the pass would not ask for.
+        let consent = id32(standing(&f).first().unwrap());
+        let (ticket, context) = (id32(&p.ticket), id32(&p.context));
+        let (old, zero) = (id32(&first.ticket), [0; 32]);
+        let log = f.run(&["ref-log", "repo"]);
+        let last = log.lines().last().unwrap().split(' ').next().unwrap();
+        let ready = f.db.call_as(
+            support::SCHEMA,
+            "guard_generation",
+            &[Uint(last.parse().unwrap())],
+        );
+        for (key, tested, origin) in [
+            (&zero, 0, &ticket),
+            (&context, 1, &ticket),
+            (&context, 1, &old),
+            (&zero, 1, &ticket),
+        ] {
+            let args = [
+                Bytes(&consent),
+                Bytes(&ticket),
+                Bytes(&ready.store_epoch),
+                Uint(1),
+                Bytes(key),
+                Uint(tested),
+                Bytes(origin),
+            ];
+            let (_, reason) = f.db.abort_as(support::SCHEMA, &[("land_standing", &args)]);
+            assert!(reason.as_deref() == Some("Constraint(3)"));
+        }
+        // Paused, it takes no builder. Else its check runs on this result.
+        f.run(&["pause-landing", "repo"]);
+        assert_eq!(f.run(CLAIM), "");
+        f.run(&["resume-landing", "repo"]);
+        let failed = check(&f, "fail");
+        for (at, value) in [(1, "full"), (2, &*p.ticket), (7, &*onto), (8, &*p.tip)] {
+            assert_eq!(failed.get(at).unwrap(), value);
+        }
+        let key = failed.get(12).unwrap();
+        assert!(*key != p.context && *key != p.ticket);
+        assert_eq!(state(&f), "fail-main");
+        // The approval's line names the key and job these commands take.
+        let fields = standing(&f);
+        assert_eq!(fields.get(10), failed.get(12));
+        assert_eq!(fields.get(11), failed.first());
+        assert_eq!(fields.len(), 12);
+        let log = f.run(&["job-log", "repo", TOPIC, &pin(&f), key]);
+        assert!(
+            log.starts_with(&format!("1 {} ", fields.last().unwrap())),
+            "{log}"
+        );
+        assert_eq!((f.run(LAND), f.run(CLAIM)), (String::new(), String::new()));
+        assert!(p.status(&f).starts_with("pass "));
+        // A retry names it like any other check.
+        let job = failed.first().unwrap();
+        let line = f.run(&["retry-check", "repo", SUITE, &p.ticket, job, "fail"]);
+        let job = line.split(' ').next().unwrap();
+        assert_eq!(f.run(LAND), "");
+        f.run(&["complete-check", "repo", job, "pass", EVIDENCE]);
+        assert_eq!(f.run(LAND), format!("landed {TOPIC} {}\n", p.ticket));
+        assert_eq!(main_id(&f), p.tip);
+    }
+}
+
+/// A check that only an automatic landing needs waits for every check a PR
+/// needs, and gives its builder up once nothing waits for it.
+#[test]
+#[ignore = "requires host Git"]
+fn an_exact_check_yields_to_others_and_to_a_change_of_plan() {
+    use td_db_types::Value::{Bytes, Text, Uint};
+    let (f, base, _) = approved("branch");
+    check(&f, "pass");
+    let onto = land_other(&f, &base, "b/y.rs", "other\n");
+    ready(&f);
+    f.run(LAND);
+    assert_eq!(state(&f), "await-main");
+    let (other_pin, _) = pushed(&f, &onto, "b/y.rs", "third\n");
+    f.run(PREPARE);
+    // The other branch came later, but its own check is due.
+    let first = check(&f, "pass");
+    assert_eq!(first.get(3).unwrap(), OTHER);
+    let claim = || {
+        let line = f.run(CLAIM);
+        assert_eq!(line.split(' ').nth(3), Some(TOPIC), "{line}");
+        line.split(' ').next().unwrap().to_owned()
+    };
+    let key = || standing(&f).get(10).unwrap().clone();
+    let ended = |key: &str, job: &str| {
+        let log = f.run(&["job-log", "repo", TOPIC, &pin(&f), key]);
+        let line = log.lines().last().unwrap().to_owned();
+        let fields: Vec<_> = line.split(' ').collect();
+        assert_eq!(fields.get(1), Some(&job), "{line}");
+        fields.get(4) == Some(&"canceled")
+    };
+    let mut was = (key(), claim());
+    // Nothing changed, so it runs on.
+    f.run(LAND);
+    assert!(!ended(&was.0, &was.1));
+    f.run(&["pause-landing", "repo"]);
+    f.run(LAND);
+    assert!(ended(&was.0, &was.1));
+    f.reject(&["complete-check", "repo", &was.1, "pass", EVIDENCE]);
+    // Nor does the store take a claim made just before the pause.
+    let row = standing(&f);
+    let (epoch, _) =
+        f.db.txn_as(support::SCHEMA, &[("guard_generation", &[Uint(0)])]);
+    let (consent, ticket) = (id32(row.first().unwrap()), id32(row.get(6).unwrap()));
+    let (suite, exact, prior, zero) = (id32(SUITE), id32(&was.0), id32(&was.1), [0; 32]);
+    let args = [
+        Bytes(&[9; 32]),
+        Bytes(&ticket),
+        Bytes(&epoch.store_epoch),
+        Bytes(&suite),
+        Text("full"),
+        Bytes(&exact),
+        Uint(0),
+        Bytes(&zero),
+        Uint(1),
+        Bytes(&prior),
+        Text("canceled"),
+        Bytes(&consent),
+    ];
+    let call = || f.db.txn_as(support::SCHEMA, &[("claim_check", &args)]).1;
+    assert!(!call());
+    f.run(&["resume-landing", "repo"]);
+    // It was no lost attempt, so it is handed out again.
+    assert!(call());
+    let log = f.run(&["job-log", "repo", TOPIC, &pin(&f), &was.0]);
+    assert_eq!(log.lines().count(), 2, "{log}");
+    was.1 = "09".repeat(32);
+    f.run(LAND);
+    assert!(!ended(&was.0, &was.1));
+    f.run(&["pause-landing", "repo"]);
+    f.run(LAND);
+    f.run(&["resume-landing", "repo"]);
+    was.1 = claim();
+    // Main moves on under it.
+    let q = schedule::latest_on(&f, OTHER, &other_pin);
+    f.run(&["approve", "repo", &q.ticket, &q.tip, "1", EVIDENCE]);
+    f.run(&q.land());
+    f.run(LAND);
+    assert!(ended(&was.0, &was.1));
+    ready(&f);
+    assert_eq!(f.run(LAND), format!("minor {TOPIC} 0\n"));
+    assert_ne!(key(), was.0);
+    was = (key(), claim());
+    // The owner takes the approval back.
+    let id = standing(&f).first().unwrap().clone();
+    f.run(&["cancel-landing", "repo", &id]);
+    f.run(LAND);
+    assert!(ended(&was.0, &was.1));
+    assert_eq!(f.run(CLAIM), "");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_full_check_that_ran_on_the_moved_main_is_enough() {
+    let (f, base, _) = approved("branch");
+    land_other(&f, &base, "b/y.rs", "other\n");
+    let p = ready(&f);
+    assert_eq!(f.run(LAND), format!("minor {TOPIC} 0\n"));
+    assert_eq!(check(&f, "pass").get(12).unwrap(), &p.context);
+    assert!(f.run(LAND).starts_with("landed "));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_owner_lands_on_a_moved_main_without_the_extra_check() {
+    let (f, base, _) = approved("branch");
+    check(&f, "pass");
+    land_other(&f, &base, "b/y.rs", "other\n");
+    let p = ready(&f);
+    f.run(LAND);
+    p.approve(&f, "1");
+    assert_eq!(f.run(CLAIM), "");
+    f.run(&p.land());
+    assert_eq!(main_id(&f), p.tip);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_lost_record_of_the_approval_asks_at_once() {
+    let (f, ..) = approved("branch");
+    let holds = |path: &Path| fs::read(path).unwrap().starts_with(b"td-forge approved");
+    let record = fs::read_dir(f.scratch.join("repo"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .flat_map(|p| fs::read_dir(p).unwrap())
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_file() && holds(p))
+        .unwrap();
+    fs::remove_file(record).unwrap();
+    edit(&f, "a/x.rs", lines("a/x.rs", 11));
+    f.run(PREPARE);
+    assert_eq!(f.run(LAND), format!("unreadable {TOPIC} 0\n"));
+    assert_eq!(f.run(LAND), "");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn two_passes_land_once() {
+    let (f, _, p) = approved("branch");
+    p.pass(&f, &pin(&f), 0);
+    let spawn = || {
+        f.command(LAND)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let logs = [spawn(), spawn()].map(|c| {
+        let out = c.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    });
+    assert_eq!(logs.concat().matches("landed ").count(), 1, "{logs:?}");
+    assert_eq!(f.run(&["landing-log", "repo"]).lines().count(), 1);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_preparation_loop_lands_every_ready_branch() {
+    let (f, base, p) = approved("branch");
+    let q = other(&f, &base, "b/y.rs", "other\n");
+    stand(&f, &q);
+    p.pass(&f, &pin(&f), 0);
+    let who = "Scheduler <s@example.test>";
+    let service = schedule::Service(
+        f.command(&["prepare-live", "repo", who, SUITE, "1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // The second is prepared and checked again on the main the first made.
+    let landings = || f.run(&["landing-log", "repo"]);
+    for _ in 0..600 {
+        if let Some(job) = f.run(CLAIM).split(' ').next().filter(|j| j.len() == 64) {
+            f.run(&["complete-check", "repo", job, "pass", EVIDENCE]);
+        }
+        if landings().lines().count() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let log = landings();
+    let mut results = log.lines().map(|l| l.split(' ').nth(7).unwrap());
+    assert_eq!(results.next(), Some(&*p.tip));
+    assert_eq!(results.next(), Some(&*main_id(&f)));
+    drop(service);
+    assert!(standing(&f).is_empty());
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_store_from_before_standing_approvals_takes_them() {
+    for interrupt in [&[][..], &["prepare", "activate"]] {
+        let mut f = Fixture {
+            db: Database::start_at(9),
+            scratch: TempDir::new("forge-inbox").unwrap(),
+        };
+        f.reject(&["standing-approvals", "repo"]);
+        assert_eq!(
+            f.db.migrate(interrupt),
+            support::migration_steps(9, interrupt)
+        );
+        f.run(&["init", "repo", "sha1"]);
+        f.git(&["init", "--object-format=sha1", "-b", "main"]);
+        fs::write(f.scratch.join(POLICY), RULES).unwrap();
+        fs::create_dir(f.scratch.join("a")).unwrap();
+        fs::write(f.scratch.join("a/x.rs"), lines("a/x.rs", 9)).unwrap();
+        f.git(&["add", POLICY, "a"]);
+        f.git(&["commit", "-m", "base"]);
+        let base = f.git(&["rev-parse", "HEAD"]);
+        f.git(&["bundle", "create", "base.bundle", MAIN]);
+        f.run(&["update-refs", "repo", MAIN, "-", "base.bundle"]);
+        f.run(&["protect-main", "repo", &base, "0", "branch", SUITE]);
+        f.run(&["fork-ref", "repo", MAIN, &base, TOPIC]);
+        f.git(&["checkout", "-b", "work"]);
+        change(&f);
+        let p = ready(&f);
+        stand(&f, &p);
+        assert_eq!(outcome(&f), minor(0));
+    }
+}

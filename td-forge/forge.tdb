@@ -1,4 +1,4 @@
-store forge version 9;
+store forge version 10;
 
 role forge;
 abort moved = 1;
@@ -404,6 +404,75 @@ table main_sets {
     check (generation > 0 and actor != '' and reason != '' and old_tip != new_tip),
 }
 
+-- The owner's standing approvals: land the branch once its checks pass and
+-- only minor changes followed the approved candidate. `change` names the
+-- retained record of what was approved.
+table consents {
+    id bytes(32),
+    ticket bytes(32),
+    topic text(211),
+    epoch bytes(16),
+    actor text(64),
+    at_ms u64,
+    change bytes(32),
+    size u64,
+    active bool default true,
+    ended text(8) default '-',
+    ended_by text(64) default '-',
+    ended_ms u64 default 0,
+    primary key (id),
+    unique index standing (topic) where active = true,
+    index by_age (at_ms) where active = true,
+    index by_ticket (ticket, at_ms),
+    index by_change (change),
+    foreign key (change) references external_objects,
+    check (actor != '' and size > 0),
+    check ((active = true and ended = '-')
+        or (active = false
+            and ended in ('canceled', 'replaced', 'decision', 'landed', 'removed', 'main-set'))),
+    check ((ended = 'canceled' and ended_by != '-') or (ended != 'canceled' and ended_by = '-' and ended_ms = 0)),
+}
+
+-- What one candidate changes beyond a standing approval. Both are
+-- immutable, so each pair is weighed once. Only `unreadable` replaces a
+-- verdict.
+table weighings {
+    consent bytes(32),
+    ticket bytes(32),
+    verdict text(10),
+    lines u64,
+    path bytes(..4096),
+    -- Which weighing decided: of the files left, of the commits, or of the
+    -- commits while the files are as approved.
+    basis text(8),
+    primary key (consent, ticket),
+    foreign key (consent) references consents,
+    check (verdict in ('minor', 'lines', 'files', 'untouched', 'protected', 'text',
+        'long', 'removed', 'contents', 'mode', 'author', 'empty', 'moved', 'policy',
+        'unreadable')),
+    check (basis in ('result', 'commits', 'rewrite')),
+}
+
+table automatic_landings {
+    ticket bytes(32),
+    consent bytes(32),
+    at_ms u64,
+    primary key (ticket),
+    index by_consent (consent),
+    foreign key (ticket) references landings,
+    foreign key (consent) references consents,
+}
+
+table landing_pause {
+    singleton u8,
+    version u64,
+    paused bool,
+    actor text(64),
+    at_ms u64,
+    primary key (singleton),
+    check (singleton = 1 and version > 0 and actor != ''),
+}
+
 table decisions {
     revision u64,
     sequence u64,
@@ -731,6 +800,11 @@ command advance(previous u64) for forge {
     update repository set generation = generation + 1 where singleton = 1;
 }
 
+-- Bind a decision to the generation its page was read at, moving nothing.
+command guard_generation(previous u64) for forge {
+    require one repository where singleton = 1 and generation = $previous else moved;
+}
+
 command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
                 pack bytes(32), size u64, received bool, segment bytes(32), segment_size u64) for forge {
     require none protection where singleton = 1 and $name = 'refs/heads/main' else stale;
@@ -756,6 +830,12 @@ command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
             integrated = case when $received then integrated else '-' end,
             submission = case when $received then $g else 0 end,
             decision = 0, prepared = 0, disposition = 'pending';
+    -- A push is weighed against a standing approval; any other move ends it.
+    let stood = select id from consents using standing
+        where topic = $name and active = true and $received = false limit 1;
+    for s in stood {
+        update consents set active = false, ended = 'removed' where id = s.id;
+    }
     insert events (generation, position, name, old_tip, new_tip, pack, submitted)
         values ($g, $pos, $name, $old, $tip, $pack, $received);
 }
@@ -810,6 +890,11 @@ command remove(g u64, pos u8, name text(211), old text(64)) for forge {
             where revision = a.revision and context = a.context and attempt = a.attempt;
     }
     delete from branches where name = $name;
+    let stood = select id from consents using standing
+        where topic = $name and active = true limit 1;
+    for s in stood {
+        update consents set active = false, ended = 'removed' where id = s.id;
+    }
     insert events (generation, position, name, old_tip, new_tip)
         values ($g, $pos, $name, $old, '-');
 }
@@ -857,10 +942,12 @@ command finish_check(name text(211), revision u64, tip text(64), context bytes(3
 
 command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite bytes(32),
                     stage text(6), context bytes(32), full_attempt u64, full_evidence bytes(32),
-                    previous u64, prior_job bytes(32), expected text(10)) for forge {
+                    previous u64, prior_job bytes(32), expected text(10), standing bytes(32)) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
         and suite = $suite and
-        (($stage = 'full' and context = $context and $full_attempt = 0
+        (($stage = 'full' and $full_attempt = 0
+            and (context = $context
+                or $standing != x'0000000000000000000000000000000000000000000000000000000000000000')
             and $full_evidence = x'0000000000000000000000000000000000000000000000000000000000000000') or
          ($stage = 'record' and scope = 'split' and ticket = $context)) else stale;
     let c = select revision, topic, tip, against, policy, sequence, decision, context
@@ -871,6 +958,16 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
     require one protection where singleton = 1 and version = c.policy else stale;
     require none approvals where ticket = $ticket else stale;
     require none overrides where ticket = $ticket else stale;
+    -- A full check of the exact candidate, which only a landing under this
+    -- standing approval needs, has a key of its own.
+    require one repository where singleton = 1 and
+        ($standing = x'0000000000000000000000000000000000000000000000000000000000000000' or
+         ($stage = 'full'
+            and exists(select id from consents where id = $standing and active = true and topic = c.topic)
+            and exists(select verdict from weighings where consent = $standing and ticket = $ticket
+                and verdict = 'minor'))) else stale;
+    require none landing_pause where singleton = 1 and paused = true and
+        $standing != x'0000000000000000000000000000000000000000000000000000000000000000' else stale;
     require one candidates using by_ticket where ticket = $ticket and
         ($stage = 'full' or exists(select attempt from attempts
             where revision = c.revision and context = c.context and attempt = $full_attempt
@@ -928,6 +1025,31 @@ command lose_job(job bytes(32), lost_ms u64) for forge {
         where revision = j.revision and context = j.context and attempt = j.attempt;
     insert lost_attempts (revision, context, attempt, lost_ms)
         values (j.revision, j.context, j.attempt, $lost_ms);
+}
+
+-- Every running check of an exact candidate, whose key is not the
+-- candidate's reusable one, and whether a landing may still wait for it:
+-- its main is current and its branch has a standing approval.
+query exact_running() for forge {
+    select j.job, exists(select name from branches as m
+            where m.name = 'refs/heads/main' and m.tip = c.against)
+        and exists(select id from consents as s using standing
+            where s.topic = c.topic and s.active = true)
+    from attempts as a using running
+        join check_jobs as j on j.revision = a.revision and j.context = a.context and j.attempt = a.attempt
+        join candidates as c using by_ticket on c.ticket = j.ticket
+    where a.state = 'running' and j.stage = 'full' and j.context != c.context
+    limit 256
+}
+
+-- Ends such a check without a verdict. It is no lost attempt.
+command end_exact(job bytes(32)) for forge {
+    require one check_jobs using by_job where job = $job else stale;
+    let j = select revision, context, attempt from check_jobs using by_job where job = $job;
+    require one attempts where revision = j.revision and context = j.context
+        and attempt = j.attempt and state = 'running' else stale;
+    update attempts set state = 'canceled'
+        where revision = j.revision and context = j.context and attempt = j.attempt;
 }
 
 -- Up to two lost attempts of one check key.
@@ -1044,6 +1166,11 @@ command mark_review(name text(211), revision u64, tip text(64),
     insert decisions (revision, sequence, disposition)
         values ($revision, $previous + 1, $disposition);
     update branches set decision = $previous + 1, disposition = $disposition where name = $name;
+    let stood = select id from consents using standing
+        where topic = $name and active = true and $disposition != 'pending' limit 1;
+    for s in stood {
+        update consents set active = false, ended = 'decision' where id = s.id;
+    }
 }
 
 query preparation(name text(211), revision u64, tip text(64)) for forge {
@@ -1212,6 +1339,11 @@ command disposition(ticket bytes(32), epoch bytes(16), action text(8), approved 
     insert decisions (revision, sequence, disposition)
         values (c.revision, c.decision + 1, $action);
     update branches set decision = c.decision + 1, disposition = $action where name = c.topic;
+    let stood = select id from consents using standing
+        where topic = c.topic and active = true limit 1;
+    for s in stood {
+        update consents set active = false, ended = 'decision' where id = s.id;
+    }
 }
 
 command record_web(ticket bytes(32), stage u8, action text(8), actor text(64)) for forge {
@@ -1362,6 +1494,11 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
         values ($g, 0, 'refs/heads/main', c.against, c.result,
             case when $series > 0 then $root else $digest end, $series);
     insert landings (ticket, generation) values ($ticket, $g);
+    let stood = select id from consents using standing
+        where topic = c.topic and active = true limit 1;
+    for s in stood {
+        update consents set active = false, ended = 'landed' where id = s.id;
+    }
     -- Landing all of the submission retires the branch with its checks.
     let open = select o.revision, o.context, o.attempt from branches as b
         join attempts as o using running limit 256
@@ -1380,6 +1517,130 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
         insert events (generation, position, name, old_tip, new_tip)
             values ($g, 1, c.topic, done.tip, '-');
     }
+}
+
+command stand(id bytes(32), ticket bytes(32), epoch bytes(16), result text(64), actor text(64),
+              at_ms u64, change bytes(32), size u64) for forge {
+    require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
+        and result = $result else stale;
+    let c = select topic, tip, revision, sequence, against, decision, policy
+        from candidates using by_ticket where ticket = $ticket;
+    require one branches where name = c.topic and submission = c.revision and tip = c.tip
+        and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
+    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
+    require one protection where singleton = 1 and version = c.policy else stale;
+    require none approvals where ticket = $ticket else stale;
+    require none overrides where ticket = $ticket else stale;
+    insert external_objects (digest, size) values ($change, $size) on conflict ignore;
+    require one external_objects where digest = $change and size = $size else wrong_size;
+    let stood = select id from consents using standing
+        where topic = c.topic and active = true limit 1;
+    for s in stood {
+        update consents set active = false, ended = 'replaced' where id = s.id;
+    }
+    insert consents (id, ticket, topic, epoch, actor, at_ms, change, size)
+        values ($id, $ticket, c.topic, $epoch, $actor, $at_ms, $change, $size);
+}
+
+command cancel_consent(id bytes(32), actor text(64), at_ms u64) for forge {
+    require one consents where id = $id and active = true else stale;
+    update consents set active = false, ended = 'canceled', ended_by = $actor, ended_ms = $at_ms
+        where id = $id;
+}
+
+query standing() for forge {
+    select id, ticket, topic, epoch, actor, at_ms, change, size from consents using by_age
+    where active = true order by key limit 1025
+}
+
+query prepared_ticket(topic text(211)) for forge {
+    select c.ticket from branches as b
+        join candidates as c on c.revision = b.submission and c.sequence = b.prepared
+    where b.name = $topic
+}
+
+query source_base(ticket bytes(32)) for forge {
+    select source_base from candidates using by_ticket where ticket = $ticket
+}
+
+command weigh(consent bytes(32), ticket bytes(32), verdict text(10), lines u64,
+              path bytes(..4096), basis text(8)) for forge {
+    require one consents where id = $consent and active = true else stale;
+    insert weighings (consent, ticket, verdict, lines, path, basis)
+        values ($consent, $ticket, $verdict, $lines, $path, $basis) on conflict ignore;
+    -- A candidate that turns out unreadable when landing asks after all.
+    update weighings set verdict = 'unreadable', lines = 0, path = $path, basis = $basis
+        where consent = $consent and ticket = $ticket and $verdict = 'unreadable';
+}
+
+-- What a candidate's reusable check key binds. The last column says that a
+-- pass under it ran on this very candidate: the key binds main, or no
+-- earlier main was prepared since the push.
+query exactness(ticket bytes(32)) for forge {
+    select revision, context, against, tree, scope = 'candidate' or sequence = 1
+    from candidates using by_ticket where ticket = $ticket
+}
+
+-- The ticket a scheduled attempt ran for, and whether that is the same
+-- tree on the same main as another ticket's.
+query ran_on(revision u64, context bytes(32), attempt u64, ticket bytes(32)) for forge {
+    select j.ticket, exists(select c.sequence from candidates as c using by_ticket
+        where c.ticket = $ticket and c.against = o.against and c.tree = o.tree)
+    from check_jobs as j join candidates as o using by_ticket on o.ticket = j.ticket
+    where j.revision = $revision and j.context = $context and j.attempt = $attempt
+}
+
+query weighing(consent bytes(32), ticket bytes(32)) for forge {
+    select verdict, lines, path, basis from weighings where consent = $consent and ticket = $ticket
+}
+
+query landing_pause() for forge {
+    select version, paused, actor, at_ms from landing_pause where singleton = 1
+}
+
+command set_landing_pause(previous u64, paused bool, actor text(64), at_ms u64) for forge {
+    require none landing_pause where singleton = 1
+        and (version != $previous or paused = $paused) else stale;
+    require one repository where singleton = 1 and ($previous > 0 or $paused = true) and
+        ($previous = 0 or exists(select version from landing_pause where singleton = 1)) else stale;
+    insert landing_pause (singleton, version, paused, actor, at_ms)
+        values (1, $previous + 1, $paused, $actor, $at_ms)
+        on conflict update set version = $previous + 1, paused = $paused, actor = $actor,
+            at_ms = $at_ms;
+}
+
+-- Let a standing approval authorize one landing. It runs in the landing's
+-- own transaction, before the approval and the landing it permits, which
+-- check the candidate and its passing checks. An override never combines
+-- with it. A full check must have passed on this tree and this main: the
+-- approved one if its key says so, else attempt `tested` of `context`,
+-- which ran for ticket `origin`.
+command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_ms u64,
+                      context bytes(32), tested u64, origin bytes(32)) for forge {
+    require none landing_pause where singleton = 1 and paused = true else stale;
+    require one candidates using by_ticket where ticket = $ticket and epoch = $epoch else stale;
+    let c = select topic, revision, against, tree from candidates using by_ticket where ticket = $ticket;
+    require one candidates using by_ticket where ticket = $ticket
+        and ($tested > 0 or scope = 'candidate' or sequence = 1) else stale;
+    require one candidates using by_ticket where ticket = $origin and revision = c.revision
+        and against = c.against and tree = c.tree else stale;
+    require one repository where singleton = 1 and ($tested = 0 or
+        (exists(select job from check_jobs where revision = c.revision and context = $context
+            and attempt = $tested and ticket = $origin and stage = 'full')
+         and exists(select attempt from attempts where revision = c.revision and context = $context
+            and attempt = $tested and latest = true and state = 'pass'))) else stale;
+    require one consents where id = $consent and active = true and epoch = $epoch
+        and topic = c.topic else stale;
+    require one weighings where consent = $consent and ticket = $ticket
+        and verdict = 'minor' else stale;
+    require none overrides where ticket = $ticket else stale;
+    insert automatic_landings (ticket, consent, at_ms) values ($ticket, $consent, $at_ms);
+}
+
+query automatic_landing(ticket bytes(32)) for forge {
+    select c.actor, c.at_ms, c.ticket, a.at_ms from automatic_landings as a
+        join consents as c on c.id = a.consent
+    where a.ticket = $ticket
 }
 
 query landed_after(after u64) for forge {
@@ -1426,6 +1687,11 @@ command set_main(g u64, branch text(211), old text(64), tip text(64), series u64
             where revision = a.revision and context = a.context and attempt = a.attempt;
     }
     delete from branches where name = $branch;
+    let stood = select id from consents using standing
+        where topic = $branch and active = true limit 1;
+    for s in stood {
+        update consents set active = false, ended = 'main-set' where id = s.id;
+    }
     insert events (generation, position, name, old_tip, new_tip)
         values ($g, 1, $branch, $tip, '-');
     insert main_sets (generation, id, branch, old_tip, new_tip, forward, actor, reason, at_ms)

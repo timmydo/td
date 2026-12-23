@@ -58,8 +58,8 @@ pub(super) fn connect<T>(f: impl FnOnce(&mut Db<'_>) -> Result<T, Failure>) -> R
     if run.is_empty() || !path.is_absolute() || path.as_os_str().len() > 107 {
         return Err(Failure::Config);
     }
-    td_fs::check_server_socket(path)?;
-    let stream = UnixStream::connect(path)?;
+    td_fs::check_server_socket(path).map_err(Failure::Unreached)?;
+    let stream = UnixStream::connect(path).map_err(Failure::Unreached)?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let budget = Budget::new(16 << 20).map_err(|_| refs::Error::Allocation)?;
@@ -120,7 +120,9 @@ impl Db<'_> {
             expires_ms: self.client.now()?.checked_add(60000).ok_or_else(invalid)?,
             deadline_ms: 5000,
         };
-        let guarded = calls.first().map(|c| c.statement) == Some(self.statement("advance")?);
+        let first = calls.first().map(|c| c.statement);
+        let guarded = first == Some(self.statement("advance")?)
+            || first == Some(self.statement("guard_generation")?);
         crate::meter::transaction();
         match timed("transaction", || self.client.txn(&head, calls)) {
             Outcome::Committed { .. } => Ok(true),

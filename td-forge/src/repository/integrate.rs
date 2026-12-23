@@ -15,6 +15,7 @@ pub(crate) use review::advisory::worker as work_advisor;
 mod repack;
 mod schedule;
 mod set_main;
+mod standing;
 
 #[derive(Clone, Copy)]
 enum Scope {
@@ -197,6 +198,9 @@ pub(crate) fn run(
     if matches!(command, "comment" | "request-changes" | "feedback") {
         return review::feedback::run(admission, command, path, args, out);
     }
+    if standing::COMMANDS.contains(&command) {
+        return standing::run(admission, command, path, args, out);
+    }
     if command == "override-checks" {
         return overrides::run(path, args);
     }
@@ -226,14 +230,21 @@ pub(crate) fn run(
         let identity = arg(&who)?;
         let suite = checks::digest(arg(&suite)?)?;
         let mut sweep = None;
+        let mut retries = standing::Retries::default();
         return schedule::repeat(command, arg(&seconds)?, || {
-            schedule::prepare(
-                admission,
-                path,
-                identity,
-                schedule::Mode::Automatic(&suite),
-                &mut out,
-            )?;
+            loop {
+                schedule::prepare(
+                    admission,
+                    path,
+                    identity,
+                    schedule::Mode::Automatic(&suite),
+                    &mut out,
+                )?;
+                // A landing moves main under every other candidate.
+                if !standing::pass(admission, path, &mut retries, &mut out)? {
+                    break;
+                }
+            }
             if sweep.is_none_or(|time: std::time::Instant| time.elapsed().as_secs() >= 60) {
                 ready::expire_logs(path);
                 pool::sweep(path);

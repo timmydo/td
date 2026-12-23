@@ -15,6 +15,13 @@ pub(super) enum Intent<'a> {
         actor: &'a str,
         reason: &'a str,
     },
+    /// Approve and land under the owner's standing approval.
+    Standing {
+        consent: &'a [u8; 32],
+        proof: &'a standing::Proof,
+        full: Pass,
+        record: Pass,
+    },
 }
 
 struct Advance<'a> {
@@ -103,6 +110,38 @@ impl Advance<'_> {
                     };
                     review::commit_both(db, self.ticket, actor, first, None, approve, change)?
                 }
+                // Nobody acts in the browser: automatic_landings says whose
+                // approval this used.
+                Intent::Standing {
+                    consent,
+                    proof,
+                    record,
+                    ..
+                } => {
+                    let [key, tested, origin] = proof.args();
+                    let approve =
+                        approval_args([ticket, epoch, result, attempt, evidence], &record);
+                    db.txn(&[
+                        first,
+                        CallIn {
+                            statement: db.statement("land_standing")?,
+                            args: &[
+                                Arg::Value(Bytes(consent)),
+                                ticket,
+                                epoch,
+                                Arg::Value(Uint(at_ms)),
+                                key,
+                                tested,
+                                origin,
+                            ],
+                        },
+                        CallIn {
+                            statement: db.statement("approve")?,
+                            args: &approve,
+                        },
+                        change,
+                    ])?
+                }
                 Intent::OverrideAndLand { actor, reason } => {
                     let waiver = CallIn {
                         statement: db.statement("override_checks")?,
@@ -153,7 +192,8 @@ pub(super) fn run(
             let checks = Checks::read(db, revision, &context, token, split)?;
             match intent {
                 Intent::Approved(_) => checks.accepted(),
-                Intent::ApproveAndLand { full, record, .. } => (checks.approval.is_none()
+                Intent::ApproveAndLand { full, record, .. }
+                | Intent::Standing { full, record, .. } => (checks.approval.is_none()
                     && checks.admits(full, checks.record.as_ref().and(Some(record))))
                 .then_some(full),
                 Intent::OverrideAndLand { .. } => {

@@ -63,10 +63,10 @@ impl<A: Reservations> Page<'_, A> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Side<'a> {
-    mode: &'a str,
-    id: &'a str,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::repository::integrate) struct Side<'a> {
+    pub(in crate::repository::integrate) mode: &'a str,
+    pub(in crate::repository::integrate) id: &'a str,
 }
 impl Side<'_> {
     /// The blob this side names. An absent side or a submodule has none.
@@ -97,15 +97,18 @@ impl Side<'_> {
 }
 
 #[derive(Clone, Copy)]
-struct Change<'a> {
-    old: Side<'a>,
-    new: Side<'a>,
-    path: &'a [u8],
+pub(in crate::repository::integrate) struct Change<'a> {
+    pub(in crate::repository::integrate) old: Side<'a>,
+    pub(in crate::repository::integrate) new: Side<'a>,
+    pub(in crate::repository::integrate) path: &'a [u8],
     status: &'static str,
 }
 
 impl<'a> Change<'a> {
-    fn parse(header: &'a [u8], path: &'a [u8]) -> Result<Self, Failure> {
+    pub(in crate::repository::integrate) fn parse(
+        header: &'a [u8],
+        path: &'a [u8],
+    ) -> Result<Self, Failure> {
         let header = std::str::from_utf8(header)
             .map_err(|_| invalid())?
             .strip_prefix(':')
@@ -279,7 +282,9 @@ fn fetch(
     }
 }
 
-fn field<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Failure> {
+pub(in crate::repository::integrate) fn field<'a>(
+    input: &mut &'a [u8],
+) -> Result<&'a [u8], Failure> {
     let n = input.iter().position(|c| *c == 0).ok_or_else(invalid)?;
     let item = input.get(..n).ok_or_else(invalid)?;
     *input = input.get(n + 1..).ok_or_else(invalid)?;

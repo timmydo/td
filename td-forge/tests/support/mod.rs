@@ -209,6 +209,16 @@ impl Database {
         schema: &[u8],
         calls: &[(&str, &[td_db_types::Value<'_>])],
     ) -> (Ready, bool) {
+        let (ready, reason) = self.abort_as(schema, calls);
+        (ready, reason.is_none())
+    }
+
+    /// The same, returning why the transaction aborted if it did.
+    pub fn abort_as(
+        &self,
+        schema: &[u8],
+        calls: &[(&str, &[td_db_types::Value<'_>])],
+    ) -> (Ready, Option<String>) {
         use td_db_client::client::{Client, Outcome, Transport, TransportError};
         use td_db_client::wire::{Arg, CallIn, TxnHead};
         struct Socket(UnixStream);
@@ -249,7 +259,11 @@ impl Database {
             matches!(outcome, Outcome::Committed { .. } | Outcome::Aborted { .. }),
             "transaction not run"
         );
-        (ready, matches!(outcome, Outcome::Committed { .. }))
+        let reason = match outcome {
+            Outcome::Aborted { reason, .. } => Some(format!("{reason:?}")),
+            _ => None,
+        };
+        (ready, reason)
     }
 
     fn serve(store: &Path, run: &Path, create: Option<&str>) -> Server {

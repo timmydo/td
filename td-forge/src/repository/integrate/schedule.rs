@@ -42,7 +42,7 @@ pub(super) fn repeat(
             Err(e) => e,
         };
         let cause: &dyn std::fmt::Display = match &error {
-            Failure::Io(e)
+            Failure::Io(e) | Failure::Unreached(e)
                 if matches!(
                     e.kind(),
                     ConnectionRefused

@@ -2,7 +2,7 @@
 
 td-forge is a self-hosted Git forge for Linux. A developer can publish a
 repository, accept private contributions, review them from a phone or a
-workstation and authorize individual landings. A coding agent is one
+workstation and authorize what lands. A coding agent is one
 kind of contributor. An ordinary Git client is sufficient to contribute.
 
 This is the target contract for td-forge and its native Git library,
@@ -1261,7 +1261,8 @@ Only a successful claim with complete output authorizes dispatch.
 JOB STAGE TICKET BRANCH REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE SCOPE SUITE KEY ATTEMPT FULL_ATTEMPT FULL_EVIDENCE
 ```
 
-STAGE is `full` for CONTEXT or `record` for a split result under
+STAGE is `full` for CONTEXT, or for the key of its own an automatic
+landing needs ("Standing approval"), or `record` for a split result under
 TICKET. Schedule a record only after a full pass. Give that worker
 the exact full attempt and digest to verify. Use `0 -` for a full
 job. A job ID is a correlation value, never authentication. Keep
@@ -1887,7 +1888,8 @@ Connected workers still schedule by priority as slots arrive.
 `publish-live REPO NAME SECONDS -- PROGRAM [ARG ...]` authorizes
 all subsequent protected landings for one bound peer. Each pass
 has the same transaction and recovery rules as publish-queue.
-Never approve or land automatically. Stop the services before
+Only `prepare-live` lands automatically, and only under the owner's
+[standing approval](#standing-approval). Stop the services before
 restoring or replacing the store.
 
 Run immediately and sleep 1 to 3600 seconds between passes.
@@ -2065,6 +2067,8 @@ Defer or request changes to withdraw approval. Returning to pending
 requires another preparation and fresh approval. Inspect status after
 a lost reply. Approval alone changes no refs and has no network or
 worker interface. Restrict the operator role to the human integrator.
+An automatic landing records its approval in the landing's transaction,
+under these same guards ("Standing approval").
 
 For split policy append `RECORD_ATTEMPT RECORD_EVIDENCE` to
 `approve`. Omission or mismatch rejects approval. `candidate-status`
@@ -2125,6 +2129,225 @@ and takes new work. `complete-check` refuses an ended attempt. A local
 `run-check` or `check-queue` program runs on to its end, and its
 report is refused. The same watch enforces the deadline of "Lost
 jobs": past it the endpoint cancels its job as lost and exits.
+
+### Landing policy
+
+What may still change after the owner's approval without asking them
+again is a reviewed rule of the repository, not of the forge. It is the
+file `auto-land.policy` in the root of protected main. A candidate's own
+copy is never read, and a change to the file always needs the owner,
+whatever the file says.
+
+The file is UTF-8, at most 64 KiB, and ends with a line feed. A line
+starting with `#` and an empty line say nothing. The first other line is
+`auto-land 1`. Each one after it is a directive, one space and its
+value:
+
+- `lines N`: the most changed lines, exactly once, 0 through 10000;
+- `open N`: the root's file or directory named N may change. An entry of
+  the root without this line always needs the owner, so a new one is
+  closed until a reviewed change opens it;
+- `path P`: the file P, or everything below the directory P;
+- `name N`: any path with a component named N;
+- `part T`: any path with a component containing T;
+- `text T`: any added or removed line containing T;
+- `word SUFFIX W`: any changed file whose path ends in SUFFIX and that
+  holds W as a whole word before or after the change. Letters, digits
+  and `_` form words.
+
+All but `lines` and `open` name changes that always need the owner, also
+below an open entry. Matching is
+literal and case sensitive. A missing file, a symlink or executable in
+its place, or a line outside this grammar leaves the repository without
+a policy; no part of a malformed file applies.
+
+In td's own file every entry of the root is either open or reserved. All
+code compiled into the builder, the recipes, `net`, `engine`, this forge
+or any reserved crate is reserved, through path dependencies, `#[path]`
+and `include!`; development dependencies are not followed. So a library
+of an application is open only while no login, secret, encryption,
+update, installation or trusted prompt program is made of it. The
+builder's tests hold both, since they run for a change to any of that
+code. Within the open crates that handle credentials the file names
+their files, and its `word` rules cover every Rust file that holds one of
+their credential types.
+
+The builder reads the rules about paths and the names of tests with code
+of its own. `tests/auto-land.cases` holds that reading and the forge's to
+the same cases.
+
+`landing-policy REPO` prints `valid LINES RULES`, `malformed LINE`, with
+line 0 when the file as a whole is wrong, or `missing`.
+
+td's own file also protects the safe code around `unsafe`: its `word`
+rule covers every Rust file holding that word, because the soundness of
+an unsafe block rests on the lines beside it.
+
+### Standing approval
+
+A standing approval says: land this branch once its checks pass, and ask
+again only if what follows is more than minor. The owner approves the
+change once; the forge then lands it, minor fixes included, by itself.
+
+`land-when-ready REPO TICKET RESULT` records one for a current,
+undecided candidate of a protected repository, whether or not its checks
+have run. It names the approved ticket, and so the candidate's exact
+base, tip, selection and result, with the actor, the time and the store
+epoch. It is no landing approval ("Approval"): it changes no ref and no
+check state, and a candidate that already has an approval or a check
+override takes none. A branch has at most one active; approving a newer
+candidate replaces it.
+
+A push does not end a standing approval. These do: `cancel-landing REPO
+APPROVAL`, any decision but pending, any landing of the branch, its
+removal or its replacement by an operator, and `set-main` from it. A
+store restore ends it too, since its epoch is gone. Nothing revives it.
+
+The forge keeps what was approved in a retained file: the candidate's
+raw changes against its main, combined and by commit, its commits with
+their authors and messages, and the text of every file they leave, up to
+8 MiB. A rewritten branch no longer holds those contents, and reading
+them must not depend on it.
+
+Each prepared candidate of the branch is weighed once against the
+approval, whether or not automatic landing is paused. The verdict and
+the lines counted are stored; both sides are immutable. The policy is
+main's, read at the candidate's base ("Landing policy"). Without a valid
+one the verdict is `policy`.
+
+Replaying the approved commits themselves onto a newer main is minor
+with nothing to count: the same tip, selection and source base. Any
+other candidate is weighed twice. By result: compare by content, path by
+path over both changes, what the candidate leaves with what a clean
+replay of the approved change onto the candidate's main would have left.
+By commit: main keeps and the mirrors publish every commit, so what one
+adds and another removes counts too. A commit whose raw changes are
+exactly those of an approved one is that one replayed, once for each. If
+its message is another, the lines that differ between the two messages
+count. Every other commit is new and is weighed whole: its message, and
+its files against the commit below it. An amended, split or squashed
+commit is therefore a new one. A replay merges whole
+files as "Local landing preview" does, so a file that both the approval
+and main have changed since asks the owner (`moved`), as does a main
+that no longer contains the approved base. Files equal on both sides are
+not a difference. Each other file, and each file such a commit changes,
+must
+
+- not be reserved by the policy (`protected`);
+- be a file the approved change touched, or a document or test of one
+  (`untouched`). Its crate is its directory in the repository's root; a
+  file in the root covers only itself. Its documents end in `.md` and are
+  in its own directory, in the crate's or below the crate's `docs`. Its
+  tests are `tests.rs`, `*_test.rs` and `*_tests.rs` in its own directory
+  or its module's, and, for a file of module M, `M.rs`, `M_test.rs` and
+  `M_tests.rs` below the crate's `tests`;
+- keep every line of such a test that the approved change did not touch
+  (`removed`). An added line can still weaken a check: the record check
+  requires that commit's review, which is what looks at it;
+- stay a plain file of the same mode, or appear or disappear as a
+  non-executable one (`mode`);
+- have an exact line comparison: UTF-8 text within the file page's
+  bounds, still held by the approval's record, the branch or main
+  (`contents`);
+- change no line longer than 400 bytes (`long`);
+- hold none of the policy's reserved text in an added or removed line,
+  and no reserved word in a file of that kind (`text`).
+
+A commit of the candidate's own must also
+
+- name as its author the one of the commit it replays, or for a new
+  commit one of the approved commits' authors, by name and address
+  (`author`);
+- change a file, unless it replays an approved commit that changes none
+  (`empty`);
+- have a message that compares exactly (`contents`) and whose new or
+  changed lines hold at most 400 bytes (`long`). The policy's text rules
+  are not applied to messages. A header that a replay would refuse counts
+  as part of the message.
+
+Dates and the committer are free, since a rebase sets them. The verdict
+of a rule about commits names no file.
+
+At most 256 files may differ, and the new commits may change at most 256
+between them (`files`). Every added and removed line counts once for each
+100 bytes it holds or starts. Neither the lines of the result nor those
+of all the candidate's own commits together, with their messages, may
+pass the policy's limit (`lines`); the larger is the count shown. Only
+then is a candidate `minor`. Every other verdict leaves the candidate to
+the owner, who approves the new one or decides otherwise.
+
+The verdict is stored with its basis: `result` if the files decided it,
+`commits` if the commits did, or `rewrite` if they did while every file
+is as a replay of the approval leaves it.
+
+A record or object that is missing, damaged or past a bound makes the
+candidate `unreadable` at once. Any other failure to weigh or land it,
+such as short memory, is retried after 15 and then 30 more seconds; the
+third in a row makes it `unreadable` too, even if it was minor. A
+database that cannot be reached, or that refuses, says nothing of the
+candidate: the pass ends and the loop repeats it.
+
+`prepare-live` runs a landing pass after each preparation pass. For each
+standing approval, oldest first, whose prepared candidate is minor,
+whose required checks pass, both under split policy, and whose full
+check ran on the exact candidate, it lands that candidate as "Local
+landing" describes. One transaction rechecks that automatic landing is
+not paused, the standing approval and its verdict, the exact check, the
+absence of an override, and every guard of an approval and a
+landing, then records the approval, the landing and the standing
+approval that authorized it. A push, retry, decision, cancellation or
+pause that commits first aborts it. A failed, canceled or running check
+waits. An override never combines with a standing approval, and a
+candidate the owner approved is theirs to land. One pass lands at most
+one candidate; since main then moved, the loop prepares again before the
+next.
+
+A branch or split policy reuses a full pass after main moved. That is the
+owner's to rely on when landing by hand; an automatic landing needs one
+on the very tree and main it lands. A pass counts if the policy's scope
+is `candidate`, if this is the push's first preparation, or if the
+scheduled job that passed ran for a candidate with the same tree and
+main. Otherwise, once the required checks pass, `claim-check` and the
+endpoints also hand out a `full` job for the candidate under a key of its
+own: the SHA-256 of `td-forge exact candidate v1` and a zero byte, the
+raw CONTEXT, and the hexadecimal main and tree, each ending with a zero
+byte. The claim requires the standing approval, its minor verdict and
+that automatic landing is not paused, and one is handed out only when no
+branch has another `full` or `record` check due. Its result changes
+neither the candidate's state nor what the owner may land; `job-log`
+lists it under its key, and a failed one waits for `retry-check` or a
+push.
+
+Each landing pass first ends, as `canceled`, every running check of this
+kind whose candidate is not on the current main, whose branch has no
+standing approval any more, or while automatic landing is paused. That
+frees its builder, and it is no lost attempt: the check is handed out
+again when it is wanted again. So each move of main starts it over. Of
+several branches ready at once one lands and the others check again, and
+an automatic landing waits for as long as main keeps moving faster than
+a full check runs. The owner can still land by hand on the reusable pass.
+
+`pause-landing REPO` stops all automatic landing and `resume-landing
+REPO` allows it again, each recorded with actor and time. Weighing and
+standing approvals continue while paused. `land-ready REPO` runs one
+pass by hand, for a repository without `prepare-live`. It prints
+`VERDICT BRANCH LINES` for each candidate it weighs, `landed BRANCH
+TICKET` and `moved BRANCH`.
+
+`standing-approvals REPO` prints `running` or `paused`, the last actor
+and time (`-` and 0 before any), then one line per standing approval:
+
+```text
+APPROVAL BRANCH TICKET ACTOR AT_MS STATE PREPARED VERDICT LINES BASIS KEY JOB
+```
+
+TICKET is the approved candidate and PREPARED the current one with its
+`candidate-status` state. In place of `pass`, `await-main` says that the
+full check has yet to pass on the current main, and `fail-main` that it
+failed there. For those two KEY is that check's, which `job-log` takes,
+and JOB its latest job, which `retry-check` takes with PREPARED; else
+each is `-`. `unprepared -` has no candidate, and `unweighed 0 -` no
+verdict yet.
 
 ### Local landing
 
@@ -2559,7 +2782,8 @@ Emit `STATE BRANCH REV:TIP` for each attempted preparation. Inspect
 `prepared`, `moved`, `conflict`, `empty`, `nonlinear`, `headers` or
 `limit`. Moved inputs wait for another pass. Inspect conflicts,
 unsupported history and replay limits individually with the CLI.
-No failure grants approval or changes refs. A store or output error
+No failure grants approval or changes refs, and `prepare-queue` never
+lands. A store or output error
 can leave earlier preparations committed. It is safe to repeat a pass.
 
 Keep the latest deterministic preparation blocker per revision in
@@ -2867,7 +3091,10 @@ sends Git data to a peer.
 `review-audit REPO TICKET` lists committed browser actions
 as `REV ACTION ACTOR` in decision order, even after the ticket expires.
 A [check override](#check-override) precedes them as
-`REV override ACTOR AT_MS REASON`, whichever surface made it. Given
+`REV override ACTOR AT_MS REASON`, whichever surface made it. An
+automatic landing follows them as `REV standing ACTOR AT_MS TICKET
+LANDED_MS`: whose standing approval of which candidate, and when it
+landed. Given
 a [set-main](#set-main) ID it prints that entry instead.
 
 A review whose checks are unchecked, running, failed, canceled or
@@ -3707,7 +3934,9 @@ worker prepares a replay onto the current base. The integrator may
 request changes, defer, reject or approve a single prepared landing.
 Bind approval to the repository, submitted tip, selected commits, base
 and resulting tree. Compare the inputs again when advancing the protected
-ref. If they moved, refresh the preview and require a fresh decision.
+ref. If they moved, refresh the preview and require a fresh decision,
+unless a [standing approval](#standing-approval) covers the refreshed
+candidate.
 Never silently resolve a conflict. Reuse eligible check evidence
 independently of approval. Preserve commit boundaries and messages.
 
@@ -3781,8 +4010,9 @@ has no dependency on the builder.
   remains separate and runs after landing.
 - An optional [td-agent review](#optional-advisory-review) can flag
   questionable changes in the selected submission. Check conflicts
-  with other submissions separately. The human approves each
-  landing. GitHub main remains a source for trusted td updates. Its
+  with other submissions separately. The human approves each change
+  that lands; `auto-land.policy` says which fixes may follow a
+  [standing approval](#standing-approval) unseen. GitHub main remains a source for trusted td updates. Its
   publication status must be visible independently of backup mirrors.
 
 ## Task workers

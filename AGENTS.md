@@ -225,7 +225,7 @@ boundaries are:
   substitute, except after a clean or trivially resolved rebase of a branch
   whose `ready` passed (`DEVELOPMENT.md`, "Rebasing after ready");
 - a change request authorizes pushing the ready branch to `origin`, td's
-  forge; that branch is the pull request the owner lands in the browser.
+  forge; that branch is the pull request, which lands on the owner's approval.
 
 # Code review
 

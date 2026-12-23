@@ -25,12 +25,13 @@ its topic.
 
 # Branches and rolling workstreams: land on green
 
-Multiple agents work this repository concurrently, so work in your own git
-worktree. `origin` is td's forge (td-forge): every pushed branch is a pull
-request, the forge runs the protected-main checks on its builders, and
-the owner lands it in the browser. Main is protected; every other branch
-is open to every agent. GitHub and the backup mirror receive main from
-the forge and nobody else pushes to them.
+Multiple agents work this repository concurrently, so work in your own
+git worktree. `origin` is td's forge (td-forge): every pushed branch is
+a pull request, the forge runs the protected-main checks on its
+builders, and it lands on the owner's approval ("Landing"). Main is
+protected; every other branch is open to every agent. GitHub and the
+backup mirror receive main from the forge and nobody else pushes to
+them.
 
 ## The forge remote
 
@@ -298,7 +299,8 @@ git push --force-with-lease origin HEAD:refs/heads/<branch>
 The lease refuses if the branch moved since your last fetch, so a
 replacement never discards commits you have not seen; fetch, look and
 decide. A replacement restarts the pull request's preparation, checks
-and approval. `--force` also replaces, without that protection.
+and approval, except that a standing approval is weighed again
+("Landing"). `--force` also replaces, without that protection.
 
 Any agent may take over another's pull request: fetch it, work on its
 branch and push to the same name, as a fast-forward or, when rewriting
@@ -314,14 +316,28 @@ Deleting a branch closes its pull request:
 
 ## Landing
 
-The owner reviews each pull request on the forge's review site and,
-once its checks pass, lands it in the browser. Landing rebases the
-branch's commits onto the current main, keeping each commit's author,
-message and review record; a branch that already contains main's tip
-lands with its commit IDs unchanged. The owner lands a whole branch; to
-land only its first commits, push a branch at the last of them, which
-is its own pull request. The forge then publishes main to GitHub, which
-`td-admin update-from-source` reads, and to the backup mirror.
+The owner reviews each pull request on the forge's review site and, once
+its checks pass, lands it in the browser. Or they give a standing
+approval once the big picture is right, and the forge lands it when the
+full checks pass on the current main (`td-forge/DESIGN.md`, "Standing
+approval"). A later push keeps that approval only if it is minor: at
+most the lines `auto-land.policy` allows in total since the approval,
+only in files the pull request already touched or their own tests and
+documents, and in none the policy reserves. Every commit that was not
+approved counts in full, message included, even one a later commit
+undoes, and an amended commit is a new one. Rewording an approved commit
+counts the changed lines of its message; another author or an empty
+commit asks. Any other push returns the pull request to the
+owner, so fix an approved change in a small commit of its own and put
+unrelated work on another branch. The check on the current main starts
+over whenever main moves, so while main moves faster than a full check
+runs, the owner lands by hand. Landing rebases the branch's
+commits onto the current main, keeping each commit's author, message and
+review record; a branch that already contains main's tip lands with its
+commit IDs unchanged. The owner lands a whole branch; to land only its
+first commits, push a branch at the last of them, which is its own pull
+request. The forge then publishes main to GitHub, which `td-admin
+update-from-source` reads, and to the backup mirror.
 
 The replay merges whole files, not lines, one commit at a time: a
 commit stops preparation if it changes a file that main has changed

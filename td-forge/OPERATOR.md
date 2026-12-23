@@ -617,7 +617,8 @@ The forge supplies a UTC timestamp. It keeps a live preparation,
 including a selected prefix, until its inputs change. Look for
 conflicts or unsupported histories in the private review queue.
 The scheduler skips unchanged blockers. Use `prepare-queue` again
-to retry them immediately.
+to retry them immediately. The unattended form, `prepare-live`, also
+lands candidates under a [standing approval](#land-when-ready).
 
 Use [connected builders](#offer-capacity-from-your-own-machines) for
 a shared queue. If you prefer to dispatch directly from the forge,
@@ -1397,7 +1398,8 @@ can approve this particular result. To send it back instead, use
 ```
 
 A separate step advances main. If any inputs moved, return to the
-queue. Approval never carries over to a different ticket.
+queue. This approval never carries over to a different ticket; a
+[standing approval](#land-when-ready) does, within limits.
 
 ```sh
 "$forge" land "$repo" "$ticket" "$result"
@@ -1408,6 +1410,50 @@ queue. Approval never carries over to a different ticket.
 After an uncertain reply, inspect status and the log before retrying.
 A landed prefix leaves its remaining work in the queue. The branch ref
 remains available for a later push.
+
+### Land when ready
+
+To approve a change once and let the forge land it, give its current
+candidate a standing approval, before or after its checks pass:
+
+```sh
+ssh operator land-when-ready "$ticket" "$result"
+ssh operator standing-approvals
+```
+
+`prepare-live` lands it when every required check passes on the exact
+result. If main moved after the full check passed, your builders run it
+again on the new candidate, and the list shows `await-main` until then;
+you can still land it by hand on the earlier pass. That check starts over
+each time main moves and comes after every other check that is due, so
+while main moves faster than a full check runs, nothing lands by itself.
+
+A push after your approval is still covered while it is minor: within the
+limits of `auto-land.policy` on main, which count changed commit messages
+too, by an author you approved, and only in the files you approved, their
+own tests and their documents
+([standing approval](DESIGN.md#standing-approval)). Otherwise nothing
+lands, `standing-approvals` names the reason, and you approve the new
+candidate or decide otherwise. A failed check waits for a fix or a
+retry. For `fail-main` the line ends with the check's key and job:
+
+```sh
+ssh operator retry-check "$suite" "$prepared" "$job" fail
+```
+
+Take back one approval by the ID the list prints first, or stop all
+automatic landing and start it again:
+
+```sh
+ssh operator cancel-landing "$approval"
+ssh operator pause-landing
+ssh operator resume-landing
+```
+
+A pause keeps every standing approval and ends the checks that only an
+automatic landing waits for. `landing-policy` shows whether
+main has a valid policy; without one nothing lands automatically.
+`review-audit` says whose standing approval landed a candidate.
 
 ### Land without checks
 
@@ -1764,7 +1810,8 @@ are available over SSH.
 "$forge" landing-log "$repo"
 ```
 
-Only browser actions and check overrides appear in `review-audit`. A
+Only browser actions, check overrides and automatic landings appear in
+`review-audit`. A
 CLI approval or landing can therefore have no browser entry.
 
 ### Return line comments to a workspace
