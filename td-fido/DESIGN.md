@@ -213,6 +213,30 @@ key-derived midstates inside it are not cleared. Zeroing is best effort
 in safe Rust, as td-tpm's `zero` is. td-tpm keeps its own SHA-256 for
 now.
 
+## Website keys
+
+Transaction::website is a separate discoverable ES256 operation for
+an external key with a configured PIN and scoped PIN permissions.
+The browser binds an HTTPS origin and asks for fresh consent for one
+creation or assertion. The host supplies its exact DNS name and client
+data hash. Website operations refuse the reserved .invalid namespace
+including td's RP. Login, disk and notebook operations retain the fixed
+RP. The PIN request names just this RP and the requested operation.
+Read the retry count before one PIN prompt. The existing cancellation,
+deadline and entropy checks apply to each exchange.
+
+Require 1024 bytes of request capacity. The browser's reply buffer
+allows credential IDs up to 384 bytes within the token limit. Creation
+uses the fixed Integrator account label with a 32-byte user handle.
+Only a single credential with presence and verification is supported.
+Reject extensions, backup flags and account lists. A registration
+requires a public ES256 key and returns the authenticator data with
+the AAGUID zeroed. The attestation statement stays private. An
+assertion returns the signed bytes unchanged, credential ID, 32-byte
+user handle and ES256 signature. The website verifies that signature.
+The caller copies these bounded fields to its own storage and may use
+the result only on transaction success.
+
 ## Test support
 
 The virtual authenticator, `fido_virtual.rs`, and the committed CTAP

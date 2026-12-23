@@ -426,6 +426,9 @@ pub(super) struct Unbound {
 pub(super) trait Operation {
     fn challenge(&self) -> &[u8; 32];
     fn permission(&self) -> u64;
+    fn rp_id(&self) -> &str {
+        RP_ID
+    }
 }
 impl Operation for Intent {
     fn challenge(&self) -> &[u8; 32] {
@@ -499,9 +502,9 @@ impl<I: Operation> KeyRequest<I> {
         out.bytes(&encrypted.0)?;
         if self.profile.permissions {
             out.head(0, 9)?;
-            out.head(0, self.intent.permission())?; // One operation, fixed RP.
+            out.head(0, self.intent.permission())?; // One operation and one RP.
             out.head(0, 10)?;
-            out.text(RP_ID)?;
+            out.text(self.intent.rp_id())?;
         }
         let bytes = command(6, out, self.profile.max_message)?;
         Ok(PinRequest {
@@ -983,25 +986,7 @@ impl MakeRequest {
     fn created(&self, response: &[u8], salt: [u8; 32]) -> Result<(Credential, PublicKey), String> {
         // maxMsgSize limits token input, not an attestation-bearing output.
         let value = response_value(response, cbor::MAX_BYTES)?;
-        if let Some(enterprise) = value.get(&Value::Unsigned(4))? {
-            if boolean(enterprise)? {
-                return Err("unrequested portable enterprise attestation".into());
-            }
-        }
-        let format = value.required(&Value::Unsigned(1))?.text()?;
-        if format.is_empty() || format.len() > 64 {
-            return Err("invalid portable attestation format".into());
-        }
-        match value.get(&Value::Unsigned(3))? {
-            Some(statement) => {
-                let statement = statement.map()?;
-                if format == "none" && !statement.is_empty() {
-                    return Err("nonempty none attestation statement".into());
-                }
-            }
-            None if format != "none" => return Err("missing attestation statement".into()),
-            None => {}
-        }
+        let none = attestation(&value)?;
         let data = value.required(&Value::Unsigned(2))?.bytes()?;
         if data.get(..32) != Some(crypto::digest(RP_ID.as_bytes()).as_slice()) {
             return Err("portable enrollment RP hash mismatch".into());
@@ -1013,7 +998,7 @@ impl MakeRequest {
             );
         }
         let aaguid = data.get(37..53).ok_or("short portable enrollment AAGUID")?;
-        if aaguid != self.profile.aaguid && !(format == "none" && aaguid == [0; 16]) {
+        if aaguid != self.profile.aaguid && !(none && aaguid == [0; 16]) {
             return Err("portable enrollment AAGUID changed".into());
         }
         let length = usize::from(u16::from_be_bytes(
@@ -1383,9 +1368,400 @@ fn limit(value: &Value<'_>, key: u64, default: usize, ceiling: usize) -> Result<
     }
 }
 
+fn attestation(value: &Value<'_>) -> Result<bool, String> {
+    if let Some(enterprise) = value.get(&Value::Unsigned(4))? {
+        if boolean(enterprise)? {
+            return Err("unrequested enterprise attestation".into());
+        }
+    }
+    let format = value.required(&Value::Unsigned(1))?.text()?;
+    if format.is_empty() || format.len() > 64 {
+        return Err("invalid attestation format".into());
+    }
+    match value.get(&Value::Unsigned(3))? {
+        Some(statement) => {
+            let statement = statement.map()?;
+            if format == "none" && !statement.is_empty() {
+                return Err("nonempty none attestation statement".into());
+            }
+        }
+        None if format != "none" => return Err("missing attestation statement".into()),
+        None => {}
+    }
+    Ok(format == "none")
+}
+
+/// A website operation is separate from td's login credentials. The browser
+/// supplies the exact authenticated HTTPS host and the hash of its client data.
+#[derive(Clone, Copy)]
+pub struct Website<'a> {
+    pub host: &'a str,
+    pub client_hash: [u8; 32],
+    pub handle: Option<[u8; 32]>,
+}
+
+impl Operation for Website<'_> {
+    fn challenge(&self) -> &[u8; 32] {
+        &self.client_hash
+    }
+    fn permission(&self) -> u64 {
+        if self.handle.is_some() {
+            1
+        } else {
+            2
+        }
+    }
+    fn rp_id(&self) -> &str {
+        self.host
+    }
+}
+
+pub(super) struct SiteRequest {
+    bytes: Secret,
+    max_id: usize,
+}
+
+/// Borrowed only for the duration of the host's copy. No attestation
+/// statement, PIN data or device metadata crosses this interface.
+pub struct SiteReply<'a> {
+    pub authenticator: &'a [u8],
+    pub raw_id: &'a [u8],
+    pub user: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+impl<'a> Website<'a> {
+    pub(super) fn valid_host(self) -> bool {
+        let host = self.host;
+        host.len() <= 253
+            && host.contains('.')
+            && !host.ends_with(".invalid")
+            && host
+                .rsplit('.')
+                .next()
+                .is_some_and(|s| s.bytes().any(|b| b.is_ascii_lowercase()))
+            && host.split('.').all(|s| {
+                (1..=63).contains(&s.len())
+                    && !s.starts_with('-')
+                    && !s.ends_with('-')
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+    }
+
+    pub(super) fn begin(self, info: &[u8]) -> Result<KeyRequest<Self>, String> {
+        if !self.valid_host() {
+            return Err("invalid website host".into());
+        }
+        let claims = Profile::claims(info, true)?;
+        if claims.client_pin != Some(true)
+            || !option(claims.info.required(&Value::Unsigned(4))?, "rk", false)?
+        {
+            return Err("website requires discoverable keys and a configured PIN".into());
+        }
+        let profile = Profile::admit(claims)?;
+        if profile.max_message < 1024 {
+            return Err("website key needs 1024-byte requests".into());
+        }
+        if !profile.permissions || (self.handle.is_some() && !profile.can_enroll) {
+            return Err("website key needs scoped PIN permissions and ES256".into());
+        }
+        let bytes = command(6, client_pin(profile.protocol, 2, 2)?, profile.max_message)?;
+        Ok(KeyRequest {
+            profile,
+            intent: self,
+            bytes,
+        })
+    }
+
+    fn encode(
+        self,
+        auth: &[u8],
+        protocol: Protocol,
+        profile: &Profile,
+    ) -> Result<SiteRequest, String> {
+        let mut out = Encoder::new();
+        let (code, param) = if let Some(user) = self.handle {
+            out.head(5, 7)?;
+            out.head(0, 1)?;
+            out.bytes(&self.client_hash)?;
+            out.head(0, 2)?;
+            out.head(5, 2)?;
+            out.text("id")?;
+            out.text(self.host)?;
+            out.text("name")?;
+            out.text(self.host)?;
+            out.head(0, 3)?;
+            out.head(5, 3)?;
+            out.text("id")?;
+            out.bytes(&user)?;
+            out.text("name")?;
+            out.text("Integrator")?;
+            out.text("displayName")?;
+            out.text("Integrator")?;
+            out.head(0, 4)?;
+            out.head(4, 1)?;
+            out.head(5, 2)?;
+            out.text("alg")?;
+            out.head(1, 6)?;
+            out.text("type")?;
+            out.text("public-key")?;
+            out.head(0, 7)?;
+            out.head(5, 1)?;
+            out.text("rk")?;
+            out.boolean(true)?;
+            (1, 8)
+        } else {
+            out.head(5, 4)?;
+            out.head(0, 1)?;
+            out.text(self.host)?;
+            out.head(0, 2)?;
+            out.bytes(&self.client_hash)?;
+            (2, 6)
+        };
+        out.head(0, param)?;
+        out.bytes(auth)?;
+        out.head(0, param + 1)?;
+        out.head(0, protocol.number())?;
+        Ok(SiteRequest {
+            bytes: command(code, out, profile.max_message)?,
+            max_id: profile.max_id.min(384),
+        })
+    }
+
+    pub(super) fn finish<T>(
+        self,
+        request: &SiteRequest,
+        response: &[u8],
+        copy: impl FnOnce(SiteReply<'_>) -> T,
+    ) -> Result<T, String> {
+        let value = response_value(response, cbor::MAX_BYTES)?;
+        let data = value.required(&Value::Unsigned(2))?.bytes()?;
+        let last = if self.handle.is_some() { 4 } else { 5 };
+        if value
+            .map()?
+            .iter()
+            .any(|(key, _)| !matches!(key,Value::Unsigned(n) if (1..=last).contains(n)))
+        {
+            return Err("unexpected website output".into());
+        }
+        let (rp, rest) = data
+            .split_first_chunk::<32>()
+            .ok_or("missing website hash")?;
+        let (flags, rest) = rest.split_first().ok_or("missing website flags")?;
+        let tail = rest.get(4..).ok_or("missing website counter")?;
+        let expected = if self.handle.is_some() { 0x45 } else { 0x05 };
+        if *rp != crypto::digest(self.host.as_bytes()) || *flags != expected {
+            return Err("wrong website or missing hardware presence and verification".into());
+        }
+        if self.handle.is_some() {
+            attestation(&value)?;
+            let (len, rest) = tail
+                .get(16..)
+                .and_then(|s| s.split_first_chunk::<2>())
+                .ok_or("missing website id")?;
+            let (raw_id, cose) = rest
+                .split_at_checked(usize::from(u16::from_be_bytes(*len)))
+                .ok_or("short website credential")?;
+            if !(1..=request.max_id).contains(&raw_id.len()) || cose.len() != 77 {
+                return Err("invalid website credential".into());
+            }
+            let key = super::fido_ctap::Es256PublicKey::from_cose(cose)?;
+            let (x, y) = key.coordinates();
+            PublicKey::from_coordinates(x, y)?;
+            let mut storage = [0; 640];
+            let authenticator = storage
+                .get_mut(..data.len())
+                .ok_or("large website credential")?;
+            authenticator.copy_from_slice(data);
+            authenticator
+                .get_mut(37..53)
+                .ok_or("missing AAGUID")?
+                .fill(0);
+            Ok(copy(SiteReply {
+                authenticator,
+                raw_id,
+                user: &[],
+                signature: &[],
+            }))
+        } else {
+            if !tail.is_empty()
+                || value
+                    .get(&Value::Unsigned(5))?
+                    .is_some_and(|n| n != &Value::Unsigned(1))
+            {
+                return Err("ambiguous website assertion".into());
+            }
+            let descriptor = value.required(&Value::Unsigned(1))?;
+            let raw_id = descriptor.required(&Value::Text("id"))?.bytes()?;
+            let user = value
+                .required(&Value::Unsigned(4))?
+                .required(&Value::Text("id"))?
+                .bytes()?;
+            if descriptor.required(&Value::Text("type"))?.text()? != "public-key"
+                || !(1..=request.max_id).contains(&raw_id.len())
+                || user.len() != 32
+            {
+                return Err("invalid website assertion".into());
+            }
+            let signature = value.required(&Value::Unsigned(3))?.bytes()?;
+            super::fido_ctap::signature(signature)?;
+            Ok(copy(SiteReply {
+                authenticator: data,
+                raw_id,
+                user,
+                signature,
+            }))
+        }
+    }
+}
+
+impl SiteRequest {
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.bytes.0
+    }
+}
+impl KeyRequest<Website<'_>> {
+    pub(super) fn retries(&self) -> Result<RetriesRequest, String> {
+        self.profile.retries()
+    }
+}
+impl PinRequest<Website<'_>> {
+    pub(super) fn website(self, response: &[u8]) -> Result<SiteRequest, String> {
+        let auth = self.authorize(response)?;
+        self.intent
+            .encode(&auth.0, self.profile.protocol, &self.profile)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn website_scopes_pin_and_decodes_only_verified_discoverable_results() {
+        let label = "p2-scoped";
+        let mut info = fixture(label, "info");
+        let idx = info.windows(3).position(|w| w == [4, 0xa2, 0x69]).unwrap() + 1;
+        info.splice(idx..=idx, [0xa3, 0x62, b'r', b'k', 0xf5]);
+        for handle in [None, Some([9; 32])] {
+            let website = Website {
+                host: "review.example.org",
+                handle,
+                client_hash: [41; 32],
+            };
+            for host in [
+                RP_ID,
+                "a.invalid",
+                "a..b",
+                "a.b:443",
+                "192.0.2.1",
+                "a.b.",
+                "http://a.b",
+            ] {
+                assert!(Website { host, ..website }.begin(&info).is_err());
+            }
+            assert!(website.begin(&fixture(label, "info")).is_err());
+            let mut small = info.clone();
+            small[1] += 1;
+            let i = small.len() - 3;
+            small.splice(i..i, [5, 0x19, 3, 255]);
+            assert!(website.begin(&small).is_err());
+            let request = website.begin(&info).unwrap();
+            let mut names = ["scalar", "iv_pin"].into_iter();
+            let pin = Pin::new(fixture(label, "pin").into_boxed_slice()).unwrap();
+            let pending = request
+                .with_pin(&fixture(label, "key_response"), pin, &mut |b| {
+                    b.copy_from_slice(&fixture(label, names.next().unwrap()));
+                    Ok(())
+                })
+                .unwrap();
+            let wire = cbor::decode(&pending.bytes()[1..]).unwrap();
+            assert!(wire.required(&Value::Unsigned(10)).unwrap() == &Value::Text(website.host));
+            assert!(
+                wire.required(&Value::Unsigned(9)).unwrap()
+                    == &Value::Unsigned(if handle.is_some() { 1 } else { 2 })
+            );
+            let request = pending.website(&fixture(label, "pin_response")).unwrap();
+            assert_eq!(request.bytes()[0], if handle.is_some() { 1 } else { 2 });
+            let wire = cbor::decode(&request.bytes()[1..]).unwrap();
+            let mut auth = crypto::digest(website.host.as_bytes()).to_vec();
+            let mut reply = Encoder::new();
+            if handle.is_some() {
+                assert!(
+                    wire.required(&Value::Unsigned(7))
+                        .unwrap()
+                        .required(&Value::Text("rk"))
+                        .unwrap()
+                        == &Value::Simple(21)
+                );
+                auth.extend_from_slice(&[0x45, 0, 0, 0, 1]);
+                auth.extend_from_slice(&[7; 16]);
+                auth.extend_from_slice(&[0, 1, 42]);
+                auth.extend_from_slice(&fixture(label, "cose"));
+                reply.head(5, 3).unwrap();
+                reply.head(0, 1).unwrap();
+                reply.text("packed").unwrap();
+            } else {
+                assert!(wire.get(&Value::Unsigned(3)).unwrap().is_none());
+                auth.extend_from_slice(&[5, 0, 0, 0, 1]);
+                reply.head(5, 4).unwrap();
+                reply.head(0, 1).unwrap();
+                reply.head(5, 2).unwrap();
+                reply.text("id").unwrap();
+                reply.bytes(&[42]).unwrap();
+                reply.text("type").unwrap();
+                reply.text("public-key").unwrap();
+            }
+            reply.head(0, 2).unwrap();
+            reply.bytes(&auth).unwrap();
+            if handle.is_none() {
+                reply.head(0, 3).unwrap();
+                reply.bytes(&[48, 6, 2, 1, 1, 2, 1, 1]).unwrap();
+                reply.head(0, 4).unwrap();
+                reply.head(5, 1).unwrap();
+                reply.text("id").unwrap();
+                reply.bytes(&[9; 32]).unwrap();
+            } else {
+                reply.head(0, 3).unwrap();
+                reply.head(5, 1).unwrap();
+                reply.text("x5c").unwrap();
+                reply.head(4, 1).unwrap();
+                reply.bytes(&[17; 1100]).unwrap();
+            }
+            let mut response = vec![0];
+            response.extend(reply.finish().unwrap());
+            assert_eq!(request.max_id, 384);
+            for field in if handle.is_some() {
+                [4, 5, 6]
+            } else {
+                [6, 7, 8]
+            } {
+                let mut with_extra = response.clone();
+                with_extra[1] += 1;
+                with_extra.extend([field, 0xf5]);
+                assert!(website.finish(&request, &with_extra, |_| ()).is_err());
+            }
+            website
+                .finish(&request, &response, |r| {
+                    assert_eq!(r.raw_id, [42]);
+                    if handle.is_some() {
+                        assert_eq!(&r.authenticator[37..53], &[0; 16]);
+                    } else {
+                        assert_eq!(r.user, [9; 32]);
+                    }
+                })
+                .unwrap();
+            let at = response
+                .windows(auth.len())
+                .position(|w| w == auth)
+                .unwrap();
+            for index in [0, 32] {
+                let mut bad = response.clone();
+                bad[at + index] ^= 4;
+                assert!(website.finish(&request, &bad, |_| ()).is_err());
+            }
+        }
+    }
     const LABELS: &[&str] = &["p1-legacy", "p1-scoped", "p2-legacy", "p2-scoped"];
     fn fixture(label: &str, key: &str) -> Vec<u8> {
         let line = include_str!("../tests/pin_vectors.txt")

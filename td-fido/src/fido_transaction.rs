@@ -191,6 +191,39 @@ impl<C: Channel> Transaction<C> {
         Ok(reply)
     }
 
+    /// One permission, one RP, one PIN attempt, one touch. No allow-list
+    /// and no automatic selection among multiple discoverable accounts.
+    pub fn website<T>(
+        mut self,
+        site: super::fido_pin::Website<'_>,
+        prompt: impl FnOnce(u8) -> Result<Pin, String>,
+        entropy: &mut impl FnMut(&mut [u8]) -> Result<(), String>,
+        copy: impl FnOnce(super::fido_pin::SiteReply<'_>) -> T,
+    ) -> Result<T, Error> {
+        self.check()?;
+        if !site.valid_host() {
+            return Err(Error::Protocol("invalid website host".into()));
+        }
+        let info = self.command(&[4])?;
+        let request = self.transition(site.begin(info.as_ref()))?;
+        drop(info);
+        let retries = self.transition(request.retries())?;
+        let reply = self.command(request.bytes())?;
+        let pin = self.login_pin(&retries, prompt)?;
+        let request = self.with_entropy(entropy, |entropy| {
+            request.with_pin(reply.as_ref(), pin, &mut |bytes| entropy(bytes))
+        })?;
+        drop(reply);
+        let token = self.command(request.bytes())?;
+        let command = self.transition(request.website(token.as_ref()))?;
+        drop(token);
+        let reply = self.command(command.bytes())?;
+        self.transition(site.finish(&command, reply.as_ref(), |reply| {
+            self.check()?;
+            Ok(copy(reply))
+        }))?
+    }
+
     fn profile(&mut self) -> Result<Profile, Error> {
         let reply = self.command(&[4])?;
         self.transition(Profile::parse(reply.as_ref()))
@@ -1180,6 +1213,28 @@ mod tests {
                 Err(LoginError::Failed(Error::Protocol(_)))
             ));
             assert_eq!(commands, 0);
+        }
+    }
+
+    #[test]
+    fn website_stops_before_device_or_pin_for_ineligible_requests() {
+        for (host, n) in [("td.invalid", 0), ("review.example.org", 3)] {
+            let mut steps = login_assertion_steps("p2-scoped", "zero");
+            let info = &mut steps[0].1;
+            let idx = info.windows(3).position(|w| w == [4, 0xa2, 0x69]).unwrap() + 1;
+            info.splice(idx..=idx, [0xa3, 0x62, b'r', b'k', 0xf5]);
+            steps.truncate(n);
+            let (channel, trace) = Script::steps(steps);
+            let site = crate::fido_pin::Website {
+                host,
+                client_hash: [5; 32],
+                handle: None,
+            };
+            assert!(Transaction::new(channel)
+                .unwrap()
+                .website(site, |_| panic!(), &mut |_| panic!(), |_| panic!())
+                .is_err());
+            assert_eq!(trace.commands.get(), n);
         }
     }
 
