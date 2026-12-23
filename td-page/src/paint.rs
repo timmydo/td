@@ -1489,9 +1489,15 @@ enum Mark {
     Selected,
 }
 
-fn mark_of(marks: &Marks, link: Option<NodeId>, start: Place, hits: &mut usize) -> Mark {
+fn mark_of(
+    marks: &Marks,
+    link: Option<NodeId>,
+    start: Place,
+    hits: &mut usize,
+    selectable: bool,
+) -> Mark {
     if let Some((s, e)) = marks.selection {
-        if start >= s && start < e {
+        if selectable && start >= s && start < e {
             return Mark::Selected;
         }
     }
@@ -1584,6 +1590,7 @@ fn paint_text(
     let baseline = frame.y(line.y + line.baseline);
     let top = measure.metrics().top_at(font.size, baseline);
     let link = laid.tree().link(f.node);
+    let selectable = styled.selectable(f.node);
     let line_top = frame.y(line.y);
     let line_bottom = frame.y(line.y + line.height);
     let mut hits = marks
@@ -1651,7 +1658,7 @@ fn paint_text(
         // Generated text holds no place, so no match or selection marks
         // it; a focused link marks it with the rest of the link.
         let mark = if !f.generated {
-            mark_of(marks, link, e.start, &mut hits)
+            mark_of(marks, link, e.start, &mut hits, selectable)
         } else if link.is_some() && link == marks.link {
             Mark::Selected
         } else {
@@ -3081,6 +3088,25 @@ mod tests {
         );
         let w = glyphs_of(&out, 'W');
         assert!(!w.is_empty() && w.iter().all(|(clip, _)| clip.x + clip.width as i64 <= 20));
+    }
+
+    #[test]
+    fn unselectable_text_keeps_its_ink_in_a_selected_range() {
+        let markup = "<p>a<i style='user-select:none;color:#102030'>b</i>c";
+        let bounds = text::page_bounds(&laid(markup));
+        let (out, _) = draws(
+            markup,
+            Marks {
+                selection: Some(bounds),
+                ..Marks::default()
+            },
+        );
+        assert!(out.iter().any(
+            |d| matches!(d.primitive,Primitive::Glyph{scalar:'b',style,..} if style.ink==0x102030)
+        ));
+        assert!(out.iter().any(
+            |d| matches!(d.primitive,Primitive::Glyph{scalar:'c',style,..} if style.ink==PAPER)
+        ));
     }
 
     #[test]

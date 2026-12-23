@@ -4756,6 +4756,11 @@ it, and a copy leaves it out. A line laying nothing (a text page's last
 newline, a paragraph's last `<br>`) holds no place: a place at the end
 of the line before it is on that line.
 
+The page engine applies `user-select` (td-page/DESIGN.md, “Page
+selection”). A forge command block selects as one unit. A patch's
+decorative line numbers remain readable and searchable but are
+excluded from the selected text.
+
 **Copying** takes the text between the two places in tree order, a
 float's and an inline-block's where they lie (above, "Places"), as it
 is shown, browsers' order: a float's paragraphs, block-level, set off
@@ -6410,7 +6415,7 @@ SHA-256 in `script-src`.
 
 **Gaps that need no design decision.**
 
-- td-css ignores `color-scheme` and `user-select`.
+- td-css ignores `color-scheme`.
 - A `<bdi>` is not isolated.
 
 **Gaps that need the owner's decision.**

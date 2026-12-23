@@ -61,7 +61,7 @@ pub fn find(laid: &Laid, query: &str, page: &Budget) -> Result<BudgetVec<Hit>, B
             }
             ControlFlow::Continue(())
         }
-        Event::Gap(gap, s, e) => {
+        Event::Gap(gap, s, e, _) => {
             for c in gap.chars() {
                 step(Some(c), s, e)?;
             }

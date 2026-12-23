@@ -364,7 +364,7 @@ fn preserves(laid: &Laid, f: &TextFragment) -> bool {
 /// collapse, the run where they are kept, none at an edge. Beside a
 /// replaced piece (an image, an inline-block's placeholder), the text
 /// node's on the other side.
-fn gap<'a>(laid: &'a Laid, a: &Line, b: &Line) -> Option<(&'a str, Place, Place)> {
+fn gap<'a>(laid: &'a Laid, a: &Line, b: &Line) -> Option<(&'a str, Place, Place, NodeId)> {
     let last = shown_items(laid, a).last()?;
     let next = shown_items(laid, b).next()?;
     let fa = match last.piece {
@@ -378,16 +378,17 @@ fn gap<'a>(laid: &'a Laid, a: &Line, b: &Line) -> Option<(&'a str, Place, Place)
     let document = laid.tree().document();
     let tail = |f: &TextFragment| document.node(f.node)?.text()?.get(f.range.end..);
     let head = |f: &TextFragment| document.node(f.node)?.text()?.get(..f.range.start);
-    let between: &str = match (fa, fb) {
-        (Some(fa), Some(fb)) if fa.node == fb.node => {
-            tail(fa)?.get(..fb.range.start.checked_sub(fa.range.end)?)?
-        }
+    let (between, owner) = match (fa, fb) {
+        (Some(fa), Some(fb)) if fa.node == fb.node => (
+            tail(fa)?.get(..fb.range.start.checked_sub(fa.range.end)?)?,
+            fa,
+        ),
         (Some(fa), Some(fb)) => match tail(fa)? {
-            tail if tail.trim().is_empty() && !tail.is_empty() => tail,
-            _ => head(fb)?,
+            tail if tail.trim().is_empty() && !tail.is_empty() => (tail, fa),
+            _ => (head(fb)?, fb),
         },
-        (Some(fa), None) => tail(fa)?,
-        (None, Some(fb)) => head(fb)?,
+        (Some(fa), None) => (tail(fa)?, fa),
+        (None, Some(fb)) => (head(fb)?, fb),
         (None, None) => return None,
     };
     // Past a cut only what was dropped as space.
@@ -397,7 +398,7 @@ fn gap<'a>(laid: &'a Laid, a: &Line, b: &Line) -> Option<(&'a str, Place, Place)
     }
     let style = fa.or(fb)?;
     let shown = if preserves(laid, style) { space } else { " " };
-    Some((shown, last.end, next.start))
+    Some((shown, last.end, next.start, owner.node))
 }
 
 /// What a walk over the laid text meets, in tree order.
@@ -410,8 +411,8 @@ pub enum Event<'a> {
     Scalar(char, Place, Place, bool),
     /// A replaced element's `alt` text, its places before and after it.
     Alt(&'a str, Place, Place),
-    /// The white space a `Wrap` left between two lines.
-    Gap(&'a str, Place, Place),
+    /// The white space a `Wrap` left between two lines and its source node.
+    Gap(&'a str, Place, Place, NodeId),
     /// The lines of floats, or of an inline-block, lying here within the
     /// paragraph walked begin: their paragraphs follow, and then the
     /// paragraph walked goes on. Find matches nothing across them.
@@ -573,7 +574,7 @@ impl<'a, F: FnMut(Event<'a>) -> ControlFlow<()>> Walker<'a, '_, F> {
         &mut self,
         lo: usize,
         hi: usize,
-        (text, start, end): (&'a str, Place, Place),
+        (text, start, end, owner): (&'a str, Place, Place, NodeId),
     ) -> ControlFlow<(), bool> {
         let mut first: Option<Place> = None;
         let mut last: Option<Place> = None;
@@ -584,7 +585,7 @@ impl<'a, F: FnMut(Event<'a>) -> ControlFlow<()>> Walker<'a, '_, F> {
             }
         }
         if first.is_none_or(|first| end <= first) {
-            (self.each)(Event::Gap(text, start, end))?;
+            (self.each)(Event::Gap(text, start, end, owner))?;
             return ControlFlow::Continue(false);
         }
         ControlFlow::Continue(last.is_some_and(|last| start >= last))
@@ -741,8 +742,8 @@ impl<'a, F: FnMut(Event<'a>) -> ControlFlow<()>> Walker<'a, '_, F> {
             };
             let shown = style.is_some_and(|style| !hidden(laid, style));
             if shown {
-                if let Some((text, start, end)) = space.take() {
-                    (self.each)(Event::Gap(text, start, end))?;
+                if let Some((text, start, end, owner)) = space.take() {
+                    (self.each)(Event::Gap(text, start, end, owner))?;
                 }
             }
             if atomic {
@@ -868,7 +869,7 @@ fn units(
         let (c, s, e, flat) = match event {
             Event::Scalar(c, s, e, flat) => (c, s, e, Some(flat)),
             Event::Alt(_, s, e) => ('\u{fffc}', s, e, None),
-            Event::Gap(_, s, e) => (' ', s, e, None),
+            Event::Gap(_, s, e, _) => (' ', s, e, None),
             Event::Begin(_) => return ControlFlow::Continue(()),
             Event::End | Event::Enter(_) | Event::Leave(..) => {
                 ended = true;
@@ -1019,7 +1020,7 @@ pub fn moved(laid: &Laid, measure: &mut dyn FontMetrics, at: Place, motion: Move
                                 }
                                 Event::Scalar(_, s, _, _)
                                 | Event::Alt(_, s, _)
-                                | Event::Gap(_, s, _) => s,
+                                | Event::Gap(_, s, _, _) => s,
                                 _ => return ControlFlow::Continue(()),
                             };
                             if s >= at {
@@ -1050,7 +1051,7 @@ pub fn moved(laid: &Laid, measure: &mut dyn FontMetrics, at: Place, motion: Move
                         match event {
                             Event::Scalar(_, _, e, _)
                             | Event::Alt(_, _, e)
-                            | Event::Gap(_, _, e) => {
+                            | Event::Gap(_, _, e, _) => {
                                 last = Some(e);
                             }
                             Event::End if last.is_some_and(|e| e > at) => {
@@ -1387,7 +1388,7 @@ pub fn copy(
     let mut exact = false;
     let mut put = |copier: &mut Copier,
                    text: &str,
-                   s: Place,
+                   (s, owner): (Place, Option<NodeId>),
                    e: Place,
                    (ended, tail): (&mut Ended, &mut Option<Option<Owed>>),
                    floats: &mut Floats,
@@ -1400,7 +1401,7 @@ pub fn copy(
             }
             return ControlFlow::Break(());
         }
-        if s >= start && e <= end {
+        if s >= start && e <= end && owner.is_none_or(|node| laid.styled().selectable(node)) {
             *ended = None;
             *tail = None;
             floats.put(copier, cell);
@@ -1438,7 +1439,12 @@ pub fn copy(
                     // the line after it.
                     None if first.is_none_or(|s| laid.tree().rank(m.item) > s.rank) => break,
                     // A marker is put as text is, after what is owed.
-                    Some(l) if l as usize == at && held && !hidden(laid, m.style) => {
+                    Some(l)
+                        if l as usize == at
+                            && held
+                            && !hidden(laid, m.style)
+                            && laid.styled().selectable(m.item) =>
+                    {
                         floats.put(&mut copier, cell.map(|c| c.0));
                         // Its text ends in its own space.
                         copier.put(m.text().as_str())?;
@@ -1446,7 +1452,10 @@ pub fn copy(
                     // An empty item's, before this line, is a paragraph
                     // of its own when the selection spans its item, after
                     // a newline, which no float's edge or end outweighs.
-                    None if empty_held(laid, m.item, top, bottom) && !hidden(laid, m.style) => {
+                    None if empty_held(laid, m.item, top, bottom)
+                        && !hidden(laid, m.style)
+                        && laid.styled().selectable(m.item) =>
+                    {
                         if copier.started {
                             copier.owe(Owed::Newline);
                         }
@@ -1462,7 +1471,7 @@ pub fn copy(
         Event::Scalar(c, s, e, _) => put(
             &mut copier,
             c.encode_utf8(&mut buffer),
-            s,
+            (s, s.node),
             e,
             (&mut ended, &mut tail),
             &mut floats,
@@ -1471,18 +1480,18 @@ pub fn copy(
         Event::Alt(text, s, e) => put(
             &mut copier,
             text,
-            s,
+            (s, s.node),
             e,
             (&mut ended, &mut tail),
             &mut floats,
             cell.map(|c| c.0),
         ),
-        Event::Gap(text, s, e) => {
+        Event::Gap(text, s, e, owner) => {
             if copier.started {
                 put(
                     &mut copier,
                     text,
-                    s,
+                    (s, Some(owner)),
                     e,
                     (&mut ended, &mut tail),
                     &mut floats,
@@ -1564,7 +1573,11 @@ pub fn copy(
     }
     // Empty items after the page's last line, held to its end.
     for m in markers.get(marker..).unwrap_or(&[]) {
-        if m.line.is_none() && empty_held(laid, m.item, top, bottom) && !hidden(laid, m.style) {
+        if m.line.is_none()
+            && empty_held(laid, m.item, top, bottom)
+            && !hidden(laid, m.style)
+            && laid.styled().selectable(m.item)
+        {
             if copier.started {
                 copier.owe(Owed::Newline);
             }
@@ -2135,6 +2148,19 @@ mod tests {
     }
 
     #[test]
+    fn user_select_copy_respects_the_wrapped_spaces_source_node() {
+        assert_eq!(
+            all(&narrow("<p>hello<i style='user-select:none'>123</i> world")),
+            "hello world"
+        );
+        assert_eq!(
+            all(&narrow("<p>hello<i style='user-select:none'> 1234</i>")),
+            "hello"
+        );
+        assert_eq!(all(&laid("<ol style='user-select:none'><li>one<li><span style='user-select:text'>two</span></ol>")), "two");
+    }
+
+    #[test]
     fn paragraphs_end_at_newlines_breaks_and_blocks() {
         let laid = laid("<p>one two</p><p>three<br>four</p><pre>five\nsix</pre>");
         assert_eq!(all(&laid), "one two\nthree\nfour\nfive\nsix");
@@ -2625,7 +2651,7 @@ mod tests {
                         scalars.push((c, s));
                         spans.push((s, e));
                     }
-                    Event::Alt(_, s, e) | Event::Gap(_, s, e) => spans.push((s, e)),
+                    Event::Alt(_, s, e) | Event::Gap(_, s, e, _) => spans.push((s, e)),
                     Event::Begin(_) => begun += 1,
                     _ => {}
                 }
@@ -3026,7 +3052,8 @@ mod tests {
         let laid = laid(markup);
         let mut spans = Vec::new();
         let _ = walk(&laid, None, 0, |event| {
-            if let Event::Scalar(_, s, e, _) | Event::Alt(_, s, e) | Event::Gap(_, s, e) = event {
+            if let Event::Scalar(_, s, e, _) | Event::Alt(_, s, e) | Event::Gap(_, s, e, _) = event
+            {
                 spans.push((s, e));
             }
             ControlFlow::Continue(())
@@ -4190,7 +4217,7 @@ mod tests {
                         scalars.push((c, s));
                         spans.push((s, e));
                     }
-                    Event::Alt(_, s, e) | Event::Gap(_, s, e) => spans.push((s, e)),
+                    Event::Alt(_, s, e) | Event::Gap(_, s, e, _) => spans.push((s, e)),
                     _ => {}
                 }
                 ControlFlow::Continue(())

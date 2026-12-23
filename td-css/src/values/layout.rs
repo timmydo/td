@@ -287,6 +287,7 @@ pub(super) fn extra(p: Property) -> bool {
             | BorderCollapse
             | BorderSpacing
             | PointerEvents
+            | UserSelect
             | TabSize
             | TextUnderlineOffset
             | TableLayout
@@ -360,6 +361,7 @@ pub(super) fn parse(
         TableLayout => keyword(v, &["auto", "fixed"]),
         BorderSpacing => border_spacing(v, memory)?,
         PointerEvents => keyword(v, POINTER_EVENTS),
+        UserSelect => keyword(v, &["auto", "text", "none", "all"]),
         FlexDirection => keyword(v, FLEX_DIRECTIONS),
         FlexWrap => keyword(v, FLEX_WRAPS),
         FlexGrow | FlexShrink => match v {

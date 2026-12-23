@@ -148,6 +148,7 @@ fn each_added_longhand_has_a_typed_value() {
             "border-box",
             ComputedValue::Keyword("border-box"),
         ),
+        (UserSelect, "all", ComputedValue::Keyword("all")),
         (TabSize, "4", ComputedValue::Number(4.0)),
         (
             TextUnderlineOffset,
@@ -273,9 +274,17 @@ fn each_added_longhand_has_a_typed_value() {
         ),
     ];
     assert_eq!(cases.len() + 25, Property::ALL.len());
-    assert_eq!(Property::ALL.len(), 100);
-    let parent = child("tab-size:2.5;tab-size:50%;tab-size:-2;text-underline-offset:-3px");
+    assert_eq!(Property::ALL.len(), 101);
+    let parent = child("user-select:none;user-select:no;tab-size:2.5;tab-size:50%;tab-size:-2;text-underline-offset:-3px");
     let inherited = style("", Some(&parent));
+    assert_eq!(
+        parent.get(UserSelect),
+        Some(&ComputedValue::Keyword("none"))
+    );
+    assert_eq!(
+        inherited.get(UserSelect),
+        Some(&ComputedValue::Keyword("auto"))
+    );
     assert_eq!(inherited.get(TabSize), Some(&ComputedValue::Number(2.5)));
     assert_eq!(
         inherited.get(TextUnderlineOffset),

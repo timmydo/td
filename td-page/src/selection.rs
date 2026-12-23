@@ -19,6 +19,8 @@ struct Held<T> {
     target: Option<T>,
     count: u8,
     selecting: bool,
+    blocked: bool,
+    whole: Option<Selection>,
     moved: bool,
 }
 
@@ -104,15 +106,32 @@ impl<T> Pointer<T> {
             .map(|(place, _)| place)
             .or_else(|| view.anchor(laid, pane).map(|a| a.place))
             .unwrap_or_default();
-        let anchor = view
-            .selection
-            .filter(|_| extend)
-            .map_or(caret, |s| s.anchor);
+        let prior = view.selection.filter(|_| extend);
+        let anchor = prior.map_or(caret, |s| s.anchor);
+        let hit = item
+            .and_then(|item| item.start.node)
+            .or_else(|| view.node_at(laid, measure, pane, x, y));
+        let blocked = prior.is_none() && hit.is_some_and(|n| !laid.styled().selectable(n));
+        let whole = hit.and_then(|node| atomic(laid, Place::new(laid, node, 0)));
+        let origin = if let Some(previous) = prior {
+            atomic(laid, anchor).filter(|s| {
+                (s.anchor < anchor && anchor < s.focus)
+                    || previous
+                        .range()
+                        .is_some_and(|(a, b)| a < s.focus && b > s.anchor)
+            })
+        } else {
+            whole.or_else(|| interior(laid, caret))
+        };
         let selection = match count {
-            _ if extend => Some(Selection {
+            _ if blocked => None,
+            _ if extend => Some(extended(
                 anchor,
-                focus: caret,
-            }),
+                origin,
+                caret,
+                whole.or_else(|| interior(laid, caret)),
+            )),
+            _ if whole.is_some() && target.is_none() => whole,
             2 => item
                 .and_then(|item| scalar_under(laid, measure, view, pane, at, item))
                 .and_then(|place| text::word(laid, measure, place))
@@ -130,6 +149,8 @@ impl<T> Pointer<T> {
             target,
             count,
             selecting: extend,
+            blocked,
+            whole: origin,
             moved: false,
         });
     }
@@ -154,11 +175,20 @@ impl<T> Pointer<T> {
         let Some(held) = self.held.as_ref().filter(|held| held.selecting) else {
             return;
         };
-        if let Some((focus, _)) = view.spot(laid, measure, pane, held.at.0, held.at.1) {
-            view.select(Some(Selection {
-                anchor: held.anchor,
+        if held.blocked {
+            return;
+        }
+        if let Some((focus, item)) = view.spot(laid, measure, pane, held.at.0, held.at.1) {
+            let hit = item
+                .and_then(|item| item.start.node)
+                .or_else(|| view.node_at(laid, measure, pane, held.at.0, held.at.1));
+            view.select(Some(extended(
+                held.anchor,
+                held.whole,
                 focus,
-            }));
+                hit.and_then(|node| atomic(laid, Place::new(laid, node, 0)))
+                    .or_else(|| interior(laid, focus)),
+            )));
         }
     }
 
@@ -180,7 +210,10 @@ impl<T> Pointer<T> {
     }
 
     pub fn drag_past(&self, pane: &Pane) -> Option<i64> {
-        let held = self.held.as_ref().filter(|h| h.selecting && h.moved)?;
+        let held = self
+            .held
+            .as_ref()
+            .filter(|h| h.selecting && h.moved && !h.blocked)?;
         let height = pane.line.max(1);
         if pane.height() < height {
             return None;
@@ -212,6 +245,50 @@ impl<T> Pointer<T> {
         self.scrolled = Some(now);
         Some(lines)
     }
+}
+
+fn extended(
+    anchor: Place,
+    origin: Option<Selection>,
+    focus: Place,
+    destination: Option<Selection>,
+) -> Selection {
+    let forwards = focus >= anchor;
+    let anchor = origin.map_or(anchor, |s| if forwards { s.anchor } else { s.focus });
+    let extent = origin
+        .filter(|s| s.anchor <= focus && focus <= s.focus)
+        .or(destination);
+    let focus = extent.map_or(focus, |s| if forwards { s.focus } else { s.anchor });
+    Selection { anchor, focus }
+}
+
+// A point in a margin can still clamp between two lines of a range.
+fn interior(laid: &Laid, at: Place) -> Option<Selection> {
+    atomic(laid, at).filter(|s| s.anchor < at && at < s.focus)
+}
+
+fn atomic(laid: &Laid, place: Place) -> Option<Selection> {
+    let root = laid.styled().atomic_selection(place.node?)?;
+    let start = Place::new(laid, root, 0);
+    let end = Place::new(laid, laid.tree().last_within(root), usize::MAX);
+    let first = text::outermost(laid, text::line_of(laid, start));
+    let mut range: Option<Selection> = None;
+    for line in laid.lines().get(first..)? {
+        if text::bounds(laid, line).is_some_and(|(s, _)| s > end) {
+            break;
+        }
+        for item in text::items(laid, line) {
+            if item.start >= start && item.end <= end {
+                let s = range.get_or_insert(Selection {
+                    anchor: item.start,
+                    focus: item.end,
+                });
+                s.anchor = s.anchor.min(item.start);
+                s.focus = s.focus.max(item.end);
+            }
+        }
+    }
+    range
 }
 
 impl View {
@@ -253,8 +330,26 @@ impl View {
             }
         });
         let focus = text::moved(laid, measure, selection.focus, motion);
-        self.select(Some(Selection { focus, ..selection }));
-        Some(focus)
+        let next = if focus == selection.focus {
+            selection
+        } else {
+            let origin = interior(laid, selection.anchor);
+            // A key can shrink the range. Snap along the step, even when
+            // the moving end stays on the same side of the anchor.
+            let forwards = focus > selection.focus;
+            let focus =
+                atomic(laid, focus).map_or(focus, |s| if forwards { s.focus } else { s.anchor });
+            let anchor = origin.map_or(selection.anchor, |s| {
+                if focus >= selection.anchor {
+                    s.anchor
+                } else {
+                    s.focus
+                }
+            });
+            Selection { anchor, focus }
+        };
+        self.select(Some(next));
+        Some(next.focus)
     }
 }
 

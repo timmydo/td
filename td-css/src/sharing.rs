@@ -1851,7 +1851,7 @@ mod tests {
         let group = 128 + 2 * size_of::<Rare>();
         // 48 bytes a rare longhand, a value staying 24, and 16 for the
         // doubled mask of marked slots.
-        assert_eq!(group, 2_304);
+        assert_eq!(group, 2_352);
         assert_eq!(size_of::<ComputedValue>(), 24);
         // The second shares the first's group: a style's charge alone.
         let [_, style, two, three, four]: [usize; 5] = charges.try_into().unwrap();
@@ -1868,12 +1868,12 @@ mod tests {
         );
         assert_eq!(style, 10_256);
         // The known group costs nothing; another is hashed (a visit and
-        // one a marked slot, not one each of the 45 values) and looked
+        // one a marked slot, not one each of the 46 values) and looked
         // up, then inserted (two operations) or compared once with its
         // equal (as many as hashing). The initial group marks none; the
         // second's marks `order`.
         assert_eq!(new - found, 1 + 2 + 4);
-        assert_eq!(crate::values::RARE, 45);
+        assert_eq!(crate::values::RARE, 46);
         assert_eq!(shared - found, 2 + 2 + 2);
         assert_eq!(pool.rare.len, 3);
     }

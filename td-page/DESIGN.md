@@ -392,7 +392,7 @@ regular-expression crate.
 `selection::Pointer` keeps one gesture and the preceding click. The caller
 supplies monotonic milliseconds, the multi-click interval (500 ms in both
 windows), the pane and an optional action for a single click. A press
-clears the selection. Moving more than four scaled pixels on either axis
+normally clears the selection. Moving more than four scaled pixels on either axis
 starts a drag from the place nearest the press. Only a click returns the
 action on release. Cancelling drops the gesture and click history.
 
@@ -402,6 +402,16 @@ clicks keep their range through a drag. An extending press instead moves
 the end from the existing anchor, starting at the press if there is none.
 It takes no click action. Only ordinary clicks without an action count
 towards a sequence.
+
+Each box keeps its used `user-select` beside the decoration bits.
+Auto follows the parent, initially text. None prevents a selection
+starting there and excludes its text from copy and selection ink,
+leaving search, visibility and link activation alone. A descendant
+set to text can opt back in. A plain press in an all subtree selects
+the outermost contiguous all range, including wrapped lines. Dragging
+and keyboard extension take that range as a unit. A key keeps the
+anchor when shrinking the selection and snaps in the direction of
+the step. A click action still takes precedence.
 
 The caller updates the moving end after motion and after scrolling.
 Once the pointer has moved, holding a selection past the top or bottom

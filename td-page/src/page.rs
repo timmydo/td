@@ -34,6 +34,9 @@ pub const MAX_ALT_SCALARS: usize = 256;
 pub const UNDERLINE: u8 = 1;
 pub const OVERLINE: u8 = 2;
 pub const LINE_THROUGH: u8 = 4;
+const SELECT_NONE: u8 = 8;
+const SELECT_ALL: u8 = 16;
+const SELECT_MASK: u8 = SELECT_NONE | SELECT_ALL;
 
 /// What a layout is made for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,7 +93,7 @@ struct Cascade {
     focus: bool,
     /// Each node's first box, by node index; `NONE` for none.
     node_box: BudgetVec<u32>,
-    /// Each box's text decorations, its own and its ancestors'.
+    /// Each box's propagated decorations and used selection policy.
     decorations: BudgetVec<u8>,
     /// Each sheet of its style set's base, by index, for the URLs its
     /// background images name.
@@ -248,7 +251,13 @@ impl Styled {
                 .unwrap_or(0);
             let style = styled.style(b.style);
             translucent |= style.is_some_and(|s| opacity(s) < 255);
-            decorations.try_push(inherited | decorations_of(style))?;
+            let selection = match style.and_then(|s| s.get(Property::UserSelect)) {
+                Some(ComputedValue::Keyword("none")) => SELECT_NONE,
+                Some(ComputedValue::Keyword("all")) => SELECT_ALL,
+                Some(ComputedValue::Keyword("text")) => 0,
+                _ => inherited & SELECT_MASK,
+            };
+            decorations.try_push((inherited & !SELECT_MASK) | decorations_of(style) | selection)?;
         }
         Ok(Self {
             tree,
@@ -327,7 +336,30 @@ impl Styled {
 
     /// The decorations a box's text draws.
     pub fn decorations(&self, index: usize) -> u8 {
-        self.cascade.decorations.get(index).copied().unwrap_or(0)
+        self.cascade.decorations.get(index).copied().unwrap_or(0) & !SELECT_MASK
+    }
+
+    pub(crate) fn selectable(&self, node: NodeId) -> bool {
+        self.box_of(node)
+            .and_then(|b| self.cascade.decorations.get(b))
+            .is_none_or(|v| v & SELECT_NONE == 0)
+    }
+
+    pub(crate) fn atomic_selection(&self, node: NodeId) -> Option<NodeId> {
+        let mut at = self.box_of(node)?;
+        let mut root = None;
+        while self
+            .cascade
+            .decorations
+            .get(at)
+            .is_some_and(|v| v & SELECT_ALL != 0)
+        {
+            let b = self.node_of(at)?;
+            root = Some(b.node);
+            let Some(parent) = b.parent else { break };
+            at = parent.index();
+        }
+        root
     }
 
     /// A box's part in a table: a block whose display names one.

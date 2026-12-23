@@ -751,6 +751,7 @@ no layout reads yet (below, "Grid").
 | max-width, max-height | nonnegative length/percentage, none | none; no |
 | tab-size | nonnegative number of spaces or nonnegative length | 8; yes |
 | text-underline-offset | auto, signed length or percentage | auto; yes |
+| user-select | auto, text, none, all | auto; no |
 | scroll-margin-top | signed length without percentages | 0; no |
 | letter-spacing | normal, signed length (no percentage) | normal; yes |
 | opacity | number or percentage, clamped to [0,1] | 1; no |
@@ -1367,8 +1368,8 @@ its sources against.
 `ComputeStats` and `HTML_UA_CSS`; these and
 `values::{ComputedStyle, ComputedValue, Property}` are re-exported at the
 crate root. `Property::ALL`, `name`, `inherited` and `initial` describe
-the fixed 100-longhand roster, in declaration order: the 55 a style holds
-itself, then the 45 of its shared rare group ("Computed-style
+the fixed 101-longhand roster, in declaration order: the 55 a style holds
+itself, then the 46 of its shared rare group ("Computed-style
 sharing"), which no caller sees but in that order. `initial` supplies context-free seeds; border
 colors, border widths, overflow and display also undergo the contextual
 computation above. `ComputedStyle::new(&Budget)` fallibly builds initial values with invisible
@@ -1702,14 +1703,14 @@ collided bucket is bounded by MAX_STYLE_COMPARISONS and MAX_POOL_WORK,
 and equality, not the key, decides sharing.
 
 A style holds its 55 common longhands itself and shares a group of
-the 45 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
+the 46 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
 `clear`, `opacity`, `top`, `right`, `bottom`, `left`, `z-index`,
 `table-layout`, the twelve flex and alignment longhands, the twelve
 grid ones ("Grid"), `content` ("Generated content"), and the four
 corner radii, `box-shadow`, `background-image` and the five
 background layer longhands ("Computed property set"), and
 `scroll-margin-top`, a signed length without percentages, initially
-zero. None inherits,
+zero, and `user-select`. None inherits,
 and most elements set none: the corpus ("Corpus evidence") lists
 `opacity` (328 declarations over eight sites) among its frequent
 properties but neither `clear` nor the insets nor `z-index`, which
@@ -1726,7 +1727,7 @@ declaration is substituted and computed as any is, after the common
 longhands and so with the element's own font size; `inherit` reads
 the parent's group and `initial` and `unset` the initial values. The
 first value that differs from the initial group's copies the group
-(45 values, a grid, `content`, shadow, image or layer list's storage shared
+(46 values, a grid, `content`, shadow, image or layer list's storage shared
 by its handle, not copied)
 and writes the copy; one that computes to the initial value copies
 nothing. A group marks, in a 64-bit `set`, the slots whose value is not
@@ -1758,7 +1759,7 @@ up, and compared with its bucket's
 each against
 MAX_STYLE_COMPARISONS), then either replaced by its canonical equal or
 retained, charged once: 128 bytes for its index entry and its doubled
-storage, 2,304 bytes in all, and its grid, `content`, shadow, image and
+storage, 2,352 bytes in all, and its grid, `content`, shadow, image and
 layer list values' own storage, doubled as a style's font families are: a
 track list's, an areas value's or a `content` list's owner and its
 arrays at their capacity, each name or string twice its heap capacity
@@ -1782,10 +1783,10 @@ signed zeros alike gave a group's 2,048 variants one bucket a page
 could fill without the key (1,500 elements over them, or 10,000 over
 256, were refused MAX_STYLE_COMPARISONS; both are now admitted, three
 styles, with each variant retained). Each variant is charged its
-2,304 bytes though its style merges, so a page of tens of thousands
+2,352 bytes though its style merges, so a page of tens of thousands
 of distinct signed-zero combinations (64,000 elements over 64 `order`
 classes and 1,024 variants, whose groups alone are charged 1,024 times
-2,304 bytes, about 2.4 MB) is refused MAX_POOL_BYTES.
+2,352 bytes, about 2.4 MB) is refused MAX_POOL_BYTES.
 The one
 pass over its marked slots also gives a second fingerprint that hashes
 signed zeros alike and passes over a slot `==` its initial value (the
@@ -1879,9 +1880,9 @@ every process and with fixed keys):
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
 A style is charged 10,256 bytes with its 55 common longhands and its
-group's handle, and each distinct rare group 2,304 bytes once and its
+group's handle, and each distinct rare group 2,352 bytes once and its
 grid, `content`, shadow, image and layer list values' storage, so MAX_POOL_BYTES
-admits at most 6,543 distinct styles, or 5,343 with a distinct group
+admits at most 6,543 distinct styles, or 5,322 with a distinct group
 each, before other charges. An individual custom map also counts
 against the pool.
 Real pages hold a few hundred (*Germany* 466, The Guardian

@@ -126,6 +126,7 @@ pub enum Property {
     BackgroundOrigin,
     BackgroundClip,
     ScrollMarginTop,
+    UserSelect,
 }
 
 impl Property {
@@ -230,6 +231,7 @@ impl Property {
         Self::BackgroundOrigin,
         Self::BackgroundClip,
         Self::ScrollMarginTop,
+        Self::UserSelect,
     ];
 
     pub fn name(self) -> &'static str {
@@ -334,6 +336,7 @@ impl Property {
             Self::BackgroundOrigin => "background-origin",
             Self::BackgroundClip => "background-clip",
             Self::ScrollMarginTop => "scroll-margin-top",
+            Self::UserSelect => "user-select",
         }
     }
 
@@ -522,7 +525,8 @@ impl Property {
             | Self::GridColumnEnd
             | Self::JustifySelf
             | Self::ZIndex
-            | Self::PointerEvents => ComputedValue::Keyword("auto"),
+            | Self::PointerEvents
+            | Self::UserSelect => ComputedValue::Keyword("auto"),
             Self::GridTemplateColumns | Self::GridTemplateRows | Self::GridTemplateAreas => {
                 ComputedValue::Keyword("none")
             }

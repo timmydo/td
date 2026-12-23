@@ -15803,6 +15803,82 @@ mod tests {
     }
 
     #[test]
+    fn forge_selection_copies_the_handoff_and_omits_patch_numbers() {
+        let markup="<style>.handoff pre{user-select:all;white-space:pre-wrap}.patch i{user-select:none}</style><div class=handoff><pre>git fetch origin\ngit <b>switch</b> review</pre></div><pre class=patch><i>123 </i>+one\n<i>124 </i>+two</pre>";
+        let mut app = app(site().page("https://example.org/d", "text/html", markup));
+        typed(&mut app, "example.org/d");
+        app.click_at(point(&app, 1, 6), 100);
+        assert_eq!(copied(&mut app), ["git fetch origin\ngit switch review"]);
+        app.drag_from(point(&app, 2, 1), point(&app, 3, 6));
+        assert!(app.current.view.selection.is_none());
+        key(&mut app, "C-a");
+        assert_eq!(
+            copied(&mut app),
+            ["git fetch origin\ngit switch review\n+one\n+two"]
+        );
+    }
+
+    #[test]
+    fn forge_selection_has_atomic_shift_click_drag_and_keyboard_edges() {
+        let markup = "<p><b style='user-select:all'>first</b> after</p><p>copy <b style='user-select:all'>second</b><i style='user-select:none'>123</i></p>";
+        let mut app = app(site().page("https://example.org/d", "text/html", markup));
+        typed(&mut app, "example.org/d");
+        app.shift_click(point(&app, 1, 7));
+        assert_eq!(copied(&mut app), ["second"]);
+        app.shift_click(point(&app, 1, 1));
+        assert_eq!(copied(&mut app), ["opy second"]);
+        app.shift_click(point(&app, 1, 12));
+        assert_eq!(copied(&mut app), ["second"]);
+        app.drag_from(point(&app, 1, 7), point(&app, 0, 3));
+        assert_eq!(copied(&mut app), ["first after\ncopy second"]);
+        key(&mut app, "S-Left");
+        assert_eq!(copied(&mut app), ["first after\ncopy second"]);
+        key(&mut app, "S-Right");
+        assert_eq!(copied(&mut app), [" after\ncopy second"]);
+        app.click_at(point(&app, 1, 22), 500);
+        assert!(app.current.view.selection.is_none());
+        key(&mut app, "S-Right");
+        assert_eq!(copied(&mut app), ["first"]);
+        key(&mut app, "S-Left");
+        assert!(app
+            .current
+            .view
+            .selection
+            .and_then(Selection::range)
+            .is_none());
+    }
+
+    #[test]
+    fn forge_selection_keeps_an_excluded_edge_out_on_shift_click() {
+        let html = "<p><b style='user-select:all'>one</b></p><p>after</p>";
+        let mut app = app(site().page("https://example.org/d", "text/html", html));
+        typed(&mut app, "example.org/d");
+        app.drag_from(point(&app, 0, 20), point(&app, 1, 2));
+        assert_eq!(copied(&mut app), ["af"]);
+        app.shift_click(point(&app, 1, 4));
+        assert_eq!(copied(&mut app), ["afte"]);
+    }
+
+    #[test]
+    fn forge_selection_snaps_interior_margin_and_find_positions() {
+        let html = "<p>start</p><p><b style='user-select:all'>one<br>two</b> after</p>";
+        let mut app = app(site().page("https://example.org/d", "text/html", html));
+        typed(&mut app, "example.org/d");
+        app.drag_from(point(&app, 0, 0), point(&app, 1, 20));
+        assert_eq!(copied(&mut app), ["start\none\ntwo"]);
+        app.shift_click(point(&app, 1, 20));
+        assert_eq!(copied(&mut app), ["start\none\ntwo"]);
+        let start = text::bounds(laid(&app), &laid(&app).lines()[1]).unwrap().0;
+        let focus = text::page_bounds(laid(&app)).1;
+        app.current.view.select(Some(Selection {
+            anchor: text::Place { offset: 1, ..start },
+            focus,
+        }));
+        key(&mut app, "S-Left");
+        assert_eq!(copied(&mut app), ["one\ntwo afte"]);
+    }
+
+    #[test]
     fn a_drag_selects_across_wrapped_and_logical_lines_and_copies_them() {
         let mut app = two_paragraphs();
         app.drag_from(point(&app, 0, 6), point(&app, 2, 7));
