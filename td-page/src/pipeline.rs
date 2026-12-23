@@ -243,7 +243,18 @@ pub fn parse(
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Parsed, Refusal> {
-    let tree = match Tree::parse(&markup, Source::Markup, page) {
+    parse_markup(markup, want, measure, cancel, page, true)
+}
+
+fn parse_markup(
+    markup: BudgetShared<BudgetString>,
+    want: Want,
+    measure: &mut Measure,
+    cancel: &AtomicBool,
+    page: &Budget,
+    interactive: bool,
+) -> Result<Parsed, Refusal> {
+    let tree = match Tree::parse_with_disclosures(&markup, Source::Markup, page, interactive) {
         Ok(tree) => BudgetShared::new(page, tree)?,
         Err(refusal) => {
             stopped(cancel, Step::Down)?;
@@ -265,7 +276,7 @@ pub fn markup_page(
     cancel: &AtomicBool,
     page: &Budget,
 ) -> Result<Page, Refusal> {
-    match parse(markup, want, measure, cancel, page)? {
+    match parse_markup(markup, want, measure, cancel, page, false)? {
         Parsed::Tree { tree, markup } => {
             styled_page(tree, Some(markup), None, want, measure, cancel, page)
         }
@@ -928,7 +939,11 @@ pub fn again(again: Again, measure: &mut Measure, cancel: &AtomicBool) -> Result
         };
         let reuse = old
             .as_ref()
-            .filter(|old| redo(old.want, want) != Redo::Cascade && shown == notes.shown)
+            .filter(|old| {
+                core::ptr::eq(old.tree(), &*tree)
+                    && redo(old.want, want) != Redo::Cascade
+                    && shown == notes.shown
+            })
             .map(|old| old.styled_ref().try_clone())
             .transpose()?;
         let retained = if reuse.is_some() {

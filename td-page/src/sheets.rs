@@ -13,6 +13,14 @@ use td_css::{Origin, Sheet, StyleSet, HTML_UA_CSS};
 pub const PAGE_CSS: &str = include_str!("page.css");
 /// The user-agent sheets, in cascade order.
 const USER_AGENT: &[&str] = &[HTML_UA_CSS, PAGE_CSS];
+const DISCLOSURES: &[&str] = &[
+    HTML_UA_CSS,
+    concat!(
+        include_str!("page.css"),
+        "\ndetails > summary:first-of-type::before { content: '▶ ' }\n",
+        "details[open] > summary:first-of-type::before { content: '▼ ' }\n"
+    ),
+];
 const SCRIPTING: &[&str] = &[
     HTML_UA_CSS,
     concat!(
@@ -138,6 +146,8 @@ pub fn compile(
 ) -> Result<(StyleSet, Omitted, Bases), td_css::Error> {
     let ua = if tree.scripting {
         SCRIPTING
+    } else if tree.disclosures() {
+        DISCLOSURES
     } else {
         USER_AGENT
     };

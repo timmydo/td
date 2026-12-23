@@ -814,6 +814,7 @@ struct Current {
     /// was laid for: the old layout's copies, let go ahead of it on the
     /// lane, leave room for those refused.
     refitting: bool,
+    disclosure: Option<BudgetShared<td_page::tree::Tree>>,
     /// What the person changed of the page's form controls.
     forms: Forms,
     /// The focused text field's editor.
@@ -883,6 +884,7 @@ impl Current {
             relay_after: false,
             refit: None,
             refitting: false,
+            disclosure: None,
         }
     }
 
@@ -3747,6 +3749,7 @@ impl App {
     fn let_go_current(&self, old: Current) {
         // The worker dropping the document may be busy with another page.
         script::cancel_request(&old.doc);
+        drop(old.disclosure);
         let Current {
             doc,
             task,
@@ -4270,6 +4273,7 @@ impl App {
             (had, have) => had.is_some() != have.is_some(),
         });
         if !refitting
+            && self.current.disclosure.is_none()
             && !new_fonts
             && laid.is_some_and(|laid| pipeline::redo(laid.want, want) == pipeline::Redo::Nothing)
         {
@@ -4294,13 +4298,18 @@ impl App {
         let root = self.renderer.budget();
         let headroom = root.limit().saturating_sub(root.used());
         // None shown: a relayout that let it go first was cancelled.
-        let keep = laid.is_some_and(|laid| pipeline::fits_beside(laid, want, headroom));
+        let keep = self.current.disclosure.is_some()
+            || laid.is_some_and(|laid| pipeline::fits_beside(laid, want, headroom));
         let parts = self.renderer.relayout_parts(&self.window_budget);
         let Some(page) = self.current.doc.page_mut() else {
             return;
         };
         let (Ok(tree), Ok(budget), Ok((fonts, cancel, answer)), Ok(pictures)) = (
-            page.tree.try_clone(),
+            self.current
+                .disclosure
+                .as_ref()
+                .unwrap_or(&page.tree)
+                .try_clone(),
             page.budget.try_clone(),
             parts,
             pictures,
@@ -4420,7 +4429,14 @@ impl App {
                 };
                 // A step down makes another tree: its places are not the
                 // old one's.
-                let same = BudgetShared::ptr_eq(&shown.tree, &page.tree);
+                let same = std::ptr::eq(shown.tree.document(), page.tree.document());
+                if let Some(wanted) = &self.current.disclosure {
+                    if !same || BudgetShared::ptr_eq(wanted, &page.tree) {
+                        self.current.disclosure = None;
+                    } else {
+                        self.current.again = true;
+                    }
+                }
                 let old = std::mem::replace(shown, page);
                 self.current.excerpt = None;
                 // Copies refused while the old layout held its own are
@@ -4486,7 +4502,14 @@ impl App {
                     self.current.again = true;
                 }
             }
-            Err(Refusal::Limit(_)) if !running.let_go => self.current.kept = true,
+            Err(Refusal::Limit(_)) if !running.let_go => {
+                if running.cancel.load(Ordering::SeqCst) && self.current.disclosure.is_some() {
+                    self.current.again = true;
+                } else {
+                    self.current.disclosure = None;
+                    self.current.kept = true;
+                }
+            }
             Err(Refusal::Limit(_)) => {
                 self.stop_script();
                 let old = std::mem::replace(&mut self.current.doc.body, Body::Resources);
@@ -4794,7 +4817,8 @@ impl App {
     fn focused_control(&self) -> Option<NodeId> {
         let node = self.focused()?;
         let page = self.current.doc.page()?;
-        td_page::controls::ringed(page.tree.document(), node).then_some(node)
+        (td_page::controls::ringed(page.tree.document(), node) || page.tree.is_summary(node))
+            .then_some(node)
     }
 
     /// Acts on form control `node` as `act` asks (DESIGN.md §10, "Form
@@ -5541,6 +5565,23 @@ impl App {
             return false;
         };
         let document = page.tree.document();
+        if page.tree.is_summary(node) {
+            let tree = self.current.disclosure.as_ref().unwrap_or(&page.tree);
+            match tree.toggled(node, &page.budget) {
+                Ok(next) => {
+                    if let Some(running) = &self.current.relayout {
+                        running.cancel.store(true, Ordering::SeqCst);
+                    }
+                    self.current.disclosure = Some(next);
+                    self.current.view.selection = None;
+                    self.relayout();
+                }
+                Err(_) => {
+                    self.message = Some(Cow::Borrowed("the disclosure could not change: memory"))
+                }
+            }
+            return true;
+        }
         let Some(press) = controls::press(document, node) else {
             return false;
         };
@@ -6702,7 +6743,10 @@ impl App {
         else {
             return;
         };
-        let label = if link.is_none() && self.current.doc.script.is_none() {
+        let summary = link
+            .and_then(|at| self.current.view.ring(&laid).get(at))
+            .is_some_and(|&(id, _)| laid.tree().is_summary(id));
+        let label = if (link.is_none() || summary) && self.current.doc.script.is_none() {
             self.current
                 .view
                 .node_at(&laid, measure, &pane, x, y)
@@ -6722,7 +6766,8 @@ impl App {
                 now: self.clock.now(),
             },
             |view, item| {
-                link.map(|at| Target::Link(at, behind))
+                link.filter(|_| !summary || label.is_none())
+                    .map(|at| Target::Link(at, behind))
                     .or_else(|| {
                         unlinked_image(&laid, item, view, &pane, (x, y))
                             .map(|node| Target::Image(node, behind))
@@ -6767,7 +6812,8 @@ impl App {
                 let control = self.current.laid().and_then(|laid| {
                     let &(node, _) = self.current.view.ring(laid).get(link)?;
                     let document = laid.tree().document();
-                    td_page::controls::ringed(document, node).then_some(node)
+                    (td_page::controls::ringed(document, node) || laid.tree().is_summary(node))
+                        .then_some(node)
                 });
                 match control {
                     Some(node) => {
@@ -7057,14 +7103,14 @@ fn push_bounded(list: &mut Vec<Entry>, entry: Entry) {
 }
 
 const PAGE_KEYS: &[(&str, &str)] = &[
-    ("Tab, Shift+Tab", "next or previous link or form control"),
+    ("Tab, Shift+Tab", "next or previous link, disclosure summary or form control"),
     (
         "Return",
-        "follow the focused link, press a button, send a text field's form, break a text area's line, or press a file input",
+        "follow the focused link, toggle a disclosure summary, press a button, send a text field's form, break a text area's line, or press a file input",
     ),
     (
         "Space (control)",
-        "toggle the focused check box, check the radio button, press a button or a file input",
+        "toggle the focused check box or disclosure summary, check the radio button, press a button or a file input",
     ),
     (
         "Up, Down (select)",
@@ -13052,6 +13098,110 @@ mod tests {
         ));
         typed(&mut app, "example.org/f");
         assert_eq!(app.current.refresh, None);
+    }
+
+    #[test]
+    fn native_disclosure_layered_child_activates_summary() {
+        let cases=&[
+            "<details><summary><span style='position:relative;display:block'>Show</span></summary>inside</details>",
+            "<details><summary><span style='position:relative;display:block;visibility:hidden'>Show</span></summary>inside</details>",
+        ];
+        for &html in cases {
+            let mut app = app(site().page("https://example.org/f", "text/html", html));
+            typed(&mut app, "example.org/f");
+            let line = laid(&app)
+                .lines()
+                .iter()
+                .position(|l| l.fragments.iter().any(|f| !f.generated))
+                .unwrap();
+            app.click_at(point(&app, line, 1), 100);
+            relaid(&mut app);
+            assert!(page_text(&app).contains("inside"));
+        }
+    }
+
+    #[test]
+    fn native_disclosure_inline_summary_keeps_inner_field_hits() {
+        let html="<details><summary id=s style='display:inline'><label for=i>label</label><input id=i value=hello></summary>inside</details>";
+        let mut app = app(site().page("https://example.org/f", "text/html", html));
+        typed(&mut app, "example.org/f");
+        let s = by_id(&app, "s");
+        let i = by_id(&app, "i");
+        assert!(laid(&app).control_box(s).is_some());
+        let (x, y) = on_control(&app, i);
+        app.click_at((x, y), 100);
+        assert_eq!(app.focused(), Some(i));
+        assert_eq!(app.current.field.as_ref().unwrap().entry.caret(), 0);
+        app.focus_control(s);
+        app.click_at((x - 8, y + 6), 600);
+        assert_eq!(app.focused(), Some(i));
+        app.focus_control(s);
+        key(&mut app, "Return");
+        relaid(&mut app);
+        assert!(page_text(&app).contains("inside"));
+    }
+
+    #[test]
+    fn native_disclosure_recascades_and_keeps_control_state() {
+        let html = "<style>details[open]+p {display:none}</style>
+          <details>leading<summary id=s><b>Show</b> <a href=#x id=l>link</a></summary>
+          secret<input id=i><summary id=late>second</summary></details><p>closed</p>
+          <details open><summary id=t>Hide</summary>other</details><p id=x>end</p>";
+        let mut app = app(site().page("https://example.org/f", "text/html", html));
+        typed(&mut app, "example.org/f");
+        let s = by_id(&app, "s");
+        let i = by_id(&app, "i");
+        let t = by_id(&app, "t");
+        let visible = page_text(&app);
+        assert!(
+            visible.contains("Show") && visible.contains("closed") && visible.contains("other"),
+            "{visible}"
+        );
+        assert!(
+            !visible.contains("secret")
+                && !visible.contains("leading")
+                && !visible.contains("second"),
+            "{visible}"
+        );
+        assert!(app.current.view.index_of(laid(&app), i).is_none());
+        let glyphs = painted(&mut app);
+        assert!(glyphs.iter().any(|g| g.1 == '▶'), "{glyphs:?}");
+        assert!(glyphs.iter().any(|g| g.1 == '▼'));
+        let l = by_id(&app, "l");
+        let link = app.current.view.index_of(laid(&app), l).unwrap();
+        let (_, y) = point(&app, 0, 1);
+        assert!((0..300).any(|x| app.link_at(x, y) == Some(link)));
+        app.click_at(on_control(&app, s), 100);
+        relaid(&mut app);
+        assert!(!painted(&mut app).iter().any(|g| g.1 == '▶'));
+        assert_eq!(app.focused(), Some(s));
+        assert!(page_text(&app).contains("secret"));
+        assert!(!page_text(&app).contains("closed"));
+        assert!(app
+            .current
+            .view
+            .index_of(laid(&app), by_id(&app, "late"))
+            .is_none());
+        app.focus_control(i);
+        key(&mut app, "x");
+        app.focus_control(s);
+        key(&mut app, "space");
+        relaid(&mut app);
+        assert!(!page_text(&app).contains("secret"));
+        key(&mut app, "Return");
+        relaid(&mut app);
+        resize(&mut app, 390);
+        assert!(page_text(&app).contains("secret"));
+        assert_eq!(app.current.forms.typed(i), Some("x"));
+        app.focus_control(t);
+        key(&mut app, "Return");
+        relaid(&mut app);
+        assert!(!page_text(&app).contains("other"));
+        assert!(page_text(&app).contains("secret"));
+        key(&mut app, "space");
+        key(&mut app, "space");
+        relaid(&mut app);
+        assert!(!page_text(&app).contains("other"));
     }
 
     #[test]

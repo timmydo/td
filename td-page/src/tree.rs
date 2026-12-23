@@ -38,17 +38,19 @@ pub struct Tree {
     document: BudgetShared<Document>,
     pub(crate) scripting: bool,
     tables: BudgetShared<Tables>,
+    toggles: Option<BudgetShared<BudgetVec<u8>>>,
     public: Option<BudgetShared<Inputs>>,
     pub(crate) canvases: Option<BudgetShared<crate::canvas::Surfaces>>,
 }
 
 struct Tables {
     source: Source,
+    disclosures: bool,
     /// Each node's place in tree order, by its index.
     rank: BudgetVec<u32>,
     /// Each node's nearest `a` or `area` with an `href`, itself included.
     link: BudgetVec<Option<NodeId>>,
-    /// Each node's `OFF` and, a fieldset's, `LEGEND` bits.
+    /// Fieldset and disclosure bits, indexed by node.
     fieldset: BudgetVec<u8>,
     /// `style` elements whose type is CSS's and `<link rel=stylesheet>`s
     /// with an `href`, in tree order.
@@ -224,6 +226,10 @@ const LEGEND: u8 = 2;
 /// A `fieldset disabled`, marked as the walk meets it, so its children
 /// test a bit rather than its attributes.
 const DISABLING: u8 = 4;
+const SUMMARY: u8 = 8;
+const DISCLOSURE: u8 = 16;
+const OPEN: u8 = 32;
+const CHANGED: u8 = 64;
 
 /// Whether `id`, a child of `parent` met in tree order, is disabled by a
 /// fieldset: as its parent is, or by its parent, a disabled fieldset,
@@ -463,10 +469,80 @@ fn next(document: &Document, id: NodeId, skip: bool) -> Option<NodeId> {
     None
 }
 
+impl td_layout::StateProvider for Tree {
+    fn state(&self, _node: NodeId, _state: td_css::selectors::State) -> bool {
+        false
+    }
+
+    fn details_open(&self, node: NodeId) -> Option<bool> {
+        let bits = *self.tables.fieldset.get(node.index())?;
+        let toggle = self
+            .toggles
+            .as_ref()
+            .and_then(|v| v.get(node.index()))
+            .copied()
+            .unwrap_or(0);
+        // Preserve a parsed open value only until the first activation.
+        (bits & DISCLOSURE != 0 && (bits & OPEN == 0 || toggle & CHANGED != 0))
+            .then_some((bits ^ toggle) & OPEN != 0)
+    }
+
+    fn summary(&self, node: NodeId) -> bool {
+        self.is_summary(node)
+    }
+}
+
 impl Tree {
+    pub(crate) fn disclosures(&self) -> bool {
+        self.tables.disclosures
+    }
+
+    pub fn is_summary(&self, node: NodeId) -> bool {
+        self.tables
+            .fieldset
+            .get(node.index())
+            .is_some_and(|bits| bits & SUMMARY != 0)
+    }
+
+    /// Share the parsed document and its indices across a disclosure change.
+    pub fn toggled(
+        &self,
+        summary: NodeId,
+        page: &Budget,
+    ) -> Result<BudgetShared<Self>, BudgetError> {
+        let owner = self
+            .document
+            .node(summary)
+            .filter(|_| self.is_summary(summary))
+            .and_then(|n| n.parent())
+            .ok_or(BudgetError::Limit)?;
+        let mut bits = match &self.toggles {
+            None => BudgetVec::filled(page, self.document.len(), 0u8)?,
+            Some(old) => {
+                let mut next = td_alloc::BudgetVec::with_capacity(page, old.len())?;
+                next.try_extend_from_slice(old)?;
+                next
+            }
+        };
+        let flags = bits.get_mut(owner.index()).ok_or(BudgetError::Limit)?;
+        *flags = (*flags ^ OPEN) | CHANGED;
+        let mut next = self.without_canvases()?;
+        next.toggles = Some(BudgetShared::new(page, bits)?);
+        BudgetShared::new(page, next)
+    }
+
     /// `markup` parsed under a child of `page` capped at td-html's tree
     /// ceiling, its tables charged to `page`.
     pub fn parse(markup: &str, source: Source, page: &Budget) -> Result<Self, Refusal> {
+        Self::parse_with_disclosures(markup, source, page, false)
+    }
+
+    pub(crate) fn parse_with_disclosures(
+        markup: &str,
+        source: Source,
+        page: &Budget,
+        interactive: bool,
+    ) -> Result<Self, Refusal> {
         let tree = page.child(MAX_TREE_BYTES.saturating_add(Budget::metadata_bytes()))?;
         let document = parse_with_budget(markup, ParseLimits::default(), &tree).map_err(
             |error| match error {
@@ -475,7 +551,7 @@ impl Tree {
             },
         )?;
         let document = BudgetShared::new(page, document)?;
-        Self::over(document, source, page, false, |_| None)
+        Self::over(document, source, page, false, interactive, |_| None)
     }
 
     /// Adopt an immutable copy of the scripting-enabled HTML document. The caller
@@ -505,6 +581,7 @@ impl Tree {
             Source::Markup,
             page,
             true,
+            false,
             values,
         )
     }
@@ -514,11 +591,13 @@ impl Tree {
         source: Source,
         page: &Budget,
         scripting: bool,
+        interactive: bool,
         mut values: impl FnMut(NodeId) -> Option<(Public<'a>, bool)>,
     ) -> Result<Self, Refusal> {
         let count = document.len();
         let mut rank = BudgetVec::filled(page, count, NONE)?;
         let mut link = BudgetVec::filled(page, count, None)?;
+        let mut disclosures = false;
         let mut fieldset = BudgetVec::filled(page, count, 0u8)?;
         let mut sheets = BudgetVec::new(page)?;
         let mut joined = BudgetVec::new(page)?;
@@ -573,6 +652,20 @@ impl Tree {
                     datalist = Some(last_within(&document, id));
                 }
                 match name {
+                    "details" if interactive => {
+                        if let Some((summary, _)) = document.children(id).find(|(child, _)| {
+                            html_element(&document, *child).is_some_and(|e| e.name == "summary")
+                        }) {
+                            disclosures = true;
+                            if let Some(bits) = fieldset.get_mut(id.index()) {
+                                *bits |= DISCLOSURE
+                                    | (u8::from(element.attribute("open").is_some()) * OPEN);
+                            }
+                            if let Some(bits) = fieldset.get_mut(summary.index()) {
+                                *bits |= SUMMARY;
+                            }
+                        }
+                    }
                     "input" if scripting => {
                         if let Some(value) = Display::copy(element, page, || values(id))? {
                             public.try_push((order.saturating_sub(1), id, value))?;
@@ -643,6 +736,7 @@ impl Tree {
             resolve_owners(&document, &mut named, page)?;
         }
         let tables = Tables {
+            disclosures,
             source,
             rank,
             link,
@@ -659,6 +753,7 @@ impl Tree {
             document,
             scripting,
             tables: BudgetShared::new(page, tables)?,
+            toggles: None,
             public: if public.is_empty() {
                 None
             } else {
@@ -673,6 +768,11 @@ impl Tree {
             document: self.shared()?,
             scripting: self.scripting,
             tables: self.tables.try_clone()?,
+            toggles: self
+                .toggles
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()?,
             public: self
                 .public
                 .as_ref()
@@ -704,6 +804,11 @@ impl Tree {
             document: self.shared()?,
             scripting: self.scripting,
             tables: self.tables.try_clone()?,
+            toggles: self
+                .toggles
+                .as_ref()
+                .map(BudgetShared::try_clone)
+                .transpose()?,
             public: Some(BudgetShared::new(page, public)?),
             canvases: self
                 .canvases
@@ -937,9 +1042,13 @@ impl Tree {
         html_element(&self.document, id)?.attribute("sizes")
     }
 
-    /// An element's attribute, as written: a sheet's or a `source`'s
-    /// `media`, a `source`'s `type`.
+    /// An element's attribute, including a disclosure's projected `open`.
     pub fn attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+        if name == "open" {
+            if let Some(open) = td_layout::StateProvider::details_open(self, id) {
+                return open.then_some("");
+            }
+        }
         html_element(&self.document, id)?.attribute(name)
     }
 
@@ -1401,6 +1510,29 @@ pub(crate) mod tests {
     thread_local! {
         /// The ancestors `Tree::drawing` has walked on this thread.
         pub(crate) static ANCESTORS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn native_disclosures_project_open_without_mutating_the_document() {
+        let page = Budget::new(4 << 20).unwrap();
+        let tree = Tree::parse_with_disclosures(
+            "<details id=d open=old><summary id=s>show</summary></details>",
+            Source::Markup,
+            &page,
+            true,
+        )
+        .unwrap();
+        let d = by_id(&tree, "d");
+        let s = by_id(&tree, "s");
+        assert_eq!(tree.attribute(d, "open"), Some("old"));
+        assert!(tree.toggled(s, &Budget::new(64).unwrap()).is_err());
+        let closed = tree.toggled(s, &page).unwrap();
+        assert_eq!(closed.attribute(d, "open"), None);
+        assert_eq!(
+            closed.toggled(s, &page).unwrap().attribute(d, "open"),
+            Some("")
+        );
+        assert_eq!(tree.attribute(d, "open"), Some("old"));
     }
 
     fn tree(markup: &str) -> Tree {

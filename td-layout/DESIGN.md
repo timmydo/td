@@ -42,6 +42,11 @@ bounded subset, not a claim to implement browser layout generally.
 The caller supplies the Document and compiled StyleSet. StyledDocument
 can borrow the document or retain a BudgetShared<Document> through shared().
 The shared form has no self-referential borrow and can move to a worker.
+`shared_with_state` borrows the supplied provider during construction.
+All elements still cascade in document order. For a closed native
+disclosure only the designated summary among its children generates
+boxes. The box walk skips the other subtrees, including direct text.
+The provider answers both questions in constant time per node.
 It computes parents before children through td-dom's HTML projection and
 owns a style pool and flat box/source records. Detached
 template contents and foreign subtrees have the same exclusion as td-dom:

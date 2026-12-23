@@ -326,8 +326,29 @@ impl View {
         x: i64,
         y: i64,
     ) -> Option<usize> {
-        let hit = self.pointed(laid, measure, pane, x, y)?;
-        self.index_of(laid, hit.action?)
+        let hit = self.pointed(laid, measure, pane, x, y);
+        if let Some(action) = hit.as_ref().and_then(|hit| hit.action) {
+            return self.index_of(laid, action);
+        }
+        if !self.controls || !laid.tree().disclosures() || !pane.rect.contains(x, y) {
+            return None;
+        }
+        let (px, py) = self.point(pane, x, y);
+        let node = laid.control_box_at(px, py, self.frame(pane).scroll())?;
+        if !laid.tree().is_summary(node)
+            || hit.is_some_and(|hit| {
+                laid.geometry_of(node)
+                    .is_some_and(|at| hit.layer > laid.inner_layer(at))
+                    && hit.node.is_some()
+                    && !core::iter::successors(hit.node, |&id| {
+                        laid.tree().document().node(id)?.parent()
+                    })
+                    .any(|id| id == node)
+            })
+        {
+            return None;
+        }
+        self.index_of(laid, node)
     }
 
     /// The piece or control and any default action in the view's ring.
@@ -347,7 +368,10 @@ impl View {
         // A block-level control is on no line, and a `button` element
         // holds lines of its own: each pointed at by its box.
         if self.controls {
-            if let Some(node) = laid.control_box_at(px, py, scroll) {
+            if let Some(node) = laid
+                .control_box_at(px, py, scroll)
+                .filter(|&node| !laid.tree().is_summary(node))
+            {
                 let layer = laid.geometry_of(node).map_or(0, |at| laid.inner_layer(at));
                 return Some(Pointed {
                     node: Some(node),
@@ -447,7 +471,10 @@ impl View {
         }
         let (px, py) = self.point(pane, x, y);
         let scroll = self.frame(pane).scroll();
-        if let Some(node) = laid.control_box_at(px, py, scroll) {
+        if let Some(node) = laid
+            .control_box_at(px, py, scroll)
+            .filter(|&node| !laid.tree().is_summary(node))
+        {
             let at = laid.geometry_of(node)?;
             let g = laid.geometry(at)?;
             let (gx, gy) = laid.point_for(at, (px, py), scroll);

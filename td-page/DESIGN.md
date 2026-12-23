@@ -112,6 +112,17 @@ A page made, laid out and painted, and the places over it:
   shown and framed focused by its own box as a block-level control is,
   not by the boxes its `::before` and `::after` lay in it.
 
+The interactive `pipeline::parse` also marks the first direct HTML
+summary child of each details element in the same index as fieldset
+state. Each sibling list is scanned at most once for that purpose.
+The effective open state supplies selector matching and box generation.
+The page sheet adds a generated marker on those pages. A summary joins
+the control ring by its box, yielding to links and controls inside it.
+`Tree::toggled` shares the document and indices, charging a byte per
+node for the new immutable toggle map. A different tree handle forces
+a fresh cascade. Passive `markup_page` callers and script snapshots
+keep their fully expanded content.
+
 td-web/DESIGN.md is the contract for what these do: §10's "Pipeline
 and threads" (the steps; the threads are the caller's), "Memory" (a
 page's terms), "Sources", "Subresources" (gathering and cascade order;

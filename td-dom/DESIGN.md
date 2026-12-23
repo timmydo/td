@@ -90,6 +90,12 @@ A caller can supply those states through `StateProvider::state(NodeId,
 State)` and must keep them stable throughout a matching/cascade operation.
 It owns hover propagation to ancestors, focus, and checked/selected
 host-language semantics; attributes alone do not select a dynamic state.
+For native disclosures a provider can supply the effective presence
+of an HTML details element's `open` attribute (an added attribute has
+the empty value) and identify its summary for the layout walk.
+A summary that computes to inline gets an inline-block box for
+pointer and keyboard activation, as a button does.
+Without that projection matching reads the parsed attribute as usual.
 There is no visited-history query, and td-css's visited selectors remain
 false.
 

@@ -32,6 +32,16 @@ impl From<BudgetError> for Error {
 /// and checked/selected semantics. Browsing history has no query.
 pub trait StateProvider {
     fn state(&self, node: NodeId, state: State) -> bool;
+
+    /// The native disclosure state. None keeps the parsed attribute.
+    fn details_open(&self, _node: NodeId) -> Option<bool> {
+        None
+    }
+
+    /// The summary exempt from a closed disclosure's box suppression.
+    fn summary(&self, _node: NodeId) -> bool {
+        false
+    }
 }
 struct NoState;
 impl StateProvider for NoState {
@@ -338,6 +348,11 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
         if self.element.namespace != Namespace::Html {
             return self.element.attribute(name);
         }
+        if self.element.name == "details" && name.eq_ignore_ascii_case("open") {
+            if let Some(open) = self.tree.state.details_open(self.id) {
+                return open.then_some("");
+            }
+        }
         // An HTML element's names are lowercase as td-html reads them.
         self.element
             .attributes
@@ -403,7 +418,8 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
     /// An HTML `button` is laid as an inline-block where it computes
     /// inline (HTML §15.5.3).
     fn inline_as_block(&self) -> bool {
-        self.element.namespace == Namespace::Html && self.element.name.as_str() == "button"
+        self.element.namespace == Namespace::Html
+            && (self.element.name.as_str() == "button" || self.tree.state.summary(self.id))
     }
 }
 /// Whether `e`, reached by the walk, is an inline drawing.

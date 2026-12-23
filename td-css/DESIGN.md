@@ -891,8 +891,8 @@ generic keyword. Unquoted identifier sequences are joined by single
 spaces; CSS-wide and generic keywords cannot be words of such a name.
 
 The embedded `HTML_UA_CSS` supplies common block elements, details and
-summary among them (a closed details still shows its content and its
-summary draws no disclosure marker), hidden metadata and script/style,
+summary among them (td-page adds native disclosure markers and
+td-layout handles folding under a caller's state), hidden metadata and script/style,
 body inset, paragraphs/headings/lists, monospace code and pre,
 emphasis, links and table display roles. It is an ordinary UA
 sheet parsed through the same engine, explicitly supplied by the caller;

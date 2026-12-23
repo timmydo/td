@@ -157,13 +157,14 @@ fn background_gradient(style: &ComputedStyle) -> bool {
 /// Whether box `g` is a control's pointed at and shown by its box: a
 /// block-level replaced control's, or a `button` element's own, not one
 /// its `::before` or `::after` lays, whose geometry names it too.
-pub(crate) fn boxed_control(document: &td_html::document::Document, g: &BoxGeometry) -> bool {
+pub(crate) fn boxed_control(tree: &Tree, g: &BoxGeometry) -> bool {
+    let document = tree.document();
     if g.pseudo.is_some() {
         false
     } else if g.replaced {
         crate::controls::is_control(document, g.node)
     } else {
-        crate::controls::is_button(document, g.node)
+        crate::controls::is_button(document, g.node) || tree.is_summary(g.node)
     }
 }
 
@@ -213,7 +214,17 @@ impl Styled {
             canvas: tree.canvases.is_some(),
             ..limits
         };
-        let styled = StyledDocument::shared(tree.shared()?, set, input_bytes, limits, page)?;
+        let state = tree
+            .disclosures()
+            .then_some(&*tree as &dyn td_layout::StateProvider);
+        let styled = StyledDocument::shared_with_state(
+            tree.shared()?,
+            set,
+            input_bytes,
+            limits,
+            state,
+            page,
+        )?;
         let mut node_box = BudgetVec::filled(page, tree.document().len(), NONE)?;
         let boxes = styled.boxes();
         let mut decorations = td_alloc::BudgetVec::with_capacity(page, boxes.len())?;
@@ -1613,7 +1624,8 @@ impl Laid {
         // its links.
         let document = tree.document();
         let usable = |node: NodeId, style: StyleId| {
-            !crate::controls::disabled(tree, node) && !invisible(&styled, style)
+            (tree.is_summary(node) || !crate::controls::disabled(tree, node))
+                && !invisible(&styled, style)
         };
         let mut controls: BudgetVec<(NodeId, u32)> = BudgetVec::new(memory)?;
         for (index, line) in layout.lines.iter().enumerate() {
@@ -1627,7 +1639,7 @@ impl Laid {
         // A `button` element is pointed at and shown by its box, as a
         // block-level control is.
         for g in layout.boxes.iter() {
-            if boxed_control(document, g) && usable(g.node, g.style) {
+            if boxed_control(tree, g) && usable(g.node, g.style) {
                 let below = layout.lines.partition_point(|line| line.y < g.border.y);
                 let index = u32::try_from(below).unwrap_or(NONE);
                 controls.try_push((g.node, index))?;
@@ -2654,8 +2666,7 @@ impl Laid {
     /// in the layout's pixels.
     pub fn control_box(&self, node: NodeId) -> Option<Rect> {
         let g = self.geometry(self.geometry_of(node)?)?;
-        let document = self.tree().document();
-        boxed_control(document, g).then_some(g.border)
+        boxed_control(self.tree(), g).then_some(g.border)
     }
 
     /// A control's style and its box's width and height, in CSS px, laid
@@ -2684,11 +2695,11 @@ impl Laid {
     /// positioned in a button. Only the chunks of boxes reaching the
     /// point's row are looked through.
     pub fn control_box_at(&self, x: f64, y: f64, scroll: (f64, f64)) -> Option<NodeId> {
-        let document = self.tree().document();
         let holds = |at: u32| {
             let g = self.geometry(at)?;
             // Drawn: a box not shown takes no point from what is under it.
-            if !boxed_control(document, g) || invisible(&self.styled, g.style) || self.inert(at) {
+            if !boxed_control(self.tree(), g) || invisible(&self.styled, g.style) || self.inert(at)
+            {
                 return None;
             }
             let (px, py) = self.point_for(at, (x, y), scroll);

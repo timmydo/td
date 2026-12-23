@@ -694,6 +694,27 @@ fn qualify_decision(decision: &str, tls: Option<&std::path::Path>) {
         }
     }
     let submit = button(&app, decision, "");
+    if matches!(decision, "deferred" | "changes" | "rejected") {
+        assert!(app.current.view.index_of(laid(&app), submit).is_none());
+        let tree = laid(&app).tree();
+        let summary = tree
+            .document()
+            .nodes()
+            .find(|(id, _)| {
+                tree.is_summary(*id)
+                    && tree
+                        .document()
+                        .children(*id)
+                        .any(|(_, n)| n.text() == Some("Other decisions"))
+            })
+            .unwrap()
+            .0;
+        app.focus_control(summary);
+        assert_eq!(app.focused(), Some(summary));
+        key(&mut app, "Return");
+        relaid(&mut app);
+        assert!(app.current.view.index_of(laid(&app), submit).is_some());
+    }
     press(&mut app, submit);
     let audit = forge.run(&["review-audit", "repo", &forge.ticket]);
     let history = format!("{home}?history={}", forge.ticket);

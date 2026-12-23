@@ -1342,7 +1342,8 @@ fn paint_box(
     // colour, two CSS px thick.
     if marks.focus == Some(g.node)
         && g.pseudo.is_none()
-        && crate::controls::is_button(laid.tree().document(), g.node)
+        && (crate::controls::is_button(laid.tree().document(), g.node)
+            || laid.tree().is_summary(g.node))
     {
         if let Some(rect) = frame.rect(b.x, b.y, b.width, b.height) {
             let one = frame.stroke().saturating_mul(2);

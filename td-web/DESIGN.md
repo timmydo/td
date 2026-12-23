@@ -1533,10 +1533,10 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+K` | start an explicit web search with `? ` |
 | `Escape` (address) | restore the current URL and return to the page |
 | `Down`, `Up` (address) | step through the history's suggestions for what is typed ("Suggestions"); with none, `Down` goes to the page, as `Tab` does |
-| `Tab`, `Shift+Tab` | focus the next or previous link or form control, clearing the selection |
-| `Enter` (page) | follow the focused link; press a focused button, a submit button submitting its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line; on a file input, as `Space` |
+| `Tab`, `Shift+Tab` | focus the next or previous link, disclosure summary or form control, clearing the selection |
+| `Enter` (page) | toggle a focused disclosure summary, follow the focused link or press a focused button, a submit button submitting its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line; on a file input, as `Space` |
 | `Ctrl+Enter` (page) | open the focused link in a tab behind the one shown ("Tabs") |
-| `Space` (control) | toggle a focused check box, check a focused radio button (its group cleared), press a focused button; on a file input, choose its files in td-portal's file chooser |
+| `Space` (control) | toggle a focused disclosure summary or check box, check a focused radio button (its group cleared), press a focused button; on a file input, choose its files in td-portal's file chooser |
 | typing (text field or area) | edit the focused text field or text area in place (an area's `Up`, `Down`, `Home` and `End` by the rows it shows, or its lines when not wrapped): letters, `Space` and `/` its text, the arrows, `Home`, `End`, `Backspace`, `Delete`, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` on it (§10, "Form controls") |
 | `Ctrl+Shift+H` (password) | show or mask the focused password's characters; masked again when the focus leaves |
 | `Up`, `Down` (control) | a focused select's option before or after, disabled ones passed by, not past its ends |
@@ -1616,6 +1616,16 @@ matches, the current one's index kept as far as there are as many,
 nothing moved to or selected. A relayout that steps down to another
 rung's tree (§10, "Cuts") lets the selection, the marks and the focused
 link go, places of the old tree naming nothing in the new.
+
+**Disclosures.** On a native markup page a details element with an
+explicit summary shows its first such child and a disclosure marker.
+A closed one hides its other children from layout, selection and the
+focus ring. Click the summary or press Space or Enter on it to toggle
+`open`. A link inside follows its own address. The render thread
+cascades again, keeping the old layout until success. The document,
+form edits and focus on the summary survive the change. Multiple
+activations use the latest requested state. Details without a summary
+stay expanded. Named groups and scripted toggle events are unsupported.
 
 **Navigation controls.** Back and Forward to the left of the address
 field include the live document's History API entries. The third button
@@ -6379,7 +6389,7 @@ SHA-256 in `script-src`.
 | Page or interaction | Needs | td-web |
 | --- | --- | --- |
 | Sign-in and pairing (`/`) | POST forms, `Origin`, the session cookie, a 401 body | works: pairs over SSH, keeps and sends the cookie, signs out |
-| Queue, PR (`?pr=`), commits (`&commit=`) and files (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>`, a full diff of at most 2 MiB sent without a length | shown; see the gaps below |
+| Queue, PR (`?pr=`), commits (`&commit=`) and files (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>`, a full diff of at most 2 MiB sent without a length | shown, including native disclosures (§8) |
 | Decisions (approve and land, land, defer, changes, reject) | named submit buttons in POST forms | qualified for each decision, including land after CLI approval |
 | Line comments | hidden input, `select`, `type=number` and `required` text, POST | works: filled, validated and sent |
 | Builders (`?builders`), keys (`?keys`), reports, history, mirrors | GET pages | shown |
@@ -6390,10 +6400,6 @@ SHA-256 in `script-src`.
 
 **Gaps that need no design decision.**
 
-- `<details>` and `<summary>` lay out as blocks, but a closed details
-  shows its content, its summary draws no disclosure marker, and
-  activating a summary does not toggle `open`: that restyles the page
-  from a changed tree, which td-web does today only for script.
 - td-css drops rules whose selectors use `:target` or
   `:focus-visible`, and declarations using `clamp()`, `min()` or
   `max()` in a property value; it ignores `color-scheme`,

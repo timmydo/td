@@ -17,7 +17,8 @@ use td_css::selectors::{Element, PseudoElement};
 pub use td_css::sharing::StyleId;
 use td_css::sharing::{PoolLimits, StylePool};
 use td_css::{ComputedStyle, ComputedValue, Property, StyleSet};
-use td_dom::{HtmlTree, StateProvider};
+use td_dom::HtmlTree;
+pub use td_dom::StateProvider;
 use td_html::document::{Document, Namespace, Node, NodeId};
 
 /// Default input admission: a page's markup.
@@ -670,6 +671,13 @@ impl<'d> StyledDocument<'d> {
             let parent = node
                 .parent()
                 .and_then(|p| parents.get(p.index()).copied().flatten());
+            // Keep all siblings for selectors. Only the first summary of
+            // a closed disclosure contributes boxes, including text nodes.
+            let suppressed = state.is_some_and(|s| {
+                node.parent()
+                    .is_some_and(|p| s.details_open(p) == Some(false))
+                    && !s.summary(node_id)
+            });
             let style = node_styles
                 .get(node_id.index())
                 .copied()
@@ -680,7 +688,7 @@ impl<'d> StyledDocument<'d> {
                         .and_then(|p: BoxId| out.boxes.get(p.0).map(|b| b.style))
                 });
             let mut descend = false;
-            if let Some(style) = style {
+            if let Some(style) = style.filter(|_| !suppressed) {
                 let depth = node
                     .parent()
                     .and_then(|p| depths.get(p.index()).copied())
@@ -1150,7 +1158,19 @@ impl StyledDocument<'static> {
         limits: Limits<'_>,
         memory: &Budget,
     ) -> Result<Self, Error> {
-        let built = StyledDocument::with_budget(&document, sheets, input_bytes, limits, memory)?;
+        Self::shared_with_state(document, sheets, input_bytes, limits, None, memory)
+    }
+
+    /// Borrow interaction state only for the cascade and box walk.
+    pub fn shared_with_state(
+        document: BudgetShared<Document>,
+        sheets: &StyleSet,
+        input_bytes: usize,
+        limits: Limits<'_>,
+        state: Option<&dyn StateProvider>,
+        memory: &Budget,
+    ) -> Result<Self, Error> {
+        let built = StyledDocument::build(&document, sheets, input_bytes, limits, state, memory)?;
         let data = built.data;
         Ok(Self {
             document: DocumentOwner::Shared(document),
