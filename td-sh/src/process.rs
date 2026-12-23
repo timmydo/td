@@ -93,9 +93,13 @@ impl Fds {
         self.map.get(&fd)
     }
 
+    /// Adopt what the parent passed on. A launcher takes its `gate` alone, by
+    /// number: listing `/proc/self/fd` needs a free descriptor, and the rest
+    /// are already where the command expects them.
     pub(super) fn import_inherited(
         &mut self,
         admission: &impl crate::allocation::Reservations,
+        gate: Option<i32>,
     ) -> std::io::Result<()> {
         let mut import = |fd: i32| -> std::io::Result<()> {
             if let Some(file) = crate::sys::take_inherited(fd)? {
@@ -104,6 +108,9 @@ impl Fds {
             }
             Ok(())
         };
+        if let Some(gate) = gate {
+            return import(gate);
+        }
         match std::fs::read_dir("/proc/self/fd") {
             Ok(entries) => {
                 for entry in entries {
@@ -2384,7 +2391,9 @@ fn launch_gated(
     };
     let number = crate::allocation::format_in(&sh.allowance, format_args!("{}", gate.number()))
         .map_err(|_| Sig::Allocation)?;
-    let report = exec::diag_text(sh, program);
+    let report =
+        crate::allocation::format_in(&sh.allowance, format_args!("{}", exec::Diag(sh, program)))
+            .map_err(|_| Sig::Allocation)?;
     let operands = [
         OsStr::new(&number),
         OsStr::new(&report),
@@ -2400,9 +2409,24 @@ fn launch_gated(
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     match spawn_uninherited(sh, &mut cmd, true, Some(&gate)) {
         Ok(child) => Ok(Some((child, gate))),
-        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => Err(Sig::Allocation),
+        Err(e) if refused_here(&e) => Err(Sig::Allocation),
         Err(_) => Ok(None),
     }
+}
+
+/// Whether an error is this shell's own allocation refused. The kernel's
+/// `ENOMEM` has the same kind but a code, and says nothing about whether a
+/// direct spawn would fit.
+fn refused_here(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::OutOfMemory && e.raw_os_error().is_none()
+}
+
+/// The number of the gate among a launcher's arguments, which are its argv[0]
+/// and then that number.
+pub(super) fn launcher_gate(mut args: impl Iterator<Item = OsString>) -> Option<i32> {
+    (args.next()? == crate::fd_exec::LAUNCHER)
+        .then(|| args.next()?.to_str()?.parse().ok())
+        .flatten()
 }
 
 /// The launcher `launch_gated` starts, or `None` when argv[0] does not ask for
@@ -2806,6 +2830,17 @@ mod thread_state {
 #[cfg(test)]
 mod tests {
     use super::{exec, OpenKind, EEXIST, ENOENT, ENOTDIR};
+
+    /// A launcher the kernel has no memory for is not the shell's allowance
+    /// running out: the command may still be spawned directly.
+    #[test]
+    fn only_the_shells_own_refusal_ends_a_launch() {
+        const ENOMEM: i32 = 12;
+        assert!(super::refused_here(&std::io::ErrorKind::OutOfMemory.into()));
+        let kernel = std::io::Error::from_raw_os_error(ENOMEM);
+        assert_eq!(kernel.kind(), std::io::ErrorKind::OutOfMemory);
+        assert!(!super::refused_here(&kernel));
+    }
 
     /// External `echo` and `cat`, as `#!/bin/sh` scripts in an owned
     /// directory: a host's `/bin` may hold nothing but `sh`. The captures

@@ -42,12 +42,13 @@ first operand; the shell writes it after `TIOCSPGRP`, and closing the
 pipe unwritten ends the launcher. It then executes the command in place,
 keeping the PID, and reports a refused exec itself. The pipe's end
 crosses the spawn as one more descriptor mapping, and the launcher
-adopts what it inherits through the same startup import as any td-sh, so
-the handshake adds no system call, request or adoption. Where the
-launcher cannot start, as without procfs, or the shell cannot vouch that
-the file is an x86-64 ELF program or a `#!` naming one, the command is
-spawned directly and may run before the handover. A file or interpreter
-the shell may not read still goes to the launcher. A script found out by
+adopts that one descriptor, by its number, in the startup import every
+td-sh makes; the command's own stay where the spawn put them. The
+handshake adds no system call, request or adoption. Where the launcher
+cannot start, as without procfs, or the shell cannot vouch that the file
+is an x86-64 ELF program or a `#!` naming one, the command is spawned
+directly and may run before the handover. A file or interpreter the
+shell may not read still goes to the launcher. A script found out by
 `ENOEXEC` is then started behind the gate. A `pre_exec` hook that took
 the terminal in the child would need new `unsafe` and be wrong: Ctrl-Z
 between the handover and the exec would stop a child whose exec
@@ -61,7 +62,7 @@ opened by Rust already have close-on-exec set. The table retains the open
 file description and its offset and locks across clones. The interpreter's
 own procfs file descriptor numbers can differ from the shell numbers.
 
-For a command with extra descriptors, the launcher borrows file sources
+For a command with extra descriptors, the shell borrows file sources
 whose numbered slot keeps its open description. It duplicates other sources
 with `F_DUPFD_CLOEXEC` (1030), starting at 3 and skipping live destinations.
 The same operation probes a requested redirection number against the
@@ -81,7 +82,7 @@ spawn, the worker drops its child handle in the private table and returns
 only the PID. It exits before the shell waits, releasing its snapshot
 of other pipeline ends. The shell reaps that exact positive PID with
 `wait4(pid, &status, 0, NULL)`, retrying interruption. No new executable
-or mounted procfs is needed for the launch. Startup discovery of ambient
+or mounted procfs is needed for the descriptor setup. Startup discovery of ambient
 descriptors uses procfs when mounted, or the POSIX range 3–9 before
 procfs is available. A here-document up to Linux PIPE_BUF (4096 bytes)
 fits in a pipe before launch. Larger documents require Linux 6.3 or

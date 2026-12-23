@@ -2889,26 +2889,28 @@ pub fn write_stderr(sh: &Shell, msg: &str) -> std::io::Result<()> {
 /// dropped, and both it and the line are gated on `commandname`, so a `-c`
 /// command that never enters a builtin reports neither.
 pub fn diag(sh: &Shell, msg: &str) -> std::io::Result<()> {
-    let out = diag_text(sh, msg);
+    let out = format!("{}", Diag(sh, msg));
     write_stderr(sh, &out)
 }
 
-/// What `diag` writes, for a launcher to report a refused exec with.
-pub fn diag_text(sh: &Shell, msg: &str) -> String {
-    let mut out = format!("{}: ", sh.arg0);
-    if let Some(cmd) = sh.commandname.as_deref() {
-        if cmd != sh.arg0 {
-            out.push_str(cmd);
-            out.push_str(": ");
+/// What `diag` writes, for a launcher to report a refused exec with. Writing
+/// it allocates nothing.
+pub(super) struct Diag<'a>(pub &'a Shell, pub &'a str);
+
+impl std::fmt::Display for Diag<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self(sh, msg) = self;
+        write!(f, "{}: ", sh.arg0)?;
+        if let Some(cmd) = sh.commandname.as_deref() {
+            if cmd != sh.arg0 {
+                write!(f, "{cmd}: ")?;
+            }
+            if !sh.interactive || sh.input_is_file {
+                write!(f, "line {}: ", sh.lineno)?;
+            }
         }
-        if !sh.interactive || sh.input_is_file {
-            out.push_str("line ");
-            out.push_str(&sh.lineno.to_string());
-            out.push_str(": ");
-        }
+        f.write_str(msg)
     }
-    out.push_str(msg);
-    out
 }
 
 /// The libbb class: `$0` and the message, with neither component nor line.

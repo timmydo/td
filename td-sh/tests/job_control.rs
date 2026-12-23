@@ -124,6 +124,7 @@ fn a_command_starts_in_the_foreground() -> Result<(), Box<dyn std::error::Error>
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
     }
     // Nor does a program its user may execute but not read.
+    executable(&shell, "guarded", b"#!./unreadable\n. ./ask\n", 0o755)?;
     let child = std::fs::read(shell.directory.path().join("child"))?;
     executable(&shell, "unreadable", &child, 0o111)?;
     let mut input = shell.terminal.master();
@@ -133,12 +134,14 @@ fn a_command_starts_in_the_foreground() -> Result<(), Box<dyn std::error::Error>
         "./plain",
         "./interpreted",
         "./unreadable ask",
+        "./guarded",
         "./child ask 3<ask 4<&- 5<ask 9<ask",
+        "./child ask 3<ask 4<ask 5<ask 6<ask 7<ask 8<ask 9<ask",
         "./child ask < /dev/null",
     ]
     .into_iter()
     .cycle()
-    .take(72)
+    .take(108)
     {
         writeln!(input, "{command}; echo ran=$?")?;
         shell.transcript.until(b"foreground\r\n");
@@ -279,9 +282,43 @@ fn a_launched_command_is_the_one_asked_for() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// A job starts with the stop signals at default, though the shell was started
+/// with them ignored, except those `trap ''` has it ignore. The first setup
+/// leaves the shell whatever this test inherited. The bits of the ignore
+/// mask are the signal's number less one: 19 to 21.
+#[test]
+fn a_trap_makes_a_job_ignore_a_stop() -> Result<(), Box<dyn std::error::Error>> {
+    for setup in [":", "trap '' TSTP TTIN TTOU"] {
+        let mut shell = interactive(setup)?;
+        std::fs::write(
+            shell.directory.path().join("mask"),
+            "while read -r name mask; do\n\
+             [ \"$name\" = SigIgn: ] && echo stops=$(((0x$mask >> 19) & 7))\n\
+             done < /proc/self/status\n",
+        )?;
+        let mut input = shell.terminal.master();
+        for (trap, stops) in [
+            (":", 0),
+            ("trap '' TSTP", 1),
+            ("trap - TSTP; trap '' TTIN", 2),
+            ("trap - TTIN; trap '' TTOU", 4),
+            ("trap '' TSTP TTIN", 7),
+            ("trap - TSTP TTIN TTOU", 0),
+        ] {
+            writeln!(input, "{trap}; ./child mask")?;
+            shell
+                .transcript
+                .until(format!("stops={stops}\r\n").as_bytes());
+        }
+    }
+    Ok(())
+}
+
 /// A launcher is a job like any other before its exec. One started by hand,
 /// behind a gate the test holds, stays there long enough to be stopped,
-/// killed, or let go of unopened.
+/// killed, or let go of unopened. It has adopted its gate and nothing else by
+/// then: a descriptor of the command's is not close-on-exec, as it would be had
+/// the launcher found the gate by listing what it holds.
 #[test]
 fn a_launcher_can_be_stopped_or_killed_before_its_exec() -> Result<(), Box<dyn std::error::Error>> {
     let mut shell = interactive(":")?;
@@ -299,7 +336,7 @@ fn a_launcher_can_be_stopped_or_killed_before_its_exec() -> Result<(), Box<dyn s
         executable(
             &shell,
             "start",
-            b"echo $$ > pid\nexec 3<gate\nexec -a td-sh-launcher ./child \\\n\
+            b"echo $$ > pid\nexec 3<gate 4<start\nexec -a td-sh-launcher ./child \\\n\
               3 report ./child child -c 'echo RAN; exit 7'\n",
             0o644,
         )?;
@@ -307,15 +344,29 @@ fn a_launcher_can_be_stopped_or_killed_before_its_exec() -> Result<(), Box<dyn s
         let _ = std::fs::remove_file(&pid);
         input.write_all(b"./child start; echo status=$?\n")?;
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        let launcher = loop {
             let id = std::fs::read_to_string(&pid).unwrap_or_default();
-            let line = std::fs::read(format!("/proc/{}/cmdline", id.trim())).unwrap_or_default();
-            if line.starts_with(b"td-sh-launcher\0") {
-                break;
+            let proc = Path::new("/proc").join(id.trim());
+            let line = std::fs::read(proc.join("cmdline")).unwrap_or_default();
+            // Blocked in read(2), number 0, on the gate.
+            let call = std::fs::read(proc.join("syscall")).unwrap_or_default();
+            if line.starts_with(b"td-sh-launcher\0") && call.starts_with(b"0 0x3 ") {
+                break proc;
             }
-            assert!(Instant::now() < deadline, "no launcher");
+            assert!(
+                Instant::now() < deadline,
+                "no launcher waiting: {:?}",
+                String::from_utf8_lossy(&call)
+            );
             std::thread::yield_now();
-        }
+        };
+        let info = std::fs::read_to_string(launcher.join("fdinfo/4"))?;
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .ok_or("no flags")?;
+        const CLOEXEC: u32 = 0o2000000;
+        assert_eq!(u32::from_str_radix(flags.trim(), 8)? & CLOEXEC, 0, "{info}");
         match end {
             "stop" => {
                 input.write_all(SUSPEND)?;

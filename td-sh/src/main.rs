@@ -84,7 +84,8 @@ fn main() -> ExitCode {
     process::prime_umask();
     let allowance = exec::ShellAllowance::default();
     let mut fds = process::Fds::new();
-    if let Err(e) = fds.import_inherited(&allowance) {
+    let gate = process::launcher_gate(std::env::args_os());
+    if let Err(e) = fds.import_inherited(&allowance, gate) {
         let _ = writeln!(std::io::stderr(), "td-sh: inherited descriptors: {e}");
         return ExitCode::from(2);
     }
@@ -1100,7 +1101,7 @@ mod confinement {
         assert!(sys.contains(concat!("unsafe", "{std::fs::File::from_raw_fd(fd)}")));
         let main = source("main.rs").split("fn run(").next().unwrap();
         let import = main
-            .find(concat!("fds.import_", "inherited(&allowance)"))
+            .find(concat!("fds.import_", "inherited(&allowance, gate)"))
             .unwrap();
         let evaluate = main.find(concat!("process::on_", "shell_stack(")).unwrap();
         assert!(import < evaluate);
