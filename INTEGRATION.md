@@ -382,8 +382,10 @@ cover landing after CLI approval, deferring, requesting changes,
 rejecting and sharing comments. The last checks the task's feedback
 over the forced command. Advisory consent and cancellation run without
 a worker. An operator CGI fixture exercises builder edits, validation
-and a stale save. The test reads the page's DOM
-and text and the forge's CLI, never pixels. td-web/DESIGN.md, "The
+and a stale save. The test reads the page's DOM, text and the forge's
+CLI. It checks a streamed PR and commit near the 2 MiB limit, plus
+painted glyphs and pointer targeting of the approval button in narrow
+and wide windows. td-web/DESIGN.md, "The
 forge's review site", lists what this does not cover.
 
 The command sets `TD_TEST_TRUSTED_ROOT=private` although td-web's gate

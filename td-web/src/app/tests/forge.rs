@@ -224,7 +224,7 @@ impl Forge {
         run(&mut self.command(args), "")
     }
 
-    fn start() -> Self {
+    fn start(large: bool) -> Self {
         let tool = input("TD_TEST_FORGE");
         let db = input("TD_TEST_DB_SERVER");
         let schema = input("TD_TEST_FORGE_SCHEMA");
@@ -322,6 +322,15 @@ impl Forge {
         git(&["add", "notes"], false);
         git(&["commit", "-m", "Add notes"], false);
         std::fs::write(root.join("notes"), "line zero\nline two\n").unwrap();
+        if large {
+            // Each file fits the 128 KiB preview. Together they force
+            // the PR and commit pages to cut at a file boundary.
+            for n in 0..18 {
+                let line = format!("sample {n:02} {}\n", "abcdefghij".repeat(11));
+                std::fs::write(root.join(format!("sample-{n:02}")), line.repeat(1024)).unwrap();
+            }
+            git(&["add", "--", "sample-*"], false);
+        }
         git(&["commit", "-am", "Reword the first note"], false);
         git(&["push", "host:td.git", "HEAD"], true);
         let tip = git(&["rev-parse", "HEAD"], false);
@@ -450,7 +459,7 @@ fn qualify_forge_review_site() {
 
 // Only the CGI operator can edit capacity. The paired site is read-only.
 fn qualify_builder() {
-    let forge = Forge::start();
+    let forge = Forge::start(false);
     forge.run(&["set-builder", "repo", "desk", "0", "9", "1"]);
     let mut app = app_over(Arc::new(Gateway::Operator {
         tool: forge.tool.clone(),
@@ -495,7 +504,7 @@ fn qualify_builder() {
 
 // Each decision closes a submission. Give each its own repository.
 fn qualify_decision(decision: &str) {
-    let forge = Forge::start();
+    let forge = Forge::start(decision == "rejected");
     if decision == "land" {
         forge.run(&[
             "approve",
@@ -566,6 +575,26 @@ fn qualify_decision(decision: &str) {
     for shown in ["work/topic", "Add notes", "Reword the first note", "notes"] {
         assert!(review.contains(shown), "{shown}: {review}");
     }
+    if decision == "rejected" {
+        assert_eq!(app.current.doc.note, None);
+        assert!(review.len() > 1800 * 1024, "only {} bytes", review.len());
+        for expected in ["sample 00", "sample 14", "a page holds at most 2 MiB"] {
+            assert!(
+                review.contains(expected),
+                "missing {expected} at {} bytes",
+                review.len()
+            );
+        }
+        follow(&mut app, &format!("{ticket}&commit=2"));
+        let commit = page_text(&app);
+        assert_eq!(app.current.doc.note, None);
+        assert!(commit.len() > 1800 * 1024, "only {} bytes", commit.len());
+        assert!(commit.contains("sample 14") && commit.contains("a page holds at most 2 MiB"));
+        follow(&mut app, &ticket);
+        follow(&mut app, "#decision");
+        let (x, y) = on_control(&app, button(&app, "approve-land", ""));
+        assert!(app.page_rect().contains(x, y), "{x},{y}");
+    }
     if decision == "approve-land" {
         follow(&mut app, &format!("?brief={}", forge.ticket));
         let preview = page_text(&app);
@@ -588,6 +617,22 @@ fn qualify_decision(decision: &str) {
         assert!(page_text(&app).contains("Builders"), "{}", page_text(&app));
         follow(&mut app, "?");
         follow(&mut app, &ticket);
+    }
+    if decision == "approve-land" {
+        for width in [390, 1280] {
+            resize(&mut app, width);
+            let node = button(&app, decision, "");
+            app.focus_control(node);
+            let (x, y) = on_control(&app, node);
+            assert!(app.page_rect().contains(x, y), "{width}: {x},{y}");
+            let at = app.link_at(x, y).unwrap();
+            assert_eq!(app.current.view.ring(laid(&app))[at].0, node);
+            let glyphs: String = painted(&mut app)
+                .into_iter()
+                .filter_map(|(_, c, _)| (!c.is_whitespace()).then_some(c))
+                .collect();
+            assert!(glyphs.contains("Approveandlandonmain"), "{width}: {glyphs}");
+        }
     }
     let submit = button(&app, decision, "");
     press(&mut app, submit);
