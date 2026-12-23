@@ -503,13 +503,14 @@ deployment's reserved forms (`tda`, `tdb`, `tdc`, `tdi`, `tdp`, `tdv`,
 as a member, or whose name or UID an account or group of the live
 passwd and group already holds. The one exception is the service's own
 account: the single passwd line and single group line naming it are
-exactly the records of the table's row for it. A malformed line naming
-the account counts as held. A carried UID someone else holds is refused,
-never replaced. Because only the table's row makes a live account the
-service's own, recording an account again in the boot that dropped its
-row is refused: a removal and then a reinstall, or an update that left
-an account out and then a rollback. The installer reboots in between,
-or increment 6 lifts the restriction with a reviewed rule.
+exactly the records boot publishes for an account of this service, at
+the UID the table's row, or without one the ledger, gives the name. The
+record names its service, so no image account and no other service's
+passes. A service can therefore record its account again in the boot
+that dropped its row: a removal and then a reinstall, or an update that
+left an account out and then a rollback. A malformed line naming the
+account counts as held. A carried UID someone else holds is refused,
+never replaced.
 
 At boot, a server's `td-firstboot prepare-primary-profile --services`
 appends each table row to the read-only account projection it already

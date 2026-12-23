@@ -281,6 +281,28 @@ fn holds_exactly(text: &str, name: &str, record: &dyn fmt::Display) -> bool {
     allocation::format_into(&mut buffer, format_args!("{record}")).is_ok_and(|text| text == line)
 }
 
+/// Whether `passwd` and `group` name `account` once each, exactly as boot
+/// publishes it for an account of `service` at `uid`, whatever SSH entry its
+/// row then had. The record names its service, so no other service's account
+/// and no account the image names passes.
+fn publishes(passwd: &str, group: &str, account: &str, uid: u32, service: &str) -> bool {
+    let program = passwd
+        .lines()
+        .find(|line| line.split(':').next() == Some(account))
+        .and_then(|line| line.rsplit(':').next())
+        .and_then(|shell| shell.strip_prefix(SERVICE_ROOT)?.strip_prefix('/'))
+        .and_then(|shell| shell.strip_prefix(service)?.strip_prefix("/current/bin/"))
+        .filter(|program| service_bundle::is_program_name(program));
+    let row = Row {
+        account,
+        uid,
+        service,
+        // The passwd record holds no keys file.
+        entry: program.map(|program| Entry { program, keys: "" }),
+    };
+    holds_exactly(passwd, account, &Passwd(&row)) && holds_exactly(group, account, &Group(&row))
+}
+
 /// Whether a group of `text` lists `name` as a member: a service account
 /// belongs to no supplementary group.
 fn listed_member(text: &str, name: &str) -> bool {
@@ -332,7 +354,7 @@ pub(crate) struct Recorded<'a> {
 /// group of `group` lists as a member, or whose name or uid an account or
 /// group of `passwd` or `group`, the installed tables, holds; the one
 /// passwd line and one group line naming the account are the service's
-/// own when they are exactly the records of the table's row for it. An
+/// own when boot published them for this service (`publishes`). An
 /// account is published when the tables hold exactly its new records and,
 /// for an SSH entry account, `policy`, this boot's SSH policy, holds its
 /// block. `recorded` receives each account in manifest order.
@@ -383,14 +405,14 @@ pub(crate) fn record<'m>(
         {
             return Err(refused(Refusal::HeldByService(name, other.service)));
         }
-        // The service's own account, which boot published exactly as the
-        // table records it.
+        // The service's own account: boot published exactly its record, at
+        // the uid the table or the ledger gives the name.
         let own = prior
             .iter()
             .find(|row| row.account == name)
-            .is_some_and(|row| {
-                holds_exactly(passwd, name, &Passwd(row)) && holds_exactly(group, name, &Group(row))
-            });
+            .map(|row| row.uid)
+            .or_else(|| next.as_ref().unwrap_or(&original).service_uid(name))
+            .is_some_and(|uid| publishes(passwd, group, name, uid, service));
         if listed_member(group, name) || !own && (names(passwd, name) || names(group, name)) {
             return Err(refused(Refusal::HeldByImage(name)));
         }
@@ -1510,6 +1532,49 @@ mod tests {
         assert!(publish.iter().any(|row| row.0 == "td-publish" && row.2));
     }
 
+    /// An update that leaves an account out, or moves its SSH entry, and
+    /// then a rollback; a removal and then a reinstall. Boot has not run
+    /// between them, so passwd still holds the earlier record.
+    #[test]
+    fn a_service_records_its_published_account_again_before_a_reboot() {
+        let (ledger, _, _) = record_text(FORGE, None, None, PASSWD, GROUP).unwrap();
+        let ledger = ledger.unwrap();
+        let passwd = format!("{PASSWD}{GIT}\n{PUBLISH}\n{REVIEW}\n");
+        let group = format!("{GROUP}td-git:x:980:\ntd-publish:x:981:\ntd-review-https:x:979:\n");
+        for table in [
+            // Every row dropped, the table gone, and td-git's entry moved
+            // to another program.
+            Some("td-service-accounts-v1\n"),
+            None,
+            Some("td-service-accounts-v1\ntd-git\t980\tforge\ttd-other\toperator-keys\n"),
+        ] {
+            let (next, again, recorded) =
+                record_text(FORGE, Some(&ledger), table, &passwd, &group).unwrap();
+            assert_eq!((next, again.as_str()), (None, FORGE_TABLE), "{table:?}");
+            assert!(recorded.iter().all(|(_, _, published)| *published));
+        }
+        // A manifest that gives the account another entry than the published
+        // one, or none, is recorded and waits for the boot that publishes it.
+        let other = passwd.replace("/current/bin/td-forge", "/current/bin/td-other");
+        let bare = FORGE.replace("ssh=operator-keys\n", "");
+        assert_ne!(bare, FORGE);
+        for (manifest, passwd) in [(FORGE, &other), (bare.as_str(), &passwd)] {
+            let recorded = record_text(manifest, Some(&ledger), None, passwd, &group)
+                .unwrap()
+                .2;
+            for (account, _, published) in recorded {
+                assert_eq!(published, account != "td-git", "{manifest}{account}");
+            }
+        }
+        // The record is another service's, or the ledger does not hold it.
+
+        let mail = passwd.replace(":981:981:forge:", ":981:981:mail:");
+        for (ledger, passwd) in [(Some(ledger.as_str()), &mail), (None, &passwd)] {
+            let error = record_text(FORGE, ledger, None, passwd, &group).unwrap_err();
+            assert!(error.contains("passwd or group holds"), "{error}");
+        }
+    }
+
     #[test]
     fn only_the_exact_published_record_is_the_services_own() {
         let (ledger, _, _) = record_text(FORGE, None, None, PASSWD, GROUP).unwrap();
@@ -1522,6 +1587,19 @@ mod tests {
         for passwd in [
             image,
             format!("{PASSWD}td-git:td-service-key-only:980:980:forge:/home/td-git:/bin/sh\n"),
+            // An entry's shell below another service's bundle, or no program
+            // of its own.
+            format!(
+                "{PASSWD}{}\n",
+                GIT.replace("/var/opt/forge/", "/var/opt/mail/")
+            ),
+            format!("{PASSWD}{}\n", GIT.replace("/bin/td-forge", "/bin/a/b")),
+            // One kind's marker with the other kind's shell.
+            format!(
+                "{PASSWD}{}\n",
+                GIT.replace("td-service-key-only", "!td-service")
+            ),
+            format!("{PASSWD}td-git:td-service-key-only:980:980:forge:/home/td-git:/bin/false\n"),
             // A malformed line naming it fails closed.
             format!("{PASSWD}td-git:x:abc\n"),
             // Two lines naming it.
