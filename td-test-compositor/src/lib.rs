@@ -59,19 +59,25 @@ impl Directory {
 
     /// `/dev/shm/<prefix>-<pid>-<n>`, on a memory filesystem as a
     /// session's runtime directory is, for a compositor session or a
-    /// client's runtime, scratch and files. A window's turn loop creates
-    /// its Wayland pool files and writes its own files synchronously, and
-    /// on a disk filesystem a loaded host's writeback holds such a write
-    /// for seconds, past the five-second whole-request deadline of the
-    /// window's and the compositor's control sockets. `/dev/shm` may be
-    /// mounted noexec, so a program a case runs goes in a `new` one.
+    /// client's runtime, scratch and files; under `/tmp` on a host such as
+    /// td that has no `/dev/shm` and keeps `/tmp` in memory. A window's
+    /// turn loop creates its Wayland pool files and writes its own files
+    /// synchronously, and on a disk filesystem a loaded host's writeback
+    /// holds such a write for seconds, past the five-second whole-request
+    /// deadline of the window's and the compositor's control sockets.
+    /// `/dev/shm` may be mounted noexec, so a program a case runs goes in
+    /// a `new` one.
     pub fn in_memory(prefix: &str) -> Self {
-        let root = Path::new("/dev/shm");
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() {
+            return Self::under(shm, prefix);
+        }
+        let mounts = std::fs::read("/proc/self/mounts").unwrap();
         assert!(
-            root.is_dir(),
-            "native compositor cases need /dev/shm, a memory filesystem"
+            tmp_in_memory(&mounts),
+            "native compositor cases need a memory filesystem at /dev/shm or /tmp"
         );
-        Self::under(root, prefix)
+        Self::new(prefix)
     }
 
     fn under(root: &Path, prefix: &str) -> Self {
@@ -104,6 +110,20 @@ impl Drop for Directory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Whether `/tmp` is a memory filesystem of its own in this mount table.
+/// The last mount on it, or on the root above it, is the one a lookup
+/// reaches. Bytes: a mount elsewhere may have a name that is not UTF-8.
+fn tmp_in_memory(mounts: &[u8]) -> bool {
+    mounts
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.split(|byte| *byte == b' ').skip(1);
+            Some((fields.next()?, fields.next()?))
+        })
+        .rfind(|(target, _)| matches!(*target, b"/" | b"/tmp"))
+        == Some((b"/tmp".as_slice(), b"tmpfs".as_slice()))
 }
 
 /// What is left before `deadline`, or `TimedOut` once nothing is.
@@ -670,6 +690,27 @@ impl Drop for Compositor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmp_counts_as_memory_only_when_the_visible_mount_is_tmpfs() {
+        for memory in [
+            b"/dev/vda / erofs ro 0 0\ntmpfs /tmp tmpfs rw,relatime 0 0\n".as_slice(),
+            b"/dev/vda /tmp btrfs rw 0 0\ntmpfs /tmp tmpfs rw 0 0\n",
+            b"tmpfs /tmp tmpfs rw 0 0\n/dev/sda /media/\xff vfat rw 0 0\n",
+        ] {
+            assert!(tmp_in_memory(memory), "{}", memory.escape_ascii());
+        }
+        for disk in [
+            b"".as_slice(),
+            b"tmpfs / tmpfs rw 0 0\n",
+            b"tmpfs /tmp/other tmpfs rw 0 0\n",
+            b"/dev/vda /tmp btrfs rw 0 0\n",
+            b"tmpfs /tmp tmpfs rw 0 0\n/dev/vda /tmp btrfs rw 0 0\n",
+            b"tmpfs /tmp tmpfs rw 0 0\n/dev/vda / btrfs rw 0 0\n",
+        ] {
+            assert!(!tmp_in_memory(disk), "{}", disk.escape_ascii());
+        }
+    }
 
     #[test]
     fn native_observation_and_capture_decoders_refuse_stale_or_truncated_evidence() {

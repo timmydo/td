@@ -296,7 +296,9 @@ that does not produce the expected host binary fails, never reuses an old
 binary. This is host test preparation, not a target artifact input.
 
 A case keeps the compositor session and its client's runtime, TMPDIR
-and files in `Directory::in_memory` directories under `/dev/shm`, as a
+and files in `Directory::in_memory` directories under `/dev/shm`, or
+under `/tmp` where, as on td, there is no `/dev/shm` and `/tmp` is a
+tmpfs; a host with neither fails the case. A
 session's runtime directory is a memory filesystem: a window's turn
 loop creates its Wayland pool files and writes its files
 synchronously, and on a disk filesystem a loaded host's writeback can
