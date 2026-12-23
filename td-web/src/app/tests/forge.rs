@@ -246,7 +246,7 @@ fn input(name: &str) -> PathBuf {
     path
 }
 
-/// A forge with one prepared, passing submission of a tracked task.
+/// A forge with one prepared submission of a tracked task.
 struct Forge {
     // The servers stop before their directory goes.
     _review: Service,
@@ -272,6 +272,9 @@ impl Forge {
     }
 
     fn start(large: bool, tls: Option<&std::path::Path>) -> Self {
+        Self::prepared(large, tls, true)
+    }
+    fn prepared(large: bool, tls: Option<&std::path::Path>, passing: bool) -> Self {
         let tool = input("TD_TEST_FORGE");
         let db = input("TD_TEST_DB_SERVER");
         let schema = input("TD_TEST_FORGE_SCHEMA");
@@ -385,20 +388,22 @@ impl Forge {
         let row = forge(&["prepare", "repo", TOPIC, &pin, &base, &tip, WHO, "0"], "");
         let fields: Vec<&str> = row.split_whitespace().collect();
         let (ticket, context) = (fields[1].to_owned(), fields[11]);
-        forge(&["start-check", "repo", TOPIC, &pin, context, "0"], "");
-        forge(
-            &[
-                "finish-check",
-                "repo",
-                TOPIC,
-                &pin,
-                context,
-                "1",
-                "pass",
-                SUITE,
-            ],
-            "",
-        );
+        if passing {
+            forge(&["start-check", "repo", TOPIC, &pin, context, "0"], "");
+            forge(
+                &[
+                    "finish-check",
+                    "repo",
+                    TOPIC,
+                    &pin,
+                    context,
+                    "1",
+                    "pass",
+                    SUITE,
+                ],
+                "",
+            );
+        }
         let private = tls.unwrap_or(&root).join("private");
         let socket = private.join("review.sock");
         let review = service(
@@ -501,6 +506,7 @@ fn qualify_forge_review_site() {
         qualify_decision("approve-land", Some(&root));
         return;
     }
+    qualify_log();
     qualify_builder();
     for decision in [
         "approve-land",
@@ -514,6 +520,114 @@ fn qualify_forge_review_site() {
     }
 }
 
+// A real local worker channel with a test-owned log and no verdict.
+fn qualify_log() {
+    let forge = Forge::prepared(false, None, false);
+    forge.run(&["set-builder", "repo", "desk", "0", "9", "1"]);
+    let mut worker = Service(
+        forge
+            .command(&[
+                "serve-ready",
+                "repo",
+                "desk",
+                "Scheduler <s@example.test>",
+                SUITE,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut tx = worker.0.stdin.take().unwrap();
+    let mut rx = worker.0.stdout.take().unwrap();
+    tx.write_all(b"td-forge check 4\n").unwrap();
+    tx.write_all(&[0xaa; 32]).unwrap();
+    let mut frame = [0; 19];
+    rx.read_exact(&mut frame).unwrap();
+    assert_eq!(&frame, b"td-forge check 1\n\0\0");
+    tx.write_all(b"+").unwrap();
+    rx.read_exact(&mut frame).unwrap();
+    assert_eq!(&frame[..17], b"td-forge check 1\n");
+    let size = u16::from_be_bytes(*frame.last_chunk().unwrap());
+    assert_ne!(size, 0);
+    let mut bytes = [0; 8];
+    rx.read_exact(&mut bytes).unwrap();
+    let mut header = vec![0; usize::from(size)];
+    rx.read_exact(&mut header).unwrap();
+    let header = String::from_utf8(header).unwrap();
+    let job = header.split_whitespace().next().unwrap();
+    let length = u64::from_be_bytes(bytes);
+    assert!(length < 1024 * 1024);
+    let mut bundle = vec![0; 4 + length as usize];
+    rx.read_exact(&mut bundle).unwrap();
+    let mut send = |output: &[u8]| {
+        tx.write_all(&(0x8000_0000 | output.len() as u32).to_be_bytes())
+            .unwrap();
+        tx.write_all(output).unwrap();
+    };
+    let mut app = app_over(Arc::new(Gateway::Operator {
+        tool: forge.tool.clone(),
+        root: forge.dir.path().to_owned(),
+    }));
+    let href = format!("?log={job}");
+    let url = format!("https://{HOST}/{href}");
+    app.clock.fixed = Some(1);
+    typed(&mut app, &url);
+    let update = |app: &mut App, needle: &str| {
+        let deadline = std::time::Instant::now() + WAIT;
+        while !page_text(app).contains(needle) {
+            assert!(std::time::Instant::now() < deadline, "{}", page_text(app));
+            app.clock.fixed = Some(app.current.refresh.unwrap());
+            app.poll(0);
+            settle(app);
+            assert_eq!(app.address.text(), url);
+        }
+    };
+    assert_eq!(app.current.refresh, Some(2001), "{}", page_text(&app));
+    send(b"first line\n</pre><script>literal</script>\r\n");
+    update(&mut app, "<script>literal</script>");
+    assert!(app.back.is_empty());
+    check_palettes(&mut app, "Live");
+    follow(&mut app, &format!("{href}&offset=0"));
+    assert!(page_text(&app).contains("Paused"));
+    assert!(app.current.refresh.is_none());
+    follow(&mut app, &href);
+    assert!(app.current.refresh.is_some());
+    send(b"second line\n");
+    update(&mut app, "second line");
+    assert!(app.current.refresh.is_some());
+    key(&mut app, "Escape");
+    assert_eq!(app.status_text(), "automatic refresh stopped");
+    assert!(app.current.refresh.is_none());
+    drop(tx);
+    assert!(!worker.0.wait().unwrap().success());
+    follow(&mut app, &href);
+    assert!(page_text(&app).contains("Stream closed"));
+    assert!(app.current.refresh.is_none());
+}
+
+fn check_palettes(app: &mut App, label: &str) {
+    use td_ui::theme::{DUSK, SAND};
+    for (width, theme, paper) in [(390, &DUSK, 0x111f24), (1280, &SAND, 0xfcfcfa)] {
+        resize(app, width);
+        app.theme_changed(theme);
+        relaid(app);
+        assert_eq!(laid(app).want.dark, theme.prefers_dark());
+        let glyphs: String = painted(app)
+            .into_iter()
+            .filter_map(|(_, c, _)| (!c.is_whitespace()).then_some(c))
+            .collect();
+        assert!(glyphs.contains(label), "{width}: {glyphs}");
+        let frames = framed(app);
+        assert!(
+            frames.iter().any(
+                |d| matches!(d.primitive, td_ui::raster::Primitive::Fill { color, .. } if color == paper)
+            ),
+            "{width}: {paper:x}"
+        );
+    }
+}
+
 // Only the CGI operator can edit capacity. The paired site is read-only.
 fn qualify_builder() {
     let forge = Forge::start(false, None);
@@ -524,6 +638,7 @@ fn qualify_builder() {
     }));
     let url = format!("https://{HOST}/?builders");
     typed(&mut app, &url);
+    check_palettes(&mut app, "Builders");
     let edit = |app: &mut App, name: &str, digits: &[&str]| {
         let node = element(app, |e| e.attribute("name") == Some(name));
         app.focus_control(node);
@@ -618,6 +733,9 @@ fn qualify_decision(decision: &str, tls: Option<&std::path::Path>) {
     follow(&mut app, "/");
     // The queue, its groups and the prepared submission.
     assert_eq!(app.title(), "Review · td-forge - td-web");
+    if decision == "approve-land" {
+        check_palettes(&mut app, "Reviewqueue");
+    }
     let queue = page_text(&app);
     assert!(
         queue.contains("Review queue")

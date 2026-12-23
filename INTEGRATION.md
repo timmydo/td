@@ -382,7 +382,11 @@ cover landing after CLI approval, deferring, requesting changes,
 rejecting and sharing comments. The last checks the task's feedback
 over the forced command. Advisory consent and cancellation run without
 a worker. An operator CGI fixture exercises builder edits, validation
-and a stale save. The test reads the page's DOM, text and the forge's
+and a stale save. A local worker sends log frames for a pending job
+then disconnects without a verdict. The browser checks timer updates,
+pause, resume, stop and stream closure. The fixture checks the queue,
+builder and log pages in narrow dark and wide light windows.
+The test reads the page's DOM, text and the forge's
 CLI. It checks a streamed PR and commit near the 2 MiB limit, plus
 painted glyphs and pointer targeting of the approval button in narrow
 and wide windows. td-web/DESIGN.md, "The
