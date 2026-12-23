@@ -3,7 +3,7 @@ use super::*;
 
 const OTHER: &str = "refs/heads/work/other";
 
-fn push_to(f: &Fixture, branch: &str) -> String {
+pub(super) fn push_to(f: &Fixture, branch: &str) -> String {
     let root = f.scratch.path();
     let url = format!("file://{}/repo", root.display());
     let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {branch}"#);

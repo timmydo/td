@@ -1138,6 +1138,22 @@ error. Revision numbers are local to one repository history. Re-read
 after restoring a backup. These commands are private operator tools
 and make no assertion about authorship or readiness to land.
 
+### Draft branches
+
+A branch under `refs/heads/draft/` is a draft: unfinished work kept on
+the forge. It is pushed, fetched, replaced, deleted, listed by `inbox`
+and backed up like any other branch, under the same grants. It is never
+prepared, by a queue pass or by `prepare`, so it has no ticket and with
+that no checks, approval, standing approval or landing. The name alone
+decides this; no command or page changes it, and the store records
+nothing more. A pushed commit becomes a pull request when it is pushed
+under a name outside `draft/`; the draft stays until it is deleted.
+
+`queue` gives a draft the state `draft`, and the review site lists
+drafts in a group of their own, without a link, since the PR page shows
+a preparation. [Set-main](#set-main) is the owner's own move of main and
+takes any branch, a draft included.
+
 ### Protecting main
 
 After importing main, use `protect-main REPO EXPECTED PREVIOUS SCOPE SUITE`.
@@ -2756,7 +2772,8 @@ BRANCH REV:TIP DECISION DISPOSITION PREVIOUS STATE TICKET THROUGH RESULT CONTEXT
 ```
 
 PREVIOUS is the last preparation number for this revision. Zero gives
-`unprepared` and four dashes. Otherwise show that ticket's own
+`unprepared`, or `draft` for a [draft](#draft-branches), and four
+dashes. Otherwise show that ticket's own
 `candidate-status` state. A `landed` row still here means a partial
 landing with more work on the same revision. Prepare the remainder
 against the new main. A stale row retains the old result for lookup.
@@ -2773,7 +2790,7 @@ Prepare the full tip of each new pending submission or remaining suffix
 after a prefix lands. Refresh displaced preparations through the same
 selected commit. Leave a current approval or an unapproved ticket
 alone, even on check failure or retry. Retrying an approved check
-displaces the approval and requires fresh preparation. Skip non-pending
+displaces the approval and requires fresh preparation. Skip drafts and non-pending
 rows. Recheck the store, epoch, policy, decision and preparation numbers
 and both input pins before committing each preparation independently.
 
@@ -2964,8 +2981,8 @@ handler trusts these server assertions. It issues no cookies and
 does not implement login or session expiry itself.
 
 Pass empty PATH_INFO or `/`. GET with no query lists the queue,
-grouping approved, passing, failed, blocked, checking, preparing and
-previously decided submissions in that order. Jump links count each
+grouping approved, passing, failed, blocked, checking, preparing, draft
+and previously decided submissions in that order. Jump links count each
 group. Show the applicable check stages and mark retries for eligible
 PRs, including prefixes. Displaced or decided PRs link to
 history only.

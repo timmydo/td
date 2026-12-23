@@ -463,6 +463,7 @@ fn label(state: &str) -> &'static str {
         "headers" => "Unsupported commit headers",
         "empty" => "No commits to replay",
         "stale" => "Needs preparation",
+        "draft" => "Draft",
         _ => "Waiting for preparation",
     }
 }
@@ -585,10 +586,14 @@ const GROUPS: &[(&str, &str)] = &[
     ("blocked", "Preparation blocked"),
     ("checks", "Waiting for checks"),
     ("prepare", "Waiting for preparation"),
+    ("draft", "Drafts"),
     ("held", "Prior decisions"),
 ];
 
 fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static str, &'static str) {
+    if is_draft(&item.name) {
+        return ("draft", "draft");
+    }
     let state = if item.disposition != "pending" {
         item.disposition
     } else {

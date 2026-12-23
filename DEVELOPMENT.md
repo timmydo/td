@@ -26,12 +26,12 @@ its topic.
 # Branches and rolling workstreams: land on green
 
 Multiple agents work this repository concurrently, so work in your own
-git worktree. `origin` is td's forge (td-forge): every pushed branch is
-a pull request, the forge runs the protected-main checks on its
-builders, and it lands on the owner's approval ("Landing"). Main is
-protected; every other branch is open to every agent. GitHub and the
-backup mirror receive main from the forge and nobody else pushes to
-them.
+git worktree. `origin` is td's forge (td-forge): every pushed branch
+but a [draft](#drafts) is a pull request, the forge runs the
+protected-main checks on its builders, and it lands on the owner's
+approval ("Landing"). Main is protected; every other branch is open to
+every agent. GitHub and the backup mirror receive main from the forge
+and nobody else pushes to them.
 
 ## The forge remote
 
@@ -313,6 +313,25 @@ git worktree add --track -b <branch> ~/src/td-worktrees/<branch> origin/<branch>
 
 Deleting a branch closes its pull request:
 `git push origin --delete <branch>`.
+
+### Drafts
+
+To keep unfinished work on the forge, push it as a draft, under `draft/`:
+
+```text
+git push -u origin HEAD:refs/heads/draft/<branch>
+```
+
+A draft needs neither `ready` nor a review, and it may be replaced at any
+time, with a lease as above. The forge lists it apart, spends no check time
+on it and cannot land it. When the work is finished and `ready` passes,
+push it under its own name, which opens the pull request, and then delete
+the draft:
+
+```text
+git push -u origin HEAD:refs/heads/<branch>
+git push origin --delete draft/<branch>
+```
 
 ## Landing
 

@@ -443,6 +443,11 @@ pub(crate) fn run(
 
 pub(super) const MAIN: &str = "refs/heads/main";
 
+/// A branch under `draft/` is never prepared, so nothing checks or lands it.
+pub(super) fn is_draft(name: &str) -> bool {
+    name.starts_with("refs/heads/draft/")
+}
+
 fn history(path: &Path, pin: Pin<'_>, mut out: impl Write) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
@@ -508,6 +513,9 @@ impl Request<'_> {
         mut out: impl Write,
     ) -> Result<(), Failure> {
         use td_git::object::{Commit, Committer};
+        if is_draft(self.pin.name) {
+            return Err(Failure::Draft);
+        }
         let sequence = self.previous.checked_add(1).ok_or(Failure::Usage)?;
         let last = self.pin.parse_id(self.through)?;
         self.pin.parse_id(self.against)?;
@@ -1008,5 +1016,24 @@ impl Ticket {
             _ => return Err(Failure::Usage),
         };
         render(admission, &pair, last, mode, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_draft;
+
+    #[test]
+    fn only_names_under_draft_are_drafts() {
+        for (name, draft) in [
+            ("refs/heads/draft/topic", true),
+            ("refs/heads/draft/a/b", true),
+            ("refs/heads/draft", false),
+            ("refs/heads/drafts/topic", false),
+            ("refs/heads/work/draft/topic", false),
+            ("refs/heads/Draft/topic", false),
+        ] {
+            assert_eq!(is_draft(name), draft, "{name}");
+        }
     }
 }

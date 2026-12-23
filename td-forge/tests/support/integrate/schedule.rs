@@ -1433,3 +1433,51 @@ fn local_pause_and_availability_control_the_live_daemon() {
 
 #[path = "pool.rs"]
 mod pool;
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_draft_is_listed_apart_and_never_prepared() {
+    const DRAFT: &str = "refs/heads/draft/topic";
+    for format in ["sha1", "sha256"] {
+        let (f, base) = start(format, "branch");
+        f.run(&["fork-ref", "repo", MAIN, &base, DRAFT]);
+        f.git(&["commit", "--allow-empty", "-m", "unfinished"]);
+        let tip = storage::push_to(&f, DRAFT);
+        let inbox = f.run(&["inbox", "repo"]);
+        let [revision, name, at]: [&str; 3] = inbox
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!((name, at), (DRAFT, tip.as_str()));
+        let pin = format!("{revision}:{tip}");
+
+        assert_eq!(f.run(PREPARE), "");
+        let r = f
+            .command(&["prepare", "repo", DRAFT, &pin, &base, &tip, WHO, "0"])
+            .output()
+            .unwrap();
+        assert!(!r.status.success() && r.stdout.is_empty());
+        let error = String::from_utf8(r.stderr).unwrap();
+        assert!(error.contains("a draft is never prepared"), "{error}");
+        assert_eq!(f.run(&["candidate-log", "repo", DRAFT, &pin]), "");
+        assert!(f
+            .run(&["queue", "repo"])
+            .ends_with(&format!("{DRAFT} {pin} 0 pending 0 draft - - - -\n")));
+        let page = review::get(&mut review::request(&f, ""), 200);
+        assert!(page.contains(r##"<a href="#draft"><b>1</b> Drafts</a>"##));
+        assert!(
+            page.contains("<article class=\"branch\"><div><bdi>draft/topic</bdi><small>"),
+            "{page}"
+        );
+        assert!(!page.contains("?pr=") && !page.contains("?history="));
+        assert!(page.contains("<span class=\"badge\">Draft</span>"));
+        assert!(!page.contains("Waiting for preparation"), "{page}");
+
+        // The same commit under its plain name is a pull request.
+        assert_eq!(f.push(), tip);
+        let prepared = f.run(PREPARE);
+        assert!(prepared.starts_with(&format!("prepared {TOPIC} ")));
+        assert_eq!(prepared.lines().count(), 1, "{prepared}");
+    }
+}

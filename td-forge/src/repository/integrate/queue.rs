@@ -87,7 +87,7 @@ impl Item {
     }
 
     pub(super) fn selection(&self) -> Option<Id> {
-        if self.disposition != "pending" {
+        if self.disposition != "pending" || is_draft(&self.name) {
             return None;
         }
         match &self.prepared {
@@ -144,7 +144,12 @@ impl Item {
             ..
         }) = self.prepared
         else {
-            return writeln!(out, "unprepared - - - -");
+            let state = if is_draft(&self.name) {
+                "draft"
+            } else {
+                "unprepared"
+            };
+            return writeln!(out, "{state} - - - -");
         };
         writeln!(
             out,
@@ -200,7 +205,10 @@ pub(super) fn select(
                 Ok(())
             })?;
             for item in &mut items {
-                item.resolve(db, format)?;
+                // A draft has no PR, whatever prepared it before this rule.
+                if !is_draft(&item.name) {
+                    item.resolve(db, format)?;
+                }
                 if matches!(view, View::Blockers) {
                     item.block(db, main, policy.version)?;
                 }
