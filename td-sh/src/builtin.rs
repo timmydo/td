@@ -873,6 +873,48 @@ fn export(sh: &mut Shell, argv: &[String], readonly: bool) -> R<()> {
     out(sh, text.as_bytes())
 }
 
+/// The attributes `local`'s options ask for, ahead of its names. bash applies
+/// what `+` takes away after what `-` gives, whichever was written last.
+#[derive(Default)]
+struct LocalAttrs {
+    array: bool,
+    export: bool,
+    unexport: bool,
+    readonly: bool,
+    writable: bool,
+}
+
+impl LocalAttrs {
+    /// Read one word: `Ok(false)` where it is no option, and `Err` with the
+    /// sign and letter this shell does not have.
+    ///
+    /// `-a` alone is known under every name and the rest only as `bash`. What
+    /// `+i`, `+l`, `+n`, `+t` and `+u` take away no name here ever has, so they
+    /// are done already; giving one of those would need the attribute itself.
+    fn read(&mut self, bash: bool, word: &str) -> Result<bool, (char, char)> {
+        if word == "-a" {
+            self.array = true;
+            return Ok(true);
+        }
+        let mut letters = word.chars();
+        let Some(sign @ ('-' | '+')) = letters.next().filter(|_| bash && word.len() > 1) else {
+            return Ok(false);
+        };
+        for letter in letters {
+            match (sign, letter) {
+                ('-', 'a') => self.array = true,
+                ('-', 'x') => self.export = true,
+                ('+', 'x') => self.unexport = true,
+                ('-', 'r') => self.readonly = true,
+                ('+', 'r') => self.writable = true,
+                ('+', 'i' | 'l' | 'n' | 't' | 'u') => {}
+                _ => return Err((sign, letter)),
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// `local [name[=value]... | -]`, dash's. Not POSIX, but dash, busybox ash and
 /// bash all have it and scripts are written to it, so a `/bin/sh` without one
 /// cannot run them.
@@ -882,6 +924,8 @@ fn export(sh: &mut Shell, argv: &[String], readonly: bool) -> R<()> {
 /// rule and not dash's -- see the match below. `unset` on a local then leaves it
 /// unset for the rest of the call instead of revealing the global, because the
 /// outer binding only comes back on unwind.
+///
+/// Invoked as `bash` it takes bash's attribute options too (`LocalAttrs`).
 fn local(sh: &mut Shell, argv: &[String]) -> R<()> {
     if sh.localvar_depth == 0 {
         return special_usage_error(sh, "not in a function");
@@ -889,21 +933,39 @@ fn local(sh: &mut Shell, argv: &[String]) -> R<()> {
     // Only the FIRST save of a name matters -- the frame unwinds newest-first, so
     // a later one is overwritten by it. Re-saving would let `while …; do local
     // x=$i; done` grow the frame without bound for the length of the call.
-    // bash's `-a`, ahead of the names, makes each of them an indexed array.
-    let mut array = false;
+    let mut attrs = LocalAttrs::default();
     let mut options = true;
-    for arg in argv.iter().skip(1) {
+    let mut compounds = std::mem::take(&mut sh.local_operands)
+        .into_iter()
+        .peekable();
+    for (at, arg) in argv.iter().enumerate().skip(1) {
+        let compound = compounds.next_if(|c| c.word == at);
         if arg == "-" {
             if !sh.locals.iter().any(|l| matches!(l, Local::Opts(_))) {
                 sh.locals.push(Local::Opts(sh.opts));
             }
+            // An operand, which in bash ends the options.
+            options &= !sh.bash;
             continue;
         }
-        if options && arg == "-a" {
-            array = true;
-            continue;
+        if options {
+            if sh.bash && arg == "--" {
+                options = false;
+                continue;
+            }
+            match attrs.read(sh.bash, arg) {
+                Ok(true) => continue,
+                Ok(false) => options = false,
+                Err((sign, letter)) => {
+                    let why = crate::allocation::format_in(
+                        &sh.allowance,
+                        format_args!("illegal option {sign}{letter}"),
+                    )
+                    .map_err(|_| Sig::Allocation)?;
+                    return special_usage_error(sh, &why);
+                }
+            }
         }
-        options = false;
         let (name, value) = match arg.split_once('=') {
             Some((n, v)) => (n, Some(v)),
             None => (arg.as_str(), None),
@@ -937,34 +999,52 @@ fn local(sh: &mut Shell, argv: &[String]) -> R<()> {
         // so each names the builtin as both references do; `set_var`'s own message
         // is shared with plain assignment, which must NOT grow a `local:` prefix.
         let readonly = sh.vars.get(name).is_some_and(|live| live.readonly);
-        let rejected = match value {
-            // `local x=v` keeps the attributes of the name it shadows, since
-            // set_var writes through the existing entry -- but not an array's
-            // other elements: a fresh `local x=v` is the string v, as in bash.
-            Some(v) => {
-                if !readonly {
-                    if fresh {
-                        sh.drop_array(name);
+        // Nor can `+r` take the mark off a name that has it.
+        let rejected = (readonly && (attrs.writable || compound.is_some()))
+            || match value {
+                // `local x=v` keeps the attributes of the name it shadows, since
+                // set_var writes through the existing entry -- but not an array's
+                // other elements: a fresh `local x=v` is the string v, as in bash.
+                Some(v) => {
+                    if !readonly {
+                        if fresh {
+                            sh.drop_array(name);
+                        }
+                        sh.set_var(name, v)?;
                     }
-                    sh.set_var(name, v)?;
+                    readonly
                 }
-                readonly
-            }
-            // A valueless `local x` UNSETS x -- ash's `mklocal` says so in as many
-            // words ("local VAR unsets VAR") and dash, alone, leaves the outer value
-            // showing through instead. The repeat declaration is what ash skips, so
-            // `local x=1; local x` is still 1.
-            None if fresh && inherits => readonly,
-            None if fresh => !sh.unset_value(name),
-            None => false,
-        };
+                // A valueless `local x` UNSETS x -- ash's `mklocal` says so in as many
+                // words ("local VAR unsets VAR") and dash, alone, leaves the outer value
+                // showing through instead. The repeat declaration is what ash skips, so
+                // `local x=1; local x` is still 1.
+                None if fresh && inherits => readonly,
+                None if fresh => !sh.unset_value(name),
+                None => false,
+            };
         if rejected {
             return special_usage_error(sh, &format!("{name}: is read only"));
         }
         // After the value, which becomes element 0 -- and after the unset, so
         // a fresh `local -a x` is an empty array rather than an unset name.
-        if array {
+        if attrs.array && !sh.is_array(name) {
             sh.make_array(name)?;
+        }
+        if let Some(c) = compound {
+            exec::store_compound(sh, name, c.append, c.items)?;
+        }
+        // Once stored, since `set -a` marks what is written and a readonly
+        // name takes nothing more.
+        if attrs.readonly && !attrs.writable {
+            sh.set_readonly(name);
+        }
+        // Not `unexport`, which under `set -a` exports a name with no entry.
+        if attrs.unexport {
+            if let Some(v) = sh.vars.get_mut(name) {
+                v.exported = false;
+            }
+        } else if attrs.export {
+            sh.export(name);
         }
     }
     ok(sh)
@@ -4552,6 +4632,104 @@ mod tests {
         let (_, out, _) =
             run_capturing("f() { local foo=bar; local foo; echo \"[${foo-u}]\"; }; f");
         assert_eq!(out, "[bar]\n");
+    }
+
+    /// The attributes last as long as the binding does, and the value is stored
+    /// before `-r` can refuse it.
+    #[test]
+    fn local_takes_bash_attribute_options() {
+        for (body, within) in [
+            // How Claude Code's `grep` wrapper opens.
+            ("local x; builtin unset x; local +i x; x=1; echo $x", "1"),
+            ("local +i x; echo ${x-unset}", "unset"),
+            ("local +ilntu x=1+2; echo $x", "1+2"),
+            ("local -x x=1; export -p", "export x='1'"),
+            ("local -x x; x=2; export -p", "export x='2'"),
+            ("local +r -x x; x=3; export -p", "export x='3'"),
+            ("export x=1; local +x x=2; export -p; echo $x", "2"),
+            ("local -x +x x=1; export -p; echo $x", "1"),
+            ("local +x -x x=1; export -p; echo $x", "1"),
+            ("local -r x=1; readonly -p", "readonly x='1'"),
+            ("local -r +r x=1; x=2; echo $x", "2"),
+            (
+                "local -rx x=1; readonly -p; export -p",
+                "readonly x='1'\nexport x='1'",
+            ),
+            (
+                "local -ar x=(a 'b c'); echo ${#x[@]} ${x[1]}; readonly -p | wc_l",
+                "2 b c\n1",
+            ),
+            ("local -r x=(a b) y=c; echo ${x[1]} $y", "b c"),
+            ("local -r - x=(a b); echo ${x[1]}", "b"),
+            ("local -a -- x=(a b); echo ${x[1]}", "b"),
+            ("local -- x=1; echo $x", "1"),
+            ("local x=(a b) x+=(c) x=d; echo ${x[@]}", "d b c"),
+            ("local x; local -r x+=(c d) y=1; echo ${x[@]}", "c d"),
+            (
+                "set -a; local +x x=(a b); set +a; export -p; echo ${x[@]}",
+                "a b",
+            ),
+            (
+                "y=$(local z=(q); echo $z) local x=(a $y b); echo ${x[@]} $y",
+                "a b q",
+            ),
+            ("local -ar x=(a b) x; local -ax x; echo ${x[1]}", "b"),
+            ("local -r x=1; local -a x; echo ${x[0]}", "1"),
+            (
+                "local x; unset x; set -a; local +x x; set +a; export -p; echo ${x-unset}",
+                "unset",
+            ),
+            (
+                "local x; unset x; set -a; local +x -r x; set +a; export -p; echo ${x-unset}",
+                "unset",
+            ),
+        ] {
+            let src = format!(
+                "wc_l() {{ n=0; while read -r _; do n=$((n+1)); done; echo $n; }}\n\
+                 x=outer; f() {{ {body}; }}; f\necho --; export -n x; x=again; echo $x\n\
+                 export -p; readonly -p"
+            );
+            let (_, out, err) = run_capturing_bash(&src);
+            assert_eq!(out, format!("{within}\n--\nagain\n"), "{src}: {err}");
+        }
+    }
+
+    /// What `local` cannot do ends the script, as its other errors do, rather
+    /// than leaving a name without the attribute it was to have.
+    #[test]
+    fn local_refuses_the_options_it_does_not_have() {
+        for (body, why) in [
+            ("local -i x=1+2", "illegal option -i"),
+            ("local -xA x", "illegal option -A"),
+            ("local +a x", "illegal option +a"),
+            ("local x -r", "-r: bad variable name"),
+            ("local -- -r", "-r: bad variable name"),
+            ("local - -x x", "-x: bad variable name"),
+            ("local -ar x=(a); local x+=()", "x: is read only"),
+            ("readonly RANDOM; local +r RANDOM", "RANDOM: is read only"),
+            ("readonly RANDOM; local RANDOM=(a)", "RANDOM: is read only"),
+            ("local -r x=1; local x=2", "x: is read only"),
+            ("local -r x=1; local +r x", "x: is read only"),
+            ("local -r x=(a b); local x=(c d)", "x: is read only"),
+            ("local -r x=(a b); local -r x=(c d)", "x: is read only"),
+            ("local -r x=(a b); local -r x+=(c d)", "x: is read only"),
+            ("local -r x=1; local -r x=(c d)", "x: is read only"),
+            ("local -r x=1 x=(c d)", "x: is read only"),
+            ("local -r x=(a b) x=(c d)", "x: is read only"),
+        ] {
+            let src = format!("f() {{ {body}; }}; f; echo REACHED");
+            let (code, out, err) = run_capturing_bash(&src);
+            assert_eq!((code, out.as_str()), (2, ""), "{src}: {err}");
+            assert!(err.contains(why), "{src}: {err}");
+        }
+        // The name `bash` brings them, and `-a` alone is every shell's.
+        for option in ["+i", "-x", "-r", "-ar", "--"] {
+            let src = format!("f() {{ local {option} x; }}; f; echo REACHED");
+            let (code, out, err) = run_capturing(&src);
+            assert_eq!((code, out.as_str()), (2, ""), "{src}: {err}");
+            let why = format!("{option}: bad variable name");
+            assert!(err.contains(&why), "{src}: {err}");
+        }
     }
 
     #[test]

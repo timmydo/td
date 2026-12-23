@@ -58,8 +58,9 @@ fn append_fields(sh: &mut Shell, argv: &mut Vec<String>, word: &Word) -> R<()> {
 ///
 /// The same goes for bash's compound operands, `local a=(…)`: their elements
 /// are expanded here, before the builtin runs as bash expands them, and the
-/// builtin itself sees only the bare name. The caller stores the arrays
-/// (`exec::run_simple`), since an argument vector of strings cannot hold one.
+/// builtin itself sees only the bare name. An argument vector of strings cannot
+/// hold an array, so `exec::run_simple` stores those of `export` and `readonly`
+/// and hands `local` its own.
 pub fn expand_command_words(sh: &mut Shell, words: &[Word]) -> R<(Vec<String>, Decl)> {
     let mut argv: Vec<String> = Vec::new();
     let mut decl = Decl::default();
@@ -78,7 +79,7 @@ pub fn expand_command_words(sh: &mut Shell, words: &[Word]) -> R<(Vec<String>, D
             }
         }
     }
-    decl.after_builtin = operands.local;
+    decl.by_builtin = operands.local;
     for w in words {
         if let Some((name, append, elems)) = compound_operand(w).filter(|_| operands.compound) {
             let items = expand_compound(sh, elems)?;
@@ -86,6 +87,7 @@ pub fn expand_command_words(sh: &mut Shell, words: &[Word]) -> R<(Vec<String>, D
             let name = crate::allocation::string_in(&sh.allowance, name).map_err(exec::oom)?;
             crate::allocation::push_in(&sh.allowance, &mut argv, bare).map_err(exec::oom)?;
             let c = Compound {
+                word: argv.len().saturating_sub(1),
                 name,
                 append,
                 items,
@@ -718,19 +720,21 @@ pub fn expand_compound(sh: &mut Shell, elems: &[Elem]) -> R<Vec<(Option<i64>, St
 
 /// A declaration builtin's `name=(…)` operand, expanded.
 pub struct Compound {
+    /// Where its bare name stands in the argument vector.
+    pub word: usize,
     pub name: String,
     pub append: bool,
     pub items: Vec<(Option<i64>, String)>,
 }
 
 /// What `expand_command_words` found beside the words: a declaration
-/// builtin's compound operands, and whether the builtin is `local`, which must
-/// declare the names before they are stored, rather than `export` or
+/// builtin's compound operands, and whether the builtin is `local`, which
+/// stores them itself as it declares each name, rather than `export` or
 /// `readonly`, which mark names already stored.
 #[derive(Default)]
 pub struct Decl {
     pub compounds: Vec<Compound>,
-    pub after_builtin: bool,
+    pub by_builtin: bool,
 }
 
 /// Append a `-` or `+` operator's word to the field being built, keeping the

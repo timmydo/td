@@ -282,6 +282,10 @@ When invoked as `bash`, and only then, td-sh also:
   is 10 ms. `TIMEFORMAT` is not read;
 - has the `builtin` builtin, which skips functions and answers 1 for a
   name that is not a builtin;
+- takes `local`'s `-r`, `-x`, `+r` and `+x`, alone or clustered with the `-a`
+  it has under every name, and `--`. `+i`, `+l`, `+n`, `+t` and `+u` are
+  accepted and take nothing away, since no name has those attributes. Any
+  other option, `-i` and `-A` among them, is an error that ends the script;
 - sets the indexed `PIPESTATUS` array to the statuses of the last
   pipeline, or to the one status of a simple command, subshell or `[[ ]]`.
 

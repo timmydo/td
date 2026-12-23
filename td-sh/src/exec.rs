@@ -276,6 +276,8 @@ pub struct Shell {
     /// still sees the frame the shell died in. Drained by `unwind_pending` at the
     /// points where the shell recovers instead.
     pub pending_unwind: Vec<Local>,
+    /// The compound operands of the `local` about to run, in the order written.
+    pub local_operands: Vec<expand::Compound>,
     /// How much of `pending_unwind` belongs to a frame OUTSIDE the running call.
     /// An EXIT trap runs inside the frame the shell died in, so a `local` at the
     /// trap's top level repeats that frame's -- but a function the trap calls gets
@@ -521,6 +523,7 @@ impl Shell {
             locals: Vec::new(),
             pending_rematch: None,
             pending_unwind: Vec::new(),
+            local_operands: Vec::new(),
             pending_floor: 0,
             opaque_env,
             loop_depth: 0,
@@ -656,6 +659,7 @@ impl Shell {
             locals: Vec::new(),
             pending_rematch: None,
             pending_unwind: Vec::new(),
+            local_operands: Vec::new(),
             pending_floor: 0,
             opaque_env: Vec::new(),
             loop_depth: 0,
@@ -1119,8 +1123,8 @@ impl Shell {
     }
 
     /// `local -a name`: the name is an array from here on.
+    /// A readonly one keeps its value, so this is not refused.
     pub fn make_array(&mut self, name: &str) -> R<()> {
-        self.writable(name)?;
         self.array_entry(name).map(|_| ())
     }
 
@@ -2213,6 +2217,7 @@ pub fn store_compound(
 ) -> R<()> {
     let mut next = if append { sh.next_index(name) } else { 0 };
     if append {
+        sh.writable(name)?;
         sh.make_array(name)?;
     }
     let mut list: Vec<(usize, String)> = Vec::new();
@@ -2419,15 +2424,17 @@ fn run_simple(
     // A declaration builtin's `name=(…)` operands were expanded above and reach
     // it as bare names. `export` and `readonly` then mark a name that already
     // holds the array -- `readonly` would refuse the write after -- while
-    // `local` has to declare the name first, so the array lands in its binding.
-    let (before, after) = match decl.after_builtin {
+    // `local` stores its own, between declaring a name and marking it.
+    let (before, own) = match decl.by_builtin {
         true => (Vec::new(), decl.compounds),
         false => (decl.compounds, Vec::new()),
     };
+    // Every command puts its own here, so none runs with another's.
+    let outer = std::mem::replace(&mut sh.local_operands, own);
     let result = traced
         .and_then(|()| store_decls(sh, before))
-        .and_then(|()| dispatch_simple(sh, &argv, assigns, redirs))
-        .and_then(|()| store_decls(sh, after));
+        .and_then(|()| dispatch_simple(sh, &argv, assigns, redirs));
+    sh.local_operands = outer;
     // Same rule as the frame's bindings: a terminating unwind leaves it standing so
     // an EXIT trap can still declare a `local`, and the recovery that drains those
     // bindings puts the depth back along with them. Pushed after the callee's own

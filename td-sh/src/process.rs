@@ -1674,6 +1674,7 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
         // A subshell cannot return through the parent's function frames.
         pending_rematch: None,
         pending_unwind: Vec::new(),
+        local_operands: Vec::new(),
         pending_floor: 0,
         // A subshell's children inherit them too.
         opaque_env: sh.opaque_env.clone(),
