@@ -4,6 +4,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 
+#[path = "issues.rs"]
+mod issues;
 #[path = "passkeys.rs"]
 mod passkeys;
 
@@ -232,7 +234,7 @@ fn a_long_form_is_read_whole_before_it_is_refused() {
         ""
     );
     let paired = head(&token, form.len());
-    send(&fd, &paired, &form, 404);
+    send(&fd, &paired, &form, 400);
     for (from, to, status) in [
         ("same-origin", "cross-site", 403),
         ("ORIGIN\0https://", "ORIGIN\0http://", 403),

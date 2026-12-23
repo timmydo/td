@@ -1,0 +1,684 @@
+//! The pages of the issue list and their forms (DESIGN.md, "Issues"). An
+//! answer to a form is at another path than the pages, so links name `/`.
+use super::*;
+use crate::repository::issues::{self as store, Draft, Refused};
+use std::fmt;
+
+const PER_PAGE: u64 = 50;
+/// What the search box holds, in bytes. Percent-encoded in a link, this
+/// stays within one piece of markup.
+const MAX_FIND: usize = 240;
+
+/// Indexed by the stored rank.
+const HEADINGS: &[&str] = &["Now", "Next", "Later", "Not sorted"];
+
+fn heading(rank: u64) -> Result<&'static str, Failure> {
+    let index = usize::try_from(rank).map_err(|_| invalid())?;
+    Ok(HEADINGS.get(index).copied().ok_or_else(invalid)?)
+}
+
+fn utc(row: &Row<'_>, i: usize) -> Result<overrides::Utc, Failure> {
+    match row.get(i) {
+        Some(Value::Time(at)) => Ok(overrides::Utc(u64::try_from(at).map_err(|_| invalid())?)),
+        _ => Err(invalid().into()),
+    }
+}
+
+/// One list, as its query names it.
+struct View<'a> {
+    closed: bool,
+    area: Option<&'a str>,
+    find: Option<&'a str>,
+    page: u64,
+}
+
+impl<'a> View<'a> {
+    fn parse(query: &'a str, scratch: &'a mut [u8; MAX_FIND]) -> Result<Self, Failure> {
+        let mut fields = query.split('&');
+        let closed = match fields.next() {
+            Some("open") => false,
+            Some("closed") => true,
+            _ => return Err(Failure::Usage),
+        };
+        let (mut area, mut find, mut page) = (None, None, None);
+        for field in fields {
+            let (name, value) = field.split_once('=').ok_or(Failure::Usage)?;
+            let slot = match name {
+                "area" if !closed => &mut area,
+                "find" => &mut find,
+                "page" => &mut page,
+                _ => return Err(Failure::Usage),
+            };
+            if slot.is_some() {
+                return Err(Failure::Usage);
+            }
+            *slot = Some(value);
+        }
+        let find = match find {
+            Some(raw) => Some(feedback::decode(raw, scratch)?.trim()),
+            None => None,
+        };
+        Ok(Self {
+            closed,
+            area: match area.filter(|name| !name.is_empty()) {
+                Some(name) => Some(store::area(name).map_err(|_| Failure::Usage)?),
+                None => None,
+            },
+            find: find.filter(|text| !text.is_empty()),
+            page: page.map_or(Ok(1), store::whole)?,
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        if self.closed {
+            "closed"
+        } else {
+            "open"
+        }
+    }
+
+    fn holds(&self, area: &str, texts: [&str; 2]) -> bool {
+        self.area.is_none_or(|name| name == area)
+            && self
+                .find
+                .is_none_or(|find| texts.iter().any(|text| finds(text, find)))
+    }
+}
+
+/// Whether `text` holds `find`, which is not empty, but for the case of
+/// ASCII letters.
+fn finds(text: &str, find: &str) -> bool {
+    text.as_bytes()
+        .windows(find.len().max(1))
+        .any(|part| part.eq_ignore_ascii_case(find.as_bytes()))
+}
+
+/// Another page of a list, for an attribute.
+struct Link<'a>(&'a View<'a>, u64);
+
+impl fmt::Display for Link<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(view, page) = self;
+        write!(f, "/?issues={}", view.name())?;
+        if let Some(area) = view.area {
+            write!(f, "&amp;area={area}")?;
+        }
+        if let Some(find) = view.find {
+            f.write_str("&amp;find=")?;
+            for b in find.bytes() {
+                if b.is_ascii_alphanumeric() {
+                    write!(f, "{}", char::from(b))?;
+                } else {
+                    write!(f, "%{b:02X}")?;
+                }
+            }
+        }
+        write!(f, "&amp;page={page}")
+    }
+}
+
+/// The areas an issue may have, one a line.
+struct Areas(Vec<u8>);
+
+impl Areas {
+    fn read(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Self, Failure> {
+        let mut names = Vec::new();
+        store::each_area(db, |name| {
+            for part in [name, "\n"] {
+                td_alloc::extend_from_slice_in(admission, &mut names, part.as_bytes())
+                    .map_err(Error::from)?;
+            }
+            Ok(())
+        })?;
+        Ok(Self(names))
+    }
+
+    /// `kept` is offered too if the list lacks it, and chosen, or `other`, for
+    /// a `selected` that is not offered.
+    fn options(
+        &self,
+        page: &mut Page<'_, impl Reservations>,
+        selected: &str,
+        kept: Option<&str>,
+    ) -> Result<(), Failure> {
+        let names = std::str::from_utf8(&self.0).map_err(|_| invalid())?;
+        let has = |area: &str| names.lines().any(|name| name == area);
+        let gone = kept.filter(|kept| !has(kept));
+        // Else a browser would choose the first.
+        let selected = if selected.is_empty() || has(selected) || gone == Some(selected) {
+            selected
+        } else {
+            kept.unwrap_or("other")
+        };
+        for name in names.lines().chain(gone) {
+            let chosen = if name == selected { " selected" } else { "" };
+            page.markup(format_args!("<option{chosen}>{name}</option>"))?;
+        }
+        Ok(())
+    }
+}
+
+struct Entry<'a> {
+    number: u64,
+    area: &'a str,
+    title: &'a str,
+}
+
+/// The rows of one page of a list, out of all it holds.
+struct Rows<'a, 'p, A> {
+    page: &'a mut Page<'p, A>,
+    view: &'a View<'a>,
+    seen: u64,
+    rank: Option<u64>,
+}
+
+impl<A: Reservations> Rows<'_, '_, A> {
+    /// The entry's place is taken whether or not this page shows it.
+    fn shows(&mut self) -> bool {
+        let at = self.seen;
+        self.seen += 1;
+        at / PER_PAGE + 1 == self.view.page
+    }
+
+    fn entry(&mut self, entry: &Entry<'_>) -> Render {
+        let page = &mut *self.page;
+        page.markup(format_args!(
+            r#"<article><div><a href="/?issue={}">"#,
+            entry.number
+        ))?;
+        page.escape(entry.title.as_bytes(), true)?;
+        page.markup(format_args!("</a><br><small>#{} &middot; ", entry.number))
+    }
+
+    fn open(&mut self, rank: u64, entry: &Entry<'_>) -> Result<(), Failure> {
+        if !self.shows() {
+            return Ok(());
+        }
+        if self.rank != Some(rank) {
+            self.rank = Some(rank);
+            self.page
+                .markup(format_args!("<h2>{}</h2>", heading(rank)?))?;
+        }
+        self.entry(entry)?;
+        let area = entry.area;
+        Ok(self.page.markup(format_args!(
+            r#"<a href="/?issues=open&amp;area={area}">{area}</a></small></div></article>"#
+        ))?)
+    }
+
+    fn closed(&mut self, at: overrides::Utc, entry: &Entry<'_>) -> Result<(), Failure> {
+        if !self.shows() {
+            return Ok(());
+        }
+        self.entry(entry)?;
+        Ok(self.page.markup(format_args!(
+            "{} &middot; closed {at}</small></div></article>",
+            entry.area
+        ))?)
+    }
+
+    /// Whether what is read already says there is a further page.
+    fn full(&self) -> bool {
+        self.seen > self.view.page.saturating_mul(PER_PAGE)
+    }
+}
+
+fn entry<'r>(row: &'r Row<'_>) -> Result<Entry<'r>, Failure> {
+    Ok(Entry {
+        number: number(row, 0)?,
+        area: text(row, 2)?,
+        title: text(row, 3)?,
+    })
+}
+
+fn read_open<A: Reservations>(db: &mut Db<'_>, rows: &mut Rows<'_, '_, A>) -> Result<(), Failure> {
+    let view = rows.view;
+    if view.find.is_some() {
+        return db.query("issue_texts", &[], |r| {
+            let entry = entry(&r)?;
+            if view.holds(entry.area, [entry.title, text(&r, 4)?]) {
+                rows.open(number(&r, 1)?, &entry)?;
+            }
+            Ok(())
+        });
+    }
+    let area = view.area.map(|name| [Arg::Value(Text(name))]);
+    let (query, args): (_, &[Arg<'_>]) = match &area {
+        Some(args) => ("issues_in", args),
+        None => ("issues", &[]),
+    };
+    db.query(query, args, |r| rows.open(number(&r, 1)?, &entry(&r)?))
+}
+
+fn read_closed<A: Reservations>(
+    db: &mut Db<'_>,
+    rows: &mut Rows<'_, '_, A>,
+) -> Result<(), Failure> {
+    let view = rows.view;
+    if view.find.is_some() {
+        return db.query("issue_texts_closed", &[], |r| {
+            let entry = entry(&r)?;
+            if view.holds(entry.area, [entry.title, text(&r, 4)?]) {
+                rows.closed(utc(&r, 1)?, &entry)?;
+            }
+            Ok(())
+        });
+    }
+    let mut from = Some((i64::MAX, 0));
+    while let Some((before, after)) = from.take().filter(|_| !rows.full()) {
+        let args = [Arg::Value(Value::Time(before)), Arg::Value(Uint(after))];
+        db.query("issues_closed", &args, |r| {
+            let entry = entry(&r)?;
+            if let Some(Value::Time(at)) = r.get(1) {
+                from = Some((at, entry.number));
+            }
+            rows.closed(utc(&r, 1)?, &entry)
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn list(page: &mut Page<'_, impl Reservations>, query: &str) -> Result<(), Failure> {
+    let mut scratch = [0; MAX_FIND];
+    let view = View::parse(query, &mut scratch)?;
+    let (title, other, label) = if view.closed {
+        ("Closed issues", "open", "Open")
+    } else {
+        ("Issues", "closed", "Closed")
+    };
+    page.markup(format_args!(
+        r#"<div class="row"><h1>{title}</h1><nav class="tools"><a href="/?issues={other}">{label}</a><a href="/?issues=new"#
+    ))?;
+    if let Some(area) = view.area {
+        page.markup(format_args!("&amp;area={area}"))?;
+    }
+    page.markup(format_args!(
+        r#"">New issue</a></nav></div><form method="get" action="/" class="find"><input type="hidden" name="issues" value="{}">"#,
+        view.name()
+    ))?;
+    connect(|db| {
+        db.snapshot(|db| {
+            if !view.closed {
+                page.text(r#"<label>Area<select name="area"><option value="">All</option>"#)?;
+                let areas = Areas::read(page.admission, db)?;
+                areas.options(page, view.area.unwrap_or_default(), view.area)?;
+                page.text("</select></label>")?;
+            }
+            page.text(r#"<label>Text<input name="find" maxlength="80" value=""#)?;
+            page.escape(view.find.unwrap_or_default().as_bytes(), true)?;
+            page.text(r#""></label><button>Show</button></form>"#)?;
+            let mut rows = Rows {
+                page,
+                view: &view,
+                seen: 0,
+                rank: None,
+            };
+            if view.closed {
+                read_closed(db, &mut rows)?;
+            } else {
+                read_open(db, &mut rows)?;
+            }
+            let (seen, more) = (rows.seen, rows.full());
+            if seen <= (view.page - 1).saturating_mul(PER_PAGE) {
+                page.text("<p>No issues here.</p>")?;
+            }
+            page.text(r#"<nav class="tools">"#)?;
+            if view.page > 1 {
+                page.markup(format_args!(
+                    r#"<a href="{}">Previous page</a>"#,
+                    Link(&view, view.page - 1)
+                ))?;
+            }
+            if more {
+                page.markup(format_args!(
+                    r#"<a href="{}">Next page</a>"#,
+                    Link(&view, view.page + 1)
+                ))?;
+            }
+            Ok(page.text("</nav>")?)
+        })
+    })
+}
+
+/// A refused form, shown again with what was typed.
+struct Again<'a> {
+    refused: Refused,
+    typed: Typed<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Typed<'a> {
+    Nothing,
+    Text {
+        area: &'a str,
+        title: &'a str,
+        text: &'a str,
+    },
+    Reason(&'a str),
+}
+
+fn notice(page: &mut Page<'_, impl Reservations>, again: Option<&Again<'_>>) -> Render {
+    let Some(again) = again else { return Ok(()) };
+    page.markup(format_args!(
+        r#"<p class="cut">Not saved: {}.</p>"#,
+        again.refused
+    ))
+}
+
+/// The fields filing and editing share.
+fn fields(
+    page: &mut Page<'_, impl Reservations>,
+    areas: &Areas,
+    (area, kept): (&str, Option<&str>),
+    title: &str,
+    description: &str,
+) -> Result<(), Failure> {
+    page.text(r#"<label>Area<select name="area">"#)?;
+    areas.options(page, area, kept)?;
+    page.markup(format_args!(
+        r#"</select></label><label>Title<input name="title" required maxlength="{}" value=""#,
+        store::MAX_TITLE
+    ))?;
+    page.escape(title.as_bytes(), true)?;
+    // The first line end after the tag is not part of the text.
+    page.markup(format_args!(
+        "\"></label><label>Description<textarea name=\"text\" rows=\"12\" maxlength=\"{}\">\n",
+        store::MAX_DESCRIPTION
+    ))?;
+    page.escape(description.as_bytes(), true)?;
+    Ok(page.text("</textarea></label>")?)
+}
+
+/// The form that files an issue. `query` is what follows `issues=new`.
+pub(super) fn new(page: &mut Page<'_, impl Reservations>, query: &str) -> Result<(), Failure> {
+    let area = match query.strip_prefix("&area=") {
+        Some(name) => store::area(name).map_err(|_| Failure::Usage)?,
+        None if query.is_empty() => "other",
+        None => return Err(Failure::Usage),
+    };
+    file(page, area, "", "", None)
+}
+
+fn file(
+    page: &mut Page<'_, impl Reservations>,
+    area: &str,
+    title: &str,
+    text: &str,
+    again: Option<&Again<'_>>,
+) -> Result<(), Failure> {
+    let areas = connect(|db| Areas::read(page.admission, db))?;
+    page.text(r#"<div class="row"><h1>New issue</h1><nav class="tools"><a href="/?issues=open">Issues</a></nav></div>"#)?;
+    notice(page, again)?;
+    page.text(r#"<p>Something left to do. A decision or a reason belongs in a commit.</p><form method="post" action="/issue" class="comment"><input type="hidden" name="new" value="issue">"#)?;
+    fields(page, &areas, (area, None), title, text)?;
+    Ok(page.text("<button>File issue</button></form>")?)
+}
+
+/// One issue and the forms that change it.
+pub(super) fn show(page: &mut Page<'_, impl Reservations>, query: &str) -> Result<(), Failure> {
+    match one(page, store::whole(query)?, None) {
+        Err(Failure::Issue(Refused::Missing)) => Err(Failure::MissingCandidate),
+        result => result,
+    }
+}
+
+fn one(
+    page: &mut Page<'_, impl Reservations>,
+    id: u64,
+    again: Option<&Again<'_>>,
+) -> Result<(), Failure> {
+    let mut found = false;
+    connect(|db| {
+        let areas = Areas::read(page.admission, db)?;
+        db.query("issue", &[Arg::Value(Uint(id))], |r| {
+            found = true;
+            let (version, open, rank) = (number(&r, 0)?, store::flag(&r, 1)?, number(&r, 2)?);
+            let (area, title, description) = (text(&r, 3)?, text(&r, 4)?, text(&r, 5)?);
+            page.markup(format_args!(r#"<div class="row"><h1>#{id} "#))?;
+            page.escape(title.as_bytes(), true)?;
+            page.text(r#"</h1><nav class="tools"><a href="/?issues=open">Issues</a><a href="/?issues=new">New issue</a></nav></div>"#)?;
+            notice(page, again)?;
+            let state = if open { heading(rank)? } else { "Closed" };
+            page.markup(format_args!(
+                r#"<p><span class="badge">{state}</span> <a href="/?issues=open&amp;area={area}">{area}</a></p>"#
+            ))?;
+            match (text(&r, 6)?, text(&r, 7)?) {
+                ("", "") => {}
+                (reason, "") => {
+                    page.text("<p>Closed: ")?;
+                    page.escape(reason.as_bytes(), true)?;
+                    page.text("</p>")?;
+                }
+                (_, commit) => page.markup(format_args!("<p>Landed in <code>{commit}</code></p>"))?,
+            }
+            if !description.is_empty() {
+                page.text(r#"<pre class="commit">"#)?;
+                page.escape(description.as_bytes(), true)?;
+                page.text("</pre>")?;
+            }
+            page.text(r#"<p class="total">Filed by "#)?;
+            page.escape(text(&r, 8)?.as_bytes(), true)?;
+            page.markup(format_args!(", {}. Last changed by ", utc(&r, 9)?))?;
+            page.escape(text(&r, 10)?.as_bytes(), true)?;
+            page.markup(format_args!(", {}.</p>", utc(&r, 11)?))?;
+            let typed = again.map_or(Typed::Nothing, |again| again.typed);
+            if open {
+                forms(page, &areas, (id, version), rank, (area, title, description), typed)
+            } else {
+                page.markup(format_args!(
+                    r#"<form method="post" action="/issue"><button name="reopen" value="{id}.{version}">Reopen</button></form>"#
+                ))?;
+                // There is no form left to show it in.
+                if let Typed::Text { title, text, .. } = typed {
+                    page.text(r#"<h2>What you wrote</h2><pre class="commit">"#)?;
+                    page.escape(title.as_bytes(), true)?;
+                    page.text("\n\n")?;
+                    page.escape(text.as_bytes(), true)?;
+                    page.text("</pre>")?;
+                }
+                Ok(())
+            }
+        })?;
+        Ok(())
+    })?;
+    if !found {
+        return Err(Refused::Missing.into());
+    }
+    Ok(())
+}
+
+fn forms(
+    page: &mut Page<'_, impl Reservations>,
+    areas: &Areas,
+    (id, version): (u64, u64),
+    rank: u64,
+    (area, title, description): (&str, &str, &str),
+    typed: Typed<'_>,
+) -> Result<(), Failure> {
+    page.markup(format_args!(
+        r#"<form method="post" action="/issue"><input type="hidden" name="priority" value="{id}.{version}"><div class="options">"#
+    ))?;
+    for (at, (word, heading)) in (0..).zip(store::PRIORITIES.iter().zip(HEADINGS)) {
+        if at != rank {
+            page.markup(format_args!(
+                r#"<button name="to" value="{word}">{heading}</button>"#
+            ))?;
+        }
+    }
+    page.text("</div></form>")?;
+    let (shown, wrote) = match typed {
+        Typed::Text { area, title, text } => (" open", (area, title, text)),
+        _ => ("", (area, title, description)),
+    };
+    page.markup(format_args!("<details{shown}><summary>Edit</summary>"))?;
+    if !shown.is_empty() {
+        page.text("<p>This is what you wrote. Saving it replaces the text above.</p>")?;
+    }
+    page.markup(format_args!(
+        r#"<form method="post" action="/issue" class="comment"><input type="hidden" name="edit" value="{id}.{version}">"#
+    ))?;
+    fields(page, areas, (wrote.0, Some(area)), wrote.1, wrote.2)?;
+    let (shown, reason) = match typed {
+        Typed::Reason(reason) => (" open", reason),
+        _ => ("", ""),
+    };
+    page.markup(format_args!(
+        r#"<button>Save</button></form></details><details{shown}><summary>Close</summary><form method="post" action="/issue" class="comment"><input type="hidden" name="close" value="{id}.{version}"><label>Reason<input name="reason" required maxlength="{}" value=""#,
+        store::MAX_REASON
+    ))?;
+    page.escape(reason.as_bytes(), true)?;
+    Ok(page.text(r#""></label><button>Close issue</button></form></details>"#)?)
+}
+
+/// The queue page's link, with how many issues wait for the owner.
+pub(super) fn link(page: &mut Page<'_, impl Reservations>) -> Result<(), Failure> {
+    let mut waiting = 0;
+    connect(|db| {
+        db.query("issues_waiting", &[], |r| {
+            waiting = number(&r, 0)?;
+            Ok(())
+        })
+    })?;
+    page.text(r#"<a href="?issues=open">Issues"#)?;
+    if waiting != 0 {
+        page.markup(format_args!(" ({waiting})"))?;
+    }
+    Ok(page.text("</a>")?)
+}
+
+/// Decode one field into the front of `free` and leave the rest there.
+fn field<'a>(free: &mut &'a mut [u8], raw: &str) -> Result<&'a str, Failure> {
+    let (own, rest) = std::mem::take(free)
+        .split_at_mut_checked(raw.len())
+        .ok_or(Failure::Usage)?;
+    *free = rest;
+    let len = feedback::decode(raw, own)?.len();
+    let own = own.get_mut(..len).ok_or(Failure::Usage)?;
+    let kept = store::unix_lines(own);
+    std::str::from_utf8(own.get(..kept).ok_or(Failure::Usage)?).map_err(|_| Failure::Usage)
+}
+
+fn at(value: &str) -> Result<(u64, u64), Failure> {
+    let (number, version) = value.split_once('.').ok_or(Failure::Usage)?;
+    Ok((store::whole(number)?, store::whole(version)?))
+}
+
+fn split<'a>(fields: &'a str, next: &str) -> Result<(&'a str, &'a str), Failure> {
+    fields.split_once(next).ok_or(Failure::Usage)
+}
+
+/// Run the form and name the issue to show, or else write the page that
+/// says why not and return its status.
+fn apply(
+    page: &mut Page<'_, impl Reservations>,
+    actor: &str,
+    body: &str,
+    mut free: &mut [u8],
+) -> Result<Result<u64, &'static str>, Failure> {
+    let (kind, rest) = split(body, "=")?;
+    let mut typed = Typed::Nothing;
+    let id;
+    let result = match kind {
+        "new" | "edit" => {
+            let (value, rest) = split(rest, "&area=")?;
+            let (area, rest) = split(rest, "&title=")?;
+            let (title, raw) = split(rest, "&text=")?;
+            let area = field(&mut free, area)?;
+            let title = field(&mut free, title)?;
+            let text = field(&mut free, raw)?;
+            typed = Typed::Text { area, title, text };
+            let named = match (kind, value) {
+                ("new", "issue") => None,
+                ("edit", value) => Some(at(value)?),
+                _ => return Err(Failure::Usage),
+            };
+            id = named.map(|(number, _)| number);
+            let area = store::area(area).map_err(|_| Failure::Usage)?;
+            Draft::new(title, text)
+                .map_err(Failure::Issue)
+                .and_then(|draft| match named {
+                    None => store::file(area, &draft, actor),
+                    Some(at) => store::edit(at, area, &draft, actor).map(|()| at.0),
+                })
+        }
+        "priority" => {
+            let (value, word) = split(rest, "&to=")?;
+            let at = at(value)?;
+            id = Some(at.0);
+            store::set_priority(at, word, actor).map(|()| at.0)
+        }
+        "close" => {
+            let (value, raw) = split(rest, "&reason=")?;
+            let at = at(value)?;
+            id = Some(at.0);
+            let reason = field(&mut free, raw)?;
+            typed = Typed::Reason(reason);
+            store::reason(reason)
+                .map_err(Failure::Issue)
+                .and_then(|reason| store::close(at, reason, actor))
+                .map(|()| at.0)
+        }
+        "reopen" => {
+            let at = at(rest)?;
+            id = Some(at.0);
+            store::reopen(at, actor).map(|()| at.0)
+        }
+        _ => return Err(Failure::Usage),
+    };
+    let refused = match result {
+        Err(Failure::Issue(refused)) if refused != Refused::Missing => refused,
+        result => return result.map(Ok),
+    };
+    // The same page at `/` names itself with a relative link.
+    let (before, after) = include_str!("../review.html")
+        .split_once(r#"<a href="?">"#)
+        .ok_or_else(invalid)?;
+    for part in [before, r#"<a href="/">"#, after] {
+        page.text(part)?;
+    }
+    greet(page, actor, true)?;
+    let again = Again { refused, typed };
+    match (id, typed) {
+        (Some(id), _) => one(page, id, Some(&again))?,
+        (None, Typed::Text { area, title, text }) => file(page, area, title, text, Some(&again))?,
+        (None, _) => return Err(Failure::Usage),
+    }
+    page.text("</main></body></html>")?;
+    Ok(Err(match refused {
+        Refused::Changed
+        | Refused::Closed
+        | Refused::Open
+        | Refused::Full
+        | Refused::UnknownArea => "409 Conflict",
+        _ => "422 Unprocessable Content",
+    }))
+}
+
+/// Answer one form to `/issue`.
+pub(super) fn submit(out: impl Write, actor: &str, body: &str) -> Result<(), Failure> {
+    let started = std::time::Instant::now();
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let mut page = Page {
+        admission: &admission,
+        body: Vec::new(),
+    };
+    let mut scratch = [0; sessions::FORM_MAX];
+    match apply(&mut page, actor, body, &mut scratch) {
+        Ok(Ok(number)) => redirect(out, After::Issue(number)),
+        Ok(Err(status)) => respond(out, status, &page.body),
+        Err(Failure::Usage) => respond(out, "400 Bad Request", b"Invalid review request."),
+        Err(Failure::Issue(Refused::Missing)) => respond(
+            out,
+            "404 Not Found",
+            b"No such issue. <a href=\"/?issues=open\">Issues</a>",
+        ),
+        Err(failure) => {
+            log(Some("issue form"), started, &failure);
+            respond(
+                out,
+                "500 Internal Server Error",
+                b"The change could not be confirmed. <a href=\"/?issues=open\">Look at the issues</a> before sending it again.",
+            )
+        }
+    }
+}

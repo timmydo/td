@@ -91,6 +91,11 @@ fn private_gateway_and_errors() {
     f.reject(&["review-cgi", "repo", HOST, USER, "extra"]);
     f.reject(&["review-cgi", "repo", "review/host", USER]);
     f.reject(&["review-cgi", "repo", HOST, ""]);
+    // The issue pages belong to the paired site.
+    for query in ["issues=open", "issues=closed", "issues=new", "issue=1001"] {
+        response(request(&f, query).output().unwrap(), 400);
+    }
+    assert!(!response(request(&f, "").output().unwrap(), 200).contains("issues=open"));
     for (key, value) in [
         ("HTTPS", "off"),
         ("HTTP_HOST", "other.example.org"),

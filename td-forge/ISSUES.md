@@ -1,50 +1,15 @@
 # Issues on the forge
 
-A proposal for a list of open work in td-forge. The store, the operator's
-commands and the longer forms the pages need are built. Where this file
-and the design of a crate it names disagree, the design holds. Its
-content moves into `td-forge/DESIGN.md`, `td-forge/OPERATOR.md`,
-`td-https/DESIGN.md` and `DEVELOPMENT.md` as each part lands, and this
-file goes with the last one.
+A proposal for a list of open work in td-forge. The store, its pages and
+the operator's commands are built. Where this file and the design of a
+crate it names disagree, the design holds. Its content moves into
+`td-forge/DESIGN.md`, `td-forge/OPERATOR.md`, `td-https/DESIGN.md` and
+`DEVELOPMENT.md` as each part lands, and this file goes with the last
+one.
 
-What an issue is, how the store holds it and the operator's commands are
-in `td-forge/DESIGN.md`, "Issues". The owner has approved the rest below.
-
-## The pages
-
-All are on the private review site.
-
-- `?issues=open` lists open issues: now, next, later, not sorted, and
-  newest first within each. It filters by area.
-- `?issues=closed` lists closed ones, the last closed first, and by
-  number where a landing closed several.
-- `?issue=1001` shows one issue with its forms: edit, set priority,
-  close with a reason, reopen. A closed one can be reopened but not
-  edited.
-- `?issues=new` files one.
-
-A page holds 50 issues. The queue page links to the list with the number
-of issues in now and not sorted.
-
-A search looks for a piece of text in titles and descriptions, ignoring
-the case of ASCII letters. It reads the open issues, or the 1,024 closed
-last, and keeps the list's order. td-db's trigram index is not used: it
-covers one column, knows no order and is exact about case, and those
-bounds make reading every row cheap enough.
-
-The pages follow the site's rules: server-rendered, no script, native
-POST forms, the same session, and `303` to the page showing the result.
-Every form works on a phone. The older
-`review-cgi` route does not get them.
-
-### Longer forms
-
-A description needs more than the 1024 bytes a form to `/` may hold, so
-the site takes longer ones at `/issue`: `td-https/DESIGN.md`,
-"Application profiles", and `td-forge/DESIGN.md`, "Paired private
-review". The limit there is 32 KiB because a browser sends each line end
-as six bytes and other characters as up to three for each byte, so 4 KiB
-can become 24.
+What an issue is, its pages, how the store holds it and the operator's
+commands are in `td-forge/DESIGN.md`, "Issues". The owner has approved
+the rest below.
 
 ## Agents
 
@@ -121,7 +86,7 @@ and one lookup on a PR's page.
 ## Order of work
 
 1. The longer forms in `td-https` (built).
-2. Storage and the operator's commands (built), then the pages.
+2. Storage, the operator's commands and the pages (built).
 3. The agents' SSH commands, with a line in `DEVELOPMENT.md` sending
    leftover work to an issue instead of a private note.
 4. `Fixes #1001`: the numbers stored with a candidate, the pass after a

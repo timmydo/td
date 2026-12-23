@@ -795,3 +795,59 @@ fn warm_clone_and_review_pages_are_bounded() {
     limits.at_most("PR on a moved main", "queries", w.queries, 50); // 47
     limits.finish();
 }
+
+/// The issue pages with the list full of the longest texts, on the paired
+/// site: what a page asks the store for does not depend on what it finds.
+#[test]
+#[ignore = "requires host Git"]
+fn issue_pages_are_bounded() {
+    use td_db_types::Value::{self, Text, Uint};
+    const SCHEMA: &[u8] = include_bytes!("../../../forge.tdb");
+    let f = forge();
+    let (title, text) = ("t".repeat(120), "d".repeat(4096));
+    let args: &[Value<'_>] = &[Text("other"), Text(&title), Text(&text), Text("operator")];
+    // As many as one transaction may carry. The same again, closed.
+    for _ in 0..32 {
+        assert!(f.db.txn_as(SCHEMA, &vec![("file_issue", args); 32]).1);
+    }
+    let numbers: Vec<u64> = (1001..=2024).collect();
+    for part in numbers.chunks(32) {
+        let close: Vec<[Value<'_>; 4]> = part
+            .iter()
+            .map(|n| [Uint(*n), Uint(1), Text("done"), Text("operator")])
+            .collect();
+        let calls: Vec<(&str, &[Value<'_>])> = close
+            .iter()
+            .map(|a| ("close_issue", a.as_slice()))
+            .collect();
+        assert!(f.db.txn_as(SCHEMA, &calls).1);
+    }
+    for _ in 0..32 {
+        assert!(f.db.txn_as(SCHEMA, &vec![("file_issue", args); 32]).1);
+    }
+    let handler = Handler::start(&f);
+    let mut limits = Limits::new("issue-pages");
+    let mut before = handler.totals();
+    // As for the other pages, a little above today's (queries, rows).
+    for (name, query, queries, rows) in [
+        ("queue without PRs", "", 10, 5),
+        ("list", "issues=open", 4, 1030),
+        ("last page", "issues=open&page=21", 4, 1030),
+        ("search", "issues=open&find=nothing", 4, 1030),
+        ("closed", "issues=closed", 3, 110),
+        ("closed search", "issues=closed&find=nothing", 4, 1030),
+        ("issue", "issue=1001", 3, 3),
+        ("new", "issues=new", 2, 2),
+    ] {
+        handler.get(query);
+        let after = handler.totals();
+        let w = after.zip(before, |a, b| a - b);
+        before = after;
+
+        limits.at_most(name, "queries", w.queries, queries);
+        limits.at_most(name, "rows", w.rows, rows);
+        limits.at_most(name, "transactions", w.transactions, 0);
+        limits.warm_read(name, w);
+    }
+    limits.finish();
+}

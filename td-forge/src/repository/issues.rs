@@ -5,15 +5,15 @@ use super::*;
 use crate::keys::Utc;
 use std::fmt;
 
-const MAX_TITLE: usize = 120;
-const MAX_DESCRIPTION: usize = 4096;
-const MAX_REASON: usize = 256;
+pub(super) const MAX_TITLE: usize = 120;
+pub(super) const MAX_DESCRIPTION: usize = 4096;
+pub(super) const MAX_REASON: usize = 256;
 const MAX_AREA: usize = 32;
 /// A text as sent: a line end may take two bytes, of which one is kept.
 const MAX_INPUT: usize = 2 * (MAX_TITLE + MAX_DESCRIPTION);
 
 /// Indexed by the stored rank, in the order the list shows them.
-const PRIORITIES: &[&str] = &["now", "next", "later", "unsorted"];
+pub(super) const PRIORITIES: &[&str] = &["now", "next", "later", "unsorted"];
 
 /// Why a change to the list was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +65,7 @@ impl From<Refused> for Failure {
 
 /// Drop each carriage return before a line feed, in place, so a browser's
 /// line ends count as one byte. The length that is left.
-fn unix_lines(buf: &mut [u8]) -> usize {
+pub(super) fn unix_lines(buf: &mut [u8]) -> usize {
     let mut kept = 0;
     for at in 0..buf.len() {
         let pair = (buf.get(at).copied(), buf.get(at + 1).copied());
@@ -96,14 +96,14 @@ fn plain(text: &str, lines: bool) -> Result<(), Refused> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Draft<'a> {
-    title: &'a str,
-    description: &'a str,
+pub(super) struct Draft<'a> {
+    pub(super) title: &'a str,
+    pub(super) description: &'a str,
 }
 
 impl<'a> Draft<'a> {
     /// What is trimmed is checked too.
-    fn new(title: &'a str, description: &'a str) -> Result<Self, Refused> {
+    pub(super) fn new(title: &'a str, description: &'a str) -> Result<Self, Refused> {
         plain(title, false)?;
         plain(description, true)?;
         let (title, description) = (title.trim(), description.trim_end());
@@ -125,7 +125,7 @@ impl<'a> Draft<'a> {
 }
 
 /// One line, whose line ends after it are dropped.
-fn reason(text: &str) -> Result<&str, Refused> {
+pub(super) fn reason(text: &str) -> Result<&str, Refused> {
     let text = text.trim_end_matches('\n');
     if text.contains('\n') {
         return Err(Refused::Reason);
@@ -138,7 +138,7 @@ fn reason(text: &str) -> Result<&str, Refused> {
     Ok(text)
 }
 
-fn area(name: &str) -> Result<&str, Refused> {
+pub(super) fn area(name: &str) -> Result<&str, Refused> {
     let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     if name.is_empty() || name.len() > MAX_AREA || !name.bytes().all(word) {
         return Err(Refused::AreaName);
@@ -146,7 +146,7 @@ fn area(name: &str) -> Result<&str, Refused> {
     Ok(name)
 }
 
-fn whole(word: &str) -> Result<u64, Failure> {
+pub(super) fn whole(word: &str) -> Result<u64, Failure> {
     let digits = !word.starts_with('0') && word.bytes().all(|b| b.is_ascii_digit());
     word.parse().ok().filter(|_| digits).ok_or(Failure::Usage)
 }
@@ -158,7 +158,7 @@ fn time(row: &Row<'_>, i: usize) -> Result<Utc, Failure> {
     }
 }
 
-fn flag(row: &Row<'_>, i: usize) -> Result<bool, Failure> {
+pub(super) fn flag(row: &Row<'_>, i: usize) -> Result<bool, Failure> {
     match row.get(i) {
         Some(Value::Bool(b)) => Ok(b),
         _ => Err(invalid().into()),
@@ -208,7 +208,7 @@ fn change(
     }
 }
 
-fn file(area: &str, draft: &Draft<'_>, actor: &str) -> Result<u64, Failure> {
+pub(super) fn file(area: &str, draft: &Draft<'_>, actor: &str) -> Result<u64, Failure> {
     connect(|db| {
         let mut filed = None;
         change(
@@ -227,7 +227,7 @@ fn file(area: &str, draft: &Draft<'_>, actor: &str) -> Result<u64, Failure> {
     })
 }
 
-fn edit(
+pub(super) fn edit(
     (number, version): (u64, u64),
     area: &str,
     draft: &Draft<'_>,
@@ -245,7 +245,11 @@ fn edit(
     connect(|db| change(db, "edit_issue", &args, named, &mut |_| {}))
 }
 
-fn set_priority((number, version): (u64, u64), word: &str, actor: &str) -> Result<(), Failure> {
+pub(super) fn set_priority(
+    (number, version): (u64, u64),
+    word: &str,
+    actor: &str,
+) -> Result<(), Failure> {
     let rank = PRIORITIES.iter().position(|p| *p == word);
     let args = [
         Arg::Value(Uint(number)),
@@ -257,7 +261,11 @@ fn set_priority((number, version): (u64, u64), word: &str, actor: &str) -> Resul
     connect(|db| change(db, "rank_issue", &args, named, &mut |_| {}))
 }
 
-fn close((number, version): (u64, u64), reason: &str, actor: &str) -> Result<(), Failure> {
+pub(super) fn close(
+    (number, version): (u64, u64),
+    reason: &str,
+    actor: &str,
+) -> Result<(), Failure> {
     let args = [
         Arg::Value(Uint(number)),
         Arg::Value(Uint(version)),
@@ -268,7 +276,7 @@ fn close((number, version): (u64, u64), reason: &str, actor: &str) -> Result<(),
     connect(|db| change(db, "close_issue", &args, named, &mut |_| {}))
 }
 
-fn reopen((number, version): (u64, u64), actor: &str) -> Result<(), Failure> {
+pub(super) fn reopen((number, version): (u64, u64), actor: &str) -> Result<(), Failure> {
     let args = [
         Arg::Value(Uint(number)),
         Arg::Value(Uint(version)),
@@ -300,22 +308,28 @@ fn remove_area(name: &str) -> Result<(), Failure> {
     }
 }
 
-fn areas(mut out: impl Write) -> Result<(), Failure> {
-    // `other` is always one, so no row holds it.
+/// Each area in order. `other` is always one, so no row holds it.
+pub(super) fn each_area(
+    db: &mut Db<'_>,
+    mut take: impl FnMut(&str) -> Result<(), Failure>,
+) -> Result<(), Failure> {
     let mut after = false;
-    connect(|db| {
-        db.query("issue_areas", &[], |r| {
-            let name = text(&r, 0)?;
-            if !after && name > "other" {
-                writeln!(out, "other")?;
-                after = true;
-            }
-            Ok(writeln!(out, "{name}")?)
-        })
+    db.query("issue_areas", &[], |r| {
+        let name = text(&r, 0)?;
+        if !after && name > "other" {
+            take("other")?;
+            after = true;
+        }
+        take(name)
     })?;
     if !after {
-        writeln!(out, "other")?;
+        take("other")?;
     }
+    Ok(())
+}
+
+fn areas(mut out: impl Write) -> Result<(), Failure> {
+    connect(|db| each_area(db, |name| Ok(writeln!(out, "{name}")?)))?;
     Ok(out.flush()?)
 }
 

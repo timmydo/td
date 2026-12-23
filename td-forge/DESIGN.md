@@ -2835,8 +2835,8 @@ PATH_INFO is `/`, whose body holds 0 to 1024 bytes, or `/issue`, which
 takes only POST, with up to 32 KiB. The whole body of an `/issue` request
 is read before any answer, since closing early would reach the browser as
 a gateway error. Its session is checked before the body is interpreted;
-without one the body is discarded. No form uses `/issue` yet, so with a
-session it answers 404.
+without one the body is discarded. It takes the forms of the issue pages
+("Issues").
 Run at most four handler threads with 30 second socket inactivity
 limits. Never put request fields in the process environment. A page
 must start within the gateway's 30 seconds, so a read that misses the
@@ -3548,6 +3548,29 @@ being reopened.
 At most 1,024 issues are open; filing or reopening one more is refused.
 At most 4,096 closed ones are kept, and then the one closed longest ago
 is deleted. Nothing is lost by that which git should have had.
+
+The paired site has pages for them; the older `review-cgi` route does
+not. The queue page links to the list with the number of open issues that
+are to do now or not sorted.
+
+- `?issues=open` lists open issues as `issues` does, and
+  `?issues=closed` closed ones as `issues-closed` does, 50 to a page:
+  `&page=N`. `&area=NAME` keeps one area of the open ones.
+- `&find=TEXT` keeps the issues holding a piece of text in the title or
+  the description, but for the case of ASCII letters. It reads every open
+  issue, or the 1,024 closed last, and keeps the list's order. td-db's
+  trigram index is not used: it covers one column, knows no order and is
+  exact about case, and those bounds make reading every row cheap.
+- `?issue=NUMBER` shows one with the forms to edit it, set its priority,
+  close it with a reason, or reopen it.
+- `?issues=new` files one, with `&area=NAME` chosen already.
+
+Every form posts to `/issue` and answers `303` to the issue's page. A form
+there may hold 32 KiB, because a browser sends each line end as six bytes
+and other characters as up to three for each byte, so a description of
+4 KiB can become 24. A refused form answers `409`, or `422` for a text
+that is not allowed, with the page as it is now, the reason, and what was
+typed still in the form.
 
 Issues are private. The logical backup carries them with the rest of the
 store. No mirror, export to a Git host, check report or advisory request
@@ -4292,6 +4315,8 @@ previous format's. The scenarios and what each limit allows:
 - The queue, PR, commit, history, builders, publication and log pages:
   each under a pinned count of queries and rows for a queue of six PRs,
   a little above today's, and the warm read bounds.
+- The issue pages with 1,024 open issues of the longest text: each under
+  a pinned count of queries and rows, a search included.
 
 Each limit is a constant beside the comment that says why it holds. A
 change that needs more is a reviewed change: raise the constant in the

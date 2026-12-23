@@ -9,6 +9,7 @@ mod diff;
 pub(super) use diff::{field, Change, Side};
 pub(super) mod feedback;
 mod history;
+mod issues;
 mod lines;
 pub(super) use lines::{comparable, tally};
 mod log;
@@ -43,6 +44,7 @@ enum After {
     Builders,
     Pr(Id),
     Queue,
+    Issue(u64),
 }
 
 impl std::fmt::Display for After {
@@ -56,6 +58,8 @@ impl std::fmt::Display for After {
             Self::Builders => f.write_str("?builders"),
             Self::Pr(key) => write!(f, "?pr={key}"),
             Self::Queue => f.write_str("?"),
+            // Its form went to another path than the page is at.
+            Self::Issue(number) => write!(f, "/?issue={number}"),
         }
     }
 }
@@ -257,6 +261,16 @@ pub(super) fn run(
     dispatch(admission, path, actor, query.to_str(), form, None, out)
 }
 
+/// Finish the head the template starts: who is signed in, and a way out.
+fn greet(page: &mut Page<'_, impl Reservations>, actor: &str, paired: bool) -> Render {
+    page.escape(actor.as_bytes(), false)?;
+    page.text("</span>")?;
+    if paired {
+        page.text(r#"<form method="post" action="/"><button name="pair" value="logout">Sign out</button></form>"#)?;
+    }
+    page.text("</header><main>")
+}
+
 fn dispatch(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -285,8 +299,10 @@ fn dispatch(
             after = Some(to);
             return Ok("303 See Other");
         }
-        let log = query.strip_prefix("log=")
-            .map(|s| log::View::read(admission, path, s)).transpose()?;
+        let log = query
+            .strip_prefix("log=")
+            .map(|s| log::View::read(admission, path, s))
+            .transpose()?;
         let template = include_str!("review.html");
         if log.as_ref().is_some_and(log::View::follows) {
             let (head, body) = template.split_once("</head>").ok_or_else(invalid)?;
@@ -296,17 +312,18 @@ fn dispatch(
         } else {
             page.text(template)?;
         }
-        page.escape(actor.as_bytes(), false)?;
-        page.text("</span>")?;
-        if paired {
-            page.text(r#"<form method="post" action="/"><button name="pair" value="logout">Sign out</button></form>"#)?;
-        }
-        page.text("</header><main>")?;
+        greet(&mut page, actor, paired)?;
         let mut status = "200 OK";
         if query == "keys" {
             sessions::inventory(&mut page, sessions.ok_or(Failure::Usage)?)?;
+        } else if let Some(query) = query.strip_prefix("issues=new").filter(|_| paired) {
+            issues::new(&mut page, query)?;
+        } else if let Some(query) = query.strip_prefix("issues=").filter(|_| paired) {
+            issues::list(&mut page, query)?;
+        } else if let Some(query) = query.strip_prefix("issue=").filter(|_| paired) {
+            issues::show(&mut page, query)?;
         } else if query == "builders" {
-            capacity::show(&mut page, path,paired)?;
+            capacity::show(&mut page, path, paired)?;
         } else if let Some(view) = log {
             status = view.show(&mut page)?;
         } else if let Some(id) = query.strip_prefix("brief=") {
@@ -661,6 +678,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
         })?;
     page.text(r#"<div class="row"><h1>Review queue</h1><nav class="tools">"#)?;
     if paired {
+        issues::link(page)?;
         page.text(r#"<a href="?keys">Keys</a>"#)?;
     }
     page.text(r#"<a href="?builders">Builders</a><a href="?mirrors=">Publication status</a><a href="?">Refresh</a></nav></div>"#)?;

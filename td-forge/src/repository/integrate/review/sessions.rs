@@ -442,7 +442,7 @@ fn parse(raw: &str) -> io::Result<Request<'_>> {
 
 /// Where a form goes that the 1024 bytes of `/` cannot hold.
 const FORM_PATH: &str = "/issue";
-const FORM_MAX: usize = 32 << 10;
+pub(super) const FORM_MAX: usize = 32 << 10;
 
 /// What the fields alone refuse a request with. Both paths share it.
 fn refusal(r: &Request<'_>, host: &str) -> Option<(&'static str, &'static [u8])> {
@@ -472,18 +472,17 @@ fn refusal(r: &Request<'_>, host: &str) -> Option<(&'static str, &'static [u8])>
 
 /// The whole body is read before any answer, since closing early would
 /// reach the browser as a gateway error. Without a session it is discarded
-/// uninterpreted. No form is defined yet, so with one it is too.
+/// uninterpreted.
 fn long_form(
     mut stream: UnixStream,
     r: &Request<'_>,
     host: &str,
+    actor: &str,
     sessions: &Mutex<Sessions>,
 ) -> Result<(), Failure> {
-    let length = u64::try_from(r.length).map_err(|_| invalid())?;
-    let read = io::copy(&mut Read::by_ref(&mut stream).take(length), &mut io::sink())?;
-    if read != length {
-        return Err(invalid().into());
-    }
+    let mut body = [0; FORM_MAX];
+    let body = body.get_mut(..r.length).ok_or_else(invalid)?;
+    stream.read_exact(body)?;
     if let Some((status, body)) = refusal(r, host) {
         return respond(stream, status, body);
     }
@@ -499,7 +498,10 @@ fn long_form(
     if !allowed {
         return reply(stream, "401 Unauthorized", start, None);
     }
-    respond(stream, "404 Not Found", b"Page not found.")
+    match std::str::from_utf8(body) {
+        Ok(body) => issues::submit(stream, actor, body),
+        Err(_) => respond(stream, "400 Bad Request", b"Invalid review request."),
+    }
 }
 
 fn request(
@@ -512,7 +514,7 @@ fn request(
     let mut buf = [0; 32768];
     let r = parse(scgi::frame(&mut stream, &mut buf)?)?;
     if r.path == FORM_PATH {
-        return long_form(stream, &r, host, sessions);
+        return long_form(stream, &r, host, actor, sessions);
     }
     let mut data = [0; 1024];
     let data = data.get_mut(..r.length).ok_or_else(invalid)?;

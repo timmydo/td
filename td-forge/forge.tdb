@@ -1952,6 +1952,23 @@ query issues_closed(before time, after u64) for forge {
         order by key limit 50 scan 4097
 }
 
+-- How many issues wait for the owner: those to do now and those not sorted.
+query issues_waiting() for forge {
+    select count(*) from issues using listed
+        where open = true and rank in (0, 3) limit 1024
+}
+
+-- The same lists with their descriptions, for a search.
+query issue_texts() for forge {
+    select number, rank, area, title, description from issues using listed
+        where open = true order by key limit 1024
+}
+
+query issue_texts_closed() for forge {
+    select number, changed_at, area, title, description from issues using closed
+        where open = false order by key limit 1024
+}
+
 query issue(number u64) for forge {
     select version, open, rank, area, title, description, reason, landed,
         filed_by, filed_at, changed_by, changed_at

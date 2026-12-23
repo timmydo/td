@@ -1917,6 +1917,9 @@ echo 'No longer needed' | ssh td-git@review.example.org issue-close 1001 2
 ssh td-git@review.example.org issues-closed
 ```
 
+On the review site, **Issues** on the queue page opens the same list, to
+file, sort, search, edit and close in the browser.
+
 A forge run by hand takes the same commands with its repository first, as
 in `td-forge issues REPO`. Do not put a decision or a reason into an
 issue: closed ones are deleted in time, and those belong in git.
