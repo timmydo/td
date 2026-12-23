@@ -25,7 +25,9 @@ pub(crate) const DOOR: &str = "screen.sock";
 pub(crate) const ENDPOINT: &str = "/run/td-compositor/1000/agent-picture";
 const MAX_PIXELS: usize = 4096 * 2160;
 const MAX_CONTEXT: usize = 20480;
-const OUTPUT: u64 = 1024;
+/// Reasoning counts against it. Every round reserves its price, so a larger
+/// one leaves a long task fewer rounds within the limits.
+const OUTPUT: u64 = 4096;
 const TOOLS: &str = r#"[
 {"type":"function","function":{"name":"desktop_tasks","description":"Manage persistent desktop goals only at the person's request. Command is list, show ID, start GOAL, watch APP GOAL, pause ID, resume ID, cancel ID or remove ID. APP is all, term, mail, news, web or firefox. Use 1-180 printable ASCII characters per goal. Watch a group of visible windows and act toward the goal when settled. Use an ID from list.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}},
 {"type":"function","function":{"name":"desktop_profile","description":"Named layouts. Command is list, show NAME, remove NAME or save NAME PLAN. Only modify on explicit request. NAME is 1-32 letters, digits, underscores or hyphens. PLAN has unique workspace rows separated by semicolons, e.g. 1 firefox,mail+news https://example.com;2 term,term. URL optional, same restrictions as save_layout.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}},
@@ -644,7 +646,7 @@ fn build_body(
                 ),
                 Quoted(&request.model),
                 request.provider,
-                request.output.min(256),
+                request.output,
                 audio
             ),
         )
@@ -2369,7 +2371,7 @@ mod tests {
             provider: client::provider(&Client::default()),
             price: Pricing::default(),
             reserved: 0,
-            output: 256,
+            output: OUTPUT,
             task_limit: None,
             audio: false,
         };
@@ -2441,6 +2443,7 @@ mod tests {
         let (caption, mode) = body(&admission, &request, &mut clip.as_slice()).unwrap();
         assert_eq!(mode, Mode::Caption);
         let parsed = td_json::parse(&caption).unwrap();
+        assert_eq!(parsed.get("max_tokens").unwrap().as_u64(), Some(4096));
         assert!(parsed.get("tools").is_none());
         assert!(caption.contains("input_audio") && !caption.contains("image_url"));
         let spoken = td_json::parse(&json).unwrap();
@@ -2569,7 +2572,7 @@ mod tests {
         );
         assert!(messages.index(5).is_some());
         assert_eq!(value.get("tools"), td_json::parse(TOOLS).ok().as_ref());
-        assert_eq!(value.get("max_tokens").unwrap().as_u64(), Some(256));
+        assert_eq!(value.get("max_tokens").unwrap().as_u64(), Some(4096));
         assert_eq!(
             value
                 .get_path(&["provider", "data_collection"])
@@ -3657,6 +3660,8 @@ data: [DONE]
             )
         );
         assert_eq!(ledger.today(store::now()), request.reserved);
+        // Room for a model that reasons before a short answer.
+        assert_eq!(request.output, 4096);
         let mut other = Ledger::load(None, None, store::now());
         let speech = prepare(
             cost::ONE,
@@ -3732,13 +3737,11 @@ data: [DONE]
             assert!(voice.audio && voice.reserved > request.reserved);
             assert_eq!(voice.task_limit, limit);
         }
-        text.models[0].max_completion_tokens = Some(128);
-        assert_eq!(
-            prepare(0, &id, &admission, &client, None, &text, &mut ledger)
-                .unwrap()
-                .output,
-            128
-        );
+        for (listed, output) in [(16384, 4096), (128, 128)] {
+            text.models[0].max_completion_tokens = Some(listed);
+            let request = prepare(0, &id, &admission, &client, None, &text, &mut ledger).unwrap();
+            assert_eq!(request.output, output);
+        }
         text.models[0].supported_parameters = vec!["max_tokens".into()];
         assert_eq!(
             prepare(0, &id, &admission, &client, None, &text, &mut ledger).err(),

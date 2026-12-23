@@ -1519,9 +1519,9 @@ td-compositor/DESIGN.md. This wake carries no content and takes over
 no window. Each step reserves one turn against the desktop model's
 listed prices and all three spending limits, using the maximum desktop
 pixel count divided by 750 plus 28672 input tokens (including 2048 for
-desktop preferences) and at most 1024 output
-tokens, capped by the model. Models listing audio input reserve another
-4096 prompt tokens for a possible clip. This is an estimate. Separate
+desktop preferences) and at most 4096 output tokens, reasoning included,
+capped by the model. Models listing audio input reserve another 4096
+prompt tokens for a possible clip. This is an estimate. Separate
 provider audio charges can differ. For a task both the turn and conversation
 limits must also cover the current reservation times the round number.
 The model must support tools and max_tokens. A missing
