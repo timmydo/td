@@ -570,6 +570,13 @@ pub fn recipe() -> Recipe {
                 // The in-process TPM oracles need td-vtpm, which this build lacks.
                 "--cfg",
                 "td_secret_no_vtpm",
+                // The VM oracles call the login worker's deployment read from
+                // this harness: it must hash a real initramfs in ten seconds.
+                // Not `s`: in this crate's harness it hashes as slowly as 0.
+                "-C",
+                "opt-level=2",
+                "-C",
+                "debug-assertions=on",
                 "--target",
                 "x86_64-unknown-linux-gnu",
                 "-C",
@@ -669,6 +676,32 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "unstaged literal imports: {missing:#?}");
+    }
+
+    /// Unoptimized, the harness hashes an initramfs too slowly for the limit
+    /// on the login worker's deployment read, which VM oracles call from it.
+    /// The assertions an unoptimized build has must stay.
+    #[test]
+    fn the_test_harness_is_optimized_and_keeps_its_assertions() {
+        let recipe = recipe();
+        let argv = recipe
+            .steps
+            .iter()
+            .flatten()
+            .find_map(|step| match step {
+                Step::Run { argv, .. } if argv.iter().any(|arg| arg == "td_secret_tests") => {
+                    Some(argv)
+                }
+                _ => None,
+            })
+            .unwrap();
+        for option in ["opt-level=2", "debug-assertions=on"] {
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair[0] == "-C" && pair[1] == option),
+                "{option}"
+            );
+        }
     }
 
     #[test]
