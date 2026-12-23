@@ -49,7 +49,8 @@ impl<'a> Application<'a> {
         }
     }
 
-    /// Root-only forms with browser origin metadata and one host-only cookie.
+    /// Forms at two fixed paths with browser origin metadata and one
+    /// host-only cookie.
     pub fn session(socket: &'a Path, cookie: &'a str) -> Option<Self> {
         Some(Self {
             socket,

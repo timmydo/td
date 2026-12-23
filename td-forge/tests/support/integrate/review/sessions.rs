@@ -216,6 +216,40 @@ fn paired_review_and_revoke() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn a_long_form_is_read_whole_before_it_is_refused() {
+    let (f, _) = start("sha1", "branch");
+    let (_service, fd) = handler(&f);
+    let token = pair(&f, &fd);
+    let head = |cookie: &str, length: usize| {
+        format!("CONTENT_LENGTH\0{length}\0SCGI\x001\0REQUEST_METHOD\0POST\0PATH_INFO\0/issue\0QUERY_STRING\0\0HTTPS\0on\0HTTP_HOST\0{HOST}\0HTTP_COOKIE\0{cookie}\0CONTENT_TYPE\0application/x-www-form-urlencoded\0HTTP_ORIGIN\0https://{HOST}\0HTTP_SEC_FETCH_SITE\0same-origin\0")
+    };
+    let form = vec![255; 32 << 10];
+    let anon = send(&fd, &head("", form.len()), &form, 401);
+    assert!(anon.contains("24 hours"), "{anon}");
+    // The answer waits for the whole body, not only for its fields.
+    assert_eq!(
+        exchange(&fd, &head("", form.len()), form.get(1..).unwrap()),
+        ""
+    );
+    let paired = head(&token, form.len());
+    send(&fd, &paired, &form, 404);
+    for (from, to, status) in [
+        ("same-origin", "cross-site", 403),
+        ("ORIGIN\0https://", "ORIGIN\0http://", 403),
+        ("QUERY_STRING\0", "QUERY_STRING\0a", 400),
+        ("application/x-www-form-urlencoded", "text/plain", 400),
+    ] {
+        assert!(paired.contains(from));
+        send(&fd, &paired.replace(from, to), &form, status);
+    }
+    // Empty, and not a POST: refused before the session is looked at.
+    let empty = head("", 0);
+    send(&fd, &empty, &[], 400);
+    send(&fd, &empty.replace("\0POST\0", "\0GET\0"), &[], 400);
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn a_missed_index_is_rebuilt_in_the_background() {
     let (f, base) = start("sha1", "branch");
     let tip = f.submit("one");

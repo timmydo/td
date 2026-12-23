@@ -354,6 +354,53 @@ mod tests {
     }
 
     #[test]
+    fn a_long_form_reaches_the_application_whole() {
+        let dir = td_fs::TempDir::new("session-form").unwrap();
+        let fd = std::fs::File::open(dir.path()).unwrap();
+        let path = std::path::PathBuf::from(format!("/proc/self/fd/{}/session", fd.as_raw_fd()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        // Longer than one read of the client's stream.
+        let form = [b'x'; 32 << 10];
+        assert!(form.len() > QUANTUM);
+        let (mut peer, mut tls) = UnixStream::pair().unwrap();
+        let (received, _app) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                write!(
+                    peer,
+                    "POST /issue HTTP/1.1\r\nHost: session.test\r\nContent-Length: {}\r\n\r\n",
+                    form.len()
+                )
+                .unwrap();
+                peer.write_all(&form).unwrap();
+            });
+            let handler = scope.spawn(|| {
+                let mut data = String::new();
+                listener
+                    .accept()
+                    .unwrap()
+                    .0
+                    .read_to_string(&mut data)
+                    .unwrap();
+                data
+            });
+            let app = forward(
+                &mut tls,
+                "session.test",
+                443,
+                Application::session(&path, "__Host-test_1").unwrap(),
+                &alloc,
+            )
+            .unwrap();
+            (handler.join().unwrap(), app)
+        });
+        let (fields, body) = received.split_once(':').unwrap().1.split_once(',').unwrap();
+        assert!(fields.starts_with("CONTENT_LENGTH\x0032768\0SCGI\x001\0"));
+        assert!(fields.contains("\0PATH_INFO\0/issue\0"));
+        assert_eq!(body.as_bytes(), form);
+    }
+
+    #[test]
     fn session_authority_and_early_rejection() {
         let dir = td_fs::TempDir::new("session-host").unwrap();
         let fd = std::fs::File::open(dir.path()).unwrap();

@@ -1,8 +1,8 @@
 # Issues on the forge
 
-A proposal for a list of open work in td-forge. Nothing here is built.
-It depends on automatic landing, which is not on main yet. Where this
-file and the design of a crate it names disagree, the design holds. Its
+A proposal for a list of open work in td-forge. Only the longer forms it
+needs are built. Where this file and the design of a crate it names
+disagree, the design holds. Its
 content moves into `td-forge/DESIGN.md`, `td-forge/OPERATOR.md`,
 `td-https/DESIGN.md` and `DEVELOPMENT.md` as each part lands, and this
 file goes with the last one.
@@ -75,25 +75,18 @@ covers one column, knows no order and is exact about case, and the
 bounds below make reading every row cheap enough.
 
 The pages follow the site's rules: server-rendered, no script, native
-POST forms, the same session, and `303` to the page showing the result,
-which lands before this work. Every form works on a phone. The older
+POST forms, the same session, and `303` to the page showing the result.
+Every form works on a phone. The older
 `review-cgi` route does not get them.
 
 ### Longer forms
 
-The session gateway in `td-https` accepts only the root path and refuses
-a POST body over 1,024 bytes, before the forge sees it. A description
-needs more. The session profile gets one more path, `/issue`, which
-takes only POST, with a body of up to 32 KiB: a browser sends each line
-end as six bytes and other characters as up to three for each byte, so
-4 KiB can become 24. Everything about `/` stays as it is.
-
-A body to `/issue` can come from anyone who reaches the site. The
-gateway holds at most those 32 KiB for one, within its present limits on
-connections. The forge checks the session from the cookie in the header
-fields before it interprets the body. Without a session it reads the
-body to its end, discards it and refuses; closing early would reach the
-browser as a gateway error.
+A description needs more than the 1024 bytes a form to `/` may hold, so
+the site takes longer ones at `/issue`: `td-https/DESIGN.md`,
+"Application profiles", and `td-forge/DESIGN.md`, "Paired private
+review". The limit there is 32 KiB because a browser sends each line end
+as six bytes and other characters as up to three for each byte, so 4 KiB
+can become 24.
 
 ## Agents
 
@@ -164,8 +157,7 @@ twice. `set-main` has no candidate and closes nothing.
 ## Storage
 
 Issues are rows in the forge's td-db store, so the existing logical
-backup carries them. They need one schema version, after the one
-automatic landing adds.
+backup carries them. They need one new schema version.
 
 At most 1,024 issues are open; filing or reopening one more is refused.
 At most 4,096 closed ones are kept, and then the one closed longest ago
@@ -180,10 +172,7 @@ host, check report or advisory request carries them.
 
 ## Order of work
 
-This starts from the branch that adds automatic landing, which changes
-the same schema, landing code and pages.
-
-1. The longer forms in `td-https`.
+1. The longer forms in `td-https` (built).
 2. Storage, the operator's commands and the pages.
 3. The agents' SSH commands, with a line in `DEVELOPMENT.md` sending
    leftover work to an issue instead of a private note.

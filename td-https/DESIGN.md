@@ -18,7 +18,7 @@ profiles or choose another socket.
 | Constructor | Option | Contract |
 | --- | --- | --- |
 | `public` | default | Public requests without browser credentials |
-| `session` | `--session-cookie NAME` | Root-only forms, browser origin metadata and one named cookie |
+| `session` | `--session-cookie NAME` | Forms at two fixed paths, browser origin metadata and one named cookie |
 
 `td-http-model` also compiles the gateway's profile checks, body limits
 and SCGI field selection. The gateway owns buffering and transport.
@@ -32,9 +32,11 @@ The public profile adds `HTTP_CONTENT_ENCODING`, an empty string when
 absent. Cookies, Origin, Fetch Metadata and Git protocol fields stay
 out of it.
 
-The session profile accepts only the root path, the exact configured
-authority with optional `:443` and bodies up to 1024 bytes without
-chunking, content coding or Git protocol fields. GET takes no body.
+The session profile accepts only two paths, `/` and `/issue`, and the
+exact configured authority with optional `:443`, without chunking,
+content coding or Git protocol fields. `/` takes GET, which has no body,
+and POST with up to 1024 bytes. `/issue` takes only POST, with up to
+32 KiB, for a form that carries a text of some length.
 Send `HTTPS=on`, `HTTP_HOST`, `HTTP_COOKIE`, `HTTP_ORIGIN` and, if
 present, `HTTP_SEC_FETCH_SITE`. Require a cookie name of at most 64
 bytes starting with `__Host-` and followed by one or more ASCII

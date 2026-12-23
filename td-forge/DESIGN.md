@@ -2826,11 +2826,17 @@ Origin, Fetch Metadata and cookies, enforce TLS and HOST and provide
 no other application at this origin. It gets no operator socket.
 
 Use one SCGI/1 frame per request with up to 32 KiB of fields.
-Require decimal CONTENT_LENGTH first (0 to 1024), SCGI=1, HTTPS=on,
-HTTP_HOST, PATH_INFO=/, REQUEST_METHOD and QUERY_STRING. Optional fields
+Require decimal CONTENT_LENGTH first, SCGI=1, HTTPS=on,
+HTTP_HOST, PATH_INFO, REQUEST_METHOD and QUERY_STRING. Optional fields
 are HTTP_COOKIE, HTTP_ORIGIN, HTTP_SEC_FETCH_SITE and CONTENT_TYPE.
 Reject duplicates and other fields. GET takes no body. All POSTs
 including pairing require the same origin and form checks as CGI.
+PATH_INFO is `/`, whose body holds 0 to 1024 bytes, or `/issue`, which
+takes only POST, with up to 32 KiB. The whole body of an `/issue` request
+is read before any answer, since closing early would reach the browser as
+a gateway error. Its session is checked before the body is interpreted;
+without one the body is discarded. No form uses `/issue` yet, so with a
+session it answers 404.
 Run at most four handler threads with 30 second socket inactivity
 limits. Never put request fields in the process environment. A page
 must start within the gateway's 30 seconds, so a read that misses the

@@ -8,6 +8,15 @@ pub enum Profile<'a> {
     Session { cookie: &'a str },
 }
 
+/// The longest form a session request may carry to `path`.
+fn form_limit(path: &str, method: &str) -> Option<u64> {
+    match (path, method) {
+        ("/", _) => Some(1024),
+        ("/issue", "POST") => Some(32 << 10),
+        _ => None,
+    }
+}
+
 fn cookie_name(cookie: &str) -> Option<()> {
     let suffix = cookie.strip_prefix("__Host-")?;
     if cookie.len() > 64
@@ -64,8 +73,8 @@ pub fn admit<'a, B: AsRef<[u8]> + AsMut<[u8]>>(
         Profile::Public => BodyReader::new(head.framing, 16 << 20, 17 << 20),
         Profile::Session { cookie } => {
             cookie_name(cookie).ok_or(Invalid)?;
-            if path != "/"
-                || !matches!(head.framing, Framing::Length(0..=1024))
+            let limit = form_limit(path, head.method).ok_or(Invalid)?;
+            if !matches!(head.framing, Framing::Length(n) if n <= limit)
                 || (head.method == "GET" && !matches!(head.framing, Framing::Length(0)))
                 || head.host.strip_suffix(":443").unwrap_or(head.host) != host
                 || extra.encoding.is_some()
@@ -85,7 +94,7 @@ pub fn admit<'a, B: AsRef<[u8]> + AsMut<[u8]>>(
                     token = Some(pair);
                 }
             }
-            BodyReader::new(head.framing, 1024, 1024)
+            BodyReader::new(head.framing, limit, limit)
         }
     }
     .map_err(|_| Invalid)?;
@@ -155,6 +164,35 @@ mod tests {
             .feed(b"GET / HTTP/1.1\r\nHost: a.test\r\n\r\n")
             .unwrap();
         assert!(admit(&reader, "a.test", 443, Profile::Public).is_err());
+    }
+    #[test]
+    fn only_posts_to_the_issue_path_carry_long_forms() {
+        for (line, length, good) in [
+            ("POST /", 1024, true),
+            ("POST /", 1025, false),
+            ("POST /issue", 1025, true),
+            ("POST /issue", 32 << 10, true),
+            ("POST /issue", (32 << 10) + 1, false),
+            ("GET /issue", 0, false),
+            ("GET /", 1, false),
+            ("POST /issue/", 1, false),
+            ("POST /Issue", 1, false),
+            ("POST /%69ssue", 1, false),
+        ] {
+            let head =
+                format!("{line} HTTP/1.1\r\nHost: a.test\r\nContent-Length: {length}\r\n\r\n");
+            let mut reader = HeadReader::gateway([0; 1024]);
+            reader.feed(head.as_bytes()).unwrap();
+            let profile = session("__Host-id").unwrap();
+            let result = admit(&reader, "a.test", 443, profile);
+            assert_eq!(result.is_ok(), good, "{line} {length}");
+        }
+        let mut reader = HeadReader::gateway([0; 1024]);
+        reader
+            .feed(b"POST /issue HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        let profile = session("__Host-id").unwrap();
+        assert!(admit(&reader, "a.test", 443, profile).is_err());
     }
     #[test]
     fn only_the_selected_cookie_reaches_session_headers() {

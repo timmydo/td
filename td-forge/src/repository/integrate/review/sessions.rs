@@ -388,11 +388,7 @@ fn parse(raw: &str) -> io::Result<Request<'_>> {
         let value = fields.next().ok_or_else(invalid)?;
         let bit = match name {
             "CONTENT_LENGTH" if seen == 0 && value.bytes().all(|b| b.is_ascii_digit()) => {
-                r.length = value
-                    .parse()
-                    .ok()
-                    .filter(|n| *n <= 1024)
-                    .ok_or_else(invalid)?;
+                r.length = value.parse().map_err(|_| invalid())?;
                 1
             }
             "SCGI" if value == "1" => 2,
@@ -436,10 +432,74 @@ fn parse(raw: &str) -> io::Result<Request<'_>> {
         }
         seen |= bit;
     }
-    if seen & 127 != 127 {
+    let long = r.path == FORM_PATH && r.method == "POST";
+    let limit = if long { FORM_MAX } else { 1024 };
+    if seen & 127 != 127 || r.length > limit {
         return Err(invalid());
     }
     Ok(r)
+}
+
+/// Where a form goes that the 1024 bytes of `/` cannot hold.
+const FORM_PATH: &str = "/issue";
+const FORM_MAX: usize = 32 << 10;
+
+/// What the fields alone refuse a request with. Both paths share it.
+fn refusal(r: &Request<'_>, host: &str) -> Option<(&'static str, &'static [u8])> {
+    if r.host != host || !matches!(r.path, "/" | FORM_PATH) {
+        return Some(("403 Forbidden", b"Access denied."));
+    }
+    match r.method {
+        "GET" if r.length == 0 && r.path == "/" => None,
+        "POST"
+            if r.origin.strip_prefix("https://") != Some(host)
+                || r.site.is_some_and(|site| site != "same-origin") =>
+        {
+            Some(("403 Forbidden", b"Access denied."))
+        }
+        "POST"
+            if r.query.is_empty()
+                && r.content
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                && r.length != 0 =>
+        {
+            None
+        }
+        "GET" | "POST" => Some(("400 Bad Request", b"Invalid review request.")),
+        _ => Some(("405 Method Not Allowed", b"Unknown method.")),
+    }
+}
+
+/// The whole body is read before any answer, since closing early would
+/// reach the browser as a gateway error. Without a session it is discarded
+/// uninterpreted. No form is defined yet, so with one it is too.
+fn long_form(
+    mut stream: UnixStream,
+    r: &Request<'_>,
+    host: &str,
+    sessions: &Mutex<Sessions>,
+) -> Result<(), Failure> {
+    let length = u64::try_from(r.length).map_err(|_| invalid())?;
+    let read = io::copy(&mut Read::by_ref(&mut stream).take(length), &mut io::sink())?;
+    if read != length {
+        return Err(invalid().into());
+    }
+    if let Some((status, body)) = refusal(r, host) {
+        return respond(stream, status, body);
+    }
+    let (allowed, start) = {
+        let table = sessions.lock().map_err(|_| invalid())?;
+        let start = if table.passkeys.is_some() {
+            LOGIN
+        } else {
+            START
+        };
+        (table.authorized(cookie(r.cookies), Instant::now()), start)
+    };
+    if !allowed {
+        return reply(stream, "401 Unauthorized", start, None);
+    }
+    respond(stream, "404 Not Found", b"Page not found.")
 }
 
 fn request(
@@ -451,33 +511,22 @@ fn request(
 ) -> Result<(), Failure> {
     let mut buf = [0; 32768];
     let r = parse(scgi::frame(&mut stream, &mut buf)?)?;
+    if r.path == FORM_PATH {
+        return long_form(stream, &r, host, sessions);
+    }
     let mut data = [0; 1024];
     let data = data.get_mut(..r.length).ok_or_else(invalid)?;
     stream.read_exact(data)?;
-    if r.host != host || r.path != "/" {
-        return respond(stream, "403 Forbidden", b"Access denied.");
+    if let Some((status, body)) = refusal(&r, host) {
+        return respond(stream, status, body);
     }
-    let form = match r.method {
-        "GET" if r.length == 0 => None,
-        "POST"
-            if r.origin.strip_prefix("https://") != Some(host)
-                || r.site.is_some_and(|site| site != "same-origin") =>
-        {
-            return respond(stream, "403 Forbidden", b"Access denied.")
-        }
-        "POST"
-            if r.query.is_empty()
-                && r.content
-                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-                && !data.is_empty() =>
-        {
-            let Ok(text) = std::str::from_utf8(data) else {
-                return respond(stream, "400 Bad Request", b"Invalid review request.");
-            };
-            Some(text)
-        }
-        "GET" | "POST" => return respond(stream, "400 Bad Request", b"Invalid review request."),
-        _ => return respond(stream, "405 Method Not Allowed", b"Unknown method."),
+    let form = if r.method == "POST" {
+        let Ok(text) = std::str::from_utf8(data) else {
+            return respond(stream, "400 Bad Request", b"Invalid review request.");
+        };
+        Some(text)
+    } else {
+        None
     };
     let hash = cookie(r.cookies);
     let lock = || sessions.lock().map_err(|_| invalid());
@@ -684,6 +733,15 @@ mod tests {
             format!("{base}\0HTTP_COOKIE\0a\0HTTP_COOKIE\0b"),
         ] {
             assert!(parse(&raw).is_err(), "{raw:?}");
+        }
+        let long = base
+            .replace("PATH_INFO\0/\0", "PATH_INFO\0/issue\0")
+            .replace("\0GET\0", "\0POST\0");
+        assert!(parse(&long.replace("\x000", "\x0032768")).is_ok());
+        assert!(parse(&long.replace("\x000", "\x0032769")).is_err());
+        for (from, to) in [("\0POST\0", "\0GET\0"), ("/issue", "/")] {
+            let short = long.replace(from, to);
+            assert!(parse(&short.replace("\x000", "\x0032768")).is_err());
         }
     }
 }
