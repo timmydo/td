@@ -625,6 +625,7 @@ impl Drop for Relayout {
 }
 
 enum Target {
+    Label(NodeId),
     Link(usize, bool),
     Image(NodeId, bool),
 }
@@ -6578,6 +6579,15 @@ impl App {
         else {
             return;
         };
+        let label = if link.is_none() && self.current.doc.script.is_none() {
+            self.current
+                .view
+                .node_at(&laid, measure, &pane, x, y)
+                .and_then(|hit| crate::forms::labelled(laid.tree(), hit))
+                .filter(|&id| self.current.view.index_of(&laid, id).is_some())
+        } else {
+            None
+        };
         gesture.press(
             &mut self.current.view,
             &laid,
@@ -6589,10 +6599,12 @@ impl App {
                 now: self.clock.now(),
             },
             |view, item| {
-                link.map(|at| Target::Link(at, behind)).or_else(|| {
-                    unlinked_image(&laid, item, view, &pane, (x, y))
-                        .map(|node| Target::Image(node, behind))
-                })
+                link.map(|at| Target::Link(at, behind))
+                    .or_else(|| {
+                        unlinked_image(&laid, item, view, &pane, (x, y))
+                            .map(|node| Target::Image(node, behind))
+                    })
+                    .or_else(|| label.map(Target::Label))
             },
         );
         self.gesture = gesture;
@@ -6621,6 +6633,12 @@ impl App {
 
     fn activate(&mut self, click: Click<Target>, x: i64, y: i64) {
         match click {
+            Click::Activate(Target::Label(node)) => {
+                self.focus_control(node);
+                if self.focused() == Some(node) && !self.press_button(node) {
+                    self.act_on_control(node, ControlAct::Toggle);
+                }
+            }
             Click::Activate(Target::Link(link, behind)) => {
                 // A control clicked is focused and acted on, not followed.
                 let control = self.current.laid().and_then(|laid| {
@@ -12806,6 +12824,54 @@ mod tests {
         let surface = app.surface;
         app.frame(surface, &mut recorded);
         recorded.0
+    }
+
+    #[test]
+    fn label_clicks_focus_fields_and_toggle_boxes() {
+        use td_page::controls::State;
+        let page = "<p><label for=a><span>Name</span></label><input id=a></p>
+                    <p><label>Enable<input type=hidden><input type=checkbox id=b></label></p>
+                    <p><label for=missing>Wrong<input id=c></label></p>
+                    <p><label for=d>Duplicate</label><span id=d></span><input id=d></p>
+                    <p><label>Disabled<input disabled><input id=e></label></p>
+                    <p><label for=''>Empty<input></label></p>
+                    <p><label>Output<output></output><input></label></p>
+                    <p><label>Side<select id=s><option>old<option>new</select></label></p>
+                    <p><label>Radio<input type=radio name=r id=r></label><input type=radio name=r id=prev checked></p>
+                    <p><label for=b><a href=/a>Link</a></label></p>";
+        let mut app = app(site().page("https://example.org/f", "text/html", page));
+        typed(&mut app, "example.org/f");
+        let tree = app.current.doc.page().unwrap().tree.try_clone().unwrap();
+        let b = by_id(&app, "b");
+        app.click_at(point(&app, 0, 1), 100);
+        assert_eq!(app.focused(), Some(by_id(&app, "a")));
+        key(&mut app, "x");
+        assert_eq!(app.current.forms.typed(by_id(&app, "a")), Some("x"));
+        app.click_at(point(&app, 1, 1), 500);
+        assert_eq!(app.focused(), Some(b));
+        assert_eq!(app.current.forms.checked(&tree, b), Some(true));
+        app.click_at(on_control(&app, b), 900);
+        assert_eq!(app.current.forms.checked(&tree, b), Some(false));
+        for line in 2..=6 {
+            app.click_at(point(&app, line, 1), 1500 + line as u64 * 500);
+            assert_eq!(app.focused(), None);
+        }
+        app.click_at(point(&app, 7, 1), 5000);
+        let select = by_id(&app, "s");
+        assert_eq!(app.focused(), Some(select));
+        assert_eq!(app.current.forms.chosen(tree.document(), select), None);
+        app.click_at(point(&app, 8, 1), 5500);
+        assert_eq!(
+            app.current.forms.checked(&tree, by_id(&app, "r")),
+            Some(true)
+        );
+        assert_eq!(
+            app.current.forms.checked(&tree, by_id(&app, "prev")),
+            Some(false)
+        );
+        app.click_at(point(&app, 9, 1), 6000);
+        settle(&mut app);
+        assert_eq!(app.address.text(), "https://example.org/a");
     }
 
     /// Tab reaches a page's usable controls among its links, a

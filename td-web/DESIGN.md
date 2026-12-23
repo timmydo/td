@@ -5661,6 +5661,15 @@ passing disabled ones, itself or by its group, and stopping at its
 ends. A click acts as `Space` does, and steps a select on, round from
 its last option to its first; it never follows a link the control is
 in. A control's `href` is no link's: neither shown nor followed.
+On a page without a script session, clicking a label focuses its
+usable control. It checks a radio, toggles a checkbox or activates a
+button or file chooser, leaving a select's current option alone.
+An explicit `for` takes the first matching ID in the same tree scope,
+otherwise the first labelable descendant supplies the control.
+An interactive child or image takes its own click, consistent with
+image hover and middle-click. The label adds no tab stop.
+A scripted page does not forward label clicks.
+
 `Space`, `Enter` or a click on a file input asks td-portal's trusted
 file chooser for its files (`pick.rs`; applications/portals.md, "Caller
 authentication"), on a thread of its own, one choice at a time, the
@@ -6381,8 +6390,7 @@ SHA-256 in `script-src`.
   `max()` in a property value; it ignores `color-scheme`,
   `user-select`, `scroll-margin-top`, `text-underline-offset` and
   `tab-size`. `:hover` parses but never matches.
-- Activating a `<label>` does not focus or toggle its control, and a
-  `<bdi>` is not isolated.
+- A `<bdi>` is not isolated.
 
 **Gaps that need the owner's decision.**
 

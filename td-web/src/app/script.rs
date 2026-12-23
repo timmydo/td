@@ -194,7 +194,7 @@ impl App {
                 .get(at)
                 .filter(|(node, _)| on_path(laid, hit, *node))
                 .map_or(Action::Plain, |(node, _)| Action::Link(*node, behind)),
-            Click::Activate(Target::Image(..)) => Action::Plain,
+            Click::Activate(Target::Image(..) | Target::Label(_)) => Action::Plain,
         };
         let click = Hit {
             target: hit,

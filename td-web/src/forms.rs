@@ -19,6 +19,60 @@ use td_html::document::{Document, NodeId};
 use td_page::controls::{self, ChosenFile, Editing, State};
 use td_page::tree::Tree;
 
+/// Resolve a label only on activation. The first matching ID wins even
+/// when it is not a control, and an explicit association never falls back
+/// to a descendant.
+pub(crate) fn labelled(tree: &Tree, hit: NodeId) -> Option<NodeId> {
+    use td_html::document::Namespace;
+    let doc = tree.document();
+    let scope = doc.shadow_scope(hit);
+    let mut label = hit;
+    let target = loop {
+        let node = doc.node(label)?;
+        if doc.shadow_scope(label) != scope {
+            return None;
+        }
+        if let Some(e) = node.element().filter(|e| e.namespace == Namespace::Html) {
+            match e.name.as_str() {
+                "label" => break e.attribute("for"),
+                "a" if e.attribute("href").is_some() => return None,
+                "button" | "input" | "select" | "textarea" | "summary" => return None,
+                _ => {}
+            }
+        }
+        label = node.parent()?;
+    };
+    if target == Some("") {
+        return None;
+    }
+    let first = if target.is_some() { doc.root() } else { label };
+    let end = tree.next(first, true);
+    let mut next = tree.next(first, false);
+    while next != end {
+        let id = next?;
+        next = tree.next(id, false);
+        if doc.shadow_scope(id) != scope {
+            continue;
+        }
+        let Some(e) = doc.node(id)?.element() else {
+            continue;
+        };
+        if let Some(name) = target {
+            if e.attribute("id") == Some(name) {
+                return controls::ringed(doc, id).then_some(id);
+            }
+            continue;
+        }
+        let control = controls::ringed(doc, id);
+        let other = e.namespace == Namespace::Html
+            && matches!(e.name.as_str(), "meter" | "output" | "progress");
+        if control || other {
+            return control.then_some(id);
+        }
+    }
+    None
+}
+
 /// The most changes a page holds; one past it is refused.
 const MAX_CHANGED: usize = 4096;
 
