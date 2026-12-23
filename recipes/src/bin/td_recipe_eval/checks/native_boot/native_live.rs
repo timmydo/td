@@ -634,7 +634,7 @@ pub(super) fn boot(
         let _ = td_engine::allocation::write_fmt_in(
             admission,
             &mut reason,
-            format_args!(": {}", ConsoleLines(last_lines(&console, 100))),
+            format_args!(": {}", failure_lines(&console, 100)),
         );
         // td-vmm's own report, on every failure path.
         if let Ok(text) = report.as_deref().map(|text| last_lines(text, 20)) {

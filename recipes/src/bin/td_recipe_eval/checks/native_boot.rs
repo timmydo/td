@@ -8890,6 +8890,60 @@ fn last_lines(text: &str, n: usize) -> &str {
     text.get(start..).unwrap_or_default()
 }
 
+/// What a failed guest shows of its console: the last lines and the lines around
+/// the last panic of a test in it. What the test then prints about the system
+/// would otherwise push out both the panic and what a service said as it failed.
+struct FailureLines<'a> {
+    /// Empty when `last` holds these lines too.
+    panic: &'a str,
+    last: &'a str,
+}
+
+/// How many lines before a panic, and from it on, a failure shows.
+const PANIC_BEFORE: usize = 60;
+const PANIC_FROM: usize = 40;
+
+fn failure_lines(text: &str, n: usize) -> FailureLines<'_> {
+    let last = last_lines(text, n);
+    let whole = FailureLines { panic: "", last };
+    let last_at = text.len().saturating_sub(last.len());
+    let Some((before, _)) = text.rsplit_once(" panicked at ") else {
+        return whole;
+    };
+    let line = before.rfind('\n').map_or(0, |end| end + 1);
+    let Some((before, from)) = text.split_at_checked(line) else {
+        return whole;
+    };
+    let start = line.saturating_sub(last_lines(before, PANIC_BEFORE).len());
+    if start >= last_at {
+        return whole;
+    }
+    let end = from
+        .match_indices('\n')
+        .nth(PANIC_FROM - 1)
+        .map_or(text.len(), |(end, _)| line + end + 1);
+    // Lines that meet the last ones are shown as one piece.
+    if end >= last_at {
+        return FailureLines {
+            panic: "",
+            last: text.get(start..).unwrap_or(last),
+        };
+    }
+    FailureLines {
+        panic: text.get(start..end).unwrap_or_default(),
+        last,
+    }
+}
+
+impl std::fmt::Display for FailureLines<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.panic.is_empty() {
+            write!(f, "{}\n... the last lines:\n", ConsoleLines(self.panic))?;
+        }
+        ConsoleLines(self.last).fmt(f)
+    }
+}
+
 struct ConsoleLines<'a>(&'a str);
 
 impl std::fmt::Display for ConsoleLines<'_> {
@@ -13730,6 +13784,42 @@ mod tests {
         assert_eq!(tail("a\nb", 5), "a\nb"); // fewer lines than requested
         assert_eq!(tail("solo", 1), "solo");
         assert_eq!(tail("", 3), "");
+    }
+
+    #[test]
+    fn a_failed_guest_shows_its_panic_and_what_led_to_it() {
+        let lines = |name: &str, n: usize| -> String {
+            (0..n).map(|i| format!("{name} {i}\r\n")).collect()
+        };
+        let shown = |text: &str| failure_lines(text, 100).to_string();
+        let quiet = lines("boot", 300);
+        let panic = "thread 'a' (1) panicked at a.rs:1:1:\r\n";
+        let ended = "td-mail: refused\r\n";
+        // Without a panic, or with one well inside the last lines, only those.
+        assert_eq!(shown(&quiet), tail(&quiet, 100));
+        let late = [&quiet, ended, panic, &lines("status", 39)].concat();
+        assert_eq!(shown(&late), tail(&late, 100));
+        // One that meets the last lines, on either side of their start, is
+        // shown in one piece with the lines before it.
+        for after in [40, 99, 100, 139] {
+            let near = [panic, &quiet, ended, panic, &lines("status", after)].concat();
+            assert_eq!(
+                shown(&near),
+                tail(&near, PANIC_BEFORE + 1 + after),
+                "{after}"
+            );
+        }
+        // An earlier one is shown too, with the lines around it.
+        let early = [&quiet, ended, panic, &lines("status", 400)].concat();
+        let got = shown(&early);
+        let around: Vec<&str> = got.lines().take(PANIC_BEFORE + PANIC_FROM + 1).collect();
+        assert_eq!(around.first(), Some(&"boot 241"));
+        assert_eq!(around[PANIC_BEFORE - 1], "td-mail: refused");
+        assert_eq!(around[PANIC_BEFORE], panic.trim_end());
+        assert_eq!(around[PANIC_BEFORE + PANIC_FROM - 1], "status 38");
+        assert_eq!(around.last(), Some(&"... the last lines:"));
+        assert!(got.ends_with(&tail(&early, 100)));
+        assert_eq!(shown(""), "");
     }
 
     #[test]

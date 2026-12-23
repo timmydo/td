@@ -487,7 +487,7 @@ fn phase_result(result: &BootResult, phase: &str) -> Result<(), String> {
     Err(format!(
         "login system {phase}: {why}: {}\n{}",
         result.reason,
-        tail(&result.console, 160)
+        failure_lines(&result.console, 160)
     ))
 }
 

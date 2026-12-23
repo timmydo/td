@@ -64,7 +64,7 @@ fn system_result(result: &BootResult, phase: &str, cut: bool) -> Result<(), Stri
         return Err(format!(
             "system secret {phase} failed: {}\n{}",
             result.reason,
-            tail(&result.console, 160)
+            failure_lines(&result.console, 160)
         ));
     }
     Ok(())
@@ -390,7 +390,7 @@ pub(crate) fn run(
             return Err(format!(
                 "secret VM {name} failed: {}\n{}",
                 result.reason,
-                tail(&result.console, 80)
+                failure_lines(&result.console, 80)
             ));
         }
         println!(
@@ -500,7 +500,7 @@ fn powercut_result(result: &BootResult, phase: &str) -> Result<(), String> {
         return Err(format!(
             "login power-cut {phase} failed: {}\n{}",
             result.reason,
-            tail(&result.console, 80)
+            failure_lines(&result.console, 80)
         ));
     }
     Ok(())
