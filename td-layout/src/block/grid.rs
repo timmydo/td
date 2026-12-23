@@ -3457,8 +3457,12 @@ fn mask(low: usize, upto: usize) -> u64 {
 
 /// Whether `style` sizes a row by a percentage.
 fn style_percent_rows(style: &ComputedStyle) -> bool {
-    let percent =
-        |b: &Breadth| matches!(b, Breadth::Length(Length::Percent(_) | Length::Calc { .. }));
+    let percent = |b: &Breadth| {
+        matches!(
+            b,
+            Breadth::Length(Length::Percent(_) | Length::Calc { .. } | Length::Bounded { .. })
+        )
+    };
     [Property::GridTemplateRows, Property::GridAutoRows]
         .into_iter()
         .any(|p| match style.get(p) {
@@ -3466,7 +3470,10 @@ fn style_percent_rows(style: &ComputedStyle) -> bool {
                 TrackItem::Size(TrackSize::Breadth(b)) => percent(b),
                 TrackItem::Size(TrackSize::MinMax(a, b)) => percent(a) || percent(b),
                 TrackItem::Size(TrackSize::FitContent(l)) => {
-                    matches!(l, Length::Percent(_) | Length::Calc { .. })
+                    matches!(
+                        l,
+                        Length::Percent(_) | Length::Calc { .. } | Length::Bounded { .. }
+                    )
                 }
                 _ => false,
             }),

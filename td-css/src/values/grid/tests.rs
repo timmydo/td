@@ -33,6 +33,7 @@ mod cases {
             Length::Px(n) => format!("{n}px"),
             Length::Percent(n) => format!("{n}%"),
             Length::Calc { px, percent, .. } => format!("calc({px}px + {percent}%)"),
+            Length::Bounded { .. } => panic!("comparison in a track"),
             Length::Auto => "auto".into(),
         }
     }

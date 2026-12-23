@@ -592,6 +592,13 @@ pub enum Length {
         percent: f64,
         non_negative: bool,
     },
+    /// One unresolved linear length with definite comparison bounds.
+    Bounded {
+        low: f32,
+        px: f32,
+        percent: f32,
+        high: f32,
+    },
     Auto,
 }
 
@@ -603,6 +610,15 @@ impl Length {
         }
         let (n, non_negative) = match self {
             Self::Px(n) if n.is_finite() => (n, false),
+            Self::Bounded {
+                low,
+                px,
+                percent,
+                high,
+            } if [low, px, percent, high].iter().all(|n| n.is_finite()) => {
+                let n = f64::from(px) + f64::from(percent) / 100.0 * basis;
+                (n.min(f64::from(high)).max(f64::from(low)), false)
+            }
             Self::Percent(p) if p.is_finite() => (p / 100.0 * basis, false),
             Self::Calc {
                 px,
@@ -893,6 +909,20 @@ impl ComputedValue {
     pub(crate) fn same(&self, other: &Self) -> bool {
         let bits = |a: f64, b: f64| a.to_bits() == b.to_bits();
         match (self, other) {
+            (
+                Self::Length(Length::Bounded {
+                    low: a,
+                    px: b,
+                    percent: c,
+                    high: d,
+                }),
+                Self::Length(Length::Bounded {
+                    low: e,
+                    px: f,
+                    percent: g,
+                    high: h,
+                }),
+            ) => [a, b, c, d].map(|n| n.to_bits()) == [e, f, g, h].map(|n| n.to_bits()),
             (Self::Number(a), Self::Number(b)) => bits(*a, *b),
             (Self::Length(Length::Px(a)), Self::Length(Length::Px(b)))
             | (Self::Length(Length::Percent(a)), Self::Length(Length::Percent(b))) => bits(*a, *b),
@@ -995,6 +1025,7 @@ impl Specified {
             Self::Ready(v) => Self::Ready(v.try_clone()?),
             Self::CurrentColor => Self::CurrentColor,
             Self::Length(n, u) => Self::Length(*n, *u),
+            Self::Comparison(v) => Self::Comparison(v.try_clone()?),
             Self::Calculated(v) => Self::Calculated(v.try_clone()?),
             Self::RelativeWeight(v) => Self::RelativeWeight(*v),
             Self::Spacing(axes) => Self::Spacing(axes.try_clone()?),
@@ -1057,6 +1088,7 @@ pub(crate) enum Specified {
     Length(f64, Unit),
     /// A calc(), held apart: its coefficients are most of a value's size.
     Calculated(BudgetShared<calc::Linear>),
+    Comparison(BudgetShared<calc::Comparison>),
     RelativeWeight(bool),
     /// Two axes, each a length or calc(): `border-spacing`'s, or a
     /// corner's radii; shared so
@@ -1548,6 +1580,16 @@ fn parse_length(
     memory: &Budget,
 ) -> Result<Option<Specified>, Error> {
     if let [value @ Component::Function { .. }] = values {
+        if let Some(comparison) = calc::comparison(
+            value,
+            !property.no_percentage(),
+            matches!(property, Property::FontSize | Property::LineHeight),
+            memory,
+        )? {
+            return Ok(Some(Specified::Comparison(BudgetShared::new(
+                memory, comparison,
+            )?)));
+        }
         let Some(linear) = calc::parse(value, !property.no_percentage())? else {
             return Ok(None);
         };
@@ -1803,6 +1845,17 @@ pub(crate) fn compute_value(
             return Ok(value);
         }
     }
+    let math_bases = || {
+        let em = if property == Property::FontSize {
+            parent.map(ComputedStyle::font_size).unwrap_or(16.0)
+        } else {
+            font_size
+        };
+        (
+            em,
+            matches!(property, Property::FontSize | Property::LineHeight).then_some(em),
+        )
+    };
     let result = match value {
         Specified::Pending(_) => return Err(Error::InvalidContext),
         Specified::Initial => initial()?,
@@ -1837,17 +1890,23 @@ pub(crate) fn compute_value(
             };
             ComputedValue::Weight(weight)
         }
-        Specified::Calculated(value) => {
-            let em = if property == Property::FontSize {
-                parent.map(ComputedStyle::font_size).unwrap_or(16.0)
-            } else {
-                font_size
-            };
+        Specified::Comparison(value) => {
+            let (em, basis) = math_bases();
             ComputedValue::Length(value.compute(
                 em,
                 root_font_size,
                 viewport,
-                (matches!(property, Property::FontSize | Property::LineHeight)).then_some(em),
+                basis,
+                !property.signed_length(),
+            ))
+        }
+        Specified::Calculated(value) => {
+            let (em, basis) = math_bases();
+            ComputedValue::Length(value.compute(
+                em,
+                root_font_size,
+                viewport,
+                basis,
                 !property.signed_length(),
             ))
         }

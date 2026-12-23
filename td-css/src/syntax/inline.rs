@@ -383,6 +383,20 @@ impl crate::ComputedStyle {
                 w.decimal(*n, 6)?;
                 w.emit("%")
             }
+            V::Length(Length::Bounded {
+                low,
+                px,
+                percent,
+                high,
+            }) => {
+                w.emit("clamp(")?;
+                w.dimension(f64::from(*low), 0.0, false, true)?;
+                w.emit(", ")?;
+                w.dimension(f64::from(*px), f64::from(*percent), false, true)?;
+                w.emit(", ")?;
+                w.dimension(f64::from(*high), 0.0, false, true)?;
+                w.emit(")")
+            }
             V::Length(Length::Calc {
                 px,
                 percent,

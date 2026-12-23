@@ -163,7 +163,7 @@ pub struct ComputeStats {
     pub local_custom_properties: usize,
     /// Inherited custom properties copied into the element's changed map.
     pub custom_copies: usize,
-    /// Grid work the counters above do not see: each string byte and
+    /// Comparison length arguments and grid work the other counters miss, each string byte and
     /// named cell a `var()` value reparsed as `grid-template-areas` rows
     /// tokenizes and two for each area it builds, and each item of a
     /// font-relative track list computed for the element (DESIGN.md §4,
@@ -660,9 +660,13 @@ impl StyleSet {
                 &mut work.substitution,
                 &mut work.stats.grid_items,
             )?;
+            let specified = resolved.as_ref().unwrap_or(specified);
+            if let Specified::Comparison(terms) = specified {
+                work.stats.grid_items = work.stats.grid_items.saturating_add(terms.work());
+            }
             let value = values::compute_value(
                 property,
-                resolved.as_ref().unwrap_or(specified),
+                specified,
                 parent,
                 font_size,
                 color,
@@ -708,6 +712,9 @@ impl StyleSet {
                 &mut work.stats.grid_items,
             )?;
             let specified = resolved.as_ref().unwrap_or(&winner.value);
+            if let Specified::Comparison(terms) = specified {
+                work.stats.grid_items = work.stats.grid_items.saturating_add(terms.work());
+            }
             // A font-relative list computes per element, an item each.
             if let Specified::Tracks(list) = specified {
                 work.stats.grid_items = work.stats.grid_items.saturating_add(list.items().len());

@@ -229,7 +229,7 @@ pub(super) fn percentage(style: &ComputedStyle, p: Property) -> bool {
     matches!(
         style.get(p),
         Some(ComputedValue::Length(
-            Length::Percent(_) | Length::Calc { .. }
+            Length::Percent(_) | Length::Calc { .. } | Length::Bounded { .. }
         ))
     )
 }

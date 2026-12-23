@@ -316,7 +316,7 @@ impl<M: FontMetrics> Engine<'_, '_, '_, '_, M> {
             matches!(
                 style.get(p),
                 Some(ComputedValue::Length(
-                    Length::Percent(_) | Length::Calc { .. }
+                    Length::Percent(_) | Length::Calc { .. } | Length::Bounded { .. }
                 ))
             )
         };

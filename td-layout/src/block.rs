@@ -1987,6 +1987,20 @@ fn length(style: &ComputedStyle, p: Property, basis: Option<f64>) -> Option<f64>
         Some(ComputedValue::Length(Length::Percent(percent))) => {
             basis.map(|basis| (percent / 100.0 * basis).clamp(-MAX_VIEWPORT, MAX_VIEWPORT))
         }
+        Some(ComputedValue::Length(Length::Bounded {
+            low,
+            px,
+            percent,
+            high,
+        })) => {
+            // A containing padding box can exceed the viewport limit.
+            let n = f64::from(*px) + f64::from(*percent) / 100.0 * basis?;
+            Some(
+                n.min(f64::from(*high))
+                    .max(f64::from(*low))
+                    .clamp(-MAX_VIEWPORT, MAX_VIEWPORT),
+            )
+        }
         Some(ComputedValue::Length(Length::Calc {
             px,
             percent,

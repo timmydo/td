@@ -482,7 +482,7 @@ are not accepted. Percentages on margin,
 padding, width and height stay percentages for layout to resolve.
 Font-size percentages and em use the parent's computed font size; other
 em lengths use the element's computed font size. Other units, and
-functions other than calc() and the colour functions below, invalidate
+functions outside the arithmetic and colour grammars below, invalidate
 the declaration, but in the `background` shorthand's position and size
 slots, which take them as the layer's initial value (below). Negative
 margins are valid; negative font sizes, padding, border widths and
@@ -856,7 +856,7 @@ parentheses and nested calc(), left-associative + and -, and higher-priority
 * and /. Addition/subtraction require whitespace on both sides. Products
 require a number operand; division requires a nonzero number divisor.
 Unitless zero inside calc() is a number, not a length. Unsupported units,
-dimensionally invalid expressions, non-finite arithmetic, min/max/clamp
+dimensionally invalid expressions, non-finite arithmetic, nested comparisons
 and numeric constants are invalid. No pure-number property calc() grammar
 is claimed by this length subset; a colour component's calc() may be a
 bare number or a bare percentage (above). Bounds also inspect invalid
@@ -867,6 +867,20 @@ layer's position or size past MAX_CALC_PARTS or MAX_CALC_DEPTH is one
 td-css does not compute, the layer's initial value, its other math
 functions bounded by MAX_NESTING and MAX_TOKENS alone. The layer
 longhands' own calc()s are bounded as any length's.
+
+Single length properties also accept an outer min(), max() or
+clamp(). Each comma-separated argument is a length sum under the
+calc() grammar, with the same part and depth limits across the whole
+call. Computing a comparison charges one grid_items unit per argument.
+The first two take one or more arguments and clamp takes three,
+with the lower bound winning a conflict. Lists, tracks, compound axes
+and nested comparison functions stay outside this subset. Font size
+and line height resolve all percentages when computed. Other properties
+that allow percentages can defer one argument until layout (the middle
+one for clamp). Its px and percent coefficients and two definite bounds
+use f32 as radii do, keeping the length slot fixed. The computed form
+writes clamp with explicit bounds. Apply the property range to the
+result.
 
 Absolute units combine into px; em/rem compute with the same font bases
 as ordinary lengths. Font-size percentages resolve against the parent.

@@ -27,6 +27,56 @@ pub(super) fn child(input: &str) -> ComputedStyle {
     )
 }
 #[test]
+fn comparison_lengths_wait_for_the_right_basis() {
+    for (value, basis, want) in [
+        ("min-width:min(16rem, 100%)", 180.0, 180.0),
+        ("min-width:MIN(16rem,100%)", 480.0, 256.0),
+        ("min-width:min(32px,calc(18px - 2px), 30px)", 0.0, 16.0),
+        ("min-width:max(80%,42px)", 25.0, 42.0),
+        ("min-width:clamp(10px, 50% + 2px, 80px)", 50.0, 27.0),
+        ("min-width:clamp(80px, 50%, 10px)", 100.0, 80.0),
+        ("min-width:max(-20px,-5px)", 0.0, 0.0),
+    ] {
+        let style = child(value);
+        let Some(ComputedValue::Length(length)) = style.get(MinWidth) else {
+            panic!("{value}")
+        };
+        assert_eq!(length.resolve(basis), Some(want), "{value}");
+    }
+    assert_eq!(
+        child("font-size:clamp(1.55rem,5vw,2.2rem)").font_size(),
+        35.2
+    );
+    assert_eq!(
+        child("letter-spacing:1px;letter-spacing:max(10% - 10%,3px)").get(LetterSpacing),
+        Some(&ComputedValue::Length(Length::Px(1.0)))
+    );
+    let signed = child("margin-left:min(-4px,10%)");
+    let Some(ComputedValue::Length(margin)) = signed.get(MarginLeft) else {
+        panic!("missing margin")
+    };
+    assert_eq!(margin.resolve(32.0), Some(-4.0));
+    assert_eq!(child("font-size:max(150%, 80%, 16px)").font_size(), 24.0);
+    for value in [
+        "width:1px;width:clamp(10%,20px,30px)",
+        "width:1px;width:clamp(1px,2px,3px,4px)",
+        "width:1px;width:min(1px,max(2px,3px))",
+        "width:1px;width:min()",
+        "width:1px;width:min(1px,)",
+        "width:1px;width:max(1px,2)",
+        "width:1px;width:clamp(10px,12px)",
+        "width:1px;width:clamp(0,1px,3px)",
+        "width:1px;width:min(10%,90%)",
+    ] {
+        assert_eq!(
+            child(value).get(Width),
+            Some(&ComputedValue::Length(Length::Px(1.0))),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn each_added_longhand_has_a_typed_value() {
     let radii = |h, hp, v, vp| {
         ComputedValue::Corner(Corner {

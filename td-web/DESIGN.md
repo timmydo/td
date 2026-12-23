@@ -6407,8 +6407,7 @@ SHA-256 in `script-src`.
 
 **Gaps that need no design decision.**
 
-- td-css drops declarations using `clamp()`, `min()` or
-  `max()` in a property value; it ignores `color-scheme`,
+- td-css ignores `color-scheme`,
   `user-select`, `text-underline-offset` and
   `tab-size`.
 - A `<bdi>` is not isolated.

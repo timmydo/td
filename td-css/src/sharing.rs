@@ -768,6 +768,16 @@ fn hash_length(length: &Length, zero: Zero, hash: &mut impl Hasher) {
             hash_number(*percent, zero, hash);
             non_negative.hash(hash);
         }
+        Length::Bounded {
+            low,
+            px,
+            percent,
+            high,
+        } => {
+            for n in [low, px, percent, high] {
+                hash_number(f64::from(*n), zero, hash);
+            }
+        }
         Length::Auto => {}
     }
 }

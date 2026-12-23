@@ -1391,6 +1391,15 @@ fn stats_count_declarations_local_custom_names_and_inspected_bytes() {
         .unwrap();
     assert_eq!(stats.declarations, 7);
     assert_eq!(stats.local_custom_properties, 3);
+    set.compute_with_stats(
+        &element,
+        None,
+        16.0,
+        "min-width:min(100%,16rem);top:clamp(1px,50%,3em)",
+        &mut stats,
+    )
+    .unwrap();
+    assert_eq!(stats.grid_items, 5);
     // Only the attribute test reads strings: its value and the element's.
     let set = StyleSet::new(&[(Origin::Author, "*[data-x=zz]{color:blue}")]).unwrap();
     set.compute_with_stats(&element, None, 16.0, "", &mut stats)
@@ -1529,7 +1538,7 @@ fn resolved_text_uses_typed_values_and_preserves_custom_boundaries() {
         r#"
         --Name: 3; --x:var(--Name)px; color:#1238; background-color:rgba(0,0,0,0.5);
         font-family:"A\" B", monospace; line-height:1.25; font-size:12px;
-        width:calc(50% - 3px); font-weight:bold; letter-spacing:-0px;
+        width:calc(50% - 3px);min-width:min(256.1px,90.1%);font-weight:bold; letter-spacing:-0px;
         border-radius:5% / 1em; text-decoration:line-through underline;
         border-spacing: 2px 4px; margin-top:10%; background-image:url(secret);
     "#,
@@ -1544,6 +1553,7 @@ fn resolved_text_uses_typed_values_and_preserves_custom_boundaries() {
         (FontSize, "12px"),
         (LineHeight, "15px"),
         (Width, "calc(50% - 3px)"),
+        (MinWidth, "clamp(0px, 90.1%, 256.1px)"),
         (Height, "auto"),
         (BorderTopLeftRadius, "5% 12px"),
         (TextDecoration, "underline line-through"),

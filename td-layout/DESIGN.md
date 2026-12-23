@@ -527,6 +527,9 @@ margins use computed values. Percent horizontal dimensions and all
 padding/margins use the containing content width. Percent heights need a
 definite containing height; otherwise height is auto and percentage
 min/max height has the corresponding unconstrained initial behavior.
+A comparison length with a remaining percentage uses the same basis
+and the same indefinite-size rules as a percentage sum. Resolve the
+linear term before applying the comparison bounds.
 A min-width or min-height of `auto`, td-css's initial value, is 0
 everywhere it is read, as CSS 2.2's initial 0 was, but for a flex
 item's `min-width`, where it is its automatic minimum (below, "Flex").
@@ -3170,7 +3173,8 @@ units, plus:
 - for each custom name the element declares itself, 6 times the bit
   length of their number less 12, at least 8, since a name costs more as
   the element's own map grows;
-- one for each of td-css's `grid_items`: a string byte and a named cell
+- one for each of td-css's `grid_items`, including each computed length
+  comparison argument, a string byte and a named cell
   a `var()` value reparsed as `grid-template-areas` rows tokenizes, and
   two for each area it builds, each time a longhand reparses it, and an
   item of a track list computed for the element, one with an em, rem

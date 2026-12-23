@@ -214,6 +214,110 @@ pub(crate) fn parse(value: &Component, allow_percent: bool) -> Result<Option<Lin
         _ => None,
     })
 }
+#[derive(Debug)]
+enum Kind {
+    Min,
+    Max,
+    Clamp,
+}
+
+#[derive(Debug)]
+pub(crate) struct Comparison {
+    kind: Kind,
+    args: td_alloc::BudgetVec<Linear>,
+}
+
+pub(crate) fn comparison(
+    value: &Component,
+    allow_percent: bool,
+    early: bool,
+    memory: &td_alloc::Budget,
+) -> Result<Option<Comparison>, Error> {
+    let Component::Function { name, values } = value else {
+        return Ok(None);
+    };
+    let kind = if name.eq_ignore_ascii_case("min") {
+        Kind::Min
+    } else if name.eq_ignore_ascii_case("max") {
+        Kind::Max
+    } else if name.eq_ignore_ascii_case("clamp") {
+        Kind::Clamp
+    } else {
+        return Ok(None);
+    };
+    validate(core::slice::from_ref(value), 0, &mut 0)?;
+    let mut args = td_alloc::BudgetVec::new(memory)?;
+    let mut deferred = false;
+    for part in values.split(|c| c.delim(',')) {
+        let Some(Expr::Length(term)) = expression(part) else {
+            return Ok(None);
+        };
+        if term.has_percent {
+            if !allow_percent {
+                return Ok(None);
+            }
+            if !early {
+                if deferred || (matches!(kind, Kind::Clamp) && args.len() != 1) {
+                    return Ok(None);
+                }
+                deferred = true;
+            }
+        }
+        args.try_push(term)?;
+    }
+    if matches!(kind, Kind::Clamp) && args.len() != 3 {
+        return Ok(None);
+    }
+    Ok(Some(Comparison { kind, args }))
+}
+
+impl Comparison {
+    pub(crate) fn work(&self) -> usize {
+        self.args.len()
+    }
+    pub(crate) fn compute(
+        &self,
+        em: f64,
+        rem: f64,
+        viewport: Viewport,
+        basis: Option<f64>,
+        non_negative: bool,
+    ) -> Length {
+        let floor = if non_negative {
+            0.0
+        } else {
+            -MAX_ABSOLUTE_VALUE
+        };
+        let mut low = floor;
+        let mut high = MAX_ABSOLUTE_VALUE;
+        let mut deferred = None;
+        for (i, arg) in self.args.iter().enumerate() {
+            match arg.compute(em, rem, viewport, basis, false) {
+                Length::Px(n) => match self.kind {
+                    Kind::Min => high = high.min(n),
+                    Kind::Max => low = low.max(n),
+                    Kind::Clamp if i == 0 => low = low.max(n),
+                    Kind::Clamp => high = high.min(n),
+                },
+                Length::Calc { px, percent, .. } => deferred = Some((px, percent)),
+                _ => return Length::Auto,
+            }
+        }
+        if let Some((px, percent)) = deferred {
+            Length::Bounded {
+                low: low as f32,
+                px: px as f32,
+                percent: percent as f32,
+                high: high as f32,
+            }
+        } else if matches!(self.kind, Kind::Max) {
+            Length::Px(low)
+        } else {
+            Length::Px(high.max(low))
+        }
+    }
+}
+
 /// A colour component's calc(): a bare number or a bare percentage.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Scalar {

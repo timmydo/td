@@ -101,6 +101,26 @@ mod cases {
 
     const ROW: &str = "#f{display:flex}i{display:block}";
 
+    #[test]
+    fn comparison_uses_the_whole_padding_box_even_above_the_viewport_cap() {
+        let css = "#f{position:relative;width:1000000px;padding:100px}
+                   #a{position:absolute;width:min(50%,800000px)}";
+        let laid = Laid::new("<div id=f><div id=a></div></div>", css, 480.0);
+        assert_eq!(laid.geometry("a").border.width, 500100.0);
+    }
+
+    #[test]
+    fn row_minimum_tracks_the_narrower_of_container_and_font_limit() {
+        for (width, want) in [(190.0, 190.0), (480.0, 256.0)] {
+            let laid = Laid::new(
+                "<div id=f><i id=a>x</i></div>",
+                "#f{display:flex}i{display:block;min-width:min(16rem,100%)}",
+                width,
+            );
+            assert_eq!(laid.geometry("a").border.width, want);
+        }
+    }
+
     /// Links in a row: each its max-content wide, the gap between them,
     /// all as tall as the line.
     #[test]
