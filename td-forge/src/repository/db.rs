@@ -166,6 +166,10 @@ impl Db<'_> {
                 reason: AbortReason::Constraint(6),
                 ..
             } => Err(issues::Refused::UnknownArea.into()),
+            Outcome::Aborted {
+                reason: AbortReason::Constraint(7),
+                ..
+            } => Err(Failure::AccessDenied),
             Outcome::Aborted { reason, .. } => Err(Error::Aborted(reason).into()),
             Outcome::Refused(r) => Err(Error::Refused(r).into()),
             Outcome::NotSent(e) => Err(e.into()),

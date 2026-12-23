@@ -257,7 +257,7 @@ fn route<'a>(role: &'a str, request: &str) -> Option<Route<'a>> {
         match (words.next(), words.next(), words.next(), words.next()) {
             (Some("operator"), None, None, None) => Route::Operator,
             (Some("backup"), None, None, None) => Route::Backup,
-            // `td-forge ssh` admits only Git, task and feedback requests.
+            // `td-forge ssh` admits only Git, task, feedback and issue requests.
             (Some("agent"), Some(name), None, None) => Route::Agent(name),
             (Some("builder"), Some(name), None, None) if request == "ready" => Route::Builder(name),
             (Some("advisor"), Some(name), None, None) if request == "brief" => Route::Advisor(name),

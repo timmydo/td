@@ -241,7 +241,7 @@ struct Session {
 /// current, so a later set-agent ends the session's writes, and the next
 /// session reads the new grant. A grant set before a restore carries the
 /// old epoch and admits nothing until set-agent reauthorizes it.
-fn authorized(
+pub(super) fn authorized(
     db: &mut Db<'_>,
     admission: &impl Reservations,
     actor: &str,
@@ -373,6 +373,14 @@ fn serve(
         std::thread::sleep(std::time::Duration::from_secs(600));
         std::process::exit(1)
     })?;
+    let mut words = original.split(' ');
+    if let Some(op) = words.next().filter(|op| issues::AGENT.contains(op)) {
+        integrate::check_name(project)?;
+        if words.next() != Some(project) {
+            return Err(Failure::Usage);
+        }
+        return issues::agent(admission, path, actor, op, words, out);
+    }
     if let Some(request) = task_request(&original, project)? {
         integrate::check_name(actor)?;
         integrate::check_name(project)?;

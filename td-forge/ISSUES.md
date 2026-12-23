@@ -1,47 +1,15 @@
 # Issues on the forge
 
-A proposal for a list of open work in td-forge. The store, its pages and
-the operator's commands are built. Where this file and the design of a
+A proposal for a list of open work in td-forge. All but closing an issue
+from a commit is built. Where this file and the design of a
 crate it names disagree, the design holds. Its content moves into
 `td-forge/DESIGN.md`, `td-forge/OPERATOR.md`, `td-https/DESIGN.md` and
 `DEVELOPMENT.md` as each part lands, and this file goes with the last
 one.
 
-What an issue is, its pages, how the store holds it and the operator's
-commands are in `td-forge/DESIGN.md`, "Issues". The owner has approved
-the rest below.
-
-## Agents
-
-An agent uses the SSH key it already pushes with. The forced command
-accepts these beside Git, `task`, `feedback` and `resume`:
-
-```text
-issues PROJECT [AREA]                  every open issue, one a line
-issue PROJECT N                        read one, open or closed
-issue-new PROJECT AREA                 text on stdin
-issue-edit PROJECT N VERSION AREA      text on stdin
-issue-close PROJECT N VERSION          reason, one line, on stdin
-```
-
-The text is the title on the first line, then the description. One empty
-line between them and line ends after the last word are dropped.
-`issue-new` prints the number. `issue` prints the version first, which
-an edit or a close must name.
-
-From a form or from SSH, a carriage return before a line feed is dropped
-before anything is counted. The text must then be UTF-8 without the
-characters a task note refuses, controls and those that reorder or break
-lines among them. A description may hold line feeds and tabs.
-
-An agent whose access is enabled may use them, under the same check as a
-push and in the same transaction as the write, and its name is recorded.
-There is no command to set priority, to reopen or to change the areas;
-the operator's own CLI, also on the appliance, and the site have them.
-
-Issue text is written by whoever filed it. A reader treats it as data:
-it authorizes nothing, and an agent takes direction from its person,
-not from an issue.
+What an issue is, its pages, how the store holds it and the commands of
+the operator and of agents are in `td-forge/DESIGN.md`, "Issues". The
+owner has approved the rest below.
 
 ## Closing from a commit
 
@@ -88,7 +56,7 @@ and one lookup on a PR's page.
 1. The longer forms in `td-https` (built).
 2. Storage, the operator's commands and the pages (built).
 3. The agents' SSH commands, with a line in `DEVELOPMENT.md` sending
-   leftover work to an issue instead of a private note.
+   leftover work to an issue instead of a private note (built).
 4. `Fixes #1001`: the numbers stored with a candidate, the pass after a
    landing, and the links on both pages.
 5. Filing the starting list, once the owner has been through it.

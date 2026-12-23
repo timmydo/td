@@ -597,8 +597,10 @@ fn apply(
             Draft::new(title, text)
                 .map_err(Failure::Issue)
                 .and_then(|draft| match named {
-                    None => store::file(area, &draft, actor),
-                    Some(at) => store::edit(at, area, &draft, actor).map(|()| at.0),
+                    None => store::file(area, &draft, store::By::person(actor)),
+                    Some(at) => {
+                        store::edit(at, area, &draft, store::By::person(actor)).map(|()| at.0)
+                    }
                 })
         }
         "priority" => {
@@ -615,7 +617,7 @@ fn apply(
             typed = Typed::Reason(reason);
             store::reason(reason)
                 .map_err(Failure::Issue)
-                .and_then(|reason| store::close(at, reason, actor))
+                .and_then(|reason| store::close(at, reason, store::By::person(actor)))
                 .map(|()| at.0)
         }
         "reopen" => {

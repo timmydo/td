@@ -257,3 +257,165 @@ fn the_list_is_bounded() {
     assert_eq!(f.run(&["issues", "repo"]).lines().count(), 1024);
     assert_eq!(f.run(&["issues-closed", "repo"]).lines().count(), 4095);
 }
+
+fn request(f: &Fixture, actor: &str, line: &str) -> Command {
+    let mut command = f.command(&["ssh", "repo", "td.git", actor]);
+    command.env("SSH_ORIGINAL_COMMAND", line);
+    command
+}
+
+fn answer(mut child: std::process::Child, input: &str) -> std::process::Output {
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+fn begin(mut command: Command) -> std::process::Child {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_agent_with_access_files_edits_and_closes() {
+    for format in ["sha1", "sha256"] {
+        let (mut f, _) = ssh::fixture(format);
+        let mode = if format == "sha1" {
+            "trusted-sha1"
+        } else {
+            "write"
+        };
+        let ask = |f: &Fixture, line: &str, input: &str| {
+            let r = answer(begin(request(f, "alpha", line)), input);
+            let error = String::from_utf8(r.stderr).unwrap();
+            if r.status.success() {
+                Ok(String::from_utf8(r.stdout).unwrap())
+            } else {
+                assert!(r.stdout.is_empty());
+                Err(error)
+            }
+        };
+        let refused = |f: &Fixture, line: &str, input: &str, why: &str| {
+            let error = ask(f, line, input).unwrap_err();
+            assert!(error.contains(why), "{line}: {error}");
+        };
+        assert_eq!(ask(&f, "issues td.git", "").unwrap(), "");
+        let new = "issue-new td.git other";
+        assert_eq!(ask(&f, new, "One\n\nText\n").unwrap(), "1001\n");
+        assert_eq!(file(&f, "other", "Two"), "1002");
+        assert_eq!(
+            ask(&f, "issues td.git other", "").unwrap(),
+            "1002 unsorted other Two\n1001 unsorted other One\n"
+        );
+        let shown = ask(&f, "issue td.git 1001", "").unwrap();
+        assert!(
+            shown.starts_with("1 open unsorted other\nfiled alpha 20"),
+            "{shown}"
+        );
+        assert_eq!(shown, f.run(&["issue", "repo", "1001"]));
+        ask(&f, "issue-edit td.git 1002 1 other", "Two b").unwrap();
+        assert!(f
+            .run(&["issue", "repo", "1002"])
+            .contains("\nchanged alpha 20"));
+        ask(&f, "issue-close td.git 1001 1", "done").unwrap();
+        assert!(ask(&f, "issue td.git 1001", "")
+            .unwrap()
+            .contains("\nreason done\n"));
+        refused(&f, "issue-close td.git 1002 1", "done", "changed since");
+        refused(
+            &f,
+            "issue-new td.git gone",
+            "One",
+            "the areas are:\nother\n",
+        );
+
+        // What stays with the owner, and what is no request.
+        for line in [
+            "issue-priority td.git 1002 2 now",
+            "issue-reopen td.git 1001 2",
+            "issue-areas td.git",
+            "issue-area td.git add one",
+            "issues-closed td.git",
+            "issues",
+            "issues other.git",
+            "issues  td.git",
+            "issues td.git other more",
+            "issue-new td.git other a b c",
+            "issue td.git '1001'",
+        ] {
+            refused(&f, line, "One", "usage: ");
+        }
+        // Another name has no grant.
+        for line in ["issues td.git", new] {
+            let r = answer(begin(request(&f, "beta", line)), "One");
+            assert!(!r.status.success() && r.stdout.is_empty());
+        }
+
+        // Access that ends while the text is on its way writes nothing,
+        // whether or not it is given again. A request that was not
+        // admitted yet when it changed proves nothing, so wait longer.
+        let mut version = 1;
+        for (line, taken) in [(new, false), ("issue-edit td.git 1002 1 other", true)] {
+            for wait in 1.. {
+                let late = begin(request(&f, "alpha", line));
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                for access in ["off", mode] {
+                    f.run(&[
+                        "set-agent",
+                        "repo",
+                        "alpha",
+                        &version.to_string(),
+                        TOPIC,
+                        access,
+                    ]);
+                    version += 1;
+                }
+                let r = answer(late, "Late");
+                let error = String::from_utf8(r.stderr).unwrap();
+                if !r.status.success() && error.contains("access denied") {
+                    break;
+                }
+                assert!(wait < 5, "{line}: {error}");
+                // Admitted under the new grant, one was filed.
+                if !taken {
+                    let number = String::from_utf8(r.stdout).unwrap();
+                    write(&f, &["issue-close", "repo", number.trim(), "1"], "late");
+                }
+            }
+        }
+        f.run(&[
+            "set-agent",
+            "repo",
+            "alpha",
+            &version.to_string(),
+            TOPIC,
+            "off",
+        ]);
+        for line in ["issues td.git", new] {
+            refused(&f, line, "One", "access denied");
+        }
+        assert_eq!(f.run(&["issues", "repo"]), "1002 unsorted other Two b\n");
+
+        // Neither does access from before a restore.
+        version += 1;
+        f.run(&[
+            "set-agent",
+            "repo",
+            "alpha",
+            &version.to_string(),
+            TOPIC,
+            mode,
+        ]);
+        ask(&f, "issues td.git", "").unwrap();
+        let late = begin(request(&f, "alpha", new));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        f.db.restore(f.scratch.path());
+        // Under load it may reach the store only while that is down.
+        assert!(!answer(late, "Late").status.success());
+        refused(&f, "issues td.git", "", "access denied");
+        assert_eq!(f.run(&["issues", "repo"]), "1002 unsorted other Two b\n");
+    }
+}

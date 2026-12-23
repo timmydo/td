@@ -170,6 +170,32 @@ fn priority(rank: u64) -> Result<&'static str, Failure> {
     Ok(PRIORITIES.get(index).copied().ok_or_else(invalid)?)
 }
 
+/// The grant a request was admitted with: its version, and the store that
+/// was asked.
+#[derive(Clone, Copy)]
+struct Grant {
+    version: u64,
+    store: [u8; 16],
+    epoch: [u8; 16],
+}
+
+/// Who makes a change and, for an agent, its grant.
+#[derive(Clone, Copy)]
+pub(super) struct By<'a> {
+    actor: &'a str,
+    grant: Option<Grant>,
+}
+
+impl<'a> By<'a> {
+    pub(super) fn person(actor: &'a str) -> Self {
+        Self { actor, grant: None }
+    }
+
+    fn grant(self) -> Option<(&'a str, Grant)> {
+        self.grant.map(|grant| (self.actor, grant))
+    }
+}
+
 /// Run one command. `named` is the issue and the version it was read at,
 /// and whether the command takes an open one: a refusal is explained from
 /// what the store holds now.
@@ -178,13 +204,32 @@ fn change(
     command: &str,
     args: &[Arg<'_>],
     named: Option<(u64, u64, bool)>,
+    grant: Option<(&str, Grant)>,
     returned: &mut dyn FnMut(Row<'_>),
 ) -> Result<(), Failure> {
     let call = CallIn {
         statement: db.statement(command)?,
         args,
     };
-    match db.returning(&[call], returned) {
+    let result = match grant {
+        None => db.returning(&[call], returned),
+        // In the same transaction, so a grant that ended writes nothing.
+        Some((actor, grant)) => {
+            if (grant.store, grant.epoch) != (db.ready.store_id, db.ready.store_epoch) {
+                return Err(Failure::AccessDenied);
+            }
+            let auth = CallIn {
+                statement: db.statement("authorize_agent")?,
+                args: &[
+                    Arg::Value(Text(actor)),
+                    Arg::Value(Uint(grant.version)),
+                    Arg::Value(Bytes(&grant.epoch)),
+                ],
+            };
+            db.returning(&[auth, call], returned)
+        }
+    };
+    match result {
         Err(Failure::Refs(refs::Error::Limit)) => Err(Refused::Full.into()),
         Err(Failure::Refs(refs::Error::Stale)) => {
             let Some((number, version, takes_open)) = named else {
@@ -208,7 +253,7 @@ fn change(
     }
 }
 
-pub(super) fn file(area: &str, draft: &Draft<'_>, actor: &str) -> Result<u64, Failure> {
+pub(super) fn file(area: &str, draft: &Draft<'_>, by: By<'_>) -> Result<u64, Failure> {
     connect(|db| {
         let mut filed = None;
         change(
@@ -218,9 +263,10 @@ pub(super) fn file(area: &str, draft: &Draft<'_>, actor: &str) -> Result<u64, Fa
                 Arg::Value(Text(area)),
                 Arg::Value(Text(draft.title)),
                 Arg::Value(Text(draft.description)),
-                Arg::Value(Text(actor)),
+                Arg::Value(Text(by.actor)),
             ],
             None,
+            by.grant(),
             &mut |r| filed = number(&r, 0).ok(),
         )?;
         filed.ok_or_else(|| Failure::IssueFiled(invalid()))
@@ -231,7 +277,7 @@ pub(super) fn edit(
     (number, version): (u64, u64),
     area: &str,
     draft: &Draft<'_>,
-    actor: &str,
+    by: By<'_>,
 ) -> Result<(), Failure> {
     let args = [
         Arg::Value(Uint(number)),
@@ -239,10 +285,10 @@ pub(super) fn edit(
         Arg::Value(Text(area)),
         Arg::Value(Text(draft.title)),
         Arg::Value(Text(draft.description)),
-        Arg::Value(Text(actor)),
+        Arg::Value(Text(by.actor)),
     ];
     let named = Some((number, version, true));
-    connect(|db| change(db, "edit_issue", &args, named, &mut |_| {}))
+    connect(|db| change(db, "edit_issue", &args, named, by.grant(), &mut |_| {}))
 }
 
 pub(super) fn set_priority(
@@ -258,22 +304,22 @@ pub(super) fn set_priority(
         Arg::Value(Text(actor)),
     ];
     let named = Some((number, version, true));
-    connect(|db| change(db, "rank_issue", &args, named, &mut |_| {}))
+    connect(|db| change(db, "rank_issue", &args, named, None, &mut |_| {}))
 }
 
 pub(super) fn close(
     (number, version): (u64, u64),
     reason: &str,
-    actor: &str,
+    by: By<'_>,
 ) -> Result<(), Failure> {
     let args = [
         Arg::Value(Uint(number)),
         Arg::Value(Uint(version)),
         Arg::Value(Text(reason)),
-        Arg::Value(Text(actor)),
+        Arg::Value(Text(by.actor)),
     ];
     let named = Some((number, version, true));
-    connect(|db| change(db, "close_issue", &args, named, &mut |_| {}))
+    connect(|db| change(db, "close_issue", &args, named, by.grant(), &mut |_| {}))
 }
 
 pub(super) fn reopen((number, version): (u64, u64), actor: &str) -> Result<(), Failure> {
@@ -283,14 +329,23 @@ pub(super) fn reopen((number, version): (u64, u64), actor: &str) -> Result<(), F
         Arg::Value(Text(actor)),
     ];
     let named = Some((number, version, false));
-    connect(|db| change(db, "reopen_issue", &args, named, &mut |_| {}))
+    connect(|db| change(db, "reopen_issue", &args, named, None, &mut |_| {}))
 }
 
 fn add_area(name: &str) -> Result<(), Failure> {
     if name == "other" {
         return Err(Refused::KnownArea.into());
     }
-    match connect(|db| change(db, "add_area", &[Arg::Value(Text(name))], None, &mut |_| {})) {
+    match connect(|db| {
+        change(
+            db,
+            "add_area",
+            &[Arg::Value(Text(name))],
+            None,
+            None,
+            &mut |_| {},
+        )
+    }) {
         Err(Failure::Refs(refs::Error::Stale)) => Err(Refused::KnownArea.into()),
         Err(Failure::Issue(Refused::Full)) => Err(Refused::AreasFull.into()),
         result => result,
@@ -302,7 +357,7 @@ fn remove_area(name: &str) -> Result<(), Failure> {
         return Err(Refused::FixedArea.into());
     }
     let args = [Arg::Value(Text(name))];
-    match connect(|db| change(db, "remove_area", &args, None, &mut |_| {})) {
+    match connect(|db| change(db, "remove_area", &args, None, None, &mut |_| {})) {
         Err(Failure::Refs(refs::Error::Stale)) => Err(Refused::UnknownArea.into()),
         result => result,
     }
@@ -334,27 +389,22 @@ fn areas(mut out: impl Write) -> Result<(), Failure> {
 }
 
 /// Every open issue, or those of one area, as the pages order them.
-fn open(area: Option<&str>, mut out: impl Write) -> Result<(), Failure> {
+fn open(db: &mut Db<'_>, area: Option<&str>, mut out: impl Write) -> Result<(), Failure> {
     let args = area.map(|name| [Arg::Value(Text(name))]);
     let (query, args): (_, &[Arg<'_>]) = match &args {
         Some(args) => ("issues_in", args),
         None => ("issues", &[]),
     };
-    connect(|db| {
-        db.snapshot(|db| {
-            db.query(query, args, |r| {
-                Ok(writeln!(
-                    out,
-                    "{} {} {} {}",
-                    number(&r, 0)?,
-                    priority(number(&r, 1)?)?,
-                    text(&r, 2)?,
-                    text(&r, 3)?
-                )?)
-            })
-        })
-    })?;
-    Ok(out.flush()?)
+    db.query(query, args, |r| {
+        Ok(writeln!(
+            out,
+            "{} {} {} {}",
+            number(&r, 0)?,
+            priority(number(&r, 1)?)?,
+            text(&r, 2)?,
+            text(&r, 3)?
+        )?)
+    })
 }
 
 /// Every closed issue, the last closed first.
@@ -382,38 +432,62 @@ fn closed(mut out: impl Write) -> Result<(), Failure> {
     Ok(out.flush()?)
 }
 
-fn show(id: u64, mut out: impl Write) -> Result<(), Failure> {
+fn show(db: &mut Db<'_>, id: u64, mut out: impl Write) -> Result<(), Failure> {
     let mut found = false;
-    connect(|db| {
-        db.query("issue", &[Arg::Value(Uint(id))], |r| {
-            found = true;
-            let state = if flag(&r, 1)? { "open" } else { "closed" };
-            writeln!(
-                out,
-                "{} {state} {} {}",
-                number(&r, 0)?,
-                priority(number(&r, 2)?)?,
-                text(&r, 3)?
-            )?;
-            writeln!(out, "filed {} {}", text(&r, 8)?, time(&r, 9)?)?;
-            writeln!(out, "changed {} {}", text(&r, 10)?, time(&r, 11)?)?;
-            match (text(&r, 6)?, text(&r, 7)?) {
-                ("", "") => {}
-                (reason, "") => writeln!(out, "reason {reason}")?,
-                (_, commit) => writeln!(out, "landed {commit}")?,
-            }
-            writeln!(out, "\n{}", text(&r, 4)?)?;
-            match text(&r, 5)? {
-                "" => {}
-                description => writeln!(out, "\n{description}")?,
-            }
-            Ok(())
-        })
+    db.query("issue", &[Arg::Value(Uint(id))], |r| {
+        found = true;
+        let state = if flag(&r, 1)? { "open" } else { "closed" };
+        writeln!(
+            out,
+            "{} {state} {} {}",
+            number(&r, 0)?,
+            priority(number(&r, 2)?)?,
+            text(&r, 3)?
+        )?;
+        writeln!(out, "filed {} {}", text(&r, 8)?, time(&r, 9)?)?;
+        writeln!(out, "changed {} {}", text(&r, 10)?, time(&r, 11)?)?;
+        match (text(&r, 6)?, text(&r, 7)?) {
+            ("", "") => {}
+            (reason, "") => writeln!(out, "reason {reason}")?,
+            (_, commit) => writeln!(out, "landed {commit}")?,
+        }
+        writeln!(out, "\n{}", text(&r, 4)?)?;
+        match text(&r, 5)? {
+            "" => {}
+            description => writeln!(out, "\n{description}")?,
+        }
+        Ok(())
     })?;
     if !found {
         return Err(Refused::Missing.into());
     }
-    Ok(out.flush()?)
+    Ok(())
+}
+
+/// What `issues` and `issue` ask for.
+enum Look<'a> {
+    List(Option<&'a str>),
+    One(u64),
+}
+
+impl<'a> Look<'a> {
+    /// None if the command is neither.
+    fn parse(op: &str, words: &[&'a str]) -> Result<Option<Self>, Failure> {
+        Ok(Some(match (op, words) {
+            ("issues", []) => Self::List(None),
+            ("issues", [name]) => Self::List(Some(area(name)?)),
+            ("issue", [number]) => Self::One(whole(number)?),
+            ("issues" | "issue", _) => return Err(Failure::Usage),
+            _ => return Ok(None),
+        }))
+    }
+
+    fn print(&self, db: &mut Db<'_>, out: impl Write) -> Result<(), Failure> {
+        match *self {
+            Self::List(area) => open(db, area, out),
+            Self::One(number) => show(db, number, out),
+        }
+    }
 }
 
 /// Standard input as text with line feeds alone.
@@ -449,6 +523,87 @@ fn listing_areas<T>(result: Result<T, Failure>) -> Result<T, Failure> {
     result
 }
 
+/// The changes an agent may make too.
+fn write(op: &str, words: &[&str], by: By<'_>, mut out: impl Write) -> Result<(), Failure> {
+    let mut buf = [0; MAX_INPUT + 1];
+    match (op, words) {
+        ("issue-new", [name]) => {
+            let name = area(name)?;
+            let draft = Draft::parse(input(&mut buf, Refused::Description)?)?;
+            let number = listing_areas(file(name, &draft, by))?;
+            writeln!(out, "{number}")
+                .and_then(|()| out.flush())
+                .map_err(Failure::IssueFiled)
+        }
+        ("issue-edit", [number, version, name]) => {
+            let (at, name) = ((whole(number)?, whole(version)?), area(name)?);
+            let draft = Draft::parse(input(&mut buf, Refused::Description)?)?;
+            listing_areas(edit(at, name, &draft, by))
+        }
+        ("issue-close", [number, version]) => {
+            let at = (whole(number)?, whole(version)?);
+            close(at, reason(input(&mut buf, Refused::Reason)?)?, by)
+        }
+        _ => Err(Failure::Usage),
+    }
+}
+
+/// The requests an agent's key may make, `REPO` being its project.
+pub(super) const AGENT: &[&str] = &["issues", "issue", "issue-new", "issue-edit", "issue-close"];
+
+/// Run an agent's request. It needs the access a push needs, checked with
+/// what it reads and again in the transaction that writes.
+pub(super) fn agent<'a>(
+    admission: &impl Reservations,
+    path: &Path,
+    actor: &str,
+    op: &str,
+    mut args: impl Iterator<Item = &'a str>,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    integrate::check_name(actor)?;
+    let mut words = [""; 4];
+    let mut n = 0;
+    for (word, value) in words.iter_mut().zip(&mut args) {
+        *word = value;
+        n += 1;
+    }
+    let words = words.get(..n).ok_or(Failure::Usage)?;
+    let look = Look::parse(op, words)?;
+    // A slow reader must not pin a database snapshot. The longest list is
+    // 1024 lines of at most 185 bytes.
+    let size = if look.is_some() { 192 << 10 } else { 0 };
+    let mut reply =
+        td_alloc::filled_vec(admission, size, 0u8).map_err(|_| refs::Error::Allocation)?;
+    let mut dst = reply.as_mut_slice();
+    let grant = connect(|db| {
+        let (store, epoch) = (db.ready.store_id, db.ready.store_epoch);
+        Objects::open(path, &store, false)?;
+        db.snapshot(|db| {
+            let (format, _) = current(db)?;
+            let (_, version) = ssh::authorized(db, admission, actor, format)?;
+            if let Some(look) = &look {
+                look.print(db, &mut dst)?;
+            }
+            Ok(Grant {
+                version,
+                store,
+                epoch,
+            })
+        })
+    })?;
+    if look.is_some() {
+        let left = dst.len();
+        out.write_all(reply.get(..size - left).ok_or_else(invalid)?)?;
+        return Ok(out.flush()?);
+    }
+    let by = By {
+        actor,
+        grant: Some(grant),
+    };
+    write(op, words, by, out)
+}
+
 pub(crate) fn run(
     op: &str,
     mut args: impl Iterator<Item = OsString>,
@@ -463,38 +618,20 @@ pub(crate) fn run(
         n += 1;
     }
     let words = words.get(..n).ok_or(Failure::Usage)?;
-    let mut buf = [0; MAX_INPUT + 1];
-    let at = |number: &str, version: &str| Ok::<_, Failure>((whole(number)?, whole(version)?));
+    if let Some(look) = Look::parse(op, words)? {
+        connect(|db| db.snapshot(|db| look.print(db, &mut out)))?;
+        return Ok(out.flush()?);
+    }
     match (op, words) {
-        ("issues", []) => open(None, out),
-        ("issues", [name]) => open(Some(area(name)?), out),
         ("issues-closed", []) => closed(out),
-        ("issue", [number]) => show(whole(number)?, out),
-        ("issue-new", [name]) => {
-            let name = area(name)?;
-            let draft = Draft::parse(input(&mut buf, Refused::Description)?)?;
-            let number = listing_areas(file(name, &draft, ACTOR))?;
-            writeln!(out, "{number}")
-                .and_then(|()| out.flush())
-                .map_err(Failure::IssueFiled)
-        }
-        ("issue-edit", [number, version, name]) => {
-            let (at, name) = (at(number, version)?, area(name)?);
-            let draft = Draft::parse(input(&mut buf, Refused::Description)?)?;
-            listing_areas(edit(at, name, &draft, ACTOR))
-        }
         ("issue-priority", [number, version, word]) => {
-            set_priority(at(number, version)?, word, ACTOR)
+            set_priority((whole(number)?, whole(version)?), word, ACTOR)
         }
-        ("issue-close", [number, version]) => {
-            let at = at(number, version)?;
-            close(at, reason(input(&mut buf, Refused::Reason)?)?, ACTOR)
-        }
-        ("issue-reopen", [number, version]) => reopen(at(number, version)?, ACTOR),
+        ("issue-reopen", [number, version]) => reopen((whole(number)?, whole(version)?), ACTOR),
         ("issue-areas", []) => areas(out),
         ("issue-area", ["add", name]) => add_area(area(name)?),
         ("issue-area", ["remove", name]) => remove_area(area(name)?),
-        _ => Err(Failure::Usage),
+        _ => write(op, words, By::person(ACTOR), out),
     }
 }
 

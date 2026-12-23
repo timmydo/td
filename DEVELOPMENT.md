@@ -426,6 +426,13 @@ If work must stop mid-increment, put the resume point in a `Next:` block in
 the last commit message, above the review trailers. A fresh worktree can read
 it from `git log`; an untracked plan file cannot be the handoff.
 
+Work that outlives the branch goes on the forge's issue list, not into a
+private note: `ssh HOST issue-new PROJECT AREA` takes a title line and a
+description on standard input, HOST and PROJECT being those of `origin`
+(`td-forge/DESIGN.md`, "Issues"). A decision or a reason belongs in the
+commit or the owning document; nothing in the repository may need an issue
+to be understood. The owner sets priorities.
+
 Never use `git stash` in this repository. `refs/stash` is repository-global,
 not worktree-local.
 

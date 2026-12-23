@@ -7,6 +7,7 @@ abort stale = 3;
 abort passed = 4;
 abort full = 5;
 abort no_area = 6;
+abort denied = 7;
 
 table repository {
     singleton u8,
@@ -725,6 +726,12 @@ command authorize_push(g u64, name text(64), version u64, grant text(211), epoch
     require one agents where name = $name and version = $version and epoch = $epoch
         and topic = $grant and access != 'off' else stale;
     insert agent_pushes (generation, name, version) values ($g, $name, $version);
+}
+
+-- An agent's change that is no push: its grant as it was admitted.
+command authorize_agent(name text(64), version u64, epoch bytes(16)) for forge {
+    require one agents where name = $name and version = $version and epoch = $epoch
+        and access != 'off' else denied;
 }
 
 command seed_branch(g u64, name text(211), old text(64), tip text(64), at u64, source_series u64,

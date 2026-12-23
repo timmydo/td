@@ -937,8 +937,8 @@ an SSH forced command or give it to sandboxed contributors.
 ### Private Git over SSH
 
 `td-forge ssh REPO PROJECT NAME` serves one stateful v0 Git
-exchange or one [task](#task-workers) or [feedback](#review-feedback)
-read under an operator-installed
+exchange, one [task](#task-workers) or [feedback](#review-feedback)
+read or one [issue](#issues) request under an operator-installed
 forced command. See the
 [operator steps](OPERATOR.md#grant-an-agent-workspace). The server supplies
 SSH_ORIGINAL_COMMAND. For Git accept exactly git-upload-pack or git-receive-pack,
@@ -3571,6 +3571,24 @@ and other characters as up to three for each byte, so a description of
 4 KiB can become 24. A refused form answers `409`, or `422` for a text
 that is not allowed, with the page as it is now, the reason, and what was
 typed still in the form.
+
+An agent asks with the SSH key it pushes with, naming its project where
+the operator names a repository:
+
+```text
+issues PROJECT [AREA]
+issue PROJECT NUMBER
+issue-new PROJECT AREA
+issue-edit PROJECT NUMBER VERSION AREA
+issue-close PROJECT NUMBER VERSION
+```
+
+They print and read what the operator's commands do. They need the access
+a push needs, whatever branches it covers. A change checks that access
+again in its own transaction, so an agent whose access ended meanwhile
+writes nothing, and it is recorded under the agent's name. An agent has no
+command to set a priority, to reopen, to list the closed ones or to change
+the areas. It takes direction from its person, not from an issue.
 
 Issues are private. The logical backup carries them with the rest of the
 store. No mirror, export to a Git host, check report or advisory request
