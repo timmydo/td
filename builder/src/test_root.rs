@@ -278,7 +278,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
     )?;
     let mut env = Vec::new();
     for (key, value) in std::env::vars_os() {
-        if key == ENV || key == "TMPDIR" {
+        if key == ENV || key == "TMPDIR" || JOBSERVER.iter().any(|name| key == *name) {
             continue;
         }
         let key = key
@@ -309,6 +309,10 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
         private_kvm || mode.as_deref() == Some("kvm".as_ref()),
     )
 }
+
+/// What names a jobserver by descriptor or `/proc` path, which mean
+/// nothing in the test's own PID namespace.
+const JOBSERVER: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
 
 pub fn exit_code(status: ExitStatus) -> ExitCode {
     use std::os::unix::process::ExitStatusExt;
@@ -600,6 +604,9 @@ mod tests {
                 assert_eq!(metadata.mode() & 0o1777, expected);
             }
             assert!(std::env::var_os(ENV).is_none());
+            assert!(JOBSERVER
+                .iter()
+                .all(|name| std::env::var_os(name).is_none()));
             assert_eq!(std::env::var("TMPDIR").unwrap(), "/tmp");
             assert!(!Path::new("/dev/kvm").exists());
             let hidden = fs::symlink_metadata(PRODUCT).unwrap_err();
@@ -693,6 +700,7 @@ mod tests {
                     },
                 )
                 .env("TD_RUN_CAPPED_MIB", "32")
+                .envs(JOBSERVER.iter().map(|name| (name, "-j")))
                 .env("TD_TEST_ROOT_PROBE", mode)
                 .env("TD_TEST_ROOT_CWD", dir.path())
                 .env("TD_TEST_ROOT_LIMITS", format!("{},{}", limits.0, limits.1))

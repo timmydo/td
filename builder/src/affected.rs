@@ -28,6 +28,7 @@
 
 mod no_std;
 mod overlap;
+mod shared_jobs;
 mod source_reads;
 
 pub(crate) use crate::worktree_gc::automatic_cache_gc;
@@ -4214,9 +4215,10 @@ fn cargo_group_key(cmd: &str) -> Option<String> {
 /// stdout under a lock, so four builds cannot interleave line by line and a
 /// redirect keeps each block whole; a start line names each command as it
 /// begins so a long build is not a silent one. Each cargo gets a share of the
-/// run's build jobs through `CARGO_BUILD_JOBS` — the caller's count when it
-/// set one, the CPUs otherwise, split as `cargo_group_plan` says; the test
-/// harnesses still take every thread, and the kernel shares them.
+/// run's build jobs — the caller's `CARGO_BUILD_JOBS` when it set one, the
+/// CPUs otherwise, split as `cargo_group_plan` says and shared between the
+/// lanes (`shared_jobs`); the test harnesses still take every thread, and
+/// the kernel shares them.
 ///
 /// A command that passed before, on this host's toolchain and td-builder,
 /// on content that differs from this content only in paths that do not
@@ -4226,14 +4228,14 @@ fn cargo_group_key(cmd: &str) -> Option<String> {
 /// that leg reads. Before a command runs its tree is marked failed for it,
 /// and again if it reds, so no earlier pass answers for that content; a
 /// pass is recorded only on unchanged content, and TD_CHECK_FULL runs every
-/// one. `beside` is the build jobs the check targets running beside the
-/// preflights take, which the hosted lanes leave on the CPUs.
+/// one. `beside` is what the check targets running beside the preflights
+/// take.
 /// Forge mode, like TD_CHECK_FULL, answers no command from the journal.
 fn run_cargo_groups(
     admission: &allocation::Alloc,
     root: &Path,
     cmds: &[String],
-    beside: usize,
+    beside: Beside<'_>,
 ) -> i32 {
     run_cargo_groups_on(
         admission,
@@ -4245,7 +4247,8 @@ fn run_cargo_groups(
         crate::check_memory::request_job_budget().map(|base| CargoHost {
             base,
             cpus: crate::check_memory::nproc(),
-            beside,
+            beside: beside.jobs,
+            shared: beside.shared,
             borrow: &crate::check_memory::borrow_spare,
         }),
     )
@@ -4507,10 +4510,23 @@ fn keep_cargo_lane<T>(
     slot.is_some()
 }
 
+/// How often a finished lane looks for the jobs its loan pays for.
+const LOAN_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The check targets running beside the preflights, none by default: the
+/// build jobs they take, which the hosted lanes leave on the CPUs, and the
+/// lanes' shared jobs, which gain them when the targets finish.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Beside<'a> {
+    jobs: usize,
+    shared: Option<&'a shared_jobs::SharedJobs>,
+}
+
 struct CargoHost<'a> {
     base: u64,
     cpus: usize,
     beside: usize,
+    shared: Option<&'a shared_jobs::SharedJobs>,
     borrow: &'a (dyn Fn(usize) -> Option<crate::check_memory::MemoryPermit> + Sync),
 }
 
@@ -4721,13 +4737,16 @@ fn run_cargo_groups_on(
         Default::default();
     let mut borrowed = 0;
     let mut renewal = None;
+    let mut shared_jobs = None;
     let (width, jobs) = match hosted {
         Some(CargoHost {
             base,
             cpus,
             beside,
+            shared,
             borrow,
         }) => {
+            shared_jobs = shared;
             let (lanes, jobs, tokens) = hosted_lanes(to_run.max(1), cpus, beside, base);
             for grant in lane_grants.iter_mut().take(lanes).skip(1) {
                 *grant = borrow(tokens);
@@ -4778,7 +4797,25 @@ fn run_cargo_groups_on(
         }
         println!();
     }
+    let own_jobs = match shared_jobs {
+        Some(_) => None,
+        None => shared_jobs::SharedJobs::new(admission).ok(),
+    };
+    let shared_jobs = shared_jobs.or(own_jobs.as_ref());
+    // Each running cargo has one job; the rest of a lane's are shared.
+    let lane_jobs = jobs.saturating_sub(1);
+    if let Some(shared) = shared_jobs {
+        shared.add(width.saturating_mul(lane_jobs));
+    }
+    // The lanes still taking groups.
+    let running = AtomicUsize::new(width);
+    // A lane's jobs leave with its loan: false while others use them.
+    let withdraw = || shared_jobs.is_none_or(|shared| shared.take(lane_jobs));
     let jobs = jobs.to_string();
+    let jobs = crate::host_bin::BuildJobs {
+        count: &jobs,
+        makeflags: shared_jobs.map(shared_jobs::SharedJobs::makeflags),
+    };
     // Longest first, by what each took when it last ran here, so the run
     // does not end on a long group started late.
     // Read and kept only under the run hold, as the passes are.
@@ -4808,7 +4845,8 @@ fn run_cargo_groups_on(
     let epoch = std::time::Instant::now();
     std::thread::scope(|scope| {
         for lane in 0..width {
-            let (next, codes, pen, groups, jobs) = (&next, &codes, &pen, &groups, &jobs);
+            let (next, codes, pen, groups) = (&next, &codes, &pen, &groups);
+            let (withdraw, running) = (&withdraw, &running);
             let (host, tree, vouchers, reused, canon, mark) =
                 (&host, &tree, &vouchers, &reused, &canon, &mark);
             let (order, timings, lane_grants) = (&order, &timings, &lane_grants);
@@ -4980,9 +5018,19 @@ fn run_cargo_groups_on(
                         break;
                     }
                     let mut grants = lane_grants.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !keep_cargo_lane(&mut *grants, floor, || borrow(tokens)) {
+                    // At the floor no loan is renewed, and no job moves.
+                    if grants.iter().flatten().count() < floor || !withdraw() {
+                        continue;
+                    }
+                    let kept = keep_cargo_lane(&mut *grants, floor, || borrow(tokens));
+                    if kept {
+                        if let Some(shared) = shared_jobs {
+                            shared.add(lane_jobs);
+                        }
+                    } else {
                         // Our loan is already back in the pool.
                         drop(grants);
+                        running.fetch_sub(1, Ordering::AcqRel);
                         let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
                         println!(
                             "affected-checks: returned a borrowed cargo lane \
@@ -4991,8 +5039,28 @@ fn run_cargo_groups_on(
                         return;
                     }
                 }
-                let mut grants = lane_grants.lock().unwrap_or_else(PoisonError::into_inner);
-                drop(grants.iter_mut().find_map(Option::take));
+                running.fetch_sub(1, Ordering::AcqRel);
+                // Without loans the run's own grant pays for this lane's one
+                // job to its end, so the others take it.
+                if borrowed == 0 {
+                    if let Some(shared) = shared_jobs {
+                        shared.add(1);
+                    }
+                }
+                // Return one loan as soon as a sibling's build lets go of the
+                // jobs it pays for; the last lane's end returns them all.
+                while running.load(Ordering::Acquire) > 0 {
+                    let mut grants = lane_grants.lock().unwrap_or_else(PoisonError::into_inner);
+                    if grants.iter().all(Option::is_none) {
+                        break;
+                    }
+                    if withdraw() {
+                        drop(grants.iter_mut().find_map(Option::take));
+                        break;
+                    }
+                    drop(grants);
+                    std::thread::sleep(LOAN_POLL);
+                }
             });
         }
     });
@@ -5444,7 +5512,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "e8265a76354721362ce88c2d53d46d8538e392914fb3bbc7a9262f2634033a63";
+    "4a1be12896793fb4b765a1e88bcad050e2fe7cf0531493f47fc23494e65c28e4";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -5830,7 +5898,7 @@ fn run_cargo_captured(
     root: &Path,
     cmd: &str,
     canonical: &str,
-    jobs: &str,
+    jobs: crate::host_bin::BuildJobs<'_>,
     compositor: &crate::native_tests::Compositor,
     times: &mut crate::native_tests::NativeTimes,
 ) -> (i32, Vec<u8>) {
@@ -8549,14 +8617,14 @@ pub(crate) fn gate_crate_names(root: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// `beside` is the build jobs check targets running beside this preflight
-/// take (`run_cargo_groups`).
+/// `beside` is what check targets running beside this preflight take
+/// (`run_cargo_groups`).
 pub(crate) fn run_preflight(
     admission: &allocation::Alloc,
     root: &Path,
     name: &str,
     changed: &[String],
-    beside: usize,
+    beside: Beside<'_>,
 ) -> i32 {
     if matches!(name, "cargo-test" | "net-test") {
         if let Err(e) = crate::allocation_guard::check(root) {
@@ -8851,8 +8919,20 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
                 Ok((output, lent)) => {
                     let span = start(Phase::Targets);
                     let started = std::time::Instant::now();
-                    let beside = overlap::beside(&mut cmd, output, || {
-                        let failed = run_preflights(admission, root, &sel, &changed, lent.jobs);
+                    let shared = shared_jobs::SharedJobs::new(admission).ok();
+                    let lanes = Beside {
+                        jobs: lent.jobs,
+                        shared: shared.as_ref(),
+                    };
+                    // The targets' grant stays with this request, so its
+                    // jobs go to the lanes still compiling.
+                    let done = || {
+                        if let Some(shared) = lanes.shared {
+                            shared.add(lanes.jobs);
+                        }
+                    };
+                    let beside = overlap::beside(&mut cmd, output, &done, || {
+                        let failed = run_preflights(admission, root, &sel, &changed, lanes);
                         drop(lent);
                         failed
                     });
@@ -8890,7 +8970,7 @@ pub(crate) fn run_selected(root: &Path, args: &[String], defer_checks: bool) -> 
             println!("affected-checks: check targets run after the preflights: {why}");
         }
     }
-    if let Some((_, code)) = run_preflights(admission, root, &sel, &changed, 0) {
+    if let Some((_, code)) = run_preflights(admission, root, &sel, &changed, Beside::default()) {
         return RunOutcome::Complete(code as u8);
     }
 
@@ -8919,7 +8999,7 @@ fn run_preflights<'a>(
     root: &Path,
     sel: &'a Selection,
     changed: &[String],
-    beside: usize,
+    beside: Beside<'_>,
 ) -> Option<(&'a str, i32)> {
     use crate::check_timing::{start, Phase};
     for pre in sel.preflight_steps() {
@@ -16242,6 +16322,11 @@ mod tests {
         }
     }
 
+    const ONE_JOB: crate::host_bin::BuildJobs<'static> = crate::host_bin::BuildJobs {
+        count: "1",
+        makeflags: None,
+    };
+
     #[test]
     fn preflight_profiles_default_only_missing_dev_settings() {
         let root = repo_root();
@@ -16264,7 +16349,7 @@ mod tests {
                 &allocation::Alloc::UNLIMITED,
                 &root,
                 &format!("printf %s \"${key}\""),
-                "1",
+                ONE_JOB,
                 false,
             );
             assert_eq!(code, 0);
@@ -16404,7 +16489,7 @@ mod tests {
             &allocation::Alloc::UNLIMITED,
             &root,
             "echo one; echo two >&2; echo three",
-            "1",
+            ONE_JOB,
             false,
         );
         assert_eq!(got, 0);
@@ -16514,6 +16599,7 @@ mod tests {
                 base: 4 * GIB,
                 cpus: 16,
                 beside: 0,
+                shared: None,
                 borrow: &borrow,
             }),
         );
@@ -16526,6 +16612,136 @@ mod tests {
         for i in 0..12 {
             assert!(dir.join(format!("ran-{i}")).exists());
         }
+    }
+
+    /// Three lanes of two jobs share the one each does not hold itself, on
+    /// the base grant and two loans. A running command takes them, and one
+    /// the targets leave behind. While it holds them its siblings run every
+    /// other group without renewing a loan, and return both as soon as it
+    /// gives them back, before it ends.
+    #[test]
+    fn cargo_lanes_share_their_jobs_and_gain_the_targets() {
+        use crate::check_memory::{HostBudget, TokenPool, GIB};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = crate::test_temp::TempDir::new("td-cargo-shared").unwrap();
+        let budget = HostBudget {
+            work_bytes: 3 * GIB,
+            reserve_bytes: 0,
+            token_count: 3,
+            base_tokens: 1,
+            gate_tokens: 2,
+        };
+        let pool = TokenPool::create(&dir.join("tokens"), &budget).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let late = || std::time::Instant::now() > deadline;
+        let wait = |ready: &dyn Fn() -> bool| {
+            while !ready() && !late() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            ready()
+        };
+        let loans = AtomicUsize::new(0);
+        let borrow = |tokens| {
+            assert_eq!(tokens, 4);
+            loans.fetch_add(1, Ordering::Relaxed);
+            pool.acquire(1, 0, &late).ok()
+        };
+        let shared = shared_jobs::SharedJobs::new(&allocation::Alloc::UNLIMITED).unwrap();
+        let hold = "path=${CARGO_MAKEFLAGS##*fifo:}; test $CARGO_BUILD_JOBS = 2; \
+                    head -c 4 \"$path\" > held; touch took; \
+                    until [ -e give ]; do sleep 0.01; done; cat held > \"$path\"; \
+                    until [ -e end ]; do sleep 0.01; done; : --manifest-path a/Cargo.toml";
+        let mut cmds = vec![hold.to_string()];
+        cmds.extend((0..4).map(|i| {
+            format!("until [ -e took ]; do sleep 0.01; done; touch ran-{i}; : --manifest-path b{i}/Cargo.toml")
+        }));
+        let (three_early, took, ran, kept, returned, code) = std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                run_cargo_groups_on(
+                    &allocation::Alloc::UNLIMITED,
+                    &dir,
+                    &cmds,
+                    false,
+                    None,
+                    None,
+                    Some(CargoHost {
+                        base: 4 * GIB,
+                        cpus: 14,
+                        beside: 2,
+                        shared: Some(&shared),
+                        borrow: &borrow,
+                    }),
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let three_early = dir.join("took").exists();
+            shared.add(1);
+            let took = wait(&|| dir.join("took").exists());
+            if !took {
+                // Let the commands end, so the test fails rather than hangs.
+                shared.add(4);
+                std::fs::write(dir.join("took"), b"").unwrap();
+            }
+            let ran = wait(&|| (0..4).all(|i| dir.join(format!("ran-{i}")).exists()));
+            std::thread::sleep(LOAN_POLL * 2);
+            let kept = pool.acquire(2, 0, &|| true).is_err();
+            std::fs::write(dir.join("give"), b"").unwrap();
+            let returned = wait(&|| pool.acquire(3, 0, &|| true).is_ok());
+            std::fs::write(dir.join("end"), b"").unwrap();
+            (three_early, took, ran, kept, returned, run.join().unwrap())
+        });
+        assert!(!three_early, "three jobs are not four");
+        assert!(took, "the command never had four jobs");
+        assert!(ran, "the other lanes stopped");
+        assert!(kept, "a loan was returned while its job was in use");
+        assert_eq!(loans.load(Ordering::Relaxed), 2, "a loan was renewed");
+        assert!(returned, "a loan outlived its job");
+        assert_eq!(code, 0);
+        assert!(shared.take(2) && !shared.take(1), "two loans took one each");
+    }
+
+    /// Two lanes of one job on the base grant alone: the one that runs out
+    /// of groups leaves its job to the other's build.
+    #[test]
+    fn a_finished_cargo_lane_leaves_its_job_to_the_others() {
+        let dir = crate::test_temp::TempDir::new("td-cargo-last").unwrap();
+        let shared = shared_jobs::SharedJobs::new(&allocation::Alloc::UNLIMITED).unwrap();
+        let waits = "test $CARGO_BUILD_JOBS = 1; head -c 1 \"${CARGO_MAKEFLAGS##*fifo:}\" > held; \
+                     : --manifest-path a/Cargo.toml";
+        let cmds = [
+            waits.to_string(),
+            ": --manifest-path b/Cargo.toml".to_string(),
+        ];
+        let (gained, code) = std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                run_cargo_groups_on(
+                    &allocation::Alloc::UNLIMITED,
+                    &dir,
+                    &cmds,
+                    false,
+                    None,
+                    None,
+                    Some(CargoHost {
+                        base: 4 << 30,
+                        cpus: 8,
+                        beside: 2,
+                        shared: Some(&shared),
+                        borrow: &|_| None,
+                    }),
+                )
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !run.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let gained = run.is_finished();
+            if !gained {
+                shared.add(1);
+            }
+            (gained, run.join().unwrap())
+        });
+        assert!(gained, "the last lane never gained the finished lane's job");
+        assert_eq!(code, 0);
     }
 
     #[test]

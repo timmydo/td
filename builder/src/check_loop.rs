@@ -987,7 +987,8 @@ fn run(admission: &td_engine::allocation::Alloc, args: &[String]) -> Result<i32,
     if plan.cargo {
         let _span = start(Phase::Preflight);
         println!(">> cargo-test: full host preflight");
-        let code = crate::affected::run_preflight(admission, &root, "cargo-test", &[], 0);
+        let code =
+            crate::affected::run_preflight(admission, &root, "cargo-test", &[], Default::default());
         if code != 0 {
             return Ok(code);
         }

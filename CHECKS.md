@@ -438,9 +438,21 @@ preflight. Other workers finish the remaining groups with their
 existing job counts. Each lane that finds no group left returns one
 borrowed grant, so the lanes still running hold what they need beyond
 the base. Groups a journaled pass answers in full take no lane.
-Nothing polices a lane's
-memory but each test binary's cap (`TESTING.md`) and the host's emergency
-reserve. Groups start longest first, by each command's newest recorded
+
+The lanes share their build jobs through one jobserver
+(`builder/src/affected/shared_jobs.rs`), named in `CARGO_MAKEFLAGS`:
+each running cargo has one job and takes the rest while it compiles, so
+a lane that is testing leaves its own to the others. A lane takes its
+jobs out before it returns its loan. While other lanes' builds hold them
+it keeps the loan: between groups it runs on without the renewal above,
+and at its end it waits for them. In a run without loans a finished lane
+leaves its job to the others. When the check targets finish before the
+preflights, the jobs their grant pays for join the shared ones and speed
+up a build already running. Without a jobserver each cargo keeps its
+lane's job count. An inherited one is never used.
+
+Nothing polices a lane's memory but each test binary's cap
+(`TESTING.md`) and the host's emergency reserve. Groups start longest first, by each command's newest recorded
 wall time on this host (the journal's `durations` key, read and kept
 under the run's hold, which decides no verdict), a group holding a
 command with no record before every other and one a pass answers

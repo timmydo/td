@@ -230,8 +230,9 @@ symlinks at the top level, or in an `/etc` bound entry by entry, are
 logged and omitted; other lookup failures refuse. Resolvable symlinks
 there become mountpoints, not symlinks, so
 this fixture is not an exact replica of host pathname identity.
-The helper requires UTF-8 paths/environment and replaces
-`TMPDIR` with `/tmp`. The caller's temporary directory backs this private
+The helper requires UTF-8 paths/environment, removes the variables that
+name a jobserver outside its PID namespace and replaces `TMPDIR` with
+`/tmp`. The caller's temporary directory backs this private
 mount so a disk-backed `TMPDIR` can hold large fixtures. The pivot stays
 below the outer `/tmp`, outside the retained root mounts. Temporary files
 and display sockets under the old `/tmp` are retained only inside the bound

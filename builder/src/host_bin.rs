@@ -92,14 +92,29 @@ pub(crate) fn preflight_profiles(command: &mut Command) {
     }
 }
 
-pub(crate) fn preflight_environment(cmd: &mut Command, jobs: &str) {
+/// What a preflight's cargo compiles with: its job count and, when the
+/// run's lanes share their jobs, where it takes them from instead. An
+/// inherited jobserver would override both.
+#[derive(Clone, Copy)]
+pub(crate) struct BuildJobs<'a> {
+    pub count: &'a str,
+    pub makeflags: Option<&'a str>,
+}
+
+pub(crate) fn preflight_environment(cmd: &mut Command, jobs: BuildJobs<'_>) {
     use std::io::IsTerminal;
     preflight_profiles(cmd);
     // The mode governs the run's own lookups; the tests it runs exercise
     // those lookups and must see a plain environment.
     cmd.env_remove(crate::check_timing::ID_ENV)
         .env_remove(td_engine::exit::CHECK_FORGE_ENV)
-        .env("CARGO_BUILD_JOBS", jobs);
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS")
+        .env("CARGO_BUILD_JOBS", jobs.count);
+    match jobs.makeflags {
+        Some(flags) => cmd.env("CARGO_MAKEFLAGS", flags),
+        None => cmd.env_remove("CARGO_MAKEFLAGS"),
+    };
     if std::io::stdout().is_terminal() && std::env::var_os("CARGO_TERM_COLOR").is_none() {
         cmd.env("CARGO_TERM_COLOR", "always");
     }
@@ -119,7 +134,7 @@ pub(crate) fn run_preflight_line(
     admission: &td_engine::allocation::Alloc,
     root: &Path,
     script: &str,
-    jobs: &str,
+    jobs: BuildJobs<'_>,
     live: bool,
 ) -> (i32, Vec<u8>) {
     let fail = |e: std::io::Error| {

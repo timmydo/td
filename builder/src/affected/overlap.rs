@@ -89,14 +89,16 @@ pub(super) enum Stream {
 
 /// Run `command` beside `work`, which runs on this thread, and return
 /// both: `work`'s result and the command's exit code, 1 when it could not
-/// start or ended on a signal. Err, with neither run, when the output
+/// start or ended on a signal. `done` runs once the command has exited,
+/// while `work` may still run. Err, with neither run, when the output
 /// cannot be held after all.
 pub(super) fn beside<T>(
     command: &mut Command,
     output: Output,
+    done: &(dyn Fn() + Sync),
     work: impl FnOnce() -> T,
 ) -> Result<(T, i32), &'static str> {
-    beside_to(command, output, &deliver, work)
+    beside_to(command, output, &deliver, done, work)
 }
 
 fn deliver(stream: Stream, bytes: &[u8]) {
@@ -140,18 +142,44 @@ impl Drop for Exited<'_> {
     }
 }
 
+/// Run `work` while a thread waits for the child, or wait after it when no
+/// thread starts.
+fn while_reaped<'scope, T>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    reap: &'scope (dyn Fn() -> i32 + Sync),
+    work: impl FnOnce() -> T,
+) -> (T, i32) {
+    let waiter = std::thread::Builder::new().spawn_scoped(scope, reap);
+    let result = work();
+    let code = match waiter {
+        Ok(waiter) => std::thread::ScopedJoinHandle::join(waiter).unwrap_or(1),
+        Err(_) => reap(),
+    };
+    (result, code)
+}
+
 fn beside_to<T>(
     command: &mut Command,
     output: Output,
     sink: &(dyn Fn(Stream, &[u8]) + Sync),
+    done: &(dyn Fn() + Sync),
     work: impl FnOnce() -> T,
 ) -> Result<(T, i32), &'static str> {
+    let child = Mutex::new(None::<std::process::Child>);
+    let begin = |command: &mut Command| {
+        *child.lock().unwrap_or_else(PoisonError::into_inner) = start(command);
+    };
+    let reap = || {
+        let child = child.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let code = child.map_or(1, |mut c| code_of(c.wait()));
+        done();
+        code
+    };
     let spool = match output {
         Output::Live => {
             announce("streams beside theirs");
-            let child = start(command);
-            let result = work();
-            return Ok((result, child.map_or(1, |mut c| code_of(c.wait()))));
+            begin(command);
+            return Ok(std::thread::scope(|scope| while_reaped(scope, &reap, work)));
         }
         Output::Held(spool) => spool,
     };
@@ -180,14 +208,16 @@ fn beside_to<T>(
         command
             .stdout(Stdio::from(OwnedFd::from(out_end)))
             .stderr(Stdio::from(OwnedFd::from(err_end)));
-        let child = start(command);
+        begin(command);
         // Close this side's copies of the child's ends, so its exit is EOF.
         command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-        let result = work();
-        release(held, sink);
-        let code = child.map_or(1, |mut c| code_of(c.wait()));
+        let ended = while_reaped(scope, &reap, || {
+            let result = work();
+            release(held, sink);
+            result
+        });
         drop(gone);
-        Ok((result, code))
+        Ok(ended)
     })
 }
 
@@ -319,7 +349,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         let held = Output::Held(spool().unwrap());
-        beside_to(&mut command, held, &collect(seen), work)
+        beside_to(&mut command, held, &collect(seen), &|| {}, work)
             .unwrap()
             .1
     }
@@ -402,7 +432,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", &script]);
         let held = Output::Held(spool().unwrap());
-        let (_, code) = beside_to(&mut command, held, &sink, || {
+        let (_, code) = beside_to(&mut command, held, &sink, &|| {}, || {
             wait_for(&early);
             mark(&seen, "work");
         })
@@ -457,12 +487,38 @@ mod tests {
         assert!(!seen.lock().unwrap().is_empty());
     }
 
+    /// The work ends only once it has seen the command's end.
+    #[test]
+    fn the_end_of_the_command_is_told_while_the_work_runs() {
+        for live in [false, true] {
+            let output = match live {
+                true => Output::Live,
+                false => Output::Held(spool().unwrap()),
+            };
+            let (tell, told) = std::sync::mpsc::channel();
+            let tell = Mutex::new(tell);
+            let done = || tell.lock().unwrap().send(()).unwrap();
+            let mut command = Command::new("sh");
+            command.args(["-c", "exit 4"]);
+            let (heard, code) = beside_to(
+                &mut command,
+                output,
+                &collect(&Seen::default()),
+                &done,
+                || told.recv_timeout(Duration::from_secs(30)).is_ok(),
+            )
+            .unwrap();
+            assert!(heard, "live {live}");
+            assert_eq!(code, 4);
+        }
+    }
+
     #[test]
     fn a_target_that_cannot_start_reports_one_and_the_work_still_runs() {
         let seen = Seen::default();
         let mut command = Command::new("/nonexistent/td-check-target");
         let held = Output::Held(spool().unwrap());
-        let (ran, code) = beside_to(&mut command, held, &collect(&seen), || true).unwrap();
+        let (ran, code) = beside_to(&mut command, held, &collect(&seen), &|| {}, || true).unwrap();
         assert!(ran);
         assert_eq!(code, 1);
         assert!(seen.lock().unwrap().is_empty());

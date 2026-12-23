@@ -300,7 +300,7 @@ pub(crate) fn run_cases(cmd: Command) -> Result<()> {
 // a log file, and both modes parse only libtest stdout.
 #[derive(Clone, Copy)]
 struct Capture<'a> {
-    jobs: &'a str,
+    jobs: crate::host_bin::BuildJobs<'a>,
     log: Option<&'a File>,
 }
 
@@ -486,7 +486,7 @@ pub(crate) struct NativeTimes {
 }
 
 pub(crate) struct Preflight<'a> {
-    pub jobs: &'a str,
+    pub jobs: crate::host_bin::BuildJobs<'a>,
     pub output: &'a mut Vec<u8>,
     pub times: &'a mut NativeTimes,
 }
@@ -741,9 +741,11 @@ mod tests {
             (None, true),
         ] {
             let mut cmd = Command::new("cargo");
-            Capture { jobs: "3", log }
-                .configure(&mut cmd, cases)
-                .unwrap();
+            let jobs = crate::host_bin::BuildJobs {
+                count: "3",
+                makeflags: Some("-j shared"),
+            };
+            Capture { jobs, log }.configure(&mut cmd, cases).unwrap();
             let value = |key: &str| {
                 cmd.get_envs()
                     .find(|(k, _)| *k == key)
@@ -751,6 +753,17 @@ mod tests {
                     .unwrap_or_else(|| std::env::var_os(key))
             };
             assert_eq!(value("CARGO_BUILD_JOBS"), Some("3".into()));
+            assert_eq!(value("CARGO_MAKEFLAGS"), Some("-j shared".into()));
+            let removed =
+                |cmd: &Command, key: &str| cmd.get_envs().any(|(k, v)| k == key && v.is_none());
+            assert!(removed(&cmd, "MAKEFLAGS") && removed(&cmd, "MFLAGS"));
+            let mut alone = Command::new("cargo");
+            let jobs = crate::host_bin::BuildJobs {
+                count: "3",
+                makeflags: None,
+            };
+            crate::host_bin::preflight_environment(&mut alone, jobs);
+            assert!(removed(&alone, "CARGO_MAKEFLAGS"));
             assert_eq!(value(crate::check_timing::ID_ENV), None);
             for (key, default) in [
                 ("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"),
