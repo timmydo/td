@@ -2,7 +2,7 @@
 //! review site (td-forge/OPERATOR.md, "Review in a browser"): a fetcher
 //! speaks SCGI to `td-forge review-scgi` as the private gateway does
 //! (td-https's session profile), and the window pairs, browses, comments,
-//! approves and lands, and signs out through the forge's own pages.
+//! reviews and signs out. The CGI operator profile edits builder capacity.
 
 use super::*;
 use std::io::{Read, Write};
@@ -17,14 +17,15 @@ const MAIN: &str = "refs/heads/main";
 const SUITE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const WHO: &str = "Tester <test@example.invalid> 1760000000 +0230";
 
-/// The private gateway's mapping (td-https `gateway.rs`, session
+/// The operator CGI profile and the private gateway's mapping (td-https `gateway.rs`, session
 /// profile): the path must be `/`, the body at most 1024 bytes, the
 /// session cookie once with a value; only its pair and
 /// the browser's own `origin` are forwarded, and the reply is CGI's.
 /// Refusals no request of td-web's can meet (framing, encodings, a
 /// GET with a body, an explicitly empty `Origin`) are not modelled.
-struct Gateway {
-    socket: PathBuf,
+enum Gateway {
+    Session(PathBuf),
+    Operator { tool: PathBuf, root: PathBuf },
 }
 
 impl Gateway {
@@ -44,6 +45,26 @@ impl Gateway {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         if path != "/" {
             return Ok(answer(400, b"Invalid request."));
+        }
+        if let Self::Operator { tool, root } = self {
+            let mut cmd = Command::new(tool);
+            cmd.current_dir(root)
+                .env_clear()
+                .env("TD_FORGE_RUN", root.join("run"))
+                .args(["review-cgi", "repo", HOST, "alex"])
+                .env("HTTPS", "on")
+                .env("HTTP_HOST", HOST)
+                .env("REMOTE_USER", "alex")
+                .env("REQUEST_METHOD", method)
+                .env("QUERY_STRING", query);
+            let mut input = "";
+            if let Some(body) = body {
+                cmd.env("CONTENT_LENGTH", body.bytes.len().to_string())
+                    .env("CONTENT_TYPE", body.media)
+                    .env("HTTP_ORIGIN", origin);
+                input = std::str::from_utf8(body.bytes).unwrap();
+            }
+            return parse_reply(run(&mut cmd, input).as_bytes());
         }
         // The session profile's refusals that a browser's request can
         // meet: a body past 1024 bytes, and the session cookie twice or
@@ -68,34 +89,41 @@ impl Gateway {
              HTTP_COOKIE\0{token}\0HTTP_ORIGIN\0{origin}\0",
             bytes.len()
         );
-        let mut stream = UnixStream::connect(&self.socket).map_err(|e| e.to_string())?;
+        let Self::Session(socket) = self else {
+            return Err("expected a session gateway".into());
+        };
+        let mut stream = UnixStream::connect(socket).map_err(|e| e.to_string())?;
         stream
             .write_all(format!("{}:{fields},", fields.len()).as_bytes())
             .and_then(|()| stream.write_all(bytes))
             .map_err(|e| e.to_string())?;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-        let split = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or("no CGI head")?;
-        let head = std::str::from_utf8(&raw[..split]).map_err(|e| e.to_string())?;
-        let mut reply = Reply {
-            body: raw[split + 4..].to_vec(),
-            ..Reply::default()
-        };
-        for line in head.split("\r\n") {
-            let (name, value) = line.split_once(": ").ok_or("bad CGI header")?;
-            if name.eq_ignore_ascii_case("status") {
-                reply.status = value[..3].parse().map_err(|_| "bad status")?;
-            } else {
-                reply
-                    .headers
-                    .push((name.to_ascii_lowercase(), value.to_string()));
-            }
-        }
-        Ok(reply)
+        parse_reply(&raw)
     }
+}
+
+fn parse_reply(raw: &[u8]) -> Result<Reply, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("no CGI head")?;
+    let head = std::str::from_utf8(&raw[..split]).map_err(|e| e.to_string())?;
+    let mut reply = Reply {
+        body: raw[split + 4..].to_vec(),
+        ..Reply::default()
+    };
+    for line in head.split("\r\n") {
+        let (name, value) = line.split_once(": ").ok_or("bad CGI header")?;
+        if name.eq_ignore_ascii_case("status") {
+            reply.status = value[..3].parse().map_err(|_| "bad status")?;
+        } else {
+            reply
+                .headers
+                .push((name.to_ascii_lowercase(), value.to_string()));
+        }
+    }
+    Ok(reply)
 }
 
 fn answer(status: u16, body: &[u8]) -> Reply {
@@ -179,6 +207,7 @@ struct Forge {
     tool: PathBuf,
     dir: td_fs::TempDir,
     ticket: String,
+    candidate: String,
 }
 
 impl Forge {
@@ -329,6 +358,7 @@ impl Forge {
             tool,
             dir,
             ticket,
+            candidate: fields[5].to_owned(),
         }
     }
 }
@@ -405,10 +435,92 @@ fn qualify_forge_review_site() {
     if std::env::var("TD_WEB_FORGE_QUALIFY").as_deref() != Ok("1") {
         return;
     }
+    qualify_builder();
+    for decision in [
+        "approve-land",
+        "land",
+        "changes",
+        "deferred",
+        "rejected",
+        "share",
+    ] {
+        qualify_decision(decision);
+    }
+}
+
+// Only the CGI operator can edit capacity. The paired site is read-only.
+fn qualify_builder() {
     let forge = Forge::start();
-    let gateway = Arc::new(Gateway {
-        socket: forge.dir.path().join("private/review.sock"),
+    forge.run(&["set-builder", "repo", "desk", "0", "9", "1"]);
+    let mut app = app_over(Arc::new(Gateway::Operator {
+        tool: forge.tool.clone(),
+        root: forge.dir.path().to_owned(),
+    }));
+    let url = format!("https://{HOST}/?builders");
+    typed(&mut app, &url);
+    let edit = |app: &mut App, name: &str, digits: &[&str]| {
+        let node = element(app, |e| e.attribute("name") == Some(name));
+        app.focus_control(node);
+        key(app, "C-a");
+        key(app, "Backspace");
+        for digit in digits {
+            key(app, digit);
+        }
+        node
+    };
+    let save = element(&app, |e| {
+        named(e, "button") && e.attribute("name").is_none()
     });
+    for invalid in [&[][..], &["1", "7"]] {
+        let capacity = edit(&mut app, "capacity", invalid);
+        press(&mut app, save);
+        assert_eq!(app.focused(), Some(capacity));
+        assert_eq!(forge.run(&["builders", "repo"]), "desk 1 9 1 operator");
+    }
+    edit(&mut app, "priority", &["1", "0", "0"]);
+    edit(&mut app, "capacity", &["0"]);
+    press(&mut app, save);
+    assert_eq!(app.address.text(), url);
+    assert_eq!(forge.run(&["builders", "repo"]), "desk 2 100 0 alex");
+    assert!(page_text(&app).contains("Drained"));
+    // The form's version went stale in another window.
+    forge.run(&["set-builder", "repo", "desk", "2", "1", "2"]);
+    let save = element(&app, |e| {
+        named(e, "button") && e.attribute("name").is_none()
+    });
+    press(&mut app, save);
+    assert!(page_text(&app).contains("changed"), "{}", page_text(&app));
+    assert_eq!(forge.run(&["builders", "repo"]), "desk 3 1 2 operator");
+}
+
+// Each decision closes a submission. Give each its own repository.
+fn qualify_decision(decision: &str) {
+    let forge = Forge::start();
+    if decision == "land" {
+        forge.run(&[
+            "approve",
+            "repo",
+            &forge.ticket,
+            &forge.candidate,
+            "1",
+            SUITE,
+        ]);
+    }
+    if decision == "approve-land" {
+        // No worker or external service. Exercise consent and cancellation
+        // against the local queue before deciding the same submission.
+        forge.run(&[
+            "set-advisor",
+            "repo",
+            "0",
+            "critic",
+            "vendor/reviewer-1",
+            "103",
+        ]);
+    }
+    let gateway = Arc::new(Gateway::Session(
+        forge.dir.path().join("private/review.sock"),
+    ));
     let mut app = app_over(gateway);
     let home = format!("https://{HOST}/");
     // Unpaired: the sign-in page, shown with its 401.
@@ -440,7 +552,12 @@ fn qualify_forge_review_site() {
     assert_eq!(app.title(), "Review · td-forge - td-web");
     let queue = page_text(&app);
     assert!(
-        queue.contains("Review queue") && queue.contains("Checks passed"),
+        queue.contains("Review queue")
+            && queue.contains(if decision == "land" {
+                "Approved"
+            } else {
+                "Checks passed"
+            }),
         "{queue}"
     );
     let ticket = format!("?pr={}", forge.ticket);
@@ -449,11 +566,77 @@ fn qualify_forge_review_site() {
     for shown in ["work/topic", "Add notes", "Reword the first note", "notes"] {
         assert!(review.contains(shown), "{shown}: {review}");
     }
+    if decision == "approve-land" {
+        follow(&mut app, &format!("?brief={}", forge.ticket));
+        let preview = page_text(&app);
+        assert!(
+            preview.contains("USD 1.03") && preview.contains("Reword the first note"),
+            "{preview}"
+        );
+        let consent = button(&app, "brief", &forge.ticket);
+        press(&mut app, consent);
+        assert!(page_text(&app).contains("Queued for review"));
+        let cancel = button(&app, "brief", "cancel.");
+        press(&mut app, cancel);
+        assert!(page_text(&app).contains("Canceled by alex"));
+        follow(&mut app, &ticket);
+    }
+    if matches!(decision, "approve-land" | "share") {
+        comment(&mut app, &forge);
+        follow(&mut app, "?");
+        follow(&mut app, "?builders");
+        assert!(page_text(&app).contains("Builders"), "{}", page_text(&app));
+        follow(&mut app, "?");
+        follow(&mut app, &ticket);
+    }
+    let submit = button(&app, decision, "");
+    press(&mut app, submit);
+    let audit = forge.run(&["review-audit", "repo", &forge.ticket]);
+    let history = format!("{home}?history={}", forge.ticket);
+    let shown = page_text(&app);
+    if decision == "share" {
+        assert_eq!(app.address.text(), format!("{history}#handoff"));
+        assert!(
+            shown.contains("Sent to the task")
+                && shown.contains("delivery 1")
+                && shown.contains("say why"),
+            "{shown}"
+        );
+        let mut ssh = forge.command(&["ssh", "repo", "td.git", "alpha"]);
+        let report = run(ssh.env("SSH_ORIGINAL_COMMAND", "feedback td.git"), "");
+        for field in [&forge.ticket[..], "old 1", "say why"] {
+            assert!(report.contains(field), "{report}");
+        }
+    } else {
+        assert_eq!(app.address.text(), history);
+    }
+    let (action, label) = match decision {
+        "approve-land" => {
+            assert!(audit.contains(" approve alex"), "{audit}");
+            ("land", "Landed")
+        }
+        "land" => ("land", "Landed"),
+        "share" | "changes" => ("changes", "Changes requested"),
+        "deferred" => ("deferred", "Deferred"),
+        "rejected" => ("rejected", "Rejected"),
+        _ => panic!("unknown decision {decision}"),
+    };
+    assert!(audit.ends_with(&format!(" {action} alex")), "{audit}");
+    assert!(shown.contains(label), "{shown}");
+    let out = button(&app, "pair", "logout");
+    press(&mut app, out);
+    typed(&mut app, &home);
+    assert_eq!(app.title(), "Sign in · td-forge - td-web");
+}
+
+fn comment(app: &mut App, forge: &Forge) {
+    let ticket = format!("?pr={}", forge.ticket);
+    let review = page_text(app);
     // The PR page shows the whole combined diff; its commit list leads
     // to the second commit's page, which shows that commit's diff.
     assert!(review.contains("@@ "), "{review}");
-    follow(&mut app, &format!("{ticket}&commit=2"));
-    let commit = page_text(&app);
+    follow(app, &format!("{ticket}&commit=2"));
+    let commit = page_text(app);
     assert!(
         commit.contains("Reword the first note") && commit.contains("@@ "),
         "{commit}"
@@ -462,28 +645,28 @@ fn qualify_forge_review_site() {
     // the side chosen in the select by the keyboard, the line and the
     // note typed, the save button the comment form's own.
     let file = format!("{ticket}&step=2&file=1");
-    follow(&mut app, &file);
+    follow(app, &file);
     assert!(
-        page_text(&app).contains("Comment on a line"),
+        page_text(app).contains("Comment on a line"),
         "{}",
-        page_text(&app)
+        page_text(app)
     );
-    let side = element(&app, |e| e.attribute("name") == Some("side"));
+    let side = element(app, |e| e.attribute("name") == Some("side"));
     app.focus_control(side);
-    key(&mut app, "Down");
-    let line = element(&app, |e| e.attribute("name") == Some("line"));
+    key(app, "Down");
+    let line = element(app, |e| e.attribute("name") == Some("line"));
     app.focus_control(line);
-    key(&mut app, "1");
-    let note = element(&app, |e| e.attribute("name") == Some("note"));
+    key(app, "1");
+    let note = element(app, |e| e.attribute("name") == Some("note"));
     app.focus_control(note);
     for chord in ["s", "a", "y", "space", "w", "h", "y"] {
-        key(&mut app, chord);
+        key(app, chord);
     }
-    let form = element(&app, |e| {
+    let form = element(app, |e| {
         named(e, "form") && e.attribute("class") == Some("comment")
     });
-    let save = within(&app, form, |e| named(e, "button"));
-    press(&mut app, save);
+    let save = within(app, form, |e| named(e, "button"));
+    press(app, save);
     let feedback = forge.run(&["feedback", "repo", &forge.ticket]);
     assert!(
         feedback.starts_with("private") && feedback.contains("say why"),
@@ -493,26 +676,6 @@ fn qualify_forge_review_site() {
         feedback.contains(" 2 1 old 1 "),
         "the second commit's first file, before, line 1: {feedback}"
     );
-    // Builders by the queue's link, back to the ticket by the queue's,
-    // then the decision: approve and land on main.
-    follow(&mut app, "?");
-    follow(&mut app, "?builders");
-    assert!(page_text(&app).contains("Builders"), "{}", page_text(&app));
-    follow(&mut app, "?");
-    follow(&mut app, &ticket);
-    let land = button(&app, "approve-land", "");
-    press(&mut app, land);
-    let audit = forge.run(&["review-audit", "repo", &forge.ticket]);
-    assert!(
-        audit.contains(" approve alex") && audit.contains(" land alex"),
-        "{audit}: {}",
-        page_text(&app)
-    );
-    // Signing out lets the session go: the sign-in page again.
-    let out = button(&app, "pair", "logout");
-    press(&mut app, out);
-    typed(&mut app, &home);
-    assert_eq!(app.title(), "Sign in · td-forge - td-web");
 }
 
 fn named(element: &td_html::document::Element, name: &str) -> bool {

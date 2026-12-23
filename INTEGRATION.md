@@ -377,7 +377,12 @@ passes it. td-web's window reaches the handler through a fetcher that
 maps each request to SCGI as td-https's session profile does, without
 TLS. It pairs by local operator command, opens the queue, a PR, a
 commit and its file, saves a line comment through the keyboard, opens
-the builders, approves and lands, and signs out. It reads the page's DOM
+the builders, approves and lands, and signs out. Separate submissions
+cover landing after CLI approval, deferring, requesting changes,
+rejecting and sharing comments. The last checks the task's feedback
+over the forced command. Advisory consent and cancellation run without
+a worker. An operator CGI fixture exercises builder edits, validation
+and a stale save. The test reads the page's DOM
 and text and the forge's CLI, never pixels. td-web/DESIGN.md, "The
 forge's review site", lists what this does not cover.
 

@@ -6337,7 +6337,8 @@ browser"). This section is the parity inventory: what each page and
 interaction asks of a browser, and what td-web does with it. The
 opt-in `qualify_forge_review_site` (INTEGRATION.md, "Forge
 qualification") drives the window through a real local forge: it
-pairs, browses, comments, approves and lands, and signs out.
+pairs, browses, comments, shares feedback, queues and cancels advice,
+exercises the decisions and signs out. The CGI profile edits builders.
 
 **What the site asks.** Every page is server-rendered HTML under
 `default-src 'none'; style-src 'unsafe-inline'; base-uri 'none';
@@ -6361,13 +6362,13 @@ SHA-256 in `script-src`.
 | --- | --- | --- |
 | Sign-in and pairing (`/`) | POST forms, `Origin`, the session cookie, a 401 body | works: pairs over SSH, keeps and sends the cookie, signs out |
 | Queue, PR (`?pr=`), commits (`&commit=`) and files (`&step=&file=`) | GET links, fragment jumps, flex, grid, custom properties, `<details>`, a full diff of at most 2 MiB sent without a length | shown; see the gaps below |
-| Decisions (approve and land, land, defer, changes, reject) | named submit buttons in POST forms | approve and land works; the others take the same form path, untested |
+| Decisions (approve and land, land, defer, changes, reject) | named submit buttons in POST forms | qualified for each decision, including land after CLI approval |
 | Line comments | hidden input, `select`, `type=number` and `required` text, POST | works: filled, validated and sent |
 | Builders (`?builders`), keys (`?keys`), reports, history, mirrors | GET pages | shown |
 | Live log (`?log=`) | `<meta http-equiv=refresh content=2>` | not followed (§4, "Reach"); its Refresh link works |
 | Passkeys (`passkey=register`, `passkey=signin`) | script under the hash policy, WebAuthn | no |
-| Sending comments with changes requested (`share`); advisory review consent and cancel (`brief`) | named submit buttons in POST forms | untested; the form path the decisions take |
-| Builder edit (the CGI profile's `?builders` form; the paired site shows none) | hidden input, `type=number` with `min`, `max` and `required`, POST | untested; the form path line comments take |
+| Sending comments with changes requested (`share`); advisory review consent and cancel (`brief`) | named submit buttons in POST forms | qualified through delivery to the task and cancellation before dispatch |
+| Builder edit (the CGI profile's `?builders` form; the paired site shows none) | hidden input, `type=number` with `min`, `max` and `required`, POST | qualified for invalid input, a save and a stale edit |
 
 **Gaps that need no design decision.**
 
