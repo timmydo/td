@@ -209,6 +209,7 @@ fn dynamic_states_are_caller_owned_and_visited_never_matches() {
         fn state(&self, id: NodeId, state: State) -> bool {
             match state {
                 State::Hover => true,
+                State::Target => false,
                 State::Focus | State::FocusVisible => id == self.focus,
                 State::Checked => id == self.checked,
             }

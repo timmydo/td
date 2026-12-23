@@ -36,6 +36,7 @@ pub enum Source {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Interaction {
+    pub target: Option<NodeId>,
     pub hover: Option<NodeId>,
     pub focus: Option<NodeId>,
     pub visible: bool,
@@ -484,6 +485,7 @@ impl td_layout::StateProvider for Tree {
         match state {
             State::Hover => self.hovered.as_ref().and_then(|v| v.get(node.index())) == Some(&1),
             State::Focus => self.interaction.focus == Some(node),
+            State::Target => self.interaction.target == Some(node),
             State::FocusVisible => self.interaction.visible && self.interaction.focus == Some(node),
             State::Checked => false,
         }

@@ -18,6 +18,7 @@ pub enum State {
     Hover,
     Focus,
     FocusVisible,
+    Target,
     Checked,
 }
 
@@ -705,6 +706,7 @@ fn pseudo_class(
                     "hover",
                     "focus",
                     "focus-visible",
+                    "target",
                     "checked",
                     "first-child",
                     "last-child",
@@ -724,6 +726,7 @@ fn pseudo_class(
                 "hover" => Simple::State(State::Hover),
                 "focus" => Simple::State(State::Focus),
                 "focus-visible" => Simple::State(State::FocusVisible),
+                "target" => Simple::State(State::Target),
                 "checked" => Simple::State(State::Checked),
                 "first-child" | "last-child" | "first-of-type" | "last-of-type" => Simple::Nth {
                     a: 0,

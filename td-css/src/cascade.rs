@@ -1271,10 +1271,11 @@ mod pseudo_tests {
         use crate::selectors::State;
         let set = StyleSet::new(&[(
             Origin::Author,
-            "a:not(:where(:hover))::before{content:'a'} @media print{p:focus{color:red}}",
+            "a:not(:where(:hover,:target))::before{content:'a'} @media print{p:focus{color:red}}",
         )])
         .unwrap();
         assert!(set.uses_state(State::Hover));
+        assert!(set.uses_state(State::Target));
         assert!(!set.uses_state(State::Focus));
         assert!(!set.uses_state(State::FocusVisible));
     }

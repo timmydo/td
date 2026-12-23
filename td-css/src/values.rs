@@ -123,6 +123,7 @@ pub enum Property {
     BackgroundRepeat,
     BackgroundOrigin,
     BackgroundClip,
+    ScrollMarginTop,
 }
 
 impl Property {
@@ -224,6 +225,7 @@ impl Property {
         Self::BackgroundRepeat,
         Self::BackgroundOrigin,
         Self::BackgroundClip,
+        Self::ScrollMarginTop,
     ];
 
     pub fn name(self) -> &'static str {
@@ -325,6 +327,7 @@ impl Property {
             Self::BackgroundRepeat => "background-repeat",
             Self::BackgroundOrigin => "background-origin",
             Self::BackgroundClip => "background-clip",
+            Self::ScrollMarginTop => "scroll-margin-top",
         }
     }
 
@@ -398,6 +401,7 @@ impl Property {
                     | Self::Left
                     | Self::VerticalAlign
                     | Self::TextIndent
+                    | Self::ScrollMarginTop
                     | Self::LetterSpacing
                     | Self::BoxShadow
             )
@@ -416,7 +420,7 @@ impl Property {
         self.border()
             || matches!(
                 self,
-                Self::LetterSpacing | Self::BorderSpacing | Self::BoxShadow
+                Self::LetterSpacing | Self::BorderSpacing | Self::BoxShadow | Self::ScrollMarginTop
             )
     }
     fn border(self) -> bool {

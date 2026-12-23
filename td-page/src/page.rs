@@ -86,6 +86,7 @@ pub struct Styled {
 
 struct Cascade {
     hover: bool,
+    target: bool,
     focus: bool,
     /// Each node's first box, by node index; `NONE` for none.
     node_box: BudgetVec<u32>,
@@ -220,7 +221,8 @@ impl Styled {
         let native = !tree.scripting && tree.source() == crate::tree::Source::Markup;
         let hover = native && set.uses_state(State::Hover);
         let focus = native && (set.uses_state(State::Focus) || set.uses_state(State::FocusVisible));
-        let state = (tree.disclosures() || hover || focus)
+        let target = native && set.uses_state(State::Target);
+        let state = (tree.disclosures() || hover || focus || target)
             .then_some(&*tree as &dyn td_layout::StateProvider);
         let styled = StyledDocument::shared_with_state(
             tree.shared()?,
@@ -256,6 +258,7 @@ impl Styled {
                 page,
                 Cascade {
                     hover,
+                    target,
                     focus,
                     node_box,
                     decorations,
@@ -285,6 +288,22 @@ impl Styled {
 
     pub fn style(&self, id: StyleId) -> Option<&ComputedStyle> {
         self.styled.style(id)
+    }
+
+    pub fn uses_target(&self) -> bool {
+        self.cascade.target
+    }
+
+    pub fn scroll_margin_top(&self, node: NodeId) -> f64 {
+        let margin = self
+            .box_of(node)
+            .and_then(|at| self.node_of(at))
+            .and_then(|b| self.style(b.style))
+            .and_then(|style| style.get(Property::ScrollMarginTop));
+        match margin {
+            Some(ComputedValue::Length(length)) => length.resolve(0.0).unwrap_or(0.0),
+            _ => 0.0,
+        }
     }
 
     pub fn uses_hover(&self) -> bool {

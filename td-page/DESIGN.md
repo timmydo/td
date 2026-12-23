@@ -123,8 +123,8 @@ node for the new immutable toggle map. A different tree handle forces
 a fresh cascade. Passive `markup_page` callers and script snapshots
 keep their fully expanded content.
 
-The style set records use of hover and focus selectors. Native markup
-can project focus and the pointer's ancestor path with the same tree
+The style set records use of hover, focus and target selectors. Native markup
+can project the fragment target, focus and the pointer's ancestor path with the same tree
 sharing as a disclosure. The hover map takes a byte per node while
 present and answers selector queries in constant time.
 

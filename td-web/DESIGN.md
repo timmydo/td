@@ -4874,7 +4874,10 @@ one comes. A layout change alone never starts a pointer feedback loop.
 These states are absent from scripted snapshots. A URL's
 `#fragment` scrolls to the element whose `id` it names, else to an `a`
 whose `name` it names, td-html's tree keeping both. If neither matches,
-try again after percent-decoding a valid UTF-8 name. If the target lays
+try again after percent-decoding a valid UTF-8 name. Native pages with
+target rules cascade again on a changed `:target` before the final
+jump. The target's computed `scroll-margin-top` shifts its line down
+by that many CSS pixels, within the scroll limits. If the target lays
 nothing, scroll to the next fragment in tree order. If none applies,
 scroll to the top.
 The title is the first `title` element's text, its spaces collapsed,
@@ -6404,9 +6407,9 @@ SHA-256 in `script-src`.
 
 **Gaps that need no design decision.**
 
-- td-css drops rules whose selectors use `:target`, and declarations using `clamp()`, `min()` or
+- td-css drops declarations using `clamp()`, `min()` or
   `max()` in a property value; it ignores `color-scheme`,
-  `user-select`, `scroll-margin-top`, `text-underline-offset` and
+  `user-select`, `text-underline-offset` and
   `tab-size`.
 - A `<bdi>` is not isolated.
 

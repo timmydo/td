@@ -210,9 +210,26 @@ fn each_added_longhand_has_a_typed_value() {
             "border-box",
             ComputedValue::Keyword("border-box"),
         ),
+        (
+            ScrollMarginTop,
+            "-7px",
+            ComputedValue::Length(Length::Px(-7.0)),
+        ),
     ];
     assert_eq!(cases.len() + 25, Property::ALL.len());
-    assert_eq!(Property::ALL.len(), 97);
+    assert_eq!(Property::ALL.len(), 98);
+    for bad in [
+        "scroll-margin-top:calc(2px + 3px);scroll-margin-top:50%",
+        "scroll-margin-top:calc(2px + 3px);scroll-margin-top:calc(10% + 1px)",
+        "scroll-margin-top:calc(2px + 3px);scroll-margin-top:auto",
+    ] {
+        let style = child(bad);
+        assert_eq!(
+            style.get(ScrollMarginTop),
+            Some(&ComputedValue::Length(Length::Px(5.0))),
+            "{bad}"
+        );
+    }
     for (p, value, want) in cases {
         assert_eq!(
             child(&format!("{}:{value}", p.name())).get(p),

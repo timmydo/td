@@ -618,7 +618,7 @@ struct Relayout {
     want: Want,
     /// The old layout was let go first.
     let_go: bool,
-    states: Option<(bool, bool)>,
+    states: Option<(bool, bool, bool)>,
 }
 
 impl Drop for Relayout {
@@ -817,6 +817,8 @@ struct Current {
     refitting: bool,
     pending_style: Option<BudgetShared<td_page::tree::Tree>>,
     keyboard_focus: bool,
+    reveal_target: bool,
+    restore_target: Option<(Anchor, i64)>,
     /// What the person changed of the page's form controls.
     forms: Forms,
     /// The focused text field's editor.
@@ -888,6 +890,8 @@ impl Current {
             refitting: false,
             pending_style: None,
             keyboard_focus: false,
+            reveal_target: false,
+            restore_target: None,
         }
     }
 
@@ -2551,33 +2555,72 @@ impl App {
 
     /// Scrolls to the element the fragment names, else the top.
     fn show_fragment(&mut self) -> bool {
-        let fragment = self.current.fragment.clone();
+        self.apply_fragment(true)
+    }
+
+    fn apply_fragment(&mut self, reveal: bool) -> bool {
         let pane = self.pane();
         let current = &mut self.current;
+        let fragment = &current.fragment;
         let Some(laid) = current.doc.page().and_then(|p| p.laid.as_ref()) else {
+            if reveal && current.doc.page().is_some() {
+                current.reveal_target = true;
+                current.restore_target = None;
+            }
             return false;
         };
-        let target = fragment
-            .as_deref()
-            .and_then(|name| {
-                laid.tree().target(name).or_else(|| {
-                    if name.len() > td_url::MAX_URL || !name.contains('%') {
-                        return None;
-                    }
-                    let bytes =
-                        save::fragment_bytes(&self.window_budget, name.as_bytes()).ok()??;
-                    laid.tree().target(std::str::from_utf8(&bytes).ok()?)
-                })
+        let target = fragment.as_deref().and_then(|name| {
+            laid.tree().target(name).or_else(|| {
+                if name.len() > td_url::MAX_URL || !name.contains('%') {
+                    return None;
+                }
+                let bytes = save::fragment_bytes(&self.window_budget, name.as_bytes()).ok()??;
+                laid.tree().target(std::str::from_utf8(&bytes).ok()?)
             })
-            .and_then(|node| view::target_place(laid, node));
-        match target {
+        });
+        let mut restyle = false;
+        if reveal {
+            current.restore_target = None;
+        }
+        if laid.styled().uses_target() {
+            if let Some(page) = current.doc.page() {
+                let tree = current.pending_style.as_ref().unwrap_or(&page.tree);
+                let mut state = tree.interaction();
+                if state.target != target {
+                    state.target = target;
+                    if let Ok(next) = tree.interacting(state, &page.budget) {
+                        if let Some(running) = &current.relayout {
+                            running.cancel.store(true, Ordering::SeqCst);
+                        }
+                        restyle = true;
+                        current.pending_style = Some(next);
+                    }
+                }
+            }
+        }
+        if reveal {
+            current.reveal_target = laid.styled().uses_target()
+                && laid.tree().interaction().target != target
+                && current
+                    .pending_style
+                    .as_ref()
+                    .is_some_and(|next| next.interaction().target == target);
+        }
+        if !reveal {
+            if restyle {
+                self.relayout();
+            }
+            return target.is_some();
+        }
+        let margin = target.map_or(0.0, |node| laid.styled().scroll_margin_top(node));
+        let found = match target.and_then(|node| view::target_place(laid, node)) {
             Some(place) => {
                 let at = text::line_of(laid, place);
                 current.view.home();
                 // A fixed box's line is shown however the page is
                 // scrolled: the page is not scrolled to it.
                 if let Some(line) = laid.lines().get(at).filter(|l| !text::pinned(laid, l)) {
-                    current.view.y = (line.y * pane.density()).floor() as i64;
+                    current.view.y = ((line.y - margin) * pane.density()).floor() as i64;
                 }
                 current.view.clamp(laid, &pane);
                 true
@@ -2586,7 +2629,11 @@ impl App {
                 current.view.home();
                 false
             }
+        };
+        if restyle {
+            self.relayout();
         }
+        found
     }
 
     /// Navigates to `url`, its first hop as `context` stands it to the
@@ -3090,6 +3137,10 @@ impl App {
                     if let Ok(laid) = laid {
                         self.current.view.restore(&laid, &pane, anchor);
                     }
+                }
+                self.apply_fragment(false);
+                if self.current.pending_style.is_some() {
+                    self.current.restore_target = Some((anchor, self.current.view.y));
                 }
             }
             None if state_edit => {}
@@ -4330,10 +4381,13 @@ impl App {
         let sheets = page.sheets.as_ref().and_then(|s| s.try_clone().ok());
         // Kept beside: a reference goes with the request. Else the window
         // gives its own up and paints paper until the new one comes.
-        let states = page
-            .laid
-            .as_ref()
-            .map(|l| (l.styled().uses_hover(), l.styled().uses_focus()));
+        let states = page.laid.as_ref().map(|l| {
+            (
+                l.styled().uses_hover(),
+                l.styled().uses_focus(),
+                l.styled().uses_target(),
+            )
+        });
         let old = if keep {
             page.laid.as_ref().and_then(|laid| laid.try_clone().ok())
         } else {
@@ -4432,7 +4486,14 @@ impl App {
                 let focused = self.focused().or(running.focused);
                 // Where the reader is now, the old layout still shown;
                 // where they were when it was asked, it let go.
-                let top = self.anchor().or(running.top);
+                let mut top = self.anchor().or(running.top);
+                if let Some((anchor, y)) = self.current.restore_target {
+                    if y == self.current.view.y {
+                        top = Some(anchor);
+                    } else {
+                        self.current.restore_target = None;
+                    }
+                }
                 let Some(shown) = self.current.doc.page_mut() else {
                     self.renderer.let_go(Dropped::Page(page));
                     return;
@@ -4449,11 +4510,17 @@ impl App {
                 }
                 let old = std::mem::replace(shown, page);
                 let states = |page: &td_page::pipeline::Page| {
-                    page.laid
-                        .as_ref()
-                        .map(|l| (l.styled().uses_hover(), l.styled().uses_focus()))
+                    page.laid.as_ref().map(|l| {
+                        (
+                            l.styled().uses_hover(),
+                            l.styled().uses_focus(),
+                            l.styled().uses_target(),
+                        )
+                    })
                 };
-                let changed = running.states != states(shown);
+                let now = states(shown);
+                let changed = running.states != now;
+                let target_on = now.is_some_and(|s| s.2) && !running.states.is_some_and(|s| s.2);
                 self.current.excerpt = None;
                 // Copies refused while the old layout held its own are
                 // made again, once a want, the layout shown kept beside:
@@ -4503,6 +4570,17 @@ impl App {
                 ) {
                     pictures.looked(laid);
                 }
+                if self.current.pending_style.is_none() {
+                    self.current.restore_target = None;
+                } else if let Some((_, y)) = &mut self.current.restore_target {
+                    *y = self.current.view.y;
+                }
+                if self.current.reveal_target && self.current.pending_style.is_none() {
+                    self.current.reveal_target = false;
+                    if same {
+                        self.show_fragment();
+                    }
+                }
                 self.gather_backgrounds();
                 if self.current.doc.script.is_some() && !self.current.fonts_asked {
                     self.fonts();
@@ -4514,6 +4592,14 @@ impl App {
                 if same && self.current.pending_style.is_none() {
                     self.track_field();
                     self.update_interaction(changed);
+                }
+                if same && target_on {
+                    self.apply_fragment(false);
+                    if !self.current.reveal_target && self.current.pending_style.is_some() {
+                        if let Some(anchor) = top {
+                            self.current.restore_target = Some((anchor, self.current.view.y));
+                        }
+                    }
                 }
             }
             Err(Refusal::Cancelled) => {
@@ -4527,12 +4613,16 @@ impl App {
                     self.current.again = true;
                 } else {
                     self.current.pending_style = None;
+                    self.current.reveal_target = false;
+                    self.current.restore_target = None;
                     self.current.kept = true;
                 }
             }
             Err(Refusal::Limit(_)) => {
                 self.stop_script();
                 self.current.pending_style = None;
+                self.current.reveal_target = false;
+                self.current.restore_target = None;
                 let old = std::mem::replace(&mut self.current.doc.body, Body::Resources);
                 if let Body::Page(page) = old {
                     self.renderer.let_go(Dropped::Page(page));
@@ -4795,7 +4885,8 @@ impl App {
         if !hover
             && !focus
             && self.current.pending_style.is_none()
-            && laid.tree().interaction() == td_page::tree::Interaction::default()
+            && laid.tree().interaction().focus.is_none()
+            && laid.tree().interaction().hover.is_none()
         {
             return;
         }
@@ -4839,6 +4930,7 @@ impl App {
             focus,
             visible: focus.is_some()
                 && (self.current.keyboard_focus || self.current.field.is_some()),
+            ..tree.interaction()
         };
         if tree.interaction() != state {
             if let Ok(next) = tree.interacting(state, &page.budget) {
@@ -12265,7 +12357,13 @@ mod tests {
         });
         let entry = app.entry().unwrap();
         assert_eq!(entry.top.map(|top| top.place), Some(anchor.place));
+        assert!(!app.show_fragment());
+        assert!(app.current.reveal_target);
         app.current.relayout = None;
+        app.current.again = true;
+        app.current.reveal_target = false;
+        assert!(!app.show_fragment());
+        assert!(app.current.reveal_target);
         drop(laid);
     }
 
@@ -12571,6 +12669,80 @@ mod tests {
         key(&mut app, "Return");
         settle(&mut app);
         assert_eq!(app.address.text(), "https://example.org/a#x%01y");
+    }
+
+    #[test]
+    fn native_target_restyles_before_scrolling() {
+        let markup=format!("<style>article:target + p {{display:none}} article:target {{scroll-margin-top:1rem}}</style><a href=#two>next</a>{}<article id=one>first</article><p>first-note</p>{}<article id=two>second</article><p>second-note</p>{}",numbered(40),numbered(40),numbered(40));
+        let mut app = app(site().page("https://example.org/f", "text/html", &markup));
+        typed(&mut app, "example.org/f#one");
+        relaid(&mut app);
+        let check = |app: &App, shown: &str, hidden: &str| {
+            let page = page_text(app);
+            assert!(!page.contains(hidden));
+            let line = (0..laid(app).lines().len())
+                .find(|&i| line_text(app, i) == shown)
+                .unwrap();
+            let y = laid(app).lines()[line].y;
+            assert_eq!(
+                app.current.view.y,
+                ((y - 16.0) * app.pane().density()).floor() as i64
+            );
+        };
+        check(&app, "first", "first-note");
+        app.follow_link(0, false);
+        relaid(&mut app);
+        check(&app, "second", "second-note");
+        assert!(page_text(&app).contains("first-note"));
+        typed(&mut app, "example.org/f#missing");
+        relaid(&mut app);
+        assert!(page_text(&app).contains("second-note"));
+    }
+
+    #[test]
+    fn native_target_tracks_fragment_changes_while_author_styles_are_off() {
+        let markup="<style>article:target + p {display:none}</style><a href=#two>next</a><article id=one>first</article><p>first-note</p><article id=two>second</article><p>second-note</p>";
+        let mut app = app(site().page("https://example.org/f", "text/html", markup));
+        typed(&mut app, "example.org/f#one");
+        relaid(&mut app);
+        assert!(!page_text(&app).contains("first-note"));
+        key(&mut app, "F9");
+        relaid(&mut app);
+        app.follow_link(0, false);
+        relaid(&mut app);
+        assert!(page_text(&app).contains("second-note"));
+        key(&mut app, "F9");
+        relaid(&mut app);
+        assert!(page_text(&app).contains("first-note"));
+        assert!(!page_text(&app).contains("second-note"));
+    }
+
+    #[test]
+    fn native_target_reload_restores_inside_a_revealed_panel() {
+        let markup=format!("<style>article{{display:none}} article:target{{display:block}}</style>{}<article id=two><p>inside-panel</p>{}</article>{}",numbered(40),numbered(100),numbered(40));
+        let mut app = app(site().page("https://example.org/f", "text/html", &markup));
+        typed(&mut app, "example.org/f#two");
+        relaid(&mut app);
+        assert!(page_text(&app).contains("inside-panel"));
+        app.current.view.y += 500;
+        let y = app.current.view.y;
+        app.reload();
+        settle(&mut app);
+        relaid(&mut app);
+        assert!(page_text(&app).contains("inside-panel"));
+        assert_eq!(app.current.view.y, y);
+        typed(&mut app, "example.org/f#missing");
+        relaid(&mut app);
+        assert!(!page_text(&app).contains("inside-panel"));
+        key(&mut app, "F9");
+        relaid(&mut app);
+        typed(&mut app, "example.org/f#two");
+        relaid(&mut app);
+        app.current.view.y += 500;
+        let next = app.current.view.y;
+        key(&mut app, "F9");
+        relaid(&mut app);
+        assert_eq!(app.current.view.y, next);
     }
 
     /// A URL's fragment scrolls to the element whose `id`, else whose

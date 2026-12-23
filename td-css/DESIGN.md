@@ -76,7 +76,7 @@ ASCII-insensitive matching (`s` explicitly requests sensitive matching).
 Host-language enumerated attribute-value folding is not implemented.
 There are no namespace selectors, language selectors or shadow trees,
 and of the pseudo-elements only `::before` and `::after` (below,
-"Pseudo-elements"). :hover, :focus, :focus-visible and :checked use
+"Pseudo-elements"). :hover, :focus, :focus-visible, :target and :checked use
 independent caller-reported state. `StyleSet::uses_state` examines
 compiled selectors including logical arguments so a caller can skip
 updates to states the sheets never query.
@@ -133,7 +133,7 @@ td-html's lookup scans them in turn, and for `is_link` only on `a` and
 `area`, the elements it looks for `href` on. The caller
 ignores comments in `has_text`, supplies element-only sibling/child
 links, and keeps these observations stable for one operation. It owns
-HTML link semantics and `state(State::{Hover, Focus, Checked})`, whose
+HTML link semantics and `state(State::{Hover, Focus, FocusVisible, Target, Checked})`, whose
 default is false. The caller supplies hover propagation, focus and
 checked/selected host-language semantics; td-css does not infer these
 from attributes. There is no visited State variant. No references or handles escape a matching call.
@@ -749,6 +749,7 @@ no layout reads yet (below, "Grid").
 | box-sizing | content-box, border-box | content-box; no |
 | min-width, min-height | auto, nonnegative length/percentage | auto; no |
 | max-width, max-height | nonnegative length/percentage, none | none; no |
+| scroll-margin-top | signed length without percentages | 0; no |
 | letter-spacing | normal, signed length (no percentage) | normal; yes |
 | opacity | number or percentage, clamped to [0,1] | 1; no |
 | border-{top-left,top-right,bottom-right,bottom-left}-radius | one or two nonnegative length-percentages, horizontal then vertical | 0; no |
@@ -1080,7 +1081,7 @@ element's, and the quotation mark depends on the quotes open before
 it in tree order (td-layout/DESIGN.md, "Generated content");
 `quotes` is not computed, so the caller's marks are `quotes: auto`'s.
 It is not inherited and its initial value is `normal`;
-it is the rare group's last longhand ("Computed-style sharing"), so a
+it belongs to the rare group ("Computed-style sharing"), so a
 style that sets it pays for a group of its own, and the pool
 fingerprints, compares and charges a list by its items, each kind
 apart and each string or name as a grid name is. Everything else the
@@ -1350,8 +1351,8 @@ its sources against.
 `ComputeStats` and `HTML_UA_CSS`; these and
 `values::{ComputedStyle, ComputedValue, Property}` are re-exported at the
 crate root. `Property::ALL`, `name`, `inherited` and `initial` describe
-the fixed 97-longhand roster, in declaration order: the 53 a style holds
-itself, then the 44 of its shared rare group ("Computed-style
+the fixed 98-longhand roster, in declaration order: the 53 a style holds
+itself, then the 45 of its shared rare group ("Computed-style
 sharing"), which no caller sees but in that order. `initial` supplies context-free seeds; border
 colors, border widths, overflow and display also undergo the contextual
 computation above. `ComputedStyle::new(&Budget)` fallibly builds initial values with invisible
@@ -1685,12 +1686,14 @@ collided bucket is bounded by MAX_STYLE_COMPARISONS and MAX_POOL_WORK,
 and equality, not the key, decides sharing.
 
 A style holds its 53 common longhands itself and shares a group of
-the 44 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
+the 45 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
 `clear`, `opacity`, `top`, `right`, `bottom`, `left`, `z-index`,
 `table-layout`, the twelve flex and alignment longhands, the twelve
 grid ones ("Grid"), `content` ("Generated content"), and the four
 corner radii, `box-shadow`, `background-image` and the five
-background layer longhands ("Computed property set"). None inherits,
+background layer longhands ("Computed property set"), and
+`scroll-margin-top`, a signed length without percentages, initially
+zero. None inherits,
 and most elements set none: the corpus ("Corpus evidence") lists
 `opacity` (328 declarations over eight sites) among its frequent
 properties but neither `clear` nor the insets nor `z-index`, which
@@ -1707,7 +1710,7 @@ declaration is substituted and computed as any is, after the common
 longhands and so with the element's own font size; `inherit` reads
 the parent's group and `initial` and `unset` the initial values. The
 first value that differs from the initial group's copies the group
-(44 values, a grid, `content`, shadow, image or layer list's storage shared
+(45 values, a grid, `content`, shadow, image or layer list's storage shared
 by its handle, not copied)
 and writes the copy; one that computes to the initial value copies
 nothing. A group marks, in a 64-bit `set`, the slots whose value is not
@@ -1739,7 +1742,7 @@ up, and compared with its bucket's
 each against
 MAX_STYLE_COMPARISONS), then either replaced by its canonical equal or
 retained, charged once: 128 bytes for its index entry and its doubled
-storage, 2,256 bytes in all, and its grid, `content`, shadow, image and
+storage, 2,304 bytes in all, and its grid, `content`, shadow, image and
 layer list values' own storage, doubled as a style's font families are: a
 track list's, an areas value's or a `content` list's owner and its
 arrays at their capacity, each name or string twice its heap capacity
@@ -1763,10 +1766,10 @@ signed zeros alike gave a group's 2,048 variants one bucket a page
 could fill without the key (1,500 elements over them, or 10,000 over
 256, were refused MAX_STYLE_COMPARISONS; both are now admitted, three
 styles, with each variant retained). Each variant is charged its
-2,256 bytes though its style merges, so a page of tens of thousands
+2,304 bytes though its style merges, so a page of tens of thousands
 of distinct signed-zero combinations (64,000 elements over 64 `order`
 classes and 1,024 variants, whose groups alone are charged 1,024 times
-2,256 bytes, about 2.3 MB) is refused MAX_POOL_BYTES.
+2,304 bytes, about 2.4 MB) is refused MAX_POOL_BYTES.
 The one
 pass over its marked slots also gives a second fingerprint that hashes
 signed zeros alike and passes over a slot `==` its initial value (the
@@ -1860,10 +1863,10 @@ every process and with fixed keys):
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
 A style is charged 9,904 bytes with its 53 common longhands and its
-group's handle, and each distinct rare group 2,256 bytes once and its
+group's handle, and each distinct rare group 2,304 bytes once and its
 grid, `content`, shadow, image and layer list values' storage, so MAX_POOL_BYTES
 admits some 6,800 distinct styles (6,773 of `<p style="width:Npx">`,
-each distinct), 5,516 that each bring a group of their own as well
+each distinct), about 5,495 that each bring a group of their own as well
 (`<p style="order:N">`), and some 5,400 elements each with its own
 custom map (5,417 of `<p style="--x:N">`). Each figure is a page of
 such paragraphs through td-layout's StyledDocument at default limits,

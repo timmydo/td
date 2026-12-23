@@ -85,7 +85,7 @@ HTML `button` is laid as an inline-block where its display computes to
 `inline` (`Element::inline_as_block`; HTML's rendering of a button),
 so a page's `all: unset` leaves it a box of its own.
 
-The default state provider returns false for hover, focus, focus-visible and checked.
+The default state provider returns false for hover, focus, focus-visible, target and checked.
 A caller can supply those states through `StateProvider::state(NodeId,
 State)` and must keep them stable throughout a matching/cascade operation.
 It owns hover propagation to ancestors, focus, and checked/selected
