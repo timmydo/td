@@ -2817,7 +2817,7 @@ pub fn run_capturing_interactive_units(units: &[&str]) -> (i32, String, String) 
         for unit in units {
             match crate::parser::parse_aliased_at(&sh.allowance, unit, &sh.aliases, 1) {
                 Ok(list) => {
-                    if let Some(code) = exec::run_interactive_unit(&mut sh, &list) {
+                    if let exec::Next::Exit(code) = exec::run_interactive_unit(&mut sh, &list) {
                         sh.set_status(code);
                         break;
                     }

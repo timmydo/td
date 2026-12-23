@@ -612,14 +612,22 @@ fn repl(sh: &mut Shell) -> i32 {
         match read {
             ReadResult::Interrupted => sh.set_status(130),
             ReadResult::Unit(Ok(list)) if !list.items.is_empty() => {
-                if let Some(code) = exec::run_interactive_unit(sh, &list) {
-                    return code;
+                match exec::run_interactive_unit(sh, &list) {
+                    exec::Next::Exit(code) => return code,
+                    exec::Next::PromptAfresh => editor.discard_paste(),
+                    exec::Next::Prompt => {}
                 }
             }
-            ReadResult::Unit(Err(error)) if error.is_out_of_memory() => sh.set_status(1),
             ReadResult::Unit(Err(error)) => {
-                let _ = exec::diag(sh, error.text());
-                sh.set_status(2);
+                // The lines after a broken `if` or function are its body, and
+                // not commands to run by themselves.
+                editor.discard_paste();
+                if error.is_out_of_memory() {
+                    sh.set_status(1);
+                } else {
+                    let _ = exec::diag(sh, error.text());
+                    sh.set_status(2);
+                }
             }
             ReadResult::Unit(Ok(_)) => {}
         }

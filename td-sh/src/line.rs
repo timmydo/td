@@ -26,6 +26,11 @@
 //! in it. Keeping whole units instead needs the parser's idea of where one ends,
 //! which the editor deliberately does not have.
 //!
+//! A paste is taken WHOLE, on a terminal that marks one ("bracketed paste"), and
+//! its lines are then run one after another from here. Left in the terminal, the
+//! lines after `ssh host` would be read by ssh as its own input. Text that comes
+//! without the marks is still typed input, and still the next reader's.
+//!
 //! Widths are counted in COLUMNS, with the East Asian Wide and Fullwidth ranges
 //! worth two (`line_edit` computes the widths). Getting that wrong is not cosmetic: a row measured at
 //! half its true width wraps, and everything here rests on the row never
@@ -38,7 +43,7 @@
 use crate::line_edit::display_cols;
 use crate::line_edit::{
     character, effective_uid_in, escape, next_boundary, prev_boundary, render_prompt, visible,
-    word_back, word_forward, word_start, Escape, Key, PromptFacts,
+    word_back, word_forward, word_start, Escape, Key, PromptFacts, PASTE_END,
 };
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
@@ -82,6 +87,62 @@ pub struct Editor {
     /// killing on one line and yanking on the next is what makes it a way to
     /// move text between commands rather than only within one.
     kill: String,
+    /// The part of a paste that has not been read as a line yet.
+    paste: Paste,
+}
+
+/// Pasted text waiting to be read, its line ends all `\n`.
+#[derive(Default)]
+struct Paste {
+    text: String,
+    /// Where the next line starts.
+    at: usize,
+    /// How many bytes at the end of `text` were already on the line, after the
+    /// cursor, when the paste came.
+    after: usize,
+}
+
+impl Paste {
+    /// The next whole line, or `None` when no more end in a newline. What cannot
+    /// be stored is dropped with everything after it: running on past a missing
+    /// line would run something nobody pasted.
+    fn line(
+        &mut self,
+        admission: &dyn crate::allocation::Reservations,
+    ) -> Result<Option<String>, &'static str> {
+        let rest = self.text.get(self.at..).unwrap_or_default();
+        let Some((line, _)) = rest.split_once('\n') else {
+            return Ok(None);
+        };
+        let copy = crate::allocation::string_in(admission, line).map_err(|_| PASTE_DROPPED);
+        self.at = self.at.saturating_add(line.len()).saturating_add(1);
+        // Not held for as long as the last command runs.
+        if copy.is_err() || self.at >= self.text.len() {
+            *self = Self::default();
+        }
+        copy.map(Some)
+    }
+
+    /// The text after the last newline, left for the operator to finish, and
+    /// where the cursor goes in it.
+    fn rest(
+        &mut self,
+        admission: &dyn crate::allocation::Reservations,
+    ) -> Result<Option<(String, usize)>, &'static str> {
+        let paste = std::mem::take(self);
+        if paste.at == 0 && !paste.text.is_empty() {
+            let cursor = paste.text.len().saturating_sub(paste.after);
+            return Ok(Some((paste.text, cursor)));
+        }
+        let rest = paste.text.get(paste.at..).unwrap_or_default();
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let cursor = rest.len().saturating_sub(paste.after);
+        crate::allocation::string_in(admission, rest)
+            .map(|rest| Some((rest, cursor)))
+            .map_err(|_| PASTE_DROPPED)
+    }
 }
 
 struct HistoryFile {
@@ -99,6 +160,14 @@ struct HistoryFile {
 /// terminal emulator still defaults to, and being wrong only scrolls the line at
 /// the wrong column.
 const DEFAULT_WIDTH: u16 = 80;
+
+/// Ask the terminal to mark pasted text, and to stop.
+const PASTE_MARKS_ON: &[u8] = b"\x1b[?2004h";
+const PASTE_MARKS_OFF: &[u8] = b"\x1b[?2004l";
+
+/// The longest paste taken. A longer one is refused whole, since running the
+/// first part of a script is worse than running none of it.
+const PASTE_MAX: usize = 1 << 20;
 
 /// How many lines of history to keep. dash keeps none, bash defaults to 500;
 /// this is a bounded middle that cannot grow a long-lived shell without limit.
@@ -131,7 +200,13 @@ impl Editor {
             max: DEFAULT_MAX,
             hist: None,
             kill: String::new(),
+            paste: Paste::default(),
         }
+    }
+
+    /// Forget the lines of a paste that have not run yet.
+    pub fn discard_paste(&mut self) {
+        self.paste = Paste::default();
     }
 
     /// Take the session's history file: load what is in it, and append every
@@ -178,7 +253,10 @@ impl Editor {
         interruptible: bool,
         comp: &complete::Source<'_>,
     ) -> Input {
-        let outcome = self.read_line(prompt, interruptible, comp);
+        let outcome = match self.read_pasted(prompt, comp) {
+            Some(line) => Input::Line(line),
+            None => self.read_line(prompt, interruptible, comp),
+        };
         // ONE place a line is remembered, so the cooked fallback keeps history
         // too. It used to be inside the raw path, past three early returns, and
         // a terminal that would not take `TCSETS` therefore had an operator
@@ -187,6 +265,36 @@ impl Editor {
             self.remember(text);
         }
         outcome
+    }
+
+    /// A whole line a paste still holds, shown as if it had been typed. Before
+    /// raw mode and the paste marks, neither of which it needs: another paste
+    /// arriving meanwhile must not be marked for the command this line starts.
+    fn read_pasted(&mut self, prompt: &str, comp: &complete::Source<'_>) -> Option<String> {
+        let taken = self.paste.line(comp.admission).transpose()?;
+        let mut out = sink();
+        match taken {
+            Ok(line) => {
+                if let Some(out) = &mut out {
+                    let width = term::width(out.as_fd()).unwrap_or(DEFAULT_WIDTH);
+                    draw(out, prompt, &line, line.len(), width);
+                    let _ = writeln!(out);
+                }
+                Some(line)
+            }
+            Err(why) => {
+                if let Some(out) = &mut out {
+                    let _ = writeln!(out, "{why}");
+                }
+                None
+            }
+        }
+    }
+
+    /// Without the editor there is no line for the end of a paste to wait on.
+    fn read_cooked(&mut self, prompt: &str) -> Input {
+        self.discard_paste();
+        read_cooked(prompt)
     }
 
     fn read_line(
@@ -199,20 +307,20 @@ impl Editor {
         // An UNBUFFERED handle on the same file description, taken before raw
         // mode so a failure here needs no unwind. `std::io::Stdin` is a
         // `BufReader`, and in raw mode one read returns everything available --
-        // so a pasted `head -1\ndata\n` would land ENTIRELY in the shell's own
+        // so an unmarked `head -1\ndata\n` would land ENTIRELY in the shell's own
         // buffer and the child would never see `data`, which canonical mode
         // could not do because it returns at most one line per read. One syscall
         // per keystroke is the right trade for a key at a time, and it leaves
-        // the rest of a paste in the KERNEL where the next reader finds it.
+        // the rest of the input in the KERNEL where the next reader finds it.
         let Ok(dup) = stdin.as_fd().try_clone_to_owned() else {
-            return read_cooked(prompt);
+            return self.read_cooked(prompt);
         };
         let mut src = std::fs::File::from(dup);
         let Some(mut out) = sink() else {
-            return read_cooked(prompt);
+            return self.read_cooked(prompt);
         };
         let Ok(raw) = term::raw(stdin.as_fd()) else {
-            return read_cooked(prompt);
+            return self.read_cooked(prompt);
         };
         let tty = stdin.as_fd();
         // A second dup of the SINK for the size probe: `edit` holds the sink
@@ -233,7 +341,10 @@ impl Editor {
             intr: raw.intr(),
             eof: raw.eof(),
         };
+        // Only while a line is edited, so a command never meets the marks.
+        let _ = out.write_all(PASTE_MARKS_ON);
         let outcome = self.edit(prompt, &mut keys, &mut out, interruptible, comp);
+        let _ = out.write_all(PASTE_MARKS_OFF);
         // Put the terminal back BEFORE the newline that ends the line, so what
         // follows — a command's output, or the next prompt — starts on a
         // terminal in its own mode rather than in the editor's.
@@ -369,6 +480,16 @@ impl Editor {
         let mut width = (keys.width)().unwrap_or(DEFAULT_WIDTH);
         draw(out, prompt, &buf, pos, width);
         loop {
+            match self.paste.rest(src.admission) {
+                Ok(Some((rest, cursor))) => {
+                    buf = rest;
+                    pos = cursor;
+                    width = (keys.width)().unwrap_or(width);
+                    draw(out, prompt, &buf, pos, width);
+                }
+                Ok(None) => {}
+                Err(why) => refuse_paste(out, why, prompt, &buf, pos, width),
+            }
             let Some(b) = pending.take().or_else(&mut *keys.next) else {
                 // A closed stdin mid-line is end of input, not an empty line.
                 return Input::Eof;
@@ -519,6 +640,34 @@ impl Editor {
                     // Not a binding: the byte comes back as an ordinary key,
                     // which is what makes ESC then Enter submit the line.
                     Escape::Literal(b) => pending = Some(b),
+                    Escape::Paste => {
+                        let Some(bytes) = pasted_bytes(&mut *keys.next, src.admission) else {
+                            return Input::Eof;
+                        };
+                        let (before, after) = buf.split_at_checked(pos).unwrap_or((&buf, ""));
+                        let taken = bytes.and_then(|bytes| {
+                            Ok(Paste {
+                                text: pasted_text(before, &bytes, after, src.admission)?,
+                                at: 0,
+                                after: after.len(),
+                            })
+                        });
+                        match taken.and_then(|mut paste| {
+                            let line = paste.line(src.admission)?;
+                            self.paste = paste;
+                            Ok(line)
+                        }) {
+                            Ok(Some(line)) => {
+                                width = (keys.width)().unwrap_or(width);
+                                draw(out, prompt, &line, line.len(), width);
+                                return Input::Line(line);
+                            }
+                            // One line, which the next turn puts in place.
+                            Ok(None) => {}
+                            Err(why) => refuse_paste(out, why, prompt, &buf, pos, width),
+                        }
+                        continue;
+                    }
                     Escape::Unknown => {}
                 },
                 // Tab completes the word under the cursor, and a SECOND Tab
@@ -947,6 +1096,81 @@ fn next_byte(src: &mut std::fs::File) -> Option<u8> {
     }
 }
 
+/// The bytes of a paste, up to its end mark, or why it is not taken. `None` is
+/// end of input. A refused paste is still read to its end, or the rest of it
+/// would be typed into the line and run.
+fn pasted_bytes(
+    next: &mut dyn FnMut() -> Option<u8>,
+    admission: &dyn crate::allocation::Reservations,
+) -> Option<Result<Vec<u8>, &'static str>> {
+    let mut taken = Ok(Vec::new());
+    let mut matched = 0usize;
+    while matched < PASTE_END.len() {
+        let b = next()?;
+        // ESC appears only at the start of the mark, so a mismatch can restart
+        // it nowhere else.
+        matched = match PASTE_END.get(matched) == Some(&b) {
+            true => matched.saturating_add(1),
+            false => usize::from(PASTE_END.first() == Some(&b)),
+        };
+        if let Ok(bytes) = &mut taken {
+            if bytes.len() >= PASTE_MAX.saturating_add(PASTE_END.len()) {
+                taken = Err("td-sh: paste too long, none of it was taken");
+            } else if crate::allocation::push_in(admission, bytes, b).is_err() {
+                taken = Err(PASTE_REFUSED);
+            }
+        }
+    }
+    if let Ok(bytes) = &mut taken {
+        bytes.truncate(bytes.len().saturating_sub(PASTE_END.len()));
+    }
+    Some(taken)
+}
+
+const PASTE_REFUSED: &str = "td-sh: no memory for the paste, none of it was taken";
+const PASTE_DROPPED: &str = "td-sh: no memory for the rest of the paste, it was dropped";
+
+/// Say why a paste was not taken, and show the line it leaves unchanged.
+fn refuse_paste<W: Write>(out: &mut W, why: &str, prompt: &str, buf: &str, pos: usize, width: u16) {
+    let _ = writeln!(out, "\n{why}");
+    draw(out, prompt, buf, pos, width);
+}
+
+/// The line around the cursor with `bytes` pasted into it. Every spelling of a
+/// line end becomes `\n`. Tab is text here rather than a request to complete, and
+/// the other control characters are dropped, as they are when typed.
+fn pasted_text(
+    before: &str,
+    bytes: &[u8],
+    after: &str,
+    admission: &dyn crate::allocation::Reservations,
+) -> Result<String, &'static str> {
+    let size = before
+        .len()
+        .saturating_add(bytes.len())
+        .saturating_add(after.len());
+    let mut text = String::new();
+    crate::allocation::reserve_string_in(admission, &mut text, size).map_err(|_| PASTE_REFUSED)?;
+    let mut add = |piece: &str| {
+        crate::allocation::push_str_in(admission, &mut text, piece).map_err(|_| PASTE_REFUSED)
+    };
+    add(before)?;
+    let mut returned = false;
+    for c in bytes.utf8_chunks().flat_map(|chunk| chunk.valid().chars()) {
+        let was_return = std::mem::replace(&mut returned, c == '\r');
+        let c = match c {
+            '\n' if was_return => continue,
+            '\r' => '\n',
+            '\n' | '\t' => c,
+            c if c.is_control() => continue,
+            c => c,
+        };
+        add(c.encode_utf8(&mut [0; 4]))?;
+    }
+    add(after)?;
+    Ok(text)
+}
+
 fn delete_forward(buf: &mut String, pos: usize) {
     if pos < buf.len() {
         buf.remove(pos);
@@ -1342,6 +1566,7 @@ mod tests {
             max: DEFAULT_MAX,
             hist: None,
             kill: String::new(),
+            paste: Paste::default(),
         }
     }
 
@@ -2046,6 +2271,123 @@ mod tests {
         );
         // Backspacing over it removes one character, not a column of them.
         assert_eq!(submitted(&mut ed, b"a\tb\x7f\x7f\r"), "a");
+    }
+
+    /// The whole lines a paste still holds.
+    fn waiting(ed: &mut Editor) -> Vec<String> {
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        std::iter::from_fn(|| ed.paste.line(&admission).unwrap()).collect()
+    }
+
+    /// Every line of a marked paste is read here, one per read, and nothing is
+    /// left in the terminal for the command the first one starts.
+    #[test]
+    fn a_marked_paste_is_read_a_line_at_a_time() {
+        let mut ed = Editor::new();
+        let keys = b"\x1b[200~ssh box\ncd src\r\nmake\r\r\n\tls\x1b[201~";
+        let mut lines = vec![submitted(&mut ed, keys)];
+        // No key is needed, or read, while a whole line is waiting.
+        lines.extend(waiting(&mut ed));
+        assert_eq!(lines, ["ssh box", "cd src", "make", ""]);
+        // The last line had no newline, so it waits to be finished.
+        assert_eq!(submitted(&mut ed, b" -l\r"), "\tls -l");
+        assert_eq!(submitted(&mut ed, b"next\r"), "next");
+    }
+
+    #[test]
+    fn a_paste_goes_in_at_the_cursor() {
+        let mut ed = Editor::new();
+        // One line: the cursor ends after what was pasted.
+        let keys = b"echo d\x1b[D\x1b[200~a b\x1b[201~c\r";
+        assert_eq!(submitted(&mut ed, keys), "echo a bcd");
+        // Several: what was after the cursor follows the last of them.
+        let keys = b"echo d\x1b[D\x1b[200~a\necho b\x1b[201~";
+        assert_eq!(submitted(&mut ed, keys), "echo a");
+        assert_eq!(submitted(&mut ed, b"c\r"), "echo bcd");
+        // An empty paste changes nothing.
+        let keys = b"ab\x1b[D\x1b[200~\x1b[201~x\r";
+        assert_eq!(submitted(&mut ed, keys), "axb");
+    }
+
+    /// Pasted control characters are not keys: no interrupt, no end of input, no
+    /// history, and nothing that looks like the start of the end mark ends it.
+    #[test]
+    fn a_paste_holds_text_and_not_keys() {
+        let mut ed = Editor::new();
+        let keys = b"\x1b[200~a\x03\x04\x10\x7f\x1b[201\x1b\x1b[20\xc3\xa9\xff\xc2\x9bz\x1b[201~\r";
+        assert_eq!(submitted(&mut ed, keys), "a[201[20\u{e9}z");
+        // Input that ends inside a paste is end of input.
+        assert_eq!(submitted(&mut ed, b"\x1b[200~rm x\n"), "<eof>");
+        assert_eq!(submitted(&mut ed, b"ok\r"), "ok");
+    }
+
+    #[test]
+    fn a_discarded_paste_does_not_run() {
+        let mut ed = Editor::new();
+        let keys = b"\x1b[200~one\ntwo\nthree\x1b[201~";
+        assert_eq!(submitted(&mut ed, keys), "one");
+        ed.discard_paste();
+        assert_eq!(submitted(&mut ed, b"typed\r"), "typed");
+    }
+
+    /// A paste that cannot be held is refused whole, read to its end, and leaves
+    /// the line as it was.
+    #[test]
+    fn a_refused_paste_runs_none_of_its_lines() {
+        for (size, taken) in [(PASTE_MAX, true), (PASTE_MAX + 1, false)] {
+            let mut keys = b"ab\x1b[200~".to_vec();
+            keys.extend(b"rm x\n".iter().cycle().take(size));
+            keys.extend(b"\x1b[201~c\r");
+            let mut ed = Editor::new();
+            let (got, drawn) = typed(&mut ed, &keys, 80, true);
+            let want = if taken { "abrm x" } else { "abc" };
+            assert!(matches!(got, Input::Line(line) if line == want));
+            assert_eq!(drawn.contains("paste too long"), !taken);
+            assert_eq!(waiting(&mut ed).is_empty(), !taken);
+        }
+    }
+
+    /// Whichever reservation is refused, the operator is told and no line of the
+    /// paste is left to run.
+    #[test]
+    fn a_paste_there_is_no_memory_for_runs_none_of_its_lines() {
+        let c = |_: &str| Vec::new();
+        let e = |_: &str, _: &str| Vec::new();
+        for (keys, taken, reservations) in [
+            (&b"ab\x1b[200~rm x\nrm y\n\x1b[201~c\r"[..], "abrm x", 3),
+            (b"ab\x1b[200~rm x\x1b[201~c\r", "abrm xc", 2),
+        ] {
+            let mut refusals = 0;
+            loop {
+                let admission = crate::allocation::Alloc::new(refusals);
+                let comp = complete::Source {
+                    admission: &admission,
+                    commands: &c,
+                    entries: &e,
+                };
+                let mut ed = Editor::new();
+                let (got, drawn) = typed_in(&mut ed, keys, 80, true, &comp);
+                let Input::Line(line) = got else {
+                    panic!("{got:?}");
+                };
+                if line == taken {
+                    break;
+                }
+                assert!(drawn.contains("no memory for the"), "{refusals}: {drawn}");
+                assert!(ed.paste.text.is_empty(), "{refusals}");
+                refusals += 1;
+            }
+            // Its bytes, its text and a line taken from that.
+            assert!(refusals >= reservations, "{refusals}");
+        }
+
+        // Refused between two lines, the rest does not run without the first.
+        let mut paste = Paste {
+            text: "one\ntwo\n".to_string(),
+            ..Paste::default()
+        };
+        assert!(paste.line(&crate::allocation::Alloc::new(0)).is_err());
+        assert_eq!(paste.line(&crate::allocation::Alloc::UNLIMITED), Ok(None));
     }
 
     #[test]

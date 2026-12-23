@@ -13,12 +13,17 @@ use td_std::prelude::*;
 /// rather than something a real reply can cross.
 const MAX_ESCAPE_BYTES: usize = 256;
 
+/// What the terminal sends after pasted text it announced with `ESC [ 200 ~`.
+pub const PASTE_END: &[u8] = b"\x1b[201~";
+
 /// What the bytes after an ESC turned out to be.
 #[derive(PartialEq, Eq, Debug)]
 pub enum Escape {
     Key(Key),
     /// Not a sequence: this byte is the operator's next keystroke.
     Literal(u8),
+    /// The terminal is about to send pasted text, up to `PASTE_END`.
+    Paste,
     /// A sequence with no meaning here, consumed to its terminator.
     Unknown,
 }
@@ -71,7 +76,7 @@ pub fn escape<F: FnMut() -> Option<u8>>(mut next: F) -> Escape {
             // read and dropped.
             0x30..=0x3f => first_done = true,
             // Intermediates.
-            0x20..=0x2f => {}
+            0x20..=0x2f => first_done = true,
             0x40..=0x7e => {
                 return match (b, param) {
                     (b'A', _) => Escape::Key(Key::Up),
@@ -81,6 +86,9 @@ pub fn escape<F: FnMut() -> Option<u8>>(mut next: F) -> Escape {
                     (b'H', _) | (b'~', 1) | (b'~', 7) => Escape::Key(Key::Home),
                     (b'F', _) | (b'~', 4) | (b'~', 8) => Escape::Key(Key::End),
                     (b'~', 3) => Escape::Key(Key::Delete),
+                    // Exactly the announcement: taking anything else for it
+                    // would hold the prompt until an end mark that never comes.
+                    (b'~', 200) if intro == b'[' && !first_done => Escape::Paste,
                     _ => Escape::Unknown,
                 };
             }
@@ -969,6 +977,12 @@ mod tests {
             ("[1~", Escape::Key(Key::Home)),
             ("[4~", Escape::Key(Key::End)),
             ("[3~", Escape::Key(Key::Delete)),
+            ("[200~", Escape::Paste),
+            // A paste's end with no paste open means nothing.
+            ("[201~", Escape::Unknown),
+            ("O200~", Escape::Unknown),
+            ("[200;1~", Escape::Unknown),
+            ("[200 ~", Escape::Unknown),
             // Unknown, and each is consumed to its terminator.
             ("[15~", Escape::Unknown),
             ("[Z", Escape::Unknown),

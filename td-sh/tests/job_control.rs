@@ -29,6 +29,11 @@ struct Transcript {
 
 impl Transcript {
     fn until(&mut self, marker: &[u8]) {
+        self.through(marker);
+    }
+
+    /// The output up to and including `marker`.
+    fn through(&mut self, marker: &[u8]) -> Vec<u8> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(at) = self
@@ -36,8 +41,7 @@ impl Transcript {
                 .windows(marker.len())
                 .position(|bytes| bytes == marker)
             {
-                self.pending.drain(..at + marker.len());
-                return;
+                return self.pending.drain(..at + marker.len()).collect();
             }
             match self
                 .output
@@ -163,6 +167,76 @@ fn an_interrupt_reaches_a_command_that_just_started() -> Result<(), Box<dyn std:
         input.write_all(b"echo status=$?\n")?;
         shell.transcript.until(b"status=130\r\n");
     }
+    Ok(())
+}
+
+const PASTE_MARKS_ON: &[u8] = b"\x1b[?2004h";
+const PASTE_MARKS_OFF: &[u8] = b"\x1b[?2004l";
+
+fn position(bytes: &[u8], wanted: &[u8]) -> Option<usize> {
+    bytes.windows(wanted.len()).position(|at| at == wanted)
+}
+
+/// A command that reads the terminal gets what is typed at it and not the lines
+/// pasted after it. The keys that end or stop one drop the lines that have not
+/// run. The terminal marks pastes at the prompt and not while a command runs.
+#[test]
+fn a_pasted_command_does_not_read_the_next_line() -> Result<(), Box<dyn std::error::Error>> {
+    for (key, status) in [(INTERRUPT, 130), (SUSPEND, 148)] {
+        let mut shell = interactive(":")?;
+        let mut input = shell.terminal.master();
+        input.write_all(b"echo wa''rm\n")?;
+        shell.transcript.until(b"warm\r\n");
+        let prompt = shell.transcript.through(b"PROMPT ");
+        assert!(position(&prompt, PASTE_MARKS_ON).is_some());
+        let ask = "./child -c 'echo REA''DY; read line; echo got=$line'";
+        write!(
+            input,
+            "\x1b[200~{ask}\necho sec''ond\n{ask}\necho dro''pped\n\x1b[201~"
+        )?;
+        let first = shell.transcript.through(b"READY\r\n");
+        assert!(position(&first, PASTE_MARKS_OFF).is_some());
+        input.write_all(b"typed\n")?;
+        let mut rest = shell.transcript.through(b"got=typed\r\n");
+        rest.extend(shell.transcript.through(b"second\r\n"));
+        rest.extend(shell.transcript.through(b"READY\r\n"));
+        // A line that was waiting needs no key, so nothing asks for the marks.
+        for output in [&first, &rest] {
+            assert_eq!(position(output, PASTE_MARKS_ON), None);
+        }
+        input.write_all(key)?;
+        let after = shell.transcript.through(PASTE_MARKS_ON);
+        assert_eq!(position(&after, b"dropped"), None);
+        input.write_all(b"echo status=$?\n")?;
+        shell
+            .transcript
+            .until(format!("status={status}\r\n").as_bytes());
+    }
+    Ok(())
+}
+
+/// What would end a script ends a paste: the lines after it were written to
+/// follow it. A command that merely fails does not, whatever its status.
+#[test]
+fn a_paste_ends_where_a_script_would() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let mut input = shell.terminal.master();
+    for (line, status) in [
+        ("if true; the''n; then ) fi", 2),
+        ("echo ${unset_name:?gone}", 2),
+    ] {
+        write!(input, "\x1b[200~{line}\necho dro''pped\n\x1b[201~")?;
+        // The marks went on for the paste's own prompt, so past those.
+        let after = shell.transcript.through(PASTE_MARKS_ON);
+        assert_eq!(position(&after, b"dropped"), None);
+        input.write_all(b"echo status=$?\n")?;
+        shell
+            .transcript
+            .until(format!("status={status}\r\n").as_bytes());
+        shell.transcript.until(b"PROMPT ");
+    }
+    input.write_all(b"\x1b[200~(exit 130)\necho sta''tus=$?\n\x1b[201~")?;
+    shell.transcript.until(b"status=130\r\n");
     Ok(())
 }
 

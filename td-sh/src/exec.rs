@@ -1294,17 +1294,25 @@ pub fn run_program(sh: &mut Shell, src: &str) -> i32 {
     finish_environment(sh, status) & 0xff
 }
 
-/// Run one unit read at an interactive prompt. `Some(code)` means the shell is
-/// over; `None` means prompt again -- which is the whole point of `Sig::Abort`,
-/// and the one place it differs from `Sig::Exit`.
-pub fn run_interactive_unit(sh: &mut Shell, list: &List) -> Option<i32> {
+/// What an interactive shell does after a unit.
+pub enum Next {
+    Prompt,
+    /// Prompt, but run nothing that was already waiting to follow the unit: it
+    /// was interrupted or stopped, or failed in a way that would end a script.
+    PromptAfresh,
+    Exit(i32),
+}
+
+/// Run one unit read at an interactive prompt. `Sig::Abort` prompts again, which
+/// is its whole point and the one place it differs from `Sig::Exit`.
+pub fn run_interactive_unit(sh: &mut Shell, list: &List) -> Next {
     match run_list(sh, list) {
-        Ok(()) => None,
-        Err(Sig::Exit(code)) => Some(code),
+        Ok(()) => Next::Prompt,
+        Err(Sig::Exit(code)) => Next::Exit(code),
         Err(Sig::Allocation) => {
             unwind_pending_to(sh, 0);
             sh.set_status(1);
-            None
+            Next::PromptAfresh
         }
         Err(Sig::Abort(code) | Sig::Interrupt(code)) => {
             // The shell is recovering, not exiting, so whatever the unwind left
@@ -1313,10 +1321,10 @@ pub fn run_interactive_unit(sh: &mut Shell, list: &List) -> Option<i32> {
             // here too: Ctrl-C returns an interactive shell to its prompt.
             unwind_pending_to(sh, 0);
             sh.set_status(code);
-            None
+            Next::PromptAfresh
         }
         // A stray break/continue/return typed at a prompt is not an error.
-        Err(_) => None,
+        Err(_) => Next::Prompt,
     }
 }
 
