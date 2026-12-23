@@ -3,8 +3,8 @@
 //! PRE-PIVOT userland: the applets that must run where uutils' coreutils cannot,
 //! and that need no syscall surface beyond what safe `std` already exposes.
 //!
-//! Two kinds of caller, one reason. `clear`/`which`/`free`/`ps`/`dmesg`/`hwcheck`/`less` are
-//! names uutils does not provide at all — `less` not quite: uutils has a pager
+//! Two kinds of caller, one reason. `clear`/`which`/`free`/`ps`/`dmesg`/`hwcheck`/`less`/`reset`
+//! are names uutils does not provide at all — `less` not quite: uutils has a pager
 //! behind a feature flag that compiles a crossterm stack in, which is a dependency
 //! this image does not take, so busybox was being carried for `more` alone.
 //! `sha256sum` and `sha512sum` use td-primitives for their digests.
@@ -32,7 +32,7 @@
 //! parser and creates them with its ustar writer; its `--help` states the
 //! supported flags and resource limits.
 //!
-//! Terminal ioctls for the pager and descriptor operations for flock live in
+//! Terminal ioctls for the pager and reset, and descriptor operations for flock, live in
 //! sys.rs. The confinement tests pin the instructions, operations and callers
 //! recorded in UNSAFE.md, td-util.
 
@@ -110,6 +110,7 @@ mod od;
 mod printf;
 mod procfs;
 mod ps;
+mod reset;
 mod shasum;
 mod sleep;
 mod sys;
@@ -162,6 +163,7 @@ const APPLETS: &[(&str, Applet)] = &[
     ("printf", Applet::Text(printf::run)),
     ("ps", Applet::Text(ps::run)),
     ("readlink", Applet::Text(fileops::readlink)),
+    ("reset", Applet::Native(reset::run)),
     ("rm", Applet::Text(fileops::rm)),
     (
         "sha256sum",
@@ -553,8 +555,8 @@ mod confinement {
         }
         assert_eq!(
             declared.len(),
-            27,
-            "expected twenty-seven modules in src/ beside the crate root"
+            28,
+            "expected twenty-eight modules in src/ beside the crate root"
         );
         // ...and nothing scanned is orphaned: a file present but declared by no
         // `mod` line is either dead or reached a way this scan does not model.
@@ -602,6 +604,7 @@ mod confinement {
                 "printf.rs",
                 "procfs.rs",
                 "ps.rs",
+                "reset.rs",
                 "shasum.rs",
                 "sleep.rs",
                 "sys.rs",
@@ -1289,5 +1292,19 @@ mod confinement {
             )),
             "Drop must write back the bytes the kernel gave us, not a reconstructed termios"
         );
+    }
+
+    /// `reset`'s repair is read back whole too, and patches the kernel's bytes.
+    /// A source pin because no PTY refuses a setting, so no test can see it.
+    #[test]
+    fn the_reset_repair_is_read_back_whole() {
+        let term = squeeze(&source("term.rs"));
+        for pin in [
+            concat!("letwant=sane_from(&found);sys", "::termios_set(fd,&want)?;"),
+            concat!("sys", "::termios_get(fd,&mutgot)?;ifgot!=want{returnErr("),
+            "letmutwant=*found;",
+        ] {
+            assert_eq!(term.matches(pin).count(), 1, "{pin}");
+        }
     }
 }

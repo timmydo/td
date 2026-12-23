@@ -60,6 +60,17 @@ own bytes is pinned because the runtime check that would catch a
 constructed termios can only fire against a real terminal, which the
 gate has none of.
 
+`term.rs` also serves the `reset` applet, which issues the same
+`TCGETS`/`TCSETS` pair and no request of its own. `sane` patches the
+kernel's own bytes: `c_iflag`, `c_oflag`, `c_lflag` and every `c_cc` slot
+take the values the kernel gives a new terminal, while `c_cflag` (a serial
+line's speed and framing), `c_line`, `BRKINT`, `IMAXBEL` and `IUTF8` stay
+as found. It refuses unless the whole struct reads back as written, and
+puts nothing back on failure, since what it found is what it was asked to
+repair. Its tests compare the result with an untouched PTY, opened through
+td-pty (`unsafe/td-pty.md`) as a test-only dependency because this roster
+has no PTY request.
+
 The tar publisher reaches two td-fs wrappers from td-editor's surface
 (`unsafe/td-editor.md`). It checks
 the previous and staged regular file with the size-only attribute query,

@@ -9529,7 +9529,8 @@ mod tests {
                 "td-update"
             ]
         );
-        // The interactive terminals and the viewer use the PTY crate.
+        // The interactive terminals and the viewer use the PTY crate, as do
+        // the terminal tests of td-init, td-sh and td-util.
         assert_eq!(
             readers_of("td-pty"),
             [
@@ -9538,6 +9539,7 @@ mod tests {
                 "td-sandbox",
                 "td-sh",
                 "td-term",
+                "td-util",
                 "td-vmm-viewer"
             ]
         );

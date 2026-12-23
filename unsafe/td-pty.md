@@ -20,7 +20,8 @@ The PTY is a crate of its own, apart from the toolkit
 (`unsafe/td-ui.md`), so that a program running a child on a terminal or
 a test needing a real one does not stage the UI toolkit for it. td-term,
 td-sandbox and td-vmm-viewer depend on td-pty, and so do the PTY tests of td-init
-(`unsafe/td-init.md`) and td-sh (`unsafe/td-sh.md`) as a dev-dependency.
+(`unsafe/td-init.md`), td-sh (`unsafe/td-sh.md`) and td-util
+(`unsafe/td-util.md`) as a dev-dependency.
 A consumer inherits the device through `Pty` and `window_size`, its
 child's session through `spawn` with `ChildCommand::leads_session`, and
 the relay through `RelayTerminal`, and nothing else; one that needs a

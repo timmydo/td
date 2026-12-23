@@ -1,4 +1,4 @@
-//! x86-64 Linux descriptor operations used by the pager and flock.
+//! x86-64 Linux descriptor operations used by the pager, reset and flock.
 //! UNSAFE.md, td-util and the confinement tests own the syscall contract.
 //!
 //! The termios and winsize buffers are OPAQUE BYTES here. This module never

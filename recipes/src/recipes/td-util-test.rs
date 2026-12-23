@@ -96,11 +96,11 @@ pub fn recipe() -> Recipe {
                 "-c",
                 &format!(
                     "l=$('{bin}' --list) || {{ echo 'td-util --list failed' >&2; exit 1; }}; \
-                     for a in cat chmod chown clear cmp cpio diff dmesg flock free gen_init_cpio gunzip gzip hwcheck less ln mkdir mv od printf ps readlink rm sha256sum sha512sum sleep tar test uname which zcat; do \
+                     for a in cat chmod chown clear cmp cpio diff dmesg flock free gen_init_cpio gunzip gzip hwcheck less ln mkdir mv od printf ps readlink reset rm sha256sum sha512sum sleep tar test uname which zcat; do \
                          printf '%s\\n' \"$l\" | grep -q -x -F \"$a\" || {{ echo \"td-util does not serve applet '$a'\" >&2; exit 1; }}; \
                      done; \
                      n=$(printf '%s\\n' \"$l\" | wc -l); \
-                     [ \"$n\" -eq 33 ] || {{ echo \"td-util serves $n applets, expected exactly 33 — update this check deliberately when adding one\" >&2; exit 1; }}; \
+                     [ \"$n\" -eq 34 ] || {{ echo \"td-util serves $n applets, expected exactly 34 — update this check deliberately when adding one\" >&2; exit 1; }}; \
                      exec 9>lock || exit 1; '{bin}' flock -n 9 || exit 1; \
                      rc=0; '{bin}' flock -n lock /usr/bin/true || rc=$?; [ \"$rc\" -eq 1 ] || exit 1; \
                      exec 9>&- || exit 1; '{bin}' flock -n lock /usr/bin/true || exit 1; \
@@ -159,6 +159,9 @@ pub fn recipe() -> Recipe {
                      '{bin}' no-such-applet >/dev/null 2>&1; \
                      [ $? -eq 2 ] || {{ echo 'td-util must exit 2 on an unknown applet (usage error)' >&2; exit 1; }}; \
                      '{bin}' clear >/dev/null || {{ echo 'td-util clear failed' >&2; exit 1; }}; \
+                     '{bin}' reset --help >/dev/null || {{ echo 'td-util reset --help failed' >&2; exit 1; }}; \
+                     '{bin}' reset xterm >/dev/null 2>&1; \
+                     [ $? -eq 2 ] || {{ echo 'reset must refuse an operand as a usage error' >&2; exit 1; }}; \
                      d='{{root}}/argv0'; mkdir -p \"$d\"; \
                      ln -sf '{bin}' \"$d/which\" || {{ echo 'could not build the argv[0] symlink' >&2; exit 1; }}; \
                      ln -sf '{bin}' \"$d/clear\" || {{ echo 'could not build the argv[0] symlink' >&2; exit 1; }}; \
@@ -427,7 +430,7 @@ pub fn recipe() -> Recipe {
     });
     steps.push(Step::WriteFile {
         path: "{out}/result".into(),
-        content: "PASS: td-util is a statically-linked ELF64 x86-64 executable (ET_EXEC) with no PT_INTERP and no dynamic NEEDED entry; it serves exactly thirty-three applets, among them cat/chmod/chown/clear/cmp/cpio/diff/dmesg/flock/free/gen_init_cpio/gunzip/gzip/hwcheck/less/ln/mkdir/mv/od/printf/ps/readlink/rm/sha256sum/sha512sum/sleep/tar/test/uname/which/zcat, dispatches through both the argv[0] and `td-util <applet>` forms, renames with mv and refuses its unimplemented forms, honours its exit codes (`which` 1 = not resolved, 2 = usage; `test` 0 = true, 1 = false, 2 = bad expression), digests with SHA-256 in a line coreutils sha256sum -c accepts, interoperates with zlib's minigzip, GNU gzip and a GNU cpio newc archive, and parses /proc for free/ps/uname where /proc is mounted\n".into(),
+        content: "PASS: td-util is a statically-linked ELF64 x86-64 executable (ET_EXEC) with no PT_INTERP and no dynamic NEEDED entry; it serves exactly thirty-four applets, among them cat/chmod/chown/clear/cmp/cpio/diff/dmesg/flock/free/gen_init_cpio/gunzip/gzip/hwcheck/less/ln/mkdir/mv/od/printf/ps/readlink/reset/rm/sha256sum/sha512sum/sleep/tar/test/uname/which/zcat, dispatches through both the argv[0] and `td-util <applet>` forms, renames with mv and refuses its unimplemented forms, honours its exit codes (`which` 1 = not resolved, 2 = usage; `test` 0 = true, 1 = false, 2 = bad expression), digests with SHA-256 in a line coreutils sha256sum -c accepts, interoperates with zlib's minigzip, GNU gzip and a GNU cpio newc archive, and parses /proc for free/ps/uname where /proc is mounted\n".into(),
         exec: false,
     });
     steps.push(Step::Require {
@@ -442,7 +445,7 @@ pub fn recipe() -> Recipe {
         .steps(steps)
         .checks(vec![RecipeCheck::new(
             r#"
-echo ">> recipe-check td-util-test: build-plan --auto builds td-util (td's static diagnostics, pager and initramfs userland multicall plus build tools: cat/chmod/chown/clear/cmp/cpio/diff/dmesg/flock/free/gunzip/gzip/hwcheck/less/ln/mkdir/mv/od/printf/ps/readlink/rm/sha256sum/sleep/tar/test/uname/which/zcat and two more, statically linked by the pinned Rust toolchain through td-link against td glibc), asserts a self-contained static ELF64 x86-64 executable (ET_EXEC, no PT_INTERP, no dynamic NEEDED), and exercises the applet roster, both dispatch forms, the exit codes, and the /proc parsers"
+echo ">> recipe-check td-util-test: build-plan --auto builds td-util (td's static diagnostics, pager and initramfs userland multicall plus build tools: cat/chmod/chown/clear/cmp/cpio/diff/dmesg/flock/free/gunzip/gzip/hwcheck/less/ln/mkdir/mv/od/printf/ps/readlink/reset/rm/sha256sum/sleep/tar/test/uname/which/zcat and two more, statically linked by the pinned Rust toolchain through td-link against td glibc), asserts a self-contained static ELF64 x86-64 executable (ET_EXEC, no PT_INTERP, no dynamic NEEDED), and exercises the applet roster, both dispatch forms, the exit codes, and the /proc parsers"
 : "${TD_RECIPE_EVAL:=$PWD/target/release/td-recipe-eval}"
 exec "$TD_RECIPE_EVAL" check-run td-util-test 1
 "#,

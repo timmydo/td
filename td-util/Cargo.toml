@@ -25,6 +25,8 @@ td-primitives = { path = "../td-primitives" }
 td-std = { path = "../td-std" }
 
 [dev-dependencies]
+# reset's tests break and repair a real PTY.
+td-pty = { path = "../td-pty" }
 td-source-scan = { path = "../td-source-scan" }
 
 # The engine root carries no `exclude` list and never needed one: an `exclude`

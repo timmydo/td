@@ -6,9 +6,9 @@
 //! operation invisible at the call site.
 //!
 //! Two things keep that honest. First, a termios is never CONSTRUCTED here — the
-//! kernel's own bytes are read, two known offsets are patched, and the untouched
-//! original is what gets written back on restore, so a mistake cannot invent a
-//! line discipline out of nothing. Second, raw mode is read back and REFUSED
+//! kernel's own bytes are read, known offsets are patched, and the untouched
+//! original is what the pager writes back on restore, so a mistake cannot invent
+//! a line discipline out of nothing. Second, raw mode is read back and REFUSED
 //! unless the kernel agrees the local-flag word is exactly the one written,
 //! with the two bits cleared and nothing else moved; nothing else would
 //! notice, because a terminal still in canonical mode looks exactly like one that
@@ -19,7 +19,10 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 
 use crate::sys;
 
-/// `c_lflag`, the fourth of the four leading `u32` flag words.
+/// Of the four leading `u32` flag words, all but the third, `c_cflag`: the
+/// line's speed and framing, which nothing here changes.
+const IFLAG_AT: usize = 0;
+const OFLAG_AT: usize = 4;
 const LFLAG_AT: usize = 12;
 /// `c_cc` follows the flags and the one-byte `c_line`.
 const CC_AT: usize = 17;
@@ -33,6 +36,40 @@ const VMIN: usize = 6;
 /// expects to have.
 const ICANON: u32 = 0x0000_0002;
 const ECHO: u32 = 0x0000_0008;
+
+/// What `sane` sets, the kernel's own defaults for a new terminal
+/// (`tty_std_termios`). Input: ICRNL, so CR ends a line, and IXON, so ^S and
+/// ^Q hold and release output.
+const SANE_IFLAG: u32 = 0x0000_0500;
+/// Input bits that describe the terminal rather than a program's mode, left as
+/// they are: BRKINT, IMAXBEL and IUTF8, by which an erase takes a whole character.
+const KEPT_IFLAG: u32 = 0x0000_6002;
+/// Output: OPOST and ONLCR, without which every line staircases.
+const SANE_OFLAG: u32 = 0x0000_0005;
+/// ISIG, ICANON, ECHO, ECHOE, ECHOK, ECHOCTL, ECHOKE and IEXTEN.
+const SANE_LFLAG: u32 = 0x0000_8a3b;
+/// Every `c_cc` slot in order; zero disables one.
+const SANE_CC: [u8; 19] = [
+    0x03, // VINTR ^C
+    0x1c, // VQUIT ^\
+    0x7f, // VERASE DEL
+    0x15, // VKILL ^U
+    0x04, // VEOF ^D
+    0,    // VTIME
+    1,    // VMIN
+    0,    // VSWTC
+    0x11, // VSTART ^Q
+    0x13, // VSTOP ^S
+    0x1a, // VSUSP ^Z
+    0,    // VEOL
+    0x12, // VREPRINT ^R
+    0x0f, // VDISCARD ^O
+    0x17, // VWERASE ^W
+    0x16, // VLNEXT ^V
+    0,    // VEOL2
+    0,    // unnamed
+    0,    // unnamed
+];
 
 /// A terminal switched to raw mode, and the bytes to put back.
 ///
@@ -150,6 +187,37 @@ pub fn size(tty: BorrowedFd<'_>) -> Option<(u16, u16)> {
         return None;
     }
     Some((rows, cols))
+}
+
+/// Give `tty` the line settings a new terminal has, whatever a program left.
+///
+/// Nothing is put back on failure: the settings found are the broken ones.
+pub fn sane(tty: BorrowedFd<'_>) -> io::Result<()> {
+    let fd = tty.as_raw_fd();
+    let mut found = [0u8; sys::TERMIOS_LEN];
+    sys::termios_get(fd, &mut found)?;
+    let want = sane_from(&found);
+    sys::termios_set(fd, &want)?;
+    // `TCSETS` can succeed having applied only part of what was asked.
+    let mut got = [0u8; sys::TERMIOS_LEN];
+    sys::termios_get(fd, &mut got)?;
+    if got != want {
+        return Err(io::Error::other("the terminal did not take them all"));
+    }
+    Ok(())
+}
+
+/// `found` with everything but `c_cflag`, `c_line` and `KEPT_IFLAG` made sane.
+fn sane_from(found: &[u8; sys::TERMIOS_LEN]) -> [u8; sys::TERMIOS_LEN] {
+    let mut want = *found;
+    let iflag = (read_u32(found, IFLAG_AT) & KEPT_IFLAG) | SANE_IFLAG;
+    write_u32(&mut want, IFLAG_AT, iflag);
+    write_u32(&mut want, OFLAG_AT, SANE_OFLAG);
+    write_u32(&mut want, LFLAG_AT, SANE_LFLAG);
+    for (index, value) in SANE_CC.iter().enumerate() {
+        set_cc(&mut want, index, *value);
+    }
+    want
 }
 
 /// Whether `got` differs from `saved` ONLY where the patch was applied.
@@ -383,6 +451,52 @@ mod tests {
             readback_refusal(&moved, &saved, lflag),
             Some("terminal changed more than raw mode asked for")
         );
+    }
+
+    /// The constants are the kernel's: a PTY it just made already has them, so
+    /// `sane` changes nothing there, and brings back exactly that from a
+    /// terminal with every setting it owns wrong.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn sane_restores_what_the_kernel_gives_a_new_terminal() {
+        use std::os::fd::AsFd;
+        let pty = td_pty::Pty::open().unwrap();
+        let slave = pty.peer().unwrap();
+        let read = || {
+            let mut now = [0u8; sys::TERMIOS_LEN];
+            sys::termios_get(slave.as_raw_fd(), &mut now).unwrap();
+            now
+        };
+        let new = read();
+        assert_eq!(sane_from(&new), new);
+
+        let mut broken = new;
+        let kept = read_u32(&new, IFLAG_AT) & KEPT_IFLAG;
+        // INLCR, IGNCR, ISTRIP and IUCLC in; OCRNL and ONLRET out; ECHONL and
+        // NOFLSH alone of the local flags.
+        write_u32(&mut broken, IFLAG_AT, kept | 0x0000_02e0);
+        write_u32(&mut broken, OFLAG_AT, 0x0000_0028);
+        write_u32(&mut broken, LFLAG_AT, 0x0000_00c0);
+        for index in 0..SANE_CC.len() {
+            set_cc(&mut broken, index, 0);
+        }
+        sys::termios_set(slave.as_raw_fd(), &broken).unwrap();
+        assert_eq!(read(), broken, "the terminal must really be broken");
+        sane(slave.as_fd()).unwrap();
+        assert_eq!(read(), new);
+    }
+
+    /// The line's speed and framing, its discipline, and the input bits that
+    /// describe the terminal survive; a zero `c_cflag` is a hang-up.
+    #[test]
+    fn sane_keeps_what_is_not_a_programs_mode() {
+        let found = [0xffu8; sys::TERMIOS_LEN];
+        let want = sane_from(&found);
+        assert_eq!(want.get(8..12), found.get(8..12), "c_cflag");
+        assert_eq!(want.get(16), found.get(16), "c_line");
+        assert_eq!(read_u32(&want, IFLAG_AT), SANE_IFLAG | KEPT_IFLAG);
+        let zeroed = sane_from(&[0; sys::TERMIOS_LEN]);
+        assert_eq!(read_u32(&zeroed, IFLAG_AT), SANE_IFLAG);
     }
 
     /// A terminal reporting zero rows or columns is "unknown", not a size.

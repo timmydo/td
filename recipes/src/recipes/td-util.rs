@@ -10,7 +10,7 @@ use crate::types::{Recipe, Step};
 // `recipes/src/recipes/*.rs` catalog glob, so it is not itself a recipe module.
 //
 // SCOPE: the applets that must run where uutils' coreutils cannot. Two kinds.
-// `clear`, `which`, `free`, `ps`, `dmesg`, `hwcheck` and `less` are names uutils does not
+// `clear`, `which`, `free`, `ps`, `dmesg`, `hwcheck`, `less` and `reset` are names uutils does not
 // provide at all, and get `/bin` symlinks — `less` not quite: uutils has a pager
 // behind a feature flag that compiles a crossterm stack in, which is a dependency
 // this image does not take, so busybox was being carried for `more` alone.
@@ -30,12 +30,12 @@ use crate::types::{Recipe, Step};
 // bodies that serve them. main.rs's `#[path]` includes, ENGINE below, are
 // staged at the checkout's layout.
 //
-// The pager's three terminal ioctls, and flock's lock and descriptor
+// The three terminal ioctls of the pager and reset, and flock's lock and descriptor
 // inheritance calls, are covered by UNSAFE.md, td-util and the crate's
 // confinement tests.
 //
 // system-x86-64 packs td-util into the real root AND both initramfs cpios, routes
-// /bin/{clear,diff,flock,which,free,ps,dmesg,hwcheck,less,tar,sha256sum,sha512sum} here, and calls the others as
+// /bin/{clear,diff,flock,which,free,ps,dmesg,hwcheck,less,reset,tar,sha256sum,sha512sum} here, and calls the others as
 // `td-util <applet>` where it used to call `busybox <applet>`. The greeter runs each
 // by its /bin path and emits TD_UTIL_RUNTIME_MARKER only if all of them exit 0, so
 // `td-recipe-eval native-boot-system` re-proves the whole
@@ -93,6 +93,7 @@ const MODULES: &[(&str, &str)] = &[
     ("printf", include_str!("../../../td-util/src/printf.rs")),
     ("procfs", include_str!("../../../td-util/src/procfs.rs")),
     ("ps", include_str!("../../../td-util/src/ps.rs")),
+    ("reset", include_str!("../../../td-util/src/reset.rs")),
     ("shasum", include_str!("../../../td-util/src/shasum.rs")),
     ("sleep", include_str!("../../../td-util/src/sleep.rs")),
     ("sys", include_str!("../../../td-util/src/sys.rs")),

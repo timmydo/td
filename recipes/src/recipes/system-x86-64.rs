@@ -1284,6 +1284,7 @@ const TD_UTIL_APPLETS: &[&str] = &[
     "dmesg",
     "hwcheck",
     "less",
+    "reset",
     "tar",
     "sha256sum",
     "sha512sum",
@@ -4562,7 +4563,8 @@ fn td_util_probe_args(applet: &str) -> &'static str {
     match applet {
         "diff" => " /etc/os-release /etc/os-release",
         "flock" => " -n -s /etc/os-release /bin/true",
-        "tar" => " --help",
+        // A health probe has no terminal to reset.
+        "reset" | "tar" => " --help",
         "which" => " sh",
         "less" => " /etc/os-release",
         _ => "",

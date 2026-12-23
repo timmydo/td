@@ -4,9 +4,9 @@ td-pty is td's PTY: the `/dev/ptmx` device, a child started on its slave,
 the threads that carry the child's output, keyboard input and exit, and a
 foreground relay over this process's own terminal. It depends on nothing
 but `std`. td-term runs its shell through it, td-sandbox its relay and
-workspace entry, and td-init's secret-line and boot-menu tests and td-sh's
-job-control test open real terminals with it, so none of them stages the
-UI toolkit for a terminal device.
+workspace entry, and td-init's secret-line and boot-menu tests, td-sh's
+job-control test and td-util's reset tests open real terminals with it, so
+none of them stages the UI toolkit for a terminal device.
 
 `td-term/DESIGN.md` is the behavioural contract for the terminal these
 pieces serve: its bounds (§2: the keyboard-queue and PTY-output ceilings)
