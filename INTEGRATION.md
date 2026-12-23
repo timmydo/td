@@ -182,6 +182,22 @@ and valid TLS requests need a separate issuer test. The guest fixture
 uses the generic check protocol. See [forge qualification](#forge-qualification)
 for td-ready over SSH and recovery of independent Git destinations.
 
+The `native-boot-services` step installs a fixture service bundle
+(SERVICES.md) on the published server disk, over the admin SSH key, from
+a diskless peer on the VM's isolated network. The host packs three
+bundles around one static program: two that serve and one that cannot
+start. The first boot must refuse a bundle sent under another's digest,
+then install the first bundle and leave its account for the next boot.
+The host cuts the power once the job has settled. On the second boot the
+unit must be ready, and the service's SSH entry account must be admitted
+with the bundle's program as its forced shell. An update must switch to
+the second bundle, an update to the third must fail with the second
+restored and serving, a rollback must bring the first back, and a
+removal must leave nothing installed. The state file the program appends
+to must show every start and no other. The peer reads only td-admin's
+reports and the program's own answers. Run it with
+`td-recipe-eval native-boot-services /absolute/path/to/td-vmm`.
+
 The `native-boot-devbox` step boots the server image on a volume its
 builder marked a devbox's (td-forge/DEVBOXES.md, "Provisioning")
 directly with td-vmm's `--acpi`, its public network, its inbound SSH

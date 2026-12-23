@@ -17,7 +17,9 @@ mod devbox;
 pub(crate) use devbox::run as devbox;
 mod install;
 mod peer;
+mod services;
 pub(super) use peer::{child, keypair, output};
+pub(crate) use services::run as services;
 use std::io::{self, Read};
 use std::os::{
     fd::OwnedFd,

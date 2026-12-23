@@ -95,6 +95,7 @@ pub const ASSEMBLY_EXCEPTIONS: &[(&str, &str)] = &[
 pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "fd",
     "ripgrep",
+    "service-fixture",
     "td-agent",
     "td-audio",
     "td-authd",

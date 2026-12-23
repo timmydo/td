@@ -920,6 +920,16 @@ pub fn native_boot_cli(
                 ],
                 crate::checks::native_boot::native_server::forge,
             ),
+            "native-boot-services" => (
+                &[
+                    crate::checks::native_boot::server::STEM,
+                    "service-fixture",
+                    "td-ssh",
+                    "ovmf-test-firmware",
+                    "td-btrfs",
+                ],
+                crate::checks::native_boot::native_server::services,
+            ),
             "native-boot-devbox" => (
                 &[
                     crate::checks::native_boot::server::STEM,
