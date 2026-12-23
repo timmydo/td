@@ -22,7 +22,7 @@ pub(in crate::repository::integrate) use record::Record;
 use record::Request;
 pub(crate) use sandbox::child;
 pub(super) use transfer::Transfer;
-pub(in crate::repository::integrate) use transfer::{read_report, report_digest};
+pub(in crate::repository::integrate) use transfer::{load_report, read_report, report_digest};
 
 pub(super) struct Config {
     sync: bool,

@@ -129,6 +129,91 @@ fn isolated_ready_and_record() {
     }
 }
 
+fn as_agent(f: &Fixture, actor: &str, line: &str) -> std::process::Output {
+    f.command(&["ssh", "repo", "td.git", actor])
+        .env("SSH_ORIGINAL_COMMAND", line)
+        .output()
+        .unwrap()
+}
+
+fn agent_reads_its_checks(f: &Fixture, format: &str, pass: bool, tip: &str) {
+    let mode = if format == "sha1" {
+        "trusted-sha1"
+    } else {
+        "write"
+    };
+    f.run(&["set-agent", "repo", "alpha", "0", TOPIC, mode]);
+    let other = "refs/heads/work/other";
+    f.run(&["set-agent", "repo", "beta", "0", other, mode]);
+    let ask = |actor: &str, line: &str| {
+        let r = as_agent(f, actor, line);
+        assert!(r.status.success(), "{line}: {r:?}");
+        String::from_utf8(r.stdout).unwrap()
+    };
+    let refuse = |actor: &str, line: &str, why: &str| {
+        let r = as_agent(f, actor, line);
+        let error = String::from_utf8(r.stderr).unwrap();
+        assert!(!r.status.success() && r.stdout.is_empty(), "{line}");
+        assert!(error.contains(why), "{line}: {error}");
+    };
+    let list = ask("alpha", "checks td.git");
+    let fields: Vec<_> = list.trim_end_matches('\n').split(' ').collect();
+    let [branch, pin, state, full, full_job, record, record_job]: [&str; 7] =
+        fields.try_into().unwrap();
+    assert_eq!((branch, pin), (TOPIC, format!("3:{tip}").as_str()));
+    let verdict = if pass { "pass" } else { "fail" };
+    assert_eq!((state, full), (verdict, verdict));
+    let mut jobs = vec![(full_job, "full", if pass { "READY:" } else { "NOT READY:" })];
+    if pass {
+        assert_eq!(record, "pass");
+        jobs.push((record_job, "record", "RECORD OK:"));
+    } else {
+        assert_eq!((record, record_job), ("unchecked", "-"));
+    }
+    let missing = "no check output for this job";
+    for (job, stage, words) in jobs {
+        let line = format!("check-output td.git {job}");
+        let output = ask("alpha", &line);
+        let head = format!("{verdict} {stage} {TOPIC} 3:{tip} ");
+        assert!(output.starts_with(&head), "{output}");
+        assert!(output.contains(words), "{output}");
+        // Plain output, retained whole: both lengths are the text's own.
+        let (line_one, text) = output.split_once('\n').unwrap();
+        let lengths = line_one.strip_prefix(&head).unwrap();
+        if !text.contains("\\x") {
+            assert_eq!(lengths, format!("{0} {0}", text.len()));
+        }
+        assert!(output
+            .bytes()
+            .all(|b| matches!(b, b'\t' | b'\n' | b' '..=b'~')));
+        refuse("beta", &line, missing);
+        refuse("gamma", &line, "access denied");
+    }
+    assert_eq!(ask("beta", "checks td.git"), "");
+    refuse("gamma", "checks td.git", "access denied");
+    let unknown = format!("check-output td.git {EVIDENCE}");
+    refuse("alpha", &unknown, missing);
+    for line in [
+        "checks",
+        "checks other.git",
+        "checks td.git more",
+        "check-output td.git",
+        "check-output td.git short",
+        &format!("{unknown} more"),
+        &format!("check-report td.git {full_job}"),
+        "queue td.git",
+    ] {
+        refuse("alpha", line, "usage: ");
+    }
+    f.run(&["set-agent", "repo", "alpha", "1", TOPIC, "off"]);
+    refuse("alpha", "checks td.git", "access denied");
+    refuse(
+        "alpha",
+        &format!("check-output td.git {full_job}"),
+        "access denied",
+    );
+}
+
 #[test]
 #[ignore = "requires Linux host sandbox"]
 fn profile_provides_env_without_an_fhs_bin_directory() {
@@ -527,6 +612,17 @@ fn refuses_bad_candidate_and_unverifiable_prior() {
 }
 
 fn work(f: &Fixture, paths: &[String; 6], name: &str, retry: &[&str]) -> (String, String) {
+    let (job, state, digest) = attempt(f, paths, name, retry);
+    assert_eq!(state, "pass", "{}", f.run(&["check-report", "repo", &job]));
+    (job, digest)
+}
+
+fn attempt(
+    f: &Fixture,
+    paths: &[String; 6],
+    name: &str,
+    retry: &[&str],
+) -> (String, String, String) {
     let [builder, objects, cache, tools, scratch, reports] = paths;
     if retry.is_empty() {
         f.run(&["set-builder", "repo", name, "0", "9", "1"]);
@@ -557,13 +653,52 @@ fn work(f: &Fixture, paths: &[String; 6], name: &str, retry: &[&str]) -> (String
         .try_into()
         .unwrap();
     let report = f.run(&["check-report", "repo", job]);
-    assert_eq!(state, "pass", "{report}");
     assert_eq!(
         report.as_bytes(),
         fs::read(Path::new(reports).join(digest)).unwrap()
     );
     assert!(f.run(&["job-builder", "repo", job]).starts_with(name));
-    (job.to_owned(), digest.to_owned())
+    (job.to_owned(), state.to_owned(), digest.to_owned())
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn agents_read_a_failed_check() {
+    let (f, base) = start("sha256", "split");
+    let (_guard, paths) = inputs(&f);
+    let tip = docs(&f, false);
+    prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
+    let (_, state, _) = attempt(&f, &paths, "desktop", &[]);
+    assert_eq!(state, "fail");
+    agent_reads_its_checks(&f, "sha256", false, &tip);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn agents_list_unprepared_and_running_checks() {
+    let (f, base) = start("sha1", "split");
+    let tip = docs(&f, true);
+    let pin = format!("3:{tip}");
+    let grant = "refs/heads/work/";
+    f.run(&["set-agent", "repo", "alpha", "0", grant, "trusted-sha1"]);
+    let list = || {
+        let r = as_agent(&f, "alpha", "checks td.git");
+        assert!(r.status.success(), "{r:?}");
+        String::from_utf8(r.stdout).unwrap()
+    };
+    assert_eq!(list(), format!("{TOPIC} {pin} unprepared - - - -\n"));
+    prepare(&f, &pin, &base, &tip, "0");
+    let idle = format!("{TOPIC} {pin} unchecked unchecked - unchecked -\n");
+    assert_eq!(list(), idle);
+    let line = f.run(&["claim-check", "repo", SUITE]);
+    let job = line.split(' ').next().unwrap();
+    let running = format!("{TOPIC} {pin} running running {job} unchecked -\n");
+    assert_eq!(list(), running);
+    let output = format!("check-output td.git {job}");
+    let r = as_agent(&f, "alpha", &output);
+    let error = String::from_utf8(r.stderr).unwrap();
+    assert!(!r.status.success() && r.stdout.is_empty());
+    assert!(error.contains("no check output for this job"), "{error}");
 }
 
 #[test]
@@ -592,6 +727,7 @@ fn record_on_another_machine_after_main_moves() {
     assert_ne!(proof, digest);
     assert!(replay.status(&f).contains(&proof));
     f.reject(&replay.land());
+    agent_reads_its_checks(&f, "sha1", true, &tip);
     use review::{get, request};
     let recent = get(&mut request(&f, "builders"), 200);
     for report in [&job, &id] {
@@ -666,6 +802,12 @@ fn record_on_another_machine_after_main_moves() {
     }
     f.reject(&["check-report", "repo", &digest]);
     f.db.restore(f.scratch.path());
+    // A grant from before a restore reads nothing.
+    for line in ["checks td.git", &format!("check-output td.git {id}")] {
+        let r = as_agent(&f, "beta", line);
+        assert!(!r.status.success() && r.stdout.is_empty());
+        assert!(r.stderr.ends_with(b"access denied\n"), "{r:?}");
+    }
     assert_eq!(f.run(&["check-report", "repo", &id]), record);
     assert_eq!(f.run(&["check-report", "repo", &job]), full);
     fs::write(

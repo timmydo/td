@@ -374,10 +374,17 @@ fn serve(
         std::process::exit(1)
     })?;
     let mut words = original.split(' ');
-    if let Some(op) = words.next().filter(|op| issues::AGENT.contains(op)) {
+    let checking = integrate::own::AGENT;
+    if let Some(op) = words
+        .next()
+        .filter(|op| issues::AGENT.contains(op) || checking.contains(op))
+    {
         integrate::check_name(project)?;
         if words.next() != Some(project) {
             return Err(Failure::Usage);
+        }
+        if checking.contains(&op) {
+            return integrate::own::agent(admission, path, actor, op, words, out);
         }
         return issues::agent(admission, path, actor, op, words, out);
     }

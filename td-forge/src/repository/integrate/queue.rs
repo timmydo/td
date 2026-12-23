@@ -129,26 +129,29 @@ impl Item {
         )
     }
 
+    pub(super) fn state(&self) -> &'static str {
+        match &self.prepared {
+            Some(p) => p.state,
+            None if is_draft(&self.name) => "draft",
+            None => "unprepared",
+        }
+    }
+
     fn show(self, out: &mut impl Write) -> io::Result<()> {
         write!(
             out,
             "{} {}:{} {} {} {} ",
             self.name, self.revision, self.tip, self.decision, self.disposition, self.sequence
         )?;
+        let state = self.state();
         let Some(Prepared {
             ticket,
-            state,
             through,
             result,
             context,
             ..
         }) = self.prepared
         else {
-            let state = if is_draft(&self.name) {
-                "draft"
-            } else {
-                "unprepared"
-            };
             return writeln!(out, "{state} - - - -");
         };
         writeln!(
@@ -222,6 +225,33 @@ pub(super) fn select(
         })
     })
 }
+
+/// The queue's items whose branch `wanted` names, with their checks.
+pub(super) fn read(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    format: Format,
+    items: &mut Vec<Item>,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<(), Failure> {
+    let mut seen = 0;
+    db.query("queue", &[], |r| {
+        if seen == refs::MAX_BRANCHES {
+            return Err(refs::Error::Limit.into());
+        }
+        seen += 1;
+        if wanted(text(&r, 0)?) {
+            td_alloc::push_in(admission, items, Item::read(admission, format, r)?)
+                .map_err(|_| refs::Error::Allocation)?;
+        }
+        Ok(())
+    })?;
+    for item in items.iter_mut().filter(|item| !is_draft(&item.name)) {
+        item.resolve(db, format)?;
+    }
+    Ok(())
+}
+
 pub(super) fn list(
     admission: &impl Reservations,
     path: &Path,

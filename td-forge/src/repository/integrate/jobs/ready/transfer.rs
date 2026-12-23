@@ -22,10 +22,10 @@ pub(in crate::repository::integrate) fn read_report(
         let store = Objects::open(path, &db.ready.store_id, false)?;
         Ok((store, report_digest(db, job)?.ok_or(refs::Error::Stale)?))
     })?;
-    load(admission, &store, job, &digest)
+    load_report(admission, &store, job, &digest)
 }
 
-fn load(
+pub(in crate::repository::integrate) fn load_report(
     admission: &impl Reservations,
     store: &Objects,
     job: &[u8; 32],
@@ -116,7 +116,7 @@ impl Transfer {
         })?;
         let Some(id) = source else { return Ok(None) };
         let store = Objects::open(path, &job.queue.ready.store_id, false)?;
-        Ok(Some(load(admission, &store, &id, &pass.evidence)?))
+        Ok(Some(load_report(admission, &store, &id, &pass.evidence)?))
     }
 
     pub fn prepare(

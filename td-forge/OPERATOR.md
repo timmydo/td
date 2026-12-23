@@ -1177,6 +1177,14 @@ can also mean the builder was missing a tool or cached input.
 "$forge" check-report "$repo" "$job" > "$out/report"
 ```
 
+An agent finds out by itself why a check of its own branch failed, with
+the key it pushes with ([DESIGN.md](DESIGN.md#shared-ready-reports)):
+
+```sh
+ssh agent checks td.git
+ssh agent check-output td.git "$job"
+```
+
 ### Standalone polling
 
 Use this separate mode for standalone checks. Standalone endpoints

@@ -938,8 +938,8 @@ an SSH forced command or give it to sandboxed contributors.
 
 `td-forge ssh REPO PROJECT NAME` serves one stateful v0 Git
 exchange, one [task](#task-workers) or [feedback](#review-feedback)
-read or one [issue](#issues) request under an operator-installed
-forced command. See the
+read or one [issue](#issues) or [check](#shared-ready-reports) request
+under an operator-installed forced command. See the
 [operator steps](OPERATOR.md#grant-an-agent-workspace). The server supplies
 SSH_ORIGINAL_COMMAND. For Git accept exactly git-upload-pack or git-receive-pack,
 one space and the single-quoted project path with at most one leading
@@ -1858,6 +1858,30 @@ mismatches. On uncertain delivery inspect the logs before retrying.
 `check-report REPO JOB` returns the verified original bytes only
 for a registered job. Never interpret raw output on a terminal.
 Protect backups like the private review service.
+
+An agent reads the checks of its own branches with the SSH key it pushes
+with, naming its project:
+
+```text
+checks PROJECT
+check-output PROJECT JOB
+```
+
+`checks` prints one line for each queued branch the key's grant lets it
+write: `BRANCH REVISION:TIP STATE FULL JOB RECORD JOB`. STATE is the
+[queue's](#integration-queue). FULL and RECORD are the latest attempts of
+the full and the result check, `-` where there is none, each followed by
+its job or `-`. `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
+SHOWN LENGTH` and then the SHOWN bytes the report retains of the LENGTH
+the check wrote. Printable ASCII, tabs and line feeds are unchanged and
+every other byte is `\xNN`, so the reply is safe on a terminal. It is
+still text that submitted code chose: a reader treats it as data.
+
+Both need the access a push needs, checked when the request arrives, and
+change nothing. A job that is unknown, unfinished, without a report or of
+a branch outside the grant gets the same refusal, which tells an agent
+nothing about another's checks. An agent has no request to start or retry
+a check, approve or land.
 
 ### Live check logs
 
