@@ -37,8 +37,8 @@ td-infra admin --apply forge-admin status
 td-infra admin --apply forge-admin update-from-source --no-reboot
 ```
 
-The update stages trusted upstream main on the server. The forge profile
-has no signed release stream. A successful submission prints the queued
+The update stages trusted upstream main on the server. An installed forge
+follows no signed release stream unless its console configures one. A successful submission prints the queued
 job, for example `job 7: queued source-update` followed by `reboot false`.
 An identical job already queued can give the same answer. Follow the
 returned ID, substituting it for 7 below.

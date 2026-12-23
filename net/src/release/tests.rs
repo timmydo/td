@@ -2126,3 +2126,27 @@ fn root_successor(f: &Fixture) -> Vec<u8> {
     .unwrap();
     fs::read(output).unwrap()
 }
+
+/// The forge's stream is its own: a client of another profile refuses
+/// its bundle.
+#[test]
+fn a_forge_release_is_published_and_admitted_under_its_own_profile() {
+    let f = Fixture::new();
+    let profile = "forge-server-x86-64";
+    let state = f.state.with_file_name("forge-state");
+    let commit = "2222222222222222222222222222222222222222";
+    publisher::publish_next(&f.repo, &f.root, &f.key, profile, commit, &f.deployment).unwrap();
+    let release = fs::read_dir(sidecar(&f.repo, "/releases"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .find(|name| *name != f.release)
+        .unwrap();
+    publisher::promote_next(&f.repo, &f.root, &f.key, profile, &release).unwrap();
+    let trust = State::init(&text(&f.root, SMALL).unwrap(), profile, now().unwrap()).unwrap();
+    save_state(&state, &trust).unwrap();
+    let base = sidecar(Path::new("file:"), f.repo.to_str().unwrap());
+    let bundle = f.state.with_file_name("forge-bundle");
+    fetch(base.to_str().unwrap(), &state, &f.cache, &bundle).unwrap();
+    assert_eq!(verify(&state, &bundle).unwrap().0, commit);
+    assert!(verify(&f.state, &bundle).is_err());
+}

@@ -162,6 +162,15 @@ it is published, and a clone is copy-on-write. Like `~/.td/sources` it
 has no override and is not collected (delete it to reclaim the space);
 unlike it, no sandbox binds it. Without a HOME nothing is shared.
 
+# Composed release state
+
+`./build-server-image --from-release` keeps each signed release's replay
+floors and object cache in `~/.td/server-releases/PROFILE-ROOTDIGEST`
+(`td-svc/DESIGN.md`, "An image from a signed release"). td-net holds the
+object cache to 2 GiB, for each profile and root. Nothing collects the
+directories. Deleting a `cache` child costs only a download. Deleting
+`state` loses the replay floors.
+
 # Local-source staging
 
 A recipe built from the checkout's own trees (a `local_source`, with any

@@ -53,6 +53,12 @@ implementation, never through a recipe's `PATH` or argv. It is not a recipe
 tool, target artifact, or runtime input, and no other host-built program may be
 exposed to recipe steps.
 
+`./build-server-image --from-release` also runs the checkout's `td-btrfs`
+and `td-https`, built by the host's cargo from their locks. They write and
+check an operator's disk image after the release is verified. They enter
+no recipe, and neither they nor any other host-built program is copied
+into the image.
+
 Program role and build provenance are separate. With its target Rust
 toolchain, td rebuilds those same control-plane programs as target recipes.
 Those target-built copies are distribution artifacts and ship so a td system

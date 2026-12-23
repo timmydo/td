@@ -28,6 +28,7 @@ pub(crate) mod secret;
 pub(crate) mod serial_shell;
 pub(crate) mod server;
 pub(crate) mod server_image;
+mod server_release;
 pub(crate) mod setup_input;
 pub(crate) mod test_iso;
 pub(crate) mod update;

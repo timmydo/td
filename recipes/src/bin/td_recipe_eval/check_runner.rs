@@ -915,6 +915,7 @@ pub fn native_boot_cli(
                     "forge-server-x86-64",
                     "td-forge-test",
                     "ovmf-test-firmware",
+                    "td-net",
                     "td-btrfs",
                 ],
                 crate::checks::native_boot::native_server::forge,
@@ -1246,9 +1247,20 @@ pub fn server_image_cli(admission: &allocation::Alloc, args: &[String]) -> Resul
     let options = server_image::parse_args(args)?;
     // The account is settled first: a refused name or key costs nothing yet.
     let account = server_image::account(&options)?;
+    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
+    if options.release.is_some() {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .ok_or("--from-release keeps its release state under $HOME, which is unset")?;
+        let ladder = ladder_work_dir(&root, Some(&home));
+        crate::checks::vm_template::check_outside_ladder(&options.out, &ladder)?;
+        server_image::check_out(&options.out)?;
+        crate::checks::vm_template::check_outside_ladder(&options.out, &ladder)?;
+        return server_image::run_released(admission, &root, &home, &options, &account);
+    }
     let targets = [options.stem(), "td-btrfs"];
     ensure_targets_provenance(&targets)?;
-    let root = env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let scratch_name = scratch_name("server-image", &[options.stem()]);
     let runner = RecipeCheckRunner::new(admission, root, &scratch_name)?.with_streamed_progress();
     // Before `check_out` creates the parent directory, and again after, when
@@ -6454,7 +6466,7 @@ pub(crate) fn checkout_builder(root: &Path) -> Result<PathBuf, String> {
 /// cargo here" from "cargo failed" BEFORE it announces a build. The PATH is an
 /// argument so the absent-cargo branch is testable without mutating process env
 /// the same shape `stage0::rustup_add_musl_target` uses.
-fn cargo_on_path(path: Option<&OsStr>) -> Option<PathBuf> {
+pub(crate) fn cargo_on_path(path: Option<&OsStr>) -> Option<PathBuf> {
     env::split_paths(path?)
         // An EMPTY component means the cwd, and `PathBuf::new().join("cargo")` is the
         // relative `cargo` — which `Command::…current_dir(root)` would then resolve
@@ -6494,7 +6506,7 @@ fn runs_here(exe: &Path) -> Result<(), String> {
 /// ambient `CARGO_BUILD_TARGET` or a `build.target` in `.cargo/config.toml` moves the
 /// artifact to `target/<triple>/release/`, and a path guess would report a successful
 /// build as missing.
-fn cargo_reported_executable(stdout: &str, bin: &str) -> Option<PathBuf> {
+pub(crate) fn cargo_reported_executable(stdout: &str, bin: &str) -> Option<PathBuf> {
     stdout.lines().rev().find_map(|line| {
         let msg = td_engine::json::parse(line).ok()?;
         if msg.get("reason")?.as_str()? != "compiler-artifact" {
@@ -7018,7 +7030,7 @@ fn tail_bytes(bytes: &[u8], lines: usize) -> String {
 }
 
 #[cfg(test)]
-pub(crate) use tests::shared_test_runner;
+pub(crate) use tests::{shared_test_runner, write_fake_cargo};
 
 #[cfg(test)]
 mod tests {
@@ -8443,7 +8455,7 @@ mod tests {
 
     /// A fake `cargo` at `path`: `body` runs with the real cargo's argv, so a test
     /// can make it produce the binary, exit 0 producing nothing, or fail.
-    fn write_fake_cargo(path: &Path, body: &str) {
+    pub(crate) fn write_fake_cargo(path: &Path, body: &str) {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }

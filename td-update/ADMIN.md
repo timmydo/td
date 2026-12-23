@@ -224,8 +224,9 @@ The completed `/var/lib/td-admin/releases` is root:root mode 0700. The
 installed `/bin/td-release init` initializes `state`; `endpoint` holds the
 fixed repository URL. The root document is public metadata selected
 out of band; no private signing key goes onto the machine. The profile is
-`system-x86-64` or `server-x86-64`. An existing policy directory refuses
-replacement, including a partial failed setup; trusted recovery must inspect
+`system-x86-64`, `server-x86-64` or `forge-server-x86-64`. Name the running
+image's own: the command does not compare them. An existing policy
+directory refuses replacement, including a partial failed setup; trusted recovery must inspect
 and remove an incomplete initial setup before retrying. This operation is
 not available to the remote admin key or ordinary session. Hosting and
 publisher-key rotation follow `net/RELEASES.md`; the SSH caller cannot change
@@ -296,8 +297,11 @@ requires its build receipt to name that same profile. The server ships
 the same administration service and dedicated build identity as the desktop.
 The opt-in forge and builder servers build `forge-server-x86-64` and
 `builder-server-x86-64` respectively. Each accepts only its own profile's
-source build receipt. Use `update-from-source` on these variants. They
-have no signed release stream and skip publisher bootstrap.
+source build receipt. Use `update-from-source` on these variants: they
+skip publisher bootstrap. The release protocol has no builder profile. It
+has a forge profile, which `./build-server-image --from-release` composes
+disks from; an installed forge follows that stream only once its trusted
+console runs `configure-release`.
 
 The explicit `update-from-source` path owns `/var/lib/td-admin/repository.git`. It fetches exactly
 `refs/heads/main` from the compiled HTTPS URL, records its full commit ID,

@@ -9515,6 +9515,33 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
             }
         }
+        // erofs-extract: copy one regular file out of an image mkfs-erofs wrote, into
+        // a new file. `./build-server-image --from-release` takes the boot selector
+        // from a downloaded root this way, executing nothing it downloaded.
+        // Usage: erofs-extract IMAGE PATH OUT
+        Some("erofs-extract") if args.len() == 5 => {
+            let (image, path, out) = (&args[2], &args[3], &args[4]);
+            let run = || -> std::io::Result<()> {
+                let image = std::fs::File::open(image)?;
+                let mut encoded = td_engine::allocation::filled_vec(
+                    &td_engine::allocation::Alloc::UNLIMITED,
+                    erofs::EXTENT_SIZE,
+                    0u8,
+                )
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+                let mut file = std::fs::File::create_new(out)?;
+                erofs::extract(&image, path, &mut encoded, &mut file).inspect_err(|_| {
+                    let _ = std::fs::remove_file(out);
+                })
+            };
+            match run() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("td-builder: erofs-extract {path} from {image}: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         // oci-image-closure: the td-native replacement for `guix system image -t docker`.
         // Compute the store CLOSURE of ROOT… by CONTENT-SCANNING STORE-DIR (no /var/guix/db,
         // no guix process — scanForReferences == `guix gc -R` for an output root, gate 290),

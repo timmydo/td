@@ -32,7 +32,11 @@ device set and checks repeated opens, failed viewer attachment and live
 deletion refusal without a host display. The `native-boot-server`
 step boots a freshly composed published server disk from its EFI system
 partition and the published live ISO from a read-only virtio-scsi CD-ROM
-using pinned OVMF. The live selector must find `/dev/sr0` and boot the
+using pinned OVMF. That disk is composed as `--from-release` composes one:
+the recipe-built td-net fetches the deployment from a file repository
+signed with the run's own keys, and must refuse a second repository that
+offers the release before it. `native-boot-forge` composes its disk the
+same way. The live selector must find `/dev/sr0` and boot the
 composed deployment on its fresh RAM volume. For each image a second KVM
 guest checks the baked SSH account and key against the console fingerprint.
 It exercises service status and log access, refusal of service control,
@@ -170,7 +174,8 @@ This covers the deployment transaction and SSH rollback on a populated
 forge. It does not fetch trusted main, measure the resources for a cold
 source build or test an application schema change. The forge profile
 supports [source updates](td-update/ADMIN.md#source-and-build-boundary)
-with an enrolled admin key and has no signed release stream.
+with an enrolled admin key. An installed forge follows no signed release
+stream unless its console configures one.
 The VM has an isolated network and an unreachable test issuer. This
 exercise covers listener startup and persistence. Certificate issuance
 and valid TLS requests need a separate issuer test. The guest fixture

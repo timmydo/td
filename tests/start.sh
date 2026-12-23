@@ -252,13 +252,14 @@ server_image_log=$work/build-server-image.log
 (
     cd "$work"
     run_entry_point "$fixture" "$server_image_log" build-server-image --user ada \
-        --authorized-keys keys/a.pub --out out/td.vhd --authorized-keys /k.pub --vhd
+        --authorized-keys keys/a.pub --out out/td.vhd --authorized-keys /k.pub --vhd \
+        --from-release --release-url file:/r --release-root root
 )
 server_image_first=$(sed -n '1p' "$server_image_log")
 server_image_second=$(sed -n '2p' "$server_image_log")
 server_image_third=$(sed -n '3p' "$server_image_log")
 assert_isolated_runner_build "$server_image_first" "$fixture" build-server-image
-test "$server_image_second" = "$ambient_target|wrong-target|$ambient_home|$fixture|run --release --manifest-path recipes/Cargo.toml --bin td-recipe-eval -- server-image --user ada --authorized-keys $work/keys/a.pub --out $work/out/td.vhd --authorized-keys /k.pub --vhd" || {
+test "$server_image_second" = "$ambient_target|wrong-target|$ambient_home|$fixture|run --release --manifest-path recipes/Cargo.toml --bin td-recipe-eval -- server-image --user ada --authorized-keys $work/keys/a.pub --out $work/out/td.vhd --authorized-keys /k.pub --vhd --from-release --release-url file:/r --release-root $work/root" || {
     echo "FAIL: build-server-image lost a caller's path or skipped bootstrapping: $server_image_second" >&2
     exit 1
 }

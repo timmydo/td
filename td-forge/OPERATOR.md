@@ -38,8 +38,12 @@ receivers share the VM disk. Use independent off-machine backups.
 ```
 
 For remote source updates include `--admin-key admin.pub`.
-This profile supports `td-admin update-from-source` and has no signed
-release stream. Size the disk for source builds if enabling that path.
+To compose the same disk from the signed prebuilt release instead of
+building the system, add `--from-release`
+([An image from a signed release](../td-svc/DESIGN.md#an-image-from-a-signed-release)).
+The enrollment and keys stay on this machine either way.
+A running forge updates with `td-admin update-from-source`. Size the disk
+for source builds if enabling that path.
 Boot the disk under UEFI with virtio. Verify the SSH host key; once
 pinned, `ssh operator host-key` prints it for pinning elsewhere. In these
 examples the client host alias `operator` selects user `td-git`, the

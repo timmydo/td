@@ -374,6 +374,9 @@ a conditional upload URL for that object. Stage and independently verify
 the object before provisioning. Never reuse an image name for new bytes.
 Build with `./build-server-image --size GIB` using exactly `disk_gib`.
 The guest GPT backup header must remain at the end of the block device.
+It may be composed [from a signed release](../td-svc/DESIGN.md#an-image-from-a-signed-release).
+Releases carry no provider's format: `td-infra package` wraps the raw
+image for this import on the operator's machine.
 Use a [forge disk](../td-forge/OPERATOR.md) with its own SSH public
 inputs and the review DNS name configured. Enrollment preflight requires
 `--defer-acme` for that name. Verify deferred status over SSH on

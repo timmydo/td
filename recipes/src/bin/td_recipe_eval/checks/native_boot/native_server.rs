@@ -134,9 +134,10 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
         Some("direct"),
     )?;
     let disk = child(runner.admission, root, "server.img")?;
+    let release = released(runner, FORGE, &inputs, &account, root)?;
     let fixture = compose(
         runner.admission,
-        &inputs,
+        &release.inputs,
         &identity,
         &account,
         Disk::ForgeLoopback {
@@ -147,6 +148,8 @@ pub(crate) fn forge(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String
         &disk,
     )?;
     let initial = fixture.initial_id.as_str();
+    release.is_deployment(initial)?;
+    drop(release);
     let candidate = fixture.alternate_id.as_str();
     if initial == candidate {
         return Err(message(
@@ -451,6 +454,86 @@ pub(super) fn firmware(
     Ok((code, vars))
 }
 
+/// td-net's refusal of a release older than one seen (net/src/release/format.rs).
+const REPLAY: &str = "release replay or version equivocation";
+
+/// `stem`'s deployment as `./build-server-image --from-release` takes it: from
+/// a file repository signed with this run's keys, by the target's own td-net.
+/// Its state is keyed by the root and not the URL, so another repository
+/// signed for the same root cannot offer the release before it.
+fn released(
+    runner: &RecipeCheckRunner,
+    stem: &'static str,
+    built: &ImageInputs,
+    account: &crate::checks::provisioned_account::ProvisionedAccount,
+    root: &Path,
+) -> Result<super::server_release::Fetched, String> {
+    use super::server_release::{fetch_with, Source, Tools};
+    use std::os::unix::fs::PermissionsExt;
+    let admission = runner.admission;
+    let mut delivery = super::release_delivery::Delivery::new(runner, stem)?;
+    delivery.publish("older", &built.deployment)?;
+    delivery.publish("newer", &built.deployment)?;
+    let home = child(admission, root, "release-home")?;
+    let trust = delivery.path("root")?;
+    let tools = Tools {
+        builder: PathBuf::from(runner.builder_command().get_program()),
+        btrfs: PathBuf::from(&built.btrfs),
+        gateway: built.gateway.as_ref().map(PathBuf::from),
+        net: PathBuf::from(&delivery.program),
+        root: PathBuf::from(&trust),
+    };
+    let fetch = |repo: &str| {
+        let url = line(admission, format_args!("file:{}", delivery.path(repo)?))?;
+        fetch_with(
+            &tools,
+            &home,
+            &Source {
+                url: Some(url),
+                root: Some(PathBuf::from(&trust)),
+            },
+            stem,
+            account,
+        )
+    };
+    drop(fetch("newer")?);
+    match fetch("older") {
+        Err(why) if why.contains(REPLAY) => {}
+        Err(why) => {
+            return Err(line(
+                admission,
+                format_args!("an older release failed for another reason: {why}"),
+            )?)
+        }
+        Ok(_) => {
+            return Err(message(
+                admission,
+                "another repository offered an older release",
+            ))
+        }
+    }
+    let release = fetch("newer")?;
+    if release.commit != super::release_delivery::COMMIT {
+        return Err(message(admission, "the release names another commit"));
+    }
+    for name in [
+        protocol::MANIFEST_NAME,
+        "bzImage",
+        "initramfs.cpio",
+        "root.erofs",
+    ] {
+        let path = child(admission, &release.inputs.deployment, name)?;
+        let mode = std::fs::metadata(&path)
+            .map_err(|e| error(admission, "inspect a fetched payload", e))?
+            .permissions()
+            .mode();
+        if mode & 0o7777 != 0o444 {
+            return Err(message(admission, "a fetched payload has another mode"));
+        }
+    }
+    Ok(release)
+}
+
 fn published(
     runner: &RecipeCheckRunner,
     vmm: &Path,
@@ -471,9 +554,10 @@ fn published(
     let account =
         ProvisionedAccount::new(super::server::STEM, "grace", peer.public_key.trim_end())?;
     let disk = peer::child(runner.admission, root, "server.img")?;
+    let release = released(runner, super::server::STEM, inputs, &account, root)?;
     let id = compose(
         runner.admission,
-        inputs,
+        &release.inputs,
         identity,
         &account,
         Disk::Published {
@@ -484,6 +568,8 @@ fn published(
         &disk,
     )?
     .initial_id;
+    release.is_deployment(&id)?;
+    drop(release);
     let selected = line(
         runner.admission,
         format_args!("{} {id}", protocol::SELECTED_CURRENT_MARKER),
@@ -1697,6 +1783,12 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn the_replay_refusal_is_td_nets() {
+        let format = include_str!("../../../../../../net/src/release/format.rs");
+        assert!(format.contains(&format!("return Err(\"{REPLAY}\".into());")));
     }
 
     #[test]

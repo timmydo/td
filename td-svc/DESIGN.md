@@ -2165,6 +2165,67 @@ powers off and boots that disk alone. Its SSH peer checks separation of
 the primary and administrator grants and submits a no-reboot source job.
 The private test network has no upstream Git service.
 
+### An image from a signed release
+
+`--from-release` composes the same image from a published deployment
+(net/RELEASES.md) and builds no recipe. It takes every option but
+`--builder`, whose profile has no release stream. Building from source is
+the default and needs no td site. `--release-url` names another
+repository, `file:/absolute/path` included, and `--release-root` another
+root document. The defaults are the endpoint and root that td-admin
+bundles.
+
+td-net admits the release under that root and verifies every payload.
+Nothing downloaded runs on the composing host. Beyond the deployment,
+composition needs four things:
+
+- the boot selector, which `td-builder erofs-extract` copies out of the
+  verified `root.erofs` at `lib/td-boot/selector-initramfs.cpio`;
+- `mkfs.btrfs` and `td-btrfs`, both the checkout's `td-btrfs` crate;
+- td-builder, which maps the volume's files to guest root;
+- for a forge with a `review` enrollment, the checkout's `td-https`, to
+  check that enrollment offline.
+
+The host's cargo builds these and td-net, so the host needs Rust 1.95 or
+newer, a C compiler and linker, and unprivileged user namespaces. A cold
+cargo registry also fetches the locked crates of td-net and td-https.
+
+The account, administrator keys and forge enrollment are written into the
+volume on this host, in the checkout's format, and are sent nowhere. The
+release may have been built from other source than the checkout, so
+before composing, the command reads `etc/passwd`, `etc/group` and the unit
+table out of the verified root. It refuses a primary name those tables
+hold, as the guest would at boot, and refuses `--devbox` where no unit
+reads the marker. Any other difference in format it cannot see. When the
+checkout has changes or is at another commit, its last output is a
+warning that names both commits. Compose from the release's commit if the
+machine then does not admit you.
+
+The replay floors and object cache live in `~/.td/server-releases/`, in a
+directory for each profile and root document. A second run fetches only
+new objects. Under one root it refuses a release older than the newest
+this account has fetched, from any repository. A root rotation starts the
+floors again, as it does for every client (net/RELEASES.md). Checkouts
+that bundle different roots of one rotation chain share what they
+learned. Of the states that trust or have trusted the checkout's root, the
+command uses the one at the latest root version with the highest floors.
+Where there is none, it starts one. After the fetch it compares that state
+with the others that have trusted the root it reached, and refuses the
+release if one of them has gone further. A malformed state stops the
+command. Runs for one profile wait for each other.
+
+`--release-root` and `--release-url` say what this host composes from.
+Neither reaches the machine, whose td-admin trusts the root and endpoint
+it bundles. To follow another publisher, run `configure-release` on the
+machine's trusted console (td-update/ADMIN.md).
+
+`./publish` publishes only the desktop. A server release is staged and
+promoted with `td-net release` ("Local operator workflow" in
+net/RELEASES.md), and the command fails where the repository has none; it
+never falls back to a source build. A release is the provider-neutral
+deployment, never a disk in a provider's format. `--vhd` and `td-infra package` make those from the
+composed image on this host.
+
 ### Cloud images
 
 The kernel carries each cloud's disk and NIC drivers (linux-x86-64's

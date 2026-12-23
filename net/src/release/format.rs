@@ -32,7 +32,7 @@ pub fn number(text: &str) -> Result<u64> {
 }
 
 /// Every release profile; collection and pulling walk each one's head.
-pub const PROFILES: &[&str] = &["system-x86-64", "server-x86-64"];
+pub const PROFILES: &[&str] = &["system-x86-64", "server-x86-64", "forge-server-x86-64"];
 
 pub fn profile(text: &str) -> Result<()> {
     if !PROFILES.contains(&text) {

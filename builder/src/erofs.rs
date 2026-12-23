@@ -1,4 +1,5 @@
-//! Deterministic EROFS image writer for the control-plane packer.
+//! Deterministic EROFS image writer for the control-plane packer, and a
+//! reader (`extract`) that copies one file out of an image it wrote.
 //!
 //! Linux 7.3.1 format: 4096-byte blocks, compact 32-byte inodes, metadata at
 //! block 1. Directories and symlinks use FLAT_PLAIN. Nonempty regular files
@@ -22,7 +23,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
 /// erofs block size. 4096 = `1 << blkszbits` with `blkszbits = 12`.
@@ -38,7 +39,7 @@ const INODE_SIZE: usize = 32;
 const DIRENT_SIZE: usize = 12;
 /// The inode table starts at block 1 (block 0 = boot area + superblock).
 const META_BLKADDR: u32 = 1;
-const EXTENT_SIZE: usize = 128 * 1024;
+pub const EXTENT_SIZE: usize = 128 * 1024;
 const EXTENT_RECORDS_OFFSET: usize = 48;
 const EXTENT_RECORD_SIZE: usize = 16;
 const EXTENT_FMT_ZSTD: u32 = 4 << 28;
@@ -726,6 +727,187 @@ pub fn build_image(root: &Path) -> io::Result<Vec<u8>> {
     Ok(img)
 }
 
+/// An extent record's length bits; the format is above them.
+const EXTENT_LENGTH_MASK: u32 = (1 << 28) - 1;
+
+fn refused(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+fn le16(bytes: &[u8], at: usize) -> io::Result<u16> {
+    bytes
+        .get(at..)
+        .and_then(|rest| rest.first_chunk())
+        .map(|field| u16::from_le_bytes(*field))
+        .ok_or_else(|| refused("erofs: field past its record"))
+}
+
+fn le32(bytes: &[u8], at: usize) -> io::Result<u32> {
+    bytes
+        .get(at..)
+        .and_then(|rest| rest.first_chunk())
+        .map(|field| u32::from_le_bytes(*field))
+        .ok_or_else(|| refused("erofs: field past its record"))
+}
+
+/// An inode's fields the reader uses, and its byte offset in the image.
+struct ReadInode {
+    at: u64,
+    layout: u16,
+    mode: u32,
+    size: u32,
+    start: u32,
+}
+
+fn read_inode(image: &fs::File, nid: u64) -> io::Result<ReadInode> {
+    let at = nid
+        .checked_mul(INODE_SIZE as u64)
+        .and_then(|slot| slot.checked_add(u64::from(META_BLKADDR) * BLOCK_SIZE as u64))
+        .ok_or_else(|| refused("erofs: inode number out of range"))?;
+    let mut raw = [0u8; INODE_SIZE];
+    image.read_exact_at(&mut raw, at)?;
+    Ok(ReadInode {
+        at,
+        layout: le16(&raw, 0)?,
+        mode: u32::from(le16(&raw, 4)?),
+        size: le32(&raw, 8)?,
+        start: le32(&raw, 16)?,
+    })
+}
+
+/// The inode number `name` has in one directory block.
+fn find_in_block(block: &[u8], name: &[u8]) -> io::Result<Option<u64>> {
+    let names_at = usize::from(le16(block, 8)?);
+    if names_at == 0 || !names_at.is_multiple_of(DIRENT_SIZE) {
+        return Err(refused("erofs: malformed directory block"));
+    }
+    let entry = |index: usize| -> io::Result<usize> {
+        le16(block, index * DIRENT_SIZE + 8).map(usize::from)
+    };
+    let count = names_at / DIRENT_SIZE;
+    for index in 0..count {
+        let start = entry(index)?;
+        let end = if index + 1 < count {
+            entry(index + 1)?
+        } else {
+            block.len()
+        };
+        let mut found = block
+            .get(start..end)
+            .ok_or_else(|| refused("erofs: malformed directory entry"))?;
+        // Only the block's last name is padded, with zeros.
+        if index + 1 == count {
+            found = found.split(|byte| *byte == 0).next().unwrap_or_default();
+        }
+        if found == name {
+            let at = index * DIRENT_SIZE;
+            return Ok(Some(
+                u64::from(le32(block, at)?) | (u64::from(le32(block, at + 4)?) << 32),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Copy the regular file at `path` (slash-separated, from the root, through
+/// real directories only) out of an image `build_image` wrote. Any other
+/// EROFS layout is refused. `encoded` holds one extent: `EXTENT_SIZE` bytes.
+pub fn extract(
+    image: &fs::File,
+    path: &str,
+    encoded: &mut [u8],
+    out: &mut impl io::Write,
+) -> io::Result<()> {
+    let mut head = [0u8; 128];
+    image.read_exact_at(&mut head, SUPER_OFFSET as u64)?;
+    if le32(&head, 0)? != MAGIC
+        || head.get(12) != Some(&BLKSZBITS)
+        || le32(&head, 40)? != META_BLKADDR
+        || le32(&head, 80)? != INCOMPAT_COMPR_CFGS
+        || le16(&head, 84)? != 1 << COMPRESSION_ZSTD
+    {
+        return Err(refused("not an erofs image td-builder writes"));
+    }
+    let mut inode = read_inode(image, u64::from(le16(&head, 14)?))?;
+    let mut block = [0u8; BLOCK_SIZE];
+    for name in path.split('/') {
+        if inode.mode & S_IFMT != S_IFDIR
+            || inode.layout != 0
+            || !(inode.size as usize).is_multiple_of(BLOCK_SIZE)
+        {
+            return Err(refused("erofs: a path component is not a directory"));
+        }
+        let mut found = None;
+        for index in 0..u64::from(inode.size) / BLOCK_SIZE as u64 {
+            let at = (u64::from(inode.start) + index) * BLOCK_SIZE as u64;
+            image.read_exact_at(&mut block, at)?;
+            found = find_in_block(&block, name.as_bytes())?;
+            if found.is_some() {
+                break;
+            }
+        }
+        let nid = found.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "erofs: the image has no such file")
+        })?;
+        inode = read_inode(image, nid)?;
+    }
+    if inode.mode & S_IFMT != S_IFREG {
+        return Err(refused("erofs: the path is not a regular file"));
+    }
+    copy_extents(image, &inode, encoded, out)
+}
+
+fn copy_extents(
+    image: &fs::File,
+    inode: &ReadInode,
+    encoded: &mut [u8],
+    out: &mut impl io::Write,
+) -> io::Result<()> {
+    if inode.size == 0 {
+        return Ok(());
+    }
+    // The compact inode, the map header at 32, then the extent records.
+    let mut header = [0u8; 8];
+    image.read_exact_at(&mut header, inode.at + INODE_SIZE as u64)?;
+    let extents = inode.size.div_ceil(EXTENT_SIZE as u32);
+    if u64::from(inode.layout) != I_FORMAT_COMPRESSED_FULL
+        || u64::from(le16(&header, 4)?) != ADVISE_EXTENTS_16B
+        || le32(&header, 0)? != extents
+    {
+        return Err(refused("erofs: unsupported file layout"));
+    }
+    if encoded.len() < EXTENT_SIZE {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    for index in 0..extents {
+        let mut record = [0u8; EXTENT_RECORD_SIZE];
+        let at =
+            inode.at + EXTENT_RECORDS_OFFSET as u64 + u64::from(index) * EXTENT_RECORD_SIZE as u64;
+        image.read_exact_at(&mut record, at)?;
+        let logical = index * EXTENT_SIZE as u32;
+        let want = (inode.size - logical).min(EXTENT_SIZE as u32) as usize;
+        let plen = le32(&record, 0)?;
+        let start = u64::from(le32(&record, 4)?) | (u64::from(le32(&record, 8)?) << 32);
+        let bytes = encoded
+            .get_mut(..(plen & EXTENT_LENGTH_MASK) as usize)
+            .filter(|_| le32(&record, 12).is_ok_and(|at| at == logical))
+            .ok_or_else(|| refused("erofs: malformed extent"))?;
+        image.read_exact_at(bytes, start)?;
+        match plen & !EXTENT_LENGTH_MASK {
+            EXTENT_FMT_ZSTD => {
+                let plain = crate::zstd::decompress(bytes, want)?;
+                if plain.len() != want {
+                    return Err(refused("erofs: an extent has the wrong length"));
+                }
+                out.write_all(&plain)?;
+            }
+            0 if bytes.len() == want => out.write_all(bytes)?,
+            _ => return Err(refused("erofs: malformed extent")),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1281,5 +1463,55 @@ mod tests {
             "non-UTF8 name must survive verbatim; got {entries:?}"
         );
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn extract_copies_one_file_out_of_a_written_image() {
+        let dir = tmpdir("extract");
+        let root = dir.join("root");
+        fs::create_dir_all(root.join("lib/deep")).unwrap();
+        // Several extents: compressible, incompressible, and a short tail.
+        let mut noise = 0x9e37_79b9_7f4a_7c15u64;
+        let mut big = vec![7u8; EXTENT_SIZE];
+        big.extend((0..EXTENT_SIZE + 5).map(|_| {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            noise as u8
+        }));
+        fs::write(root.join("lib/deep/big"), &big).unwrap();
+        fs::write(root.join("lib/empty"), b"").unwrap();
+        // Enough siblings that the directory spans blocks.
+        for index in 0..600 {
+            fs::write(root.join(format!("lib/sibling-{index:04}")), [1]).unwrap();
+        }
+        std::os::unix::fs::symlink("deep", root.join("lib/link")).unwrap();
+        let path = dir.join("image");
+        let bytes = build_image(&root).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let read = |name: &str| {
+            let (mut out, mut encoded) = (Vec::new(), vec![0; EXTENT_SIZE]);
+            let image = fs::File::open(&path).unwrap();
+            extract(&image, name, &mut encoded, &mut out).map(|()| out)
+        };
+        assert_eq!(read("lib/deep/big").unwrap(), big);
+        assert_eq!(read("lib/empty").unwrap(), b"");
+        assert_eq!(read("lib/sibling-0599").unwrap(), [1]);
+        for refused in [
+            "lib",
+            "lib/link",
+            "lib/link/big",
+            "lib/none",
+            "",
+            "/lib/empty",
+        ] {
+            assert!(read(refused).is_err(), "{refused:?}");
+        }
+        fs::write(&path, &bytes[..bytes.len() - BLOCK_SIZE]).unwrap();
+        assert!(read("lib/deep/big").is_err());
+        let mut other = bytes.clone();
+        other[SUPER_OFFSET] ^= 1;
+        fs::write(&path, &other).unwrap();
+        assert!(read("lib/empty").is_err());
     }
 }

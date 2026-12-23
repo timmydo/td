@@ -1,7 +1,8 @@
 //! `server-image`: a server deployment on a disk image that UEFI firmware
-//! boots unchanged (td-svc/DESIGN.md §10, "Profiles"). The kernel carries
-//! virtio, NVMe and e1000 drivers, not Hyper-V's or ENA's, so of the clouds
-//! only a virtio machine boots it yet.
+//! boots unchanged (td-svc/DESIGN.md, "Profiles"; "Cloud images" there says
+//! which clouds' disks and NICs its kernel drives and what each cloud needs).
+//! The deployment is built from the recipe graph, or with `--from-release`
+//! taken from a signed release (`server_release`).
 //!
 //! The image is the installed layout of td-install/DESIGN.md §4: a GPT
 //! whose ESP holds the deployment's EFI-stub kernel and a selector bound to
@@ -19,6 +20,7 @@ use std::sync::atomic::AtomicU64;
 use td_engine::allocation::Alloc;
 
 use super::build_iso::{live_medium, publish, refuse_stale, staged_path, Admitted, LiveMedium};
+use super::server_release::{Source, ENDPOINT};
 use super::{
     build_btrfs_tools, build_system_stem, create_persistent_volume_layout, create_scratch_dir,
     media, provision_selector, RunVolume, Scratch, TestProbes, VerifiedSelector, VolumeLayout,
@@ -71,6 +73,8 @@ pub(crate) struct ServerImageOptions {
     /// The disk's size; an ISO has none of its own.
     pub(crate) disk_gib: u64,
     pub(crate) format: Format,
+    /// Compose from this signed release instead of building.
+    pub(crate) release: Option<Source>,
 }
 
 impl ServerImageOptions {
@@ -93,7 +97,8 @@ impl ServerImageOptions {
 pub(crate) fn usage() -> String {
     format!(
         "usage: server-image [--out FILE] [--user NAME] [--authorized-keys FILE]... \
-         [--admin-key FILE] [--builder | --forge DIR | --devbox] [--size GIB] [--vhd | --iso]\n       \
+         [--admin-key FILE] [--builder | --forge DIR | --devbox] [--size GIB] [--vhd | --iso] \
+         [--from-release [--release-url URL] [--release-root FILE]]\n       \
          --builder               grant the primary account KVM access on a persistent disk\n       \
          --forge DIR             build the persistent forge with operator.pub, primary,\n       \
          \x20                       backup and known_hosts (see td-forge/OPERATOR.md)\n       \
@@ -111,7 +116,13 @@ pub(crate) fn usage() -> String {
          --vhd                   append a fixed-VHD footer, the disk format Azure\n       \
          \x20                       takes and AWS imports (at most {MAX_VHD_GIB} GiB)\n       \
          --iso                   boot the server installer from optical or USB media\n       \
-         \x20                       and install its deployment on a separate disk"
+         \x20                       and install its deployment on a separate disk\n       \
+         --from-release          compose from the signed prebuilt release instead of\n       \
+         \x20                       building the system; not with --builder\n       \
+         --release-url URL       its repository: https://, loopback http:// or\n       \
+         \x20                       file:/absolute/path (default {ENDPOINT})\n       \
+         --release-root FILE     the root document it must verify under (default\n       \
+         \x20                       the publisher's, td-update/src/official.root)"
     )
 }
 
@@ -124,6 +135,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
     let mut keys = Vec::new();
     let mut disk_gib = None;
     let mut format = None;
+    let mut released = false;
+    let mut source = Source::default();
     let mut rest = args.iter();
     while let Some(argument) = rest.next() {
         let mut value = |what: &str| {
@@ -194,6 +207,23 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
                     return Err(twice());
                 }
             }
+            "--from-release" => {
+                if std::mem::replace(&mut released, true) {
+                    return Err(twice());
+                }
+            }
+            "--release-url" => {
+                if source.url.is_some() {
+                    return Err(twice());
+                }
+                source.url = Some(value("a URL")?);
+            }
+            "--release-root" => {
+                if source.root.is_some() {
+                    return Err(twice());
+                }
+                source.root = Some(PathBuf::from(value("a file")?));
+            }
             other => return Err(format!("unknown argument '{other}'\n{}", usage())),
         }
     }
@@ -207,6 +237,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
             "--devbox marks a raw or VHD disk of the standard server",
         )
         .unwrap_or_default());
+    }
+    if !released && source != Source::default() {
+        return Err("--release-url and --release-root go with --from-release".into());
+    }
+    if released && profile == ServerProfile::Builder {
+        return Err("the builder server has no signed release; build it from source".into());
     }
     if format == Format::Iso && disk_gib.is_some() {
         return Err("--size sizes a disk; an ISO is sized by what it carries".into());
@@ -231,6 +267,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServerImageOptions, String> 
         profile,
         disk_gib,
         format,
+        release: released.then_some(source),
     })
 }
 
@@ -460,6 +497,57 @@ pub(crate) fn run(
         dir: create_scratch_dir(runner.scratch_dir(), &SEQ)?,
     };
     let identity = root_owned_identity(runner)?;
+    let (staged, id) = stage(
+        runner.admission,
+        &inputs,
+        &identity,
+        options,
+        account,
+        &scratch.dir,
+    )?;
+    drop(lock);
+    finish(&staged, options, account, &id)
+}
+
+/// The same image from a signed release's deployment, building no recipe.
+/// `repo` is the checkout and `home` keeps the release state.
+pub(crate) fn run_released(
+    admission: &Alloc,
+    repo: &Path,
+    home: &Path,
+    options: &ServerImageOptions,
+    account: &ProvisionedAccount,
+) -> Result<(), String> {
+    let source = options.release.as_ref().ok_or("no release was named")?;
+    let fetched = super::server_release::fetch(repo, home, source, options.stem(), account)?;
+    let (staged, id) = stage(
+        admission,
+        &fetched.inputs,
+        &fetched.identity,
+        options,
+        account,
+        &fetched.work.dir,
+    )?;
+    if let Err(error) = fetched.is_deployment(&id) {
+        let _ = fs::remove_file(&staged);
+        return Err(error);
+    }
+    finish(&staged, options, account, &id)?;
+    // Last, where a reader of the result sees it.
+    super::server_release::warn_of_other_source(repo, &fetched.commit);
+    Ok(())
+}
+
+/// Compose the image beside its destination, returning it and its
+/// deployment ID.
+fn stage(
+    admission: &Alloc,
+    inputs: &ImageInputs,
+    identity: &RunVolume,
+    options: &ServerImageOptions,
+    account: &ProvisionedAccount,
+    scratch: &Path,
+) -> Result<(PathBuf, String), String> {
     let staged = staged_path(&options.out)?;
     refuse_stale(&staged)?;
     let disk_bytes = options
@@ -467,25 +555,33 @@ pub(crate) fn run(
         .checked_mul(GIB)
         .ok_or("the disk size overflows")?;
     let id = match options.format {
-        Format::Iso => compose_iso(runner.admission, &inputs, account, &scratch.dir, &staged)?,
+        Format::Iso => compose_iso(admission, inputs, account, scratch, &staged)?,
         format => {
             compose(
-                runner.admission,
-                &inputs,
-                &identity,
+                admission,
+                inputs,
+                identity,
                 account,
                 Disk::Published {
                     bytes: disk_bytes,
                     format,
                 },
-                &scratch.dir,
+                scratch,
                 &staged,
             )?
             .initial_id
         }
     };
-    drop(lock);
-    publish(&staged, &options.out, Admitted::Absent)?;
+    Ok((staged, id))
+}
+
+fn finish(
+    staged: &Path,
+    options: &ServerImageOptions,
+    account: &ProvisionedAccount,
+    id: &str,
+) -> Result<(), String> {
+    publish(staged, &options.out, Admitted::Absent)?;
     let (what, boot) = match options.format {
         Format::Iso => (
             "a live medium".to_string(),
@@ -494,7 +590,7 @@ pub(crate) fn run(
         ),
         _ => (
             format!("{} GiB", options.disk_gib),
-            "Boot it under UEFI firmware with virtio or NVMe storage.",
+            "Boot it under UEFI firmware with Secure Boot off.",
         ),
     };
     println!(
@@ -514,7 +610,8 @@ pub(crate) struct ImageInputs {
     pub(crate) deployment: PathBuf,
     pub(crate) mkfs: PathBuf,
     pub(crate) btrfs: PathBuf,
-    gateway: Option<PathBuf>,
+    /// The td-https that checks a forge's HTTPS enrollment.
+    pub(super) gateway: Option<PathBuf>,
 }
 
 impl ImageInputs {
@@ -1057,6 +1154,7 @@ mod tests {
                 devbox: false,
                 disk_gib: DEFAULT_DISK_GIB,
                 format: Format::Raw,
+                release: None,
             }
         );
         assert_eq!(
@@ -1083,6 +1181,7 @@ mod tests {
                 devbox: false,
                 disk_gib: 16,
                 format: Format::Vhd,
+                release: None,
             }
         );
         assert_eq!(
@@ -1098,12 +1197,46 @@ mod tests {
             assert!(image.devbox, "{options:?}");
             assert_eq!(image.stem(), STEM);
         }
+        let image = parse_args(&args(&[
+            "--forge",
+            "config",
+            "--from-release",
+            "--release-url",
+            "file:/r",
+            "--release-root",
+            "root",
+        ]))
+        .unwrap();
+        assert_eq!(image.stem(), FORGE);
+        assert_eq!(
+            image.release,
+            Some(Source {
+                url: Some("file:/r".into()),
+                root: Some(PathBuf::from("root")),
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&["--from-release"])).unwrap().release,
+            Some(Source::default())
+        );
         for options in [vec!["--builder"], vec!["--vhd", "--builder"]] {
             let image = parse_args(&args(&options)).unwrap();
             assert_eq!(image.stem(), "builder-server-x86-64");
             assert!(image.forge().is_none());
         }
         for bad in [
+            vec!["--from-release", "--builder"],
+            vec!["--from-release", "--from-release"],
+            vec!["--from-release", "--release-url"],
+            vec!["--release-url", "file:/r"],
+            vec!["--release-root", "root"],
+            vec![
+                "--from-release",
+                "--release-root",
+                "a",
+                "--release-root",
+                "b",
+            ],
             vec!["--builder", "--iso"],
             vec!["--builder", "--builder"],
             vec!["--builder", "--forge", "config"],

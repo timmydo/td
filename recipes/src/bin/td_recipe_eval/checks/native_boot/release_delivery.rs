@@ -9,10 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[allow(dead_code)] // This host-only oracle uses the guard's Drop cleanup.
 pub(super) mod fixture_temp;
 
-const COMMIT: &str = "ffffffffffffffffffffffffffffffffffffffff";
+pub(super) const COMMIT: &str = "ffffffffffffffffffffffffffffffffffffffff";
 
 pub(super) struct Delivery {
-    program: PathBuf,
+    pub(super) program: PathBuf,
     work: PathBuf,
     sequence: u64,
     profile: &'static str,
@@ -89,7 +89,9 @@ impl Delivery {
         String::from_utf8(output.stdout).map_err(|_| "release fixture output is not UTF-8".into())
     }
 
-    pub(super) fn materialize(&mut self, candidate: &Path) -> Result<(), String> {
+    /// Sign `deployment` as the next release and select it in the
+    /// repository `repo`, made if absent.
+    pub(super) fn publish(&mut self, repo: &str, deployment: &Path) -> Result<(), String> {
         self.sequence = self
             .sequence
             .checked_add(1)
@@ -98,12 +100,10 @@ impl Delivery {
         let issued = now()?;
         let expires = (issued + 7200).to_string();
         let issued = issued.to_string();
-        let candidate_text = candidate.to_str().ok_or("non-UTF-8 candidate path")?;
-        let id = crate::sha256::sha256_file(&candidate.join("manifest"))
-            .map_err(|e| format!("hash release fixture manifest: {e}"))?;
+        let deployment = deployment.to_str().ok_or("non-UTF-8 deployment path")?;
         let index = self.command(&[
             "publish",
-            &self.path("repo")?,
+            &self.path(repo)?,
             &self.path("root")?,
             &self.path("release.key")?,
             self.profile,
@@ -111,7 +111,7 @@ impl Delivery {
             &sequence,
             &issued,
             &expires,
-            candidate_text,
+            deployment,
         ])?;
         let index = index
             .strip_suffix('\n')
@@ -121,7 +121,7 @@ impl Delivery {
         }
         self.command(&[
             "promote",
-            &self.path("repo")?,
+            &self.path(repo)?,
             &self.path("root")?,
             &self.path("release.key")?,
             self.profile,
@@ -130,6 +130,13 @@ impl Delivery {
             &issued,
             &expires,
         ])?;
+        Ok(())
+    }
+
+    pub(super) fn materialize(&mut self, candidate: &Path) -> Result<(), String> {
+        let id = crate::sha256::sha256_file(&candidate.join("manifest"))
+            .map_err(|e| format!("hash release fixture manifest: {e}"))?;
+        self.publish("repo", candidate)?;
         // The caller owns this seed tree. Stage beside the candidate so rename
         // remains on one filesystem even when TMPDIR is a separate mount.
         let parent = candidate.parent().ok_or("candidate has no parent")?;

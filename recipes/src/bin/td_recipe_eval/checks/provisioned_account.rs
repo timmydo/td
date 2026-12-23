@@ -194,7 +194,14 @@ impl ProvisionedAccount {
         Ok(())
     }
 
-    // The static executable from this deployment owns ACME syntax.
+    /// Whether `validate_web` needs a td-https to ask.
+    pub(crate) fn serves_https(&self) -> bool {
+        self.forge
+            .as_ref()
+            .is_some_and(|forge| forge.review.is_some())
+    }
+
+    // The static executable from this deployment's source owns ACME syntax.
     // Check the review origin offline before writing the persistent volume.
     pub(crate) fn validate_web(&self, gateway: Option<&Path>) -> Result<(), String> {
         use std::process::{Command, Stdio};
@@ -230,6 +237,21 @@ impl ProvisionedAccount {
 
     pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) fn is_devbox(&self) -> bool {
+        self.devbox
+    }
+
+    /// `check_name` against the tables of a deployment this checkout did not
+    /// build, whose accounts can differ from its recipe's.
+    pub(crate) fn check_tables(
+        &self,
+        image: &str,
+        passwd: &str,
+        group: &str,
+    ) -> Result<(), String> {
+        name_is_free(image, &self.name, passwd, group)
     }
 
     pub(crate) fn key_count(&self) -> usize {
@@ -331,9 +353,18 @@ fn check_name(stem: &str, name: &str) -> Result<(), String> {
     }) {
         return Err("the name is reserved for a session or application account".into());
     }
-    let passwd = etc_table(stem, "passwd")?;
-    let primary = primary_account::parse(&passwd).map_err(|error| error.to_string())?;
-    let taken = [passwd, etc_table(stem, "group")?].iter().any(|table| {
+    name_is_free(
+        stem,
+        name,
+        &etc_table(stem, "passwd")?,
+        &etc_table(stem, "group")?,
+    )
+}
+
+/// That no account or group but the primary's own holds `name`.
+fn name_is_free(image: &str, name: &str, passwd: &str, group: &str) -> Result<(), String> {
+    let primary = primary_account::parse(passwd).map_err(|error| error.to_string())?;
+    let taken = [passwd, group].iter().any(|table| {
         table
             .lines()
             .filter_map(|line| line.split(':').next())
@@ -341,7 +372,7 @@ fn check_name(stem: &str, name: &str) -> Result<(), String> {
     });
     if taken {
         return Err(format!(
-            "{stem} already has an account or group of that name"
+            "{image} already has an account or group named {name:?}"
         ));
     }
     Ok(())
@@ -435,6 +466,28 @@ mod tests {
             ["tda", "tdb", "tdc", "tdi", "tdp", "tdv", "tdw"]
         );
         assert!(check_name("td-no-such-recipe", "ada").is_err());
+    }
+
+    /// A name this checkout's image leaves free is refused where the image
+    /// it goes into has taken it.
+    #[test]
+    fn a_name_is_held_to_the_tables_of_the_image_it_enters() {
+        let passwd = etc_table(STEM, "passwd").unwrap();
+        let group = etc_table(STEM, "group").unwrap();
+        let account = ProvisionedAccount::new(
+            STEM,
+            "ada",
+            &format!("{KEY_TYPE} {}", blob(KEY_TYPE, &[7; 32])),
+        )
+        .unwrap();
+        assert_eq!(account.check_tables("it", &passwd, &group), Ok(()));
+        let user = format!("{passwd}ada:!:981:981:Service:/run/ada:/bin/false\n");
+        let members = format!("{group}ada:x:981:\n");
+        for (passwd, group) in [(&user, &group), (&passwd, &members)] {
+            let refused = account.check_tables("it", passwd, group).unwrap_err();
+            assert!(refused.contains("it already has"), "{refused}");
+        }
+        assert!(account.check_tables("it", "", &group).is_err());
     }
 
     fn blob(kind: &str, key: &[u8]) -> String {

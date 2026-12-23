@@ -14,7 +14,16 @@ the publisher applied security fixes. It is a td protocol, not TUF.
 
 The operator provisions a root document and profile out of band with
 `td-net release init STATE ROOT PROFILE`. Supported profiles are
-`system-x86-64` and `server-x86-64`. Both ship td-admin.
+`system-x86-64`, `server-x86-64` and `forge-server-x86-64`. All ship
+td-admin. An installed forge does not follow its stream by default
+(`td-update/ADMIN.md`); `./build-server-image --from-release` composes a
+disk from it (`td-svc/DESIGN.md`, "An image from a signed release").
+A td-net refuses a repository that holds an index for a profile it does
+not know: `gc` and `gc-s3` delete nothing and `pull-s3` fails with
+"unsupported release profile". So the first release of a new profile ends
+publishing and collection from older checkouts, and removing a profile
+from td-net does the same while the repository holds its indexes. Clients
+of the other profiles are unaffected.
 Protect client state: copying or deleting it loses replay protection.
 There is no network trust-on-first-use, automatic source fallback or automatic
 key recovery. Explicit local recovery is specified in `td-update/ADMIN.md`.
@@ -266,7 +275,8 @@ COMMIT and building. Rebuild all three host tools for every release: recipes
 embed some program sources at evaluator compile time, so reusing an older
 evaluator can silently build older bytes. The signing tool verifies payload hashes, but does not
 prove that an operator-supplied commit produced those bytes. For server
-images, use `server-x86-64` for both the build and profile.
+images, use `server-x86-64` or `forge-server-x86-64` for both the build
+and profile.
 
 With an already provisioned ROOT document and RELEASE_PRIVATE key outside
 the local repository, stage a signed release:

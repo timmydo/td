@@ -981,6 +981,9 @@ changes the store format or a gateway flag. Two services that both want
 td-db run two instances anyway, as `forge-db` is one today.
 
 `forge-server-x86-64` and `./build-server-image --forge` are deleted.
+The release protocol keeps the profile name while the release repository
+holds an index for it: a td-net without the name can neither collect nor
+pull that repository (`net/RELEASES.md`).
 `builder-server-x86-64`, which grants KVM and starts no worker, is
 unaffected.
 
