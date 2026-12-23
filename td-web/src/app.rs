@@ -12617,6 +12617,27 @@ mod tests {
         assert_eq!(app.hover, None);
     }
 
+    #[test]
+    fn forge_patch_keeps_tabs_and_scrolls_to_its_last_column() {
+        let code = format!("a\tb  {}end", "x".repeat(180));
+        let markup=format!("<style>pre{{overflow:auto;tab-size:4}}.patch span{{display:inline-block;min-width:100%;padding:0 .5rem}}</style><pre class=patch><span>{code}</span></pre>");
+        let mut app = app(site().page("https://example.org/d", "text/html", &markup));
+        typed(&mut app, "example.org/d");
+        for width in [390, 1280] {
+            resize(&mut app, width);
+            assert!(page_text(&app).contains(&code));
+            let glyphs = painted(&mut app);
+            let a = glyphs.iter().find(|g| g.1 == 'a').unwrap();
+            let b = glyphs.iter().find(|g| g.1 == 'b').unwrap();
+            assert_eq!(b.0 - a.0, 4 * CELL_WIDTH as i64);
+            app.scroll_across(10000);
+            assert!(app.current.view.x > 0);
+            assert!(painted(&mut app).iter().any(|g| g.1 == 'd'));
+            app.scroll_across(-10000);
+            assert_eq!(app.current.view.x, 0);
+        }
+    }
+
     /// The wheel's columns scroll a page wider than the pane across, as
     /// `Left` and `Right` do.
     #[test]

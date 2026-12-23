@@ -1824,15 +1824,22 @@ pub(crate) fn advance(
 ) -> i64 {
     (f64::from(metrics.advance(style, shown)) + spacing).max(0.0) as i64
 }
-/// TAB_SPACES spaces as this style lays a space, letter-spacing included.
+/// A length or a multiple of this block’s space including letter spacing.
 pub(crate) fn tab_interval(
     metrics: &mut (impl FontMetrics + ?Sized),
     style: &ComputedStyle,
     spacing: f64,
 ) -> Result<i64, Error> {
-    advance(metrics, style, ' ', spacing)
-        .checked_mul(TAB_SPACES)
-        .ok_or(Error::Invalid)
+    let n = match style.get(Property::TabSize) {
+        Some(ComputedValue::Length(Length::Px(px))) => *px * f64::from(UNIT),
+        Some(ComputedValue::Number(n)) => *n * advance(metrics, style, ' ', spacing) as f64,
+        _ => {
+            return advance(metrics, style, ' ', spacing)
+                .checked_mul(TAB_SPACES)
+                .ok_or(Error::Invalid)
+        }
+    };
+    Ok(round(n) as i64)
 }
 /// To the next stop after `pen`, measured from the line's start; a zero
 /// interval lays a tab with no advance.

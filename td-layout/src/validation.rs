@@ -201,6 +201,18 @@ mod tests {
     }
 
     #[test]
+    fn tab_stops_take_the_preserving_blocks_inherited_interval() {
+        let html="<div><pre>a\tx</pre><pre style='tab-size:20px'>a\tx</pre><pre style='tab-size:0'>a\tx</pre></div>";
+        let doc = td_html::document::parse(html).unwrap();
+        let css = sheets("div{tab-size:4}");
+        let styled = StyledDocument::new(&doc, &css, html.len(), Limits::default()).unwrap();
+        let out = layout(&styled, &mut Metrics, &Request::new(400.0, 720.0)).unwrap();
+        assert_eq!(out.lines[0].width, 40.0);
+        assert_eq!(out.lines[1].width, 28.0);
+        assert_eq!(out.lines[2].width, 16.0);
+    }
+
+    #[test]
     fn tab_stops_and_cuts_through_block_layout_and_windows() {
         let html = "<pre>界\tx\n<span>ab</span>\tc</pre><p>aaaaaaa<img>b</p><p>cc";
         let doc = td_html::document::parse(html).unwrap();

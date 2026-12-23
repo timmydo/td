@@ -78,6 +78,8 @@ pub enum Property {
     BorderCollapse,
     BorderSpacing,
     PointerEvents,
+    TabSize,
+    TextUnderlineOffset,
     // The rare group (`Rare`): not inherited, rarely set, last.
     Clear,
     Opacity,
@@ -181,6 +183,8 @@ impl Property {
         Self::BorderCollapse,
         Self::BorderSpacing,
         Self::PointerEvents,
+        Self::TabSize,
+        Self::TextUnderlineOffset,
         Self::Clear,
         Self::Opacity,
         Self::Top,
@@ -290,6 +294,8 @@ impl Property {
             Self::BorderCollapse => "border-collapse",
             Self::BorderSpacing => "border-spacing",
             Self::PointerEvents => "pointer-events",
+            Self::TabSize => "tab-size",
+            Self::TextUnderlineOffset => "text-underline-offset",
             Self::TableLayout => "table-layout",
             Self::FlexDirection => "flex-direction",
             Self::FlexWrap => "flex-wrap",
@@ -361,6 +367,8 @@ impl Property {
                 | Self::BorderCollapse
                 | Self::BorderSpacing
                 | Self::PointerEvents
+                | Self::TabSize
+                | Self::TextUnderlineOffset
         )
     }
 
@@ -401,6 +409,7 @@ impl Property {
                     | Self::Left
                     | Self::VerticalAlign
                     | Self::TextIndent
+                    | Self::TextUnderlineOffset
                     | Self::ScrollMarginTop
                     | Self::LetterSpacing
                     | Self::BoxShadow
@@ -420,7 +429,11 @@ impl Property {
         self.border()
             || matches!(
                 self,
-                Self::LetterSpacing | Self::BorderSpacing | Self::BoxShadow | Self::ScrollMarginTop
+                Self::LetterSpacing
+                    | Self::BorderSpacing
+                    | Self::BoxShadow
+                    | Self::ScrollMarginTop
+                    | Self::TabSize
             )
     }
     fn border(self) -> bool {
@@ -474,6 +487,8 @@ impl Property {
             Self::ListStyleType => ComputedValue::Keyword("disc"),
             Self::ListStylePosition => ComputedValue::Keyword("outside"),
             Self::TextAlign => ComputedValue::Keyword("start"),
+            Self::TabSize => ComputedValue::Number(8.0),
+            Self::TextUnderlineOffset => ComputedValue::Keyword("auto"),
             Self::LineHeight | Self::FontVariant | Self::LetterSpacing => {
                 ComputedValue::Keyword("normal")
             }

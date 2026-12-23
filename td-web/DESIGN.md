@@ -4732,7 +4732,7 @@ no further), on a fragment by its x,
 and between scalars by the halves of their advances, replayed through
 td-layout's `inline::replay` with the layout's metrics and the style of
 the block that laid the line (`Line::block`, td-layout §3), which sets
-the tab stops: it gives a tab
+the tab stops according to its inherited `tab-size`. Replay gives a tab
 the advance to its stop and its own byte, and refuses a fragment whose
 advances do not sum to its width, an untabbed one only after reporting
 its scalars, so the window thread gathers a fragment's scalars before
@@ -5058,7 +5058,10 @@ order, then every glyph, in each paint layer in turn (below,
    selection and the link under the pointer, else the focused link, on
    `SELECTED`; the underlines, overlines and line-throughs it takes
    from itself and its ancestors, as CSS propagates them, as fills
-   across the fragment, a pixel thick at scale one; and a replaced
+   across the fragment, a pixel thick at scale one. The fragment's
+   inherited `text-underline-offset` sets the distance from its
+   baseline, percentages relative to its font size and auto one
+   stroke below. A replaced
    element's picture (an inline-block's placeholder, which is none,
    drawing nothing) once its layout has fitted it, an `Image` held
    back in the fills' order and charged its pixels as a fill is (it is
@@ -6407,9 +6410,7 @@ SHA-256 in `script-src`.
 
 **Gaps that need no design decision.**
 
-- td-css ignores `color-scheme`,
-  `user-select`, `text-underline-offset` and
-  `tab-size`.
+- td-css ignores `color-scheme` and `user-select`.
 - A `<bdi>` is not isolated.
 
 **Gaps that need the owner's decision.**

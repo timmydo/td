@@ -435,6 +435,13 @@ fn chunks<T>(
     Ok(out)
 }
 
+pub(crate) fn underline_offset(style: &ComputedStyle) -> Option<f64> {
+    match style.get(Property::TextUnderlineOffset) {
+        Some(ComputedValue::Length(value)) => value.resolve(style.font_size()),
+        _ => None,
+    }
+}
+
 /// A line's box, where its fills fall, and its glyphs' ink.
 fn line_extent(styled: &Styled, measure: &mut Measure, scale: f64, line: &Line) -> Extent {
     let (mut top, mut bottom) = (line.y, line.y + line.height);
@@ -444,6 +451,19 @@ fn line_extent(styled: &Styled, measure: &mut Measure, scale: f64, line: &Line) 
             let (above, below) = measure.glyph_ink(style, baseline, scale);
             top = top.min(above);
             bottom = bottom.max(below);
+            if let Some(offset) = underline_offset(style) {
+                let at = if fragment.generated {
+                    styled.styled().generated_box(fragment).map(|id| id.index())
+                } else {
+                    styled.box_of(fragment.node)
+                };
+                if at.is_some_and(|at| styled.decorations(at) & UNDERLINE != 0) {
+                    // Baseline and offset round separately, then a stroke.
+                    let y = baseline + offset;
+                    top = top.min(y - 2.0 / scale);
+                    bottom = bottom.max(y + 1.0 + 3.0 / scale);
+                }
+            }
         }
     }
     for replaced in line.replaced.iter() {

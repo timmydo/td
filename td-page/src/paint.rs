@@ -1703,8 +1703,10 @@ fn paint_text(
     let size = i64::from(font.size.pixels(frame.surface_scale()));
     let x = frame.x(f.x);
     let width = u32::try_from(frame.x(f.x + f.width) - x).unwrap_or(0);
+    let offset = crate::page::underline_offset(style)
+        .map_or(scale, |n| math::round(n * frame.density()) as i64);
     for (bit, y) in [
-        (UNDERLINE, baseline + scale),
+        (UNDERLINE, baseline.saturating_add(offset)),
         (OVERLINE, line_top),
         (LINE_THROUGH, baseline - size * 3 / 10),
     ] {
@@ -4521,6 +4523,20 @@ mod tests {
     }
 
     #[test]
+    fn underline_offset_follows_the_inherited_font_relative_length() {
+        let y = |markup| {
+            let (out, _) = draws(markup, Marks::default());
+            fills(&out)
+                .iter()
+                .find(|(r, c)| *c == 0x102030 && r.height == 1)
+                .unwrap()
+                .0
+                .y
+        };
+        assert_eq!(y("<p style='color:#102030;text-decoration:underline;text-underline-offset:.25em'><span>x</span></p>")-y("<p style='color:#102030;text-decoration:underline'><span>x</span></p>"),3);
+    }
+
+    #[test]
     fn a_check_box_is_filled_only_checked() {
         let fills_of = |markup: &str| {
             let (out, _) = draws(markup, Marks::default());
@@ -6038,6 +6054,39 @@ mod tests {
         let worked = shadow_work(&shadows, &caster);
         // 300 rows, each 2 units and 3 a shadow, and sorting 18 cuts.
         assert!(worked >= 300 * (2 + 3 * 8 + 18), "{worked}");
+    }
+
+    #[test]
+    fn an_underline_past_the_line_paints_when_only_it_is_damaged() {
+        let page=laid("<p style='margin:0;color:#102030;text-decoration:underline;text-underline-offset:40px'>abc");
+        let l = &page.lines()[0];
+        let y = frame().y(l.y + l.baseline) + 40;
+        let damage = Rect {
+            x: 0,
+            y,
+            width: 400,
+            height: 1,
+        };
+        let memory = Budget::new(64 << 20).unwrap();
+        let mut painted = false;
+        paint(
+            &page,
+            &mut measure(WANT),
+            &frame(),
+            damage,
+            &Marks::default(),
+            &mut Scratch::new(&memory),
+            &mut |d| {
+                painted |= matches!(
+                    d.primitive,
+                    Primitive::Fill {
+                        color: 0x102030,
+                        ..
+                    }
+                ) && d.clip.y == y;
+            },
+        );
+        assert!(painted);
     }
 
     /// A box whose shadow reaches damage it does not meet is visited for

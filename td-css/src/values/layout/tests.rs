@@ -148,6 +148,12 @@ fn each_added_longhand_has_a_typed_value() {
             "border-box",
             ComputedValue::Keyword("border-box"),
         ),
+        (TabSize, "4", ComputedValue::Number(4.0)),
+        (
+            TextUnderlineOffset,
+            ".25em",
+            ComputedValue::Length(Length::Px(4.0)),
+        ),
         (MinWidth, "2em", ComputedValue::Length(Length::Px(32.0))),
         (
             MaxWidth,
@@ -267,7 +273,14 @@ fn each_added_longhand_has_a_typed_value() {
         ),
     ];
     assert_eq!(cases.len() + 25, Property::ALL.len());
-    assert_eq!(Property::ALL.len(), 98);
+    assert_eq!(Property::ALL.len(), 100);
+    let parent = child("tab-size:2.5;tab-size:50%;tab-size:-2;text-underline-offset:-3px");
+    let inherited = style("", Some(&parent));
+    assert_eq!(inherited.get(TabSize), Some(&ComputedValue::Number(2.5)));
+    assert_eq!(
+        inherited.get(TextUnderlineOffset),
+        Some(&ComputedValue::Length(Length::Px(-3.0)))
+    );
     for bad in [
         "scroll-margin-top:calc(2px + 3px);scroll-margin-top:50%",
         "scroll-margin-top:calc(2px + 3px);scroll-margin-top:calc(10% + 1px)",

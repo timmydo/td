@@ -378,12 +378,12 @@ prose-compatible break test; output positions retain subpixel precision.
 **Tab stops.** Where white space is preserved, a tab advances to the
 next multiple of the tab interval measured from its line's start pen,
 the block container's starting content edge (beside a left float, the
-float's edge, §5, "Floats"), before text-align shifts the line. The interval is `TAB_SPACES` (8, CSS tab-size's initial
-value) times the advance of a space in the block container's style,
-its letter-spacing included, in 1/64 px (CSS Text 3 §4.2): the strut
-style an inline sequence is laid with, looked up once a sequence, so a
-smaller or spaced run inside the block meets the block's stops. td-css
-has neither `tab-size` nor `word-spacing`, so the interval is fixed. A
+float's edge, §5, "Floats"), before text-align shifts the line. The interval in 1/64 px is the
+block container's inherited `tab-size`. A length sets the interval
+directly. A number (initially 8) multiplies the advance of a space
+in the block container's style, including letter spacing. Use the
+strut style once per inline sequence so smaller runs meet the same
+stops. A
 tab on a stop advances a whole interval, and a tab always advances
 unless the interval is zero (a space of no advance), when tabs have
 none. CSS's rule that a tab nearer its stop than 0.5ch takes the next
@@ -3456,7 +3456,7 @@ static is, and scrolling it, are open. The input
 limit a caller sets, the
 cascade without style attributes and the byte limit per layout request
 are §6's "Caller-set limits"; each line's block and end (`Line::block`,
-`Line::end`) are §3's and §4's "Line ends"; eight-column tab stops where
+`Line::end`) are §3's and §4's "Line ends"; the block's tab stops where
 white space is preserved, a tab costing no fragment, and a line past
 MAX_LINE_SCALARS cut and marked, or broken where it wraps, rather than
 refused, are §4's "Tab stops" and "Long lines". A tabbed text page costs

@@ -287,6 +287,8 @@ pub(super) fn extra(p: Property) -> bool {
             | BorderCollapse
             | BorderSpacing
             | PointerEvents
+            | TabSize
+            | TextUnderlineOffset
             | TableLayout
             | FlexDirection
             | FlexWrap
@@ -388,6 +390,13 @@ pub(super) fn parse(
                 parse_length(p, v, memory)?
             }
         }
+        TabSize => match v {
+            [Component::Token(Token::Number(n))] => number(&n.representation)
+                .filter(|n| *n >= 0.0)
+                .map(|n| Specified::Ready(ComputedValue::Number(n.min(MAX_ABSOLUTE_VALUE)))),
+            _ => parse_length(p, v, memory)?,
+        },
+        TextUnderlineOffset => keyword(v, &["auto"]).or(parse_length(p, v, memory)?),
         Opacity => {
             let n = match v {
                 [Component::Token(Token::Number(n))] => number(&n.representation),
