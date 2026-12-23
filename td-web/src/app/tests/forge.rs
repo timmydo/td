@@ -23,8 +23,10 @@ const WHO: &str = "Tester <test@example.invalid> 1760000000 +0230";
 /// the browser's own `origin` are forwarded, and the reply is CGI's.
 /// Refusals no request of td-web's can meet (framing, encodings, a
 /// GET with a body, an explicitly empty `Origin`) are not modelled.
+/// Tls forwards the request to the td-https fixture for real gateway handling.
 enum Gateway {
     Session(PathBuf),
+    Tls(PathBuf),
     Operator { tool: PathBuf, root: PathBuf },
 }
 
@@ -42,6 +44,31 @@ impl Gateway {
             return Err(format!("no route to {}", url.text()));
         }
         let target = url.path_and_query();
+        if let Self::Tls(socket) = self {
+            let mut request = format!("{method} {target} HTTP/1.1\r\nConnection: close\r\n");
+            if !cookie.is_empty() {
+                request.push_str(&format!("Cookie: {cookie}\r\n"));
+            }
+            if !origin.is_empty() {
+                request.push_str(&format!("Origin: {origin}\r\n"));
+            }
+            if let Some(body) = body {
+                request.push_str(&format!("Content-Type: {}\r\n", body.media));
+            }
+            request.push_str("\r\n");
+            let mut stream = UnixStream::connect(socket).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            if let Some(body) = body {
+                stream.write_all(body.bytes).unwrap();
+            }
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut raw = Vec::new();
+            stream.take((4 << 20) + 1).read_to_end(&mut raw).unwrap();
+            assert!(raw.len() <= 4 << 20);
+            return parse_reply(&raw);
+        }
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         if path != "/" {
             return Ok(answer(400, b"Invalid request."));
@@ -113,15 +140,35 @@ fn parse_reply(raw: &[u8]) -> Result<Reply, String> {
         body: raw[split + 4..].to_vec(),
         ..Reply::default()
     };
-    for line in head.split("\r\n") {
+    let status_code = |s: &str| -> Result<u16, &str> {
+        let digits = s
+            .split(' ')
+            .next()
+            .filter(|d| d.len() == 3)
+            .ok_or("bad status")?;
+        digits
+            .parse()
+            .ok()
+            .filter(|&code| (100..600).contains(&code))
+            .ok_or("bad status")
+    };
+    let http = head.starts_with("HTTP/1.1 ");
+    for (index, line) in head.split("\r\n").enumerate() {
+        if let Some(status) = line.strip_prefix("HTTP/1.1 ").filter(|_| index == 0) {
+            reply.status = status_code(status)?;
+            continue;
+        }
         let (name, value) = line.split_once(": ").ok_or("bad CGI header")?;
-        if name.eq_ignore_ascii_case("status") {
-            reply.status = value[..3].parse().map_err(|_| "bad status")?;
+        if !http && name.eq_ignore_ascii_case("status") {
+            reply.status = status_code(value)?;
         } else {
             reply
                 .headers
                 .push((name.to_ascii_lowercase(), value.to_string()));
         }
+    }
+    if reply.status == 0 {
+        return Err("missing status".into());
     }
     Ok(reply)
 }
@@ -224,7 +271,7 @@ impl Forge {
         run(&mut self.command(args), "")
     }
 
-    fn start(large: bool) -> Self {
+    fn start(large: bool, tls: Option<&std::path::Path>) -> Self {
         let tool = input("TD_TEST_FORGE");
         let db = input("TD_TEST_DB_SERVER");
         let schema = input("TD_TEST_FORGE_SCHEMA");
@@ -352,13 +399,15 @@ impl Forge {
             ],
             "",
         );
-        let socket = root.join("private/review.sock");
+        let private = tls.unwrap_or(&root).join("private");
+        let socket = private.join("review.sock");
         let review = service(
             Command::new(&tool)
                 .current_dir(&root)
                 .env_clear()
                 .env("TD_FORGE_RUN", root.join("run"))
-                .args(["review-scgi", "repo", HOST, "alex", "private"]),
+                .args(["review-scgi", "repo", HOST, "alex"])
+                .arg(&private),
             || socket.exists(),
         );
         Self {
@@ -444,6 +493,14 @@ fn qualify_forge_review_site() {
     if std::env::var("TD_WEB_FORGE_QUALIFY").as_deref() != Ok("1") {
         return;
     }
+    if let Some(root) = std::env::var_os("TD_WEB_TLS_ROOT").map(PathBuf::from) {
+        assert!(
+            root.is_absolute() && root.is_dir(),
+            "TD_WEB_TLS_ROOT: {root:?}"
+        );
+        qualify_decision("approve-land", Some(&root));
+        return;
+    }
     qualify_builder();
     for decision in [
         "approve-land",
@@ -453,13 +510,13 @@ fn qualify_forge_review_site() {
         "rejected",
         "share",
     ] {
-        qualify_decision(decision);
+        qualify_decision(decision, None);
     }
 }
 
 // Only the CGI operator can edit capacity. The paired site is read-only.
 fn qualify_builder() {
-    let forge = Forge::start(false);
+    let forge = Forge::start(false, None);
     forge.run(&["set-builder", "repo", "desk", "0", "9", "1"]);
     let mut app = app_over(Arc::new(Gateway::Operator {
         tool: forge.tool.clone(),
@@ -503,8 +560,8 @@ fn qualify_builder() {
 }
 
 // Each decision closes a submission. Give each its own repository.
-fn qualify_decision(decision: &str) {
-    let forge = Forge::start(decision == "rejected");
+fn qualify_decision(decision: &str, tls: Option<&std::path::Path>) {
+    let forge = Forge::start(decision == "rejected", tls);
     if decision == "land" {
         forge.run(&[
             "approve",
@@ -527,9 +584,10 @@ fn qualify_decision(decision: &str) {
             "103",
         ]);
     }
-    let gateway = Arc::new(Gateway::Session(
-        forge.dir.path().join("private/review.sock"),
-    ));
+    let gateway = Arc::new(match tls {
+        Some(root) => Gateway::Tls(root.join("client.sock")),
+        None => Gateway::Session(forge.dir.path().join("private/review.sock")),
+    });
     let mut app = app_over(gateway);
     let home = format!("https://{HOST}/");
     // Unpaired: the sign-in page, shown with its 401.
@@ -548,7 +606,8 @@ fn qualify_decision(decision: &str) {
     let command = code_text(&app);
     let code = command.rsplit(' ').next().unwrap();
     assert_eq!(code.len(), 16, "{command}");
-    forge.run(&["pair-review", "private", code]);
+    let private = tls.unwrap_or(forge.dir.path()).join("private");
+    forge.run(&["pair-review", private.to_str().unwrap(), code]);
     let claim = button(&app, "pair", "claim");
     press(&mut app, claim);
     assert!(

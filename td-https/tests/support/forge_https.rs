@@ -282,6 +282,82 @@ fn form(page: &str, action: &str) -> String {
     format!("{action}={}", button.split_once('"').unwrap().0)
 }
 
+// Keep the TLS fixture on this side of the crypto dependency boundary.
+// The browser sends the request line, its own headers and body to this
+// one-origin test transport; the gateway sees them over verified TLS.
+#[test]
+#[ignore = "requires the td-web test binary and the forge qualification inputs"]
+fn qualify_td_web_https() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::net::UnixListener;
+    let Some(binary) = std::env::var_os("TD_TEST_WEB").map(PathBuf::from) else {
+        return;
+    };
+    assert!(
+        binary.is_absolute() && binary.is_file(),
+        "TD_TEST_WEB: {binary:?}"
+    );
+    let tmp = td_fs::TempDir::new("browser-tls").unwrap();
+    let private = tmp.join("private");
+    td_fs::private_dir(&private).unwrap();
+    let host = Host::new(tmp.path(), REVIEW);
+    let _gateway = host.gateway(&private.join("review.sock"));
+    let listener = UnixListener::bind(tmp.join("client.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut web = Service(
+        Command::new(binary)
+            .stdin(Stdio::null())
+            .args([
+                "--ignored",
+                "--exact",
+                "app::tests::forge::qualify_forge_review_site",
+            ])
+            .env("TD_WEB_FORGE_QUALIFY", "1")
+            .env("TD_WEB_TLS_ROOT", tmp.path())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut requests = 0;
+    loop {
+        assert!(Instant::now() < deadline, "browser qualification timed out");
+        if let Some(status) = web.0.try_wait().unwrap() {
+            assert!(
+                status.success() && requests > 0,
+                "{status}, {requests} requests"
+            );
+            return;
+        }
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        let mut request = String::new();
+        (&mut stream)
+            .take(65537)
+            .read_to_string(&mut request)
+            .unwrap();
+        assert!(request.len() <= 65536);
+        let (line, rest) = request.split_once("\r\n").unwrap();
+        let (headers, body) = rest.split_once("\r\n\r\n").unwrap();
+        let reply = host
+            .try_http(
+                &format!("{line}\r\nHost: "),
+                &format!("{headers}\r\n"),
+                body,
+            )
+            .unwrap();
+        stream.write_all(reply.as_bytes()).unwrap();
+        requests += 1;
+    }
+}
+
 #[test]
 fn handshake_limit_and_recovery() {
     let tmp = td_fs::TempDir::new("https-peers").unwrap();

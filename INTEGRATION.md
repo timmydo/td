@@ -393,6 +393,32 @@ runs its suite with `1` (TESTING.md): td-db-server refuses the shared
 mode-1777 root, as under `qualify_forge_https`. The gate never runs
 this ignored test.
 
+To run the approve-and-land scenario through td-https, use the same
+release inputs and build both test binaries. Set `web` to the absolute
+path of the td-web unit test executable printed by Cargo and `https`
+to that of the `acme_protocol` test printed by the crypto wrapper.
+Prefix relative paths from either command with `$PWD/`.
+
+```sh
+cargo test --locked --offline --manifest-path td-web/Cargo.toml --bin td-web --no-run
+td-feed warm crate-local td-crypto td-crypto
+target/release/td-builder gate-crates crypto-cargo test --manifest-path td-https/Cargo.toml
+TD_TEST_FORGE="$PWD/td-forge/target/release/td-forge" \
+TD_TEST_DB_SERVER="$PWD/td-db-server/target/release/td-db-server" \
+TD_TEST_FORGE_SCHEMA="$PWD/td-forge/forge.tdb" \
+TD_TEST_TRUSTED_ROOT=private TD_TEST_WEB="$web" \
+    target/release/td-builder run-capped "$https" --ignored --exact forge_https::qualify_td_web_https
+```
+
+The HTTPS test owns the gateway, local certificate and client. It runs
+the browser test in the same private root. A test fetcher sends the
+browser's method, target, headers and body over a private Unix socket.
+The client supplies the fixed Host and content length, verifies TLS on
+loopback and returns the gateway response. The browser handles redirects
+and cookies. This exercises neither production DNS nor the system fetch
+service, which refuses loopback. The readiness probe before the review
+handler starts can log a 502.
+
 ### SSH and recovery
 
 Run from a committed td checkout with a built release td-builder,

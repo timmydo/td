@@ -6355,6 +6355,8 @@ opt-in `qualify_forge_review_site` (INTEGRATION.md, "Forge
 qualification") drives the window through a real local forge: it
 pairs, browses, comments, shares feedback, queues and cancels advice,
 exercises the decisions and signs out. The CGI profile edits builders.
+The opt-in `qualify_td_web_https` drives the approve-and-land scenario
+through a local td-https gateway with a test TLS client.
 
 **What the site asks.** Every page is server-rendered HTML under
 `default-src 'none'; style-src 'unsafe-inline'; base-uri 'none';
