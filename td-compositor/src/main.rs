@@ -1677,7 +1677,7 @@ mod confinement {
         assert_eq!(
             fingerprint(include_str!("../../td-authd/src/consent.rs")),
             0x0fa54ab146d99049,
-            "shared consent changed: reconcile td-secret/src/lib.rs, td-authd/tests/confinement.rs and this pin"
+            "shared consent changed: reconcile td-secret's lib.rs, td-authd's confinement test and this pin"
         );
         assert_eq!(fingerprint(AUTHORITY), AUTHORITY_FINGERPRINT);
         // Root cuts a refusal to its reason bound, which the cache and

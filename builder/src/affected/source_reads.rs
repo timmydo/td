@@ -1,4 +1,4 @@
-//! Conservative file scopes for the first hop of shared-source readers.
+//! Conservative file scopes for shared-source readers.
 
 use std::path::{Path, PathBuf};
 use td_engine::embed_scan::{
@@ -7,12 +7,73 @@ use td_engine::embed_scan::{
     strip_comments,
 };
 
-/// Unknown or assembled paths retain the whole-crate edge.
+/// What a named file can reach past the first hop, where any crate may be
+/// the affected one.
+pub(super) struct Beyond<'a> {
+    pub(super) roster: &'a [super::GateCrate],
+    /// Whether an evaluator source changed.
+    pub(super) evaluator: bool,
+}
+
+impl Beyond<'_> {
+    /// Whether `code` may find a crate's file at run time. The files it
+    /// only embeds go to `follow`.
+    fn may_find(&self, code: &str, mut follow: impl FnMut(Vec<String>)) -> bool {
+        if agent_directory(code)
+            || (self.evaluator && super::may_read_evaluator(code))
+            || self.splits_a_name(code)
+        {
+            return true;
+        }
+        for (slash, _) in code.match_indices('/') {
+            let Some((at, name)) = self.crate_before(code, slash) else {
+                continue;
+            };
+            if !starts_a_name(code.get(..at).unwrap_or("")) {
+                continue;
+            }
+            match named_files(code, name) {
+                Some(files) => follow(files),
+                None => return true,
+            }
+        }
+        false
+    }
+
+    /// The crate whose name ends at `slash`, and where that name starts.
+    fn crate_before(&self, text: &str, slash: usize) -> Option<(usize, &str)> {
+        let before = text.get(..slash)?;
+        self.roster.iter().find_map(|c| {
+            let rest = before.strip_suffix(c.name.as_str())?;
+            Some((rest.len(), c.name.as_str()))
+        })
+    }
+
+    /// `split_directory` for every crate at once.
+    fn splits_a_name(&self, code: &str) -> bool {
+        let (joined, boundaries) = joined_literals(code);
+        joined.match_indices('/').any(|(slash, _)| {
+            self.crate_before(&joined, slash).is_some_and(|(at, _)| {
+                let next = boundaries.partition_point(|b| *b <= at);
+                boundaries.get(next).is_some_and(|b| *b < slash)
+            })
+        }) || concat_matches(code, |joined| {
+            joined
+                .match_indices('/')
+                .any(|(slash, _)| self.crate_before(joined, slash).is_some())
+        })
+    }
+}
+
+/// Whether the files of `donor` that `text` names reach a changed one.
+/// Unknown or assembled paths retain the whole-crate edge. `beyond` follows
+/// what those files name in every crate, not in `donor` alone.
 pub(super) fn may_read_changed(
     root: &Path,
     text: &str,
     donor: &str,
     changed: &[String],
+    beyond: Option<&Beyond<'_>>,
 ) -> Result<bool, String> {
     if has_computed_embed(&strip_comments(text)) || (donor == "td-agent" && agent_directory(text)) {
         return Ok(true);
@@ -77,10 +138,14 @@ pub(super) fn may_read_changed(
             pending.push(included);
         }
         // A shared file can inspect another donor file without an embed.
-        let Some(named) = named_files(&code, donor) else {
-            return Ok(true);
+        let mut follow = |files: Vec<String>| pending.extend(files);
+        let uncertain = match beyond {
+            Some(beyond) => beyond.may_find(&code, follow),
+            None => named_files(&code, donor).map(&mut follow).is_none(),
         };
-        pending.extend(named);
+        if uncertain {
+            return Ok(true);
+        }
     }
     Ok(false)
 }
@@ -107,6 +172,38 @@ fn agent_directory(text: &str) -> bool {
         })
 }
 
+/// Starts of literals that name no source: paths of a running system or a
+/// person's home, control groups, Git refs, and a checkout under `src/`,
+/// which this repository's root does not have. A path that is joined to the
+/// root can start with any other `/`.
+const ELSEWHERE: &[&str] = &["/home/", "/run/", "0::/", "refs/", "src/"];
+
+/// Whether the string literal `prefix` ends in started as such a path, with
+/// nothing before the directory that could end it, leave it or begin
+/// another. Only a home directory's name may be filled in.
+fn names_no_source(prefix: &str) -> bool {
+    prefix.rsplit_once('"').is_some_and(|(_, literal)| {
+        let Some(rest) = ELSEWHERE.iter().find_map(|s| literal.strip_prefix(s)) else {
+            return false;
+        };
+        let name = |c: char| c == '_' || c.is_ascii_alphanumeric();
+        let rest = literal
+            .strip_prefix("/home/{")
+            .and_then(|filled| filled.split_once("}/"))
+            .filter(|(filled, _)| !filled.is_empty() && filled.chars().all(name))
+            .map_or(rest, |(_, rest)| rest);
+        !rest.contains("..") && rest.chars().all(|c| name(c) || "-./".contains(c))
+    })
+}
+
+/// Whether a crate's name can start after `prefix`. A field after an
+/// escaped newline has 'n' just before it.
+fn starts_a_name(prefix: &str) -> bool {
+    !prefix.chars().next_back().is_some_and(super::is_name_char)
+        || prefix.ends_with(r"\n")
+        || prefix.ends_with(r"\t")
+}
+
 /// All directory mentions must finish as literal file paths. A directory,
 /// placeholder, escape or parent traversal cannot establish a narrow scope.
 fn named_files(text: &str, donor: &str) -> Option<Vec<String>> {
@@ -115,14 +212,12 @@ fn named_files(text: &str, donor: &str) -> Option<Vec<String>> {
     let mut rest = text;
     while let Some(at) = rest.find(&needle) {
         let prefix = rest.get(..at)?;
-        let before = prefix.chars().next_back();
         let tail = rest.get(at..)?;
         rest = tail.get(needle.len()..)?;
-        // A field after an escaped newline has 'n' just before the donor.
-        if before.is_some_and(super::is_name_char)
-            && !prefix.ends_with(r"\n")
-            && !prefix.ends_with(r"\t")
-        {
+        if !starts_a_name(prefix) {
+            continue;
+        }
+        if names_no_source(prefix) {
             continue;
         }
         let len = tail
@@ -239,12 +334,7 @@ fn conditional_paths(code: &str) -> Vec<(String, bool)> {
 /// Joining literals must not hide an additional donor name beside a direct
 /// import. A boundary inside the directory spelling makes its reads uncertain.
 pub(super) fn split_directory(text: &str, needle: &str) -> bool {
-    let mut joined = String::new();
-    let mut boundaries = Vec::new();
-    for part in string_literals(text) {
-        boundaries.push(joined.len());
-        joined.push_str(part);
-    }
+    let (joined, boundaries) = joined_literals(text);
     // A program name followed by an unrelated absolute argument is not a
     // source-directory spelling. Check slash-only splits within concat!
     // expressions, while splits inside the crate name remain uncertain.
@@ -254,6 +344,17 @@ pub(super) fn split_directory(text: &str, needle: &str) -> bool {
             .iter()
             .any(|b| at < *b && *b < at.saturating_add(name_len))
     }) || concat_matches(text, |joined| joined.contains(needle))
+}
+
+/// The string literals of `text` in one, and where each starts there.
+fn joined_literals(text: &str) -> (String, Vec<usize>) {
+    let mut joined = String::new();
+    let mut boundaries = Vec::new();
+    for part in string_literals(text) {
+        boundaries.push(joined.len());
+        joined.push_str(part);
+    }
+    (joined, boundaries)
 }
 
 /// The bodies of `text`'s string literals, raw ones included, in order. A
@@ -655,7 +756,7 @@ mod tests {
     }
 
     fn reads(root: &Path, text: &str, changed: &str) -> bool {
-        may_read_changed(root, text, "td-aa", &[changed.to_string()]).unwrap()
+        may_read_changed(root, text, "td-aa", &[changed.to_string()], None).unwrap()
     }
 
     #[test]
@@ -668,7 +769,7 @@ mod tests {
             let code = format!("{fixture}\n{extra}");
             let mut text = format!("prefix\n{code}");
             omit_agent_fixtures(path, &code, &mut text, "prefix\n".len());
-            may_read_changed(&root, &text, "td-agent", &changes).unwrap()
+            may_read_changed(&root, &text, "td-agent", &changes, None).unwrap()
         };
         assert!(!reads(reader, ""));
         assert!(reads(Path::new("td-other/src/lib.rs"), ""));
@@ -733,6 +834,77 @@ mod tests {
         .unwrap();
         assert!(!reads(&root, text, "td-aa/src/private.rs"));
         assert!(reads(&root, text, "td-aa/src/child.rs"));
+    }
+
+    /// A followed file may find any crate's file, however it spells the name.
+    #[test]
+    fn a_followed_file_is_searched_for_every_crate() {
+        let roster = ["td-aa", "td-ee"].map(|name| super::super::GateCrate {
+            name: name.to_string(),
+            ..Default::default()
+        });
+        let beyond = |evaluator| Beyond {
+            roster: &roster,
+            evaluator,
+        };
+        let finds = |code: &str| beyond(false).may_find(code, |_| {});
+        for code in [
+            "read(\"../td-ee/src/other.rs\")",
+            "read_dir(\"../td-ee/src\")",
+            "read(concat!(\"../td-ee\", \"/src/other.rs\"))",
+            "read(concat!(\"../td-e\", \"e/src/other.rs\"))",
+            "read([\"../td-e\", \"e/src/other.rs\"].concat())",
+            "for p in \"x\\ntd-ee/src/other.rs\".lines() { read(p) }",
+        ] {
+            assert!(finds(code), "{code}");
+        }
+        for code in [
+            "read(\"/run/td-ee/src/other.rs\")",
+            "read(\"xtd-ee/src/other.rs\")",
+            "run(\"td-ee\", \"/src/other.rs\")",
+            "read(\"td_recipe_eval/a.rs\")",
+        ] {
+            assert!(!finds(code), "{code}");
+        }
+        assert!(beyond(true).may_find("read(\"td_recipe_eval/a.rs\")", |_| {}));
+        let mut followed = Vec::new();
+        let embeds = "include!(\"../../td-ee/src/other.rs\");";
+        assert!(!beyond(false).may_find(embeds, |files| followed.extend(files)));
+        assert_eq!(followed, ["td-ee/src/other.rs"]);
+    }
+
+    #[test]
+    fn paths_of_a_running_system_name_no_source() {
+        let root = fixture();
+        for text in [
+            "Path::new(\"/run/td-aa/1000/key\")",
+            "format!(\"/home/{name}/src/td-aa/work\")",
+            "home.join(\"src/td-aa/work\")",
+            "\"0::/td-aa/pair\\n\"",
+            "format!(\"refs/td-aa/start/{}\", id)",
+        ] {
+            assert!(!reads(&root, text, "td-aa/src/private.rs"), "{text}");
+        }
+        for text in [
+            "concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../td-aa/src\")",
+            "format!(\"{root}/td-aa/src\")",
+            "root.join(\"/run/../td-aa/src\")",
+            "\"/run/x ../td-aa/src\"",
+            "\"/var/run/td-aa/src\"",
+            "format!(\"/run/{dir}/td-aa/src/private.rs\")",
+            "format!(\"src/{dir}/td-aa/src/private.rs\")",
+            "format!(\"/home/{name}/{dir}/td-aa/src/private.rs\")",
+            "format!(\"/home/{name}:{dir}/td-aa/src/private.rs\")",
+            "format!(\"/home/{name} {dir}/td-aa/src/private.rs\")",
+            "format!(\"/home/{name}x/{dir}/td-aa/src/private.rs\")",
+            "format!(\"/home/{name}x/td-aa/src/private.rs\")",
+            "format!(\"/home/{name}td-aa/src/private.rs\")",
+            "format!(\"/home/{name}:td-aa/src/private.rs\")",
+            "\"/run/x:td-aa/src/private.rs\"",
+            "\"src/x:td-aa/src/private.rs\"",
+        ] {
+            assert!(reads(&root, text, "td-aa/src/private.rs"), "{text}");
+        }
     }
 
     #[test]

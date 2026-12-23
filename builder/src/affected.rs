@@ -5444,7 +5444,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "a60a78cfb89929b9009bb63fb6ec2d0f4c6b41b8665a2d075e84094c7fa15f3a";
+    "e8265a76354721362ce88c2d53d46d8538e392914fb3bbc7a9262f2634033a63";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -6075,6 +6075,7 @@ fn toml_string(value: &str) -> Option<&str> {
 /// wants the gate and cannot wear the prefix is an amendment here, which is the
 /// same reviewed act that adding a row used to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 struct GateCrate {
     trusted_test_root: Option<&'static str>,
     native_compositor_tests: bool,
@@ -7939,10 +7940,52 @@ fn changed_roster_crates(roster: &[GateCrate], changed: &[String]) -> Option<Vec
     (workspace_only || inventory || !selected.is_empty()).then_some(selected)
 }
 
-/// Only the initial changed source files have a precise scope: existing
-/// `.rs` files under the donor's `src/` or `tests/`. Once a consumer is
-/// affected, its whole output may change, so subsequent hops retain the
-/// existing crate-wide closure, including cycles back to a seed.
+/// A changed source file: an existing `.rs` file under `owner`'s `src/` or
+/// `tests/`. Any other path may decide more than its own text.
+fn exact_source(root: &Path, owner: &str, path: &str) -> bool {
+    path.strip_prefix(owner)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rest| rest.starts_with("src/") || rest.starts_with("tests/"))
+        && path.ends_with(".rs")
+        && root.join(path).is_file()
+}
+
+/// How far a file named past the first hop is followed, when every path of
+/// `changed` is an exact source file of a roster crate, an evaluator source
+/// that still exists, or owes the workspace alone: a crate that reads one of
+/// the last kind takes every command before this. None for any other path.
+fn beyond_first_hop<'a>(
+    root: &Path,
+    roster: &'a [GateCrate],
+    changed: &[String],
+) -> Option<source_reads::Beyond<'a>> {
+    let mut evaluator = false;
+    for path in changed {
+        let (owner, _) = path.split_once('/')?;
+        if roster.iter().any(|c| c.name == owner) {
+            if !exact_source(root, owner, path) {
+                return None;
+            }
+        } else if evaluator_source(path) {
+            if !path.ends_with(".rs") || !regular_source(root, path) {
+                return None;
+            }
+            evaluator = true;
+        } else if mail_restore_input(path)
+            || !(workspace_only_change(path) || path == crate::allocation_guard::INVENTORY)
+        {
+            return None;
+        }
+    }
+    Some(source_reads::Beyond { roster, evaluator })
+}
+
+/// The first hop from changed source files (`exact_source`) reaches only
+/// the consumers those files reach. A consumer that links an affected
+/// crate, runs its tool or finds its files at run time sees its whole
+/// output, at any distance. One that only compiles in or embeds named
+/// files sees those files: past the first hop it is affected when they,
+/// followed through every crate, reach a changed one.
 fn close_over_changed_readers(
     root: &Path,
     roster: &[GateCrate],
@@ -7950,15 +7993,21 @@ fn close_over_changed_readers(
     readers: &[(String, Vec<String>)],
     changed: &[String],
 ) -> Result<(), String> {
-    let mut pending: Vec<(String, bool)> = selected.iter().map(|s| (s.clone(), true)).collect();
+    // A path outside the crates may have selected any of them, for more
+    // than the crate's own changed files.
+    let own = changed.iter().all(|p| {
+        p.split_once('/')
+            .is_some_and(|(owner, _)| roster.iter().any(|c| c.name == owner))
+            || p == crate::allocation_guard::INVENTORY
+            || (workspace_only_change(p) && !evaluator_source(p) && !mail_restore_input(p))
+    });
+    let mut pending: Vec<(String, bool)> = selected.iter().map(|s| (s.clone(), own)).collect();
     let mut full = Vec::new();
     let mut inputs = std::collections::BTreeMap::new();
+    let beyond = beyond_first_hop(root, roster, changed);
     while let Some((donor, precise)) = pending.pop() {
         if full.contains(&donor) {
             continue;
-        }
-        if !precise {
-            full.push(donor.clone());
         }
         let prefix = format!("{donor}/");
         let paths: Vec<String> = changed
@@ -7966,20 +8015,22 @@ fn close_over_changed_readers(
             .filter(|p| p.starts_with(&prefix))
             .cloned()
             .collect();
-        let precise = precise
-            && !paths.is_empty()
-            && paths.iter().all(|p| {
-                p.strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| rest.starts_with("src/") || rest.starts_with("tests/"))
-                    && p.ends_with(".rs")
-                    && root.join(p).is_file()
-            });
+        let precise =
+            precise && !paths.is_empty() && paths.iter().all(|p| exact_source(root, &donor, p));
+        if !precise {
+            full.push(donor.clone());
+        }
+        let scope = match (precise, &beyond) {
+            (true, _) => Some((paths.as_slice(), None)),
+            (false, Some(beyond)) => Some((changed, Some(beyond))),
+            (false, None) => None,
+        };
         for (_, consumers) in readers.iter().filter(|(name, _)| name == &donor) {
             for consumer in consumers {
                 let Some(reader) = roster.iter().find(|c| c.name == *consumer) else {
                     return Err(format!("reader {consumer} is outside the crate roster"));
                 };
-                if precise {
+                if let Some((files, beyond)) = scope {
                     if !inputs.contains_key(consumer) {
                         inputs.insert(
                             consumer.clone(),
@@ -7993,7 +8044,8 @@ fn close_over_changed_readers(
                         || manifest_names(manifest, &donor)
                         || (reader.native_compositor_tests && donor == "td-compositor")
                         || (consumer == "td-mta" && donor == "td-mail");
-                    if !whole && !source_reads::may_read_changed(root, text, &donor, &paths)? {
+                    if !whole && !source_reads::may_read_changed(root, text, &donor, files, beyond)?
+                    {
                         continue;
                     }
                 }
@@ -12565,7 +12617,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_reader_reached_again_gets_its_full_dependency_closure() {
+    fn a_cycle_back_to_the_changed_crate_ends_and_keeps_its_dependents() {
         let root = crate::test_temp::TempDir::new("td-reader-scope-cycle").unwrap();
         for (name, source, dependency) in [
             ("td-aa", "include_str!(\"../../td-bb/src/lib.rs\");", ""),
@@ -12598,15 +12650,164 @@ mod tests {
             names.dedup();
             names
         };
-        assert_eq!(
-            selected("td-aa/src/shared.rs"),
-            ["td-aa", "td-bb", "td-cc", "td-dd"]
-        );
+        // td-cc embeds one file of td-aa, which reaches no changed one.
+        assert_eq!(selected("td-aa/src/shared.rs"), ["td-aa", "td-bb", "td-dd"]);
         assert_eq!(selected("td-aa/src/other.rs"), ["td-aa", "td-dd"]);
         assert_eq!(
             selected("td-aa/Cargo.toml"),
             ["td-aa", "td-bb", "td-cc", "td-dd"]
         );
+    }
+
+    /// td-aa changes, td-bb embeds its `src/shared.rs` through
+    /// `src/link.rs` and links nothing, td-ee embeds it in `src/other.rs`,
+    /// which its `src/mid.rs` reads at run time, and td-cc has `source` with
+    /// `dependency`. Whether a change to `td-aa/src/shared.rs`, with
+    /// `also`, selects td-cc.
+    fn second_hop_selects(link: &str, source: &str, dependency: &str, also: &[&str]) -> bool {
+        let root = crate::test_temp::TempDir::new("td-reader-second-hop").unwrap();
+        for (name, source, dependency) in [
+            ("td-aa", "pub fn value() {}\n", ""),
+            ("td-bb", "include_str!(\"link.rs\");\n", ""),
+            ("td-ee", "#[path = \"mid.rs\"]\nmod mid;\n", ""),
+            ("td-zz", "pub fn value() {}\n", ""),
+            ("td-cc", source, dependency),
+        ] {
+            std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+            std::fs::write(
+                root.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{dependency}"),
+            )
+            .unwrap();
+            std::fs::write(root.join(name).join("src/lib.rs"), source).unwrap();
+        }
+        std::fs::write(root.join("td-aa/src/shared.rs"), "fn value() {}\n").unwrap();
+        std::fs::write(root.join("td-bb/src/link.rs"), link).unwrap();
+        std::fs::write(root.join("td-bb/src/plain.rs"), "fn value() {}\n").unwrap();
+        let other = "include_str!(\"../../td-aa/src/shared.rs\");\n";
+        std::fs::write(root.join("td-ee/src/other.rs"), other).unwrap();
+        let mid = "fn f() { std::fs::read(\"../td-ee/src/other.rs\"); }\n";
+        std::fs::write(root.join("td-ee/src/mid.rs"), mid).unwrap();
+        let mut paths = vec!["td-aa/src/shared.rs".to_string()];
+        paths.extend(also.iter().map(|p| p.to_string()));
+        let cmds = cargo_test_cmds(&root, &paths).unwrap();
+        let has = |name| cmds.iter().any(|c| cmd_manifest_crate(c) == Some(name));
+        assert!(has("td-aa") && has("td-bb"), "{cmds:?}");
+        has("td-cc")
+    }
+
+    #[test]
+    fn a_reader_past_the_first_hop_is_selected_by_the_files_it_names() {
+        const EMBEDS: &str = "include_str!(\"../../td-aa/src/shared.rs\");\n";
+        const PLAIN: &str = "include_str!(\"../../td-bb/src/plain.rs\");\n";
+        const LINK: &str = "include_str!(\"../../td-bb/src/link.rs\");\n";
+        let dependency = "[dependencies]\ntd-bb = { path = \"../td-bb\" }\n";
+        // The named file reaches the changed one, or does not.
+        assert!(second_hop_selects(EMBEDS, LINK, "", &[]));
+        assert!(!second_hop_selects(EMBEDS, PLAIN, "", &[]));
+        // It finds the changed one, or its directory, at run time.
+        for read in [
+            "fn f() { std::fs::read(\"../td-aa/src/shared.rs\"); }\n",
+            "fn f() { std::fs::read_dir(root.join(\"td-aa/src\")); }\n",
+        ] {
+            assert!(second_hop_selects(read, LINK, "", &[]), "{read}");
+            assert!(!second_hop_selects(read, PLAIN, "", &[]), "{read}");
+        }
+        // The way leads through a third crate, read at run time by the
+        // named file or by one that file embeds.
+        for link in [
+            "fn f() { std::fs::read(\"../td-ee/src/other.rs\"); }\n",
+            "include_str!(\"../../td-ee/src/mid.rs\");\n",
+        ] {
+            assert!(second_hop_selects(link, LINK, "", &[]), "{link}");
+        }
+        // It links the affected crate, or reads its files at run time.
+        assert!(second_hop_selects(EMBEDS, "fn f() {}\n", dependency, &[]));
+        let runtime = "fn f() { std::fs::read(\"../td-bb/src/plain.rs\"); }\n";
+        assert!(second_hop_selects(EMBEDS, runtime, "", &[]));
+        // A changed path beyond source text, in any crate or the evaluator,
+        // keeps the later hops whole; one that owes the workspace alone, or
+        // an evaluator source no named file finds, does not.
+        for path in [
+            "td-aa/Cargo.toml",
+            "td-aa/src/gone.rs",
+            "td-zz/Cargo.toml",
+            "td-zz/src/gone.rs",
+            "recipes/src/bin/td_recipe_eval/gone.rs",
+        ] {
+            assert!(second_hop_selects(EMBEDS, PLAIN, "", &[path]), "{path}");
+        }
+        for path in ["builder/src/main.rs", "recipes/src/recipes/td-boot.rs"] {
+            assert!(!second_hop_selects(EMBEDS, PLAIN, "", &[path]), "{path}");
+        }
+    }
+
+    /// td-aa reads the evaluator in a file td-cc embeds. The evaluator's
+    /// change reaches td-cc whether or not td-aa changes elsewhere too.
+    #[test]
+    fn a_crate_selected_from_outside_keeps_its_readers_when_it_changes_too() {
+        let root = crate::test_temp::TempDir::new("td-reader-outside").unwrap();
+        let reads = "fn f() { std::fs::read(\"../recipes/src/bin/td_recipe_eval/a.rs\"); }\n";
+        for (path, text) in [
+            ("td-aa/Cargo.toml", "[package]\nname = \"td-aa\"\n"),
+            ("td-aa/src/lib.rs", "include!(\"reads.rs\");\n"),
+            ("td-aa/src/reads.rs", reads),
+            ("td-aa/src/other.rs", "fn value() {}\n"),
+            ("td-cc/Cargo.toml", "[package]\nname = \"td-cc\"\n"),
+            (
+                "td-cc/src/lib.rs",
+                "include!(\"../../td-aa/src/reads.rs\");\n",
+            ),
+            ("recipes/src/bin/td_recipe_eval/a.rs", "fn value() {}\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let roster = discover_gate_crates(&root).unwrap();
+        let readers = vec![("td-aa".to_string(), vec!["td-cc".to_string()])];
+        let closes = |changed: &[&str]| {
+            let changed: Vec<String> = changed.iter().map(|p| p.to_string()).collect();
+            let mut selected = vec!["td-aa".to_string()];
+            close_over_changed_readers(&root, &roster, &mut selected, &readers, &changed).unwrap();
+            selected.iter().any(|s| s == "td-cc")
+        };
+        let own = "td-aa/src/other.rs";
+        assert!(!closes(&[own]));
+        for outside in [
+            "recipes/src/bin/td_recipe_eval/a.rs",
+            "recipes/src/bin/td_recipe_eval/gone.rs",
+            "net/src/infra/syntax.rs",
+            "builder/src/install_mta.rs",
+        ] {
+            assert!(closes(&[outside]), "{outside}");
+            assert!(closes(&[own, outside]), "{outside}");
+        }
+    }
+
+    /// td-secret's security-key code is private to it and td-pass, its one
+    /// dependent; the compositor and what tests against it embed other files.
+    #[test]
+    fn private_secret_edits_do_not_select_the_desktop_suites() {
+        let root = repo_root();
+        if discover_gate_crates(&root).is_err() {
+            eprintln!("SKIP: no roster crates (builder-only sandbox)");
+            return;
+        }
+        // One reader graph for both: it is most of a selection's time.
+        let mut memo = ReaderGraphMemo::default();
+        let mut commands = |path: &str| {
+            let alloc = &allocation::Alloc::UNLIMITED;
+            super::cargo_test_cmds(alloc, Some(&mut memo), &root, &[path.to_string()]).unwrap()
+        };
+        let private = commands("td-secret/src/fido_uhid.rs");
+        let shared = commands("td-secret/src/memory.rs");
+        let has = |cmds: &[String], name| cmds.iter().any(|c| cmd_manifest_crate(c) == Some(name));
+        for name in ["td-compositor", "td-ui", "td-web"] {
+            assert!(!has(&private, name), "{name}");
+            assert!(has(&shared, name), "{name}");
+        }
+        assert!(has(&private, "td-pass"));
     }
 
     /// td-aa has `src/shared.rs`, `src/other.rs`, `tests/x.rs`,
@@ -12894,7 +13095,6 @@ mod tests {
             names(&comp),
             [
                 "td-agent",
-                "td-authd",
                 "td-compositor",
                 "td-desktop",
                 "td-desktop-peer",
@@ -12904,18 +13104,14 @@ mod tests {
                 "td-editor-model",
                 "td-firstboot",
                 "td-gpu-linux",
-                "td-install",
                 "td-jail",
                 "td-login",
                 "td-mail",
                 "td-mixer",
                 "td-mta",
-                "td-mta-pg2db",
-                "td-mta-schema",
                 "td-mux",
                 "td-mux-core",
                 "td-news",
-                "td-open",
                 "td-pass",
                 "td-pdf-view",
                 "td-photo",
@@ -12928,14 +13124,9 @@ mod tests {
                 "td-setup",
                 "td-setup-model",
                 "td-software",
-                "td-ssh",
-                "td-ssh-interop",
                 "td-taskmgr",
                 "td-term",
                 "td-ui",
-                "td-update",
-                "td-vm",
-                "td-vm-guest",
                 "td-vmm-viewer",
                 "td-web",
                 "td-widgets"
@@ -12949,33 +13140,30 @@ mod tests {
         // td-crypto's test-only P-256 oracle is td-fido's, which reads no
         // compositor source, so td-crypto is not a reader here. The native mail read
         // fixture makes td-mta a reader through td-mail.
-        // td-open, which mounts td-secret's descriptor module, adds two;
-        // td-update adds two, as do
-        // td-ssh, which mounts td-login's sources, and td-ssh-interop, its
-        // driver. td-sandbox, td-init and td-sh take their PTY from td-pty,
+        // td-authd, td-install, td-open, td-ssh, td-ssh-interop, td-update,
+        // td-vm, td-vm-guest, td-mta-schema and td-mta-pg2db embed named
+        // files of readers, none of which reaches this one, so they are not
+        // here. td-sandbox, td-init and td-sh take their PTY from td-pty,
         // not the toolkit, so neither they nor td-boot and td-kexec, which
         // read td-init's console identity, are readers here.
-        // td-review, td-update, td-vm and td-vm-guest also test --bins.
+        // td-review also tests --bins.
         // The format check rides with the workspace.
         // td-mixer reads the toolkit for its panel, td-desktop for its viewer and
         // td-pdf-view for its window, with its native window case.
         // td-widgets mounts Unifont and the launcher and report filters and contributes test and clippy.
         // td-gpu-linux tests the client encoder against td-widgets, adding test and clippy.
         // td-dmabuf-copy uses td-gpu-linux for snapshots, adding two more.
-        // td-mta-schema, reading td-mta's migrations, adds two on a later
-        // hop, where the closure is crate-wide, and td-mta-pg2db, reading
-        // td-mta-schema, two more.
         let declared = names(&comp)
             .iter()
             .filter(|name| no_std::declares(&allocation::Alloc::UNLIMITED, &root, name).unwrap())
             .count();
-        let binary_suites = ["td-review", "td-update", "td-vm", "td-vm-guest"];
+        let binary_suites = ["td-review"];
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 107 + binary_suites.len() + declared, "{comp:?}");
-        // Runtime td-vm/ spellings conservatively connect the same reader set.
-        assert_eq!(vm, comp);
+        assert_eq!(comp.len(), 87 + binary_suites.len() + declared, "{comp:?}");
+        // The `td-vm/` others spell is a path in a home directory or a ref.
+        assert_eq!(names(&vm), ["td-vm", "td-vm-guest"]);
         // td-infra mounts td-busd's bus client, codec and portal request.
         assert_eq!(
             names(&one("td-busd/Cargo.toml")),
@@ -13943,34 +14131,33 @@ mod tests {
         assert!(compute_selection(&root, &paths)
             .targets
             .contains(&"check".to_string()));
-        // The toolkit brings its six consumers and their native fixtures,
-        // and through td-news the rest of the compositor's reader closure:
-        // td-firstboot and td-editor spell `td-news/` (the configuration
-        // path the one provisions and the other's directory table), which
-        // is the conservative textual edge, and their readers follow. The
-        // widening is the cheap direction; a td-ui edit now runs the same
-        // set a compositor edit does, td-news's own two commands included.
-        let comp = cargo_test_cmds(&root, &["td-compositor/src/lib.rs".to_string()]).unwrap();
-        for path in [
-            "td-ui/src/window.rs",
-            "td-ui/Cargo.toml",
-            "td-ui/tests/xkb.rs",
+        // The toolkit brings its consumers and their native fixtures. The
+        // compositor and its other readers embed named toolkit files, so an
+        // edit of another one leaves them out; its manifest does not.
+        let source = "td-compositor/src/reportable.rs";
+        for (path, like, narrower) in [
+            ("td-ui/src/window.rs", source, true),
+            ("td-ui/tests/xkb.rs", source, true),
+            ("td-ui/Cargo.toml", "td-compositor/Cargo.toml", false),
         ] {
+            let comp = cargo_test_cmds(&root, &[like.to_string()]).unwrap();
             let toolkit = [path.to_string()];
             let targets = compute_selection(&root, &toolkit).targets;
             assert!(targets.contains(&"check".to_string()), "{path}");
             assert!(targets.contains(&"recipe-checks".to_string()), "{path}");
             let commands = cargo_test_cmds(&root, &toolkit).unwrap();
-            assert_eq!(commands.len(), comp.len(), "{path}: {commands:?}");
-            // The same crates, not merely the same count: a crate joining
-            // or leaving the toolkit's closure reds here by name.
             let crates = |cmds: &[String]| {
                 cmds.iter()
                     .filter_map(|c| cmd_manifest_crate(c))
                     .map(str::to_string)
                     .collect::<std::collections::BTreeSet<String>>()
             };
-            assert_eq!(crates(&commands), crates(&comp), "{path}");
+            let (toolkit, comp) = (crates(&commands), crates(&comp));
+            assert!(toolkit.is_subset(&comp), "{path}: {toolkit:?}");
+            assert_eq!(!toolkit.contains("td-compositor"), narrower, "{path}");
+            if !narrower {
+                assert_eq!(toolkit, comp, "{path}");
+            }
             for consumer in [
                 "td-ui",
                 "td-editor",

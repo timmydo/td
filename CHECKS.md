@@ -805,8 +805,16 @@ Native-tool consumers retain it except for the private compositor scope
 below. Only changes to existing `.rs` files under a crate's `src/`
 or `tests/` take this narrower first hop; manifests, deletions and
 other paths retain the whole-crate closure. Once a reader is selected,
-its downstream readers run by the whole-crate rule, including a cycle
-back to an initially changed crate.
+a crate that links it, runs its tool or finds its files at run time runs
+whatever changed. One that only names files of it through literal imports
+runs when those files, followed through every crate, reach a changed one,
+or when one of them may find any crate's files at run time. A diff with a
+path that takes no narrower first hop, in any crate, keeps the whole-crate
+rule past the first hop. An existing `.rs` evaluator source does not, unless a
+followed file may read the evaluator, nor do files that owe the workspace
+alone. A path under `/run` or a home directory, a home checkout's `src/`,
+a control group and a Git ref name no source, whatever crate name they
+contain.
 Workspace checks and recipe-check scope do not take this narrowing.
 Paths the mapping ignores, including documentation, do not broaden a
 mixed code diff. Thus a private SSH-policy edit in firstboot does not
