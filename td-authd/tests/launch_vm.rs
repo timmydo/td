@@ -708,7 +708,12 @@ fn run_vm(arguments: &[String]) -> std::io::Result<()> {
         Command::new(monitor)
             .arg(kernel)
             .arg(&initramfs)
-            .args(["console=ttyS0 rdinit=/init panic=-1", "--memory-mib", "512"])
+            .args([
+                "console=ttyS0 rdinit=/init panic=-1",
+                "--acpi",
+                "--memory-mib",
+                "512",
+            ])
             .args(
                 image
                     .into_iter()

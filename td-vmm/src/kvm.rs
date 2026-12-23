@@ -238,6 +238,35 @@ fn topology(entry: &mut [u32; 10], id: u8, count: u8) {
     }
 }
 
+/// CPUID.1:ECX[31], which older KVMs leave to the caller. Without it a guest
+/// never looks for KVM's own leaves.
+fn hypervisor(entry: &mut [u32; 10]) {
+    let [leaf, _, _, _, _, ecx, _, _, _, _] = entry;
+    if *leaf == 1 {
+        *ecx |= 1 << 31;
+    }
+}
+
+/// Turn KVM's supported leaves into those of vCPU `id` of `count`.
+fn guest_cpuid(entries: &mut [[u32; 10]], id: u8, count: u8) {
+    for entry in entries {
+        hypervisor(entry);
+        if count > 1 {
+            topology(entry, id, count);
+            continue;
+        }
+        // KVM's leaves can carry the host processor's initial APIC ID. OVMF
+        // compares it with the sole LAPIC's across its PEI/DXE handoff, and
+        // the MADT names that LAPIC 0.
+        let [leaf, _, _, _, ebx, _, edx, _, _, _] = entry;
+        match *leaf {
+            1 => *ebx = (*ebx & 0xffff) | (1 << 16),
+            0xb | 0x1f => *edx = 0,
+            _ => {}
+        }
+    }
+}
+
 fn set_cpu(kvm: &File, cpu: &File, boot: &Boot, id: u8, count: u8) -> io::Result<()> {
     #[repr(C)]
     struct CpuId {
@@ -259,23 +288,12 @@ fn set_cpu(kvm: &File, cpu: &File, boot: &Boot, id: u8, count: u8) -> io::Result
     if supported.count > capacity {
         return Err(invalid("unsupported CPUID count"));
     }
-    // KVM's supported CPUID can carry the host processor's initial APIC ID.
-    // OVMF compares it to the sole guest LAPIC's ID across its PEI/DXE handoff.
-    if count > 1 {
-        for entry in supported.entries.iter_mut().take(supported.count as usize) {
-            topology(entry, id, count);
-        }
-    } else if matches!(boot, Boot::Ovmf(_)) {
-        for [leaf, _, _, _, ebx, _, edx, _, _, _] in
-            supported.entries.iter_mut().take(supported.count as usize)
-        {
-            match *leaf {
-                1 => *ebx = (*ebx & 0xffff) | (1 << 16),
-                0xb | 0x1f => *edx = 0,
-                _ => {}
-            }
-        }
-    }
+    let entries = supported.entries.get_mut(..supported.count as usize);
+    guest_cpuid(
+        entries.ok_or_else(|| invalid("unsupported CPUID count"))?,
+        id,
+        count,
+    );
     ioctl(cpu, KVM_SET_CPUID2, (&raw const supported) as usize)?;
     if id != 0 {
         // KVM starts application processors waiting for INIT/SIPI.
@@ -1346,6 +1364,36 @@ fn field<const N: usize>(bytes: &[u8], start: usize) -> io::Result<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_feature_leaf_says_there_is_a_hypervisor() {
+        for count in [1, 2] {
+            for told in [0, 1 << 31] {
+                let mut entries =
+                    [0, 1, 7, 0x4000_0001].map(|leaf| [leaf, 0, 0, 5, 4, told | 2, 3, 0, 0, 0]);
+                guest_cpuid(&mut entries, 0, count);
+                assert_eq!(
+                    entries.map(|entry| entry[5]),
+                    [told | 2, 0x8000_0002, told | 2, told | 2]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_sole_vcpu_has_apic_id_zero_whatever_the_host_cpu() {
+        let mut entries = [1, 0xb, 0x1f, 7].map(|leaf| [leaf, 0, 0, 5, 0x0710_0800, 0, 7, 0, 0, 0]);
+        guest_cpuid(&mut entries, 0, 1);
+        assert_eq!(
+            entries.map(|entry| (entry[4], entry[6])),
+            [
+                (0x0001_0800, 7),
+                (0x0710_0800, 0),
+                (0x0710_0800, 0),
+                (0x0710_0800, 7)
+            ]
+        );
+    }
 
     #[test]
     fn topology_uses_guest_apic_ids_and_one_thread_per_core() {

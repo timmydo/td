@@ -18,7 +18,7 @@ pub(super) enum Profile {
 impl Profile {
     fn arguments(&self) -> &'static [&'static str] {
         match self {
-            Self::Fixture => &["--memory-mib", "2048", "--control", "power"],
+            Self::Fixture => &["--acpi", "--memory-mib", "2048", "--control", "power"],
             // End a normal release boot through ttyS0 for an orderly shutdown.
             Self::Release => &[
                 "--acpi",
@@ -213,6 +213,13 @@ impl<'a> Desktop<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_profile_has_acpi() {
+        for profile in [Profile::Fixture, Profile::Release] {
+            assert!(profile.arguments().contains(&"--acpi"));
+        }
+    }
 
     #[test]
     fn only_the_user_link_uses_the_host_network() {

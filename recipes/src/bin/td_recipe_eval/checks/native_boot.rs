@@ -839,6 +839,12 @@ fn kernel_probe(
     )
 }
 
+/// Whether Linux found KVM, and set up its timers through an I/O APIC just
+/// where `acpi` gave it a MADT.
+fn keeps_time(console: &str, acpi: bool) -> bool {
+    console.contains("Hypervisor detected: KVM") && console.contains("..TIMER: vector=") == acpi
+}
+
 pub(crate) fn run_kernel(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), String> {
     let (kernel, initrd) = build_kernel(runner)?;
     let plain = kernel_probe(
@@ -871,6 +877,13 @@ pub(crate) fn run_kernel(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
                 "the TPM's presence disagrees with its attachment",
             ));
         }
+        if !keeps_time(&result.console, tpm) {
+            return Err(native_console::error(
+                runner.admission,
+                "direct boot",
+                "Linux did not find KVM, or uses the I/O APIC just where there is no MADT",
+            ));
+        }
     }
     suspend_probe(runner, vmm, &kernel, &initrd, scratch.path())?;
     println!(
@@ -881,6 +894,8 @@ pub(crate) fn run_kernel(runner: &RecipeCheckRunner, vmm: &Path) -> Result<(), S
 
 /// The guest's /init for the suspend probe: it enters S3 (deep) and, once
 /// woken, reports its boot clock across the sleep and the success count.
+/// `end` keeps the count a word of its own: the kernel may write to the
+/// console between that line's text and its newline.
 const SUSPEND_INIT: &[u8] = b"#!/bin/sh\n\
 /bin/td-util mkdir -p /sys /proc\n\
 /bin/td-init mount -t sysfs sysfs /sys\n\
@@ -889,7 +904,7 @@ echo deep > /sys/power/mem_sleep\n\
 echo \"TD-S3-BEFORE $(/bin/td-util cat /proc/uptime)\"\n\
 echo TD-S3-SUSPENDING\n\
 echo mem > /sys/power/state\n\
-echo \"TD-S3-AFTER $(/bin/td-util cat /proc/uptime) $(/bin/td-util cat /sys/power/suspend_stats/success)\"\n\
+echo \"TD-S3-AFTER $(/bin/td-util cat /proc/uptime) $(/bin/td-util cat /sys/power/suspend_stats/success) end\"\n\
 echo TD-S3-RESUMED\n\
 exec /bin/td-init reboot -f\n";
 
@@ -6545,10 +6560,15 @@ fn validate_boot_plan_tokens(extra_append: &str) -> Result<(), String> {
 /// can arrive between a program's line and its newline, and Linux 7.3's threaded
 /// 8250 console appears to make that routine. A record opens with a letter,
 /// unlike a further field, a suffix or a digit running a value on, and has ": "
-/// or ", " in it, or a kernel key:value field (a colon then a digit). A value
+/// or ", " in it, or a kernel key:value field (a colon then a digit). Those that
+/// have none and print as a probe's line does are listed by name. A value
 /// that runs on in letters and then meets a record cannot be told from this;
 /// that takes a wrong value and a splice at once.
 fn is_kernel_record(tail: &[u8]) -> bool {
+    const PLAIN: &[&[u8]] = &[b"Run /init as init process", b"OOM killer enabled."];
+    if PLAIN.contains(&tail.trim_ascii_end()) {
+        return true;
+    }
     tail.first().is_some_and(u8::is_ascii_alphabetic)
         && tail.windows(2).any(|pair| match pair {
             [b':', b' '] | [b',', b' '] => true,
@@ -8888,6 +8908,16 @@ mod tests {
     static TEST_ADMISSION: Alloc = Alloc::UNLIMITED;
     use std::os::unix::net::UnixListener;
 
+    #[test]
+    fn the_kernel_probe_reads_how_linux_keeps_time() {
+        let kvm = "Hypervisor detected: KVM\n";
+        let apic = "..TIMER: vector=0x30 apic1=0 pin1=2 apic2=-1 pin2=-1\n";
+        let both = [kvm, apic].concat();
+        assert!(keeps_time(kvm, false) && keeps_time(&both, true));
+        assert!(!keeps_time(kvm, true) && !keeps_time(&both, false));
+        assert!(!keeps_time(apic, true) && !keeps_time("", false));
+    }
+
     /// Firefox's memory scales with the machine, but on these guests both
     /// shares stay under their floors, so the boot's soak runs against 1 GiB
     /// and 1.75 GiB and the hard cap stays below the guest's RAM.
@@ -8940,11 +8970,14 @@ mod tests {
                  Priority:100 extents:1 across:2002580k SS",
                 "TD-HOSTNAME-READY td-vm-installed",
             ),
+            ("TD-USERLAND-OKRun /init as init process", "TD-USERLAND-OK"),
+            ("TD-S3-RESUMEDOOM killer enabled.\r", "TD-S3-RESUMED"),
         ] {
             assert!(reports_marker(line, marker), "{line}");
         }
         for (line, marker) in [
             ("TD-METADATA-APPLIED keys=10", "TD-METADATA-APPLIED keys=1"),
+            ("TD-USERLAND-OKRun /init", "TD-USERLAND-OK"),
             (
                 "TD-METADATA-APPLIED keys=10random: crng init done",
                 "TD-METADATA-APPLIED keys=1",

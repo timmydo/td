@@ -170,6 +170,7 @@ fn direct(command: &mut Command, kernel: &Path, init: &Path, disk: &Path) {
         .arg(init)
         .arg("console=ttyS0 rdinit=/init")
         .args([
+            "--acpi",
             "--memory-mib",
             SYSTEM_GUEST_MEMORY_MIB,
             "--net",
@@ -197,6 +198,7 @@ mod tests {
             "bzImage",
             "selector",
             "console=ttyS0 rdinit=/init",
+            "--acpi",
             "--memory-mib",
             "2048",
             "--net",

@@ -66,15 +66,15 @@ to read the sentinel from a td-built read-only filesystem or
 `native-boot-kexec` to boot the two-kernel handoff fixture.
 `native-boot-kernel` boots the
 initramfs a second time with direct-boot ACPI and td's TPM, and Linux
-must bind `tpm_tis` to it then and only then. A third boot suspends to
-RAM: its `/init` enters S3 (deep), the host waits 5 seconds after the
-guest announces it and sends `wake`, and the guest must resume through
-its waking vector with one successful suspend and its boot clock
-advanced across the hold. `native-boot-erofs` reads
-its sentinel a second time the same way, so the virtio disk's interrupts
-arrive through the ACPI routing table. `native-boot-kexec` runs
-its handoff with both, and each of its two kernels must find the TPM
-through ACPI.
+must bind `tpm_tis` to it then and only then. In both Linux must find
+KVM, and it must set up the I/O APIC in the second only. A third boot
+suspends to RAM: its `/init` enters S3 (deep), the host waits 5 seconds
+after the guest announces it and sends `wake`, and the guest must resume
+through its waking vector with one successful suspend and its boot clock
+advanced across the hold. `native-boot-erofs` reads its sentinel a
+second time the same way, so the virtio disk's interrupts arrive through
+the ACPI routing table. `native-boot-kexec` runs its handoff with both,
+and each of its two kernels must find the TPM through ACPI.
 
 The `native-boot-uefi` step cold-boots the EFI partition produced by
 `td-install layout` and verifies boot from a second disk when the first

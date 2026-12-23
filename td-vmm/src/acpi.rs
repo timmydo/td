@@ -75,32 +75,28 @@ impl Tables {
         } else {
             None
         };
-        let madt = if cpus > 1 {
-            let start = out.len;
-            out.header(b"APIC", 5)?;
-            out.u32(0xfee0_0000)?;
-            out.u32(1)?; // dual 8259
-            for id in 0..cpus {
-                out.bytes(&[0, 8, id, id])?;
-                out.u32(1)?; // enabled local APIC
-            }
-            out.bytes(&[1, 12, cpus, 0])?;
-            out.u32(0xfec0_0000)?;
-            out.u32(0)?;
-            // The KVM PIT reaches pin 2. PCI and SCI are level triggered.
-            for (irq, pin, flags) in [(0, 2, 0), (PCI_IRQ, PCI_IRQ, 13), (SCI_IRQ, SCI_IRQ, 13)] {
-                out.bytes(&[2, 10, 0, irq])?;
-                out.u32(u32::from(pin))?;
-                out.u16(flags)?;
-            }
-            out.finish(start)?;
-            Some(start)
-        } else {
-            None
-        };
+        // Without a MADT, Linux ticks from the PIT through the 8259 PIC.
+        let madt = out.len;
+        out.header(b"APIC", 5)?;
+        out.u32(0xfee0_0000)?;
+        out.u32(1)?; // dual 8259
+        for id in 0..cpus {
+            out.bytes(&[0, 8, id, id])?;
+            out.u32(1)?; // enabled local APIC
+        }
+        out.bytes(&[1, 12, cpus, 0])?;
+        out.u32(0xfec0_0000)?;
+        out.u32(0)?;
+        // The KVM PIT reaches pin 2. PCI and SCI are level triggered.
+        for (irq, pin, flags) in [(0, 2, 0), (PCI_IRQ, PCI_IRQ, 13), (SCI_IRQ, SCI_IRQ, 13)] {
+            out.bytes(&[2, 10, 0, irq])?;
+            out.u32(u32::from(pin))?;
+            out.u16(flags)?;
+        }
+        out.finish(madt)?;
         let rsdt = out.len;
         out.header(b"RSDT", 1)?;
-        for table in [Some(fadt), tpm2, madt].into_iter().flatten() {
+        for table in [Some(fadt), tpm2, Some(madt)].into_iter().flatten() {
             out.u32(u32::try_from(table).ok()?)?;
         }
         out.finish(rsdt)?;
@@ -127,10 +123,8 @@ impl Tables {
         if let Some(tpm2) = tpm2 {
             commands.checksum(&tables, tpm2)?;
         }
-        if let Some(madt) = madt {
-            commands.checksum(&tables, madt)?;
-        }
-        for entry in 0..1 + usize::from(tpm2.is_some()) + usize::from(madt.is_some()) {
+        commands.checksum(&tables, madt)?;
+        for entry in 0..2 + usize::from(tpm2.is_some()) {
             commands.pointer(TABLES_FILE, rsdt + HEADER_LEN + 4 * entry, TABLES_FILE, 4)?;
         }
         commands.checksum(&tables, rsdt)?;
@@ -652,8 +646,8 @@ mod tests {
     }
 
     #[test]
-    fn multicore_tables_link_every_apic_and_interrupt_override() {
-        for count in [2, 3, 4, 8, 16, 32, crate::MAX_CPUS] {
+    fn tables_link_every_apic_and_interrupt_override() {
+        for count in [1, 2, 3, 4, 8, 16, 32, crate::MAX_CPUS] {
             let blobs = load(&Tables::new(256 << 20, true, false, count).unwrap());
             let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
             assert_eq!(rsdt.len(), HEADER_LEN + 12);
@@ -699,7 +693,7 @@ mod tests {
         assert_eq!(&rsdp[..8], b"RSD PTR ");
         assert_eq!(checksum(rsdp), 0);
         assert_eq!(rsdp[15], 0);
-        assert_eq!(rsdt.len(), HEADER_LEN + 4);
+        assert_eq!(rsdt.len(), HEADER_LEN + 8);
         assert_eq!(fadt.len(), FADT_LEN);
         let facs = table(&blobs, u64::from(read_u32(&fadt, 36)), b"FACS");
         assert_eq!(facs.len(), FACS_LEN);
@@ -881,7 +875,7 @@ mod tests {
     fn a_tpm_adds_its_table_and_its_device_beside_the_root_bridge() {
         let blobs = load(&Tables::new(2048 << 20, true, false, 1).unwrap());
         let rsdt = table(&blobs, u64::from(read_u32(&blobs[0].1, 16)), b"RSDT");
-        assert_eq!(rsdt.len(), HEADER_LEN + 8);
+        assert_eq!(rsdt.len(), HEADER_LEN + 12);
         let fadt = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN)), b"FACP");
         let tpm2 = table(&blobs, u64::from(read_u32(&rsdt, HEADER_LEN + 4)), b"TPM2");
         assert_eq!(tpm2.len(), 52);

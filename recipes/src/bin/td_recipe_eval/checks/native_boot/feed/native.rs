@@ -365,7 +365,7 @@ pub(in super::super) fn start(
             .arg(kernel)
             .arg(initrd)
             .arg("console=ttyS0 rdinit=/feed-init panic=-1")
-            .args(["--memory-mib", "512", "--net", "feed-server", "--disk-rw"])
+            .args(MACHINE)
             .arg(image)
             .stdin(Stdio::from(OwnedFd::from(peer)))
             .stdout(Stdio::from(OwnedFd::from(output)))
@@ -493,9 +493,24 @@ fn await_feed(
     Err(report)
 }
 
+const MACHINE: &[&str] = &[
+    "--acpi",
+    "--memory-mib",
+    "512",
+    "--net",
+    "feed-server",
+    "--disk-rw",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_feed_peer_has_acpi() {
+        assert!(MACHINE.contains(&"--acpi"));
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn readiness_must_fit_entirely_in_the_callers_buffer() {

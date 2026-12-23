@@ -189,6 +189,13 @@ pub(in super::super) fn boot(
     }
 }
 
+const WRITABLE_MACHINE: &[&str] = &[
+    "--acpi",
+    "--memory-mib",
+    SYSTEM_GUEST_MEMORY_MIB,
+    "--disk-rw",
+];
+
 pub(super) fn boot_writable_source(
     admission: &Alloc,
     vmm: &Path,
@@ -204,7 +211,7 @@ pub(super) fn boot_writable_source(
         .arg(kernel)
         .arg(initramfs)
         .arg(kernel_append(""))
-        .args(["--memory-mib", SYSTEM_GUEST_MEMORY_MIB, "--disk-rw"])
+        .args(WRITABLE_MACHINE)
         .arg(source)
         .arg("--install-target")
         .arg(&target.path);
@@ -220,6 +227,11 @@ pub(super) fn boot_writable_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_writable_source_boots_with_acpi() {
+        assert!(WRITABLE_MACHINE.contains(&"--acpi"));
+    }
 
     #[test]
     fn each_source_medium_has_its_td_vmm_attachment() {

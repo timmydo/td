@@ -1143,6 +1143,7 @@ impl Machine<'_> {
                 kernel, selector, ..
             } => {
                 command.arg(kernel).arg(selector).arg(kernel_append(token));
+                command.args(platform_args(self.devbox.is_some()));
                 disk
             }
             Source::Ovmf {
@@ -1272,6 +1273,16 @@ impl Machine<'_> {
             check_persistent_volume(btrfs, self.volume)?;
         }
         Ok(key)
+    }
+}
+
+/// Without the tables Linux ticks from the PIT and can stop
+/// (td-vmm/DESIGN.md, "UEFI boot"). A devbox's own arguments ask for them.
+fn platform_args(devbox: bool) -> &'static [&'static str] {
+    if devbox {
+        &[]
+    } else {
+        &["--acpi"]
     }
 }
 
@@ -1674,6 +1685,19 @@ impl Records<'_> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_direct_boot_has_acpi_once() {
+        assert_eq!(platform_args(false), ["--acpi"]);
+        assert!(platform_args(true).is_empty());
+        // The devbox names it itself.
+        assert_eq!(
+            include_str!("native_server/devbox.rs")
+                .matches("\"--acpi\"")
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn read_only_fallback_requires_a_diagnostic_then_the_exact_previous_deployment(

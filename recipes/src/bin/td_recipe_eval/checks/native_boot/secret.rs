@@ -631,7 +631,6 @@ fn case_boot(
         native_live::Machine {
             link: None,
             tpm: case.tpm,
-            acpi: true,
         },
     )
 }

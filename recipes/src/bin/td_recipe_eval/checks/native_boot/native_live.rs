@@ -43,14 +43,23 @@ impl Monitor<'_> {
     }
 }
 
-/// What a direct boot adds beyond its plan: the private network link,
-/// td's TPM over a state file, and ACPI for a guest that powers off. A
-/// suspending plan or a TPM brings ACPI by itself.
+/// What a direct boot adds beyond its plan: the private network link and
+/// td's TPM over a state file.
 #[derive(Default)]
 pub(super) struct Machine<'a> {
     pub(super) link: Option<UnixDatagram>,
     pub(super) tpm: Option<&'a Path>,
-    pub(super) acpi: bool,
+}
+
+/// The sound arguments of a direct boot that switches outputs, and ACPI for
+/// every one td-vmm allows it (td-vmm/DESIGN.md, "UEFI boot"): without the
+/// tables Linux ticks from the PIT and can stop.
+fn platform_args(hotplug: bool) -> &'static [&'static str] {
+    if hotplug {
+        &["--sound-hotplug", "pci-slot"]
+    } else {
+        &["--acpi"]
+    }
 }
 
 /// td's own TPM over a state file, from the machine or the plan, never
@@ -164,7 +173,7 @@ pub(super) fn boot(
     timeout: Duration,
     machine: Machine<'_>,
 ) -> Result<BootResult, String> {
-    let Machine { link, tpm, acpi } = machine;
+    let Machine { link, tpm } = machine;
     let tpm = tpm_state(tpm, plan.tpm_socket)?;
     // PDF open evidence never shares a boot with Firefox's keyboard input.
     validate_boot_plan_tokens(plan.extra_append)?;
@@ -278,9 +287,6 @@ pub(super) fn boot(
                     .arg(audio.primary)
                     .arg("--sound")
                     .arg(audio.secondary);
-                if audio.hotplug {
-                    command.args(["--sound-hotplug", "pci-slot"]);
-                }
             } else if let Some(wav) = &audio_path {
                 command.arg("--sound").arg(wav);
             } else if plan.audio {
@@ -289,9 +295,11 @@ pub(super) fn boot(
             if let Some(net) = net {
                 command.args(["--net", net]);
             }
-            if wakes || acpi || tpm.is_some() {
-                command.arg("--acpi");
-            }
+            let hotplug = plan
+                .audio_switch
+                .as_ref()
+                .is_some_and(|audio| audio.hotplug);
+            command.args(platform_args(hotplug));
             if wakes {
                 command.args(["--control", "control"]);
             }
@@ -675,6 +683,12 @@ mod tests {
         assert_eq!(tpm_state(Some(machine), None), Ok(Some(machine)));
         assert_eq!(tpm_state(None, Some(plan)), Ok(Some(plan)));
         assert!(tpm_state(Some(machine), Some(plan)).is_err());
+    }
+
+    #[test]
+    fn every_direct_boot_but_a_sound_hotplug_has_acpi() {
+        assert_eq!(platform_args(false), ["--acpi"]);
+        assert_eq!(platform_args(true), ["--sound-hotplug", "pci-slot"]);
     }
 
     /// A direct boot takes the feed link or the user network, not both;

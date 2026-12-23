@@ -39,12 +39,12 @@ thread the host scheduler shares. `td-vmm --limits` prints
 `cpus 64 memory-mib 65536` and LF, so a caller that sizes a guest asks
 the monitor it will run. Multiple vCPUs accept `--control` for status,
 the power button and forced power cuts. Precise serial cuts (`--cut-at`)
-and S3 resume
-require a single vCPU. Firmware boots keep one vCPU. For a multicore guest the MADT
-names each enabled local APIC, the I/O APIC, the PIT override to pin 2
-and the level-triggered PCI and SCI lines. CPUID presents one thread
-per core in one socket. Each application processor waits for the
-guest's INIT and SIPI before running.
+and S3 resume require a single vCPU. Firmware boots keep one vCPU. The
+MADT, for any number of vCPUs, names each enabled local APIC, the I/O
+APIC, the PIT override to pin 2 and the level-triggered PCI and SCI
+lines. CPUID presents one thread per core in one socket to a multicore
+guest. Each application processor waits for the guest's INIT and SIPI
+before running.
 
 The ABI follows the [Linux x86 boot protocol](https://docs.kernel.org/arch/x86/boot.html)
 and the [Linux KVM API](https://docs.kernel.org/virt/kvm/api.html).
@@ -173,6 +173,10 @@ host's monotonic clock. A guest that sets the clock changes only the
 offset, so its time lasts for the life of the VM, and nothing reaches
 the host's clock.
 
+Linux under KVM takes its first wall clock from KVM's clock instead, so
+it is the host's time even with `--rtc-base`. A kernel with RTC_HCTOSYS,
+as td's is, sets the time from this clock when rtc-cmos registers it.
+
 The time registers read in the encoding register B selects: packed BCD
 or binary, 24-hour or 12-hour with the PM bit. Setting SET in register B
 halts updates: reads return the time latched then, and writes change the
@@ -229,14 +233,26 @@ decodes buses 0–255 and I/O ports 0–0xcf7 and 0xd00–0xffff, holding
 back the configuration ports at 0xcf8. Its memory
 windows are the legacy VGA range and the hole from the end of low RAM to
 0xfebfffff. Its `_PRT` routes every slot's INTA through INTD to global
-line 11. There is no MADT, so Linux keeps the 8259 PIC and programs IRQ 11
-level-triggered from the routing table. A direct boot without `--acpi`
-has no routing table, and its guest keeps IRQ 11 edge-triggered: there,
-once the guest acknowledges one function while another still asserts the
+line 11, which the MADT makes level-triggered at the I/O APIC. A direct
+boot without `--acpi` has no routing table, and its guest keeps IRQ 11
+edge-triggered: there, once the guest acknowledges one function while another still asserts the
 line, no further edge would come and that function's interrupt would be
 lost for good, so after any guest access that clears one source while
 another remains, the monitor lowers and raises the line. A level-triggered
 guest sees at most a spurious interrupt from it.
+
+Linux must not depend on the PIT's interrupt, which KVM can leave pending
+and undelivered: a guest that ticks from it then stops for good, spinning
+at its next wait for a tick. Three things keep it off. CPUID's
+hypervisor bit makes Linux look for KVM's leaves, take the TSC frequency
+from kvm-clock and skip the delay loop that counts ticks. The MADT makes
+it tick from the local APIC timer. The PM timer lets it calibrate that
+timer without ticks. A direct boot without `--acpi` has only the first.
+Linux there keeps the 8259 PIC and goes on ticking from the PIT, so boot
+a whole system with `--acpi`. `--sound-hotplug` cannot, so
+`native-boot-audio-hotplug` can still stop this way. So can the small
+guests that `native-boot-kernel` and `native-boot-erofs` boot without
+tables to show that Linux runs there.
 
 A direct boot has the same tables only with `--acpi`, since no firmware
 runs the loader: the monitor applies its commands itself, placing the

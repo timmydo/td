@@ -937,8 +937,9 @@ pub fn recipe() -> Recipe {
     //
     //    CLOCK (td-time/DESIGN.md): td-time writes the RTC through
     //    /dev/rtc0 (RTC_INTF_DEV). On x86 the boot clock is read from the
-    //    CMOS clock whatever RTC_HCTOSYS says; RTC_HCTOSYS is the RTC
-    //    class's own seeding at boot and resume. Both are prompted but
+    //    CMOS clock whatever RTC_HCTOSYS says, or under KVM from KVM's
+    //    clock; RTC_HCTOSYS is the RTC class's own seeding from the CMOS
+    //    clock at boot and resume. Both are prompted but
     //    invisible at allnoconfig (RTC_CLASS is off there), so they are
     //    written beside the pinned RTC_CLASS.
     //

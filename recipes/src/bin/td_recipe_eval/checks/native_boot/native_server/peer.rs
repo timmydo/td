@@ -523,6 +523,15 @@ impl Peer {
         )
     }
 
+    fn arguments(&self, command: &mut Command, append: &str) {
+        command.arg(&self.kernel).arg(&self.initrd).args([
+            append,
+            "--acpi",
+            "--net",
+            "pair-client",
+        ]);
+    }
+
     fn spawn(
         &self,
         admission: &Alloc,
@@ -532,11 +541,10 @@ impl Peer {
     ) -> Result<(UnixStream, Guest), String> {
         let (serial, guest) =
             UnixStream::pair().map_err(|e| error(admission, "create client console", e))?;
+        let mut command = Command::new(vmm);
+        self.arguments(&mut command, append);
         let child = Guest(
-            Command::new(vmm)
-                .arg(&self.kernel)
-                .arg(&self.initrd)
-                .args([append, "--net", "pair-client"])
+            command
                 .stdin(Stdio::from(OwnedFd::from(link)))
                 .stdout(Stdio::from(OwnedFd::from(guest)))
                 .spawn()
@@ -656,6 +664,29 @@ impl Peer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peer_boots_with_acpi() {
+        let peer = super::Peer {
+            public_key: String::new(),
+            cloud: None,
+            kernel: "/peer/bzImage".into(),
+            initrd: "/peer/initrd".into(),
+            session_marker: None,
+            admin_marker: None,
+            forge: None,
+        };
+        let mut command = std::process::Command::new("td-vmm");
+        peer.arguments(&mut command, "console=ttyS0");
+        assert!(command.get_args().eq([
+            "/peer/bzImage",
+            "/peer/initrd",
+            "console=ttyS0",
+            "--acpi",
+            "--net",
+            "pair-client"
+        ]));
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn fixture_path_keeps_valid_bytes_and_refuses_without_storage() {
