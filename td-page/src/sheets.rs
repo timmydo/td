@@ -228,7 +228,13 @@ pub fn names_url(tree: &Tree, sheets: Option<&Sheets>) -> bool {
 /// `background` or `border` in any case.
 fn names_colour(text: &str) -> bool {
     let bytes = text.as_bytes();
-    ["color", "background", "border"].iter().any(|word| {
+    // A scheme preference alone sets no colours.
+    bytes.windows(5).enumerate().any(|(start, window)| {
+        window.eq_ignore_ascii_case(b"color")
+            && !bytes
+                .get(start..start + 12)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"color-scheme"))
+    }) || ["background", "border"].iter().any(|word| {
         bytes
             .windows(word.len())
             .any(|window| window.eq_ignore_ascii_case(word.as_bytes()))
@@ -311,6 +317,9 @@ mod tests {
     fn colour_is_found_in_sheets_and_style_attributes() {
         let coloured = |markup: &str| coloured(&parsed(markup).0, None);
         assert!(!coloured("<style>p{margin:0}</style><p style=width:1px>"));
+        assert!(!coloured("<style>:root{COLOR-scheme:light dark}</style>"));
+        assert!(!coloured("<p style='color-scheme:dark'>"));
+        assert!(coloured("<p style='color-scheme:dark;color:white'>"));
         assert!(coloured("<style>p{COLOR:red}</style>"));
         assert!(coloured("<p style='background:#fff'>"));
         assert!(coloured("<p style='border:1px solid'>"));

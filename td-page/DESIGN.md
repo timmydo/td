@@ -5,6 +5,10 @@ td-web/DESIGN.md's (§1 below names the sections).** td-page is td-web's
 page engine, taken out of the td-web binary so a second program can
 show a styled page: td-mail's HTML mail is the second (§4).
 
+Replaced controls use td-ui palette keys for normal and dual CSS color
+schemes. A single inherited light or dark scheme fixes the control face,
+frame, placeholder and text colours. Focus and selection follow td-ui.
+
 ## 1. What it is
 
 A page made, laid out and painted, and the places over it:

@@ -149,6 +149,11 @@ fn each_added_longhand_has_a_typed_value() {
             ComputedValue::Keyword("border-box"),
         ),
         (UserSelect, "all", ComputedValue::Keyword("all")),
+        (
+            ColorScheme,
+            "light DARK",
+            ComputedValue::Keyword("light dark"),
+        ),
         (TabSize, "4", ComputedValue::Number(4.0)),
         (
             TextUnderlineOffset,
@@ -274,7 +279,20 @@ fn each_added_longhand_has_a_typed_value() {
         ),
     ];
     assert_eq!(cases.len() + 25, Property::ALL.len());
-    assert_eq!(Property::ALL.len(), 101);
+    assert_eq!(Property::ALL.len(), 102);
+    assert_eq!(
+        child("color-scheme:only light;color-scheme:only normal").get(ColorScheme),
+        Some(&ComputedValue::Keyword("light"))
+    );
+    assert_eq!(
+        child("color-scheme:dark only;color-scheme:only light only").get(ColorScheme),
+        Some(&ComputedValue::Keyword("dark"))
+    );
+    let scheme = child("color-scheme:dark light;color-scheme:normal dark;color-scheme:light light;color-scheme:dark light light");
+    assert_eq!(
+        style("", Some(&scheme)).get(ColorScheme),
+        Some(&ComputedValue::Keyword("dark light"))
+    );
     let parent = child("user-select:none;user-select:no;tab-size:2.5;tab-size:50%;tab-size:-2;text-underline-offset:-3px");
     let inherited = style("", Some(&parent));
     assert_eq!(

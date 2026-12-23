@@ -749,6 +749,7 @@ no layout reads yet (below, "Grid").
 | box-sizing | content-box, border-box | content-box; no |
 | min-width, min-height | auto, nonnegative length/percentage | auto; no |
 | max-width, max-height | nonnegative length/percentage, none | none; no |
+| color-scheme | normal, light, dark, light dark or dark light (accept and normalize away leading or trailing `only` on named schemes) | normal, inherited |
 | tab-size | nonnegative number of spaces or nonnegative length | 8; yes |
 | text-underline-offset | auto, signed length or percentage | auto; yes |
 | user-select | auto, text, none, all | auto; no |
@@ -1368,7 +1369,7 @@ its sources against.
 `ComputeStats` and `HTML_UA_CSS`; these and
 `values::{ComputedStyle, ComputedValue, Property}` are re-exported at the
 crate root. `Property::ALL`, `name`, `inherited` and `initial` describe
-the fixed 101-longhand roster, in declaration order: the 55 a style holds
+the fixed 102-longhand roster, in declaration order: the 56 a style holds
 itself, then the 46 of its shared rare group ("Computed-style
 sharing"), which no caller sees but in that order. `initial` supplies context-free seeds; border
 colors, border widths, overflow and display also undergo the contextual
@@ -1702,7 +1703,7 @@ learns an address can collide styles. The defence either way is that a
 collided bucket is bounded by MAX_STYLE_COMPARISONS and MAX_POOL_WORK,
 and equality, not the key, decides sharing.
 
-A style holds its 55 common longhands itself and shares a group of
+A style holds its 56 common longhands itself and shares a group of
 the 46 rarely set ones, the roster's last (`Property::FIRST_RARE` on):
 `clear`, `opacity`, `top`, `right`, `bottom`, `left`, `z-index`,
 `table-layout`, the twelve flex and alignment longhands, the twelve
@@ -1879,10 +1880,10 @@ every process and with fixed keys):
 | 5,000 elements reading a 60-deep `var()` chain | 72 to 74 | 6,650,828 |
 | an 8,000-property map and 2,000 children adding one each | `MAX_POOL_BYTES` at 100 | |
 
-A style is charged 10,256 bytes with its 55 common longhands and its
+A style is charged 10,432 bytes with its 56 common longhands and its
 group's handle, and each distinct rare group 2,352 bytes once and its
 grid, `content`, shadow, image and layer list values' storage, so MAX_POOL_BYTES
-admits at most 6,543 distinct styles, or 5,322 with a distinct group
+admits at most 6,432 distinct styles, or 5,249 with a distinct group
 each, before other charges. An individual custom map also counts
 against the pool.
 Real pages hold a few hundred (*Germany* 466, The Guardian

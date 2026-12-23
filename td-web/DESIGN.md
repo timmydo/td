@@ -3463,8 +3463,9 @@ partly styled for light ground stays legible under a dark theme, as it
 does wholly styled. For `prefers-color-scheme`, td-web starts with
 its saved td-ui palette and follows each palette change. Dusk and
 Ember report dark and the other themes report light. Crossing between
-the two triggers a fresh cascade. Native controls always use palette
-keys. An HTML `button` on a page that sets colours keeps its CSS face and
+the two triggers a fresh cascade. A `color-scheme` declaration alone
+sets no author colours. Replaced controls use palette keys unless
+restricted to a single scheme. An HTML `button` on a page that sets colours keeps its CSS face and
 text together off the palette keys.
 
 **Without the page's styles.** `F9` shows the page with the user-agent
@@ -5637,9 +5638,11 @@ ASCII white space stripped and collapsed to single spaces (HTML
 control characters passed by; a text field's value as its editor holds
 it (below).
 
-A replaced control always uses td's current palette, even on
-a page with its own colours. This keeps a field's text legible on its
-ground. A field on `PAPER` framed in
+A replaced control with inherited `color-scheme` of normal or both
+light and dark uses td's current palette even on a page with its own
+colours. A single light or dark scheme substitutes fixed neutral
+colours for its ground, frame, text and placeholder. An HTML `button`
+uses ordinary CSS. In the default palette a field is on `PAPER` framed in
 `BORDER`, its text in `INK`, a placeholder in `LINE_NUMBER`; a submit,
 reset or plain button `input` on `CHROME`, its label centred (its
 `value`, else `Submit` or `Reset`; an image button its `alt`); a file
@@ -6421,8 +6424,11 @@ SHA-256 in `script-src`.
 
 **Gaps that need no design decision.**
 
-- td-css ignores `color-scheme`.
 - A `<bdi>` is not isolated.
+
+The forge declares `color-scheme:light dark`. Replaced controls follow
+the td-ui palette, including after a live theme change. An explicit
+single scheme fixes the colours of replaced controls only.
 
 ### Website key prompt
 

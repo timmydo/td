@@ -2027,7 +2027,7 @@ fn paint_picture(
 }
 
 /// A control's ground, a button's face, the frame about either, its text
-/// and a placeholder use the theme keys even on a page with its own colours.
+/// and placeholder use theme keys unless restricted to one scheme.
 const FIELD: u32 = PAPER;
 const BUTTON_FACE: u32 = td_draw::palette::CHROME;
 const CONTROL_FRAME: u32 = BORDER;
@@ -2089,19 +2089,26 @@ fn paint_control(
     } else {
         scale
     };
+    // Dual-scheme and unspecified controls follow the live td-ui palette.
+    // Single-scheme surfaces use literal colours outside its remapping keys.
+    let (field, button, border, foreground, muted) = match style.get(Property::ColorScheme) {
+        Some(ComputedValue::Keyword("light")) => (0xffffff, 0xf0f0f0, 0x777777, 0x191919, 0x616161),
+        Some(ComputedValue::Keyword("dark")) => (0x222222, 0x343434, 0x999999, 0xf2f2f2, 0xbcbcbc),
+        _ => (FIELD, BUTTON_FACE, CONTROL_FRAME, CONTROL_INK, PLACEHOLDER),
+    };
     let face = match control {
-        Control::Button { .. } | Control::File => BUTTON_FACE,
-        _ => FIELD,
+        Control::Button { .. } | Control::File => button,
+        _ => field,
     };
     let ground = face;
     p.fill(rect, ground, clip);
-    let edge = if focused { SELECTED } else { CONTROL_FRAME };
+    let edge = if focused { SELECTED } else { border };
     frame_sides(p, rect, one, edge, clip);
     // A disabled control's text and marks are greyed, as a placeholder's.
     let ink = if crate::controls::disabled(tree, r.node) {
-        PLACEHOLDER
+        muted
     } else {
-        CONTROL_INK
+        foreground
     };
     let font = measure.font(style);
     let line = measure.line(style);
@@ -2268,7 +2275,7 @@ fn paint_control(
             }
             let end = shown.scalars().count();
             if end == 0 {
-                let shade = PLACEHOLDER;
+                let shade = muted;
                 text(p, measure, &mut placeholder.chars(), left, baseline, shade);
             }
             let band = (r.y + inset.1, (r.height - 2.0 * inset.1).max(0.0), baseline);
@@ -2321,7 +2328,7 @@ fn paint_control(
             // The rule down the text's band, within the padding as the
             // text is.
             if let (Some(rule), Some(inside)) = (frame.rect(rule_x, r.y, 1.0, r.height), inside) {
-                let colour = CONTROL_FRAME;
+                let colour = border;
                 p.fill(rule, colour, inside);
             }
             let choice = state.and_then(|s| controls::file_choice(s, r.node));
@@ -2332,7 +2339,7 @@ fn paint_control(
             if !p.work(counted + shown.chars().take(controls::MAX_LABEL).count()) {
                 return;
             }
-            let ink = if choice.is_some() { ink } else { PLACEHOLDER };
+            let ink = if choice.is_some() { ink } else { muted };
             let x = rule_x + 1.0 + f64::from(BUTTON_PADDING.0);
             let mut scalars = shown.chars().take(controls::MAX_LABEL);
             text(p, measure, &mut scalars, x, baseline, ink);
@@ -2431,7 +2438,7 @@ fn paint_control(
                     }
                 }
             };
-            let shade = PLACEHOLDER;
+            let shade = muted;
             let Some(e) = editing else {
                 // Unedited, its markup's rows from the top, each line
                 // bounded alone; its placeholder's if it has no text.
@@ -4448,6 +4455,33 @@ mod tests {
             text.contains("12 files") && !text.contains("notes"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn forge_scheme_follows_the_palette_unless_only_one_is_supported() {
+        let (out, _) = draws(
+            "<body style='color-scheme:light dark'><input value=A><button>D</button> \
+             <div style='color-scheme:only dark'><input value=B><input placeholder=E> \
+             <input type=submit value=F></div><input style='color-scheme:light' value=C>",
+            Marks::default(),
+        );
+        let backgrounds = fills(&out);
+        for color in [FIELD, BUTTON_FACE, 0x222222, 0x343434, 0xffffff] {
+            assert!(backgrounds.iter().any(|&(_, c)| c == color), "{color:x}");
+        }
+        let drawn = glyph_draws(&out);
+        for (letter, ink) in [
+            ('A', CONTROL_INK),
+            ('B', 0xf2f2f2),
+            ('C', 0x191919),
+            ('D', CONTROL_INK),
+            ('E', 0xbcbcbc),
+            ('F', 0xf2f2f2),
+        ] {
+            assert!(drawn
+                .iter()
+                .any(|&(c, .., color)| c == letter && color == ink));
+        }
     }
 
     /// A control's text is td's ink on its ground whatever the page's

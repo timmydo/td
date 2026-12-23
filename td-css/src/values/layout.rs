@@ -287,6 +287,7 @@ pub(super) fn extra(p: Property) -> bool {
             | BorderCollapse
             | BorderSpacing
             | PointerEvents
+            | ColorScheme
             | UserSelect
             | TabSize
             | TextUnderlineOffset
@@ -361,6 +362,7 @@ pub(super) fn parse(
         TableLayout => keyword(v, &["auto", "fixed"]),
         BorderSpacing => border_spacing(v, memory)?,
         PointerEvents => keyword(v, POINTER_EVENTS),
+        ColorScheme => color_scheme(v),
         UserSelect => keyword(v, &["auto", "text", "none", "all"]),
         FlexDirection => keyword(v, FLEX_DIRECTIONS),
         FlexWrap => keyword(v, FLEX_WRAPS),
@@ -476,6 +478,40 @@ pub(super) fn shorthand(
     }
     Ok(output)
 }
+
+fn color_scheme(v: &[Component]) -> Option<Specified> {
+    let mut parts = v
+        .iter()
+        .filter(|v| !v.whitespace())
+        .map(|v| syntax::keyword(v.ident()?, &["only", "normal", "light", "dark"]));
+    let mut first = parts.next()??;
+    let leading = first == "only";
+    if leading {
+        first = parts.next()??;
+    }
+    let mut next = parts.next();
+    let key = match (first, next) {
+        ("light", Some(Some("dark"))) => {
+            next = parts.next();
+            "light dark"
+        }
+        ("dark", Some(Some("light"))) => {
+            next = parts.next();
+            "dark light"
+        }
+        ("normal", None) if !leading => first,
+        ("light" | "dark", _) => first,
+        _ => return None,
+    };
+    if next.is_some() && (leading || next != Some(Some("only"))) {
+        return None;
+    }
+    parts
+        .next()
+        .is_none()
+        .then_some(Specified::Ready(ComputedValue::Keyword(key)))
+}
+
 fn overflow(
     v: &[Component],
     memory: &Budget,

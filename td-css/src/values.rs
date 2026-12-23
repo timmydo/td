@@ -78,6 +78,7 @@ pub enum Property {
     BorderCollapse,
     BorderSpacing,
     PointerEvents,
+    ColorScheme,
     TabSize,
     TextUnderlineOffset,
     // The rare group (`Rare`): not inherited, rarely set, last.
@@ -184,6 +185,7 @@ impl Property {
         Self::BorderCollapse,
         Self::BorderSpacing,
         Self::PointerEvents,
+        Self::ColorScheme,
         Self::TabSize,
         Self::TextUnderlineOffset,
         Self::Clear,
@@ -296,6 +298,7 @@ impl Property {
             Self::BorderCollapse => "border-collapse",
             Self::BorderSpacing => "border-spacing",
             Self::PointerEvents => "pointer-events",
+            Self::ColorScheme => "color-scheme",
             Self::TabSize => "tab-size",
             Self::TextUnderlineOffset => "text-underline-offset",
             Self::TableLayout => "table-layout",
@@ -370,6 +373,7 @@ impl Property {
                 | Self::BorderCollapse
                 | Self::BorderSpacing
                 | Self::PointerEvents
+                | Self::ColorScheme
                 | Self::TabSize
                 | Self::TextUnderlineOffset
         )
@@ -490,6 +494,7 @@ impl Property {
             Self::ListStyleType => ComputedValue::Keyword("disc"),
             Self::ListStylePosition => ComputedValue::Keyword("outside"),
             Self::TextAlign => ComputedValue::Keyword("start"),
+            Self::ColorScheme => ComputedValue::Keyword("normal"),
             Self::TabSize => ComputedValue::Number(8.0),
             Self::TextUnderlineOffset => ComputedValue::Keyword("auto"),
             Self::LineHeight | Self::FontVariant | Self::LetterSpacing => {
