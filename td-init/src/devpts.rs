@@ -1,10 +1,11 @@
-//! `devpts` — mount td's Unix98 pty instance and point `/dev/ptmx` at it.
+//! `devpts` — mount td's Unix98 pty instance, point `/dev/ptmx` at it, and add
+//! the links to a program's own descriptors that devtmpfs leaves out.
 //!
 //! td-term opens `/dev/ptmx` for every terminal it starts, and nothing on the
 //! real root mounts devpts, so this is the applet that makes a pty allocatable
 //! at all. td-term/DESIGN.md §4 specifies the sequence and the reasoning; this
-//! is one program rather than four sysinit lines so that no part of it rests
-//! on a uutils binary being present at an absolute path.
+//! is one program rather than a sysinit line per step so that no part of it
+//! rests on a uutils binary being present at an absolute path.
 //!
 //! It does NOT call `sys::mount`: the mount goes through the `mount` applet as
 //! the argv an inittab line would have written, which keeps flag composition in
@@ -17,6 +18,15 @@ use std::path::Path;
 
 const DIR: &str = "/dev/pts";
 const PTMX: &str = "/dev/ptmx";
+/// The names a program opens to reach its own descriptors. The kernel's
+/// devtmpfs makes none of them, so without these `>/dev/stderr` in a script
+/// is an attempt to create a file in `/dev`.
+const DESCRIPTORS: &[(&str, &str)] = &[
+    ("/dev/fd", "/proc/self/fd"),
+    ("/dev/stdin", "/proc/self/fd/0"),
+    ("/dev/stdout", "/proc/self/fd/1"),
+    ("/dev/stderr", "/proc/self/fd/2"),
+];
 const MOUNTS: &str = "/proc/mounts";
 
 /// Relative, so the link resolves inside whatever `/dev` it is read through.
@@ -47,7 +57,7 @@ const OPTIONS: &str = "newinstance,ptmxmode=0666,mode=0620,gid=5";
 const PTMX_MODE: u32 = 0o666;
 
 fn usage() -> String {
-    "usage: devpts        (mounts /dev/pts and relinks /dev/ptmx)".to_string()
+    "usage: devpts        (mounts /dev/pts, relinks /dev/ptmx, links /dev/fd and std*)".to_string()
 }
 
 /// The mount, as the argv `mount` parses.
@@ -137,13 +147,18 @@ fn verify(table: &str, dir: &Path) -> Result<Verified, String> {
     Ok(Verified)
 }
 
-/// Replace whatever `/dev/ptmx` is with the relative symlink, by rename so the
-/// node is never absent. Unlinking and then creating would leave a boot with no
-/// `/dev/ptmx` at all if the second step failed.
+/// Point `/dev/ptmx` at the verified instance.
 fn relink_ptmx(ptmx: &Path, _verified: Verified) -> Result<(), String> {
-    let staging = match ptmx.file_name().and_then(|name| name.to_str()) {
-        Some(name) => ptmx.with_file_name(format!("{name}.td-new")),
-        None => return Err(format!("{}: has no file name", ptmx.display())),
+    replace_link(ptmx, LINK_TARGET)
+}
+
+/// Replace whatever `path` is with a symlink, by rename so the name is never
+/// absent. Unlinking and then creating would leave a boot with no `/dev/ptmx`
+/// at all if the second step failed.
+fn replace_link(path: &Path, target: &str) -> Result<(), String> {
+    let staging = match path.file_name().and_then(|name| name.to_str()) {
+        Some(name) => path.with_file_name(format!("{name}.td-new")),
+        None => return Err(format!("{}: has no file name", path.display())),
     };
     // A leftover from an interrupted earlier run is not this run's answer.
     match fs::remove_file(&staging) {
@@ -151,11 +166,11 @@ fn relink_ptmx(ptmx: &Path, _verified: Verified) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{}: {e}", staging.display())),
     }
-    std::os::unix::fs::symlink(LINK_TARGET, &staging)
-        .map_err(|e| format!("{} -> {LINK_TARGET}: {e}", staging.display()))?;
-    if let Err(e) = fs::rename(&staging, ptmx) {
+    std::os::unix::fs::symlink(target, &staging)
+        .map_err(|e| format!("{} -> {target}: {e}", staging.display()))?;
+    if let Err(e) = fs::rename(&staging, path) {
         let _ = fs::remove_file(&staging);
-        return Err(format!("{} -> {}: {e}", staging.display(), ptmx.display()));
+        return Err(format!("{} -> {}: {e}", staging.display(), path.display()));
     }
     Ok(())
 }
@@ -189,6 +204,10 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     let table = fs::read_to_string(MOUNTS).map_err(|e| format!("{MOUNTS}: {e}"))?;
     let verified = verify(&table, dir)?;
     relink_ptmx(Path::new(PTMX), verified)?;
+    // Last: a terminal must not depend on these.
+    for (path, target) in DESCRIPTORS {
+        replace_link(Path::new(path), target)?;
+    }
     Ok(0)
 }
 
@@ -285,11 +304,8 @@ mod tests {
         );
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("td-devpts-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> td_fs::TempDir {
+        td_fs::TempDir::new(&format!("td-devpts-{name}")).unwrap()
     }
 
     /// The link is RELATIVE, and asserting that against the constant that
@@ -299,7 +315,7 @@ mod tests {
     fn relinking_replaces_whatever_is_there_with_the_relative_link() {
         assert_eq!(LINK_TARGET, "pts/ptmx");
         let dir = scratch("relink");
-        let ptmx = dir.join("ptmx");
+        let ptmx = dir.path().join("ptmx");
         fs::write(&ptmx, b"not a symlink").unwrap();
         assert_eq!(relink_ptmx(&ptmx, Verified), Ok(()));
         assert_eq!(fs::read_link(&ptmx).unwrap(), Path::new("pts/ptmx"));
@@ -308,10 +324,32 @@ mod tests {
         assert_eq!(fs::read_link(&ptmx).unwrap(), Path::new("pts/ptmx"));
 
         // A kernel that made no node at all still gets the link.
-        let absent = dir.join("absent");
+        let absent = dir.path().join("absent");
         assert_eq!(relink_ptmx(&absent, Verified), Ok(()));
         assert_eq!(fs::read_link(&absent).unwrap(), Path::new("pts/ptmx"));
-        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Written out, as the image's boot check does, not read from the constant.
+    #[test]
+    fn the_descriptor_names_link_to_the_readers_own_descriptors() {
+        assert_eq!(
+            DESCRIPTORS,
+            [
+                ("/dev/fd", "/proc/self/fd"),
+                ("/dev/stdin", "/proc/self/fd/0"),
+                ("/dev/stdout", "/proc/self/fd/1"),
+                ("/dev/stderr", "/proc/self/fd/2"),
+            ]
+        );
+        let dir = scratch("descriptors");
+        for (name, target) in DESCRIPTORS {
+            let link = dir.path().join(Path::new(name).file_name().unwrap());
+            // Twice: `fd` already leads to a directory then, and is replaced.
+            assert_eq!(replace_link(&link, target), Ok(()));
+            assert_eq!(replace_link(&link, target), Ok(()));
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new(target));
+        }
+        assert!(fs::metadata(dir.path().join("fd")).unwrap().is_dir());
     }
 
     /// The original must survive a failed replacement, which is the whole
@@ -321,16 +359,15 @@ mod tests {
         let dir = scratch("failed");
         // A symlink cannot be renamed over a directory, so this is a rename
         // that fails after the staging link was already created.
-        let ptmx = dir.join("ptmx");
+        let ptmx = dir.path().join("ptmx");
         fs::create_dir(&ptmx).unwrap();
         let error = relink_ptmx(&ptmx, Verified).unwrap_err();
         assert!(error.contains("ptmx.td-new"), "{error}");
         assert!(ptmx.is_dir(), "a failed relink destroyed what was there");
         assert!(
-            fs::symlink_metadata(dir.join("ptmx.td-new")).is_err(),
+            fs::symlink_metadata(dir.path().join("ptmx.td-new")).is_err(),
             "the staging link was left behind"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

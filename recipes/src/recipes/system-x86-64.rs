@@ -4026,6 +4026,9 @@ fn build_rootcheck(sys: &SystemDef) -> String {
     // echo nothing back. The SLAVE's own gid and mode are proven by opening one,
     // which lands with the client that opens the first pty.
     //
+    // The same step links the names a script reaches its own descriptors by.
+    // devtmpfs has none of them, and `>/dev/stderr` then fails.
+    //
     // The numbers here are the kernel's spelling, NOT the mount's: devpts prints
     // its modes with `%03o`, so the `mode=0620` this image asks for comes back as
     // `mode=620` and a check written to match what was passed would red every
@@ -4038,7 +4041,11 @@ fn build_rootcheck(sys: &SystemDef) -> String {
          /bin/grep -Eq '^devpts /dev/pts devpts ([^ ]*,)?ptmxmode=666(,[^ ]*)?( |$)' \
          /proc/mounts || ok=0\n\
          [ \"$(/bin/td-util readlink /dev/ptmx)\" = pts/ptmx ] || ok=0\n\
-         [ -c /dev/pts/ptmx ] || ok=0\n",
+         [ -c /dev/pts/ptmx ] || ok=0\n\
+         [ \"$(/bin/td-util readlink /dev/fd)\" = /proc/self/fd ] || ok=0\n\
+         [ \"$(/bin/td-util readlink /dev/stdin)\" = /proc/self/fd/0 ] || ok=0\n\
+         [ \"$(/bin/td-util readlink /dev/stdout)\" = /proc/self/fd/1 ] || ok=0\n\
+         [ \"$(/bin/td-util readlink /dev/stderr)\" = /proc/self/fd/2 ] || ok=0\n",
     );
     s.push_str(&build_mutable_etc_check());
     // Exclude exactly the primary account probed above: its HOME write already
@@ -13112,6 +13119,20 @@ mod tests {
             build_rootcheck(&SYSTEM).contains(&format!("gid={tty}(")),
             "rootcheck must expect the image's own tty gid ({tty})"
         );
+    }
+
+    #[test]
+    fn rootcheck_proves_the_descriptor_links() {
+        let profile = build_rootcheck(&SYSTEM);
+        for (name, target) in [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+        ] {
+            let leg = format!("readlink /dev/{name})\" = {target} ] || ok=0\n");
+            assert!(profile.contains(&leg), "{leg}");
+        }
     }
 
     /// Every option here can be ignored by a mount that still succeeds, and a

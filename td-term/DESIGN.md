@@ -1172,14 +1172,19 @@ every correct boot, and rootcheck is a gate; it does not require
 token. The effective SLAVE gid and mode are proven by opening one, which
 lands with the client that opens the first pty.
 
-That sequence is one `td-init` applet rather than four sysinit lines. Three
-of the four would otherwise be uutils `mkdir`, `rm` and `ln` reached at
-absolute paths, with nothing tying them to the boot that needs them. It
-composes the mount as the argv the `mount` applet parses rather than calling
-`mount(2)` itself, so flag composition stays in the one module td-init's
-confinement tests allow it in -- and this mount needs no `MS_*` bit at all,
-since every option it passes is filesystem data. It adds no syscall, so it
-is not an amendment to `UNSAFE.md`.
+The step then links `/dev/fd` to `/proc/self/fd`, and `/dev/stdin`,
+`/dev/stdout` and `/dev/stderr` to its `0`, `1` and `2`, which devtmpfs
+leaves out and scripts rely on. It does so last, so a failure there costs
+no terminal, and the image proof reads all four back.
+
+The terminal's sequence is one `td-init` applet rather than four sysinit
+lines. Three of the four would otherwise be uutils `mkdir`, `rm` and `ln`
+reached at absolute paths, with nothing tying them to the boot that needs
+them. It composes the mount as the argv the `mount` applet parses rather
+than calling `mount(2)` itself, so flag composition stays in the one
+module td-init's confinement tests allow it in -- and this mount needs no
+`MS_*` bit at all, since every option it passes is filesystem data. It
+adds no syscall, so it is not an amendment to `UNSAFE.md`.
 
 It reads its own mount back out of `/proc/mounts` before relinking
 `/dev/ptmx`, which is why the sysinit line comes after `/proc` rather than
