@@ -5298,14 +5298,24 @@ fn populate_persistent_seed(
     deployment_id: &str,
     purpose: VolumePurpose,
 ) -> Result<(), String> {
-    let installed = seed
-        .join(td_boot_protocol::DEPLOYMENTS_DIR)
-        .join(deployment_id);
-    fs::create_dir_all(&installed)
-        .map_err(|e| format!("create deployment dir {}: {e}", installed.display()))?;
-    fs::create_dir_all(seed.join(td_boot_protocol::BOOT_DIR))
-        .map_err(|e| format!("create boot selector dir: {e}"))?;
-    fs::create_dir_all(seed.join("@var")).map_err(|e| format!("create @var seed dir: {e}"))?;
+    let deployments = seed.join(td_boot_protocol::DEPLOYMENTS_DIR);
+    let installed = deployments.join(deployment_id);
+    let var = seed.join("@var");
+    // Parents first. `mkfs.btrfs --rootdir` copies the modes in verbatim and
+    // `td-boot update` refuses a directory others can write, so none is left
+    // to the caller's umask.
+    for directory in [
+        seed,
+        &seed.join("td"),
+        &deployments,
+        &installed,
+        &seed.join(td_boot_protocol::BOOT_DIR),
+        &var,
+    ] {
+        fs::create_dir_all(directory)
+            .and_then(|()| fs::set_permissions(directory, fs::Permissions::from_mode(0o755)))
+            .map_err(|e| format!("create volume directory {}: {e}", directory.display()))?;
+    }
     for name in ["bzImage", "initramfs.cpio", "root.erofs", "manifest"] {
         let source = deployment.join(name);
         let target = installed.join(name);
@@ -5326,10 +5336,9 @@ fn populate_persistent_seed(
 }
 
 /// The idle channel is a DIRECTORY and stays empty; `update` must read it as
-/// nothing to do rather than as a fault. Its mode, and those of the volume
-/// root and `td/` above it, are pinned because `mkfs.btrfs --rootdir` copies
-/// them in verbatim and `td-boot update` refuses a channel, or a directory
-/// above it, that anyone but its owner can write.
+/// nothing to do rather than as a fault. Its mode is pinned as those of the
+/// directories above it are, since `td-boot update` refuses a channel that
+/// anyone but its owner can write.
 ///
 /// Fixture-only. `td/incoming-idle` is not a path any real deployment has:
 /// only the boot oracle names it, to prove `td-boot update` reads an empty
@@ -5339,11 +5348,8 @@ fn stage_idle_channel(seed: &Path) -> Result<(), String> {
     let idle = seed.join(td_recipe::shared::DEPLOY_IDLE_CHANNEL);
     fs::create_dir_all(&idle)
         .map_err(|e| format!("create fixture idle channel {}: {e}", idle.display()))?;
-    for path in [seed.to_path_buf(), seed.join("td"), idle] {
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod fixture idle channel {}: {e}", path.display()))?;
-    }
-    Ok(())
+    fs::set_permissions(&idle, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod fixture idle channel {}: {e}", idle.display()))
 }
 
 /// The seed's volume root, `td/`, the channel and the candidate at 0755,
@@ -10996,6 +11002,39 @@ mod tests {
                 .exists(),
             "a published volume shipped the oracle's idle channel"
         );
+    }
+
+    /// Directories already made as a umask of 0000 or 0077 would leave them
+    /// stand in for that umask, which a threaded test cannot set.
+    #[test]
+    fn volume_directory_modes_do_not_follow_the_umask() {
+        let dir = release_delivery::fixture_temp::TempDir::new("volume-modes").unwrap();
+        let deployment = dir.path().join("deployment");
+        fs::create_dir(&deployment).unwrap();
+        for name in ["bzImage", "initramfs.cpio", "root.erofs", "manifest"] {
+            fs::write(deployment.join(name), name.as_bytes()).unwrap();
+        }
+        let id = "b".repeat(64);
+        for (name, mode) in [("open", 0o777), ("closed", 0o700)] {
+            let seed = dir.path().join(name);
+            let directories = [
+                seed.clone(),
+                seed.join("td"),
+                seed.join("td/deployments"),
+                seed.join("td/deployments").join(&id),
+                seed.join("td/boot"),
+                seed.join("@var"),
+            ];
+            for directory in &directories {
+                fs::create_dir(directory).unwrap();
+                fs::set_permissions(directory, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            populate_persistent_seed(&deployment, &seed, &id, VolumePurpose::Published).unwrap();
+            for directory in &directories {
+                let held = fs::metadata(directory).unwrap().permissions().mode() & 0o7777;
+                assert_eq!(held, 0o755, "{}", directory.display());
+            }
+        }
     }
 
     #[test]
