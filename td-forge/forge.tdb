@@ -1,4 +1,4 @@
-store forge version 10;
+store forge version 11;
 
 role forge;
 abort moved = 1;
@@ -6,6 +6,7 @@ abort wrong_size = 2;
 abort stale = 3;
 abort passed = 4;
 abort full = 5;
+abort no_area = 6;
 
 table repository {
     singleton u8,
@@ -1882,4 +1883,149 @@ command resume_mirror(name text(64), binding bytes(32), epoch bytes(16), previou
     update deliveries set outcome = 'uncertain'
         where name = $name and attempt = $attempt and outcome = 'sending';
     update mirrors set epoch = $epoch where name = $name;
+}
+
+-- The list of open work. `next` is the number the next issue takes; none is
+-- used twice. The counts bound the table without reading it.
+table issue_counts {
+    singleton u8,
+    next u64,
+    open u64,
+    closed u64,
+    primary key (singleton),
+    check (singleton = 1 and next > 1000 and open <= 1024 and closed <= 4096),
+}
+
+-- The words an issue's area may be, beside `other`, which is always one.
+table issue_areas {
+    name text(32),
+    primary key (name),
+    check (name != '' and name != 'other'),
+}
+
+-- `rank` is now, next, later or not sorted. A closed issue changes only by
+-- being reopened, so `changed_at` is when it was closed. It was closed by
+-- the landed commit in `landed`, or else for `reason`.
+table issues {
+    number u64,
+    version u64,
+    area text(32),
+    title text(120),
+    description text(4096),
+    rank u8,
+    open bool,
+    reason text(256),
+    landed text(64),
+    filed_by text(64),
+    filed_at time,
+    changed_by text(64),
+    changed_at time,
+    primary key (number),
+    index listed (rank, number desc) where open = true,
+    index in_area (area, rank, number desc) where open = true,
+    index closed (changed_at desc, number) where open = false,
+    check (number > 1000 and version > 0 and area != '' and title != '' and rank <= 3),
+    check (filed_by != '' and changed_by != ''),
+    check ((open = true and reason = '' and landed = '')
+        or (open = false and reason != '' and landed = '')
+        or (open = false and reason = '' and landed != '')),
+}
+
+query issue_areas() for forge {
+    select name from issue_areas order by key limit 64
+}
+
+query issues() for forge {
+    select number, rank, area, title from issues using listed
+        where open = true order by key limit 1024
+}
+
+query issues_in(area text(32)) for forge {
+    select number, rank, area, title from issues using in_area
+        where area = $area and open = true order by key limit 1024
+}
+
+query issues_closed(before time, after u64) for forge {
+    select number, changed_at, area, title from issues using closed
+        where open = false and changed_at <= $before
+            and (changed_at < $before or number > $after)
+        order by key limit 50 scan 4097
+}
+
+query issue(number u64) for forge {
+    select version, open, rank, area, title, description, reason, landed,
+        filed_by, filed_at, changed_by, changed_at
+    from issues where number = $number
+}
+
+command file_issue(area text(32), title text(120), description text(4096),
+                   actor text(64)) for forge {
+    insert issue_counts (singleton, next, open, closed) values (1, 1001, 0, 0)
+        on conflict ignore;
+    require one issue_counts where singleton = 1 and ($area = 'other'
+        or exists(select name from issue_areas where name = $area)) else no_area;
+    require one issue_counts where singleton = 1 and open < 1024 else full;
+    let c = select next from issue_counts where singleton = 1;
+    update issue_counts set next = next + 1, open = open + 1 where singleton = 1;
+    insert issues (number, version, area, title, description, rank, open, reason, landed,
+            filed_by, filed_at, changed_by, changed_at)
+        values (c.next, 1, $area, $title, $description, 3, true, '', '',
+            $actor, now(), $actor, now());
+    return c.next;
+}
+
+-- An issue keeps an area that was since removed until it is given another.
+command edit_issue(number u64, version u64, area text(32), title text(120),
+                   description text(4096), actor text(64)) for forge {
+    require one issues where number = $number and version = $version and open = true else stale;
+    require one issues where number = $number and ($area = 'other' or area = $area
+        or exists(select name from issue_areas where name = $area)) else no_area;
+    update issues set version = version + 1, area = $area, title = $title,
+            description = $description, changed_by = $actor, changed_at = now()
+        where number = $number;
+}
+
+command rank_issue(number u64, version u64, rank u8, actor text(64)) for forge {
+    require one issues where number = $number and version = $version and open = true else stale;
+    update issues set version = version + 1, rank = $rank, changed_by = $actor,
+            changed_at = now()
+        where number = $number;
+}
+
+-- Past 4096 closed issues the one closed longest ago goes.
+command close_issue(number u64, version u64, reason text(256), actor text(64)) for forge {
+    require one issues where number = $number and version = $version and open = true else stale;
+    let c = select closed from issue_counts where singleton = 1;
+    let old = select number from issues using closed
+        where open = false and c.closed >= 4096 order by key desc limit 1;
+    for o in old {
+        delete from issues where number = o.number;
+    }
+    update issues set version = version + 1, open = false, reason = $reason,
+            changed_by = $actor, changed_at = now()
+        where number = $number;
+    update issue_counts set open = open - 1,
+            closed = case when closed >= 4096 then closed else closed + 1 end
+        where singleton = 1;
+}
+
+command reopen_issue(number u64, version u64, actor text(64)) for forge {
+    require one issues where number = $number and version = $version and open = false else stale;
+    require one issue_counts where singleton = 1 and open < 1024 else full;
+    update issues set version = version + 1, open = true, reason = '', landed = '',
+            changed_by = $actor, changed_at = now()
+        where number = $number;
+    update issue_counts set open = open + 1, closed = closed - 1 where singleton = 1;
+}
+
+command add_area(name text(32)) for forge {
+    require none issue_areas where name = $name else stale;
+    let held = select count(*) from issue_areas limit 64;
+    require none issue_areas where held >= 63 else full;
+    insert issue_areas (name) values ($name);
+}
+
+command remove_area(name text(32)) for forge {
+    require one issue_areas where name = $name else stale;
+    delete from issue_areas where name = $name;
 }

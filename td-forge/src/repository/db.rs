@@ -5,7 +5,7 @@ use std::time::Duration;
 use td_alloc::Budget;
 use td_db_client::client::{Client, Continuation, Error, Outcome, Transport, TransportError};
 use td_db_client::schema::Schema;
-use td_db_client::wire::{AbortReason, Ready, TxnHead};
+use td_db_client::wire::{self, AbortReason, Ready, TxnHead};
 
 pub(crate) const SCHEMA: &[u8] = include_bytes!("../../forge.tdb");
 
@@ -112,6 +112,15 @@ impl Db<'_> {
 
     // Only a rejected generation guard can be retried automatically.
     pub fn txn(&mut self, calls: &[CallIn<'_>]) -> Result<bool, Failure> {
+        self.returning(calls, &mut |_| {})
+    }
+
+    /// As `txn`, handing each row a call returned to `row`.
+    pub fn returning(
+        &mut self,
+        calls: &[CallIn<'_>],
+        row: &mut dyn FnMut(Row<'_>),
+    ) -> Result<bool, Failure> {
         let mut op_id = [0; 16];
         td_primitives::random::fill(&mut op_id).map_err(|_| io::Error::other("operation ID"))?;
         let head = TxnHead {
@@ -123,9 +132,20 @@ impl Db<'_> {
         let first = calls.first().map(|c| c.statement);
         let guarded = first == Some(self.statement("advance")?)
             || first == Some(self.statement("guard_generation")?);
+        let mut statements = [0; wire::CALLS_MAX];
+        for (statement, call) in statements.iter_mut().zip(calls) {
+            *statement = call.statement;
+        }
+        let schema = self.client.schema();
         crate::meter::transaction();
         match timed("transaction", || self.client.txn(&head, calls)) {
-            Outcome::Committed { .. } => Ok(true),
+            Outcome::Committed { result, .. } => {
+                let statements = statements.get(..calls.len()).unwrap_or_default();
+                // The rows were checked as the reply was read.
+                wire::results(schema, statements, result, &mut |_, r| row(r))
+                    .map_err(|e| Failure::Uncertain(Error::Protocol(e)))?;
+                Ok(true)
+            }
             Outcome::Aborted {
                 reason: AbortReason::Constraint(1),
                 call: 0,
@@ -142,6 +162,10 @@ impl Db<'_> {
                 reason: AbortReason::Constraint(5),
                 ..
             } => Err(refs::Error::Limit.into()),
+            Outcome::Aborted {
+                reason: AbortReason::Constraint(6),
+                ..
+            } => Err(issues::Refused::UnknownArea.into()),
             Outcome::Aborted { reason, .. } => Err(Error::Aborted(reason).into()),
             Outcome::Refused(r) => Err(Error::Refused(r).into()),
             Outcome::NotSent(e) => Err(e.into()),

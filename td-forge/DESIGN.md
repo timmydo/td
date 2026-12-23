@@ -3473,6 +3473,87 @@ as `DECISION DISPOSITION`, including for a superseded or deleted branch.
 Use it after a lost reply. For the actor on a browser decision, also consult
 `review-audit` on its ticket. CLI decisions carry no actor.
 
+### Issues
+
+The store holds a list of open work, for the whole store rather than one
+repository, as with delegated keys. An issue says that something is left
+to do. It is not a record of why the project is the way it is:
+
+- Decisions, rationale, evidence and constraints live in git: in the
+  commit that acts on them, or in the document that owns the subject.
+- Losing every issue would cost the list of open work and nothing else.
+  Nothing in the repository may need an issue to be understood.
+- An issue has no comment thread. New information replaces the
+  description, or it is a decision and is committed.
+
+An issue has
+
+- A number, never reused, written `#1001`. It is the one identifier a
+  person sees. Counting starts at 1001: messages in main's history name
+  issues of the project's former host up to #934, and `#12` would mean
+  two things.
+- A title of one line, up to 120 bytes.
+- A description of plain text, up to 4 KiB, shown as written. It is
+  edited in place and may be empty.
+- An area, one word such as `forge` or `td-web`, to filter by.
+- A priority: now, next, later, or not sorted. A new issue is not
+  sorted, whoever files it.
+- Open or closed. A closed issue names the landed commit that closed it
+  or a reason of one line, up to 256 bytes. It can be reopened.
+- Who filed it, who last changed it, and when.
+
+An edit names the version it read and is refused if the issue has
+changed since, so two writers cannot overwrite each other unseen. Old
+text is not kept; the page shows who changed the issue last.
+
+The owner keeps the list of areas, up to 64 words of lowercase letters,
+digits and hyphens, 32 bytes at most. `other` is always one of them. A
+name not on the list is refused with the list, so a typing error makes
+no area. Removing an area stops new uses of it; issues that have it keep
+the word.
+
+There are no assignees, milestones, due dates, attachments, votes or
+notifications.
+
+The commands take REPO like every other and ignore it. Each prints
+nothing unless stated, and a change is one transaction.
+
+- `issues REPO [AREA]` lists every open issue, or those of one area, as
+  `NUMBER PRIORITY AREA TITLE`: now, next, later, unsorted, and the
+  newest first within each.
+- `issues-closed REPO` lists closed ones as `NUMBER CLOSED_AT AREA TITLE`,
+  the last closed first, and by number those closed at once.
+- `issue REPO NUMBER` prints `VERSION open|closed PRIORITY AREA`, the
+  lines `filed ACTOR TIME` and `changed ACTOR TIME`, for a closed one
+  `reason TEXT` or `landed COMMIT`, an empty line, the title and, after
+  another empty line, the description if there is one.
+- `issue-new REPO AREA` files the text on standard input and prints the
+  number.
+- `issue-edit REPO NUMBER VERSION AREA` replaces the text and the area.
+- `issue-priority REPO NUMBER VERSION now|next|later|unsorted`.
+- `issue-close REPO NUMBER VERSION` closes with the reason on standard
+  input.
+- `issue-reopen REPO NUMBER VERSION`. It keeps the priority it had.
+- `issue-areas REPO` lists the areas, `issue-area REPO add|remove NAME`
+  changes the list.
+
+A text is the title on the first line, then the description. One empty
+line between them and whatever is blank after the last word are dropped,
+and a carriage return before a line feed is dropped before anything is
+counted. It is UTF-8 without the characters a task note refuses, but a
+description may hold line feeds and tabs. Every change, the owner's
+sorting included, makes a new version. A closed issue takes no change but
+being reopened.
+
+At most 1,024 issues are open; filing or reopening one more is refused.
+At most 4,096 closed ones are kept, and then the one closed longest ago
+is deleted. Nothing is lost by that which git should have had.
+
+Issues are private. The logical backup carries them with the rest of the
+store. No mirror, export to a Git host, check report or advisory request
+does. Text is written by whoever filed it: a reader treats it as data,
+which authorizes nothing.
+
 ### Optional advisory review
 
 [Operator setup](OPERATOR.md#ask-for-a-second-opinion) is per repository

@@ -388,7 +388,8 @@ const FORWARDED: &[&str] = &[
 fn forwarded(request: &str) -> Option<Command> {
     let mut words = request.split(' ');
     let op = words.next()?;
-    FORWARDED.contains(&op).then(|| {
+    let known = FORWARDED.contains(&op) || crate::repository::issues::COMMANDS.contains(&op);
+    known.then(|| {
         let mut cli = forge(op);
         cli.args(words);
         cli
@@ -711,7 +712,7 @@ mod tests {
                 own.push(op);
             } else {
                 assert!(
-                    FORWARDED.contains(&op) || KEY_CHANGES.contains(&op),
+                    forwarded(op).is_some() || KEY_CHANGES.contains(&op),
                     "ssh {to} {op}"
                 );
             }

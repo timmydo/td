@@ -1,56 +1,14 @@
 # Issues on the forge
 
-A proposal for a list of open work in td-forge. Only the longer forms it
-needs are built. Where this file and the design of a crate it names
-disagree, the design holds. Its
+A proposal for a list of open work in td-forge. The store, the operator's
+commands and the longer forms the pages need are built. Where this file
+and the design of a crate it names disagree, the design holds. Its
 content moves into `td-forge/DESIGN.md`, `td-forge/OPERATOR.md`,
 `td-https/DESIGN.md` and `DEVELOPMENT.md` as each part lands, and this
 file goes with the last one.
 
-## What an issue is for
-
-An issue says that something is left to do. It is not a record of why
-the project is the way it is.
-
-- Decisions, rationale, evidence and constraints live in git: in the
-  commit that acts on them, or in the document that owns the subject.
-- Losing every issue would cost the list of open work and nothing else.
-  Nothing in the repository may need an issue to be understood.
-- An issue has no comment thread. New information replaces the
-  description, or it is a decision and is committed.
-
-The owner decided that durable information lives in git, that agents may
-file and close issues, and that only the owner sets priority, and has
-approved the design below.
-
-## An issue
-
-- A number, never reused, written `#1001`. It is the one identifier a
-  person sees. Counting starts at 1001: messages in main's history name
-  issues of the project's former host up to #934, and `#12` would mean
-  two things.
-- A title of one line, up to 120 bytes.
-- A description of plain text, up to 4 KiB, shown as written. It is
-  edited in place and may be empty.
-- An area, one word such as `forge` or `td-web`, to filter by.
-- A priority: now, next, later, or not sorted. A new issue is not
-  sorted, whoever files it.
-- Open or closed. A closed issue names the landed commit that closed it
-  or a reason of one line, up to 256 bytes. It can be reopened.
-- Who filed it, who last changed it, and when.
-
-An edit names the version it read and is refused if the issue has
-changed since, so two writers cannot overwrite each other unseen. Old
-text is not kept; the page shows who changed the issue last.
-
-The owner keeps the list of areas, up to 64 words of lowercase letters,
-digits and hyphens, 32 bytes at most. `other` is always one of them. A
-name not on the list is refused with the list, so a typing error makes
-no area. Removing an area stops new uses of it; issues that have it keep
-the word.
-
-There are no assignees, milestones, due dates, attachments, votes or
-notifications.
+What an issue is, how the store holds it and the operator's commands are
+in `td-forge/DESIGN.md`, "Issues". The owner has approved the rest below.
 
 ## The pages
 
@@ -71,8 +29,8 @@ of issues in now and not sorted.
 A search looks for a piece of text in titles and descriptions, ignoring
 the case of ASCII letters. It reads the open issues, or the 1,024 closed
 last, and keeps the list's order. td-db's trigram index is not used: it
-covers one column, knows no order and is exact about case, and the
-bounds below make reading every row cheap enough.
+covers one column, knows no order and is exact about case, and those
+bounds make reading every row cheap enough.
 
 The pages follow the site's rules: server-rendered, no script, native
 POST forms, the same session, and `303` to the page showing the result.
@@ -154,26 +112,16 @@ So a landing never waits on or fails because of an issue, and a pass
 that was cut short is repeated by the next one and changes nothing
 twice. `set-main` has no candidate and closes nothing.
 
-## Storage
-
-Issues are rows in the forge's td-db store, so the existing logical
-backup carries them. They need one new schema version.
-
-At most 1,024 issues are open; filing or reopening one more is refused.
-At most 4,096 closed ones are kept, and then the one closed longest ago
-is deleted. Nothing is lost by that which git should have had.
+## Cost
 
 An issue costs no query on any page that does not show issues, with two
 exceptions the request-cost counters pin: the queue page's one count,
 and one lookup on a PR's page.
 
-Issues are private like the rest of the site. No mirror, export to a Git
-host, check report or advisory request carries them.
-
 ## Order of work
 
 1. The longer forms in `td-https` (built).
-2. Storage, the operator's commands and the pages.
+2. Storage and the operator's commands (built), then the pages.
 3. The agents' SSH commands, with a line in `DEVELOPMENT.md` sending
    leftover work to an issue instead of a private note.
 4. `Fixes #1001`: the numbers stored with a candidate, the pass after a

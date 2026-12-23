@@ -1894,6 +1894,33 @@ The forge never types into the terminal or starts the CLI. To discuss
 the review yourself, use `ssh -t desk td-mux attach issue-42`.
 Push the corrected branch normally to start a new revision.
 
+## Keep the list of open work
+
+The forge holds a list of what is left to do
+([DESIGN.md](DESIGN.md#issues)). Name the areas first, then file:
+
+```sh
+ssh td-git@review.example.org issue-area add td-web
+printf 'Dark mode\n\nFollow the system setting.\n' |
+    ssh td-git@review.example.org issue-new td-web
+ssh td-git@review.example.org issues
+```
+
+`issue-new` prints the issue's number. A change names the version it
+read, the first word `issue` prints, and is refused if the issue changed
+since:
+
+```sh
+ssh td-git@review.example.org issue 1001
+ssh td-git@review.example.org issue-priority 1001 1 next
+echo 'No longer needed' | ssh td-git@review.example.org issue-close 1001 2
+ssh td-git@review.example.org issues-closed
+```
+
+A forge run by hand takes the same commands with its repository first, as
+in `td-forge issues REPO`. Do not put a decision or a reason into an
+issue: closed ones are deleted in time, and those belong in git.
+
 ## Publish main to Git remotes
 
 Each landing queues an update for every registered destination.

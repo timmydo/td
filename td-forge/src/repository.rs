@@ -15,6 +15,7 @@ use td_primitives::sha::{Digest, Sha256};
 pub(super) mod checks;
 mod db;
 pub(super) mod integrate;
+pub(super) mod issues;
 pub(super) mod keys;
 mod objects;
 mod receive;
