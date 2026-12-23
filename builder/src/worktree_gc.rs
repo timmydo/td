@@ -192,6 +192,14 @@ fn maps_root(path: &Path) -> PathBuf {
     std::ffi::OsString::from_vec(bytes).into()
 }
 
+/// Whether `error` says the task at `path` exited meanwhile: its entry is
+/// gone (ENOENT), or a file opened before the exit has no task (ESRCH).
+fn ended(error: &io::Error, path: &Path) -> bool {
+    const ESRCH: i32 = 3;
+    (error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH))
+        && !path.exists()
+}
+
 fn process_uses(proc: &Path, roots: &[PathBuf], owner: u32) -> io::Result<bool> {
     let map_roots: Vec<PathBuf> = roots.iter().map(|root| maps_root(root)).collect();
     for entry in fs::read_dir(proc)? {
@@ -238,7 +246,7 @@ fn process_uses(proc: &Path, roots: &[PathBuf], owner: u32) -> io::Result<bool> 
                 match inspect_thread() {
                     Ok(true) => return Ok(true),
                     Ok(false) => (),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound && !thread.exists() => (),
+                    Err(e) if ended(&e, &thread) => (),
                     Err(e) => return Err(e),
                 }
             }
@@ -247,7 +255,7 @@ fn process_uses(proc: &Path, roots: &[PathBuf], owner: u32) -> io::Result<bool> 
         match inspect() {
             Ok(true) => return Ok(true),
             Ok(false) => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !pid.exists() => (),
+            Err(e) if ended(&e, &pid) => (),
             Err(e) => return Err(io::Error::other(format!("inspect {}: {e}", pid.display()))),
         }
     }
@@ -2106,6 +2114,29 @@ mod tests {
             &Upstream::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_read_of_an_exited_process_means_it_ended() {
+        use std::io::Read;
+        // cat ends with its input, so a failed assertion leaves no process.
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let path = PathBuf::from(format!("/proc/{}", child.id()));
+        let mut status = fs::File::open(path.join("status")).unwrap();
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        let absent = io::Error::from(io::ErrorKind::NotFound);
+        assert!(!ended(&absent, &path), "it is still there");
+        assert!(!ended(&io::Error::from_raw_os_error(3), &path));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let error = status.read_to_string(&mut String::new()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(3));
+        assert!(ended(&error, &path));
+        assert!(ended(&absent, &path));
+        assert!(!ended(&denied, &path));
     }
 
     #[test]

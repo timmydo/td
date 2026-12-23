@@ -171,7 +171,12 @@ fn an_unreleased_start_gate_waits_without_starting_children() {
             }
             let stat = match std::fs::read_to_string(entry.path().join("stat")) {
                 Ok(stat) => stat,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                // It exited before the open, or between it and the read (ESRCH).
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3) =>
+                {
+                    continue
+                }
                 Err(e) => panic!("could not inspect process: {e}"),
             };
             let (_, fields) = stat.rsplit_once(") ").unwrap();
