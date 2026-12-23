@@ -96,7 +96,12 @@ impl Registry {
                         return Err("principal sessions are duplicate or unsorted".into());
                     }
                     for uid in [compositor, broker, portal] {
-                        if uid == crate::workload_accounts::RENDER_GID || !assigned.insert(uid) {
+                        if matches!(
+                            uid,
+                            crate::workload_accounts::RENDER_GID
+                                | crate::workload_accounts::BROWSER_KEY_GID
+                        ) || !assigned.insert(uid)
+                        {
                             return Err(
                                 "principal uid is reserved or assigned more than once".into()
                             );
@@ -119,7 +124,11 @@ impl Registry {
                     if !registry.sessions.contains_key(&owner)
                         || previous_application.is_some()
                         || previous_notebook.is_some_and(|previous| previous >= owner)
-                        || uid == crate::workload_accounts::RENDER_GID
+                        || matches!(
+                            uid,
+                            crate::workload_accounts::RENDER_GID
+                                | crate::workload_accounts::BROWSER_KEY_GID
+                        )
                         || !assigned.insert(uid)
                     {
                         return Err("invalid, unordered or reused notebook identity".into());
@@ -255,6 +264,7 @@ mod tests {
     #[test]
     fn service_reservations_cannot_take_the_render_group() {
         assert_eq!(crate::workload_accounts::RENDER_GID, 983);
+        assert_eq!(crate::workload_accounts::BROWSER_KEY_GID, 978);
         for table in [
             "td-principals-v1\nsession\t1000\t983\t991\t989\n",
             "td-principals-v1\nsession\t1000\t993\t983\t989\n",
@@ -262,6 +272,7 @@ mod tests {
             "td-principals-v1\nsession\t1000\t993\t991\t989\nnotebook\t1000\t983\n",
         ] {
             assert!(Registry::parse(table).is_err(), "{table}");
+            assert!(Registry::parse(&table.replace("983", "978")).is_err());
         }
     }
 

@@ -504,7 +504,7 @@ pub(crate) fn start(
     launch::require_launch_startup()
         .map_err(|e| message_in(admission, format_args!("application startup: {e}")))?;
     let uid = admit(admission, &LAUNCH, request.owner, request.name)?;
-    if request.name == "firefox" && uid == crate::hid_descriptor::FIREFOX_KEY_GROUP {
+    if workload_accounts::browser_keys(request.name, uid) {
         grant_security_keys()
             .map_err(|e| message_in(admission, format_args!("grant USB security keys: {e}")))?;
     }
@@ -537,9 +537,10 @@ pub(crate) fn start(
     ))
 }
 
-/// Only an admitted Firefox launch gets the fixed group's device grant.
+/// Only the two admitted browser launches get the fixed group's device grant.
 fn grant_security_keys() -> std::io::Result<()> {
-    use crate::hid_descriptor::FIREFOX_KEY_GROUP;
+    use crate::hid_descriptor::BROWSER_KEY_GROUP;
+    const _: () = assert!(workload_accounts::BROWSER_KEY_GID == BROWSER_KEY_GROUP);
     use std::fs::Permissions;
     use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
 
@@ -548,8 +549,8 @@ fn grant_security_keys() -> std::io::Result<()> {
             continue;
         };
         let meta = node.metadata()?;
-        if MetadataExt::gid(&meta) != FIREFOX_KEY_GROUP {
-            fchown(&node, None, Some(FIREFOX_KEY_GROUP))?;
+        if MetadataExt::gid(&meta) != BROWSER_KEY_GROUP {
+            fchown(&node, None, Some(BROWSER_KEY_GROUP))?;
         }
         if meta.mode() & 0o7777 != 0o660 {
             node.set_permissions(Permissions::from_mode(0o660))?;
@@ -597,18 +598,20 @@ pub(crate) fn check_process(
     admission: &dyn allocation::Reservations,
     uid: u32,
 ) -> Result<(), String> {
-    check_launch_process(admission, uid, false)
+    check_launch_process(admission, uid, false, false)
 }
 
 fn check_launch_process(
     admission: &dyn allocation::Reservations,
     uid: u32,
     render: bool,
+    keys: bool,
 ) -> Result<(), String> {
     require_process(
         admission,
         uid,
         render,
+        keys,
         process_record(
             admission,
             std::path::Path::new("/proc/self/status"),
@@ -629,6 +632,7 @@ fn require_process(
     admission: &dyn allocation::Reservations,
     uid: u32,
     render: bool,
+    keys: bool,
     status: &str,
     cgroup: &str,
 ) -> Result<(), String> {
@@ -653,8 +657,8 @@ fn require_process(
             )));
         }
     }
-    if (render && !APPLICATION_UIDS.contains(&uid))
-        || !workload_accounts::application_groups_match(status, uid, render)
+    if ((render || keys) && !APPLICATION_UIDS.contains(&uid))
+        || !workload_accounts::application_groups_match(status, uid, render, keys)
     {
         return Err(diagnostic(format_args!(
             "{what} process has extra or missing groups"
@@ -704,7 +708,12 @@ pub(crate) fn exec(
     })?;
     let uid = service_uid(admission, uid)?;
     let request = Request::parse_exec(admission, rest)?;
-    check_launch_process(admission, uid, request.render_group())?;
+    check_launch_process(
+        admission,
+        uid,
+        request.render_group(),
+        workload_accounts::browser_keys(request.name, uid),
+    )?;
     Err(message_in(
         admission,
         format_args!("exec application: {}", request.application(uid)?.exec()),
@@ -993,10 +1002,11 @@ mod tests {
         .is_err());
         let status = "Uid: 1000 1000 1000 1000\nGid: 1000 1000 1000 1000\nGroups: 1000\nCapInh: 0000000000000000\nCapPrm: 0000000000000000\nCapEff: 0000000000000000\nCapAmb: 0000000000000000\n";
         for cgroup in ["0::/td-user-1000/session\n", "0::/td-app-1000/session\n"] {
-            assert!(require_process(&UNLIMITED, 1000, false, status, cgroup).is_err());
+            assert!(require_process(&UNLIMITED, 1000, false, false, status, cgroup).is_err());
             assert!(require_process(
                 &UNLIMITED,
                 1000,
+                false,
                 false,
                 &status.replace("Gid: 1000", "Gid: 0"),
                 cgroup
@@ -1140,7 +1150,7 @@ mod tests {
         assert!(process_record(&zero, &path, &mut storage)
             .unwrap_err()
             .is_empty());
-        assert!(require_process(&zero, 98304, false, "", "")
+        assert!(require_process(&zero, 98304, false, false, "", "")
             .unwrap_err()
             .is_empty());
     }
@@ -1152,6 +1162,7 @@ mod tests {
             &allocation::Alloc::new(0),
             98304,
             false,
+            false,
             status,
             "0::/td-workload-98304/session\n",
         )
@@ -1161,6 +1172,7 @@ mod tests {
             &UNLIMITED,
             98304,
             true,
+            false,
             &render,
             "0::/td-workload-98304/session\n"
         )
@@ -1171,7 +1183,7 @@ mod tests {
             "0::/td-user-1000/session\n",
         ] {
             let refused =
-                require_process(&UNLIMITED, 98304, false, status, membership).unwrap_err();
+                require_process(&UNLIMITED, 98304, false, false, status, membership).unwrap_err();
             assert_eq!(
                 refused,
                 "workload process is outside its assigned session cgroup"
@@ -1183,6 +1195,7 @@ mod tests {
             &UNLIMITED,
             200000,
             false,
+            false,
             &other,
             "0::/td-app-200000/session\n"
         )
@@ -1193,18 +1206,33 @@ mod tests {
     fn credential_or_placement_mismatch_refuses_before_application_exec() {
         let status="Uid: 65537 65537 65537 65537\nGid: 65537 65537 65537 65537\nGroups: 65537\nCapInh: 0000000000000000\nCapPrm: 0000000000000000\nCapEff: 0000000000000000\nCapAmb: 0000000000000000\n";
         let leaf = "0::/td-app-65537/session\n";
+        let browser = status
+            .replace("65537", "65540")
+            .replace("Groups: 65540", "Groups: 978 983 65540");
+        let web_leaf = leaf.replace("65537", "65540");
+        require_process(&UNLIMITED, 65540, true, true, &browser, &web_leaf).unwrap();
+        assert!(require_process(&UNLIMITED, 65540, true, false, &browser, &web_leaf).is_err());
+        assert!(require_process(
+            &UNLIMITED,
+            65540,
+            true,
+            true,
+            &browser.replace("978 ", ""),
+            &web_leaf
+        )
+        .is_err());
         let render = status.replace("Groups: 65537", "Groups: 983 65537");
-        require_process(&UNLIMITED, 65537, false, status, leaf).unwrap();
-        require_process(&UNLIMITED, 65537, true, &render, leaf).unwrap();
-        assert!(require_process(&UNLIMITED, 65537, true, status, leaf).is_err());
-        assert!(require_process(&UNLIMITED, 65537, false, &render, leaf).is_err());
-        assert!(require_process(&UNLIMITED, 65537, true, &render, "0::/\n").is_err());
+        require_process(&UNLIMITED, 65537, false, false, status, leaf).unwrap();
+        require_process(&UNLIMITED, 65537, true, false, &render, leaf).unwrap();
+        assert!(require_process(&UNLIMITED, 65537, true, false, status, leaf).is_err());
+        assert!(require_process(&UNLIMITED, 65537, false, false, &render, leaf).is_err());
+        assert!(require_process(&UNLIMITED, 65537, true, false, &render, "0::/\n").is_err());
         for membership in [
             "0::/td-app-65536/session\n",
             "0::/td-user-1000/session\n",
             "0::/\n",
         ] {
-            assert!(require_process(&UNLIMITED, 65537, false, status, membership).is_err());
+            assert!(require_process(&UNLIMITED, 65537, false, false, status, membership).is_err());
         }
         for wrong in [
             status.replace("Uid: 65537", "Uid: 0"),
@@ -1214,6 +1242,7 @@ mod tests {
             assert!(require_process(
                 &UNLIMITED,
                 65537,
+                false,
                 false,
                 &wrong,
                 "0::/td-app-65537/session\n"

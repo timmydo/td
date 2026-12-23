@@ -17,7 +17,7 @@ use crate::creds::Credentials;
 use crate::db;
 use crate::login;
 use crate::session::{self, Env, Session};
-use crate::workload_accounts::{self, Kind, Ledger, RENDER_GID};
+use crate::workload_accounts::{self, Kind, Ledger, BROWSER_KEY_GID, RENDER_GID};
 
 /// What an `exec-as` argv asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -132,35 +132,54 @@ pub fn run(args: &[String]) -> Result<u8, String> {
 
 // The compositor and the post-admission browser wrappers have separate
 // grants. Neither a probe nor an arbitrary command as either user qualifies.
-fn render_launch(
+fn service_groups(
     opts: &Options,
     account: &db::Account,
     load: impl FnOnce() -> Result<Ledger, String>,
-) -> Result<bool, String> {
+) -> Result<&'static [u32], String> {
     if opts.program == "/bin/td-compositor" {
-        return Ok(opts.user == "tdc1000"
-            && account.name == opts.user
-            && (account.uid, account.gid) == (993, 993)
-            && matches!(opts.args.as_slice(), [verb, flag, card, rest @ ..]
+        return Ok(
+            if opts.user == "tdc1000"
+                && account.name == opts.user
+                && (account.uid, account.gid) == (993, 993)
+                && matches!(opts.args.as_slice(), [verb, flag, card, rest @ ..]
                 if verb == "run" && flag == "--card" && card == "/run/td-seat-card"
-                    && rest.as_chunks::<2>().0.iter().any(|pair| pair == &["--terminal-authority", "stdin"])));
+                    && rest.as_chunks::<2>().0.iter().any(|pair| pair == &["--terminal-authority", "stdin"]))
+            {
+                &[RENDER_GID]
+            } else {
+                &[]
+            },
+        );
     }
     let [verb, uid, owner, app, probe, separator, ..] = opts.args.as_slice() else {
-        return Ok(false);
+        return Ok(&[]);
     };
-    Ok(opts.program == "/bin/td-authd"
-        && verb == "application-exec"
-        && account.uid == account.gid
-        && workload_accounts::application_account_uid(&opts.user) == Some(account.uid)
-        && opts
-            .user
-            .strip_prefix(workload_accounts::APPLICATION_ACCOUNT_PREFIX)
-            == Some(uid.as_str())
-        && owner == "1000"
-        && ((app == "firefox" && workload_accounts::valid_render_probe(probe.as_bytes()))
-            || (app == "web" && probe == "direct"))
-        && separator == "--"
-        && load()?.name(Kind::Application, account.uid) == Some(app.as_str()))
+    Ok(
+        if opts.program == "/bin/td-authd"
+            && verb == "application-exec"
+            && account.uid == account.gid
+            && workload_accounts::application_account_uid(&opts.user) == Some(account.uid)
+            && opts
+                .user
+                .strip_prefix(workload_accounts::APPLICATION_ACCOUNT_PREFIX)
+                == Some(uid.as_str())
+            && owner == "1000"
+            && workload_accounts::browser_keys(app, account.uid)
+            && (probe == "direct"
+                || (app == "firefox" && workload_accounts::valid_render_probe(probe.as_bytes())))
+            && separator == "--"
+            && load()?.name(Kind::Application, account.uid) == Some(app.as_str())
+        {
+            if app == "web" || probe != "direct" {
+                &[BROWSER_KEY_GID, RENDER_GID]
+            } else {
+                &[BROWSER_KEY_GID]
+            }
+        } else {
+            &[]
+        },
+    )
 }
 
 /// The service-only sibling of `run`.
@@ -172,8 +191,8 @@ pub fn run_service(args: &[String]) -> Result<u8, String> {
         parse(args).map_err(|e| format!("{e}\nusage: exec-service-as USER -- PROGRAM [ARG…]"))?;
     let account = login::authorize_service(&opts.user)?;
     let groups = db::supplementary(&opts.user)?;
-    let groups = if groups.is_empty() && render_launch(&opts, &account, workload_accounts::load)? {
-        &[RENDER_GID][..]
+    let groups = if groups.is_empty() {
+        service_groups(&opts, &account, workload_accounts::load)?
     } else {
         groups.as_slice()
     };
@@ -280,29 +299,29 @@ mod tests {
         ]))
         .unwrap();
         let grant = |o: &Options, a: &db::Account| {
-            render_launch(o, a, || Err("unexpected ledger lookup".into())).unwrap()
+            service_groups(o, a, || Err("unexpected ledger lookup".into())).unwrap()
         };
-        assert!(grant(&opts, &service));
+        assert_eq!(grant(&opts, &service), [983]);
         for i in [0, 1, 2, 13, 14] {
             let saved = std::mem::replace(&mut opts.args[i], "other".into());
-            assert!(!grant(&opts, &service));
+            assert!(grant(&opts, &service).is_empty());
             opts.args[i] = saved;
         }
         let flag = opts.args.remove(3);
-        assert!(!grant(&opts, &service));
+        assert!(grant(&opts, &service).is_empty());
         opts.args.insert(3, flag);
         for (uid, gid) in [(993, 992), (992, 993), (1000, 1000)] {
             service.uid = uid;
             service.gid = gid;
-            assert!(!grant(&opts, &service));
+            assert!(grant(&opts, &service).is_empty());
         }
         service.uid = 993;
         service.gid = 993;
         service.name = "other".into();
-        assert!(!grant(&opts, &service));
+        assert!(grant(&opts, &service).is_empty());
         service.name = "tdc1000".into();
         opts.program = "/bin/td-ctl".into();
-        assert!(!grant(&opts, &service));
+        assert!(grant(&opts, &service).is_empty());
     }
 
     #[test]
@@ -326,15 +345,20 @@ mod tests {
             .unwrap()
         };
         let opts = direct("web", "direct");
-        assert!(render_launch(&opts, &account, web).unwrap());
-        assert!(!render_launch(&opts, &account, || Ledger::parse(
+        assert_eq!(service_groups(&opts, &account, web).unwrap(), [978, 983]);
+        assert!(service_groups(&opts, &account, || Ledger::parse(
             "td-accounts-v1\napplication\tmail\t65540\n"
         ))
-        .unwrap());
+        .unwrap()
+        .is_empty());
         let probe = "a".repeat(176);
-        assert!(!render_launch(&direct("web", &probe), &account, web).unwrap());
+        assert!(service_groups(&direct("web", &probe), &account, web)
+            .unwrap()
+            .is_empty());
         for other in ["firefox", "mail", "news"] {
-            assert!(!render_launch(&direct(other, "direct"), &account, web).unwrap());
+            assert!(service_groups(&direct(other, "direct"), &account, web)
+                .unwrap()
+                .is_empty());
         }
     }
 
@@ -359,15 +383,27 @@ mod tests {
         let firefox = || Ledger::parse("td-accounts-v1\napplication\tfirefox\t65536\n");
         let mail = || Ledger::parse("td-accounts-v1\napplication\tmail\t65536\n");
         let opts = parse(&args).unwrap();
-        assert!(render_launch(&opts, &account, firefox).unwrap());
+        assert_eq!(
+            service_groups(&opts, &account, firefox).unwrap(),
+            [978, 983]
+        );
+        let mut direct = args.clone();
+        direct[7] = "direct".into();
+        assert_eq!(
+            service_groups(&parse(&direct).unwrap(), &account, firefox).unwrap(),
+            [978]
+        );
         let mut bare = parse(&args).unwrap();
         let _ = bare.args.pop();
-        assert!(render_launch(&bare, &account, firefox).unwrap());
+        assert_eq!(
+            service_groups(&bare, &account, firefox).unwrap(),
+            [978, 983]
+        );
         account.gid = 983;
-        assert!(!render_launch(&opts, &account, firefox).unwrap());
+        assert!(service_groups(&opts, &account, firefox).unwrap().is_empty());
         account.gid = account.uid;
-        assert!(!render_launch(&opts, &account, mail).unwrap());
-        assert!(render_launch(&opts, &account, || Err("missing".into())).is_err());
+        assert!(service_groups(&opts, &account, mail).unwrap().is_empty());
+        assert!(service_groups(&opts, &account, || Err("missing".into())).is_err());
         for (i, word) in [
             (0, "tda65537"),
             (2, "/bin/td-jail"),
@@ -375,7 +411,6 @@ mod tests {
             (4, "065536"),
             (5, "1001"),
             (6, "mail"),
-            (7, "direct"),
             (7, "bad"),
             (7, &"A".repeat(176)),
             (7, &"a".repeat(175)),
@@ -383,7 +418,9 @@ mod tests {
         ] {
             let mut altered = args.clone();
             altered[i] = word.into();
-            assert!(!render_launch(&parse(&altered).unwrap(), &account, firefox).unwrap());
+            assert!(service_groups(&parse(&altered).unwrap(), &account, firefox)
+                .unwrap()
+                .is_empty());
         }
         let check = parse(&argv(&[
             "tda65536",
@@ -392,7 +429,11 @@ mod tests {
             "--probe-firefox-gl",
         ]))
         .unwrap();
-        assert!(!render_launch(&check, &account, || Err("unexpected lookup".into())).unwrap());
+        assert!(
+            service_groups(&check, &account, || Err("unexpected lookup".into()))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// The shared argv grammar for the service units of

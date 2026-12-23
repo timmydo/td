@@ -406,8 +406,9 @@ mod confinement {
             "Ok(LaunchPlan{name:name.to_string(),web_render:!config.host_mode&&spec.web_render(),render_probe,",
         ]);
         assert!(eligibility.contains("require_application_account(\"firefox\")?;"));
-        assert!(eligibility
-            .contains("!crate::workload_accounts::application_groups_match(&status,uid,false)"));
+        assert!(eligibility.contains(
+            "!crate::workload_accounts::application_groups_match(&status,uid,false,false)"
+        ));
         let leases = compact_body(&shipped, "fn probe_firefox_gl(");
         assert!(leases.ends_with("letplatform=hold_store_current(&runtime_store(driver.platform))?;letgl=hold_gl(driver,&platform.generation)?;Ok((platform,gl))"));
         let bind = compact_body(&transition, "impl RenderBind {");

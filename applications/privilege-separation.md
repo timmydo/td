@@ -466,10 +466,10 @@ PINs are permitted by principle 7; disk unlock and protector changes require
 the PIN policy in `td-install/ENCRYPTION.md`. A PIN-less key means *whoever
 holds the key may elevate*, consistent with physical access being out of
 scope. The compositor's input path
-covers evdev, while security keys accept commands over hidraw. Firefox's
-direct USB FIDO access permits concurrent opens and commands on keys
-visible to it, including keys used for td authentication. td-owned
-workers serialize with one another through a root-private advisory lock.
+covers evdev, while security keys accept commands over hidraw. Both installed browsers have
+direct USB FIDO access. This permits concurrent opens and commands on keys
+visible at launch, including keys used for td authentication. System
+credential workers serialize with one another through a root-private advisory lock.
 Use a separate key for td authentication and connect it only when needed
 if browser access to that key is undesirable ("Using a website passkey
 in Firefox").

@@ -704,8 +704,8 @@ The first three 16-digit fields are the node's filesystem device,
 inode and device number. The last two are the Platform and driver
 commits, 64 digits each. This value is only for comparison at launch.
 Stage 1 accepts the comparison in `TD_FIREFOX_RENDER` only with the
-same explicit permission and exactly the primary and render groups.
-Without the comparison only the primary group is allowed. Stage 2
+same explicit permission and exactly the primary, browser key and
+render groups. Without the comparison omit the render group. Stage 2
 inherits no launch environment. A different GPU driver, a missing
 or unassigned render node, a missing or stale GL extension or any
 other failed probe is logged at launch. With the grant
@@ -949,12 +949,16 @@ calls. The site launcher uses its pidfd only for termination
 and never asks for `PIDFD_GET_INFO`.
 
 The web wrapper must run as the ledger account with exactly its primary
-group and GID 983. The package requests `devices=dri` for `/app/bin/td-web`
+group, GID 978 for keys and GID 983 for rendering. The package requests `devices=dri` for `/app/bin/td-web`
 on `static-runtime-1`. Stage 1 binds only the selected amdgpu render node
 if eligible. Stage 2 accepts `--web-render-node dri/renderDN` only for
 the web filter with this entry, application cgroup, no terminal, no
 runtime aliases and no loader path. It verifies the exact mount and no
-sysfs or GL tree. Only then add DRM VERSION, GEM_CLOSE, PRIME_HANDLE_TO_FD
+graphics sysfs or GL tree. Independently, the installed web and Firefox
+launches may carry ordered `--security-key` indices. Stage 1 pins the
+physical USB FIDO interfaces. Stage 2 checks the exact device set and
+read-only sysfs leaves. The web grant requires the native entry and
+web filter and works with software rendering too. Only for rendering add DRM VERSION, GEM_CLOSE, PRIME_HANDLE_TO_FD
 and AMDGPU GEM_CREATE, GEM_MMAP, CTX, CS, INFO, GEM_VA and WAIT_CS to
 the ioctl allowlist. No PRIME import or KMS request is included. A site
 worker starts with its channel alone and installs the computation-only

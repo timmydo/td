@@ -25,7 +25,7 @@ pub(crate) fn application_home(uid: u32) -> PathBuf {
 
 // The ledger's accounts come from the ledger, so no passwd or group entry
 // may take a workload account name form or hold a uid it allocates.
-use crate::workload_accounts::{ledger_account_name, LEDGER_UIDS, RENDER_GID};
+use crate::workload_accounts::{ledger_account_name, BROWSER_KEY_GID, LEDGER_UIDS, RENDER_GID};
 pub(crate) use crate::workload_accounts::{O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
 
 const TABLE_NAME: &str = "td-principals.tsv";
@@ -546,9 +546,10 @@ impl Registry {
             };
             let uid = decimal(uid, 0..=u32::MAX)?;
             let gid = decimal(gid, 0..=u32::MAX)?;
-            if gid == RENDER_GID || self.workload_entry(name, [uid, gid]) {
+            if matches!(gid, RENDER_GID | BROWSER_KEY_GID) || self.workload_entry(name, [uid, gid])
+            {
                 return Err(
-                    "an account takes a workload account's name or id or the render group".into(),
+                    "an account takes a workload account's name or id or the render group or security key group".into(),
                 );
             }
             if !seen_uids.insert(uid) || !seen_names.insert(*name) {
@@ -582,12 +583,12 @@ impl Registry {
                 return Err("invalid principal group row".into());
             };
             let gid = decimal(gid, 0..=u32::MAX)?;
-            if gid == RENDER_GID
+            if matches!(gid, RENDER_GID | BROWSER_KEY_GID)
                 || self.workload_entry(name, [gid, gid])
                 || members.split(',').any(ledger_account_name)
             {
                 return Err(
-                    "a group takes or admits a workload account or takes the render group".into(),
+                    "a group takes or admits a workload account or takes the render group or security key group".into(),
                 );
             }
             if !seen_gids.insert(gid) || !group_names.insert(*name) {

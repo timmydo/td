@@ -43,7 +43,7 @@ pub use crate::root::require_root;
 /// Who may open a token, fixed when a device is discovered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Admission {
-    /// td's root console: root-owned private or Firefox-group nodes, lock under `/run`.
+    /// td's root console: root-owned private or browser-group nodes, lock under `/run`.
     Root,
     /// A supported host's ordinary desktop account: root-owned nodes with no
     /// world access whose group or ACL grants the account, as decided by the
@@ -1307,16 +1307,17 @@ pub(crate) mod tests {
 
     #[test]
     fn admission_modes_accept_only_their_node_policy() {
-        use hid_descriptor::FIREFOX_KEY_GROUP;
+        use hid_descriptor::BROWSER_KEY_GROUP;
         use Admission::{Desktop, Root};
         const CHAR: u32 = 0o020000;
         for (admission, char_device, uid, gid, mode, admitted) in [
             (Root, true, 0, 0, CHAR | 0o600, true),
             (Root, true, 0, 46, CHAR | 0o600, false),
             (Root, true, 0, 0, CHAR | 0o660, false),
-            (Root, true, 0, FIREFOX_KEY_GROUP, CHAR | 0o600, true),
-            (Root, true, 0, FIREFOX_KEY_GROUP, CHAR | 0o660, true),
-            (Root, true, 0, FIREFOX_KEY_GROUP, CHAR | 0o666, false),
+            (Root, true, 0, 65536, CHAR | 0o660, false),
+            (Root, true, 0, BROWSER_KEY_GROUP, CHAR | 0o600, true),
+            (Root, true, 0, BROWSER_KEY_GROUP, CHAR | 0o660, true),
+            (Root, true, 0, BROWSER_KEY_GROUP, CHAR | 0o666, false),
             (Root, false, 0, 0, 0o600, false),
             // Guix-style plugdev group access, and a root-group node the kernel
             // may still deny at open.

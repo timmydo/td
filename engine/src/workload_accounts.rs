@@ -83,6 +83,13 @@ pub const LEDGER_UIDS: RangeInclusive<u32> = 65536..=131071;
 pub const SERVICE_UIDS: RangeInclusive<u32> = 50000..=59999;
 /// td-render is a launch-only group. No account table assigns it.
 pub const RENDER_GID: u32 = 983;
+/// Only the two installed browsers share access to USB security keys.
+pub const BROWSER_KEY_GID: u32 = 978;
+
+pub fn browser_keys(name: &str, uid: u32) -> bool {
+    matches!((name, uid), ("firefox", 65536) | ("web", 65540))
+}
+
 /// Private Firefox launch comparison, never a grant (applications/jail.md).
 pub const RENDER_PROBE_ENV: &str = "TD_FIREFOX_RENDER";
 pub const RENDER_PROBE_BYTES: usize = 3 * 16 + 2 * 64;
@@ -95,13 +102,14 @@ pub fn valid_render_probe(value: &[u8]) -> bool {
 }
 
 /// Linux reports supplementary groups in numeric order. td-login
-/// includes the primary group and, for a render launch only, td-render.
-pub fn application_groups_match(status: &str, uid: u32, render: bool) -> bool {
+/// includes the primary group and the exact launch grants.
+pub fn application_groups_match(status: &str, uid: u32, render: bool, keys: bool) -> bool {
     let Some(line) = status.lines().find_map(|line| line.strip_prefix("Groups:")) else {
         return false;
     };
     let mut groups = line.split_ascii_whitespace().map(str::parse::<u32>);
-    (!render || groups.next() == Some(Ok(RENDER_GID)))
+    (!keys || groups.next() == Some(Ok(BROWSER_KEY_GID)))
+        && (!render || groups.next() == Some(Ok(RENDER_GID)))
         && groups.next() == Some(Ok(uid))
         && groups.next().is_none()
 }

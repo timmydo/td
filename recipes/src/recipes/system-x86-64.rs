@@ -12712,6 +12712,7 @@ mod tests {
     #[test]
     fn the_render_gid_is_never_a_static_membership() {
         let gid = td_engine::workload_accounts::RENDER_GID.to_string();
+        let key_gid = td_engine::workload_accounts::BROWSER_KEY_GID.to_string();
         for sys in [&SYSTEM, &SERVER] {
             for (table, column) in [(build_passwd(sys), 3), (build_group(sys), 2)] {
                 assert!(!table.is_empty());
@@ -12720,6 +12721,7 @@ mod tests {
                         panic!("missing gid in {line}");
                     };
                     assert_ne!(field, gid, "{line}");
+                    assert_ne!(field, key_gid, "{line}");
                 }
             }
         }
@@ -20780,6 +20782,12 @@ mod server_tests {
                 assert_ne!(
                     user.gid,
                     td_engine::workload_accounts::RENDER_GID,
+                    "{}",
+                    user.name
+                );
+                assert_ne!(
+                    user.gid,
+                    td_engine::workload_accounts::BROWSER_KEY_GID,
                     "{}",
                     user.name
                 );

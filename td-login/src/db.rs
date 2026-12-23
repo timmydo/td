@@ -23,8 +23,8 @@ use std::fs;
 pub const PASSWD: &str = "/etc/passwd";
 pub const GROUP: &str = "/etc/group";
 
-/// Ledger identities are reserved throughout the tables. Check the render
-/// group when this lookup would actually give it to the selected account.
+/// Ledger identities are reserved throughout the tables. Check reserved
+/// groups when this lookup would actually give it to the selected account.
 fn check_entry(
     path: &str,
     lineno: usize,
@@ -36,6 +36,8 @@ fn check_entry(
         "takes a workload account's name or id; workload accounts come from the account ledger alone"
     } else if grants_group && gid == workload_accounts::RENDER_GID {
         "would grant the reserved render group"
+    } else if grants_group && gid == workload_accounts::BROWSER_KEY_GID {
+        "would grant the reserved security key group"
     } else {
         return Ok(());
     };
@@ -393,6 +395,13 @@ mod tests {
             supplementary_in("td-render:x:984:tester\n", GROUP, "tester").unwrap(),
             [984]
         );
+        assert!(supplementary_in("other:x:978:tester\n", GROUP, "tester").is_err());
+        assert!(account_in(
+            "tester::1000:978:T:/home/tester:/bin/sh\n",
+            PASSWD,
+            "tester"
+        )
+        .is_err());
         let group = "other:x:983:tester\nteam:x:984:other\n";
         assert!(supplementary_in(group, GROUP, "tester")
             .unwrap_err()

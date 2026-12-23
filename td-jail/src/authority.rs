@@ -516,7 +516,7 @@ pub(crate) fn require_firefox_probe() -> io::Result<()> {
     let uid = status_id(&status, "Uid:")?;
     if uid == 0
         || status_id(&status, "Gid:")? != uid
-        || !crate::workload_accounts::application_groups_match(&status, uid, false)
+        || !crate::workload_accounts::application_groups_match(&status, uid, false, false)
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -631,7 +631,12 @@ fn render_driver(
     if gid != uid
         || status_id(status, "Uid:")? != uid
         || status_id(status, "Gid:")? != gid
-        || !application_groups_match(status, uid, probe.is_some() || spec.web_render())
+        || !application_groups_match(
+            status,
+            uid,
+            probe.is_some() || spec.web_render(),
+            crate::workload_accounts::browser_keys(&spec.name, uid),
+        )
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -6278,10 +6283,19 @@ mod tests {
         assert!(spec.web_render());
         let identity = (65540, 65540);
         let status =
-            "Uid: 65540 65540 65540 65540\nGid: 65540 65540 65540 65540\nGroups: 983 65540\n";
+            "Uid: 65540 65540 65540 65540\nGid: 65540 65540 65540 65540\nGroups: 978 983 65540\n";
         assert!(render_driver(&spec, identity, status, None)
             .unwrap()
             .is_none());
+        for groups in ["", "978 ", "65536 "] {
+            assert!(render_driver(
+                &spec,
+                identity,
+                &status.replace("978 ", &format!("{groups}{groups}")),
+                None
+            )
+            .is_err());
+        }
         for groups in ["", "10 983 "] {
             assert!(render_driver(&spec, identity, &status.replace("983 ", groups), None).is_err());
         }
@@ -6495,8 +6509,8 @@ mod tests {
         let probe = "a".repeat(crate::workload_accounts::RENDER_PROBE_BYTES);
         let value = Some(OsStr::new(&probe));
         let uid = (65536, 65536);
-        let plain = "Groups: 65536\n";
-        let granted = "Groups:\t983 65536 \n";
+        let plain = "Groups: 978 65536\n";
+        let granted = "Groups:\t978 983 65536 \n";
         let render_driver = |spec: &ParsedSpec, identity, groups: &str, probe: Option<&OsStr>| {
             let status =
                 format!("Uid: 65536 65536 65536 65536\nGid: 65536 65536 65536 65536\n{groups}");

@@ -105,8 +105,8 @@ runner and P-256 verification over USB. td workers serialize through
 `/run/td-fido/operation.lock` (`td-secret/DESIGN.md`, "USB token
 transport"); td-authd's single operation slot, not that lock, covers the
 gaps between one operation's sessions ("The login record", below).
-Every assertion is bound to one presented operation. Firefox's direct
-hidraw grant allows it to issue commands and solicit touches on a shared
+Every assertion is bound to one presented operation. The direct hidraw
+grant allows Firefox and td-web to issue commands and solicit touches on a shared
 key independently (THREAT-MODEL.md, "Direct access to website security
 keys"). The worker verifies assertions and publishes the
 record; td-authd trusts its success frame only together with its observed

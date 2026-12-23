@@ -33,12 +33,12 @@ Against A2, the parsers fail closed rather than fail soft:
 - A `/etc/group` line naming a user is only honoured if the group's gid
   parses; a malformed group file fails the lookup rather than silently
   granting a smaller set.
-- A lookup refuses a primary or supplementary GID of 983 for the
-  selected account. Only a launch grant may supply the render group.
-  td-firstboot excludes it from the deployment tables entirely. The
+- A lookup refuses a primary or supplementary GID of 978 or 983 for the
+  selected account. Only a launch grant may supply either group.
+  td-firstboot excludes both from the deployment tables entirely. The
   shared login and SSH reader can also run on a development host, so
-  an unrelated account or empty group with this GID leaves the lookup
-  alone. A UID of 983 and the spelling `td-render` remain ordinary.
+  an unrelated account or empty group with either GID leaves the lookup
+  alone. UIDs 978 and 983 and the spelling `td-render` remain ordinary.
 
 For an approved task-manager signal the trusted session resolves the
 target's pinned process identity and workload ledger account. The fixed
@@ -147,6 +147,11 @@ account, UID, owner and separator with `web direct` in place of
 `firefox PROBE`. This browser uses the built-in driver. The jail
 checks the entry, runtime and explicit permission before exposing
 the device. No other workload receives this grant.
+
+The browser key group (978) is reserved separately. Both of these
+wrappers receive it, including Firefox with `direct` in place of
+PROBE. Require the carried assignments web 65540 and firefox 65536.
+No probe, compositor or human session receives this group.
 
 The supplementary set handed to `setgroups(2)` is the user's `/etc/group`
 memberships **plus** the primary gid and any launch grant, sorted

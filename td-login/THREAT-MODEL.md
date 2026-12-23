@@ -450,7 +450,8 @@ receive only their own human configuration directories through explicit,
 noexec grants. The root launcher checks the retained reservation and the
 execution assignment, then uses `exec-service-as` for every application.
 The paired compositor service receives the render group for its copy
-helper. Among applications only the direct web wrapper and the private
+helper. The installed web and Firefox wrappers receive the browser
+key group, including a software-rendered Firefox. Among applications only the direct web wrapper and the private
 Firefox launch with a valid probe format can add
 the render group to the ledger account's credentials
 (`td-login/threat-model/account-database.md`).

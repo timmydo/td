@@ -914,12 +914,23 @@ mod confinement {
         for (name, text) in sources() {
             let expected = match name.as_str() {
                 "db.rs" => 1,                // Deny static membership.
-                "exec_as.rs" => 2,           // Import and service grants.
+                "exec_as.rs" => 3,           // Import and service grants.
                 "creds.rs" => 1,             // Graphical session grant.
                 "workload_accounts.rs" => 2, // Definition and group readback.
                 _ => 0,
             };
             assert_eq!(text.matches(group).count(), expected, "{name}");
+            let keys = match name.as_str() {
+                "db.rs" => 1,
+                "exec_as.rs" => 3,
+                "workload_accounts.rs" => 2,
+                _ => 0,
+            };
+            assert_eq!(
+                text.matches(concat!("BROWSER_KEY_", "GID")).count(),
+                keys,
+                "{name}"
+            );
         }
         let desktop = concat!("grant_desktop_", "render(");
         assert_eq!(exec.matches(desktop).count(), 1);
@@ -928,9 +939,8 @@ mod confinement {
         let compact: String = service.split_whitespace().collect();
         assert!(compact.contains(concat!(
             "letgroups=db::supplementary(&opts.user)?;",
-            "letgroups=ifgroups.is_empty()&&render_launch(&opts,&account,workload_accounts::load)?",
-            "{&[RENDER_",
-            "GID][..]}else{groups.as_slice()};",
+            "letgroups=ifgroups.is_empty(){service_groups(&opts,&account,workload_accounts::load)?}",
+            "else{groups.as_slice()};",
             "letmutsession=session_for(&account,groups,opts,&session::inherited());"
         )));
         let enter = concat!("session::", "enter(");

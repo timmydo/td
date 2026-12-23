@@ -314,6 +314,12 @@ fn the_render_group_cannot_be_assigned_through_account_tables() {
         .check_primary_name(passwd, GROUP, "alice")
         .unwrap_err()
         .contains("render group"));
+    assert!(registry
+        .verify_accounts("tester::1000:1000:Tester:/home/tester:/bin/sh\nother::1001:978:Other:/home/other:/bin/sh\n", GROUP)
+        .is_err());
+    assert!(registry
+        .verify_accounts(PASSWD, "other:x:978:tester\n")
+        .is_err());
     for group in ["td-render:x:983:\n", "other-name:x:983:tester\n"] {
         assert!(registry
             .verify_accounts(PASSWD, group)

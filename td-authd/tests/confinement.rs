@@ -1185,13 +1185,14 @@ fn the_production_source_and_raw_boundary_are_closed() {
     for step in [
         "Request::parse(admission,arguments)?",
         "admit(admission,&LAUNCH,request.owner,request.name)?",
+        "ifworkload_accounts::browser_keys(request.name,uid){grant_security_keys()",
         "grant_views::publish(",
         "ifrequest.name==\"firefox\"{matchfirefox_probe(admission,uid,&mutstorage)",
         "Ok(probe)=>request.probe=Some(probe)",
         "request.helper(uid).env_clear()",
         ".exec()",
         "Request::parse_exec(admission,rest)?",
-        "check_launch_process(admission,uid,request.render_group())?",
+        "check_launch_process(admission,uid,request.render_group(),workload_accounts::browser_keys(request.name,uid),)?",
         "request.application(uid)?.exec()",
     ] {
         assert!(start.contains(step), "missing or misplaced {step}");
@@ -1998,7 +1999,7 @@ const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x0c6cc0d41586ab6f;
 const HELD_LOCK_FINGERPRINT: u64 = 0x7dd04e869b68ccb7;
 const WORKSPACE_FINGERPRINT: u64 = 0xb8110cb77dfe1271;
-const APPLICATION_FINGERPRINT: u64 = 0xb63f6cf87981d326;
+const APPLICATION_FINGERPRINT: u64 = 0xf1ef5409a3eb641d;
 
 fn fingerprint(source: &str) -> u64 {
     source.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {

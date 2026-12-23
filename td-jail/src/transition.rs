@@ -1139,7 +1139,14 @@ where
             delimiter = args.next();
         }
         while delimiter.as_deref() == Some(OsStr::new("--security-key")) {
-            if entry != "/app/bin/firefox" || cgroup_membership == NO_CGROUP_MEMBERSHIP {
+            let web = entry == "/app/bin/td-web"
+                && application_filter == authority::ApplicationFilter::Web
+                && loader_library_path.is_none()
+                && !runtime_aliases
+                && !terminal;
+            let firefox = entry == "/app/bin/firefox"
+                && application_filter == authority::ApplicationFilter::Standard;
+            if !(web || firefox) || cgroup_membership == NO_CGROUP_MEMBERSHIP {
                 return Err(usage_error());
             }
             let index = args
@@ -3013,9 +3020,20 @@ impl SecurityKey {
         plan: &LaunchPlan,
     ) -> io::Result<Vec<Self>> {
         if plan.host_mode
-            || plan.name != "firefox"
-            || plan.entry != "/app/bin/firefox"
-            || plan.outside_gid != crate::hid_descriptor::FIREFOX_KEY_GROUP
+            || plan.outside_uid != plan.outside_gid
+            || !crate::workload_accounts::browser_keys(&plan.name, plan.outside_uid)
+            || !matches!(
+                (
+                    plan.name.as_str(),
+                    plan.entry.as_str(),
+                    plan.application_filter
+                ),
+                (
+                    "firefox",
+                    "/app/bin/firefox",
+                    authority::ApplicationFilter::Standard
+                ) | ("web", "/app/bin/td-web", authority::ApplicationFilter::Web)
+            )
         {
             return Ok(Vec::new());
         }
@@ -3041,7 +3059,7 @@ impl SecurityKey {
             return Ok(None);
         };
         let meta = node.metadata()?;
-        if meta.gid() != crate::hid_descriptor::FIREFOX_KEY_GROUP || meta.mode() & 0o7777 != 0o660 {
+        if meta.gid() != crate::hid_descriptor::BROWSER_KEY_GROUP || meta.mode() & 0o7777 != 0o660 {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -4755,12 +4773,12 @@ fn require_mount_plan(
             &["ro", "nosuid", "nodev", "noexec"],
             &["rw"],
         )?;
-        if render.is_some() {
+        if gl {
             crate::allocation::push_in(&admission, &mut key_leaves, leaf)
                 .map_err(|_| io::ErrorKind::OutOfMemory)?;
         }
     }
-    if let Some(view) = render.filter(|_| !key_leaves.is_empty()) {
+    if let Some(view) = render.filter(|_| gl && !key_leaves.is_empty()) {
         view.require_shared_devices(Path::new("/sys/devices"), &key_leaves)?;
     }
     require_device_mount_counts(&mountinfo, render.is_some(), gl, key_names.len())?;
@@ -10569,6 +10587,9 @@ mod tests {
         let with_key = format!(
             "{post}13 1 0:2 /devices/usb/hidraw2 /sys/devices/usb/hidraw2 ro - sysfs sysfs rw\n"
         );
+        let native_keys=format!("{native_info}\n13 1 0:2 /devices/usb/hidraw2 /sys/devices/usb/hidraw2 ro - sysfs sysfs rw\n");
+        require_device_mount_counts(&native_keys, true, false, 1)?;
+        assert!(require_device_mount_counts(&native_keys, true, true, 1).is_err());
         require_device_mount_counts(&with_key, true, true, 1)?;
         assert!(require_device_mount_counts(&with_key, true, true, 0).is_err());
         for bad in [
@@ -11577,7 +11598,8 @@ mod tests {
                        entry: &str,
                        firefox_seccomp_probe,
                        application_filter| {
-            let native = render.is_some_and(|view| view.slot.is_none());
+            let native =
+                entry == "/app/bin/td-web" || render.is_some_and(|view| view.slot.is_none());
             stage2_launch_arguments(
                 admission,
                 &token,
@@ -11741,6 +11763,51 @@ mod tests {
             }
         }
         assert!(accepted);
+        for (entry, filter, render, ok) in [
+            (
+                "/app/bin/td-web",
+                authority::ApplicationFilter::Web,
+                None,
+                true,
+            ),
+            (
+                "/app/bin/td-web",
+                authority::ApplicationFilter::Web,
+                Some(&native),
+                true,
+            ),
+            (
+                "/app/bin/td-web",
+                authority::ApplicationFilter::Standard,
+                None,
+                false,
+            ),
+            (
+                "/app/bin/firefox",
+                authority::ApplicationFilter::Web,
+                None,
+                false,
+            ),
+        ] {
+            let admission = crate::allocation::Alloc::new(128);
+            let words = emit_in(
+                &admission,
+                std::slice::from_ref(&key),
+                render,
+                entry,
+                false,
+                filter,
+            )
+            .unwrap();
+            let result = super::parse_mode(&admission, words.iter().map(OsStr::to_os_string));
+            if ok {
+                assert!(
+                    matches!(result,Ok(Mode::Stage2{action:Stage2Action::Launch(launch),..}) if launch.security_keys==[17] && launch.render.as_ref()==render)
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
         // A constant in the emitter would leave mail on the wider program, and
         // only this could tell.
         for filter in [
@@ -12221,10 +12288,17 @@ mod tests {
     #[test]
     fn the_gl_probe_records_the_exact_node_and_both_deploys() {
         let matches = crate::workload_accounts::application_groups_match;
-        assert!(matches("Groups:\t65536 \n", 65536, false));
-        assert!(matches("Groups:\t983 65536 \n", 65536, true));
+        assert!(matches("Groups:\t65536 \n", 65536, false, false));
+        assert!(matches("Groups: 978 65536", 65536, false, true));
+        assert!(!matches("Groups: 65536", 65536, false, true));
+        assert!(matches("Groups:\t978 983 65540 \n", 65540, true, true));
         for groups in ["", "0 65536", "983 65536", "65536 983", "65537", "65536 x"] {
-            assert!(!matches(&format!("Groups: {groups}\n"), 65536, false));
+            assert!(!matches(
+                &format!("Groups: {groups}\n"),
+                65536,
+                false,
+                false
+            ));
         }
         assert!(require_render_owner(0, 983).is_ok());
         for (uid, gid) in [(0, 0), (0, 982), (1000, 983)] {

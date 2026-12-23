@@ -577,8 +577,8 @@ The human graphical session's render group (GID 983) does not cross
 the workload credential switch. Only Firefox and the packaged td-web
 browser may receive their own grant among workloads. The installed Firefox
 permission, a successful offline probe and the ledger assignment must
-agree before the launch can use it. The probe, updater and software
-launch keep only the primary group. If eligibility changes after the
+agree before the launch can use it. The probe and updater keep only the
+primary group. Software rendering retains the browser key grant. If eligibility changes after the
 credential switch, the jail refuses that attempt and the next request
 probes again (`applications/hardware-rendering.md`, "The render-node
 grant").
@@ -590,13 +590,15 @@ inherit the account's groups but start with only their private socket,
 then deny device opens, descriptor transfer and ioctls before taking
 any page input (`td-web-content/DESIGN.md`).
 
-### Firefox hardware security keys
+### Browser hardware security keys
 
-On td, the installed Firefox workload has direct read and write access
+On td, the installed Firefox and td-web workloads have read and write access
 to each admitted physical USB FIDO hidraw node present at launch. Each
-node stays owned by root. Before launching Firefox, td-authd assigns
-mode 0660 with its reserved
-workload group (65536) until unplug. td-jail verifies and pins the nodes
+node stays owned by root. Before launching either, td-authd assigns
+mode 0660 with the reserved browser key group (978) until unplug.
+Only their final wrappers get that supplementary group. This shares
+no primary group or application state. Scripts run with the device
+restrictions above. A compromised browser can issue raw key commands. td-jail verifies and pins the nodes
 and their read-only sysfs leaves before mounting them into the instance.
 Other application and workspace mounts keep their existing device view.
 See `applications/private-home-frontend.md#using-a-website-passkey-in-firefox`.

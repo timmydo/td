@@ -74,13 +74,13 @@ outstanding requests, but cannot revoke plaintext already released to mail.
 
 ## Direct access to website security keys
 
-Confined Firefox has raw CTAP access to the physical USB FIDO interfaces
+Confined Firefox and td-web have raw CTAP access to the physical USB FIDO interfaces
 admitted at launch
 (`applications/private-home-frontend.md#using-a-website-passkey-in-firefox`).
-It can open a key concurrently with td's workers, ignore their advisory
+Either browser can open a key concurrently with td's workers, ignore their advisory
 lock, solicit touches and issue any command the authenticator accepts.
-Any PIN entered in Firefox is available to Firefox and applies to the
-whole key. The compositor's secure attention path protects the input
+Each browser handles PINs entered in its own prompt. They apply to
+the whole key. The compositor's secure attention path protects the input
 and prompts for td operations. It cannot arbitrate which raw command a
 touch serves. This is a trust boundary for a plugged-in key shared with
 login, storage, recovery or the notebook.

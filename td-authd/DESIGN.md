@@ -370,6 +370,8 @@ IDs, and noncanonical numeric IDs are refused. These are immutable generated
 account databases, not the unrelated mutable `/etc` identity symlinks. An
 invalid account edit therefore fails image construction and firstboot.
 
+GID 978 is reserved for physical browser keys with the same account
+and registry exclusions as GID 983.
 The render group `td-render` is a numeric reservation, GID 983
 (`workload_accounts::RENDER_GID`). td-firstboot's staged and live
 principal checks reject that primary GID in passwd and any group
@@ -1774,11 +1776,11 @@ the validator. Trusted root must not change the account database, deployment
 or mount hierarchy during launch. The check creates no state and does not
 substitute for successful firstboot dependency ordering.
 
-After validation, an admitted Firefox launch grants its reserved
-workload group read and write access on each attached USB FIDO node
+After validation, the reserved Firefox and web launches grant the
+browser key group read and write access on each attached USB FIDO node
 that presents the shared CTAP HID descriptor profile. The grant
 changes the confirmed device inode by descriptor before credentials
-are dropped (WORKLOADS.md, "Firefox hardware security keys").
+are dropped (WORKLOADS.md, "Browser hardware security keys").
 
 For Firefox alone, the authority first runs `td-login exec-service-as
 tdaUID -- /bin/td-jail --probe-firefox-gl` without the render group.
@@ -1804,8 +1806,9 @@ The unprivileged wrapper requires all four UID/GID columns to equal the
 selected execution UID and empty inheritable/permitted/effective/ambient
 capabilities. Every application launch requires membership in
 `td-app-UID/session`. The supplementary set must contain exactly
-the primary group plus GID 983 for the Firefox render launch and the
-ledger's direct web launch, and the primary group alone otherwise.
+the primary group and the applicable launch groups. Both browsers
+receive GID 978. The Firefox render launch and direct web launch
+also receive GID 983. The Firefox probe receives neither grant.
 The built-in td-web driver has no external runtime to probe.
 The wrapper forwards the comparison in `TD_FIREFOX_RENDER` only
 to td-jail, which checks the grant again before namespace entry.

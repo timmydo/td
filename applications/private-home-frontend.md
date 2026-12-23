@@ -37,20 +37,21 @@ shell command, vault directory, or direct connection to the vault service.
 
 ## Using a website passkey in Firefox
 
-Plug in the USB security keys before opening Firefox. When a website asks
+Connect one USB security key before opening td-web. Firefox also
+supports several keys at launch. When a website asks
 to create or use a passkey, choose the browser's security key option and
-follow its PIN and touch prompts. Completely quit and reopen Firefox to
+follow its PIN and touch prompts. Completely quit and reopen the browser to
 admit a key plugged in after launch. A hardware passkey stays on its key. To replace a site credential
 previously stored in td-pass, sign in with another method and register
 a new passkey on a hardware key.
 
-For the installed Firefox application, td-jail binds every attached
+For both installed browsers, Firefox and td-web, td-jail binds every attached
 physical USB FIDO hidraw interface that presents the unnumbered 64-byte
 CTAP HID report profile. There is no vendor filter or single-key
 selection. The jail exposes each device and its read-only hidraw sysfs
 leaf for discovery. Keyboard, OTP, smart card and other HID interfaces
-are outside this grant. See WORKLOADS.md, "Firefox hardware security keys".
+are outside this grant. See WORKLOADS.md, "Browser hardware security keys".
 
-Firefox can send raw commands to those keys and receives any PIN entered
+Each browser can send raw commands to the keys and receives any PIN entered
 in its own UI. A key's firmware enforces its PIN, touch and credential
 rules. td's secure attention path still governs td's own system operations.

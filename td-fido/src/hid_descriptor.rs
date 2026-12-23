@@ -2,13 +2,13 @@
 
 pub const MAX_DESCRIPTOR: usize = 4096;
 
-/// Firefox's reserved workload GID.
-pub const FIREFOX_KEY_GROUP: u32 = 65_536;
+/// The launch-only browser security key group.
+pub const BROWSER_KEY_GROUP: u32 = 978;
 
 pub fn key_mode(gid: u32, mode: u32) -> bool {
     matches!(
         (gid, mode & 0o7777),
-        (0, 0o600) | (FIREFOX_KEY_GROUP, 0o600 | 0o660)
+        (0, 0o600) | (BROWSER_KEY_GROUP, 0o600 | 0o660)
     )
 }
 
