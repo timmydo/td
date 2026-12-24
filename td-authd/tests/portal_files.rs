@@ -3,6 +3,55 @@
 use super::*;
 
 #[test]
+fn only_hidden_directories_receive_a_cover() {
+    let temp = crate::test_temp::TempDir::new("portal-home").unwrap();
+    let path = temp.path();
+    fs::create_dir(path.join("Documents")).unwrap();
+    fs::create_dir(path.join(".ssh")).unwrap();
+    fs::create_dir(path.join(".data files")).unwrap();
+    fs::write(path.join(".profile"), "file").unwrap();
+    std::os::unix::fs::symlink(".ssh", path.join(".link")).unwrap();
+    let home = File::open(path).unwrap();
+    let mut found = Vec::new();
+    dot_directories(&home, |fd| {
+        found.push(fd.metadata().unwrap().ino());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(found.len(), 2);
+    for name in [".ssh", ".data files"] {
+        assert!(found.contains(&fs::metadata(path.join(name)).unwrap().ino()));
+    }
+    assert!(dot_directories(&home, |_| Err("refused".into())).is_err());
+    for bad in [
+        "",
+        ".",
+        "..",
+        "Docs",
+        ".dot/non-dot",
+        ".bad\r",
+        ".bad\u{a0}",
+    ] {
+        assert!(!cover_name(bad), "{bad:?}");
+    }
+    for name in [".ssh", ".a b", ".a\t", ".a\n", ".a\\b"] {
+        assert!(cover_name(name), "{name:?}");
+    }
+}
+
+#[test]
+fn a_home_with_too_many_covers_is_refused() {
+    let temp = crate::test_temp::TempDir::new("portal-many").unwrap();
+    let home = File::open(temp.path()).unwrap();
+    for n in 0..MAX_COVERS {
+        fs::create_dir(temp.path().join(format!(".{n}"))).unwrap();
+    }
+    assert!(dot_directories(&home, |_| Ok(())).is_ok());
+    fs::create_dir(temp.path().join(".extra")).unwrap();
+    assert!(dot_directories(&home, |_| Ok(())).is_err());
+}
+
+#[test]
 fn mount_lookup_is_exact_and_rejects_ambiguous_stacks() {
     let line = format!("42 1 0:1 / {VIEW} ro,nosuid,nodev,noexec - btrfs /dev/vda rw\n");
     assert_eq!(

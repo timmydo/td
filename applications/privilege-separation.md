@@ -9,7 +9,7 @@ trust boundary and lists every part; read it first.
 | `td-seatd` | root, oneshot, and the `[seat-watch]` daemon (`td-seatd watch`) | assigns `/dev/fb0`, the DRM card it selects when present, its eligible amdgpu render node, and `/dev/input/event*`, at boot and, through `watch`, each event node that appears later; makes human `/run/user/1000`, compositor `/run/td-compositor/1000`, audio `/run/td-audio` and voice `/run/td-voice`; assigns `/dev/snd/pcmC*D*p` playback, `/dev/snd/pcmC*D*c` capture and `/dev/snd/controlC*` card control nodes to `audio`, at boot, at each audio start and, through `watch`, each that appears later. On the T14s Gen 4 type 21F9 the watcher also applies the fixed [sysfs power policy](../KERNEL-POWER.md) |
 | `td-compositor` | 993 (`tdc1000`) | owns display/input devices and the private root authority endpoint |
 | `td-busd` | 992 (`tdb1000`) | protected runtime and explicit kernel-UID admission |
-| `td-portal` | 991 (`tdp1000`) | owns the credential store and reads a fixed read-only Downloads view |
+| `td-portal` | 991 (`tdp1000`) | owns the credential store and reads the chooser's read-only home and Downloads views |
 | `td-jail` (stage 0/1) | 1000 | fully unprivileged — resolve, register, unshare. It writes only under `~/.td/app` (`applications/packages.md#writable-state-stays-in-the-home-directory`), where `td-firstboot` may already have placed a first configuration as the user's own files; packages are read-only store paths (`applications/packages.md#where-packages-live`) |
 | `td-authd` | root | fixed human terminal and task-manager launcher |
 | `td-jail` | 1000 | it *is* the boundary; it holds nothing |
@@ -43,8 +43,13 @@ external kernel UID and proven lineage. A broker compromise still
 controls bus routing. UID 992 does not grant access to the human's private
 files or credential store. Publicly readable content in immutable `/td/store`
 remains accessible; its immutability prevents modification. The portal owns
-the credential store and has a read-only mapped Downloads grant, with no
-access to the remaining private human home.
+the credential store and has a read-only mapped Downloads grant while
+Firefox holds it. For td-web's chooser it also has a read-only mapped
+home view. A compromised portal can read private files through it,
+including dot-files, except under top-level dot-directories masked at
+boot. The portal itself excludes every dot-name at every depth and
+passes only chosen regular files as read-only descriptors to td-web
+(`applications/portals.md`, "Caller authentication").
 
 Firefox runs under external service UID 65536, and td's own browser,
 `web` (td-web/DESIGN.md §3), under 65540, `tda65540`. Each is the

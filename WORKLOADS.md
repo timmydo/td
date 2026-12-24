@@ -101,7 +101,9 @@ Already built and reused by this design:
   requests"); td-sandbox's `share`, `unshare` and `network` reach the
   same writer through root's workspace intake;
 - the portal's fixed read-only Downloads view (1000→991), present while
-  Firefox holds the Downloads grant;
+  Firefox holds the Downloads grant, and its separate read-only home
+  view (1000→991) for td-web's chooser (`td-authd/DESIGN.md`, "Portal
+  file preparation");
 - the signed Flathub runtime fetch and its generations, in the runtime
   store below, and the leases a launch holds on them
   (`applications/updates.md#flathub-applications`);

@@ -1,6 +1,5 @@
-//! Root preparation of the portal's fixed read-only Downloads view, which
-//! follows Firefox's `Downloads` grant, and its writable view of each file
-//! handler's handoff directory.
+//! Root preparation of the portal's read-only home and Downloads views
+//! and its writable view of each file handler's handoff directory.
 
 use crate::mount_sys::ViewAccess;
 use crate::workload_accounts::Kind;
@@ -17,7 +16,7 @@ use std::time::Duration;
 const HUMAN: u32 = 1000;
 const PORTAL: u32 = 991;
 const VIEW: &str = "/var/td-portal-files/1000/Downloads";
-/// The one application FileChooser serves, whose `/home/td/Downloads` the
+/// The application FileChooser serves by URI, whose `/home/td/Downloads` the
 /// portal's view pairs with, and the grant the pairing needs: its account's
 /// row for the human's `Downloads`.
 pub(crate) const FILE_CHOOSER_APPLICATION: &str = "firefox";
@@ -101,6 +100,10 @@ fn mount_options() -> Result<Option<String>, String> {
 }
 
 pub(crate) fn mount_options_at(view: &str) -> Result<Option<String>, String> {
+    mount_options_for(&mount_table()?, view)
+}
+
+fn mount_table() -> Result<String, String> {
     let mut text = String::new();
     File::open("/proc/self/mountinfo")
         .map_err(|e| e.to_string())?
@@ -110,7 +113,7 @@ pub(crate) fn mount_options_at(view: &str) -> Result<Option<String>, String> {
     if text.len() as u64 > MAX_MOUNTINFO {
         return Err("mount table exceeds file-grant bound".into());
     }
-    mount_options_for(&text, view)
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -237,11 +240,15 @@ pub(crate) fn namespace_helper() -> Result<(), String> {
     endpoint.write_all(&[3]).map_err(|e| e.to_string())
 }
 
-/// The boot's preparation of the read-only Downloads view; each Firefox
-/// launch repeats it (`sync_downloads`).
+/// Only the Downloads view follows Firefox's grant. Attempt both views
+/// even if one is unavailable.
 pub(crate) fn prepare() -> Result<(), String> {
     launch::require_launch_startup()?;
-    sync_downloads(&grant_views::read_table()?)
+    let downloads = grant_views::read_table().and_then(|table| sync_downloads(&table));
+    let root = directory(Path::new("/"), 0, true)?;
+    let var = child(&root, "var", 0, true)?;
+    let _lock = lock_view(&var)?;
+    downloads.and(home_view(&var, true))
 }
 
 /// Root's lock on the portal's Downloads view, which the boot's preparation
@@ -304,13 +311,198 @@ pub(crate) fn sync_downloads(table: &crate::workload_grants::Table) -> Result<()
     require_view(&source.file, &session, &options)
 }
 
+// Never expose the home before its covers are in place. Only root can
+// enter the staging directory, even after an interrupted preparation.
+const HOME: &str = "/var/td-portal-files/1000/home";
+const STAGE: &str = "/var/td-portal-files/1000/.private/stage";
+const RETIRED: &str = "/var/td-portal-files/1000/.private/retired";
+const MAX_ENTRIES: usize = 65_536;
+const MAX_COVERS: usize = 256;
+
+fn home_error(error: impl std::fmt::Display) -> String {
+    let admission = crate::allocation::Alloc::UNLIMITED;
+    crate::message_in(&admission, format_args!("portal home: {error}"))
+}
+
+fn opened(parent: &File, name: &str) -> Result<File, String> {
+    let mut storage = [0; 320];
+    let path = crate::allocation::format_into(
+        &mut storage,
+        format_args!("/proc/self/fd/{}/{name}", parent.as_raw_fd()),
+    )
+    .map_err(|_| String::new())?;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(DIRECTORY_FLAGS)
+        .open(path)
+        .map_err(home_error)
+}
+
+fn cover_name(name: &str) -> bool {
+    name.starts_with('.')
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n'))
+}
+
+fn dot_directories(
+    directory: &File,
+    mut cover: impl FnMut(&File) -> Result<(), String>,
+) -> Result<(), String> {
+    let mount = grant_views::mount_id(directory)?;
+    let mut count = 0;
+    let mut storage = [0; 32];
+    let path = crate::allocation::format_into(
+        &mut storage,
+        format_args!("/proc/self/fd/{}", directory.as_raw_fd()),
+    )
+    .map_err(|_| String::new())?;
+    for (i, entry) in fs::read_dir(path).map_err(home_error)?.enumerate() {
+        if i >= MAX_ENTRIES {
+            return Err(home_error("too many home entries"));
+        }
+        let entry = entry.map_err(home_error)?;
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().starts_with(b".")
+            || !entry.file_type().map_err(home_error)?.is_dir()
+        {
+            continue;
+        }
+        let name = name
+            .to_str()
+            .filter(|s| cover_name(s))
+            .ok_or_else(|| home_error("unsupported hidden directory name"))?;
+        if count >= MAX_COVERS {
+            return Err(home_error("too many hidden directories"));
+        }
+        let target = opened(directory, name)?;
+        if grant_views::mount_id(&target)? != mount {
+            return Err(home_error("unexpected mount below staged home"));
+        }
+        cover(&target)?;
+        count += 1;
+    }
+    Ok(())
+}
+
+fn read_only_view(source: &File, target: &File, ns: &File) -> Result<(), String> {
+    let mount = mount_sys::clone_directory(source.as_fd()).map_err(home_error)?;
+    mount_sys::view_attributes(mount.as_fd(), ns.as_fd(), ViewAccess::ReadOnly)
+        .map_err(home_error)?;
+    mount_sys::publish(mount.as_fd(), target.as_fd()).map_err(home_error)
+}
+
+fn move_view(source: &File, target: &File) -> Result<(), String> {
+    mount_sys::publish(source.as_fd(), target.as_fd()).map_err(home_error)
+}
+
+// Unmount only fixed paths. Each cover moves there by its held descriptor,
+// never by handing an entry from the person's home to the unmount applet.
+fn release_stage(private: &File) -> Result<(), String> {
+    grant_views::unmount_all(RETIRED)?;
+    let text = mount_table()?;
+    if mount_options_for(&text, STAGE)?.is_none() {
+        return Ok(());
+    }
+    let staged = opened(private, "stage")?;
+    let parent = grant_views::mount_id(&staged)?;
+    let sink = ensure_root_child(private, "retired")?;
+    let mut count = 0;
+    for row in crate::mount_identity::mount_rows(&text).map_err(home_error)? {
+        if row.parent != parent {
+            continue;
+        }
+        let name = row
+            .mountpoint
+            .strip_prefix(STAGE)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|name| cover_name(name))
+            .ok_or_else(|| home_error("unexpected cover path"))?;
+        let cover = opened(&staged, name)?;
+        if count >= MAX_COVERS || grant_views::mount_id(&cover)? != row.id {
+            return Err(home_error("unexpected home cover"));
+        }
+        move_view(&cover, &sink)?;
+        drop(cover);
+        unmount(RETIRED)?;
+        count += 1;
+    }
+    drop(staged);
+    unmount(STAGE)?;
+    Ok(())
+}
+
+fn release_home(session: &File, private: &File) -> Result<(), String> {
+    release_stage(private)?;
+    if mount_options_at(HOME)?.is_some() {
+        let stage = ensure_root_child(private, "stage")?;
+        move_view(&opened(session, "home")?, &stage)?;
+        release_stage(private)?;
+    }
+    Ok(())
+}
+
+fn publish_home(var: &File, session: &File, private: &File) -> Result<(), String> {
+    let homes = child(var, "home", 0, true)?;
+    let account = crate::primary_account::load().map_err(home_error)?;
+    let human = child(&homes, account.name(), HUMAN, true)?;
+    let target = ensure_root_child(session, "home")?;
+    let empty = ensure_root_child(private, "empty")?;
+    if fs::read_dir(pinned(&empty, ""))
+        .map_err(home_error)?
+        .next()
+        .is_some()
+    {
+        return Err(home_error("cover source is not empty"));
+    }
+    // Leave room in the bounded mount table for even escaped names.
+    if mount_table()?.len() > MAX_MOUNTINFO as usize / 2 {
+        return Err(home_error("insufficient mount table space"));
+    }
+    let stage = ensure_root_child(private, "stage")?;
+    let ns = namespace()?;
+    read_only_view(&human, &stage, &ns)?;
+    let options = mount_options_at(STAGE)?.ok_or_else(|| home_error("staged mount is missing"))?;
+    for flag in ["ro", "nodev", "nosuid", "noexec", "idmapped"] {
+        if !options.split(',').any(|value| value == flag) {
+            return Err(home_error("incomplete mount flags"));
+        }
+    }
+    let staged = child(private, "stage", PORTAL, true)?;
+    let source = human.metadata().map_err(home_error)?;
+    let view = staged.metadata().map_err(home_error)?;
+    if (source.dev(), source.ino()) != (view.dev(), view.ino()) {
+        return Err(home_error("wrong staged source"));
+    }
+    dot_directories(&staged, |entry| read_only_view(&empty, entry, &ns))?;
+    move_view(&staged, &target)
+}
+
+fn home_view(var: &File, prepare: bool) -> Result<(), String> {
+    let grants = ensure_root_child(var, "td-portal-files")?;
+    let session = ensure_root_child(&grants, "1000")?;
+    let private = grant_views::private_directory(&session, ".private", (0, 0))?;
+    release_home(&session, &private)?;
+    if prepare {
+        if let Err(error) = publish_home(var, &session, &private) {
+            release_stage(&private)?;
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 /// The supervisor calls this after all services stop and before unmounting /var.
 pub(crate) fn release() -> Result<(), String> {
     launch::require_launch_startup()?;
     let root = directory(Path::new("/"), 0, true)?;
     let var = child(&root, "var", 0, true)?;
     let _lock = lock_view(&var)?;
-    release_view()
+    release_view().and(home_view(&var, false))
 }
 
 /// Unmounts every mount at the view, a stack included, until none remains.

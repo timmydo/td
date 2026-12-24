@@ -310,7 +310,8 @@ never by a table row, a request or a caller; an application account's
 views stay noexec, and no row is an exec grant. A source whose own
 mount is noexec gets no executable view at all, since the view would
 inherit noexec. The shared namespace helper may map human UID/GID 1000
-to portal UID/GID 991 for the portal's read-only Downloads view, or to
+to portal UID/GID 991 for the portal's read-only Downloads and home
+views, including the empty directory covers on the latter, or to
 an application account in the ledger's application range, or a
 sandbox's or workspace's account in its sandbox and workspace range, for
 that account's grant views, which root publishes at its launch from the
@@ -329,7 +330,12 @@ The wrappers accept neither paths nor flags. Safe std owns all descriptors
 and closes the detached mount on failure. No descriptor from this boundary
 is received over D-Bus or the attention channel. The portal consumer
 selects the fixed human Downloads source and read-only portal destination,
-only while Firefox holds the Downloads grant; the grant-view consumer
+only while Firefox holds the Downloads grant. It also prepares the
+primary human's read-only home view with the same fixed attributes.
+It places read-only clones of a fixed empty directory on dot-directories
+opened through that staged home. The same descriptor-only move moves
+the complete tree between private staging and its fixed destination
+and removes covers to a fixed private unmount point. The grant-view consumer
 selects a source only from a root-only table row or a running workspace
 instance's plan entry held in root's memory, validated by the one shared
 path validator (for a workspace's account, or td-agent's own trees in

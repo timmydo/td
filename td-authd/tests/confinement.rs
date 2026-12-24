@@ -1655,7 +1655,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     let files = include_str!("../src/portal_files.rs");
     assert_eq!(
         fingerprint(files),
-        0x2c1bca1abf4e9067,
+        0xed6c57560f67b85a,
         "root portal grant controller changed"
     );
     assert_eq!(files.matches("Command::new(\"/bin/td-authd\")").count(), 1);
@@ -1682,11 +1682,25 @@ fn the_production_source_and_raw_boundary_are_closed() {
         5
     );
     assert_eq!(files.matches("mount_sys::new_user_namespace(").count(), 1);
-    assert_eq!(files.matches("mount_sys::clone_directory(").count(), 2);
-    // The Downloads view is read-only; only the handoff views are writable,
-    // and only their applications' UIDs map to them.
-    assert_eq!(files.matches("mount_sys::view_attributes(").count(), 2);
-    assert_eq!(files.matches("ViewAccess::ReadOnly)").count(), 1);
+    assert_eq!(files.matches("mount_sys::clone_directory(").count(), 3);
+    // Only the handoff views are writable. Both the staged home and its
+    // covers must be read-only before the complete tree can move.
+    assert_eq!(files.matches("mount_sys::view_attributes(").count(), 3);
+    assert_eq!(files.matches("ViewAccess::ReadOnly)").count(), 2);
+    assert!(files.contains("const HOME: &str = \"/var/td-portal-files/1000/home\";"));
+    assert!(files.contains("downloads.and(home_view(&var, true))"));
+    assert!(files.contains("release_view().and(home_view(&var, false))"));
+    let mut body = files.split_once("fn publish_home(").unwrap().1;
+    for step in [
+        "read_only_view(&human, &stage, &ns)?",
+        "child(private, \"stage\", PORTAL, true)?",
+        "dot_directories(&staged, |entry| read_only_view(&empty, entry, &ns))?",
+        "move_view(&staged, &target)",
+    ] {
+        body = body.split_once(step).unwrap().1;
+    }
+    assert!(files.contains("move_view(&cover, &sink)?;"));
+    assert!(files.contains("unmount(RETIRED)?;"));
     assert_eq!(files.matches("ViewAccess::Writable)").count(), 1);
     assert_eq!(files.matches("namespace_mapping(uid, PORTAL)").count(), 1);
     assert_eq!(
@@ -1695,7 +1709,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
             .count(),
         1
     );
-    assert_eq!(files.matches("mount_sys::publish(").count(), 2);
+    assert_eq!(files.matches("mount_sys::publish(").count(), 4);
     // The Downloads view exists only while FileChooser's application holds
     // the grant of it.
     assert!(files.contains("pub(crate) const FILE_CHOOSER_APPLICATION: &str = \"firefox\";"));
@@ -1962,7 +1976,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert!(views.contains("format!(\"{}/{}/{index}\", grants::VIEW_ROOT, self.uid)"));
     // The portal's Downloads view: one lock for its two callers, and every
     // mount at it released before one is published.
-    assert_eq!(files.matches("let _lock = lock_view(&var)?;").count(), 2);
+    assert_eq!(files.matches("let _lock = lock_view(&var)?;").count(), 3);
     assert!(files.contains(
         "    release_view()?;\n    let target = ensure_root_child(&session, \"Downloads\")?;"
     ));

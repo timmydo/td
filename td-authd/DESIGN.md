@@ -89,10 +89,36 @@ starts with `.`) is covered in the view by an empty read-only
 directory, so its name shows and its contents do not; one made after
 is not covered until the next publication, and rests, as every deeper
 dot-name does, on the portal's rule: it lists no dot-name at any depth
-and opens no path holding one. The view is published as the Downloads
-view is, under the same lock and checks, and released at shutdown. Its
-publication is not built: the view is absent, and FileChooser refuses
-td-web as unavailable.
+and opens no path holding one. The portal can read the rest of the
+home through this view. Only td-web's authenticated chooser request
+receives the person's selected files, as read-only descriptors.
+
+Boot preparation and shutdown take the Downloads lock for this view
+as well. Both views are attempted even if one fails. Firefox's launches
+and grant changes affect only the Downloads view. At boot, before the
+portal starts, prepare the home mount under a root-only mode-0700
+`.private` directory beside its destination. Require the mapped owner,
+source device and inode and all four restrictive flags there. Open
+each immediate dot-directory on this nonrecursive clone without
+following links, and cover it with a nonrecursive read-only clone of
+root's empty directory with the same restrictions. Move the complete
+tree to its destination through held descriptors. No stage of a
+failed preparation becomes visible to the portal.
+
+Read at most 65,536 entries and cover at most 256 directories, leaving
+half of the 1 MiB mount table free before staging. A hidden directory
+name must be UTF-8 without whitespace the kernel leaves unescaped,
+so the shared mount table reader can resolve each cover. Exceeding
+these limits refuses the home view. As with the account record, boot
+preparation runs before the human session, without concurrent edits.
+The names of the covered directories appear in the host mount table.
+
+Each preparation releases any prior tree and interrupted staging.
+For release, move the complete tree back into the private directory
+before removing the covers. Check each immediate cover's mount ID
+through its held directory, move that mount to the fixed private
+`retired` destination and unmount it there. Then unmount the private
+`stage`. No name from the home reaches the unmount command.
 
 The internal `portal-file-namespace` child also requires root startup and
 has only the standard descriptors. Its parent clears the environment,
@@ -1716,7 +1742,10 @@ read-only IMAGE, attached with `--disk-ro` as the guest's `/dev/vda`,
 before NEW-LOG. Its primary account is `alice`, exercising `--primary`
 and a nondefault name through the real
 channel-to-validator-to-credential-helper chain. Missing and duplicate UID-1000 records refuse before channel
-admission. It verifies the
+admission. On a private tmpfs it runs the production portal preparation
+and release twice each, checking a mode-0600 document's mapped owner,
+read-only access, hidden directory covers, omission of a nested mount
+and cleanup while Firefox has no grant. It verifies the
 terminal's uid/gid, primary and render groups, empty capabilities,
 independent process group, exact session cgroup, six-variable environment and absence of
 inherited authority fds. A wrong sender, missing ledger and failed cgroup

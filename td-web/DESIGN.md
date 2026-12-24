@@ -6515,9 +6515,9 @@ order; each is its own design amendment when it starts:
   again. Built: the file input, the portal's chooser serving td-web
   with descriptors, td-web's client and its files, and a form's
   `multipart/form-data` and `text/plain` encodings ("Form controls").
-  To come: td-authd publishing the home view the chooser reads
-  (td-authd/DESIGN.md, "Portal file preparation"); until it does, the
-  portal refuses td-web's choice as its view is missing.
+  td-authd publishes the chooser's read-only home view at boot
+  (td-authd/DESIGN.md, "Portal file preparation"). If that fails,
+  file inputs and bookmark import report the chooser's refusal.
 - **Encodings.** Built (§5, "Encodings"): the XML declaration, read for
   XHTML, for XML shown as text and for HTML with no `<meta>`; Big5,
   EUC-JP and ISO-2022-JP in td-charset; and the person's choice of

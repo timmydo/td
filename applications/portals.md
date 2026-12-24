@@ -414,9 +414,9 @@ setting it, td-web leaving it out, and `td.descriptors` beside
 to the portal: read-only, nosuid, nodev, noexec, none of the human's
 own mounts below the home shown, each top-level dot-directory covered
 by an empty directory (td-authd/DESIGN.md, "Portal file preparation").
-Its publication is not built, so the view is absent, and while it is
-absent the request is refused, as a revoked Downloads grant refuses
-Firefox. The dialog is the same one, multiple files included, but it
+If preparing that view fails, the request is refused. Its availability
+is independent of Firefox's Downloads grant. The dialog is the same
+one, multiple files included, but it
 lists no dot-name at any depth, so a dot-file or anything in a
 dot-directory cannot be picked. On accept, before anything is sent, the
 portal opens every chosen file read-only by the path the dialog

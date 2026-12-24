@@ -247,6 +247,68 @@ fn attempt(denied: bool, wrong_sender: bool, placement_denied: bool) {
     assert!(!wait(&mut authority).success());
 }
 
+fn portal_home() {
+    let init = |args: &[&str]| {
+        assert!(Command::new("/bin/td-init")
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let run = |verb: &str| {
+        Command::new("/bin/td-authd")
+            .arg(verb)
+            .stdin(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let home = Path::new("/var/home/alice");
+    let view = Path::new("/var/td-portal-files/1000/home");
+    init(&["mount", "-t", "tmpfs", "-o", "mode=0755", "none", "/var"]);
+    fs::create_dir_all("/var/lib/td").unwrap();
+    fs::write("/var/lib/td/grants.tsv", "td-grants-v1\n").unwrap();
+    fs::set_permissions("/var/lib/td/grants.tsv", fs::Permissions::from_mode(0o600)).unwrap();
+    for name in [".ssh", ".more data", "Documents", "media"] {
+        fs::create_dir_all(home.join(name)).unwrap();
+        fs::write(home.join(name).join("file"), b"private").unwrap();
+    }
+    let file = home.join("Documents/file");
+    for path in [home, &file] {
+        std::os::unix::fs::chown(path, Some(1000), Some(1000)).unwrap();
+    }
+    fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    init(&["mount", "-t", "tmpfs", "none", "/var/home/alice/media"]);
+    fs::write(home.join("media/foreign"), b"nested mount").unwrap();
+    for _ in 0..2 {
+        assert!(run("prepare-portal-files"));
+        let chosen = view.join("Documents/file");
+        assert_eq!(fs::metadata(&chosen).unwrap().uid(), 991);
+        assert_eq!(fs::read(&chosen).unwrap(), b"private");
+        assert_eq!(
+            fs::write(&chosen, b"changed").unwrap_err().raw_os_error(),
+            Some(30)
+        );
+        for name in [".ssh", ".more data"] {
+            assert_eq!(fs::read_dir(view.join(name)).unwrap().count(), 0);
+            assert_eq!(fs::read(home.join(name).join("file")).unwrap(), b"private");
+        }
+        assert!(!view.join("media/foreign").exists());
+        assert!(view.join("media/file").is_file());
+        assert!(!view.with_file_name("Downloads").exists());
+    }
+    assert!(run("release-portal-files"));
+    assert!(run("release-portal-files"));
+    assert_eq!(fs::metadata(view).unwrap().uid(), 0);
+    assert!(!fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .contains("/td-portal-files/"));
+    init(&["umount", "/var/home/alice/media"]);
+    init(&["umount", "/var"]);
+    println!("TD-PORTAL-HOME-VM: PASS");
+}
+
 fn init() {
     assert!(Command::new("/bin/td-init")
         .args(["mount", "-t", "proc", "proc", "/proc"])
@@ -289,6 +351,7 @@ fn init() {
     // and park unless this root-owned 0700 directory lacks the record.
     fs::create_dir("/var/lib/td/login").unwrap();
     fs::set_permissions("/var/lib/td/login", fs::Permissions::from_mode(0o700)).unwrap();
+    portal_home();
     primary_login_checks();
     primary_authority_refusals();
     assert!(Command::new("/bin/td-firstboot")
@@ -657,6 +720,7 @@ fn run_vm(arguments: &[String]) -> std::io::Result<()> {
             0,
         ),
         ("bin/td-init", 0o100755, artifact(Path::new(init))?, 0, 0),
+        ("bin/umount", 0o120777, b"td-init".to_vec(), 0, 0),
         (
             "bin/td-firstboot",
             0o100755,
