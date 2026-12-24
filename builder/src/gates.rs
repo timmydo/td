@@ -2684,6 +2684,10 @@ mod tests {
         );
     }
 
+    fn quoted(dir: &Path) -> String {
+        format!("'{}'", dir.display().to_string().replace('\'', r"'\''"))
+    }
+
     /// A tiny synthetic gate set exercising the REAL scheduler + sh execution
     /// path (not a mock): cheap gates run strictly serially, a failure
     /// fail-fasts (later gates never start), and a BUILD_GATE waits for
@@ -2696,7 +2700,7 @@ mod tests {
             gates.push(Gate {
                 name: name.to_string(),
                 pools: vec![*pool],
-                body: cmd.replace("{D}", &dir.display().to_string()),
+                body: cmd.replace("{D}", &quoted(dir)),
                 deps: deps.iter().map(|d| d.to_string()).collect(),
                 extra_env: Vec::new(),
                 specs: Vec::new(),
@@ -2732,8 +2736,18 @@ mod tests {
         }
     }
 
+    /// Scratch `run_selected` can log in: it refuses a memory filesystem,
+    /// which a host's /tmp may be, so then beside this test executable.
     fn tmpdir(tag: &str) -> crate::test_temp::TempDir {
-        crate::test_temp::TempDir::new(&format!("td-gates-test-{tag}")).unwrap()
+        let tag = format!("td-gates-test-{tag}");
+        let temp = std::env::temp_dir();
+        if crate::sandbox::require_disk_backed(&temp).is_ok() {
+            return crate::test_temp::TempDir::new_in(&temp, &tag).unwrap();
+        }
+        let exe = std::env::current_exe().unwrap();
+        let target = exe.parent().unwrap();
+        crate::sandbox::require_disk_backed(target).unwrap();
+        crate::test_temp::TempDir::new_in(target, &tag).unwrap()
     }
 
     #[test]
@@ -3246,7 +3260,7 @@ mod tests {
         set.gates.push(Gate {
             name: BUILD_RECIPES.to_string(),
             pools: Vec::new(),
-            body: format!("sleep 0.1 && touch {}/br.ran", d.display()),
+            body: format!("sleep 0.1 && touch {}/br.ran", quoted(&d)),
             deps: Vec::new(),
             extra_env: Vec::new(),
             specs: Vec::new(),
