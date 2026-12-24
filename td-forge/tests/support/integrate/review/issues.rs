@@ -134,6 +134,26 @@ fn an_issue_is_filed_sorted_edited_and_closed_in_the_browser() {
     }
     site.post("reopen=1009.1", 404);
 
+    // The owner sees who holds it and can end that.
+    f.run(&["issue-claim", "repo", "1001", "work/a"]);
+    let list = site.get("issues=open", 200);
+    assert!(
+        list.contains("claimed by ") && list.contains("work/a"),
+        "{list}"
+    );
+    assert!(site
+        .get("issues=open&find=dark", 200)
+        .contains("claimed by "));
+    let page = site.get("issue=1001", 200);
+    assert!(
+        page.contains(r#" UTC unless renewed. <button name="release" value="1001""#),
+        "{page}"
+    );
+    site.saved("release=1001", 1001);
+    assert!(!site.get("issue=1001", 200).contains("Claimed by"));
+    let none = site.post("release=1001", 409);
+    assert!(none.contains("no such claim"), "{none}");
+
     site.saved("close=1001.3&reason=done+%26+dusted", 1001);
     let page = site.get("issue=1001", 200);
     assert!(page.contains("Closed: done &amp; dusted</p>"), "{page}");

@@ -9,6 +9,8 @@ pub(super) const MAX_TITLE: usize = 120;
 pub(super) const MAX_DESCRIPTION: usize = 4096;
 pub(super) const MAX_REASON: usize = 256;
 const MAX_AREA: usize = 32;
+/// How long a claim holds after it was made or its branch was last pushed.
+const CLAIM_MS: i64 = 24 * 60 * 60 * 1000;
 /// A text as sent: a line end may take two bytes, of which one is kept.
 const MAX_INPUT: usize = 2 * (MAX_TITLE + MAX_DESCRIPTION);
 
@@ -32,6 +34,9 @@ pub(crate) enum Refused {
     Description,
     Reason,
     Characters,
+    Held,
+    Unclaimed,
+    Claims,
 }
 
 impl fmt::Display for Refused {
@@ -50,6 +55,9 @@ impl fmt::Display for Refused {
             Self::Title => "a title is one line of 1 to 120 bytes",
             Self::Description => "a description is at most 4096 bytes",
             Self::Reason => "a reason is one line of 1 to 256 bytes",
+            Self::Held => "another branch holds that issue: `issue` names it",
+            Self::Unclaimed => "the issue has no such claim",
+            Self::Claims => "a branch holds at most 16 issues: release one first",
             Self::Characters => {
                 "the text holds a control character or one that reorders or breaks lines"
             }
@@ -165,6 +173,21 @@ pub(super) fn flag(row: &Row<'_>, i: usize) -> Result<bool, Failure> {
     }
 }
 
+/// A claim made or renewed before this has ended.
+pub(super) fn stale(db: &mut Db<'_>) -> Result<Arg<'static>, Failure> {
+    Ok(Arg::Value(Value::Time(db.now()?.saturating_sub(CLAIM_MS))))
+}
+
+/// The branch a claim names, as people write it.
+pub(super) fn short(claim: &str) -> &str {
+    claim.strip_prefix("refs/heads/").unwrap_or(claim)
+}
+
+/// When a claim ends unless it is renewed, in milliseconds.
+pub(super) fn until(row: &Row<'_>, i: usize) -> Result<i64, Failure> {
+    Ok(time(row, i)?.0.saturating_add(CLAIM_MS))
+}
+
 fn priority(rank: u64) -> Result<&'static str, Failure> {
     let index = usize::try_from(rank).map_err(|_| invalid())?;
     Ok(PRIORITIES.get(index).copied().ok_or_else(invalid)?)
@@ -236,7 +259,8 @@ fn change(
                 return Err(refs::Error::Stale.into());
             };
             let mut refused = Refused::Missing;
-            db.query("issue", &[Arg::Value(Uint(number))], |r| {
+            let stale = stale(db)?;
+            db.query("issue", &[Arg::Value(Uint(number)), stale], |r| {
                 let open = flag(&r, 1)?;
                 refused = if self::number(&r, 0)? != version || open == takes_open {
                     Refused::Changed
@@ -330,6 +354,74 @@ pub(super) fn reopen((number, version): (u64, u64), actor: &str) -> Result<(), F
     ];
     let named = Some((number, version, false));
     connect(|db| change(db, "reopen_issue", &args, named, None, &mut |_| {}))
+}
+
+/// The branch as stored: `refs/heads/` may be left out. Main takes none.
+fn branch<'a>(name: &str, buf: &'a mut [u8]) -> Result<&'a str, Failure> {
+    let name =
+        format_into(buf, format_args!("refs/heads/{}", short(name))).map_err(|_| Failure::Usage)?;
+    if !refs::valid_branch(name) || name == integrate::MAIN {
+        return Err(Failure::Usage);
+    }
+    Ok(name)
+}
+
+/// Why a claim was refused, from what the store holds now.
+fn unclaimed(db: &mut Db<'_>, number: u64) -> Result<Refused, Failure> {
+    let mut refused = Refused::Missing;
+    let args = [Arg::Value(Uint(number)), stale(db)?];
+    db.query("issue", &args, |r| {
+        refused = if flag(&r, 1)? {
+            Refused::Unclaimed
+        } else {
+            Refused::Closed
+        };
+        Ok(())
+    })?;
+    Ok(refused)
+}
+
+fn claim(number: u64, branch: &str, by: By<'_>) -> Result<(), Failure> {
+    connect(|db| {
+        let args = [
+            Arg::Value(Uint(number)),
+            Arg::Value(Text(branch)),
+            stale(db)?,
+            Arg::Value(Text(by.actor)),
+        ];
+        match change(db, "claim_issue", &args, None, by.grant(), &mut |_| {}) {
+            Err(Failure::Refs(refs::Error::Stale)) => Err(match unclaimed(db, number)? {
+                // Reopened since.
+                Refused::Unclaimed => Refused::Changed,
+                refused => refused,
+            }
+            .into()),
+            Err(Failure::Issue(Refused::Full)) => Err(Refused::Claims.into()),
+            result => result,
+        }
+    })
+}
+
+/// `branch` gives up its claim, or without one the owner ends any.
+pub(super) fn release(number: u64, branch: Option<&str>, by: By<'_>) -> Result<(), Failure> {
+    connect(|db| {
+        let (id, stale) = (Arg::Value(Uint(number)), stale(db)?);
+        let (named, any);
+        let (command, args) = match branch {
+            Some(branch) => {
+                named = [id, Arg::Value(Text(branch)), stale];
+                ("release_issue", named.as_slice())
+            }
+            None => {
+                any = [id, stale];
+                ("free_issue", any.as_slice())
+            }
+        };
+        match change(db, command, args, None, by.grant(), &mut |_| {}) {
+            Err(Failure::Refs(refs::Error::Stale)) => Err(unclaimed(db, number)?.into()),
+            result => result,
+        }
+    })
 }
 
 /// How many different issues one candidate may name.
@@ -603,20 +695,26 @@ fn areas(mut out: impl Write) -> Result<(), Failure> {
 
 /// Every open issue, or those of one area, as the pages order them.
 fn open(db: &mut Db<'_>, area: Option<&str>, mut out: impl Write) -> Result<(), Failure> {
-    let args = area.map(|name| [Arg::Value(Text(name))]);
-    let (query, args): (_, &[Arg<'_>]) = match &args {
-        Some(args) => ("issues_in", args),
-        None => ("issues", &[]),
+    let stale = stale(db)?;
+    let args = [Arg::Value(Text(area.unwrap_or_default())), stale];
+    let (query, args) = match area {
+        Some(_) => ("issues_in", args.as_slice()),
+        None => ("issues", args.get(1..).ok_or_else(invalid)?),
     };
     db.query(query, args, |r| {
-        Ok(writeln!(
+        write!(
             out,
             "{} {} {} {}",
             number(&r, 0)?,
             priority(number(&r, 1)?)?,
             text(&r, 2)?,
             text(&r, 3)?
-        )?)
+        )?;
+        match text(&r, 4)? {
+            "" => writeln!(out)?,
+            claim => writeln!(out, " [{}]", short(claim))?,
+        }
+        Ok(())
     })
 }
 
@@ -647,7 +745,8 @@ fn closed(mut out: impl Write) -> Result<(), Failure> {
 
 fn show(db: &mut Db<'_>, id: u64, mut out: impl Write) -> Result<(), Failure> {
     let mut found = false;
-    db.query("issue", &[Arg::Value(Uint(id))], |r| {
+    let args = [Arg::Value(Uint(id)), stale(db)?];
+    db.query("issue", &args, |r| {
         found = true;
         let state = if flag(&r, 1)? { "open" } else { "closed" };
         writeln!(
@@ -659,6 +758,16 @@ fn show(db: &mut Db<'_>, id: u64, mut out: impl Write) -> Result<(), Failure> {
         )?;
         writeln!(out, "filed {} {}", text(&r, 8)?, time(&r, 9)?)?;
         writeln!(out, "changed {} {}", text(&r, 10)?, time(&r, 11)?)?;
+        match text(&r, 12)? {
+            "" => {}
+            claim => writeln!(
+                out,
+                "claimed {} {} until {}",
+                short(claim),
+                text(&r, 13)?,
+                Utc(until(&r, 14)?)
+            )?,
+        }
         match (text(&r, 6)?, text(&r, 7)?) {
             ("", "") => {}
             (reason, "") => writeln!(out, "reason {reason}")?,
@@ -757,12 +866,24 @@ fn write(op: &str, words: &[&str], by: By<'_>, mut out: impl Write) -> Result<()
             let at = (whole(number)?, whole(version)?);
             close(at, reason(input(&mut buf, Refused::Reason)?)?, by)
         }
+        ("issue-claim", [number, name]) => claim(whole(number)?, branch(name, &mut buf)?, by),
+        ("issue-release", [number, name]) => {
+            release(whole(number)?, Some(branch(name, &mut buf)?), by)
+        }
         _ => Err(Failure::Usage),
     }
 }
 
 /// The requests an agent's key may make, `REPO` being its project.
-pub(super) const AGENT: &[&str] = &["issues", "issue", "issue-new", "issue-edit", "issue-close"];
+pub(super) const AGENT: &[&str] = &[
+    "issues",
+    "issue",
+    "issue-new",
+    "issue-edit",
+    "issue-close",
+    "issue-claim",
+    "issue-release",
+];
 
 /// Run an agent's request. It needs the access a push needs, checked with
 /// what it reads and again in the transaction that writes.
@@ -784,8 +905,8 @@ pub(super) fn agent<'a>(
     let words = words.get(..n).ok_or(Failure::Usage)?;
     let look = Look::parse(op, words)?;
     // A slow reader must not pin a database snapshot. The longest list is
-    // 1024 lines of at most 185 bytes.
-    let size = if look.is_some() { 192 << 10 } else { 0 };
+    // 1024 lines of at most 388 bytes.
+    let size = if look.is_some() { 400 << 10 } else { 0 };
     let mut reply =
         td_alloc::filled_vec(admission, size, 0u8).map_err(|_| refs::Error::Allocation)?;
     let mut dst = reply.as_mut_slice();
@@ -841,6 +962,7 @@ pub(crate) fn run(
             set_priority((whole(number)?, whole(version)?), word, ACTOR)
         }
         ("issue-reopen", [number, version]) => reopen((whole(number)?, whole(version)?), ACTOR),
+        ("issue-release", [number]) => release(whole(number)?, None, By::person(ACTOR)),
         ("issue-areas", []) => areas(out),
         ("close-landed", []) => close_landed(out),
         ("issue-area", ["add", name]) => add_area(area(name)?),
@@ -859,6 +981,8 @@ pub(crate) const COMMANDS: &[&str] = &[
     "issue-priority",
     "issue-close",
     "issue-reopen",
+    "issue-claim",
+    "issue-release",
     "issue-areas",
     "close-landed",
     "issue-area",

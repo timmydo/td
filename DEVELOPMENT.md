@@ -439,6 +439,11 @@ description on standard input, HOST and PROJECT being those of `origin`
 commit or the owning document; nothing in the repository may need an issue
 to be understood. The owner sets priorities.
 
+Before starting on an issue, claim it with `ssh HOST issue-claim PROJECT
+NUMBER BRANCH`. If another branch holds it, take a different one. A push to
+your branch renews the claim, which otherwise ends after a day. Give up
+what you leave undone with `issue-release` and the same arguments.
+
 Never use `git stash` in this repository. `refs/stash` is repository-global,
 not worktree-local.
 

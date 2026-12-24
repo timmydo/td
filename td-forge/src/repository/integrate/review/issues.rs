@@ -162,6 +162,8 @@ struct Entry<'a> {
     number: u64,
     area: &'a str,
     title: &'a str,
+    /// The branch it is worked on in, or empty.
+    claim: &'a str,
 }
 
 /// The rows of one page of a list, out of all it holds.
@@ -201,9 +203,14 @@ impl<A: Reservations> Rows<'_, '_, A> {
         }
         self.entry(entry)?;
         let area = entry.area;
-        Ok(self.page.markup(format_args!(
-            r#"<a href="/?issues=open&amp;area={area}">{area}</a></small></div></article>"#
-        ))?)
+        self.page.markup(format_args!(
+            r#"<a href="/?issues=open&amp;area={area}">{area}</a>"#
+        ))?;
+        if !entry.claim.is_empty() {
+            self.page.text(" &middot; claimed by ")?;
+            branch(self.page, entry.claim)?;
+        }
+        Ok(self.page.text("</small></div></article>")?)
     }
 
     fn closed(&mut self, at: overrides::Utc, entry: &Entry<'_>) -> Result<(), Failure> {
@@ -223,31 +230,35 @@ impl<A: Reservations> Rows<'_, '_, A> {
     }
 }
 
-fn entry<'r>(row: &'r Row<'_>) -> Result<Entry<'r>, Failure> {
+fn entry<'r>(row: &'r Row<'_>, claim: Option<usize>) -> Result<Entry<'r>, Failure> {
     Ok(Entry {
         number: number(row, 0)?,
         area: text(row, 2)?,
         title: text(row, 3)?,
+        claim: claim.map_or(Ok(""), |i| text(row, i))?,
     })
 }
 
 fn read_open<A: Reservations>(db: &mut Db<'_>, rows: &mut Rows<'_, '_, A>) -> Result<(), Failure> {
     let view = rows.view;
+    let stale = store::stale(db)?;
     if view.find.is_some() {
-        return db.query("issue_texts", &[], |r| {
-            let entry = entry(&r)?;
-            if view.holds(entry.area, [entry.title, text(&r, 4)?]) {
+        return db.query("issue_texts", &[stale], |r| {
+            let entry = entry(&r, Some(4))?;
+            if view.holds(entry.area, [entry.title, text(&r, 5)?]) {
                 rows.open(number(&r, 1)?, &entry)?;
             }
             Ok(())
         });
     }
-    let area = view.area.map(|name| [Arg::Value(Text(name))]);
-    let (query, args): (_, &[Arg<'_>]) = match &area {
-        Some(args) => ("issues_in", args),
-        None => ("issues", &[]),
+    let args = [Arg::Value(Text(view.area.unwrap_or_default())), stale];
+    let (query, args) = match view.area {
+        Some(_) => ("issues_in", args.as_slice()),
+        None => ("issues", args.get(1..).ok_or_else(invalid)?),
     };
-    db.query(query, args, |r| rows.open(number(&r, 1)?, &entry(&r)?))
+    db.query(query, args, |r| {
+        rows.open(number(&r, 1)?, &entry(&r, Some(4))?)
+    })
 }
 
 fn read_closed<A: Reservations>(
@@ -257,7 +268,7 @@ fn read_closed<A: Reservations>(
     let view = rows.view;
     if view.find.is_some() {
         return db.query("issue_texts_closed", &[], |r| {
-            let entry = entry(&r)?;
+            let entry = entry(&r, None)?;
             if view.holds(entry.area, [entry.title, text(&r, 4)?]) {
                 rows.closed(utc(&r, 1)?, &entry)?;
             }
@@ -268,7 +279,7 @@ fn read_closed<A: Reservations>(
     while let Some((before, after)) = from.take().filter(|_| !rows.full()) {
         let args = [Arg::Value(Value::Time(before)), Arg::Value(Uint(after))];
         db.query("issues_closed", &args, |r| {
-            let entry = entry(&r)?;
+            let entry = entry(&r, None)?;
             if let Some(Value::Time(at)) = r.get(1) {
                 from = Some((at, entry.number));
             }
@@ -445,7 +456,8 @@ fn one(
             branch(&mut prs, text(&r, 0)?)?;
             Ok(prs.text("</a></p>")?)
         })?;
-        db.query("issue", &[Arg::Value(Uint(id))], |r| {
+        let args = [Arg::Value(Uint(id)), store::stale(db)?];
+        db.query("issue", &args, |r| {
             found = true;
             let (version, open, rank) = (number(&r, 0)?, store::flag(&r, 1)?, number(&r, 2)?);
             let (area, title, description) = (text(&r, 3)?, text(&r, 4)?, text(&r, 5)?);
@@ -465,6 +477,17 @@ fn one(
                     page.text("</p>")?;
                 }
                 (_, commit) => page.markup(format_args!("<p>Landed in <code>{commit}</code></p>"))?,
+            }
+            let claim = text(&r, 12)?;
+            if !claim.is_empty() {
+                page.text(r#"<form method="post" action="/issue"><p>Claimed by "#)?;
+                branch(page, claim)?;
+                page.text(", ")?;
+                page.escape(text(&r, 13)?.as_bytes(), true)?;
+                page.markup(format_args!(
+                    r#", until {} unless renewed. <button name="release" value="{id}">Release</button></p></form>"#,
+                    overrides::Utc(u64::try_from(store::until(&r, 14)?).map_err(|_| invalid())?)
+                ))?;
             }
             page.add(&prs.body)?;
             if !description.is_empty() {
@@ -669,6 +692,11 @@ fn apply(
                 .and_then(|reason| store::close(at, reason, store::By::person(actor)))
                 .map(|()| at.0)
         }
+        "release" => {
+            let number = store::whole(rest)?;
+            id = Some(number);
+            store::release(number, None, store::By::person(actor)).map(|()| number)
+        }
         "reopen" => {
             let at = at(rest)?;
             id = Some(at.0);
@@ -700,6 +728,7 @@ fn apply(
         | Refused::Closed
         | Refused::Open
         | Refused::Full
+        | Refused::Unclaimed
         | Refused::UnknownArea => "409 Conflict",
         _ => "422 Unprocessable Content",
     }))

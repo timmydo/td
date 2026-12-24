@@ -115,6 +115,11 @@ impl Db<'_> {
         self.returning(calls, &mut |_| {})
     }
 
+    /// The store's clock, in milliseconds.
+    pub fn now(&mut self) -> Result<i64, Failure> {
+        i64::try_from(self.client.now()?).map_err(|_| invalid().into())
+    }
+
     /// As `txn`, handing each row a call returned to `row`.
     pub fn returning(
         &mut self,
@@ -170,6 +175,10 @@ impl Db<'_> {
                 reason: AbortReason::Constraint(7),
                 ..
             } => Err(Failure::AccessDenied),
+            Outcome::Aborted {
+                reason: AbortReason::Constraint(8),
+                ..
+            } => Err(issues::Refused::Held.into()),
             Outcome::Aborted { reason, .. } => Err(Error::Aborted(reason).into()),
             Outcome::Refused(r) => Err(Error::Refused(r).into()),
             Outcome::NotSent(e) => Err(e.into()),

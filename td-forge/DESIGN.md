@@ -3574,6 +3574,8 @@ An issue has
 - Open or closed. A closed issue names the landed commit that closed it
   or a reason of one line, up to 256 bytes. It can be reopened.
 - Who filed it, who last changed it, and when.
+- While it is open, at most one claim: the branch it is worked on in, who
+  claimed it and when.
 
 An edit names the version it read and is refused if the issue has
 changed since, so two writers cannot overwrite each other unseen. Old
@@ -3585,19 +3587,31 @@ name not on the list is refused with the list, so a typing error makes
 no area. Removing an area stops new uses of it; issues that have it keep
 the word.
 
-There are no assignees, milestones, due dates, attachments, votes or
-notifications.
+A claim keeps two agents from starting the same work. It names a branch
+because sessions that share a key have different ones. While it lasts no
+other branch can claim the issue. It ends 24 hours after it was made,
+unless its branch claims again or an agent pushes to it, which renews
+it. A push does not bring back one that has ended. So an agent that
+stops does not hold an issue for good. Closing the issue ends it too,
+and the owner can end any. A claim changes nothing else: it leaves the
+version alone, stops no edit and needs no branch on the forge yet. A
+branch holds at most 16. The store's clock decides.
+
+There are no assignees beyond that, and no milestones, due dates,
+attachments, votes or notifications.
 
 The commands take REPO like every other and ignore it. Each prints
 nothing unless stated, and a change is one transaction.
 
 - `issues REPO [AREA]` lists every open issue, or those of one area, as
   `NUMBER PRIORITY AREA TITLE`: now, next, later, unsorted, and the
-  newest first within each.
+  newest first within each. ` [BRANCH]` follows the title of a claimed
+  one, without `refs/heads/`.
 - `issues-closed REPO` lists closed ones as `NUMBER CLOSED_AT AREA TITLE`,
   the last closed first, and by number those closed at once.
 - `issue REPO NUMBER` prints `VERSION open|closed PRIORITY AREA`, the
-  lines `filed ACTOR TIME` and `changed ACTOR TIME`, for a closed one
+  lines `filed ACTOR TIME` and `changed ACTOR TIME`, for a claimed one
+  `claimed BRANCH ACTOR until TIME`, for a closed one
   `reason TEXT` or `landed COMMIT`, an empty line, the title and, after
   another empty line, the description if there is one.
 - `issue-new REPO AREA` files the text on standard input and prints the
@@ -3607,6 +3621,10 @@ nothing unless stated, and a change is one transaction.
 - `issue-close REPO NUMBER VERSION` closes with the reason on standard
   input.
 - `issue-reopen REPO NUMBER VERSION`. It keeps the priority it had.
+- `issue-claim REPO NUMBER BRANCH` claims or renews. `refs/heads/` may be
+  left out.
+- `issue-release REPO NUMBER BRANCH` ends that branch's claim. The owner
+  may leave out BRANCH to end any.
 - `issue-areas REPO` lists the areas, `issue-area REPO add|remove NAME`
   changes the list.
 
@@ -3664,7 +3682,7 @@ are to do now or not sorted.
   trigram index is not used: it covers one column, knows no order and is
   exact about case, and those bounds make reading every row cheap.
 - `?issue=NUMBER` shows one with the forms to edit it, set its priority,
-  close it with a reason, or reopen it.
+  close it with a reason, reopen it, or end the claim it shows.
 - `?issues=new` files one, with `&area=NAME` chosen already.
 
 Every form posts to `/issue` and answers `303` to the issue's page. A form
@@ -3683,6 +3701,8 @@ issue PROJECT NUMBER
 issue-new PROJECT AREA
 issue-edit PROJECT NUMBER VERSION AREA
 issue-close PROJECT NUMBER VERSION
+issue-claim PROJECT NUMBER BRANCH
+issue-release PROJECT NUMBER BRANCH
 ```
 
 They print and read what the operator's commands do. They need the access

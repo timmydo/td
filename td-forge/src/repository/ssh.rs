@@ -70,8 +70,16 @@ impl<'a> Submission<'a> {
                 Arg::Value(Bytes(&epoch)),
             ],
         };
+        let renew = CallIn {
+            statement: db.statement("renew_claims")?,
+            args: &[Arg::Value(Text(edit.name)), issues::stale(db)?],
+        };
         let Some(seed) = self.seed else {
-            return db.txn(&[advance, auth, write]);
+            // Deleting a branch is no work on what it claims.
+            return match edit.new {
+                Some(_) => db.txn(&[advance, auth, write, renew]),
+                None => db.txn(&[advance, auth, write]),
+            };
         };
         // Seeding and submitting have separate log entries but only one commit.
         let mut prev = [0; 64];
@@ -105,7 +113,7 @@ impl<'a> Submission<'a> {
             statement: advance.statement,
             args: &[Arg::Value(Uint(base))],
         };
-        db.txn(&[advance, auth, start, next, write])
+        db.txn(&[advance, auth, start, next, write, renew])
     }
 }
 

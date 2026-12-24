@@ -1,4 +1,4 @@
-store forge version 11;
+store forge version 12;
 
 role forge;
 abort moved = 1;
@@ -8,6 +8,7 @@ abort passed = 4;
 abort full = 5;
 abort no_area = 6;
 abort denied = 7;
+abort held = 8;
 
 table repository {
     singleton u8,
@@ -1912,7 +1913,8 @@ table issue_areas {
 
 -- `rank` is now, next, later or not sorted. A closed issue changes only by
 -- being reopened, so `changed_at` is when it was closed. It was closed by
--- the landed commit in `landed`, or else for `reason`.
+-- the landed commit in `landed`, or else for `reason`. `claim` is the branch
+-- an open one is worked on in, which holds it for a day after `claimed_at`.
 table issues {
     number u64,
     version u64,
@@ -1927,15 +1929,21 @@ table issues {
     filed_at time,
     changed_by text(64),
     changed_at time,
+    claim text(211) default '',
+    claimed_by text(64) default '',
+    claimed_at time?,
     primary key (number),
     index listed (rank, number desc) where open = true,
     index in_area (area, rank, number desc) where open = true,
     index closed (changed_at desc, number) where open = false,
+    index claimed (claim, number) where claim != '',
     check (number > 1000 and version > 0 and area != '' and title != '' and rank <= 3),
     check (filed_by != '' and changed_by != ''),
     check ((open = true and reason = '' and landed = '')
         or (open = false and reason != '' and landed = '')
         or (open = false and reason = '' and landed != '')),
+    check ((claim = '' and claimed_by = '' and claimed_at is null)
+        or (open = true and claim != '' and claimed_by != '' and claimed_at is not null)),
 }
 
 -- The issues a candidate's commits finish, each with the commit that would
@@ -1961,13 +1969,15 @@ query issue_areas() for forge {
     select name from issue_areas order by key limit 64
 }
 
-query issues() for forge {
-    select number, rank, area, title from issues using listed
+query issues(stale time) for forge {
+    select number, rank, area, title, case when claimed_at > $stale then claim else '' end
+    from issues using listed
         where open = true order by key limit 1024
 }
 
-query issues_in(area text(32)) for forge {
-    select number, rank, area, title from issues using in_area
+query issues_in(area text(32), stale time) for forge {
+    select number, rank, area, title, case when claimed_at > $stale then claim else '' end
+    from issues using in_area
         where area = $area and open = true order by key limit 1024
 }
 
@@ -1985,8 +1995,9 @@ query issues_waiting() for forge {
 }
 
 -- The same lists with their descriptions, for a search.
-query issue_texts() for forge {
-    select number, rank, area, title, description from issues using listed
+query issue_texts(stale time) for forge {
+    select number, rank, area, title, case when claimed_at > $stale then claim else '' end, description
+    from issues using listed
         where open = true order by key limit 1024
 }
 
@@ -1995,9 +2006,10 @@ query issue_texts_closed() for forge {
         where open = false order by key limit 1024
 }
 
-query issue(number u64) for forge {
+query issue(number u64, stale time) for forge {
     select version, open, rank, area, title, description, reason, landed,
-        filed_by, filed_at, changed_by, changed_at
+        filed_by, filed_at, changed_by, changed_at,
+        case when claimed_at > $stale then claim else '' end, claimed_by, claimed_at
     from issues where number = $number
 }
 
@@ -2045,6 +2057,7 @@ command close_issue(number u64, version u64, reason text(256), actor text(64)) f
         delete from issues where number = o.number;
     }
     update issues set version = version + 1, open = false, reason = $reason,
+            claim = '', claimed_by = '', claimed_at = null,
             changed_by = $actor, changed_at = now()
         where number = $number;
     update issue_counts set open = open - 1,
@@ -2118,6 +2131,7 @@ command close_landed(number u64, landing text(64)) for forge {
             delete from issues where number = o.number;
         }
         update issues set version = version + 1, open = false, landed = $landing,
+                claim = '', claimed_by = '', claimed_at = null,
                 changed_by = 'forge', changed_at = now()
             where number = i.number;
         update issue_counts set open = open - 1,
@@ -2134,6 +2148,49 @@ command reopen_issue(number u64, version u64, actor text(64)) for forge {
             changed_by = $actor, changed_at = now()
         where number = $number;
     update issue_counts set open = open + 1, closed = closed - 1 where singleton = 1;
+}
+
+-- A claim is no change to the text, so it leaves the version alone. One made
+-- or renewed by `stale` has ended. A branch's ended ones go when it claims
+-- again, so at most 16 rows ever name it.
+command claim_issue(number u64, branch text(211), stale time, actor text(64)) for forge {
+    require one issues where number = $number and open = true else stale;
+    require none issues where number = $number and claim != $branch
+        and claimed_at > $stale else held;
+    let ended = select number from issues using claimed
+        where claim = $branch and claim != '' and claimed_at <= $stale
+        order by key limit 16 scan 33;
+    for e in ended {
+        update issues set claim = '', claimed_by = '', claimed_at = null where number = e.number;
+    }
+    let mine = select count(*) from issues using claimed
+        where claim = $branch and claim != '' limit 16;
+    require one issues where number = $number and (claim = $branch or mine < 16) else full;
+    update issues set claim = $branch, claimed_by = $actor, claimed_at = now()
+        where number = $number;
+}
+
+-- A push to the branch: what has ended stays so.
+command renew_claims(branch text(211), stale time) for forge {
+    let live = select number from issues using claimed
+        where claim = $branch and claim != '' and claimed_at > $stale
+        order by key limit 16 scan 33;
+    for l in live {
+        update issues set claimed_at = now() where number = l.number;
+    }
+}
+
+command release_issue(number u64, branch text(211), stale time) for forge {
+    require one issues where number = $number and claim = $branch and claim != ''
+        and claimed_at > $stale else stale;
+    update issues set claim = '', claimed_by = '', claimed_at = null where number = $number;
+}
+
+-- The owner's: whoever holds it.
+command free_issue(number u64, stale time) for forge {
+    require one issues where number = $number and claim != ''
+        and claimed_at > $stale else stale;
+    update issues set claim = '', claimed_by = '', claimed_at = null where number = $number;
 }
 
 command add_area(name text(32)) for forge {

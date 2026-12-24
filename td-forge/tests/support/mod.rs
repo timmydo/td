@@ -36,7 +36,7 @@ pub fn schema_version() -> u64 {
 }
 
 /// The versions whose migration builds before it activates.
-const BUILDS: &[u64] = &[2, 3, 4, 7];
+const BUILDS: &[u64] = &[2, 3, 4, 7, 12];
 
 /// The steps `Database::migrate` takes from a store at `from` with the
 /// restarts `interrupt` names at each version.

@@ -130,6 +130,134 @@ fn an_issue_from_filing_to_closing_and_back() {
     assert!(!f.run(&["issues-closed", "repo"]).contains("1001"));
 }
 
+/// The line `issue` prints for a claim.
+fn claimed(f: &Fixture, number: &str) -> Option<String> {
+    f.run(&["issue", "repo", number])
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .find(|line| line.starts_with("claimed "))
+        .map(str::to_owned)
+}
+
+#[test]
+fn one_branch_holds_an_issue_until_it_ends() {
+    use td_db_types::Value::{self, Text, Time, Uint};
+    const SCHEMA: &[u8] = include_bytes!("../../../forge.tdb");
+    let f = store();
+    for text in ["One", "Two"] {
+        file(&f, "other", text);
+    }
+    let claim = |number, branch| ["issue-claim", "repo", number, branch];
+    let release = |number, branch| ["issue-release", "repo", number, branch];
+    f.run(&claim("1001", "work/a"));
+    assert_eq!(
+        f.run(&["issues", "repo"]),
+        "1002 unsorted other Two\n1001 unsorted other One [work/a]\n"
+    );
+    assert_eq!(
+        f.run(&["issues", "repo", "other"]),
+        f.run(&["issues", "repo"])
+    );
+    let line = claimed(&f, "1001").unwrap();
+    assert!(
+        line.starts_with("claimed work/a operator until 20"),
+        "{line}"
+    );
+    // Another is refused, the holder renews, and the text's version stays.
+    refuse(&f, &claim("1001", "work/b"), "", "another branch holds");
+    f.run(&claim("1001", "refs/heads/work/a"));
+    assert!(f.run(&["issue", "repo", "1001"]).starts_with("1 open "));
+    refuse(&f, &release("1001", "work/b"), "", "no such claim");
+    f.run(&release("1001", "work/a"));
+    assert_eq!(claimed(&f, "1001"), None);
+    refuse(&f, &release("1001", "work/a"), "", "no such claim");
+    refuse(&f, &claim("1009", "work/a"), "", "no such issue");
+    for bad in ["main", "refs/heads/main", "", "a..b", "-\n"] {
+        f.reject(&claim("1001", bad));
+    }
+
+    // The owner ends whichever there is, and closing ends it too.
+    f.run(&claim("1001", "work/b"));
+    f.run(&["issue-release", "repo", "1001"]);
+    refuse(&f, &["issue-release", "repo", "1001"], "", "no such claim");
+    f.run(&claim("1002", "work/b"));
+    write(&f, &["issue-close", "repo", "1002", "1"], "done");
+    refuse(&f, &claim("1002", "work/b"), "", "is closed");
+    f.run(&["issue-reopen", "repo", "1002", "2"]);
+    assert_eq!(claimed(&f, "1002"), None);
+
+    // A claim older than the given time no longer holds.
+    f.run(&claim("1001", "work/a"));
+    let take = |stale| {
+        [
+            Uint(1001),
+            Text("refs/heads/work/b"),
+            Time(stale),
+            Text("operator"),
+        ]
+    };
+    let run = |args: &[Value<'_>]| f.db.txn_as(SCHEMA, &[("claim_issue", args)]).1;
+    assert!(!run(&take(0)));
+    assert!(run(&take(i64::MAX)));
+    assert!(claimed(&f, "1001").unwrap().starts_with("claimed work/b "));
+
+    // One branch cannot take the whole list.
+    for n in 1003..=1018 {
+        assert_eq!(file(&f, "other", "More"), n.to_string());
+        f.run(&["issue-claim", "repo", &n.to_string(), "work/c"]);
+    }
+    refuse(&f, &claim("1002", "work/c"), "", "at most 16");
+    f.run(&claim("1003", "work/c"));
+
+    // What has ended is not renewed or released, and makes room.
+    let shown = claimed(&f, "1003");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let branch = Text("refs/heads/work/c");
+    let ended = Time(i64::MAX);
+    assert!(f.db.txn_as(SCHEMA, &[("renew_claims", &[branch, ended])]).1);
+    assert_eq!(claimed(&f, "1003"), shown);
+    let release = [Uint(1003), branch, ended];
+    assert!(!f.db.txn_as(SCHEMA, &[("release_issue", &release)]).1);
+    assert!(
+        !f.db
+            .txn_as(SCHEMA, &[("free_issue", &[Uint(1003), ended])])
+            .1
+    );
+    assert!(
+        f.db.txn_as(SCHEMA, &[("renew_claims", &[branch, Time(0)])])
+            .1
+    );
+    assert!(claimed(&f, "1003") > shown);
+    let next = [Uint(1002), branch, ended, Text("operator")];
+    assert!(f.db.txn_as(SCHEMA, &[("claim_issue", &next)]).1);
+    let list = f.run(&["issues", "repo"]);
+    assert_eq!(list.matches("[work/c]").count(), 1, "{list}");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_push_renews_what_its_branch_claims() {
+    let (f, _) = ssh::fixture("sha256");
+    for text in ["One", "Two"] {
+        file(&f, "other", text);
+    }
+    f.run(&["issue-claim", "repo", "1001", TOPIC]);
+    f.run(&["issue-claim", "repo", "1002", "work/else"]);
+    let to = format!("HEAD:{TOPIC}");
+    // The first push writes the branch whole and the second extends it.
+    for text in ["one", "two"] {
+        let before = (claimed(&f, "1001"), claimed(&f, "1002"));
+        // The time is shown in seconds.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(f.scratch.join("renew"), text).unwrap();
+        f.git(&["add", "renew"]);
+        f.git(&["commit", "-m", text]);
+        ssh::git_ssh(&f, &["push", "host:td.git", &to], true);
+        assert!(claimed(&f, "1001") > before.0, "{before:?}");
+        assert_eq!(claimed(&f, "1002"), before.1);
+    }
+}
+
 #[test]
 fn areas_are_a_list_the_owner_keeps() {
     let f = store();
@@ -197,17 +325,35 @@ fn a_text_is_bounded_and_plain() {
 }
 
 #[test]
-fn a_store_from_before_issues_takes_them() {
-    for interrupt in [&[][..], &["prepare", "activate"]] {
+fn a_store_from_before_issues_or_claims_takes_them() {
+    use td_db_types::Value::Text;
+    const BEFORE: &[u8] = include_bytes!("../../../schema/forge-v11.tdb");
+    for (from, interrupt) in [
+        (10, &[][..]),
+        (10, &["prepare", "activate"]),
+        (11, &["begin", "activate"]),
+    ] {
         let mut f = Fixture {
-            db: Database::start_at(10),
+            db: Database::start_at(from),
             scratch: TempDir::new("forge-issues").unwrap(),
         };
         f.reject(&["issues", "repo"]);
-        let steps = support::migration_steps(10, interrupt);
+        // One filed before claims takes one.
+        let filed = [Text("other"), Text("Old"), Text(""), Text("operator")];
+        if from == 11 {
+            assert!(f.db.txn_as(BEFORE, &[("file_issue", &filed)]).1);
+        }
+        let steps = support::migration_steps(from, interrupt);
         assert_eq!(f.db.migrate(interrupt), steps);
-        assert_eq!(f.run(&["issues", "repo"]), "");
-        assert_eq!(file(&f, "other", "One"), "1001");
+        if from == 10 {
+            assert_eq!(f.run(&["issues", "repo"]), "");
+            assert_eq!(file(&f, "other", "Old"), "1001");
+        }
+        f.run(&["issue-claim", "repo", "1001", "work/a"]);
+        assert_eq!(
+            f.run(&["issues", "repo"]),
+            "1001 unsorted other Old [work/a]\n"
+        );
     }
 }
 
@@ -325,6 +471,12 @@ fn an_agent_with_access_files_edits_and_closes() {
             .unwrap()
             .contains("\nreason done\n"));
         refused(&f, "issue-close td.git 1002 1", "done", "changed since");
+        ask(&f, "issue-claim td.git 1002 work/a", "").unwrap();
+        assert!(claimed(&f, "1002")
+            .unwrap()
+            .starts_with("claimed work/a alpha "));
+        refused(&f, "issue-claim td.git 1002 work/b", "", "another branch");
+        ask(&f, "issue-release td.git 1002 work/a", "").unwrap();
         refused(
             &f,
             "issue-new td.git gone",
@@ -336,6 +488,7 @@ fn an_agent_with_access_files_edits_and_closes() {
         for line in [
             "issue-priority td.git 1002 2 now",
             "issue-reopen td.git 1001 2",
+            "issue-release td.git 1002",
             "issue-areas td.git",
             "issue-area td.git add one",
             "issues-closed td.git",

@@ -1935,6 +1935,14 @@ issue once it has landed. `prepare-live` does this; without it, run
 `td-forge close-landed REPO` after landing. The first run only marks where
 to start, so run it once before the first such landing.
 
+An agent claims an issue for its branch before it starts, and the list
+shows the branch. A claim ends by itself after a day without a push. To
+end one sooner:
+
+```sh
+ssh td-git@review.example.org issue-release 1001
+```
+
 On the review site, **Issues** on the queue page opens the same list, to
 file, sort, search, edit and close in the browser.
 
