@@ -28,10 +28,10 @@ const PINS: &[PinDef] = &[
         // Mozilla's trust store as rendered in PEM form by curl. Pin the dated
         // extract rather than curl's moving cacert.pem URL so a reviewed update
         // changes both the source name and its published adjacent SHA-256.
-        url: "https://curl.se/ca/cacert-2026-11-05.pem",
-        sha256: "427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285",
-        file: "cacert-2026-11-05.pem",
-        version: "2026-11-05",
+        url: "https://curl.se/ca/cacert-2026-12-03.pem",
+        sha256: "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12",
+        file: "cacert-2026-12-03.pem",
+        version: "2026-12-03",
     },
     PinDef {
         key: "fd-source",
