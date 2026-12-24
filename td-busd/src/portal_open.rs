@@ -176,7 +176,7 @@ pub fn open(
                 .stream
                 .set_write_timeout(Some(left))
                 .map_err(|_| Failure::Local("cannot bound the bus write"))?;
-            send(&client.stream, &bytes).map_err(|_| client.failure(WRITE))?;
+            send(&client.stream, &bytes).map_err(|error| client.failure(WRITE, &error))?;
         }
     }
     let mut answered = false;
@@ -292,9 +292,11 @@ impl Client {
             .ok_or(LATE)
     }
 
-    /// `what` failed, or the deadline did, when it is why.
-    fn failure(&self, what: &'static str) -> Failure {
-        if Instant::now() >= self.deadline {
+    /// `what` failed, or the deadline did, when it is why. A socket's timeout
+    /// is what was left of the deadline, and may end just before it.
+    fn failure(&self, what: &'static str, error: &io::Error) -> Failure {
+        let timeout = matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+        if timeout || Instant::now() >= self.deadline {
             LATE
         } else {
             Failure::Local(what)
@@ -308,12 +310,12 @@ impl Client {
             let left = self.remaining()?;
             self.stream
                 .set_write_timeout(Some(left))
-                .map_err(|_| self.failure(WRITE))?;
+                .map_err(|error| self.failure(WRITE, &error))?;
             match self.stream.write(bytes) {
                 Ok(0) => return Err(Failure::Local("the session bus closed")),
                 Ok(written) => bytes = bytes.get(written..).unwrap_or_default(),
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return Err(self.failure(WRITE)),
+                Err(error) => return Err(self.failure(WRITE, &error)),
             }
         }
         Ok(())
@@ -325,12 +327,12 @@ impl Client {
             let left = self.remaining()?;
             self.stream
                 .set_read_timeout(Some(left))
-                .map_err(|_| self.failure(READ))?;
+                .map_err(|error| self.failure(READ, &error))?;
             match self.stream.read(bytes) {
                 Ok(0) => return Err(Failure::Local("the session bus closed")),
                 Ok(read) => bytes = bytes.get_mut(read..).unwrap_or_default(),
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return Err(self.failure(READ)),
+                Err(error) => return Err(self.failure(READ, &error)),
             }
         }
         Ok(())
@@ -448,5 +450,31 @@ impl Client {
                 .map_err(|_| Failure::Local("the bus named an invalid connection"));
         }
         Err(UNRELATED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_timeout_is_the_deadline_even_just_before_it() -> io::Result<()> {
+        let (stream, _peer) = UnixStream::pair()?;
+        let client = Client {
+            stream,
+            deadline: Instant::now() + Duration::from_secs(3600),
+            serial: 0,
+        };
+        let said = |kind: ErrorKind| match client.failure(READ, &kind.into()) {
+            Failure::Local(why) => why,
+            _ => "",
+        };
+        let Failure::Local(late) = LATE else {
+            return Err(ErrorKind::Other.into());
+        };
+        assert_eq!(said(ErrorKind::WouldBlock), late);
+        assert_eq!(said(ErrorKind::TimedOut), late);
+        assert_eq!(said(ErrorKind::BrokenPipe), READ);
+        Ok(())
     }
 }
