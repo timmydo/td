@@ -459,8 +459,8 @@ uncover the next, and that next one need not be new.
 Each bump is one green, self-contained commit with its own review record
 (`DEVELOPMENT.md`). The message gives the old and new versions, the
 advisories taken, the source of each hash, and the checks run, naming the tree
-for any that ran before a rebase. Then `td-builder ready` and push, as for any
-change.
+for any that ran before a rebase. Then push as for any other change
+(`DEVELOPMENT.md`, "Ready").
 
 A refresh outlives several landings on main, so rebase before the last checks.
 `ready` notes when main has moved since the last fetch. To see whether a

@@ -225,9 +225,9 @@ boundaries are:
 - never signal a process by matching its command line: every worktree runs the
   same binary path, so `pkill -f td-builder` cannot mean "mine". Stop your own
   check run with `td-builder stop`, or signal a pid you recorded yourself;
-- `td-builder ready` is the pre-push gate. `--record-only` is not a
-  substitute, except after a clean or trivially resolved rebase of a branch
-  whose `ready` passed (`DEVELOPMENT.md`, "Rebasing after ready");
+- before pushing, run the quick tests of what you changed, the review and
+  `td-builder ready --record-only`. The forge runs the full checks; do not
+  run them first (`DEVELOPMENT.md`, "Ready");
 - a change request authorizes pushing the ready branch to `origin`, td's
   forge; that branch is the pull request, which lands on the owner's approval.
 
