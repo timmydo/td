@@ -5406,6 +5406,34 @@ mod tests {
         }
     }
 
+    /// A quoted run in the word of a `${...}` holds substitutions with quotes of
+    /// their own, and neither those quotes nor a `}` in them end anything out
+    /// here.
+    #[test]
+    fn a_substitution_in_a_quoted_run_of_an_expansion_is_copied_whole() {
+        for (src, want) in [
+            (r#"echo "${u:-"$(echo "}")"}""#, "}\n"),
+            (r#"echo ${u:-"$(echo "}  }")"}"#, "}  }\n"),
+            (r#"echo "${u:-"`echo "}"`"}""#, "}\n"),
+            (r#"echo "${u:-"${v:-"}"}"}""#, "}\n"),
+            (r#"x=a}b; echo "${x%"$(echo "}b")"}""#, "a\n"),
+            (r#"echo "${u:-"$((1+2))$"}""#, "3$\n"),
+            // A shift, where a command would have a here-document.
+            ("echo \"${u:-\"$(( 1 << 2\n))\"}\"", "4\n"),
+            ("echo \"${u:-$(( 1 << 2\n))}\"", "4\n"),
+        ] {
+            assert_eq!(run(src), (0, want.to_string(), String::new()), "{src}");
+        }
+        let deep = format!(
+            "echo \"{}{}\"",
+            "${u:-".repeat(200_000),
+            "}".repeat(200_000)
+        );
+        let (status, out, err) = run(&deep);
+        assert_eq!((status, out.as_str()), (2, ""));
+        assert!(err.contains("expansion nested too deeply"), "{err:.200}");
+    }
+
     /// The same word inside a command substitution, where the SPELLING decides
     /// what it means. ash reads all three spellings with one parser
     /// (`parsebackq`, ash.c:13132) calling `list(2)`, whose `tokendlist` check

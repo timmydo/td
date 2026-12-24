@@ -2282,39 +2282,13 @@ impl Lexer {
                     matches!(self.sc.peek(), Some('(' | '{'))
                 } =>
                 {
-                    let opener = self.sc.bump();
-                    if opener == Some('(') {
-                        out.push_str("$(");
-                        out.push_str(&self.scan_paren_body()?);
-                        out.push(')');
-                    } else {
-                        out.push_str("${");
-                        out.push_str(&self.scan_braced(in_dq)?);
-                        out.push('}');
-                    }
+                    self.copy_dollar(&mut out)?;
                     continue;
                 }
                 // Copied verbatim rather than through `scan_backtick`, which
                 // DECODES its escapes: this text is lexed again later.
                 '`' if quotes_off => {
-                    out.push('`');
-                    loop {
-                        let Some(q) = self.sc.bump() else {
-                            return Err(SynErr::incomplete(
-                                "syntax error: EOF in backquote substitution",
-                            ));
-                        };
-                        out.push(q);
-                        if q == '\\' {
-                            if let Some(n) = self.sc.bump() {
-                                out.push(n);
-                            }
-                            continue;
-                        }
-                        if q == '`' {
-                            break;
-                        }
-                    }
+                    self.copy_backtick(&mut out)?;
                     continue;
                 }
                 // As in `count_paren_body`: only a `$'...'` escapes its own
@@ -2353,13 +2327,24 @@ impl Lexer {
                 '\'' | '"' => {
                     out.push(c);
                     // Copy the quoted run verbatim so a `}` inside it is not
-                    // mistaken for the closing brace.
+                    // mistaken for the closing brace. A substitution within a
+                    // double-quoted run has quotes of its own, so it is copied
+                    // whole.
                     loop {
                         let Some(q) = self.sc.bump() else {
                             return Err(SynErr::incomplete(
                                 "syntax error: unterminated quoted string",
                             ));
                         };
+                        if c == '"' && q == '`' {
+                            self.copy_backtick(&mut out)?;
+                            continue;
+                        }
+                        if c == '"' && q == '$' {
+                            self.sc.skip_folds();
+                            self.copy_dollar(&mut out)?;
+                            continue;
+                        }
                         out.push(q);
                         if q == '\\' && c == '"' {
                             if let Some(n) = self.sc.bump() {
@@ -2376,6 +2361,63 @@ impl Lexer {
                 _ => {}
             }
             out.push(c);
+        }
+    }
+
+    /// Copy the `$(...)` or `${...}` within double quotes whose `$` is consumed,
+    /// or that `$` alone. The operand it stands in is lexed again one level
+    /// down, so nesting past that pass's cap is refused here as well, before
+    /// the recursion runs out of stack.
+    fn copy_dollar(&mut self, out: &mut String) -> Syn<()> {
+        let (open, inner, close) = match self.sc.peek() {
+            Some('(') => {
+                self.sc.bump();
+                if self.sc.eat_folded('(') {
+                    ("$((", self.scan_arith()?, "))")
+                } else {
+                    ("$(", self.scan_paren_body()?, ")")
+                }
+            }
+            Some('{') => {
+                if self.depth >= MAX_EXPANSION_DEPTH {
+                    return Err("expansion nested too deeply".into());
+                }
+                self.sc.bump();
+                self.depth += 1;
+                let inner = self.scan_braced(true);
+                self.depth -= 1;
+                ("${", inner?, "}")
+            }
+            _ => {
+                out.push('$');
+                return Ok(());
+            }
+        };
+        out.push_str(open);
+        out.push_str(&inner);
+        out.push_str(close);
+        Ok(())
+    }
+
+    /// Copy a backquoted run, whose opening quote is consumed, escapes and all.
+    fn copy_backtick(&mut self, out: &mut String) -> Syn<()> {
+        out.push('`');
+        loop {
+            let Some(q) = self.sc.bump() else {
+                return Err(SynErr::incomplete(
+                    "syntax error: EOF in backquote substitution",
+                ));
+            };
+            out.push(q);
+            match q {
+                '`' => return Ok(()),
+                '\\' => {
+                    if let Some(n) = self.sc.bump() {
+                        out.push(n);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
