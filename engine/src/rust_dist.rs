@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn unpack_rust_component_strips_top_and_guards_layout() {
         let d = tmp("td-rust-unpack");
-        let top = "rustc-1.99.1-x86_64-unknown-linux-gnu";
+        let top = "rustc-1.101.0-x86_64-unknown-linux-gnu";
         let good = d.join("good.tar");
         fs::write(
             &good,
@@ -612,17 +612,17 @@ mod tests {
     fn shared_libraries_are_the_real_objects_and_required() {
         let d = tmp("td-rust-shared");
         fs::create_dir_all(d.join("lib")).unwrap();
-        fs::write(d.join("lib/libLLVM-23-rust-1.99.1-stable.so"), b"INPUT(x)").unwrap();
+        fs::write(d.join("lib/libLLVM-23-rust-1.101.0-stable.so"), b"INPUT(x)").unwrap();
         fs::write(d.join("lib/librustc_driver-4d71126a08f22b4a.so"), b"").unwrap();
         let err = rust_shared_libs(&d).unwrap_err();
         assert!(err.contains("libLLVM.so."), "{err}");
-        fs::write(d.join("lib/libLLVM.so.23.1-rust-1.99.1-stable"), b"").unwrap();
+        fs::write(d.join("lib/libLLVM.so.23.1-rust-1.101.0-stable"), b"").unwrap();
         let libs = rust_shared_libs(&d).unwrap();
         assert_eq!(
             libs,
             [
                 d.join("lib/librustc_driver-4d71126a08f22b4a.so"),
-                d.join("lib/libLLVM.so.23.1-rust-1.99.1-stable"),
+                d.join("lib/libLLVM.so.23.1-rust-1.101.0-stable"),
             ]
         );
         let _ = fs::remove_dir_all(&d);

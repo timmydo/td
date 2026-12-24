@@ -84,7 +84,7 @@ pub const ASSEMBLY_EXCEPTIONS: &[(&str, &str)] = &[
     // are incomplete, and its compiler-runtime assembly.
     (
         "rust-toolchain",
-        "upstream Rust 1.99.1 prebuilt standard library and compiler-runtime",
+        "upstream Rust 1.101.0 prebuilt standard library and compiler-runtime",
     ),
 ];
 
@@ -304,7 +304,7 @@ mod tests {
                 ("gcc-runtime", "Debian prebuilt libgcc and startup objects; frame pointers and symbols not guaranteed"),
                 (
                     "rust-toolchain",
-                    "upstream Rust 1.99.1 prebuilt standard library and compiler-runtime"
+                    "upstream Rust 1.101.0 prebuilt standard library and compiler-runtime"
                 ),
             ]
         );
@@ -324,7 +324,7 @@ mod tests {
                 ("gcc-runtime", "Debian prebuilt libgcc and startup objects; frame pointers and symbols not guaranteed"),
                 (
                     "rust-toolchain",
-                    "upstream Rust 1.99.1 prebuilt standard library and compiler-runtime"
+                    "upstream Rust 1.101.0 prebuilt standard library and compiler-runtime"
                 ),
             ]
         );
@@ -335,7 +335,7 @@ mod tests {
                 ("gcc-runtime", "Debian prebuilt libgcc and startup objects; frame pointers and symbols not guaranteed"),
                 (
                     "rust-toolchain",
-                    "upstream Rust 1.99.1 prebuilt standard library and compiler-runtime"
+                    "upstream Rust 1.101.0 prebuilt standard library and compiler-runtime"
                 ),
             ]
         );
@@ -349,7 +349,7 @@ mod tests {
                     ("gcc-runtime", "Debian prebuilt libgcc and startup objects; frame pointers and symbols not guaranteed"),
                     (
                         "rust-toolchain",
-                        "upstream Rust 1.99.1 prebuilt standard library and compiler-runtime"
+                        "upstream Rust 1.101.0 prebuilt standard library and compiler-runtime"
                     ),
                 ],
                 "{application}"
@@ -370,7 +370,7 @@ mod tests {
                 ("gcc-runtime", "Debian prebuilt libgcc and startup objects; frame pointers and symbols not guaranteed"),
                 (
                     "rust-toolchain",
-                    "upstream Rust 1.99.1 prebuilt standard library and compiler-runtime"
+                    "upstream Rust 1.101.0 prebuilt standard library and compiler-runtime"
                 ),
             ]
         );
