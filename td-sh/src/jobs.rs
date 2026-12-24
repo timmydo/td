@@ -1,21 +1,27 @@
 //! Background jobs: what `&` starts and what `wait` collects.
 //!
-//! An asynchronous list is a THREAD, for the same reason a pipeline stage is one: this shell
-//! clones itself in-process rather than forking, so the thing `&` starts is a
-//! `Subshell` that owns its state and a clone of the AST it runs. That is what
-//! makes `&` asynchronous at all -- before this, `&` ran the list to completion
-//! and only then continued, so `sleep 1 & echo started` took a second to say
-//! `started` and three background sleeps finished in the order they were
-//! written rather than the order they were timed.
+//! A job that is ONE EXTERNAL COMMAND is that command's process, as in any
+//! shell: `$!` is its PID, `kill $!` reaches it, and the shell ends without
+//! waiting for it. The job's thread expands the words, opens the files and
+//! starts the program, then hands the process over and ends; `&` waits for that
+//! hand-over. A command that turns out otherwise lets go of the offer first, so
+//! that `&` does not wait for it: a function or a builtin, a word with a
+//! `$(...)` or `<(...)` in it, a redirection to a fifo, a message that would
+//! wait for room in a pipe. One whose output this shell captures or bridges
+//! stays with its thread as well.
 //!
-//! Threads are also what the alternative costs. Real background PROCESSES need
+//! Every other asynchronous list is a THREAD, for the same reason a pipeline stage is one: this
+//! shell clones itself in-process rather than forking, so the thing `&` starts
+//! is a `Subshell` that owns its state and a clone of the AST it runs.
+//!
+//! Threads are also what the alternative costs. Running such a list in a PROCESS needs
 //! `fork(2)`, which is not on this crate's syscall surface and would be a bad
 //! one to add: forking a process that already runs pipeline stages as threads
 //! gives a child in which only async-signal-safe work is defined, and the child
 //! here would go on to allocate, expand and spawn. So the divergences below are
 //! taken deliberately, and each is written down rather than left to be found.
 //!
-//! `$!` IS NOT A PID, and cannot be. POSIX says it is "the process ID of the
+//! `$!` OF A THREAD IS NOT A PID, and cannot be. POSIX says it is "the process ID of the
 //! most recent background command"; there is no such process. The id allocated
 //! here is therefore deliberately OUTSIDE the kernel's pid space -- Linux caps
 //! `pid_max` at `PID_MAX_LIMIT`, 4194304, and these start at 2^30 -- so the one
@@ -25,7 +31,7 @@
 //! kills an unrelated process is worse than one that admits it cannot. The ids
 //! do not wrap and are not reused, so a stale `$!` never names a later job.
 //!
-//! A SHELL OUTLIVES THE JOBS IT STARTED, which a forking shell does not: bash
+//! A SHELL OUTLIVES ITS THREADS, which a forking shell does not: bash
 //! and dash orphan a running job and exit, and this one joins it. That is
 //! `Drop` on the table below, so it holds for a subshell and a pipeline stage
 //! as much as for the shell itself -- each joins its own.
@@ -39,15 +45,13 @@
 //! because the job holds the stdout it inherited, so whoever reads that pipe
 //! waits for the job whether the shell did or not.
 //!
-//! What it costs is a shell that does not come back while a job runs:
-//! `td-sh -c 'sleep 100 &'` takes the full 100 seconds where bash returns at
-//! once. That is the wrong end state and it is bounded by the same thing job
-//! control is -- a job in a PROCESS of its own, which needs `fork(2)` or a
-//! re-exec. Only standalone foreground external jobs have a group to resume. It is not a
-//! regression against what this replaced: `&` used to run the list to
-//! completion before the NEXT command, so the shell blocked for the same
-//! duration and got no concurrency for it. And it is a visible failure rather
-//! than a silent one, which is the trade this crate takes everywhere else.
+//! What it costs is a shell that does not come back while such a job runs:
+//! `td-sh -c '{ sleep 100; } &'` takes the full 100 seconds where bash returns
+//! at once. That is the wrong end state and it is bounded by the same thing job
+//! control is -- a list in a PROCESS of its own, which needs `fork(2)` or a
+//! re-exec. Only standalone foreground external jobs have a group to resume. It
+//! is a visible failure rather than a silent one, which is the trade this crate
+//! takes everywhere else.
 //!
 //! A JOB'S STDIN IS `/dev/null`, which POSIX 2.9.3 requires of an asynchronous
 //! list wherever job control is disabled, including these threaded lists. It reads as a nicety
@@ -67,12 +71,13 @@
 //! either, the position query being a second syscall that races the same way.
 //! Both were tried and measured still broken. The descriptor was the bug.
 
-use crate::ast::AndOr;
+use crate::ast::{AndOr, Cmd};
 use crate::exec::{self, Sig};
-use crate::fd_exec::TerminalJob;
+use crate::fd_exec::{Child, TerminalJob};
 use crate::interrupt::{Interrupted, Interrupts, Worker};
 use crate::process::{self, Subshell};
 use std::os::unix::process::ExitStatusExt;
+use std::sync::Mutex;
 
 pub(super) fn status_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| {
@@ -88,10 +93,46 @@ pub(super) enum Resumed {
     Foreground(std::process::ExitStatus),
 }
 
+/// Where a job's thread hands over the process its command became.
+pub struct Offer(Mutex<Option<std::sync::mpsc::SyncSender<Child>>>);
+
+impl Offer {
+    /// Have `&` wait no longer: the job stays with its thread.
+    pub fn withdraw(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Hand `child` over, or have it back where `&` has gone on without it.
+    pub fn accept(self, child: Child) -> Result<(), Child> {
+        match self.0.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(shell) => shell.send(child).map_err(|refused| refused.0),
+            None => Err(child),
+        }
+    }
+}
+
+pub enum Started {
+    Thread(Worker<i32>),
+    Process(Child),
+}
+
 enum Task {
     Thread(Worker<i32>),
+    /// Shares the shell's process group, so it cannot be brought to the
+    /// foreground.
+    Process(Child),
     Terminal(TerminalJob),
     Done(i32),
+}
+
+impl Task {
+    /// Collect a thread, which has ended or is about to.
+    fn settle(&mut self) {
+        match std::mem::replace(self, Self::Done(128)) {
+            Self::Thread(worker) => *self = Self::Done(worker.finish().unwrap_or(128)),
+            other => *self = other,
+        }
+    }
 }
 
 /// First job id. Above Linux's `PID_MAX_LIMIT` (4194304) so an id can never be
@@ -178,12 +219,16 @@ impl Jobs {
     /// `is_finished` is what makes it non-blocking: only threads already done
     /// are joined, so reaping never waits for anything.
     pub fn reap(&mut self) {
+        ORPHANS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain_mut(|child| matches!(child.poll(), Ok(None)));
         for job in &mut self.jobs {
             match &mut job.task {
-                Task::Thread(handle) if handle.is_finished() => {
-                    if let Task::Thread(handle) = std::mem::replace(&mut job.task, Task::Done(128))
-                    {
-                        job.task = Task::Done(handle.finish().unwrap_or(128));
+                Task::Thread(handle) if handle.is_finished() => job.task.settle(),
+                Task::Process(child) => {
+                    if let Ok(Some(status)) = child.poll() {
+                        job.task = Task::Done(status_code(status));
                     }
                 }
                 Task::Terminal(task) => {
@@ -221,7 +266,7 @@ impl Jobs {
     }
 
     /// Take a started job into the table, answering the id `$!` reports, or
-    /// `None` once the ids are exhausted.
+    /// `None` once the ids of threads are exhausted.
     ///
     /// Refusing is what keeps "ids are never reused" true rather than nearly
     /// true. A saturating counter would hand every job past the last id THE
@@ -230,8 +275,16 @@ impl Jobs {
     /// un-waitable, silently. The bound is 2^32 - 2^30 jobs in one shell, which
     /// nothing reaches by accident; a shell that does is out of a resource and
     /// says so.
-    pub fn record(&mut self, handle: Worker<i32>) -> Option<u32> {
+    pub fn record(&mut self, started: Started) -> Option<u32> {
         self.reap();
+        let handle = match started {
+            Started::Thread(handle) => handle,
+            Started::Process(child) => {
+                let pid = child.id();
+                self.add_process(pid, Task::Process(child));
+                return Some(pid);
+            }
+        };
         // `try_update` rather than `fetch_add`, so exhaustion REFUSES instead of
         // wrapping onto ids that are still in use. The job is TAKEN either way
         // -- it is already running, and the table is what joins it -- so only
@@ -255,13 +308,16 @@ impl Jobs {
     }
 
     pub fn remember_terminal(&mut self, task: TerminalJob) {
-        let pid = task.child.id();
+        self.add_process(task.child.id(), Task::Terminal(task));
+    }
+
+    fn add_process(&mut self, pid: u32, task: Task) {
         // The kernel can reuse a PID once its old status has been collected.
         if let Some(at) = self.jobs.iter().position(|j| j.id == Some(pid)) {
             let old = self.jobs.remove(at);
             self.release(old.number);
         }
-        self.add(Some(pid), Task::Terminal(task));
+        self.add(Some(pid), task);
     }
 
     fn add(&mut self, id: Option<u32>, task: Task) {
@@ -404,11 +460,24 @@ impl Jobs {
     /// Let every job run on without this shell, for a clone whose wait for them
     /// an interrupt ended.
     pub fn abandon(&mut self) {
-        self.jobs.clear();
+        for job in self.jobs.drain(..) {
+            if let Task::Process(child) = job.task {
+                orphan(child);
+            }
+        }
     }
 
-    pub fn any_running(&self) -> bool {
-        self.jobs.iter().any(|j| matches!(j.task, Task::Thread(_)))
+    /// Wait for the jobs that cannot outlive this shell. Their statuses stay in
+    /// the table.
+    pub fn join_threads(&mut self, who: Interrupts) -> Result<(), Interrupted> {
+        for job in self.jobs.iter_mut().rev() {
+            if let Task::Thread(worker) = &job.task {
+                worker.wait(who)?;
+                job.task.settle();
+            }
+        }
+        self.reap();
+        Ok(())
     }
 
     pub fn wait_id(&mut self, id: u32, who: Interrupts) -> Result<Option<i32>, Interrupted> {
@@ -432,6 +501,7 @@ impl Jobs {
                 }
                 job.task = Task::Done(status);
             }
+            Task::Process(child) => job.task = Task::Done(wait_process(child, who)?),
             Task::Thread(worker) => worker.wait(who)?,
             Task::Done(_) => {}
         }
@@ -440,7 +510,7 @@ impl Jobs {
         Ok(match job.task {
             Task::Done(code) => Some(code),
             Task::Thread(worker) => Some(worker.finish().unwrap_or(128)),
-            Task::Terminal(_) => None,
+            Task::Process(_) | Task::Terminal(_) => None,
         })
     }
 
@@ -477,6 +547,34 @@ impl Jobs {
     }
 }
 
+/// Processes that a clone of the shell started and ended before. A forked
+/// subshell's go to init; these are still children of this process, and one that
+/// nobody waits for holds its PID as a zombie. `reap` collects them.
+static ORPHANS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+fn orphan(mut child: Child) {
+    if matches!(child.poll(), Ok(None)) {
+        let mut orphans = ORPHANS.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = crate::allocation::push_in(&exec::ShellAllowance::default(), &mut orphans, child);
+    }
+}
+
+/// Until the process has ended, whatever stops it meanwhile. One that cannot be
+/// asked is no child of this shell.
+fn wait_process(child: &mut Child, who: Interrupts) -> Result<i32, Interrupted> {
+    if !matches!(who, Interrupts::Abandon(_)) {
+        return Ok(child.wait().map_or(127, status_code));
+    }
+    loop {
+        match child.poll() {
+            Ok(None) if who.pending() => return Err(Interrupted),
+            Ok(None) => std::thread::sleep(crate::interrupt::TICK),
+            Ok(Some(status)) => return Ok(status_code(status)),
+            Err(_) => return Ok(127),
+        }
+    }
+}
+
 /// Until the job has ended or stopped, or `None` where it cannot be asked.
 fn wait_terminal(task: &mut TerminalJob, who: Interrupts) -> Result<Option<i32>, Interrupted> {
     loop {
@@ -498,7 +596,7 @@ fn wait_terminal(task: &mut TerminalJob, who: Interrupts) -> Result<Option<i32>,
     }
 }
 
-/// A shell joins the jobs it started, wherever it ends -- see the module note.
+/// A shell joins the threads it started, wherever it ends -- see the module note.
 ///
 /// On the table rather than at the exit paths so that it cannot be forgotten by
 /// one of them, and so that a SUBSHELL gets it too: `( { sleep 1; echo x; } & )`
@@ -507,8 +605,12 @@ fn wait_terminal(task: &mut TerminalJob, who: Interrupts) -> Result<Option<i32>,
 impl Drop for Jobs {
     fn drop(&mut self) {
         for job in std::mem::take(&mut self.jobs) {
-            if let Task::Thread(handle) = job.task {
-                let _ = handle.finish();
+            match job.task {
+                Task::Thread(handle) => {
+                    let _ = handle.finish();
+                }
+                Task::Process(child) => orphan(child),
+                Task::Terminal(_) | Task::Done(_) => {}
             }
         }
     }
@@ -516,7 +618,7 @@ impl Drop for Jobs {
 
 #[cfg(test)]
 mod tests {
-    use super::JOB_ID_BASE;
+    use super::{Interrupts, Jobs, Task, Worker, JOB_ID_BASE};
 
     fn run(src: &str) -> (i32, String, String) {
         crate::process::run_capturing(src)
@@ -527,6 +629,25 @@ mod tests {
     /// corpus's job -- its `sleep` is a staged helper -- and these have to hold
     /// on a build host with nothing on `PATH`.
     const SLOW: &str = "i=0; while [ $i -lt 30000 ]; do i=$((i+1)); done";
+
+    /// A thread says it has ended just before the system can tell, so one waited
+    /// for is joined and not looked at.
+    #[test]
+    fn a_joined_table_holds_only_statuses() {
+        for _ in 0..5000 {
+            let mut jobs = Jobs::new();
+            for code in [3, 4] {
+                let worker = Worker::start(std::thread::Builder::new(), move || code).unwrap();
+                jobs.add(None, Task::Thread(worker));
+            }
+            jobs.join_threads(Interrupts::Fatal).unwrap();
+            let kept = jobs.jobs.iter().map(|job| match job.task {
+                Task::Done(code) => Some(code),
+                _ => None,
+            });
+            assert_eq!(kept.collect::<Vec<_>>(), [Some(3), Some(4)]);
+        }
+    }
 
     /// The safety-critical property, and the one nothing else can check: an id
     /// must not be able to NAME A PROCESS. `kill -HUP $!` is written in the
@@ -915,14 +1036,24 @@ mod tests {
     }
 }
 
-/// Start `and_or` as a background job in `child`, answering the thread `$!` will
-/// name.
+/// Whether `and_or` is one command by its form, whatever its words make of it.
+fn is_one_command(and_or: &AndOr) -> bool {
+    let AndOr { first, rest } = and_or;
+    rest.is_empty()
+        && !first.bang
+        && first.time.is_none()
+        && matches!(first.cmds.as_slice(), [stage] if matches!(stage.cmd, Cmd::Simple { .. }))
+}
+
+/// Start `and_or` as a background job in `child`, answering what `$!` will name.
 ///
 /// The `Subshell` moves INTO the thread, so its `Drop` runs when the job ends
 /// rather than when `&` returns -- which is what puts back the umask the job
 /// changed, and what joins any job the job itself started. Not the signal
 /// dispositions: a job is `concurrent`, so it never installed one to put back.
-pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Worker<i32>, String> {
+pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Started, String> {
+    let (offer, offered) = std::sync::mpsc::sync_channel(1);
+    child.offer = is_one_command(and_or).then(|| Offer(Mutex::new(Some(offer))));
     // Marked HERE rather than by the caller, since this is the only way to make
     // a job and forgetting it is not a thing a call site should be able to do.
     // It is the flag a pipeline stage carries, for the same reason: the
@@ -953,7 +1084,7 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Worker<i32>, String>
     // PANICS when the OS cannot make a thread, and how many jobs a script
     // starts is whatever the operator wrote. This crate does not panic on an
     // error path.
-    Worker::start(
+    let worker = Worker::start(
         std::thread::Builder::new().stack_size(process::SHELL_THREAD_STACK),
         move || {
             // NOT `run_and_or`: `&`'s operand is a node ash treats specially when
@@ -990,5 +1121,13 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Worker<i32>, String>
             exec::finish_environment(&mut child, status)
         },
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    Ok(match offered.recv() {
+        Ok(process) => {
+            let _ = worker.finish();
+            Started::Process(process)
+        }
+        // The offer was let go of.
+        Err(_) => Started::Thread(worker),
+    })
 }

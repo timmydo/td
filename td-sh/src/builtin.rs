@@ -3214,6 +3214,7 @@ fn command(sh: &mut Shell, argv: &[String]) -> R<()> {
         return ok(sh);
     };
     if query {
+        sh.offer = None;
         // Only the FIRST operand is described; the rest are ash's `argptr` tail and
         // go unread.
         let one = [name.clone()];
@@ -3225,6 +3226,7 @@ fn command(sh: &mut Shell, argv: &[String]) -> R<()> {
     // run.
     let path = exec_path.then_some(crate::process::DEFAULT_UTILITY_PATH);
     if let Some(bi) = resolve(sh, name) {
+        sh.offer = None;
         // POSIX: `command` strips a builtin's special properties, which in dash
         // means the builtin runs inside a scratch local frame -- which is why
         // `command local s=1` leaves `s` as it was while a bare `local s=1` does

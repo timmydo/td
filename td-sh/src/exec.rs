@@ -255,6 +255,10 @@ pub struct Shell {
     /// `fds` go first closes the parent's copies; a job that still needs one
     /// holds its own `Arc` of the same `File`, so nothing a job is using shuts.
     pub jobs: crate::jobs::Jobs,
+    /// In a job that is one command: where to hand the process that command
+    /// becomes. Dropped as soon as the command turns out to need this thread, or
+    /// may keep it from an answer, since the shell that wrote `&` waits for one.
+    pub offer: Option<crate::jobs::Offer>,
     /// The process substitutions this shell has open, oldest first. Each holds
     /// this shell's end of one pipe and the thread running the body on the
     /// other end of it.
@@ -653,6 +657,7 @@ impl Shell {
             interrupts: Interrupts::Fatal,
             concurrent: false,
             jobs: crate::jobs::Jobs::new(),
+            offer: None,
             procsubs: crate::process::ProcSubs::default(),
             procsub_seq: 0,
             in_ps4: false,
@@ -795,6 +800,7 @@ impl Shell {
             interrupts: Interrupts::Fatal,
             concurrent: false,
             jobs: crate::jobs::Jobs::new(),
+            offer: None,
             procsubs: crate::process::ProcSubs::default(),
             procsub_seq: 0,
             in_ps4: false,
@@ -1551,8 +1557,8 @@ pub fn run_list(sh: &mut Shell, list: &List) -> R<()> {
                 continue;
             }
             // An ISOLATED subshell, so the job's variable/cwd/option changes
-            // cannot leak back, running on a THREAD of its own -- `jobs.rs` has
-            // why it is a thread and what that costs.
+            // cannot leak back, on a THREAD of its own until it is known to be
+            // one process -- `jobs.rs` has why, and what a thread costs.
             match crate::jobs::spawn(process::fork_shell(sh), and_or) {
                 // A job that could not START is the shell failing, not the job
                 // reporting -- said out loud rather than left as a silent 0,
@@ -1568,7 +1574,7 @@ pub fn run_list(sh: &mut Shell, list: &List) -> R<()> {
                 // reason to pretend it is not: it is joined at the end like any
                 // other and only `$!`/`wait` cannot name it. Left where it was
                 // rather than unset, for the reason above.
-                Ok(handle) => match sh.jobs.record(handle) {
+                Ok(job) => match sh.jobs.record(job) {
                     Some(id) => {
                         sh.last_bg = Some(id);
                         sh.set_status(0);
@@ -2282,9 +2288,7 @@ fn trace(sh: &mut Shell, parts: &[String], errout: Option<Option<&process::Fd>>)
     let written = note_epipe(
         sh,
         match errout {
-            Some(target) => {
-                process::write_target(&sh.allowance, sh.listening(), target, line.as_bytes())
-            }
+            Some(target) => process::write_target(sh, target, line.as_bytes()),
             None => process::write_fd(sh, 2, line.as_bytes()),
         },
     );
@@ -2610,10 +2614,14 @@ fn dispatch_simple(
     // A function call runs in the current shell with the assignments applied for
     // its duration and the words as its positional parameters.
     if let Some(func) = argv.first().and_then(|name| sh.funcs.get(name)).cloned() {
+        sh.offer = None;
         return call_function(sh, &func, argv, assigns, redirs);
     }
 
     if let Some(bi) = builtin::resolve(sh, argv.first().map(String::as_str).unwrap_or_default()) {
+        if !matches!(bi, builtin::Builtin::Exec | builtin::Builtin::Command) {
+            sh.offer = None;
+        }
         return run_builtin(sh, bi, argv, assigns, redirs);
     }
 

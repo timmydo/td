@@ -322,6 +322,18 @@ impl Child {
         }
     }
 
+    /// The status if the process has ended. Stopping is not ending.
+    pub(super) fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+        let seen = sys::wait_child(self.id(), sys::Wait::PollJob)?;
+        Ok(seen.filter(|status| status.stopped_signal().is_none() && !status.continued()))
+    }
+
+    /// Whether a thread of this shell has to copy what the process writes.
+    pub(super) fn is_captured(&self) -> bool {
+        !self.drains.is_empty()
+    }
+
     /// Wait until every capture is whole. That can be long after the process is
     /// gone, since a descendant it left behind may still hold the pipe.
     pub(super) fn finish_drains(&mut self, who: Interrupts) -> io::Result<()> {

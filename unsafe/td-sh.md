@@ -408,9 +408,10 @@ dying of one, which is what bash reports too.
 
 `a_shell_with_a_background_job_can_still_be_interrupted` asserts the
 exemption, the background half of the pipeline's, on the shape that
-isolates it: `sleep 30 & while :; do :; done`, where the job holds a
+isolates it: `{ sleep 30; } & while :; do :; done`, where the job holds a
 guard for thirty seconds while a loop only a signal can stop runs inside
-it, and a group SIGINT must end the shell.
+it, and a group SIGINT must end the shell. A job that is one external
+command holds nothing: its thread ends once the process is started.
 
 The guard ignores both SIGINT and SIGQUIT, because Ctrl-\ reaches the
 shell exactly as Ctrl-C does and a shell that survived one and died on
@@ -443,8 +444,8 @@ A BACKGROUND JOB can run while that guard is held: an interactive `cmd
 `ISIG` the editor has cleared for the line being typed, and the editor's
 restore-what-was-there writes back over whatever mode that command set.
 Neither half is reachable from a script, and the guard's lifetime is one
-line, so this is smaller than it sounds; the fix is the same one the
-umask and the ids want, a job in a process of its own.
+line, so this is smaller than it sounds; the fix is a process group for
+the job, whose mode changes the terminal then refuses.
 
 Clearing `ISIG` also removes the operator's last in-band escape if the
 restore never runs, which is worth stating because `Drop` is not a
@@ -465,7 +466,9 @@ over a generated keystroke stream, in `line.rs`'s
 within a deadline — and the reads and writes of an interactive shell,
 which must notice an interrupt while they wait. A write asks for room in
 a pipe first and is made in pieces of at most `PIPE_BUF` bytes, which is
-what the answer promises. `std` exposes no readiness primitive at all,
+what the answer promises. The writes of a background job that `&` still
+waits for are made in the same way, and `&` goes on where one finds no
+room. `std` exposes no readiness primitive at all,
 and the two safe ways round it are each worse than a syscall. A blocking
 read is the thing the timeout
 exists to avoid. A read on a thread abandoned when the deadline passes

@@ -195,37 +195,32 @@ impl Clone for Fds {
 /// Write bytes to a shell descriptor. An unwritable or closed descriptor is an
 /// error, surfaced to the caller as an `io::Error` (EBADF-like).
 pub fn write_fd(sh: &Shell, fd: u32, bytes: &[u8]) -> std::io::Result<()> {
-    write_target(&sh.allowance, sh.listening(), sh.fds.get(fd), bytes)
+    write_target(sh, sh.fds.get(fd), bytes)
 }
 
 /// Write to a descriptor's target directly, for a caller holding one that is no
 /// longer in the table -- dash's `preverrout`.
-pub fn write_target(
-    allowance: &exec::ShellAllowance,
-    who: Interrupts,
-    target: Option<&Fd>,
-    bytes: &[u8],
-) -> std::io::Result<()> {
+pub fn write_target(sh: &Shell, target: Option<&Fd>, bytes: &[u8]) -> std::io::Result<()> {
     match target {
         Some(Fd::Inherit(0)) | Some(Fd::Closed) | None => {
             Err(std::io::Error::other("bad file descriptor"))
         }
         Some(Fd::Inherit(1)) => {
             let stdout = std::io::stdout();
-            write_waiting(who, 1, &mut stdout.lock(), bytes)
+            write_waiting(sh, 1, &mut stdout.lock(), bytes)
         }
         Some(Fd::Inherit(_)) => {
             let stderr = std::io::stderr();
-            write_waiting(who, 2, &mut stderr.lock(), bytes)
+            write_waiting(sh, 2, &mut stderr.lock(), bytes)
         }
         // `&File` is `Write`, so no lock is taken and none is HELD across the
         // write. Two stages writing one entry interleave exactly as two
         // processes sharing a descriptor do, which is what a forking shell gives
         // them anyway.
-        Some(Fd::File(f)) => write_waiting(who, f.as_raw_fd(), &mut &**f, bytes),
+        Some(Fd::File(f)) => write_waiting(sh, f.as_raw_fd(), &mut &**f, bytes),
         Some(Fd::WriteBuf(b)) => {
             if let Ok(mut v) = b.lock() {
-                v.write_bytes(allowance, bytes)
+                v.write_bytes(&sh.allowance, bytes)
             } else {
                 Err(std::io::Error::other("poisoned buffer"))
             }
@@ -235,20 +230,27 @@ pub fn write_target(
 }
 
 /// Write all of `bytes`, or in a shell that Ctrl-C returns to its prompt as much
-/// as was written before it: a full pipe holds a write until something reads.
+/// as was written before it: a full pipe holds a write until something reads. The
+/// shell that started this job may have to go on first, so it is let go.
 fn write_waiting(
-    who: Interrupts,
+    sh: &Shell,
     fd: RawFd,
     sink: &mut impl Write,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    if !matches!(who, Interrupts::Abandon(_)) {
+    let who = sh.listening();
+    if !matches!(who, Interrupts::Abandon(_)) && sh.offer.is_none() {
         sink.write_all(bytes)?;
         return sink.flush();
     }
     // What poll(2) promises a pipe has room for.
     const PIPE_BUF: usize = 4096;
     for chunk in bytes.chunks(PIPE_BUF) {
+        if let Some(offer) = &sh.offer {
+            if crate::sys::poll_writable(fd, 0) == Ok(false) {
+                offer.withdraw();
+            }
+        }
         who.before_write(fd)?;
         sink.write_all(chunk)?;
         sink.flush()?;
@@ -799,10 +801,19 @@ fn open_file(sh: &mut Shell, name: &str, opts: &OpenOptions, kind: OpenKind) -> 
         return open_failed(sh, name, kind, &std::io::Error::from_raw_os_error(ENOENT));
     }
     let path = sh.resolve(name);
+    if is_fifo(&path) {
+        // The open waits for the other end.
+        sh.offer = None;
+    }
     match open_waiting(sh.listening(), &path, opts) {
         Ok(f) => Ok(Opened::To(file_entry(f))),
         Err(e) => open_failed(sh, name, kind, &e),
     }
+}
+
+fn is_fifo(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_fifo())
 }
 
 /// Open `path`. Opening one end of a fifo waits for the other, so a shell that
@@ -813,10 +824,7 @@ fn open_waiting(
     path: &std::path::Path,
     opts: &OpenOptions,
 ) -> std::io::Result<File> {
-    use std::os::unix::fs::FileTypeExt;
-    let waits = matches!(who, Interrupts::Abandon(_))
-        && std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_fifo());
-    if !waits {
+    if !matches!(who, Interrupts::Abandon(_)) || !is_fifo(path) {
         return opts.open(path);
     }
     let (opts, path) = (opts.clone(), path.to_path_buf());
@@ -1715,7 +1723,12 @@ impl Drop for Subshell {
         // a reader only this shell can release. The joins still come last, when
         // the `procsubs` field itself drops.
         self.shell.procsubs.release_all();
-        if self.shell.jobs.wait_all(self.shell.listening()).is_err() {
+        if self
+            .shell
+            .jobs
+            .join_threads(self.shell.listening())
+            .is_err()
+        {
             self.shell.jobs.abandon();
         }
         // A clone that never set a mask has none to put back, and putting one
@@ -1818,6 +1831,7 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
         concurrent: sh.concurrent,
         // Fresh, never cloned: see the field's note.
         jobs: crate::jobs::Jobs::new(),
+        offer: None,
         // NOT carried into the clone, exactly as `jobs` is not: the end an
         // entry holds belongs to the shell that opened it, and a clone that
         // dropped one would close a descriptor its parent is still naming.
@@ -1885,6 +1899,7 @@ pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> 
         sh.set_status(0);
         return Ok(String::new());
     }
+    sh.offer = None;
     let buf = Arc::new(Mutex::new(CaptureBuffer::default()));
     let mut child = fork_shell(sh);
     child.capture = Some(Arc::clone(&buf));
@@ -2055,7 +2070,7 @@ impl ProcSubs {
         }
         fds.release();
         self.release_all();
-        if jobs.wait_all(who).is_err() {
+        if jobs.join_threads(who).is_err() {
             jobs.abandon();
         }
         let mut refused = false;
@@ -2117,6 +2132,7 @@ pub fn open_procsub(sh: &mut Shell, code: &str, write: bool, line: u32) -> R<Str
     if list.items.is_empty() {
         return Ok(dev_fd_path(-1));
     }
+    sh.offer = None;
     let (r, w) = match std::io::pipe() {
         Ok(ends) => ends,
         Err(e) => {
@@ -2302,12 +2318,10 @@ pub fn exec_replace(sh: &mut Shell, argv: &[String], arg0: Option<&str>) -> R<()
     // so every job thread stops mid-instruction and whatever it had left to
     // write is gone. Joined here rather than lost, which is what "a shell
     // outlives the jobs it started" says everywhere else -- and the cost is the
-    // same one that invariant carries, a shell that does not hand over while a
-    // job runs.
-    if sh.jobs.any_running() {
-        let who = sh.listening();
-        sh.jobs.wait_all(who)?;
-    }
+    // same one that invariant carries, a shell that does not hand over while
+    // such a job runs.
+    let who = sh.listening();
+    sh.jobs.join_threads(who)?;
 
     let file = sh.cwd.program(&sh.allowance, resolved.as_os_str());
     let mut cmd = external_command(
@@ -2737,6 +2751,16 @@ fn run_external(
             return Ok(());
         }
     };
+
+    if let Some(offer) = sh.offer.take().filter(|_| !child.is_captured()) {
+        match offer.accept(child) {
+            Ok(()) => {
+                sh.set_status(0);
+                return Ok(());
+            }
+            Err(kept) => child = kept,
+        }
+    }
 
     if replacing {
         // A failed launch still runs the shell's EXIT trap.

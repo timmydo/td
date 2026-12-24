@@ -3102,6 +3102,114 @@ fn a_non_utf8_environment_entry_does_not_abort_the_shell() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// A job that is one external command is that process: `$!` names it, a signal
+/// reaches it, and the shell ends without it.
+#[test]
+fn a_background_command_is_the_process_dollar_bang_names() -> Result<(), Box<dyn std::error::Error>>
+{
+    let shell = PathBuf::from(env!("CARGO_BIN_EXE_td-sh"));
+    let dir = td_fs::TempDir::new("td-sh-job-process")?;
+    let run = |src: &str| -> Result<std::process::Output, Box<dyn std::error::Error>> {
+        let child = std::process::Command::new(&shell)
+            .arg("-c")
+            .arg(src)
+            .current_dir(dir.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        Ok(child.wait_with_output()?)
+    };
+    for (src, want) in [
+        ("sleep 30 & kill $!; wait $!; echo $?", "143\n"),
+        ("sleep 30 & kill $!; wait; echo $?", "0\n"),
+        ("sleep 30 & kill $!; wait %1; echo $?", "143\n"),
+        ("sh -c 'exit 5' & wait $!; echo $?", "5\n"),
+        (
+            "command sh -c 'exit 6' & wait $!; echo $? $(($! > 4194304))",
+            "6 0\n",
+        ),
+        ("command -v cd & wait $!; echo $?", "cd\n0\n"),
+        (
+            "A=b sh -c 'echo $A $$' > f & wait; read a p < f; echo $a $((p - $!))",
+            "b 0\n",
+        ),
+        (
+            "exec sh -c 'echo $$' > f & wait; read p < f; echo $((p - $!))",
+            "0\n",
+        ),
+        (
+            "sleep 30 & [ \"$(jobs -p)\" = '' ] && jobs -p > f; read p < f; \
+             echo $((p - $!)); kill $!",
+            "0\n",
+        ),
+        ("echo no | cat > f & wait; cat < f", "no\n"),
+        ("cat > f & wait; echo end >> f; cat f", "end\n"),
+        (
+            "(sleep 30 & echo $! > f); read p < f; kill $p; echo $?",
+            "0\n",
+        ),
+        // Its subshell gone, the shell still collects it: no zombie is left
+        // once another job starts.
+        (
+            "(sleep .3 & echo $! > f); read p < f; while [ -e /proc/$p ]; do \
+             read s < /proc/$p/stat; case $s in *') Z '*) break;; esac; done 2>/dev/null; \
+             (sleep 0 &); [ -e /proc/$p ]; echo $?",
+            "1\n",
+        ),
+        // What is not one process keeps an id no process has.
+        ("{ exit 3; } & wait $!; echo $? $(($! > 4194304))", "3 1\n"),
+        ("f() { return 4; }; f & wait $!; echo $?", "4\n"),
+        ("no-such-program 2> f & wait $!; echo $?", "127\n"),
+        // `&` cannot wait for these to become a process.
+        (
+            "mkfifo p; cat < p & echo on > p; wait $!; echo $?; rm p",
+            "on\n0\n",
+        ),
+        (
+            "mkfifo p; echo $(cat p) & echo on > p; wait $!; echo $?; rm p",
+            "on\n0\n",
+        ),
+        (
+            "mkfifo p; env echo $(cat p) & echo on > p; wait $!; echo $?; rm p",
+            "on\n0\n",
+        ),
+        (
+            "mkfifo p; read a < p & echo on > p; wait $!; echo $?; rm p",
+            "0\n",
+        ),
+        (
+            "mkfifo p; exec 8<> p 9>&2; head -c 65536 /dev/zero >&8; exec 2>&8; \
+             no-such-program & exec 2>&9; head -c 65536 <&8 > f; wait $!; echo $?; rm p",
+            "127\n",
+        ),
+        ("x=$(sh -c 'echo late' & ); echo $x", "late\n"),
+    ] {
+        let out = run(src)?;
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{src}: {out:?}");
+        assert_eq!(out.status.code(), Some(0), "{src}: {out:?}");
+    }
+
+    // The shell has ended and the command has not.
+    for src in [
+        "sleep 30 > f 2>&1 & echo $!",
+        "( sleep 30 > f 2>&1 & echo $! )",
+        "echo $(sleep 30 > f 2>&1 & echo $!)",
+        "sleep 30 > f 2>&1 & echo $!; exec true",
+    ] {
+        let out = run(src)?;
+        let pid = String::from_utf8(out.stdout)?;
+        let state = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+        let stopped = std::process::Command::new("kill")
+            .arg(pid.trim())
+            .status()?;
+        assert!(stopped.success(), "{src}");
+        let state = state?;
+        assert!(state.contains("(sleep)"), "{src}: {state}");
+        assert!(!state.contains(") Z"), "{src}: {state}");
+    }
+    Ok(())
+}
+
 /// A throwaway directory that removes itself. Exclusive create at 0700, not
 /// `create_dir_all`, and no pre-emptive remove: the name is predictable, so
 /// anything already there must RED the create rather than be adopted.
@@ -4389,12 +4497,12 @@ fn a_pipeline_can_still_be_interrupted() -> Result<(), Box<dyn std::error::Error
 ///
 /// The same argument as the pipeline above, and the same flag: a job is a THREAD
 /// of this process, so the interrupt guard it took while waiting on its own
-/// external command would cover the shell's foreground work too. `sleep 30 &`
-/// followed by a spin is that exactly — the job holds the guard for thirty
-/// seconds while the loop, which only a signal can stop, runs unprotected inside
-/// it. Marking a job `concurrent` is what keeps this killable, and this is the
-/// assertion that says so: with that one line removed the shell survived the
-/// interrupt 6 times out of 6, and with it the shell died 6 of 6.
+/// external command would cover the shell's foreground work too.
+/// `{ sleep 30; } &` followed by a spin is that exactly — the job holds the guard
+/// for thirty seconds while the loop, which only a signal can stop, runs
+/// unprotected inside it. The braces keep the job a thread: `sleep 30 &` alone is
+/// a process, which nothing waits on. Marking a job `concurrent` is what keeps
+/// this killable, and this is the assertion that says so.
 ///
 /// It is the background half of what `a_pipeline_can_still_be_interrupted`
 /// pins, and it exists because `&` running its list synchronously used to make
@@ -4419,7 +4527,7 @@ fn a_shell_with_a_background_job_can_still_be_interrupted() -> Result<(), Box<dy
     );
     // Nothing here ends on its own: the job outlasts the test by far and the
     // loop is builtins only, so the signal is the only way out.
-    let program = "sleep 30 & while :; do :; done";
+    let program = "{ sleep 30; } & while :; do :; done";
     let mut child = std::process::Command::new(&shell)
         .args(["-c", program])
         .stdout(std::process::Stdio::null())
