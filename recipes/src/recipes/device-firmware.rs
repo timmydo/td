@@ -471,7 +471,7 @@ pub fn recipe() -> Recipe {
         .chain(NOTICES.iter())
         .map(|(pin, _)| *pin)
         .collect();
-    Recipe::mesboot("device-firmware", "20261019")
+    Recipe::mesboot("device-firmware", "20261124")
         .inputs(&pins)
         .steps(steps)
 }
@@ -545,7 +545,7 @@ mod tests {
             assert!(!pin.foreign(), "{key}");
             assert!(
                 pin.url.starts_with(
-                    "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261019/"
+                    "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/"
                 ),
                 "{key}"
             );
