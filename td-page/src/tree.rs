@@ -520,12 +520,37 @@ impl Tree {
         state: Interaction,
         page: &Budget,
     ) -> Result<BudgetShared<Self>, BudgetError> {
-        if self.scripting || self.source() != Source::Markup {
+        let mut next = self.without_canvases()?;
+        next.canvases = self
+            .canvases
+            .as_ref()
+            .map(BudgetShared::try_clone)
+            .transpose()?;
+        next.set_interaction(state, page)?;
+        BudgetShared::new(page, next)
+    }
+
+    /// Restore a previous snapshot's state on the same live document.
+    /// Drop disconnected nodes and rebuild the path even if the leaf
+    /// survived because the page can reparent it.
+    pub fn restore_interaction(
+        &mut self,
+        previous: &Tree,
+        page: &Budget,
+    ) -> Result<(), BudgetError> {
+        let mut state = previous.interaction();
+        state.hover = state.hover.filter(|&id| self.rank(id) != NONE);
+        state.focus = state.focus.filter(|&id| self.rank(id) != NONE);
+        state.visible &= state.focus.is_some();
+        self.set_interaction(state, page)
+    }
+
+    fn set_interaction(&mut self, state: Interaction, page: &Budget) -> Result<(), BudgetError> {
+        if self.source() != Source::Markup || self.scripting && state.target.is_some() {
             return Err(BudgetError::Limit);
         }
-        let mut next = self.without_canvases()?;
         if state.hover != self.interaction.hover {
-            next.hovered = match state.hover {
+            self.hovered = match state.hover {
                 None => None,
                 Some(node) => {
                     let mut path = BudgetVec::filled(page, self.document.len(), 0u8)?;
@@ -538,8 +563,8 @@ impl Tree {
                 }
             };
         }
-        next.interaction = state;
-        BudgetShared::new(page, next)
+        self.interaction = state;
+        Ok(())
     }
 
     pub(crate) fn disclosures(&self) -> bool {

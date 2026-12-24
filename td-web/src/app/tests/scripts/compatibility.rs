@@ -119,3 +119,107 @@ fn news_feed_inserts_literal_headlines_and_keeps_closed_dialogs_out_of_layout() 
     );
     assert_eq!(table.urls(), [HERE]);
 }
+
+#[test]
+fn a_pending_hover_survives_a_timer_publishing_before_a_queued_click() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"
+        <style>article:hover .tip {display:none}</style>
+        <article>Rate <span class=tip>preview</span></article>
+        <p id=score>one</p>
+        <script>
+        document.addEventListener('click',()=>{
+            setTimeout(()=>document.getElementById('score').textContent='two',0);
+        },{once:true});
+        </script>"#,
+    );
+    let at = point(&app, 0, 1);
+    app.motion(Some(at));
+    relaid(&mut app);
+    assert!(!page_text(&app).contains("preview"));
+    app.click_at(at, 4000);
+    app.renderer.idle();
+    app.poll(0);
+    assert!(app.current.task.is_some());
+    app.click_at(at, 6000);
+    app.motion(None);
+    app.renderer.idle();
+    app.poll(0);
+    assert!(page_text(&app).contains("two"));
+    assert!(app.current.task.is_some());
+    computed::poll_until_idle(&mut app);
+    assert!(page_text(&app).contains("preview"));
+}
+
+#[test]
+fn hacker_news_story_hover_survives_a_live_score_update() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r#"
+        <style>article:hover .tip {display:none}</style>
+        <article><a href="/story">Read story</a> <span class=tip>preview</span></article>
+        <p id=score>one</p><canvas id=c width=2 height=2>fallback</canvas>
+        <script>
+        const score=document.getElementById('score');
+        const c=document.getElementById('c');
+        c.getContext('2d').fillRect(0,0,2,2);
+        document.addEventListener('click',e=>{
+          e.preventDefault();
+          score.textContent='two';
+          if(!document.querySelector('.tip').offsetWidth) score.textContent='rated';
+        })
+        </script>"#,
+    );
+    let at = point(&app, 0, 1);
+    assert!(page_text(&app).contains("preview"));
+    app.motion(Some(at));
+    relaid(&mut app);
+    assert!(!page_text(&app).contains("preview"));
+    assert_eq!(images(&mut app).len(), 1);
+    app.click_at(at, 5000);
+    computed::poll_until_idle(&mut app);
+    assert!(page_text(&app).contains("rated"));
+    assert!(!page_text(&app).contains("preview"));
+    app.motion(None);
+    relaid(&mut app);
+    assert!(page_text(&app).contains("preview"));
+    assert_eq!(images(&mut app).len(), 1);
+    assert_eq!(table.urls(), [HERE]);
+}
+
+#[test]
+fn mdn_search_keeps_focus_across_a_result_and_a_pending_style_change() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r#"
+        <style>input:focus ~ #f,input:focus-visible ~ #k{display:none}</style>
+        <input id=q type=search><span id=f>blurred</span><span id=k>quiet</span>
+        <p id=results>start</p>
+        <script>
+        const q=document.getElementById('q');
+        q.oninput=()=>{document.getElementById('results').textContent='results '+q.value}
+        </script>"#,
+    );
+    let q = by_id(&app, "q");
+    key(&mut app, "Tab");
+    key(&mut app, "r");
+    computed::poll_until_idle(&mut app);
+    assert_eq!(app.focused(), Some(q));
+    let text = page_text(&app);
+    assert!(
+        text.contains("results r") && !text.contains("blurred") && !text.contains("quiet"),
+        "{text}"
+    );
+    key(&mut app, "C-l");
+    computed::poll_until_idle(&mut app);
+    let text = page_text(&app);
+    assert!(text.contains("blurred") && text.contains("quiet"), "{text}");
+    assert_eq!(table.urls(), [HERE]);
+}

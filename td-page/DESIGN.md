@@ -145,10 +145,13 @@ node for the new immutable toggle map. A different tree handle forces
 a fresh cascade. Passive `markup_page` callers and script snapshots
 keep their fully expanded content.
 
-The style set records use of hover, focus and target selectors. Native markup
-can project the fragment target, focus and the pointer's ancestor path with the same tree
-sharing as a disclosure. The hover map takes a byte per node while
-present and answers selector queries in constant time.
+The style set records use of hover, focus and target selectors.
+Markup and scripted snapshots can project focus and the pointer's
+ancestor path. Native markup can also project the fragment target.
+The hover map takes a byte per node while present and answers selector
+queries in constant time. A fresh script snapshot keeps connected
+identities, walking the new ancestor path. A change of interaction
+precludes reuse of the previous text cascade.
 
 td-web/DESIGN.md is the contract for what these do: §10's "Pipeline
 and threads" (the steps; the threads are the caller's), "Memory" (a

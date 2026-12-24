@@ -228,10 +228,10 @@ impl Styled {
             ..limits
         };
         use td_css::selectors::State;
-        let native = !tree.scripting && tree.source() == crate::tree::Source::Markup;
-        let hover = native && set.uses_state(State::Hover);
-        let focus = native && (set.uses_state(State::Focus) || set.uses_state(State::FocusVisible));
-        let target = native && set.uses_state(State::Target);
+        let markup = tree.source() == crate::tree::Source::Markup;
+        let hover = markup && set.uses_state(State::Hover);
+        let focus = markup && (set.uses_state(State::Focus) || set.uses_state(State::FocusVisible));
+        let target = markup && !tree.scripting && set.uses_state(State::Target);
         let state = (tree.disclosures() || hover || focus || target)
             .then_some(&*tree as &dyn td_layout::StateProvider);
         let styled = StyledDocument::shared_with_state(
@@ -1510,6 +1510,7 @@ impl Laid {
     ) -> Result<Option<Self>, Error> {
         if !self.can_refresh_text()
             || !tree.scripting
+            || self.tree().interaction() != tree.interaction()
             || tree.canvases.is_some()
             || !tree.pictures().is_empty()
             || !crate::gather::Sheets::same_sources(self.tree(), tree)

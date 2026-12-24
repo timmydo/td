@@ -829,6 +829,8 @@ struct Current {
     /// lane, leave room for those refused.
     refitting: bool,
     pending_style: Option<BudgetShared<td_page::tree::Tree>>,
+    /// A script publication superseded the pending input's snapshot.
+    pending_hit_test: bool,
     keyboard_focus: bool,
     reveal_target: bool,
     restore_target: Option<(Anchor, i64)>,
@@ -902,6 +904,7 @@ impl Current {
             refit: None,
             refitting: false,
             pending_style: None,
+            pending_hit_test: false,
             keyboard_focus: false,
             reveal_target: false,
             restore_target: None,
@@ -7741,6 +7744,7 @@ impl Handler for App {
             self.key_poll();
             return self.flow();
         }
+        let had_task = self.current.task.is_some();
         self.settle_task();
         if self.passkey.is_some() {
             return self.flow();
@@ -7800,6 +7804,13 @@ impl Handler for App {
         self.settle_import();
         self.poll_behind();
         self.checkpoint(self.clock.now());
+        if self.current.task.is_none() && (had_task || self.current.pending_hit_test) {
+            self.track_field();
+            // An observer of a hover restyle must not start another
+            // hit test merely by completing its task.
+            let hit_test = std::mem::take(&mut self.current.pending_hit_test);
+            self.update_interaction(hit_test);
+        }
         self.schedule_timer();
         self.refresh_due();
         let slow = self.warn_script();

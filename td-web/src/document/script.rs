@@ -204,7 +204,10 @@ fn project<'a>(
     control: impl FnMut(NodeId) -> Option<(td_page::controls::Public<'a>, bool)>,
     surface: impl FnMut(NodeId) -> Option<td_page::canvas::Canvas<'a>>,
 ) -> Option<BudgetShared<Tree>> {
-    let tree = Tree::from_snapshot_with_edits(document, page, control).ok()?;
+    let mut tree = Tree::from_snapshot_with_edits(document, page, control).ok()?;
+    if let Some(previous) = previous {
+        tree.restore_interaction(previous, page).ok()?;
+    }
     let tree = tree
         .with_canvases(page, previous, crate::pictures::FIT_WORK, surface)
         .ok()?;

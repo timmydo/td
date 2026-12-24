@@ -783,6 +783,9 @@ impl App {
                 (Some(Control::Area { text: a, .. }), Some(Control::Area { text: b, .. })) if a != b
             )
         });
+        // The old tree cannot replace this publication. Remember its
+        // input until any queued click, edit or key tasks settle.
+        self.current.pending_hit_test |= self.current.pending_style.take().is_some();
         self.current.forms.published(&page.tree);
         let mut refreshed = false;
         if let Some(field) = self.current.field.as_mut() {

@@ -4890,13 +4890,16 @@ focused link, else from the screen: `Tab` the first link on a line
 shown or after it and `Shift+Tab` the last on a line shown or before
 it, each going round the page; a link's place
 being its first. td-web draws the focused link itself (below,
-"Painting"). On native markup, input also updates `:hover` on the
+"Painting"). On markup pages, input also updates `:hover` on the
 pointed element and its ancestors and `:focus` on the focused ring
 entry. `:focus-visible` follows keyboard focus and editable fields.
 Only a state the compiled sheets use asks for a fresh cascade. As with
 a disclosure, the window keeps showing the old layout until the new
 one comes. A layout change alone never starts a pointer feedback loop.
-These states are absent from scripted snapshots. A URL's
+Script measurements and publications keep the last displayed hover
+and focus for connected nodes. After dispatch, discard pending styles
+of the previous snapshot and reconcile input against the new layout.
+A URL's
 `#fragment` scrolls to the element whose `id` it names, else to an `a`
 whose `name` it names, td-html's tree keeping both. If neither matches,
 try again after percent-decoding a valid UTF-8 name. Native pages with
@@ -6549,8 +6552,7 @@ order; each is its own design amendment when it starts:
   re-lays and at the line `align-content` grows) and the rest of grid
   (`dense`, baseline self-alignment, `order`, subgrid);
   the rest of generated content (counters, `quotes`,
-  `::marker`); element state (`:hover`, `:focus`) reported to the
-  cascade for scripted snapshots.
+  `::marker`).
 - **Pictures.** A lower candidate tried for a fetched body past
   `MAX_PICTURE_BODY`, once td-fetch-client refuses a limit by type;
   AVIF sources once its coverage is whole; navigated SVG. For inline
