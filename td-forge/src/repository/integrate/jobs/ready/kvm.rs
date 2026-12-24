@@ -348,19 +348,17 @@ fn version(meta: &fs::Metadata) -> [u8; 32] {
 // installed tree cannot silently inherit a prior enrollment's template.
 fn image_key(config: &Config, kit: &Path) -> Result<Id, Failure> {
     let mut h = Sha256::new();
-    h.update(b"td-forge ready image 1\n");
+    h.update(b"td-forge ready image 2\n");
     h.update(&config.suite);
     h.update(&hash(&std::env::current_exe()?)?);
-    let inputs = config.inputs();
-    h.update(&hash(inputs.builder)?);
     let mut buf = [0; 4096];
     for name in ["bin", "lib", "td/store"] {
         h.update(&version(
             &child_path(kit, name, &mut buf)?.symlink_metadata()?,
         ));
     }
-    for path in [inputs.tools, inputs.sources] {
-        h.update(&version(&path.symlink_metadata()?));
+    for path in [&config.tools, &config.sources] {
+        h.update(&version(&Path::new(path).symlink_metadata()?));
     }
     let owner = Path::new(&config.scratch).metadata()?;
     h.update(&owner.uid().to_le_bytes());
@@ -383,16 +381,11 @@ fn build(config: &Config, dir: &Path, kit: &Path, dest: &Path) -> Result<(), Fai
         copy(dir, child_path(kit, name, &mut buf)?, root, name)?;
     }
     std::os::unix::fs::symlink("/lib", child_path(root, "lib64", &mut buf)?)?;
-    let inputs = config.inputs();
-    copy(dir, inputs.tools, root, "toolchain")?;
-    copy(dir, inputs.sources, root, "sources")?;
+    copy(dir, Path::new(&config.tools), root, "toolchain")?;
+    copy(dir, Path::new(&config.sources), root, "sources")?;
     fs::copy(
         std::env::current_exe()?,
         child_path(root, "tools/td-forge", &mut buf)?,
-    )?;
-    fs::copy(
-        inputs.builder,
-        child_path(root, "tools/td-builder", &mut buf)?,
     )?;
     let mut package = [0; 4096];
     let stage = child_path(dir, "image", &mut package)?;
@@ -476,11 +469,25 @@ fn prepare(config: &Config, dir: &Path, kit: &Path) -> Result<bool, Failure> {
     Ok(hit)
 }
 
-fn stage(config: &Config, job: &Request<'_>, dir: &Path, disk: &Path) -> Result<(), Failure> {
+fn stage(
+    config: &Config,
+    (builder, main): (&Path, Option<Id>),
+    job: &Request<'_>,
+    dir: &Path,
+    disk: &Path,
+) -> Result<(), Failure> {
     let mut buf = [0; 4096];
     let root = child_path(dir, "job", &mut buf)?;
     fs::create_dir(root)?;
-    copy(dir, config.inputs().objects, root, "objects")?;
+    copy(dir, Path::new(&config.objects), root, "objects")?;
+    // On the job's disk, so a new tool leaves the system image as it is.
+    fs::copy(builder, child_path(root, "td-builder", &mut [0; 4096])?)?;
+    if let Some(id) = main {
+        write!(
+            File::create_new(child_path(root, "builder-main", &mut [0; 4096])?)?,
+            "{id}"
+        )?;
+    }
     fs::rename(
         child_path(dir, "candidate.bundle", &mut [0; 4096])?,
         child_path(root, "candidate.bundle", &mut [0; 4096])?,
@@ -670,10 +677,10 @@ fn read_result(admission: &impl Reservations, mut file: File) -> Result<Vec<u8>,
 pub(super) fn check(
     admission: &impl Reservations,
     config: &Config,
+    tool: (&Path, Option<Id>),
     dir: &Path,
     job: &Request<'_>,
-    kit: &Path,
-    size: Size,
+    (kit, size): (&Path, Size),
     progress: &mut dyn FnMut(&[u8]),
 ) -> Result<Vec<u8>, Failure> {
     let started = Instant::now();
@@ -681,7 +688,7 @@ pub(super) fn check(
     let image = started.elapsed();
     let mut name = [0; 4096];
     let path = child_path(dir, "job.raw", &mut name)?;
-    stage(config, job, dir, path)?;
+    stage(config, tool, job, dir, path)?;
     // A zero-padded empty initramfs leaves direct root mounting to Linux.
     File::create_new(child_path(dir, "empty.cpio", &mut [0; 4096])?)?.set_len(512)?;
     const CMDLINE: &str = "console=ttyS0 panic=-1 hostname=td-ready root=/dev/vda rootfstype=btrfs rw rootwait init=/tools/td-forge -- ready-vm-init";
@@ -919,12 +926,14 @@ pub(crate) fn guest() -> Result<ExitCode, Failure> {
         .ok_or_else(invalid)?;
     file.read_exact(line)?;
     let job = Request::parse(std::str::from_utf8(line).map_err(|_| invalid())?)?;
+    let main = tool::read_id(Path::new("/input/builder-main"), job.format)?;
     let inputs = Inputs {
-        builder: Path::new("/tools/td-builder"),
+        builder: Path::new("/input/td-builder"),
         objects: Path::new("/input/objects"),
         sources: Path::new("/sources"),
         tools: Path::new("/toolchain"),
         cache: None,
+        main,
     };
     let builder = hash(inputs.builder)?;
     fs::copy("/input/candidate.bundle", "/work/candidate.bundle")?;

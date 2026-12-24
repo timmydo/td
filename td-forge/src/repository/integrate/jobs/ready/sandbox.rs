@@ -194,14 +194,19 @@ pub(super) fn check(
         Some(code) if code == i32::from(REJECTED) => "fail",
         _ => return Err(io::Error::other("ready sandbox or candidate setup failed").into()),
     };
-    if verdict == "fail" {
-        let mut buf = [0; failures::SUMMARY];
-        let text = failures.summary(&manifest, &mut buf);
-        // Output like the rest: the digest, the length and the live log
-        // all cover it.
+    // Output like the rest: the digest, the length and the live log all
+    // cover what is added here.
+    let mut add = |text: &[u8]| -> Result<(), Failure> {
         progress(text);
         hash.update(text);
         length = append(admission, &mut log, length, text)?;
+        Ok(())
+    };
+    if let Some(built) = &config.main {
+        add(tool::note(built, request.against, &mut [0; 256])?)?;
+    }
+    if verdict == "fail" {
+        add(failures.summary(&manifest, &mut [0; failures::SUMMARY]))?;
     }
     Ok(Run {
         verdict,

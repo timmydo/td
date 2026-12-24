@@ -128,7 +128,7 @@ impl Transfer {
         let current = request(header)?;
         if let Some(pass) = job.prerequisite {
             let full = Record::parse(&prior)?;
-            if !full.covers(&current, &full.builder, pass.attempt) {
+            if !full.covers(&current, pass.attempt) {
                 return Err(invalid().into());
             }
         }
@@ -149,10 +149,7 @@ impl Transfer {
 
     fn verify(&self, header: &[u8], data: &[u8]) -> Result<&'static str, Failure> {
         let report = Record::parse(data)?;
-        if report.request.line != request(header)?.line
-            || report.bundle != self.bundle
-            || (!self.prior.is_empty() && Record::parse(&self.prior)?.builder != report.builder)
-        {
+        if report.request.line != request(header)?.line || report.bundle != self.bundle {
             return Err(invalid().into());
         }
         Ok(report.verdict)
@@ -220,7 +217,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn verify_record_builder_and_frame() {
+    fn verify_record_bundle_and_frame() {
         let sha = "a".repeat(64);
         let tip = "b".repeat(40);
         let base = "c".repeat(40);
@@ -239,15 +236,17 @@ mod tests {
             log: None,
         };
         let reply = format!("td-forge ready 1\n{line}pass {sha} {sha} {output} 0 1\n");
-        assert!(transfer.verify(line.as_bytes(), reply.as_bytes()).is_ok());
-        assert!(transfer
-            .verify(
-                line.as_bytes(),
-                reply
-                    .replace(&format!("pass {sha}"), &format!("pass {}", "d".repeat(64)))
-                    .as_bytes()
-            )
-            .is_err());
+        let other = "d".repeat(64);
+        let verify = |reply: &str| transfer.verify(line.as_bytes(), reply.as_bytes()).is_ok();
+        assert!(verify(&reply));
+        // Main's builder can change between the full and the result check.
+        assert!(verify(
+            &reply.replace(&format!("pass {sha}"), &format!("pass {other}"))
+        ));
+        assert!(!verify(&reply.replace(
+            &format!("pass {sha} {sha}"),
+            &format!("pass {sha} {other}")
+        )));
         let alloc = td_alloc::Alloc::UNLIMITED;
         assert!(receive(&alloc, u32::MAX.to_be_bytes().as_slice()).is_err());
         assert!(receive(&alloc, 1u32.to_be_bytes().as_slice()).is_err());

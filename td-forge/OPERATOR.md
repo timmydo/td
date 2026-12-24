@@ -796,7 +796,9 @@ Use a dedicated VM if you need a separate kernel. Limit the entire
 worker process group, including its memory, disk use and runtime.
 Set the following absolute paths.
 
-- `builder` is a trusted executable built from reviewed source.
+- `builder` is a trusted executable built from reviewed source, or a
+  private directory named `checker` in which the runner builds
+  td-builder from each main commit it checks against ([the check tool](DESIGN.md#the-check-tool)).
   It must support `host-sandbox --job-cwd`, which mounts the job
   at `/job` with a private home at `/job/home`. The forge runs
   checks in `/job/repo`.
@@ -902,6 +904,14 @@ td-forge worker setup 1 "$suite" "$PWD" "$main_url" "$HOME/builds/first" \
 Only after successful setup, check `td-forge worker summary` and run
 `td-forge worker enable` separately. A failed replacement can leave the
 previous profile available to enable.
+
+The worker then builds td-builder from main by itself, once per main
+commit it checks against, so a landing that changes a check rule needs no
+new suite. Write that rule in the suite definition in place of a builder
+digest. Approving a landing is then what approves a changed check rule.
+The guest kernel, monitor, runtime, worker, toolchain and limits still
+need a new suite and `protect-main`. A pin or lock that main adds is not
+in the source snapshot: refresh it as below.
 
 Setup runs local Cargo and build scripts with your account's privileges.
 Never point it at a submission. It prepares the Rust toolchain through

@@ -1418,6 +1418,28 @@ outside /tmp and a separate private directory for reports. Include all tools,
 runtime, check rules and reuse policy in the suite digest. Keep the
 inputs stable for the entire exchange. Do not use a Flathub runtime.
 
+#### The check tool
+
+BUILDER is a program, or a private directory named `checker` in which
+the runner builds td-builder from main itself; `worker setup` configures the directory. In
+that case each check runs the td-builder of the exact main commit it is
+checked against, AGAINST, so a landing that changes a rule applies to
+every later check without a new suite. The suite states this rule in
+place of a builder digest: landing on main is what admits a check tool.
+A submitted branch never supplies it.
+
+The runner first requires AGAINST in the mirror's main, fetching if
+needed, so the mirror must be a bare clone of its own with an `origin`. Under the directory's lock it checks that commit out into
+`src` through an index of its own, builds with the configured toolchain,
+locked and offline, and publishes `tools/COMMIT` by rename. A later check
+against the same commit reuses it. An interrupted checkout is started
+again from nothing. Tools no check has used for seven days go, except the
+one of the newest main. If a commit's td-builder does not compile, that of the newest
+main that did is used, so a branch that repairs main can still be
+checked. With none, or on any other fault, the runner fails without a
+verdict. A line near the end of the check's output names the commit the tool was built from, and says when it is an
+older one and why.
+
 The runner checks the claim grammar, suite, prior proof and exact v3
 bundle header. It invokes the trusted builder's Linux `host-sandbox
 --job-cwd` per job. It mounts the private job directory at `/job` so
@@ -1506,7 +1528,8 @@ cover it, and like the rest of the log it decides nothing. Elapsed time
 covers sandbox startup through exit. Treat the log as untrusted bytes.
 Only the trusted outer process creates the response. Prior
 evidence must match the full digest, passing stage, attempt, suite,
-builder binary, branch, revision, tip, source base and selection.
+branch, revision, tip, source base and selection. Its builder may
+differ, since main's can change between the two checks.
 On the same ticket also require the original main, result and tree.
 Across tickets the forge supplies the original pass only for a clean
 replay under the same check context. A standalone deployment
@@ -1527,20 +1550,20 @@ before offering a slot. Never retry a failed VM job on the host.
 The authenticated worker remains outside the guest. It verifies the
 claim and any prior report, hashes the trusted builder and received
 bundle, and synchronizes only the trusted main mirror. It creates a
-sparse 64 GiB Btrfs root from the runtime, worker executable, builder,
+sparse 64 GiB Btrfs root from the runtime, worker executable,
 toolchain and source snapshot. A directory lock serializes publication
 and cloning in private scratch, released with an unlock before its
 close, since the other slots spawn children meanwhile. The worker
 syncs the image and stamp and renames the directory before any reuse.
 The key covers the suite,
-worker and builder hashes, local input directory identities and worker
+worker hash, local input directory identities and worker
 ownership. The stamp checks the key, inode, length and change time.
 It detects accidental replacement under a trusted account. The operator
 must keep every input tree immutable and issue a new suite when any
 content changes. Nested files are not hashed on each use.
 
 Only a private writable reflink of the image is attached. A fresh
-second disk holds the trusted Git objects, exact claim and opaque
+second disk holds the trusted builder and Git objects, exact claim and opaque
 candidate bundle in a sparse 64 GiB filesystem. There is no writable
 host share, network adapter, SSH key, worker home, prior verdict or
 reusable build output. Use only inputs approved for release to the job.
@@ -1664,7 +1687,7 @@ warm-native` to prepare and verify the locked td-net and td-crypto
 archives for native preflights. The td-https recipe uses a separate
 vendor directory. Before warming and before copying, require real
 directories and regular files in existing native vendor sets.
-Copy the builder, source archives and vendor cache
+Copy the source archives and vendor cache
 into a fresh private destination beside a new bare main clone.
 Keep the installed sysroot stable. No other checkout, previous verdict
 or running build daemon enters a job. A setup failure leaves any
@@ -1878,7 +1901,7 @@ In response send optional [live log frames](#live-check-logs), then
 a u32 length, the new report and EOF. Bound each
 report to 256 KiB plus 3072 bytes plus the 64 KiB manifest. Upgrade the
 server before the workers: it accepts both report versions. Verify the
-exact claim, bundle hash, output framing, builder continuity, digest of
+exact claim, bundle hash, output framing, digest of
 an uncut log, and the manifest's digest and the run its header names.
 The authenticated worker attests execution and the complete log hash.
 

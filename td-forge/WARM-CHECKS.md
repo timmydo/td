@@ -619,7 +619,8 @@ The suite digest splits in two:
   the source and vendor snapshot (content addressed and verified
   against the candidate's own pins and locks), warm budgets, time limits
   and the sizing rule, which is already not part of a check's meaning.
-  The trusted builder also moves out of CONTEXT. A report names it, and
+  The trusted builder is already outside CONTEXT, built from main
+  (`DESIGN.md`, "The check tool"). A report names it, and
   every per-check key holds the builder components that judge a verdict.
 
 The policy also keeps a monotonic **verdict version**, which CONTEXT

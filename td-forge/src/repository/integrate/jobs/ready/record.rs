@@ -171,14 +171,15 @@ impl<'a> Record<'a> {
         })
     }
 
-    pub fn covers(&self, job: &Request<'_>, builder: &[u8; 32], attempt: u64) -> bool {
+    /// Whether this full pass serves as `job`'s prior proof. The suite says
+    /// which builders judge; one built from main can differ between the two.
+    pub fn covers(&self, job: &Request<'_>, attempt: u64) -> bool {
         self.verdict == "pass"
             && self.request.prior.is_none()
             && self.request.scope == "split"
             && self.request.attempt == attempt
             && self.request.selection == job.selection
             && self.request.suite == job.suite
-            && &self.builder == builder
             && (self.request.ticket != job.ticket
                 || (self.request.against, self.request.result, self.request.tree)
                     == (job.against, job.result, job.tree))
@@ -294,24 +295,22 @@ mod tests {
             "{MAGIC_V1}{claim}\npass {sha} {sha} {} 0 1\n",
             Id::Sha256(Sha256::digest(b""))
         );
-        let covers = |full: &str, line: &str, builder: u8| {
+        let covers = |full: &str, line: &str| {
             Record::parse(full.as_bytes())
-                .is_ok_and(|r| Request::parse(line).is_ok_and(|j| r.covers(&j, &[builder; 32], 1)))
+                .is_ok_and(|r| Request::parse(line).is_ok_and(|j| r.covers(&j, 1)))
         };
-        assert!(covers(&record, &current, 0xaa));
+        assert!(covers(&record, &current));
         let other = "d".repeat(64);
         let replay = current
             .replace(&format!("record {sha}"), &format!("record {other}"))
             .replace(&format!("{sha} 1 1"), &format!("{other} 1 1"))
             .replace(&format!("{tip} split"), &format!("{base} split"));
-        assert!(covers(&record, &replay, 0xaa));
-        assert!(!covers(&record, &current, 0xbb));
-        assert!(!covers(&record.replace("pass", "fail"), &current, 0xaa));
-        assert!(!covers(&record.replace(&claim, &current), &current, 0xaa));
+        assert!(covers(&record, &replay));
+        assert!(!covers(&record.replace("pass", "fail"), &current));
+        assert!(!covers(&record.replace(&claim, &current), &current));
         assert!(!covers(
             &record,
             &current.replace(&format!("{tip} split"), &format!("{base} split")),
-            0xaa
         ));
     }
 

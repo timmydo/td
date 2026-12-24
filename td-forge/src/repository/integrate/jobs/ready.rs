@@ -18,6 +18,7 @@ pub(in crate::repository::integrate) use log::{
 };
 mod record;
 mod sandbox;
+mod tool;
 mod transfer;
 pub(in crate::repository::integrate) use record::Record;
 use record::Request;
@@ -45,21 +46,48 @@ struct Inputs<'a> {
     sources: &'a Path,
     tools: &'a Path,
     cache: Option<&'a Path>,
+    /// The main commit the builder was built from, when the worker built it.
+    main: Option<Id>,
 }
 
 impl Config {
-    fn inputs(&self) -> Inputs<'_> {
+    fn inputs<'a>(&'a self, (builder, main): (&'a Path, Option<Id>)) -> Inputs<'a> {
         Inputs {
-            builder: Path::new(&self.builder),
+            builder,
             objects: Path::new(&self.objects),
             sources: Path::new(&self.sources),
             tools: Path::new(&self.tools),
             cache: self.cache.as_deref().map(Path::new),
+            main,
         }
     }
 
+    /// The check tool for `job`, whose base the mirror's main must already
+    /// hold: only main's own history may supply one. A directory in place
+    /// of a program holds those this worker builds.
+    fn tool<'a>(
+        &'a self,
+        job: &Request<'_>,
+        buf: &'a mut [u8; 4096],
+    ) -> Result<(&'a Path, Option<Id>), Failure> {
+        let path = Path::new(&self.builder);
+        if !path.is_dir() {
+            return Ok((path, None));
+        }
+        let bench = tool::Bench {
+            root: path,
+            mirror: self.mirror()?,
+            rust: Path::new(&self.tools),
+        };
+        let (path, id) = bench.tool(job.format, job.against, buf)?;
+        Ok((path, Some(id)))
+    }
+
     pub(super) fn check_tools(&self) -> Result<(), Failure> {
-        managed::executable(Path::new(&self.builder))?;
+        let builder = Path::new(&self.builder);
+        if !builder.is_dir() {
+            managed::executable(builder)?;
+        }
         for name in ["bin/rustc", "bin/cargo"] {
             managed::executable(child_path(Path::new(&self.tools), name, &mut [0; 4096])?)?;
         }
@@ -227,7 +255,11 @@ impl Config {
         if let Some((kit, _)) = &kvm {
             kvm::check_storage(&scratch, [kit, &objects, &sources, &tools].map(Path::new))?;
         }
-        Ok(Self {
+        let bench = Path::new(&builder).is_dir();
+        if bench {
+            tool::check_bench(Path::new(&builder), &scratch)?;
+        }
+        let mut config = Self {
             sync: false,
             builder,
             objects,
@@ -242,7 +274,11 @@ impl Config {
             kvm,
             reports: directory(Path::new(&reports))?,
             suite,
-        })
+        };
+        if bench {
+            config.enable_sync()?;
+        }
+        Ok(config)
     }
 }
 
@@ -328,10 +364,6 @@ fn execute(
     if job.suite != config.suite {
         return Err(refs::Error::Stale.into());
     }
-    let mut hash = Sha256::new();
-    let (file, _) = td_fs::open_real_file(Path::new(&config.builder), "builder")?;
-    drain(file, &mut hash, |_| Ok(()))?;
-    let builder = hash.finalize();
     if let Some((attempt, digest)) = job.prior {
         let local;
         let data = if let Some(bytes) = prior {
@@ -343,7 +375,7 @@ fn execute(
             local = reports::load(admission, &config.reports, &digest, record::LIMIT)?;
             &local
         };
-        if !Record::parse(data)?.covers(job, &builder, attempt) {
+        if !Record::parse(data)?.covers(job, attempt) {
             return Err(refs::Error::Stale.into());
         }
         if prior.is_some() {
@@ -355,18 +387,31 @@ fn execute(
     if config.sync {
         config.sync_base(job.against)?;
     }
+    // After the bundle: the forge watches for a cancellation only then.
+    let mut tool = [0; 4096];
+    let tool = config.tool(job, &mut tool)?;
+    let mut hash = Sha256::new();
+    let (file, _) = td_fs::open_real_file(tool.0, "builder")?;
+    drain(file, &mut hash, |_| Ok(()))?;
+    let builder = hash.finalize();
     let report = if let Some((dir, guest)) = &config.kvm {
         kvm::check(
             admission,
             config,
+            tool,
             scratch.path(),
             job,
-            Path::new(dir),
-            *guest,
+            (Path::new(dir), *guest),
             progress,
         )?
     } else {
-        let run = sandbox::check(admission, config.inputs(), scratch.path(), job, progress)?;
+        let run = sandbox::check(
+            admission,
+            config.inputs(tool),
+            scratch.path(),
+            job,
+            progress,
+        )?;
         record::encode(admission, job, builder, bundle, &run)?
     };
     scratch.cleanup()?;

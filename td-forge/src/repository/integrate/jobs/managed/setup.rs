@@ -208,7 +208,10 @@ pub(super) fn saved(data: &[u8]) -> Option<Saved<'_>> {
     let slots = lines.next()?;
     slot_number(slots).ok()?;
     let suite = Id::Sha256(checks::digest(lines.next()?).ok()?);
-    let prefix = lines.next()?.strip_suffix("/td-builder")?;
+    let tool = lines.next()?;
+    let prefix = tool
+        .strip_suffix("/checker")
+        .or_else(|| tool.strip_suffix("/td-builder"))?;
     let dest = Path::new(prefix.strip_suffix("/inputs")?);
     if !dest.is_absolute() || transport.is_empty() || text.contains(['\0', '\r']) {
         return None;
@@ -261,6 +264,7 @@ pub(super) fn refresh<'a>(
         "inputs/main.git/objects",
         "inputs/sources",
         "inputs/sources/crate-vendor",
+        "inputs/checker",
         "inputs/scratch",
         "inputs/reports",
     ] {
@@ -414,7 +418,7 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
         let prefix = arg(dir.as_os_str())?;
         writeln!(
             tail,
-            "{slots}\n{suite}\n{prefix}/td-builder\n{prefix}/main.git/objects"
+            "{slots}\n{suite}\n{prefix}/checker\n{prefix}/main.git/objects"
         )?;
         writeln!(
             tail,
@@ -500,7 +504,6 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
     check_native_layout(root)?;
     let mut a = [0; 4096];
     let mut b = [0; 4096];
-    fs::copy(builder, ready::child_path(stage, "td-builder", &mut b)?)?;
     copy(sources, ready::child_path(stage, "sources", &mut b)?)?;
     fs::set_permissions(
         ready::child_path(stage, "sources", &mut b)?,
@@ -510,7 +513,7 @@ pub(super) fn prepare(home: &Path, plan: Plan<'_>, out: &mut [u8; MAX]) -> Resul
         ready::child_path(root, ".td-build-cache/crate-vendor", &mut a)?,
         ready::child_path(stage, "sources/crate-vendor", &mut b)?,
     )?;
-    for name in ["scratch", "reports"] {
+    for name in ["checker", "scratch", "reports"] {
         td_fs::private_dir(ready::child_path(stage, name, &mut a)?)?;
     }
     let n = profile(stage, out)?;
@@ -526,10 +529,12 @@ mod tests {
     use super::*;
     #[test]
     fn refresh_keeps_the_vm_and_transport() {
-        let data=format!("1\n{}\n/w/inputs/td-builder\n/w/inputs/main.git/objects\n/w/inputs/sources\n/tools\n/w/inputs/scratch\n/w/inputs/reports\n--kvm\n/kit\n--connect\n/bin/ssh\nworker\n","a".repeat(64));
+        let data=format!("1\n{}\n/w/inputs/checker\n/w/inputs/main.git/objects\n/w/inputs/sources\n/tools\n/w/inputs/scratch\n/w/inputs/reports\n--kvm\n/kit\n--connect\n/bin/ssh\nworker\n","a".repeat(64));
         assert!(saved(data.as_bytes()).is_some_and(
             |p| p.guest == Some(("/kit", None)) && p.transport == "/bin/ssh\nworker\n"
         ));
+        let fixed = data.replace("/checker", "/td-builder");
+        assert!(saved(fixed.as_bytes()).is_some());
         let sized = data.replace("/kit\n", "/kit\n--vm-memory-mib\n12288\n");
         assert!(saved(sized.as_bytes()).is_some_and(|p| p.guest == Some(("/kit", Some("12288")))));
         for bad in [
