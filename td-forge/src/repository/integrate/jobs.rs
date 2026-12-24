@@ -159,6 +159,30 @@ enum Dispatch<'a> {
     AllExact(&'a [OsString]),
 }
 
+/// Which check goes first. A result check takes seconds and is all that
+/// its landing still waits for, so no full check holds it up. One that
+/// only an automatic landing needs yields to every check a PR needs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Result,
+    Full,
+    Last,
+}
+
+impl Turn {
+    fn takes(self, item: &queue::Item) -> bool {
+        let passed = item
+            .prepared
+            .as_ref()
+            .is_some_and(|p| p.checks.full.state == "pass");
+        match self {
+            Self::Result => passed,
+            Self::Full => !passed,
+            Self::Last => true,
+        }
+    }
+}
+
 fn claim(
     admission: &impl Reservations,
     path: &Path,
@@ -167,7 +191,7 @@ fn claim(
     dispatch: Dispatch<'_>,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    let queue = queue::select(
+    let mut queue = queue::select(
         admission,
         path,
         retry.map_or(queue::View::Plain, |r| queue::View::Ticket(&r.ticket)),
@@ -175,12 +199,14 @@ fn claim(
     if &queue.policy.suite != suite {
         return Err(refs::Error::Stale.into());
     }
+    // Within a turn the older push goes first, whatever its branch's name.
+    queue.items.sort_unstable_by_key(|item| item.revision);
+    let queue = queue;
     let wanted = standing::wanted(admission, &queue.items)?;
-    // A check that only an automatic landing needs comes after every check
-    // a PR needs at all.
-    let turns = [false, true].into_iter();
-    let turns = turns.flat_map(|last| queue.items.iter().map(move |item| (last, item)));
-    for (last, item) in turns {
+    let turns = [Turn::Result, Turn::Full, Turn::Last].into_iter();
+    let turns = turns.flat_map(|turn| queue.items.iter().map(move |item| (turn, item)));
+    for (turn, item) in turns.filter(|(turn, item)| turn.takes(item)) {
+        let last = turn == Turn::Last;
         let Some(prepared) = item
             .prepared
             .as_ref()

@@ -1091,6 +1091,50 @@ fn a_merge_does_not_land_by_hand_on_an_older_pass() {
     assert_eq!(main_id(&f), p.tip);
 }
 
+#[test]
+#[ignore = "requires host Git"]
+fn result_checks_go_first_and_then_the_older_push() {
+    // `work/other` is the later push, and first by name.
+    for passed in [false, true] {
+        let (f, base) = world("split", RULES);
+        change(&f);
+        let (pin, tip) = pushed(&f, &base, "b/y.rs", "other\n");
+        f.run(PREPARE);
+        if passed {
+            let log = f.run(&["candidate-log", "repo", OTHER, &pin]);
+            assert!(log.contains(&tip), "{log}");
+            let key = log.split_whitespace().nth(11).unwrap();
+            f.run(&["start-check", "repo", OTHER, &pin, key, "0"]);
+            f.run(&[
+                "finish-check",
+                "repo",
+                OTHER,
+                &pin,
+                key,
+                "1",
+                "pass",
+                EVIDENCE,
+            ]);
+        }
+        let order: Vec<_> = (0..if passed { 3 } else { 4 })
+            .map(|_| {
+                let fields = check(&f, "pass");
+                let result = fields.iter().any(|field| field == "record");
+                (fields.get(3).unwrap().clone(), result)
+            })
+            .collect();
+        let row = |name: &str, result| (name.to_owned(), result);
+        let topic = [row(TOPIC, false), row(TOPIC, true)];
+        if passed {
+            assert_eq!(order, [&[row(OTHER, true)], &topic[..]].concat());
+        } else {
+            let other = [row(OTHER, false), row(OTHER, true)];
+            assert_eq!(order, [topic, other].concat());
+        }
+        assert_eq!(f.run(CLAIM), "");
+    }
+}
+
 /// A check that only an automatic landing needs waits for every check a PR
 /// needs, and gives its builder up once nothing waits for it.
 #[test]

@@ -1292,8 +1292,10 @@ tip matches an older submission.
 
 The local operator runs `claim-check REPO SUITE` with the expected
 suite digest. Refuse a configuration mismatch. Scan current pending
-tickets in branch order. Claim at most one unchecked key, returning
-nothing if none can be claimed. A key whose latest attempt an
+tickets for result checks first, which take seconds and are all their
+landings wait for, then for full checks, then for those only a landing
+by itself needs, each in the order of the pushes. Claim at most one
+unchecked key, returning nothing if none can be claimed. A key whose latest attempt an
 [override](#check-override) canceled counts as unchecked for a later
 ticket. Skip an overridden ticket. Never retry, supersede ongoing work,
 approve or land. Concurrent callers can dispatch different jobs.
