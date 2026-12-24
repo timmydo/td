@@ -36,10 +36,10 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "fd-source",
         aliases: &[],
-        url: "https://static.crates.io/crates/fd-find/fd-find-10.5.1.crate",
-        sha256: "d3d01f6d39c2cc05c28551a22ae66f82ef1526176ca9ad52073323528a7609f7",
-        file: "fd-find-10.5.1.crate",
-        version: "10.5.1",
+        url: "https://static.crates.io/crates/fd-find/fd-find-10.5.2.crate",
+        sha256: "f7e6acb754467c87dddb589ea068a0b07249da8b99231fec1c329419c9cfc72e",
+        file: "fd-find-10.5.2.crate",
+        version: "10.5.2",
     },
     PinDef {
         key: "git-x86-64-source",

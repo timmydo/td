@@ -11,7 +11,7 @@
 # is self-defeating: the runner
 # re-derives from the pins every run and reds on disagreement.
 ca-certificates-source ll3aqh6crw7dqk9jnh5q304jrh4d9k6a-ca-certificates-source
-fd-source ky623w2y3nfb1ddjv8yrnv7bp70dw5c7-fd-source
+fd-source z7h84nl0xn3mmgibcvisby1kwaabnhg5-fd-source
 git-x86-64-source 2qjp9si44rmdvvc22pvwb9bp463bihi3-git-x86-64-source
 intel-microcode-source 7lzlq8r3lh7dkjm9jak7vmgr7v48i21l-intel-microcode-source
 jetbrains-mono-nerd-font-source 632myin1d84lnr23d9ma4f4iwgs13bk2-jetbrains-mono-nerd-font-source
