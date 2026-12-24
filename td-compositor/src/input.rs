@@ -720,14 +720,15 @@ impl KeyBindings {
             let control = self.pressed(KEY_LEFTCTRL) || self.pressed(KEY_RIGHTCTRL);
             if self.asking {
                 let meta = self.pressed(KEY_LEFTMETA) || self.pressed(KEY_RIGHTMETA);
-                decision.screenshot = if event.code == KEY_A
-                    && meta
+                let super_only = meta
                     && !control
                     && !self.pressed(KEY_LEFTALT)
                     && !self.pressed(KEY_RIGHTALT)
                     && !self.pressed(KEY_LEFTSHIFT)
-                    && !self.pressed(KEY_RIGHTSHIFT)
-                {
+                    && !self.pressed(KEY_RIGHTSHIFT);
+                decision.screenshot = if event.code == KEY_R && super_only {
+                    Some(ScreenshotAction::RecordMemo)
+                } else if event.code == KEY_A && super_only {
                     Some(ScreenshotAction::Pause)
                 } else if event.code == KEY_ESC || (event.code == KEY_G && control) {
                     Some(ScreenshotAction::Cancel)
@@ -3240,7 +3241,7 @@ impl InputTarget for LiveInputTarget {
     }
 
     fn asking(&self) -> Option<bool> {
-        Some(self.runtime.lock().is_ok_and(|rt| rt.asking()))
+        Some(self.runtime.lock().is_ok_and(|rt| rt.local_card_open()))
     }
 
     fn launcher(&mut self, action: LauncherAction) -> Result<bool, String> {
@@ -9207,6 +9208,7 @@ mod tests {
                 Bound::Launch(LaunchRequest::Agent) => "CODING AGENT",
                 Bound::Launch(LaunchRequest::Software) => "SOFTWARE",
                 Bound::Launch(LaunchRequest::Mixer) => "SOUND",
+                Bound::Launch(LaunchRequest::Recorder) => "SOUND RECORDER",
                 Bound::Launch(LaunchRequest::Notebook) => "PASSWORD NOTEBOOK",
                 Bound::Launch(LaunchRequest::Application(_)) => "APPLICATION",
                 Bound::Launch(LaunchRequest::Install(_)) => "INSTALL",
@@ -9723,6 +9725,22 @@ mod tests {
             assert_eq!(print.screenshot, Some(ScreenshotAction::Take));
             assert!(print.forward.is_none() && print.command.is_none());
             assert!(bindings.feed(key(KEY_SYSRQ, KEY_RELEASE)).forward.is_none());
+        }
+    }
+
+    #[test]
+    fn memo_start_needs_super_and_a_local_card() {
+        for (asking, meta) in [(false, true), (true, false), (true, true)] {
+            let mut bindings = KeyBindings {
+                asking,
+                screenshot_open: asking,
+                ..KeyBindings::default()
+            };
+            if meta {
+                bindings.feed(key(KEY_LEFTMETA, KEY_PRESS));
+            }
+            let action = bindings.feed(key(KEY_R, KEY_PRESS)).screenshot;
+            assert_eq!(action == Some(ScreenshotAction::RecordMemo), asking && meta);
         }
     }
 

@@ -61,7 +61,9 @@ NAME`, for an application name in the registry grammar that root checks
 and terminal-exec checks again. Request `30` is the task manager's fixed
 exec of /bin/td-mixer, the sound panel, with no arguments and the fixed
 human Wayland socket. Request `34` starts /bin/td-settings with no
-arguments in the verified account home. They add no raw syscall,
+arguments in the verified account home. Request `35` starts
+`/bin/td-mixer --recorder` there with the fixed display.
+They add no raw syscall,
 descriptor or credential operation. Request 0d starts no human program:
 root itself runs the fixed /bin/td-svc client with `start NAME`, for
 an application name in the registry grammar that root's immutable

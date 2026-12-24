@@ -2,6 +2,7 @@
 //! argument but these.
 #![forbid(unsafe_code)]
 
+mod recorder;
 mod window;
 
 use std::io::Write;
@@ -12,13 +13,15 @@ const USAGE: &str = "td-mixer
   each application's level, from td-audio's socket
   /run/td-audio/native. Up/Down move, Left/Right step a level by 5%,
   m mutes it, Return makes an output the one that plays.
+td-mixer --recorder
+  Record private voice memos in ~/Recordings, play them back or test speakers.
 td-mixer --preview WIDTHxHEIGHT
   Write the window's first frame as a PPM to standard output, without
   asking the daemon anything.
 td-mixer --font-license
   Print the embedded font notices.
 
-F1, or a click on the status row, lists the keys.";
+In the sound panel, F1 or a click on the status row lists the keys.";
 
 fn main() -> ExitCode {
     match run() {
@@ -66,6 +69,7 @@ fn run() -> Result<(), Error> {
             );
             Ok(())
         }
+        Some("--recorder") if args.next().is_none() => recorder::run().map_err(Error::Window),
         Some("--preview") => {
             let size = args
                 .next()

@@ -360,6 +360,7 @@ fn terminal_command(
         | Program::Dua
         | Program::Agent
         | Program::Mixer
+        | Program::Recorder
         | Program::Software => {}
     }
     Ok(command)
@@ -434,7 +435,7 @@ fn terminal_arguments(
     arguments: &[String],
 ) -> Result<(u32, &str, u64, Program, Option<&str>), String> {
     const USAGE: &str = "terminal-exec requires UID GENERATION HANDLE \
-                         [task|taskmgr|editor|photo|review|settings|dua|agent|mixer|software [APP]]";
+                         [task|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]]";
     let (uid, generation, handle, terminal, select) = match arguments {
         [uid, generation, handle] => (uid, generation, handle, Some(Program::Home), None),
         [uid, generation, handle, literal] => (
@@ -816,6 +817,7 @@ enum Program {
     Agent,
     Software,
     Mixer,
+    Recorder,
 }
 
 impl Program {
@@ -841,6 +843,7 @@ impl Program {
             Self::Agent => Some("agent"),
             Self::Software => Some("software"),
             Self::Mixer => Some("mixer"),
+            Self::Recorder => Some("recorder"),
         }
     }
 
@@ -859,6 +862,7 @@ impl Program {
             "agent" => Self::Agent,
             "software" => Self::Software,
             "mixer" => Self::Mixer,
+            "recorder" => Self::Recorder,
             _ => return None,
         })
     }
@@ -875,15 +879,16 @@ impl Program {
             Self::Dua => Some("/bin/td-dua"),
             Self::Agent => Some("/bin/td-agent"),
             Self::Software => Some("/bin/td-software"),
-            Self::Mixer => Some("/bin/td-mixer"),
+            Self::Mixer | Self::Recorder => Some("/bin/td-mixer"),
             Self::Home | Self::Task | Self::Sandbox => None,
         }
     }
 
-    /// Only td-review takes a mode argument. No caller selects a path.
+    /// Mode arguments are fixed by the authority. No caller selects a path.
     fn desktop_arguments(self) -> &'static [&'static str] {
         match self {
             Self::Review => &["--choose-repo"],
+            Self::Recorder => &["--recorder"],
             Self::Home
             | Self::Settings
             | Self::Sandbox
@@ -923,7 +928,8 @@ impl Program {
             | Self::Settings
             | Self::Review
             | Self::Dua
-            | Self::Mixer => Vec::new(),
+            | Self::Mixer
+            | Self::Recorder => Vec::new(),
         }
     }
 
@@ -938,7 +944,8 @@ impl Program {
             | Self::Review
             | Self::Settings
             | Self::Dua
-            | Self::Agent => true,
+            | Self::Agent
+            | Self::Recorder => true,
             Self::Home
             | Self::Sandbox
             | Self::Task
@@ -1019,6 +1026,7 @@ fn request(bytes: &[u8]) -> Result<Request, String> {
             Ok(Request::SoftwareAt(name.to_string()))
         }
         [0x30] => Ok(Request::Start(Program::Mixer)),
+        [0x35] => Ok(Request::Start(Program::Recorder)),
         [0x23] => Ok(Request::Installed),
         [0x2c, operands @ ..] => Ok(Request::Grants(crate::grant_requests::Request::decode(
             operands,

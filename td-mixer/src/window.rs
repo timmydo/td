@@ -87,7 +87,7 @@ impl Handler for Session {
     }
 }
 
-fn surface(
+pub(super) fn surface(
     admission: &impl td_alloc::Reservations,
     width: usize,
     height: usize,
@@ -102,12 +102,8 @@ fn surface(
 pub fn run() -> Result<(), String> {
     let admission = td_alloc::Budget::new(usize::MAX).map_err(|_| String::new())?;
     let initial = surface(&admission, WIDTH, HEIGHT)?;
-    let endpoint = td_ui::wayland::endpoint(
-        std::env::var_os("WAYLAND_SOCKET"),
-        std::env::var_os("WAYLAND_DISPLAY"),
-        std::env::var_os("XDG_RUNTIME_DIR"),
-    )?;
-    let stream = td_ui::wayland::connect(endpoint)?;
+    let stream = connect()?;
+
     let worker = Worker::start_in(
         admission.try_clone().map_err(|_| String::new())?,
         Path::new(td_mixer::SOCKET),
@@ -119,11 +115,27 @@ pub fn run() -> Result<(), String> {
         app: App::with_admission(admission, initial),
         worker,
     };
+    show(&mut session, "td-mixer", stream)
+}
+
+pub(super) fn connect() -> Result<std::os::unix::net::UnixStream, String> {
+    let endpoint = td_ui::wayland::endpoint(
+        std::env::var_os("WAYLAND_SOCKET"),
+        std::env::var_os("WAYLAND_DISPLAY"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )?;
+    td_ui::wayland::connect(endpoint)
+}
+pub(super) fn show(
+    session: &mut impl Handler,
+    id: &str,
+    stream: std::os::unix::net::UnixStream,
+) -> Result<(), String> {
     let typeface = td_ui::pinned_face::load_or_note(
-        "td-mixer",
+        id,
         std::env::var_os(td_ui::pinned_face::SETTING).as_deref(),
     );
-    td_ui::window::run(&mut session, stream, std::env::temp_dir(), typeface)
+    td_ui::window::run(session, stream, std::env::temp_dir(), typeface)
 }
 
 /// The panel's first size: narrower and shorter than a document window.

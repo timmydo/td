@@ -1012,6 +1012,7 @@ pub struct Runtime {
     /// Print's worker, and whether it can save in the home folder.
     screenshots: Option<(SyncSender<crate::screenshot::Job>, bool)>,
     agent_capture_enabled: bool,
+    memo_ticker: bool,
     agent_serial: u64,
     voice_as_text: bool,
     #[cfg(test)]
@@ -1388,6 +1389,7 @@ impl Runtime {
             clipboard_writer: None,
             screenshots: None,
             agent_capture_enabled: false,
+            memo_ticker: false,
             agent_serial: 0,
             voice_as_text: true,
             #[cfg(test)]
@@ -3800,6 +3802,7 @@ impl Runtime {
             || self.resetting
             || !(display.requested || idle)
             || self.scene.attention_visible()
+            || self.scene.screenshot.memo.is_some()
             || self.in_flight.is_some()
             || self.compound_settle.is_some()
         {
@@ -6545,6 +6548,7 @@ impl Runtime {
     /// The sampler's tick is also what ends a screenshot notice, so the
     /// line takes the bar back within a second of the notice's time.
     pub fn set_bar_status(&mut self, status: crate::bar::Status) -> Result<(), String> {
+        self.memo_ticker = true;
         let expired = self
             .notice_until
             .is_some_and(|until| Instant::now() >= until);
@@ -6712,17 +6716,140 @@ impl Runtime {
             && (!self.desktop.attached || self.desktop_available())
     }
 
+    pub(crate) fn local_card_open(&self) -> bool {
+        self.scene.screenshot.memo.is_some() || self.asking()
+    }
+
+    pub(crate) fn request_memo(
+        &mut self,
+        stream: std::os::unix::net::UnixStream,
+    ) -> Result<(), String> {
+        if !self.memo_ticker
+            || !self.agent_scene_available()
+            || self.desktop.attached
+            || self.scene.modal()
+            || self.scene.screenshot.prompt.is_some()
+        {
+            return Ok(());
+        }
+        let Some(target) = self.memo_target() else {
+            return Ok(());
+        };
+        let label = self
+            .scene
+            .title(target.key)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.scene.app_id(target.key))
+            .unwrap_or("Untitled");
+        let Some(memo) = crate::screenshot::Memo::new(stream, target, label) else {
+            return Ok(());
+        };
+        self.scene.screenshot.memo = Some(memo);
+        self.paint_memo()
+    }
+
+    fn paint_memo(&mut self) -> Result<(), String> {
+        if let Err(e) = self.repaint().and_then(|()| self.refresh_focus()) {
+            self.scene.screenshot.close();
+            // Attempt both restorations even when the display is failing.
+            let _ = self.repaint();
+            let _ = self.refresh_focus();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn memo_target(&self) -> Option<crate::commit::Target> {
+        if !self.agent_capture_allowed()
+            || self.display.asleep
+            || self.display.waking
+            || self.display.requested
+            || self.desktop.attached
+            || self.scene.portal_modal().is_some()
+        {
+            return None;
+        }
+        let key = self.topmost_parented(self.scene.focused()?);
+        self.scene.is_mapped(key).then_some(crate::commit::Target {
+            key,
+            generation: self.surface_generation(key),
+        })
+    }
+
+    fn memo_allowed(&self) -> bool {
+        self.scene
+            .screenshot
+            .memo
+            .as_ref()
+            .is_some_and(|memo| self.memo_target() == Some(memo.target))
+    }
+
+    fn poll_memo(&mut self) -> bool {
+        if self.memo_allowed() {
+            if let Some(changed) = self
+                .scene
+                .screenshot
+                .memo
+                .as_mut()
+                .and_then(|memo| memo.poll())
+            {
+                return changed;
+            }
+        }
+        self.scene.screenshot.close();
+        // The caller repaints on change.
+        let _ = self.refresh_focus();
+        true
+    }
+
+    fn memo_action(&mut self, action: ScreenshotAction) -> Result<bool, String> {
+        let allowed = self.memo_allowed();
+        if let Some(memo) = self.scene.screenshot.memo.as_mut().filter(|_| allowed) {
+            match action {
+                ScreenshotAction::RecordMemo => {
+                    #[cfg(test)]
+                    let connect = {
+                        let mic = self.next_mic.take();
+                        move || mic
+                    };
+                    #[cfg(not(test))]
+                    let connect =
+                        || std::os::unix::net::UnixStream::connect("/run/td-voice/record").ok();
+                    if memo.begin(&self.admission, connect).is_none() {
+                        self.scene.screenshot.close();
+                    }
+                }
+                ScreenshotAction::Submit => {
+                    memo.finish();
+                    if memo.poll().is_none() {
+                        self.scene.screenshot.close();
+                    }
+                }
+                ScreenshotAction::Cancel => self.scene.screenshot.close(),
+                _ => return Ok(true),
+            }
+        } else {
+            self.scene.screenshot.close();
+        }
+        self.paint_memo()?;
+        Ok(self.scene.screenshot.memo.is_some())
+    }
+
     /// Print's chooser (DESIGN.md, "Screenshots"). Answers whether the card
     /// is up afterwards, as `help` does, so the adapter routes the next key
     /// to it.
     pub fn screenshot(&mut self, action: ScreenshotAction) -> Result<bool, String> {
+        if self.scene.screenshot.memo.is_some() {
+            return self.memo_action(action);
+        }
         if self.asking() {
             return self.ask_local(action);
         }
         let destination = match action {
             ScreenshotAction::Take => return self.take_screenshot(),
             ScreenshotAction::Ask => return self.ask_local(action),
-            ScreenshotAction::Pause
+            ScreenshotAction::RecordMemo
+            | ScreenshotAction::Pause
             | ScreenshotAction::PointerPress
             | ScreenshotAction::Tab
             | ScreenshotAction::Review
@@ -7795,7 +7922,9 @@ impl Runtime {
     }
 
     pub(crate) fn protect_desktop(&mut self) -> Result<(), String> {
-        if self.scene.screenshot.prompt.take().is_some() {
+        if self.scene.screenshot.memo.take().is_some()
+            | self.scene.screenshot.prompt.take().is_some()
+        {
             self.repaint()?;
         }
         self.desktop.protected = self
@@ -7820,7 +7949,7 @@ impl Runtime {
     }
 
     pub(crate) fn attach_desktop(&mut self) -> bool {
-        if self.desktop.attached || self.asking() {
+        if self.desktop.attached || self.local_card_open() {
             return false;
         }
         if self.scene.screenshot.prompt.take().is_some() {
@@ -12462,6 +12591,191 @@ mod tests {
             Some("Viewer prompt delivery failed")
         );
         assert!(rt.prompt_mut().unwrap().recording.is_none());
+    }
+
+    #[test]
+    fn memo_requires_a_local_start_and_explicit_delivery() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use ScreenshotAction::*;
+        for send in [false, true] {
+            let (mut rt, _) = recorded(false);
+            let queue = app_launcher(&mut rt);
+            let (client, mut app) = UnixStream::pair().unwrap();
+            let (stream, mut mic) = UnixStream::pair().unwrap();
+            rt.next_mic = Some(stream);
+            rt.memo_ticker = true;
+            app_window(&mut rt, 3, "td-recorder");
+            rt.request_memo(client).unwrap();
+            assert!(rt.local_card_open());
+            assert!(!rt.attach_desktop());
+            assert!(rt.screenshot(Submit).unwrap());
+            assert!(rt.next_mic.is_some());
+            rt.screenshot(RecordMemo).unwrap();
+            let timeout = Duration::from_secs(3);
+            mic.set_read_timeout(Some(timeout)).unwrap();
+            let mut op = [0];
+            mic.read_exact(&mut op).unwrap();
+            assert_eq!(op, [4]);
+            mic.write_all(&[255]).unwrap();
+            mic.write_all(&[7; 6400]).unwrap();
+            let until = Instant::now() + timeout;
+            while !rt.advance_voice() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.set_nonblocking(true).unwrap();
+            assert_eq!(
+                app.read(&mut op).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            app.set_nonblocking(false).unwrap();
+            app.set_read_timeout(Some(timeout)).unwrap();
+            if send {
+                rt.screenshot(Submit).unwrap();
+                mic.read_exact(&mut op).unwrap();
+                assert_eq!(op, [1]);
+                mic.write_all(&6402u32.to_be_bytes()).unwrap();
+                mic.write_all(&[8, 9]).unwrap();
+                while rt.local_card_open() {
+                    rt.advance_voice();
+                    assert!(Instant::now() < until);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let mut reply = Vec::new();
+                app.read_to_end(&mut reply).unwrap();
+                assert_eq!(
+                    reply,
+                    [&6402u32.to_be_bytes()[..], &[7; 6400], &[8, 9]].concat()
+                );
+            } else {
+                assert!(!rt.screenshot(Cancel).unwrap());
+                assert_eq!(mic.read(&mut op).unwrap(), 0);
+                assert_eq!(app.read(&mut op).unwrap(), 0);
+            }
+            assert!(queue.program().is_none());
+        }
+    }
+
+    #[test]
+    fn memo_requires_a_lit_display_and_defers_sleep_until_dismissal() {
+        let (chain, _) = crate::drm::testing::chain(800, 600);
+        let mut rt = Runtime::new(chain);
+        rt.enable_agent_capture();
+        rt.memo_ticker = true;
+        app_window(&mut rt, 3, "td-recorder");
+        let (client, _app) = std::os::unix::net::UnixStream::pair().unwrap();
+        rt.request_memo(client).unwrap();
+        assert!(rt.local_card_open());
+        while let Some(frame) = rt.frame_in_flight() {
+            rt.output_event(OutputEvent::Presented(frame)).unwrap();
+        }
+        rt.set_idle_sleep(Some(Duration::from_secs(1)));
+        let idle = Instant::now() + Duration::from_secs(2);
+        rt.display_idle_tick(idle);
+        assert!(!rt.display_asleep());
+        rt.screenshot(ScreenshotAction::Cancel).unwrap();
+        while let Some(frame) = rt.frame_in_flight() {
+            rt.output_event(OutputEvent::Presented(frame)).unwrap();
+        }
+        rt.display_idle_tick(idle);
+        assert!(rt.display_asleep());
+        let (client, _app) = std::os::unix::net::UnixStream::pair().unwrap();
+        rt.request_memo(client).unwrap();
+        assert!(!rt.local_card_open());
+        rt.input_activity(idle);
+        assert!(!rt.display_asleep());
+        rt.request_display_sleep();
+        let (client, _app) = std::os::unix::net::UnixStream::pair().unwrap();
+        rt.request_memo(client).unwrap();
+        assert!(!rt.local_card_open());
+    }
+
+    #[test]
+    fn memo_is_unavailable_to_viewers_and_protected_clients() {
+        let (mut rt, _) = recorded(false);
+        rt.enable_agent_capture();
+        rt.memo_ticker = true;
+        app_window(&mut rt, 3, "td-recorder");
+        assert!(rt.attach_desktop());
+        rt.request_memo(std::os::unix::net::UnixStream::pair().unwrap().0)
+            .unwrap();
+        assert!(!rt.local_card_open());
+        let (mut rt, _) = recorded(false);
+        rt.enable_agent_capture();
+        rt.memo_ticker = true;
+        app_window(&mut rt, 3, "td-recorder");
+        let (client, _app) = std::os::unix::net::UnixStream::pair().unwrap();
+        rt.request_memo(client).unwrap();
+        assert!(rt.local_card_open());
+        rt.protect_desktop().unwrap();
+        assert!(!rt.local_card_open());
+    }
+
+    #[test]
+    fn memo_dismissal_restores_the_screen_and_does_not_delay_voice_delivery() {
+        let root = crate::temp_dir::TempDir::new("memo-screen").unwrap();
+        let path = root.path().join("frame");
+        let mut rt = Runtime::new(Framebuffer::test_file(&path, 800, 600, 3200).unwrap());
+        rt.enable_agent_capture();
+        rt.memo_ticker = true;
+        app_window(&mut rt, 3, "td-recorder");
+        let (client, _app) = std::os::unix::net::UnixStream::pair().unwrap();
+        rt.fail_next_repaint();
+        assert!(rt.request_memo(client).is_err());
+        assert!(!rt.local_card_open());
+        let before = std::fs::read(&path).unwrap();
+        let (client, _app) = std::os::unix::net::UnixStream::pair().unwrap();
+        rt.request_memo(client).unwrap();
+        assert!(rt.local_card_open());
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt.voice_delivery = Some(rx);
+        tx.send(()).unwrap();
+        rt.advance_voice();
+        assert!(rt.voice_delivery.is_none());
+        rt.fail_next_repaint();
+        assert!(rt.screenshot(ScreenshotAction::Submit).is_err());
+        assert!(!rt.local_card_open());
+        assert!(std::fs::read(&path).unwrap() == before);
+    }
+
+    #[test]
+    fn memo_wire_refuses_a_request_without_a_matching_focused_client() {
+        use std::io::{Read, Write};
+        let (mut rt, _) = recorded(false);
+        rt.enable_agent_capture();
+        rt.memo_ticker = true;
+        app_window(&mut rt, 3, "td-recorder");
+        let runtime = Mutex::new(rt);
+        let (client, mut app) = std::os::unix::net::UnixStream::pair().unwrap();
+        app.write_all(&[22]).unwrap();
+        crate::screenshot::deliver(client, &runtime).unwrap();
+        assert!(!runtime.lock().unwrap().local_card_open());
+        assert_eq!(app.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn memo_rechecks_the_destination_on_keys_and_status_ticks() {
+        for tick in [false, true] {
+            let (mut rt, _) = recorded(false);
+            rt.enable_agent_capture();
+            let key = app_window(&mut rt, 3, "td-recorder");
+            let (client, _app) = std::os::unix::net::UnixStream::pair().unwrap();
+            rt.request_memo(client).unwrap();
+            assert!(!rt.local_card_open());
+            rt.memo_ticker = true;
+            let (client, mut app) = std::os::unix::net::UnixStream::pair().unwrap();
+            rt.request_memo(client).unwrap();
+            assert!(rt.local_card_open());
+            rt.retire_surface(key);
+            if tick {
+                assert!(rt.advance_voice());
+            } else {
+                assert!(!rt.screenshot(ScreenshotAction::Submit).unwrap());
+            }
+            assert!(!rt.local_card_open());
+            assert_eq!(std::io::Read::read(&mut app, &mut [0]).unwrap(), 0);
+        }
     }
 
     #[test]

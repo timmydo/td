@@ -290,7 +290,8 @@ impl Runtime {
             .prompt_mut()
             .and_then(|p| p.task.as_ref())
             .is_some_and(|t| t.follow_up.is_some());
-        if !deferred
+        if self.scene.screenshot.memo.is_none()
+            && !deferred
             && !self.scene.screenshot.prompt.as_ref().is_some_and(|p| {
                 p.recording.is_some()
                     || p.remote.is_some()
@@ -336,6 +337,9 @@ impl Runtime {
         true
     }
     pub(super) fn advance_voice(&mut self) -> bool {
+        if self.scene.screenshot.memo.is_some() {
+            return self.poll_memo() | self.poll_voice_delivery();
+        }
         let mut changed = false;
         if let Some(p) = self.scene.screenshot.prompt.as_mut() {
             if let Some(s) = &p.speech {

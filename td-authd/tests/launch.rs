@@ -152,6 +152,8 @@ fn the_caller_can_only_start_poll_or_keep_the_channel_alive() {
     assert_eq!(request(&[0x34]).unwrap(), Request::Start(Program::Settings));
     assert_eq!(request(&[0x0b]).unwrap(), Request::Start(Program::Dua));
     assert_eq!(request(&[0x0c]).unwrap(), Request::Start(Program::Agent));
+    assert_eq!(request(&[0x35]).unwrap(), Request::Start(Program::Recorder));
+    assert!(request(&[0x35, 0]).is_err());
     assert_eq!(request(&[0x30]).unwrap(), Request::Start(Program::Mixer));
     assert_eq!(
         request(b"\x0dfirefox").unwrap(),
@@ -782,6 +784,7 @@ fn software_opens_at_an_application_named_in_the_registry_grammar() {
         (Program::Software, "Firefox"),
         (Program::Software, "--help"),
         (Program::Mixer, "firefox"),
+        (Program::Recorder, "firefox"),
     ] {
         assert!(
             terminal_command(
@@ -812,6 +815,7 @@ fn terminal_exec_takes_an_application_only_for_td_software() {
     for bad in [
         &["editor", "firefox"][..],
         &["mixer", "firefox"],
+        &["recorder", "firefox"],
         &["software", "Firefox"],
         &["software", "firefox", "mail"],
         &["software", ""],
@@ -888,6 +892,7 @@ fn every_selection_literal_names_its_program_back() {
         Program::Agent,
         Program::Software,
         Program::Mixer,
+        Program::Recorder,
     ] {
         let literal = program.selection().unwrap();
         assert_eq!(Program::from_selection(literal), Some(program), "{literal}");
@@ -926,6 +931,12 @@ fn desktop_programs_exec_fixed_binaries_from_the_validated_home() {
             &["--choose-repo"][..],
         ),
         (Program::Settings, "settings", "/bin/td-settings", none),
+        (
+            Program::Recorder,
+            "recorder",
+            "/bin/td-mixer",
+            &["--recorder"][..],
+        ),
         (Program::Dua, "dua", "/bin/td-dua", none),
         (Program::Agent, "agent", "/bin/td-agent", none),
     ] {
@@ -1011,6 +1022,7 @@ fn only_launches_placed_in_the_account_require_the_primary_account() {
         Program::Agent,
         Program::Software,
         Program::Mixer,
+        Program::Recorder,
     ] {
         let mut loaded = false;
         let result = terminal_command(

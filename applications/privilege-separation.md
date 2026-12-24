@@ -13,7 +13,7 @@ trust boundary and lists every part; read it first.
 | `td-jail` (stage 0/1) | 1000 | fully unprivileged — resolve, register, unshare. It writes only under `~/.td/app` (`applications/packages.md#writable-state-stays-in-the-home-directory`), where `td-firstboot` may already have placed a first configuration as the user's own files; packages are read-only store paths (`applications/packages.md#where-packages-live`) |
 | `td-authd` | root | fixed human terminal and task-manager launcher |
 | `td-jail` | 1000 | it *is* the boundary; it holds nothing |
-| `td-audio` | **`audio`** | `applications/audio.md#the-daemon-and-its-account` — dedicated audio uid. The separate voice socket accepts only the compositor uid for microphone prompts |
+| `td-audio` | **`audio`** | `applications/audio.md#the-daemon-and-its-account` — dedicated audio uid. The separate voice socket accepts only the compositor uid for microphone prompts and voice memos |
 | the app | 1000, identity-mapped | upstream's model; see below |
 
 The personal notebook reserves UID/GID 989 (`tdv1000`) separately from
@@ -190,6 +190,10 @@ task manager's shape: no argument, the display alone added, from `/`. It
 is an ordinary controller of td-audio's socket, which admits the human's
 uid as one already, so its SOUND card and the bar's audio field add ways
 to start, not a new reach.
+Request 35 opens `/bin/td-mixer --recorder` from the verified home.
+The focused human process can ask the compositor for a memo. The local
+seat must explicitly start recording and release the clip
+(td-compositor/DESIGN.md, “Sound Recorder”).
 Request 34 launches `/bin/td-settings` without arguments from the
 verified account home under the same checks. Optional services use
 the account's own worker controls and gain no elevation.

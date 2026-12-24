@@ -57,6 +57,7 @@ pub enum LaunchRequest {
     Software,
     /// The sound panel, td-mixer (applications/audio.md#the-daemon-and-its-account).
     Mixer,
+    Recorder,
     /// The password notebook, which root opens (td-pass/DESIGN.md).
     Notebook,
     /// The launcher table's application at this position in the card's
@@ -90,6 +91,7 @@ impl LaunchRequest {
             Self::Agent => Some(crate::authority::Program::Agent),
             Self::Software => Some(crate::authority::Program::Software),
             Self::Mixer => Some(crate::authority::Program::Mixer),
+            Self::Recorder => Some(crate::authority::Program::Recorder),
             Self::UiDemo
             | Self::Terminal
             | Self::Notebook
@@ -143,6 +145,11 @@ const AUTHORITY_ENTRIES: &[Entry] = &[
         label: "SOUND",
         search: "sound audio volume output speakers headphones hdmi mute mixer",
         request: Some(LaunchRequest::Mixer),
+    },
+    Entry {
+        label: "SOUND RECORDER",
+        search: "sound recorder record audio microphone mic voice memo wav playback",
+        request: Some(LaunchRequest::Recorder),
     },
     Entry {
         label: "TEXT EDITOR",
@@ -1073,6 +1080,7 @@ pub(crate) fn launch_command(
         | LaunchRequest::Dua
         | LaunchRequest::Agent
         | LaunchRequest::Software
+        | LaunchRequest::Recorder
         | LaunchRequest::Mixer => {
             return Err("desktop programs are not configured for this development launcher".into());
         }
@@ -1959,6 +1967,7 @@ mod authority_entry_tests {
         "td-term (sandbox)",
         "TASK MANAGER",
         "SOUND",
+        "SOUND RECORDER",
         "TEXT EDITOR",
         "PHOTOS",
         "CODE REVIEW",
@@ -2131,6 +2140,7 @@ mod authority_entry_tests {
                 | (LaunchRequest::Agent, Some(Program::Agent))
                 | (LaunchRequest::Software, Some(Program::Software))
                 | (LaunchRequest::Mixer, Some(Program::Mixer))
+                | (LaunchRequest::Recorder, Some(Program::Recorder))
         )
     }
 
@@ -2158,6 +2168,8 @@ mod authority_entry_tests {
             ("flathub", "SOFTWARE", LaunchRequest::Software),
             ("headphones", "SOUND", LaunchRequest::Mixer),
             ("volume", "SOUND", LaunchRequest::Mixer),
+            ("voice memo", "SOUND RECORDER", LaunchRequest::Recorder),
+            ("mic", "SOUND RECORDER", LaunchRequest::Recorder),
         ] {
             launcher.apply(LauncherAction::Open);
             for character in word.chars() {
@@ -2369,6 +2381,7 @@ mod authority_entry_tests {
             LaunchRequest::Agent,
             LaunchRequest::Software,
             LaunchRequest::Mixer,
+            LaunchRequest::Recorder,
             LaunchRequest::Notebook,
         ] {
             assert!(launch_command(&options, request, 1).is_err(), "{request:?}");

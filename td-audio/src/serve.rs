@@ -33,6 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const SOCKET_PATH: &str = "/run/td-audio/native";
 
 const VOICE_PATH: &str = "/run/td-voice/record";
+#[cfg(test)]
 const CLIP_BYTES: usize = 12 * 16000 * 2;
 
 fn voice_listener() -> io::Result<UnixListener> {
@@ -88,9 +89,12 @@ fn record_from<R: Read>(
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     let mut begin = [0];
     stream.read_exact(&mut begin)?;
-    if begin != [3] {
-        return Ok(());
-    }
+    let seconds = match begin {
+        [3] => 12,
+        [4] => 302, // Five-minute memo plus time for the stop request.
+        _ => return Ok(()),
+    };
+    let limit = seconds as usize * 32000;
     stream.set_nonblocking(true)?;
     let start = Instant::now();
     let mut file = open()?;
@@ -98,7 +102,7 @@ fn record_from<R: Read>(
     let mut sent = 0;
     let mut buffer = [0; 8192];
     loop {
-        if start.elapsed() >= Duration::from_secs(12) {
+        if start.elapsed() >= Duration::from_secs(seconds) {
             return Ok(());
         }
         let mut stop = [0];
@@ -122,27 +126,29 @@ fn record_from<R: Read>(
             Err(e) => return Err(e),
         }
         // Stream 200 ms at a time. The final length starts with zero.
-        let end = sent + 6400;
-        if mono.bytes >= end {
+        if sent + mono.bytes > limit {
+            return Ok(());
+        }
+        if mono.bytes >= 6400 {
             stream.set_nonblocking(false)?;
             stream.set_write_timeout(Some(Duration::from_millis(300)))?;
             stream.write_all(&[255])?;
-            stream.write_all(clip.get(sent..end).ok_or(io::ErrorKind::InvalidData)?)?;
-            sent = end;
+            stream.write_all(clip.get(..6400).ok_or(io::ErrorKind::InvalidData)?)?;
+            sent += 6400;
+            // Keep just the unsent tail, including across device periods.
+            clip.copy_within(6400..mono.bytes, 0);
+            mono.bytes -= 6400;
             stream.set_nonblocking(true)?;
         }
     }
     drop(file);
-    if mono.bytes < 3200 {
+    if sent + mono.bytes < 3200 {
         return Ok(());
     }
     stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    stream.write_all(&(mono.bytes as u32).to_be_bytes())?;
-    stream.write_all(
-        clip.get(sent..mono.bytes)
-            .ok_or(io::ErrorKind::InvalidData)?,
-    )
+    stream.write_all(&((sent + mono.bytes) as u32).to_be_bytes())?;
+    stream.write_all(clip.get(..mono.bytes).ok_or(io::ErrorKind::InvalidData)?)
 }
 
 /// applications/audio.md#the-daemon-and-its-account: "the socket is 0666", because the gate is
@@ -897,7 +903,7 @@ impl<S: AudioSink> Server<S> {
             return;
         };
         let (card, device) = (pcm.card, pcm.device);
-        let Ok(clip) = crate::allocation::filled_vec(&self.admission, CLIP_BYTES, 0u8) else {
+        let Ok(clip) = crate::allocation::filled_vec(&self.admission, 8192, 0u8) else {
             return;
         };
         let Ok(cancel) = stream.try_clone() else {
@@ -2471,6 +2477,42 @@ pub(crate) mod tests {
         client.read_to_end(&mut tail).unwrap();
         assert_eq!(tail, [0, 0, 25, 2, 1, 1]);
     }
+    #[test]
+    fn memo_streams_past_the_prompt_limit_in_bounded_space() {
+        struct Mic(usize);
+        impl Read for Mic {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let n = self.0.min(out.len());
+                out[..n].fill(7);
+                self.0 -= n;
+                Ok(n)
+            }
+        }
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let size = CLIP_BYTES + 6400;
+        let worker = std::thread::spawn(move || {
+            record_from(stream, vec![0; 8192], 1.0, || Ok(Mic(size * 6)))
+        });
+        client.write_all(&[4]).unwrap();
+        for _ in 0..size / 6400 {
+            let mut block = [0; 6401];
+            client.read_exact(&mut block).unwrap();
+            assert_eq!(block[0], 255);
+            assert!(block[1..].iter().all(|&b| b == 7));
+        }
+        client.write_all(&[1]).unwrap();
+        let mut length = [0; 4];
+        client.read_exact(&mut length).unwrap();
+        assert_eq!(u32::from_be_bytes(length) as usize, size);
+        worker.join().unwrap().unwrap();
+    }
+
     #[test]
     fn voice_gain_attenuates_boosts_and_saturates_both_polarities() {
         let mut mixer = Mixer::new(Spec::fixed());

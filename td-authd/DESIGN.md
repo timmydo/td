@@ -1390,6 +1390,8 @@ Subsequent payloads are exact byte records:
 | `2c` plus a verb, the kind, an application name and a start row or path | a grant request ("Grant requests"): `89` a page of the account's directory rows, `8a` what a change did, or `8b` the writer's refusal |
 | `33` plus a big-endian host PID (4 bytes), procfs inode (8 bytes), and optional registered application name | `b3` when root accepted a force quit. An empty name runs the fixed td-taskmgr peer-stop helper through td-login as the human, with the same pinned identity. For a registered application, td-svc checks the member against its current unit instance before stopping it. |
 | `30` | `81` plus a process handle for the human sound panel, td-mixer |
+| `34` | `81` plus a process handle for Settings |
+| `35` | `81` plus a process handle for Sound Recorder |
 
 `0d` and `0f` name an application: the rest of the frame, one to 64
 bytes in the registry grammar (anything else is malformed and ends the
@@ -1480,9 +1482,9 @@ receive deadline.
 
 The authority runs `/bin/td-login exec-as USER -- /bin/td-authd
 terminal-exec UID GENERATION HANDLE
-[task|sandbox|taskmgr|editor|photo|review|dua|agent|mixer|software [APP]]` in
+[task|sandbox|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]]` in
 a new process group. The optional literal selects requests `04`, `07`
-through `0c`, `22`, `27` and `30`; it is not a pathname. `APP` follows `software` alone,
+through `0c`, `22`, `27`, `30`, `34` and `35`. `APP` follows `software` alone,
 for a `22` that names one.
 td-login checks
 the human account policy and drops and verifies credentials. For this
@@ -1626,8 +1628,13 @@ socket, which admits the human's uid as one already, as it does
 `td-audio` run from a terminal: the card and the bar's audio field add
 ways to start, not a new reach.
 
+Request `35` starts `/bin/td-mixer --recorder` in the verified account
+home with the display alone added. The compositor owns the microphone
+prompt and releases an approved clip to that window
+(td-compositor/DESIGN.md, “Sound Recorder”).
+
 An authority older than one of requests `07` through `0f`, `22`
-through `24` or `30`, or than `22`'s name form or the named `0d` and `0f`,
+through `24`, `30`, `34` or `35`, or than `22`'s name form or the named `0d` and `0f`,
 closes the entire launch channel on it, as an authority newer than the
 compositor closes it on a bare `0d` or `0f`; its paired compositor then
 restarts. The image ships both peers atomically. Requests `07` through
@@ -3603,7 +3610,7 @@ says what `deploy-rollback`, `set-hostname` and `deploy-publish` are
 and why; `td-compositor/DESIGN.md`, "Elevation consent", says which
 presses confirm. At `10` and above the private channel routes requests
 `10` to `21`, `25`, `26`, `28` to `2b`, `2d` and `2e` to the secret
-session, and `22` to `24`, `27`, `2c` and `30` to their own handlers,
+session, and `22` to `24`, `27`, `2c`, `30`, `31` and `33` to `35` to their own handlers,
 and refuses the rest; `20` is the storage operations' ("Login keys and
 session lock", amendment 10).
 

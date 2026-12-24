@@ -1213,6 +1213,35 @@ physical lock has been presented. Its text and keys stay on that seat
 and releasing the seat drops it. Both paths withhold pictures during
 secure attention, protected-client use and resume holds.
 
+### Sound Recorder
+
+On an installed desktop, decimal opcode 22 on the human session's
+`agent-picture` socket asks for a local voice memo. Match the caller
+to the focused human Wayland process by PID and pinned proc directory
+as for viewer voice. Any such process can ask. The card identifies the
+destination by client number and a bounded copy of the window's
+self-reported title. Keep the focused surface and its generation pinned.
+Recheck focus, mapping and seat restrictions on every card action and
+status tick, including before release, and cancel on a mismatch.
+Only accept requests once the status sampler has ticked.
+Keep the display awake while the card is open. Refuse when the display
+is asleep, waking or awaiting Display Off, while another overlay or
+desktop prompt is present, during resume holds, on a private screen,
+with a protected client or with a viewer attached. Exclude a viewer
+while the card is open.
+
+The local seat has 30 seconds to press Super+R on the card. Only then
+start a five-minute recording through td-audio. Display elapsed time
+and peak level every 200 ms, including quiet and clipping indications.
+Enter requests the final audio and gives the requester the clip.
+Allow five seconds for the worker to finish after a stop request. At the time limit
+hold it for Enter for one minute. Escape discards it, as do a lock,
+secure attention, a protected client or a disconnect before release.
+The clip has no caption or agent destination. The reply is the big-endian
+u32 byte count and the little-endian mono PCM in applications/audio.md.
+A first byte of 1 indicates capture failure. EOF before a complete
+reply gives the client no usable memo.
+
 ### Screenshots
 
 Print captures the PUBLIC scene as it stands at the press: the tiles, the
@@ -4110,9 +4139,9 @@ after them each application of the image's launcher table,
 that root's installed set says is installed, sorted by display name and
 labelled with it uppercased, its search text the display name, the row's
 terms and the registry name. The desktop programs are system tools the
-image ships beside the terminal: Software, Task Manager, Sound, Text
+image ships beside the terminal: Software, Task Manager, Sound, Sound Recorder, Text
 Editor, Photos, Code Review, Settings, Disk Usage and Coding Agent issue
-fixed private requests 22, 07, 30, 08, 09, 0a, 34, 0b and 0c, and run with the
+fixed private requests 22, 07, 30, 35, 08, 09, 0a, 34, 0b and 0c, and run with the
 human credentials described in td-authd/DESIGN.md (the task manager with
 its system PID view). No request carries a path; Code Review's fixed
 `--choose-repo`, added by the authority, has td-review ask which
@@ -6046,7 +6075,9 @@ menu's `D: DISPLAY OFF`, and physical input wakes it.
   when the idle limit has passed or `D` asked, but never while the
   attention screen is up, since every frame of the trusted path must be
   seen, nor with a flip in flight or a compound commit settling; those
-  wait for a later tick. Nor while a remote viewer is attached: its
+  wait for a later tick. A Sound Recorder card defers idle sleep until
+  dismissal. Attention closes the card and a pending display-off
+  request blocks a new one. An attached viewer also prevents sleep. Its
   frames, paced callbacks and the lock epoch it waits on
   (`REMOTE-DESKTOP.md`) all follow the glass, so attaching wakes the
   display and a `D` then is dropped. `D` ends the attention lifetime as

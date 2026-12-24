@@ -478,9 +478,11 @@ start td-seatd creates the directory with owner audio, group tdc1000
 and mode 0750, outside the playback mount. The daemon checks kernel
 peer credentials on the 0666 socket. Each pass drains up to the native
 accept limit when idle. A single worker holds the capture device.
-Byte 3 starts streaming, byte 1 requests the final tail.
+Byte 3 starts a voice prompt, byte 4 starts a local memo and byte 1
+requests the final tail.
 Closing cancels. A mute interrupts capture even if cleared again in
-the same pass. The worker discards an unfinished clip at 12 seconds.
+the same pass. The worker discards an unfinished prompt at 12 seconds or a
+memo at 302 seconds, allowing two seconds for the stop request.
 
 Use a duplex PCM on the active output, otherwise the first offered
 duplex PCM. Verify identity and configure 48 kHz S16_LE interleaved
@@ -494,9 +496,22 @@ silence and leaves the mute switch and recording indicator alone.
 Every 200 ms write byte 255 followed by the next 6400 bytes of mono
 PCM. The final reply starts with the total byte count as a big-endian
 u32 (first byte zero) and contains only the unsent tail, shorter than
-one block. The clip totals 3200 to 384000 bytes of little endian PCM. EOF without a complete reply
-means failure. Only the local Super+A prompt opens this socket. The compositor owns the indicator,
-destination and cancellation (td-compositor/DESIGN.md, “Desktop questions”).
+one block. A clip contains at least 3200 bytes of little-endian PCM,
+at most 384000 for a prompt or 9664000 for a memo. The daemon retains
+only the unsent tail across blocks. EOF without a complete reply means
+failure. The compositor owns the indicator, destination and cancellation
+(td-compositor/DESIGN.md, “Desktop questions” and “Sound Recorder”).
+
+**Sound Recorder.** The launcher starts `td-mixer --recorder` as the
+human. Record (R) requests one local memo. The compositor shows the
+input meter and lets the person discard a mic test with Escape. Enter
+hands the clip to the recorder for saving as a new mono 16 kHz, 16-bit
+PCM WAVE file in `~/Recordings`. Create the directory with mode 0700
+and the numbered files with mode 0600. Open the latest on startup,
+browse with Left and Right, and play or stop with Space. Playback
+repeats each sample in both channels across three 48 kHz frames and
+drains through td-pulse. Test speakers (T) runs `td-audio play 1000`
+independently of capture. Both use the current output and volume.
 
 **Device discovery reads `/proc/asound/pcm`, not `/proc/asound/cards`.**
 The difference is exactly what discovery needs: `cards` lists *cards* —

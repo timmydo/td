@@ -170,6 +170,7 @@ pub enum ScreenshotAction {
     Delete,
     CopyAnswer,
     VoiceMode,
+    RecordMemo,
     HandsFree,
     Type(u8),
     Backspace,
@@ -718,7 +719,9 @@ impl ScreenshotAction {
             Self::Submit => Key::Submit,
             Self::PointerPress => Key::PointerPress,
             Self::Type(c) => Key::Type(c),
-            Self::Take | Self::Ask | Self::Copy | Self::Save | Self::Cancel => return None,
+            Self::RecordMemo | Self::Take | Self::Ask | Self::Copy | Self::Save | Self::Cancel => {
+                return None
+            }
         })
     }
 }
@@ -877,13 +880,39 @@ impl Recording {
     // Drain the reply independently of repaint cadence. Losing the prompt
     // closes the command channel, which hangs up without requesting PCM.
     fn capture(
+        stream: UnixStream,
+        commands: Receiver<()>,
+        until: Instant,
+        clip: Vec<u8>,
+        blocks: [Vec<u8>; BLOCKS],
+        samples: SyncSender<Vec<u8>>,
+        levels: SyncSender<[u16; WAVE_POINTS]>,
+    ) -> Option<Vec<u8>> {
+        let mut blocks = blocks.into_iter();
+        Self::read_clip(stream, commands, until, clip, 3, |pcm| {
+            let mut block = blocks.next()?;
+            block.copy_from_slice(pcm);
+            let mut peaks = [0; WAVE_POINTS];
+            for (value, pcm) in peaks
+                .iter_mut()
+                .zip(block.chunks_exact(BLOCK_BYTES / WAVE_POINTS))
+            {
+                *value = peak(pcm);
+            }
+            let _ = levels.try_send(peaks);
+            samples.try_send(block).ok()?;
+
+            Some(())
+        })
+    }
+
+    fn read_clip(
         mut stream: UnixStream,
         commands: Receiver<()>,
         until: Instant,
         mut clip: Vec<u8>,
-        blocks: [Vec<u8>; BLOCKS],
-        samples: SyncSender<Vec<u8>>,
-        levels: SyncSender<[u16; WAVE_POINTS]>,
+        mode: u8,
+        mut observe: impl FnMut(&[u8]) -> Option<()>,
     ) -> Option<Vec<u8>> {
         use std::io::{ErrorKind, Read};
         if Instant::now() >= until
@@ -895,9 +924,8 @@ impl Recording {
             return None;
         }
         stream.set_nonblocking(true).ok()?;
-        stream.write_all(&[3]).ok()?;
+        stream.write_all(&[mode]).ok()?;
         let mut received = 0;
-        let mut blocks = blocks.into_iter();
         let mut stopping = false;
         stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
         loop {
@@ -906,7 +934,12 @@ impl Recording {
                     Ok(()) => stopping = true,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return None,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        stopping = Instant::now() + Duration::from_millis(500) >= until
+                        let margin = if mode == 3 {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::ZERO
+                        };
+                        stopping = Instant::now() + margin >= until
                     }
                 }
                 if stopping {
@@ -932,28 +965,24 @@ impl Recording {
             }
             // A partial block may have crossed the stop request.
             stream.set_nonblocking(false).ok()?;
-            let mut block = blocks.next()?;
-            stream.read_exact(&mut block).ok()?;
             let end = received + BLOCK_BYTES;
-            clip.get_mut(received..end)?.copy_from_slice(&block);
+            let block = clip.get_mut(received..end)?;
+            stream.read_exact(block).ok()?;
             received = end;
             if !stopping {
                 stream.set_nonblocking(true).ok()?;
-                let mut peaks = [0; WAVE_POINTS];
-                for (value, pcm) in peaks
-                    .iter_mut()
-                    .zip(block.chunks_exact(BLOCK_BYTES / WAVE_POINTS))
-                {
-                    *value = peak(pcm);
-                }
-                let _ = levels.try_send(peaks);
-                samples.try_send(block).ok()?;
+                observe(block)?;
             }
         }
         let mut header = [0; 4];
         stream.read_exact(header.get_mut(1..)?).ok()?;
         let len = u32::from_be_bytes(header) as usize;
-        if !crate::desktop_wire::valid_voice(len) || len.checked_sub(received)? >= BLOCK_BYTES {
+        let valid = if mode == 3 {
+            crate::desktop_wire::valid_voice(len)
+        } else {
+            (3200..=clip.len()).contains(&len) && len.is_multiple_of(2)
+        };
+        if !valid || len.checked_sub(received)? >= BLOCK_BYTES {
             return None;
         }
         clip.truncate(len);
@@ -1342,10 +1371,292 @@ impl Prompt {
     }
 }
 
+// A memo stays private to this card until the physical seat presses Enter.
+// Losing the card drops both ends of the worker's command/result channels.
+const MEMO_SECONDS: usize = 300;
+const MEMO_BYTES: usize = (MEMO_SECONDS + 2) * 32000;
+
+pub(crate) struct Memo {
+    pub target: crate::commit::Target,
+    title: [u8; 28],
+    client: UnixStream,
+    waiting_until: Instant,
+    session: Option<MemoSession>,
+}
+
+struct MemoSession {
+    stop: SyncSender<()>,
+    levels: Receiver<u16>,
+    result: Receiver<Vec<u8>>,
+    held: Option<Vec<u8>>,
+    blocks: usize,
+    level: u16,
+    sending: bool,
+    deadline: Instant,
+}
+
+impl Memo {
+    pub fn new(client: UnixStream, target: crate::commit::Target, label: &str) -> Option<Self> {
+        client.set_nonblocking(true).ok()?;
+        let mut title = [b' '; 28];
+        for (out, ch) in title.iter_mut().zip(label.chars()) {
+            *out = if ch.is_ascii_graphic() || ch == ' ' {
+                ch as u8
+            } else {
+                b'?'
+            };
+        }
+        Some(Self {
+            target,
+            title,
+            client,
+            waiting_until: Instant::now() + Duration::from_secs(30),
+            session: None,
+        })
+    }
+
+    pub fn begin(
+        &mut self,
+        admission: &impl crate::allocation::Reservations,
+        connect: impl FnOnce() -> Option<UnixStream> + Send + 'static,
+    ) -> Option<()> {
+        if self.session.is_some() {
+            return Some(());
+        }
+        if Instant::now() >= self.waiting_until || !self.connected() {
+            return None;
+        }
+        let Ok(clip) = crate::allocation::filled_vec(admission, MEMO_BYTES, 0u8) else {
+            let _ = self.client.write_all(&[1]);
+            return None;
+        };
+        let (stop, commands) = mpsc::sync_channel(1);
+        let (send, result) = mpsc::sync_channel(1);
+        let (meter, levels) = mpsc::sync_channel(MEMO_BYTES / BLOCK_BYTES);
+        let until = Instant::now() + Duration::from_secs(MEMO_SECONDS as u64);
+        if thread::Builder::new()
+            .spawn(move || {
+                let pcm = Recording::read_clip(connect()?, commands, until, clip, 4, |block| {
+                    meter.try_send(peak(block)).ok()
+                })?;
+                send.send(pcm).ok()
+            })
+            .is_err()
+        {
+            let _ = self.client.write_all(&[1]);
+            return None;
+        }
+        self.session = Some(MemoSession {
+            stop,
+            levels,
+            result,
+            held: None,
+            blocks: 0,
+            level: 0,
+            sending: false,
+            deadline: until + Duration::from_secs(5),
+        });
+        Some(())
+    }
+
+    pub fn finish(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.sending = true;
+            if session.held.is_none() {
+                session.deadline = session
+                    .deadline
+                    .min(Instant::now() + Duration::from_secs(5));
+                let _ = session.stop.try_send(());
+            }
+        }
+    }
+
+    fn connected(&mut self) -> bool {
+        use std::io::{ErrorKind, Read};
+        matches!(
+            self.client.read(&mut [0]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+        )
+    }
+
+    // None closes the card. All potentially blocking audio and client IO
+    // runs off the input and status threads.
+    pub fn poll(&mut self) -> Option<bool> {
+        if !self.connected() {
+            return None;
+        }
+        let Some(session) = &mut self.session else {
+            return (Instant::now() < self.waiting_until).then_some(false);
+        };
+        let mut changed = false;
+        while let Ok(level) = session.levels.try_recv() {
+            session.level = level;
+            session.blocks += 1;
+            changed = true;
+        }
+        if session.held.is_none() {
+            match session.result.try_recv() {
+                Ok(pcm) => {
+                    session.held = Some(pcm);
+                    session.deadline = Instant::now() + Duration::from_secs(60);
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let _ = self.client.write_all(&[1]);
+                    return None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if Instant::now() >= session.deadline {
+            if session.held.is_none() {
+                let _ = self.client.write_all(&[1]);
+            }
+            return None;
+        }
+        if session.sending && session.held.is_some() {
+            let pcm = session.held.take()?;
+            let mut client = self.client.try_clone().ok()?;
+            client.set_nonblocking(false).ok()?;
+            thread::Builder::new()
+                .spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let len = (pcm.len() as u32).to_be_bytes();
+                    crate::control::write_answer(&mut client, &len, deadline).ok()?;
+                    for chunk in pcm.chunks(32768) {
+                        crate::control::write_answer(&mut client, chunk, deadline).ok()?;
+                    }
+                    Some(())
+                })
+                .ok()?;
+            return None;
+        }
+        Some(changed)
+    }
+
+    fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
+        let w = width.min(520);
+        let h = height.min(194);
+        let x = (width - w) / 2;
+        let y = (height - h) / 2;
+        let card = (x, y, w, h);
+        let accent = [0x88, 0x92, 0xff, 0];
+        ui::fill(frame, width, height, stride, card, CARD);
+        ui::border(frame, width, height, stride, card, accent);
+        let mut scratch = [0; 80];
+        let (title, detail, keys) = match &self.session {
+            None => (
+                "MICROPHONE REQUEST",
+                "Share one voice memo with this window?",
+                "Super+R  Start recording     Esc  Cancel",
+            ),
+            Some(s) => {
+                let elapsed = s
+                    .held
+                    .as_ref()
+                    .map_or(s.blocks / 5, |pcm| (pcm.len() + 16000) / 32000);
+                let level = u32::from(s.level);
+                let label = if level >= 32767 {
+                    "CLIPPING"
+                } else if level < 128 {
+                    "Quiet"
+                } else {
+                    ""
+                };
+                let detail = if s.held.is_some() {
+                    crate::allocation::format_into(
+                        &mut scratch,
+                        format_args!("Duration  {:02}:{:02}", elapsed / 60, elapsed % 60),
+                    )
+                } else if s.blocks == 0 {
+                    Ok("Waiting for microphone audio")
+                } else {
+                    crate::allocation::format_into(
+                        &mut scratch,
+                        format_args!(
+                            "{:02}:{:02} / 05:00    Peak {}%  {label}",
+                            elapsed / 60,
+                            elapsed % 60,
+                            (level * 100 + 16384) / 32768
+                        ),
+                    )
+                }
+                .unwrap_or("");
+                let title = if s.sending {
+                    "FINISHING MEMO"
+                } else if s.held.is_some() {
+                    "MEMO READY"
+                } else {
+                    "RECORDING MICROPHONE"
+                };
+                let track = w.saturating_sub(40);
+                if h >= 103 && s.held.is_none() && s.blocks != 0 {
+                    ui::fill(
+                        frame,
+                        width,
+                        height,
+                        stride,
+                        (x + 20, y + 84, track, 12),
+                        [0x44, 0x40, 0x3c, 0],
+                    );
+                    ui::fill(
+                        frame,
+                        width,
+                        height,
+                        stride,
+                        (x + 20, y + 84, track * level as usize / 32768, 12),
+                        if level >= 30000 {
+                            accent
+                        } else {
+                            [0xb0, 0xe0, 0x70, 0]
+                        },
+                    );
+                }
+                let keys = if s.sending {
+                    "Esc  Discard"
+                } else if s.held.is_some() {
+                    "Enter  Send memo     Esc  Discard"
+                } else {
+                    "Enter  Stop and send     Esc  Discard"
+                };
+                (title, detail, keys)
+            }
+        };
+        let mut name = [0; 80];
+        let destination = crate::allocation::format_into(
+            &mut name,
+            format_args!(
+                "To window {}  {}",
+                self.target.key.client,
+                std::str::from_utf8(&self.title).unwrap_or("?")
+            ),
+        )
+        .unwrap_or("");
+        for (dy, label, color) in [
+            (16, title, accent),
+            (48, detail, [255, 255, 255, 0]),
+            (112, destination, [255, 255, 255, 0]),
+            (150, keys, [0xff, 0xdc, 0xc0, 0]),
+        ] {
+            text.draw(
+                frame,
+                width,
+                height,
+                stride,
+                (x + 20, y + dy),
+                label,
+                (color, CARD),
+                card,
+            );
+        }
+    }
+}
+
 /// The card, and the capture it holds while it is up: closing it for any
 /// reason, a lock or secure attention among them, drops the pixels.
 #[derive(Default)]
 pub(crate) struct Chooser {
+    pub memo: Option<Memo>,
     pub prompt: Option<Prompt>,
     capture: Option<Capture>,
     saves: bool,
@@ -1365,10 +1676,13 @@ impl Chooser {
     pub fn close(&mut self) {
         self.capture = None;
         self.prompt = None;
+        self.memo = None;
     }
 
     pub fn visible(&self) -> bool {
-        self.capture.is_some() || self.prompt.as_ref().is_some_and(|p| !p.card.paused)
+        self.memo.is_some()
+            || self.capture.is_some()
+            || self.prompt.as_ref().is_some_and(|p| !p.card.paused)
     }
 
     pub fn saves(&self) -> bool {
@@ -1376,6 +1690,9 @@ impl Chooser {
     }
 
     pub fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
+        if let Some(memo) = &self.memo {
+            return memo.paint(frame, width, height, stride, text);
+        }
         if let Some(prompt) = self.prompt.as_ref().filter(|_| self.capture.is_none()) {
             return prompt.paint(frame, width, height, stride, text);
         }
@@ -1630,6 +1947,18 @@ pub(crate) fn deliver(mut stream: UnixStream, runtime: &Mutex<Runtime>) -> Resul
                 .start_desktop(session, question, turns, lease)?;
             return crate::control::write_answer(&mut stream, &[u8::from(accepted)], deadline);
         }
+        [22] => {
+            if let Some(owner) = crate::quit_target::Target::capture(&stream) {
+                let mut rt = runtime.lock().map_err(|_| String::new())?;
+                if rt
+                    .focused_quit_target()
+                    .is_some_and(|target| target.same_human_process(&owner))
+                {
+                    rt.request_memo(stream)?;
+                }
+            }
+            return Ok(());
+        }
         [10] => {
             if let Some(owner) = crate::quit_target::Target::capture(&stream) {
                 runtime
@@ -1851,6 +2180,116 @@ fn save(home: &Path, stamp: &str, png: &[u8]) -> Result<String, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn memo_stop_bounds_a_stalled_worker_and_reports_failure() {
+        use std::io::Read;
+        let target = crate::commit::Target {
+            key: crate::scene::SurfaceKey {
+                client: 1,
+                object: 4,
+            },
+            generation: 1,
+        };
+        for start in [false, true] {
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            let mut memo = Memo::new(stream, target, "Test").unwrap();
+            if start {
+                let (_tx, levels) = mpsc::sync_channel(1);
+                let (stop, _commands) = mpsc::sync_channel(1);
+                let (_done, result) = mpsc::sync_channel(1);
+                memo.session = Some(MemoSession {
+                    stop,
+                    levels,
+                    result,
+                    held: None,
+                    blocks: 0,
+                    level: 0,
+                    sending: false,
+                    deadline: Instant::now() + Duration::from_secs(301),
+                });
+                memo.finish();
+                let deadline = memo.session.as_ref().unwrap().deadline;
+                assert!(deadline <= Instant::now() + Duration::from_secs(5));
+                memo.finish();
+                assert_eq!(deadline, memo.session.as_ref().unwrap().deadline);
+                memo.session.as_mut().unwrap().deadline = Instant::now();
+                assert!(memo.poll().is_none());
+            } else {
+                assert!(memo
+                    .begin(&crate::allocation::Alloc::new(0), || None)
+                    .is_none());
+            }
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut failure = [0];
+            peer.read_exact(&mut failure).unwrap();
+            assert_eq!(failure, [1]);
+        }
+    }
+
+    #[test]
+    fn memo_expiry_meter_and_capture_failure() {
+        use std::io::Read;
+        let target = crate::commit::Target {
+            key: crate::scene::SurfaceKey {
+                client: 1,
+                object: 4,
+            },
+            generation: 1,
+        };
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut memo = Memo::new(stream, target, "Test").unwrap();
+        let (abandoned, app) = UnixStream::pair().unwrap();
+        let mut cancelled = Memo::new(abandoned, target, "Test").unwrap();
+        drop(app);
+        assert!(cancelled
+            .begin(&crate::allocation::Alloc::new(MEMO_BYTES), || None)
+            .is_none());
+        let mut tiny = [0; 16];
+        memo.paint(&mut tiny, 2, 2, 8, &Text::default());
+        memo.waiting_until = Instant::now();
+        assert!(memo.poll().is_none());
+        let (stream, _app) = UnixStream::pair().unwrap();
+        let mut live = Memo::new(stream, target, "Recorder").unwrap();
+        let (tx, levels) = mpsc::sync_channel(1);
+        let (stop, _commands) = mpsc::sync_channel(1);
+        let (done, result) = mpsc::sync_channel(1);
+        live.session = Some(MemoSession {
+            stop,
+            levels,
+            result,
+            held: None,
+            blocks: 0,
+            level: 0,
+            sending: false,
+            deadline: Instant::now() + Duration::from_secs(2),
+        });
+        tx.send(32768).unwrap();
+        assert_eq!(live.poll(), Some(true));
+        let mut frame = vec![0; 520 * 194 * 4];
+        live.paint(&mut frame, 520, 194, 520 * 4, &Text::default());
+        let meter = (90 * 520 + 490) * 4;
+        assert_eq!(&frame[meter..meter + 4], &[0x88, 0x92, 0xff, 0]);
+        done.send(vec![0; 3200]).unwrap();
+        assert_eq!(live.poll(), Some(true));
+        live.paint(&mut frame, 520, 194, 520 * 4, &Text::default());
+        live.session.as_mut().unwrap().deadline = Instant::now();
+        live.finish();
+        assert!(live.poll().is_none());
+
+        memo.waiting_until = Instant::now() + Duration::from_secs(5);
+        let admission = crate::allocation::Alloc::new(1);
+        memo.begin(&admission, || None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while memo.poll().is_some() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut failure = [0];
+        peer.read_exact(&mut failure).unwrap();
+        assert_eq!(failure, [1]);
+    }
 
     #[test]
     fn desktop_wave_measures_signed_pcm_and_quiet_clips() {

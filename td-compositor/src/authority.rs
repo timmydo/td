@@ -1583,6 +1583,7 @@ pub(crate) enum Program {
     Agent,
     Software,
     Mixer,
+    Recorder,
 }
 
 fn startup() -> Result<(), String> {
@@ -1748,6 +1749,7 @@ impl Processes {
             Program::Agent => 0x0c,
             Program::Software => 0x22,
             Program::Mixer => 0x30,
+            Program::Recorder => 0x35,
         };
         self.request(wire, &[request])
     }
@@ -2737,6 +2739,7 @@ mod tests {
             (Program::Agent, 0x0c),
             (Program::Software, 0x22),
             (Program::Mixer, 0x30),
+            (Program::Recorder, 0x35),
         ] {
             let mut processes = Processes::new();
             let mut wire = wire(vec![handle(1)]);
