@@ -380,23 +380,21 @@ commit and its file, saves a line comment through the keyboard, opens
 the builders, approves and lands, and signs out. Separate submissions
 cover landing after CLI approval, deferring, requesting changes,
 rejecting and sharing comments. The last checks the task's feedback
-over the forced command. Advisory consent and cancellation run without
-a worker. An operator CGI fixture exercises builder edits, validation
-and a stale save. A local worker sends log frames for a pending job
-then disconnects without a verdict. The browser checks timer updates,
-pause, resume, stop and stream closure. The fixture checks the queue,
-builder and log pages in narrow dark and wide light windows.
-A separate local handler enables passkeys. Its own script and hash
-policy exercise the browser prompt for registration and sign-in.
-A test-only key supplies the public key and signs the assertion.
-The fixture approves registration by local operator command and
-checks that the new session opens the queue. This covers the browser
-and forge exchange. Physical USB and PIN entry need a device run.
-The test reads the page's DOM, text and the forge's
-CLI. It checks a streamed PR and commit near the 2 MiB limit, plus
-painted glyphs and pointer targeting of the approval button in narrow
-and wide windows. td-web/DESIGN.md, "The
-forge's review site", lists what this does not cover.
+over the forced command. An operator CGI fixture exercises builder
+edits, validation and a stale save. A local worker sends log frames for
+a pending job then disconnects without a verdict. The browser checks
+timer updates, pause, resume, stop and stream closure. The fixture
+checks the queue, builder and log pages in narrow dark and wide light
+windows. A separate local handler enables passkeys. Its own script and
+hash policy exercise the browser prompt for registration and sign-in. A
+test-only key supplies the public key and signs the assertion. The
+fixture approves registration by local operator command and checks that
+the new session opens the queue. This covers the browser and forge
+exchange. Physical USB and PIN entry need a device run. The test reads
+the page's DOM, text and the forge's CLI. It checks a streamed PR and
+commit near the 2 MiB limit, plus painted glyphs and pointer targeting
+of the approval button in narrow and wide windows. td-web/DESIGN.md,
+"The forge's review site", lists what this does not cover.
 
 The command sets `TD_TEST_TRUSTED_ROOT=private` although td-web's gate
 runs its suite with `1` (TESTING.md): td-db-server refuses the shared

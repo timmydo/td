@@ -1,8 +1,9 @@
-//! What an agent's key may read about the checks of the branches it writes.
+//! What an agent's key may read about the checks and reviews of the
+//! branches it writes.
 use super::*;
 
 /// The requests, with the project as the first argument.
-pub(in crate::repository) const AGENT: &[&str] = &["checks", "check-output"];
+pub(in crate::repository) const AGENT: &[&str] = &["checks", "check-output", "reviews"];
 
 /// Printable ASCII, tabs and line feeds stay. Submitted code chose the rest.
 fn plain(byte: u8) -> bool {
@@ -64,6 +65,9 @@ pub(in crate::repository) fn agent<'a>(
     let job = match (op, args.next(), args.next()) {
         ("checks", None, None) => None,
         ("check-output", Some(job), None) => Some(checks::digest(job)?),
+        ("reviews", Some(topic), None) => {
+            return opinion::show(admission, path, Some(actor), topic, out);
+        }
         _ => return Err(Failure::Usage),
     };
     let mut items = Vec::new();

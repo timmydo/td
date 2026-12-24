@@ -6,14 +6,14 @@ pub(crate) use jobs::{managed, ready, worker};
 mod land;
 mod mirror;
 pub(super) use mirror::check_name;
+pub(super) mod opinion;
 mod overrides;
 pub(super) mod own;
 mod pool;
 mod queue;
+mod repack;
 mod reports;
 mod review;
-pub(crate) use review::advisory::worker as work_advisor;
-mod repack;
 mod schedule;
 mod set_main;
 mod standing;
@@ -187,8 +187,8 @@ pub(crate) fn run(
         }
         return review::control(path, command, code.as_deref().map(arg).transpose()?, out);
     }
-    if matches!(command, "advisor" | "set-advisor" | "serve-advisor") {
-        return review::advisory::run(admission, command, path, args, out);
+    if opinion::COMMANDS.contains(&command) {
+        return opinion::run(admission, command, path, args, out);
     }
     if command == "review-cgi" {
         let (Some(host), Some(actor), None) = (args.next(), args.next(), args.next()) else {
@@ -556,7 +556,7 @@ impl Request<'_> {
                 return Err(refs::Error::Stale.into());
             }
         }
-        let (base, id, tree, named) = pair.inspect(admission, |topic, target| {
+        let (base, id, tree, named, clean) = pair.inspect(admission, |topic, target| {
             let mut commits = Vec::new();
             let base = topic.landing_series(target, last, who, &mut commits)?;
             let rev = commits.last().ok_or_else(invalid)?;
@@ -565,7 +565,7 @@ impl Request<'_> {
             for rev in &commits {
                 named.commit(rev.id, &rev.body);
             }
-            Ok((base, rev.id, commit.tree, named))
+            Ok((base, rev.id, commit.tree, named, !topic.merged_text()))
         })?;
         let mut hash = Sha256::new();
         hash.update(b"td-forge suite v1\0");
@@ -609,6 +609,7 @@ impl Request<'_> {
                 Arg::Value(Bytes(&context)),
                 Arg::Value(Text(source)),
                 Arg::Value(Uint(checks::timestamp_ms())),
+                Arg::Value(Value::Bool(clean)),
             ];
             let prepare = CallIn {
                 statement: db.statement("prepare")?,

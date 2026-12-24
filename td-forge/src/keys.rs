@@ -46,7 +46,7 @@ pub(crate) fn delegation(role: &str) -> Option<(&'static str, &str)> {
         ("agent", Some(n), None) if name(n) => Some(("Agent", n)),
         ("builder", Some(n), None) if name(n) => Some(("Ready builder", n)),
         ("worker", Some(n), None) if name(n) => Some(("Check worker", n)),
-        ("advisor", Some(n), None) if name(n) => Some(("Review worker", n)),
+        ("reviewer", Some(n), None) if name(n) => Some(("Reviewer", n)),
         ("reader", None, None) => Some(("Read main", "")),
         ("backup", None, None) => Some(("Backup export", "All submissions and reports")),
         ("retry", ..) => retry(role).map(|[n, ..]| ("Retry one job", n)),
@@ -57,7 +57,7 @@ pub(crate) fn delegation(role: &str) -> Option<(&'static str, &str)> {
 /// How many words a role starting with `first` takes.
 fn role_words(first: &str) -> Option<usize> {
     match first {
-        "agent" | "builder" | "worker" | "advisor" => Some(2),
+        "agent" | "builder" | "worker" | "reviewer" => Some(2),
         "reader" | "backup" => Some(1),
         "retry" => Some(5),
         _ => None,
@@ -301,7 +301,7 @@ mod tests {
             (&["backup", "ssh-ed25519", KEY, "vault"], "backup", "vault"),
             (&["builder", "b1", KEY], "builder b1", ""),
             (&["worker", "w.1", KEY], "worker w.1", ""),
-            (&["advisor", "critic", KEY], "advisor critic", ""),
+            (&["reviewer", "critic", KEY], "reviewer critic", ""),
         ] {
             let mut buf = [0; MAX_ROLE];
             let parsed = add_request(words, &mut buf).unwrap();
@@ -311,6 +311,7 @@ mod tests {
         for bad in [
             &[][..],
             &["agent", KEY],
+            &["advisor", "critic", KEY],
             &["agent", "t14s", "1.abc", KEY],
             &["agent", "../x", KEY],
             &["agent", "-x", KEY],

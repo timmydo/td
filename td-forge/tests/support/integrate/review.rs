@@ -1,8 +1,5 @@
 use super::*;
 
-#[path = "advisory.rs"]
-mod advisory;
-
 pub(super) const HOST: &str = "review.example.org";
 pub(super) const USER: &str = "alex";
 
@@ -1144,7 +1141,9 @@ fn land_without_checks_from_the_browser() {
             f.run(&["ref-log", "repo"]),
             format!("{before}4 {MAIN} {base} {tip}\n4 {TOPIC} {tip} -\n")
         );
-        assert!(f.run(&["landing-log", "repo"]).ends_with(" 0 - override\n"));
+        assert!(f
+            .run(&["landing-log", "repo"])
+            .ends_with(" 0 - override unreviewed\n"));
         let history = follow(&f, &landed);
         assert!(history.contains(&format!(
             "<strong>Landed on main without checks</strong> as <code>{}</code>",

@@ -16,6 +16,8 @@ pub(super) struct Prepared {
 pub(super) struct Item {
     pub(super) blocked: Option<&'static str>,
     pub(super) prepared: Option<Prepared>,
+    /// What agents' reviews say of it, where the view asks.
+    pub(super) gate: opinion::Gate,
     pub(super) name: String,
     pub(super) revision: u64,
     pub(super) tip: Id,
@@ -29,6 +31,7 @@ impl Item {
         Ok(Self {
             prepared: None,
             blocked: None,
+            gate: opinion::Gate::default(),
             name: td_alloc::string_in(admission, text(&r, 0)?)
                 .map_err(|_| refs::Error::Allocation)?,
             revision: number(&r, 1)?,
@@ -215,6 +218,9 @@ pub(super) fn select(
                 if matches!(view, View::Blockers) {
                     item.block(db, main, policy.version)?;
                 }
+            }
+            if matches!(view, View::Blockers) {
+                opinion::gates(db, &mut items)?;
             }
             Ok(Queue {
                 ready: db.ready,

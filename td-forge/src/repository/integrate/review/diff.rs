@@ -1281,14 +1281,6 @@ fn heading(
     page.text("</pre></details>")
 }
 
-pub(super) const MAX_INPUT: usize = 256 << 10;
-
-// A visible CR takes 15 bytes. Other expansions need at most 15
-// bytes per two input bytes, leaving at least 128 KiB for markup.
-pub(super) fn fits_review(bytes: &[u8], limit: usize) -> bool {
-    bytes.len() <= limit && bytes.iter().filter(|&&b| b == b'\r').count() <= limit - bytes.len()
-}
-
 fn commit_parts(body: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let split = body
         .windows(2)
@@ -1306,69 +1298,6 @@ fn message(body: &[u8]) -> Result<&str, Error> {
         .ok()
         .filter(|m| !m.contains('\0'))
         .ok_or(Error::Limit)
-}
-
-// Same replay and path selection as the combined browser view. Never
-// include identities, untouched files, intermediate trees or a checkout.
-pub(super) fn briefing(
-    admission: &impl Reservations,
-    ticket: &Ticket,
-    selected: Selected,
-) -> Result<Vec<u8>, Failure> {
-    let pair = ticket.pair(selected)?;
-    let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
-    pair.inspect(admission, |topic, onto| {
-        let (mut series, mut raw) = (Vec::new(), Vec::new());
-        topic.landing_review(onto, ticket.through, who, Some(0), &mut series, &mut raw)?;
-        if series.last().ok_or_else(invalid)?.id != ticket.result {
-            return Err(Failure::CandidateMismatch);
-        }
-        let mut data =
-            td_alloc::filled_vec(admission, MAX_INPUT, 0u8).map_err(|_| refs::Error::Allocation)?;
-        let mut out = data.as_mut_slice();
-        writeln!(
-            out,
-            "commit {}\n\nCombined landing on {}\n",
-            ticket.result, ticket.against
-        )
-        .map_err(|_| Error::Limit)?;
-        for commit in &series {
-            let message = message(&commit.body)?;
-            writeln!(out, "Message for {}\n{message}\n", commit.id).map_err(|_| Error::Limit)?;
-        }
-        writeln!(
-            out,
-            "Combined diff (-old line / +new line, unchanged lines omitted)"
-        )
-        .map_err(|_| Error::Limit)?;
-        let mut input = raw.as_slice();
-        let mut files = 0;
-        while !input.is_empty() {
-            files += 1;
-            if files > 64 {
-                return Err(Error::Limit.into());
-            }
-            let change = Change::parse(field(&mut input)?, field(&mut input)?)?;
-            let path = std::str::from_utf8(change.path).map_err(|_| Error::Limit)?;
-            writeln!(
-                out,
-                "\n{} {path:?}\n{} {} -> {} {}",
-                change.status, change.old.mode, change.old.id, change.new.mode, change.new.id
-            )
-            .map_err(|_| Error::Limit)?;
-            if change.old.id != change.new.id {
-                let old = change.old.read(ticket.format, onto, topic)?;
-                let new = change.new.read(ticket.format, topic, onto)?;
-                lines::changed(admission, &mut out, &old, &new)?;
-            }
-        }
-        let n = MAX_INPUT - out.len();
-        data.truncate(n);
-        if !fits_review(&data, MAX_INPUT) {
-            return Err(Error::Limit.into());
-        }
-        Ok(data)
-    })
 }
 
 #[cfg(test)]

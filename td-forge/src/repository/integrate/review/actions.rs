@@ -143,7 +143,7 @@ fn binding<'a>(
 }
 
 /// `unchecked`: the result holds text the replay merged, and the checks
-/// passed before it did.
+/// passed before it did. `gate`: what agents' reviews say of it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn buttons(
     page: &mut Page<'_, impl Reservations>,
@@ -154,14 +154,16 @@ pub(super) fn buttons(
     drafts: Option<u64>,
     offer: &automatic::Offer,
     unchecked: bool,
+    gate: opinion::Gate,
 ) -> Render {
+    use automatic::Why;
     let mut buf = [0; 512];
     let value = binding(&mut buf, token, result, state, checks)?;
     if let Some(count) = drafts.filter(|n| *n > 0) {
         page.markup(format_args!(r#"<p>Share all {count} drafts with the original task. This closes review for the entire submission and withdraws approval.</p><form method="post" action="?"><button name="share" value="{count}.{value}">Send comments ({count}) and request changes</button></form>"#))?;
     }
     if OVERRIDABLE.contains(&state) {
-        offer.show(page, token, result, false)?;
+        offer.show(page, token, result, Why::Unpassed)?;
         page.markup(format_args!(
             r#"<details><summary>Land without checks</summary><p>Your exception to the check requirement applies to these exact commits only. It cancels their running checks, approves them and lands them on main now. The reason stays in the decision history.</p><form method="post" action="?" class="comment"><input type="hidden" name="override" value="{value}"><label>Reason<input name="reason" required maxlength="{}"></label><button>Land without checks</button></form></details>"#,
             overrides::REASON
@@ -169,7 +171,12 @@ pub(super) fn buttons(
     }
     if unchecked {
         page.text("<p>Its checks passed before that, so they run again on this result before it lands.</p>")?;
-        offer.show(page, token, result, true)?;
+        offer.show(page, token, result, Why::Merged)?;
+    } else if state == "pass" && gate.holds() {
+        offer.show(page, token, result, Why::Reviews)?;
+    }
+    if !unchecked && matches!(state, "pass" | "overridden" | "approved") {
+        opinions::caution(page, gate)?;
     }
     page.text("<form method=\"post\" action=\"?\">")?;
     let button = |page: &mut Page<'_, _>, name: &str, label: &str| {
@@ -311,9 +318,6 @@ pub(super) fn submit(
         *requested = Target::Builders;
         capacity::edit(path, actor, value)?;
         return Ok(After::Builders);
-    }
-    if let Some(value) = body.strip_prefix("brief=") {
-        return advisory::request(admission, path, actor, requested, value);
     }
     if let Some(value) = body.strip_prefix("comment=") {
         return feedback::submit(admission, path, actor, requested, value);

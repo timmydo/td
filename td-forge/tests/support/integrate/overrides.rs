@@ -102,7 +102,7 @@ fn override_approve_and_land_with_no_builder() {
         let log = f.run(&["landing-log", "repo"]);
         assert!(
             log.starts_with(&format!("4 {} {TOPIC} {pin} ", p.ticket))
-                && log.ends_with(" 0 - override\n"),
+                && log.ends_with(" 0 - override unreviewed\n"),
             "{log}"
         );
         f.run(&["fsck", "repo", MAIN, &p.tip]);
@@ -191,7 +191,9 @@ fn an_override_keeps_main_protected_and_inputs_pinned() {
     assert!(overrule(&f, &q, &[WHY]).status.success());
     approve_without_checks(&f, &q);
     f.run(&q.land());
-    assert!(f.run(&["landing-log", "repo"]).ends_with(" 0 - override\n"));
+    assert!(f
+        .run(&["landing-log", "repo"])
+        .ends_with(" 0 - override unreviewed\n"));
     f.run(&["fsck", "repo", MAIN, &q.tip]);
 }
 
@@ -392,7 +394,9 @@ fn approvals_and_attempts_survive_the_override_migration() {
         f.run(&["override-checks", "repo", &p.ticket, &p.tip, WHY]);
         approve_without_checks(&f, &p);
         f.run(&p.land());
-        assert!(f.run(&["landing-log", "repo"]).ends_with(" 0 - override\n"));
+        assert!(f
+            .run(&["landing-log", "repo"])
+            .ends_with(" 0 - override unreviewed\n"));
         assert!(f
             .run(&["candidate-status", "repo", &old_t])
             .starts_with("stale "));

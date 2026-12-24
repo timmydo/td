@@ -1,4 +1,5 @@
-//! Bounded, content-addressed report bodies shared by checks and advisories.
+//! Bounded, content-addressed bodies: check reports, agents' reviews and
+//! what a standing approval approved.
 use super::*;
 use std::os::fd::AsRawFd;
 

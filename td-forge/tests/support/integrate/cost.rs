@@ -744,10 +744,10 @@ fn warm_clone_and_review_pages_are_bounded() {
     // per PR in the queue (six) or per check would add. The queue already
     // queries each PR's state.
     for (name, query, status, queries, rows) in [
-        ("queue", String::new(), 200, 45, 28),   // (44, 23)
-        ("PR", format!("pr={pr}"), 200, 30, 18), // (28, 15)
+        ("queue", String::new(), 200, 46, 34),   // (45, 29)
+        ("PR", format!("pr={pr}"), 200, 31, 19), // (29, 16)
         ("commit", format!("pr={pr}&commit=1"), 200, 19, 16), // (16, 13)
-        ("history", format!("history={pr}"), 200, 25, 13), // (23, 10)
+        ("history", format!("history={pr}"), 200, 27, 14), // (25, 11)
         ("builders", "builders".to_owned(), 200, 6, 4), // (4, 2)
         ("publication", "mirrors=".to_owned(), 200, 5, 4), // (3, 2)
         // A claimed job with no output yet: the page says so.
@@ -771,7 +771,7 @@ fn warm_clone_and_review_pages_are_bounded() {
     assert_eq!(f.run(&["land-ready", "repo"]).lines().count(), 6);
     let (html, w) = page(&f, "", 200);
     assert_eq!(html.matches("Needs you: ").count(), 6);
-    limits.at_most("queue of approved PRs", "queries", w.queries, 46); // 45
+    limits.at_most("queue of approved PRs", "queries", w.queries, 47); // 46
 
     // Every one minor and passing, but prepared again on a moved main,
     // whose own check failed for one: four queries more for each PR.
@@ -808,7 +808,7 @@ fn warm_clone_and_review_pages_are_bounded() {
         5
     );
     assert_eq!(html.matches("Check failed on the current main").count(), 1);
-    limits.at_most("queue on a moved main", "queries", w.queries, 74); // 69
+    limits.at_most("queue on a moved main", "queries", w.queries, 74); // 70
     let (html, w) = page(&f, &format!("pr={failed}"), 200);
     assert!(html.contains("id=\"failed-on-main\""));
     limits.at_most("PR on a moved main", "queries", w.queries, 50); // 47

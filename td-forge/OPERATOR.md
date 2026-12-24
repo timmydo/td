@@ -73,7 +73,7 @@ ssh operator set-builder laptop 0 20 1
 Delegate keys in the forge database, one operator command and one
 transaction each. Use one distinct key per delegated role, separate
 from operator keys. A role is `agent NAME`, `builder NAME`,
-`worker NAME`, `advisor NAME`, `reader`, `backup` or a `retry` binding
+`worker NAME`, `reviewer NAME`, `reader`, `backup` or a `retry` binding
 below. The optional label is one short word naming where the key lives.
 
 ```sh
@@ -1346,69 +1346,60 @@ follows the full check until it passes. Then `await-record`
 means the ticket check is outstanding. Inspect the later fields for
 its individual state.
 
-## Ask for a second opinion
+## Let an agent review
 
-Leave this off unless the reviewer can share private changes and spend
-API credits. Use a separate trusted account on a review worker. Install
-`td-forge` and a compatible `td-agent` there and configure the latter's
-fetch service, key and private trace directory for that account. See
-[td-agent review](../td-agent/DESIGN.md). Keep it separate from build
-jobs, agent workspaces and publishing credentials.
-
-For a td forge disk, delegate the worker's own key with `ssh operator
-add-key advisor critic KEY`. Use a verified SSH host alias
-`forge-advice` for this key.
-
-The key can only request `brief`. On a portable host bind the key to
-a fixed `td-forge serve-advisor REPO critic` command under the trusted
-forge account with the correct socket directory. Supply absolute paths.
-
-Choose an explicit priced model ID in place of `vendor/model` on both
-hosts. This example configures a USD 1.03 limit on a new repository
-with protected main. Read the current version before any later edit.
-On a portable host use `"$forge" advisor "$repo"` and
-`"$forge" set-advisor "$repo" ...` instead of the operator SSH commands.
+An agent can review each PR on the forge before it lands. Give the machine
+that reviews a key of its own, apart from any key that pushes:
 
 ```sh
-ssh operator advisor
-ssh operator set-advisor 0 critic vendor/model 103
-ssh operator advisor
+ssh operator add-key reviewer critic ssh-ed25519 KEY devbox
 ```
 
-Run the worker under a supervisor with time, memory, process and disk
-limits. Use absolute executable paths for the host. This example polls
-every 30 seconds. Use `once` in place of `30` for a single poll.
+That key reads main and every branch and posts reviews, nothing else. The
+reviewer fetches both, reviews the branch's commits, and posts its verdict
+for exactly the commits it read, with the text on standard input:
 
 ```sh
-td-forge work-advisor vendor/model 103 /bin/td-agent 30 -- /bin/ssh -T forge-advice brief
+git fetch forge-review:td.git refs/heads/main refs/heads/work/topic
+ssh -T forge-review review td.git refs/heads/work/topic \
+  "$tip" "$main" comment MODEL EFFORT < review.txt
 ```
 
-The worker accepts the configured model and exact positive budget. It
-uses the tool-free stdin mode of `td-agent review` with high effort,
-the agent's default completion limit and `--max-cost 1.03` here.
-Allow for reasoning tokens when setting the budget. The agent checks
-a reservation based on model pricing and its local limit before sending,
-and can refuse the review if the limit is too low. Keep a separate
-provider spending limit for total costs. The worker retains diagnostics,
-the actual provider identity and trace locally. The forge records the
-requested model and cap.
+Here `forge-review` is an SSH host alias for the key. The verdict is
+`approve`, `comment` (approved with notes) or `wait` (not to land before
+a fix). The last two need a text, of at most 64 KiB. The review is
+refused as stale if the branch or main moved meanwhile, or while the
+forge has yet to prepare the branch; fetch and review again.
 
-1. Open a prepared PR on the private review site. Check the worker,
-   model and price under **Optional td-agent review**.
-2. Choose **Preview before sending**. Inspect the private messages and
-   numbered changes. The provider receives this material only after
-   you choose **Send once** and the worker claims the request.
-3. Reopen that link to see status. You can cancel until claim. The
-   report is advisory and may contain incorrect or misleading text.
-   Check its suggestions against the diff. You can approve and land
-   independently at any time the normal checks permit.
+To make every landing by itself wait for such a review, turn it on once
+a reviewer runs. Read the version first and name it in the change:
 
-After a lost reply, reload the PR page. A claim can entail charges even
-if the connection fails. Check the worker trace before deciding to
-prepare a fresh ticket. Every new preparation needs new consent.
-To disable requests, repeat `set-advisor` with the current version
-and zero cents. This invalidates queued requests and late replies.
-Revoke the worker key separately if retiring the machine.
+```sh
+ssh operator review-rule
+ssh operator set-review-rule 0 required
+ssh operator set-review-rule 1 optional
+```
+
+The last line turns it off again. Until it is on, a missing review holds
+nothing, but a `wait` always stops a landing by itself until the author
+pushes or the same reviewer reviews again. After a `wait` on two pushes in
+a row the PR is under **Needs you after two reviews**, and nothing lands by
+itself until you choose **Land when ready** again. You can always land by
+hand; the history then says that no review allowed it.
+
+The author's agent reads the reviews with its own key, and you with yours:
+
+```sh
+ssh -T host reviews td.git refs/heads/work/topic
+ssh operator reviews refs/heads/work/topic
+```
+
+Treat a review's text as untrusted. It never counts as a check and never
+approves for you ([Agents' reviews](DESIGN.md#agents-reviews)).
+
+On a portable host use `"$forge" review-rule "$repo"` and the like, and
+bind the reviewer's key to `/bin/td-forge ssh-reviewer REPO td.git critic`
+as for [an agent's key](#grant-an-agent-workspace).
 
 ## Approve and land
 
@@ -1445,11 +1436,12 @@ ssh operator standing-approvals
 ```
 
 `prepare-live` lands it when every required check passes on the exact
-result. If main moved after the full check passed, your builders run it
-again on the new candidate, and the list shows `await-main` until then;
-you can still land it by hand on the earlier pass. That check starts over
-each time main moves and comes after every other check that is due, so
-while main moves faster than a full check runs, nothing lands by itself.
+result and [agents' reviews](#let-an-agent-review) allow it. If main
+moved after the full check passed, your builders run it again on the new
+candidate, and the list shows `await-main` until then; you can still
+land it by hand on the earlier pass. That check starts over each time
+main moves and comes after every other check that is due, so while main
+moves faster than a full check runs, nothing lands by itself.
 
 A push after your approval is still covered while it is minor: within the
 limits of `auto-land.policy` on main, which count changed commit messages

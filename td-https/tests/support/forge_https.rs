@@ -467,14 +467,6 @@ fn exercise(format: &str) {
     f(&["pair-review", "private", code]);
     let claim = review.page("/", session(&page), "pair=claim", 200);
     let auth = session(&claim);
-    f(&[
-        "set-advisor",
-        "repo",
-        "0",
-        "critic",
-        "vendor/reviewer-1",
-        "103",
-    ]);
     let mut prior = base.clone();
     for (i, revision) in [3, 5].into_iter().enumerate() {
         let name = format!("revision-{i}");
@@ -514,23 +506,10 @@ fn exercise(format: &str) {
         ]);
         let link = format!("/?pr={ticket}");
         let page = review.page(&link, auth, "", 200);
-        if i == 0 {
-            assert!(page.contains("Preview before sending") && page.contains("USD 1.03"));
-            let target = format!("/?brief={ticket}");
-            let preview = review.page(&target, auth, "", 200);
-            assert!(preview.contains("vendor/reviewer-1") && preview.contains(&name));
-            let consent = form(&preview, "brief");
-            review.page("/", "", &consent, 401);
-            review.submit(auth, &consent, &target);
-            review.page("/", auth, &consent, 409);
-            let cancel = form(&review.page(&target, auth, "", 200), "brief");
-            assert!(cancel.starts_with("brief=cancel."));
-            review.submit(auth, &cancel, &target);
-            assert!(review
-                .page(&target, auth, "", 200)
-                .contains("Canceled by alex"));
-        }
         let land = form(&page, "approve-land");
+        if i == 0 {
+            review.page("/", "", &land, 401);
+        }
         review.submit(auth, &land, &format!("/?history={ticket}"));
         review.page("/", auth, &land, 409);
         assert!(f(&["show-ref", "repo"])

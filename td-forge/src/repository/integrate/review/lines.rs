@@ -65,30 +65,6 @@ impl<'l, A: Reservations> Rows<'l> for Page<'_, A> {
     }
 }
 
-// A provider receives only exact changed lines. Never fall back to
-// transmitting possibly unchanged material as one large replacement.
-impl<'l> Rows<'l> for &mut [u8] {
-    fn begin(&mut self, exact: bool) -> Render {
-        if exact {
-            Ok(())
-        } else {
-            Err(Error::Limit)
-        }
-    }
-
-    fn line(&mut self, sign: char, old: usize, new: usize, line: &str) -> Render {
-        if sign == ' ' {
-            return Ok(());
-        }
-        let marker = if line.ends_with('\n') {
-            ""
-        } else {
-            "\n\\ No final LF\n"
-        };
-        write!(self, "{sign}{} {line}{marker}", old.max(new)).map_err(|_| Error::Limit)
-    }
-}
-
 const MAX_CELLS: usize = 1 << 20;
 const MAX_WORK: usize = 32 << 20;
 
@@ -285,24 +261,6 @@ pub(super) fn count(
         added: span.b.len() - same,
         removed: span.a.len() - same,
     })
-}
-
-pub(super) fn changed(
-    admission: &impl Reservations,
-    out: &mut &mut [u8],
-    old: &[u8],
-    new: &[u8],
-) -> Render {
-    fn content(data: &[u8]) -> Result<&str, Error> {
-        if data.len() > MAX_BYTES || data.contains(&0) {
-            return Err(Error::Limit);
-        }
-        std::str::from_utf8(data).map_err(|_| Error::Limit)
-    }
-    let (mut a, mut b) = (Vec::new(), Vec::new());
-    split(admission, content(old)?, &mut a)?;
-    split(admission, content(new)?, &mut b)?;
-    compare(admission, out, &a, &b)
 }
 
 pub(super) fn preview<'a>(
@@ -562,34 +520,6 @@ mod tests {
         };
         show(&mut page, old, new)?;
         Ok(String::from_utf8(page.body).unwrap())
-    }
-    #[test]
-    fn changed_rows_omit_context_and_refuse_partial_inputs() {
-        let admission = Alloc::UNLIMITED;
-        let mut buf = [0; 128];
-        let mut dst = buf.as_mut_slice();
-        changed(
-            &admission,
-            &mut dst,
-            b"secret\nold\nkeep\n",
-            b"secret\nnew\nkeep\n",
-        )
-        .unwrap();
-        let n = 128 - dst.len();
-        assert_eq!(buf.get(..n), Some(b"-2 old\n+2 new\n".as_slice()));
-        let mut dst = buf.as_mut_slice();
-        let old = b"a\n".repeat(1024);
-        let new = b"b\n".repeat(1024);
-        assert_eq!(changed(&admission, &mut dst, &old, &new), Err(Error::Limit));
-        assert_eq!(dst.len(), 128);
-        assert_eq!(
-            changed(&Alloc::new(0), &mut dst, b"old", b"new"),
-            Err(Error::Allocation)
-        );
-        assert_eq!(
-            changed(&admission, &mut &mut [0; 2][..], b"old", b"new"),
-            Err(Error::Limit)
-        );
     }
     #[test]
     fn line_endings_controls_and_memory() {

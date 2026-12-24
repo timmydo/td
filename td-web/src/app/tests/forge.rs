@@ -782,18 +782,6 @@ fn qualify_decision(decision: &str, tls: Option<&std::path::Path>) {
             SUITE,
         ]);
     }
-    if decision == "approve-land" {
-        // No worker or external service. Exercise consent and cancellation
-        // against the local queue before deciding the same submission.
-        forge.run(&[
-            "set-advisor",
-            "repo",
-            "0",
-            "critic",
-            "vendor/reviewer-1",
-            "103",
-        ]);
-    }
     let gateway = Arc::new(match tls {
         Some(root) => Gateway::Tls(root.join("client.sock")),
         None => Gateway::Session(forge.dir.path().join("private/review.sock")),
@@ -866,21 +854,6 @@ fn qualify_decision(decision: &str, tls: Option<&std::path::Path>) {
         follow(&mut app, "#decision");
         let (x, y) = on_control(&app, button(&app, "approve-land", ""));
         assert!(app.page_rect().contains(x, y), "{x},{y}");
-    }
-    if decision == "approve-land" {
-        follow(&mut app, &format!("?brief={}", forge.ticket));
-        let preview = page_text(&app);
-        assert!(
-            preview.contains("USD 1.03") && preview.contains("Reword the first note"),
-            "{preview}"
-        );
-        let consent = button(&app, "brief", &forge.ticket);
-        press(&mut app, consent);
-        assert!(page_text(&app).contains("Queued for review"));
-        let cancel = button(&app, "brief", "cancel.");
-        press(&mut app, cancel);
-        assert!(page_text(&app).contains("Canceled by alex"));
-        follow(&mut app, &ticket);
     }
     if matches!(decision, "approve-land" | "share") {
         comment(&mut app, &forge);

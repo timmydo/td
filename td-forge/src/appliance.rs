@@ -243,7 +243,7 @@ enum Route<'a> {
     Backup,
     Agent(&'a str),
     Builder(&'a str),
-    Advisor(&'a str),
+    Reviewer(&'a str),
     Worker(&'a str),
     Reader,
 }
@@ -260,7 +260,8 @@ fn route<'a>(role: &'a str, request: &str) -> Option<Route<'a>> {
             // `td-forge ssh` admits only Git, task, feedback, issue and check requests.
             (Some("agent"), Some(name), None, None) => Route::Agent(name),
             (Some("builder"), Some(name), None, None) if request == "ready" => Route::Builder(name),
-            (Some("advisor"), Some(name), None, None) if request == "brief" => Route::Advisor(name),
+            // `td-forge ssh-reviewer` admits only a Git read and a review.
+            (Some("reviewer"), Some(name), None, None) => Route::Reviewer(name),
             (Some("worker"), Some(name), None, None) if request == "checks" => Route::Worker(name),
             (Some("reader"), None, None, None)
                 if matches!(
@@ -290,7 +291,7 @@ pub(super) fn session(role: &str) -> io::Result<()> {
         Route::Builder(name) => Err(forge("serve-ready")
             .args([name, IDENTITY, suite(&mut [0; 128])?])
             .exec()),
-        Route::Advisor(name) => Err(forge("serve-advisor").arg(name).exec()),
+        Route::Reviewer(name) => Err(forge("ssh-reviewer").args(["td.git", name]).exec()),
         Route::Worker(name) => Err(forge("serve-builder")
             .args([name, IDENTITY, suite(&mut [0; 128])?])
             .exec()),
@@ -332,8 +333,9 @@ const FORWARDED: &[&str] = &[
     "set-agent",
     "assign-task",
     "task",
-    "advisor",
-    "set-advisor",
+    "reviews",
+    "review-rule",
+    "set-review-rule",
     "builders",
     "set-builder",
     "builder-status",
@@ -778,7 +780,7 @@ mod tests {
             "agent alpha",
             "builder b1",
             "worker w1",
-            "advisor critic",
+            "reviewer critic",
             "reader",
             "backup",
             &retry,
@@ -786,9 +788,11 @@ mod tests {
             assert_ne!(route(role, &request), Some(Route::Operator), "{role}");
             assert!(matches!(
                 route(role, &request),
-                None | Some(Route::Agent(..) | Route::Backup)
+                None | Some(Route::Agent(..) | Route::Reviewer(..) | Route::Backup)
             ));
         }
+        // A key of the role this one replaced opens nothing.
+        assert_eq!(route("advisor critic", "brief"), None);
         assert_eq!(route("agent alpha", &request), Some(Route::Agent("alpha")));
         assert_eq!(route("builder b1", "ready"), Some(Route::Builder("b1")));
         assert_eq!(route("worker w1", "checks"), Some(Route::Worker("w1")));

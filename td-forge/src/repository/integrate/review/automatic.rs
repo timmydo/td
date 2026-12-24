@@ -100,6 +100,7 @@ fn words(
         _ if decided(state) => page.text("Yours to land; later pushes still land when ready"),
         Some(weight) if mark.asks() => page.markup(format_args!("{}", Needs(weight))),
         _ if pause.paused => page.text("Automatic landing is paused"),
+        _ if mark.gate.wait => page.text("Waiting for a fix: a review asks for one"),
         None if !mark.same => page.text("Comparing with what you approved"),
         _ => page.text(match (mark.waits.as_ref().map(|w| w.check.state), state) {
             (Some("fail"), _) => {
@@ -107,6 +108,8 @@ fn words(
             }
             (Some(_), _) => "Waiting for checks on the current main",
             (None, "fail") => "Check failed: lands once a new push or a retry passes",
+            (None, "pass") if mark.gate.missing() => "Waiting for an agent's review",
+            _ if mark.gate.missing() => "Lands when checks pass and an agent's review allows it",
             _ => "Lands when checks pass",
         }),
     }
@@ -197,27 +200,39 @@ pub(super) enum Offer {
     Off(standing::Policy),
     Yes {
         paused: bool,
+        /// Landing by itself needs an agent's review too.
+        reviewed: bool,
     },
 }
 
+/// Why the decision does not just offer to land the PR now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Why {
+    /// Its checks have not passed.
+    Unpassed,
+    /// They did, though not on this result.
+    Merged,
+    /// They did, but agents' reviews do not allow it by itself.
+    Reviews,
+}
+
 impl Offer {
-    /// `passed`: the checks did, though not on this result.
     pub(super) fn show(
         &self,
         page: &mut Page<'_, impl Reservations>,
         token: &[u8; 32],
         result: Id,
-        passed: bool,
+        why: Why,
     ) -> Render {
         const NAME: &str = standing::POLICY;
         match self {
-            Self::No if passed => Ok(()),
+            Self::No if why != Why::Unpassed => Ok(()),
             Self::No => page.text("<p>Approval requires passing checks.</p>"),
             Self::Off(policy) => {
-                page.text(if passed {
-                    "<p>Rebase the branch onto main to have the result checked. Automatic landing is off: "
-                } else {
-                    "<p>Approval requires passing checks. Automatic landing is off: "
+                page.text(match why {
+                    Why::Merged => "<p>Rebase the branch onto main to have the result checked. Automatic landing is off: ",
+                    Why::Unpassed => "<p>Approval requires passing checks. Automatic landing is off: ",
+                    Why::Reviews => "<p>Automatic landing is off: ",
                 })?;
                 match policy {
                     standing::Policy::Malformed(0) => {
@@ -229,9 +244,14 @@ impl Offer {
                     _ => page.markup(format_args!("main has no <code>{NAME}</code> file.</p>")),
                 }
             }
-            Self::Yes { paused } => {
+            Self::Yes { paused, reviewed } => {
+                let review = if *reviewed {
+                    " and an agent's review allows it"
+                } else {
+                    ""
+                };
                 page.markup(format_args!(
-                    r#"<form method="post" action="?"><button name="stand" value="{}.{result}">Land when ready</button></form><p>Approves this PR now. It lands by itself once its checks pass, with any minor fixes pushed meanwhile. Any other change comes back to you.</p>"#,
+                    r#"<form method="post" action="?"><button name="stand" value="{}.{result}">Land when ready</button></form><p>Approves this PR now. It lands by itself once its checks pass{review}, with any minor fixes pushed meanwhile. Any other change comes back to you.</p>"#,
                     Id::Sha256(*token)
                 ))?;
                 if *paused {
@@ -589,6 +609,9 @@ pub(super) fn history(
             "landed" => page.text("Ended by a landing.")?,
             "removed" => page.text("Ended when the branch was removed or replaced.")?,
             "main-set" => page.text("Ended when the branch became main.")?,
+            "waits" => {
+                page.text("Ended when reviews of two pushes in a row had asked for a fix.")?
+            }
             "-" if bytes::<16>(&r, 5)? != epoch => page.text("Ended by a restore.")?,
             "-" => page.text("Active.")?,
             _ => return Err(invalid().into()),

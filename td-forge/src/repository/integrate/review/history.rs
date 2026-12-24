@@ -139,10 +139,15 @@ pub(super) fn show(
         None => (query, u64::MAX),
     };
     let token = checks::digest(ticket)?;
-    connect(|db| {
-        Objects::open(path, &db.ready.store_id, false)?;
-        db.snapshot(|db| render(db, page, &token, through))
-    })
+    let (objects, list) = connect(|db| {
+        let objects = Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            render(db, page, &token, through)?;
+            let revision = eligibility(db, &token)?.0;
+            Ok((objects, opinion::read(page.admission, db, revision)?))
+        })
+    })?;
+    Ok(opinions::history(page, &objects, &list)?)
 }
 
 fn render(
@@ -228,6 +233,8 @@ fn render(
             ))?;
         }
         short(page, result)?;
+        page.text(".")?;
+        page.text(opinions::landed(db, token)?)?;
         page.markup(format_args!(
             "</p><details><summary>Commit ID</summary><code>{result}</code></details>"
         ))?;

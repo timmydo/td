@@ -38,7 +38,7 @@ production forge. After sign-in, by SSH pairing or passkey (DESIGN.md,
 Both sections use the same session, origin, form rules and content
 security policy. Devbox forms are same-origin POSTs like review
 decisions. Deleting a devbox requires typing its name. Builders and
-advisors have no access to the Devboxes section.
+reviewers have no access to the Devboxes section.
 
 ## Trust
 

@@ -238,8 +238,8 @@ struct Session {
     ready: Ready,
     objects: Objects,
     format: Format,
-    grant: String,
-    version: u64,
+    /// The agent's grant and its version; a reviewer has none.
+    grant: Option<(String, u64)>,
     refs: Vec<Ref>,
     main_at: Option<u64>,
 }
@@ -278,15 +278,25 @@ pub(super) fn authorized(
 }
 
 // Main, then every submittable branch, as one snapshot saw them. Every
-// agent reads every branch; the grant limits only what it writes.
-fn admit(admission: &impl Reservations, path: &Path, actor: &str) -> Result<Session, Failure> {
-    integrate::check_name(actor)?;
+// agent and reviewer reads every branch; the grant limits only what an
+// agent writes.
+fn admit(
+    admission: &impl Reservations,
+    path: &Path,
+    agent: Option<&str>,
+) -> Result<Session, Failure> {
+    if let Some(actor) = agent {
+        integrate::check_name(actor)?;
+    }
     connect(|db| {
         let ready = db.ready;
         let objects = Objects::open(path, &ready.store_id, false)?;
         db.snapshot(|db| {
             let (format, _) = current(db)?;
-            let (grant, version) = authorized(db, admission, actor, format)?;
+            let grant = match agent {
+                Some(actor) => Some(authorized(db, admission, actor, format)?),
+                None => None,
+            };
             let mut names: Vec<String> = Vec::new();
             db.query("heads", &[], |row| {
                 let name = text(&row, 0)?;
@@ -315,7 +325,6 @@ fn admit(admission: &impl Reservations, path: &Path, actor: &str) -> Result<Sess
                 objects,
                 format,
                 grant,
-                version,
                 refs,
                 main_at,
             })
@@ -367,6 +376,46 @@ fn task_request(original: &str, project: &str) -> Result<Option<TaskRead>, Failu
     Ok(Some(request))
 }
 
+/// The command a key's session asks for, which then has 600 seconds: one
+/// process handles one exchange, and no database snapshot survives
+/// discovery.
+fn asked() -> Result<String, Failure> {
+    let original = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| Failure::Usage)?;
+    std::thread::Builder::new().spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+        std::process::exit(1)
+    })?;
+    Ok(original)
+}
+
+/// A reviewer's session: a Git read of main and every branch, or one
+/// review. It holds no grant and writes nothing else.
+fn serve_reviewer(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    project: &str,
+    reviewer: &str,
+    out: impl Write,
+) -> Result<(), Failure> {
+    let original = asked()?;
+    integrate::check_name(project)?;
+    integrate::check_name(reviewer)?;
+    let mut words = original.split(' ');
+    let input = io::stdin().lock();
+    if words.next() == Some("review") {
+        if words.next() != Some(project) {
+            return Err(Failure::Usage);
+        }
+        return integrate::opinion::post(admission, path, reviewer, words, input, out);
+    }
+    if parse(project, &original)? != Request::Fetch {
+        return Err(Failure::AccessDenied);
+    }
+    let s = admit(admission, path, None)?;
+    s.objects
+        .upload_refs(admission, s.format, &s.refs, input, out)
+}
+
 fn serve(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -374,13 +423,7 @@ fn serve(
     actor: &str,
     mut out: impl Write,
 ) -> Result<(), Failure> {
-    let original = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| Failure::Usage)?;
-
-    // One process handles one exchange. No database snapshot survives discovery.
-    std::thread::Builder::new().spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(600));
-        std::process::exit(1)
-    })?;
+    let original = asked()?;
     let mut words = original.split(' ');
     let checking = integrate::own::AGENT;
     if let Some(op) = words
@@ -437,10 +480,10 @@ fn serve(
         objects,
         format,
         grant,
-        version,
         refs,
         main_at,
-    } = admit(admission, path, actor)?;
+    } = admit(admission, path, Some(actor))?;
+    let (grant, version) = grant.ok_or(Failure::AccessDenied)?;
     let input = io::stdin().lock();
     match request {
         Request::Fetch => objects.upload_refs(admission, format, &refs, input, out),
@@ -497,6 +540,9 @@ pub(crate) fn run(
         ),
         ("ssh", Some(project), Some(name), None, None, None) => {
             serve(admission, path, arg(&project)?, arg(&name)?, out)
+        }
+        ("ssh-reviewer", Some(project), Some(name), None, None, None) => {
+            serve_reviewer(admission, path, arg(&project)?, arg(&name)?, out)
         }
         _ => Err(Failure::Usage),
     }

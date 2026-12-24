@@ -63,7 +63,7 @@ stays readable, linked from the PR and kept as long as the PR is.
 The files that conflict most are large: `builder/src/affected.rs` has
 18,000 lines. The draft therefore keeps the bounds of the merge by lines,
 above those of the comparison pages. The models never get a whole file, only the changes with the lines around them. One input
-is at most 256 KiB, as for the advisory review. If main's messages do
+is at most 256 KiB. If main's messages do
 not fit, the newest are kept and the input says how many are missing. If
 the changes do not fit, there is no merge.
 
@@ -169,10 +169,9 @@ as well.
 
 ## Trust
 
-Two workers take part, one for each model. Each is a kind of advisory
-worker ("Optional advisory review"): it connects out, claims one call,
-gets a bounded input, and returns text against its claim. It has no
-checkout, no tools and no branch grant, so it cannot push, approve or
+Two workers take part, one for each model. Each connects out, claims one
+call, gets a bounded input, and returns text against its claim. It has
+no checkout, no tools and no branch grant, so it cannot push, approve or
 land.
 
 The forge drives the steps and carries the text between them. So it
@@ -218,8 +217,7 @@ The owner decided:
   first approval covers such a merge, protected files included, and the
   affected checks run again on the result.
 - An agent merges what overlaps, rather than leaving it to the author.
-- td-agent runs the merge, under a budget for each one, as the advisory
-  review does.
+- td-agent runs the merge, under a budget for each one.
 - A merged PR may land under a standing approval without the owner
   seeing it, if a second agent reviewed the merge and that review is
   recorded, and it stays within the limits, which the forge enforces.

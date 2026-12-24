@@ -83,8 +83,10 @@ pub(super) struct Mark {
     pub(super) weight: Option<Weight>,
     /// The candidate is the very one approved.
     pub(super) same: bool,
-    /// The full check on the current main, while that is all it waits for.
+    /// The full check on the current main, while its other checks pass.
     pub(super) waits: Option<Main>,
+    /// What agents' reviews say of the candidate.
+    pub(super) gate: opinion::Gate,
 }
 
 /// The full check a candidate has not passed on the main it lands on,
@@ -121,12 +123,14 @@ impl Mark {
         weight: Option<Weight>,
         checks: &Checks,
         state: &str,
+        gate: opinion::Gate,
     ) -> Result<Self, Failure> {
         let mut mark = Self {
             same: *ticket == consent.ticket,
             consent,
             weight,
             waits: None,
+            gate,
         };
         if state == "pass" && mark.weight.is_some() && !mark.asks() {
             mark.waits = on_main(db, ticket, checks)?;
@@ -165,6 +169,7 @@ pub(super) fn marks(
             let mut list = Vec::new();
             for consent in consents {
                 let item = items.iter().find(|i| i.name == consent.topic);
+                let gate = item.map(|i| i.gate).unwrap_or_default();
                 let mark = match item.and_then(|i| i.prepared.as_ref()) {
                     Some(p) => {
                         // The queue was read before this snapshot.
@@ -172,13 +177,14 @@ pub(super) fn marks(
                             .iter()
                             .position(|(id, ticket, _)| *id == consent.id && *ticket == p.ticket);
                         let weight = at.map(|at| weights.swap_remove(at).2);
-                        Mark::new(db, consent, &p.ticket, weight, &p.checks, p.state)?
+                        Mark::new(db, consent, &p.ticket, weight, &p.checks, p.state, gate)?
                     }
                     None => Mark {
                         consent,
                         weight: None,
                         same: false,
                         waits: None,
+                        gate,
                     },
                 };
                 td_alloc::push_in(admission, &mut list, mark).map_err(short)?;
@@ -206,7 +212,8 @@ pub(super) fn mark_of(
                 Ok(())
             })?;
             let topic = topic.ok_or(Failure::MissingCandidate)?;
-            Ok(mark(admission, db, &topic, ticket)?.map(|mark| (topic, mark)))
+            let gate = opinion::gate(admission, db, ticket)?;
+            Ok(mark(admission, db, &topic, ticket, gate)?.map(|mark| (topic, mark)))
         })
     })
 }
@@ -217,6 +224,7 @@ pub(super) fn mark(
     db: &mut Db<'_>,
     topic: &str,
     ticket: &[u8; 32],
+    gate: opinion::Gate,
 ) -> Result<Option<Mark>, Failure> {
     let epoch = db.ready.store_epoch;
     let mut found = None;
@@ -230,7 +238,7 @@ pub(super) fn mark(
     let weight = weight(admission, db, &consent.id, ticket)?;
     let (checks, state) = read_status(db, ticket)?;
     Ok(Some(Mark::new(
-        db, consent, ticket, weight, &checks, state,
+        db, consent, ticket, weight, &checks, state, gate,
     )?))
 }
 
@@ -1078,6 +1086,7 @@ fn one(
             }
             let weight = weight(admission, db, &consent.id, &ticket)?;
             let ready = Ready {
+                held: opinion::gate(admission, db, &ticket)?.holds(),
                 exact: match state {
                     "pass" => Some(exact(db, &ticket, &checks.full)?),
                     _ => None,
@@ -1119,6 +1128,8 @@ struct Ready {
     exact: Option<Exact>,
     weight: Option<Weight>,
     paused: bool,
+    /// Agents' reviews do not let it land by itself.
+    held: bool,
 }
 
 /// Weigh the candidate if it is new, and land it if it may.
@@ -1135,6 +1146,7 @@ fn attempt(
         exact,
         weight,
         paused,
+        held,
     } = ready;
     let weight = match weight {
         Some(weight) => weight,
@@ -1146,7 +1158,7 @@ fn attempt(
         }
     };
     let proof = match exact {
-        Some(Exact::Met(proof)) if weight.verdict == Verdict::Minor && !paused => proof,
+        Some(Exact::Met(proof)) if weight.verdict == Verdict::Minor && !paused && !held => proof,
         _ => return Ok(false),
     };
     let mut result = None;
@@ -1223,6 +1235,12 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                                 };
                                 waits = Some((main.key, main.check.job));
                             }
+                        }
+                        let gate = opinion::gate(admission, db, &ticket)?;
+                        if state == "pass" && gate.wait {
+                            state = "await-fix";
+                        } else if state == "pass" && gate.missing() {
+                            state = "await-review";
                         }
                         let (verdict, lines, basis) = weight.map_or(("unweighed", 0, "-"), |w| {
                             (w.verdict.name(), w.lines, w.basis.name())

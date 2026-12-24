@@ -284,7 +284,7 @@ out what the service it replaces holds.
 [service]
 name=forge
 interface=1
-state-version=12
+state-version=13
 image-tools=/bin/git /bin/ssh /bin/ssh-keygen
 config=operator-keys primary backup known-hosts review
 backup=bin/td-forge appliance backup

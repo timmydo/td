@@ -1,7 +1,6 @@
 //! Private review under a fixed integrator identity.
 use super::*;
 mod actions;
-pub(crate) mod advisory;
 mod automatic;
 mod capacity;
 pub(super) use actions::{audit, commit, commit_both};
@@ -13,6 +12,7 @@ mod issues;
 mod lines;
 pub(super) use lines::{comparable, tally};
 mod log;
+mod opinions;
 mod origin;
 mod report;
 mod sessions;
@@ -40,7 +40,6 @@ enum After {
     History(Id),
     Handoff(Id),
     File(Id, usize, usize),
-    Brief(Id),
     Builders,
     Pr(Id),
     Queue,
@@ -54,7 +53,6 @@ impl std::fmt::Display for After {
             Self::History(key) => write!(f, "?history={key}"),
             Self::Handoff(key) => write!(f, "?history={key}#handoff"),
             Self::File(key, step, file) => write!(f, "?pr={key}{and}step={step}{and}file={file}"),
-            Self::Brief(key) => write!(f, "?brief={key}"),
             Self::Builders => f.write_str("?builders"),
             Self::Pr(key) => write!(f, "?pr={key}"),
             Self::Queue => f.write_str("?"),
@@ -338,10 +336,6 @@ fn dispatch(
             capacity::show(&mut page, path, paired)?;
         } else if let Some(view) = log {
             status = view.show(&mut page)?;
-        } else if let Some(id) = query.strip_prefix("brief=") {
-            let token = checks::digest(id)?;
-            requested = Target::Ticket(Id::Sha256(token));
-            advisory::show(&mut page, path, &token)?;
         } else if let Some(id) = query.strip_prefix("since=") {
             let token = checks::digest(id)?;
             requested = Target::Ticket(Id::Sha256(token));
@@ -614,10 +608,12 @@ fn badge(
 }
 
 const GROUPS: &[(&str, &str)] = &[
+    ("stopped", "Needs you after two reviews"),
     ("again", "Changed since you approved"),
     ("land", "Ready to land"),
     ("approve", "Ready to approve"),
     ("standing", "Landing when ready"),
+    ("fix", "Waiting for a fix"),
     ("failed", "Failed checks"),
     ("blocked", "Preparation blocked"),
     ("checks", "Waiting for checks"),
@@ -645,9 +641,12 @@ fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static str, &'static
         "changes" | "deferred" | "rejected" => "held",
         _ => "prepare",
     };
+    let open = matches!(group, "approve" | "failed" | "checks");
     let group = match mark {
+        None if open && item.gate.wait && item.gate.again => "stopped",
         Some(mark) if mark.asks() && matches!(state, "pass" | "fail") => "again",
         Some(mark) if mark.asks() && group == "checks" => "again",
+        _ if open && item.gate.wait => "fix",
         Some(mark) if mark.waits.as_ref().is_some_and(Main::failed) => "failed",
         Some(_) if state == "pass" || group == "checks" => "standing",
         _ => group,
@@ -766,6 +765,8 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             }
             if let Some(mark) = mark(item) {
                 automatic::note(page, mark, &pause, state, link.is_some())?;
+            } else if let Some(wants) = opinions::wants(item.gate).filter(|_| link.is_some()) {
+                page.markup(format_args!("<br>{wants}"))?;
             }
             page.text("</small></div>")?;
             // The badge is the row's one status, leading to its step.
@@ -967,7 +968,8 @@ fn detail<W: Write>(
     paired: bool,
     stream: &mut Stream<W>,
 ) -> Result<(), Failure> {
-    let mut advice = None;
+    let mut reviews = Vec::new();
+    let mut gate = opinion::Gate::default();
     let mut notes = Page {
         admission: page.admission,
         body: Vec::new(),
@@ -1009,7 +1011,8 @@ fn detail<W: Write>(
                 }
 
                 history::related(db, &mut notes, token, true)?;
-                advice = advisory::lookup(db, token, state)?;
+                gate = opinion::gate(page.admission, db, token)?;
+                reviews = opinion::read(page.admission, db, revision)?;
                 let full = origin::read(
                     page.admission,
                     db,
@@ -1080,18 +1083,20 @@ fn detail<W: Write>(
                 if paired {
                     issues::named(page, db, token)?;
                 }
-                let mark = standing::mark(page.admission, db, &ticket.topic, token)?;
+                let mark = standing::mark(page.admission, db, &ticket.topic, token, gate)?;
                 Ok((mark, standing::pause(db)?))
             })
         })?;
-        if let Some(mark) = &mark {
-            automatic::panel(page, token, mark, &pause, state)?;
+        match &mark {
+            Some(mark) => automatic::panel(page, token, mark, &pause, state)?,
+            None => opinions::waits(page, state, gate)?,
         }
         // Unless it ran, only an automatic landing makes it due.
         let due = mark.as_ref().is_some_and(|m| m.waits.is_some());
         main = main.filter(|(m, _)| due || m.check.attempt > 0);
         // Only these states show the offer.
-        let shown = actions::OVERRIDABLE.contains(&state) || (older && state == "pass");
+        let shown =
+            actions::OVERRIDABLE.contains(&state) || (state == "pass" && (older || gate.holds()));
         if shown && mark.is_none_or(|m| m.asks()) {
             offered = Some(pause.paused);
         }
@@ -1102,6 +1107,11 @@ fn detail<W: Write>(
             return diff::commit(page, &ticket, selected, key, step, stream);
         }
         diff::View::Pr => {
+            let mut said = Page {
+                admission: page.admission,
+                body: Vec::new(),
+            };
+            opinions::show(&mut said, &selected.objects, &reviews, gate)?;
             // What follows the changes is rendered first, so a failure
             // still chooses the status before any of the page is sent.
             return diff::pr(
@@ -1111,11 +1121,15 @@ fn detail<W: Write>(
                 key,
                 stream,
                 |tail, onto, merged| {
-                    let needed = merged || actions::OVERRIDABLE.contains(&state);
+                    let held = state == "pass" && gate.holds();
+                    let needed = merged || held || actions::OVERRIDABLE.contains(&state);
                     let offer = match offered.filter(|_| needed) {
                         None => automatic::Offer::No,
                         Some(paused) => match standing::policy_of(onto)? {
-                            standing::Policy::Valid => automatic::Offer::Yes { paused },
+                            standing::Policy::Valid => automatic::Offer::Yes {
+                                paused,
+                                reviewed: gate.required,
+                            },
                             other => automatic::Offer::Off(other),
                         },
                     };
@@ -1127,7 +1141,7 @@ fn detail<W: Write>(
                         state,
                         &policy,
                         selection,
-                        advice,
+                        (gate, &said.body),
                         &notes.body,
                         drafts,
                         &offer,
@@ -1144,7 +1158,7 @@ fn detail<W: Write>(
 /// The full check on the current main, and who started it.
 type OnMain = (Main, Option<origin::Origin>);
 
-/// The PR page after its changes: checks, any advisory review, drafts
+/// The PR page after its changes: checks, agents' reviews, drafts
 /// and the task, the decision, then the review's details.
 #[allow(clippy::too_many_arguments)]
 fn decision(
@@ -1161,7 +1175,7 @@ fn decision(
     state: &str,
     policy: &Policy,
     selection: &str,
-    advice: Option<advisory::Advice>,
+    (gate, reviews): (opinion::Gate, &[u8]),
     notes: &[u8],
     drafts: Option<u64>,
     offer: &automatic::Offer,
@@ -1215,9 +1229,7 @@ fn decision(
             Id::Sha256(*token)
         ))?;
     }
-    if let Some(advice) = advice {
-        advice.link(page, token)?;
-    }
+    page.add(reviews)?;
     page.add(notes)?;
     page.markup(format_args!(
         r#"<section id="decision"><h2>Your decision</h2><p>{selection} &middot; "#
@@ -1242,6 +1254,7 @@ fn decision(
         drafts,
         offer,
         unchecked,
+        gate,
     )?;
     page.text(r#"</section><details class="meta"><summary>Review details</summary><dl><dt>Branch</dt><dd><code>"#)?;
     page.review_text(ticket.topic.as_bytes(), false)?;

@@ -2,6 +2,9 @@
 use super::review::{done, form, post, view, visible};
 use super::*;
 
+#[path = "opinion.rs"]
+mod opinion;
+
 const POLICY: &str = "auto-land.policy";
 
 /// Commit `change` to the checkout and make it the unprotected main.
@@ -739,6 +742,14 @@ fn the_landing_transaction_rechecks_every_condition() {
             f.run(&["protect-main", "repo", &main, "1", "branch", SUITE]);
         }),
         ("replaced", |f, p, _| stand(f, p)),
+        ("a wait", |f, _, _| opinion::review(f, "wait", "No.")),
+        ("no review", |f, _, _| {
+            f.run(opinion::RULE);
+        }),
+        ("nothing but a review", |f, _, _| {
+            f.run(opinion::RULE);
+            opinion::review(f, "comment", "Yes.");
+        }),
     ];
     for (name, late) in cases {
         let (f, base, p) = approved("branch");
@@ -804,7 +815,7 @@ fn the_landing_transaction_rechecks_every_condition() {
                 ("land", &land),
             ],
         );
-        assert_eq!(committed, *name == "nothing", "{name}");
+        assert_eq!(committed, name.starts_with("nothing"), "{name}");
         let main = if committed { &p.tip } else { &base };
         assert_eq!(&main_id(&f), main, "{name}");
         // A refused transaction leaves no approval behind.

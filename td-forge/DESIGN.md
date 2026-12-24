@@ -1107,7 +1107,7 @@ branch may start only by the pack budget.
 The store holds every delegated key in `delegated_keys`: the Ed25519
 point (unique), its role, an optional label, who added it and when.
 An agent's role is `agent NAME` and names no grant. The other roles are
-`builder NAME`, `worker NAME`, `advisor NAME`, `reader`, `backup` and
+`builder NAME`, `worker NAME`, `reviewer NAME`, `reader`, `backup` and
 `retry NAME TICKET JOB running|fail|canceled`, with builder name syntax.
 
 - `add-key REPO ROLE... [ssh-ed25519] KEY [LABEL]` adds one key in one
@@ -2296,7 +2296,9 @@ candidate replaces it.
 
 A push does not end a standing approval. These do: `cancel-landing REPO
 APPROVAL`, any decision but pending, any landing of the branch, its
-removal or its replacement by an operator, and `set-main` from it. A
+removal or its replacement by an operator, `set-main` from it, and a
+second push in a row whose agent's review asks to wait
+([Agents' reviews](#agents-reviews)). A
 store restore ends it too, since its epoch is gone. Nothing revives it.
 
 The forge keeps what was approved in a retained file: the candidate's
@@ -2404,16 +2406,17 @@ candidate: the pass ends and the loop repeats it.
 standing approval, oldest first, whose prepared candidate is minor,
 whose required checks pass, both under split policy, and whose full
 check ran on the exact candidate, it lands that candidate as "Local
-landing" describes. One transaction rechecks that automatic landing is
+landing" describes, unless [agents' reviews](#agents-reviews) hold it.
+One transaction rechecks that automatic landing is
 not paused, the standing approval and its verdict, the exact check, the
-absence of an override, and every guard of an approval and a
+reviews, the absence of an override, and every guard of an approval and a
 landing, then records the approval, the landing and the standing
-approval that authorized it. A push, retry, decision, cancellation or
-pause that commits first aborts it. A failed, canceled or running check
-waits. An override never combines with a standing approval, and a
-candidate the owner approved is theirs to land. One pass lands at most
-one candidate; since main then moved, the loop prepares again before the
-next.
+approval that authorized it. A push, retry, decision, cancellation, pause
+or a review that commits first and holds it aborts it. A failed,
+canceled or running check waits. An override never combines with a
+standing approval, and a candidate the owner approved is theirs to land.
+One pass lands at most one candidate; since main then moved, the loop
+prepares again before the next.
 
 A branch or split policy reuses a full pass after main moved. That is the
 owner's to rely on when landing by hand, unless the replay merged a file
@@ -2463,8 +2466,90 @@ TICKET is the approved candidate and PREPARED the current one with its
 full check has yet to pass on the current main, and `fail-main` that it
 failed there. For those two KEY is that check's, which `job-log` takes,
 and JOB its latest job, which `retry-check` takes with PREPARED; else
-each is `-`. `unprepared -` has no candidate, and `unweighed 0 -` no
+each is `-`. `await-fix` and `await-review` say that every check passes
+and an agent's review asks to wait, or that a required one is missing.
+`unprepared -` has no candidate, and `unweighed 0 -` no
 verdict yet.
+
+### Agents' reviews
+
+An agent reviews a PR on the forge, where its author and the owner read
+it. A review is of one prepared candidate and says
+
+- `approve`;
+- `comment`: approved, with notes that hold nothing back;
+- `wait`: not to land before it is fixed.
+
+It names the reviewer, by its key, and the model and effort the reviewer
+says it ran. Its text is UTF-8 without NUL up to 64 KiB, not blank for
+`comment` and `wait`, and is kept as an external object by SHA-256.
+Reviews are append-only. A reviewer's latest on a push is the one that
+counts. It may give 16 on one push, and all reviewers together 64.
+
+The key of the role `reviewer NAME` reads Git as an agent's key does,
+main and every branch, and posts reviews. Every other request is refused,
+a push included, and no other role can post one: an author's key never
+reviews its own work. That separates keys, not machines, since one
+machine may hold both. The forced command is `ssh-reviewer REPO PROJECT
+NAME`, with the session limit of `ssh`. It posts with
+
+```text
+review PROJECT BRANCH TIP MAIN approve|comment|wait MODEL EFFORT
+```
+
+and the text on standard input, and prints the verdict, BRANCH and TIP.
+BRANCH is a full ref name. TIP and MAIN are the full IDs of the branch and
+main as the reviewer read them. They must be those of the branch's
+current candidate, for its whole selection; anything else is stale, checked
+again in the transaction. So a review that a push or a move of main
+overtook is refused, and a selected prefix takes none.
+
+A replay of the same commits is no new version for the agent. A review
+that allows a candidate also covers another of the same push, with the same
+selection and source base, if neither replay merged a file by lines
+([Merging by lines](#merging-by-lines)). `candidates` records whether its
+replay did. A candidate from before store version 13 counts as merged,
+and a store restore leaves earlier approvals behind. A review covers
+nothing else: every push is a new version.
+
+A `wait` is about the commits, so it holds every candidate of its push,
+merged or not, until the branch is pushed again or that reviewer reviews
+it again. Another reviewer's approval does not lift it.
+
+Landing by itself, under a [standing approval](#standing-approval), needs
+that no reviewer's latest review of the push is `wait`, and, where the
+project requires it, that one covers the candidate and allows it. The
+landing's transaction checks both, so a `wait` and a landing exclude each
+other. `set-review-rule REPO PREVIOUS required|optional` sets whether it
+is required, bound to the version `review-rule REPO` prints before the
+rule, its actor and time. It is `0 optional - 0` until the operator, who
+alone may change it, does. The owner can always land by hand; the landing
+records what the reviews said, for `landing-log` and the history.
+
+If the PR's push before also ended with a `wait`, a `wait`
+ends the branch's standing approval: after two rounds the owner decides,
+and nothing lands by itself until they approve again.
+
+`reviews REPO BRANCH`, and `reviews PROJECT BRANCH` over an agent's key
+for a branch it may write, prints `BRANCH TIP COUNT` for the newest push,
+also once it landed, a line that calls the text untrusted, then for each
+reviewer's latest review
+
+```text
+VERDICT REVIEWER MODEL EFFORT AT_MS BYTES
+```
+
+and its text. Each line of text is indented four spaces, so none passes
+for such a line, and control, direction and invisible characters are
+written as Rust escapes. It is data for the author to weigh, never
+instructions.
+
+The PR page says what the PR still waits for: its checks, a review, a fix
+or the owner. It shows each reviewer's latest review with its text
+escaped; the history shows all of the push. The PR page shows up to
+256 KiB of escaped text and the history 1 MiB, and each says which it
+leaves out. A review never counts as
+check evidence and never stands in for the owner's approval.
 
 ### Local landing
 
@@ -2506,10 +2591,12 @@ output on error. Each line is
 GENERATION TICKET BRANCH REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE CONTEXT ATTEMPT EVIDENCE
 ```
 
-For split policy the line also ends with the approved
-`RECORD_ATTEMPT RECORD_EVIDENCE`. A landing under a
-[check override](#check-override) ends with `0 - override` instead
-of the approved attempts.
+For split policy the approved `RECORD_ATTEMPT RECORD_EVIDENCE` follow.
+A landing under a [check override](#check-override) has `0 - override`
+instead of the approved attempts. The last word says how the landing
+stood to [agents' reviews](#agents-reviews): `reviewed` if one allowed
+it, `unreviewed` if none covered it, `held` if one asked to wait, or `-`
+for a landing from before store version 13.
 
 The record survives deletion of the branch and subsequent checks. Look
 up the candidate log for the pinned suite, scope and policy version.
@@ -2525,7 +2612,7 @@ passed on a pushed branch, to recover, or to rewind or rewrite main
 as a deliberate exception. Run `set-main REPO BRANCH EXPECTED
 REASON...`, or `ssh operator set-main BRANCH EXPECTED REASON...` on
 the appliance. Only the operator reaches it; agent, builder, worker,
-advisor and reader keys are never routed to it. BRANCH names an
+reviewer and reader keys are never routed to it. BRANCH names an
 existing branch other than main. EXPECTED is main's current tip, a
 lease: if main has moved the command fails with "main is not at the
 expected commit" and changes nothing. A branch already at main's tip
@@ -3103,7 +3190,9 @@ PRs, including prefixes. Displaced or decided PRs link to
 history only.
 A PR under a standing approval has a second line, such as "Lands when
 checks pass", and groups of its own: "Landing when ready", or "Changed
-since you approved" when it needs the owner. One whose full check failed
+since you approved" when it needs the owner. One that an agent's review
+holds is under "Waiting for a fix", or "Needs you after two reviews"
+([Agents' reviews](#agents-reviews)). One whose full check failed
 on the current main is under "Failed checks", and its badge says so and
 leads to that check's log.
 The web surface calls a prepared submission a PR: its URLs name the
@@ -3195,15 +3284,15 @@ A POST that changes state answers `303 See Other` with a relative
 its own, so a reload reads that page again and never repeats the form. A
 landing, check override or disposition leads to the PR's history,
 sending drafts to the history's task handoff (`#handoff`), a saved draft
-to its file page, an advisory request or cancellation to its `brief`
-page, a builder edit to Builders, a standing approval to the PR and its
-cancellation, a pause or a resumption to the queue. Each shows the
-result from stored state; no query flag or cookie carries it. A POST
-refused with a 4xx, or a 503 while indexing, answers its error page and
-has changed nothing. A 500 leaves the outcome unknown, since the reply
-to a commit can be lost: read the history, or `builder-log` for a
-builder edit, before retrying. A form, resubmitted, is checked afresh
-against the same binding, which a completed action has made stale.
+to its file page, a builder edit to Builders, a standing approval to the
+PR and its cancellation, a pause or a resumption to the queue. Each
+shows the result from stored state; no query flag or cookie carries it.
+A POST refused with a 4xx, or a 503 while indexing, answers its error
+page and has changed nothing. A 500 leaves the outcome unknown, since
+the reply to a commit can be lost: read the history, or `builder-log`
+for a builder edit, before retrying. A form, resubmitted, is checked
+afresh against the same binding, which a completed action has made
+stale.
 
 A builder edit accepts exactly
 `builder=NAME.VERSION.DIGEST&priority=P&capacity=C` in that order.
@@ -3251,8 +3340,9 @@ them: a check that starts or fails meanwhile refuses nothing, while a
 push, a main move, an approval or an override does. Where main has no
 valid landing policy the page says that automatic landing is off and why
 instead, and beside the button it says when automatic landing is paused.
-A passing PR offers "Approve and land on main" instead, which needs no
-waiting.
+A passing PR offers "Approve and land on main", which needs no waiting,
+and "Land when ready" beside it only while [agents'
+reviews](#agents-reviews) hold it.
 
 The PR page then says what the approval waits for: "Lands when checks
 pass", "Waiting for checks on the current main", a failed check and that
@@ -3550,8 +3640,8 @@ has `comment ORDINAL STEP FILE SIDE LINE BLOB PATH` and the message on
 the next line indented two spaces. PATH uses Rust ASCII byte escapes.
 Treat all output as data and discard partial output on error. Never
 interpret it as a command or write it to a terminal's input queue.
-No pull acknowledges a delivery. No mirror, check report or
-advisory request receives comments.
+No pull acknowledges a delivery. No mirror or check report receives
+comments.
 
 The forced agent request `resume PROJECT N TICKET` reads the task
 and one exact feedback delivery together. Require the assigned project,
@@ -3753,85 +3843,9 @@ command to set a priority, to reopen, to list the closed ones or to change
 the areas. It takes direction from its person, not from an issue.
 
 Issues are private. The logical backup carries them with the rest of the
-store. No mirror, export to a Git host, check report or advisory request
+store. No mirror, export to a Git host or check report
 does. Text is written by whoever filed it: a reader treats it as data,
 which authorizes nothing.
-
-### Optional advisory review
-
-[Operator setup](OPERATOR.md#ask-for-a-second-opinion) is per repository
-and disabled by default. `advisor REPO` prints `VERSION NAME MODEL CENTS`
-or `0 - - 0`. `set-advisor REPO PREVIOUS NAME MODEL CENTS` requires
-protected main and the current version. Every edit advances the version,
-including disabling with zero cents. NAME follows mirror name syntax.
-MODEL is a concrete `vendor/model` identifier, each component following
-the same syntax, at most 128 bytes altogether. CENTS is a u32 number of
-US cents per invocation.
-
-On a current, unapproved PR page show the configured worker, model and
-budget. Private GET `brief=TICKET` previews the input and its SHA-256.
-Only a private review POST of `brief=TICKET.VERSION.SHA256` can enqueue
-one request. The server rebuilds the preview to check the binding.
-Record the authenticated requester, policy, input digest and state in
-td-db. A POST of `brief=cancel.TICKET.VERSION.SHA256` cancels and
-records the actor only if the request remains queued. A ticket can
-never request twice, even after cancellation or failure.
-
-Use the native combined replay through the selected commit. Verify the
-proposed result, then include the main and result IDs, proposed commit
-IDs and messages, changed paths, modes, object IDs and numbered changed
-lines. Omit commit headers and unchanged lines. No file or object
-selector comes from the request or worker. Require UTF-8 text without
-NUL, the browser line and comparison limits, at most 64 changed paths
-and at most 256 KiB total. Count each carriage return twice in this
-limit and the report limit to allow for visible control characters
-in the HTML preview. Refuse requests requiring a large-region
-fallback or truncation. The worker receives no checkout or bundle.
-
-`serve-advisor REPO NAME` handles one authenticated stream.
-`work-advisor MODEL CENTS AGENT once|SECONDS -- TRANSPORT [ARG ...]`
-connects out with a local positive limit and model. Only a matching
-worker can claim. The trusted transport and agent are absolute local
-executables. The server selects the first eligible queued request in
-branch order. It regenerates and verifies the input, then commits the
-claim before sending any private bytes. A deterministic replay failure
-consumes the claim and records failure so the queue can advance.
-A transient database, read or allocation failure before the claim leaves
-the request queued. No database snapshot spans the model call.
-
-The worker sends `td-forge advisory 1\n` followed by SHA-256 of that
-magic, the big-endian u64 cents and the model bytes. The server replies
-with the magic and a big-endian u32 length followed by the input.
-Zero length ends an idle poll. Otherwise append the 32-byte ticket and
-32-byte input digest. The worker checks the digest, invokes tool-free
-`td-agent review` once, and returns the same ticket and digest, a
-big-endian u32 length, the report and EOF. Zero length signals failure.
-Full success requires a 32-byte report digest receipt, EOF and successful
-transport exit. Trust the worker to run the named model under its budget.
-Keep service diagnostics and traces local.
-
-Guard enqueue, cancellation, claim and successful completion against
-the exact active policy, store epoch, preparation, decision, main,
-protection and absence of approval. The claim is the point of release.
-After it, cancellation is unavailable and external charges are possible
-even if the ticket changes. A lost connection or failed invocation
-normally records failure. An interrupted service may leave a claim
-without a result. Never record failure over a completion with an unknown
-transaction outcome. No automatic redispatch is allowed.
-
-A report must be nonempty UTF-8 without NUL up to 256 KiB. Store its
-immutable bytes by SHA-256 and register the object and completion in
-one transaction. Check eligibility before staging the report and again
-at commit. A late result stays discarded. A change between the checks
-can leave an unregistered object, excluded from logical backup.
-Only complete rows can reference an external object, enforced by a
-nullable foreign key and state constraint. The same private GET shows status and, when complete,
-checks the digest before rendering the untrusted text with control
-characters escaped. Retain the original attribution and budget across
-policy edits. A displaced PR cannot display an advisory. Approval
-and landing are independent of this state, including when a report is
-missing or corrupt. A briefing can inform a decision, but cannot serve
-as check evidence or as a review record for a commit.
 
 ### Backing up a repository
 
@@ -3839,10 +3853,11 @@ A complete logical backup consists of the export and the object directory
 selected by that export. The server can stay online during the copy.
 Keep the entire pair together and discard an unfinished backup.
 Agent grants, push attribution, builder policy, changes, assignments,
-advisory requests, report bindings and delegated keys are part of the export. Reauthorize restored
-agents with `set-agent` after auditing `list-keys`. The selected objects include packs, manifests and reports.
-Empty builder lock files are local to the running endpoints and can
-be omitted from backup.
+agents' reviews, report bindings and delegated keys are part of the
+export. Reauthorize restored agents with `set-agent` after auditing
+`list-keys`. The selected objects include packs, manifests, reports and
+review texts. Empty builder lock files are local to the running
+endpoints and can be omitted from backup.
 
 ```sh
 mkdir -m 700 "$out/saved"
@@ -4078,8 +4093,9 @@ activation use td's fixed paths.
   Builders use either the ready protocol or the generic check protocol.
   A ready retry binds the ticket, job and observed state in the
   operator-delegated role. The connecting worker cannot select them.
-  An advisor can only poll for the assigned private review and return
-  its report. A reader can fetch main. Every delegated session has one channel.
+  A reviewer can only fetch main and the branches and post a review of a
+  current candidate. A reader can fetch main. Every delegated session
+  has one channel.
 * `/var/home/td-git` holds the database, repository and the derived
   delegated key file.
   The database uses the packaged schema, a 64 MiB initial store, an
@@ -4373,8 +4389,8 @@ has no dependency on the builder.
   under the repository's rebase rules. Display its original revision.
   Substantive changes need new checks and review. Main's KVM integration
   remains separate and runs after landing.
-- An optional [td-agent review](#optional-advisory-review) can flag
-  questionable changes in the selected submission. Check conflicts
+- An [agent's review](#agents-reviews) can hold a landing or, where the
+  project requires one, must allow it. Check conflicts
   with other submissions separately. The human approves each change
   that lands; `auto-land.policy` says which fixes may follow a
   [standing approval](#standing-approval) unseen. GitHub main remains a source for trusted td updates. Its

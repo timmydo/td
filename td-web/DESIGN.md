@@ -6444,7 +6444,7 @@ refuses one without an exact `Origin: https://HOST` (a present
 set with `Max-Age` and expired by an empty value at `Max-Age=0`. Pages
 answer `400`, `401`, `403`, `404`, `405`, `409`, `422`, `500` and `503`
 with bodies, which td-web shows (§5). A successful decision, comment,
-brief or builder POST answers `303` with a query-only relative
+or builder POST answers `303` with a query-only relative
 `Location`, with a fragment for `share`, which td-web follows as a GET.
 Only the passkey
 challenge page carries script, one inline classic admitted by its
@@ -6459,7 +6459,7 @@ SHA-256 in `script-src`.
 | Builders (`?builders`), keys (`?keys`), reports, history, mirrors | GET pages | shown |
 | Live log (`?log=`) | `<meta http-equiv=refresh content=2>` | timed reload while shown (§4, "Reach"), Stop or Escape to cancel |
 | Passkeys (`passkey=register`, `passkey=signin`) | script under the hash policy, WebAuthn | external USB FIDO2 key on installed td, with the browser prompt below |
-| Sending comments with changes requested (`share`); advisory review consent and cancel (`brief`) | named submit buttons in POST forms | qualified through delivery to the task and cancellation before dispatch |
+| Sending comments with changes requested (`share`) | named submit buttons in POST forms | qualified through delivery to the task |
 | Builder edit (the CGI profile's `?builders` form; the paired site shows none) | hidden input, `type=number` with `min`, `max` and `required`, POST | qualified for invalid input, a save and a stale edit |
 
 Plain text in `<bdi>` isolates Hebrew and Arabic runs within each

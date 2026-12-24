@@ -937,7 +937,7 @@ fn landing_pages_survive_main_checkpoint() {
         f.run(&p.land());
         let tree = f.git(&["rev-parse", &format!("{last}^{{tree}}")]);
         expected.push_str(&format!(
-            "{} {} {TOPIC} {pin} {onto} {last} {onto} {last} {tree} {} 1 {EVIDENCE}\n",
+            "{} {} {TOPIC} {pin} {onto} {last} {onto} {last} {tree} {} 1 {EVIDENCE} unreviewed\n",
             4 + n,
             p.ticket,
             p.context
@@ -1001,7 +1001,7 @@ fn recover_landing_log_from_generation_without_a_live_topic() {
     let row = |n: u64, plan: &Plan| {
         let tree = f.git(&["rev-parse", &format!("{}^{{tree}}", plan.tip)]);
         format!(
-            "{n} {} {TOPIC} {pin} {} {} {} {} {tree} {} 1 {EVIDENCE}\n",
+            "{n} {} {TOPIC} {pin} {} {} {} {} {tree} {} 1 {EVIDENCE} unreviewed\n",
             plan.ticket, plan.source, plan.tip, plan.source, plan.tip, plan.context
         )
     };
@@ -1192,7 +1192,7 @@ fn split_checks_reuse_full_pass_but_require_live_record_pass() {
     );
     assert!(f
         .run(&["landing-log", "repo"])
-        .ends_with(&format!(" 2 {EVIDENCE} 3 {SUITE}\n")));
+        .ends_with(&format!(" 2 {EVIDENCE} 3 {SUITE} unreviewed\n")));
 }
 
 #[test]

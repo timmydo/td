@@ -373,10 +373,16 @@ fn landings(
             full: pass(11)?,
             record: pass(13)?,
         };
+        let reviewed = match text(&r, 15)? {
+            "passed" => "reviewed",
+            "none" => "unreviewed",
+            "wait" => "held",
+            _ => "-",
+        };
         line(
             g,
             format_args!(
-                "{g} {} {} {}:{} {} {} {} {} {} {} {approved}",
+                "{g} {} {} {}:{} {} {} {} {} {} {} {approved} {reviewed}",
                 Id::Sha256(bytes(&r, 1)?),
                 text(&r, 2)?,
                 number(&r, 3)?,
@@ -392,7 +398,8 @@ fn landings(
     })
 }
 
-/// The approved attempts that end a landing-log line.
+/// The approved attempts in a landing-log line, before the word that says
+/// how the landing stood to agents' reviews.
 struct Approved {
     full: Option<(u64, [u8; 32])>,
     record: Option<(u64, [u8; 32])>,
