@@ -5383,6 +5383,29 @@ mod tests {
         );
     }
 
+    /// Inside double quotes a backquoted body loses the backslash before a `"`,
+    /// so an escaped quote quotes in the command. Elsewhere it stays literal.
+    #[test]
+    fn an_escaped_quote_in_backquotes_quotes_only_within_double_quotes() {
+        for (src, want) in [
+            (r#"echo "x `echo \"a  b\"`""#, "x a  b\n"),
+            (r#"x="/a b/c"; echo "`echo \"$x\"`""#, "/a b/c\n"),
+            (r#"echo "${u:-`echo \"a  b\"`}""#, "a  b\n"),
+            (r#"echo "${u:-"`echo \"a  b\"`"}""#, "a  b\n"),
+            (r#"echo "`echo \\\"a\\\"`""#, "\"a\"\n"),
+            (r#"echo "`echo \"\`echo \\\"a  b\\\"\`\"`""#, "a  b\n"),
+            (r#"echo $((1 + `echo \"2\"`))"#, "3\n"),
+            (r#"echo `echo \"a  b\"`"#, "\"a b\"\n"),
+            (
+                "read -r x <<E\n`echo \\\"a  b\\\"`\nE\necho \"$x\"",
+                "\"a b\"\n",
+            ),
+            (r#"echo "$(echo \"a  b\")""#, "\"a b\"\n"),
+        ] {
+            assert_eq!(run(src), (0, want.to_string(), String::new()), "{src}");
+        }
+    }
+
     /// The same word inside a command substitution, where the SPELLING decides
     /// what it means. ash reads all three spellings with one parser
     /// (`parsebackq`, ash.c:13132) calling `list(2)`, whose `tokendlist` check

@@ -637,7 +637,6 @@ xfail command-sub-ksh.test.sh::${|REPLY=hi}
 xfail command-sub-ksh.test.sh::for loop / case
 xfail command-sub.test.sh::Command Sub trailing newline removed
 xfail command-sub.test.sh::Command Sub trailing whitespace not removed
-xfail command-sub.test.sh::Double Quotes in Command Sub in Double Quotes
 xfail command-sub.test.sh::Here doc with pipeline
 xfail command-sub.test.sh::More levels of double quotes in backticks
 xfail command-sub.test.sh::Nested backticks

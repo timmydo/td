@@ -3626,7 +3626,7 @@ td-sh-syntax/src/lexer.rs	allocating-constructor	1
 td-sh-syntax/src/lexer.rs	allocating-conversion	13
 td-sh-syntax/src/lexer.rs	allocation-macro	7
 td-sh-syntax/src/lexer.rs	heap-owner	8
-td-sh-syntax/src/lexer.rs	unchecked-growth-or-clone	64
+td-sh-syntax/src/lexer.rs	unchecked-growth-or-clone	65
 td-sh-syntax/src/parser.rs	allocating-conversion	15
 td-sh-syntax/src/parser.rs	allocation-macro	15
 td-sh-syntax/src/parser.rs	heap-owner	6

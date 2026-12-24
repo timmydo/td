@@ -1890,7 +1890,7 @@ impl Lexer {
                 }
                 '`' => {
                     self.sc.bump();
-                    let code = self.scan_backtick()?;
+                    let code = self.scan_backtick(false)?;
                     buf.push_seg(Seg::Cmd {
                         code,
                         quoted: false,
@@ -1962,7 +1962,7 @@ impl Lexer {
                 }
                 '`' => {
                     self.sc.bump();
-                    let code = self.scan_backtick()?;
+                    let code = self.scan_backtick(escapes_dquote || subst_word)?;
                     buf.push_seg(Seg::Cmd {
                         code,
                         quoted: true,
@@ -2015,7 +2015,7 @@ impl Lexer {
                 }
                 '`' => {
                     self.sc.bump();
-                    let code = self.scan_backtick()?;
+                    let code = self.scan_backtick(true)?;
                     buf.push_seg(Seg::Cmd {
                         code,
                         quoted: true,
@@ -2592,8 +2592,9 @@ impl Lexer {
     }
 
     /// Body of a `` `...` ``; the opening backquote is already consumed. The
-    /// only escapes recognised inside are `` \` ``, `\$` and `\\`.
-    fn scan_backtick(&mut self) -> Syn<String> {
+    /// only escapes recognised inside are `` \` ``, `\$` and `\\`, and `\"` as
+    /// well where the backquotes stand inside double quotes.
+    fn scan_backtick(&mut self, in_dq: bool) -> Syn<String> {
         let mut out = String::new();
         loop {
             let Some(c) = self.sc.bump() else {
@@ -2607,6 +2608,10 @@ impl Lexer {
                     Some(esc @ ('`' | '$' | '\\')) => {
                         self.sc.bump();
                         out.push(esc);
+                    }
+                    Some('"') if in_dq => {
+                        self.sc.bump();
+                        out.push('"');
                     }
                     _ => out.push('\\'),
                 },
@@ -2667,7 +2672,7 @@ fn heredoc_body_word(allowance: &ShellAllowance, body: &str, line: u32, bash: bo
             }
             '`' => {
                 lx.sc.bump();
-                let code = lx.scan_backtick()?;
+                let code = lx.scan_backtick(false)?;
                 buf.push_seg(Seg::Cmd {
                     code,
                     quoted: true,
