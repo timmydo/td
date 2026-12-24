@@ -299,14 +299,18 @@ passed on this host on this tree, or on a comparable tree whose
 changed paths leave it out of the Cargo selection. Forge mode reads no
 verdict from the journal ("Forge mode").
 
-For journal comparisons a `DESIGN.md` directly inside a roster crate
-counts as a whole-crate change, even when branch selection ignores it.
-Tests in td-photo and td-pdf read their designs. The owner, its
-transitive readers, the workspace and formatting still run for that
-comparison. Every other path must map to a check. Unmapped documents
-such as td-login's threat model and AGENTS.md still prevent reuse, as
-does any path the narrowing does not recognise. An unknown command
-carries only on the identical tree.
+For journal comparisons a document (`.md`) inside a roster crate counts
+as a whole-crate change, even when branch selection ignores it. Tests in
+td-photo and td-pdf read their designs. The owner, its transitive
+readers, the workspace and formatting still run for that comparison. Any
+other document, such as `AGENTS.md`, owes the workspace, formatting and,
+with their transitive readers, the crates that may read it: those whose
+comment-stripped sources or manifest name the file or the top directory
+that holds it, also split across a `concat!`, or hold the extension apart
+from a name, and those that cannot be scanned completely. Every other
+path must map to a check; one that does not, or that the narrowing does
+not recognise, prevents reuse. An unknown command carries only on the
+identical tree.
 
 Of the newest 64 trees with a standing pass, the eight
 nearest are weighed. A host file is trimmed to its newest 4 MiB once it

@@ -552,14 +552,9 @@ which is conservative.
   image.
 - **Conflicts.** Preparation never resolves a conflict, so C2 is a clean
   replay or there is no C2.
-- **Unmapped paths on main.** Today the preflight journal refuses any
-  comparison whose changed paths include an unmapped one, AGENTS.md and
-  most normative documents among them. After a landing that touches one
-  of those, a pending PR's Cargo commands therefore all rerun. That
-  fails closed, but it costs much of the benefit. The main verdict
-  import increment adds a set of documents that a scan proves no test,
-  build or check reads, which comparisons may then set aside. td-photo
-  and td-pdf read their designs, so their designs stay mapped.
+- **Documents on main.** A landing that touches a document costs a
+  pending PR only the commands that may read it (`CHECKS.md`, "Preflight
+  verdict journal").
 
 ### The always-rerun set
 
@@ -755,19 +750,18 @@ amends the documents named.
     is described there too.
 - **Main verdict import.**
   - td-builder: forge mode imports the warm image's verdict half, and
-    its deferral weighs only those passes. A scanned set of documents
-    no test, build or check reads stops blocking journal comparisons.
-    The importer, and the recipe-checks gate's parsing of
-    td-recipe-eval's verdict, skip and deferral output, join
-    `PREFLIGHT_RECORDER`, and manifest entries gain main origins. Gate
-    and recipe-check entries name their own recorder digest.
+    its deferral weighs only those passes. The importer, and the
+    recipe-checks gate's parsing of td-recipe-eval's verdict, skip and
+    deferral output, join `PREFLIGHT_RECORDER`, and manifest entries
+    gain main origins. Gate and recipe-check entries name their own
+    recorder digest.
   - td-recipe-eval: forge mode reads the recipe-check memo, build-run
     memo and shell proof cache from a read-only path and never answers
     from its writable copies.
   - td-forge: no change.
   - Tests: a PR touching only the builder clears engine-keyed crate
-    commands from main's passes; a planted journal on a PR's own disk
-    is ignored; a landing touching only AGENTS.md keeps comparisons.
+    commands from main's passes, and a planted journal on a PR's own
+    disk is ignored.
   - Amends `CHECKS.md` ("Forge mode", "Preflight verdict journal",
     "Deferral to main") and `BUILD-CACHE.md` ("Shell proof cache").
 - **Incremental result check.**
