@@ -2,7 +2,7 @@
 use crate::{
     invalid,
     usb_storage::{Ready, Storage},
-    virtio::{checked, read_at, store, value},
+    virtio::{checked, publish, read_at, store, value},
 };
 use std::{fs::File, io, os::unix::fs::FileExt};
 
@@ -156,11 +156,9 @@ impl Td {
     }
 }
 
-fn trb(mem: &File, ram: u64, addr: u64) -> io::Result<Option<Trb>> {
-    if checked(ram, addr, 16).is_err() {
-        return Ok(None);
-    }
-    let raw: [u8; 16] = read_at(mem, addr)?;
+fn trb(mem: &impl FileExt, addr: u64) -> io::Result<Trb> {
+    let mut raw = [0; 16];
+    mem.read_exact_at(&mut raw, addr)?;
     let word = |at: usize| -> u32 {
         let mut bytes = [0; 4];
         if let Some(part) = raw.get(at..at + 4) {
@@ -168,22 +166,34 @@ fn trb(mem: &File, ram: u64, addr: u64) -> io::Result<Option<Trb>> {
         }
         u32::from_le_bytes(bytes)
     };
-    Ok(Some(Trb {
+    Ok(Trb {
         param: u64::from(word(0)) | u64::from(word(4)) << 32,
         status: word(8),
         control: word(12),
-    }))
+    })
 }
 
 /// The next TRB the producer owns, following links; Err(()) outside RAM.
-fn next(mem: &File, ram: u64, ring: &mut Ring) -> io::Result<Result<Option<(u64, Trb)>, ()>> {
+fn next(
+    mem: &impl FileExt,
+    ram: u64,
+    ring: &mut Ring,
+) -> io::Result<Result<Option<(u64, Trb)>, ()>> {
     for _ in 0..4 {
-        let Some(entry) = trb(mem, ram, ring.dequeue)? else {
+        if checked(ram, ring.dequeue, 16).is_err() {
             return Ok(Err(()));
-        };
-        if (entry.control & 1 != 0) != ring.cycle {
+        }
+        // The producer stores the word with the cycle bit last, perhaps
+        // now, and one call may copy its bytes in any order. So the byte
+        // with the bit is read alone, then the entry it gives away: x86-64
+        // keeps the two calls' loads in order.
+        let mut owner = [0; 1];
+        mem.read_exact_at(&mut owner, ring.dequeue + 12)?;
+        let [owner] = owner;
+        if (owner & 1 != 0) != ring.cycle {
             return Ok(Ok(None));
         }
+        let entry = trb(mem, ring.dequeue)?;
         if entry.kind() == LINK {
             ring.dequeue = entry.param & !0xf;
             if entry.control & 2 != 0 {
@@ -526,7 +536,7 @@ impl Controller {
     }
 
     /// Post an event; a full ring drops it.
-    fn post(&mut self, mem: &File, event: Trb) -> io::Result<()> {
+    fn post(&mut self, mem: &impl FileExt, event: Trb) -> io::Result<()> {
         let Some((base, size)) = self.events else {
             return Ok(());
         };
@@ -540,10 +550,7 @@ impl Controller {
         let control = event.control & !1 | u32::from(self.producer);
         store(&mut bytes, 12, &control.to_le_bytes())?;
         // A polling guest may consume the event as soon as cycle flips.
-        let at = base + u64::from(self.enqueue) * 16;
-        let (payload, control) = bytes.split_at(12);
-        mem.write_all_at(payload, at)?;
-        mem.write_all_at(control, at + 12)?;
+        publish(mem, base + u64::from(self.enqueue) * 16, bytes, 12)?;
         self.enqueue += 1;
         if self.enqueue == size {
             self.enqueue = 0;
@@ -1192,9 +1199,7 @@ mod tests {
 
         /// The next event, consumed and acknowledged.
         fn event(&mut self) -> io::Result<Option<Trb>> {
-            let Some(event) = trb(&self.mem, 1 << 20, self.event)? else {
-                return Ok(None);
-            };
+            let event = trb(&self.mem, self.event)?;
             if (event.control & 1 != 0) != self.consumer {
                 return Ok(None);
             }
@@ -1532,6 +1537,66 @@ mod tests {
         // Doorbells do nothing while halted.
         rig.write(0x2000, 0)?;
         assert_eq!(rig.read(0x58)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_polling_guest_never_takes_half_an_event() -> io::Result<()> {
+        let mut rig = Rig::new()?;
+        let mem = crate::virtio::torn::Polled::new(0x8000);
+        // Into the second lap, where the cycle to wait for is clear.
+        for n in 0..18u32 {
+            let at = EVENTS + u64::from(n % 16) * 16;
+            let last = EVENTS + u64::from((n + 15) % 16) * 16;
+            rig.write(0x1038, last as u32)?;
+            let event = Trb {
+                param: 0x0102_0304_0506_0708 + u64::from(n),
+                status: SHORT << 24 | n,
+                control: TRANSFER_EVENT << 10 | n << 16 | (n + 1) << 24,
+            };
+            let mut whole = event.param.to_le_bytes().to_vec();
+            whole.extend(event.status.to_le_bytes());
+            whole.extend((event.control | u32::from(n < 16)).to_le_bytes());
+            mem.wait(at + 12, n < 16);
+            rig.hc.post(&mem, event)?;
+            assert_eq!(mem.whole(), Some(whole), "{n}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_entry_given_away_during_the_read_is_taken_whole_or_later() -> io::Result<()> {
+        let mut new = [0; 16];
+        store(&mut new, 0, &BUFFER.to_le_bytes())?;
+        store(&mut new, 8, &512u32.to_le_bytes())?;
+        store(&mut new, 12, &(NORMAL << 10 | IOC | 1).to_le_bytes())?;
+        let mut taken = 0;
+        for during in 0..3 {
+            let mem = crate::virtio::torn::Posted {
+                old: [0xee; 16],
+                new,
+                owner: 12,
+                during,
+                reads: Default::default(),
+            };
+            let mut ring = Ring {
+                dequeue: 0,
+                cycle: true,
+            };
+            let found = next(&mem, 16, &mut ring)?.map_err(|()| invalid("outside RAM"))?;
+            let Some((at, entry)) = found else {
+                assert_eq!(ring.dequeue, 0);
+                continue;
+            };
+            taken += 1;
+            assert_eq!(at, 0);
+            assert_eq!(
+                (entry.param, entry.status, entry.control),
+                (BUFFER, 512, NORMAL << 10 | IOC | 1),
+                "{during}"
+            );
+        }
+        assert_eq!(taken, 1);
         Ok(())
     }
 }

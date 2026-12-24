@@ -459,8 +459,13 @@ An NVMe completion head advance takes effect before returning to the
 guest even when the freed space requires posting work to resume a
 stalled submission. This lets IRQ 11 fall before the guest sends EOI.
 The worker takes one controller at a time in slot rotation and releases
-the lock for DMA and host I/O. It publishes NVMe and xHCI completion
-payloads before the phase or cycle word that polling guests watch.
+the lock for DMA and host I/O. An NVMe completion and an xHCI event are
+published by one byte, the one with the phase or cycle bit that polling
+guests watch: the entry is written whole with that bit unchanged, then
+the byte alone. An xHCI command or transfer ring entry is taken the other way
+round: the byte with its cycle bit is read alone, then the entry it gives
+away. One positioned transfer may copy its bytes in any order, but x86-64
+keeps the stores, and the loads, of two calls in order.
 The decoded BAR and interrupt contribution remain visible until the
 worker returns the controller, updates the shared IRQ and wakes waiters.
 A later access to the same BAR or its PCI configuration waits with the
@@ -1088,7 +1093,8 @@ sockets through `std`, adding no raw call. Virtio, NVMe, AHCI and USB
 storage use positioned reads and writes on the memory file. A virtqueue's
 available and used index are instead loaded and stored whole through the
 mapping, as the guest reads and stores them at the same time and
-positioned I/O can copy half of each of two values. The
+positioned I/O can copy half of each of two values. NVMe and xHCI ring
+entries change hands by one bit, so positioned I/O on its byte suffices. The
 playback timer serves
 the sound transmit queue, the pointer receiver serves the event queue
 and the VM port relay serves its data queues concurrently with guest

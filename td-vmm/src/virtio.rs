@@ -1230,6 +1230,24 @@ pub(super) fn read_at<const N: usize>(mem: &File, addr: u64) -> io::Result<[u8; 
     mem.read_exact_at(&mut b, addr)?;
     Ok(b)
 }
+/// Write a 16-byte ring entry that a polling guest takes once the low bit
+/// of its byte `owner` changes. The kernel may copy one call's bytes singly
+/// and in any order, so the entry goes first with that bit as the last lap
+/// left it, then the byte alone: x86-64 keeps the two calls' stores in order.
+pub(super) fn publish(
+    mem: &impl FileExt,
+    at: u64,
+    mut entry: [u8; 16],
+    owner: usize,
+) -> io::Result<()> {
+    let byte = entry
+        .get_mut(owner)
+        .ok_or_else(|| invalid("ring entry owner byte"))?;
+    let given = *byte;
+    *byte ^= 1;
+    mem.write_all_at(&entry, at)?;
+    mem.write_all_at(&[given], at + owner as u64)
+}
 pub(super) fn store(b: &mut [u8], start: usize, data: &[u8]) -> io::Result<()> {
     b.get_mut(start..)
         .and_then(|b| b.get_mut(..data.len()))
@@ -1247,6 +1265,117 @@ pub(super) fn value(b: &[u8]) -> io::Result<u32> {
     let mut v = [0; 4];
     store(&mut v, 0, b)?;
     Ok(u32::from_le_bytes(v))
+}
+
+/// Guest memory for tests of what each side sees while the other's store or
+/// copy is under way. Positioned I/O promises no order inside one call, so
+/// each double takes the worst one.
+#[cfg(test)]
+pub(super) mod torn {
+    use std::{
+        cell::{Cell, RefCell},
+        io,
+        os::unix::fs::FileExt,
+    };
+
+    /// Whether the bit that gives a 16-byte entry away is set.
+    fn owned(byte: Option<&u8>) -> bool {
+        byte.is_some_and(|b| b & 1 != 0)
+    }
+
+    /// Memory a guest polls while td-vmm writes it: before each call ends, the
+    /// guest looks with any one of its bytes stored ahead of the others.
+    pub(crate) struct Polled {
+        ram: RefCell<Vec<u8>>,
+        /// The address of the byte whose low bit the guest polls, and the value
+        /// it waits for.
+        waiting: Cell<(usize, bool)>,
+        taken: RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl Polled {
+        pub(crate) fn new(len: usize) -> Self {
+            Self {
+                ram: RefCell::new(vec![0; len]),
+                waiting: Cell::new((0, true)),
+                taken: RefCell::default(),
+            }
+        }
+
+        pub(crate) fn wait(&self, owner: u64, bit: bool) {
+            self.waiting.set((owner as usize, bit));
+            self.taken.borrow_mut().clear();
+        }
+
+        /// The entry the guest waited for, if every look that found it given
+        /// away found it whole.
+        pub(crate) fn whole(&self) -> Option<Vec<u8>> {
+            self.look(&self.ram.borrow());
+            let taken = self.taken.borrow();
+            let last = taken.last()?;
+            taken.iter().all(|t| t == last).then(|| last.clone())
+        }
+
+        fn look(&self, ram: &[u8]) {
+            let (owner, bit) = self.waiting.get();
+            let entry = owner & !15;
+            if owned(ram.get(owner)) == bit {
+                let seen = ram.get(entry..entry + 16).unwrap_or_default();
+                self.taken.borrow_mut().push(seen.to_vec());
+            }
+        }
+    }
+
+    impl FileExt for Polled {
+        fn read_at(&self, _: &mut [u8], _: u64) -> io::Result<usize> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
+            let mut ram = self.ram.borrow_mut();
+            let range = offset as usize..offset as usize + buf.len();
+            for (at, byte) in range.clone().zip(buf) {
+                let slot = ram.get_mut(at).ok_or(io::ErrorKind::InvalidInput)?;
+                let before = std::mem::replace(slot, *byte);
+                self.look(&ram);
+                if let Some(slot) = ram.get_mut(at) {
+                    *slot = before;
+                }
+            }
+            ram.get_mut(range)
+                .ok_or(io::ErrorKind::InvalidInput)?
+                .copy_from_slice(buf);
+            self.look(&ram);
+            Ok(buf.len())
+        }
+    }
+
+    /// One entry at address zero that a guest gives away during the read
+    /// numbered `during`: that read finds the new owner byte and, everywhere
+    /// else, the old entry.
+    pub(crate) struct Posted {
+        pub(crate) old: [u8; 16],
+        pub(crate) new: [u8; 16],
+        pub(crate) owner: usize,
+        pub(crate) during: usize,
+        pub(crate) reads: Cell<usize>,
+    }
+
+    impl FileExt for Posted {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            let read = self.reads.replace(self.reads.get() + 1);
+            for (at, byte) in (offset as usize..).zip(buf.iter_mut()) {
+                let new = read > self.during || read == self.during && at == self.owner;
+                let entry = if new { &self.new } else { &self.old };
+                *byte = *entry.get(at).ok_or(io::ErrorKind::InvalidInput)?;
+            }
+            Ok(buf.len())
+        }
+
+        fn write_at(&self, _: &[u8], _: u64) -> io::Result<usize> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 use crate::{
     block::Block,
     invalid,
-    virtio::{checked, read_at, store, value},
+    virtio::{checked, publish, read_at, store, value},
 };
 use std::{fs::File, io, os::unix::fs::FileExt};
 
@@ -516,7 +516,7 @@ impl Controller {
         }
     }
 
-    fn complete(&mut self, cqid: usize, entry: Entry, mem: &File) -> io::Result<()> {
+    fn complete(&mut self, cqid: usize, entry: Entry, mem: &impl FileExt) -> io::Result<()> {
         let Some(cq) = self.cq.get_mut(cqid) else {
             return Ok(());
         };
@@ -531,10 +531,7 @@ impl Controller {
             &(entry.status << 1 | u16::from(cq.phase)).to_le_bytes(),
         )?;
         // Polling guests treat the phase bit as publication.
-        let at = cq.base + u64::from(cq.tail) * 16;
-        let (payload, status) = bytes.split_at(14);
-        mem.write_all_at(payload, at)?;
-        mem.write_all_at(status, at + 14)?;
+        publish(mem, cq.base + u64::from(cq.tail) * 16, bytes, 14)?;
         cq.tail = (cq.tail + 1) % cq.size;
         if cq.tail == 0 {
             cq.phase = !cq.phase;
@@ -1220,6 +1217,36 @@ mod tests {
             (b't' & 0x0f | 0x80, b'l' & 0x3f | 0x80)
         );
         assert_eq!(list[20..], [0; 4]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_polling_guest_never_takes_half_a_completion() -> io::Result<()> {
+        let mut rig = Rig::new(4096, true, 512, 4)?;
+        let mem = crate::virtio::torn::Polled::new(0x8000);
+        // Into the second lap, where the phase to wait for is clear.
+        for n in 0..6u16 {
+            let slot = u64::from(n % 4);
+            let entry = Entry {
+                result: 0x0102_0304 + u32::from(n),
+                head: 0x0506 + n,
+                sqid: 0x0708 + n,
+                id: 0x090a + n,
+                status: INVALID_QUEUE + (n << 8) + n,
+            };
+            let mut whole = Vec::new();
+            whole.extend(entry.result.to_le_bytes());
+            whole.extend([0; 4]);
+            whole.extend(
+                [entry.head, entry.sqid, entry.id]
+                    .map(u16::to_le_bytes)
+                    .concat(),
+            );
+            whole.extend((entry.status << 1 | u16::from(n < 4)).to_le_bytes());
+            mem.wait(ACQ + slot * 16 + 14, n < 4);
+            rig.nvme.complete(0, entry, &mem)?;
+            assert_eq!(mem.whole(), Some(whole), "{n}");
+        }
         Ok(())
     }
 }
