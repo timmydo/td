@@ -1,6 +1,6 @@
 //! Legacy virtio PCI transport shared by disk and Ethernet functions.
-use crate::{block::Block, invalid, network};
-use std::{fs::File, io, os::unix::fs::FileExt, path::Path};
+use crate::{block::Block, invalid, kvm::Ram, network};
+use std::{fs::File, io, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
 pub(super) const QUEUE: u16 = 128;
 const BAR_SIZE: u16 = 64;
 /// Every PCI INTx pin shares this line; the ACPI routing table names it.
@@ -62,7 +62,7 @@ pub(super) fn serve_storage(
     bus: &std::sync::Mutex<Bus>,
     changed: &std::sync::Condvar,
     stopped: &std::sync::atomic::AtomicBool,
-    mem: &File,
+    mem: &Ram,
     mut irq: impl FnMut([u32; 2]) -> io::Result<()>,
 ) -> io::Result<()> {
     use std::sync::atomic::Ordering;
@@ -108,7 +108,7 @@ pub(super) fn wait_for_storage<'a>(
 impl DiskWork {
     /// Serves every request posted so far; whether the driver wants the
     /// interrupt.
-    pub(super) fn run(&mut self, mem: &File) -> io::Result<bool> {
+    pub(super) fn run(&mut self, mem: &Ram) -> io::Result<bool> {
         self.queue.drain(mem, QUEUE, |chain| match &self.medium {
             QueueMedium::Disk(disk) => disk.request(mem, chain, self.negotiated),
             QueueMedium::Optical(drive) => drive.request(mem, chain),
@@ -598,7 +598,7 @@ impl Bus {
         }
     }
 
-    fn deliver(&mut self, mem: &File) -> io::Result<()> {
+    fn deliver(&mut self, mem: &Ram) -> io::Result<()> {
         let len = std::mem::take(&mut self.pending);
         if len != 0 {
             let Some(Some(device)) = self.slots.last_mut() else {
@@ -619,7 +619,7 @@ impl Bus {
         addr: u64,
         data: &mut [u8],
         write: bool,
-        mem: &File,
+        mem: &Ram,
     ) -> io::Result<()> {
         let [primary, secondary] = &mut self.sound;
         if let Some(card) = primary {
@@ -667,7 +667,7 @@ impl Bus {
         addr: u64,
         data: &mut [u8],
         write: bool,
-        mem: &File,
+        mem: &Ram,
     ) -> io::Result<bool> {
         if self.waits_for_mmio(addr) {
             return Err(invalid("pending storage controller access"));
@@ -744,7 +744,7 @@ impl Bus {
         port: u16,
         word: &mut [u8],
         read: bool,
-        mem: &File,
+        mem: &Ram,
     ) -> io::Result<()> {
         self.deliver(mem)?;
         if self.slots.iter().all(Option::is_none)
@@ -959,7 +959,7 @@ impl Device {
         offset: usize,
         word: &mut [u8],
         read: bool,
-        mem: &File,
+        mem: &Ram,
     ) -> io::Result<()> {
         let (features, count) = match &self.backend {
             Backend::Disk(disk) => (disk.features(), 1),
@@ -1037,7 +1037,7 @@ impl Device {
         Ok(())
     }
 
-    fn notify(&mut self, index: u32, mem: &File) -> io::Result<()> {
+    fn notify(&mut self, index: u32, mem: &Ram) -> io::Result<()> {
         let [rx, tx, _] = &mut self.queues;
         match (&self.backend, index) {
             (Backend::Optical(_), 0) => {
@@ -1069,7 +1069,7 @@ impl Device {
 impl Queue {
     fn drain(
         &mut self,
-        mem: &File,
+        mem: &Ram,
         limit: u16,
         service: impl FnMut(&[Descriptor]) -> io::Result<u32>,
     ) -> io::Result<bool> {
@@ -1105,7 +1105,7 @@ pub(super) struct Ring {
 impl Cursor {
     pub(super) fn drain(
         &mut self,
-        mem: &File,
+        mem: &Ram,
         ring: Ring,
         limit: u16,
         service: impl FnMut(&[Descriptor]) -> io::Result<u32>,
@@ -1117,7 +1117,7 @@ impl Cursor {
 
     pub(super) fn drain_batch(
         &mut self,
-        mem: &File,
+        mem: &Ram,
         ring: Ring,
         min: u16,
         limit: u16,
@@ -1136,12 +1136,16 @@ impl Cursor {
         checked(ram_size, table, usize::from(size) * 16)?;
         checked(ram_size, avail, 6 + usize::from(size) * 2)?;
         checked(ram_size, used, 6 + usize::from(size) * 8)?;
-        let end = u16::from_le_bytes(read_at(mem, avail + 2)?);
-        let posted = end.wrapping_sub(self.avail);
-        if posted > size {
+        // Both before any request is served: a ring td-vmm cannot publish
+        // to serves none.
+        let posted = mem.index(avail + 2)?;
+        let published = mem.index(used + 2)?;
+        let end = posted.load(Ordering::Acquire);
+        let waiting = end.wrapping_sub(self.avail);
+        if waiting > size {
             return Err(invalid("virtio queue overrun"));
         }
-        let count = posted.min(limit);
+        let count = waiting.min(limit);
         if count < min {
             return Ok(None);
         }
@@ -1184,7 +1188,7 @@ impl Cursor {
             mem.write_all_at(&len.to_le_bytes(), item + 4)?;
             self.avail = self.avail.wrapping_add(1);
             self.used = self.used.wrapping_add(1);
-            mem.write_all_at(&self.used.to_le_bytes(), used + 2)?;
+            published.store(self.used, Ordering::Release);
         }
         if count == 0 {
             return Ok(Some(false));
@@ -1251,7 +1255,7 @@ mod tests {
     use std::fs;
 
     /// The disk queue's notify and the storage worker's steps, in order.
-    fn serve(device: &mut Device, mem: &File) -> io::Result<()> {
+    fn serve(device: &mut Device, mem: &Ram) -> io::Result<()> {
         device.command |= 5;
         device.status = 4;
         device.notify(0, mem)?;
@@ -1289,8 +1293,7 @@ mod tests {
         let dir = td_fs::TempDir::new("td-vmm-optical-worker")?;
         let image = dir.path().join("iso");
         fs::write(&image, [0x53; 2048])?;
-        let mem = File::create_new(dir.path().join("ram"))?;
-        mem.set_len(65536)?;
+        let mem = Ram::new(65536)?;
         let drive = crate::optical::Drive::open(&image)?;
         let mut bus = Bus::new(Some(Medium::Optical(drive)), None, None)?;
         assert!(bus.has_virtio_disk());
@@ -1341,7 +1344,7 @@ mod tests {
         let dir = td_fs::TempDir::new("td-vmm-controller-worker")?;
         let image = dir.path().join("image");
         fs::write(&image, [0; 512])?;
-        let mem = File::create_new(dir.path().join("ram"))?;
+        let mem = Ram::new(4096)?;
         for (interface, config, addr, value, submit) in [
             (
                 Some(Interface::Nvme),
@@ -1409,8 +1412,7 @@ mod tests {
     fn nvme_worker_publishes_both_completions_and_acknowledges_before_eoi() -> io::Result<()> {
         use std::sync::{atomic::AtomicBool, Condvar, Mutex};
         let dir = td_fs::TempDir::new("td-vmm-worker-irq")?;
-        let mem = File::create_new(dir.join("ram"))?;
-        mem.set_len(65536)?;
+        let mem = Ram::new(65536)?;
         let disk = |name: &str| -> io::Result<Block> {
             let image = dir.join(name);
             fs::write(&image, [0; 512])?;
@@ -1500,8 +1502,7 @@ mod tests {
         let dir = td_fs::TempDir::new("td-vmm-storage-worker")?;
         let image = dir.path().join("disk");
         fs::write(&image, [0x5a; 512])?;
-        let mem = File::create_new(dir.path().join("ram"))?;
-        mem.set_len(65536)?;
+        let mem = Ram::new(65536)?;
         let mut device = Device::new(Backend::Disk(Block::open(&image, true)?), 0xc001);
         device.queues[0].pfn = 1;
         device.command = 5;
@@ -1664,8 +1665,7 @@ mod tests {
         let dir = td_fs::TempDir::new("td-vmm-storage-threads")?;
         let image = dir.path().join("disk");
         fs::write(&image, [0x5a; 512])?;
-        let mem = File::create_new(dir.path().join("ram"))?;
-        mem.set_len(65536)?;
+        let mem = Ram::new(65536)?;
         let mut bus = Bus::new(Some(Medium::Disk(Block::open(&image, true)?)), None, None)?;
         let base = {
             let Some(Some(device)) = bus.slots.first_mut() else {
@@ -1709,8 +1709,7 @@ mod tests {
         }
         // The worker loop itself: a notify through the BAR, served on the
         // worker's thread, its interrupt driven, then a stop.
-        let mem = File::create_new(dir.path().join("ram2"))?;
-        mem.set_len(65536)?;
+        let mem = Ram::new(65536)?;
         post_read(&mem)?;
         let levels = Mutex::new(Vec::new());
         std::thread::scope(|scope| -> io::Result<()> {
@@ -1755,8 +1754,7 @@ mod tests {
 
     #[test]
     fn downstream_mmio_requires_an_open_bridge_window() -> io::Result<()> {
-        let root = td_fs::TempDir::new("td-vmm-bridge-mmio")?;
-        let mem = File::create_new(root.path().join("ram"))?;
+        let mem = Ram::new(4096)?;
         let mut bus = Bus::new(None, None, None)?;
         let mut port = crate::pcie::Port::new();
         port.set(true);
@@ -1786,13 +1784,7 @@ mod tests {
 
     #[test]
     fn interrupt_suppression_is_sampled_after_completion() -> io::Result<()> {
-        let root = td_fs::TempDir::new("virtio-suppression")?;
-        let mem = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(root.path().join("ram"))?;
-        mem.set_len(128)?;
+        let mem = Ram::new(128)?;
         let ring = Ring {
             table: 0,
             avail: 32,
@@ -1805,6 +1797,29 @@ mod tests {
             Ok(0)
         })?);
         assert_eq!(read_at::<2>(&mem, 66)?, [1, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_ring_at_an_odd_address_refuses_before_it_serves() -> io::Result<()> {
+        let mem = Ram::new(4096)?;
+        for (avail, used) in [(32, 65), (33, 64)] {
+            mem.write_all_at(&[1, 0], avail + 2)?;
+            let ring = Ring {
+                table: 0,
+                avail,
+                used,
+                size: 1,
+            };
+            let mut cursor = Cursor::default();
+            let mut served = 0;
+            let result = cursor.drain(&mem, ring, 1, |_| {
+                served += 1;
+                Ok(0)
+            });
+            assert!(result.is_err());
+            assert_eq!((served, cursor.avail, cursor.used), (0, 0, 0));
+        }
         Ok(())
     }
 
@@ -1830,7 +1845,7 @@ mod tests {
     #[test]
     fn installer_controllers_keep_their_slots_and_firmware_boot_entries() -> io::Result<()> {
         let dir = td_fs::TempDir::new("td-vmm-storage-slots")?;
-        let mem = File::create_new(dir.path().join("ram"))?;
+        let mem = Ram::new(4096)?;
         let (decoy, target, iso) = (
             dir.path().join("decoy"),
             dir.path().join("target"),
@@ -1915,9 +1930,7 @@ mod tests {
         let mut frame = [0; 64];
         store(&mut frame, 0, server.mac())?;
         store(&mut frame, 6, client.mac())?;
-        let dir = td_fs::TempDir::new("td-vmm-peer-rx")?;
-        let mem = File::create_new(dir.path().join("ram"))?;
-        mem.set_len(1 << 16)?;
+        let mem = Ram::new(1 << 16)?;
         let mut bus = Bus::new(None, None, Some(server))?;
         bus.stage(&frame);
         assert!(!bus.pending());
@@ -1968,9 +1981,7 @@ mod tests {
         let mut frame = [0; 64];
         store(&mut frame, 0, server.mac())?;
         store(&mut frame, 6, client.mac())?;
-        let dir = td_fs::TempDir::new("td-vmm-shared-line")?;
-        let mem = File::create_new(dir.path().join("ram"))?;
-        mem.set_len(1 << 16)?;
+        let mem = Ram::new(1 << 16)?;
         let mut bus = Bus::new(None, None, Some(server))?;
         bus.port(0xcf8, &mut 0x80001804u32.to_le_bytes(), false, &mem)?;
         bus.port(0xcfc, &mut 5u16.to_le_bytes(), false, &mem)?;
@@ -2036,7 +2047,7 @@ mod tests {
         let seed = dir.path().join("seed");
         fs::write(&image, [0; 512])?;
         fs::write(&seed, [1; 1024])?;
-        let mem = File::create_new(dir.path().join("ram"))?;
+        let mem = Ram::new(4096)?;
         let mut bus = Bus::new(
             Some(Medium::Disk(Block::open(&image, true)?)),
             Some(Companion::Seed(seed.clone().into_os_string())),
@@ -2083,8 +2094,7 @@ mod tests {
         backing.write_all_at(b"last block", 4096)?;
         let mut disk = Block::install_target(&image, false)?;
         disk.set_sector_size(4096)?;
-        let mem = File::create_new(dir.path().join("ram"))?;
-        mem.set_len(8192)?;
+        let mem = Ram::new(8192)?;
         let mut device = Device::new(Backend::Disk(disk), 0xc001);
         for (offset, expected) in [(0, (1 << 9) | (1 << 6) | (1 << 5)), (20, 16), (40, 4096)] {
             let mut word = [0; 4];
@@ -2126,9 +2136,8 @@ mod tests {
         let image = File::create_new(&disk)?;
         image.set_len(u64::from(size))?;
         image.write_all_at(b"last sector", u64::from(size) - 512)?;
-        let mem = File::create_new(dir.path().join("ram"))?;
         let data = 300u64 << 20;
-        mem.set_len(data + u64::from(size))?;
+        let mem = Ram::new((data + u64::from(size)) as usize)?;
         let mut device = Device::new(Backend::Disk(Block::open(&disk, false)?), 0xc001);
         device.queues[0].pfn = 1;
         let table = 4096u64;
@@ -2165,8 +2174,7 @@ mod tests {
         let dir = td_fs::TempDir::new("td-vmm-ring")?;
         let disk = dir.path().join("image");
         fs::write(&disk, [0xaa; 512])?;
-        let mem = File::create_new(dir.path().join("ram"))?;
-        mem.set_len(65536)?;
+        let mem = Ram::new(65536)?;
         let mut device = Device::new(Backend::Disk(Block::open(&disk, true)?), 0xc001);
         device.queues[0].pfn = 1;
         let table = 4096u64;

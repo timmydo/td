@@ -5,7 +5,8 @@ use std::{
     io::{self, Write},
     os::fd::{AsRawFd, FromRawFd},
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
-    ptr::NonNull,
+    ptr::with_exposed_provenance_mut,
+    sync::atomic::AtomicU16,
 };
 
 const KVM_GET_SUPPORTED_CPUID: usize = 0xc008ae05;
@@ -80,16 +81,18 @@ fn fresh(fd: usize) -> io::Result<File> {
 }
 
 struct Mapping {
-    address: NonNull<u8>,
+    /// Where the kernel put it, an integer from mmap that only `bytes` and
+    /// `Ram::index` turn into a pointer.
+    address: usize,
     len: usize,
 }
 impl Mapping {
     fn map(len: usize, file: &File) -> io::Result<Self> {
-        let ptr = syscall(9, [0, len, 3, 1, file.as_raw_fd() as usize, 0])? as *mut u8;
-        Ok(Self {
-            address: NonNull::new(ptr).ok_or_else(|| invalid("null mapping"))?,
-            len,
-        })
+        let address = syscall(9, [0, len, 3, 1, file.as_raw_fd() as usize, 0])?;
+        if address == 0 {
+            return Err(invalid("null mapping"));
+        }
+        Ok(Self { address, len })
     }
 
     #[allow(unsafe_code)]
@@ -97,14 +100,18 @@ impl Mapping {
         // SAFETY: the unique owner has a live read/write mapping. Guest RAM
         // is borrowed only before registration. kvm_run is borrowed only
         // between synchronous KVM_RUN calls on its sole thread.
-        unsafe { std::slice::from_raw_parts_mut(self.address.as_ptr(), self.len) }
+        unsafe {
+            std::slice::from_raw_parts_mut(with_exposed_provenance_mut(self.address), self.len)
+        }
     }
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
-        let _ = syscall(11, [self.address.as_ptr() as usize, self.len, 0, 0, 0, 0]);
+        let _ = syscall(11, [self.address, self.len, 0, 0, 0, 0]);
     }
 }
+/// Guest memory: its mapping and its file, which keeps the length it is
+/// made with, since `index` lends references into the mapping.
 pub(super) struct Ram(Mapping, File);
 impl Ram {
     pub(super) fn new(len: usize) -> io::Result<Self> {
@@ -115,6 +122,29 @@ impl Ram {
     }
     pub(super) fn bytes(&mut self) -> &mut [u8] {
         self.0.bytes()
+    }
+
+    /// A virtqueue index, which the guest and td-vmm read while the other
+    /// stores it. Positioned I/O can copy its two bytes one at a time and
+    /// return, or show the guest, half of each of two values.
+    #[allow(unsafe_code)]
+    pub(super) fn index(&self, addr: u64) -> io::Result<&AtomicU16> {
+        crate::virtio::checked(self.0.len as u64, addr, size_of::<AtomicU16>())?;
+        let at = self.0.address + addr as usize;
+        if !at.is_multiple_of(align_of::<AtomicU16>()) {
+            return Err(invalid("unaligned virtqueue index"));
+        }
+        // SAFETY: aligned and inside a mapping that lives as long as self.
+        // `bytes` needs it unborrowed, so no slice overlaps this reference,
+        // and td-vmm reaches these bytes otherwise only through system calls.
+        Ok(unsafe { AtomicU16::from_ptr(with_exposed_provenance_mut(at)) })
+    }
+}
+/// The memory file, for positioned I/O.
+impl std::ops::Deref for Ram {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.1
     }
 }
 
@@ -392,7 +422,7 @@ impl FirmwareDisplay {
                     3u64,
                     u64::from(new),
                     crate::screen::RESERVATION as u64,
-                    self.vram.0.address.as_ptr() as u64,
+                    self.vram.0.address as u64,
                 ];
                 ioctl(
                     vm,
@@ -478,7 +508,7 @@ pub(super) fn execute(
                 slot,
                 start as u64,
                 length as u64,
-                ram.0.address.as_ptr().wrapping_add(start) as u64,
+                ram.0.address.wrapping_add(start) as u64,
             ];
             ioctl(
                 &vm,
@@ -493,7 +523,7 @@ pub(super) fn execute(
             (2u64 << 32) | 1,
             (1u64 << 32) - rom.0.len as u64,
             rom.0.len as u64,
-            rom.0.address.as_ptr() as u64,
+            rom.0.address as u64,
         ];
         ioctl(
             &vm,
@@ -609,7 +639,7 @@ pub(super) fn execute(
         storage_changed: std::sync::Condvar::new(),
         stopped: std::sync::atomic::AtomicBool::new(false),
     };
-    let mem = &ram.1;
+    let mem = &ram;
     std::thread::scope(|scope| {
         let _stop = StopReceivers(&shared);
         if let (Some(keys), Some(socket)) = (&shared.keyboard, key_socket) {
@@ -657,6 +687,7 @@ pub(super) fn execute(
             })?;
         }
         if shared.lock()?.has_controllers() {
+            let mem = &ram.1;
             std::thread::Builder::new().spawn_scoped(scope, || {
                 if let Err(e) = crate::virtio::serve_controllers(
                     &shared.bus,
@@ -792,7 +823,7 @@ impl SharedBus {
         &self,
         listener: std::os::unix::net::UnixListener,
         vm: &File,
-        mem: &File,
+        mem: &Ram,
     ) -> io::Result<()> {
         let mut relay = crate::vm_port::Relay::new();
         while !self.stopped.load(std::sync::atomic::Ordering::Acquire) {
@@ -824,7 +855,7 @@ impl SharedBus {
         &self,
         socket: std::os::unix::net::UnixDatagram,
         vm: &File,
-        mem: &File,
+        mem: &Ram,
     ) -> io::Result<()> {
         use std::sync::atomic::Ordering;
         let mut buf = [0; 7];
@@ -883,7 +914,7 @@ impl SharedBus {
         Ok(())
     }
 
-    fn sound_clock(&self, vm: &File, mem: &File) -> io::Result<()> {
+    fn sound_clock(&self, vm: &File, mem: &Ram) -> io::Result<()> {
         use std::{sync::atomic::Ordering, time::Instant};
         let mut bus = self.lock()?;
         while !self.stopped.load(Ordering::Acquire) {
@@ -1006,7 +1037,7 @@ fn run_cpu(
     cpu: File,
     vm: &File,
     len: usize,
-    mem: &File,
+    mem: &Ram,
     shared: &SharedBus,
     devices: &std::sync::Mutex<Platform<'_>>,
     mut display: Option<&mut FirmwareDisplay>,
@@ -1054,7 +1085,7 @@ fn handle_exit(
     cpu: &File,
     vm: &File,
     run: &mut Mapping,
-    mem: &File,
+    mem: &Ram,
     shared: &SharedBus,
     firmware: &mut Platform<'_>,
     mut display: Option<&mut FirmwareDisplay>,
@@ -1364,6 +1395,22 @@ fn field<const N: usize>(bytes: &[u8], start: usize) -> io::Result<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_index_is_the_memory_files_own_aligned_word() -> io::Result<()> {
+        use std::{os::unix::fs::FileExt, sync::atomic::Ordering};
+        let ram = Ram::new(8192)?;
+        ram.write_all_at(&[0xff, 0x27], 4098)?;
+        let index = ram.index(4098)?;
+        assert_eq!(index.load(Ordering::Acquire), 0x27ff);
+        index.store(0x2800, Ordering::Release);
+        assert_eq!(crate::virtio::read_at(&ram, 4096)?, [0, 0, 0, 0x28, 0, 0]);
+        assert!(ram.index(8190).is_ok());
+        for outside in [4097, 8191, 8192, u64::MAX] {
+            assert!(ram.index(outside).is_err(), "{outside}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_the_feature_leaf_says_there_is_a_hypervisor() {

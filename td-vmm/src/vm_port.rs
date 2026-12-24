@@ -1,6 +1,7 @@
 //! One named, non-terminal virtio console port for the td-vm supervisor.
 use crate::{
     invalid,
+    kvm::Ram,
     modern::{Backend, Function, Queue},
     virtio::{part, store, Descriptor, QUEUE},
 };
@@ -69,7 +70,7 @@ impl Backend<4> for Port {
         }
     }
 
-    fn notify(&mut self, queue: u32, queues: &mut [Queue; 4], mem: &File) -> io::Result<bool> {
+    fn notify(&mut self, queue: u32, queues: &mut [Queue; 4], mem: &Ram) -> io::Result<bool> {
         if !matches!(queue, 2 | 3) {
             return Ok(false);
         }
@@ -258,7 +259,7 @@ impl Relay {
         active
     }
 
-    pub(super) fn transfer(&mut self, port: &mut Device, mem: &File) -> io::Result<bool> {
+    pub(super) fn transfer(&mut self, port: &mut Device, mem: &Ram) -> io::Result<bool> {
         if !self.synchronize(port) {
             return Ok(false);
         }
@@ -334,9 +335,7 @@ mod tests {
 
     #[test]
     fn multiport_handshake_waits_for_each_control_buffer() -> io::Result<()> {
-        let dir = td_fs::TempDir::new("td-vmm-port")?;
-        let mem = File::create_new(dir.path().join("ram"))?;
-        mem.set_len(8192)?;
+        let mem = Ram::new(8192)?;
         let mut port = device();
         let mut word = [0; 4];
         port.access(BAR + 4, &mut word, false, &mem)?;
@@ -383,8 +382,7 @@ mod tests {
     #[test]
     fn stream_retries_short_buffers_and_discards_pending_bytes_on_reset() -> io::Result<()> {
         let dir = td_fs::TempDir::new("td-vmm-relay")?;
-        let mem = File::create_new(dir.path().join("ram"))?;
-        mem.set_len(8192)?;
+        let mem = Ram::new(8192)?;
         let mut port = device();
         port.status = 15;
         port.backend.state = State::Active;
@@ -440,9 +438,7 @@ mod tests {
 
     #[test]
     fn close_reopen_and_master_changes_retire_only_the_old_client() -> io::Result<()> {
-        let dir = td_fs::TempDir::new("td-vmm-port-close")?;
-        let mem = File::create_new(dir.path().join("ram"))?;
-        mem.set_len(8192)?;
+        let mem = Ram::new(8192)?;
         let mut port = device();
         port.status = 15;
         port.backend.state = State::Active;
@@ -482,8 +478,7 @@ mod tests {
 
     #[test]
     fn sole_pci_function_routes_config_and_irq() -> io::Result<()> {
-        let dir = td_fs::TempDir::new("td-vmm-port-pci")?;
-        let mem = File::create_new(dir.path().join("ram"))?;
+        let mem = Ram::new(4096)?;
         let mut bus = crate::virtio::Bus::new(None, None, None)?;
         let mut port = device();
         port.raise();
@@ -501,8 +496,7 @@ mod tests {
 
     #[test]
     fn descriptor_direction_and_transmit_limit_apply_across_the_chain() -> io::Result<()> {
-        let dir = td_fs::TempDir::new("td-vmm-port-chain")?;
-        let mem = File::create_new(dir.path().join("ram"))?;
+        let mem = Ram::new(4096)?;
         mem.write_all_at(b"abc", 0)?;
         let mut chain = [
             Descriptor {

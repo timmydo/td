@@ -1,10 +1,11 @@
 //! A two-axis virtio-input tablet. Host records contain a complete pointer state.
 use crate::{
     invalid,
+    kvm::Ram,
     modern::{Backend, Function, Queue},
     virtio::{Descriptor, QUEUE},
 };
-use std::{fs::File, io, os::unix::fs::FileExt};
+use std::{io, os::unix::fs::FileExt};
 
 pub(super) type Device = Function<Tablet, 2>;
 
@@ -116,7 +117,7 @@ impl Backend<2> for Tablet {
         }
     }
 
-    fn notify(&mut self, queue: u32, queues: &mut [Queue; 2], mem: &File) -> io::Result<bool> {
+    fn notify(&mut self, queue: u32, queues: &mut [Queue; 2], mem: &Ram) -> io::Result<bool> {
         let [_, status] = queues;
         if queue == 1 && status.enabled {
             return status.cursor.drain(mem, status.ring, QUEUE, |_| Ok(0));
@@ -130,7 +131,7 @@ impl Device {
         self.backend.generation
     }
 
-    pub fn report(&mut self, mem: &File, report: Report) -> io::Result<bool> {
+    pub fn report(&mut self, mem: &Ram, report: Report) -> io::Result<bool> {
         let [events, _] = &mut self.queues;
         if self.command & 4 == 0 || self.status & 0xcc != 12 || !events.enabled {
             return Ok(true);
@@ -201,9 +202,7 @@ mod tests {
 
     #[test]
     fn a_whole_report_waits_for_writable_event_buffers() -> io::Result<()> {
-        let temp = td_fs::TempDir::new("td-vmm-tablet")?;
-        let mem = File::create_new(temp.path().join("ram"))?;
-        mem.set_len(8192)?;
+        let mem = Ram::new(8192)?;
         let record = Report {
             x: 1234,
             y: 30000,

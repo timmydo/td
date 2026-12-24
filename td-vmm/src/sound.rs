@@ -1,6 +1,7 @@
 //! A modern virtio PCI sound card with one stereo playback stream.
 use crate::{
     invalid,
+    kvm::Ram,
     modern::{Backend, Function, Queue},
     virtio::{store, value, Descriptor, QUEUE},
 };
@@ -64,7 +65,7 @@ impl Backend<4> for Playback {
             self.stream.next = Some(Instant::now() + period_time(self.stream.period));
         }
     }
-    fn notify(&mut self, queue: u32, queues: &mut [Queue; 4], mem: &File) -> io::Result<bool> {
+    fn notify(&mut self, queue: u32, queues: &mut [Queue; 4], mem: &Ram) -> io::Result<bool> {
         let [control, _, tx, _] = queues;
         let mut interrupt = false;
         if queue == 0 && control.enabled {
@@ -120,7 +121,7 @@ impl Device {
         self.backend.stream.next
     }
 
-    pub(super) fn complete_period(&mut self, mem: &File) -> io::Result<()> {
+    pub(super) fn complete_period(&mut self, mem: &Ram) -> io::Result<()> {
         let Some(previous) = self.backend.stream.next.take() else {
             return Ok(());
         };
@@ -363,20 +364,10 @@ mod tests {
     use crate::virtio::read_at;
     use crate::virtio::Ring;
 
-    fn ram(dir: &td_fs::TempDir) -> io::Result<File> {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(dir.path().join("ram"))?;
-        file.set_len(4096)?;
-        Ok(file)
-    }
-
     #[test]
     fn short_transfer_publishes_wave_length_and_respects_interrupt_mask() -> io::Result<()> {
         let dir = td_fs::TempDir::new("sound-pcm")?;
-        let mem = ram(&dir)?;
+        let mem = Ram::new(4096)?;
         let path = dir.path().join("capture.wav");
         let mut dev = Device::new(Some(&path), 0, 0xe000_0000)?;
         dev.command = 6;
@@ -443,8 +434,7 @@ mod tests {
 
     #[test]
     fn info_accepts_split_request_and_single_response() -> io::Result<()> {
-        let dir = td_fs::TempDir::new("sound-info")?;
-        let mem = ram(&dir)?;
+        let mem = Ram::new(4096)?;
         mem.write_all_at(&[0, 1], 0)?;
         mem.write_all_at(&[0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 32, 0, 0, 0], 128)?;
         let chain = [
@@ -475,13 +465,7 @@ mod tests {
 
     #[test]
     fn release_retains_negotiation_and_refuses_start_until_prepared_again() -> io::Result<()> {
-        let root = td_fs::TempDir::new("sound-control")?;
-        let mem = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(root.path().join("ram"))?;
-        mem.set_len(256)?;
+        let mem = Ram::new(256)?;
         let chain = [
             Descriptor {
                 addr: 0,

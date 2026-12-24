@@ -3,10 +3,18 @@
 One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
-The host tool's three function-scoped allowances in `td-vmm/src/kvm.rs`
+The host tool's four function-scoped allowances in `td-vmm/src/kvm.rs`
 cover one x86-64 syscall instruction, one adoption of the fresh RAM
-file, VM or vCPU descriptor and one bounded mutable slice over a live
-read/write mapping. The raw calls are memfd_create, mmap, munmap, ioctl
+file, VM or vCPU descriptor, one bounded mutable slice over a live
+read/write mapping and one shared reference to an aligned 16-bit atomic
+inside the RAM mapping. That last one, `Ram::index`, reaches a virtqueue's
+available and used index, which each side reads while the other stores
+it: the kernel may copy positioned I/O a byte at a time, so a read could
+return half of each of two values. It checks the guest range as every
+other access does, refuses an odd address and borrows the RAM owner,
+which the mutable slice needs unborrowed. Only the virtqueue code calls
+it, once for each index, and nothing resizes the file after the RAM
+owner is made, so the reference stays backed. The raw calls are memfd_create, mmap, munmap, ioctl
 and getsockopt. The paired NIC reads only SOL_SOCKET/SO_TYPE on its
 cloned stdin descriptor and requires SOCK_DGRAM and two unnamed AF_UNIX
 endpoints. memfd_create takes one fixed name and MFD_CLOEXEC. mmap maps
@@ -36,8 +44,10 @@ port's IRQ 3 on serialized vCPU exits, and the shared virtio
 interrupt on IRQ 11. Under the bus lock, the playback clock reads
 bounded descriptor and sample ranges through the RAM file, publishes the
 used entry, then tests interrupt suppression and updates IRQ 11. The
-clock only borrows file descriptors. The registered mapping and the vCPU
-descriptors have separate owners. The creating thread keeps the RAM
+clock, the pointer receiver, the VM port relay and the virtio storage
+worker borrow the RAM owner, and through it reach the registered mapping
+only for a ring's two indices. The mapping and the vCPU descriptors have
+separate owners. The creating thread keeps the RAM
 mapping and creates all vCPUs after CREATE_IRQCHIP. CREATE_VCPU
 takes dense IDs from zero up to the requested count minus one, with
 at most 64 entries. Each vCPU descriptor moves to its sole run
@@ -50,7 +60,7 @@ take the same lock before terminating. The optional pointer receiver
 writes complete virtio-input events into bounds-checked guest buffers
 through the RAM file under the bus lock. It borrows the VM descriptor
 for IRQ 11 and never receives the vCPU. The optional VM port relay
-also borrows only the VM and RAM descriptors. It exchanges bytes with
+also borrows only the VM descriptor and the RAM owner. It exchanges bytes with
 its nonblocking host socket outside the bus lock. Under the lock it
 transfers bounded data through the RAM file and drives IRQ 11 while
 the driver is ready and bus mastering enabled. The storage worker serves a
@@ -59,12 +69,13 @@ ring and cursor and duplicates the disk's descriptor, then reads
 descriptors, transfers sectors and writes used entries through the RAM
 file's positioned I/O with the lock released, and under the lock again
 stores the cursor and drives IRQ 11 through the borrowed VM descriptor.
-It never receives the vCPU or the registered mapping, and takes a queue
+It never receives the vCPU, reaches the registered mapping only for the
+ring's two indices, and takes a queue
 only while the driver is ready and bus mastering is on. A vCPU
 waits, releasing the bus lock, before a reset or queue move of a disk the
 worker is serving and before a write to that disk's PCI command
-register. A separate worker borrows the VM and RAM files on the same
-terms for NVMe, AHCI and xHCI. Only the MMIO address and up to eight
+register. A separate worker borrows the VM and RAM files, never the
+mapping, for NVMe, AHCI and xHCI. Only the MMIO address and up to eight
 bytes are copied from the exit. The worker takes the entire controller
 under the lock, accesses guest memory through positioned file I/O with
 the lock released and returns the controller and updates IRQ 11 under

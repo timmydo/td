@@ -1,9 +1,10 @@
 //! Modern virtio PCI transport for small fixed-queue devices.
 use crate::{
     invalid,
+    kvm::Ram,
     virtio::{store, value, Cursor, Ring, QUEUE},
 };
-use std::{fs::File, io};
+use std::io;
 
 pub(super) trait Backend<const N: usize> {
     const ID: u16;
@@ -14,7 +15,7 @@ pub(super) trait Backend<const N: usize> {
     fn config(&mut self, offset: usize, data: &mut [u8], write: bool);
     fn reset(&mut self);
     fn bus_master(&mut self, _enabled: bool) {}
-    fn notify(&mut self, queue: u32, queues: &mut [Queue; N], mem: &File) -> io::Result<bool>;
+    fn notify(&mut self, queue: u32, queues: &mut [Queue; N], mem: &Ram) -> io::Result<bool>;
 }
 
 #[derive(Clone, Copy)]
@@ -104,7 +105,7 @@ impl<B: Backend<N>, const N: usize> Function<B, N> {
         offset: usize,
         data: &mut [u8],
         read: bool,
-        mem: &File,
+        mem: &Ram,
     ) -> io::Result<()> {
         if (0x88..0x98).contains(&offset) {
             let start = offset - 0x88;
@@ -208,7 +209,7 @@ impl<B: Backend<N>, const N: usize> Function<B, N> {
         addr: u64,
         data: &mut [u8],
         write: bool,
-        mem: &File,
+        mem: &Ram,
     ) -> io::Result<()> {
         if self.command & 2 == 0 || (self.bar as usize) < self.low_end || self.bar >= 0xfec0_0000 {
             return Ok(());
@@ -224,7 +225,7 @@ impl<B: Backend<N>, const N: usize> Function<B, N> {
         offset: usize,
         data: &mut [u8],
         write: bool,
-        mem: &File,
+        mem: &Ram,
     ) -> io::Result<()> {
         if let Some(at) = offset.checked_sub(0x200) {
             if at

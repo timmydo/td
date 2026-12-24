@@ -1065,7 +1065,8 @@ are ignored.
 ## Host boundary
 
 Only `src/kvm.rs` can enter the kernel through raw calls, adopt a newly
-created descriptor, or borrow a mapping as bytes. It opens the fixed
+created descriptor, or borrow a mapping, as bytes or as one virtqueue
+index. It opens the fixed
 `/dev/kvm` path without following its final link, verifies character
 device 10:232 and API 12, and passes only value-pinned requests. Each vCPU has one thread that alone enters it. A mutex serializes
 port and MMIO exits across vCPUs. Guest execution proceeds on other
@@ -1073,7 +1074,7 @@ cores while an exit is handled. On a multicore machine the first
 vCPU to finish terminates the monitor process, including peers that
 may remain halted inside KVM. Reset and soft-off flush the console.
 A disk operation still in flight at reset may be incomplete. The audio clock, the storage workers, the power button worker and the link, PCIe slot, keyboard, pointer, VM port and serial receivers can set their respective VM IRQ levels. The registered RAM mapping outlives
-the VM and all vCPU descriptors. Userspace borrows RAM before registration and the
+the VM and all vCPU descriptors. Userspace borrows RAM as bytes before registration only, and the
 vCPU run page between synchronous runs. All exit-data ranges are checked
 against the mapping. The optional disk is an explicitly named regular file.
 The optional TPM state is too, beside which the monitor derives only
@@ -1084,7 +1085,10 @@ following a link. With `--net user` the monitor reads
 `/etc/resolv.conf` once unless `--dns` is given. With either router
 mode the router thread and its connect threads open host TCP and UDP
 sockets through `std`, adding no raw call. Virtio, NVMe, AHCI and USB
-storage use positioned reads and writes on the memory file. The
+storage use positioned reads and writes on the memory file. A virtqueue's
+available and used index are instead loaded and stored whole through the
+mapping, as the guest reads and stores them at the same time and
+positioned I/O can copy half of each of two values. The
 playback timer serves
 the sound transmit queue, the pointer receiver serves the event queue
 and the VM port relay serves its data queues concurrently with guest

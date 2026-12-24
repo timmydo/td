@@ -16,11 +16,18 @@ fn only_the_kvm_module_owns_raw_resources() {
             assert!(!compact.contains(escape), "{escape} in {name}");
         }
         if name == "kvm.rs" {
-            assert_eq!(compact.matches("unsafe{").count(), 3);
-            assert_eq!(compact.matches("allow(unsafe_code)").count(), 3);
+            assert_eq!(compact.matches("unsafe{").count(), 4);
+            assert_eq!(compact.matches("allow(unsafe_code)").count(), 4);
             for function in ["syscall", "fresh", "bytes"] {
                 assert!(compact.contains(&format!("#[allow(unsafe_code)]fn{function}(")));
             }
+            assert!(compact.contains(concat!(
+                "#[allow(unsafe_code)]pub(super)fnindex(&self,addr:u64)->io::Result<&AtomicU16>{",
+                "crate::virtio::checked(self.0.lenasu64,addr,size_of::<AtomicU16>())?;",
+                "letat=self.0.address+addrasusize;",
+                "if!at.is_multiple_of(align_of::<AtomicU16>()){",
+                "returnErr(invalid(\"unalignedvirtqueueindex\"));}",
+            )));
             let requests = [
                 (
                     "GET_SUPPORTED_CPUID",
@@ -104,19 +111,19 @@ fn only_the_kvm_module_owns_raw_resources() {
                 "syscall(16,[file.as_raw_fd()asusize,request,value,0,0,0])",
                 "syscall(9,[0,len,3,1,file.as_raw_fd()asusize,0])",
                 "fresh(syscall(319,[name.as_ptr()asusize,1,0,0,0,0])?)",
-                "syscall(11,[self.address.as_ptr()asusize,self.len,0,0,0,0])",
+                "syscall(11,[self.address,self.len,0,0,0,0])",
                 "letidentity=0xff7fc000u64;",
                 "letregion=[3u64,u64::from(old),0,0];",
-                "letregion=[3u64,u64::from(new),crate::screen::RESERVATIONasu64,self.vram.0.address.as_ptr()asu64,];",
+                "letregion=[3u64,u64::from(new),crate::screen::RESERVATIONasu64,self.vram.0.addressasu64,];",
                 concat!(
                     "letlow_end=ram.0.len.min(crate::boot::LOW_LIMIT);",
                     "for(slot,start,length)in[(0,0,low_end),",
                     "(2,crate::boot::HIGH_BASE,ram.0.len.saturating_sub(crate::boot::HIGH_BASE)),]",
                     "{iflength!=0{letregion=[slot,startasu64,lengthasu64,",
-                    "ram.0.address.as_ptr().wrapping_add(start)asu64,];",
+                    "ram.0.address.wrapping_add(start)asu64,];",
                     "ioctl(&vm,KVM_SET_USER_MEMORY_REGION,input::<KVM_SET_USER_MEMORY_REGION,_>(&region))?;}}",
                 ),
-                "letregion=[(2u64<<32)|1,(1u64<<32)-rom.0.lenasu64,rom.0.lenasu64,rom.0.address.as_ptr()asu64,];",
+                "letregion=[(2u64<<32)|1,(1u64<<32)-rom.0.lenasu64,rom.0.lenasu64,rom.0.addressasu64,];",
                 "Mapping::map(len,&file)",
                 "Mapping::map(len,&cpu)",
                 "fresh(ioctl(&kvm,KVM_CREATE_VM,0)?)",
@@ -128,14 +135,35 @@ fn only_the_kvm_module_owns_raw_resources() {
                     "letcpu=fresh(ioctl(&vm,KVM_CREATE_VCPU,usize::from(id))?)?;",
                     "set_cpu(&kvm,&cpu,&boot,id,count)?;*slot=Some(cpu);}",
                 ),
-                "std::slice::from_raw_parts_mut(self.address.as_ptr(),self.len)",
+                "std::slice::from_raw_parts_mut(with_exposed_provenance_mut(self.address),self.len)",
+                "AtomicU16::from_ptr(with_exposed_provenance_mut(at))",
             ] {
                 assert!(compact.contains(shape), "{shape}");
             }
             assert_eq!(compact.matches("from_raw_fd(").count(), 1);
             assert_eq!(compact.matches("from_raw_parts_mut(").count(), 1);
+            assert_eq!(compact.matches("exposed_provenance").count(), 3);
+            assert_eq!(compact.matches("from_ptr(").count(), 1);
         } else {
             assert!(!compact.contains("unsafe{") && !compact.contains("allow(unsafe_code)"));
+        }
+        // Before the unit tests: the rings alone take an index, and nothing
+        // resizes the file under the mapping it points into.
+        let (shipped, _) = compact.split_once("modtests{").unwrap_or((&compact, ""));
+        let indices = if name == "virtio.rs" { 2 } else { 0 };
+        assert_eq!(shipped.matches(".index(").count(), indices, "{name}");
+        assert!(!shipped.contains("::index("), "{name}");
+        let resizes = usize::from(name == "kvm.rs");
+        assert_eq!(shipped.matches("set_len(").count(), resizes, "{name}");
+        if name == "virtio.rs" {
+            // Positioned I/O can tear an index the other side is reading.
+            for index in [
+                "letposted=mem.index(avail+2)?;letpublished=mem.index(used+2)?;",
+                "letend=posted.load(Ordering::Acquire);",
+                "published.store(self.used,Ordering::Release);",
+            ] {
+                assert_eq!(compact.matches(index).count(), 1, "{index}");
+            }
         }
         if name == "main.rs" {
             // kvm.rs sizes its vCPU table and CREATE_VCPU loop by this.
