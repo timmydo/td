@@ -21,7 +21,6 @@ pub(super) struct Job {
     pending: bool,
     pub(super) stop: Option<BudgetShared<AtomicBool>>,
     tally: Tally,
-    title: td_alloc::BudgetString,
     _room: td_alloc::Charge,
 }
 
@@ -51,11 +50,9 @@ impl Job {
 }
 
 impl Parked {
-    pub(super) fn strip_label(&self) -> &str {
-        match &self.behind {
-            Behind::Running(job) if job.pending => job.title.as_str(),
-            _ => self.label.as_str(),
-        }
+    /// Whether its page is on the way behind the tab shown.
+    pub(super) fn arriving(&self) -> bool {
+        matches!(&self.behind, Behind::Running(job) if job.pending)
     }
 }
 
@@ -76,12 +73,6 @@ impl App {
         let count = tally.try_clone().ok()?;
         let stop = BudgetShared::new(budget, AtomicBool::new(false)).ok()?;
         let cancel = stop.try_clone().ok()?;
-        let mut label = [0; MAX_TAB_LABEL];
-        let title = td_alloc::BudgetString::copy(
-            budget,
-            marked(&mut label, LOADING_MARK, tab.label.as_str()),
-        )
-        .ok()?;
         let root = self.renderer.budget();
         if root.limit().saturating_sub(root.used()) < HOLD.saturating_add(self.keep_reserve) {
             return None;
@@ -118,7 +109,6 @@ impl App {
             pending: true,
             stop: Some(stop),
             tally,
-            title,
             _room: room,
         })
     }

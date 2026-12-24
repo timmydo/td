@@ -279,7 +279,9 @@ impl App {
                 let Some(columns) = strip.title_columns(i, self.tab_icon(i).is_some()) else {
                     continue;
                 };
-                let title = parked.map_or_else(|| tab_label(self.tab_name()), Parked::strip_label);
+                let mut name = [0; STRIP_NAME];
+                let room = columns.saturating_sub(usize::from(self.tabs.pinned(i)));
+                let title = self.strip_name(parked, room, &mut name);
                 let active = if self.tabs.active() == i { "*" } else { "" };
                 write!(text, "Tab {}{active} ", i + 1).ok()?;
                 for c in self

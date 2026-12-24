@@ -164,7 +164,7 @@ impl App {
         } else if moved && !pushed {
             self.current.view.home();
         }
-        if self.focus != Focus::Address && self.loading.is_none() {
+        if self.focus != Focus::Address {
             self.show_address();
         }
         self.show_title();

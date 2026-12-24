@@ -90,13 +90,6 @@ impl App {
         self.details_menu(items, Details::Site { origin, confirm });
     }
 
-    fn detail_columns(&self) -> usize {
-        (self.surface.width / (CELL_WIDTH * self.surface.scale.value()))
-            .min(80)
-            .saturating_sub(6)
-            .max(1)
-    }
-
     pub(super) fn site_details(
         &self,
         canvas: &mut dyn Canvas,

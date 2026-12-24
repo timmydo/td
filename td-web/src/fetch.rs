@@ -20,6 +20,9 @@ pub(crate) mod cache;
 
 /// The most redirects one navigation follows.
 pub const MAX_REDIRECTS: usize = 5;
+/// The cells of the redirecting address a refusal names: it is said in
+/// one line of the window.
+const NAMED: usize = 60;
 /// Ordinary navigation bodies fit in the fetch worker's allowance.
 pub const MAX_DOCUMENT: u64 = 16 << 20;
 /// Explicit saves and navigated attachments can reach the service limit.
@@ -904,7 +907,7 @@ fn follow(
         if hops > MAX_REDIRECTS {
             return Err(format!(
                 "{} redirected more than {MAX_REDIRECTS} times",
-                url.text()
+                crate::shown::address(&url.text(), NAMED)
             ));
         }
         let next = match td_url::resolve(&url, location) {
@@ -929,13 +932,13 @@ fn follow(
             Ok(Reference::Other { scheme }) => {
                 return Err(format!(
                     "{} redirected to a {scheme} address, which td-web does not open",
-                    url.text()
+                    crate::shown::address(&url.text(), NAMED)
                 ))
             }
             Err(why) => {
                 return Err(format!(
                     "{} redirected to an address td-web does not take: {why}",
-                    url.text()
+                    crate::shown::address(&url.text(), NAMED)
                 ))
             }
         };

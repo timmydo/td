@@ -139,7 +139,8 @@ fn cancel_or_new_input_ends_the_address_drag() {
     app.mouse(PointerPhase::Press, end, false);
     app.show_address();
     app.mouse(PointerPhase::Release, start, false);
-    assert_eq!(app.address.selection(), None);
+    // Selected whole by the replacement, not to where the drag was let go.
+    assert_eq!(app.address.selection(), Some((0, 20)));
 }
 
 #[test]

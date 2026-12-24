@@ -572,7 +572,9 @@ fn facts(app: &App, budget: &Budget, out: &mut StateWriter<'_>) -> control::Resu
         Err(unkept) => write!(out, "\tprofile={}", Controls(unkept))?,
     }
     write!(out, "\tprivate={}", u8::from(app.private))?;
-    let line = app.try_status_text(budget).map_err(|_| Error::Limit)?;
+    let line = app
+        .try_status_text(budget, usize::MAX)
+        .map_err(|_| Error::Limit)?;
     write!(out, "\tline={}", Controls(line))
 }
 

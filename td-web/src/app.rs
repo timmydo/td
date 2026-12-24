@@ -50,6 +50,7 @@ use crate::pick::{self, Picked, Picker};
 use crate::pictures::{self, Pictures};
 use crate::profile::{self, Forgetting, Profile, Unkept};
 use crate::save;
+use crate::shown;
 use crate::subresource::{self, Slots};
 use crate::suggest;
 use crate::tabs::{Tabs, MAX_TABS};
@@ -269,8 +270,8 @@ impl Parked {
     /// A background link or restored address has no history or live page.
     pub(super) fn from_entry(budget: &Budget, entry: Entry) -> Option<Self> {
         let mut name = [0u8; MAX_TAB_LABEL];
-        let host = &entry.url.destination.host;
-        let label = marked(&mut name, host, entry.url.path_and_query());
+        let shown = shown::bare(&entry.url, ADDRESS_LABEL);
+        let label = td_alloc::format_into(&mut name, format_args!("{shown}")).ok()?;
         Some(Self {
             tab: None,
             back: Vec::new(),
@@ -322,6 +323,11 @@ fn held_by(page: &Current) -> usize {
 
 /// The most bytes of a tab's name the strip is given.
 const MAX_TAB_LABEL: usize = 96;
+/// The most cells of an address as a tab's name, its marks of a cut
+/// three bytes each.
+const ADDRESS_LABEL: usize = MAX_TAB_LABEL - 6;
+/// The bytes of a name in the strip with its loading mark.
+const STRIP_NAME: usize = MAX_TAB_LABEL + LOADING_MARK.len();
 
 /// The name of a tab not shown: `title` cut at a character to
 /// `MAX_TAB_LABEL` bytes.
@@ -482,6 +488,9 @@ const FORGOT_NOT_REWRITTEN: &str =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Motion {
     New,
+    /// New, its address the person's choice, which the address row names
+    /// while it loads. Converted to New when starting the fetch.
+    Chosen,
     /// Converted to New when starting the fetch.
     LocalForm,
     Back,
@@ -506,6 +515,9 @@ struct SaveState {
     written: AtomicUsize,
     phase: AtomicU8,
     admission: td_alloc::Alloc,
+    /// The cells of the list of downloads as it began, which its messages
+    /// are cut for: the status row has more.
+    columns: usize,
 }
 
 struct Saving {
@@ -552,6 +564,9 @@ struct Loading {
     /// What the navigation and its page had blocked, the page's once it
     /// is shown.
     tally: Tally,
+    /// The address row names it while the page shown stays: the person
+    /// chose it, and has not used that page since.
+    named: bool,
 }
 
 /// A navigation's stop flag, raised when its `Loading` goes.
@@ -1092,6 +1107,8 @@ pub struct App {
     suggested: Option<usize>,
     suggestion_hint: Option<Cow<'static, str>>,
     window_blurred: bool,
+    /// The address row has had the focus since it last named the page.
+    address_held: bool,
     passkey: Option<passkey::Prompt>,
     pressed: Option<navigation::Hit>,
     menu: Option<menu::Menu>,
@@ -1467,25 +1484,6 @@ fn copy_url(admission: &impl td_alloc::Reservations, url: &Url) -> Option<Url> {
     })
 }
 
-/// `url` as the status row names what a save took: without its scheme,
-/// at most `MAX_SAVED_URL` characters.
-fn short(url: &Url) -> impl fmt::Display + '_ {
-    let origin = url.origin();
-    let host = origin.split_once("://").map_or(origin, |(_, host)| host);
-    let path = url.path_and_query();
-    // td-url accepts printable ASCII. Byte cuts are character boundaries.
-    let head = host.get(..MAX_SAVED_URL).unwrap_or(host);
-    let tail = path
-        .get(..MAX_SAVED_URL.saturating_sub(head.len()))
-        .unwrap_or(path);
-    let ellipsis = if head.len() + tail.len() < host.len() + path.len() {
-        "…"
-    } else {
-        ""
-    };
-    fmt::from_fn(move |f| write!(f, "{head}{tail}{ellipsis}"))
-}
-
 fn status_message(
     admission: &impl td_alloc::Reservations,
     detail: fmt::Arguments<'_>,
@@ -1496,6 +1494,8 @@ fn status_message(
 
 /// The most characters of a URL the status row names a save by.
 const MAX_SAVED_URL: usize = 60;
+/// The least it is given of a narrow row.
+const MIN_SAVED_URL: usize = 16;
 
 mod saving;
 use saving::saved;
@@ -1573,6 +1573,7 @@ impl App {
             suggested: None,
             suggestion_hint: None,
             window_blurred: false,
+            address_held: false,
             passkey: None,
             pressed: None,
             menu: None,
@@ -1823,6 +1824,10 @@ impl App {
                     self.focus = Focus::Page;
                 } else {
                     let context = self.context_for(&url, by);
+                    let motion = match (motion, by) {
+                        (Motion::New, Chooser::Person) => Motion::Chosen,
+                        _ => motion,
+                    };
                     self.load(url, fragment, motion, None, context);
                 }
             }
@@ -2722,7 +2727,11 @@ impl App {
         let local_form = motion == Motion::LocalForm
             || entry.resume.is_some_and(|r| r.local_form)
             || entry.posted.as_ref().is_some_and(|p| p.resent.local_form);
-        let motion = if motion == Motion::LocalForm {
+        let chosen = matches!(
+            motion,
+            Motion::Chosen | Motion::Back | Motion::Forward | Motion::Reload
+        );
+        let motion = if matches!(motion, Motion::LocalForm | Motion::Chosen) {
             Motion::New
         } else {
             motion
@@ -2926,6 +2935,7 @@ impl App {
             request,
             source,
             tally,
+            named: chosen,
         });
         // The navigation's page is made before the page shown is laid
         // again: a running relayout is cancelled, so the render thread
@@ -3014,7 +3024,7 @@ impl App {
             }
         };
         match loading.motion {
-            Motion::New | Motion::LocalForm => {
+            Motion::New | Motion::Chosen | Motion::LocalForm => {
                 if let Some(here) = here {
                     push_bounded(&mut self.back, here);
                 }
@@ -3082,6 +3092,10 @@ impl App {
         }
         if let Some(loading) = &mut self.loading {
             loading.owed = Some(shown || evicted);
+        }
+        // With no page shown the row names what loads.
+        if shown && self.focus != Focus::Address {
+            self.show_address();
         }
         self.answer_room();
     }
@@ -3519,9 +3533,12 @@ impl App {
         match motion {
             Motion::Back => self.back.last(),
             Motion::Forward => self.forward.last(),
-            Motion::New | Motion::LocalForm | Motion::Reload | Motion::Refresh | Motion::Reader => {
-                None
-            }
+            Motion::New
+            | Motion::Chosen
+            | Motion::LocalForm
+            | Motion::Reload
+            | Motion::Refresh
+            | Motion::Reader => None,
         }
     }
 
@@ -3536,9 +3553,12 @@ impl App {
         let entry = match motion {
             Motion::Back => self.back.pop(),
             Motion::Forward => self.forward.pop(),
-            Motion::New | Motion::LocalForm | Motion::Reload | Motion::Refresh | Motion::Reader => {
-                None
-            }
+            Motion::New
+            | Motion::Chosen
+            | Motion::LocalForm
+            | Motion::Reload
+            | Motion::Refresh
+            | Motion::Reader => None,
         };
         let Some(entry) = entry else {
             return;
@@ -4228,12 +4248,13 @@ impl App {
         };
         // A kept body has nothing to fetch: it is writing from the start.
         let begun = if held.is_some() { WRITING } else { FETCHING };
-        let source = menu::downloads::Source::new(&url);
+        let source = menu::downloads::Source::new(&url, self.detail_columns());
         let state = Arc::new(SaveState {
             total: AtomicUsize::new(0),
             written: AtomicUsize::new(usize::MAX),
             phase: AtomicU8::new(begun),
             admission,
+            columns: self.detail_columns(),
         });
         let told = Arc::clone(&state);
         let (send, answer) = mpsc::channel();
@@ -4298,35 +4319,6 @@ impl App {
             self.message = answered;
         }
         self.saving = None;
-    }
-
-    /// The address row says where the page is, or where it is going.
-    fn show_address(&mut self) {
-        if matches!(self.pressed, Some(navigation::Hit::Address { .. })) {
-            self.pressed = Some(navigation::Hit::Disabled);
-        }
-        self.let_suggestions_go();
-        // The page loading, else the one shown, else the one held on the
-        // paper while room was made for a picture.
-        let (url, fragment) = match (&self.loading, &self.current.held) {
-            (Some(loading), _) => (Some(&loading.url), &loading.fragment),
-            (None, Some(held)) if self.current.doc.url.is_none() => {
-                (Some(&held.url), &held.fragment)
-            }
-            (None, _) => (self.current.visible_url(), &self.current.fragment),
-        };
-        let text = match (url, fragment) {
-            (Some(url), Some(fragment)) => {
-                format!("{}#{}", url.text(), document::visible(fragment))
-            }
-            (Some(url), None) => url.text(),
-            (None, _) => String::new(),
-        };
-        if self.address.set_text(&text).is_err() {
-            let _ = self
-                .address
-                .set_text(&url.map(Url::text).unwrap_or_default());
-        }
     }
 
     // The page.
@@ -6207,13 +6199,17 @@ impl App {
             Ok(true) => status_message(
                 &self.window_budget,
                 format_args!(
-                    "blocking off for {host} for this session; Ctrl+Shift+B again turns it on"
+                    "blocking off for {} for this session; Ctrl+Shift+B again turns it on",
+                    shown::address(host, self.status_room("blocking off for "))
                 ),
                 "blocking off for the page's site for this session",
             ),
             Ok(false) => status_message(
                 &self.window_budget,
-                format_args!("blocking on again for {host}"),
+                format_args!(
+                    "blocking on again for {}",
+                    shown::address(host, self.status_room("blocking on again for "))
+                ),
                 "blocking on again for the page's site",
             ),
             Err(blocking::Refused::Full) => status_message(
@@ -6269,17 +6265,12 @@ impl App {
             return;
         };
         if self.message.is_none() {
-            let more = found.len().saturating_sub(1);
+            let more = if found.len() > 1 { " and more" } else { "" };
+            let room = self.status().columns();
+            let room = room.saturating_sub("Down: ".len() + more.len());
             self.suggestion_hint = Some(status_message(
                 &admission,
-                format_args!(
-                    "Down: {}{}",
-                    first.url.as_str(),
-                    match more {
-                        0 => "",
-                        _ => " and more",
-                    }
-                ),
+                format_args!("Down: {}{more}", shown::address(first.url.as_str(), room)),
                 "Down: suggestions from the history",
             ));
         }
@@ -6303,17 +6294,19 @@ impl App {
             (Some(0), false) | (None, false) => None,
             (Some(at), false) => Some(at.saturating_sub(1)),
         };
-        let (text, said): (&str, &str) = match at.and_then(|at| found.get(at)) {
+        let columns = self.status().columns();
+        let (text, said) = match at.and_then(|at| found.get(at)) {
             Some(chosen) => (
                 chosen.url.as_str(),
                 if chosen.title.is_empty() {
-                    chosen.url.as_str()
+                    let room = columns.saturating_sub("5 of 5: ".len());
+                    shown::address(chosen.url.as_str(), room)
                 } else {
-                    chosen.title.as_str()
+                    shown::address(chosen.title.as_str(), usize::MAX)
                 },
             ),
             None => match &self.typed {
-                Some(typed) => (typed.as_str(), "what was typed"),
+                Some(typed) => (typed.as_str(), shown::address("what was typed", usize::MAX)),
                 None => return true,
             },
         };
@@ -6849,6 +6842,7 @@ impl App {
     fn key(&mut self, chord: &str, clipboard: &mut dyn Clipboard) {
         // A focused text field takes its keys before the window's.
         if self.focus == Focus::Page && self.field_key(chord, clipboard) {
+            self.page_used();
             return;
         }
         if self.tab_key(chord) {
@@ -6974,7 +6968,13 @@ impl App {
                 }
                 self.refresh_hover();
             }
-            Focus::Page => self.page_key(chord),
+            Focus::Page => {
+                // Stopping a load is not using the page.
+                if chord != "Escape" {
+                    self.page_used();
+                }
+                self.page_key(chord);
+            }
         }
     }
 
@@ -6983,6 +6983,7 @@ impl App {
     /// the focus.
     fn paste(&mut self, text: &str) {
         if self.focus == Focus::Page && self.current.field.is_some() {
+            self.page_used();
             return self.field_paste(text);
         }
         let line = text.lines().next().unwrap_or_default();
@@ -7044,6 +7045,7 @@ impl App {
             return;
         }
         self.focus = Focus::Page;
+        self.page_used();
         let link = self.link_at(x, y);
         let pane = self.pane();
         let Some((laid, measure)) =
@@ -7202,14 +7204,26 @@ impl App {
         self.current.view.link_at(&laid, measure, &pane, x, y)
     }
 
+    /// The status row's line as it is painted, its addresses cut to fit.
     fn status_text(&self) -> Cow<'_, str> {
-        self.try_status_text(&self.window_budget)
+        self.try_status_text(&self.window_budget, self.status().columns())
             .unwrap_or_else(|partial| partial)
     }
 
+    /// The cells a message has left for an address after `before`, with
+    /// one for the mark that cuts what follows the address.
+    fn status_room(&self, before: &str) -> usize {
+        let used = before.chars().count() + 1;
+        self.status().columns().saturating_sub(used)
+    }
+
     /// The window can show a partial status after refusal. A control reply
-    /// needs the complete line or a limit error.
-    fn try_status_text(&self, budget: &td_alloc::Budget) -> Result<Cow<'_, str>, Cow<'_, str>> {
+    /// needs the complete line or a limit error, and takes it uncut.
+    fn try_status_text(
+        &self,
+        budget: &td_alloc::Budget,
+        columns: usize,
+    ) -> Result<Cow<'_, str>, Cow<'_, str>> {
         if self.slow && self.warn_script() {
             return Ok(Cow::Borrowed("Slow page script. Escape stops it."));
         }
@@ -7226,16 +7240,13 @@ impl App {
         }
         if let Some(loading) = &self.loading {
             let styles = if loading.styling { "styles of " } else { "" };
-            return td_alloc::format_in(
-                budget,
-                format_args!(
-                    "loading {styles}{}{}",
-                    loading.url.origin(),
-                    loading.url.path_and_query()
-                ),
-            )
-            .map(Cow::Owned)
-            .map_err(|_| Cow::Borrowed("loading"));
+            let (mut whole, mut cut) = ([0u8; MAX_ADDRESS], [0u8; MAX_ADDRESS]);
+            let url = address::address_text(&loading.url, None, &mut whole, &mut cut);
+            let room = columns.saturating_sub("loading ".len() + styles.len());
+            let shown = shown::address(url, room);
+            return td_alloc::format_in(budget, format_args!("loading {styles}{shown}"))
+                .map(Cow::Owned)
+                .map_err(|_| Cow::Borrowed("loading"));
         }
         if let Some(job) = &self.saving {
             if job.visible
@@ -7251,13 +7262,23 @@ impl App {
         }
         let shown = |link: Option<usize>| link.and_then(|link| self.link_shown(link));
         // The hovered link's, else the focused one's: a control has none.
-        if let Some(shown) = shown(self.hover)
+        if let Some(link) = shown(self.hover)
             .or_else(|| shown(self.current.view.focus))
             .or_else(|| self.hover_image.and_then(|image| self.src_shown(image)))
         {
-            return td_alloc::format_in(budget, format_args!("{shown}"))
-                .map(Cow::Owned)
-                .map_err(|_| Cow::Borrowed(""));
+            let (mut whole, mut cut) = ([0u8; MAX_ADDRESS], [0u8; MAX_ADDRESS]);
+            return match &link {
+                ShownAddress::Fetched(url, fragment) if columns != usize::MAX => {
+                    let text =
+                        address::address_text(url, fragment.as_deref(), &mut whole, &mut cut);
+                    let shown = shown::address(text, columns);
+                    td_alloc::format_in(budget, format_args!("{shown}"))
+                }
+                // Asked for whole, or an address that resolves to no page.
+                _ => td_alloc::format_in(budget, format_args!("{link}")),
+            }
+            .map(Cow::Owned)
+            .map_err(|_| Cow::Borrowed(""));
         }
         if self.checkpoint_failed && !self.private && self.suggestions.is_none() {
             return Ok(Cow::Borrowed("could not update saved tabs, will retry"));
@@ -7265,11 +7286,13 @@ impl App {
         let doc = &self.current.doc;
         let mut out = String::new();
         let mut complete = true;
+        let used = std::cell::Cell::new(0);
         let mut add_part = |part: fmt::Arguments<'_>| {
             let gap = if out.is_empty() { "" } else { " · " };
             if td_alloc::write_fmt_in(budget, &mut out, format_args!("{gap}{part}")).is_err() {
                 complete = false;
             }
+            used.set(out.chars().count());
         };
         if doc.status != 0 && !(200..300).contains(&doc.status) {
             add_part(format_args!("status {}", doc.status));
@@ -7301,11 +7324,17 @@ impl App {
         }
         if let Some(url) = doc.url.as_ref() {
             let host = url.destination.host.as_str();
+            let room = |before: &str| {
+                let used = used.get() + before.chars().count() + 1;
+                columns.saturating_sub(used)
+            };
             if self.blocking.is_off(host) {
+                let host = shown::address(host, room(" · blocking off for "));
                 add_part(format_args!("blocking off for {host} (Ctrl+Shift+B)"));
             }
             if self.script_sites.is_off(url) {
                 let scheme = if url.https { "https" } else { "http" };
+                let host = shown::address(host, room(" · script off for https://"));
                 add_part(format_args!(
                     "script off for {scheme}://{host} (Ctrl+Shift+J)"
                 ));
@@ -7572,6 +7601,7 @@ impl Handler for App {
             || self.menu_input(input, clipboard)
             || self.switcher_input(input, clipboard)
         {
+            self.rest_address();
             self.interaction_changed();
             return self.flow();
         }
@@ -7736,6 +7766,7 @@ impl Handler for App {
         if self.focus != Focus::Address {
             self.let_suggestions_go();
         }
+        self.rest_address();
         self.interaction_changed();
         self.redraw = true;
         self.flow()
@@ -7826,6 +7857,7 @@ impl Handler for App {
         // (a relayout, a link from outside, the control seam): the
         // editor follows.
         self.track_field();
+        self.rest_address();
         self.flow()
     }
 
@@ -8055,31 +8087,24 @@ impl App {
         let bounds = surface.bounds();
         fill(bounds, CHROME, bounds, &mut |draw| canvas.draw(draw));
         let address = self.address_rect();
+        self.rest_address();
         if let Some(entry) = TextEntry::new(surface, address) {
-            self.address.reveal(entry);
-            let focused = self.focus == Focus::Address;
-            let field = self.address.field("Address or search", focused, focused);
-            entry.emit(field, bounds, &mut |draw| canvas.draw(draw));
+            self.paint_address(entry, canvas);
         }
         if let Some(strip) = self.strip() {
-            // The tab shown by its page's title, marked while it loads;
-            // each other by the name it was parked with.
-            let mark = if self.loading.is_some() {
-                LOADING_MARK
-            } else {
-                ""
-            };
-            let name = self.tab_name();
-            let mut buffer = [0u8; MAX_TAB_LABEL + LOADING_MARK.len()];
-            let shown = marked(&mut buffer, mark, tab_label(name));
-            let labels = self.tabs.iter().enumerate().map(|(index, tab)| {
-                let title = tab.map_or(shown, Parked::strip_label);
-                (
-                    title,
-                    self.tabs.pinned(index),
-                    self.tab_icon(index).is_some(),
-                )
-            });
+            let mut names = [const { [0u8; STRIP_NAME] }; MAX_TABS];
+            let labels =
+                self.tabs
+                    .iter()
+                    .enumerate()
+                    .zip(&mut names)
+                    .map(|((index, tab), name)| {
+                        let icon = self.tab_icon(index).is_some();
+                        let pinned = self.tabs.pinned(index);
+                        let columns = strip.title_columns(index, icon).unwrap_or_default();
+                        let columns = columns.saturating_sub(usize::from(pinned));
+                        (self.strip_name(tab, columns, name), pinned, icon)
+                    });
             strip.emit_with_icons(labels, bounds, &mut |draw| canvas.draw(draw));
             for index in 0..self.tabs.len() {
                 if let Some(rect) = strip.icon(index) {
@@ -8468,6 +8493,7 @@ mod tests {
     mod imports;
     mod keys;
     mod modules;
+    mod naming;
     mod navigation;
     mod requests;
     mod script_sites;
@@ -10415,6 +10441,7 @@ mod tests {
                 written: AtomicUsize::new(usize::MAX),
                 phase: AtomicU8::new(FETCHING),
                 admission: td_alloc::Alloc::new(attempts),
+                columns: 78,
             };
             let message = saved(
                 &table,
@@ -10441,20 +10468,22 @@ mod tests {
     }
 
     #[test]
-    fn the_save_status_cuts_the_url_across_host_and_path() {
-        for url in [
-            format!("https://a/{}", "q".repeat(MAX_SAVED_URL - 2)),
-            format!("https://a/{}?q", "q".repeat(MAX_SAVED_URL - 2)),
-            format!("https://{}.example.org/path", "a".repeat(MAX_SAVED_URL)),
+    fn the_save_status_cuts_the_path_then_the_subdomains() {
+        let long = "a".repeat(63);
+        for (url, expected) in [
+            (format!("https://a/{}", "q".repeat(58)), None),
+            (
+                format!("https://a/{}?q", "q".repeat(58)),
+                Some(format!("a/{}…", "q".repeat(57))),
+            ),
+            (
+                format!("https://{long}.www.example.org/path"),
+                Some("…www.example.org…".to_string()),
+            ),
         ] {
             let parsed = Url::parse(&url).unwrap();
-            let bare = url.strip_prefix("https://").unwrap();
-            let expected = if bare.len() <= MAX_SAVED_URL {
-                bare.to_owned()
-            } else {
-                format!("{}…", &bare[..MAX_SAVED_URL])
-            };
-            assert_eq!(short(&parsed).to_string(), expected);
+            let expected = expected.unwrap_or_else(|| url[8..].to_owned());
+            assert_eq!(shown::bare(&parsed, MAX_SAVED_URL).to_string(), expected);
         }
     }
 
@@ -11538,6 +11567,7 @@ mod tests {
             written: AtomicUsize::new(usize::MAX),
             phase: AtomicU8::new(FETCHING),
             admission: td_alloc::Alloc::new(usize::MAX),
+            columns: 78,
         });
         let stopping = StoppingSave {
             table: cookie_sites(),
@@ -12342,6 +12372,7 @@ mod tests {
                 request: Context::SameSite.into(),
                 source: false,
                 tally: Tally::new(&app.window_budget).unwrap(),
+                named: true,
             });
             given
         };
@@ -12369,7 +12400,9 @@ mod tests {
             .is_ok()
         {}
         let given = asking(&mut app);
+        app.loading.as_mut().unwrap().named = false;
         app.make_room();
+        assert_eq!(app.address.text(), "https://example.org/g.gif");
         assert!(app.renderer.holding());
         assert!(given.try_recv().is_err(), "not while the page is held");
         app.poll(0);
@@ -12731,7 +12764,7 @@ mod tests {
                 .child_with_reservation_limit(1 << 20, attempts)
                 .unwrap();
             let shown = app
-                .try_status_text(&budget)
+                .try_status_text(&budget, usize::MAX)
                 .unwrap_or_else(|partial| partial);
             if shown == full {
                 assert!(saw_partial);

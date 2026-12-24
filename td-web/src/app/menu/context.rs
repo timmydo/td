@@ -50,6 +50,7 @@ impl App {
         {
             return;
         }
+        self.page_used();
         let link = match self.hit_link(x, y) {
             Some((node, Reference::Fetch { url, fragment })) => {
                 let bytes = address_bytes(&url, fragment.as_deref());

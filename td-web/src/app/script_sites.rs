@@ -5,6 +5,7 @@ use crate::{
     cookies::{same_site, Site},
     document::script::Grant,
     fetch::Reply,
+    shown,
 };
 use std::sync::{Mutex, PoisonError};
 use td_alloc::BudgetVec;
@@ -120,7 +121,10 @@ impl App {
         let host = &url.destination.host;
         let message = status_message(
             &self.window_budget,
-            format_args!("JavaScript {mode} for {scheme}://{host} (Ctrl+Shift+J)"),
+            format_args!(
+                "JavaScript {mode} for {scheme}://{} (Ctrl+Shift+J)",
+                shown::address(host, self.status_room("JavaScript allowed for https://"))
+            ),
             "Site script preference changed",
         );
 

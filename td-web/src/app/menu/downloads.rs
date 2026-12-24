@@ -127,9 +127,10 @@ impl App {
 
 pub(in crate::app) struct Source(Line);
 impl Source {
-    pub(in crate::app) fn new(url: &Url) -> Self {
+    pub(in crate::app) fn new(url: &Url, columns: usize) -> Self {
         let mut line = Line::default();
-        let _ = td_alloc::format_into(&mut line.0, format_args!("{}", short(url)));
+        let shown = shown::bare(url, columns.min(MAX_SAVED_URL));
+        let _ = td_alloc::format_into(&mut line.0, format_args!("{shown}"));
         Self(line)
     }
     fn text(&self) -> &str {

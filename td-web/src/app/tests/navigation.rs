@@ -295,11 +295,7 @@ fn two_background_gets_overlap_without_crowding_out_the_foreground() {
     wait(&mut app, |_| out(&gate) >= 2);
     assert!(app.background_busy());
     assert_eq!(
-        app.tabs
-            .iter()
-            .flatten()
-            .filter(|t| t.strip_label().starts_with(LOADING_MARK))
-            .count(),
+        app.tabs.iter().flatten().filter(|t| t.arriving()).count(),
         2
     );
     typed(&mut app, "example.org/b");

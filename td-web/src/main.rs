@@ -78,6 +78,7 @@ mod profile;
 mod reader;
 mod realms;
 mod save;
+mod shown;
 mod sites;
 mod submit;
 mod subresource;

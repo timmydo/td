@@ -177,7 +177,6 @@ pub(super) fn saved(
     let Ok(name) = name else {
         return Some(Cow::Borrowed("not saved: no memory"));
     };
-    let from = short(&from);
     let result = save::store_with(
         admission,
         directory,
@@ -186,6 +185,12 @@ pub(super) fn saved(
         || state.publish(),
     );
     let written = state.written.load(Ordering::Acquire);
+    // The message is also a line of the list of downloads.
+    let digits = written.checked_ilog10().map_or(1, |log| log as usize + 1);
+    let room = state
+        .columns
+        .saturating_sub("saved  bytes of ".len() + digits);
+    let from = shown::bare(&from, room.clamp(MIN_SAVED_URL, MAX_SAVED_URL));
     Some(match result {
         Ok(save::Stored { name, unsynced: None }) => status_message(
             admission,

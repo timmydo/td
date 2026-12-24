@@ -334,13 +334,16 @@ fn open_file<'a>(ask: &Ask, token: &'a str) -> Result<Builder<'a>, Error> {
         .map_err(|_| FAILED)
 }
 
+/// The most cells of a site's name the title holds: td-portal's dialog
+/// shows about 78, and marks no cut.
+const TITLE_SITE: usize = 48;
+
 /// The dialog's title, naming the site that asks: `td-web: a file for
 /// HOST` (`files` for several), HOST only when made of host characters
-/// (`A-Z a-z 0-9 . - : [ ]`), else `a page`.
+/// (`A-Z a-z 0-9 . - : [ ]`), else `a page`. A long HOST keeps its end.
 fn title<'a>(ask: &Ask, buffer: &'a mut [u8; 256]) -> &'a str {
     let host = |site: &str| {
         !site.is_empty()
-            && site.len() <= 200
             && site
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
@@ -350,6 +353,7 @@ fn title<'a>(ask: &Ask, buffer: &'a mut [u8; 256]) -> &'a str {
     } else {
         "a page"
     };
+    let site = crate::shown::address(site, TITLE_SITE);
     let what = if ask.multiple { "files" } else { "a file" };
     let mut cursor = &mut buffer[..];
     let written = write!(cursor, "td-web: {what} for {site}").is_ok();
@@ -832,6 +836,16 @@ mod tests {
         let budget = Budget::new(1 << 12).unwrap();
         ask.site = BudgetString::copy(&budget, "evil host: trust me").unwrap();
         assert_eq!(title(&ask, &mut buffer), "td-web: a file for a page");
+        // The end of a long name says whose it is.
+        ask.site = BudgetString::copy(
+            &budget,
+            "www.bank.example.login.session.identity.accounts.evil.example",
+        )
+        .unwrap();
+        assert_eq!(
+            title(&ask, &mut buffer),
+            "td-web: a file for …login.session.identity.accounts.evil.example"
+        );
     }
 
     /// A MethodReturn naming another handle fails the choice; a signal

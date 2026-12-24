@@ -672,7 +672,9 @@ the byte count against a numeric Content-Length when present.
 The status row says `saving in Downloads`, then shows bytes downloaded
 as they are written and finally `saved N bytes of HOST/PATH in Downloads
 as NAME` or the reason it failed. The URL omits the scheme and is cut
-to 60 characters to identify the save even after a navigation.
+to fit a line of the list of downloads, at least 16 and at most 60
+characters, its site kept (§8, "Addresses cut to fit"), to identify the
+save even after a navigation.
 
 **Downloads.** `Ctrl+J` and the browser menu show the active save and
 the eight most recent results, newest first, as space allows. The panel
@@ -1539,7 +1541,7 @@ its URL, then ` - td-web`, and ` (private)` in a private window (§6,
 | `Ctrl+L`, `F6` | focus the address row, its text selected |
 | `Enter` (address) | submit a search or visit the address, defaulting to `https://` |
 | `Ctrl+K` | start an explicit web search with `? ` |
-| `Escape` (address) | restore the current URL and return to the page |
+| `Escape` (address) | restore the URL the row names and return to the page |
 | `Down`, `Up` (address) | step through the history's suggestions for what is typed ("Suggestions"); with none, `Down` goes to the page, as `Tab` does |
 | `Tab`, `Shift+Tab` | focus the next or previous link, disclosure summary or form control, clearing the selection |
 | `Enter` (page) | toggle a focused disclosure summary, follow the focused link or press a focused button, a submit button submitting its form by it; in a text field, submit its form as HTML's implicit submission does; in a text area, break its line; on a file input, as `Space` |
@@ -1642,8 +1644,10 @@ expanded. Named groups are unsupported.
 field include the live document's History API entries. The third button
 reloads the page or stops a pending navigation or automatic refresh.
 A release activates only
-the same enabled action pressed. Below 400 logical pixels the controls
-use shorter labels. Below 176 the address field takes the whole row.
+the same enabled action pressed. Below 400 logical pixels, or where the
+address field would otherwise not hold the scheme and site of the page
+it names, the controls use shorter labels. Below 176 the address field
+takes the whole row.
 At 480 logical pixels and above, a `+` opens a tab and `Menu` opens
 the browser menu on the right. Both leave at least 176 logical
 pixels for the address field. Keyboard commands remain available at
@@ -1686,6 +1690,47 @@ the selection extends into text scrolled out of view. The field
 retains the drag over a suggestion, the tab strip or the page.
 Cancellation, focus loss, other input and replacement of the address
 end the gesture. Gaining window focus after a press preserves it.
+
+Until the text is edited or a caret is placed in it, the row paints the
+address cut to fit ("Addresses cut to fit"), so an address selected
+whole still shows its site; a caret in it scrolls the text as any
+field's does. A press puts the caret at the character painted under it,
+and one not yet released leaves the cut address up. A page that arrives
+while the row has the focus is named there, selected whole. Whatever
+takes the focus from the row (`Tab`, `Escape`, a click on the page,
+find) discards an edit not submitted, and the row names the page again.
+
+**What the address row names.** The row names the page on the screen,
+the one that takes the person's typing, by its live address (§10,
+"Same-document history"). It names the target of a navigation still out
+only when the person chose that target by its address or by a control of
+the window: an address or search submitted, a suggestion, Back, Forward
+or a reload. A press, menu, key, edit or paste the page shown takes while such
+a load is out gives the row back to that page. Nothing a page began
+is named before its page arrives: a link, a picture, a form by GET or
+POST, a script's form, an automatic refresh; nor is an address another
+program sent. The status row names those (`loading URL`), and a
+redirect is named where it ended, once its page is shown. A tab with no
+page to show names what it loads, or the entry it holds. A load stopped
+or failed leaves the row naming what is shown. An address with a user's
+name before its host is refused, and a host is shown in the ASCII form
+that is looked up, `xn--` labels as they are.
+
+**Addresses cut to fit.** One function (`shown.rs`) cuts every address
+or host shown in one line: the address row, the status row and its
+messages, the strip, the search lists, downloads and the file chooser's
+title. Whoever owns a host is named at its end, so the site, that end,
+stays in view, and `…` stands wherever something was cut. The path,
+query and fragment are cut from their end first; then whole labels go
+from the subdomain side, never part of one, whose rest could read as
+another name; then the scheme; then the path's mark. Only a site wider
+than its place is cut itself, in the middle with both ends kept. td has
+no public suffix list, so the site is taken as the last two labels, or
+three under a two-letter one when the label before it is at most four
+characters (`co.uk`), with the port, and an IP address whole. Where
+parties share a longer suffix the cut can hide which of them it is; the
+mark says that something was cut, and a wider window or the copied
+address shows it whole.
 
 **Page menu.** A right press on the page offers copying the page
 address or selected text, find, back, forward and reload. On an HTTP
@@ -1806,7 +1851,8 @@ window's budget. A clickable list under the field shows the URLs,
 with titles beside them when they fit. The list covers the strip and
 page without passing a click through. The status row names the first (`Down: URL and
 more`) unless the edit said something of its own. `Down` puts the
-next suggestion's URL in the address row and `Up` the one before,
+next suggestion's URL in the address row, cut to fit until it is
+edited, and `Up` the one before,
 the status row saying which (`2 of 3: its title`); `Up` from the first
 gives back what was typed, and `Down` stays on the last. `Enter` goes
 to what the row holds, `Escape` restores the current URL, and either,
@@ -1958,9 +2004,12 @@ result follows its URL as a person's choice. Search history is disabled
 in private mode. A bookmark's label includes its folder. Ctrl+Shift+D
 opens the selected bookmark's folder editor. Press Ctrl+Delete twice
 to remove the selected bookmark. The first press shows the address in
-the status row, scrollable with Left, Right, Home and End. Auto-repeat
+the status row, cut to fit, and Left, Right, Home and End then scroll
+it whole. Auto-repeat
 cannot confirm removal. Recheck the bookmark ID against the URL before
 editing or removing it and cancel any pending folder edit on removal.
+Every row of these lists shows its host at the right, cut to fit half
+the row ("Addresses cut to fit"), beside the name a page gave itself.
 
 The strip is td-ui's `chrome::Strip` (td-ui/DESIGN.md, "Public
 surface"), a row under the address row while more than one tab is
@@ -1969,7 +2018,9 @@ going lays the page again for the pane's new height (Styled
 documents, "Relayout").
 Each tab is named by its page's title, else its address, as the
 window's title names it, at most 96 bytes; a tab opened behind, never
-shown, by its host and path. The strip marks loading tabs with `… `.
+shown, by its host and path. A tab named by its address is painted with
+its host and path cut to the tab ("Addresses cut to fit"). The strip
+marks loading tabs with `… `.
 A link opened behind queues a document GET on the next poll. Keep up
 to two background requests or results, starting one per turn only
 while fewer than two of the four navigation workers are occupied.
@@ -2185,7 +2236,8 @@ prints the action table.
 - **State.** `KEY=VALUE` fields, a value's controls each a space: `url`;
   `title`, the window's; `focus`, `address`, `page`, `find`, `folder` or
   `encoding`;
-  `address`, the row's text; `loading`, `none`, `page`, `styles` or
+  `address`, the row's whole text, however it is painted; `loading`,
+  `none`, `page`, `styles` or
   `pictures`; `body`, `blank`, `page`, `picture` or `refused`;
   `status`, the response's; `back` and `forward`, the history's
   counts; `tabs`, how many are open, and `tab`, the place of the one
@@ -2197,7 +2249,8 @@ prints the action table.
   `serif`; `saving`, `1` while a save runs, else `0`; `private`, `1`
   in a private window, else `0`; `profile`, as
   §6's "The profile" lists; and `line`, the
-  status row's text, which find's row or the encoding row replaces
+  status row's text, with a link's address and a loading one's uncut,
+  which find's row or the encoding row replaces
   while it has the focus and no message is shown (its text is then
   `query` or `encoding`). The reply header and fields go directly
   into caller storage in order. Reply growth and status-line formatting
@@ -2671,9 +2724,10 @@ entry as an ordinary GET. A parked tab keeping its page also keeps
 its live list.
 
 The address row, link resolution, copying and bookmarking use the
-current entry. An address edit in progress stays in the row until
-the person finishes it. A change of address cannot redirect the
-default action of a pending link click. document.URL,
+current entry, also while a navigation the page began is out (§8, "What
+the address row names"). An address edit in progress stays in the row
+until the person finishes or leaves it. A change of address cannot
+redirect the default action of a pending link click. document.URL,
 document.documentURI, location and Node.baseURI follow the live
 address (td-js-web/DESIGN.md). The referrer is empty. The profile
 visit, form submission, cookie grant and resource requests still
@@ -5725,7 +5779,8 @@ authentication"), on a thread of its own, one choice at a time, the
 status row saying so meanwhile: td-web connects to the session bus,
 negotiating descriptor passing, and calls `OpenFile` modal, titled
 `td-web: a file for HOST` (`files` for a `multiple` one), HOST the
-page's host when made of host characters, else `a page`, with its
+page's host when made of host characters, cut to `TITLE_SITE` (48)
+cells (§8, "Addresses cut to fit"), else `a page`, with its
 `multiple` and td's `td.descriptors`, and no filter. The input's
 `accept` is not asked: td-portal filters by no kind but all files, and
 a filter's label is words the trusted dialog shows, which no page
@@ -5762,8 +5817,9 @@ as it holds it
 one change for its whole group, the others read as cleared through
 it, so a change is one write: refused for memory or past 4,096
 changes, it says so in the status row and changes nothing. The status
-row shows the hovered link's address, else the focused link's; a
-control has none. `Enter` on a check box, radio button or select does
+row shows the hovered link's address, else the focused link's, cut to
+fit (§8, "Addresses cut to fit"); a control has none. `Enter` on a
+check box, radio button or select does
 nothing.
 
 A control's form, its owner (HTML §4.10.17.3, `controls::form_owner`),

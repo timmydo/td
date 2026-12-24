@@ -220,6 +220,7 @@ fn download_progress_counts_only_written_bytes_and_cancels_mid_write() {
         written: AtomicUsize::new(usize::MAX),
         phase: AtomicU8::new(WRITING),
         admission: td_alloc::Alloc::UNLIMITED,
+        columns: 78,
     };
     let body = vec![42; 143701];
     let result = state.write(&mut Cancel(&state), &body, None, Some(body.len()));
@@ -239,6 +240,7 @@ fn cancellation_after_the_last_chunk_prevents_publication() {
         written: AtomicUsize::new(usize::MAX),
         phase: AtomicU8::new(WRITING),
         admission: td_alloc::Alloc::UNLIMITED,
+        columns: 78,
     };
     let result = save::store_with(
         &state.admission,

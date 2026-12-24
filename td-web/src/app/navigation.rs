@@ -22,12 +22,18 @@ impl App {
     fn controls(&self) -> impl Iterator<Item = (Button, Hit, &'static str)> {
         let surface = self.surface;
         let scale = surface.scale.value();
-        let wide = surface.width >= 400 * scale;
+        // Give the labels up before the site's name.
+        let extra = self.extra_width();
+        let wide = surface.width >= 400 * scale && {
+            let left = surface.width.saturating_sub(208 * scale + extra as usize);
+            let columns = (left / (CELL_WIDTH * scale)).saturating_sub(2);
+            let url = self.named_address().0;
+            url.is_none_or(|url| shown::least(url) <= columns)
+        };
         let stop = self.loading.is_some() || self.current.refresh.is_some();
         let widths = if wide { [56, 80, 72] } else { [28, 28, 32] };
         let show = surface.width >= 176 * scale && surface.height >= 2 * ROW * scale;
         let mut x = 0;
-        let extra = self.extra_width();
         [
             (Hit::Back, if wide { "Back" } else { "<" }),
             (Hit::Forward, if wide { "Forward" } else { ">" }),

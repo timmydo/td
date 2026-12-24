@@ -3,6 +3,10 @@ use super::*;
 use td_ui::chrome::{Panel, Row, PANEL_ROWS};
 
 const QUERY: usize = 256;
+/// The most cells of its site a search row shows.
+const SITE_CELLS: usize = 200;
+/// The place in a bookmark's address before it is scrolled: cut to fit.
+const UNSCROLLED: usize = usize::MAX;
 
 pub(super) struct Switcher {
     query: EntryModel,
@@ -138,7 +142,56 @@ impl Library {
     }
 }
 
+/// Whether `text` cut to `columns` cells lacks anything but its end.
+fn cut_before(text: &str, columns: usize) -> bool {
+    let kept = columns.saturating_sub(1);
+    let shown = shown::address(text, columns).chars();
+    !text.chars().take(kept).eq(shown.take(kept))
+}
+
+/// Whether `name` is `url`, as a page with no title and a tab never shown
+/// are named, or as much of it as a name holds.
+fn names_url(name: &str, url: &Url) -> bool {
+    let whole = [url.origin(), url.path_and_query()];
+    let mut whole = whole.into_iter().flat_map(str::chars);
+    name.len() >= url.origin().len().min(MAX_TAB_LABEL)
+        && name.chars().all(|c| whole.next() == Some(c))
+        || name.chars().eq(shown::bare(url, ADDRESS_LABEL).chars())
+}
+
 impl App {
+    /// What the strip calls `tab`, the tab shown when none, in `columns`
+    /// cells: its page's title, else its address with its site in view,
+    /// marked while it loads.
+    pub(super) fn strip_name<'b>(
+        &self,
+        tab: Option<&Parked>,
+        columns: usize,
+        buffer: &'b mut [u8; STRIP_NAME],
+    ) -> &'b str {
+        let (loading, name, url) = match tab {
+            Some(tab) => (
+                tab.arriving(),
+                tab.label.as_str(),
+                tab.here.as_ref().map(|entry| &entry.url),
+            ),
+            None => (
+                self.loading.is_some(),
+                tab_label(self.tab_name()),
+                self.current.visible_url().or(self.named_address().0),
+            ),
+        };
+        let mark = if loading { LOADING_MARK } else { "" };
+        let room = columns.saturating_sub(mark.chars().count());
+        match url.filter(|url| names_url(name, url)) {
+            Some(url) => {
+                let shown = shown::bare(url, room.min(ADDRESS_LABEL));
+                td_alloc::format_into(buffer, format_args!("{mark}{shown}")).unwrap_or_default()
+            }
+            None => marked(buffer, mark, name),
+        }
+    }
+
     pub(super) fn search_library(&mut self, collection: Collection) {
         if self.profile.is_err() || (self.private && collection == Collection::History) {
             self.message = Some(Cow::Borrowed("unavailable in this window"));
@@ -359,7 +412,7 @@ impl App {
                         if list.removing.is_some() {
                             edit = Some(true);
                         } else {
-                            list.removing = Some(0);
+                            list.removing = Some(UNSCROLLED);
                         }
                     }
                 }
@@ -371,19 +424,22 @@ impl App {
                     chord: chord @ ("Left" | "Right" | "Home" | "End"),
                     ..
                 } if list.removing.is_some() => {
-                    let step = (self.status().columns() / 2).max(1);
+                    let columns = self.status().columns();
+                    let step = (columns / 2).max(1);
                     let extent = list
                         .choices(picker.query.text().trim())
                         .nth(picker.selected)
-                        .map(|c| c.host.chars().count());
-                    if let Some(len) = extent {
-                        let end = len.saturating_sub(self.status().columns());
-                        let at = list.removing.unwrap_or_default();
-                        list.removing = Some(match chord {
-                            "Home" => 0,
-                            "End" => end,
-                            "Left" => at.saturating_sub(step),
-                            _ => at.saturating_add(step).min(end),
+                        .map(|c| (c.host.chars().count(), cut_before(c.host, columns)));
+                    if let Some((len, cut)) = extent {
+                        let end = len.saturating_sub(columns);
+                        let at = list.removing.filter(|at| *at != UNSCROLLED);
+                        list.removing = Some(match (chord, at) {
+                            ("End", _) => end,
+                            // What the first view cut comes first.
+                            ("Right", None) if cut => 0,
+                            ("Right", at) => at.unwrap_or(0).saturating_add(step).min(end),
+                            ("Left", Some(at)) => at.saturating_sub(step),
+                            _ => 0,
                         });
                     }
                     self.switcher = Some(picker);
@@ -532,30 +588,39 @@ impl App {
             return;
         };
         let columns = self.surface.width / (CELL_WIDTH * self.surface.scale.value());
+        // Half the row less a cell, so the label keeps its half.
+        let room = (columns / 2).saturating_sub(1).min(SITE_CELLS);
         let removing = picker.library.as_ref().and_then(|l| l.removing);
         if let Some(offset) = removing {
             if let Some(choice) = self.choices(picker).nth(selected) {
+                // First cut to keep the site, then the whole address
+                // scrolled.
+                let (room, skip) = match offset {
+                    UNSCROLLED => (self.status().columns(), 0),
+                    at => (usize::MAX, at),
+                };
+                let line = shown::address(choice.host, room).chars().skip(skip);
                 self.status()
-                    .emit(choice.host.chars().skip(offset), bounds, &mut |draw| {
-                        canvas.draw(draw)
-                    });
+                    .emit(line, bounds, &mut |draw| canvas.draw(draw));
             }
         }
+        let mut sites = [const { [0u8; SITE_CELLS * 4] }; PANEL_ROWS];
         let rows = self
             .choices(picker)
             .enumerate()
             .skip(first)
-            .map(|(at, c)| Row {
+            .zip(&mut sites)
+            .map(|((at, c), site)| Row {
                 label: if removing.is_some() && at == selected {
                     "Ctrl+Delete again to remove   Left/Right to inspect URL"
                 } else {
                     c.label
                 },
-                shortcut: if c.host.len() < columns / 2 {
-                    c.host
-                } else {
-                    ""
-                },
+                shortcut: td_alloc::format_into(
+                    site,
+                    format_args!("{}", shown::address(c.host, room)),
+                )
+                .unwrap_or_default(),
                 enabled: true,
                 checked: picker.library.is_none() && self.tabs.pinned(c.index),
             });

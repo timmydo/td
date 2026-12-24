@@ -13,6 +13,9 @@ pub(super) enum Clear {
     Cookies,
 }
 
+/// The most cells the details panel is wide.
+const DETAILS_WIDTH: usize = 80;
+
 enum Details {
     Settings,
     Downloads,
@@ -314,6 +317,15 @@ impl App {
         }
     }
 
+    /// The cells a line of the details panel holds: its width less a cell
+    /// either side and the two ahead of a row's label.
+    pub(super) fn detail_columns(&self) -> usize {
+        (self.surface.width / (CELL_WIDTH * self.surface.scale.value()))
+            .min(DETAILS_WIDTH)
+            .saturating_sub(4)
+            .max(1)
+    }
+
     fn paint_details<'a>(
         &self,
         canvas: &mut dyn Canvas,
@@ -324,7 +336,8 @@ impl App {
         let y = header.y + i64::from(header.height);
         let count =
             td_ui::chrome::PANEL_ROWS.min(((self.status().rect().y - y).max(0) / row) as usize);
-        let width = (self.surface.width as i64).min(80 * CELL_WIDTH as i64 * self.scale());
+        let width =
+            (self.surface.width as i64).min((DETAILS_WIDTH * CELL_WIDTH) as i64 * self.scale());
         let rect = Rect {
             x: self.surface.width as i64 - width,
             y,
