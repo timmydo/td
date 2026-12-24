@@ -88,8 +88,8 @@ devbox's ("Provisioning"). The development capabilities that
 image") requires, and remains the authority for, go into that image:
 td's Rust toolchain launchers and Cargo (`TRUST.md`, "Rust toolchain
 and dependencies"), the linker, Git, td-ssh's client and key tool,
-td-mux, and td's glibc at the paths a foreign program names ("Foreign
-glibc programs"). td-builder is not shipped: the devbox builds it from
+td-mux, td-forge ("Check worker and reviewer") and td's glibc at the
+paths a foreign program names ("Foreign glibc programs"). td-builder is not shipped: the devbox builds it from
 its own checkout with the image's toolchain, as any clean checkout
 does. The owner chose this on 2026-12-20. No graphical stack runs. No
 foreign agent payload ships in the image: the operator installs the
@@ -249,6 +249,38 @@ help, ran their update path (each was current; Codex reinstalled its
 version) and, started by name in a `td-mux new NAME --here` session,
 reached their sign-in screens. Nothing was signed in to, so what runs
 after sign-in, an agent's tool calls among it, is unverified.
+
+### Check worker and reviewer
+
+Every server image ships `/bin/td-forge`. On a volume carrying the
+devbox marker ("Provisioning") td-svc runs two units as the primary
+account, after the network, the other devbox units and boot health:
+
+| Unit | Command | Setup it looks for |
+| --- | --- | --- |
+| `forge-worker` | `td-forge worker serve` | the enabled profile in `~/.td-forge-worker` ([DESIGN.md](DESIGN.md#desktop-worker)) |
+| `forge-reviewer` | `td-forge reviewer serve` | `~/.config/td-reviewer/reviewer.conf` ([DESIGN.md](DESIGN.md#the-reviewer)) |
+
+A unit that finds none exits with success and stays idle, without a
+process, a retry or an effect on boot health. `td-forge worker enable`
+starts the worker and `td-svc activate forge-reviewer` the reviewer,
+neither with a reboot. A setup lives in the account's home, so it
+survives an update of the system, and the unit then runs the new image's
+`td-forge` with it. A unit that fails is restarted with td-svc's
+backoff, from 100 ms up to five minutes. Without the marker td-svc skips
+both units and refuses to activate them.
+
+One process serves from each setup. A unit that finds a copy started by
+hand waits, and takes over when that one ends.
+
+A unit's processes have what a login of the account has: its groups, so
+`/dev/kvm` too ("KVM"), its limits and umask. They differ in two things.
+`PATH` is `/bin` alone, so the reviewer also looks for its CLI in
+`~/.local/bin`, and they run in the account's session cgroup, which has
+no limit, and not in td-sshd's.
+
+[OPERATOR.md](OPERATOR.md#run-the-worker-and-the-reviewer-on-a-devbox)
+says how to set them up, watch and stop them.
 
 ### Network
 

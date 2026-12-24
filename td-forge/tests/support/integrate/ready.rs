@@ -1465,6 +1465,7 @@ fn managed_worker_enrollment_drain_and_interrupted_restart() {
     assert!(status().starts_with(
         "running\nslot 1 unknown\nworker offline, 0 active, 0 idle, 1 blocked, 1 configured\n"
     ));
+    assert!(status().contains("\n1 blocked until a person acts: "));
     assert!(cmd("disable").status().unwrap().success());
     wait_for(|| status() == "disabled\nslot 1 unknown\n");
     expect_off(worker);

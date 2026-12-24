@@ -114,19 +114,16 @@ fn target<'a>(
         return Err(invalid());
     }
     td_fs::check_private_dir(root)?;
+    // Not the device numbers: btrfs gets a new one at each mount, so after a
+    // reboot they say nothing. The name holds the job, the inodes the rest.
+    let inode = |key: &str| {
+        let (dev, ino) = key.split_once(' ').ok_or_else(invalid)?;
+        previous_number(dev).map_err(|_| invalid())?;
+        revision_number(ino).map_err(|_| invalid())
+    };
     let (parent, key) = key.split_once(':').ok_or_else(invalid)?;
-    let (dev, ino) = key.split_once(' ').ok_or_else(invalid)?;
-    previous_number(dev).map_err(|_| invalid())?;
-    revision_number(ino).map_err(|_| invalid())?;
-    let root_meta = root.symlink_metadata()?;
-    let mut identity = [0; 48];
-    if parent
-        != format_into(
-            &mut identity,
-            format_args!("{} {}", root_meta.dev(), root_meta.ino()),
-        )
-        .map_err(|_| invalid())?
-    {
+    let (parent, key) = (inode(parent)?, inode(key)?);
+    if parent != root.symlink_metadata()?.ino() {
         return Err(invalid());
     }
     let path = ready::child_path(root, name, buf)?;
@@ -135,11 +132,7 @@ fn target<'a>(
         result => result?,
     }
     let guard = directory(path)?;
-    let meta = guard.metadata()?;
-    if key
-        != format_into(&mut identity, format_args!("{} {}", meta.dev(), meta.ino()))
-            .map_err(|_| invalid())?
-    {
+    if key != guard.metadata()?.ino() {
         return Err(invalid());
     }
     Ok(Some((path, guard)))
@@ -245,6 +238,14 @@ mod tests {
             .map(|t| t.is_some())
         };
         assert!(valid(&id, &data)?);
+        // A reboot gave the file system another device number.
+        let (dev, ino) = (parent.dev() + 1, parent.ino());
+        let moved = format!("{dev} {ino}:{dev} {} {name}", meta.ino());
+        assert!(valid(&id, &moved)?);
+        for (root, job) in [(ino + 1, meta.ino()), (ino, meta.ino() + 1)] {
+            let other = format!("{dev} {root}:{dev} {job} {name}");
+            assert!(valid(&id, &other).is_err());
+        }
         let other_root = td_fs::TempDir::new("wrong-root")?;
         assert!(target(
             other_root.path(),

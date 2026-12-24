@@ -3326,6 +3326,13 @@ impl Runtime {
         {
             return REFUSED;
         }
+        // The start it asks for would be skipped, which the caller, told
+        // that the unit runs, would never learn.
+        if let Some(Condition::Configuration(path)) = &service.unit.condition {
+            if !matches!(configured(path, "/", 0), Ok(true)) {
+                return REFUSED;
+            }
+        }
         let Some(service) = self.services.get_mut(index) else {
             return REFUSED;
         };
@@ -8275,6 +8282,26 @@ mod tests {
         assert_eq!(rt.control("reboot"), "reboot requested\n");
         assert!(rt.control("activate worker").contains("shutdown"));
         assert!(rt.start_eligible().is_none());
+    }
+
+    /// A machine without the configuration an activation unit names never
+    /// runs it, however often it is asked.
+    #[test]
+    fn an_activation_unit_without_its_configuration_is_skipped_and_refused() {
+        let mut rt = runtime(&format!(
+            "{PRIMARY}condition-path=/proc/td-svc-no-such-config\n"
+        ));
+        // Before its turn has come too, while what it waits for starts.
+        assert!(rt.control("activate worker").starts_with("error:"));
+        for _ in 0..2 {
+            assert!(rt.start_eligible().is_none());
+            assert_eq!(
+                rt.control("status worker"),
+                "worker skipped pid=- failures=0\n"
+            );
+            assert!(rt.lookup("worker").unwrap().retry_at.is_none());
+            assert!(rt.control("activate worker").starts_with("error:"));
+        }
     }
 
     #[test]

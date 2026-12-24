@@ -81,7 +81,7 @@ impl Reviewer<'_> {
             meta.uid(),
             meta.gid()
         )?;
-        let (name, program) = self.config.program()?;
+        let (name, program) = self.config.program(&self.home)?;
         let mut cmd = Command::new(self.config.builder);
         cmd.current_dir(job)
             .env_clear()
@@ -124,7 +124,7 @@ impl Reviewer<'_> {
         prompt: &str,
         reply: &mut [u8],
     ) -> Result<usize, Failure> {
-        let (name, _) = self.config.program()?;
+        let (name, _) = self.config.program(&self.home)?;
         let mut cmd = self.sandbox(work)?;
         cmd.arg(name);
         for word in self.config.command.split_ascii_whitespace().skip(1) {
@@ -203,7 +203,7 @@ impl Reviewer<'_> {
         let done = self
             .sandbox(work.path())?
             .arg(PROBE)
-            .arg(self.config.program()?.0)
+            .arg(self.config.program(&self.home)?.0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status()?;

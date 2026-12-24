@@ -6,6 +6,9 @@ use std::time::Instant;
 
 const SOCKET: &str = "./health.sock";
 const MAX_LINE: usize = 192;
+/// Before the count of stopped slots, which ends the endpoint's line when
+/// there are any. `worker diagnostics` leaves it out.
+const STOPPED: &str = " stopped ";
 const TIMEOUT: Duration = Duration::from_millis(750);
 static HEALTH: OnceLock<Mutex<Stats>> = OnceLock::new();
 
@@ -15,6 +18,8 @@ enum Slot {
     Idle(Instant),
     Busy,
     Blocked,
+    /// Blocked until a person settles it.
+    Stopped,
     Offline,
 }
 
@@ -27,7 +32,10 @@ pub(in super::super) enum Event {
     Settled,
     Retry,
     Exit,
+    /// Settling the job it marks, by itself.
     Blocked(&'static str),
+    /// Takes no work again on this enrollment.
+    Stopped(&'static str),
 }
 
 struct Stats {
@@ -85,14 +93,19 @@ impl Stats {
                 *phase = Slot::Offline;
             }
             Event::Exit => *phase = Slot::Offline,
-            Event::Blocked(reason) => {
+            Event::Blocked(reason) | Event::Stopped(reason) => {
+                let stopped = matches!(event, Event::Stopped(_));
                 let reason = if matches!(phase, Slot::Busy) {
                     "assignment"
                 } else {
                     reason
                 };
                 self.issue = Some((reason, now));
-                *phase = Slot::Blocked;
+                *phase = if stopped {
+                    Slot::Stopped
+                } else {
+                    Slot::Blocked
+                };
             }
         }
     }
@@ -102,6 +115,7 @@ impl Stats {
         let mut active = 0;
         let mut idle = 0;
         let mut blocked = 0;
+        let mut stopped = 0;
         let mut connecting = false;
         let mut stale = false;
         for slot in self.slots.iter().take(self.count.into()) {
@@ -111,6 +125,10 @@ impl Stats {
                 Slot::Busy => active += 1,
                 Slot::Connecting => connecting = true,
                 Slot::Blocked => blocked += 1,
+                Slot::Stopped => {
+                    blocked += 1;
+                    stopped += 1;
+                }
                 Slot::Offline => (),
             }
         }
@@ -140,10 +158,16 @@ impl Stats {
             ),
             None => ("none", "-"),
         };
+        let mut waiting = [0; 16];
+        let waiting = if stopped == 0 {
+            ""
+        } else {
+            format_into(&mut waiting, format_args!("{STOPPED}{stopped}")).map_err(|_| invalid())?
+        };
         format_into(
             buf,
             format_args!(
-                "health {state} {last} {active} {idle} {blocked} {} {} {} {reason} {when}\n",
+                "health {state} {last} {active} {idle} {blocked} {} {} {} {reason} {when}{waiting}\n",
                 self.completed,
                 self.failed,
                 age(self.start).as_secs()
@@ -282,10 +306,23 @@ fn fields(line: &str, slots: u8) -> Option<[&str; 10]> {
     Some(fields)
 }
 
+/// The stopped slots, which are among the blocked ones.
+fn waiting(blocked: &str, stopped: &str) -> Option<u8> {
+    let n = stopped.parse().ok()?;
+    (stopped.bytes().all(|b| b.is_ascii_digit()) && (1..=blocked.parse().ok()?).contains(&n))
+        .then_some(n)
+}
+
 pub(super) fn print(out: &mut impl Write, state: &str, slots: u8, machine: bool) -> io::Result<()> {
     let mut buf = [0; MAX_LINE];
     let data = if matches!(state, "running" | "draining") {
-        read(&mut buf).and_then(|s| fields(s, slots))
+        read(&mut buf).and_then(|line| {
+            let Some((line, stopped)) = line.split_once(STOPPED) else {
+                return Some((fields(line, slots)?, 0));
+            };
+            let fields @ [_, _, _, _, blocked, ..] = fields(line, slots)?;
+            Some((fields, waiting(blocked, stopped)?))
+        })
     } else {
         return if machine {
             writeln!(out, "health offline - 0 0 0 0 0 0 none -")
@@ -293,7 +330,9 @@ pub(super) fn print(out: &mut impl Write, state: &str, slots: u8, machine: bool)
             Ok(())
         };
     };
-    let Some([link, age, active, idle, blocked, done, failed, uptime, error, when]) = data else {
+    let Some(([link, age, active, idle, blocked, done, failed, uptime, error, when], stopped)) =
+        data
+    else {
         return if machine {
             writeln!(out, "health unavailable - 0 0 0 0 0 0 none -")
         } else {
@@ -318,6 +357,15 @@ pub(super) fn print(out: &mut impl Write, state: &str, slots: u8, machine: bool)
         writeln!(out, "{done} completed, {failed} failed in {uptime}s")?;
         if error != "none" {
             writeln!(out, "last issue {error} {when}s ago")?;
+        }
+        if stopped > 0 {
+            writeln!(
+                out,
+                "{stopped} blocked until a person acts: the worker's log names the slot and the \
+                 cause; correct it and run `td-forge worker disable`; once that shows here as \
+                 disabled, settle each `slot N JOB` still listed with the forge and run \
+                 `td-forge worker acknowledge N JOB`; then run `td-forge worker enable`"
+            )?;
         }
         Ok(())
     }
@@ -367,13 +415,19 @@ mod tests {
         let mut stats = Stats::new(2, start);
         let mut buf = [0; MAX_LINE];
         stats.record(1, Event::Offer, start);
-        stats.record(1, Event::Blocked("local"), start);
+        stats.record(1, Event::Stopped("local"), start);
         stats.record(2, Event::Offer, start);
         stats.record(2, Event::Contact, start);
         let later = start + Duration::from_secs(260);
         assert_eq!(
             stats.line(later, &mut buf).unwrap(),
-            "health busy 260 1 0 1 0 0 260 assignment 260\n"
+            "health busy 260 1 0 1 0 0 260 assignment 260 stopped 1\n"
+        );
+        // One that settles its job by itself is blocked, not stopped.
+        stats.record(1, Event::Blocked("interrupted"), start);
+        assert_eq!(
+            stats.line(later, &mut buf).unwrap(),
+            "health busy 260 1 0 1 0 0 260 interrupted 260\n"
         );
         stats.record(2, Event::Contact, later);
         stats.record(2, Event::Confirmed(true), later);
@@ -394,6 +448,10 @@ mod tests {
 
     #[test]
     fn reject_arbitrary_or_inconsistent_local_responses() {
+        assert_eq!(waiting("2", "1"), Some(1));
+        for (blocked, stopped) in [("1", "2"), ("0", "0"), ("1", "0"), ("1", "+1"), ("1", "")] {
+            assert_eq!(waiting(blocked, stopped), None, "{stopped} of {blocked}");
+        }
         let good = "health idle 3 0 1 1 42 2 450 check 83";
         assert!(fields(good, 2).is_some());
         assert!(fields(good, 1).is_none());

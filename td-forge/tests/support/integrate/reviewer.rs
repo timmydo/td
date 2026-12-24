@@ -2,6 +2,7 @@
 //! another for `ssh`. No model is asked.
 use super::wanted::{stands, AUTO};
 use super::*;
+use std::io::{BufRead, Read};
 use std::os::unix::fs::PermissionsExt;
 
 fn builder() -> std::path::PathBuf {
@@ -343,4 +344,59 @@ fn a_setup_is_checked_without_taking_or_running_anything() {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(!account.run(&["check"]).0);
     assert_eq!(stands(&f), "offline");
+}
+
+/// How a td devbox's supervisor runs it.
+#[test]
+#[ignore = "requires host Git"]
+fn as_a_service_it_waits_its_turn_and_ends_without_a_setup() {
+    let (f, _) = wanted();
+    let account = Account::new(&f, "echo Fine.; echo VERDICT approve");
+    let home = &account.home;
+    let path = format!("{}/bin:/bin:/usr/bin", home.path().display());
+    let service = || {
+        let mut cmd = Command::new(SERVER);
+        cmd.args(["reviewer", "serve"])
+            .env("PATH", &path)
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    // Nobody set it up, or not to the end: that is no failure.
+    let own = home.join(".config/td-reviewer");
+    for dir in [None, Some(&own)] {
+        if let Some(dir) = dir {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .unwrap();
+        }
+        let out = service().output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    }
+    // The CLI is where its installer put it, which PATH does not name.
+    fs::create_dir_all(home.join(".local/bin")).unwrap();
+    fs::rename(home.join("bin/agy"), home.join(".local/bin/agy")).unwrap();
+    let conf = own.join("reviewer.conf");
+    fs::copy(home.join("reviewer/reviewer.conf"), &conf).unwrap();
+    // It is switched off during its first review.
+    let off = format!("mv {0} {0}.off\n", conf.display());
+    fs::write(home.join("hook"), off).unwrap();
+    let by_hand = fs::File::open(&own).unwrap();
+    by_hand.lock().unwrap();
+    let mut child = service().spawn().unwrap();
+    let mut said = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    said.read_line(&mut line).unwrap();
+    assert!(line.contains("waiting"), "{line}");
+    assert_eq!(stands(&f), "offline");
+    by_hand.unlock().unwrap();
+    assert!(child.wait().unwrap().success());
+    line.clear();
+    said.read_to_string(&mut line).unwrap();
+    assert!(line.contains(&format!("approve {TOPIC}")), "{line}");
+    assert!(reviews(&f).contains("approve critic neon-1 high "));
 }

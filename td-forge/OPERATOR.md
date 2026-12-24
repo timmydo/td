@@ -924,9 +924,14 @@ The worker then builds td-builder from main by itself, once per main
 commit it checks against, so a landing that changes a check rule needs no
 new suite. Write that rule in the suite definition in place of a builder
 digest. Approving a landing is then what approves a changed check rule.
-The guest kernel, monitor, runtime, worker, toolchain and limits still
-need a new suite and `protect-main`. A pin or lock that main adds is not
-in the source snapshot: refresh it as below.
+Where the worker is the system image's own `/bin/td-forge`, on a td
+desktop or [devbox](#run-the-worker-and-the-reviewer-on-a-devbox), write
+the same rule for it: the worker is that of the system built from main,
+and updating the machine is what admits a new one. Nothing checks this;
+the rule holds as long as nobody runs another worker there. The guest
+kernel, monitor, runtime, toolchain and limits, and a worker built by
+hand, still need a new suite and `protect-main`. A pin or lock that main
+adds is not in the source snapshot: refresh it as below.
 
 Setup runs local Cargo and build scripts with your account's privileges.
 Never point it at a submission. It prepares the Rust toolchain through
@@ -1039,6 +1044,59 @@ saved scratch mount, permissions and the `guest-N` note in the private
 worker directory. Keep the profile and all scratch paths stable until
 recovery finishes. For standalone and host sandbox jobs, remove abandoned
 scratch manually only after fencing the entire process group.
+
+### Run the worker and the reviewer on a devbox
+
+A td [devbox](DEVBOXES.md#check-worker-and-reviewer) starts both by
+itself at boot, as its primary account, wherever each is set up. Use the
+image's own `td-forge` for all of this.
+
+Set the worker up as [above](#enable-a-desktop-worker) from the terminal:
+`td-forge worker setup`, then `td-forge worker enable`, which starts it.
+Set the reviewer up as in
+[Serve reviews from a devbox](#serve-reviews-from-a-devbox), then start it:
+
+```sh
+td-svc activate forge-reviewer
+```
+
+Watch them with
+
+```sh
+td-svc status forge-worker
+td-svc status forge-reviewer
+td-forge worker status
+tail /var/log/svc/forge-worker.log /var/log/svc/forge-reviewer.log
+```
+
+`skipped` means that nothing runs: it is not set up, or it was stopped.
+A unit whose setup is broken shows its `failures`, says why in its log and
+is tried again within five minutes. A worker with a slot that needs you
+keeps running: `td-forge worker status` says that a slot is blocked until
+a person acts, and the log says which and why.
+
+Stop the worker with `td-forge worker disable`, which lets a running
+check finish, and start it again with `td-forge worker enable`. Stop the
+reviewer by moving its configuration away; it ends after the review it is
+at, or within about a minute:
+
+```sh
+mv ~/.config/td-reviewer/reviewer.conf ~/.config/td-reviewer/reviewer.off
+```
+
+Move it back and activate the unit to start it again. To change the
+configuration, stop the reviewer first and wait for `skipped`. Both stay stopped across reboots.
+
+A copy you start by hand beside a unit does no harm. If yours was first,
+the unit waits and takes over when yours ends; otherwise yours waits
+(`worker serve`) or is refused (`reviewer serve DIR`). After an update of
+the machine there is nothing to do: both start again with the new
+`td-forge`. A check that the reboot interrupted is settled with the forge
+as after any restart.
+
+On a td server that is no devbox, `/bin/td-forge worker enable` is
+refused, since no unit would run it. Use a td-forge you built, under a
+supervisor of your own.
 
 ### Local worker diagnostics
 
@@ -1155,7 +1213,10 @@ objects and sources. Verify the inputs and keep the kit immutable.
 Use a new suite digest that covers them, the time limits, the sizing
 rule and execution policy. Build the kit's `td-vmm` from the same
 revision as the worker: a monitor without `td-vmm --limits` holds every
-guest to 8 vCPUs and 16 GiB. In the setup, manual enable or work-ready
+guest to 8 vCPUs and 16 GiB. An update of the machine replaces a worker
+that comes from its image and leaves the kit alone: if the new worker
+asks more of the monitor, its checks fail until you prepare a new kit and
+suite. In the setup, manual enable or work-ready
 commands above put `--kvm "$kit"` immediately before `--connect`, or
 `--kvm "$kit" --vm-memory-mib MIB` to choose the memory. In Settings
 supply the same directory in **KVM kit**. A disabled setup profile keeps it through refresh.
@@ -1458,14 +1519,14 @@ check worker or without one. The CLI can send what it can read, its own
 login included, wherever a commit talks it into: read
 [what the sandbox leaves open](DESIGN.md#the-reviewer) first.
 
-Build the two programs from main and make a key without a passphrase:
+The devbox's image has `td-forge`. Build the other program from main and
+make a key without a passphrase:
 
 ```sh
 cd ~/src/td
 cargo build --release --frozen --manifest-path builder/Cargo.toml
-cargo build --release --frozen --manifest-path td-forge/Cargo.toml
 mkdir -p ~/.local/lib/td-reviewer
-cp target/release/td-builder td-forge/target/release/td-forge ~/.local/lib/td-reviewer/
+cp target/release/td-builder ~/.local/lib/td-reviewer/
 ssh-keygen -t ed25519 -N '' -C devbox -f ~/.ssh/forge-review
 cat ~/.ssh/forge-review.pub
 ```
@@ -1494,7 +1555,7 @@ state .config/antigravity
 model gemini-4-neon-high
 effort high
 END
-~/.local/lib/td-reviewer/td-forge reviewer check ~/.config/td-reviewer
+td-forge reviewer check ~/.config/td-reviewer
 ```
 
 Nobody is there to allow the CLI's `git` commands, so its option allows
@@ -1502,19 +1563,25 @@ them all; the reviewer's sandbox is then the only limit on what they do.
 Leave the option out if the CLI's own settings allow what a review needs.
 
 `check` prints `ok` for the configuration, the sandbox and the forge. Serve one
-request to try the CLI itself, then serve them all in a
-[td-mux](../td-mux/DESIGN.md) session:
+request to try the CLI itself, then have the devbox serve them all, now
+and after each boot:
 
 ```sh
-~/.local/lib/td-reviewer/td-forge reviewer serve ~/.config/td-reviewer once
-td-mux new reviewer --here
-~/.local/lib/td-reviewer/td-forge reviewer serve ~/.config/td-reviewer
+td-forge reviewer serve ~/.config/td-reviewer once
+td-svc activate forge-reviewer
 ```
 
-Nothing starts it again after a reboot. To stop it, interrupt it; a review
-it had taken is offered again after 45 minutes, or at once when it serves
-again. It says why a review failed on its standard error. If the CLI asks
-to sign in, do so outside the program and ask for the review again.
+[Watch and stop it](#run-the-worker-and-the-reviewer-on-a-devbox) with
+the check worker. A review it had taken when it was cut off is offered
+again after 45 minutes, or at once when it serves again. Its log says why
+a review failed. If the CLI asks to sign in, do so outside the program,
+whose service keeps running, and ask for the review again. After an
+update of the machine, build `td-builder` again if the log or `check`
+says that the CLI did not start in the sandbox.
+
+On another Linux machine build `td-forge` from main too, and run
+`td-forge reviewer serve ~/.config/td-reviewer` under a supervisor of
+your own.
 
 ## Approve and land
 

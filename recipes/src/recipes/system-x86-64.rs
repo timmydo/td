@@ -1818,6 +1818,8 @@ const SERVER_TD_SVC_UNITS: &[&str] = &[
     "cloud-metadata",
     "bootsuccess",
     "healthwatch",
+    "forge-worker",
+    "forge-reviewer",
     "td-admin",
     "sshd",
 ];
@@ -1844,6 +1846,8 @@ fn td_svc_units(sys: &SystemDef) -> &'static [&'static str] {
             "cloud-metadata",
             "bootsuccess",
             "healthwatch",
+            "forge-worker",
+            "forge-reviewer",
             "sshd",
             "td-admin",
             "td-firstboot",
@@ -2267,6 +2271,33 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
          exec=/etc/{HEALTHWATCH_ETC_NAME}\n\
          after=bootsuccess\n\
          timeout={healthwatch}\n\
+         \n\
+         # A devbox's check worker and reviewer (DEVBOXES.md, \"Check worker\n\
+         # and reviewer\"): each looks for its setup in the primary account's\n\
+         # home once a boot and exits without one, until an activation.\n\
+         # After healthwatch: no check slows a candidate's health probes or\n\
+         # starts on a boot healthwatch is about to end.\n\
+         [forge-worker]\n\
+         type=daemon\n\
+         cgroup=session\n\
+         exec=/bin/td-login exec-primary -- /bin/td-forge worker serve\n\
+         condition-path={devbox_marker}\n\
+         after=healthwatch,devbox-keys\n\
+         requires=td-firstboot\n\
+         activate=primary\n\
+         restart=on-failure\n\
+         log=/var/log/svc/forge-worker.log\n\
+         \n\
+         [forge-reviewer]\n\
+         type=daemon\n\
+         cgroup=session\n\
+         exec=/bin/td-login exec-primary -- /bin/td-forge reviewer serve\n\
+         condition-path={devbox_marker}\n\
+         after=healthwatch,devbox-keys\n\
+         requires=td-firstboot\n\
+         activate=primary\n\
+         restart=on-failure\n\
+         log=/var/log/svc/forge-reviewer.log\n\
          \n\
          [td-admin]\n\
          type=daemon\n\
@@ -6416,16 +6447,16 @@ fn collect_root_steps(
         from: "{in:td-update}".into(),
         dest: "{root}/real-root{in:td-update}".into(),
     })?;
-    if sys.desktop() || sys.forge() {
-        add(Step::CopyTree {
-            from: "{in:td-forge}".into(),
-            dest: "{root}/real-root{in:td-forge}".into(),
-        })?;
-        add(Step::Symlink {
-            target: "{in:td-forge}/bin/td-forge".into(),
-            link: "{root}/real-root/bin/td-forge".into(),
-        })?;
-    }
+    // The forge itself, the desktop's check worker and a devbox's worker and
+    // reviewer.
+    add(Step::CopyTree {
+        from: "{in:td-forge}".into(),
+        dest: "{root}/real-root{in:td-forge}".into(),
+    })?;
+    add(Step::Symlink {
+        target: "{in:td-forge}/bin/td-forge".into(),
+        link: "{root}/real-root/bin/td-forge".into(),
+    })?;
     if sys.forge() {
         add(Step::CopyTree {
             from: "{in:td-https}".into(),
@@ -7664,7 +7695,6 @@ fn profile_inputs(sys: &SystemDef, inputs: &[&'static str]) -> Vec<&'static str>
                 || !DESKTOP_INPUTS.contains(input)
                 || (*input == "td-seatd" && sys.hosts_kvm())
         })
-        .chain((sys.desktop() || sys.forge()).then_some("td-forge"))
         .chain(sys.forge().then_some("td-db-server"))
         .chain(sys.forge().then_some("td-https"))
         .collect()
@@ -8041,6 +8071,7 @@ fn try_system_recipe(admission: &allocation::Alloc, sys: &SystemDef) -> Result<R
                 "td-sandbox",
                 "td-term",
                 "td-mux",
+                "td-forge",
                 "td-term-terminfo",
                 "td-photo",
                 "td-editor",
@@ -20004,6 +20035,34 @@ mod server_tests {
                 assert!(!desktop.iter().any(|(unit, _)| unit == name));
                 continue;
             }
+            // The desktop's worker and its like, on a devbox alone.
+            if name == "forge-worker" || name == "forge-reviewer" {
+                let (_, stock) = desktop
+                    .iter()
+                    .find(|(unit, _)| unit == "forge-worker")
+                    .unwrap();
+                assert_eq!(
+                    value(keys, "condition-path"),
+                    Some(ssh_policy::DEVBOX_MARKER),
+                    "an ordinary server starts neither"
+                );
+                assert_eq!(value(keys, "after"), Some("healthwatch,devbox-keys"));
+                assert_eq!(value(keys, "requires"), Some("td-firstboot"));
+                let own = ["condition-path", "after", "requires"];
+                if name == "forge-worker" {
+                    assert_eq!(except(keys, &own), except(stock, &own));
+                    continue;
+                }
+                assert!(!desktop.iter().any(|(unit, _)| unit == name));
+                assert_eq!(
+                    value(keys, "exec"),
+                    Some("/bin/td-login exec-primary -- /bin/td-forge reviewer serve")
+                );
+                assert_eq!(value(keys, "log"), Some("/var/log/svc/forge-reviewer.log"));
+                let own = ["condition-path", "after", "requires", "exec", "log"];
+                assert_eq!(except(keys, &own), except(stock, &own));
+                continue;
+            }
             if name == "healthwatch" {
                 assert_eq!(value(keys, "type"), Some("oneshot"));
                 assert_eq!(value(keys, "exec"), Some("/etc/healthwatch"));
@@ -20152,15 +20211,14 @@ mod server_tests {
             "td-jail",
             "td-term-terminfo",
             "td-mux",
+            "td-forge",
         ] {
             assert!(server_inputs.iter().any(|name| name == kept), "{kept}");
         }
-        // The worker binary is shared only with the forge appliance.
-        assert!(desktop_inputs.iter().any(|name| name == "td-forge"));
         assert!(!desktop_inputs.iter().any(|name| name == "td-db-server"));
         assert_eq!(
             desktop_inputs.len() - DESKTOP_INPUTS.len(),
-            server_inputs.len() + 1
+            server_inputs.len()
         );
         // An allowlist over the denylist above: a package newly added to
         // the shared inputs reaches the server only by being named here.
@@ -20182,6 +20240,7 @@ mod server_tests {
                 "td-boot",
                 "td-btrfs",
                 "td-firstboot",
+                "td-forge",
                 "td-init",
                 "td-install",
                 "td-jail",
@@ -20772,7 +20831,6 @@ mod server_tests {
             assert!(!build_td_svc_conf(sys).contains("td-forge appliance"));
             assert!(!build_deployment_init(sys).contains("--forge"));
         }
-        assert!(!build_td_svc_conf(&SERVER).contains("td-forge"));
         let table = build_td_svc_conf(&FORGE);
         assert!(table.starts_with(&build_td_svc_conf(&SERVER)));
         assert_eq!(table.matches("exec-service-as td-publish").count(), 2);

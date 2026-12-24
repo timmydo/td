@@ -339,8 +339,8 @@ Keys: `type` (`oneshot` | `daemon`), `exec`, `after`, `requires`, `restart`
 `leaf`, §4), `cgroup` (`service` | `session`), `memory-max`, `pids-max`,
 `cpu-weight`, `pair-exec`, `unless-exists`, `condition-path`, `activate`.
 
-At most one of `unless-exists=`, `condition-path=` and `activate=` may
-appear in a stanza, once.
+At most one of `unless-exists=` and `condition-path=` may appear in a
+stanza, once.
 
 `condition-path` names a required configuration file by canonical
 absolute path. Each time a start becomes eligible, after ordering,
@@ -356,7 +356,10 @@ for validating its own inputs.
 `activate=primary` lets the primary account request another run of a
 daemon that checks its own enrollment (§8). It requires `cgroup=session`,
 `restart=on-failure` and a literal `exec=/bin/td-login exec-primary --
-/bin/PROGRAM [ARG…]`. A probe, pair and terminal are all forbidden.
+/bin/PROGRAM [ARG…]`. A probe, pair, terminal and `unless-exists=` are
+all forbidden. With `condition-path=` every start, an activated one
+included, first checks the file. While it is not there, activation is
+refused, also before the unit's turn has come.
 
 `unless-exists` names an absolute path. When the unit is first eligible to
 start, its ordering satisfied and no strict dependency failed, td-svc asks
@@ -1797,6 +1800,13 @@ and exits successfully when disabled. Enabling requests activation,
 and disabling lets jobs drain before exit. Only explicit enrollment
 in the primary user's home enables outbound check work
 ([worker lifecycle](../td-forge/DESIGN.md#desktop-worker)).
+A server's table has the same unit and `forge-reviewer`, which runs
+`td-forge reviewer serve` the same way
+([the reviewer](../td-forge/DESIGN.md#the-reviewer)). Both carry the
+devbox marker's `condition-path=`, so any other server skips them. They
+require td-firstboot alone and follow devbox-keys and healthwatch, so
+that no check slows the health probes or starts on a boot that
+healthwatch is about to end.
 The desktop's td-agent unit uses primary activation too. It runs
 the existing broker as the human after fetchd and workspace-intake.
 The broker requests its isolated desktop worker from that intake.
@@ -1817,9 +1827,10 @@ the server ships none. Its table is the desktop's units
 restricted to what a headless machine needs: hostname, td-firstboot,
 rootcheck, the profiler and its evidence, netup, network, td-admin, sshd and
 bootsuccess, plus the server's own server-setup, power-button, metadata,
-cloud-metadata, devbox-glibc, devbox-kvm and devbox-keys (skipped unless
-the volume is a devbox's; td-forge/DEVBOXES.md, "Foreign glibc
-programs", "KVM", and "Instance metadata") and healthwatch. A server's
+cloud-metadata, devbox-glibc, devbox-kvm, devbox-keys, forge-worker and
+forge-reviewer (skipped unless the volume is a devbox's;
+td-forge/DEVBOXES.md, "Foreign glibc programs", "KVM", "Check worker and
+reviewer", and "Instance metadata") and healthwatch. A server's
 rootcheck also follows devbox-glibc and devbox-kvm, so td-sshd never
 starts before a devbox's glibc layout and KVM grant are settled. Both
 edges are ordering only: either unit's failure delays nothing further.

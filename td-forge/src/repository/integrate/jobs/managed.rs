@@ -314,7 +314,12 @@ fn supervise() -> Result<(), Failure> {
                         work(profile, mode)
                     }
                     Ok(Some(id)) => {
-                        mode.event(Event::Blocked("interrupted"));
+                        mode.event(Event::Stopped("interrupted"));
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "td-forge: slot {slot} waits for a person: an offer was cut off \
+                             before it named its job; see `td-forge worker status`"
+                        );
                         if let Err(e) = guests::reclaim(slot, &id, true) {
                             let _ = writeln!(
                                 io::stderr().lock(),
@@ -333,7 +338,7 @@ fn supervise() -> Result<(), Failure> {
                         Failure::Io(e) if e.kind() == io::ErrorKind::InvalidData => "protocol",
                         _ => "local",
                     };
-                    mode.event(Event::Blocked(issue));
+                    mode.event(Event::Stopped(issue));
                     let reason = match error {
                         Failure::Io(e) => e.kind(),
                         Failure::Usage => io::ErrorKind::InvalidInput,
@@ -341,7 +346,8 @@ fn supervise() -> Result<(), Failure> {
                     };
                     let _ = writeln!(
                         io::stderr().lock(),
-                        "td-forge: slot {slot} stopped ({reason}), inspect assignments"
+                        "td-forge: slot {slot} stopped ({reason}) and waits for a person; \
+                         see `td-forge worker status`"
                     );
                 } else {
                     mode.event(Event::Exit);

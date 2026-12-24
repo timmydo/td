@@ -533,11 +533,11 @@ fn finish(unit: Unit, stanza: Stanza, units: &mut Vec<Unit>, problems: &mut Vec<
             || unit.cgroup != Cgroup::Session
             || unit.restart != Restart::OnFailure
             || unit.is_console()
-            || unit.condition.is_some()
+            || matches!(unit.condition, Some(Condition::UnlessExists(_)))
             || !unit.ready.is_empty()
             || unit.pair_argv.is_some())
     {
-        Some("activate=primary requires a session daemon using /bin/td-login exec-primary -- /bin/PROGRAM, restart=on-failure and no tty, condition, pair or probe")
+        Some("activate=primary requires a session daemon using /bin/td-login exec-primary -- /bin/PROGRAM, restart=on-failure and no tty, unless-exists, pair or probe")
     } else {
         None
     };
@@ -892,6 +892,9 @@ mod tests {
         let (units, problems) = parse(stanza);
         assert!(problems.is_empty(), "{problems:?}");
         assert!(units[0].activate_primary);
+        let (units, problems) = parse(&format!("{stanza}condition-path=/run/start\n"));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(units[0].activate_primary && units[0].condition.is_some());
         for (from, to) in [
             ("exec-primary", "exec-as root"),
             ("/bin/td-login", "/bin/other"),
@@ -903,7 +906,6 @@ mod tests {
             ("", "activate=primary"),
             ("", "ready=/bin/root-probe"),
             ("", "tty=tty2"),
-            ("", "condition-path=/run/start"),
             ("", "unless-exists=/run/skip"),
         ] {
             let input = if from.is_empty() {

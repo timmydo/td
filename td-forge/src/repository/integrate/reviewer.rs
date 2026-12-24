@@ -1,13 +1,19 @@
 //! The program that serves the reviews the forge asks for, on a machine
 //! where an agent's CLI is signed in (DESIGN.md, "The reviewer").
 use super::*;
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::path::{Component, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 mod sandbox;
 pub(crate) use sandbox::child;
 
+/// Where `serve` alone looks for the account's setup, below its home.
+const OWN: &str = ".config/td-reviewer";
+/// Where user-installed tools put theirs, below the home. A service's
+/// `PATH` has the system's alone.
+const LOCAL_BIN: &str = ".local/bin";
+const CONF: &str = "reviewer.conf";
 /// What the forge lets a request for work wait, below its limit.
 const WAIT: &str = "40";
 const CONFIG: usize = 8 << 10;
@@ -142,7 +148,7 @@ impl<'a> Config<'a> {
             .map(|(_, v)| v)
     }
 
-    fn program(&self) -> Result<(&'a str, PathBuf), Failure> {
+    fn program(&self, home: &Path) -> Result<(&'a str, PathBuf), Failure> {
         const MISSING: &str = "reviewer.conf: `command` names no program that can run";
         let word = self
             .command
@@ -152,7 +158,10 @@ impl<'a> Config<'a> {
         let path = if word.contains('/') {
             Some(PathBuf::from(word))
         } else {
+            let mut buf = [0; 4096];
+            let local = ready::child_path(home, LOCAL_BIN, &mut buf)?;
             td_fs::executable_on_path(word)
+                .or_else(|| td_fs::executable_in(Some(local.as_os_str()), word))
         };
         let path = path
             .and_then(|p| p.canonicalize().ok())
@@ -529,7 +538,7 @@ impl Reviewer<'_> {
         }
         managed::executable(Path::new(self.config.builder))
             .map_err(|_| wrong("`builder` names no program that can run"))?;
-        self.config.program()?;
+        self.config.program(&self.home)?;
         for state in self.config.states() {
             let path = self.state(state)?;
             if key.starts_with(&path) || self.dir.starts_with(&path) {
@@ -561,7 +570,13 @@ impl Reviewer<'_> {
         }
         fs::create_dir(work)?;
         let mut pause = Duration::ZERO;
+        let mut buf = [0; 4096];
+        let conf = self.path(CONF, &mut buf)?;
         loop {
+            // Taking the configuration away ends it, between two reviews.
+            if !conf.try_exists()? {
+                return Ok(());
+            }
             let started = Instant::now();
             let rest = match self.next(admission, if once { "0" } else { WAIT }) {
                 Ok(None) if once => return Ok(()),
@@ -590,7 +605,15 @@ impl Reviewer<'_> {
                     pause
                 }
             };
-            std::thread::sleep(rest);
+            // A long rest must not hide that the configuration is gone.
+            let until = Instant::now() + rest;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() || !conf.try_exists()? {
+                    break;
+                }
+                std::thread::sleep(left.min(Duration::from_secs(5)));
+            }
         }
     }
 }
@@ -610,29 +633,60 @@ const OPTIONS: &[&str] = &[
     "ServerAliveInterval=15",
 ];
 
-/// `reviewer check DIR` and `reviewer serve DIR [once]`.
+/// `reviewer check DIR` and `reviewer serve [DIR [once]]`. Without DIR it is
+/// a service: it has nothing to do where nobody set it up, and waits while
+/// someone serves from the directory by hand.
 pub(crate) fn run(
     admission: &impl Reservations,
     op: &str,
     mut args: impl Iterator<Item = OsString>,
 ) -> Result<(), Failure> {
-    let (Some(dir), once, None) = (args.next(), args.next(), args.next()) else {
+    let (dir, once, None) = (args.next(), args.next(), args.next()) else {
         return Err(Failure::Usage);
     };
+    let service = dir.is_none();
     let once = match (op, once.as_deref().map(arg).transpose()?) {
-        ("check" | "serve", None) => false,
+        ("serve", None) => false,
+        ("check", None) if !service => false,
         ("serve", Some("once")) => true,
         _ => return Err(Failure::Usage),
     };
-    td_fs::check_private_dir(Path::new(&dir))?;
-    let dir = Path::new(&dir).canonicalize()?;
+    let home = home()?.canonicalize()?;
+    let mut buf = [0; 4096];
+    let dir = match &dir {
+        Some(dir) => Path::new(dir),
+        None => ready::child_path(&home, OWN, &mut buf)?,
+    };
+    match td_fs::check_private_dir(dir) {
+        Err(e) if service && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        found => found?,
+    }
+    let dir = dir.canonicalize()?;
     if !dir.to_str().is_some_and(plain) {
         return Err(wrong(
             "the reviewer's directory has a character other than letters, digits and ._@+-",
         ));
     }
+    let lock = directory(&dir)?;
+    if op == "serve" {
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) if service => {
+                eprintln!("td-forge reviewer: waiting for the one that serves by hand");
+                lock.lock()?;
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(wrong("another reviewer serves from this directory"));
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
     let mut buf = [0; 4096];
-    let file = crate::open_input(ready::child_path(&dir, "reviewer.conf", &mut buf)?)?;
+    // Read after the wait, so that what changed meanwhile counts.
+    let file = match crate::open_input(ready::child_path(&dir, CONF, &mut buf)?) {
+        Err(e) if service && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        opened => opened?,
+    };
     let mut text = [0; CONFIG + 1];
     let mut rest = text.as_mut_slice();
     let used = io::copy(&mut file.take(CONFIG as u64 + 1), &mut rest)? as usize;
@@ -644,14 +698,11 @@ pub(crate) fn run(
     let reviewer = Reviewer {
         config: Config::parse(text)?,
         dir: &dir,
-        home: home()?.canonicalize()?,
+        home,
     };
     if op == "check" {
         return reviewer.check(admission);
     }
-    let lock = directory(&dir)?;
-    lock.try_lock()
-        .map_err(|_| wrong("another reviewer serves from this directory"))?;
     reviewer.serve(admission, once)
 }
 

@@ -1545,6 +1545,9 @@ Select `--kvm DIR` on a Linux worker with a dedicated
 [td runtime](OPERATOR.md#run-checks-in-disposable-td-guests). Use a
 distinct suite covering the guest kernel, monitor, runtime, worker,
 time limits, [guest sizing rule](#guest-size) and cold build policy.
+Nothing compares the worker with the suite: like the check tool, a
+worker from the system image may be stated by the rule that admits it
+([suite rule](OPERATOR.md#enable-a-desktop-worker)).
 Validate the local configuration
 before offering a slot. Never retry a failed VM job on the host.
 
@@ -1655,7 +1658,8 @@ override needs no new suite.
 
 Run a single foreground `td-forge worker serve` per builder account.
 The td desktop checks once at boot as the primary user and restarts
-on failure. A missing enrollment or a completed drain exits successfully.
+on failure. A td [devbox](DEVBOXES.md#check-worker-and-reviewer) runs the
+same unit. A missing enrollment or a completed drain exits successfully.
 An idle disabled worker has no process or polling timer. Other Linux
 supervisors can start the same command at boot and on enable.
 Enrollment is local and opt-in, independent
@@ -1667,10 +1671,11 @@ active copy. The supervisor only reads that active copy. Only the
 trusted account configures tools or transport. Never accept these
 from the scheduler.
 
-When the desktop activation socket is present, the installed
+When td-svc's activation socket is present, the installed
 `/bin/td-forge` requests `td-svc activate forge-worker` under the
 exclusive enrollment lock before publishing `enabled`. A refused
-activation leaves the worker disabled. Acknowledgment means the
+activation leaves the worker disabled, as on a td server that is no
+devbox. Acknowledgment means the
 supervisor accepted a wake, not that the worker connected. The
 worker takes the same lock before inspecting the active file. A wake
 during the previous invocation schedules another check on clean exit.
@@ -1778,8 +1783,9 @@ reports. No command here changes a forge job or requests activation.
 
 For managed KVM slots, persist a private `guest-N` note after the
 assignment marker and before receiving the bundle. Bind the exact
-scratch basename, containing the job ID, and device and inode for
-the attempt and saved profile's private scratch root. Keep both
+scratch basename, containing the job ID, and the inode of the attempt
+and of the saved profile's private scratch root. The note also has their
+device numbers, which recovery does not compare. Keep both
 the profile and scratch path stable, on local filesystems with advisory
 locking. An interruption before the note can leave an empty directory.
 During normal completion remove the attempt and note before reporting.
@@ -1791,7 +1797,10 @@ marking a job reclaims it once the forge answers `ended` or
 host child using the directory keeps a shared lock on it through
 standard input until exit. No guest sees that descriptor. Require
 an exclusive lock before recovery. Retry a busy lock while enabled.
-Recheck the root and attempt identities under that lock. Sync the
+Recheck the root and attempt identities under that lock. Compare
+inodes and the basename, not the device numbers: btrfs has a new one
+after a mount, so a reboot during a check must not look like a
+replacement. Sync the
 scratch parent before retiring the note, including after normal exit.
 A disabled worker's acknowledgment tries once before removing the
 assignment. A changed identity, malformed note or cleanup error
@@ -1818,7 +1827,10 @@ whole monotonic seconds since any slot last answered an idle heartbeat,
 validated a job header or received a matching receipt. A dash means no
 contact yet. The supervisor counts slots with an offer in progress as
 active. Idle slots must have answered a heartbeat in the last 15 seconds.
-Fatal and previously interrupted slots are blocked. Other slots can be
+Fatal and previously interrupted slots are blocked. `worker status` says
+how many of them wait for a person, as opposed to asking the forge about
+their job, and what to do; the log names each such slot. The process
+stays up, so its supervisor starts no restart loop. Other slots can be
 starting, reconnecting, stale or drained. All counts are local. The
 forge owns admission and scheduling.
 
@@ -1836,7 +1848,10 @@ fixed categories.
 
 While supervising, answer one bounded, read-only response per accepted
 Unix stream at `health.sock` inside the private enrollment directory.
-Send only the health line. Block on accept and never wait on a client.
+Send only the health line, followed by ` stopped N` before its LF when
+N of the blocked slots wait for a person. `worker status` turns that into
+its advice, and `worker diagnostics` leaves it out. Block on accept and
+never wait on a client.
 Hold the supervisor lock while binding and retiring the name. A killed
 worker can leave an unconnected socket entry, never historical counters.
 When the local endpoint fails validation or misses the 750 ms deadline,
@@ -2636,7 +2651,16 @@ and asks for one last line, `VERDICT approve|comment|wait`.
 signed in, beside or without the [check worker](#outbound-check-workers),
 under that person's account. It asks for work, reviews one push at a time
 and asks again. With `once` it serves at most one request and exits, with
-an error if the review failed. Nothing starts it by itself.
+an error if the review failed. It ends with success, between two
+requests, once `reviewer.conf` is gone. One process serves from a DIR at a
+time: a second is refused.
+
+`reviewer serve` alone is what a supervisor runs, as a td
+[devbox](DEVBOXES.md#check-worker-and-reviewer) does. DIR is then
+`$HOME/.config/td-reviewer`. Without that directory or its
+`reviewer.conf` it exits with success at once, and while another process
+serves from there it waits for that one to end instead of failing. A run
+that failed, a login the CLI has lost included, does not end it.
 
 DIR is private to the account and holds `reviewer.conf`, one key and value
 on each line, `#` starting a comment line:
@@ -2647,7 +2671,7 @@ on each line, `#` starting a comment line:
 | `project` | the project's Git name, such as `td.git` |
 | `key` | the path of the private key of `reviewer NAME`, one for each DIR |
 | `builder` | the path of a `td-builder` of this version |
-| `command` | the CLI and its arguments; the words `{model}`, `{effort}` and `{prompt}` stand for theirs |
+| `command` | the CLI, by its path or by its name on `PATH` or in `~/.local/bin`, and its arguments; the words `{model}`, `{effort}` and `{prompt}` stand for theirs |
 | `state` | a directory of the home that the CLI keeps its login or settings in; repeated for each |
 | `model`, `effort` | what each review says it ran |
 | `timeout` | optional, the command's longest run in seconds, at most 1800, the default |

@@ -94,6 +94,54 @@ const KVM_GRANTED: &[&str] = &[
 /// What it prints instead where the host gives its guests no virtualization
 /// extension, and so the guest's kernel makes no node.
 const KVM_ABSENT: &str = "TD-DEVBOX-KVM-ABSENT";
+/// What the sessions about the check worker and the reviewer
+/// (td-forge/DEVBOXES.md, "Check worker and reviewer") share: a bounded wait
+/// for a command to succeed, and what td-svc says of one of the two units.
+const WORKERS: &str = "set -e; d=\"$HOME/worker\"; \
+     await() { n=0; until \"$@\"; do n=$((n+1)); if [ $n -ge 40 ]; then \
+     td-svc status; tail -n 4 /var/log/svc/forge-*.log; exit 1; fi; sleep 1; done; }; \
+     is() { td-svc status forge-$1 | grep -q \"^forge-$1 $2 failures=0\\$\"; }; ";
+/// Neither is set up: both units end without a process or a failure.
+const IDLE: &str = "await is worker 'skipped pid=-'; await is reviewer 'skipped pid=-'; \
+     echo TD-DEVBOX-WORKERS-IDLE; ";
+/// Sets both up as an operator does later. The worker's transport is a
+/// script that says what a child of the unit has and offers no job; the
+/// reviewer's forge is the guest's own sshd, which refuses it, and its CLI
+/// is the probe, which only `~/.local/bin` holds.
+const SET_UP: &str = "mkdir -p \"$d/tools/bin\" \"$d/sources\"; \
+     mkdir -m 700 \"$d/scratch\" \"$d/reports\"; \
+     ln -s /bin/sh \"$d/tools/bin/cargo\"; ln -s /bin/sh \"$d/tools/bin/rustc\"; \
+     git init -q --bare \"$d/main.git\"; git -C \"$d/main.git\" remote add origin /none; \
+     printf '%s\\n' 'PATH=/bin; cd \"${0%/*}\"' \
+     '{ id; umask; cat /proc/self/limits; if [ -e /dev/kvm ]; then : <> /dev/kvm; echo kvm; fi; } \
+     > \"$1.part\"; mv \"$1.part\" \"$1.has\"' \
+     'cat /proc/self/cgroup /proc/sys/kernel/random/boot_id > \"$1.at\"' \
+     > \"$d/connect\"; \
+     td-forge worker enable 1 $(printf '%064d' 1) /bin/sh \"$d/main.git/objects\" \"$d/sources\" \
+     \"$d/tools\" \"$d/scratch\" \"$d/reports\" --connect /bin/sh \"$d/connect\" unit; \
+     mkdir -p \"$HOME/.config\"; mkdir -m 700 \"$HOME/.config/td-reviewer\"; \
+     printf '%s\\n' 'forge none@127.0.0.1' 'project td.git' \"key $HOME/.ssh/id_ed25519\" \
+     'builder /bin/sh' 'command coreutils {prompt}' 'model none' 'effort high' \
+     > \"$HOME/.config/td-reviewer/reviewer.conf\"; td-svc activate forge-reviewer; ";
+/// Both serve in this boot, and what the unit's child has is what a login
+/// has: identity, groups, umask, limits and `/dev/kvm`. The log outlives a
+/// reboot, so the reviewer must have added its line since the last session.
+const SERVED: &str = "at() { [ \"$(cat \"$d/unit.at\")\" = \
+     \"0::/td-user-1000/session\n$(cat /proc/sys/kernel/random/boot_id)\" ]; }; \
+     await at; sh \"$d/connect\" login; \
+     if [ \"$(cat \"$d/unit.has\")\" != \"$(cat \"$d/login.has\")\" ]; then \
+     cat \"$d/unit.has\" \"$d/login.has\"; exit 1; fi; \
+     await is worker 'ready pid=[0-9]*'; await is reviewer 'ready pid=[0-9]*'; \
+     asked() { [ $(grep -c 'the forge did not answer' /var/log/svc/forge-reviewer.log) \
+     -gt $(cat \"$d/asked\") ]; }; \
+     [ -e \"$d/asked\" ] || echo 0 > \"$d/asked\"; await asked; \
+     grep -c 'the forge did not answer' /var/log/svc/forge-reviewer.log > \"$d/asked\"; \
+     is reviewer 'ready pid=[0-9]*'; echo TD-DEVBOX-WORKERS-SERVE; ";
+/// The operator's two ways to stop them end both units cleanly.
+const STOPPED: &str = "td-forge worker disable; cd \"$HOME/.config/td-reviewer\"; \
+     mv reviewer.conf reviewer.off; \
+     await is worker 'skipped pid=-'; await is reviewer 'skipped pid=-'; \
+     echo TD-DEVBOX-WORKERS-STOPPED";
 /// What a runtime session may print: a login shell's greeting and the lines.
 const RUNTIME_OUTPUT: usize = 8192;
 /// What the guest prints once the button is pressed, in order of need.
@@ -250,7 +298,8 @@ impl Forward<'_> {
                 .map_err(|e| error(admission, "start devbox console drain", e))?;
             let login = self
                 .login(admission, &known)
-                .and_then(|()| self.prove_runtime(admission, &known));
+                .and_then(|()| self.prove_runtime(admission, &known))
+                .and_then(|()| self.prove_workers(admission, &known));
             let ended = match (&login, self.press) {
                 (Ok(()), true) => self.press_button(admission, guest),
                 _ => guest.stop().map_err(|e| error(admission, "cut power", e)),
@@ -344,6 +393,44 @@ impl Forward<'_> {
                     "devbox did not grant its account /dev/kvm; the session printed",
                     said.escape_ascii(),
                 ))
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the first boot finds neither the check worker nor the reviewer
+    /// set up, sets both up and sees them start; the next finds both
+    /// started by the boot alone, and stops them.
+    fn prove_workers(&self, admission: &Alloc, known: &Path) -> Result<(), String> {
+        let sessions = match self.runtime {
+            Runtime::Install(_) => [
+                (IDLE, "", "TD-DEVBOX-WORKERS-IDLE"),
+                (SET_UP, SERVED, "TD-DEVBOX-WORKERS-SERVE"),
+            ],
+            Runtime::Run => [
+                ("", SERVED, "TD-DEVBOX-WORKERS-SERVE"),
+                (STOPPED, "", "TD-DEVBOX-WORKERS-STOPPED"),
+            ],
+        };
+        for (first, then, expected) in sessions {
+            let command = line(admission, format_args!("{WORKERS}{first}{then}"))?;
+            let mut out = [0; RUNTIME_OUTPUT];
+            let length = match self.attempt(admission, known, &command, None, &mut out)? {
+                Attempt::Ended(length) => length,
+                Attempt::Refused(why) => {
+                    return Err(error(admission, "devbox worker session", why));
+                }
+            };
+            let said = out.get(..length).unwrap_or_default();
+            if !said
+                .split(|b| *b == b'\n')
+                .any(|l| l == expected.as_bytes())
+            {
+                return Err(error(
+                    admission,
+                    "devbox worker session did not print",
+                    expected,
+                ));
             }
         }
         Ok(())

@@ -199,12 +199,20 @@ device number, owner, group and mode with `stat` and opens it for
 reading and writing as the account (td-forge/DEVBOXES.md, "KVM"). On a
 host without nested virtualization the guest's CPU has neither `vmx` nor
 `svm`; the step then requires no node, and says on standard error that
-the grant went unproven. td-vmm's power button must then end the
+the grant went unproven. Neither the check worker nor the reviewer
+(td-forge/DEVBOXES.md, "Check worker and reviewer") is set up yet, and
+both units must be idle without a failure. The account then sets both up,
+the worker with a script for its transport and the reviewer with a forge
+that refuses it, and both must start without a reboot. The script must
+find the groups, umask, limits and `/dev/kvm` that a login session has.
+No check runs and no CLI is asked. td-vmm's power button must then end the
 machine itself, after the guest's `power-button` line and td-svc's
 `poweroff: stopping every service`. A second boot without the seed must
 report the stable host key and the same two keys, the kept seed key must
 still log in, the probe must run again through the link that boot made, and
-the KVM node must be granted again.
+the KVM node must be granted again. The worker and the reviewer must
+have started by themselves, and must end cleanly when the account
+switches them off.
 Run it with `td-recipe-eval native-boot-devbox /absolute/path/to/td-vmm`.
 
 The `native-deploy-rollback` step boots a private two-deployment desktop
