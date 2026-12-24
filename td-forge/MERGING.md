@@ -1,30 +1,32 @@
 # Merging a pull request with main
 
-What happens when a pull request and main changed the same file. The
-owner has approved this design; nothing here is built. It depends on
-automatic landing, which is not on main yet: "standing approval", its
-verdicts and the policy below are that work's terms. Where this file and
+What happens when a pull request and main changed the same lines. The
+owner has approved this design. Its first part, the merge by lines
+without a model, is built and described in `DESIGN.md` ("Merging by
+lines"); the rest is not. "Standing approval", its verdicts and the
+policy below are `DESIGN.md`'s terms. Where this file and
 `td-forge/DESIGN.md` disagree, `DESIGN.md` holds. The content moves there
 and into `td-forge/OPERATOR.md` as it lands, and this file goes with the
 last part.
 
 ## The problem
 
-Landing replays each commit by whole files ("Local landing preview"). It
-stops when main changed a file the commit also changed, even when the
-two edits are far apart. An agent then rebases by hand, if one is still
-around and notices.
+Landing replays each commit and merges by lines a file that main changed
+too. It stops where the two edits overlap or adjoin. An agent then
+rebases by hand, if one is still around and notices.
 
-In td this is the ordinary case. In the seven days before this was
-written, `builder/allocation-debt.tsv` was changed by 109 commits on
+Shared files are the ordinary case in td. In the seven days before this
+was written, `builder/allocation-debt.tsv` was changed by 109 commits on
 main, `td-forge/DESIGN.md` by 94 and `builder/src/affected.rs` by 46.
 Two branches open at once usually share one of them.
 
-A merge by lines would clear many of these stops, but it knows only
-where text sits. It accepts two edits that contradict each other in
+A merge by lines knows only where text sits. It accepts two edits that contradict each other in
 different places: a function renamed on main and called by its old name
 in the branch, a rule stated twice in a document, a constant bumped on
-both sides. An agent can read what each side was for.
+both sides. The checks on the merged result are what catches those. The
+owner chose that over an agent reading every clean merge: a clean merge
+needs no model, no budget and no new approval. An agent takes the real
+overlaps, where it can read what each side was for.
 
 ## The merge
 
@@ -32,12 +34,9 @@ The forge does the mechanical part and owns the result. The models only
 return text. The whole branch is merged, one commit at a time, each onto
 the finished result of the one before:
 
-1. **Draft.** The forge replays the commit as landing does. Where both
-   sides changed a file it merges the lines from three texts: the file
-   before the commit, after it, and in the series finished so far.
-   Changes that do not touch or adjoin combine. Others form a numbered
-   *conflict region*. A commit that shares no file with main needs no
-   model.
+1. **Draft.** The forge replays the commit as landing does. Changes that
+   overlap or adjoin form a numbered *conflict region*. A commit without
+   one needs no model.
 2. **Resolve.** The first model gets the commit's message and changes,
    main's changes to the shared files with the messages behind them, and
    the draft around each change of either side. It returns the text for
@@ -62,9 +61,8 @@ stays readable, linked from the PR and kept as long as the PR is.
 ### Bounds
 
 The files that conflict most are large: `builder/src/affected.rs` has
-18,000 lines. The draft therefore has bounds of its own, above those of
-the comparison pages: 2 MiB and 65,536 lines a file. The models never
-get a whole file, only the changes with the lines around them. One input
+18,000 lines. The draft therefore keeps the bounds of the merge by lines,
+above those of the comparison pages. The models never get a whole file, only the changes with the lines around them. One input
 is at most 256 KiB, as for the advisory review. If main's messages do
 not fit, the newest are kept and the input says how many are missing. If
 the changes do not fit, there is no merge.
@@ -114,9 +112,11 @@ the PR's unaltered ones are left out.
 
 ## Landing it under a standing approval
 
-A standing approval sends every file that main changed too back to the
-owner (`moved`), and weighs whole any commit that is not exactly an
-approved one. Both rules would refuse every merge.
+A standing approval covers the forge's own clean merges. A merge an agent
+made is a push of the branch, though: the approval sends every file that
+main changed too back to the owner (`moved`), and weighs whole any commit
+that is not exactly an approved one. Both rules would refuse every such
+merge.
 
 So the forge weighs a merge when it writes it, while it holds both sides
 and its own draft, and stores the count with the version:
@@ -133,8 +133,8 @@ and its own draft, and stores the count with the version:
 
 The total stands against the policy's limit. How a line counts, and
 every other rule of a standing approval, stay as they are and hold for
-each shared file and each file edited. A protected file asks the owner
-even if its lines merged cleanly.
+each shared file and each file edited. A protected file in which an agent
+resolved or edited anything asks the owner.
 
 The exception holds for one exact version, recorded by the merge agent,
 for which the forge holds the second model's review without an open
@@ -145,9 +145,9 @@ Comparing with the draft, rather than asking whether each line exists on
 some side, is what catches a line that moved, one that was repeated and
 a deletion that was undone.
 
-The three files under "The problem" are all protected. A PR that shares
-one still comes back to the owner, who then reads only the resolution.
-The merge saves the rebase there, not the click.
+The three files under "The problem" are all protected. A PR whose edits
+overlap main's in one still comes back to the owner, who then reads only
+the resolution. The merge saves the rebase there, not the click.
 
 What remains is a contradiction that both models and the checks miss, in
 an unprotected file and within the limit. It lands unseen.
@@ -200,10 +200,8 @@ its calls together, and the money for one day. Off is the default.
 
 ## Order of work
 
-After automatic landing:
-
 1. Say "Conflicts with main" on the PR and in the queue, with the files.
-2. The draft: the merge by lines, its regions and its bounds.
+2. The regions of a merge that does not come out clean.
 3. A `td-agent` command for one call, tool-free and with a cost limit,
    as `td-agent review` is.
 4. The claims, the workers and the resolution page, by the button only.
@@ -216,11 +214,13 @@ Each part is of use without the next.
 
 The owner decided:
 
-- An agent merges, rather than a merge by lines alone.
+- The forge merges by lines what does not overlap, without a model. The
+  first approval covers such a merge, protected files included, and the
+  affected checks run again on the result.
+- An agent merges what overlaps, rather than leaving it to the author.
 - td-agent runs the merge, under a budget for each one, as the advisory
   review does.
 - A merged PR may land under a standing approval without the owner
   seeing it, if a second agent reviewed the merge and that review is
   recorded, and it stays within the limits, which the forge enforces.
-- Automatic landing ships first as it is. This work then adds its own
-  exception to `moved`, for such versions only.
+- This work adds its own exception to `moved`, for such versions only.

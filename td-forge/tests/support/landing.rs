@@ -255,6 +255,59 @@ fn stop_at_the_first_conflict_even_if_later_undone() {
     }
 }
 
+/// Two commits of one file onto a main that changed it elsewhere, as Git's
+/// own replay leaves them.
+#[test]
+#[ignore = "requires host Git"]
+fn replay_merges_a_file_by_lines_as_git_does() {
+    for format in ["sha1", "sha256"] {
+        let f = Fixture::new(format);
+        let start = f.git(&["rev-parse", "HEAD"]);
+        let body = |edits: &[(usize, &str)]| -> String {
+            (0..40)
+                .map(|i| match edits.iter().find(|e| e.0 == i) {
+                    Some((_, text)) => format!("{text}\n"),
+                    None => format!("line {i}\n"),
+                })
+                .collect()
+        };
+        f.file("d/x", &body(&[]));
+        f.file("d/keep", "same");
+        let base = f.advance_main(&start);
+        f.git(&["checkout", "-b", "work"]);
+        f.file("d/x", &body(&[(3, "ours")]));
+        let first = f.commit("first");
+        f.file("d/x", &body(&[(3, "ours"), (30, "ours too")]));
+        let tip = f.submit("second");
+        f.git(&["checkout", "main"]);
+        f.file("d/x", &body(&[(16, "theirs")]));
+        let target = f.advance_main(&base);
+        let pin = format!("3:{tip}");
+        let mut trees = String::new();
+        let mut series = Vec::new();
+        for commit in [&first, &tip] {
+            f.git(&["cherry-pick", commit]);
+            trees += &format!("{commit} {}\n", f.git(&["rev-parse", "HEAD^{tree}"]));
+            series.extend_from_slice(commit.as_bytes());
+            series.push(0);
+            series.extend(raw_commit(f.scratch.path(), "HEAD"));
+        }
+        let args =
+            |c: &'static str| [c, "repo", TOPIC, &pin, MAIN, &target, &tip].map(str::to_owned);
+        let read = |c| {
+            let args = args(c);
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            f.command(&args).output().unwrap().stdout
+        };
+        assert_eq!(read("landing-trees"), trees.as_bytes());
+        assert_eq!(read("landing-diff-series"), series);
+        assert_eq!(
+            read("landing-diff"),
+            raw_diff(f.scratch.path(), &target, "HEAD")
+        );
+    }
+}
+
 const WHO: &str = "Integrator <i@example.test> 1760000000 +0230";
 
 #[test]

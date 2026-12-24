@@ -440,6 +440,9 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Objects for Landing<'_, '_, '_
             }
             return Ok(td_alloc::copy_vec(self.topic.admission, body)?);
         }
+        if kind == Kind::Blob {
+            return self.topic.read_blob(id);
+        }
         self.topic.lookup(id, kind)
     }
 

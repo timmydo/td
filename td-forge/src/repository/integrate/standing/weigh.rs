@@ -543,7 +543,7 @@ pub(super) fn deltas<'a>(
         };
         let expected = match old {
             None => base,
-            // Whole files merge as the forge's own replay does.
+            // By whole files, even where the forge's replay merged lines.
             Some(o) if base == o.old || base == o.new => o.new,
             Some(_) => return Ok(Err(path)),
         };

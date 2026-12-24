@@ -4,6 +4,7 @@ use super::*;
 mod bundle;
 mod diff;
 mod export;
+mod merge;
 mod replay;
 mod series;
 mod thin;
@@ -56,6 +57,8 @@ pub struct Reader<'a, A, H> {
     tip: Id,
     root: Id,
     replay_floor: Option<Id>,
+    // Texts the last replay merged, by ID: no snapshot holds them yet.
+    merged: Vec<(Id, Vec<u8>)>,
     trees: [Option<(Id, Vec<u8>)>; CACHED_LEVELS],
     prefixes: Vec<usize>,
 }
@@ -159,6 +162,7 @@ impl Tip<'_> {
             tip,
             root: tip,
             replay_floor: None,
+            merged: Vec::new(),
             trees: [const { None }; CACHED_LEVELS],
             prefixes: Vec::new(),
         };
@@ -349,9 +353,23 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id> Reader<'_, A, H> {
         Ok(())
     }
 
-    /// Read a blob anywhere in this tip's verified history.
+    /// Read a blob anywhere in this tip's verified history, or one the last
+    /// replay of this tip merged.
     pub fn read_blob(&mut self, id: Id) -> Result<Vec<u8>, Error> {
-        self.lookup(id, Kind::Blob)
+        match self.merged_body(id) {
+            Some(body) => Ok(td_alloc::copy_vec(self.admission, body)?),
+            None => self.lookup(id, Kind::Blob),
+        }
+    }
+
+    /// Whether the last replay of this tip merged a file by lines.
+    pub fn merged_text(&self) -> bool {
+        !self.merged.is_empty()
+    }
+
+    fn merged_body(&self, id: Id) -> Option<&[u8]> {
+        let i = self.merged.binary_search_by_key(&id, |v| v.0).ok()?;
+        self.merged.get(i).map(|v| v.1.as_slice())
     }
 }
 

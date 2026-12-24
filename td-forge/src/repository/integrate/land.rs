@@ -180,6 +180,31 @@ impl Advance<'_> {
     }
 }
 
+/// Refuse a pass from before the replay merged a file by lines: it never
+/// saw the text that would land.
+pub(super) fn admit_pass(
+    admission: &impl Reservations,
+    path: &Path,
+    token: &[u8; 32],
+) -> Result<(), Failure> {
+    let (ticket, selected, exact) =
+        Ticket::load(admission, path, token, |db, _, revision, context, split| {
+            let checks = Checks::read(db, revision, &context, token, split)?;
+            Ok(standing::on_main(db, token, &checks)?.is_none())
+        })?;
+    if exact {
+        return Ok(());
+    }
+    let merged = ticket.pair(selected)?.inspect(admission, |topic, onto| {
+        topic.landing_trees(onto, ticket.through, &mut Vec::new())?;
+        Ok(topic.merged_text())
+    })?;
+    if merged {
+        return Err(Failure::MergeUnchecked);
+    }
+    Ok(())
+}
+
 pub(super) fn run(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -187,10 +212,10 @@ pub(super) fn run(
     result: &str,
     intent: Intent<'_>,
 ) -> Result<(), Failure> {
-    let (ticket, selected, pass) =
+    let (ticket, selected, (pass, exact)) =
         Ticket::load(admission, path, token, |db, _, revision, context, split| {
             let checks = Checks::read(db, revision, &context, token, split)?;
-            match intent {
+            let pass = match intent {
                 Intent::Approved(_) => checks.accepted(),
                 Intent::ApproveAndLand { full, record, .. }
                 | Intent::Standing { full, record, .. } => (checks.approval.is_none()
@@ -200,7 +225,9 @@ pub(super) fn run(
                     (checks.approval.is_none() && !checks.overridden).then_some(Pass::NONE)
                 }
             }
-            .ok_or_else(|| refs::Error::Stale.into())
+            .ok_or(refs::Error::Stale)?;
+            let exact = pass == Pass::NONE || standing::on_main(db, token, &checks)?.is_none();
+            Ok((pass, exact))
         })?;
     let pair = ticket.pair(selected)?;
     let format = pair.tip.format();
@@ -245,9 +272,13 @@ pub(super) fn run(
     let tip = td_git::Tip::from_ref(format, result, MAIN).ok_or_else(invalid)?;
     let who = td_git::object::Committer::parse(&ticket.who).ok_or_else(invalid)?;
     let mut data = Vec::new();
-    pair.inspect(admission, |topic, onto| {
-        Ok(topic.landing_bundle(onto, ticket.through, who, id, &mut data)?)
+    let merged = pair.inspect(admission, |topic, onto| {
+        topic.landing_bundle(onto, ticket.through, who, id, &mut data)?;
+        Ok(topic.merged_text())
     })?;
+    if merged && !exact {
+        return Err(Failure::MergeUnchecked);
+    }
     let mut buf = [0; 256];
     let header = pack::candidate_header(&mut buf, format, pair.target.id, id)?;
     let incoming = data.strip_prefix(header.as_bytes()).ok_or_else(invalid)?;

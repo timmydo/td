@@ -1772,7 +1772,11 @@ a disposable repository first.
    Preparation and check reporting still use the commands above.
    **Repository details** explains the active rules. In split mode a
    clean replay can reuse the submission check. The result check
-   still verifies the exact commits proposed for main. The suite ID
+   still verifies the exact commits proposed for main. Where main
+   changed other lines of the same files, the forge combines both and
+   the page says so. If its checks passed before that, it lands only
+   with **Land when ready**, after the full checks pass on the
+   combined result, or after a rebase onto main. The suite ID
    identifies which tools, inputs and rules produced the checks.
 2. Review the PR page from the top. The change summary's counts cover
    the combined diff against main. Each of the first 200 commit

@@ -1065,7 +1065,7 @@ pub(super) fn pr<A: Reservations, W: Write>(
     selected: Selected,
     key: Id,
     stream: &mut Stream<W>,
-    tail: impl FnOnce(&mut Page<'_, A>, &mut Reader<'_, A>) -> Result<(), Failure>,
+    tail: impl FnOnce(&mut Page<'_, A>, &mut Reader<'_, A>, bool) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let pair = ticket.pair(selected)?;
     let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
@@ -1103,7 +1103,8 @@ pub(super) fn pr<A: Reservations, W: Write>(
         ending.markup(format_args!(
             "<details><summary>Source base and result tree</summary><dl><dt>Source base</dt><dd><code>{base}</code></dd><dt>Result tree</dt><dd><code>{tree}</code></dd></dl></details>"
         ))?;
-        tail(&mut ending, counter.source.onto)?;
+        let merged = counter.source.topic.merged_text();
+        tail(&mut ending, counter.source.onto, merged)?;
         full(
             page,
             &listing,

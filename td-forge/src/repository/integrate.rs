@@ -349,6 +349,9 @@ pub(crate) fn run(
                 evidence: checks::digest(arg(&e)?)?,
             }
         };
+        if pass != Pass::NONE {
+            land::admit_pass(admission, path, &ticket)?;
+        }
         return approve(
             path,
             &ticket,

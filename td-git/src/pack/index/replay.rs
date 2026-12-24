@@ -1,10 +1,17 @@
-//! Conservative three-way tree replay over two verified closures.
+//! Three-way tree replay over two verified closures, merging by lines a
+//! text file both sides changed.
+use super::merge::{merge, MAX_TEXT};
 use super::*;
 use crate::object::{Mode, TreeEntry};
 
 const MAX_TREE_WORK: usize = 128 << 20;
 const MAX_GENERATED: usize = 8192;
 const MAX_ITEMS: usize = 1 << 20;
+// Texts read for line merges, line comparisons and merged texts kept,
+// across the series. Past them a merge is a conflict.
+const MAX_TEXT_WORK: usize = 256 << 20;
+const MAX_TEXT_STEPS: usize = 256 << 20;
+const MAX_MERGED: usize = 64 << 20;
 
 #[derive(Debug)]
 pub enum ReplayError {
@@ -51,10 +58,19 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
         target: &mut Reader<'_, A, H>,
         id: Id,
     ) -> Result<Vec<u8>, Error> {
+        self.pair(target, id, Kind::Tree)
+    }
+
+    fn pair(
+        &mut self,
+        target: &mut Reader<'_, A, H>,
+        id: Id,
+        kind: Kind,
+    ) -> Result<Vec<u8>, Error> {
         if self.contains(id)? {
-            self.lookup(id, Kind::Tree)
+            self.lookup(id, kind)
         } else {
-            target.lookup(id, Kind::Tree)
+            target.lookup(id, kind)
         }
     }
 
@@ -65,6 +81,7 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
         retain_bodies: bool,
     ) -> Result<Replay, ReplayError> {
         let admission = self.admission;
+        self.merged = Vec::new();
         let mut steps = Vec::new();
         let mut selected = false;
         let mut bodies = Vec::new();
@@ -91,14 +108,18 @@ impl<A: Reservations, H: Fn(Format, &[u8]) -> Id + Copy> Reader<'_, A, H> {
                 onto = new;
             } else if old != new {
                 onto = merge
-                    .directory([Some(old), Some(new), Some(onto)], *id, 0, &mut |id| {
-                        self.pair_tree(target, id)
-                    })?
+                    .directory(
+                        [Some(old), Some(new), Some(onto)],
+                        *id,
+                        0,
+                        &mut |id, kind| self.pair(target, id, kind),
+                    )?
                     .ok_or(Error::Index)?;
             }
             old = new;
             *tree = onto;
         }
+        self.merged = merge.texts;
         Ok(Replay {
             base,
             bodies,
@@ -113,9 +134,13 @@ struct Merge<'a, A, H> {
     format: Format,
     hash: H,
     generated: Vec<(Id, Vec<u8>)>,
+    texts: Vec<(Id, Vec<u8>)>,
     path: Vec<u8>,
     scratch: Vec<u8>,
     bytes: usize,
+    text_work: usize,
+    text_steps: usize,
+    text_kept: usize,
     items: usize,
 }
 
@@ -126,9 +151,13 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Merge<'a, A, H> {
             format,
             hash,
             generated: Vec::new(),
+            texts: Vec::new(),
             path: Vec::new(),
             scratch: Vec::new(),
             bytes: MAX_TREE_WORK,
+            text_work: MAX_TEXT_WORK,
+            text_steps: MAX_TEXT_STEPS,
+            text_kept: MAX_MERGED,
             items: MAX_ITEMS,
         }
     }
@@ -141,7 +170,7 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Merge<'a, A, H> {
     fn load(
         &mut self,
         id: Option<Id>,
-        read: &mut impl FnMut(Id) -> Result<Vec<u8>, Error>,
+        read: &mut impl FnMut(Id, Kind) -> Result<Vec<u8>, Error>,
     ) -> Result<Vec<u8>, Error> {
         let Some(id) = id else {
             return Ok(Vec::new());
@@ -151,7 +180,7 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Merge<'a, A, H> {
             self.bytes = self.bytes.checked_sub(body.len()).ok_or(Error::Limit)?;
             return Ok(td_alloc::copy_vec(self.admission, body)?);
         }
-        let body = read(id)?;
+        let body = read(id, Kind::Tree)?;
         self.charge(body.len())?;
         Ok(body)
     }
@@ -161,7 +190,7 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Merge<'a, A, H> {
         [base, topic, target]: [Option<Id>; 3],
         commit: Id,
         depth: usize,
-        read: &mut impl FnMut(Id) -> Result<Vec<u8>, Error>,
+        read: &mut impl FnMut(Id, Kind) -> Result<Vec<u8>, Error>,
     ) -> Result<Option<Id>, ReplayError> {
         if depth >= MAX_COMPONENTS || self.path.len() >= MAX_PATH {
             return Err(Error::Limit.into());
@@ -249,12 +278,82 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Merge<'a, A, H> {
         Ok(Some(id))
     }
 
+    /// Merge a file both sides changed. None is a conflict, as is anything
+    /// but three regular files of one mode.
+    fn text(
+        &mut self,
+        [old, new, onto]: [TreeEntry<'_>; 3],
+        read: &mut impl FnMut(Id, Kind) -> Result<Vec<u8>, Error>,
+    ) -> Result<Option<Id>, Error> {
+        let plain = matches!(old.mode, Mode::File | Mode::Executable);
+        if !plain || new.mode != old.mode || onto.mode != old.mode {
+            return Ok(None);
+        }
+        let mut load = |id| {
+            let body = match self.texts.binary_search_by_key(&id, |v| v.0) {
+                Ok(i) => {
+                    let (_, body) = self.texts.get(i).ok_or(Error::Index)?;
+                    td_alloc::copy_vec(self.admission, body)?
+                }
+                Err(_) => match read(id, Kind::Blob) {
+                    // A file too large to read is one to merge by hand.
+                    Err(Error::Limit | Error::Exceeds(_)) => return Ok(None),
+                    other => other?,
+                },
+            };
+            let Some(left) = self.text_work.checked_sub(body.len()) else {
+                return Ok(None);
+            };
+            self.text_work = left;
+            Ok::<_, Error>(Some(body).filter(|body| body.len() <= MAX_TEXT))
+        };
+        let Some(old) = load(old.id)? else {
+            return Ok(None);
+        };
+        let Some(new) = load(new.id)? else {
+            return Ok(None);
+        };
+        let Some(onto) = load(onto.id)? else {
+            return Ok(None);
+        };
+        let steps = &mut self.text_steps;
+        let Some(body) = merge(self.admission, &old, &new, &onto, steps)? else {
+            return Ok(None);
+        };
+        let id = identify(
+            self.admission,
+            &mut self.scratch,
+            self.format,
+            &self.hash,
+            Kind::Blob,
+            &body,
+        )?;
+        match self.texts.binary_search_by_key(&id, |v| v.0) {
+            Ok(i) => {
+                if self.texts.get(i).ok_or(Error::Index)?.1 != body {
+                    return Err(Error::Checksum);
+                }
+            }
+            Err(i) => {
+                let left = self.text_kept.checked_sub(body.len());
+                let room = self.texts.len() < MAX_GENERATED;
+                let Some(left) = left.filter(|_| room) else {
+                    return Ok(None);
+                };
+                self.text_kept = left;
+                push_in(self.admission, &mut self.texts, (id, body))?;
+                self.texts.get_mut(i..).ok_or(Error::Index)?.rotate_right(1);
+            }
+        }
+        Ok(Some(id))
+    }
+
     fn resolve<'b>(
         &mut self,
         [old, new, onto]: [Option<TreeEntry<'b>>; 3],
         commit: Id,
         depth: usize,
-        read: &mut impl FnMut(Id) -> Result<Vec<u8>, Error>,
+        read: &mut impl FnMut(Id, Kind) -> Result<Vec<u8>, Error>,
     ) -> Result<Option<TreeEntry<'b>>, ReplayError> {
         if new == old {
             return Ok(onto);
@@ -277,6 +376,12 @@ impl<'a, A: Reservations, H: Fn(Format, &[u8]) -> Id> Merge<'a, A, H> {
             return Err(Error::Limit.into());
         }
         extend_from_slice_in(self.admission, &mut self.path, name)?;
+        if let (true, Some(old), Some(new), Some(onto)) = (conflict, old, new, onto) {
+            if let Some(id) = self.text([old, new, onto], read)? {
+                self.path.truncate(prefix);
+                return Ok(Some(TreeEntry { id, ..onto }));
+            }
+        }
         if conflict {
             return Err(ReplayError::Conflict {
                 commit,
@@ -329,7 +434,7 @@ mod tests {
             for new in variants {
                 for onto in variants {
                     let mut m = Merge::new(&a, Format::Sha1, |_, _| id(8));
-                    let r = m.resolve([old, new, onto], id(7), 0, &mut |_| Err(Error::Read));
+                    let r = m.resolve([old, new, onto], id(7), 0, &mut |_, _| Err(Error::Read));
                     if old == new {
                         assert_eq!(r.unwrap(), onto);
                     } else if old == onto || new == onto {
@@ -349,7 +454,7 @@ mod tests {
         let a = Alloc::UNLIMITED;
         let mut m = Merge::new(&a, Format::Sha1, |_, _| id(8));
         let dirs = [None, entry(Mode::Directory, 2), entry(Mode::Directory, 3)];
-        let mut fail = |_| Err(Error::Read);
+        let mut fail = |_, _| Err(Error::Read);
         let replaced = [
             entry(Mode::File, 1),
             entry(Mode::Directory, 2),
@@ -373,21 +478,74 @@ mod tests {
         let ids = [None, Some(id(2)), None];
         let file = [b"100644 file\0".as_slice(), &[1; 20]].concat();
         assert!(matches!(
-            m.directory(ids, id(7), 0, &mut |_| Ok(file.repeat(2))),
+            m.directory(ids, id(7), 0, &mut |_, _| Ok(file.repeat(2))),
             Err(ReplayError::Invalid(Error::Duplicate))
         ));
-        m.directory(ids, id(7), 0, &mut |_| Ok(file.clone()))
+        m.directory(ids, id(7), 0, &mut |_, _| Ok(file.clone()))
             .unwrap();
         assert!(matches!(
-            m.directory(ids, id(7), 0, &mut |_| Ok(Vec::new())),
+            m.directory(ids, id(7), 0, &mut |_, _| Ok(Vec::new())),
             Err(ReplayError::Invalid(Error::Checksum))
         ));
         m.generated.clear();
         m.generated
             .resize_with(MAX_GENERATED, || (id(7), Vec::new()));
         assert!(matches!(
-            m.directory(ids, id(7), 0, &mut |_| Ok(Vec::new())),
+            m.directory(ids, id(7), 0, &mut |_, _| Ok(Vec::new())),
             Err(ReplayError::Invalid(Error::Limit))
+        ));
+    }
+
+    #[test]
+    fn a_text_past_a_bound_is_a_conflict() {
+        let a = Alloc::UNLIMITED;
+        let files = [1, 2, 3].map(|n| entry(Mode::File, n));
+        let text = |id: Id, _| match id {
+            Id::Sha1([1, ..]) => Ok(b"a\nb\nc\n".to_vec()),
+            Id::Sha1([2, ..]) => Ok(b"A\nb\nc\n".to_vec()),
+            _ => Ok(b"a\nb\nC\n".to_vec()),
+        };
+        let conflicts =
+            |mut m: Merge<'_, _, _>, read: &mut dyn FnMut(Id, Kind) -> Result<Vec<u8>, Error>| {
+                matches!(
+                    m.resolve(files, id(7), 0, &mut |id, kind| read(id, kind)),
+                    Err(ReplayError::Conflict { .. })
+                )
+            };
+        let make = || Merge::new(&a, Format::Sha1, |_, _| id(8));
+        let mut m = make();
+        let merged = m.resolve(files, id(7), 0, &mut { text }).unwrap();
+        assert_eq!(merged, entry(Mode::File, 8));
+        assert_eq!(m.texts, [(id(8), b"A\nb\nC\n".to_vec())]);
+        assert_eq!(m.path, b"");
+        for (work, steps, kept) in [(17, 99, 99), (99, 3, 99), (99, 99, 5)] {
+            let mut m = make();
+            (m.text_work, m.text_steps, m.text_kept) = (work, steps, kept);
+            assert!(conflicts(m, &mut { text }), "{work} {steps} {kept}");
+        }
+        let mut m = make();
+        m.texts.resize_with(MAX_GENERATED, || (id(1), Vec::new()));
+        assert!(conflicts(m, &mut { text }));
+        for error in [Error::Limit, Error::Exceeds(Bound::Object)] {
+            assert!(conflicts(make(), &mut |_, _| Err(error)));
+        }
+        let mut m = make();
+        assert!(matches!(
+            m.resolve(files, id(7), 0, &mut |_, _| Err(Error::Read)),
+            Err(ReplayError::Invalid(Error::Read))
+        ));
+        // One mode on every side, and a version all three share.
+        for at in 0..3 {
+            let mut mixed = files;
+            *mixed.get_mut(at).unwrap() = entry(Mode::Executable, 9);
+            assert!(matches!(
+                make().resolve(mixed, id(7), 0, &mut { text }),
+                Err(ReplayError::Conflict { .. })
+            ));
+        }
+        assert!(matches!(
+            make().resolve([None, files[1], files[2]], id(7), 0, &mut { text }),
+            Err(ReplayError::Conflict { .. })
         ));
     }
 
@@ -396,7 +554,7 @@ mod tests {
         let a = Alloc::UNLIMITED;
         let make = |a| Merge::new(a, Format::Sha1, |_, _| id(8));
         let ids = [None, Some(id(2)), Some(id(3))];
-        let mut read = |_| Ok([b"100644 file\0".as_slice(), &[1; 20]].concat());
+        let mut read = |_, _| Ok([b"100644 file\0".as_slice(), &[1; 20]].concat());
         let mut m = make(&a);
         m.bytes = 95;
         assert!(matches!(
@@ -420,11 +578,11 @@ mod tests {
         ));
         let mut m = make(&a);
         assert!(matches!(
-            m.directory(ids, id(7), 0, &mut |_| Err(Error::Read)),
+            m.directory(ids, id(7), 0, &mut |_, _| Err(Error::Read)),
             Err(ReplayError::Invalid(Error::Read))
         ));
         assert!(matches!(
-            m.directory(ids, id(7), MAX_COMPONENTS, &mut |_| Err(Error::Read)),
+            m.directory(ids, id(7), MAX_COMPONENTS, &mut |_, _| Err(Error::Read)),
             Err(ReplayError::Invalid(Error::Limit))
         ));
     }

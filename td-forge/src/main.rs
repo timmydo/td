@@ -256,6 +256,8 @@ enum Failure {
     IssueFiled(io::Error),
     ExtraHeaders(Id),
     CandidateMismatch,
+    /// The replay merged a file by lines and no full check ran on it.
+    MergeUnchecked,
     ChecksPass,
     Conflict(Id, Vec<u8>),
     PathLimit,
@@ -807,6 +809,10 @@ fn report(e: &Failure, err: &mut impl Write) -> io::Result<()> {
         Failure::KeyExists => writeln!(err, "that key is already delegated"),
         Failure::MissingKey => writeln!(err, "no delegated key matches"),
         Failure::StaleTip => writeln!(err, "branch tip does not match the expected commit"),
+        Failure::MergeUnchecked => writeln!(
+            err,
+            "the replay merged files main also changed, and no full check passed on the result; use land-when-ready or rebase the branch"
+        ),
         Failure::CandidateMismatch => writeln!(err, "replay does not match the expected candidate"),
         Failure::ChecksPass => writeln!(err, "the checks already pass; approve normally"),
         Failure::ExtraHeaders(id) => writeln!(err, "cannot rewrite extra headers on commit {id}"),

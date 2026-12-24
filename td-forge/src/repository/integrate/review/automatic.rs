@@ -201,17 +201,24 @@ pub(super) enum Offer {
 }
 
 impl Offer {
+    /// `passed`: the checks did, though not on this result.
     pub(super) fn show(
         &self,
         page: &mut Page<'_, impl Reservations>,
         token: &[u8; 32],
         result: Id,
+        passed: bool,
     ) -> Render {
         const NAME: &str = standing::POLICY;
         match self {
+            Self::No if passed => Ok(()),
             Self::No => page.text("<p>Approval requires passing checks.</p>"),
             Self::Off(policy) => {
-                page.text("<p>Approval requires passing checks. Automatic landing is off: ")?;
+                page.text(if passed {
+                    "<p>Rebase the branch onto main to have the result checked. Automatic landing is off: "
+                } else {
+                    "<p>Approval requires passing checks. Automatic landing is off: "
+                })?;
                 match policy {
                     standing::Policy::Malformed(0) => {
                         page.markup(format_args!("main's <code>{NAME}</code> is malformed.</p>"))

@@ -437,13 +437,13 @@ fn a_clean_replay_lands_and_a_shared_file_asks() {
     push(&f);
     assert_ne!(ready(&f).tip, p.tip);
     assert_eq!(outcome(&f), minor(0));
-    // Main changed the approved file, so the author rebased onto it.
+    // Main changed the same lines, so the author rebased onto it.
     let (f, base, _) = approved("candidate");
-    let theirs = "first\n".to_owned() + &lines("a/x.rs", 9);
+    let theirs = lines("a/x.rs", 9) + "theirs\n";
     let onto = land_other(&f, &base, "a/x.rs", &theirs);
     assert!(f.run(PREPARE).starts_with("conflict "));
     assert_eq!(f.run(LAND), "");
-    rewrite(&f, &onto, &("first\n".to_owned() + &lines("a/x.rs", 10)));
+    rewrite(&f, &onto, &(theirs + "a/x.rs 9\n"));
     assert_eq!(outcome(&f), asks("moved", 0));
 }
 
@@ -844,6 +844,115 @@ fn a_moved_main_needs_the_full_check_on_the_exact_candidate() {
         assert_eq!(f.run(LAND), format!("landed {TOPIC} {}\n", p.ticket));
         assert_eq!(main_id(&f), p.tip);
     }
+}
+
+/// The branch adds a last line to a protected file and main a first one.
+fn merging(scope: &str, rules: &str) -> (Fixture, String) {
+    let (f, base) = world(scope, rules);
+    edit(&f, "a/key", lines("a/key", 10));
+    let p = ready(&f);
+    p.pass(&f, &pin(&f), 0);
+    (f, base)
+}
+
+const MERGED: &str = "first\n";
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_approval_covers_the_forge_s_own_merge_once_checked() {
+    for scope in ["split", "branch", "candidate"] {
+        let (f, base) = merging(scope, RULES);
+        stand(&f, &ready(&f));
+        let theirs = MERGED.to_owned() + &lines("a/key", 9);
+        let onto = land_other(&f, &base, "a/key", &theirs);
+        let p = ready(&f);
+        // Protected or not, there is nothing the owner did not approve.
+        assert_eq!(f.run(LAND), format!("minor {TOPIC} 0\n"));
+        let page = view(&f, &format!("pr={}", p.ticket));
+        assert!(page.contains("id=\"merged\""), "{page}");
+        assert!(
+            page.contains("a/key 9") && !page.contains("Uncounted"),
+            "{page}"
+        );
+        let file = view(&f, &format!("pr={}&step=0&file=1", p.ticket));
+        assert!(file.contains("a/key 9"), "{file}");
+        view(&f, &format!("pr={}&commit=1", p.ticket));
+        if scope == "split" {
+            assert_eq!(check(&f, "pass").get(1).unwrap(), "record");
+        }
+        assert_eq!(f.run(LAND), "");
+        assert_eq!(main_id(&f), onto);
+        let ran = check(&f, "pass");
+        for (at, value) in [(1, "full"), (7, &*onto), (8, &*p.tip)] {
+            assert_eq!(ran.get(at).unwrap(), value);
+        }
+        assert_eq!(f.run(LAND), format!("landed {TOPIC} {}\n", p.ticket));
+        ssh::git_ssh(&f, &["fetch", "host:td.git", MAIN], true);
+        let want = MERGED.to_owned() + &lines("a/key", 10);
+        assert_eq!(f.git(&["show", "FETCH_HEAD:a/key"]), want.trim_end());
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_merge_does_not_land_by_hand_on_an_older_pass() {
+    let (f, base) = merging("branch", RULES);
+    let theirs = MERGED.to_owned() + &lines("a/key", 9);
+    let onto = land_other(&f, &base, "a/key", &theirs);
+    let p = ready(&f);
+    assert!(p.status(&f).starts_with("pass "));
+    let page = view(&f, &format!("pr={}", p.ticket));
+    assert!(!page.contains("name=\"approve-land\""), "{page}");
+    let stand = form(&page, "stand");
+    // Nor by a request the page does not offer, or from the console.
+    let changes = form(&page, "changes");
+    let forced = changes.replacen("changes=", "approve-land=", 1);
+    let refused = post(&f, &forced, 409);
+    assert!(refused.contains("Use Land when ready"), "{refused}");
+    assert!(!page.contains("requires passing checks"), "{page}");
+    assert_eq!(main_id(&f), onto);
+    assert!(p.status(&f).starts_with("pass "));
+    done(&f, &stand);
+    f.run(LAND);
+    let page = view(&f, &format!("pr={}", p.ticket));
+    assert!(page.contains("run again on this result"), "{page}");
+    assert!(!page.contains("requires passing checks"), "{page}");
+    assert_eq!(check(&f, "pass").get(1).unwrap(), "full");
+    assert_eq!(f.run(LAND), format!("landed {TOPIC} {}\n", p.ticket));
+
+    let (f, base) = merging("branch", "auto-land 1\nnonsense\n");
+    let onto = land_other(&f, &base, "a/key", &theirs);
+    let p = ready(&f);
+    // Without a policy nothing lands by itself, so the page names a rebase.
+    let page = view(&f, &format!("pr={}", p.ticket));
+    assert!(page.contains("Rebase the branch onto main"), "{page}");
+    assert!(!page.contains("name=\"approve-land\""), "{page}");
+    // An approval would leave it with no way on, so none is recorded.
+    let approve = ["approve", "repo", &p.ticket, &p.tip, "1", EVIDENCE];
+    let err = f.command(&approve).output().unwrap();
+    assert!(String::from_utf8_lossy(&err.stderr).contains("land-when-ready"));
+    assert!(p.status(&f).starts_with("pass "));
+    f.reject(&p.land());
+    assert_eq!(main_id(&f), onto);
+    // An override rests on no check, so its approval still lands.
+    let (g, base) = world("branch", RULES);
+    edit(&g, "a/key", lines("a/key", 10));
+    land_other(&g, &base, "a/key", &theirs);
+    let q = ready(&g);
+    g.run(&["override-checks", "repo", &q.ticket, &q.tip, "why"]);
+    g.run(&["approve", "repo", &q.ticket, &q.tip, "0", "-"]);
+    let page = view(&g, &format!("pr={}", q.ticket));
+    assert!(!page.contains("run again on this result"), "{page}");
+    done(&g, &form(&page, "land"));
+    assert_eq!(main_id(&g), q.tip);
+    // A rebase gets checks of its own and lands by hand.
+    f.git(&["rebase", &onto]);
+    push(&f);
+    let p = ready(&f);
+    p.pass(&f, &pin(&f), 0);
+    p.approve(&f, "1");
+    f.run(&p.land());
+    assert_eq!(main_id(&f), p.tip);
 }
 
 /// A check that only an automatic landing needs waits for every check a PR

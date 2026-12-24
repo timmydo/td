@@ -142,6 +142,9 @@ fn binding<'a>(
     .map_err(|_| Error::Limit)
 }
 
+/// `unchecked`: the result holds text the replay merged, and the checks
+/// passed before it did.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn buttons(
     page: &mut Page<'_, impl Reservations>,
     token: &[u8; 32],
@@ -150,6 +153,7 @@ pub(super) fn buttons(
     checks: &Checks,
     drafts: Option<u64>,
     offer: &automatic::Offer,
+    unchecked: bool,
 ) -> Render {
     let mut buf = [0; 512];
     let value = binding(&mut buf, token, result, state, checks)?;
@@ -157,11 +161,15 @@ pub(super) fn buttons(
         page.markup(format_args!(r#"<p>Share all {count} drafts with the original task. This closes review for the entire submission and withdraws approval.</p><form method="post" action="?"><button name="share" value="{count}.{value}">Send comments ({count}) and request changes</button></form>"#))?;
     }
     if OVERRIDABLE.contains(&state) {
-        offer.show(page, token, result)?;
+        offer.show(page, token, result, false)?;
         page.markup(format_args!(
             r#"<details><summary>Land without checks</summary><p>Your exception to the check requirement applies to these exact commits only. It cancels their running checks, approves them and lands them on main now. The reason stays in the decision history.</p><form method="post" action="?" class="comment"><input type="hidden" name="override" value="{value}"><label>Reason<input name="reason" required maxlength="{}"></label><button>Land without checks</button></form></details>"#,
             overrides::REASON
         ))?;
+    }
+    if unchecked {
+        page.text("<p>Its checks passed before that, so they run again on this result before it lands.</p>")?;
+        offer.show(page, token, result, true)?;
     }
     page.text("<form method=\"post\" action=\"?\">")?;
     let button = |page: &mut Page<'_, _>, name: &str, label: &str| {
@@ -170,6 +178,7 @@ pub(super) fn buttons(
         ))
     };
     match state {
+        _ if unchecked => (),
         "pass" | "overridden" => {
             button(page, "approve-land", "Approve and land on main")?;
         }

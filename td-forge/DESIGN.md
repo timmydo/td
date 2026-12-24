@@ -617,10 +617,12 @@ and compare both mode and ID. Recurse when both sides have directories
 and the parent had a directory or no entry. Drop a merged subdirectory
 when no entries remain. Encode trees in Git order, including the slash
 sort key for directories. Treat renames as deletion and addition.
-Stop on other concurrent changes, including delete/modify, competing
-file edits and file/directory conflicts. There is no text merge or
-rename detection. Report the first conflicting commit and escaped
-path on stderr. A later revert cannot hide a conflict.
+When both sides edited a regular file and all three versions have one
+mode, merge it by lines ("Merging by lines"). Stop on every other
+concurrent change, including delete/modify, adds of two contents, mode
+changes and file/directory conflicts. There is no rename detection.
+Report the first conflicting commit and escaped path on stderr. A later
+revert cannot hide a conflict.
 
 Reuse equal tree IDs without traversal. Limit recursive merges to
 64 levels and 4,096-byte paths. Across steps charge 128 MiB for
@@ -630,12 +632,38 @@ trees in memory and enforce the object size limit on each. The
 series and reader limits also apply. Complete the replay before
 writing results and discard partial output if a write fails.
 
+#### Merging by lines
+
+A line ends with its LF; a last line without one is another line than
+the same text with it. Find a shortest edit from the common version to
+each side, as runs of replaced lines. Runs of the two sides that neither
+overlap nor adjoin are both applied, and a run that both sides made
+alike is applied once. Any other pair is a conflict: at least one
+unchanged line must part two edits. Nothing else is read into the text,
+so two edits that contradict each other in different places combine.
+The checks on the result, and never this merge, say whether it works.
+
+A text with a NUL byte, over 2 MiB or over 65,536 lines on any side or
+in the result is a conflict, as is a blob past the reader's limits.
+Across a series, keep at most 8,192 merged texts and charge 256 MiB for
+texts read, 64 MiB for merged texts kept and 268,435,456 steps for
+comparing lines, one a comparison and one more for each 64 bytes of the
+line. A merge that would pass one of them
+is a conflict too, which the queue remembers, where a limit would be
+tried again on every pass.
+
+A merged file is a blob like any other: it is hashed, reviewed and
+exported in the result's commits, and the next step of the series
+merges onto it.
+
 With the same arguments, `landing-diff` compares the target tree to
 the final replayed tree. `landing-diff-series` compares each step
 with the preceding result, starting at the target. It prefixes each
 step with its original submitted commit ID and NUL, even if that
 step leaves the replayed tree unchanged. The raw records and limits
-match `diff-paths` and `diff-series`. Read generated directories from
+match `diff-paths` and `diff-series`. A merged file's record names the
+blob of the merged text, which no pack holds before it lands. Read
+generated directories from
 memory and other directories from the pinned closures. The diff
 has its own tree budget and shares both reader budgets with replay.
 Neither preview writes Git objects.
@@ -2256,7 +2284,10 @@ main's, read at the candidate's base ("Landing policy"). Without a valid
 one the verdict is `policy`.
 
 Replaying the approved commits themselves onto a newer main is minor
-with nothing to count: the same tip, selection and source base. Any
+with nothing to count: the same tip, selection and source base. This
+holds also where the replay merged files by lines, protected ones
+included: each side of such a merge was approved by itself, and the full
+check on the exact result precedes the landing. Any
 other candidate is weighed twice. By result: compare by content, path by
 path over both changes, what the candidate leaves with what a clean
 replay of the approved change onto the candidate's main would have left.
@@ -2266,10 +2297,10 @@ exactly those of an approved one is that one replayed, once for each. If
 its message is another, the lines that differ between the two messages
 count. Every other commit is new and is weighed whole: its message, and
 its files against the commit below it. An amended, split or squashed
-commit is therefore a new one. A replay merges whole
-files as "Local landing preview" does, so a file that both the approval
-and main have changed since asks the owner (`moved`), as does a main
-that no longer contains the approved base. Files equal on both sides are
+commit is therefore a new one. This comparison goes by whole files, so
+in such a candidate a file that both the approval and main have changed
+since asks the owner (`moved`), as does a main that no longer contains
+the approved base. Files equal on both sides are
 not a difference. Each other file, and each file such a commit changes,
 must
 
@@ -2343,9 +2374,13 @@ one candidate; since main then moved, the loop prepares again before the
 next.
 
 A branch or split policy reuses a full pass after main moved. That is the
-owner's to rely on when landing by hand; an automatic landing needs one
-on the very tree and main it lands. A pass counts if the policy's scope
-is `candidate`, if this is the push's first preparation, or if the
+owner's to rely on when landing by hand, unless the replay merged a file
+by lines: no pass has seen that text, so the approval and the landing
+are refused and the PR offers "Land when ready" instead. Without a valid
+policy the way on is a rebase, which gets checks of its own. An
+automatic landing always needs a pass on the very tree and main it
+lands. A pass counts if the policy's scope is `candidate`, if this is
+the push's first preparation, or if the
 scheduled job that passed ran for a candidate with the same tree and
 main. Otherwise, once the required checks pass, `claim-check` and the
 endpoints also hand out a `full` job for the candidate under a key of its

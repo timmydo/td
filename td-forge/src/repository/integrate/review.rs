@@ -396,6 +396,12 @@ fn dispatch(
                 history::problem(out, "409 Conflict", "Review inputs changed.", requested)
             }
         }
+        Err(Failure::MergeUnchecked) => history::problem(
+            out,
+            "409 Conflict",
+            "The checks passed before this was merged with main's changes. Use Land when ready, or rebase the branch.",
+            requested,
+        ),
         Err(Failure::ChecksPass) => history::problem(
             out,
             "409 Conflict",
@@ -442,6 +448,7 @@ fn log(query: Option<&str>, started: std::time::Instant, failure: &Failure) {
             | Failure::StaleTip
             | Failure::CandidateMismatch
             | Failure::ChecksPass
+            | Failure::MergeUnchecked
             | Failure::Indexing
     ) {
         return;
@@ -1007,7 +1014,9 @@ fn detail<W: Write>(
                     token,
                     checks.record.as_ref().map_or(0, |c| c.attempt),
                 )?;
-                if matches!(state, "pass" | "approved") {
+                // An approval under an override rests on no check.
+                let unproven = checks.accepted() == Some(Pass::NONE);
+                if matches!(state, "pass" | "approved") && !unproven {
                     if let Some(m) = standing::on_main(db, token, &checks)? {
                         let (key, attempt) = (&m.key, m.check.attempt);
                         let origin =
@@ -1049,6 +1058,8 @@ fn detail<W: Write>(
     if drafts.is_some() {
         page.text(r##"<p><a href="#handoff">Resume task</a></p>"##)?;
     }
+    // The required checks passed on another main only.
+    let older = main.is_some();
     // Whether landing is paused, where the PR offers to land when ready.
     let mut offered = None;
     if matches!(view, diff::View::Pr) {
@@ -1068,7 +1079,8 @@ fn detail<W: Write>(
         let due = mark.as_ref().is_some_and(|m| m.waits.is_some());
         main = main.filter(|(m, _)| due || m.check.attempt > 0);
         // Only these states show the offer.
-        if actions::OVERRIDABLE.contains(&state) && mark.is_none_or(|m| m.asks()) {
+        let shown = actions::OVERRIDABLE.contains(&state) || (older && state == "pass");
+        if shown && mark.is_none_or(|m| m.asks()) {
             offered = Some(pause.paused);
         }
     }
@@ -1080,28 +1092,37 @@ fn detail<W: Write>(
         diff::View::Pr => {
             // What follows the changes is rendered first, so a failure
             // still chooses the status before any of the page is sent.
-            return diff::pr(page, &ticket, selected, key, stream, |tail, onto| {
-                let offer = match offered {
-                    None => automatic::Offer::No,
-                    Some(paused) => match standing::policy_of(onto)? {
-                        standing::Policy::Valid => automatic::Offer::Yes { paused },
-                        other => automatic::Offer::Off(other),
-                    },
-                };
-                decision(
-                    tail,
-                    &ticket,
-                    token,
-                    (&checks, &context, full_origin, record_origin, main),
-                    state,
-                    &policy,
-                    selection,
-                    advice,
-                    &notes.body,
-                    drafts,
-                    &offer,
-                )
-            });
+            return diff::pr(
+                page,
+                &ticket,
+                selected,
+                key,
+                stream,
+                |tail, onto, merged| {
+                    let needed = merged || actions::OVERRIDABLE.contains(&state);
+                    let offer = match offered.filter(|_| needed) {
+                        None => automatic::Offer::No,
+                        Some(paused) => match standing::policy_of(onto)? {
+                            standing::Policy::Valid => automatic::Offer::Yes { paused },
+                            other => automatic::Offer::Off(other),
+                        },
+                    };
+                    decision(
+                        tail,
+                        &ticket,
+                        token,
+                        (&checks, &context, full_origin, record_origin, main),
+                        state,
+                        &policy,
+                        selection,
+                        advice,
+                        &notes.body,
+                        drafts,
+                        &offer,
+                        merged.then_some(older),
+                    )
+                },
+            );
         }
     };
     diff::file(page, &ticket, selected, key, choice, drafts)?;
@@ -1132,6 +1153,7 @@ fn decision(
     notes: &[u8],
     drafts: Option<u64>,
     offer: &automatic::Offer,
+    merged: Option<bool>,
 ) -> Result<(), Failure> {
     page.text("<h2 id=\"checks\">Checks</h2>")?;
     let (name, passed) = if matches!(policy.scope, Scope::Candidate) {
@@ -1195,7 +1217,20 @@ fn decision(
             r##"<p id="failed-on-main"><strong>The {passed} passed on an older main, but failed on the current one.</strong> <a href="#checks">See the checks</a> before you land this.</p>"##
         ))?;
     }
-    actions::buttons(page, token, ticket.result, state, checks, drafts, offer)?;
+    if merged.is_some() {
+        page.text("<p id=\"merged\">Main changed some of the same files. The forge combined both sides' edits, which touch different lines.</p>")?;
+    }
+    let unchecked = merged == Some(true);
+    actions::buttons(
+        page,
+        token,
+        ticket.result,
+        state,
+        checks,
+        drafts,
+        offer,
+        unchecked,
+    )?;
     page.text(r#"</section><details class="meta"><summary>Review details</summary><dl><dt>Branch</dt><dd><code>"#)?;
     page.review_text(ticket.topic.as_bytes(), false)?;
     page.markup(format_args!(
