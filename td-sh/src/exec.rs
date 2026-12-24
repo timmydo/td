@@ -5407,6 +5407,52 @@ mod tests {
         }
     }
 
+    /// No word can hold a file name that is not UTF-8, and its nearest spelling
+    /// can be another file. Such a name counts only where the pattern takes it.
+    #[test]
+    fn a_glob_fails_rather_than_spell_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = td_fs::TempDir::new("td-sh-glob-bytes").unwrap();
+        let bytes = |name: &[u8]| dir.path().join(std::ffi::OsStr::from_bytes(name));
+        std::fs::write(bytes(b"z\xff"), "").unwrap();
+        std::fs::write(bytes("z\u{fffd}".as_bytes()), "").unwrap();
+        std::fs::write(bytes(b"a"), "").unwrap();
+        std::fs::create_dir_all(bytes(b"dirs/y")).unwrap();
+        std::fs::write(bytes(b"dirs/y/f"), "").unwrap();
+        std::fs::write(bytes(b"dirs/x\xff"), "").unwrap();
+        std::fs::create_dir(bytes(b"dirs/\xff")).unwrap();
+        std::fs::write(bytes(b"dirs/\xff/f"), "").unwrap();
+        std::fs::create_dir_all(bytes("near/x\u{fffd}".as_bytes())).unwrap();
+        std::fs::write(bytes("near/x\u{fffd}/f".as_bytes()), "").unwrap();
+        std::fs::write(bytes(b"near/x\xff"), "").unwrap();
+        let at = dir.path().display();
+        let glob = |src: &str| run(&format!("cd '{at}'; {src}"));
+        for (src, place) in [
+            ("echo z*; echo on", "."),
+            ("echo \"$PWD\"/z?", &*format!("{at}/")),
+            ("for f in dirs/*; do echo $f; done", "dirs/"),
+            ("echo dirs/*/f", "dirs/"),
+        ] {
+            let (status, out, err) = glob(src);
+            assert_eq!((status, out.as_str()), (1, ""), "{src}");
+            let why = format!("{place}: a file name the pattern matches is not valid UTF-8\n");
+            assert!(err.ends_with(&why), "{src}: {err}");
+        }
+        for (src, want) in [
+            ("echo a*", "a\n"),
+            ("echo [!z]*", "a dirs near\n"),
+            ("echo dirs/y*/f dirs/x*/f", "dirs/y/f dirs/x*/f\n"),
+            (
+                "echo near/x*/f near/x*/",
+                "near/x\u{fffd}/f near/x\u{fffd}/\n",
+            ),
+            ("set -f; echo z*", "z*\n"),
+            ("echo 'z*'", "z*\n"),
+        ] {
+            assert_eq!(glob(src), (0, want.to_string(), String::new()), "{src}");
+        }
+    }
+
     /// A `return` that ends a shell environment ends it with its own status.
     #[test]
     fn a_return_ends_a_substitution_and_a_script_with_its_operand() {

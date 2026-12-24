@@ -876,12 +876,16 @@ fn ifs_text(sh: &Shell) -> &str {
         .unwrap_or(" \t\n")
 }
 
+/// A word is text, so it cannot hold a file name that is not UTF-8. Where the
+/// pattern takes one the word fails, since any other spelling names a different
+/// file.
 fn glob_field(sh: &Shell, field: &[QChar]) -> R<Vec<String>> {
-    crate::pathname::expand(
+    let mut unspellable = None;
+    let names = crate::pathname::expand(
         &sh.allowance,
         field,
         sh.opts.noglob,
-        |base, accept| {
+        |base, last, accept| {
             let dir = if base.is_empty() {
                 sh.cwd.clone()
             } else {
@@ -891,7 +895,16 @@ fn glob_field(sh: &Shell, field: &[QChar]) -> R<Vec<String>> {
                 return Ok(());
             };
             for entry in entries.flatten() {
-                accept(&entry.file_name().to_string_lossy())?;
+                let name = entry.file_name();
+                let unspelled = name.to_str().is_none();
+                // Its nearest spelling may be a directory's own.
+                if unspelled && !last && !entry.path().is_dir() {
+                    continue;
+                }
+                if accept(&name.to_string_lossy())? && unspelled && unspellable.is_none() {
+                    let dir = if base.is_empty() { "." } else { base };
+                    unspellable = Some(crate::allocation::string_in(&sh.allowance, dir)?);
+                }
             }
             Ok(())
         },
@@ -904,7 +917,12 @@ fn glob_field(sh: &Shell, field: &[QChar]) -> R<Vec<String>> {
             }
         },
     )
-    .map_err(exec::oom)
+    .map_err(exec::oom)?;
+    if let Some(dir) = unspellable {
+        let why = "a file name the pattern matches is not valid UTF-8";
+        return Err(exec::fatal_args(sh, format_args!("{dir}: {why}"), 1));
+    }
+    Ok(names)
 }
 
 /// Assignment values take tilde expansion after `=` and after every unquoted

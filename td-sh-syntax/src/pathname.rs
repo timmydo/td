@@ -3,13 +3,19 @@ use crate::allocation::{self, Error, Reservations};
 use crate::pattern::{self, QChar};
 use td_std::prelude::*;
 
+/// Offers one directory entry's name, and answers whether the pattern takes it.
+pub type Accept<'a> = dyn FnMut(&str) -> Result<bool, Error> + 'a;
+
 /// Pathname expansion. With no match (or `set -f`) the field is used as written,
 /// which is what POSIX requires and what scripts rely on.
+///
+/// `visit` offers every entry of a directory. Its flag is whether the names it
+/// offers end the path: where they do not, only a directory leads anywhere.
 pub fn expand(
     a: &impl Reservations,
     field: &[QChar],
     noglob: bool,
-    visit: impl FnMut(&str, &mut dyn FnMut(&str) -> Result<(), Error>) -> Result<(), Error>,
+    visit: impl FnMut(&str, bool, &mut Accept<'_>) -> Result<(), Error>,
     keep: impl FnMut(&str, bool) -> bool,
 ) -> Result<Vec<String>, Error> {
     let mut matched = if noglob {
@@ -28,7 +34,7 @@ pub fn expand(
 fn walk(
     a: &impl Reservations,
     field: &[QChar],
-    mut visit: impl FnMut(&str, &mut dyn FnMut(&str) -> Result<(), Error>) -> Result<(), Error>,
+    mut visit: impl FnMut(&str, bool, &mut Accept<'_>) -> Result<(), Error>,
     mut keep: impl FnMut(&str, bool) -> bool,
 ) -> Result<Vec<String>, Error> {
     let chars = pattern::preglob(a, field)?;
@@ -49,7 +55,9 @@ fn walk(
     let mut results = Vec::new();
     allocation::push_in(a, &mut results, String::new())?;
     let mut globbed = false;
-    for (i, comp) in pattern::path_components(&chars).enumerate() {
+    let mut comps = pattern::path_components(&chars).enumerate().peekable();
+    while let Some((i, comp)) = comps.next() {
+        let last = comps.peek().is_none();
         if i > 0 {
             for r in &mut results {
                 allocation::push_str_in(a, r, "/")?;
@@ -73,13 +81,15 @@ fn walk(
         let literal_dot = comp.get(dot_at) == Some(&'.');
         let mut next = Vec::new();
         for base in &results {
-            visit(base, &mut |name| {
-                if (!name.starts_with('.') || literal_dot) && pattern::matches(&units, name) {
+            visit(base, last, &mut |name| {
+                let taken =
+                    (!name.starts_with('.') || literal_dot) && pattern::matches(&units, name);
+                if taken {
                     let mut path = allocation::string_in(a, base)?;
                     allocation::push_str_in(a, &mut path, name)?;
                     allocation::push_in(a, &mut next, path)?;
                 }
-                Ok(())
+                Ok(taken)
             })?;
         }
         results = next;
@@ -103,7 +113,7 @@ mod tests {
             a,
             &QChar::literal_str(pat),
             false,
-            |dir, add| {
+            |dir, _, add| {
                 match dir {
                     "dir//" => {
                         add("z")?;
@@ -111,7 +121,9 @@ mod tests {
                         add("a")?;
                         add("file")?;
                     }
-                    "dir//z/" => add("leaf")?,
+                    "dir//z/" => {
+                        add("leaf")?;
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -135,12 +147,40 @@ mod tests {
                 &a,
                 &QChar::literal_str("*"),
                 true,
-                |_, _| panic!(),
+                |_, _, _| panic!(),
                 |_, _| panic!()
             )
             .unwrap(),
             ["*"]
         );
+    }
+    #[test]
+    fn a_visit_learns_what_was_taken_and_whether_it_ends_the_path() {
+        let mut seen = Vec::new();
+        for pat in ["*x/*", "*x/"] {
+            expand(
+                &Alloc::UNLIMITED,
+                &QChar::literal_str(pat),
+                false,
+                |dir, last, add| {
+                    for name in ["ax", "b", ".x"] {
+                        seen.push((dir.to_string(), last, name, add(name)?));
+                    }
+                    Ok(())
+                },
+                |_, _| true,
+            )
+            .unwrap();
+        }
+        let row = |dir: &str, last, taken: [bool; 3]| {
+            let names = ["ax", "b", ".x"].into_iter().zip(taken);
+            names
+                .map(|(name, taken)| (dir.to_string(), last, name, taken))
+                .collect::<Vec<_>>()
+        };
+        let first = row("", false, [true, false, false]);
+        let second = row("ax/", true, [true, true, false]);
+        assert_eq!(seen, [first.clone(), second, first].concat());
     }
     #[test]
     fn refusal_never_returns_a_prefix_or_the_input_pattern() {
