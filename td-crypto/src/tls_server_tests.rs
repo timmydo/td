@@ -291,14 +291,17 @@ fn server_configuration_routes_names_and_refuses_resumption() {
                     vec![]
                 };
                 let client = remote_client(&trust, version, name.is_some(), &alpn, None);
-                for _ in 0..2 {
+                for attempt in 0..2 {
                     let (mut client, mut server) =
                         pair(client.clone(), &config, name.unwrap_or("one.mail.test"));
                     let result = crate::tls_smoke::drive(&mut client, &mut server);
                     if accepted {
                         result.unwrap();
                         for peer in [&client, &server] {
-                            assert_eq!(peer.handshake_kind(), Some(rustls::HandshakeKind::Full));
+                            assert_eq!(
+                                peer.handshake_kind(),
+                                Some(crate::tls_smoke::full_handshake(version, attempt > 0))
+                            );
                             assert!(!peer.is_handshaking());
                         }
                         assert_eq!(
@@ -430,11 +433,14 @@ fn server_configuration_requires_private_client_certificates() {
         let material = fixture.client_identity("valid");
         let leaf = material.0[0].clone();
         let client = remote_client(&trust, version, true, &[], Some(material));
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let (mut client, mut server) = pair(client.clone(), &config, "one.mail.test");
             crate::tls_smoke::drive(&mut client, &mut server).unwrap();
             assert!(!server.is_handshaking());
-            assert_eq!(server.handshake_kind(), Some(rustls::HandshakeKind::Full));
+            assert_eq!(
+                server.handshake_kind(),
+                Some(crate::tls_smoke::full_handshake(version, attempt > 0))
+            );
             assert_eq!(server.peer_certificates().unwrap()[0], leaf);
         }
         for kind in [
@@ -762,7 +768,10 @@ fn server_configuration_refuses_offered_resumption() {
     let issuing = Arc::new(issuing);
     for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
         let client_config = remote_client(&trust, version, true, &[], None);
-        for wanted in [rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed] {
+        for wanted in [
+            crate::tls_smoke::full_handshake(version, false),
+            rustls::HandshakeKind::Resumed,
+        ] {
             let (mut client, mut server) =
                 pair_native(client_config.clone(), issuing.clone(), "one.mail.test");
             crate::tls_smoke::drive(&mut client, &mut server).unwrap();

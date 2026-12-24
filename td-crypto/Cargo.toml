@@ -14,10 +14,10 @@ clippy-all-targets = true
 # for, from td-primitives, and `custom-provider` keeps rustls from choosing a
 # built-in backend of its own.
 [dependencies]
-rustls = { version = "=0.23.46", default-features = false, features = ["custom-provider", "std", "tls12"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["custom-provider", "std", "tls12"] }
 td-primitives = { path = "../td-primitives" }
 td-tls-provider = { path = "../td-tls-provider" }
-webpki-roots = "=1.0.11"
+webpki-roots = "=1.0.12"
 
 [lints.clippy]
 unwrap_used = "deny"

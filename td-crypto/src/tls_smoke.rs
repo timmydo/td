@@ -65,13 +65,15 @@ fn pair_with_providers(
     };
     let leaf_cert = certificate(&leaf, &root, false)?;
     let provider = Arc::new(server_provider);
-    let server = rustls::ServerConfig::builder_with_details(provider.clone(), Arc::new(Time(now)))
-        .with_protocol_versions(&[version])?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![leaf_cert.into()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_bytes.clone()).into(),
-        )?;
+    let mut server =
+        rustls::ServerConfig::builder_with_details(provider.clone(), Arc::new(Time(now)))
+            .with_protocol_versions(&[version])?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf_cert.into()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_bytes.clone()).into(),
+            )?;
+    server.ignore_client_order = true;
     let mut roots = rustls::RootCertStore::empty();
     if !matches!(trust, Trust::Empty) {
         roots.add(root_cert.into())?;
@@ -147,7 +149,7 @@ fn accepted(version: &'static rustls::SupportedProtocolVersion) -> Result<()> {
         );
         assert_eq!(
             peer.negotiated_key_exchange_group().map(|g| g.name()),
-            Some(rustls::NamedGroup::X25519)
+            Some(rustls::NamedGroup::secp384r1)
         );
     }
     let data = b"Subject: local TLS fixture\r\n\r\nhello\0\xff";
@@ -444,12 +446,12 @@ fn mutual_accepted(version: &'static rustls::SupportedProtocolVersion) -> Result
     remote_server.session_storage = rustls::server::ServerSessionMemoryCache::new(32);
     remote_server.send_tls13_tickets = 2;
     // Each side's refusal must hold independently of its peer's preference.
-    for (client, server) in [
-        (client.clone(), server.clone()),
-        (Arc::new(remote_client), server.clone()),
-        (client.clone(), Arc::new(remote_server)),
+    for (client, server, cache) in [
+        (client.clone(), server.clone(), false),
+        (Arc::new(remote_client), server.clone(), true),
+        (client.clone(), Arc::new(remote_server), false),
     ] {
-        mutual_round_trips(version, client, server, &leaf)?;
+        mutual_round_trips(version, client, server, &leaf, cache)?;
     }
     let (mut client, mut server) = mutual_pair(client, server, "wrong.example")?;
     let error = drive(&mut client, &mut server)
@@ -469,20 +471,36 @@ fn mutual_accepted(version: &'static rustls::SupportedProtocolVersion) -> Result
     Ok(())
 }
 
+// A client with a cached P-384 hint can send the preferred share immediately.
+pub(crate) fn full_handshake(
+    version: &rustls::SupportedProtocolVersion,
+    cached_hint: bool,
+) -> rustls::HandshakeKind {
+    if version.version == rustls::ProtocolVersion::TLSv1_3 && !cached_hint {
+        rustls::HandshakeKind::FullWithHelloRetryRequest
+    } else {
+        rustls::HandshakeKind::Full
+    }
+}
+
 fn mutual_round_trips(
     version: &'static rustls::SupportedProtocolVersion,
     client: Arc<rustls::ClientConfig>,
     server: Arc<rustls::ServerConfig>,
     leaf: &[u8],
+    cache: bool,
 ) -> Result<()> {
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let (mut client, mut server) = mutual_pair(client.clone(), server.clone(), "localhost")?;
         assert!(client.is_handshaking() && server.is_handshaking());
         drive(&mut client, &mut server)?;
         for peer in [&client, &server] {
             assert!(!peer.is_handshaking());
             assert_eq!(peer.protocol_version(), Some(version.version));
-            assert_eq!(peer.handshake_kind(), Some(rustls::HandshakeKind::Full));
+            assert_eq!(
+                peer.handshake_kind(),
+                Some(full_handshake(version, cache && attempt > 0))
+            );
         }
         let chain = server
             .peer_certificates()
@@ -615,6 +633,33 @@ fn explicit_policy_negotiates_classical_groups_and_suites() -> Result<()> {
                     Some(group.name())
                 );
                 assert_eq!(peer.protocol_version(), Some(version.version));
+            }
+        }
+    }
+    // Without P-384, both groups have the same rank. Exercise both orders.
+    for first in [rustls::NamedGroup::X25519, rustls::NamedGroup::secp256r1] {
+        for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+            let mut client = crate::tls_policy::provider()?;
+            client
+                .kx_groups
+                .retain(|g| g.name() != rustls::NamedGroup::secp384r1);
+            client.kx_groups.sort_unstable_by_key(|g| g.name() != first);
+            assert_eq!(client.kx_groups.len(), 2);
+            let (mut client, mut server) = pair_with_providers(
+                version,
+                "localhost",
+                Trust::Correct,
+                VALID_TIME,
+                client,
+                crate::tls_policy::provider()?,
+            )?;
+            drive(&mut client, &mut server)?;
+            for peer in [&client, &server] {
+                assert_eq!(
+                    peer.negotiated_key_exchange_group().map(|g| g.name()),
+                    Some(first)
+                );
+                assert_eq!(peer.handshake_kind(), Some(rustls::HandshakeKind::Full));
             }
         }
     }

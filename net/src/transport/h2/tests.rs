@@ -1078,6 +1078,8 @@ fn a_request_past_its_deadline_is_reset_and_the_connection_goes_on() {
         let Spoken::H2(mut peer) = spoken else {
             panic!("h2");
         };
+        let warm = peer.request().unwrap();
+        peer.respond(warm.stream, 200, &[], b"warm");
         let silent = peer.request().unwrap();
         // Answered once its deadline has long gone.
         let late = peer.besides_windows();
@@ -1093,6 +1095,9 @@ fn a_request_past_its_deadline_is_reset_and_the_connection_goes_on() {
     });
     let pool = Arc::new(Pool::default());
     let client = client(&pool, b"a");
+    // A deadline during TLS setup leaves no HTTP/2 stream to reset.
+    let warm = get(&client, &server.url("/warm"), &[], 5000).unwrap();
+    assert_eq!(body(warm).unwrap(), b"warm");
     let started = Instant::now();
     let silent = get(&client, &server.url("/silent"), &[], 300);
     assert!(
@@ -1101,7 +1106,7 @@ fn a_request_past_its_deadline_is_reset_and_the_connection_goes_on() {
         silent.map(|r| r.status)
     );
     assert!(started.elapsed() < Duration::from_millis(1500));
-    assert_eq!(reset(heard.recv().unwrap()), (1, ErrorCode::CANCEL));
+    assert_eq!(reset(heard.recv().unwrap()), (3, ErrorCode::CANCEL));
     let next = get(&client, &server.url("/next"), &[], 5000).unwrap();
     assert_eq!(body(next).unwrap(), b"next");
     let slow = get(&client, &server.url("/slow"), &[], 300).unwrap();
@@ -1109,7 +1114,7 @@ fn a_request_past_its_deadline_is_reset_and_the_connection_goes_on() {
     let error = body(slow).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(started.elapsed() < Duration::from_millis(1500));
-    assert_eq!(reset(heard.recv().unwrap()), (5, ErrorCode::CANCEL));
+    assert_eq!(reset(heard.recv().unwrap()), (7, ErrorCode::CANCEL));
     assert_eq!(server.accepted(), 1);
     drop(client);
     drop(pool);

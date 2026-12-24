@@ -62,9 +62,11 @@ The cipher suites, in configured preference order, are:
 The table omits the standard TLS_ prefix. This list admits only
 forward-secret ECDHE and AEAD suites. Prefer the server's configured
 cipher-suite order. Clients offer groups in the order X25519, secp256r1,
-secp384r1. Servers accept exactly that set but select according to the
-client's group order under the pinned backend; cipher-suite preference does
-not establish server group preference. Post-quantum and hybrid groups are
+secp384r1. Servers accept exactly that set. The pinned Rustls prefers
+secp384r1, breaking ties between X25519 and secp256r1 in client order.
+With a td client this requires a TLS 1.3 HelloRetryRequest because
+the first key share is X25519 and resumption is disabled, so no group
+hint carries over. Post-quantum and hybrid groups are
 outside this initial qualification scope. Their additional handshake
 memory and stack paths remain unqualified, not proven too large. This
 deliberately supplies no protection against future quantum decryption of

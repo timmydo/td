@@ -42,8 +42,8 @@ pub(crate) const LOCAL_SOURCES: &[&str] = &[
 /// td-crypto's external lines: td-tls-provider's rustls line exactly, so the
 /// two share one engine with no built-in backend, and Mozilla's roots.
 pub(crate) const DEPENDENCIES: &[&str] = &[
-    "rustls = { version = \"=0.23.46\", default-features = false, features = [\"custom-provider\", \"std\", \"tls12\"] }",
-    "webpki-roots = \"=1.0.11\"",
+    "rustls = { version = \"=0.23.49\", default-features = false, features = [\"custom-provider\", \"std\", \"tls12\"] }",
+    "webpki-roots = \"=1.0.12\"",
 ];
 
 pub(crate) fn admitted(name: &str) -> bool {
@@ -56,7 +56,7 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
         "td-alloc" => "c648e55769cba00f7ca1fb07dad9151bdbedb442c926c5746005b8303aef0655",
         "td-calendar" => "8cf37d19085214d0c2d1203ed037db144b301fed5aa81a5d474613db9036736b",
         "td-civil" => "61ca8f5e5908a5d51e2f909d3047891c569955bcb376cff900f8d24f649f5581",
-        "td-crypto" => "720198b066801724a9d45a0cdc85d9c61f20033a6610795bb7cd897fe165b443",
+        "td-crypto" => "01b37aefb57370515abaa10ac5626ab02b14833f37b78451a985e604e536a54a",
         "td-encoding" => "0f387a589f5bfb80f165f5a86b4f1045777b4a614e2c6012b472ef5e57b981a8",
         "td-fs" => "cabc6f5579b582907e83c200991f733a561363594f703aa3cb0a2e03f6694f42",
         "td-header" => "4e8dd9a6be096e9ffa65cbb26e71a8f3ec8a9c32c9d83211a1c490a43508aac9",
@@ -71,7 +71,7 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
         "td-primitives" => "0f4961da97adcf372ebebfd6e57e6411d6d5fe4d69cbb62d0b213aad8e4c16d0",
         "td-source-scan" => "a380afb246633ec088b69078cd005c4d86fbccc442fac738bce8aa2519abd3c1",
         "td-std" => "5ef0e6428f3d5e6a27cef75a95509a0ec190bec1aae97758e5e3fdc6bf3d4c01",
-        "td-tls-provider" => "b6c4742d6c92c053f6d1595dbb29ff11a8396775e23e30e0317bb6ee72f10298",
+        "td-tls-provider" => "69033785243106884cc969350619d0446113f4b8fe16a702160026764152ba29",
         "td-transport" => "20674c7d7b515becb89146ba3d4b1655eebbc570fedba721d5a11612535141c5",
         "td-unicode" => "35c8e540aaed88a68ee67bb2a9a602955a4099e40dcafd0f67b2864dc76e4dcd",
         _ => {
@@ -85,27 +85,27 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
 
 pub(crate) fn lock_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
-        "td-acme" => "c90f97b396744284d57507299aea51238f5c64fc33ce1b83b4208ca5e74367b4",
+        "td-acme" => "82607aa50fafc0c7eeddeed3159004958f547af0e15a082b45c1c7e8d6991a70",
         "td-alloc" => "57ca82966628b4967d2feda6313331020e1e33a3ec0726ba7d5f16277bf2320d",
         "td-calendar" => "2ff3499968dbcd6f344b770b95966f79ed4e049ec312fe3285bcc72365f85293",
         "td-civil" => "ec02ec2070400317abe5992803e9497f5cefe3e8337ccd566b04ad4fb6a6fae4",
-        "td-crypto" => "63993ee6fdf15482e7a8493c2509e078aade1fe064bc65f46245999b368f66f2",
+        "td-crypto" => "6be57fd720ca49ac5b19c82f4cc919b62484499f72c4ffe3f5b71a3f71292654",
         "td-encoding" => "ff47e0242e7ae8412bec4945e512f34af71dae371b5e2a75925f9aaa6f05e9cb",
         "td-fs" => "d907e7d97198344c058b8403d2a07c08174081bcd8af0f4d9e276c0131766fe2",
         "td-header" => "2862fd9186d5cdef3d645af0b43dee9f77ba51beee5d98219e5aae30db11eabc",
         "td-html" => "6b7524012354ff41ee5c6df66a33f0ac359dc93ec87b29cfe75c3658cc36a081",
-        "td-http" => "cd4677dd8739e10a601e224570c1c9ea62a1354ea597212fc52d42cd1d01e696",
-        "td-https" => "9e97ed32eea257591e43786b55897cca8f493a13edd8b31f5eef3e6459788b07",
+        "td-http" => "84e8525dadea3e9183ce6ba9e750a6931b72b2a38185aa7966be8ade4fc0248d",
+        "td-https" => "67ea6bd3a9a885b857244c6b77dd628141b837f57e0707320583f6cb21944c2d",
         "td-json" => "6ac5a50e09d493979e6b7c43a4553489537e428e001be5b44e99942425a0a9d2",
         "td-mime" => "959581604be8f7342e98c1356b80e32bc43527173c5f0fd3e5b9365f6421c614",
-        "td-mta" => "4eeb3690c1b37f26aa92e810c5115d3f13e07b0f0a8cb55db63e937f683b479c",
+        "td-mta" => "f22892234d31b81c7c540e9b24e126b73f04feae4dd12b770836d3f62291921f",
         "td-nfc" => "6b447fb42d5b4e2aa2a02da0817647db6f178d445f8dc3861c7c9a011cce4695",
         "td-postgres" => "855684a250346447ed532fb41d929cafccb26d191ba43d11c11aab9bcab68a0b",
         "td-primitives" => "388616b0ea8bc440730c90424f57a66dd8921b6c6b08ab2518d51d6da561fd13",
         "td-source-scan" => "1b14eed16717e72e43ad4e8bbc33976a11fc3039bff763852ca1cb1a23010542",
         "td-std" => "dcbb42c1e823d334a50812344127347b8cd6e4aef4aee86fc61347a497c984e7",
-        "td-tls-provider" => "46e710a0aaab04b17090c56ce3c7dcb46de35c18b4016ef2091f9969328cb389",
-        "td-transport" => "a01dd790db7e3b4488b5f4d9c72dab5ebdc42157b13d56d83b52f77de964fc1d",
+        "td-tls-provider" => "c262a972677fabd882179883e41b22f1da2745f42e2d48681fbb0372fb8a171b",
+        "td-transport" => "d28cd81ceb5882def88311ef73ca94cef2963b47b50fb19252eea7af7b4cc773",
         "td-unicode" => "9aebff351c846be240eada06183b3efd5d2b7d501c22f707e21d050b02c32b1b",
         _ => {
             return Err(format!(
@@ -194,18 +194,18 @@ pub(crate) fn no_build_script(root: &Path, name: &str) -> Result<(), String> {
 // normal/build graph is checked separately from the complete locked sources.
 // td-crypto's graph is td-tls-provider's and Mozilla's roots: no package in it
 // has a build script that compiles C. Consumers add only local crates.
-const ACTIVE: &str = "webpki-roots v1.0.11|
+const ACTIVE: &str = "webpki-roots v1.0.12|
 ";
 
 /// td-tls-provider's selected graph: rustls with no built-in backend, its
 /// cryptography all td-primitives, which is std only.
 const TLS_PROVIDER_ACTIVE: &str = "once_cell v1.21.4|alloc,race,std
-rustls v0.23.46|custom-provider,std,tls12
-rustls-pki-types v1.15.1|alloc,default,std
-rustls-webpki v0.103.16|alloc,std
+rustls v0.23.49|custom-provider,std,tls12
+rustls-pki-types v1.16.0|alloc,default,std
+rustls-webpki v0.103.17|alloc,std
 subtle v2.6.1|
 untrusted v0.9.0|
-zeroize v1.9.1|alloc,default
+zeroize v1.9.2|alloc,default
 ";
 
 /// Vendored directory names (`name-version`) of the packages the admitted
@@ -295,7 +295,7 @@ pub(crate) fn active_graph(root: &Path, name: &str, output: &str) -> Result<(), 
 /// td-tls-provider's one external line: rustls's engine and nothing else, its
 /// built-in backends off.
 pub(crate) const TLS_PROVIDER_DEPENDENCIES: &[&str] = &[
-    "rustls = { version = \"=0.23.46\", default-features = false, features = [\"custom-provider\", \"std\", \"tls12\"] }",
+    "rustls = { version = \"=0.23.49\", default-features = false, features = [\"custom-provider\", \"std\", \"tls12\"] }",
 ];
 
 #[cfg(test)]
@@ -470,7 +470,7 @@ mod tests {
                 assert!(manifest_pin(name, &bad).is_err());
             }
             for bad in [
-                lock.replace("version = \"0.23.46\"", "version = \"0.23.45\""),
+                lock.replace("version = \"0.23.49\"", "version = \"0.23.45\""),
                 lock.replace("checksum = \"", "checksum = \"0"),
                 format!("{lock}\n[[package]]\nname = \"unapproved\"\nversion = \"1.0.0\"\n"),
             ] {
@@ -497,7 +497,7 @@ mod tests {
             assert!(manifest_pin("td-tls-provider", &bad).is_err());
         }
         for bad in [
-            lock.replace("version = \"0.23.46\"", "version = \"0.23.45\""),
+            lock.replace("version = \"0.23.49\"", "version = \"0.23.45\""),
             lock.replace("checksum = \"", "checksum = \"0"),
             format!("{lock}\n[[package]]\nname = \"unapproved\"\nversion = \"1.0.0\"\n"),
         ] {
@@ -516,10 +516,10 @@ mod tests {
             .filter_map(|line| line.split_once('|').map(|(package, _)| package))
             .collect();
         assert_eq!(dirs.len(), packages.len());
-        assert!(dirs.contains("webpki-roots-1.0.11"));
+        assert!(dirs.contains("webpki-roots-1.0.12"));
         assert!(!dirs.contains("aws-lc-rs-1.19.0"));
-        assert!(!dirs.contains("cc-1.11.0"));
-        assert!(dirs.contains("rustls-0.23.46"));
+        assert!(!dirs.contains("cc-1.15.0"));
+        assert!(dirs.contains("rustls-0.23.49"));
         // The mail graph compiles no PostgreSQL closure, and no runtime.
         assert!(!dirs.iter().any(|dir| dir.starts_with("tokio")));
         assert!(!dirs.iter().any(|dir| dir.starts_with("postgres-")));
@@ -606,16 +606,16 @@ mod tests {
             // A built-in backend, or a C build, back in the selected graph.
             format!("{graph}ring v0.17.14|alloc\n"),
             format!("{graph}aws-lc-rs v1.19.0|alloc,aws-lc-sys,non-fips,prebuilt-nasm\n"),
-            format!("{graph}cc v1.11.0|parallel\n"),
+            format!("{graph}cc v1.15.0|parallel\n"),
             graph.replace(
-                "rustls v0.23.46|custom-provider,std,tls12",
-                "rustls v0.23.46|aws-lc-rs,aws_lc_rs,custom-provider,std,tls12",
+                "rustls v0.23.49|custom-provider,std,tls12",
+                "rustls v0.23.49|aws-lc-rs,aws_lc_rs,custom-provider,std,tls12",
             ),
             graph.replace(
-                "rustls-webpki v0.103.16|alloc,std",
-                "rustls-webpki v0.103.16|alloc,ring,std",
+                "rustls-webpki v0.103.17|alloc,std",
+                "rustls-webpki v0.103.17|alloc,ring,std",
             ),
-            graph.replace("webpki-roots v1.0.11|\n", ""),
+            graph.replace("webpki-roots v1.0.12|\n", ""),
             graph.replace(&crypto.display().to_string(), "/wrong/source"),
             graph.replace(
                 &format!("td-tls-provider v0.1.0 ({})|\n", provider.display()),
@@ -681,12 +681,12 @@ mod tests {
             format!("{tls}aws-lc-rs v1.19.0|alloc,aws-lc-sys,non-fips,prebuilt-nasm\n"),
             format!("{tls}log v0.4.35|\n"),
             tls.replace(
-                "rustls v0.23.46|custom-provider,std,tls12",
-                "rustls v0.23.46|custom-provider,logging,std,tls12",
+                "rustls v0.23.49|custom-provider,std,tls12",
+                "rustls v0.23.49|custom-provider,logging,std,tls12",
             ),
             tls.replace(
-                "rustls-webpki v0.103.16|alloc,std",
-                "rustls-webpki v0.103.16|alloc,ring,std",
+                "rustls-webpki v0.103.17|alloc,std",
+                "rustls-webpki v0.103.17|alloc,ring,std",
             ),
             tls.replace(
                 &format!("td-primitives v0.1.0 ({})|\n", primitives.display()),

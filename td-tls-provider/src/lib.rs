@@ -731,8 +731,8 @@ nist_group!(
     p256,
     secp256r1
 );
-// Offered last, and needed even when never chosen: a TLS 1.2 server holding a
-// P-384 certificate refuses a client that does not list this group.
+// Offered last by clients for TLS 1.2 peers with P-384 certificates.
+// Rustls servers prefer it when both peers support it.
 nist_group!(
     SECP384R1,
     Secp384r1Group,

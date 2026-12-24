@@ -739,7 +739,7 @@ fn remote_named(
         rustls::ClientConnection::new(Arc::new(native), name.try_into().unwrap()).unwrap(),
     )
 }
-fn first_flight(server: &mut TlsSession, client: &mut rustls::Connection) -> Result<(), TlsError> {
+fn client_flight(server: &mut TlsSession, client: &mut rustls::Connection) -> Result<(), TlsError> {
     let mut bytes = Vec::new();
     while client.wants_write() {
         client.write_tls(&mut bytes).unwrap();
@@ -757,7 +757,12 @@ fn first_flight(server: &mut TlsSession, client: &mut rustls::Connection) -> Res
 #[test]
 fn server_session_selected_validity_and_shared_key_retirement() {
     use crate::VerificationFailure as V;
-    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+    // Pause both at the TLS 1.3 retry and after the server signs.
+    for (version, flights, signed) in [
+        (&rustls::version::TLS12, 1, true),
+        (&rustls::version::TLS13, 1, false),
+        (&rustls::version::TLS13, 2, true),
+    ] {
         let (identities, roots) = routed_fixture();
         let clock = ClockControl::new();
         let config = Arc::new(
@@ -801,7 +806,10 @@ fn server_session_selected_validity_and_shared_key_retirement() {
         clock.time.store(NOW, Ordering::SeqCst);
         let mut during = TlsSession::server(config.clone()).unwrap();
         let mut client = remote_named(&roots, version, "old.test");
-        first_flight(&mut during, &mut client).unwrap();
+        for _ in 0..flights {
+            client_flight(&mut during, &mut client).unwrap();
+        }
+        assert_eq!(client.peer_certificates().is_some(), signed);
         assert_eq!(during.status().handshake, None);
         clock.time.store(1_900_000_000, Ordering::SeqCst);
         assert_eq!(
@@ -815,7 +823,11 @@ fn server_session_selected_validity_and_shared_key_retirement() {
         native_client_handshake(&mut established, &mut client).unwrap();
         let mut inflight = TlsSession::server(config.clone()).unwrap();
         let mut client = remote_named(&roots, version, "old.test");
-        first_flight(&mut inflight, &mut client).unwrap();
+        for _ in 0..flights {
+            client_flight(&mut inflight, &mut client).unwrap();
+        }
+        assert_eq!(client.peer_certificates().is_some(), signed);
+        assert_eq!(inflight.status().handshake, None);
         assert_eq!(identities[0].retire_for_test(), Err(crate::Error::Crypto));
         assert!(good.drain_ciphertext(&mut [0; 128]).unwrap() > 0);
         assert_eq!(established.drain_ciphertext(&mut []), Err(TlsError::Crypto));

@@ -79,7 +79,7 @@ private and never re-exports them.
 
 ## Admission
 
-The crate depends on exactly two things: rustls 0.23.46 with `custom-provider`,
+The crate depends on exactly two things: rustls 0.23.49 with `custom-provider`,
 `std` and `tls12` and no built-in backend, and local td-primitives. It is
 admitted beside td-crypto and its consumers in `builder/src/crypto_policy.rs`, which
 pins its manifest, lock, rustls line and selected graph (td-crypto's rustls

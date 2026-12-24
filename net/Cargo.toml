@@ -34,9 +34,9 @@ path = "src/main.rs"
 # ever does compile.
 # webpki-roots is the trust store the transport's public roots are; the exact
 # pin is the reviewed store.
-rustls = { version = "0.23.46", default-features = false, features = ["custom-provider", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["custom-provider", "std", "tls12"] }
 sha2 = "0.11"
-webpki-roots = "=1.0.11"
+webpki-roots = "=1.0.12"
 td-alloc = { path = "../td-alloc" }
 td-inflate = { path = "../td-inflate" }
 td-engine = { path = "../engine" }

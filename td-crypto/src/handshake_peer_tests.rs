@@ -1559,7 +1559,7 @@ fn assert_client_accepts(
         .unwrap_or_else(|failure| panic!("{plan:?} {suite:?}: {failure:?}"));
     assert_eq!(outcome.version, version_of(version), "{plan:?}");
     assert_eq!(outcome.suite, suite, "{plan:?}");
-    assert_eq!(outcome.group, rustls::NamedGroup::X25519, "{plan:?}");
+    assert_eq!(outcome.group, rustls::NamedGroup::secp384r1, "{plan:?}");
     assert_eq!(outcome.signatures, 1, "{plan:?}");
     assert_eq!(outcome.peer, PeerEvidence::VerifiedServerName);
     outcome
@@ -2036,7 +2036,7 @@ fn td_server_verifies_independent_client_proofs() {
             C::TLS13_AES_256_GCM_SHA384
         };
         assert_eq!(outcome.suite, suite, "{plan:?}");
-        assert_eq!(outcome.group, rustls::NamedGroup::X25519, "{plan:?}");
+        assert_eq!(outcome.group, rustls::NamedGroup::secp384r1, "{plan:?}");
         assert_eq!(outcome.signatures, 1, "{plan:?}");
         assert!(outcome.offered.contains(&plan.claim), "{plan:?}");
         assert_eq!(

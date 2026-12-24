@@ -15,7 +15,7 @@ td-calendar, td-civil, td-fs, td-json and td-std. The mail lock also
 includes td-encoding, td-header, td-html, td-mime, td-nfc, td-postgres
 and td-unicode.
 
-td-tls-provider's lock holds Rustls 0.23.46 with no backend feature (custom
+td-tls-provider's lock holds Rustls 0.23.49 with no backend feature (custom
 provider, std, TLS 1.2) and local std-only td-primitives. Its selected graph
 is once_cell, rustls, rustls-pki-types, rustls-webpki, subtle, untrusted and
 zeroize. ring and its build tools are locked through rustls-webpki's weak
@@ -24,7 +24,7 @@ lock at the same version and checksum, so the common offline vendor serves
 it; a policy test holds that.
 
 td-crypto's direct inputs are that same Rustls line, local td-tls-provider and
-td-primitives, and webpki-roots 1.0.11 (compiled Mozilla root data). Rustls
+td-primitives, and webpki-roots 1.0.12 (compiled Mozilla root data). Rustls
 owns TLS, webpki validates certificates and pki-types represents their
 forms; td-tls-provider and td-primitives supply every cryptographic
 operation. Its selected graph is td-tls-provider's seven registry packages
@@ -45,21 +45,21 @@ artifact packaging must retain all applicable notices, including root data.
 
 | Package | Version | Selected graph | Upstream license expression |
 | --- | --- | --- | --- |
-| cc | 1.11.0 | inactive | MIT OR Apache-2.0 |
+| cc | 1.15.0 | inactive | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | inactive | MIT OR Apache-2.0 |
-| find-msvc-tools | 0.1.15 | inactive | MIT OR Apache-2.0 |
+| find-msvc-tools | 0.1.18 | inactive | MIT OR Apache-2.0 |
 | getrandom | 0.2.17 | inactive | MIT OR Apache-2.0 |
-| libc | 0.2.191 | inactive | MIT OR Apache-2.0 |
+| libc | 0.2.192 | inactive | MIT OR Apache-2.0 |
 | once_cell | 1.21.4 | active | MIT OR Apache-2.0 |
 | ring | 0.17.14 | inactive | Apache-2.0 AND ISC |
-| rustls | 0.23.46 | active | Apache-2.0 OR ISC OR MIT |
-| rustls-pki-types | 1.15.1 | active | MIT OR Apache-2.0 |
-| rustls-webpki | 0.103.16 | active | ISC |
+| rustls | 0.23.49 | active | Apache-2.0 OR ISC OR MIT |
+| rustls-pki-types | 1.16.0 | active | MIT OR Apache-2.0 |
+| rustls-webpki | 0.103.17 | active | ISC |
 | shlex | 2.0.1 | inactive | MIT OR Apache-2.0 |
 | subtle | 2.6.1 | active | BSD-3-Clause |
 | untrusted | 0.9.0 | active | ISC |
 | wasi | 0.11.1+wasi-snapshot-preview1 | inactive | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
-| webpki-roots | 1.0.11 | active | CDLA-Permissive-2.0 |
+| webpki-roots | 1.0.12 | active | CDLA-Permissive-2.0 |
 | windows-sys | 0.52.0 | inactive | MIT OR Apache-2.0 |
 | windows-targets | 0.52.6 | inactive | MIT OR Apache-2.0 |
 | windows_aarch64_gnullvm | 0.52.6 | inactive | MIT OR Apache-2.0 |
@@ -70,7 +70,7 @@ artifact packaging must retain all applicable notices, including root data.
 | windows_x86_64_gnu | 0.52.6 | inactive | MIT OR Apache-2.0 |
 | windows_x86_64_gnullvm | 0.52.6 | inactive | MIT OR Apache-2.0 |
 | windows_x86_64_msvc | 0.52.6 | inactive | MIT OR Apache-2.0 |
-| zeroize | 1.9.1 | active | Apache-2.0 OR MIT |
+| zeroize | 1.9.2 | active | Apache-2.0 OR MIT |
 
 ## PostgreSQL client
 

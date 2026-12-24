@@ -188,7 +188,10 @@ fn client_configuration_verifies_trust_name_alpn_and_full_handshakes() {
                 for peer in [&client, &server] {
                     assert!(!peer.is_handshaking());
                     assert_eq!(peer.protocol_version(), Some(version.version));
-                    assert_eq!(peer.handshake_kind(), Some(rustls::HandshakeKind::Full));
+                    assert_eq!(
+                        peer.handshake_kind(),
+                        Some(crate::tls_smoke::full_handshake(version, false))
+                    );
                     assert_eq!(peer.alpn_protocol(), alpn);
                 }
                 let message = [0xa5; 16_384];

@@ -677,7 +677,7 @@ Peer verification still uses the separate pinned path/handshake inventories.
 
 Public construction copies the vector of the compiled upstream anchors;
 its subject/key/name-constraint bytes remain borrowed static data. The
-reviewed set currently contains 118 anchors. Existing checksum/lock admission
+reviewed set currently contains 112 anchors. Existing checksum/lock admission
 pins the data; a test checks the complete retained list and count. It uses
 upstream anchor constraints, without reparsing public roots through the
 narrow private-CA certificate subset. Public trust is allowed only for

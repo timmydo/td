@@ -289,7 +289,7 @@ fn public_trust_inventory_and_source_are_fixed() {
     send_sync::<TrustStore>();
     let store = TrustStore::public_roots().unwrap();
     assert!(store.uses_public_roots());
-    assert_eq!(store.anchor_count(), 118);
+    assert_eq!(store.anchor_count(), 112);
     assert_eq!(store.roots.roots, webpki_roots::TLS_SERVER_ROOTS);
     assert!(rustls::crypto::CryptoProvider::get_default().is_none());
 }

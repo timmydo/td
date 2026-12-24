@@ -715,7 +715,7 @@ and use unique leaf serials under their generated CA. No client-chain result
 is gateway authorization; the mail adapter must apply its peer policy after
 handshake completion. These are private backend tests, not service adapters.
 
-The baseline round trips assert X25519 key exchange and AES-256-GCM/SHA-384 suites
+The baseline round trips assert P-384 key exchange and AES-256-GCM/SHA-384 suites
 for both versions. The fixture certificate and handshake signatures use
 ECDSA P-256/SHA-256. The algorithm-policy cases below cover the additional
 classical groups and suites. Handshakes signed with RSA, P-384, P-521 and
