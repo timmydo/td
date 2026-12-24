@@ -829,8 +829,21 @@ fn open_waiting(
         .unwrap_or_else(|_| Err(std::io::ErrorKind::Other.into()))
 }
 
-/// The whole of a file the shell sources.
-pub fn read_file(sh: &Shell, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+/// The whole of a file the shell sources, as text without its NULs. A directory
+/// is empty, since dash reads one as end of file; bytes that are not UTF-8 are
+/// `InvalidData`, as they are for a script run by name.
+pub fn read_source(sh: &Shell, path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = match read_file(sh, path) {
+        Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => return Ok(String::new()),
+        read => read?,
+    };
+    let mut text = String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error()))?;
+    exec::drop_nuls(&mut text);
+    Ok(text)
+}
+
+fn read_file(sh: &Shell, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     let who = sh.listening();
     let mut file = open_waiting(who, path, OpenOptions::new().read(true))?;
     let mut bytes = Vec::new();
@@ -2916,14 +2929,22 @@ pub fn run_capturing_bash(src: &str) -> (i32, String, String) {
 
 #[cfg(test)]
 fn run_capturing_as(src: &str, bash: bool) -> (i32, String, String) {
+    capturing(|sh| {
+        sh.bash = bash;
+        exec::run_program(sh, src)
+    })
+}
+
+/// What `run` answers and writes in a shell of its own.
+#[cfg(test)]
+pub fn capturing(run: impl FnOnce(&mut Shell) -> i32 + Send) -> (i32, String, String) {
     on_shell_stack(|| {
         let out = Arc::new(Mutex::new(CaptureBuffer::default()));
         let err = Arc::new(Mutex::new(CaptureBuffer::default()));
         let mut sh = Shell::new_for_test();
-        sh.bash = bash;
         sh.fds.set(1, Fd::WriteBuf(out.clone()));
         sh.fds.set(2, Fd::WriteBuf(err.clone()));
-        let status = exec::run_program(&mut sh, src);
+        let status = run(&mut sh);
         // Dropped before the buffers are read, as `main` drops the shell before
         // it returns: that is what joins the background jobs, and their output
         // goes into these same buffers.

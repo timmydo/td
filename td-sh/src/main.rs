@@ -168,6 +168,48 @@ mod startup_tests {
     use super::startup;
 
     #[test]
+    fn an_unreadable_profile_is_named_and_a_missing_one_is_not() {
+        let dir = td_fs::TempDir::new("td-sh-profile").unwrap();
+        std::fs::write(dir.join("bytes"), b"# caf\xe9\nX=1\n").unwrap();
+        std::fs::write(dir.join("good"), "X=1\n").unwrap();
+        std::fs::create_dir(dir.join("directory")).unwrap();
+        for (name, set, named) in [
+            ("bytes", None, true),
+            ("good", Some("1"), false),
+            ("directory", None, false),
+            ("absent", None, false),
+        ] {
+            let path = dir.join(name).to_str().unwrap().to_string();
+            let (_, _, said) = crate::process::capturing(|sh| {
+                assert_eq!(super::read_profile(sh, &path), None);
+                assert_eq!(sh.get_var("X").as_deref(), set, "{name}");
+                0
+            });
+            let want = format!("can't read '{path}': ");
+            assert_eq!(said.contains(&want), named, "{said}");
+            assert_eq!(said.is_empty(), !named, "{said}");
+        }
+        // One there is no memory to read is a failure, whatever its name.
+        let path = dir.join("good").to_str().unwrap().to_string();
+        for (interactive, ended, status) in [(false, Some(1), 1), (true, None, 1)] {
+            let (got, _, said) = crate::process::capturing(|sh| {
+                sh.interactive = interactive;
+                let usual = std::mem::replace(
+                    &mut sh.allowance,
+                    crate::exec::ShellAllowance(Some(std::sync::Arc::new(
+                        crate::allocation::Alloc::new(0),
+                    ))),
+                );
+                let ran = super::read_profile(sh, &path);
+                sh.allowance = usual;
+                assert_eq!(ran, ended);
+                ran.unwrap_or(sh.status)
+            });
+            assert_eq!((got, said.as_str()), (status, ""));
+        }
+    }
+
+    #[test]
     fn bash_startup_flags_stop_at_the_first_other_word() {
         let parse =
             |args: &[&str]| startup(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -413,9 +455,10 @@ fn run(
 /// session: `/etc/profile` first, then the user's own. `Some(code)` means one of
 /// them ran an `exit` and the shell is over.
 ///
-/// A missing or unreadable profile is not an error and not a diagnostic — an
-/// account with no `.profile` is the ordinary case, and a login that complained
-/// about it would put a message on every console every boot. A profile that
+/// A missing profile, or one this user may not read, is not an error and not a
+/// diagnostic — an account with no `.profile` is the ordinary case, and a login
+/// that complained about it would put a message on every console every boot. One
+/// that cannot be read for any other reason is named and skipped. A profile that
 /// FAILS mid-way is not fatal either, which is what keeps a typo in one from
 /// costing the operator their session -- though its `$?` does carry, as it does
 /// under both references.
@@ -453,9 +496,28 @@ fn read_profiles(sh: &mut Shell) -> Option<i32> {
 /// immediately.
 fn read_profile(sh: &mut Shell, path: &str) -> Option<i32> {
     sh.interrupts.settle();
-    let read = crate::process::read_file(sh, std::path::Path::new(path)).ok()?;
-    let mut src = String::from_utf8(read).ok()?;
-    exec::drop_nuls(&mut src);
+    let src = match crate::process::read_source(sh, std::path::Path::new(path)) {
+        Ok(src) => src,
+        Err(e) => {
+            use std::io::ErrorKind::{
+                Interrupted, NotADirectory, NotFound, OutOfMemory, PermissionDenied,
+            };
+            match e.kind() {
+                NotADirectory | NotFound | PermissionDenied => {}
+                Interrupted => {
+                    let code = 128 + i32::from(SIGINT);
+                    exec::end_interrupted_line(sh, code);
+                    sh.set_status(code);
+                }
+                OutOfMemory => return refused_profile(sh),
+                _ => {
+                    let why = exec::strerror(&e);
+                    let _ = exec::diag(sh, &format!("can't read '{path}': {why}"));
+                }
+            }
+            return None;
+        }
+    };
     // A profile is read from a real file, which is ash's `pf_fd > 0`: an
     // INTERACTIVE login still reports the line of a failure inside one, where
     // the same failure typed at its prompt reports none.
@@ -476,12 +538,7 @@ fn read_profile(sh: &mut Shell, path: &str) -> Option<i32> {
         // td's own `/etc/profile` ends its autotest branch with `exit 0`, which
         // is what powers the VM off; a shell that swallowed it would sit at a
         // prompt on ttyS0 until the harness timed the boot out.
-        Err(exec::Sig::Allocation) if !sh.interactive => Some(sh.allocation_status()),
-        Err(exec::Sig::Allocation) => {
-            exec::unwind_pending_to(sh, 0);
-            sh.set_status(1);
-            None
-        }
+        Err(exec::Sig::Allocation) => refused_profile(sh),
         Err(exec::Sig::Exit(code)) => Some(code),
         // A FATAL error -- a syntax error, or `${x:?}` -- ends the login too,
         // unless the shell is interactive. That is ash's rule rather than a
@@ -523,6 +580,16 @@ fn read_profile(sh: &mut Shell, path: &str) -> Option<i32> {
             None
         }
     }
+}
+
+/// A profile that ran out of memory ends the login, except at a prompt.
+fn refused_profile(sh: &mut Shell) -> Option<i32> {
+    if !sh.interactive {
+        return Some(sh.allocation_status());
+    }
+    exec::unwind_pending_to(sh, 0);
+    sh.set_status(1);
+    None
 }
 
 /// Read one line from the script's shared input descriptor.

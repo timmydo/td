@@ -752,6 +752,16 @@ fn an_interrupted_profile_leaves_a_session() -> Result<(), Box<dyn std::error::E
         shell.say("echo status=$?")?;
         shell.transcript.until(b"status=130\r\n");
     }
+    // One that says nothing is read until it does.
+    let mut shell = started(":", "exec ./child")?;
+    let profile = shell.fifo(".profile")?;
+    shell.say("PS1='LOG''IN ' HOME=$PWD exec ./child -l")?;
+    let writer = std::fs::OpenOptions::new().write(true).open(profile)?;
+    shell.terminal.master().write_all(INTERRUPT)?;
+    shell.transcript.until(b"LOGIN ");
+    drop(writer);
+    shell.say("echo status=$?")?;
+    shell.transcript.until(b"status=130\r\n");
     Ok(())
 }
 

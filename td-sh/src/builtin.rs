@@ -2886,24 +2886,24 @@ fn dot(sh: &mut Shell, argv: &[String]) -> R<()> {
     let Some((path, found)) = dot_path(sh, name) else {
         return special_usage_error(sh, &format!("{name}: not found"));
     };
-    // Only a failure to OPEN raises. A read that then fails -- a directory, most
-    // often -- reaches dash's input layer as EOF, so it sources nothing and
-    // reports 0; `. ./dir/` is pinned that way for dash in the corpus.
-    let text = match process::read_file(sh, &path) {
-        Ok(bytes) => {
-            let mut t = String::from_utf8(bytes).unwrap_or_default();
-            exec::drop_nuls(&mut t);
-            t
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => String::new(),
+    // A directory sources nothing and reports 0; `. ./dir/` is pinned that way
+    // for dash in the corpus. A file that cannot be read WHOLE raises like one
+    // that cannot be opened, before any of it runs.
+    let text = match process::read_source(sh, &path) {
+        Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
             return Err(crate::interrupt::Interrupted.into())
         }
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         // ash quotes the name here and nowhere else (`can't open '%s'`,
         // ash.c:11257), and reports through `perror` as `cd` does.
         Err(e) => {
+            let verb = match e.kind() {
+                std::io::ErrorKind::InvalidData => "read",
+                _ => "open",
+            };
             let why = exec::strerror(&e);
-            return special_usage_error(sh, &format!("can't open '{found}': {why}"));
+            return special_usage_error(sh, &format!("can't {verb} '{found}': {why}"));
         }
     };
     // OPERANDS become the file's positional parameters, and only then: given
@@ -5439,6 +5439,28 @@ mod tests {
         assert_eq!((status, out.as_str()), (2, ""));
         assert!(err.contains("not found"), "{err:?}");
         std::fs::remove_dir_all(base.to_string()).unwrap();
+    }
+
+    /// A file that is not UTF-8 is refused like one that cannot be opened, and
+    /// not taken for an empty one.
+    #[test]
+    fn dot_refuses_a_file_that_is_not_utf8() {
+        let dir = td_fs::TempDir::new("td-sh-dot-bytes").unwrap();
+        std::fs::write(dir.join("f"), b"# caf\xe9\necho ran\n").unwrap();
+        std::fs::create_dir(dir.join("d")).unwrap();
+        let at = dir.display();
+        let (status, out, err) = run_capturing(&format!("cd '{at}'; . ./f; echo on"));
+        assert_eq!((status, out.as_str()), (2, ""), "{err}");
+        assert!(err.contains("can't read './f': "), "{err}");
+        let (status, out, err) = run_capturing(&format!("cd '{at}'; . ./d; echo $?"));
+        assert_eq!((status, out.as_str(), err.as_str()), (0, "0\n", ""));
+        // Nor is a refused allocation a file that cannot be opened.
+        let mut sh = crate::exec::Shell::new_for_test();
+        sh.allowance = crate::exec::ShellAllowance(Some(std::sync::Arc::new(
+            crate::allocation::Alloc::new(0),
+        )));
+        let stopped = super::dot(&mut sh, &[".".into(), format!("{at}/f")]);
+        assert!(matches!(stopped, Err(crate::exec::Sig::Allocation)));
     }
 
     /// `source` is `.` under another name, as it is in ash -- which gives both
