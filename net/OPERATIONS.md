@@ -1,7 +1,8 @@
 # Public release operations
 
-Publish signed static artifacts on demand. No renewal timer or periodic
-signing job is required. A non-expiring root policy keeps its selected image
+Publish signed static artifacts on demand;
+[AUTO-RELEASES.md](AUTO-RELEASES.md) proposes doing it unattended. No
+renewal timer or periodic signing job is required. A non-expiring root policy keeps its selected image
 and installer signatures valid while the publisher is offline. Signatures
 establish authenticity, not that a release is newest or free of security bugs.
 
