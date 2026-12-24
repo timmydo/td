@@ -834,6 +834,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
     use std::thread;
+    use std::time::{Duration, Instant};
     use td_kv_format::entry_size;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1539,29 +1540,57 @@ mod tests {
             .map(|_| {
                 let store = Arc::clone(&store);
                 let stop = Arc::clone(&stop);
-                thread::spawn(move || {
+                let latest = Arc::new(AtomicU64::new(0));
+                let shown = Arc::clone(&latest);
+                let thread = thread::spawn(move || {
                     let mut seen = 0usize;
                     while !stop.load(AtomicOrdering::SeqCst) {
                         let txn = store.read();
                         let a = txn.table("a").and_then(|t| t.get(b"k").map(<[u8]>::to_vec));
                         let b = txn.table("b").and_then(|t| t.get(b"k").map(<[u8]>::to_vec));
                         assert_eq!(a, b, "torn multi-table snapshot");
+                        let round = String::from_utf8(a.expect("value")).expect("text");
+                        shown.store(round.parse().expect("round"), AtomicOrdering::SeqCst);
                         seen += 1;
                     }
                     seen
-                })
+                });
+                (thread, latest)
             })
             .collect();
 
-        for round in 1..=200u32 {
+        /// Stops the readers however the commits end.
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+        let stop = Stop(stop);
+        'commits: for round in 1..=200u64 {
             let mut txn = store.write();
             let value = round.to_string();
             txn.insert("a", b"k", value.as_bytes());
             txn.insert("b", b"k", value.as_bytes());
             txn.commit().expect("commit");
+            // The commits can all finish before a reader first runs, so
+            // wait now and then for each to read what was just written.
+            if round.is_multiple_of(20) {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                for (reader, latest) in &readers {
+                    while latest.load(AtomicOrdering::SeqCst) < round {
+                        // Only a panic ends one early: its join says why.
+                        if reader.is_finished() {
+                            break 'commits;
+                        }
+                        assert!(Instant::now() < deadline, "a reader never saw {round}");
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
         }
-        stop.store(true, AtomicOrdering::SeqCst);
-        for reader in readers {
+        drop(stop);
+        for (reader, _) in readers {
             assert!(reader.join().expect("reader thread") > 0);
         }
 
