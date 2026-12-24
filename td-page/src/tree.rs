@@ -584,6 +584,9 @@ impl Tree {
         summary: NodeId,
         page: &Budget,
     ) -> Result<BudgetShared<Self>, BudgetError> {
+        if self.scripting {
+            return Err(BudgetError::Limit);
+        }
         let owner = self
             .document
             .node(summary)
@@ -655,7 +658,7 @@ impl Tree {
             Source::Markup,
             page,
             true,
-            false,
+            true,
             values,
         )
     }

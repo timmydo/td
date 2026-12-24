@@ -47,6 +47,7 @@
                 else if(ns===htmlURI){
                     const name=native("localName",id);
                     proto=name==="iframe"?HTMLIFrameElement.prototype:HTMLElement.prototype;
+                    if(name==="details")proto=HTMLDetailsElement.prototype;
                     if(forms && name==="form")proto=forms.form;
                     if(forms && name==="button")proto=forms.button;
                 }
@@ -1518,6 +1519,15 @@
     const customElements=create(CustomElementRegistry.prototype);
     define(window,"customElements",{value:customElements,configurable:true,enumerable:true});
     define(window,"CustomElementRegistry",{value:CustomElementRegistry,configurable:true,writable:true});
+    function detailsId(node) {
+        const id=htmlId(node);
+        if(native("localName",id)!=="details")throw new BadReceiver("Expected details");
+        return id;
+    }
+    class HTMLDetailsElement extends HTMLElement {
+        get open(){return native("getAttribute",detailsId(this),"open")!==null;}
+        set open(value){edit("toggleAttribute",detailsId(this),"open",value?1:0);}
+    }
     class HTMLIFrameElement extends HTMLElement {}
     class HTMLInputElement extends HTMLElement {
         get value() {return native("value",inputId(this));}
@@ -2013,7 +2023,7 @@
     }
     window.self=window;
     window.window=window;
-    for(const type of [Node,Element,HTMLElement,HTMLIFrameElement,HTMLInputElement,
+    for(const type of [Node,Element,HTMLElement,HTMLDetailsElement,HTMLIFrameElement,HTMLInputElement,
                        Document,DocumentFragment,ShadowRoot,CharacterData,Text,Comment,DocumentType,NodeList])
         define(window,type.name,{value:type,configurable:true,writable:true});
     for(const target of [Node,Node.prototype]) {
@@ -2279,7 +2289,7 @@
             sampleGeometry();
         };
     }
-    for(const kind of ["click","keydown","keyup","input","change","load","error","submit","invalid"]) {
+    for(const kind of ["click","keydown","keyup","input","change","load","error","submit","invalid","toggle"]) {
         handlerProperty(window,EventTarget,kind);
         handlerProperty(Document.prototype,Document,kind);
         handlerProperty(Element.prototype,Element,kind);
@@ -2524,6 +2534,10 @@
         if(type==="fragment" || type==="traverse") return moveHistory(type,id);
         if(type==="timer") return fireTimer();
         if(type==="observe") return observe();
+        if(type==="disclose"){
+            edit("toggleAttribute",id,"open",-1);
+            return dispatch(wrap(id),new Event("toggle",{__proto__:null}),true);
+        }
         if(type==="sweep") return collect();
         if(type==="readystatechange") {
             readyState="complete";

@@ -534,7 +534,11 @@ impl Dom {
                         || self.tree.node(id).and_then(Node::element).is_some_and(|e| {
                             e.namespace == Namespace::Html && e.name.as_str() == "button"
                         }));
-                if !writable(name) && !canvas_size && !drawing && !disabled {
+                let open = name == "open"
+                    && self.tree.node(id).and_then(Node::element).is_some_and(|e| {
+                        e.namespace == Namespace::Html && e.name.as_str() == "details"
+                    });
+                if !writable(name) && !canvas_size && !drawing && !disabled && !open {
                     return Err(BindingError::Type("Unsupported attribute mutation"));
                 }
                 if matches!(action, RemoveAttribute) {

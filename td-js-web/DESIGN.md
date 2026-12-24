@@ -1026,6 +1026,11 @@ Mutations admit id, class, style, title, hidden, lang, dir, role, v-cloak,
 data-* and aria-*. HTML buttons and public inputs also reflect the
 boolean disabled attribute and admit its mutation. Host clicks on a
 disabled button or input, including its descendants, are suppressed.
+HTMLDetailsElement reflects the boolean open attribute and accepts
+its mutation. For a browser activation, Session::disclose checks an
+attached HTML details identity, toggles the attribute through the
+ordinary observable edit path and dispatches a trusted non-bubbling
+toggle event in that task. Script writes alone emit no toggle event.
 Other mutations throw TypeError. In particular, the
 binding keeps input type and autocomplete fixed and cannot set
 handlers or change resource and navigation targets this way.
@@ -1368,7 +1373,7 @@ state, listener lists and event brands private to the realm. DOM
 exceptions use built-in errors. Dedicated UI event classes, inline
 handler attributes and legacy event initialization remain to come.
 
-Script can assign onclick, oninput, onchange, onkeydown, onkeyup,
+Script can assign onclick, oninput, onchange, onkeydown, onkeyup, ontoggle,
 onload and onerror on window, document and elements. Document also
 exposes onreadystatechange. Body and frameset onload and onerror
 reflect the window handlers. Unbound window accessors default to the

@@ -134,7 +134,7 @@ A page made, laid out and painted, and the places over it:
   shown and framed focused by its own box as a block-level control is,
   not by the boxes its `::before` and `::after` lay in it.
 
-The interactive `pipeline::parse` also marks the first direct HTML
+The interactive `pipeline::parse` and script snapshots mark the first direct HTML
 summary child of each details element in the same index as fieldset
 state. Each sibling list is scanned at most once for that purpose.
 The effective open state supplies selector matching and box generation.
@@ -142,8 +142,9 @@ The page sheet adds a generated marker on those pages. A summary joins
 the control ring by its box, yielding to links and controls inside it.
 `Tree::toggled` shares the document and indices, charging a byte per
 node for the new immutable toggle map. A different tree handle forces
-a fresh cascade. Passive `markup_page` callers and script snapshots
-keep their fully expanded content.
+a fresh cascade. Script snapshots read the live attribute and never
+apply a toggle map. Passive `markup_page` callers keep their fully
+expanded content.
 
 The style set records use of hover, focus and target selectors.
 Markup and scripted snapshots can project focus and the pointer's

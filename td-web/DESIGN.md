@@ -1627,15 +1627,18 @@ nothing moved to or selected. A relayout that steps down to another
 rung's tree (§10, "Cuts") lets the selection, the marks and the focused
 link go, places of the old tree naming nothing in the new.
 
-**Disclosures.** On a native markup page a details element with an
+**Disclosures.** On a markup page a details element with an
 explicit summary shows its first such child and a disclosure marker.
 A closed one hides its other children from layout, selection and the
 focus ring. Click the summary or press Space or Enter on it to toggle
 `open`. A link inside follows its own address. The render thread
 cascades again, keeping the old layout until success. The document,
 form edits and focus on the summary survive the change. Multiple
-activations use the latest requested state. Details without a summary
-stay expanded. Named groups and scripted toggle events are unsupported.
+native activations use the latest requested state. On a scripted page,
+an uncanceled summary click or a keyboard activation posts a task to
+toggle the live attribute and dispatch a toggle event. A stopped or busy
+session refuses the keyboard action. Details without a summary stay
+expanded. Named groups are unsupported.
 
 **Navigation controls.** Back and Forward to the left of the address
 field include the live document's History API entries. The third button

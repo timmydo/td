@@ -354,3 +354,81 @@ fn cancelling_a_labelled_submitter_never_sends_the_form() {
     assert_eq!(table.urls(), [HERE]);
     assert!(table.posts.lock().unwrap().is_empty());
 }
+
+#[test]
+fn github_file_summary_updates_open_and_preserves_the_filter() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r#"
+      <style>details[open]+p{display:none}</style>
+      <details id=d><summary id=s>Files changed</summary>patch<input id=q></details>
+      <p>closed</p><p id=status>start</p>
+      <script>
+      const d=document.getElementById("d"),statusNode=document.getElementById("status");
+      d.addEventListener("toggle",e=>{
+         if (e.isTrusted && !e.bubbles && e.target===d)
+           statusNode.textContent=d.open?'expanded':'collapsed';
+      })
+      </script>"#,
+    );
+    let s = by_id(&app, "s");
+    let q = by_id(&app, "q");
+    let d = by_id(&app, "d");
+    assert!(!page_text(&app).contains("patch"));
+    assert!(app.current.view.index_of(laid(&app), q).is_none());
+    assert!(painted(&mut app).iter().any(|g| g.1 == '▶'));
+    app.click_at(on_control(&app, s), 5000);
+    computed::poll_until_idle(&mut app);
+    let text = page_text(&app);
+    assert!(
+        text.contains("patch") && text.contains("expanded") && !text.contains("closed"),
+        "{text}"
+    );
+    assert_eq!(laid(&app).tree().attribute(d, "open"), Some(""));
+    assert_eq!(app.focused(), Some(s));
+    key(&mut app, "Tab");
+    key(&mut app, "x");
+    computed::poll_until_idle(&mut app);
+    assert_eq!(app.focused(), Some(q));
+    key(&mut app, "S-Tab");
+    computed::poll_until_idle(&mut app);
+    key(&mut app, "space");
+    computed::poll_until_idle(&mut app);
+    assert!(!page_text(&app).contains("patch"));
+    assert!(page_text(&app).contains("collapsed"));
+    assert_eq!(laid(&app).tree().attribute(d, "open"), None);
+    key(&mut app, "Return");
+    computed::poll_until_idle(&mut app);
+    assert_eq!(
+        laid(&app).tree().public(q),
+        Some(td_page::controls::Public::Text("x"))
+    );
+    assert!(page_text(&app).contains("patch"));
+    assert_eq!(table.urls(), [HERE]);
+}
+
+#[test]
+fn forge_log_preview_respects_prevent_default_and_scripted_open() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r#"
+        <details open><summary id=s>Builder output</summary>latest</details>
+        <noscript>fallback</noscript>
+        <script>
+        const d=document.querySelector('details');
+        d.open=false;
+        document.querySelector('summary').onclick=e=>e.preventDefault();
+        </script>"#,
+    );
+    let s = by_id(&app, "s");
+    assert!(!page_text(&app).contains("latest"));
+    app.click_at(on_control(&app, s), 5000);
+    computed::poll_until_idle(&mut app);
+    assert!(!page_text(&app).contains("latest"));
+    assert!(!page_text(&app).contains("fallback"));
+    assert_eq!(table.urls(), [HERE]);
+}

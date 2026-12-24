@@ -950,6 +950,24 @@ impl Session {
         result
     }
 
+    /// Apply the host's uncanceled default action to an attached disclosure.
+    pub fn disclose(&mut self, host: &mut dyn PageHost, owner: NodeId) -> Result<(), Termination> {
+        if !self.attached(host, owner)?
+            || !self
+                .page
+                .document()
+                .node(owner)
+                .and_then(|n| n.element())
+                .is_some_and(|e| e.namespace == Namespace::Html && e.name.as_str() == "details")
+        {
+            return Ok(());
+        }
+        let out = self
+            .page
+            .step(host, Task::Dispatch("disclose", owner), SLICE)?;
+        self.finish(host, out).map(|_| ())
+    }
+
     /// Current public edit state. HTML snapshots preserve default attributes.
     pub fn control(&self, target: NodeId) -> Option<Control<'_>> {
         self.page.control(target)

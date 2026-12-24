@@ -235,3 +235,31 @@ fn adjacent_insertions_keep_identity_and_use_literal_text() {
     "#,
     );
 }
+
+#[test]
+fn open_reflects_only_on_html_details() {
+    let mut p = page(
+        "<details open><summary>Show</summary></details><dialog></dialog>",
+        false,
+    );
+    run(
+        &mut p,
+        r#"
+        const d=document.querySelector("details"),other=document.querySelector("dialog");
+        if(!(d instanceof HTMLDetailsElement) || !d.open)throw 1;
+        d.open=0;
+        if(d.hasAttribute("open"))throw 2;
+        d.setAttribute("OPEN","value");
+        if(!d.open)throw 3;
+        d.toggleAttribute("open");
+        if(d.open)throw 4;
+        d.open=true;
+        if(d.getAttribute("open")!=="")throw 5;
+        const property=Object.getOwnPropertyDescriptor(HTMLDetailsElement.prototype,"open");
+        for(const call of [()=>property.get.call(other),()=>property.set.call(other,true),
+                ()=>other.setAttribute("open",""),()=>other.toggleAttribute("open")]){
+            try{call();throw 6}catch(e){if(!(e instanceof TypeError))throw e}
+        }
+    "#,
+    );
+}

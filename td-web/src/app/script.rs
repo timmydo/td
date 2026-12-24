@@ -961,6 +961,17 @@ impl App {
 }
 
 impl App {
+    pub(super) fn disclose(&mut self, owner: NodeId) {
+        if !self.live_edit() || self.current.task.is_some() {
+            self.message = Some(Cow::Borrowed(
+                "disclosure unchanged: script stopped or busy",
+            ));
+            return;
+        }
+        self.current.view.selection = None;
+        self.post_background(Event::Disclose(owner), Follow::default());
+    }
+
     pub(super) fn reset_public(&mut self, form: NodeId) {
         if !self.live_edit() || self.current.task.is_some() {
             self.message = Some(Cow::Borrowed("form not reset: script stopped or busy"));

@@ -5867,6 +5867,12 @@ impl App {
         };
         let document = page.tree.document();
         if page.tree.is_summary(node) {
+            if self.current.doc.script.is_some() {
+                if let Some(owner) = document.node(node).and_then(|n| n.parent()) {
+                    self.disclose(owner);
+                }
+                return true;
+            }
             let tree = self.current.pending_style.as_ref().unwrap_or(&page.tree);
             match tree.toggled(node, &page.budget) {
                 Ok(next) => {

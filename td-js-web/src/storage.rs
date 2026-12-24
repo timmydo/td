@@ -369,6 +369,17 @@ impl StoredSession {
             .click_with_activation(&mut access, target, activation)
     }
 
+    /// Toggle the attached details element chosen by the browser.
+    pub fn disclose(
+        &mut self,
+        storage: &mut Storage,
+        host: &mut dyn PageHost,
+        owner: NodeId,
+    ) -> Result<(), Termination> {
+        let mut access = self.access(storage, host)?;
+        self.inner.disclose(&mut access, owner)
+    }
+
     /// Public values from a completed task, as for Session::control.
     pub fn control(&self, target: NodeId) -> Option<super::Control<'_>> {
         self.inner.control(target)

@@ -439,6 +439,7 @@ impl Key {
 pub enum Event {
     Passkey(Option<BudgetShared<crate::app::passkey::Answer>>),
     Click(NodeId, Option<NodeId>),
+    Disclose(NodeId),
     Key(NodeId, Key),
     Text(NodeId, BudgetString, Option<char>),
     Check(NodeId, bool),
@@ -726,6 +727,10 @@ impl Task {
             Event::Click(target, activation) => session
                 .click_with_activation(storage, &mut host, *target, *activation)
                 .ok(),
+            Event::Disclose(owner) => {
+                session.disclose(storage, &mut host, *owner).ok()?;
+                Some(false)
+            }
             Event::Key(target, key) => session
                 .keyboard(storage, &mut host, *target, key.down(&mut [0; 4]))
                 .ok(),

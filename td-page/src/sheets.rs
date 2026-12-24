@@ -13,20 +13,19 @@ use td_css::{Origin, Sheet, StyleSet, HTML_UA_CSS};
 pub const PAGE_CSS: &str = include_str!("page.css");
 /// The user-agent sheets, in cascade order.
 const USER_AGENT: &[&str] = &[HTML_UA_CSS, PAGE_CSS];
-const DISCLOSURES: &[&str] = &[
-    HTML_UA_CSS,
-    concat!(
-        include_str!("page.css"),
-        "\ndetails > summary:first-of-type::before { content: '▶ ' }\n",
-        "details[open] > summary:first-of-type::before { content: '▼ ' }\n"
-    ),
-];
+macro_rules! disclosures {
+    () => {
+        concat!(
+            include_str!("page.css"),
+            "\ndetails > summary:first-of-type::before { content: '▶ ' }\n",
+            "details[open] > summary:first-of-type::before { content: '▼ ' }\n"
+        )
+    };
+}
+const DISCLOSURES: &[&str] = &[HTML_UA_CSS, disclosures!()];
 const SCRIPTING: &[&str] = &[
     HTML_UA_CSS,
-    concat!(
-        include_str!("page.css"),
-        "\nnoscript { display: none !important }\n"
-    ),
+    concat!(disclosures!(), "\nnoscript { display: none !important }\n"),
 ];
 
 /// What a compilation left out of the page's own sheets: past td-css's
