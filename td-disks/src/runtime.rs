@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use td_fs::HeldLock;
 
 const NOFOLLOW: i32 = 0x20000;
 const NONBLOCK: i32 = 0x800;
@@ -70,8 +71,11 @@ fn ensure_dir(path: &Path, owner: u32) -> Result<(), String> {
 }
 
 /// The exclusive state lock; held for every table read that writes.
+/// Unlocked on drop, as a child another thread is starting can still hold
+/// a copy of the descriptor.
+#[must_use = "dropping the guard releases the lock at once"]
 pub struct Locked {
-    _lock: File,
+    _lock: HeldLock,
 }
 
 pub fn lock(places: &Places) -> Result<Locked, String> {
@@ -94,7 +98,9 @@ pub fn lock(places: &Places) -> Result<Locked, String> {
     }
     lock.try_lock()
         .map_err(|e| format!("volume management is busy: {e}"))?;
-    Ok(Locked { _lock: lock })
+    Ok(Locked {
+        _lock: HeldLock::new(lock),
+    })
 }
 
 /// The saved table; absent is empty, anything untrusted refuses.
@@ -433,6 +439,8 @@ mod tests {
         let places = places(dir.path());
         let locked = lock(&places).unwrap();
         assert!(lock(&places).is_err(), "a second holder is refused");
+        // As a child that has not exec'd yet does.
+        let copy = locked._lock.try_clone().unwrap();
         assert_eq!(read_table(&places, &locked).unwrap(), Table::default());
         let table =
             Table::parse("td-volumes-v1\nbackup 3f1c2a4e-9b7d-4c21-8e55-0d6a7b8c9e10 btrfs data\n")
@@ -449,6 +457,8 @@ mod tests {
             "a symlink is refused"
         );
         drop(locked);
+        assert!(lock(&places).is_ok(), "a copy of the descriptor held it");
+        drop(copy);
         fs::set_permissions(&places.state, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(
             lock(&places).is_err(),

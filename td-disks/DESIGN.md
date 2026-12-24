@@ -64,7 +64,8 @@ and one `NAME UUID KIND MODE` line per volume, at most 16, no name or
 UUID twice. KIND is `btrfs` or `ext4`; MODE is `data`
 (`nodev,nosuid,noexec`) or `exec` (`nodev,nosuid`). It is written only
 under the exclusive `/var/lib/td/volumes/lock`, by whole-file durable
-replacement (`td-fs::replace`), mode 0644. A table that is not a bounded
+replacement (`td-fs::replace`), mode 0644. The lock is unlocked before
+its file closes (`td-fs::HeldLock`). A table that is not a bounded
 regular file owned by root and writable only by it, or that holds any
 line td-disks would not write, refuses: boot then mounts nothing and
 the status says why. `/var/lib/td` and the state directory must be
