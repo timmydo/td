@@ -12,7 +12,7 @@
 # re-derives from the pins every run and reds on disagreement.
 ca-certificates-source 4m4dzx6xlpf0zph86c0z1xq0frx6pzvf-ca-certificates-source
 fd-source ky623w2y3nfb1ddjv8yrnv7bp70dw5c7-fd-source
-git-x86-64-source dsg8dzp8rizb8x2jfjzs50wqmlq29x44-git-x86-64-source
+git-x86-64-source 2qjp9si44rmdvvc22pvwb9bp463bihi3-git-x86-64-source
 intel-microcode-source 7lzlq8r3lh7dkjm9jak7vmgr7v48i21l-intel-microcode-source
 jetbrains-mono-nerd-font-source 632myin1d84lnr23d9ma4f4iwgs13bk2-jetbrains-mono-nerd-font-source
 linux-firmware-amd-ucode-fam15h-source x7yrphyin5iyzmn1hss6wkiiwn4prfk2-linux-firmware-amd-ucode-fam15h-source

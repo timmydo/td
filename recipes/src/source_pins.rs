@@ -44,14 +44,14 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "git-x86-64-source",
         aliases: &[],
-        // Git 2.56.0 is the source-built daily-driver client. Its td configuration
+        // Git 2.98.0 is the source-built daily-driver client. Its td configuration
         // keeps local repositories and dispatches SSH remotes through the separate
         // td-ssh package and HTTP(S) remotes through td-net's helper, while
         // omitting language runtimes, libcurl, WebDAV, and direct OpenSSL use.
-        url: "https://www.kernel.org/pub/software/scm/git/git-2.56.0.tar.xz",
-        sha256: "26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3",
-        file: "git-2.56.0.tar.xz",
-        version: "2.56.0",
+        url: "https://www.kernel.org/pub/software/scm/git/git-2.98.0.tar.xz",
+        sha256: "e47d8a27b093a7f1c3bb7dd0b11af9a9f187b14b62349033f45e7e3c7ad15725",
+        file: "git-2.98.0.tar.xz",
+        version: "2.98.0",
     },
     PinDef {
         key: "jetbrains-mono-nerd-font-source",
