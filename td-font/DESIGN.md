@@ -283,6 +283,15 @@ Callers supply a shared budget or a provider called on first use. An
 entry names its family by `TextFamily::code` in a byte, so an entry,
 a page font's among them, stays within 16 bytes.
 
+A caller may supply an immutable 16×16 bitmap fallback with
+`FontData::with_wide`. Each 36-byte record holds a big-endian u32
+scalar followed by 16 MSB-first two-byte rows. Search the ordered
+records by halves only after the outline families and page faces miss.
+`Source::Wide` advances two bitmap cells at the size's whole scale.
+With this table enabled, ZWNJ, ZWJ and variation selectors in
+U+FE00–FE0F and U+E0100–E01EF have no ink or advance in prose
+(`Source::Invisible`). Fixed cells never consult this table.
+
 ### Page fonts
 
 A document may bring fonts of its own: td-web's pages do, from their

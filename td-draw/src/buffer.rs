@@ -191,10 +191,39 @@ impl<'a> XrgbBuffer<'a> {
         style: GlyphStyle,
         scale: u8,
     ) {
+        self.mask_glyph(clip, (x, y), style, scale, CELL_WIDTH, |row| {
+            u16::from(rows.get(row).copied().unwrap_or(0)) << 8
+        });
+    }
+
+    /// Paint a prose fallback as one 16-column mask, including styling
+    /// across the boundary between its two bytes.
+    pub fn wide_glyph(
+        &mut self,
+        clip: Rect,
+        at: (i64, i64),
+        rows: &[[u8; 2]; CELL_HEIGHT],
+        style: GlyphStyle,
+        scale: u8,
+    ) {
+        self.mask_glyph(clip, at, style, scale, 2 * CELL_WIDTH, |row| {
+            u16::from_be_bytes(rows.get(row).copied().unwrap_or_default())
+        });
+    }
+
+    fn mask_glyph(
+        &mut self,
+        clip: Rect,
+        (x, y): (i64, i64),
+        style: GlyphStyle,
+        scale: u8,
+        width: usize,
+        bits: impl Fn(usize) -> u16,
+    ) {
         let rect = Rect {
             x,
             y,
-            width: CELL_WIDTH as u32 * u32::from(scale),
+            width: width as u32 * u32::from(scale),
             height: CELL_HEIGHT as u32 * u32::from(scale),
         };
         let ink = (style.ink | 0xff000000).to_le_bytes();
@@ -208,7 +237,7 @@ impl<'a> XrgbBuffer<'a> {
         let bold = matches!(style.font_style, Style::Bold | Style::BoldItalic);
         let italic = matches!(style.font_style, Style::Italic | Style::BoldItalic);
         self.bitmap(clip, rect, usize::from(scale), |row| {
-            let mut lit = rows.get(row).copied().unwrap_or(0);
+            let mut lit = bits(row);
             if italic && row < CELL_HEIGHT / 2 {
                 lit >>= 1;
             }
@@ -216,7 +245,7 @@ impl<'a> XrgbBuffer<'a> {
                 lit |= lit >> 1;
             }
             move |column| {
-                let mask = 0x80 >> column;
+                let mask = 0x8000 >> column;
                 if lit & mask != 0 {
                     Some(ink)
                 } else if (lit >> 1) & mask != 0 {

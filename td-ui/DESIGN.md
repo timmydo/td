@@ -5475,6 +5475,11 @@ a scalar a cell ("The semantic seam"); on the cell (no faces,
 `TD_UI_FACE=bitmap`, every in-process test) that is each glyph's own
 cell, save that a wide stand-in takes one cell, not its two.
 
+A prose consumer can add td-font's optional 16×16 bitmap table with
+`Faces::with_wide`. Draw its fallback at the bitmap baseline and
+whole scale of the size, applying style across both halves of each
+row together. The table affects neither terminal nor other fixed cells.
+
 A raster draws prose from `prose::Faces`, lent with
 `Raster::with_prose` (the window's `with_prose`, or
 `window::run_with_prose`): Sans and Serif in their four styles and, when

@@ -125,6 +125,7 @@ pub struct FontData {
     sans: Styles,
     serif: Styles,
     mono: Option<Styles>,
+    wide: &'static [[u8; 36]],
     /// The page fonts a `Metrics` measures (`Metrics::set_page`). Data
     /// built for faces holds none, so a scale's metrics made from it
     /// start without any until given a page's.
@@ -163,6 +164,7 @@ impl FontData {
             sans,
             serif,
             mono: None,
+            wide: &[],
             page: PageFaces::default(),
         }
     }
@@ -170,6 +172,25 @@ impl FontData {
     /// The page fonts it measures.
     pub fn page(&self) -> &PageFaces {
         &self.page
+    }
+
+    /// Add a static 16×16 fallback ordered by big-endian scalar number.
+    /// Each four-byte key precedes 16 MSB-first rows of two bytes each.
+    pub fn with_wide(mut self, wide: &'static [[u8; 36]]) -> Self {
+        self.wide = wide;
+        self
+    }
+
+    pub fn wide_glyph(&self, scalar: char) -> Option<&'static [[u8; 2]; CELL_HEIGHT]> {
+        let key = (scalar as u32).to_be_bytes();
+        let at = self
+            .wide
+            .binary_search_by_key(&key, |entry| {
+                entry.first_chunk::<4>().copied().unwrap_or_default()
+            })
+            .ok()?;
+        let rows = self.wide.get(at)?.get(4..)?.as_chunks::<2>().0;
+        rows.try_into().ok()
     }
 
     pub fn sans(&self) -> &Styles {
@@ -320,6 +341,8 @@ pub enum Source {
     Family,
     Mono,
     Bitmap,
+    Wide,
+    Invisible,
     /// A page's own font (`TextFamily::Page`), which maps the scalar.
     Page,
 }
@@ -503,6 +526,8 @@ impl Metrics {
         match self.measure(family, style, scalar).map(|(glyph, _)| glyph) {
             None => Source::Cell,
             Some(Glyph::Page(_)) => Source::Page,
+            Some(Glyph::Wide) => Source::Wide,
+            Some(Glyph::Invisible) => Source::Invisible,
             Some(Glyph::Measured(Measured::Family { .. })) => Source::Family,
             Some(Glyph::Measured(Measured::Mono(_))) => Source::Mono,
             Some(Glyph::Measured(Measured::Bitmap)) => Source::Bitmap,
@@ -554,6 +579,13 @@ impl Metrics {
     ) -> cache::Value {
         let (family, style, scalar) = key;
         let pixels = default_pixels(scale);
+        // A decomposed emoji sequence has no separate ink for its joiner
+        // or presentation selectors, even if a font maps their codepoints.
+        if !bytes.wide.is_empty()
+            && matches!(scalar, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+        {
+            return (Glyph::Invisible, 0);
+        }
         // A page's font where it maps the scalar; elsewhere Sans's.
         if let TextFamily::Page(place) = family {
             let in_page = bytes.page.get(place).and_then(|bytes| {
@@ -581,10 +613,12 @@ impl Metrics {
             style,
             scalar,
         );
-        (
-            Glyph::Measured(glyph),
-            glyph.at(pixels, BITMAP.advance_at(pixels)),
-        )
+        let glyph = if glyph == Measured::Bitmap && bytes.wide_glyph(scalar).is_some() {
+            Glyph::Wide
+        } else {
+            Glyph::Measured(glyph)
+        };
+        (glyph, glyph.at(pixels, BITMAP.advance_at(pixels)))
     }
 }
 

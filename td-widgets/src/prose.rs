@@ -133,6 +133,11 @@ impl Faces {
         Ok(Self::from_data(FontData::from_families(sans, serif)))
     }
 
+    /// Attach the caller's static 16-column prose fallback before sizing.
+    pub fn with_wide(self, wide: &'static [[u8; 36]]) -> Self {
+        Self::from_data(self.bytes.with_wide(wide))
+    }
+
     pub fn with_mono(mut self, typeface: &Typeface) -> Result<Self, Error> {
         self.set_mono(typeface)?;
         Ok(self)
@@ -300,7 +305,7 @@ impl Metrics {
 }
 
 impl Metrics {
-    fn data(&self) -> Option<&FontData> {
+    pub(crate) fn data(&self) -> Option<&FontData> {
         self.0.data()
     }
     pub fn scale(&self) -> Scale {

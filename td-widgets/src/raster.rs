@@ -428,6 +428,20 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
             Source::Family => &[Source::Family, Source::Mono],
             Source::Mono => &[Source::Mono],
             Source::Page => &[Source::Page],
+            Source::Invisible => return,
+            Source::Wide => {
+                let size = bitmap_scale(pixels);
+                let y = origin.1.saturating_sub((CELL_BASELINE * size) as i64);
+                if let Some(rows) = prose
+                    .metrics
+                    .data()
+                    .and_then(|data| data.wide_glyph(scalar))
+                {
+                    self.buffer
+                        .wide_glyph(clip, (x, y), rows, style, size as u8);
+                }
+                return;
+            }
             Source::Bitmap | Source::Cell => &[],
         };
         for &source in chain {

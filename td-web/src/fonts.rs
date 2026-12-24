@@ -25,6 +25,14 @@ use crate::document::Renderer;
 use crate::fetch::{self, Ask, Failure, Loaded};
 use crate::subresource::{self, fetch_thread, Slot, Slots};
 
+const WIDE: &[u8] = include_bytes!("../data/wide.bin");
+const _: () = assert!(WIDE.len().is_multiple_of(36));
+
+/// Only the browser links the wide fallback, shared by layout and raster.
+pub(crate) fn with_wide(faces: td_ui::prose::Faces) -> td_ui::prose::Faces {
+    faces.with_wide(WIDE.as_chunks().0)
+}
+
 /// How long, in ms, fonts that came wait for others before one relayout
 /// lays them: `PICTURE_SETTLE`'s.
 pub const FONT_SETTLE: u64 = crate::pictures::PICTURE_SETTLE;
@@ -700,6 +708,84 @@ pub(crate) mod tests {
         let bytes = encoded(&[m, zero], 800, -200);
         let four = [bytes.clone(), bytes.clone(), bytes.clone(), bytes];
         td_ui::prose::Faces::new(four.clone(), four).unwrap()
+    }
+
+    #[test]
+    fn wide_fallback_has_pinned_coverage_and_advances() {
+        use td_primitives::sha::{Digest, Sha256};
+        use td_ui::{
+            atlas::Style,
+            prose::{Metrics, Size, Source, UNIT},
+            raster::{Scale, TextFamily},
+        };
+        let digest = Sha256::digest(WIDE)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            digest,
+            "cd103bd359985459d7be0a14b08c317211a7b18259cc6badf283bd1c0c1ae73a"
+        );
+        let faces = with_wide(prose());
+        let mut last = None;
+        for row in WIDE.chunks_exact(36) {
+            let scalar = char::from_u32(u32::from_be_bytes(row[..4].try_into().unwrap())).unwrap();
+            assert!(last.is_none_or(|previous| previous < scalar));
+            last = Some(scalar);
+        }
+        let sans = TextFamily::Sans;
+        let regular = Style::Regular;
+        let mut m = Metrics::new(Some(&faces), Scale::new(2).unwrap());
+        assert_eq!(m.source(sans, regular, 'm'), Source::Family);
+        assert_eq!(m.source(sans, regular, 'a'), Source::Bitmap);
+        for c in ['\u{200d}', '\u{fe0f}', '\u{e0100}'] {
+            assert_eq!(m.source(sans, regular, c), Source::Invisible);
+            assert_eq!(m.advance_at(Size::new(48).unwrap(), sans, regular, c), 0);
+        }
+        for c in "中日汉한あア𠀀😀🚀❤".chars() {
+            assert_eq!(m.source(sans, regular, c), Source::Wide, "{c}");
+            assert_eq!(m.advance(sans, regular, c), 32 * UNIT);
+            assert_eq!(
+                m.advance_at(Size::new(48).unwrap(), sans, regular, c),
+                48 * UNIT
+            );
+            assert_eq!(m.advance(TextFamily::Cell, regular, c), 16 * UNIT);
+        }
+    }
+
+    #[test]
+    fn wide_fallback_paints_both_halves_at_the_line_baseline() {
+        use td_ui::{
+            prose::{Metrics, CELL_BASELINE},
+            raster::{Draw, GlyphStyle, Primitive, Raster, Scale, Surface, TextFamily},
+        };
+        let mut faces = with_wide(prose());
+        let pinned = td_ui::font::pinned().unwrap();
+        for scale in [1, 2] {
+            let surface = Surface::new(96, 96, Scale::new(scale).unwrap()).unwrap();
+            let baseline = Metrics::new(Some(&faces), surface.scale).line().baseline;
+            let mut pixels = vec![0; 96 * 96 * 4];
+            let mut raster = Raster::new(&mut pixels, &pinned, surface, 96 * 4)
+                .unwrap()
+                .with_prose(Some(&mut faces));
+            raster.draw(Draw {
+                clip: surface.bounds(),
+                primitive: Primitive::Glyph {
+                    x: 10,
+                    y: 10,
+                    scalar: '一',
+                    style: GlyphStyle::regular(0xffffff, 0).with_family(TextFamily::Sans),
+                },
+            });
+            // U+4E00 is one horizontal stroke, FFFE on row seven.
+            let scale = usize::from(scale);
+            let row = 10 + baseline as usize - (CELL_BASELINE - 7) * scale;
+            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                let lit = (row..row + scale).contains(&(index / 96))
+                    && (10..10 + 15 * scale).contains(&(index % 96));
+                assert_eq!(pixel[3] != 0, lit, "{index}");
+            }
+        }
     }
 
     /// A TrueType font mapping each of `scalars`, `advance` units wide.

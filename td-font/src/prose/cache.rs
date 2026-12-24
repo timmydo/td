@@ -13,6 +13,8 @@ pub(super) type Value = (Glyph, u32);
 pub(super) enum Glyph {
     Measured(Measured),
     Page(Advance),
+    Wide,
+    Invisible,
 }
 
 impl Glyph {
@@ -21,6 +23,8 @@ impl Glyph {
         match self {
             Self::Measured(measured) => measured.at(pixels_per_em, bitmap),
             Self::Page(advance) => advance.at(pixels_per_em),
+            Self::Wide => bitmap.saturating_mul(2),
+            Self::Invisible => 0,
         }
     }
 }

@@ -8342,7 +8342,8 @@ fn run_window(
     // either missing is said once and drawn without.
     let setting = std::env::var_os(td_ui::pinned_face::SETTING);
     let typeface = td_ui::pinned_face::load_or_note("td-web", setting.as_deref());
-    let prose = td_ui::pinned_face::prose_or_note("td-web", setting.as_deref(), typeface.as_ref());
+    let prose = td_ui::pinned_face::prose_or_note("td-web", setting.as_deref(), typeface.as_ref())
+        .map(fonts::with_wide);
     let mut app = App::new(
         Arc::new(fetch::Service),
         surface,

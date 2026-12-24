@@ -107,6 +107,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: td-web [--private] [--no-script] [--control-socket PATH] [URL]
        td-web --help actions
+       td-web --font-license
 
 td's document browser: HTML, text, PNG, JPEG, GIF, WebP and AVIF over http and https,
 fetched through td's fetch service. JavaScript runs by default in isolated site processes.
@@ -129,6 +130,7 @@ enum Command {
     },
     Help,
     Actions,
+    FontLicense,
     Version,
 }
 
@@ -136,6 +138,7 @@ fn parse(args: Vec<OsString>) -> Option<Command> {
     match args.as_slice() {
         [flag] if flag == "--help" || flag == "-h" => return Some(Command::Help),
         [flag, what] if flag == "--help" && what == "actions" => return Some(Command::Actions),
+        [flag] if flag == "--font-license" => return Some(Command::FontLicense),
         [flag] if flag == "--version" => return Some(Command::Version),
         _ => {}
     }
@@ -195,6 +198,14 @@ fn main() -> ExitCode {
         }
         Some(Command::Actions) => {
             print!("{}", td_ui::driven::help(app::control::BINDINGS));
+            return ExitCode::SUCCESS;
+        }
+        Some(Command::FontLicense) => {
+            use td_ui::notices::{FONT_COPYING, FONT_LICENSE, FONT_PROVENANCE, OUTLINE_FACE};
+            print!(
+                "{FONT_PROVENANCE}\n{}\n{FONT_COPYING}\n{FONT_LICENSE}\n{OUTLINE_FACE}",
+                include_str!("../data/README.md")
+            );
             return ExitCode::SUCCESS;
         }
         Some(Command::Version) => {
@@ -278,6 +289,10 @@ mod tests {
         ));
         assert!(parse(args(&["--no-script", "--no-script"])).is_none());
         assert!(parse(args(&["--script"])).is_none());
+        assert!(matches!(
+            parse(args(&["--font-license"])),
+            Some(Command::FontLicense)
+        ));
     }
 
     /// `--private` asks a private window, once, anywhere on the line.

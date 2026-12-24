@@ -4515,6 +4515,14 @@ and 7 for 32.
 
 ### Web fonts
 
+When the proportional faces load, td-web supplies a static 16×16
+bitmap fallback for CJK, symbols and monochrome emoji to both layout
+and paint. The 52,486 glyphs in `data/wide.bin` come from td's
+pinned GNU Unifont 16.0.04 (`data/README.md`). `--font-license`
+prints provenance and notices. Other programs and the fixed cell
+grid retain their usual fallback. Multi-scalar emoji show their
+individual glyphs, with joiners and variation selectors invisible.
+
 A page's `@font-face` rules (td-css/DESIGN.md, "Font faces") are kept
 with its styled document, those of its own sheets with a source td
 reads, at most `faces::MAX_RULES` (64) in cascade order
