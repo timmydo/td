@@ -232,14 +232,14 @@ fn run_at(
         return ExitCode::from(2);
     }
     if !forge || hosted {
-        return gate(&root, args, hosted, forward, base, record_only);
+        return gate(&root, args, hosted, forward, base, record_only, forge);
     }
     let Some(against) = affected::forge_against(&root, &base) else {
         eprintln!("ready: --forge: git cannot name the commit {base} is");
         return ExitCode::from(2);
     };
     affected::forge_run(&root, &against, || {
-        gate(&root, args, hosted, forward, base, record_only)
+        gate(&root, args, hosted, forward, base, record_only, forge)
     })
 }
 
@@ -251,6 +251,7 @@ fn gate(
     forward: impl FnOnce(&[String]) -> ExitCode,
     base: String,
     record_only: bool,
+    forge: bool,
 ) -> ExitCode {
     // The tree is read BEFORE the commit count: an empty branch with edits in
     // it is the "forgot to commit" case, and "nothing to land" is the one
@@ -375,7 +376,11 @@ fn gate(
         );
     }
 
-    let checks = if record_only {
+    let clean = dirty == 0 && blocking.is_empty();
+    // No check can make a refused branch ready, so a forge guest, which may
+    // hold up several PRs, stops here instead of running for hours.
+    let refused = forge && !record_only && (unready > 0 || over_budget || !clean);
+    let checks = if record_only || refused {
         0
     } else {
         println!();
@@ -402,7 +407,6 @@ fn gate(
     };
 
     println!();
-    let clean = dirty == 0 && blocking.is_empty();
     if unready == 0 && clean && checks == 0 && !over_budget {
         if record_only {
             // A different WORD, not a different exit status — `--record-only`
@@ -434,7 +438,9 @@ fn gate(
             blocking.len()
         );
     }
-    if checks != 0 {
+    if refused {
+        println!("NOT READY: checks not run, the branch is refused without them");
+    } else if checks != 0 {
         println!("NOT READY: checks exited {checks}");
     }
     ExitCode::FAILURE
@@ -560,6 +566,42 @@ mod tests {
             ExitCode::from(23)
         );
         assert!(forwarded.get());
+    }
+
+    /// A missing trailer costs a forge guest seconds, not a full check.
+    #[test]
+    fn a_forge_run_checks_nothing_on_a_refused_branch() {
+        let (_root_cleanup, root) = fixture_root("td-ready-forge");
+        let git = |args: &[&str]| fixture_git(&root, args);
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("code.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "code.rs"]);
+        git(&["commit", "-qm", "seed"]);
+        git(&["switch", "-qc", "work"]);
+        std::fs::write(root.join("code.rs"), "fn main() { }\n").unwrap();
+        let record = "work\n\nReviewed-by: agy/gemini-4-neon-high\nReview-effort: high\n";
+        let ran = |forge| {
+            let ran = std::cell::Cell::new(false);
+            let forward = |_: &[String]| {
+                ran.set(true);
+                ExitCode::SUCCESS
+            };
+            let code = gate(&root, &[], false, forward, "main".into(), false, forge);
+            (ran.get(), code)
+        };
+        git(&["commit", "-qam", record]);
+        assert_eq!(ran(true), (false, ExitCode::FAILURE));
+        assert_eq!(ran(false), (true, ExitCode::SUCCESS));
+        git(&[
+            "commit",
+            "-q",
+            "--amend",
+            "-m",
+            &format!("{record}Checks: none\n"),
+        ]);
+        assert_eq!(ran(true), (true, ExitCode::SUCCESS));
+        std::fs::write(root.join("code.rs"), "fn main() {  }\n").unwrap();
+        assert_eq!(ran(true), (false, ExitCode::FAILURE));
     }
 
     #[test]

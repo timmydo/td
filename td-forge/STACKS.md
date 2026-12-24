@@ -321,10 +321,6 @@ reports and builders work unchanged.
 
 Each lands with its tests and amends the sections named.
 
-- **A missing review record fails at once.** `ready --forge` runs all
-  checks even when a commit's record is already refused. It stops there
-  instead, so a missing trailer costs a group seconds. Tests: a bad record
-  runs no check in forge mode. Amends `CHECKS.md` ("Forge mode").
 - **The line.** Order, hold and front, in the queue and for today's exact
   checks and automatic landings. Tests: order across pushes; a held PR is
   neither checked nor landed; both marks end with the approval. Amends

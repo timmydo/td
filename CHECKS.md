@@ -665,6 +665,12 @@ before the lookup that would read it:
 - the Cargo groups compile every library themselves (`BUILD-CACHE.md`,
   "Compiled libraries").
 
+The run stops before any check when the branch is refused without them:
+a commit whose record is refused, `AGENTS.md` over its budget, or a tree
+that is not clean. The job fails within seconds, and its log names what
+to fix. A `ready` on a workstation runs the checks all the same, so that
+one run shows everything.
+
 Passes are still recorded where the run needs them; they are only never
 read. The preflights' Cargo commands run without `TD_CHECK_FORGE`: the
 tests they run exercise these lookups. The preflights run as shell lines
