@@ -72,7 +72,7 @@ const EVIOCGABS_X: usize = 0x8018_4540;
 const EVIOCGABS_Y: usize = 0x8018_4541;
 const EVIOCSCLOCKID: usize = 0x4004_45a0;
 
-/// The DRM/KMS requests this crate may issue, from Linux 7.3.1's
+/// The DRM/KMS requests this crate may issue, from Linux 7.3.11's
 /// `include/uapi/drm/drm.h`. `_IOC` packs the argument's SIZE into bits 16..30,
 /// so each number states the layout of the struct it is used with — the
 /// `EVIOCGABS` lesson one driver over, and `the_drm_requests_encode_the_structs_they_carry`
@@ -123,7 +123,7 @@ const DRM_IOCTL_MODE_GETCONNECTOR: usize = 0xc050_64a7;
 /// mapping of its descriptor, and refusing that forever is the one way td could
 /// paint itself out of hardware rendering.
 ///
-/// Sizes are the kernel's own structs at the 7.3.1 pin — `drm_mode_create_dumb`
+/// Sizes are the kernel's own structs at the 7.3.11 pin — `drm_mode_create_dumb`
 /// is 32 bytes (six `__u32` then a `__u64`), `drm_mode_map_dumb` 16 and
 /// `drm_mode_destroy_dumb` 4 — and `the_drm_requests_encode_the_structs_they_carry`
 /// checks each number against the Rust type actually passed to it, which is
@@ -3269,7 +3269,7 @@ mod tests {
         assert_eq!(argument_size(DRM_IOCTL_SET_MASTER), 0);
     }
 
-    /// The kernel's own byte counts for Linux 7.3.1 on x86-64, written out
+    /// The kernel's own byte counts for Linux 7.3.11 on x86-64, written out
     /// rather than derived from the request numbers.
     ///
     /// Deriving them would make the test above tautological: both sides would
@@ -3416,7 +3416,7 @@ mod tests {
 
     /// Field ORDER, which sizes cannot see: swapping two `u32`s keeps a
     /// struct's size and hands the kernel a plane id as a count. Offsets are
-    /// `include/uapi/drm/drm.h` and `drm_mode.h` at the 7.3.1 pin.
+    /// `include/uapi/drm/drm.h` and `drm_mode.h` at the 7.3.11 pin.
     #[test]
     fn the_plane_discovery_structs_lay_out_as_the_kernels() {
         use std::mem::offset_of;

@@ -14,7 +14,7 @@
 //!
 //! ## The format, as the pinned kernel's own producer writes it
 //!
-//! Checked against `linux-7.3.1` — `usr/gen_init_cpio.c`, which is the program
+//! Checked against `linux-7.3.11` — `usr/gen_init_cpio.c`, which is the program
 //! the recipes actually run, and `init/initramfs.c`, which is what parses the
 //! result. A header is 110 bytes: the six-byte magic, then THIRTEEN fields of
 //! exactly eight uppercase hex digits each, in this order
@@ -81,7 +81,7 @@
 //!   which archive it came from, and td's SELECTOR initramfs — the one this
 //!   appendix rides, and the one firmware loads — is an INITRD
 //!   (`CONFIG_INITRAMFS_SOURCE=""`, an external initramfs) rather than the built-in
-//!   one: it takes `:735-742`, not the `panic_show_mem` at `:723-725`. The
+//!   one: it takes `:736-743`, not the `panic_show_mem` at `:724-726`. The
 //!   recipe builds in `CONFIG_BLK_DEV_RAM` for the live volume, so that arm
 //!   is `populate_initrd_image`: a `KERN_INFO` "looks like an initrd" line and
 //!   a copy of the whole initrd written to rootfs as `/initrd.image`. The base

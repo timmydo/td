@@ -36,7 +36,8 @@ that index lists.
      after release; td-tpm's RSA signing keys, TPM2_Sign, PolicyOR and
      TPM2_ObjectChangeAuth; td-install's DER, X.509, signature-list,
      authenticated-variable and Authenticode writers (pure);
-     `secure-boot-enroll` in its two steps, with its option-ROM refusal
+     `secure-boot-enroll` in its two steps, with its current-boot PCR 2
+     handoff, option-ROM refusal
      and readback, PCR 7 from the measured state, signing in the staged
      update, and the db key's rebinding in the PIN change; and its
      oracle legs. It may land before or after item 9, which it does not

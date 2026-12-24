@@ -315,7 +315,7 @@ what confirms the node just opened is the playback device that file named,
 and a daemon that skips it is trusting a path string on a real machine.
 The struct discipline is td-compositor's `EVIOCGABS` argument arriving at
 a bigger struct: `snd_pcm_hw_params` is **608 bytes** (verified against
-the pinned `linux-7.3.1` `include/uapi/sound/asound.h`: 4 + 8×32-byte
+the pinned `linux-7.3.11` `include/uapi/sound/asound.h`: 4 + 8×32-byte
 masks + 21×12-byte intervals + 24 + an 8-byte `fifo_size` naturally
 aligned at offset 536 + 16 + 48, no padding), and the kernel copies all
 608 in *and* out with no length negotiation.
@@ -351,7 +351,7 @@ level-writable, before reporting timeout and dropping it. Every admitted ring
 therefore fits inside the drain deadline with explicit scheduler margin.
 
 **Every constant in the two paragraphs above is an x86-64 fact, not
-merely a Linux 7.3.1 fact, and premise 7 makes that worth flagging
+merely a Linux 7.3.11 fact, and premise 7 makes that worth flagging
 here rather than discovering on the first port.** `snd_pcm_uframes_t` and
 `snd_pcm_sframes_t` are pointer-width, so the 608-byte `snd_pcm_hw_params`
 layout, the `0xC2604111` request number that encodes it, the
@@ -669,7 +669,7 @@ and 1850–2000 ms respectively of the 440 Hz tone. The returning peak must
 be within 3% of the fixed peak times the cubic volume gain (0.512).
 
 **OSS emulation is refused, and the reason matters.** It survives in
-`linux-7.3.1` (`CONFIG_SND_PCM_OSS`, `sound/core/oss/pcm_oss.c`,
+`linux-7.3.11` (`CONFIG_SND_PCM_OSS`, `sound/core/oss/pcm_oss.c`,
 including `SNDCTL_DSP_GETODELAY`) and would be genuinely smaller — plain
 `write(2)` plus six int-argument ioctls. But it buys that size by
 enabling a deprecated in-kernel emulation layer, including

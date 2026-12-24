@@ -415,6 +415,7 @@ Increment 8's evidence, by sub-increment:
   as a predicted staged update that writes the first `config` tag and
   boots with the PIN alone, then its second from setup mode with KEK
   and db left populated, replaced whole and read back;
+  refusal with a missing, stale or unverifiable PCR 2 handoff and
   refusal with an option ROM in PCR 2's log (an option ROM td-vmm
   exposes on a PCI device); the sealed image booting with Secure Boot
   on after a reseal naming PCR 7; an unsigned image refused by firmware

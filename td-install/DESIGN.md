@@ -1489,7 +1489,7 @@ optimisation, not a prerequisite.
 `BOOTX64.EFI` is an **EFI-stub kernel**: `CONFIG_EFI` + `CONFIG_EFI_STUB`, so
 the kernel image is itself a PE executable the firmware can load, and no
 third-party bootloader exists on the path. `linux-x86-64.rs` enables both,
-with their ACPI prerequisite confirmed in Linux 7.3.1's `arch/x86/Kconfig`.
+with their ACPI prerequisite confirmed in Linux 7.3.11's `arch/x86/Kconfig`.
 The deprecated handover entry points and mixed 32-bit firmware mode are
 explicitly disabled, as is the EFI variable filesystem. EFI runtime-map
 support follows KEXEC_CORE; other symbols under the EFI menu retain
@@ -1541,13 +1541,13 @@ and the kernel's 2048-byte buffer: each copy is 79 bytes, 13 of them
 `console=tty0 `. Future argument expansion must reserve room for that
 second prefix rather than relying on kernel truncation.
 
-The x86 kernel recipe discards the inherited EFI initrd configuration-table
-entry before parsing tables on a kexec boot. Its one-shot loader allocation
-can have been reused for the incoming kernel; reading and clearing that
-old table can corrupt the new kernel. The selected initramfs arrives through
-the new kernel's `boot_params`. Table invalidation also runs without an
-SMBIOS pointer. Normal firmware entry still consumes its initrd table,
-and EFI runtime services remain enabled across the selector handoff.
+On a kexec boot the x86 kernel uses `SETUP_EFI` to disregard the inherited
+EFI initrd, memory attributes and TPM event log tables. This works without
+an SMBIOS pointer. The one-shot loader allocations can have been reused
+for the incoming kernel, so reading and clearing the old initrd table
+can corrupt it. The selected initramfs arrives through `boot_params`.
+Normal firmware entry retains both the initrd and TPM event log tables.
+EFI runtime services remain enabled across the selector handoff.
 
 Firmware passes **no command line** on the removable-media path, so the
 stub's must be built in (`CONFIG_CMDLINE`). That costs nothing under

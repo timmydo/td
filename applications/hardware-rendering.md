@@ -808,7 +808,7 @@ cursor plane the commits drive (`cursor-plane=`).
 alone included.
 
 **Client buffer pinning.** A signalled `IN_FENCE_FD` alone cannot
-guarantee the compositor never waits on a client. In Linux 7.3.1,
+guarantee the compositor never waits on a client. In Linux 7.3.11,
 under `drivers/gpu/drm/`:
 
 - `drm_atomic_helper.c` prepares planes before queuing a nonblocking
@@ -1150,7 +1150,7 @@ overwrite a frame on glass.
 
 On both APUs the GPU uses system RAM for GTT backing pages and for
 the VRAM carve-out. The application's `memory.max` cannot bound all
-that RAM. This conclusion follows from the pinned Linux 7.3.1 source
+that RAM. This conclusion follows from the pinned Linux 7.3.11 source
 and the resolved `recipes/src/recipes/linux-x86-64.config` lock.
 
 - **GTT.** For ordinary driver-allocated backing pages,

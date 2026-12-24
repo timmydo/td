@@ -294,7 +294,7 @@ paired lifecycle. It requires a root-created, unnamed socketpair on stdin;
 there is no shipped bypass for a different creator. Tests exercise other
 creator uids only through a private constructor.
 
-The Linux 7.3.1 source pins the relevant kernel behavior in `net/core/scm.c`
+The Linux 7.3.11 source pins the relevant kernel behavior in `net/core/scm.c`
 (`scm_pidfd_recv`) and `fs/pidfs.c` (`pidfs_init_inode`): the received
 descriptor identifies the sending task and each pid owns its inode identity.
 Polling the retained descriptor rejects death before any numeric PID could

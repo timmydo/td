@@ -1465,7 +1465,7 @@ when its properties include `INPUT_PROP_POINTER` and exclude
 `INPUT_PROP_DIRECT`, and its keys include `BTN_TOOL_FINGER` and exclude
 `BTN_TOOL_PEN`, udev's `finger_but_no_pen`.
 
-That is what Linux 7.3.1's touchpad drivers set and what td-vmm's tablet omits. Synaptics, elantech, byd and synaptics_usb set POINTER and the finger
+That is what Linux 7.3.11's touchpad drivers set and what td-vmm's tablet omits. Synaptics, elantech, byd and synaptics_usb set POINTER and the finger
 tool outright. `input_mt_init_slots` with `INPUT_MT_POINTER` sets both, and
 alps (its multitouch protocols), focaltech, bcm5974, the Magic Trackpad
 (hid-magicmouse) and hid-multitouch on a `HID_DG_TOUCHPAD` application ask
@@ -5868,7 +5868,7 @@ pitch, since one frame is rendered at it and copied into either.
 - **GPU reset.** On a card that reports exactly `amdgpu` the CPU backend
   keeps one context for reset detection. It checks at every completion,
   on each watchdog tick even when idle or dark, after a blocking
-  stall recovery and either side of a wake. Linux 7.3.1's
+  stall recovery and either side of a wake. Linux 7.3.11's
   `amdgpu_ctx_query` reports resets since the last query. The counter
   advances partway through reset, so each check also reads
   `QUERY_STATE2`'s in-progress flag. A reset in progress at startup or

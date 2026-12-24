@@ -323,7 +323,7 @@ the plane in their own commits.
 
 The compositor issues `DRM_IOCTL_AMDGPU_CTX` (0xc010_6442) through
 `drm_ioctl_quiet` only on the KMS card whose `DRM_IOCTL_VERSION` named
-amdgpu. The command number is driver-specific. Linux 7.3.1's
+amdgpu. The command number is driver-specific. Linux 7.3.11's
 `include/uapi/drm/amdgpu_drm.h` defines the 16-byte union. It is four
 initialized native u32 words aligned to eight bytes, with no pointers.
 The three `AmdgpuCtx` variants set op 1 (allocate), 3 (query state) or
@@ -341,7 +341,7 @@ objects on that same card after reset context admission. Each issues
 `DRM_IOCTL_AMDGPU_GEM_CREATE` (0xc020_6440) with the 32-byte union
 from that header. Four initialized u64 words give the page-rounded
 size (one page through 64 MiB), 4096 alignment, domain GTT (2) and
-CPU access required plus GTT USWC (1 | 4). Linux 7.3.1's
+CPU access required plus GTT USWC (1 | 4). Linux 7.3.11's
 `amdgpu_display_supported_domains` requires USWC for GTT scanout.
 The handle is the first u32 on x86-64. The worker's test objects
 remain unmapped. Each guard owns a fresh handle,
@@ -412,7 +412,7 @@ states the layout of the struct it is issued with: a Rust `#[repr(C)]` that
 drifts from its request is an out-of-bounds kernel write through code the
 compiler reads as safe. A test extracts that size field from each of the four
 and compares it to `size_of` of the struct, and a second test writes out the
-kernel's own byte counts — 64, 64, 80 and 20 for Linux 7.3.1 on x86-64 —
+kernel's own byte counts — 64, 64, 80 and 20 for Linux 7.3.11 on x86-64 —
 rather than deriving them from the request numbers, because deriving them
 would let both sides move together. `DrmModeInfo` is pinned at 68 bytes in
 that second test for a reason no request number can express: it is never an

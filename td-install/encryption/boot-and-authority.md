@@ -100,7 +100,7 @@ between the archive's header and trailer, zeroes that buffer, and adds
 the four seals before `kexec_file_load` takes the memfd and the
 unchanged command line. It writes the memfd through a second open of it,
 closed before the seals, because `kexec_file_load` refuses an initramfs
-open for writing (Linux 7.3.1 `kernel_read_file`'s `deny_write_access`),
+open for writing (Linux 7.3.11 `kernel_read_file`'s `deny_write_access`),
 which memfd_create's own descriptor does not count as; a test-only read
 lease, which the kernel refuses on the same write count, shows no writer
 left. The initramfs, and the copy with the archive, are bounded by

@@ -18,13 +18,13 @@ outcomes in every plan (INSTALLER.md "Storage choice"):
 - the keyboard-console probe of the running live system, through sysfs:
   some `/sys/class/vtconsole/vtcon*` whose `name` reads exactly
   `(M) frame buffer device` and a newline and whose `bind` reads `1` and
-  a newline (fbcon is bound to the VT; Linux 7.3.1's `vt.c` prints `(M)`
+  a newline (fbcon is bound to the VT; Linux 7.3.11's `vt.c` prints `(M)`
   for every driver `do_register_con_driver` registers, fbcon built in
   included, and `(S)` only for the boot console, such as `(S) dummy
   device`), and some
   `/sys/class/input/input*` whose `capabilities/key` bitmap sets
   `KEY_ENTER` (28) and `KEY_1` to `KEY_0` (2 to 11), the keys an entry
-  needs. That bitmap is Linux 7.3.1's `input_print_bitmap` on a 64-bit
+  needs. That bitmap is Linux 7.3.11's `input_print_bitmap` on a 64-bit
   kernel: one to twelve words (`KEY_MAX` is 767), each 1 to 16 lowercase
   hexadecimal digits without `0x` and, as `%lx` writes them, without a
   leading zero digit, separated by single spaces and ended by one

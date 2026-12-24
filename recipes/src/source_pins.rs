@@ -1166,10 +1166,10 @@ const PINS: &[PinDef] = &[
         key: "linux-kernel-source",
         aliases: &[],
         // The bootable kernel; libc's UAPI headers come from its own recipe.
-        url: "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.1.tar.xz",
-        sha256: "fa595aad93734f829c963c2a90ef7c3673224fd7fdae7b49406e397cde2de231",
-        file: "linux-7.3.1.tar.xz",
-        version: "7.3.1",
+        url: "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.11.tar.xz",
+        sha256: "8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e",
+        file: "linux-7.3.11.tar.xz",
+        version: "7.3.11",
     },
     PinDef {
         key: "openssh-x86-64-source",

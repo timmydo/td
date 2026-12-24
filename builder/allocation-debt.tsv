@@ -628,8 +628,8 @@ recipes/src/recipes/kexec-spike-x86-64.rs	unchecked-growth-or-clone	9
 recipes/src/recipes/linux-x86-64-test.rs	allocation-macro	7
 recipes/src/recipes/linux-x86-64-test.rs	unchecked-growth-or-clone	9
 recipes/src/recipes/linux-x86-64.rs	allocating-conversion	3
-recipes/src/recipes/linux-x86-64.rs	allocation-macro	14
-recipes/src/recipes/linux-x86-64.rs	unchecked-growth-or-clone	21
+recipes/src/recipes/linux-x86-64.rs	allocation-macro	13
+recipes/src/recipes/linux-x86-64.rs	unchecked-growth-or-clone	20
 recipes/src/recipes/mail.rs	allocation-macro	17
 recipes/src/recipes/news.rs	allocation-macro	15
 recipes/src/recipes/noto-fonts.rs	allocating-conversion	2

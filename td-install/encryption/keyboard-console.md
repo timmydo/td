@@ -29,12 +29,12 @@ describe as a `simple-framebuffer` device, and `CONFIG_DRM_SIMPLEDRM`
 drives it with DRM's fbdev emulation, so fbcon draws the VT on any such
 display before, or without, a native driver. Both are pinned and held by
 the resolved configuration's lock as the other console and display symbols
-are (the linux-x86-64 recipe); Linux 7.3.1's `DRM_EFIDRM` and
+are (the linux-x86-64 recipe); Linux 7.3.11's `DRM_EFIDRM` and
 `DRM_VESADRM` require `SYSFB_SIMPLEFB` off, so neither is built, and
 the legacy `FB_EFI` and `FB_VESA`, which would take a mode
 simple-framebuffer cannot describe, stay off; the lock and its tests refuse
 any of the four set. A native
-driver takes the display over. In Linux 7.3.1 `sysfb_init` is a device
+driver takes the display over. In Linux 7.3.11 `sysfb_init` is a device
 initcall in `drivers/firmware`, linked after the GPU drivers, and
 virtio-gpu (as virtio-vga) and i915 remove a conflicting firmware
 framebuffer and disable sysfb when they probe its device; so on a
@@ -72,7 +72,7 @@ Which terminal `/dev/console` is cannot be learned from its descriptor:
 never the terminal behind it, and `/dev/tty1` is 4:1. Both td-boot and
 secret-line therefore read `/sys/class/tty/console/active`, up to 4096
 bytes, one sysfs page, whose last space-separated entry names the
-terminal `/dev/console` is (Linux 7.3.1's `show_cons_active` lists the
+terminal `/dev/console` is (Linux 7.3.11's `show_cons_active` lists the
 enabled consoles with `/dev/console`'s last). An entry `tty1`, or
 `tty0`, which names the foreground VT and so tty1 here, means the VT is
 `/dev/console`; any other name means it is not. Both initramfs mount
@@ -192,7 +192,7 @@ on it is still read.
 The applet waits in that one `poll(2)` loop, with no timeout, asking
 `POLLIN` of every line and `POLLOUT` of every line with queued bytes. A
 canonical line is readable only once a whole record is queued or it hung
-up (Linux 7.3.1's n_tty reports input only up to its canonical head), so
+up (Linux 7.3.11's n_tty reports input only up to its canonical head), so
 the wait ends at the first line that completes a record, by newline or
 `^D`; a `POLLHUP` is read, so a hang-up is end of input rather than a
 dropped line. When both lines are readable at once, the serial line is

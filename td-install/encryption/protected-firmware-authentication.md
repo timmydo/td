@@ -17,7 +17,7 @@ TPM-primary shape.
   selector initramfs built in (`INITRAMFS_SOURCE`) and a built-in
   command line that firmware cannot change (`CMDLINE_OVERRIDE`) and
   that names `noinitrd`. `CMDLINE_OVERRIDE` alone is not enough: in
-  Linux 7.3.1 `efi_load_initrd` (`efi-stub-helper.c` in
+  Linux 7.3.11 `efi_load_initrd` (`efi-stub-helper.c` in
   `drivers/firmware/efi/libstub`) loads an initrd offered through the
   `LINUX_EFI_INITRD_MEDIA_GUID` LoadFile2 device path whatever the
   command line says, and the kernel unpacks an external initramfs over
@@ -63,12 +63,18 @@ TPM-primary shape.
   the PIN in the PIN field, in two steps around one boot, because only a
   selector holding the volume key can write the first `config` tag:
   1. The running system requires the firmware in setup mode
-     (`SetupMode` 1, no PK). It refuses when the event log's PCR 2
-     records an option ROM driver (`EV_EFI_BOOT_SERVICES_DRIVER` or
-     `EV_EFI_RUNTIME_SERVICES_DRIVER`), which a td-only db would stop
-     from loading. It creates the db key, signs the root's
-     `/lib/td-boot/selector.efi` with it and stages the signed image and
-     `TDCONFIG.NEW` as a staged selector update. The next PIN boot
+     (`SetupMode` 1, no PK). Before kexec the selector checks the PCR 2
+     event log against the TPM. The next kernel ignores the inherited
+     EFI TPM log. Increment 8i must carry the result through the same
+     private, in-memory boot path as the verified account handoff,
+     separately from the admission record. Enrollment requires that
+     trusted path from this boot and the selected deployment. It refuses
+     a missing, stale or unverifiable result, or an option ROM driver
+     (`EV_EFI_BOOT_SERVICES_DRIVER` or `EV_EFI_RUNTIME_SERVICES_DRIVER`),
+     which a td-only db would stop from loading. It creates the db key,
+     signs the root's `/lib/td-boot/selector.efi` with it and stages the
+     signed image and `TDCONFIG.NEW` as a staged selector update.
+     The next PIN boot
      authenticates them as any staged update (the image by its
      Authenticode SHA-256 against the root's unsigned image,
      `TDCONFIG.NEW` against this selector's own values), predicts PCR 4

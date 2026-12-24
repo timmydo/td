@@ -471,7 +471,7 @@ fn config_script() -> String {
     )
 }
 
-// linux-x86-64 (Linux 7.3.1): the latest STABLE mainline kernel (not a
+// linux-x86-64 (Linux 7.3.11): the latest STABLE mainline kernel (not a
 // longterm/LTS line), built in the Debian build root (AGENTS.md "Debian build
 // root"): Debian's gcc 14.2 as CC and HOSTCC, its binutils, make, flex, bison,
 // bc, perl, libelf and gzip, all at /usr/bin. Nothing of the root ships: vmlinux
@@ -545,29 +545,6 @@ pub fn recipe() -> Recipe {
     // and expands to nothing ("no input `linux-kernel-source' in TD_INPUT_MAP"). The
     // pin key stays on `.source_input(...)` below, which is what gates/fetches the bytes.
     let mut steps = unpack_into("linux-x86-64-source", "{src}");
-
-    // The EFI initrd table is one-shot loader data; its storage can become
-    // kernel text after kexec. Discard it before the common EFI parser clears it.
-    steps.push(Step::substitute_text(
-        "{src}/arch/x86/platform/efi/quirks.c",
-        vec![
-            TextEdit::new(
-                "\tif (!data->smbios)\n\t\tgoto out_memremap;\n\n",
-                "",
-                1,
-            ),
-            TextEdit::new(
-                "\t\tif (!efi_guidcmp(guid, SMBIOS_TABLE_GUID))",
-                "\t\tif (data->smbios && !efi_guidcmp(guid, SMBIOS_TABLE_GUID))",
-                1,
-            ),
-            TextEdit::new(
-                "\t\t/* Do not bother to play with mem attr table across kexec */\n\t\tif (!efi_guidcmp(guid, EFI_MEMORY_ATTRIBUTES_TABLE_GUID))",
-                "\t\t/* Neither table survives kexec; the initrd uses boot_params. */\n\t\tif (!efi_guidcmp(guid, EFI_MEMORY_ATTRIBUTES_TABLE_GUID) ||\n\t\t    !efi_guidcmp(guid, LINUX_EFI_INITRD_MEDIA_GUID))",
-                1,
-            ),
-        ],
-    ));
 
     // The embedded cpio must share the external archive's fixed epoch. Upstream
     // swallows a missing date command and otherwise falls back to wall time.
@@ -689,10 +666,10 @@ pub fn recipe() -> Recipe {
     //    bzImage+initramfs. Only CONFIG_KEXEC_FILE (the file-based syscall) + the
     //    KEXEC_CORE it selects are used; CONFIG_KEXEC — the legacy segment-based
     //    kexec_load(2) — is pinned OFF and guarded, since nothing here uses it and it
-    //    would only widen the syscall surface (in 7.3.1 KEXEC and KEXEC_FILE are
+    //    would only widen the syscall surface (in 7.3.11 KEXEC and KEXEC_FILE are
     //    independent siblings — KEXEC_FILE does NOT depend on KEXEC — so dropping
     //    KEXEC leaves KEXEC_FILE intact, and reboot(LINUX_REBOOT_CMD_KEXEC) runs off
-    //    KEXEC_CORE). In 7.3.1 KEXEC_FILE `select`s CRYPTO_LIB_SHA256 + KEXEC_CORE on
+    //    KEXEC_CORE). In 7.3.11 KEXEC_FILE `select`s CRYPTO_LIB_SHA256 + KEXEC_CORE on
     //    its own (verified against kernel/Kconfig.kexec), so NO CRYPTO menuconfig is
     //    needed for kexec itself; dm-crypt below selects CRYPTO separately.
     //    CONFIG_RELOCATABLE=y is REQUIRED: the x86
@@ -710,7 +687,7 @@ pub fn recipe() -> Recipe {
     //    mount an EROFS file out of the btrfs. CONFIG_BTRFS_FS=y self-selects its whole
     //    dependency set (CRC32, CRYPTO_LIB_SHA256/BLAKE2B, ZLIB/LZO/ZSTD, RAID6_PQ,
     //    XOR_BLOCKS, XXHASH, FS_IOMAP — verified against fs/btrfs/Kconfig), so do NOT
-    //    pin those individually; note CONFIG_LIBCRC32C does NOT exist in 7.3.1 (btrfs
+    //    pin those individually; note CONFIG_LIBCRC32C does NOT exist in 7.3.11 (btrfs
     //    uses the CRC32 lib, not CRYPTO_CRC32C) — a test holding it would red
     //    permanently. BTRFS_FS sits under `if BLOCK` (BLOCK already =y) and
     //    BLK_DEV_LOOP under `menuconfig BLK_DEV` (already =y), so no new menuconfig
@@ -1252,7 +1229,7 @@ pub fn recipe() -> Recipe {
     });
 
     // td's own programs are no input: a change to one would rebuild the kernel.
-    Recipe::mesboot("linux-x86-64", "7.3.1")
+    Recipe::mesboot("linux-x86-64", "7.3.11")
         .source_input("linux-kernel-source")
         .build_root()
         .steps(steps)

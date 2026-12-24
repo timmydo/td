@@ -123,7 +123,7 @@ linux-firmware-rtw88-rtw8822c-wow-source pr6nj0z9q2z636yh5zhd0g5i87slifg2-linux-
 linux-firmware-rtw89-rtw8852a-source ylf4yjkfm81dd5376jy2gbh188q34pr6-linux-firmware-rtw89-rtw8852a-source
 linux-firmware-rtw89-rtw8852b-source dwhrmdgs59lihfp27hsqnb72f806g2pk-linux-firmware-rtw89-rtw8852b-source
 linux-firmware-rtw89-rtw8852c-source 0va99fkrcpfng14zm0ib0760m0z07bxz-linux-firmware-rtw89-rtw8852c-source
-linux-kernel-source jxisd8rch3xrd63v8w97y0xvpnawj3sk-linux-kernel-source
+linux-kernel-source 9yhr74r41v04x0r8nzv2jg52z6j9fkjc-linux-kernel-source
 nerd-fonts-codicons-license-source ma6jj9n0qgmk2p4nr8r9x2axnbf2wkip-nerd-fonts-codicons-license-source
 nerd-fonts-font-awesome-license-source 933m2kl6wlld9mma2bwcxvqyjd4wfqbh-nerd-fonts-font-awesome-license-source
 nerd-fonts-materialdesign-license-source 49m2lxkz674w3g0f5lx8zfhyskn7jm9a-nerd-fonts-materialdesign-license-source

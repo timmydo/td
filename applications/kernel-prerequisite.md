@@ -24,7 +24,7 @@ lock"):
    `default`, which may be `y`.**
 
 So a symbol's final value is not "whatever allnoconfig said". Checked
-against the pinned `linux-7.3.1` source and against the resolved config:
+against the pinned `linux-7.3.11` source and against the resolved config:
 
 | symbol | Kconfig shape | unpinned |
 |---|---|---|
@@ -57,7 +57,7 @@ Note also that `SECCOMP_FILTER` depends on `NET` as well as `SECCOMP`,
 which is satisfied but should be stated rather than discovered.
 
 `SECCOMP`'s prompt is not `EXPERT`-gated like `NAMESPACES`', which would
-leave it `y` under `EXPERT=n`. In the pinned `linux-7.3.1`,
+leave it `y` under `EXPERT=n`. In the pinned `linux-7.3.11`,
 `arch/Kconfig:664`:
 
 ```
@@ -125,7 +125,7 @@ CONFIG_SND_PCI=y  CONFIG_SND_HDA_INTEL=y  CONFIG_SND_HDA_GENERIC=y
 #   its own, so olddefconfig drops a line naming it and writing one would
 #   read as a pin without being one
 CONFIG_SND_ALOOP=y                 # explicit-only in-guest audio test oracle
-# CONFIG_SND_PCM_OSS stays OFF — present in 7.3.1, deliberately refused (`applications/audio.md#the-wire-protocol`)
+# CONFIG_SND_PCM_OSS stays OFF — present in 7.3.11, deliberately refused (`applications/audio.md#the-wire-protocol`)
 # resource caps (`applications/resource-caps.md`) — NOT deferred after all, see below:
 CONFIG_CGROUPS=y  CONFIG_MEMCG=y  CONFIG_CGROUP_PIDS=y
 CONFIG_CGROUP_SCHED=y  CONFIG_FAIR_GROUP_SCHED=y  CONFIG_CFS_BANDWIDTH=y
@@ -195,7 +195,7 @@ these calls.
 kconfig computes it from `SECCOMP && NET` and `olddefconfig` DROPS a
 line naming it — leaving a pin list that reads like a guarantee nothing
 made. It is guarded instead, which is the only place a derived symbol
-can be observed. Resolving the pinned `linux-7.3.1` end to end confirms
+can be observed. Resolving the pinned `linux-7.3.11` end to end confirms
 it: with `SECCOMP` pinned and `SECCOMP_FILTER` absent from the list, the
 resolved config carries `CONFIG_SECCOMP_FILTER=y`.
 
