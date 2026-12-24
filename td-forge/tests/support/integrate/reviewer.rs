@@ -23,8 +23,10 @@ struct Account {
 
 impl Account {
     fn new(f: &Fixture, cli: &str) -> Self {
-        // Not below /tmp, which the sandbox replaces.
-        let home = TempDir::new_in(builder().parent().unwrap(), "reviewer-test").unwrap();
+        // Not below /tmp, which the sandbox replaces, nor beside the builder,
+        // which a check guest keeps in memory: the sandbox needs a disk.
+        let home =
+            TempDir::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "reviewer-test").unwrap();
         for dir in ["bin", ".ssh", ".agy", "other", "reviewer"] {
             fs::DirBuilder::new()
                 .mode(0o700)
