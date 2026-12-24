@@ -13,7 +13,7 @@
 ca-certificates-source ll3aqh6crw7dqk9jnh5q304jrh4d9k6a-ca-certificates-source
 fd-source z7h84nl0xn3mmgibcvisby1kwaabnhg5-fd-source
 git-x86-64-source 2qjp9si44rmdvvc22pvwb9bp463bihi3-git-x86-64-source
-intel-microcode-source 7lzlq8r3lh7dkjm9jak7vmgr7v48i21l-intel-microcode-source
+intel-microcode-source zx71qpg97hqzbyg2bl26rfbfizbsc50j-intel-microcode-source
 jetbrains-mono-nerd-font-source 632myin1d84lnr23d9ma4f4iwgs13bk2-jetbrains-mono-nerd-font-source
 linux-firmware-amd-ucode-fam15h-source x7yrphyin5iyzmn1hss6wkiiwn4prfk2-linux-firmware-amd-ucode-fam15h-source
 linux-firmware-amd-ucode-fam16h-source 738r8872wn5dlzxxc4sqy0j6b3md4y0s-linux-firmware-amd-ucode-fam16h-source

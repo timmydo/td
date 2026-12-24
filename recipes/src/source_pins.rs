@@ -562,10 +562,10 @@ const PINS: &[PinDef] = &[
         aliases: &[],
         // CPU microcode (AGENTS.md "CPU microcode"): Intel's release tree at its
         // tag. Only the licence and intel-ucode/ are read, not with-caveats/.
-        url: "https://github.com/intel/Intel-Linux-Processor-Microcode-Data-Files/archive/refs/tags/microcode-20260925.tar.gz",
-        sha256: "0ec19023dad1e6dd0c5909174b8dff2555b91cf01671e36271a1ef36655c0cfc",
-        file: "intel-microcode-20260925.tar.gz",
-        version: "20260925",
+        url: "https://github.com/intel/Intel-Linux-Processor-Microcode-Data-Files/archive/refs/tags/microcode-20261110.tar.gz",
+        sha256: "989a5cd345808babee491da69ed80ae5741697bc87743a71d0ba611f3fd6afa5",
+        file: "intel-microcode-20261110.tar.gz",
+        version: "20261110",
     },
     PinDef {
         key: "linux-firmware-amd-ucode-source",

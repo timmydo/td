@@ -70,7 +70,7 @@ pub fn recipe() -> Recipe {
     let mut pins = vec!["intel-microcode-source"];
     pins.extend(AMD);
     pins.push("linux-firmware-amd-ucode-license-source");
-    Recipe::mesboot("cpu-microcode", "20260925")
+    Recipe::mesboot("cpu-microcode", "20261110")
         .build_root()
         .inputs(&pins)
         .steps(steps)
