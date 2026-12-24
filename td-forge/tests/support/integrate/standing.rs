@@ -469,6 +469,92 @@ fn a_rewound_main_asks() {
     assert_eq!(outcome(&f), asks("moved", 0));
 }
 
+/// Main took back a change that the branch, forked before it, holds too.
+/// The approval did not show it, so nothing lands it again unasked.
+#[test]
+#[ignore = "requires host Git"]
+fn a_change_main_took_back_asks() {
+    // All the branch changes in the file, or one line of it.
+    let whole = ("a/key", lines("a/key", 10), lines("a/key", 10));
+    let theirs = MERGED.to_owned() + &lines("a/x.rs", 9);
+    let part = ("a/x.rs", MERGED.to_owned() + &lines("a/x.rs", 10), theirs);
+    let cases = [
+        (&whole, false, true),
+        (&part, true, true),
+        (&whole, true, false),
+        (&part, false, false),
+    ];
+    for ((file, ours, theirs), push, rewind) in cases {
+        let (f, base) = world("candidate", RULES);
+        edit(&f, file, ours);
+        edit(&f, "a/y.rs", "new\n");
+        let onto = land_other(&f, &base, file, theirs);
+        let p = ready(&f);
+        let page = view(&f, &format!("pr={}", p.ticket));
+        assert!(!page.contains("a/key 9") && !page.contains(">first"));
+        stand(&f, &p);
+        if rewind {
+            f.git(&["branch", "-f", "rewind", &base]);
+            f.git(&["bundle", "create", "rewind.bundle", "refs/heads/rewind"]);
+            let rewind = "refs/heads/rewind";
+            f.run(&["update-refs", "repo", rewind, "-", "rewind.bundle"]);
+            f.run(&["set-main", "repo", rewind, &onto, "rewind"]);
+        } else {
+            let again = format!("{file} 4\n");
+            let text = lines(file, 9).replace(&again, "main's own\n");
+            land_other(&f, &onto, file, &text);
+        }
+        if push {
+            edit(&f, "a/y.rs", "new\nmore\n");
+        }
+        assert_eq!(outcome(&f), asks("moved", 0), "{file} {push} {rewind}");
+    }
+    // A file the branch leaves alone may change as often as it likes.
+    let (f, base) = world("candidate", RULES);
+    change(&f);
+    let onto = land_other(&f, &base, "b/y.rs", "one\n");
+    stand(&f, &ready(&f));
+    land_other(&f, &onto, "b/y.rs", "two\n");
+    assert_eq!(outcome(&f), minor(0));
+}
+
+/// The branch's first commit landed by itself, replayed, so what is left
+/// starts from a commit main does not have.
+#[test]
+#[ignore = "requires host Git"]
+fn the_rest_of_a_branch_is_weighed_from_its_landed_part() {
+    let start = || {
+        let (f, base) = world("candidate", RULES);
+        change(&f);
+        let first = f.git(&["rev-parse", "HEAD"]);
+        edit(&f, "a/y.rs", lines("a/y.rs", 9));
+        let onto = land_other(&f, &base, "b/y.rs", "one\n");
+        let p = plan_on(&f, TOPIC, &pin(&f), &onto, &first, "0");
+        p.pass(&f, &pin(&f), 0);
+        p.approve(&f, "1");
+        f.run(&p.land());
+        assert_ne!(main_id(&f), first);
+        ssh::git_ssh(&f, &["fetch", "host:td.git", MAIN], true);
+        stand(&f, &ready(&f));
+        (f, p.tip)
+    };
+    let (f, _) = start();
+    assert_eq!(outcome(&f), minor(0));
+    // On top, main where it was or not.
+    for moved in [false, true] {
+        let (f, onto) = start();
+        if moved {
+            land_other(&f, &onto, "b/y.rs", "two\n");
+        }
+        edit(&f, "a/y.rs", lines("a/y.rs", 10));
+        assert_eq!(outcome(&f), minor(2), "{moved}");
+    }
+    // Whether main had that file's change before cannot be told.
+    let (f, onto) = start();
+    land_other(&f, &onto, "a/x.rs", &lines("a/x.rs", 12));
+    assert_eq!(outcome(&f), minor(0));
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn the_owner_pauses_and_cancels() {
@@ -891,6 +977,45 @@ fn an_approval_covers_the_forge_s_own_merge_once_checked() {
         let want = MERGED.to_owned() + &lines("a/key", 10);
         assert_eq!(f.git(&["show", "FETCH_HEAD:a/key"]), want.trim_end());
     }
+}
+
+/// Main changed a file the approval changed too. What is pushed on top is
+/// weighed by itself, against what the forge's merge leaves.
+#[test]
+#[ignore = "requires host Git"]
+fn a_push_on_top_of_a_merge_is_weighed_by_itself() {
+    let theirs = MERGED.to_owned() + &lines("a/x.rs", 9);
+    let start = || {
+        let (f, base, _) = approved("candidate");
+        land_other(&f, &base, "a/x.rs", &theirs);
+        f
+    };
+    // The file they share, and the owner sees only the new line.
+    let f = start();
+    edit(&f, "a/x.rs", lines("a/x.rs", 11));
+    let p = ready(&f);
+    let shown = view(&f, &format!("since={}", p.ticket));
+    assert!(
+        shown.contains("a/x.rs 10") && !shown.contains(">first"),
+        "{shown}"
+    );
+    assert_eq!(outcome(&f), minor(2));
+    ssh::git_ssh(&f, &["fetch", "host:td.git", MAIN], true);
+    let want = MERGED.to_owned() + &lines("a/x.rs", 11);
+    assert_eq!(f.git(&["show", "FETCH_HEAD:a/x.rs"]), want.trim_end());
+    // What the policy reserves asks as ever, and so does too much.
+    let f = start();
+    edit(&f, "a/key", lines("a/key", 10));
+    assert_eq!(outcome(&f), asks("protected", 0));
+    let f = start();
+    edit(&f, "a/x.rs", lines("a/x.rs", 400));
+    let (line, landed) = outcome(&f);
+    assert!(line.starts_with("lines ") && !landed, "{line}");
+    // An approved commit written anew is compared by whole files.
+    let f = start();
+    f.git(&["commit", "--amend", "-m", "other words"]);
+    push(&f);
+    assert_eq!(outcome(&f), asks("moved", 0));
 }
 
 #[test]

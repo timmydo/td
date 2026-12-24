@@ -162,6 +162,8 @@ fn find<'a>(list: &[Change<'a>], path: &[u8]) -> Option<Change<'a>> {
 pub(in crate::repository::integrate) struct Step<'a> {
     /// Its place in the candidate, from 1.
     pub(in crate::repository::integrate) at: usize,
+    /// The submitted commit's ID.
+    id: &'a [u8],
     /// What it changes against the commit below it.
     raw: &'a [u8],
     /// Its author's name and address.
@@ -238,12 +240,13 @@ pub(super) fn series<'a>(
     };
     let combined = run(&mut rest)?;
     while !rest.is_empty() {
-        field(&mut rest)?;
+        let id = field(&mut rest)?;
         let raw = run(&mut rest)?;
         let (author, text) = described(bodies.next().ok_or_else(invalid)?)?;
         let at = steps.len() + 1;
         let step = Step {
             at,
+            id,
             raw,
             author,
             text,
@@ -309,6 +312,88 @@ pub(super) fn unapproved<'a>(
         td_alloc::push_in(admission, &mut fresh, Fresh { step, was }).map_err(Error::from)?;
     }
     Ok(fresh)
+}
+
+/// The paths main changed both before the approval, since the branch's fork,
+/// and after it. `whole` is all main changed since the fork, and `moved`
+/// since the approval.
+pub(super) fn twice<'a>(
+    admission: &impl Reservations,
+    whole: &[Change<'_>],
+    moved: &[Change<'a>],
+) -> Result<Vec<&'a [u8]>, Failure> {
+    let mut paths = Vec::new();
+    for change in moved {
+        let fork = find(whole, change.path).map_or(change.new, |c| c.old);
+        if fork != change.old {
+            td_alloc::push_in(admission, &mut paths, change.path).map_err(Error::from)?;
+        }
+    }
+    Ok(paths)
+}
+
+/// The first of these paths that one of the commits changes.
+pub(super) fn touched<'a>(
+    admission: &impl Reservations,
+    paths: &[&'a [u8]],
+    steps: &[Step<'_>],
+) -> Result<Option<&'a [u8]>, Failure> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    for step in steps {
+        let changes = step.changes(admission)?;
+        if let Some(path) = paths.iter().find(|p| find(&changes, p).is_some()) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// The approved commits and those on top, if the approved ones lie unchanged
+/// below. A branch is linear, so the same last commit at the same place has
+/// the same commits below it.
+pub(super) fn on_top<'a, 'r>(
+    approved: &[Step<'_>],
+    candidate: &'r [Step<'a>],
+) -> Option<(&'r [Step<'a>], &'r [Step<'a>])> {
+    let (below, new) = candidate.split_at_checked(approved.len())?;
+    (below.last()?.id == approved.last()?.id).then_some((below, new))
+}
+
+/// What commits on top of the approved ones change between them, path by
+/// path, and those commits, each of them new.
+pub(super) fn above<'a>(
+    admission: &impl Reservations,
+    steps: &[Step<'a>],
+) -> Result<(Vec<Delta<'a>>, Vec<Fresh<'a>>), Failure> {
+    let (mut all, mut fresh) = (Vec::new(), Vec::new());
+    for step in steps {
+        for change in step.changes(admission)? {
+            td_alloc::push_in(admission, &mut all, (step.at, change)).map_err(Error::from)?;
+        }
+        let new = Fresh {
+            step: *step,
+            was: None,
+        };
+        td_alloc::push_in(admission, &mut fresh, new).map_err(Error::from)?;
+    }
+    all.sort_unstable_by_key(|(at, change)| (change.path, *at));
+    let mut deltas: Vec<Delta<'a>> = Vec::new();
+    for run in all.chunk_by(|a, b| a.1.path == b.1.path) {
+        let (Some((_, first)), Some((_, last))) = (run.first(), run.last()) else {
+            continue;
+        };
+        if first.old != last.new {
+            let delta = Delta {
+                path: first.path,
+                expected: first.old,
+                actual: last.new,
+            };
+            td_alloc::push_in(admission, &mut deltas, delta).map_err(Error::from)?;
+        }
+    }
+    Ok((deltas, fresh))
 }
 
 /// The first approved commit left that this accepts, now used.
@@ -1065,6 +1150,7 @@ mod tests {
             let body = commit(AUTHOR, message);
             let (author, text) = described(&body).ok().unwrap();
             let step = Step {
+                id: b"",
                 at: 1,
                 raw: &two,
                 author,
@@ -1352,6 +1438,80 @@ mod tests {
         // Main took the very same change: nothing is left to land.
         let w = judge(&approved, &approved, b"", &mut t);
         assert_eq!((w.verdict, w.lines), (Minor, 0));
+    }
+
+    #[test]
+    fn approved_commits_are_found_below_new_ones_by_id() {
+        let step = |id| Step {
+            at: 1,
+            id,
+            raw: b"",
+            author: b"",
+            text: b"",
+        };
+        let ids = |list: &[&'static [u8]]| list.iter().map(|id| step(id)).collect::<Vec<_>>();
+        let count = |approved: &[&'static [u8]], candidate: &[&'static [u8]]| {
+            on_top(&ids(approved), &ids(candidate)).map(|(below, new)| (below.len(), new.len()))
+        };
+        let approved: &[&[u8]] = &[b"1", b"2"];
+        assert_eq!(count(approved, &[b"1", b"2", b"3"]), Some((2, 1)));
+        assert_eq!(count(approved, approved), Some((2, 0)));
+        assert_eq!(count(approved, &[b"1", b"4", b"3"]), None);
+        assert_eq!(count(approved, &[b"0", b"1", b"2"]), None);
+        assert_eq!(count(approved, &[b"1"]), None);
+        assert_eq!(count(&[], approved), None);
+    }
+
+    #[test]
+    fn paths_main_changed_before_and_after_the_approval() {
+        let unlimited = Alloc::UNLIMITED;
+        let mut t = Texts::default();
+        let ids = ["a\n", "b\n", "c\n"].map(|s| t.add(s));
+        let [a, b, c] = ids.each_ref().map(String::as_str);
+        // From the fork to the approval to now: `after` a-a-b, `back` a-b-a,
+        // `before` a-b-b and `both` a-b-c.
+        let whole = raw(&[
+            ("after", (FILE, a), (FILE, b)),
+            ("before", (FILE, a), (FILE, b)),
+            ("both", (FILE, a), (FILE, c)),
+        ]);
+        let moved = raw(&[
+            ("after", (FILE, a), (FILE, b)),
+            ("back", (FILE, b), (FILE, a)),
+            ("both", (FILE, b), (FILE, c)),
+        ]);
+        let whole = records(&unlimited, &whole).ok().unwrap();
+        let moved = records(&unlimited, &moved).ok().unwrap();
+        let paths = twice(&unlimited, &whole, &moved).ok().unwrap();
+        assert_eq!(paths, [&b"back"[..], b"both"]);
+    }
+
+    #[test]
+    fn commits_on_top_add_up_path_by_path() {
+        let unlimited = Alloc::UNLIMITED;
+        let mut t = Texts::default();
+        let ids = ["a\n", "b\n", "c\n"].map(|s| t.add(s));
+        let [a, b, c] = ids.each_ref().map(String::as_str);
+        let list = [
+            raw(&[("x", (FILE, a), (FILE, b)), ("y", (FILE, a), (FILE, b))]),
+            raw(&[("w", (FILE, a), (FILE, c)), ("x", (FILE, b), (FILE, c))]),
+            raw(&[("y", (FILE, b), (FILE, a))]),
+        ];
+        let all = review(&list);
+        let bodies = vec![commit(AUTHOR, "m\n"); list.len()];
+        let (_, steps) = series(&unlimited, &all, bodies.iter().map(Vec::as_slice))
+            .ok()
+            .unwrap();
+        let (deltas, fresh) = above(&unlimited, &steps).ok().unwrap();
+        assert!(fresh.len() == 3 && fresh.iter().all(|f| f.was.is_none()));
+        // What one commit undoes of another is no difference in the end.
+        let net = raw(&[("w", (FILE, a), (FILE, c)), ("x", (FILE, a), (FILE, c))]);
+        let net = records(&unlimited, &net).ok().unwrap();
+        assert_eq!(deltas.len(), net.len());
+        for (delta, want) in deltas.iter().zip(&net) {
+            assert!(delta.path == want.path);
+            assert!(delta.expected == want.old && delta.actual == want.new);
+        }
     }
 
     #[test]

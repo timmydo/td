@@ -428,6 +428,34 @@ fn changes<A: Reservations>(
     Ok((raw, commits))
 }
 
+/// The paths where the approved commits may bring back what main had when
+/// they were approved, and the approval so did not show: those main changed
+/// both between `fork` and that base, `against`, and since, in `moved`. Every
+/// path in `moved` if that takes too much to tell, or if the branch starts
+/// after commits of its own that landed, which main has as others.
+fn returning<'a, A: Reservations>(
+    admission: &A,
+    onto: &mut Reader<'_, A>,
+    (fork, against): (Id, Id),
+    moved: &[review::Change<'a>],
+) -> Result<Vec<&'a [u8]>, Failure> {
+    if fork == against || moved.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut whole = Vec::new();
+    match onto.diff_paths(fork, &mut whole) {
+        Ok(()) => weigh::twice(admission, &weigh::records(admission, &whole)?, moved),
+        Err(Error::Missing | Error::Limit) => {
+            let mut all = Vec::new();
+            for change in moved {
+                td_alloc::push_in(admission, &mut all, change.path).map_err(Error::from)?;
+            }
+            Ok(all)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn bodies(commits: &[Revision]) -> impl Iterator<Item = &[u8]> {
     commits.iter().map(|c| c.body.as_slice())
 }
@@ -543,7 +571,7 @@ pub(super) fn beyond<T, A: Reservations>(
     token: &[u8; 32],
     visit: impl FnOnce(Option<&[u8]>, Beyond<'_, '_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let (ticket, selected, (same, against)) =
+    let (ticket, selected, (same, against, fork)) =
         Ticket::load(admission, path, token, |db, format, _, _, _| {
             let mut first = None;
             db.query("ticket", &[Arg::Value(Bytes(&consent.ticket))], |r| {
@@ -560,11 +588,11 @@ pub(super) fn beyond<T, A: Reservations>(
                 ));
                 Ok(())
             })?;
-            // The same commits replayed onto a newer main. A rewound main
-            // may add commits below them, which the base would show.
-            let same = now == Some((tip, through))
-                && source_base(db, format, &consent.ticket)? == source_base(db, format, token)?;
-            Ok((same, against.ok_or_else(invalid)?))
+            // The same commits replayed onto a newer main.
+            let fork = source_base(db, format, token)?;
+            let same =
+                now == Some((tip, through)) && source_base(db, format, &consent.ticket)? == fork;
+            Ok((same, against.ok_or_else(invalid)?, fork))
         })?;
     let objects = connect(|db| Ok(Objects::open(path, &db.ready.store_id, false)?))?;
     let format = ticket.format;
@@ -574,25 +602,57 @@ pub(super) fn beyond<T, A: Reservations>(
             policy::Found::Missing => None,
         };
         let policy = policy.as_deref();
+        // Main was rewound past the approval's base.
+        if !onto.contains(against)? {
+            return visit(policy, Beyond::Moved(None));
+        }
+        let mut moved = Vec::new();
+        onto.diff_paths(against, &mut moved)?;
+        let moved = weigh::records(admission, &moved)?;
         if same {
+            let paths = returning(admission, onto, (fork, against), &moved)?;
+            if !paths.is_empty() {
+                let (raw, commits) = changes(&ticket, topic, onto)?;
+                let (_, steps) = weigh::series(admission, &raw, bodies(&commits))?;
+                if let Some(path) = weigh::touched(admission, &paths, &steps)? {
+                    return visit(policy, Beyond::Moved(Some(path)));
+                }
+            }
             return visit(policy, Beyond::Nothing);
         }
+        let (raw, commits) = changes(&ticket, topic, onto)?;
+        let (combined, steps) = weigh::series(admission, &raw, bodies(&commits))?;
         let size = usize::try_from(consent.size).map_err(|_| invalid())?;
         if size > weigh::MAX_RECORD {
             return Err(invalid().into());
         }
         let record = reports::load(admission, objects.external(), &consent.change, size)?;
         let approved = weigh::Approved::parse(admission, &record)?;
-        let mut moved = Vec::new();
-        match onto.diff_paths(against, &mut moved) {
-            Ok(()) => {}
-            // Main was rewound past the approval's base.
-            Err(Error::Missing) => return visit(policy, Beyond::Moved(None)),
-            Err(e) => return Err(e.into()),
+        // Where the approved commits lie unchanged below new ones, the replay
+        // itself says what they leave, merged by lines or not.
+        if let Some((below, new)) = weigh::on_top(&approved.steps, &steps) {
+            let paths = returning(admission, onto, (fork, against), &moved)?;
+            if let Some(path) = weigh::touched(admission, &paths, below)? {
+                return visit(policy, Beyond::Moved(Some(path)));
+            }
+            let (deltas, fresh) = weigh::above(admission, new)?;
+            let mut contents = Closures {
+                format,
+                approved: Some(&approved),
+                admission,
+                topic,
+                onto,
+            };
+            return visit(
+                policy,
+                Beyond::Files {
+                    approved: (&approved.changes, &approved.steps),
+                    deltas: &deltas,
+                    fresh: &fresh,
+                    contents: &mut contents,
+                },
+            );
         }
-        let (raw, commits) = changes(&ticket, topic, onto)?;
-        let moved = weigh::records(admission, &moved)?;
-        let (combined, steps) = weigh::series(admission, &raw, bodies(&commits))?;
         let candidate = weigh::records(admission, combined)?;
         let fresh = weigh::unapproved(admission, &approved.steps, &steps)?;
         match weigh::deltas(admission, &approved.changes, &moved, &candidate)? {

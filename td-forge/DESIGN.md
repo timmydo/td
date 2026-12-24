@@ -2287,22 +2287,36 @@ Replaying the approved commits themselves onto a newer main is minor
 with nothing to count: the same tip, selection and source base. This
 holds also where the replay merged files by lines, protected ones
 included: each side of such a merge was approved by itself, and the full
-check on the exact result precedes the landing. Any
-other candidate is weighed twice. By result: compare by content, path by
-path over both changes, what the candidate leaves with what a clean
-replay of the approved change onto the candidate's main would have left.
-By commit: main keeps and the mirrors publish every commit, so what one
-adds and another removes counts too. A commit whose raw changes are
-exactly those of an approved one is that one replayed, once for each. If
-its message is another, the lines that differ between the two messages
-count. Every other commit is new and is weighed whole: its message, and
-its files against the commit below it. An amended, split or squashed
-commit is therefore a new one. This comparison goes by whole files, so
-in such a candidate a file that both the approval and main have changed
-since asks the owner (`moved`), as does a main that no longer contains
-the approved base. Files equal on both sides are
-not a difference. Each other file, and each file such a commit changes,
-must
+check on the exact result precedes the landing.
+
+A branch may hold a change main had too when it was approved. The owner
+was not shown it, and once main takes it back the branch would bring it
+again. So the approved commits ask (`moved`) if one of them touches a
+file that main changed both between the branch's fork and the approval
+and since, or changed since at all if that takes too much to tell or
+commits of the branch have landed already. Any candidate asks if main no
+longer contains the approved base.
+
+Any other candidate is weighed twice. By result: compare by content,
+path by path over both changes, what the candidate leaves with what a
+clean replay of the approved change onto the candidate's main would have
+left. By commit: main keeps and the mirrors publish every commit, so
+what one adds and another removes counts too. A commit whose raw changes
+are exactly those of an approved one is that one replayed, once for
+each. If its message is another, the lines that differ between the two
+messages count. Every other commit is new and is weighed whole: its
+message, and its files against the commit below it. An amended, split or
+squashed commit is therefore a new one.
+
+If the approved commits still lie unchanged below new ones, that replay
+is the forge's own, merged by lines where it had to be, and only the
+commits on top are weighed: by result what they change together, and
+each by itself. If the branch was rewritten instead, the comparison goes
+by whole files. A file that both the approval and main have changed since
+then asks the owner (`moved`).
+
+Files equal on both sides are not a difference. Each other file, and
+each file such a commit changes, must
 
 - not be reserved by the policy (`protected`);
 - be a file the approved change touched, or a document or test of one
