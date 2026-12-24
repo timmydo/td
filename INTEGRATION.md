@@ -429,6 +429,58 @@ and cookies. This exercises neither production DNS nor the system fetch
 service, which refuses loopback. The readiness probe before the review
 handler starts can log a 502.
 
+### Installed td-web USB passkey checklist
+
+Use a disposable HTTPS review instance with passkeys enabled and an
+operator available. Keep SSH recovery available. Record the image
+revision, key model and pass or fail for each step. Keep the PIN,
+registration code and session data out of test notes.
+
+1. Attach one permitted USB FIDO2 key with a configured PIN and
+   discoverable ES256 support before starting the installed browser.
+   Visit the private review address with scripts enabled.
+2. Choose **Set up a passkey** and **Create passkey**. Check that
+   the browser replaces the page with the registration prompt and
+   shows the full expected host. Press Escape. Check that setup
+   stops without registering a key. Repeat and move focus away to
+   check cancellation again.
+3. Start setup again. Confirm the host and operation before pressing
+   Return. Check that the prompt displays remaining attempts. Enter
+   the correct PIN only in the browser prompt and touch the key when
+   requested. Check that registration still needs operator approval.
+4. Follow td-forge/OPERATOR.md, "Sign in with a passkey", to approve
+   the code from this browser within five minutes of starting setup.
+   Choose **Use a passkey** and **Sign in with passkey**. Check the
+   sign-in prompt and host, verify locally and confirm the queue opens.
+5. Sign out. Confirm the queue requires a new sign-in, restart the
+   browser with the same key and repeat sign-in. Sign out again.
+   Retire the disposable instance and its test credential. The forge
+   revocation command affects every key and session on that instance.
+
+### Installed td-web file and download checklist
+
+Use a disposable account on the image with an empty Downloads
+directory and no existing `web` grants. Use a local test site serving
+a small HTML file, an attachment with a known filename and bytes,
+and a form with a file input. Start a fresh installed browser after
+each grant change and quit it before changing grants again.
+
+1. Open the chooser from the form. Select a harmless fixture in
+   Documents and verify its name and bytes at the test site. Cancel a
+   second selection and check that no new file reaches the site.
+2. Run `td-ctl grant application web rw Downloads`. Open the page
+   and press Ctrl+S, then open the attachment and press Ctrl+S.
+   Check both files from the human account for their expected names,
+   contents, owner (the human UID) and mode 0600. Check the server
+   saw only one request for the attachment. Clear the test files.
+3. Run `td-ctl revoke application web Downloads`, then
+   `td-ctl grant application web ro Downloads`. Repeat both saves.
+   Expect a read-only warning and the writable grant command. Check
+   that Downloads stays empty and neither save repeats the request.
+4. Run `td-ctl revoke application web Downloads` again. Repeat both
+   saves. Expect a missing grant warning with the same command, an
+   empty directory and no extra requests.
+
 ### SSH and recovery
 
 Run from a committed td checkout with a built release td-builder,
