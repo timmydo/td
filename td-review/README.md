@@ -6,7 +6,7 @@ land this way: its agents push to the td forge, where each pull request
 lands on the owner's approval (`DEVELOPMENT.md`, "Push" and "Landing"). td-review remains for a repository whose remote is ordinary
 Git, such as a td-vm host origin (`td-vm/DESIGN.md`).
 
-`ready` reads review records with td-review's parser (`src/reviewer.rs`,
+`ready` reads commit records with td-review's parser (`src/reviewer.rs`,
 which the repository's `builder/src/ready.rs` includes), so both apply
 one policy; the repository's `tests/review-record.cases` pins it for
 both.
@@ -22,9 +22,9 @@ prompts open td-pinentry's window, unless the environment already names
 an askpass program or git's `core.askPass` answers git's; a gpg
 passphrase does once `~/.gnupg/gpg-agent.conf` names it as
 `pinentry-program` (td-pinentry/DESIGN.md). It lists remote
-branches and their review records, `r` replays the branch's commits onto main,
+branches and their commit records, `r` replays the branch's commits onto main,
 `p` pushes, and `w` sweeps fully landed worktrees. Rebase landing preserves
-each commit, subject, body, and review record. The post-push branch and worktree
+each commit, subject and body. The post-push branch and worktree
 sweeps remove fully landed ordinary branches and skip `-rolling` workstreams.
 In a review, press `f` or click the title to list changed files. Click a
 row or use the arrows and Return to read that file's patch. Use `[` and

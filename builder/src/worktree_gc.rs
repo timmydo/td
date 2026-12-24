@@ -263,7 +263,7 @@ fn process_uses(proc: &Path, roots: &[PathBuf], owner: u32) -> io::Result<bool> 
 }
 
 /// A commit as a landing must reproduce it: its exact patch id (None for
-/// a commit with no diff) and its whole message, the review record.
+/// a commit with no diff) and its whole message.
 type Landing = (Option<String>, String);
 
 /// Main's non-merge commits since a merge base, with their messages.
@@ -2256,9 +2256,9 @@ mod tests {
 
     /// What main took differently from the work is not a landing of it: a
     /// whitespace-only difference (git cherry ignores whitespace), another
-    /// message (the review record), an empty commit main has none like,
-    /// or a branch main took only one of two commits from. An empty commit
-    /// main took with its message is a landing.
+    /// message, an empty commit main has none like, or a branch main took only
+    /// one of two commits from. An empty commit main took with its message is a
+    /// landing.
     #[test]
     fn only_an_exact_patch_and_message_on_main_count_as_landed() {
         let (_root, repo, mut row, proc, _main) = fixture();

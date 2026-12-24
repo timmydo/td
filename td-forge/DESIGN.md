@@ -580,7 +580,7 @@ Output matches feeding `git rev-list --reverse BASE..EXPECTED` to
 `git cat-file --batch` for that range. Each header gives the commit ID,
 `commit` and the decimal body length separated by spaces, then LF.
 Read exactly that many bytes followed by LF. This preserves the original
-headers, messages and review trailers. Treat them as untrusted bytes.
+headers, messages and trailers. Treat them as untrusted bytes.
 Escape them before display and discard the whole result on failure.
 Reading a trailer establishes no check result or approval.
 
@@ -4095,7 +4095,7 @@ sorting included, makes a new version. A closed issue takes no change but
 being reopened.
 
 A commit names the issues it finishes in a paragraph of its own, right
-above its review trailers, or above the `Next:` block if it has one. The
+above its `Checks:` line, or above the `Next:` block if it has one. The
 paragraph holds nothing but lines of this form:
 
 ```text
@@ -4710,8 +4710,8 @@ has no dependency on the builder.
 - Preserve the existing branch-as-submission workflow and per-commit
   records in [DEVELOPMENT.md](../DEVELOPMENT.md). Keep rolling branches
   and allow an explicitly selected prefix to land.
-- Distinguish valid review trailers, a contributor's check claims and
-  results independently reported by a trusted runner. Record the tested
+- Distinguish a contributor's check claims from results independently
+  reported by a trusted runner. Record the tested
   tree, base, toolchain, policy, selected checks and any deferrals.
   Reuse a passing ready result for unchanged work after a clean replay
   under the repository's rebase rules. Display its original revision.

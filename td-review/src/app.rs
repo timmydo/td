@@ -162,7 +162,7 @@ pub struct App {
     branches: Vec<Branch>,
     base_oid: Option<String>,
     checks_revision: u64,
-    /// Per-branch review-record status, aligned with `branches` — whether every
+    /// Per-branch record status, aligned with `branches` — whether every
     /// commit a landing would replay carries the record AGENTS.md requires.
     readiness: Vec<record::Readiness>,
     /// Per-branch, aligned with `branches`: what a landing would find there. A
@@ -2299,7 +2299,7 @@ fn preview_lines(branch: &Branch, p: &Preview, base: &str, now: i64) -> Vec<Line
     out.push(Line::blank());
 
     out.push(heading(&format!(
-        "commits ({}) — review record: {}",
+        "commits ({}) — record: {}",
         p.commits.len(),
         record::readiness_for(p.commits.len(), &p.records).label()
     )));
@@ -2441,10 +2441,10 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// A complete review record, for the tests that need a commit whose READY
-    /// cell reads `ok` — the rest leave it owing reviews, which most of them do
-    /// not care about.
-    const RECORD: &str = "Reviewed-by: subagent/gpt-6.2-astra\nReview-effort: high\nChecks: green";
+    /// A complete record, for the tests that need a commit whose READY cell
+    /// reads `ok` — the rest leave it owing one, which most of them do not
+    /// care about.
+    const RECORD: &str = "Checks: green";
 
     /// A work tree on `main` with one branch published to `origin`, present
     /// locally only as a remote-tracking ref.

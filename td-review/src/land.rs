@@ -56,8 +56,8 @@ pub struct Preview {
     pub base_oid: String,
     pub merge_base: String,
     pub commits: Vec<String>,
-    /// The same commits with their messages and paths, for the review-record
-    /// scan the pane annotates them with. A replay lands each one, so the
+    /// The same commits with their messages, for the record scan the pane
+    /// annotates them with. A replay lands each one, so the
     /// record is per commit rather than per branch.
     pub records: Vec<crate::record::Commit>,
     pub message: String,

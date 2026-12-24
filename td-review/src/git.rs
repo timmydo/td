@@ -569,25 +569,18 @@ impl Git {
         Ok(refused)
     }
 
-    /// Every commit in `range`, with its message and the paths it touches, for
-    /// the review-record scan. Record-separated (`%x1e`) with a field separator
-    /// after the oid and after the body: a message is free text, and nothing
-    /// line-based can delimit it. The encoding is pinned for the same reason
-    /// `message_bytes` pins it — the record is read out of the committed bytes.
+    /// Every commit in `range`, with its message, for the record scan.
+    /// Record-separated (`%x1e`) with a field separator after the oid and the
+    /// parents: a message is free text, and nothing line-based can delimit it.
+    /// The encoding is pinned for the same reason `message_bytes` pins it —
+    /// the record is read out of the committed bytes.
     pub fn commit_records(&self, range: &str) -> io::Result<Vec<record::Commit>> {
         let out = self.run_ok(&[
             "-c",
             "i18n.logOutputEncoding=UTF-8",
             "log",
             "--reverse",
-            "--format=%x1e%H%x1f%P%x1f%B%x1f",
-            "--name-only",
-            // `--no-renames` because `--name-only` reports only the DESTINATION
-            // of a detected rename, and `record::problems` judges the
-            // `docs-only` waiver on these paths: `git mv src/x.rs notes.md`
-            // reports `notes.md` alone, so every path ends in `.md` and a
-            // commit that DELETED a source waives code review.
-            "--no-renames",
+            "--format=%x1e%H%x1f%P%x1f%B",
             range,
             "--",
         ])?;
@@ -1569,80 +1562,6 @@ mod tests {
         assert!(held(Some(std::ffi::OsStr::new("wayland-0"))));
     }
 
-    /// A rename must not launder a source file into a `docs-only` waiver.
-    ///
-    /// This is the INTEGRATOR's half of that check — `td-builder ready` is run
-    /// by the same agent that wrote the commit, and this is the one a human
-    /// reads — so it is pinned here as well as there, against a real commit
-    /// rather than a pinned argv. The source-text scan below cannot stand in
-    /// for it: that one proves the flag is SPELLED, this one proves the answer
-    /// it produces still reds the waiver.
-    #[test]
-    fn a_rename_cannot_hide_a_source_file_from_the_docs_only_waiver() {
-        let root = std::env::temp_dir().join(format!("td-review-rename-{}", std::process::id()));
-        std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(&root).unwrap();
-        // No inherited git config: a global `commit.gpgsign` or hook path would
-        // decide whether this passes, and a global `diff.renames=false` would
-        // make it pass having exercised nothing.
-        let git = |args: &[&str]| {
-            let o = Command::new("git")
-                .args(args)
-                .current_dir(&root)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-                .output()
-                .unwrap();
-            assert!(
-                o.status.success(),
-                "git {args:?} failed:\n{}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-            String::from_utf8_lossy(&o.stdout).to_string()
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "diff.renames", "true"]);
-        std::fs::write(root.join("code.rs"), "fn main() {}\n").unwrap();
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "seed"]);
-        git(&["mv", "code.rs", "notes.md"]);
-        let msg = "moved\n\nReview-waiver: docs-only\nChecks: none needed\n";
-        git(&["commit", "-qm", msg]);
-
-        // POSITIVE CONTROL: the hazard must be real here before the fix can be
-        // shown to close it, since `--no-renames` lists the source whether or
-        // not detection was ever on.
-        let detected = git(&["show", "--name-only", "--format=", "HEAD"]);
-        let detected: Vec<&str> = detected.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(
-            detected,
-            vec!["notes.md"],
-            "rename detection did not hide it"
-        );
-
-        let recs = Git::new(root.clone())
-            .unwrap()
-            .commit_records("HEAD~1..HEAD");
-        std::fs::remove_dir_all(&root).ok();
-        let recs = recs.unwrap();
-        let last = recs.last().unwrap();
-        assert!(
-            last.paths.iter().any(|p| p == "code.rs"),
-            "the renamed-away source must be in the record scan: {:?}",
-            last.paths
-        );
-        let p = record::problems(&last.message, &last.paths);
-        assert!(
-            p.iter().any(|s| s.contains("code.rs")),
-            "the waiver must red on it: {p:?}"
-        );
-    }
-
     /// Every `.rs` under `dir`, recursively.
     fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in std::fs::read_dir(dir).unwrap() {
@@ -1952,10 +1871,8 @@ mod tests {
 
     /// `--name-only` reports only the DESTINATION of a detected rename, so any
     /// decision made from its output silently stops seeing the source half of
-    /// a `git mv`. That produced two separate defects — a check selection that
-    /// missed the deletion a rename left behind, and a `docs-only` waiver that
-    /// let a commit deleting Rust source waive code review — and FIVE
-    /// call sites had to be found by reading, because nothing said the rule.
+    /// a `git mv`, as a check selection that missed the deletion a rename left
+    /// behind did.
     ///
     /// This is the rule. Every `--name-only` in shipped code carries
     /// `--no-renames` in the same span; a site that genuinely wants rename

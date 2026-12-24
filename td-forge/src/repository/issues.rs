@@ -514,8 +514,9 @@ fn trailer(line: &str) -> Option<&str> {
 }
 
 /// The numbers a commit says it finishes: lines `Fixes #1001` alone in a
-/// paragraph right above the review trailers, or above a `Next:` block
-/// before those. Quoted or anywhere else they are only text.
+/// paragraph right above the trailers, or above a `Next:` block before those.
+/// Older commits close with review lines too. Quoted or anywhere else the
+/// lines are only text.
 fn fixes(body: &[u8], mut take: impl FnMut(u64)) {
     let Some(at) = body.windows(2).position(|pair| pair == b"\n\n") else {
         return;
@@ -528,10 +529,10 @@ fn fixes(body: &[u8], mut take: impl FnMut(u64)) {
         .filter(|block| !block.is_empty());
     let trailers = |block: &str| {
         let key = |line| trailer(line).unwrap_or_default();
-        let review = ["Reviewed-by", "Review-waiver"];
+        let closing = ["Checks", "Reviewed-by", "Review-waiver"];
         block.split('\n').all(|line| trailer(line).is_some())
             && block.split('\n').any(|line| {
-                review
+                closing
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(key(line)))
             })
@@ -1060,7 +1061,7 @@ mod tests {
 
     #[test]
     fn only_a_paragraph_above_the_trailers_finishes_issues() {
-        const END: &str = "Reviewed-by: a/b\nChecks: all\n";
+        const END: &str = "Checks: all\n";
         let found = |message: &str| {
             let mut numbers = Vec::new();
             let body = format!("tree 1\nauthor A\n\n{message}");
@@ -1081,6 +1082,10 @@ mod tests {
         );
         assert_eq!(
             found("Subject\n\nFixes #1001\n\nReview-waiver: docs-only\nChecks: a\n \n"),
+            [1001]
+        );
+        assert_eq!(
+            found("Subject\n\nFixes #1001\n\nReviewed-by: a/b\nReview-effort: high\nChecks: a\n"),
             [1001]
         );
         for text in [
@@ -1104,7 +1109,8 @@ mod tests {
             "Fixes #1001\n",
             "Subject\n\nFixes #1001\n",
             "Fixes #1001\n\nReviewed-by: a/b\n",
-            "Subject\n\nFixes #1001\n\nChecks: all\n",
+            "Subject\n\nFixes #1001\n\nSigned-off-by: A <a>\n",
+            "Subject\n\nFixes #1001\n\nChecks: all\nof them\n",
             "Subject\n\nFixes #1001\n\nIt says\nReviewed-by: a/b\n",
             "Subject\n\nReviewed-by: a/b\n\nFixes #1001\n",
             "",

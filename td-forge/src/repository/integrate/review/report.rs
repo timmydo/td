@@ -31,7 +31,7 @@ pub(super) fn show(page: &mut Page<'_, impl Reservations>, data: &[u8]) -> Resul
     page.text("</nav>")?;
     if let Some((attempt, digest)) = job.prior {
         page.markup(format_args!(
-            "<p>This result reused attempt {attempt} of the full check. Only the review records were checked again.</p>
+            "<p>This result reused attempt {attempt} of the full check. Only the commit records were checked again.</p>
             <p>Full report <code>{}</code></p>",Id::Sha256(digest)
         ))?;
     }

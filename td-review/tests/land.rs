@@ -75,9 +75,9 @@ fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Res<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// A complete review record, for a commit whose READY cell has to read `ok` —
+/// A complete record, for a commit whose READY cell has to read `ok` —
 /// the only cell `!merge` replaces.
-const RECORD: &str = "Reviewed-by: subagent/gpt-6.2-astra\nReview-effort: high\nChecks: green";
+const RECORD: &str = "Checks: green";
 
 fn commit(dir: &Path, file: &str, body: &str, message: &str, when: &str) -> Res<()> {
     fs::write(dir.join(file), body)?;
@@ -980,7 +980,7 @@ fn list_shows_remote_branches_newest_first() -> Res<()> {
 
     let (ok, output) = review(&s.work, &["--list"])?;
     assert!(ok, "--list should succeed:\n{output}");
-    // age, ahead/behind, review record, then the refname.
+    // age, ahead/behind, record, then the refname.
     let branches: Vec<&str> = output
         .lines()
         .filter_map(|l| l.split_whitespace().nth(3))
@@ -3205,9 +3205,9 @@ fn delete_landed_spares_a_same_named_branch_on_another_remote() -> Res<()> {
 /// it has to come from the commits themselves — a branch whose commits carry
 /// the record reads `ok`, one whose commits do not says how many.
 #[test]
-fn list_shows_the_review_record_per_branch() -> Res<()> {
+fn list_shows_the_record_per_branch() -> Res<()> {
     let s = scenario("record")?;
-    let record = "\n\nReviewed-by: subagent/gpt-6.2-astra\nReview-effort: high\nChecks: affected-checks (green)";
+    let record = "\n\nChecks: affected-checks (green)";
 
     git(&s.work, &["checkout", "-b", "reviewed-rolling"])?;
     commit(
@@ -3239,7 +3239,7 @@ fn list_shows_the_review_record_per_branch() -> Res<()> {
     assert_eq!(
         column("origin/work-0001-feature").as_deref(),
         Some("2/2!"),
-        "an unreviewed branch names how many commits are missing it:\n{output}"
+        "a branch without records names how many commits are missing it:\n{output}"
     );
     Ok(())
 }

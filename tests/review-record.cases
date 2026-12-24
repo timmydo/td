@@ -1,403 +1,156 @@
-# Shared review policy fixtures for td-builder and td-review.
-# case NAME ready|not-ready [paths=comma,separated]
+# Shared record policy fixtures for td-builder and td-review.
+# case NAME ready|not-ready
+# The last ones carry the review lines of older commits, which nothing judges.
 
-case agy-neon ready paths=src/a.rs
+case checks ready
+subject
+
+Why.
+
+Checks: green
+
+case trailing-blank-lines ready
+subject
+
+Checks: green
+
+
+case case-insensitive-key ready
+subject
+
+checks: green
+
+case above-another-trailer ready
+subject
+
+Checks: green
+Signed-off-by: A <a@example.invalid>
+
+case subject-only not-ready
+subject
+
+case no-checks not-ready
+subject
+
+Why.
+
+case empty-checks not-ready
+subject
+
+Checks:
+
+case quoted not-ready
+subject
+
+    Checks: green
+
+case trailing-prose not-ready
+subject
+
+Checks: green
+
+Next: more work
+then done
+
+case trailing-fixes not-ready
+subject
+
+Checks: green
+
+Fixes #1001
+
+case wrapped-checks not-ready
+subject
+
+Checks: green and
+more
+
+case final-block ready
+subject
+
+Checks:
+
+New paragraph.
+
+Checks: green
+
+case checks-subject not-ready
+checks: tell one failure from another
+
+case checks-subject-and-body not-ready
+checks: tell one failure from another
+
+Why.
+
+case checks-subject-recorded ready
+checks: tell one failure from another
+
+Checks: green
+
+case prose-above not-ready
+subject
+
+Why.
+Checks: green
+
+case fixes-above not-ready
+subject
+
+Fixes #1001
+Checks: green
+
+case two-checks-one-empty not-ready
+subject
+
+Checks:
+Checks: green
+
+case old-review ready
 subject
 
 Reviewed-by: agy/gemini-4-neon-high
 Review-effort: high
 Checks: green
 
-case agy-carbon ready paths=src/a.rs
+case old-unknown-reviewer ready
 subject
 
-Reviewed-by: agy/gemini-4-carbon-high
-Review-effort: high
-Checks: green
-
-case agy-wrong-tier not-ready paths=src/a.rs
-subject
-
-Reviewed-by: agy/gemini-4-neon-xhigh
-Review-effort: high
-Checks: green
-
-case agy-alias not-ready paths=src/a.rs
-subject
-
-Reviewed-by: agy/neon
-Review-effort: high
-Checks: green
-
-case agy-wrong-route not-ready paths=src/a.rs
-subject
-
-Reviewed-by: codex/gemini-4-carbon-high
-Review-effort: high
-Checks: green
-
-case agy-wrong-effort not-ready paths=src/a.rs
-subject
-
-Reviewed-by: agy/gemini-4-carbon-high
+Reviewed-by: someone
 Review-effort: medium
-Checks: green
-
-case codex-astra ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/gpt-6.2-astra
-Review-effort: high
-Checks: green
-
-case openai-astra ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/openai/gpt-6-astra
-Review-effort: high
-Checks: green
-
-case claude-fable ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/claude-fable-5-2
-Review-effort: high
-Checks: green
-
-case api-fable ready paths=src/a.rs
-subject
-
-Reviewed-by: td-agent/anthropic/claude-fable-5.2
-Review-effort: high
-Checks: green
-
-case astra-via-api ready paths=src/a.rs
-subject
-
-Reviewed-by: td-agent/openai/gpt-6.2-astra
-Review-effort: high
-Checks: green
-
-case astra-via-cli ready paths=src/a.rs
-subject
-
-Reviewed-by: codex/gpt-6.2-astra
-Review-effort: high
-Checks: green
-
-case fable-via-cli ready paths=src/a.rs
-subject
-
-Reviewed-by: claude/claude-fable-5-2
-Review-effort: high
-Checks: green
-
-case api-astra-short not-ready paths=src/a.rs
-subject
-
-Reviewed-by: td-agent/gpt-6.2-astra
-Review-effort: high
-Checks: green
-
-case api-alias not-ready paths=src/a.rs
-subject
-
-Reviewed-by: td-agent/openai/gpt-astra-latest
-Review-effort: high
-Checks: green
-
-case cli-not-frontier not-ready paths=src/a.rs
-subject
-
-Reviewed-by: codex/gpt-6.2-sol
-Review-effort: high
-Checks: green
-
-case fable-via-codex ready paths=src/a.rs
-subject
-
-Reviewed-by: codex/claude-fable-5-2
-Review-effort: high
-Checks: green
-
-case astra-via-claude ready paths=src/a.rs
-subject
-
-Reviewed-by: claude/gpt-6.2-astra
-Review-effort: high
-Checks: green
-
-case cli-fable-short not-ready paths=src/a.rs
-subject
-
-Reviewed-by: claude/fable-5-2
-Review-effort: high
-Checks: green
-
-case cli-provider-fable not-ready paths=src/a.rs
-subject
-
-Reviewed-by: claude/anthropic/claude-fable-5.2
-Review-effort: high
-Checks: green
-
-case cli-provider-astra not-ready paths=src/a.rs
-subject
-
-Reviewed-by: codex/openai/gpt-6.2-astra
-Review-effort: high
-Checks: green
-
-case cli-fable-dotted not-ready paths=src/a.rs
-subject
-
-Reviewed-by: claude/claude-fable-5.2
-Review-effort: high
-Checks: green
-
-case wrong-provider not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/anthropic/gpt-6.2-astra
-Review-effort: high
-Checks: green
-
-case fable-variant not-ready paths=src/a.rs
-subject
-
-Reviewed-by: td-agent/anthropic/claude-fable-5.2:floor
-Review-effort: high
-Checks: green
-
-case opus-subagent ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/claude-opus-5-5
-Review-effort: high
-Checks: green
-
-case opus-provider-subagent ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/anthropic/claude-opus-5-5
-Review-effort: high
-Checks: green
-
-case opus-via-cli ready paths=src/a.rs
-subject
-
-Reviewed-by: claude/claude-opus-5-5
-Review-effort: high
-Checks: green
-
-case opus-via-codex ready paths=src/a.rs
-subject
-
-Reviewed-by: codex/claude-opus-5-5
-Review-effort: high
-Checks: green
-
-case api-opus ready paths=src/a.rs
-subject
-
-Reviewed-by: td-agent/anthropic/claude-opus-5.5
-Review-effort: high
-Checks: green
-
-case opus-short not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/opus-5-5
-Review-effort: high
-Checks: green
-
-case cli-opus-dotted not-ready paths=src/a.rs
-subject
-
-Reviewed-by: claude/claude-opus-5.5
-Review-effort: high
-Checks: green
-
-case opus-alias not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/opus-latest
-Review-effort: high
-Checks: green
-
-case fable-alias not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/fable-latest
-Review-effort: high
-Checks: green
-
-case astra-alias not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/gpt-astra-latest
-Review-effort: high
-Checks: green
-
-case effort-missing not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/gpt-6.2-astra
-Checks: green
-
-case effort-low not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/claude-fable-5-2
-Review-effort: low
-Checks: green
-
-case checks-missing not-ready paths=src/a.rs
-subject
-
-Reviewed-by: td-agent/anthropic/claude-fable-5.2
-Review-effort: high
-
-case legacy-panel not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/opus-5.5
-Reviewed-by: subagent/gpt-6.1-sol
-Checks: green
-
-case legacy-waiver not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/opus-5.5
-Review-waiver: gpt-sol — unavailable; approved by tester
-Checks: green
-
-case legacy-cli-panel not-ready paths=src/a.rs
-subject
-
-Reviewed-by: claude/opus-5.5
-Reviewed-by: codex/gpt-6-astra
-Checks: green
-
-case api-short not-ready paths=src/a.rs
-subject
-
-Reviewed-by: td-agent/fable-5.2
-Review-effort: high
-Checks: green
-
-case api-wrong-slug not-ready paths=src/a.rs
-subject
-
-Reviewed-by: td-agent/anthropic/fable-5.2
-Review-effort: high
-Checks: green
-
-case missing-review not-ready paths=src/a.rs
-subject
-
-Review-effort: high
-Checks: green
-
-case malformed not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent
-Review-effort: high
-Checks: green
-
-case unknown-transport not-ready paths=src/a.rs
-subject
-
-Reviewed-by: unknown/gpt-6.2-astra
-Review-effort: high
-Checks: green
-
-case unknown-waiver not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/gpt-6.2-astra
-Review-effort: high
 Checks: green
 Review-waiver: other
 
-case docs ready paths=AGENTS.md,NOTES.MD
+case old-separated-checks ready
+subject
+
+Reviewed-by: subagent/gpt-6.2-astra
+Review-effort: high
+
+Checks: green
+
+case old-waiver ready
 subject
 
 Review-waiver: docs-only
 Checks: green
 
-case docs-code not-ready paths=README.md,a.rs
+case old-review-without-checks not-ready
 subject
 
-Review-waiver: docs-only
-Checks: green
+Reviewed-by: agy/gemini-4-neon-high
+Review-effort: high
 
-case docs-empty not-ready paths=
-subject
-
-Review-waiver: docs-only
-Checks: green
-
-case docs-no-checks not-ready paths=README.md
-subject
-
-Review-waiver: docs-only
-
-case empty-checks not-ready paths=src/a.rs
+case old-review-empty-checks not-ready
 subject
 
 Reviewed-by: subagent/gpt-6.2-astra
 Review-effort: high
 Checks:
 
-case quoted not-ready paths=src/a.rs
+case old-fixes-above ready
 subject
 
-    Reviewed-by: subagent/gpt-6.2-astra
-    Review-effort: high
-    Checks: green
-
-case trailing-prose not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/gpt-6.2-astra
+Fixes #1001
+Reviewed-by: agy/gemini-4-neon-high
 Review-effort: high
 Checks: green
-
-Next: more work
-then done
-
-case final-block ready paths=src/a.rs
-subject
-
-Reviewed-by: unknown
-
-New paragraph.
-
-Reviewed-by: subagent/gpt-6.2-astra
-Review-effort: high
-Checks: green
-
-case case-insensitive-keys ready paths=src/a.rs
-subject
-
-REVIEWED-BY: subagent/gpt-6.2-astra
-review-EFFORT: high
-checks: green
-
-case separated-checks not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/gpt-6.2-astra
-Review-effort: high
-
-Checks: green
-
-case conflicting-effort not-ready paths=src/a.rs
-subject
-
-Reviewed-by: subagent/gpt-6.2-astra
-Review-effort: high
-Checks: green
-Review-effort: low

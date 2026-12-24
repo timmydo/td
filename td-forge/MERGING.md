@@ -81,9 +81,8 @@ it at 2 KiB, drops control characters and refuses a line that could be
 read as a trailer.
 
 The second model is named in a trailer of its own,
-`Merge-reviewed-by:`. It read the merge, not the commit, so it must not
-stand in for the commit's `Reviewed-by:`, which the record check still
-wants from the author.
+`Merge-reviewed-by:`. It read the merge, not the commit, so it is no
+review of the push and lets nothing land.
 
 ## When it does not merge
 

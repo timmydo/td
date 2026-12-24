@@ -1564,9 +1564,8 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     }
 
     // The review-record fixture two crates share: `td-builder ready` gates on it
-    // and td-review displays it, from separate implementations that cannot
-    // depend on each other. Editing a case must run BOTH suites, which the one
-    // cargo-test preflight does.
+    // and td-review displays it. Editing a case must run BOTH suites, which the
+    // one cargo-test preflight does.
     // The automatic landing cases are the same, for the forge and the builder.
     if matches!(p, "tests/review-record.cases" | "tests/auto-land.cases") {
         sel.add_preflight("cargo-test");
@@ -12388,10 +12387,8 @@ mod tests {
 
     /// `--name-only` reports only the DESTINATION of a detected rename, so any
     /// decision made from its output silently stops seeing the source half of
-    /// a `git mv`. That produced two separate defects — a check selection that
-    /// missed the deletion a rename left behind, and a `docs-only` waiver that
-    /// let a commit deleting Rust source waive all three reviews — and FIVE
-    /// call sites had to be found by reading, because nothing said the rule.
+    /// a `git mv`, as a check selection that missed the deletion a rename left
+    /// behind did.
     ///
     /// This is the rule. Every `--name-only` in shipped code carries
     /// `--no-renames` in the same span; a site that genuinely wants rename
@@ -12447,8 +12444,8 @@ mod tests {
         // line whenever a query is added or removed — the same cost every
         // other pinned count in this tree has, and the same reason.
         assert_eq!(
-            checked, 6,
-            "{checked} shipped --name-only queries were read, not 6 — a query \
+            checked, 5,
+            "{checked} shipped --name-only queries were read, not 5 — a query \
              that stopped being read looks exactly like one that was deleted"
         );
         // …and main.rs specifically, which the old split reduced to 30 lines.

@@ -123,7 +123,7 @@ and counts, then run:
 cargo test --release --manifest-path td-luks/Cargo.toml --test reencryption_fixtures
 ```
 
-Preserve any new finding in the design and commit review record. Remove
+Preserve any new finding in the design and commit message. Remove
 owned disposable logs, binaries and capture scratch after validation;
 retained reviewer audit traces are unrelated and must remain.
 

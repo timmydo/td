@@ -289,8 +289,8 @@ the forge and worker. Continue as the same user.
 ```
 
 On the trusted submitter use a dedicated `trial-agent` SSH alias for
-`td-git` and the agent identity. Push an independently reviewed test
-branch based on the same main, with the required review trailers.
+`td-git` and the agent identity. Push a test branch based on the same
+main, with the `Checks:` line `ready` requires in each commit.
 Keep the existing origin unchanged.
 
 ```sh

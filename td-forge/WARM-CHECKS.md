@@ -562,7 +562,7 @@ Some checks always inspect what this run built, or have no per-check
 key:
 - `stage0-cold-start` and `recipe-rs`, when D's selection includes them;
 - provisioning of stage0 and the evaluator;
-- the review-record scan, the clean-tree check and the AGENTS.md
+- the commit-record scan, the clean-tree check and the AGENTS.md
   budget;
 - the sandbox gates keyed on the whole tree: the build-recipes prelude,
   `daemon-budget`, `sandbox-hardening` and the store gates;

@@ -1,8 +1,8 @@
 //! ready — `td-builder ready`: the gate an agent runs before pushing a
 //! branch. Readiness lives in the branch rather than in a flag somebody sets
-//! (AGENTS.md), so this reads it back out of the branch: the review record
-//! every commit not yet on the base has to carry and, without
-//! `--record-only`, the bounded checks over the committed diff, which the
+//! (AGENTS.md), so this reads it back out of the branch: the record every
+//! commit not yet on the base has to carry and, without `--record-only`,
+//! the bounded checks over the committed diff, which the
 //! forge runs too. Landing replays those commits one at a time, so the record
 //! is per commit — a branch-wide claim would say nothing about an earlier
 //! commit that lands as the tip of its own branch. For the same reason each
@@ -20,8 +20,8 @@ const HELP: &str = "\
 usage: td-builder ready [options]
 
   Gate a branch before pushing it: verify that the tree is clean and
-  every commit not yet on the base carries its review record (AGENTS.md,
-  `Code review`), and refuse a branch that grows AGENTS.md past its word
+  every commit not yet on the base carries its record (DEVELOPMENT.md,
+  `Commit messages`), and refuse a branch that grows AGENTS.md past its word
   budget. Without --record-only, also run the bounded checks over the
   committed diff here, as the forge does.
 
@@ -111,9 +111,7 @@ fn agents_budget_fails(root: &Path, base: &str, commits: &[&str]) -> bool {
     fails
 }
 
-pub use reviewer::problems;
-#[cfg(test)]
-use reviewer::{parse as parse_record, Record};
+use reviewer::problem;
 
 /// git's stdout, or `None` if it failed. A gate may not read a failed query as
 /// an empty answer: that is how "rev-list broke" becomes "nothing to land".
@@ -126,29 +124,6 @@ fn git_try(root: &Path, args: &[&str]) -> Option<String> {
 
 fn git_out(root: &Path, args: &[&str]) -> String {
     git_try(root, args).unwrap_or_default()
-}
-
-/// The paths a commit touches, as the `docs-only` waiver must see them.
-///
-/// `--no-renames` because `--name-only` reports only the DESTINATION of a
-/// detected rename, and this list is the one place the gate checks reality
-/// rather than believing the message: `git mv builder/src/nar.rs notes.md`
-/// reports `notes.md` alone, so every path ends in `.md` and a commit that
-/// DELETED a Rust source waives the frontier review. Off, a rename is a delete
-/// plus an add and both sides are seen.
-fn commit_paths(root: &Path, oid: &str) -> Vec<String> {
-    git_try(
-        root,
-        &["show", "--no-renames", "--name-only", "--format=", oid],
-    )
-    .map(|o| {
-        o.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect::<Vec<String>>()
-    })
-    .unwrap_or_default()
 }
 
 fn current_branch(root: &Path) -> String {
@@ -331,14 +306,11 @@ fn gate(
             println!("  {short}  (could not be read)");
             continue;
         };
-        let paths = commit_paths(&root, oid);
         let subject = message.lines().next().unwrap_or_default();
-        let mut probs = problems(message, &paths);
+        let mut probs: Vec<&str> = problem(message).into_iter().collect();
         if parents.split_whitespace().count() > 1 {
-            // Landing replays commits onto the base; the forge lands no merge,
-            // and `--name-only` shows a merge no paths, so a docs-only waiver on
-            // one would go unchecked.
-            probs.push("merge commit — a replay landing cannot take it".to_string());
+            // Landing replays commits onto the base; the forge lands no merge.
+            probs.push("merge commit — a replay landing cannot take it");
         }
         println!("  {short}  {subject}");
         if !probs.is_empty() {
@@ -507,7 +479,7 @@ mod tests {
             "commit",
             "--amend",
             "-qm",
-            "docs: notes\n\nReview-waiver: docs-only\nChecks: prose checked\n",
+            "docs: notes\n\nChecks: prose checked\n",
         ]);
         // No origin: both ready and selection must use the main fallback.
         assert_eq!(local_ready(root.clone(), &[]), ExitCode::SUCCESS);
@@ -530,7 +502,8 @@ mod tests {
         std::fs::remove_file(root.join("builder/src/untracked.rs")).unwrap();
 
         // The same committed selection must defer a rename's source deletion,
-        // even though its destination and review waiver both claim Markdown.
+        // though its destination is Markdown. The waiver an older commit may
+        // carry is not judged.
         git(&["mv", "code.rs", "code.md"]);
         git(&[
             "commit",
@@ -552,7 +525,7 @@ mod tests {
         );
         assert_eq!(
             local_ready(root.clone(), &["--record-only".into()]),
-            ExitCode::FAILURE
+            ExitCode::SUCCESS
         );
         // Exercise the actual ready handoff with a bounded fake. A mapping
         // regression above can only fail this test, never submit real work.
@@ -623,7 +596,7 @@ mod tests {
     fn a_branch_answers_for_growing_agents_md_past_its_budget() {
         let (_root_cleanup, root) = fixture_root("td-ready-budget");
         let git = |args: &[&str]| fixture_git(&root, args);
-        let docs = "\n\nReview-waiver: docs-only\nChecks: prose\n";
+        let docs = "\n\nChecks: prose\n";
         let over = "w ".repeat(AGENTS_WORD_BUDGET + 1);
         let record_only = ["--record-only".to_string()];
         git(&["init", "-q", "-b", "main"]);
@@ -669,203 +642,19 @@ mod tests {
         assert!(agents_budget_fails(&root, "no-such-ref", &["HEAD"]));
     }
 
-    const COMPLETE: &str = "\
-td-sh: something
-
-A body.
-
-Reviewed-by: subagent/gpt-6.2-astra
-Review-effort: high
-Checks: affected-checks --committed-only (green)
-";
-
-    fn code(paths: &[&str]) -> Vec<String> {
-        paths.iter().map(|p| p.to_string()).collect()
-    }
-
-    fn probs(message: &str) -> Vec<String> {
-        problems(message, &code(&["a.rs"]))
-    }
-
+    /// Which fault it is tells an unattended agent what to fix.
     #[test]
-    fn complete_record_is_ready() {
-        assert!(problems(COMPLETE, &code(&["builder/src/ready.rs"])).is_empty());
-    }
-
-    #[test]
-    fn docs_only_waives_the_review_but_is_checked() {
-        let message = "s\n\nReview-waiver: docs-only\nChecks: none needed\n";
-        assert!(problems(message, &code(&["AGENTS.md", "README.md"])).is_empty());
-        assert_eq!(
-            problems(message, &code(&["AGENTS.md", "builder/src/ready.rs"])),
-            ["docs-only waiver touches builder/src/ready.rs"]
-        );
-    }
-
-    /// A rename must not launder a source file into a docs-only waiver.
-    ///
-    /// Driven against a REAL commit rather than a pinned argv, because what is
-    /// being asserted is git's behaviour: with rename detection on, the source
-    /// path is simply absent from the listing, and every path the gate then
-    /// judges ends in `.md`.
-    #[test]
-    fn a_rename_cannot_hide_a_source_file_from_the_docs_only_waiver() {
-        let _root_cleanup = crate::test_temp::TempDir::new("td-ready-rename").unwrap();
-        let root = _root_cleanup.join("fixture");
-        std::fs::remove_dir_all(&root).ok();
-        std::fs::create_dir_all(&root).unwrap();
-        // The fixture must not inherit the developer's git config, as
-        // td-review's do not: a global `commit.gpgsign`, hook path or
-        // `init.templateDir` would otherwise decide whether this passes, and
-        // a global `diff.renames=false` would make it pass having exercised
-        // nothing.
-        let git = |args: &[&str]| {
-            let o = Command::new("git")
-                .args(args)
-                .current_dir(&root)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-                .output()
-                .unwrap();
-            assert!(
-                o.status.success(),
-                "git {args:?} failed:\n{}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-            String::from_utf8_lossy(&o.stdout).to_string()
-        };
-        git(&["init", "-q", "-b", "main"]);
-        // Pinned rather than inherited, and pinned ON: this test's whole
-        // subject is what happens when git DOES pair the move.
-        git(&["config", "diff.renames", "true"]);
-        std::fs::write(root.join("code.rs"), "fn main() {}\n").unwrap();
-        git(&["add", "-A"]);
-        git(&["commit", "-qm", "seed"]);
-        // An exact move: diffcore pairs it by blob OID, so no similarity
-        // scoring is involved and the file's size is irrelevant.
-        git(&["mv", "code.rs", "notes.md"]);
-        git(&["commit", "-qm", "moved"]);
-
-        // POSITIVE CONTROL: the hazard has to be real on this machine before
-        // the fix can be shown to close it. `--no-renames` puts `code.rs` in
-        // the listing unconditionally, so without this the assertion below
-        // cannot tell "the flag works" from "rename detection was never on".
-        let detected = git(&["show", "--name-only", "--format=", "HEAD"]);
-        let detected: Vec<&str> = detected.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(
-            detected,
-            vec!["notes.md"],
-            "rename detection did not hide the source, so this proves nothing"
-        );
-
-        let paths = commit_paths(&root, "HEAD");
-        let m = "s\n\nReview-waiver: docs-only\nChecks: none needed\n";
-        let p = problems(m, &paths);
-        // Cleaned BEFORE the assertions, so the run that catches a regression
-        // is not the one that strands a repo in the temp dir.
-        std::fs::remove_dir_all(&root).ok();
-        assert!(
-            paths.iter().any(|q| q == "code.rs"),
-            "the renamed-away source must be in the listing: {paths:?}"
-        );
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(p.first().is_some_and(|s| s.contains("code.rs")), "{p:?}");
-    }
-
-    /// No paths is not "no code": a merge shows none, and so does a failed
-    /// query. The one check that consults reality must not accept silence.
-    #[test]
-    fn docs_only_refuses_an_empty_path_list() {
-        let m = "s\n\nReview-waiver: docs-only\nChecks: none needed\n";
-        let p = problems(m, &[]);
-        assert_eq!(p, vec!["waived as docs-only, but no paths could be read"]);
-    }
-
-    #[test]
-    fn unknown_reviewers_are_named() {
-        let m = "s\n\nReviewed-by: subagent/gpt-6.2-astra\nReview-effort: high\nReviewed-by: gemini/x\nChecks: g\n";
-        assert!(probs(m)
-            .iter()
-            .any(|s| s == "invalid frontier reviewer 'gemini/x'"));
-    }
-
-    #[test]
-    fn a_malformed_identity_is_reported_not_ignored() {
-        let m = "s\n\nReviewed-by: subagent\nReview-effort: high\nChecks: g\n";
-        let p = probs(m);
-        assert!(p.iter().any(|s| s.contains("malformed Reviewed-by")));
-        assert!(p
-            .iter()
-            .any(|s| s == "missing frontier review (see DEVELOPMENT.md, Code review)"));
-    }
-
-    /// Claude Opus reviews through a subagent or the Claude CLI, its release
-    /// dashed as Claude Code gives it; a short or misspelt id is named.
-    #[test]
-    fn an_opus_review_counts() {
-        for reviewer in ["subagent/claude-opus-5-5", "claude/claude-opus-5-5"] {
-            let m = format!("s\n\nReviewed-by: {reviewer}\nReview-effort: high\nChecks: g\n");
-            assert!(probs(&m).is_empty(), "{reviewer}: {:?}", probs(&m));
+    fn each_fault_of_a_checks_line_is_named() {
+        for (message, words) in [
+            ("s\n\nWhy.\n", "no Checks line"),
+            ("checks: s\n\nWhy.\n", "no Checks line"),
+            ("s\n\nWhy.\nChecks: g\n", "no blank line"),
+            ("s\n\nChecks:\n", "is empty"),
+            ("s\n\nChecks: g\n\nNext: finish\nthe parser\n", "not close"),
+        ] {
+            let found = problem(message);
+            assert!(found.is_some_and(|p| p.contains(words)), "{found:?}");
         }
-        for reviewer in ["subagent/claude-opus-", "subagent/claude-opux-5-5"] {
-            let m = format!("s\n\nReviewed-by: {reviewer}\nReview-effort: high\nChecks: g\n");
-            let named = format!("invalid frontier reviewer '{reviewer}'");
-            assert!(probs(&m).contains(&named), "{reviewer}: {:?}", probs(&m));
-        }
-    }
-
-    /// git matches its own trailer tokens case-insensitively, and an agent that
-    /// wrote `Reviewed-By:` must not be told the review is missing.
-    #[test]
-    fn trailer_keys_are_case_insensitive() {
-        let m = "s\n\nREVIEWED-BY: subagent/claude-fable-5-2\nReview-Effort: high\nchecks: g\n";
-        assert!(probs(m).is_empty());
-    }
-
-    /// The message this file's own workflow tells agents to write: a `Next:`
-    /// paragraph below the record hides it from the block scan, and "no
-    /// subagent review" with the record on screen is the worst diagnostic
-    /// an unattended agent could act on.
-    #[test]
-    fn a_record_that_does_not_close_the_message_says_so() {
-        let m = "s\n\nReviewed-by: subagent/gpt-6.2-astra\nReview-effort: high\n\
-                 Checks: green\n\nNext: finish the parser\nthen wire the CLI\n";
-        let p = probs(m);
-        assert!(
-            p.iter().any(|s| s.contains("do not close the message")),
-            "{p:?}"
-        );
-    }
-
-    /// The same scan must not fire on a COMPLETE record that happens to quote
-    /// the shape as well — this commit's own message does exactly that.
-    #[test]
-    fn a_complete_record_plus_a_quoted_one_is_still_ready() {
-        let m = "docs: explain the record\n\nIt reads:\n\n    Reviewed-by: subagent/opus-4.8\n\n\
-                 Reviewed-by: subagent/gpt-6.2-astra\nReview-effort: high\nChecks: g\n";
-        assert!(probs(m).is_empty());
-    }
-
-    #[test]
-    fn a_quoted_record_does_not_count() {
-        let m = "docs: explain the record\n\nIt looks like this:\n\n    \
-                 Reviewed-by: subagent/opus-4.8\n    Reviewed-by: codex/gpt-5.6-sol\n    \
-                 Reviewed-by: agy/gemini-3.1-pro\n    Checks: green\n\nThat is all.\n";
-        assert_eq!(parse_record(m), Record::default());
-    }
-
-    #[test]
-    fn only_the_trailing_block_is_the_record() {
-        let m = "s\n\nReviewed-by: subagent/opus-4.7\n\nprose after it\n\n\
-                 Reviewed-by: subagent/gpt-6.2-astra\nReview-effort: high\nChecks: g\n";
-        let rec = parse_record(m);
-        assert!(rec.frontier);
-        assert!(probs(m).is_empty());
     }
 
     fn repo_root() -> PathBuf {
@@ -889,51 +678,32 @@ Checks: affected-checks --committed-only (green)
         let text = std::fs::read_to_string(root.join("tests/review-record.cases"))
             .expect("tests/review-record.cases");
         let cases = parse_cases(&text);
-        assert!(cases.len() >= 26, "fixture shrank: {} cases", cases.len());
-        for (name, expect_ready, paths, message) in cases {
-            let p = problems(&message, &paths);
-            assert_eq!(p.is_empty(), expect_ready, "case {name}: problems {p:?}");
+        assert!(cases.len() >= 25, "fixture shrank: {} cases", cases.len());
+        for (name, expect_ready, message) in cases {
+            let found = problem(&message);
+            assert_eq!(found.is_none(), expect_ready, "case {name}: {found:?}");
         }
     }
 
-    /// `case <name> <ready|not-ready> [paths=a,b]`, then the message until the
-    /// next case. Mirrored in td-review's `record.rs`. A malformed case line is
-    /// a panic, not a silent "not-ready": this fixture is the only thing keeping
-    /// the two implementations honest, so it may not quietly assert the opposite
+    /// `case <name> <ready|not-ready>`, then the message until the next case.
+    /// Mirrored in td-review's `record.rs`. A malformed case line is a panic,
+    /// not a silent "not-ready": this fixture is the only thing keeping the
+    /// two implementations honest, so it may not quietly assert the opposite
     /// of what was written.
-    fn parse_cases(text: &str) -> Vec<(String, bool, Vec<String>, String)> {
-        let mut out: Vec<(String, bool, Vec<String>, String)> = Vec::new();
-        let mut cur: Option<(String, bool, Vec<String>, Vec<String>)> = None;
+    fn parse_cases(text: &str) -> Vec<(String, bool, String)> {
+        let mut out: Vec<(String, bool, String)> = Vec::new();
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("case ") {
-                if let Some((n, r, p, body)) = cur.take() {
-                    out.push((n, r, p, body.join("\n")));
-                }
-                let mut fields = rest.split_whitespace();
-                let name = fields.next().expect("case needs a name").to_string();
-                let ready = match fields.next() {
-                    Some("ready") => true,
-                    Some("not-ready") => false,
-                    other => panic!("case {name}: verdict must be ready|not-ready, got {other:?}"),
+                let (name, ready) = match rest.split_once(' ') {
+                    Some((name, "ready")) => (name, true),
+                    Some((name, "not-ready")) => (name, false),
+                    _ => panic!("case {rest}: want NAME ready|not-ready"),
                 };
-                let mut paths = vec!["src/a.rs".to_string()];
-                for f in fields {
-                    let value = f
-                        .strip_prefix("paths=")
-                        .unwrap_or_else(|| panic!("case {name}: unknown field {f}"));
-                    paths = if value.is_empty() {
-                        Vec::new()
-                    } else {
-                        value.split(',').map(str::to_string).collect()
-                    };
-                }
-                cur = Some((name, ready, paths, Vec::new()));
-            } else if let Some((_, _, _, body)) = cur.as_mut() {
-                body.push(line.to_string());
+                out.push((name.to_string(), ready, String::new()));
+            } else if let Some((_, _, message)) = out.last_mut() {
+                message.push_str(line);
+                message.push('\n');
             }
-        }
-        if let Some((n, r, p, body)) = cur.take() {
-            out.push((n, r, p, body.join("\n")));
         }
         out
     }

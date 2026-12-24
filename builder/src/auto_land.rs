@@ -233,7 +233,7 @@ mod tests {
             .map(|name| root.join(name))
             .collect();
         let files = closure(&root, crates);
-        // The review record's gate and the forge's allocator among them.
+        // The commit record's gate and the forge's allocator among them.
         for known in ["td-review/src/reviewer.rs", "td-alloc/src/lib.rs"] {
             assert!(files.contains(&root.join(known)), "{known}");
         }

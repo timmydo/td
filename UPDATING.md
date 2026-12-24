@@ -364,8 +364,7 @@ Every new crate name a lock gains is an external dependency under
 sign-off. That includes `recipes/locks/*`, verbatim as they are, so compare
 each lock's crate names before and after a bump and ask before pushing. A
 crate that landed without one gets it in a later commit naming the crate and
-the commit that added it. `ready` refuses an empty commit under a `docs-only`
-waiver, so that commit has to touch a document.
+the commit that added it.
 
 - td-net: `cargo update --manifest-path net/Cargo.toml` takes the
   semver-compatible releases its dependents allow. Check each new
@@ -462,7 +461,7 @@ uncover the next, and that next one need not be new.
 
 # Landing
 
-Each bump is one green, self-contained commit with its own review record
+Each bump is one green, self-contained commit with its own record
 (`DEVELOPMENT.md`). The message gives the old and new versions, the
 advisories taken, the source of each hash, and the checks run, naming the tree
 for any that ran before a rebase. Then push as for any other change

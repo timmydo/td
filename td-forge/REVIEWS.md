@@ -22,18 +22,9 @@ form's "Land by itself" is unticked, and the owner can end it at any
 time. This replaces "Land when ready". The owner's `wait` holds as an
 agent's does.
 
-## What commits keep
-
-Once the forge requires an agent's review to land by itself, a commit
-message keeps its reasoning and evidence and drops `Reviewed-by`,
-`Review-effort` and `Review-waiver`. `ready`, td-review, `AGENTS.md`,
-`DEVELOPMENT.md` and the review pages change with it. The reviews are
-then kept by the forge and its backups, not by git.
-
 ## Increments
 
 - The operator sets a [reviewer](DESIGN.md#the-reviewer) up, has the forge
   [ask for reviews](DESIGN.md#asking-for-a-review) by itself, and then
   requires one.
 - The owner's review with a comment field on the PR page.
-- The trailers go.

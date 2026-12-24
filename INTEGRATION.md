@@ -483,7 +483,7 @@ TD_TEST_TRUSTED_ROOT=private TD_FORGE_QUALIFY=1 TD_FORGE_SSH_BIN=/bin \
 
 The test imports the tree at HEAD into a disposable history. An agent
 clones over SSH and submits a change to `tests/start.sh` with a fixture
-review record. Two managed workers use separate temporary homes, keys,
+record. Two managed workers use separate temporary homes, keys,
 main mirrors, scratch directories and reports on the same host. Both
 offer a slot before the push. The higher-priority workstation runs the
 real bootstrap preflight in the ready sandbox and drains on disable.

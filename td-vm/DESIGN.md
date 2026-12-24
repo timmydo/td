@@ -1305,7 +1305,7 @@ the integrator's job. Ordinary host access to the origin and the integrator's
 separate credentials retain their existing authority to update main.
 
 From the task worktree, the agent follows DEVELOPMENT.md: commit with the
-required review record, run the real ready gate, then submit its branch:
+required record, run the real ready gate, then submit its branch:
 
 ```text
 git fetch origin
@@ -1315,7 +1315,7 @@ git push -u origin terminal-scroll-fix
 
 A successful push creates or updates
 `/srv/git/td.git`'s `refs/heads/terminal-scroll-fix`, preserving the exact commit
-objects and review trailers. `origin` is the live host remote from the first
+objects and messages. `origin` is the live host remote from the first
 clone onward. There is no host-side file-copy or export step after a push.
 An interrupted push is reconciled by fetching and comparing the remote tip;
 do not infer rejection or success solely from a disconnected client.
@@ -1324,7 +1324,7 @@ Normal non-fast-forward conflicts require fetch and reconciliation. The
 `--force-with-lease` workflow for rebased branches remains governed by
 DEVELOPMENT.md and must be supported by the transport; the receive policy still
 restricts which branch the VM can update. A push is not proof that guest tests
-ran: ready and the durable review record remain the submission contract, and
+ran: ready and the durable commit record remain the submission contract, and
 the integrator performs its existing verification.
 
 ### Host review and the return path
@@ -1341,7 +1341,7 @@ td-review -C /path/to/integrator
 Alternatively, `f` inside td-review fetches its base remote and refreshes the
 table. The submitted branch appears as `origin/terminal-scroll-fix` under
 `refs/remotes/origin/terminal-scroll-fix`; td-review reads the same commits and
-review trailers the agent pushed. Its existing `r` replay and `p` publication
+messages the agent pushed. Its existing `r` replay and `p` publication
 flow lands the work onto `main` and pushes it back to `/srv/git/td.git`. No
 VM-specific discovery API, review inbox, namespace translation, or td-review
 change is required. The guest then fetches `origin/main` through the same

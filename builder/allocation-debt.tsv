@@ -146,7 +146,7 @@ builder/src/oci.rs	allocating-constructor	1
 builder/src/oci.rs	allocating-conversion	7
 builder/src/oci.rs	allocation-macro	22
 builder/src/oci.rs	unchecked-growth-or-clone	16
-builder/src/ready.rs	allocating-conversion	14
+builder/src/ready.rs	allocating-conversion	13
 builder/src/ready.rs	allocation-macro	4
 builder/src/ready.rs	unchecked-growth-or-clone	4
 builder/src/repo.rs	allocating-conversion	1
@@ -3487,12 +3487,9 @@ td-review/src/main.rs	allocating-conversion	14
 td-review/src/main.rs	allocation-macro	12
 td-review/src/main.rs	heap-owner	1
 td-review/src/main.rs	unchecked-growth-or-clone	6
-td-review/src/record.rs	allocating-conversion	7
+td-review/src/record.rs	allocating-conversion	5
 td-review/src/record.rs	allocation-macro	1
-td-review/src/record.rs	unchecked-growth-or-clone	2
-td-review/src/reviewer.rs	allocating-conversion	1
-td-review/src/reviewer.rs	allocation-macro	4
-td-review/src/reviewer.rs	unchecked-growth-or-clone	11
+td-review/src/record.rs	unchecked-growth-or-clone	1
 td-review/src/saved.rs	allocating-conversion	5
 td-review/src/saved.rs	allocation-macro	3
 td-review/src/saved.rs	heap-owner	1

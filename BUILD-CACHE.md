@@ -313,8 +313,8 @@ The command fetches `origin/main` and checks that HEAD landed: every
 commit reachable from HEAD is on main, either as an ancestor or, for a
 branch the forge rebased at landing or someone cherry-picked, as a commit main lacks
 for which main has, since their merge base, a commit with the same
-verbatim patch id (whitespace included) and the same whole message, the
-review record, and whose own change main's tree already holds in place
+verbatim patch id (whitespace included) and the same whole message, and
+whose own change main's tree already holds in place
 (merging the commit onto main from its parent leaves main's tree as it
 is), since a patch id ignores where a hunk applies. None of them may be
 a merge, since no patch id covers a merge's own resolution, and an empty

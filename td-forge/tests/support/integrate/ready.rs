@@ -34,9 +34,9 @@ fn docs(f: &Fixture, pass: bool) -> String {
     fs::write(f.scratch.path().join("notes.md"), "Notes\n").unwrap();
     f.git(&["add", "notes.md"]);
     let msg = if pass {
-        "docs: notes\n\nReview-waiver: docs-only\nChecks: prose checked"
+        "docs: notes\n\nChecks: prose checked"
     } else {
-        "missing review"
+        "missing record"
     };
     f.git(&["commit", "-m", msg]);
     f.push()
@@ -420,7 +420,11 @@ RUST
         "install-fonts",
         "install-apps",
     ]);
-    f.git(&["commit","-m","exercise the start preflight\n\nReviewed-by: agy/gemini-4-neon-high\nReview-effort: high\nChecks: test fixture"]);
+    f.git(&[
+        "commit",
+        "-m",
+        "exercise the start preflight\n\nChecks: test fixture",
+    ]);
     let tip = f.push();
     prepare(&f, &format!("3:{tip}"), &base, &tip, "0");
     f.run(&["set-builder", "repo", "warm", "0", "1", "1"]);
@@ -1023,12 +1027,7 @@ fn live_skips_manual_evidence_and_reconnects() {
     std::thread::sleep(std::time::Duration::from_millis(1400));
     assert!(plan.status(&f).starts_with("await-record "));
     fs::write(f.scratch.path().join("notes.md"), "New notes\n").unwrap();
-    f.git(&[
-        "commit",
-        "-a",
-        "-m",
-        "docs: follow up\n\nReview-waiver: docs-only\nChecks: prose",
-    ]);
+    f.git(&["commit", "-a", "-m", "docs: follow up\n\nChecks: prose"]);
     let next = f.push();
     let pin = format!("4:{next}");
     wait_for(|| !f.run(&["candidate-log", "repo", TOPIC, &pin]).is_empty());
@@ -1123,11 +1122,7 @@ fn from_ssh_to_two_mirrors_with_a_reconnecting_builder() {
     f.git(&["switch", "-c", "work/topic"]);
     fs::write(f.scratch.join("notes.md"), "Notes\n").unwrap();
     f.git(&["add", "notes.md"]);
-    f.git(&[
-        "commit",
-        "-m",
-        "docs: notes\n\nReview-waiver: docs-only\nChecks: prose checked",
-    ]);
+    f.git(&["commit", "-m", "docs: notes\n\nChecks: prose checked"]);
     let tip = f.git(&["rev-parse", "HEAD"]);
     ssh::git_ssh(&f, &["push", "host:td.git", "HEAD"], true);
     let pin = format!("3:{tip}");

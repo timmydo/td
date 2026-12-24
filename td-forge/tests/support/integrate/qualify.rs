@@ -132,8 +132,7 @@ fn submit(f: &Fixture, host: &ssh::Loopback, build: bool) -> String {
     } else {
         bootstrap(f);
     }
-    let message = "Qualification fixture\n\nReviewed-by: agy/gemini-4-neon-high\n\
-                   Review-effort: high\nChecks: synthetic review record";
+    let message = "Qualification fixture\n\nChecks: synthetic record";
     f.git(&["-C", "checkout", "commit", "-am", message]);
     let tip = f.git(&["-C", "checkout", "rev-parse", "HEAD"]);
     remote(&["-C", "checkout", "push", "origin", "HEAD"]);

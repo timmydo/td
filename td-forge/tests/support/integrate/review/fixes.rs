@@ -3,7 +3,7 @@ use super::super::super::issues as store;
 use super::issues::site;
 use super::*;
 
-const END: &str = "\n\nReviewed-by: subagent/x-1\nReview-effort: high\nChecks: all";
+const END: &str = "\n\nChecks: all";
 
 #[test]
 #[ignore = "requires host Git"]
