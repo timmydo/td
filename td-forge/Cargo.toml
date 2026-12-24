@@ -39,3 +39,10 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
+
+# The client tests run a td-db server, whose statement deadline is five
+# seconds: unoptimised on a loaded host, reading the rows of one
+# search of the closed issues took longer. Debug assertions and overflow
+# checks stay on.
+[profile.test]
+opt-level = 1

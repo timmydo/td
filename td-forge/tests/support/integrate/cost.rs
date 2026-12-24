@@ -408,6 +408,7 @@ struct Handler {
     requests: AtomicUsize,
     reports: Arc<Mutex<Vec<Work>>>,
     log: Arc<Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Handler {
@@ -427,7 +428,7 @@ impl Handler {
         let reports = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::new(Mutex::new(String::new()));
         let (sink, text) = (Arc::clone(&reports), Arc::clone(&log));
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             for line in stderr.lines().map_while(Result::ok) {
                 match Work::line(&line) {
                     Some((_, work)) => sink.lock().unwrap().push(work),
@@ -442,11 +443,12 @@ impl Handler {
             requests: AtomicUsize::new(0),
             reports,
             log,
+            reader: Some(reader),
         };
         let mut up = false;
         for _ in 0..1000 {
             let exited = handler.service.0.try_wait().unwrap();
-            assert!(exited.is_none(), "{}", handler.log.lock().unwrap());
+            assert!(exited.is_none(), "the review handler exited: {exited:?}");
             up = handler.socket().is_ok();
             if up {
                 break;
@@ -496,9 +498,7 @@ impl Handler {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let log = self.log.lock().unwrap();
-        assert!(text.starts_with("Status: 200 "), "{query}: {text}\n{log}");
-        drop(log);
+        assert!(text.starts_with("Status: 200 "), "{query}: {text}");
         text
     }
 
@@ -517,8 +517,7 @@ impl Handler {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let reported = self.reports.lock().unwrap().len();
-        let log = self.log.lock().unwrap();
-        assert!(reported >= requests, "{reported} of {requests}: {log}");
+        assert!(reported >= requests, "{reported} of {requests} reported");
         Work::default()
     }
 
@@ -526,6 +525,26 @@ impl Handler {
         use std::os::fd::AsRawFd;
         let path = format!("/proc/self/fd/{}/review.sock", self.dir.as_raw_fd());
         std::os::unix::net::UnixStream::connect(path)
+    }
+}
+
+/// A failed page says only that it is unavailable; the log says why.
+/// So a failing test prints it, read to its end. No assertion above may
+/// hold it, which would poison it.
+impl Drop for Handler {
+    fn drop(&mut self) {
+        let _ = self.service.0.kill();
+        let _ = self.service.0.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        if std::thread::panicking() {
+            if let Ok(log) = self.log.lock() {
+                if !log.is_empty() {
+                    eprintln!("review handler's log:\n{log}");
+                }
+            }
+        }
     }
 }
 
