@@ -10,7 +10,7 @@ use std::process::Command;
 type Result<T> = std::result::Result<T, String>;
 
 const HOST: &str = "x86_64-unknown-linux-gnu";
-const DIST: &str = "https://static.rust-lang.org/dist/2026-10-15";
+const DIST: &str = "https://static.rust-lang.org/dist/2026-12-24";
 
 struct Archive {
     name: &'static str,
@@ -21,36 +21,36 @@ struct Archive {
 
 const RUST: &[Archive] = &[
     Archive {
-        name: "rustc-1.99.1-x86_64-unknown-linux-gnu",
+        name: "rustc-1.101.0-x86_64-unknown-linux-gnu",
         component: "rustc",
-        bytes: 84_098_960,
-        sha256: "2ff05ff9c08a90861e7f6e4065b40a8b87463b4576186fd613871c3e37f2091f",
+        bytes: 84_501_412,
+        sha256: "e4b015cbd2cc8abd44ab79e97f813e9f6053069ef1cb3093829d2f25e1a6baed",
     },
     Archive {
-        name: "cargo-1.99.1-x86_64-unknown-linux-gnu",
+        name: "cargo-1.101.0-x86_64-unknown-linux-gnu",
         component: "cargo",
-        bytes: 10_954_816,
-        sha256: "53f3521949404d595efb06a55c12c5658d4ed1c75566f33d3d514eaebe70bd8a",
+        bytes: 10_823_024,
+        sha256: "3e345d27736d3fd84da125f6d9023c493bceaa3a8a6d5007cb3988a28fbca20e",
     },
     Archive {
-        name: "rust-std-1.99.1-x86_64-unknown-linux-gnu",
+        name: "rust-std-1.101.0-x86_64-unknown-linux-gnu",
         component: "rust-std-x86_64-unknown-linux-gnu",
-        bytes: 31_563_228,
-        sha256: "109b074225bf5b9ea3820890876bfdf4ed161adbfaf94b2b4b5984c85ee5d958",
+        bytes: 31_844_388,
+        sha256: "6114df92459b012144a6cdefd7779549344a115cb145d55541a51cba7719b3b4",
     },
     Archive {
-        name: "rust-std-1.99.1-x86_64-unknown-linux-musl",
+        name: "rust-std-1.101.0-x86_64-unknown-linux-musl",
         component: "rust-std-x86_64-unknown-linux-musl",
-        bytes: 41_325_128,
-        sha256: "1dd241eaeb19ff3b5180461c77bdee93d6cafc669eda9de834e7c06b0ec3ca95",
+        bytes: 41_598_164,
+        sha256: "51845309afbdfe1f5b4139f82c9843ad848ad3f909a54feb7ed5f5d28f60d368",
     },
 ];
 
 const ARM_RUST: &[Archive] = &[Archive {
-    name: "rust-std-1.99.1-aarch64-unknown-linux-musl",
+    name: "rust-std-1.101.0-aarch64-unknown-linux-musl",
     component: "rust-std-aarch64-unknown-linux-musl",
-    bytes: 31_162_764,
-    sha256: "2f3eb0d0610e2b7f6b2121d106e2490ac648decfa0c09b30873bdfc60de6c1ab",
+    bytes: 31_520_768,
+    sha256: "3202ef1435128e17bfea24abbd542467c1028b9769682b9868f0142b37c85b74",
 }];
 
 fn rust_archives(architecture: Architecture) -> impl Iterator<Item = &'static Archive> {
@@ -410,7 +410,7 @@ fn prepare_rust(root: &Path, archives: &Path, architecture: Architecture) -> Res
     fs::write(kit.join("PORTABLE-INPUTS"), rust_receipt(architecture))
         .map_err(|e| format!("write portable Rust receipt: {e}"))?;
     let expected = tree_hash(&kit)?;
-    publish_tree(&kit, &parent, "rust-1.99.1", &expected)
+    publish_tree(&kit, &parent, "rust-1.101.0", &expected)
 }
 
 pub(crate) struct Inputs {
@@ -476,7 +476,7 @@ mod tests {
             assert!(receipt.contains(&format!("target {}\n", architecture.triple())));
         }
         assert!(!rust_receipt(Architecture::Aarch64)
-            .contains("rust-std-1.99.1-x86_64-unknown-linux-musl"));
+            .contains("rust-std-1.101.0-x86_64-unknown-linux-musl"));
         assert!(!rust_receipt(Architecture::X86_64).contains("aarch64"));
     }
 

@@ -15,7 +15,7 @@ as a target recipe input.
 
 The musl libc linked into both architectures' artifacts is the
 self-contained `libc.a` of the pinned Rust target standard library below,
-built by Rust from musl 1.2.5 (the version Rust 1.99.1's
+built by Rust from musl 1.2.5 (the version Rust 1.101.0's
 `src/ci/docker/scripts/musl-toolchain.sh` names) with its upstream patches.
 Nothing in the portable build compiles C, so no musl headers are prepared.
 The upstream release is pinned only as the verified source of musl's
@@ -59,7 +59,7 @@ directory; remove it only after confirming that preparer is no longer running.
 
 ## Rust host kit and target standard library
 
-The portable path uses the upstream Rust 1.99.1 GNU host compiler, Cargo,
+The portable path uses the upstream Rust 1.101.0 GNU host compiler, Cargo,
 GNU host standard library and musl target standard library. The compiler and
 its target library must be the matching upstream build: td's source-built
 Rust identifies itself differently and rejects the upstream target library
@@ -67,17 +67,17 @@ with E0514. This host-only exception does not admit any downloaded Rust
 component into td's source-built distribution. No rustup state is changed.
 
 Each build selects four archives under the upstream prefix
-`https://static.rust-lang.org/dist/2026-10-15/`:
+`https://static.rust-lang.org/dist/2026-12-24/`:
 
 | Archive (`.tar.xz`) | Bytes | SHA-256 |
 | --- | ---: | --- |
-| `rustc-1.99.1-x86_64-unknown-linux-gnu` | 84098960 | `2ff05ff9c08a90861e7f6e4065b40a8b87463b4576186fd613871c3e37f2091f` |
-| `cargo-1.99.1-x86_64-unknown-linux-gnu` | 10954816 | `53f3521949404d595efb06a55c12c5658d4ed1c75566f33d3d514eaebe70bd8a` |
-| `rust-std-1.99.1-x86_64-unknown-linux-gnu` | 31563228 | `109b074225bf5b9ea3820890876bfdf4ed161adbfaf94b2b4b5984c85ee5d958` |
-| `rust-std-1.99.1-x86_64-unknown-linux-musl` | 41325128 | `1dd241eaeb19ff3b5180461c77bdee93d6cafc669eda9de834e7c06b0ec3ca95` |
-| `rust-std-1.99.1-aarch64-unknown-linux-musl` | 31162764 | `2f3eb0d0610e2b7f6b2121d106e2490ac648decfa0c09b30873bdfc60de6c1ab` |
+| `rustc-1.101.0-x86_64-unknown-linux-gnu` | 84501412 | `e4b015cbd2cc8abd44ab79e97f813e9f6053069ef1cb3093829d2f25e1a6baed` |
+| `cargo-1.101.0-x86_64-unknown-linux-gnu` | 10823024 | `3e345d27736d3fd84da125f6d9023c493bceaa3a8a6d5007cb3988a28fbca20e` |
+| `rust-std-1.101.0-x86_64-unknown-linux-gnu` | 31844388 | `6114df92459b012144a6cdefd7779549344a115cb145d55541a51cba7719b3b4` |
+| `rust-std-1.101.0-x86_64-unknown-linux-musl` | 41598164 | `51845309afbdfe1f5b4139f82c9843ad848ad3f909a54feb7ed5f5d28f60d368` |
+| `rust-std-1.101.0-aarch64-unknown-linux-musl` | 31520768 | `3202ef1435128e17bfea24abbd542467c1028b9769682b9868f0142b37c85b74` |
 
-These hashes are from the Rust 1.99.1 upstream distribution manifest. Select
+These hashes are from the Rust 1.101.0 upstream distribution manifest. Select
 the first three host archives and one target musl standard library. Prepare
 those four files and the musl archive in one directory, then run:
 
@@ -95,11 +95,11 @@ bits, upstream installed notices and separate root notices for each package, inc
 `LICENSE-THIRD-PARTY`. Neither `install.sh` nor other upstream install logic
 runs. `PORTABLE-INPUTS` inside the kit records URLs, lengths and hashes.
 
-The kit is published under `.td-build-cache/crypto-rust-1.99.1-<NAR-sha256>`.
+The kit is published under `.td-build-cache/crypto-rust-1.101.0-<NAR-sha256>`.
 The x86-64 build additionally requires NAR SHA-256
-`7a54a59363f8c6168c6a7dad8be14ea357ce45e51e8d569a69e36737fd9ad962`;
+`9c0f8054cadebb7ae8ea939da06c789ba5f42bf0767892f0d2f6da3527eb61e1`;
 the aarch64 kit requires
-`984aaf7e17b2d9a4b2a5043e090c76e63abdda088d6b5ed2deec0a837af71210`.
+`d402c58bd3a26311149f6b6c9c03f91b2934bca8f5494c24bfb5e972c41f33af`.
 This pins the reconstructed layout and notices as well as archive bytes.
 Update this build pin only with a reviewed reconstruction/input change and
 repeat the isolated artifact qualification.
@@ -765,7 +765,7 @@ A second compiler pass marks all four direct dependencies (rustls,
 td-primitives, td-tls-provider and webpki-roots) private
 using `--extern priv:NAME` and forbids `exported_private_dependencies`. This
 also catches transitive foreign types and methods/associated types involving
-`dyn` local traits that pinned Rust 1.99.1 rustdoc omits from its JSON. The
+`dyn` local traits that pinned Rust 1.101.0 rustdoc omits from its JSON. The
 compiler pass is mandatory; the graph alone is insufficient. Both the
 privacy pass and rustdoc use crate-scoped `RUSTC_BOOTSTRAP=td_crypto` for
 diagnostic options only.

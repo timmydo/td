@@ -194,7 +194,7 @@ fn inspect_architecture(document: &Json, architecture: Architecture) -> Result<u
     if number(field(document, "format_version")?)? != "61"
         || *field(document, "includes_private")? != Json::Bool(true)
     {
-        return Err("API diagnostic requires Rust 1.99 schema 61 with private items".into());
+        return Err("API diagnostic requires Rust 1.101 schema 61 with private items".into());
     }
     let target = field(document, "target")?;
     if text(field(target, "triple")?)? != architecture.triple() {

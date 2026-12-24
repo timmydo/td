@@ -2648,10 +2648,10 @@ fn build_architecture(
         .map_err(|e| format!("hash portable Rust: {e}"))?;
     let expected_kit = match architecture {
         Architecture::X86_64 => {
-            "sha256:7a54a59363f8c6168c6a7dad8be14ea357ce45e51e8d569a69e36737fd9ad962"
+            "sha256:9c0f8054cadebb7ae8ea939da06c789ba5f42bf0767892f0d2f6da3527eb61e1"
         }
         Architecture::Aarch64 => {
-            "sha256:984aaf7e17b2d9a4b2a5043e090c76e63abdda088d6b5ed2deec0a837af71210"
+            "sha256:d402c58bd3a26311149f6b6c9c03f91b2934bca8f5494c24bfb5e972c41f33af"
         }
     };
     if kit_digest != expected_kit {
