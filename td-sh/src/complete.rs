@@ -173,7 +173,7 @@ mod tests {
         std::fs::write(base.join("here").join("moved-marker"), "").unwrap();
         let mut sh = crate::exec::Shell::new();
         // What `cd` does: `sh.cwd` moves and the process never `chdir`s.
-        sh.cwd = base.join("here");
+        sh.cwd = crate::exec::Cwd::at(&sh.allowance, base.join("here"));
         assert_eq!(entries(&sh, "", ""), [("moved-marker".to_string(), false)]);
         assert_eq!(entries(&sh, ".", ""), [("moved-marker".to_string(), false)]);
         // `~/` reaches HOME on `tilde_split`'s rule, so `~/<Tab>` is not a

@@ -2791,7 +2791,7 @@ mod tests {
     fn a_relative_history_file_follows_the_shell() {
         let dir = hist_dir("relative");
         let mut sh = crate::exec::Shell::new_for_test();
-        sh.cwd = dir.clone();
+        sh.cwd = crate::exec::Cwd::at(&sh.allowance, dir.clone());
         sh.set_var("HISTFILE", "kept-here").unwrap();
         assert_eq!(history_path(&mut sh), Some(dir.join("kept-here")));
         // The VARIABLE keeps what was written into it; only the file this

@@ -1452,7 +1452,7 @@ fn spawn_uninherited(
     // Under the guard's lock, so two stages cannot interleave here and neither
     // can race a guard being taken or given back.
     let Ok(_guard) = GUARD.lock() else {
-        return crate::fd_exec::spawn(&sh.allowance, &sh.fds, cmd, gate);
+        return crate::fd_exec::spawn(&sh.allowance, &sh.fds, &sh.cwd, cmd, gate);
     };
     let mut saved = Vec::with_capacity(want.len());
     for (sig, want) in &want {
@@ -1465,7 +1465,7 @@ fn spawn_uninherited(
             _ => {}
         }
     }
-    let spawned = crate::fd_exec::spawn(&sh.allowance, &sh.fds, cmd, gate);
+    let spawned = crate::fd_exec::spawn(&sh.allowance, &sh.fds, &sh.cwd, cmd, gate);
     for (sig, was) in saved {
         let _ = crate::sys::signal_set(sig, was);
     }
@@ -2309,16 +2309,17 @@ pub fn exec_replace(sh: &mut Shell, argv: &[String], arg0: Option<&str>) -> R<()
         sh.jobs.wait_all(who)?;
     }
 
+    let file = sh.cwd.program(&sh.allowance, resolved.as_os_str());
     let mut cmd = external_command(
         sh,
-        resolved.as_os_str(),
+        &file.map_err(|_| Sig::Allocation)?,
         arg0.unwrap_or(program),
         argv.iter().skip(1).map(OsStr::new),
     );
     #[cfg(test)]
     sh.refuse_for_test();
     // Safe: `CommandExt::exec` returns the error rather than trapping it.
-    let e = crate::fd_exec::replace(&sh.allowance, &sh.fds, &mut cmd);
+    let e = crate::fd_exec::replace(&sh.allowance, &sh.fds, Some(&sh.cwd), &mut cmd);
     if e.kind() == std::io::ErrorKind::OutOfMemory {
         let code = sh.allocation_status();
         return failed_exec(sh, code);
@@ -2383,7 +2384,7 @@ fn external_command<'a>(
             cmd.env(k, v);
         }
     }
-    cmd.current_dir(&sh.cwd);
+    cmd.current_dir(sh.cwd.reach());
     cmd
 }
 
@@ -2470,12 +2471,15 @@ fn launch(
     args: &[&OsStr],
     controlled: bool,
 ) -> R<(std::io::Result<crate::fd_exec::Child>, Option<Gate>)> {
-    if controlled && !cfg!(test) && launchable(sh, std::path::Path::new(file)) {
-        if let Some((child, gate)) = launch_gated(sh, program, file, word, args)? {
+    let gated = controlled && !cfg!(test) && launchable(sh, std::path::Path::new(file));
+    let file = sh.cwd.program(&sh.allowance, file);
+    let file = file.map_err(|_| Sig::Allocation)?;
+    if gated {
+        if let Some((child, gate)) = launch_gated(sh, program, &file, word, args)? {
             return Ok((Ok(child), Some(gate)));
         }
     }
-    let mut cmd = external_command(sh, file, word, args.iter().copied());
+    let mut cmd = external_command(sh, &file, word, args.iter().copied());
     if controlled {
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     }
@@ -2652,7 +2656,7 @@ fn run_launched(
         return Some(126);
     }
     drop(gate);
-    let error = crate::fd_exec::replace(allowance, fds, &mut cmd);
+    let error = crate::fd_exec::replace(allowance, fds, None, &mut cmd);
     let (why, code) = exec_failure(&error);
     let _ = writeln!(std::io::stderr(), "{}: {why}", report.display());
     u8::try_from(code).ok()
@@ -2815,7 +2819,7 @@ pub const DEFAULT_UTILITY_PATH: &str = "/bin:/usr/bin";
 /// Locate an external program: a path containing `/` is used directly, otherwise
 /// each element of `path` -- or of `PATH` when it is `None` -- is tried. Relative
 /// elements resolve against the shell cwd (not the process cwd) so the lookup
-/// agrees with the child, which runs with `current_dir(sh.cwd)`.
+/// agrees with the child, which runs in `sh.cwd`.
 ///
 /// `path` is `command -p`'s override: only the LOOKUP moves, never the variable a
 /// child inherits, as ash's `path` local does.

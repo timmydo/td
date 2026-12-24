@@ -67,6 +67,8 @@ own procfs file descriptor numbers can differ from the shell numbers.
 For a command with extra descriptors, the shell borrows file sources
 whose numbered slot keeps its open description. It duplicates other sources
 with `F_DUPFD_CLOEXEC` (1030), starting at 3 and skipping live destinations.
+It duplicates in the same way its open working directory, where the child
+can enter that only through `/proc/self/fd`.
 The same operation probes a requested redirection number against the
 current descriptor limit before committing it. Each transfer owns the
 successful duplicate and closes it once. A fresh

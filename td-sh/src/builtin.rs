@@ -2294,7 +2294,18 @@ fn cd(sh: &mut Shell, argv: &[String]) -> R<()> {
     // ending the script -- but the status is 2, not 1.
     // `perror`, not `errmsg` (ash.c:2976): always the system's word, `cd`
     // having no per-site substitute the way a redirection does.
-    let phys = match target.canonicalize() {
+    let mut found = target.canonicalize();
+    // The logical path decides, as in dash and bash, also where it has come to
+    // name another directory. Where it leads nowhere because the shell's own was
+    // renamed, the operand is taken from there, as bash does.
+    let mut physical = physical;
+    if found.is_err() && !physical && !exec::same_dir(&sh.logical_cwd, &sh.cwd.reach()) {
+        if let Ok(inside) = sh.resolve(dest).canonicalize() {
+            found = Ok(inside);
+            physical = true;
+        }
+    }
+    let phys = match found {
         Ok(p) if p.is_dir() => p,
         // Reached only when the name RESOLVES and is not a directory, which is
         // the one `cd` failure no syscall reports: the shell's cwd is a variable
@@ -2311,14 +2322,15 @@ fn cd(sh: &mut Shell, argv: &[String]) -> R<()> {
         }
     };
     // With `-P` dash passes no logical path to setpwd, which then takes the
-    // physical one; otherwise the name walked to is kept.
+    // physical one, as an operand found from the open directory does; otherwise
+    // the name walked to is kept.
     let new = if physical { phys.clone() } else { target };
     // ash's `setpwd` order (ash.c:2865, 2883, 2885): OLDPWD is written BEFORE
     // `curdir` moves, so a refusal there leaves `pwd` where it was. The chdir is
     // committed either way -- `sh.cwd` is what children are given, and ash has
     // already chdir'd by the time `setpwd` runs.
     let old = sh.logical_cwd.to_string_lossy().into_owned();
-    sh.cwd = phys;
+    sh.cwd = exec::Cwd::at(&sh.allowance, phys);
     // Both are exported, as dash's setpwd writes them. The variables are the one
     // place the path has to become a String, so a name that is not UTF-8 is lossy
     // THERE while the shell's own directory keeps its bytes.
@@ -2649,10 +2661,12 @@ fn pwd(sh: &mut Shell, argv: &[String]) -> R<()> {
         }
     };
     // The LOGICAL cwd, which is what `cd` recorded -- not $PWD, which a script is
-    // free to overwrite, and not a fresh lookup. `-P` reports the physical one,
-    // which the shell already holds canonicalized.
+    // free to overwrite, and not a fresh lookup. `-P` reports the physical one.
     use std::os::unix::ffi::OsStrExt;
-    let dir = if physical { &sh.cwd } else { &sh.logical_cwd };
+    let dir = match physical {
+        true => sh.cwd.name(),
+        false => std::borrow::Cow::Borrowed(sh.logical_cwd.as_path()),
+    };
     let mut line = dir.as_os_str().as_bytes().to_vec();
     line.push(b'\n');
     // `out` sets `$?` (0, or 1 on write error); do not overwrite it.

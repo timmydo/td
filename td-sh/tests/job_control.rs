@@ -317,15 +317,16 @@ fn a_launched_command_is_the_one_asked_for() -> Result<(), Box<dyn std::error::E
             126,
         ),
         ("./fifo", "./child: ./fifo: Permission denied\r\n", 126),
-        // Exactly the descriptors asked for: neither gate nor listing.
+        // Exactly the descriptors asked for and the child's own on its working
+        // directory, 3: neither gate nor listing.
         (
             "./child -c 'echo /proc/self/fd/*'",
-            "/proc/self/fd/0 /proc/self/fd/1 /proc/self/fd/2\r\n",
+            "/proc/self/fd/0 /proc/self/fd/1 /proc/self/fd/2 /proc/self/fd/3\r\n",
             0,
         ),
         (
             "./child -c 'echo /proc/self/fd/*' 7<orphan 3<&-",
-            "/proc/self/fd/0 /proc/self/fd/1 /proc/self/fd/2 /proc/self/fd/7\r\n",
+            "/proc/self/fd/0 /proc/self/fd/1 /proc/self/fd/2 /proc/self/fd/3 /proc/self/fd/7\r\n",
             0,
         ),
         (

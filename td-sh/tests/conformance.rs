@@ -5401,3 +5401,72 @@ fn the_bash_name_brings_its_own_words() -> Result<(), Box<dyn std::error::Error>
     }
     Ok(())
 }
+
+/// A directory with no path is entered through the shell's own descriptor for
+/// it, whatever the command is given at that number.
+#[test]
+fn a_child_starts_in_the_shells_directory_whatever_its_descriptors(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let shell = env!("CARGO_BIN_EXE_td-sh");
+    let dir = td_fs::TempDir::new("td-sh-cwd-descriptor")?;
+    let at = dir.path().canonicalize()?;
+    let gone = at.join("gone");
+    let other = at.join("other");
+    let tool = |path: &Path, says: &str| -> std::io::Result<()> {
+        std::fs::write(path, format!("#!/bin/sh\necho {says}\n"))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+    };
+    std::fs::create_dir(&other)?;
+    tool(&other.join("tool"), "other")?;
+    let run = |from: &Path, script: &str| {
+        std::process::Command::new(shell)
+            .args(["-c", script, "sh"])
+            .arg(&at)
+            .current_dir(from)
+            .output()
+    };
+    let redirections = [
+        "",
+        "3< /dev/null",
+        "4< /dev/null",
+        "3< \"$1\" 4< \"$1\" 5< \"$1\"",
+    ];
+    for given in redirections {
+        for start in ["", "cd \"$1/other\"; cd \"$1/gone\"; "] {
+            for exec in ["", "exec "] {
+                std::fs::create_dir(&gone)?;
+                let script =
+                    format!("{start}rmdir \"$1/gone\"; {exec}readlink /proc/self/cwd {given}");
+                let ran = run(&gone, &script)?;
+                assert_eq!(
+                    String::from_utf8_lossy(&ran.stdout),
+                    format!("{} (deleted)\n", gone.display()),
+                    "{script}: {}",
+                    String::from_utf8_lossy(&ran.stderr)
+                );
+            }
+        }
+    }
+    // Out of reach but not removed, so that it holds a program.
+    let inside = at.join("shut/inside");
+    std::fs::create_dir_all(&inside)?;
+    tool(&inside.join("tool"), "inside")?;
+    for given in ["", "3< \"$1/other\" 4< \"$1/other\" 5< \"$1/other\""] {
+        let ran = run(
+            &inside,
+            &format!(
+                "chmod 0 \"$1/shut\"; ./tool {given}; (exec ./tool {given}); exec ./tool {given}"
+            ),
+        );
+        std::fs::set_permissions(at.join("shut"), std::fs::Permissions::from_mode(0o755))?;
+        let ran = ran?;
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout),
+            "inside\ninside\ninside\n",
+            "{given}: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+    Ok(())
+}

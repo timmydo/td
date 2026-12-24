@@ -2,7 +2,7 @@
 //! Numbered destinations are installed on a short-lived Linux thread with
 //! a private fd table. Only the PID or an error crosses back to the caller.
 use crate::allocation;
-use crate::exec::ShellAllowance;
+use crate::exec::{Cwd, ShellAllowance};
 use crate::interrupt::{Interrupts, Worker};
 use crate::process::{CaptureBuffer, Fd, Fds};
 use crate::sys;
@@ -167,7 +167,12 @@ fn source_stays_open(fds: &Fds, raw: i32) -> bool {
 }
 
 impl<'a> Io<'a> {
-    fn prepare(allowance: &ShellAllowance, fds: &'a Fds, cmd: &mut Command) -> io::Result<Self> {
+    fn prepare(
+        allowance: &ShellAllowance,
+        fds: &'a Fds,
+        cwd: Option<&Cwd>,
+        cmd: &mut Command,
+    ) -> io::Result<Self> {
         let numbered = fds.slots().any(|(n, _)| *n > 2);
         let mut io = Self {
             mappings: Vec::new(),
@@ -263,6 +268,16 @@ impl<'a> Io<'a> {
                     _ => return Err(io::ErrorKind::InvalidInput.into()),
                 };
             }
+        }
+        // The child enters its directory after the mappings are installed.
+        let start = cmd.get_current_dir().filter(|_| numbered);
+        if let Some(dir) = cwd.zip(start).and_then(|(cwd, at)| cwd.linked(at)) {
+            let copy = spare_copy(dir, fds, &mut floor)?;
+            let link = format_args!("/proc/self/fd/{}", copy.fd().as_raw_fd());
+            let link =
+                allocation::format_in(allowance, link).map_err(|_| io::ErrorKind::OutOfMemory)?;
+            cmd.current_dir(link);
+            allocation::push_in(allowance, &mut io.copies, (None, copy)).map_err(oom)?;
         }
         Ok(io)
     }
@@ -435,10 +450,11 @@ impl TerminalJob {
 pub(super) fn spawn(
     allowance: &ShellAllowance,
     fds: &Fds,
+    cwd: &Cwd,
     cmd: &mut Command,
     gate: Option<&Gate>,
 ) -> io::Result<Child> {
-    let mut io = Io::prepare(allowance, fds, cmd)?;
+    let mut io = Io::prepare(allowance, fds, Some(cwd), cmd)?;
     if let Some(gate) = gate {
         // Last, so that it outlives a closed destination of the same number.
         let mapping = Mapping {
@@ -474,8 +490,13 @@ pub(super) fn spawn(
     }
 }
 
-pub(super) fn replace(allowance: &ShellAllowance, fds: &Fds, cmd: &mut Command) -> io::Error {
-    let io = match Io::prepare(allowance, fds, cmd) {
+pub(super) fn replace(
+    allowance: &ShellAllowance,
+    fds: &Fds,
+    cwd: Option<&Cwd>,
+    cmd: &mut Command,
+) -> io::Error {
+    let io = match Io::prepare(allowance, fds, cwd, cmd) {
         Ok(io) => io,
         Err(e) => return e,
     };

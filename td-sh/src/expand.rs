@@ -887,7 +887,7 @@ fn glob_field(sh: &Shell, field: &[QChar]) -> R<Vec<String>> {
         sh.opts.noglob,
         |base, last, accept| {
             let dir = if base.is_empty() {
-                sh.cwd.clone()
+                sh.cwd.reach().into_owned()
             } else {
                 sh.resolve(base)
             };

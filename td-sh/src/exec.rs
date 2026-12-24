@@ -9,8 +9,9 @@
 
 use crate::allocation::Reservations;
 pub use crate::ast::ShellAllowance;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -233,9 +234,9 @@ pub struct Shell {
     /// would silently name process zero.
     pub last_bg: Option<u32>,
     pub opts: Opts,
-    /// The PHYSICAL working directory: what a child process is started in and
-    /// what a relative path resolves against, so it is kept canonical.
-    pub cwd: PathBuf,
+    /// What a child process is started in and what a relative path resolves
+    /// against.
+    pub cwd: Cwd,
     /// dash's `curdir`: the LOGICAL path, the one the shell was walked to by
     /// name. It is what `$PWD` and `pwd` report, and what `..` is applied to,
     /// so a directory reached through a symlink keeps the name it was reached
@@ -466,11 +467,94 @@ fn shlvl_next(inherited: &str) -> u32 {
 /// Whether two paths name the same directory, by device and inode as dash's
 /// startup check does -- a string compare would accept a stale inherited `PWD`
 /// that merely looks plausible.
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub fn same_dir(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
         _ => false,
+    }
+}
+
+/// The PHYSICAL working directory. It is held open, since it stays the shell's
+/// when it or a parent is renamed, or when its path comes to name another.
+#[derive(Clone)]
+pub struct Cwd {
+    path: PathBuf,
+    /// The directory, and the path `/proc` gives it. None where it could not be
+    /// opened, which leaves the path.
+    held: Option<(Arc<std::fs::File>, PathBuf)>,
+}
+
+impl Cwd {
+    /// `path` is canonical.
+    pub fn at(allowance: &ShellAllowance, path: PathBuf) -> Self {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // The one open a directory grants without read permission.
+        const O_PATH: i32 = 0o10_000_000;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH)
+            .open(&path)
+            .ok()
+            .and_then(|dir| {
+                let link = format_args!("/proc/self/fd/{}", dir.as_raw_fd());
+                let link = crate::allocation::format_in(allowance, link).ok()?;
+                Some((Arc::new(dir), PathBuf::from(link)))
+            });
+        Self { path, held }
+    }
+
+    /// The path the directory has now, or None if it has been removed.
+    fn now(&self) -> Option<Cow<'_, Path>> {
+        let Some((_, link)) = &self.held else {
+            return Some(Cow::Borrowed(&self.path));
+        };
+        if same_dir(&self.path, link) {
+            return Some(Cow::Borrowed(&self.path));
+        }
+        match std::fs::read_link(link) {
+            Ok(moved) => same_dir(&moved, link).then_some(Cow::Owned(moved)),
+            // No /proc to ask.
+            Err(_) => Some(Cow::Borrowed(&self.path)),
+        }
+    }
+
+    /// Its path, for a reader. A removed directory keeps the last one.
+    pub fn name(&self) -> Cow<'_, Path> {
+        self.now().unwrap_or(Cow::Borrowed(&self.path))
+    }
+
+    /// A path that leads to it in this process and in a child before its exec.
+    pub fn reach(&self) -> Cow<'_, Path> {
+        self.now().unwrap_or_else(|| match &self.held {
+            Some((_, link)) => Cow::Borrowed(link),
+            None => Cow::Borrowed(&self.path),
+        })
+    }
+
+    /// The open directory, where `path` is its `/proc` link. That names a
+    /// descriptor, whose number a child may be given for something else.
+    pub fn linked(&self, path: &Path) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd as _;
+        let (dir, link) = self.held.as_ref()?;
+        (path == link).then(|| dir.as_fd())
+    }
+
+    /// `program`, which a word named, as a child that starts here can name it:
+    /// without that link.
+    pub fn program<'a>(
+        &self,
+        allowance: &ShellAllowance,
+        program: &'a OsStr,
+    ) -> Result<Cow<'a, OsStr>, crate::allocation::FormatError> {
+        let link = self.held.as_ref().map(|(_, link)| link);
+        let Some(inside) = link.and_then(|link| Path::new(program).strip_prefix(link).ok()) else {
+            return Ok(Cow::Borrowed(program));
+        };
+        let inside = format_args!("./{}", inside.display());
+        let inside = crate::allocation::format_in(allowance, inside)?;
+        Ok(Cow::Owned(inside.into()))
     }
 }
 
@@ -501,6 +585,7 @@ impl Shell {
 
     pub fn with_allowance(allowance: ShellAllowance) -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let cwd = Cwd::at(&allowance, cwd);
         let mut vars = HashMap::new();
         let mut opaque_env = Vec::new();
         // `vars_os`, because `vars` ABORTS on an entry that does not decode. An
@@ -550,7 +635,7 @@ impl Shell {
             last_bg: None,
             random: None,
             opts: Opts::default(),
-            logical_cwd: cwd.clone(),
+            logical_cwd: cwd.name().into_owned(),
             cwd,
             fds: Fds::new(),
             localvar_depth: 0,
@@ -598,8 +683,10 @@ impl Shell {
         // lying value from the parent cannot survive); otherwise the physical
         // path replaces it. Either way PWD ends up set and EXPORTED.
         let logical = match sh.get_var("PWD") {
-            Some(p) if p.starts_with('/') && same_dir(Path::new(&p), &sh.cwd) => PathBuf::from(p),
-            _ => sh.cwd.clone(),
+            Some(p) if p.starts_with('/') && same_dir(Path::new(&p), &sh.cwd.name()) => {
+                PathBuf::from(p)
+            }
+            _ => sh.cwd.name().into_owned(),
         };
         let _ = sh.set_var("PWD", &logical.to_string_lossy());
         sh.logical_cwd = logical;
@@ -688,7 +775,10 @@ impl Shell {
             last_bg: None,
             opts: Opts::default(),
             logical_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
-            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            cwd: Cwd::at(
+                &ShellAllowance::default(),
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            ),
             fds: Fds::new(),
             localvar_depth: 0,
             locals: Vec::new(),
@@ -1286,13 +1376,13 @@ impl Shell {
         true
     }
 
-    /// Resolve a path against the shell's logical cwd.
+    /// Resolve a path against the shell's working directory.
     pub fn resolve(&self, p: &str) -> PathBuf {
         let path = Path::new(p);
         if path.is_absolute() {
             path.to_path_buf()
         } else {
-            self.cwd.join(path)
+            self.cwd.reach().join(path)
         }
     }
 
@@ -5501,6 +5591,100 @@ mod tests {
         let (status, out, err) = run(&deep);
         assert_eq!((status, out.as_str()), (2, ""));
         assert!(err.contains("expansion nested too deeply"), "{err:.200}");
+    }
+
+    /// The working directory is a directory and not its path.
+    #[test]
+    fn the_working_directory_survives_a_rename_and_a_removal() {
+        let dir = td_fs::TempDir::new("td-sh-moved-cwd").unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        let at = at.display();
+        let script = |name: &str, text: &str| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let mv = |from: &str, to: &str| format!("/bin/mv '{at}/{from}' '{at}/{to}'");
+        std::fs::create_dir_all(dir.join("a/in/sub")).unwrap();
+        script("a/in/tool", "#!/bin/sh\necho tool $0\n");
+        std::fs::write(dir.join("a/in/file"), "old\n").unwrap();
+        let (status, out, err) = run(&format!(
+            "cd '{at}/a/in'; {}; /bin/mkdir -p '{at}/a/in'; echo new > '{at}/a/in/file'; \
+             /bin/cat file; read x < file; echo $x; (/bin/cat file); /bin/cat < file 5< file; \
+             ./tool; echo f*; echo s*/; /bin/pwd; pwd -P; pwd; echo more > made; \
+             cd -P sub; pwd",
+            mv("a", "b")
+        ));
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            format!(
+                "old\nold\nold\nold\ntool {at}/b/in/./tool\nfile\nsub/\n{at}/b/in\n\
+                 {at}/b/in\n{at}/a/in\n{at}/b/in/sub\n"
+            )
+        );
+        assert_eq!(status, 0);
+        assert_eq!(std::fs::read(dir.join("b/in/made")).unwrap(), b"more\n");
+        assert!(!dir.join("a/in/made").exists());
+
+        // A removed directory still runs programs, and holds nothing.
+        std::fs::create_dir(dir.join("gone")).unwrap();
+        let (status, out, err) = run(&format!(
+            "cd '{at}/gone'; /bin/rmdir '{at}/gone'; /bin/echo ran; echo *; pwd -P; \
+             (/bin/cat 3< /dev/null 7<<E <&7); [ -e x ] || echo none; cd '{at}'; echo b*\n\
+             here\nE\n"
+        ));
+        assert_eq!(err, "");
+        assert_eq!(
+            (status, out),
+            (0, format!("ran\n*\n{at}/gone\nhere\nnone\nb\n"))
+        );
+    }
+
+    /// `cd` goes by the logical path. Only where that leads nowhere, since the
+    /// directory was renamed, does it go by the directory the shell is in.
+    #[test]
+    fn cd_from_a_renamed_directory() {
+        let dir = td_fs::TempDir::new("td-sh-cd-renamed").unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        let at = at.display();
+        for (then, want) in [
+            // Nothing has the old path.
+            ("cd sub", "b/in/sub b/in/sub a/in"),
+            ("cd .", "b/in b/in a/in"),
+            ("cd ..", "b b a/in"),
+            ("cd ../../a", "a/in b/in "),
+            ("cd ./file", "a/in b/in "),
+            ("cd -P sub", "b/in/sub b/in/sub a/in"),
+            // Another directory has, and it is the one the path names.
+            (
+                "/bin/mkdir -p ../../a/in/sub; cd sub",
+                "a/in/sub a/in/sub a/in",
+            ),
+            ("/bin/mkdir -p ../../a/in; cd .", "a/in a/in a/in"),
+            ("/bin/mkdir -p ../../a/in; cd sub", "b/in/sub b/in/sub a/in"),
+        ] {
+            let _ = std::fs::remove_dir_all(dir.join("a"));
+            let _ = std::fs::remove_dir_all(dir.join("b"));
+            std::fs::create_dir_all(dir.join("a/in/sub")).unwrap();
+            std::fs::write(dir.join("a/in/file"), "").unwrap();
+            let (_, out, _) = run(&format!(
+                "cd '{at}'; cd a/in; OLDPWD=; /bin/mv ../../a ../../b; {then}; \
+                 echo \"$(pwd) $(pwd -P) $OLDPWD\""
+            ));
+            assert_eq!(
+                out.replace(&format!("{at}/"), ""),
+                format!("{want}\n"),
+                "{then}"
+            );
+        }
+        // A path that fails for another reason is not looked for elsewhere.
+        std::fs::create_dir_all(dir.join("far/x")).unwrap();
+        std::fs::create_dir_all(dir.join("far/in")).unwrap();
+        std::os::unix::fs::symlink("far/in", dir.join("link")).unwrap();
+        let (_, out, _) = run(&format!("cd '{at}/link'; cd ../x; pwd"));
+        assert_eq!(out, format!("{at}/link\n"));
     }
 
     /// The same word inside a command substitution, where the SPELLING decides
