@@ -21,11 +21,11 @@ Recording under td-vmm. From the repository root, with td-vmm built:
 
     target/release/td-recipe-eval record-eventlog /absolute/path/to/td-vmm OUT-DIR
 
-builds linux-x86-64 (Linux 7.3.1; ovmf.txt's chain a kernel-sha256 is
-3fa89bbc...42fe0a0), kernel-probe-initramfs, td-install and
-ovmf-test-firmware, QEMU 10.2.1's
-bundled edk2-stable202408 firmware (pc-bios/edk2-x86_64-code.fd and
-edk2-i386-vars.fd, so Secure Boot off). It boots each chain under td-vmm
+builds linux-x86-64, kernel-probe-initramfs, td-install and
+ovmf-test-firmware. The recorded ovmf.txt used Linux 7.3.1 (chain a
+kernel-sha256 3c5e11f8...14df1b07), edk2-stable202608 code from QEMU
+11.2.0 and the i386 variable template from QEMU 11.1.4 (Secure Boot
+off). The recorder boots each chain under td-vmm
 on KVM: `--ovmf` with a fresh copy of the variables, td-install's EFI
 layout on a read-only disk holding the chain's kernel as
 EFI/BOOT/BOOTX64.EFI and its EFI/BOOT/INITRD, and a fresh td-vtpm state
@@ -61,7 +61,7 @@ need re-recording only when the firmware or the prediction rules change.
 
 The QEMU recording booted system-x86-64's deployment bzImage (Linux 7.1.4,
 SHA-256 f51896d4...1f26e441) and its selector initramfs under the host's
-qemu-system-x86_64 10.2.1 with the same firmware, q35 and swtpm 0.10.1 on
+qemu-system-x86_64 10.2.1 with edk2-stable202408, q35 and swtpm 0.10.1 on
 tpm-tis, from a vvfat ESP. That tool is gone; those files are kept, never
 re-recorded, for the banks td's TPM does not have. Their kernel is not
 kept, so the Authenticode test reads only the td-vmm recording.

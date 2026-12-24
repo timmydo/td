@@ -23,9 +23,8 @@ pub enum Watch {
         index: &'static str,
         pattern: &'static str,
     },
-    /// An `Index` held to one release line, for a pin whose consumer
-    /// qualifies one major: only `line` and its point releases count (`17`
-    /// takes 17.12, never 18.1 or 170.1).
+    /// Only `line` and its point releases count. For example, `17` takes
+    /// 17.12 but skips 18.1 and 170.1. A line may also be a minor (11.1).
     Line {
         index: &'static str,
         pattern: &'static str,
@@ -70,14 +69,23 @@ const NOTO_SERIF: Watch = Watch::Index {
     pattern: "refs/tags/NotoSerif-v{}",
 };
 
+const GIT_QEMU: &str = "https://github.com/qemu/qemu.git/info/refs?service=git-upload-pack";
 const OVMF: Watch = Watch::Index {
-    index: "https://github.com/qemu/qemu.git/info/refs?service=git-upload-pack",
+    index: GIT_QEMU,
     pattern: "refs/tags/v{}",
 };
 
 const WATCHES: &[(&str, Watch)] = &[
     ("ovmf-code-source", OVMF),
-    ("ovmf-vars-source", OVMF),
+    // QEMU 11.1 is the last line that ships the i386 variable template.
+    (
+        "ovmf-vars-source",
+        Watch::Line {
+            index: GIT_QEMU,
+            pattern: "refs/tags/v{}",
+            line: "11.1",
+        },
+    ),
     ("ovmf-notice-source", OVMF),
     (
         "ca-certificates-source",

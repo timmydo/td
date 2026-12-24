@@ -103,9 +103,13 @@ Each watch is a row in `recipes/src/source_watches.rs`: an index URL and a
 pattern in which `{}` stands for the version. A `PointReleases` watch (the
 kernel) takes only versions of three or more parts. A fresh line such as
 7.3 therefore waits for 7.3.1, as td follows the newest stable point
-release. A `Line` watch (PostgreSQL) takes only one release line's
-versions: td-mta qualifies PostgreSQL 17, so a new major moves td-mta, and
-then this watch's line, before it moves the pin. A PostgreSQL minor bump
+release. A `Line` watch follows one release line. The OVMF variable
+template follows QEMU 11.1 because 11.2 dropped the i386 file. Check
+for a replacement on each code bump. Re-record the td-vmm TPM logs
+`ovmf-a.log` and `ovmf-b.log` as described in `td-boot/tests/eventlog/README`.
+
+td-mta qualifies PostgreSQL 17. For a new major, update td-mta first,
+then the PostgreSQL `Line` watch and finally the pin. A minor bump
 also extends td-mta-deploy's minor-release table
 (`td-mta/src/bin/td-mta-deploy/postgres_minors.rs`) from each new
 release's migration notes; a td-mta test fails until it does. A

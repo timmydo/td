@@ -10,7 +10,7 @@ pub fn recipe() -> Recipe {
         to: to.into(),
         exec: false,
     };
-    Recipe::mesboot("ovmf-test-firmware", "10.2.1")
+    Recipe::mesboot("ovmf-test-firmware", "11.2.0")
         .inputs(PINS)
         .steps(vec![
             copy("{in:ovmf-code-source}", "{out}/code.fd.bz2"),
