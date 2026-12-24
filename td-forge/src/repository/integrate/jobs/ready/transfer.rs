@@ -188,6 +188,7 @@ impl Config {
         size: usize,
         mut input: impl Read,
         mut output: impl Write + Send,
+        ended: &mut dyn FnMut() -> bool,
     ) -> Result<bridge::Report, Failure> {
         let job = request(header)?;
         let prior = receive(admission, &mut input)?;
@@ -202,7 +203,7 @@ impl Config {
                 input.take(size as u64),
                 Some(size as u64),
                 Some(&prior),
-                progress,
+                &mut Relay { progress, ended },
             )
         })?;
         let data = reports::load(admission, &self.reports, &result.evidence, record::LIMIT)?;

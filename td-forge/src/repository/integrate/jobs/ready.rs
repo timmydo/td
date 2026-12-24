@@ -40,6 +40,13 @@ pub(super) struct Config {
     suite: [u8; 32],
 }
 
+/// What a running check shows its worker, and what it asks it.
+struct Relay<'a> {
+    progress: &'a mut dyn FnMut(&[u8]),
+    /// Whether the forge has ended this job, so its guest can stop.
+    ended: &'a mut dyn FnMut() -> bool,
+}
+
 struct Inputs<'a> {
     builder: &'a Path,
     objects: &'a Path,
@@ -359,7 +366,7 @@ fn execute(
     input: impl Read,
     size: Option<u64>,
     prior: Option<&[u8]>,
-    progress: &mut dyn FnMut(&[u8]),
+    relay: &mut Relay<'_>,
 ) -> Result<bridge::Report, Failure> {
     if job.suite != config.suite {
         return Err(refs::Error::Stale.into());
@@ -402,7 +409,7 @@ fn execute(
             scratch.path(),
             job,
             (Path::new(dir), *guest),
-            progress,
+            relay,
         )?
     } else {
         let run = sandbox::check(
@@ -410,7 +417,7 @@ fn execute(
             config.inputs(tool),
             scratch.path(),
             job,
-            progress,
+            relay.progress,
         )?;
         record::encode(admission, job, builder, bundle, &run)?
     };
@@ -449,9 +456,12 @@ pub(crate) fn runner(
             let line =
                 std::str::from_utf8(buf.get(..n).ok_or_else(invalid)?).map_err(|_| invalid())?;
             let job = Request::parse(line)?;
+            let relay = &mut Relay {
+                progress: &mut |_| {},
+                ended: &mut || false,
+            };
             return Ok(
-                execute(admission, &config, &job, input, None, None, &mut |_| {})?
-                    .send(job.id, out)?,
+                execute(admission, &config, &job, input, None, None, relay)?.send(job.id, out)?
             );
         }
     }

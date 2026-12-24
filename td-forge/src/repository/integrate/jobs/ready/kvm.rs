@@ -570,13 +570,20 @@ fn finish_log(
     progress(TRUNCATED);
 }
 
+fn stop(child: &mut std::process::Child) -> io::Result<()> {
+    let _ = child.kill();
+    child.wait().map(|_| ())
+}
+
+/// The guest's console once it succeeded, none if `ended` stopped it.
 fn wait(
     child: &mut std::process::Child,
     mut serial: UnixStream,
     socket: Option<&Path>,
     limit: Duration,
     progress: &mut dyn FnMut(&[u8]),
-) -> io::Result<(u64, Sha256)> {
+    ended: &mut dyn FnMut() -> bool,
+) -> io::Result<Option<(u64, Sha256)>> {
     let start = Instant::now();
     let mut received = 0u64;
     let mut digest = Sha256::new();
@@ -633,23 +640,30 @@ fn wait(
                 port = None;
             }
         }
+        // At its end the exit below comes first.
+        if !closed && ended() {
+            stop(child)?;
+            return Ok(None);
+        }
     }
     drop(serial);
     // EOF alone says nothing about monitor success.
     while start.elapsed() < limit {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok((received, digest)),
+            Ok(Some(status)) if status.success() => return Ok(Some((received, digest))),
             Ok(Some(_)) => return Err(io::Error::other("ready VM failed")),
+            Ok(None) if ended() => {
+                stop(child)?;
+                return Ok(None);
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = stop(child);
                 return Err(err);
             }
         }
     }
-    let _ = child.kill();
-    child.wait()?;
+    stop(child)?;
     progress(b"\n[td-forge: ready VM deadline exceeded]\n");
     Err(io::Error::other("ready VM deadline exceeded"))
 }
@@ -681,7 +695,7 @@ pub(super) fn check(
     dir: &Path,
     job: &Request<'_>,
     (kit, size): (&Path, Size),
-    progress: &mut dyn FnMut(&[u8]),
+    relay: &mut Relay<'_>,
 ) -> Result<Vec<u8>, Failure> {
     let started = Instant::now();
     let hit = prepare(config, dir, kit)?;
@@ -723,11 +737,25 @@ pub(super) fn check(
         .stdout(output)
         .spawn()?;
     let timeout = limit(job.prior.is_some());
-    let log = wait(&mut vm, serial, Some(Path::new(socket)), timeout, progress)?;
+    let log = wait(
+        &mut vm,
+        serial,
+        Some(Path::new(socket)),
+        timeout,
+        relay.progress,
+        relay.ended,
+    )?
+    .ok_or(Failure::CheckEnded(job.id))?;
     let elapsed = boot.elapsed();
     let reply = read_result(admission, File::open(path)?)?;
     let report = Record::parse(&reply)?;
-    finish_log(log, report.length, report.log, report.output, progress);
+    finish_log(
+        log,
+        report.length,
+        report.log,
+        report.output,
+        relay.progress,
+    );
     let _ = writeln!(
         io::stderr().lock(),
         "td-forge: guest image={} image_ms={} input_ms={} vm_ms={} sandbox_ms={} cpus={cpus} memory_mib={}",
@@ -1091,9 +1119,15 @@ mod tests {
             .spawn()?;
         let blocked = guard.try_lock();
         let mut log = Vec::new();
-        let result = wait(&mut child, serial, None, INTERVAL, &mut |data| {
-            log.extend_from_slice(data)
-        });
+        let mut progress = |data: &[u8]| log.extend_from_slice(data);
+        let result = wait(
+            &mut child,
+            serial,
+            None,
+            INTERVAL,
+            &mut progress,
+            &mut || false,
+        );
         assert!(log.ends_with(b"ready VM deadline exceeded]\n"));
         assert!(matches!(blocked, Err(fs::TryLockError::WouldBlock)));
         assert!(result.is_err_and(|e| e.to_string().contains("deadline exceeded")));
@@ -1111,7 +1145,8 @@ mod tests {
             serial,
             None,
             Duration::from_secs(10),
-            &mut |_| {}
+            &mut |_| {},
+            &mut || false,
         )
         .is_err());
         Ok(())
@@ -1142,6 +1177,7 @@ mod tests {
                     }
                 }
             },
+            &mut || false,
         )?;
         assert_eq!(live, b"boot\r\nbuilding\x00\xff\r\npower off");
         Ok(())
@@ -1155,9 +1191,36 @@ mod tests {
             .stdout(output)
             .stderr(Stdio::null())
             .spawn()?;
-        let result = wait(&mut child, serial, None, INTERVAL, &mut |_| {});
+        let result = wait(&mut child, serial, None, INTERVAL, &mut |_| {}, &mut || {
+            false
+        });
         assert!(result.is_err_and(|e| e.to_string().contains("deadline exceeded")));
         assert!(child.try_wait()?.is_some_and(|s| !s.success()));
+        Ok(())
+    }
+
+    /// While the console is open, and once the guest closed it.
+    #[test]
+    fn a_guest_whose_job_ended_is_stopped_and_reaped() -> io::Result<()> {
+        for open in [true, false] {
+            let (serial, output) = console()?;
+            let output = if open {
+                output
+            } else {
+                drop(output);
+                Stdio::null()
+            };
+            let mut child = Command::new("sleep").arg("30").stdout(output).spawn()?;
+            let limit = Duration::from_secs(20);
+            let mut asked = 0;
+            let result = wait(&mut child, serial, None, limit, &mut |_| {}, &mut || {
+                asked += 1;
+                asked == 3
+            })?;
+            assert!(result.is_none());
+            assert_eq!(asked, 3);
+            assert!(child.try_wait()?.is_some_and(|s| !s.success()));
+        }
         Ok(())
     }
 

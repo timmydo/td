@@ -1117,7 +1117,7 @@ capacity on the forge with `builder-status`.
 | `assignment` | An offer failed after its job was named. After a broken transport the slot asks the forge about the job and resumes once the forge has ended it, at most twice in a row; after a local fault, or a third break, it stays stopped until disable or service restart. Inspect the service log, then reconcile the forge job log and local slot markers. |
 | `interrupted` | A marker the forge could not settle (an `unknown` ID, or a job it does not know for this builder) blocks this slot until reconciliation. |
 | `check` | The forge acknowledged a failing verdict. Inspect the check report. |
-| `settled` | The forge ended the slot's job without a verdict from it: it discarded the report because the attempt had ended (an override, a retry, or a push, deletion or landing of its branch), or it settled a job whose connection was lost. The slot took new work. |
+| `settled` | The forge ended the slot's job without a verdict from it: the attempt had ended (an override, a retry, or a push, deletion or landing of its branch), so the slot stopped its guest or the forge discarded its report, or the forge settled a job whose connection was lost. The slot took new work. |
 
 The latest issue and its age stay visible after recovery. `unavailable`
 means the local diagnostics endpoint did not answer correctly. Checks
@@ -1671,9 +1671,10 @@ ssh operator land "$ticket" "$result"
 The reason is required, one line of at most 200 bytes, and stays in
 `review-audit`, the review page and its decision history with your
 actor and the time. The override cancels the candidate's running
-checks and frees their builders. A worker whose job it canceled runs
-on; the forge discards its report, and the worker takes new work with
-the `settled` diagnostic. The override binds this ticket only: a new
+checks and frees their builders. A KVM worker whose job it canceled stops
+its guest within about two minutes and takes new work with the `settled`
+diagnostic; any other finishes the check first, and the forge discards
+the report. The override binds this ticket only: a new
 push or preparation needs a new override, and nothing lands until you
 approve and land.
 `landing-log` marks such a landing with `0 - override`.

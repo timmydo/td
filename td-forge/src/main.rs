@@ -273,6 +273,8 @@ enum Failure {
     CheckTransport(Id),
     /// A slot marks a job the forge does not know for this builder.
     CheckUnknown(Id),
+    /// The forge ended a running job, and its guest was stopped.
+    CheckEnded(Id),
     CheckDelivered(Id, io::Error),
     CheckStarted(io::Error),
     /// A verified index is being rebuilt; the read is refused meanwhile.
@@ -839,6 +841,7 @@ fn report(e: &Failure, err: &mut impl Write) -> io::Result<()> {
         Failure::Uncertain(e) => writeln!(err, "unknown transaction outcome ({e}), inspect task for assignments or agents and agent-pushes for grants or list-keys for delegated keys or issues and issue-areas for the issue list or ref-log and show-ref for refs or check-log and job-log for checks or feedback and review-log for review decisions or reviews and review-rule for agents' reviews or mirror-status and mirror-log for mirrors or builders and builder-log for capacity or main-policy, candidate-log, candidate-status and landing-log for integration before retrying"),
         Failure::CheckStarted(e) => writeln!(err, "check started but attempt delivery failed ({e}), inspect check-log and job-log before retrying"),
         Failure::CheckTransport(id) => writeln!(err, "check transport failed for job {id}, reconcile job-log before retrying"),
+        Failure::CheckEnded(id) => writeln!(err, "the forge ended job {id}, so its check was stopped"),
         Failure::CheckUnknown(id) => writeln!(err, "the forge does not know job {id} for this builder, reconcile job-log before acknowledging it"),
         Failure::CheckDelivered(id, e) => writeln!(err, "result committed for job {id} but receipt delivery failed ({e}), inspect job-log"),
         Failure::Prepared(e) => writeln!(err, "candidate committed but status delivery failed ({e}), inspect candidate-log"),

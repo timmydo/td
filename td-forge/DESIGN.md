@@ -1756,6 +1756,14 @@ like `running`. The forge settles every job whose endpoint is gone,
 so an answer of `ended` is final and clearing on it reuses no evidence
 and skips no verdict.
 
+A ready daemon asks the same, every 60 seconds, about the job its guest
+runs. On `ended` it kills the guest and the slot goes on as above. Any
+other answer changes nothing, and neither does a request that fails or
+is unanswered after 60 seconds: only the assignment's own stream tells
+a lost connection. If that stream has broken by then, the `ended` counts
+as a broken assignment. The daemon stops asking when the guest exits, so a
+finished report always goes to the endpoint and gets its receipt.
+
 A marker still reading `unknown` (an offer whose header never arrived)
 names no job to ask about. On restart such a slot stays stopped until
 the operator drains, reconciles with the forge and acknowledges the
@@ -2233,11 +2241,13 @@ the endpoint unlocks its builder slot, so the pool sees the slot
 neither busy nor waiting and may assign the builder's next slot, and
 stops reading the state. It exits instead, which frees the slot too,
 if the unlock fails. A read failure is logged once per outage and
-retried; a changed store identity or epoch ends the watch. The worker,
-including a ready guest, runs on until it reports. The endpoint keeps
-its stream, takes the report, records nothing, and answers with the
-discard receipt ("Outbound check workers"); the worker clears its slot
-and takes new work. `complete-check` refuses an ended attempt. A local
+retried; a changed store identity or epoch ends the watch. The endpoint
+keeps the worker's stream. A worker whose guest still runs asks about
+its job and stops the guest ("Desktop worker"). Any other worker runs on
+until it reports: the endpoint takes the report, records nothing, and
+answers with the discard receipt ("Outbound check workers"). Either way
+the worker clears its slot and takes new work. `complete-check` refuses
+an ended attempt. A local
 `run-check` or `check-queue` program runs on to its end, and its
 report is refused. The same watch enforces the deadline of "Lost
 jobs": past it the endpoint cancels its job as lost and exits.

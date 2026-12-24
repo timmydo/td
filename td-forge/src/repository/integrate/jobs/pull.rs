@@ -1,11 +1,13 @@
 //! A trusted host offers one slot over an operator-authenticated stream.
 use super::*;
 use managed::health::Event;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod inquiry;
 mod poll;
+use inquiry::Inquiry;
 use poll::CANCEL_POLL;
 
 pub(super) const MAGIC: &[u8] = b"td-forge check 1\n";
@@ -89,6 +91,21 @@ impl Standing {
             .into_iter()
             .find(|s| s.word() == bytes)
     }
+
+    /// The whole answer, to its end.
+    fn read(mut input: impl Read) -> io::Result<Self> {
+        let mut buf = [0; 9];
+        let mut n = 0;
+        loop {
+            match input.read(buf.get_mut(n..).ok_or_else(invalid)?) {
+                Ok(0) => break,
+                Ok(read) => n += read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                Err(e) => return Err(e),
+            }
+        }
+        Self::parse(buf.get(..n).ok_or_else(invalid)?).ok_or_else(invalid)
+    }
 }
 
 /// Answers a reconcile request for builder NAME.
@@ -126,38 +143,37 @@ pub(super) fn standing(
     Ok(out.flush()?)
 }
 
-/// Asks the forge, over a fresh transport, where a marked job stands.
-fn reconcile(
-    suite: &[u8; 32],
-    transport: &[OsString],
-    job: &[u8; 32],
-) -> Result<Standing, Failure> {
+/// Sends a reconcile request for `job` over a fresh transport.
+fn ask(suite: &[u8; 32], transport: &[OsString], job: Id, answer: Stdio) -> Result<Child, Failure> {
     let (bin, args) = transport.split_first().ok_or(Failure::Usage)?;
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(answer)
         .stderr(Stdio::null())
         .spawn()?;
-    let result = (|| -> Result<Standing, Failure> {
-        let mut output = child.stdin.take().ok_or_else(invalid)?;
-        output.write_all(RECONCILE)?;
-        output.write_all(suite)?;
-        output.write_all(job)?;
-        output.flush()?;
-        drop(output);
-        let mut input = child.stdout.take().ok_or_else(invalid)?;
-        let mut buf = [0; 9];
-        let mut n = 0;
-        loop {
-            let read = input.read(buf.get_mut(n..).ok_or_else(invalid)?)?;
-            if read == 0 {
-                break;
-            }
-            n += read;
-        }
-        Ok(Standing::parse(buf.get(..n).ok_or_else(invalid)?).ok_or_else(invalid)?)
-    })();
+    let sent = child.stdin.take().ok_or_else(invalid).and_then(|mut out| {
+        out.write_all(RECONCILE)?;
+        out.write_all(suite)?;
+        out.write_all(job.as_bytes())?;
+        out.flush()
+    });
+    if let Err(e) = sent {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e.into());
+    }
+    Ok(child)
+}
+
+/// Asks the forge, over a fresh transport, where a marked job stands.
+fn reconcile(suite: &[u8; 32], transport: &[OsString], job: Id) -> Result<Standing, Failure> {
+    let mut child = ask(suite, transport, job, Stdio::piped())?;
+    let result = child
+        .stdout
+        .take()
+        .ok_or_else(invalid)
+        .and_then(Standing::read);
     if result.is_err() {
         let _ = child.kill();
     }
@@ -479,6 +495,8 @@ fn exchange(
     admission: &impl Reservations,
     suite: &[u8; 32],
     runner: &Runner,
+    transport: &[OsString],
+    up: &mut dyn FnMut() -> bool,
     connection: &mut Connection,
     mut input: impl Read,
     mut output: impl Write + Send,
@@ -521,16 +539,27 @@ fn exchange(
     let id = header(line, suite)?;
     connection.mode.assigned(id)?;
     let report = match runner {
-        Runner::Ready(config) if connection.daemon => config
-            .exchange(admission, line, size, &mut input, &mut output)
-            .inspect_err(|_| {
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "td-forge: check {id} interrupted, inspect job-log"
-                );
-            })?,
+        Runner::Ready(config) if connection.daemon => {
+            let mut inquiry = Inquiry::new(suite, transport, id);
+            config
+                .exchange(admission, line, size, &mut input, &mut output, &mut || {
+                    inquiry.ended()
+                })
+                // Before the stream is closed here.
+                .map_err(|e| broken(e, up))
+                .inspect_err(|e| {
+                    if !matches!(e, Failure::CheckEnded(_)) {
+                        let _ = writeln!(
+                            io::stderr().lock(),
+                            "td-forge: check {id} interrupted, inspect job-log"
+                        );
+                    }
+                })?
+        }
         Runner::Ready(config) => config
-            .exchange(admission, line, size, &mut input, &mut output)
+            .exchange(admission, line, size, &mut input, &mut output, &mut || {
+                false
+            })
             .map_err(|_| Failure::CheckTransport(id))?,
         Runner::Program(runner) => {
             let mut bundle =
@@ -586,6 +615,15 @@ struct Delivered {
     recorded: bool,
 }
 
+// The forge ends a job as lost once its stream breaks, so an end learned
+// after that is a lost connection and counts as one.
+fn broken(e: Failure, up: &mut dyn FnMut() -> bool) -> Failure {
+    match e {
+        Failure::CheckEnded(_) if !up() => io::Error::from(io::ErrorKind::BrokenPipe).into(),
+        e => e,
+    }
+}
+
 fn poll(
     admission: &impl Reservations,
     suite: &[u8; 32],
@@ -602,13 +640,17 @@ fn poll(
         .stderr(Stdio::null())
         .spawn()?;
     let result = (|| {
+        let input = child.stdout.take().ok_or_else(invalid)?;
+        let output = child.stdin.take().ok_or_else(invalid)?;
         exchange(
             admission,
             suite,
             runner,
+            transport,
+            &mut || matches!(child.try_wait(), Ok(None)),
             connection,
-            child.stdout.take().ok_or_else(invalid)?,
-            child.stdin.take().ok_or_else(invalid)?,
+            input,
+            output,
         )
     })();
     if result.is_err() {
@@ -770,7 +812,7 @@ pub(crate) fn worker(
         // A slot still marking a job asks the forge about it first.
         if let Some(job) = control.marked()? {
             let id = Id::Sha256(job);
-            match reconcile(&suite, &transport, &job) {
+            match reconcile(&suite, &transport, id) {
                 Ok(Standing::Ended) => {
                     control.reclaimed(id)?;
                     let _ = writeln!(
@@ -845,6 +887,18 @@ pub(crate) fn worker(
                     connection.failures += 1;
                     continue;
                 }
+                // The guest is gone, and the forge wants no report.
+                Err(Failure::CheckEnded(id)) => {
+                    control.reclaimed(id)?;
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "td-forge: check {id} stopped: its attempt ended on the forge"
+                    );
+                    connection.backoff = 1;
+                    connection.failures = 0;
+                    connection.assigned = false;
+                    continue;
+                }
                 Err(e) => return Err(e),
                 Ok(()) => {
                     connection.backoff = 1;
@@ -880,6 +934,13 @@ mod tests {
     }
 
     #[test]
+    fn a_check_that_ended_with_its_stream_counts_as_lost() {
+        let run = |up: bool| broken(Failure::CheckEnded(Id::Sha256([7; 32])), &mut || up);
+        assert!(matches!(run(true), Failure::CheckEnded(_)));
+        assert!(matches!(run(false), Failure::Io(e) if lost(&e)));
+    }
+
+    #[test]
     fn reconnect_only_before_assignment() {
         let mut connection = Connection {
             mode: managed::Mode::Manual,
@@ -898,6 +959,8 @@ mod tests {
                 &admission,
                 &[1; 32],
                 &Runner::Program(Vec::new()),
+                &[],
+                &mut || true,
                 c,
                 data,
                 io::sink(),
@@ -921,6 +984,8 @@ mod tests {
                 &admission,
                 &suite,
                 &Runner::Program(Vec::new()),
+                &[],
+                &mut || true,
                 &mut Connection::default(),
                 data,
                 io::sink(),
