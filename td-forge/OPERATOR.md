@@ -310,20 +310,32 @@ printed.
 
 ### Update the forge
 
-Take a whole-disk backup as described below before updating a disk
-whose forge schema changes. An update activates the new schema while
-the `forge-db` readiness probe runs, and no migration runs backward:
-returning to the previous build afterward means restoring that backup,
-with every grant, landing and review made since then lost. Update with
-`td-admin update-from-source` and reboot. The forge services start once
-the probe reports the store on the packaged schema. One update brings
-a store from any schema version since the first deployed one: the
-probe activates each version in between in turn, building any new
-index online first. td-svc gives it five minutes, so a large store
-may take a while before the forge answers. A store still not current
-after that leaves `forge-db` failed and the forge services down until
-the next boot, whose probe resumes at the version the store holds.
-Check `ssh operator main-policy` and `agents` afterward.
+Update with `td-admin update-from-source` and reboot. The forge services
+start once the `forge-db` readiness probe reports the store on the
+packaged schema. One update brings a store from any schema version since
+the first deployed one: the probe activates each version in between in
+turn, building any new index online first. td-svc gives it five minutes,
+so a large store may take a while before the forge answers. A store still
+not current after that leaves `forge-db` failed and the forge services
+down until the next boot, whose probe resumes at the version the store
+holds. Check `ssh operator main-policy` and `agents` afterward.
+
+An update needs no backup of its own. A migration keeps every stored row,
+and each of its steps applies whole or not at all. None runs backward, so
+once the schema has moved the previous build cannot serve the store: a bad
+update is repaired by the next one, not by a rollback. A forge that is
+down does not stand in the way, since `td-admin` is not one of its
+services and builds main from GitHub:
+
+1. Push the fix to main on GitHub, as a fast-forward of what is there.
+2. Run `td-admin update-from-source` again and reboot.
+3. Before anything else lands, land the same commits on the forge, with
+   their IDs unchanged. The mirror then finds its result already there.
+   One that reports `diverged` first is retried with `publish`.
+
+This repairs a build. It does not bring back data that a defect or a
+failed disk destroyed; the periodic whole-disk backup below is for that.
+Restoring one loses every grant, landing and review made since.
 
 ### Watch the database's headroom
 

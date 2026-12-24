@@ -383,10 +383,10 @@ conversion keeps its own marker in the store, as the key import does.
 The probe refuses a failed migration, and, with one message naming the
 range it migrates, a store older than version 1 or newer than the
 packaged schema. Activation makes the previous build's clients fail
-with `SchemaChanged`, and no migration runs backward: rolling the
-deployment back after activation means restoring the backup taken
-before the update (OPERATOR.md, "Update the forge"). Column
-renames are not online: the agents' grant and the candidates' branch
+with `SchemaChanged`, and no migration runs backward: after activation
+a bad build is repaired by a later one, not by rolling the deployment
+back (OPERATOR.md, "Update the forge"). Column renames are not online:
+the agents' grant and the candidates' branch
 keep their stored column name `topic`, and the stored branch scope
 keeps the value `topic`.
 
