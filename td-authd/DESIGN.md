@@ -324,10 +324,11 @@ rows:
 
 ```
 session<TAB>human-uid<TAB>compositor-uid<TAB>broker-uid<TAB>portal-uid
+notebook<TAB>human-uid<TAB>notebook-uid
 application<TAB>human-uid<TAB>application-name<TAB>application-uid
 ```
 
-Session rows precede application rows. Each group is sorted by numeric human
+Session rows precede notebook rows, which precede application rows. Each group is sorted by numeric human
 uid, then application name for application rows. Human uids are 1000 through
 65533, dedicated service uids are 1 through 999, and application uids are
 65536 through 2147483647; gid equals uid for each dedicated identity. Zero
@@ -412,13 +413,14 @@ The current consumer is td-firstboot's explicit `--enroll-principals`
 mode. It requires the default persistent state directory and all four
 root uid and gid fields. Before reporting machine identity or
 provisioning applications, it loads the immutable table and reserves its
-identities in `/var/lib/td/principals.tsv`. The image enables this mode
+identities in `/var/lib/td/principals.tsv`, a notebook's in
+`/var/lib/td/principals-notebooks.tsv`. The image enables this mode
 at sysinit. These are reservations only: it creates no accounts and
 changes no running uid. Every reserved uid/gid is checked against the
 complete current passwd and group tables, including retired
 assignments. A future activated account must use the canonical name
-`tdc<owner>`, `tdb<owner>`, or `tdp<owner>` for compositor, broker, or
-portal. A workload account, an application's or a sandbox's, is no passwd
+`tdc<owner>`, `tdb<owner>`, `tdp<owner>` or `tdv<owner>` for compositor,
+broker, portal or notebook. A workload account, an application's or a sandbox's, is no passwd
 entry: it is the workload account ledger's row (below), and passwd and
 group must hold no entry of the `tda<digits>` or `tdw<digits>` form, none
 at a uid or gid in the ledger's ranges
@@ -546,9 +548,9 @@ credential switch. UID selection creates no account, cgroup or privilege.
 ### Application state preparation
 
 An activated application account's home must be exactly
-`/var/lib/td/applications/APP_UID`. The shared account validator checks this
-for retained as well as current application reservations. An absent account
-remains a reservation; its row alone creates no application state or runtime.
+`/var/lib/td/applications/APP_UID`. td-firstboot, td-authd and td-jail each
+derive it from the uid, and no passwd or group entry may name the account.
+Its ledger row alone creates no application state or runtime.
 Every declared application runs as its ledger account. Mail and news use
 65537 and 65538, with private homes and runtimes. Firstboot provisions
 missing configuration templates in the human's `.config/td-mail` and
@@ -1482,10 +1484,11 @@ receive deadline.
 
 The authority runs `/bin/td-login exec-as USER -- /bin/td-authd
 terminal-exec UID GENERATION HANDLE
-[task|sandbox|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]]` in
-a new process group. The optional literal selects requests `04`, `07`
-through `0c`, `22`, `27`, `30`, `34` and `35`. `APP` follows `software` alone,
-for a `22` that names one.
+[task|sandbox [NAME]|taskmgr|editor|photo|review|settings|dua|agent|mixer|recorder|software [APP]]`
+in a new process group. The optional literal selects requests `04`, `07`
+through `0c`, `22`, `27`, `30`, `34` and `35`; it is not a pathname. `APP`
+follows `software` for a `22` that names one, and `NAME` follows `sandbox`
+for a `27` that carries an offset.
 td-login checks
 the human account policy and drops and verifies credentials. For this
 UID/GID 1000 wrapper it includes supplementary GID 983 alongside the
@@ -1615,7 +1618,7 @@ registry grammar (anything else is malformed and ends the generation):
 the launcher's Install row opens td-software at that application
 (td-software/DESIGN.md §5). Root passes it after the `software`
 literal; terminal-exec checks the grammar again, takes a name after
-`software` alone, and execs `/bin/td-software --select NAME`. The name
+`software`, and execs `/bin/td-software --select NAME`. The name
 selects td-software's own entry and nothing else: it names no program,
 path or file, and td-software leaves its selection where it was for a
 name its registry lacks, so root does not look it up.
@@ -2273,8 +2276,8 @@ an application, and confined peers cannot register another instance.
 The portal validates broker-reported UID plus app name against its loaded
 policy for both credential retrieval and FileChooser. Public Wayland admits
 the human, the live installer wizard's UID 990 and assigned application
-UIDs; audio admits the human, its own
-service and the assigned Firefox UID. Compositor control and
+UIDs; audio admits the human, its own service, the assigned Firefox UID
+and, for the output's level and mute alone, the compositor's UID. Compositor control and
 readiness remain human-only, and the private portal channel remains UID 991.
 
 Mail, news and web each have a fetch daemon running as their own account,
@@ -2427,8 +2430,8 @@ admitted launch root:
    own row, never an application's or a workspace's of the name; it adds
    none;
 2. for a named runtime, requires its store's `current` below
-   `/var/lib/td/runtimes`, refusing with the applications that install
-   it, as td-jail would; td-jail still holds it at the launch and stays
+   `/var/lib/td/runtimes`, refusing with a direction to install it in
+   td-software; td-jail still holds it at the launch and stays
    the authority, and a collection between the two fails the launch
    after the answer;
 3. runs `td-firstboot prepare-workload 1000 sandbox NAME` as it runs
@@ -3106,7 +3109,7 @@ runtime key.
 After root startup, sender-pidfd greeting and the existing immutable
 account/ledger admission, the paired authority owns exactly one Session
 for the configured human UID 1000. Its TDLA003 protocol has the exact
-requests below; the existing terminal client does not send them yet.
+requests below.
 No new socket or public listener is created. Only the pinned compositor
 process may send these records. None but `1c` contains a credential,
 and none contains a token assertion, private worker round,
@@ -3636,8 +3639,8 @@ its own `ENTER:` row.
 
 `consent::Request::awaits_approval` names the requests and steps whose
 prompt takes that approval, the one predicate root, the compositor, the
-workers and td-install ask: tags 5, 11, 12, 16, 18, tag 17's review,
-tag 21's identify step and, since TOKEN-LOGIN.md increment 5's A4, a
+workers and td-install ask: tags 5, 11, 12, 16, 18, 39, 40, 42, 43, 46 and
+47, tag 17's review, tag 21's identify step, tag 41's step zero and a
 login description that carries a disclosure. Those are the first step
 of a first enrollment (8), its first `connect`, of either count, and the
 first step of a removal (10), its `identify`, when the removal leaves at
@@ -3737,9 +3740,11 @@ exactly 0444, with one link and at most 4096 bytes, before a byte is
 read. Its text is the line `td-elevation-v1`, then at most 64 rows in
 strictly increasing UID order, each a canonical decimal UID from 1000 to
 65533 and one or more operations, each after a tab, from
-`deploy-rollback`, `set-hostname` and `deploy-publish` in that order
+`deploy-rollback`, `set-hostname`, `deploy-publish`, `manage-time`,
+`enroll-admin-key`, `manage-volumes`, `replace-publisher`, `admin-update`
+and `signal-processes` in that order
 without a repeat; every line ends in a newline, and nothing else is
-admitted. The system recipe ships the v1 row, `1000`, then all three
+admitted. The system recipe ships the v1 row, `1000`, then all nine
 operations (`build_elevation_table`), as regular immutable `/etc`
 content its shape check holds at 0444. Any departure refuses as the
 table's `01`; the table grants and never denies.
@@ -3748,8 +3753,8 @@ table's `01`; the table grants and never denies.
 `/run/td-volume/td` and reads `boot/current` and `boot/previous` through
 that held descriptor with `login_tier.rs`'s selector reader, each exactly
 `../deployments/` and 64 lowercase hexadecimal digits; a missing,
-malformed or equal pair is `02`. It then draws the 32-byte nonce and the
-two key bytes from `/dev/urandom` (a failed draw ends the generation)
+malformed or equal pair is `02`. It then draws the 32-byte nonce
+from `/dev/urandom` (a failed draw ends the generation)
 and describes the pair under tag 11. Its commit first consumes the
 confirmation, then reads both selectors again through the same
 descriptor: a pair moved since selection fails the request without
@@ -3816,7 +3821,7 @@ its socket work is `deployment.rs`'s `bind_intake` and the shared
 At `1e`, after the table grants the owner, root takes the waiting
 request and answers `9e 01` unless the table grants its requester, the
 sender's UID. It then reads the old name from `/var/lib/td/hostname`
-with `td-firstboot hostname`'s bounds, draws the nonce and key, and
+with `td-firstboot hostname`'s bounds, draws the nonce, and
 describes tag 12; a failure of any of these ends the request as
 `9e 00`, and the client reads 00. The request counted at admission, so
 one that fails here has counted though no prompt was shown.
@@ -3932,8 +3937,8 @@ request end unwritten with the menu's count at 1 and a new request refused with
 requires `03` for every request made before the 210 seconds from the
 first admission end, less a margin, and admission only after; when the
 reboot itself outlasts that window it fails as a slow boot, naming both
-times, rather than as a refusal missing. It types the admitted
-request's key, sees
+times, rather than as a refusal missing. It approves the admitted
+request with Enter, sees
 `/etc/hostname` read the new name while
 the kernel keeps the old one and the count cleared, and reboots to
 `TD-HOSTNAME-READY` with the new name.
@@ -4139,7 +4144,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    compositor's attempt lifetime agree. Root does not know a removal's
    remaining count until the baseline, so until its first step it bounds
    a removal by the allowance too and then narrows to that step's
-   ceiling; the worker is bounded by the longest, 360, until the
+   ceiling; the worker is bounded by the longest, 480, until the
    description names its operation. Each token transaction keeps the
    transport's own two-minute bound. Physical timing is activation
    evidence. Root's deadline counts from just before it spawns the
@@ -4339,7 +4344,8 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    **As implemented (A3).** `revocation.rs` holds the state machine;
    `session.rs` begins checks and ticks it from every request's `tick`,
    `1a`'s included, and refuses a request that takes the slot (`17`,
-   `18`, `19`, `12`, `16`, `1b`, `1d`, `1e`) while `02` reads. The
+   `18`, `19`, `12`, `16`, `1b`, `1d`, `1e`, `20`, `21`, `25`, `2e 00`)
+   while `02` reads. The
    render, each control exchange and the reboot request are the bounded
    helper launch of amendment 1's helper, reading standard output
    instead; a control client's output is read whatever its exit, since
@@ -4534,10 +4540,11 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
     `a0 00`, refused in this build. `a0 00` comes first: an operation
     this build refuses, and every well-formed `20` in a production
     build, is answered `a0 00` before preparation or the slot is
-    checked, so such a `20` never ends the generation. The private
+    checked, so such a `20` ends the generation only while a failed
+    revocation restarts the machine or a suspend is pending. The private
     channel routes `20` to the paired session beside `10` to `1f`, and
     routes `21`, the console power choice ("Physical console power"),
-    there too, and no request from `22` up: `22` to `24` are the program
+    there too; `22` to `24` are the program
     authority's ("Application requests"). Polls `11`, cancellation `15`,
     presentation `13`, commit `14` and the secret request `1c` are a
     login operation's, with the same answers (`91 0b` while root waits
@@ -4557,7 +4564,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
     protected, before any worker starts. Otherwise root starts the login
     worker, which sends its baseline (`18`), then the storage worker,
     which sends its own; root builds the first description (consent
-    tags 13 to 15, the proof's first step, with the disclosure's key
+    tags 13 to 15, the proof's first step, with the disclosure
     where the operation discloses) from both and sends it to the
     storage worker alone. The storage worker presents the proof's
     steps, takes the recovery key or the disk key's PIN, verifies the
@@ -5131,7 +5138,7 @@ uncertainty after a write's `13` for a typed failure, a lost channel, a
 failed exit, root's deadline and a cancel, an unlock's failure after `13`
 staying a failure, malformed and out-of-order frames, stale
 acknowledgements and PINs, the slot, teardown and production's
-admission of every operation to its worker; root's key on exactly the
+admission of every operation to its worker; approval awaited on exactly the
 disclosure steps, a disclosure's receipt after ten seconds still
 proceeding, the ceilings with and without the reading allowance and
 their narrowing at the first step, a receipt judged at one reading of
@@ -5231,7 +5238,7 @@ attention screen's lifetime still runs from selection, so a review that
 took most of it can end before the helper does: the change completes,
 but its completion notice may not be shown, and `td-disks status` says
 what happened. The static image table grants
-the primary owner `manage-volumes` last. The public client is `td-authd
+the primary owner `manage-volumes`. The public client is `td-authd
 volume add|remove ...`, which `td-disks add` and `remove` run.
 
 Power helper failures report launch errors, monotonic deadline expiry, or
@@ -5264,7 +5271,7 @@ exactly `update`, `update --no-reboot`, `update-from-source` or
 `update-from-source --no-reboot`, the four requests `td-admin` sends from
 an account that cannot reach its control socket (`td-update/ADMIN.md`,
 "Local consent"). The distinct `admin-update` elevation-table operation, granted
-to the primary account last, is required at admission and selection as
+to the primary account, is required at admission and selection as
 for `manage-time`. There is no saved value to compare.
 
 Tag 46 carries a requester u32 equal to the owner, then a flag byte that
@@ -5308,7 +5315,7 @@ Root gives a tail to the fixed root helpers whose failure it reports,
 and quotes it there as `, saying "..."`, the last line as printable
 ASCII, a quotation mark as `?`: the session-reservation validator, the
 application admission check, both `lock-session` cleanups (the
-generation's and a cancelled unlock's), the three fixed `umount` runs,
+generation's and a cancelled unlock's), every `umount` run,
 and, through the bounded inspection launcher, the power request, the
 revocation's `console-login-state` and its `td-svc` clients. td-app's
 cache operations and td-software's requests give their last line
@@ -5319,7 +5326,8 @@ above it may quote what the process held. The launcher's other helpers
 keep a tail that no text quotes yet, since root reports their outcome
 as a state or their own printed result: store and login inspection,
 `td-svc status`, `suspend-system`, `td-admin accept-key`, `td-admin
-submit`, `td-time apply`, `td-disks apply`. The notebook's two processes have their own
+accept-publisher`, `td-admin submit`, `td-time apply`, `td-disks apply`.
+The notebook's two processes have their own
 rule ("Notebook token descriptions").
 
 Root drains a tail on every poll or wait step of its helper, `umount`'s

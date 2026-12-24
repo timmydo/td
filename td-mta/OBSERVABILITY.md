@@ -606,8 +606,7 @@ inside their retention, and device records only unrevoked ones or
 revocations inside 30 days; expired rows await the account's next
 publication of their kind and refuse nothing (POSTGRES.md, [Device registry
 records and retention (schema
-4)](POSTGRES.md#device-registry-records-and-retention-schema-4), section 46,
-52, 120 and 217). `active_devices` counts unrevoked devices against 256.
+4)](POSTGRES.md#device-registry-records-and-retention-schema-4)). `active_devices` counts unrevoked devices against 256.
 Connection usage includes this inspection and other client backends; its
 ceiling excludes reserved slots. Configured protocol, disk/work and
 concurrency limits have null usage when no live gauge exists. Memory

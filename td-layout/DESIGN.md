@@ -532,7 +532,9 @@ and the same indefinite-size rules as a percentage sum. Resolve the
 linear term before applying the comparison bounds.
 A min-width or min-height of `auto`, td-css's initial value, is 0
 everywhere it is read, as CSS 2.2's initial 0 was, but for a flex
-item's `min-width`, where it is its automatic minimum (below, "Flex").
+item's `min-width` in a row or `min-height` in a column and a grid item's
+minimum contribution, where it is its automatic minimum (below, "Flex",
+"Grid").
 Auto horizontal margins divide positive free space. Over-constrained
 left-to-right boxes adjust the used right margin. Negative margins remain
 signed. Adjacent block sibling margins collapse by largest positive plus
@@ -873,8 +875,7 @@ with markers either way and 144.6 without (charges after §2's split).
 An element laid as a block or an inline box, not a replaced one,
 generates boxes for its `::before` and `::after` when td-css selects
 one (td-css/DESIGN.md, "Pseudo-elements") with a `content` list
-(td-css/DESIGN.md, "Generated content"), a display other than `none`
-and a position other than `absolute` or `fixed`
+(td-css/DESIGN.md, "Generated content") and a display other than `none`
 ([CSS 2.2 §12.1](https://www.w3.org/TR/CSS22/generate.html#before-after-content)):
 the `::before`'s as its first child, before its DOM children, the
 `::after`'s as its last, after them. Each is a box of its display,
@@ -1918,8 +1919,8 @@ else `justify-content` places the items in it, `left` and `right` as
 its lines, boxes and markers with it. Items are not shrunk: where they
 overflow the container's height they stay as laid, and negative free
 space moves none. So the sticky footer, a `body` column of `height:
-100%` in an `html` of `height: 100%` (or of a px `min-height`; td-css
-drops `vh`) whose `main` has `flex: 1`, grows its `main` and puts its
+100%` in an `html` of `height: 100%` (or of a px or `vh` `min-height`)
+whose `main` has `flex: 1`, grows its `main` and puts its
 footer at the bottom. A grown table item takes its share of the column,
 so what follows it lies below that, but its box keeps its rows' height:
 its rows are not laid again. A column of no definite or least height has
@@ -2704,10 +2705,10 @@ signed image margins and fractional replaced geometry, rounded outward to
 margins; geometric rectangles still have non-negative extents. This saves
 output memory but does not skip the measurement work. The first API repeats
 that pass for another window; paragraph checkpoints and incremental layout
-are deferred. To come with td-web's script: a page's script changes its
-tree, and each coalesced change is at first a full recascade and layout
-of a new snapshot, as a page
-arriving is, and incremental restyle and relayout is td-js's stage of
+are deferred. A page's script changes its tree, and each coalesced change is
+a full recascade and layout of a new snapshot, as a page arriving is, except
+that a text-only change can reuse the cascade (§2, "Text updates");
+incremental restyle and relayout is td-js's stage of
 that name (td-js/DESIGN.md, "Stages"), measured against this whole
 pass. It has exact total height, unlike a progressively unknown
 document tail. A consumer may discard the previous Layout before resize to
@@ -3253,7 +3254,7 @@ audit:
 | dependency graph, cycle detection, resolved values (`variables::compute`, `cycles`) | quadratic in names, by visiting order | indexed by position |
 | the element's custom winners (`compute_inner`) | quadratic in names, descending | collected, sorted, last per name |
 | the element's custom map, merged with the parent's | linear, appends | one ordered merge, copies charged |
-| winning declarations, computed values, `font` prefix | by property | bounded by the 84-longhand roster |
+| winning declarations, computed values, `font` prefix | by property | bounded by the longhand roster |
 | candidate rules (`RuleIndex::candidates`) | none: sorted and deduplicated once | charged per candidate, more past 2,048 |
 | style pool buckets, custom buckets, map and token identities | a shift of the index's length per new key | charged that length against `MAX_POOL_WORK` |
 

@@ -211,8 +211,8 @@ its current command/attempt phase and retain reply text before extracting the
 session to advance; this syntax owner performs no queue mutation. Malformed,
 oversized, incomplete or current-cell-tailed replies destroy the connection.
 A positive DATA-command reply alone never permits body bytes: the Body subset
-must be durably fenced first. Runtime wiring, queue fences and scheduling
-remain separate work.
+must be durably fenced first. Queue fences and scheduling belong to the relay
+worker.
 
 The prepared DATA transparency encoder consumes one declared immutable source
 extent under the original work meter. It preserves source octets and doubles

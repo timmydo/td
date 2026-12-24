@@ -2,13 +2,11 @@
 
 This companion freezes protocol representations separately from the disk
 format. The identifier/locator codecs in `src/wire.rs` are implemented;
-endpoints, authorization, MIME parsing and capability advertisement remain
-unimplemented. Normative protocol references are [RFC
+Email/get and blob downloads use them, and nested locators have no caller.
+Normative protocol references are [RFC
 8620](https://www.rfc-editor.org/rfc/rfc8620.html), [RFC
 8621](https://www.rfc-editor.org/rfc/rfc8621.html) and [RFC
-2046](https://www.rfc-editor.org/rfc/rfc2046.html). M02c's later contract
-increments and owning protocol milestones must finish before the service can
-publish a JMAP capability.
+2046](https://www.rfc-editor.org/rfc/rfc2046.html).
 
 ## 1. IDs
 

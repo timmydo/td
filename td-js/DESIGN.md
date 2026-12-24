@@ -1700,8 +1700,9 @@ tree, at most once each `FRAME_MS` (16 ms, initial), the page's
 `requestAnimationFrame` callbacks first; updates coalesce, so a burst
 of mutations is one copy and one layout.
 
-At first each update copies the whole tree and cascades and lays out
-the whole page again; structural sharing between snapshots and
+Each update copies the whole tree and cascades and lays out
+the whole page again, except that a text-only change can reuse the cascade
+(td-layout/DESIGN.md §2, "Text updates"); structural sharing between snapshots and
 incremental restyle and relayout are their own stage ("Stages",
 "Incremental restyle and relayout"), each measured before and after.
 A script that asks for geometry or computed style (`offsetWidth`,

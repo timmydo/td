@@ -199,8 +199,9 @@ Stable syntax codes are `config_capacity`, `config_invalid_state`,
 `config_invalid_integer`, `config_invalid_escape`,
 `config_unterminated_string`, `config_string_too_long`,
 `config_expected_bracket`, `config_expected_space`, and
-`config_trailing_data`. They are library diagnostics; CLI JSON and exit-code
-wiring is still planned.
+`config_trailing_data`. They are library diagnostics; `postgres config-import`
+and `config-check` print JSON and report a refused source as
+`source-or-material-validation`, not by these codes.
 
 Display/debug diagnostics never include source bytes. `Statement` and `Value`
 implement redacted `Debug`, including names, labels, integers and booleans.
@@ -356,6 +357,8 @@ messages and upload bytes, not decoded attachment size alone.
 `transfer_minimum_seconds`, `transfer_base_seconds`, `minimum_rate`.
 Inbound SMTP waits `smtp_pre_mail_idle_seconds` before MAIL and between
 transactions and `smtp_idle_seconds` within one (ADMISSION.md).
+`migration_idle_seconds` and `migration_minimum_seconds` are validated but
+unused: a migration request has a fixed 60-second deadline (ADMISSION.md).
 
 Quantities ending in `_bytes` are bytes and those ending in `_seconds` are
 seconds. Counts/depths are integers; `minimum_rate` is bytes per second. No
@@ -403,8 +406,8 @@ Resource codes are `config_duplicate_section`, `config_duplicate_field`,
 `config_unknown_field`, `config_expected_integer`, `config_integer_width`,
 `config_no_resource_section`, `config_resource_schema_capacity`,
 `config_out_of_range`, `config_resource_plan`, `config_admission_plan`, and
-`config_timeout_plan`. These supplement the syntax codes above; CLI output
-remains unimplemented.
+`config_timeout_plan`. These supplement the syntax codes above and are
+likewise not printed by the CLI.
 
 ## Local recipient routing
 
@@ -611,8 +614,7 @@ They do not normalize arbitrary URLs or interpret them through another URL
 library. Mail maps the shared `td-http` URI syntax error into the endpoint
 diagnostic vocabulary of `config_endpoint_origin`, `config_endpoint_uri`,
 `config_endpoint_address` and `config_endpoint_prefix`. The whole loader adds
-static field/role context and physical locations; this mapping remains
-unimplemented until M04b2c3d. Errors have no source chain.
+the section, static field and physical location. Errors have no source chain.
 
 `HttpsUri::parse` accepts at most 4096 ASCII bytes: lowercase `https://`, a
 243-byte DNS host, optional shortest decimal port 1..65535, and a bounded
@@ -1003,15 +1005,13 @@ parsed roots or provider objects; those belong to the separate
 certificate-generation budget and protected/provider validation.
 
 A typed profile input is either ACME or files with both chain and key paths.
-Paths receive lexical validation only. The future M04b2c3d whole stanza
-dispatcher must reject missing or forbidden operator fields before
+Paths receive lexical validation only. The whole stanza dispatcher rejects
+missing or forbidden operator fields before
 constructing this typed input. In files mode, missing chain/key fields use
 `config_certificate_chain_required` / `config_certificate_key_required`; in
 ACME mode, supplied chain/key fields use
 `config_certificate_chain_forbidden` / `config_certificate_key_forbidden`.
-These four dispatcher codes are specified here but remain unimplemented
-until M04b2c3d; it must test every field-presence combination for both
-modes. It may never discard a forbidden field during conversion to
+The dispatcher never discards a forbidden field during conversion to
 `ProfileInput::Acme`. Names are unique profile labels and retain declaration
 order. Mode names are the canonical `acme` and `files` spellings. Every
 newly used cell is fully written, and unused cells are not exposed after
@@ -1549,7 +1549,7 @@ section 5; new generic instances do not automatically need separate probes.
 `tests/config_stack.rs` exercises the production library as an integration test.
 Generic loader/dispatcher/stream functions are compiled in that test crate,
 with its fixture readers and inlining decisions. The installed executable
-has no service caller yet; this is evidence for the test compilation only.
+compiles its own instances, so this is evidence for the test compilation only.
 The portable command in td-crypto/PORTABLE.md builds it with the same pinned
 release musl compiler, target, frame-pointer flags and Cargo graph as the
 installed binary. Its qualification case is ignored by ordinary host tests;
@@ -1933,8 +1933,8 @@ The Core API response owner reserves the entire configured response_bytes cap
 before file creation. Thus floor(response_total_bytes / response_bytes)
 bounds concurrent retained requests: two at defaults, possibly one for a
 valid smaller aggregate. This deliberately conservative policy does not
-promise one retained request per HTTPS connection. The fixed HTTPS body
-worker admits one API request and respects the 32 response-file slots and
+promise one retained request per HTTPS connection. The HTTPS body workers
+(at most three) admit API requests within the 32 response-file slots and
 ledger availability. Refuse transient pressure before method
 effects. An uncertain cleanup charges the full cap as used until cold
 recovery, so it may exhaust response admission. Coordinator used-byte
@@ -1955,14 +1955,16 @@ or upload-capacity
 contention receives 429 with Retry-After regardless of request kind.
 Raw downloads form part of the advertised Core capability.
 
-Authenticated POST `/jmap/api` now executes Core/echo, PushSubscription/get,
-PushSubscription/set and the single-account Blob/copy contract, plus the
-Mailbox/get/query/queryChanges/changes, Email/get/query/changes and Thread/get/changes
-readers. Provision
-`data/tmp` and `data/tmp/requests` mode 0700 under the service owner before
-starting mailbox-access. Startup locks and cleans this separate disposable
-root before accepting requests. SMTP-only also cleans an existing request
-root from a previous mailbox run, but does not require one. The API accepts
+Authenticated POST `/jmap/api` executes Core/echo, PushSubscription/get and
+/set, the single-account Blob/copy contract, Mailbox/get, /query,
+/queryChanges, /changes and /set, Email/get, /query, /changes and /set,
+Thread/get and /changes, Identity/get, EmailSubmission/get, /query and /set,
+and the replication methods TdReplica/inventory and TdReplica/metadata.
+Provision the `--scratch` directory mode 0700 under the service owner before
+starting a profile with the JMAP role. Startup locks and cleans it before
+accepting requests, and refuses any entry other than its own `LOCK` and
+request slot directories. A profile without the JMAP role does not open it.
+The API accepts
 application/json with fixed or chunked bodies and returns ordered retained
 responses, result references, createdIds and the prepared Session state.
 Malformed requests and advertised limits receive standard JMAP problem details.

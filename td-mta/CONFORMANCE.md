@@ -74,7 +74,9 @@ type does not permit hiding an unimplemented non-null case behind `null`.
 V1 targets `urn:ietf:params:jmap:core`, `urn:ietf:params:jmap:mail` and
 `urn:ietf:params:jmap:submission` as the wire vocabulary used by td-mail.
 Enable each surface only with tested support for its intended td-mail flows;
-this is a td-mail compatibility profile, not a claim of full RFC conformance. VacationResponse and vendor extensions are omitted. The Core
+this is a td-mail compatibility profile, not a claim of full RFC conformance.
+VacationResponse is omitted; td's replication, partial-search and
+sender-authentication extensions are advertised. The Core
 recommended minimum limits are recommendations; publish our actual bounded
 limits, including 32 MiB uploads and 256-object get/set windows.
 

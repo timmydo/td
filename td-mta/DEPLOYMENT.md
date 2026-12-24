@@ -1020,7 +1020,8 @@ extendedKeyUsage=serverAuth
 subjectAltName=DNS:localhost,IP:127.0.0.1
 ```
 
-The short-lived development CA may itself need replacement before issuing a
+The local CA, which `--setup-local` makes valid for 3650 days, may itself need
+replacement before issuing a
 leaf. An explicit local CA renewal can retain its key and subject while
 issuing a longer-lived self-signed CA certificate with critical CA:TRUE and
 keyCertSign,cRLSign usage. Verify the old leaf against that candidate before

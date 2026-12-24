@@ -6892,7 +6892,7 @@ and windows are passive metadata, not authorization or view pins.
 
 The same view must remain alive across windows and be checked before
 response publication. Allocation refusal and expired/lost views never
-become empty successful windows. STORAGE.md owns the selection algorithm
+become empty successful windows. POSTGRES.md owns the selection algorithm
 and cumulative work cost. The storage reader itself does not dispatch
 methods or advertise Mail.
 
@@ -6915,7 +6915,7 @@ threads and stored rows without members return notFound, including when
 only id is requested.
 
 One original view supplies the Thread state and every object. emailIds streams
-received-date windows from the storage reader in STORAGE.md into bounded
+received-date windows from the storage reader in POSTGRES.md into bounded
 response retention; it does not collect the whole thread in memory. Every
 window and emitted ID consumes the enclosing request's original work and
 execution allowance. The view stays alive and is checked before publication.
@@ -6930,7 +6930,7 @@ does not impose a matching Thread/get member cap. A larger thread may
 therefore be persistently unreturnable even though its individual Emails
 remain stored. No maximum-thread conformance qualification is claimed.
 The id-only existence check currently scans the thread using a one-member
-window; STORAGE.md's repeated-scan work cost applies to that projection too.
+window; POSTGRES.md's repeated-scan work cost applies to that projection too.
 Worker::check charges through ResponseRetention::admit_before and its
 admit_work_turn before testing execution-phase expiry.
 

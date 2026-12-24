@@ -46,8 +46,8 @@ meters separately charge bytes, records, scheduling turns and output.
 ### Network timers
 
 Both idle timers and absolute operation deadlines are enforced. Progress resets
-only the applicable idle timer. Main's scheduling wait remains at most five
-milliseconds, not a five-millisecond network timeout.
+only the applicable idle timer. The network loops sleep in ppoll until socket
+readiness, a worker wake or the next deadline.
 
 | Operation | Default timing policy |
 | --- | --- |
@@ -64,18 +64,17 @@ milliseconds, not a five-millisecond network timeout.
 | Smart-host SMTP | 300 seconds greeting/ordinary-command reply, 120 seconds DATA initiation, 180 seconds per 16 KiB DATA write block, 600 seconds final-DATA reply |
 | Outbound attempt | Checked sum of bounded command/block budgets, defined below |
 | Online ACME transport lease | 60 seconds absolute; release between polls/requests as RESOURCES.md specifies |
-| Offline migration page/blob transfer | 15 seconds idle; total max(1800 seconds, derived HTTP transfer budget) |
+| Offline migration request | 60 seconds absolute (MIGRATION.md) |
 | HTTP-01 | One request, five seconds absolute, one slot per peer, as RESOURCES.md specifies |
 
 Timers may be raised to at most 16 times their default; lowering them is not a
-v1 option. The 60-second online control lease, five-second HTTP-01 lifetime,
-five-second HTTP keepalive wait, one-hour event lifetime and connection
-request/transaction counts are fixed.
+v1 option. The 60-second online control lease, 60-second migration request
+deadline, five-second HTTP-01 lifetime, five-second HTTP keepalive wait,
+one-hour event lifetime and connection request/transaction counts are fixed.
 The timer plan stores each configurable phase separately. The 120-second
 HTTP transfer minimum and 30-second base term can each be raised up to 16
 times their defaults; the configured minimum rate is 4096..65536 bytes/second.
-The offline 1800-second transfer minimum is separately configurable in its
-16-times range. A checked helper converts seconds to absolute Tick deadlines;
+A checked helper converts seconds to absolute Tick deadlines;
 the caller applies every enclosing lease and does not renew absolute timers.
 These helpers calculate budgets only; protocol state machines own phase
 transitions, progress/idle handling, fixed lifetimes and operation counts.
@@ -222,7 +221,7 @@ result, including a query whose answer would change after an intervening Set.
 Retain the actual response; never resolve a reference by rerunning the method.
 This is required even when the client does not ask to return createdIds.
 
-Use an exclusively created mode-0600 file in `tmp/requests/REQUEST/` for response
+Use an exclusively created mode-0600 file in a `request-NN/` directory under the `--scratch` root for response
 JSON, response offsets and the creation-ID map. Names are server-owned and
 validated; no client string becomes a path. These are disposable private files,
 not metadata records or backups, and do not need fsync. The bounded td-mail
@@ -255,7 +254,7 @@ codes; response/property IDs and paths are counted separately at their full
 escaped lengths. Bound the number of generated properties by the method
 schema/input tokens, never an unbounded diagnostic list.
 
-The inert `jmap_request::response::Preflight` counts mandatory wire framing
+`jmap_request::response::Preflight` counts mandatory wire framing
 through the same bounded writer used by its all-call fallback. It owns the
 admitted request and borrows the captured Session state; exact escaped call
 IDs, state and the initial creation map are counted without copying them.
@@ -336,7 +335,7 @@ failure path, not fabricated results.
 
 RequestSpool and ResponseCoordinator::retain_response implement file custody
 and quota reservation for the authenticated Core API worker. Mailbox-access
-startup opens the separately provisioned private data/tmp/requests root and
+startup opens the private `--scratch` root and
 holds its LOCK. Cold opening validates the complete closed namespace
 before deleting abandoned responses: at most 32 server-named request
 subdirectories, each containing only its optional response file. Directory
@@ -396,7 +395,7 @@ Implement RFC 8620 section 3.7 against immutable retained response bytes:
 3. Apply JSON Pointer to its arguments, including ~0/~1 escaping, array-index
    rules and the RFC's array-only wildcard mapping/order/flattening behavior.
 
-The inert `jmap_request::result_index::Responses` implements the first two
+`jmap_request::result_index::Responses` implements the first two
 steps. It owns the immutable admitted request and holds at most 128 entries,
 two per admitted call, in wire order without skipped calls. The selected
 Core/Mail/Submission methods each require one reply plus at most one implicit
@@ -420,7 +419,7 @@ the original request arenas; dropping the index releases them. Debug never
 includes IDs or reference strings.
 Runtime still charges original work/time between steps. This does not parse
 reference objects, apply JSON Pointer, resolve creation IDs, bind the actual
-retention owner or activate dispatch. Internal index-state errors remain
+retention owner. Internal index-state errors remain
 separate from invalidResultReference.
 
 The shared [Scanner](../td-json/src/scan.rs) is the lexical/structural reader
@@ -431,7 +430,7 @@ the source, checks span arithmetic, charges reads/work/deadlines, discards
 provisional selections on error and applies the reference's Pointer rules.
 The scanner alone does not read a file, select a value or activate dispatch.
 
-The inert `jmap_request::pointer::Walker` now applies JSON Pointer plus the
+`jmap_request::pointer::Walker` now applies JSON Pointer plus the
 RFC 8620 array wildcard to that stream. It borrows the decoded path, validates
 its escapes in bounded turns, matches decoded object keys lazily without
 retaining or prescanning whole segments, and accepts only canonical
@@ -448,10 +447,10 @@ errors that are detected remain distinct from invalidResultReference. The
 first error wins: bad references may stop before a corrupt tail, so retained
 producer integrity remains a prerequisite. Actual file identity,
 checked file-base arithmetic, reads, retention of expanded results and shared
-work/deadline admission remain with the enclosing dispatcher. No endpoint
-uses this walker yet and it grants no file-read or publication authority.
+work/deadline admission remain with the enclosing dispatcher. It grants no
+file-read or publication authority.
 
-The inert `jmap_request::resolution::Resolution` now binds the walker to
+`jmap_request::resolution::Resolution` now binds the walker to
 one exclusively borrowed `ResponseRetention`. Its caller supplies a source
 range from the earlier-response index; construction checks that the range
 lies wholly in the immutable published prefix and that no unpublished tail
@@ -470,9 +469,8 @@ deadline failure can prevent truncation; the tail stays unpublished until
 whole-file cleanup. Successful finish
 freshly checks admission before returning the passive range. HTTP encoding
 must frame indexed values, never transmit this mixed-content file wholesale.
-No method dispatcher or endpoint uses this adapter yet.
 
-The inert `jmap_request::dispatch::run` now binds a fresh retention file to
+`jmap_request::dispatch::run` now binds a fresh retention file to
 one response index while executing an admitted/preflighted batch. It resolves
 top-level referenced arguments before method selection, emits Core/echo with
 the resulting values, and retains ordered method errors without skipping later
@@ -511,10 +509,7 @@ an output-time failure aborts the exchange rather than replacing its body.
 After output starts, Completed refuses any new encoder, even after a failed
 or completed stream. Before output, dropping an encoder leaves the same owned
 file and budget. Dropping Completed cleans up that file. Into-request recovery releases retention and returns the
-original arenas. Only side-effect-free handlers currently run: any future
-creating method must first supply the final creation-ID overlay to framing.
-HTTP worker handoff and authenticated discovery remain unimplemented.
-No Core capability or API endpoint is advertised by this adapter.
+original arenas.
 
 The worker also implements the empty-registration PushSubscription policy.
 Both methods require Core in using and run after result-reference resolution.
@@ -551,8 +546,7 @@ Apply method count/type limits after resolution, before mutation.
 The creation-ID map includes the request's initial mappings and every successful
 creation in order, with normal RFC collision/lookup rules. Maintain bounded
 disk lookup/sort structures and charge their I/O; no full map is held in RAM.
-The active td-mail creation-overlay exception below replaces the map storage
-rule until creation-reference dispatch is implemented. Use indexed lookup and
+The td-mail creation overlay below replaces the map storage rule. Use indexed lookup and
 a bounded append overlay, not a full linear map scan per reference; prove the largest admitted creation chain fits its work budget.
 Return createdIds only when it was present in the request, including its input
 mappings and new mappings. A failure/cancellation does not manufacture an ID
@@ -569,7 +563,7 @@ and POSTGRES.md identify the scope of each retained fixture.
 
 ### Prepared Core Session metadata
 
-`jmap_session::Session::core` prepares one immutable Session document for the
+`jmap_session::Session::mail_submission` (or `mail_read_only`) prepares one immutable Session document for the
 configured account and HTTPS origin. Its request/upload byte, method and
 object limits come from the validated ResourcePlan. The caller supplies the
 actual upload/API concurrency admission counts as named Concurrency fields,
@@ -578,9 +572,9 @@ than the ordinary `https_connections` budget. Construction does not prove those 
 does not authenticate or activate discovery: the runtime must enforce the
 same counts and finish the advertised Core contract before serving it.
 
-Only Core is included, both server-wide and for the personal writable
-account; primaryAccounts and collationAlgorithms are empty. Mail/Submission
-capabilities require their own complete implementation. URL templates use
+It includes Core, Mail and td's replication and partial-search extensions and,
+unless read-only, Submission and sender authentication; collationAlgorithms is
+empty. URL templates use
 canonical configured DNS origin/port and fixed paths, never request Host.
 The opaque state is SHA-256 over a version domain and every serialized field
 before state, so metadata changes invalidate API sessionState. Canonically
@@ -591,8 +585,7 @@ Construction is bounded by the existing 254-byte username, 4096-byte account
 name and DNS-origin limits, with shared JSON string escaping and I-JSON
 noncharacter refusal. A fallibly reserved 32 KiB buffer holds even maximally
 escaped fields. The complete document and its state are exposed only on
-success. HTTP authentication, cache-control, worker handoff and Core endpoint
-activation remain separate; discovery must not expose this preparation early.
+success.
 
 Session concurrency limits are per endpoint, not additive reservations of
 connection slots. The runtime also applies its ordinary-connection and
@@ -636,8 +629,7 @@ intervals run from the last acknowledged event and ping events carry no id.
 Close-after-state closes only after the state frame is acknowledged, never
 on a ping. Clock regressions and account substitution refuse. Authentication,
 revocation, connection limits, snapshot acquisition, socket scheduling and
-stall/total deadlines remain runtime responsibilities. These helpers activate
-no HTTP endpoint and do not advertise Core early.
+stall/total deadlines remain runtime responsibilities.
 
 ## Active td-mail creation overlay
 
@@ -669,6 +661,5 @@ merged createdIds only if the request supplied it, including an empty object.
 Failed new reservations remain charged until the batch ends; this conservative
 bound also prevents repeated failing methods from growing request memory.
 
-This exception qualifies recording and response emission, not indexed
-creation-reference lookup. That later dispatch must either prove its bounds
-for this profile or implement the full disk lookup contract before activation.
+EmailSubmission/set looks a creation reference up in the overlay's sorted index
+first, then scans the request's initial map, checking the deadline at each pair.

@@ -617,7 +617,8 @@ threads. unreadEmails excludes both `$seen` and `$draft`; unreadThreads
 counts threads with at least one such unread member in this mailbox. This
 uses RFC 8621's permitted mailbox-local definition, including for Trash.
 A thread's unread members elsewhere do not change this mailbox's counts.
-STORAGE.md owns snapshot consistency and count resource/failure behavior.
+POSTGRES.md, "Mailbox listings and counts", owns snapshot consistency and
+count resource/failure behavior.
 
 ### 4.2. Queries and state
 
@@ -802,7 +803,7 @@ cannotCalculateChanges.
 
 ## 5. Immutable thread assignment
 
-Use STORAGE.md's authoritative anchors, never a body rescan or search index as
+Use the stored thread anchors (POSTGRES.md), never a body rescan or search index as
 the source of existing assignments. Scan Message-ID fields in wire order. For
 each field require a complete valid MessageIds list; skip a malformed field
 entirely. Select the first valid nonempty field and its first ID, then check
@@ -850,13 +851,10 @@ E06 must cover conflicting, malformed and missing trace dates.
 ## 7. Single-account copy refusal
 
 Email/copy requires different source and destination accounts (RFC 8620
-section 5.4). V1 has one account, so no Email/copy can succeed. After argument
-shape validation, an unavailable destination uses accountNotFound, an
-unavailable source uses fromAccountNotFound, and the authorized sole account
-as both source and destination uses invalidArguments. Do not run a mutation or
-implicit destroy-original hook. The generic successful-copy rules retained in
-ADMISSION.md describe the protocol but are unreachable in v1; supporting a
-second account would require a separate reviewed design change. Blob/copy has
+section 5.4). Each credential reaches one account, so no Email/copy could
+succeed; the method is not implemented and returns unknownMethod. The generic
+successful-copy rules retained in ADMISSION.md describe the protocol but are
+unreachable. Blob/copy has
 its own RFC 8620 section 6.3 contract and no such distinct-account
 requirement.
 
@@ -872,8 +870,8 @@ single-destination update is the narrower td-mail call profile. Empty/multiple d
 mailboxIds path patches are outside this td-mail call profile and return
 invalidProperties. No move rewrites bodies or changes thread identity. For this td-mail-only
 profile, maySetKeywords advertises starring; it does not promise arbitrary
-keyword editing as the general RFC right would. All other mutation and
-submission rights remain false. The Session reports isReadOnly false.
+keyword editing as the general RFC right would. mayDelete is true for roleless
+folders; mayCreateChild, mayRename and maySubmit are false. The Session reports isReadOnly false.
 The permanent Inbox remains the reception target. Enabling future client
 mutations requires implementing their methods and updating these rights with
 matching tests; account ownership alone does not advertise unimplemented
@@ -914,5 +912,5 @@ a foreign format and absent local IDs produce per-object notFound. Invalid ID
 syntax refuses the method before effects. Output uses the original IDs and Email states;
 only a known commit returns destroyed IDs. No role or Trash membership is
 required: td-mail's explicit permanent-delete command chooses the target.
-Mailbox removal rights already cover this operation. STORAGE.md owns
+Mailbox removal rights already cover this operation. POSTGRES.md, "Email deletion", owns
 relationship, last-body-owner and quota handling.

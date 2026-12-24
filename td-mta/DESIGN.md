@@ -2444,7 +2444,7 @@ separate from this passive cursor.
 
 The passive thread member reader returns bounded received-date windows
 from one retained snapshot without an SQL sort or account-sized collection.
-API.md and STORAGE.md own the fixed-memory and repeated-scan tradeoff.
+API.md and POSTGRES.md own the fixed-memory and repeated-scan tradeoff.
 The storage reader itself performs no method dispatch.
 
 Retained Thread/get handles explicit IDs or bounded all-thread enumeration
@@ -2533,7 +2533,8 @@ metadata trust, extension setup and upgrade/restore requirements.
 
 Authenticated discovery returns one Session per account and allowed origin.
 It advertises Core, Mail, td's replication and partial-search extensions
-and, unless the instance serves `--read-only`, Submission. The Core API
+and, unless the instance serves `--read-only`, Submission and sender
+authentication. The Core API
 runs on the bounded HTTPS body worker.
 ADMISSION.md owns its request/response lifetime and quota contract; STORAGE.md
 owns the request-spool lock and cold cleanup. Mail reads, read/star

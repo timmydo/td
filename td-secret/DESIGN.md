@@ -456,9 +456,9 @@ The cancellation handle has no reset and does not itself own
 the worker. Between calls the operation owner must drop an idle Session
 and all pending protocol state on revocation. A cancellation racing after
 the final transport check still requires the consumer's authorization
-check before releasing a secret or publishing state. These transport
-primitives do not yet wire lock, suspend or UI events to the portable
-backend. Child/socket fixtures exercise early and in-flight cancellation,
+check before releasing a secret or publishing state. The portable backend
+wires lock, suspend and UI events to them (PORTABLE.md, "Implemented host
+lock and sleep events"). Child/socket fixtures exercise early and in-flight cancellation,
 reaping, partial progress without replay and the unchanged deadline.
 
 `Session::check_active` exposes typed Cancelled, Expired and Closed states
@@ -592,9 +592,8 @@ metadata bound to the sealed store, and construct client data binding fresh
 kernel randomness and the exact trusted operation. This codec cannot prove
 those caller obligations. Reusing a challenge, substituting unbound metadata,
 or accepting an unsolicited request would defeat the intended authorization.
-No new command, device I/O, enrollment, store release or elevation is enabled
-by this increment. Enrollment, getInfo policy and physical transport remain
-subsequent work. The relying-party ID is a local namespace, not a contacted
+The codec itself has no command, device I/O, enrollment, store release or
+elevation. The relying-party ID is a local namespace, not a contacted
 server or a web-origin authorization mechanism.
 
 The profile follows [CTAP 2.3 sections 6.2 and 8](https://fidoalliance.org/specs/fido-v2.3-ps-20260226/fido-client-to-authenticator-protocol-v2.3-ps-20260226.html)
@@ -703,8 +702,8 @@ The current oracle is td-vtpm, td's own software TPM; no particular hardware ven
 is certified by this increment. A device refusing this published primary
 template fails closed, without selecting another parent. The persistent token protector below consumes this API; no console
 command or automatic boot release consumes it.
-The existing unbound API remains for current stores until the atomic FIDO
-cutover. This API does not authorize token replacement or rollback a lost
+The unbound unseal remains only to read a TPM-only store being enrolled.
+This API does not authorize token replacement or rollback a lost
 recovery policy. A metadata change requires authorized unseal with the old
 metadata, resealing under the new digest, and verification of the new sealed
 key before atomically publishing metadata and envelope as one durable record.
@@ -757,9 +756,9 @@ randomness bound to one presented secure-attention operation; this API
 cannot establish freshness or consent from arbitrary caller bytes.
 
 The persistent protector below consumes these safe metadata APIs. They
-introduce no device access, root command or automatic token release. The
-current TPM-only backend stays active until the trusted FIDO activation
-flow can enroll existing stores. Root and the trusted TPM
+introduce no device access, root command or automatic token release. A
+TPM-only store serves no application; it is read only as the input to FIDO
+enrollment. Root and the trusted TPM
 remain in the trust boundary; this is a td-owned software ordering check,
 not a TPM policy that itself evaluates FIDO presence. This store profile
 requires presence only: it does not request PIN/UV or enforce a signature
@@ -1198,7 +1197,8 @@ unlock/write sequence. Each token must consume its exact CTAP command count.
 The recovery boot reconstructs and connects only the enrolled recovery device;
 no primary signer or primary HID node is created. It requires exactly one
 admitted FIDO device and zero token commands during both jailed locked reads.
-R on secure attention must produce exactly getInfo plus one fresh assertion,
+T on the credential store screen (secure attention, then V) must produce
+exactly getInfo plus one fresh assertion,
 then the same mail/news scope and relock checks as the primary-policy boot.
 This checks desktop enrollment and cold recovery through the public portal;
 it does not claim that a recovery token can replace a lost TPM seed.
@@ -1333,10 +1333,10 @@ Tests include RFC HKDF and AEAD vectors, Poly1305, bytewise ciphertext/tag
 tampering, identity substitution, file metadata, exact descriptor adoption and migration
 idempotence, broker identity refusals, descriptor ownership and live
 transfer. The image requires both the unconfined probe's exact credential
-refusal and the supervised mail receipt marker. This composes the
-provisioner, persistent store, td-mail configuration, jailed helper,
-broker-fixed identity, authenticated decryption, descriptor transport and
-acknowledgement.
+refusal and the supervised mail refusal, `portal: TD-NOTEBOOK-WITHHELD
+app=mail name=main`. This composes the td-mail configuration, jailed helper,
+broker-fixed identity and portal refusal; it decrypts and transfers no
+credential.
 It is not evidence for FIDO2 release or elevation; TPM evidence is separate
 from this existing desktop boot check.
 
@@ -1868,8 +1868,8 @@ token-bound secret operation.
 
 Consent tags 11 and 12 describe the elevation operations `deploy-rollback`
 and `set-hostname` (td-authd/DESIGN.md, "Elevation operations").
-td-secret's copy of the shared codec decodes tags 5, 11 and 12, and the
-storage operations' 16 to 24, so their refusal rests on each worker's
+td-secret compiles the shared codec whole, so it decodes every elevation
+operation's tag and the storage operations' 16 to 24, and their refusal rests on each worker's
 operation match: the unlock, enrollment, credential write and login-key
 workers each reject every one, which a test feeds every worker.
 
@@ -2003,8 +2003,8 @@ cleanup are the shared login-state predicate's, `login_state.rs`
 `#![forbid(unsafe_code)]`, that td-firstboot and td-authd compile
 through a reviewed `#[path]` (td-authd from TOKEN-LOGIN.md increment 4's
 C3) and td-login (C5). It takes the root it reads
-under, answers unenrolled, enrolled (the record name exists, whatever
-it holds) or unavailable with a cause, and reads no record bytes; each
+under, answers unenrolled, protected, enrolled (the record name exists,
+whatever it holds) or unavailable with a cause, and reads no record bytes; each
 refusal also carries one line saying what was refused, for firstboot's
 console. The store uses it with the production directory under `/`.
 
@@ -2091,12 +2091,12 @@ user entity, count and extension tail with the assertion parser's own
 checks, now shared; it parses no signature. `Profile::parse_login` reads
 the getInfo claims the notebook's `Profile::parse` reads, except that
 omitted extensions or options advertise nothing rather than refusing, and
-returns `LoginRefusal::NoHmacSecret`, `AlwaysUv`, `PinUnsupported` or
+returns `LoginRefusal::NoFido21`, `NoHmacSecret`, `AlwaysUv`, `PinUnsupported` or
 `PinNotSet` before the shared policy. The notebook's admission, its
 diagnostics and their order are unchanged, as is its defaulted list
 capacity of eight; `advertised_list_limit` reports the advertised one.
 `Profile::identifiable` says whether a credential's own silent request
-fits the key's ID and message limits. `login_enrollment` labels creation
+fits the key's ID and message limits. `labelled_enrollment` labels creation
 `td login`, leaves unidentifiable IDs out of the exclusion list and
 refuses `ListTooSmall` before any PIN. `RetriesRequest` encodes
 getPINRetries and parses the count and the power-cycle state.
@@ -2122,7 +2122,7 @@ PIN with the hash: `Profile::login_assertion` checks the credential
 before any request and sends the same key agreement, and
 `KeyRequest::bind` adds the hash after the prompt. `login_create` binds
 both of its hashes the same way, taking only the user handle, salt and
-exclusions (`LoginCreation`): `Profile::login_enrollment` returns an
+exclusions (`LoginCreation`): `Profile::labelled_enrollment` returns an
 `UnboundCreation` whose key-agreement request is final and whose `bind`
 adds the creation's hash after its prompt, and
 `MakeRequest::login_proof` returns a `LoginProof` whose prompt
@@ -2755,8 +2755,8 @@ test, `vm_login_desktop_starts_every_generation_locked_and_unlocks_with_the_key`
 in `login_vm.rs`, holds the one-test passing summary within a
 300-second bound. The guest carries the production `td-authd`,
 `td-firstboot`, `td-login` and `td-compositor`, which the plain command
-now stages for every guest; the TPM desktop guests add the broker,
-portal and jail.
+now stages for every guest, with the broker, portal and jail the TPM
+desktop guests use.
 
 The guest sets its hostname, releases the framebuffer from the kernel's
 console (its vtconsole unbound, so no cursor draws), and checks the

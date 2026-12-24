@@ -22,7 +22,12 @@ The inspected output is
 | `bin/td-secret` | `cbe4a4c3080ae4df0344ce6ede09dd5c53c3f04a501b1d592b46ce4bbcfe02a8` |
 | `lib/debug/bin/td-secret.debug` | `cffeb99fc1c89386240fd973b52cc24c2c4d4edd8433781bfc78d5fda296f38a` |
 
-The ciphertext-publication prerequisite has no production caller yet. Its
+This record covers that binary alone. The toolchain is now upstream's Rust
+(`TRUST.md`), so today's `td-secret` has not been inspected; the
+rule at the end asks for the inspection again.
+
+The ciphertext-publication prerequisite had no production caller in this
+artifact. Its
 rebuilt diagnostic has byte-identical `.text`, `.rodata`, `.data.rel.ro`,
 `.got` and `.rela.plt` sections to the previously inspected
 `/td/store/i5g7hkscmlxzq5703c54rw78wk22slc3-td-secret-0.1` artifact.
@@ -104,5 +109,5 @@ optimization/link settings, or emitted arithmetic changes. A changed binary
 hash requires accounting for the change and checking the generated code;
 this document is not an automatic allowlist or a runtime attestation check.
 The commit review record owns reviewer identities and dispositions. Guix
-user device admission, hardware model/firmware evidence, independent backup
-proofs and a durable vault lifecycle remain separate deliverables.
+user device admission, hardware model/firmware evidence and independent
+backup proofs remain separate deliverables.

@@ -112,7 +112,7 @@ tests here without relabeling this unimplemented registry as passing evidence.
 C05 range policy is full-body downloads only in v1: a Range request may be
 ignored with a correct complete 200 response; never return an invented 206.
 E07 returns threadId null, performing no speculative store assignment.
-There is one account; cross-account cases assert the appropriate standard
+A credential reaches one account; cross-account cases assert the appropriate standard
 authorization/no-such-account error, not a second supported configuration.
 
 ## Release mapping

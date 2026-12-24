@@ -16,18 +16,16 @@ This document specifies the complete v1 operator schema to implement in
 M04b2c3. Typed statement dispatch closes structural references, and the
 owned whole-reader loader requires actual EOF. CONFIG.md specifies its
 portable structural-loader stack qualification and the foreground SMTP-only
-receiving profile; the complete v1 service remains unimplemented. CONFIG.md
+receiving profile. CONFIG.md
 owns physical syntax, resource fields, local routing and stream completion.
 API.md owns visible identity encoding. This document owns the remaining fields, cross-references
 and candidate construction. M04b3a implements bounded signature/password
-content decoding. CONFIG.md specifies protected file loading and the
-`config check` command; redacted effective output remains M04b3 and M19
-owns publication.
+content decoding. `postgres config-check` (POSTGRES.md) checks a stored
+configuration.
 
 No ordinary configuration load contacts DNS, a relay, a CA or a listening
 socket. Structural acceptance does not prove file permissions, certificate
-validity, DNS ownership or reachability. A successful `config check`
-additionally passes the protected-file and provider checks.
+validity, DNS ownership or reachability.
 
 ## 1. File structure and common values
 
@@ -142,7 +140,7 @@ order. V1 uses these explicit endpoints only, never
 ambient NSS, `/etc/resolv.conf` or automatically selected public resolvers. A
 loopback resolver requires an actual service at that endpoint; configuration
 does not provide one. Tests name their local fixture address explicitly.
-Resolver changes require restart. M09 uses bounded endpoint-index/generation
+Resolver changes take effect through a drain and reload. M09 uses bounded endpoint-index/generation
 cache keys for the relay and ACME directory hostname; it cannot cache
 arbitrary incoming domains. An offline migration job may temporarily own one
 additional bounded destination slot, validated by its explicit source-origin
@@ -172,7 +170,8 @@ Fields are:
 | `name` | Text, empty | At most 4096 UTF-8 bytes; configured account display name |
 | `outbound_profile` | Optional text | Profile-name syntax, at most 64 bytes; selects a configured relay-capable profile for new submissions. Absent uses the submitting profile’s route. |
 
-Device application-password records remain service-managed `devices/` state.
+Device application-password records are PostgreSQL rows (POSTGRES.md,
+"App-password credentials").
 There are no password/token/verifier fields in the account stanza. Changing
 the account ID is an offline migration/reinitialization operation, not a
 reload or a way to reinterpret an existing account's files.
@@ -236,7 +235,7 @@ changes to every policy field before enabling these outputs.
 
 ## 4. Sending identities
 
-Require 1..64 `[identity "ID"]` stanzas. Every identity belongs to the sole
+Require 1..64 `[identity "ID"]` stanzas. Every identity belongs to one declared
 account and explicitly authorizes its configured From/envelope address under
 QUEUE.md. Inbound aliases do not create identities; an identity address need
 not be an inbound alias. Provider acceptance is still the relay's decision.
@@ -247,7 +246,7 @@ sending authority.
 
 | Field | Type/default | Constraint |
 | --- | --- | --- |
-| `account` | Object ID text, required | Sole account ID |
+| `account` | Object ID text, required | Declared account ID |
 | `name` | Text, empty | At most 4096 UTF-8 bytes |
 | `email` | SMTP mailbox text, required | ASCII mailbox spelling and 254-byte address/64-byte local/243-byte domain limits from CONFIG.md; no domainless form |
 | `reply_to` | Boolean, false | false means null; true means a present ordered list |
@@ -391,9 +390,8 @@ local identities use P-256 with unencrypted PRIVATE KEY PKCS#8 PEM and a
 separate CERTIFICATE PEM chain; other local key formats are unsupported.
 This does not restrict the supported remote server or gateway-client key
 algorithms. M07's TLS content compiler admits keys, chains, required names and
-explicit trust inputs through a trusted reader callback. Protected-descriptor
-loading, full allocation qualification, service publication and M18 atomic
-renewal remain pending. ACME material requests identify existing service-managed
+explicit trust inputs through a trusted reader callback. Full allocation
+qualification remains open. ACME material requests identify existing service-managed
 profile material; compilation never performs network issuance. No certificate
 is trusted merely because its profile reference resolves.
 
@@ -438,7 +436,7 @@ check. `requires_private_mode=false` does not waive those checks. The expected U
 comes from the checked private data root, never an input reference. Deployment
 must run as that dedicated identity; std does not verify the process UID.
 Open/read checks run with the same unprivileged service credentials for
-`config check` and service startup; a privileged check is not a substitute.
+configuration import and service startup; a privileged check is not a substitute.
 Root ownership is allowed only when that service can actually read the file.
 Prefer root-owned input directories and non-secret files readable by the
 service; secret files normally belong to the service UID. The ownership
@@ -544,14 +542,14 @@ admission. A failed TLS upgrade closes the connection. The fixture role
 accepts plaintext only on an explicit loopback bind (IPv4 127.0.0.0/8 or IPv6
 ::1) and never gains gateway trust. Selecting the direct role selects
 plaintext compatibility in v1; no additional direct plaintext-toggle field
-exists. HTTP-01 serves challenges and the fixed-origin redirect only; it never
-accepts credentials or JMAP writes. HTTPS serves the one configured JMAP
-authority and configured MTA-STS names, with checked SNI/certificate
-selection.
+exists. HTTP-01 serves challenges only and answers everything else 404; it never
+accepts credentials or JMAP writes. HTTPS serves the configured JMAP
+origin and its aliases, with checked SNI/certificate
+selection. MTA-STS policy serving is not implemented.
 
 Every HTTPS listener's primary certificate covers the JMAP origin hostname,
 and its port matches that origin. Enabling MTA-STS requires origin port 443;
-the same HTTPS binds then serve those policy hosts with each domain's selected
+the same HTTPS binds will then serve those policy hosts with each domain's selected
 certificate profile. Unknown authorities are refused. This profile does not
 create a separate policy-only HTTPS port.
 
@@ -736,23 +734,9 @@ mutation of a sealed active snapshot. M04b2c3b1 tests unresolved signature
 references/defaults; M04b3 uses bounded injected protected-input fixtures to
 test materialization and encoding.
 
-Initial ACME issuance uses DESIGN.md §7's bootstrap state: after structural,
-resource and protected-input validation, M19 may expose only HTTP-01 and local
-diagnostics while obtaining missing certificates. It must report pending
-issuance explicitly, without accepting mail or exposing JMAP. On reload,
-retain the old application generation until replacement certificates are
-validated; challenge work for the pending candidate does not publish its
-application policy. A reload may hold one pending candidate for at most 60
-seconds monotonic time, yielding control between bounded steps; the command
-reports `reload_pending` with a local operation ID, then a terminal result.
-Timeout returns `certificate_pending`, cancels local challenge work and
-releases the candidate; resumable managed order data may remain on disk. A
-newer reload supersedes the pending candidate, cancels its challenge work and
-releases it before allocating another. Late completions are fenced by
-operation/generation IDs. Never admit a third snapshot. Initial bootstrap is
-separately retryable without a live application generation. Device revocation
-proceeds through current store state/epoch checks and never waits for a
-configuration or certificate slot.
+Certificate issuance runs in the separate `td-mta acme` worker (ACME.md).
+Device revocation proceeds through current store state/epoch checks and never
+waits for a configuration or certificate slot.
 
 ## 10. Restart and reload boundary
 

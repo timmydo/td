@@ -1,6 +1,6 @@
 # Portable personal vault
 
-This is the production target for `portable-vault-rolling`, owned by
+This is the contract of the portable vault, owned by
 td-secret. It complements the existing application credential service in
 [DESIGN.md](DESIGN.md). No completed portable enrollment, hardware recovery,
 host authentication, or td-pass deployment is claimed until the acceptance
@@ -51,7 +51,7 @@ provide a reproducible encryption secret. PIN retries and user verification
 belong to the authenticator; a password-derived vault fallback is absent.
 
 CTAP clientPIN and hmac-secret require key agreement and encrypted protocol
-messages beyond the current presence-only CTAP implementation. The current
+messages, which the presence-only application profile does not use. The current
 TPM signature-verification dependency cannot enter this portable profile.
 Existing CTAP/HID framing can be reused after review, but is not evidence of
 PIN, extension, or physical-device interoperability. Every token operation
@@ -219,11 +219,12 @@ copies. The UI design specifies the unsaved-edit behavior.
 ### Implemented envelope prerequisite
 
 `src/portable.rs` supplies the private, safe envelope primitive. It is
-compiled and tested by the td-secret recipe but has no public command,
-device consumer or authorization API. Its synthetic protector inputs do not
+compiled and tested by the td-secret recipe
+and exposes no raw-key API; the lifecycle below consumes it. Its synthetic
+protector inputs do not
 establish enrollment, UV or a presented operation. The private ciphertext
 store below supplies publication.
-The future trusted backend must provide proved token output and kernel
+The trusted backend must provide proved token output and kernel
 entropy; no application receives access to the raw-key primitive. An open
 snapshot pins the complete envelope digest, so revision refuses another
 vault or a different retained revision before producing output. Revision
@@ -379,10 +380,10 @@ Entry copies retain the fields in clearing owners. Replacing or removing a
 password clears the outgoing buffer, and dropping an entry clears its
 password, notes, title and binding strings. As with the existing notebook,
 this is best-effort clearing, not a claim about compiler or recipient copies.
-The storage/API prerequisite does not itself expose credentials to apps;
-trusted launch admission, root-mediated token authorization, session
-revocation and the app-facing transport remain required before the workflow
-is usable.
+The storage API does not itself expose credentials to apps; trusted launch
+admission, root-mediated token authorization, session revocation and the
+app-facing transport are separate ("Private td notebook service", "Root
+notebook token exchange", "Mail portal adapter").
 
 ### Implemented ciphertext publication prerequisite
 
@@ -397,7 +398,7 @@ umask; this primitive does not change process or file ownership. If a newly
 created lock fails admission, it attempts to remove only that same inode.
 Existing or replaced invalid locks are preserved and refused.
 It introduces no command, plaintext writer, hardware consumer or application
-API. It is not yet a usable vault backend.
+API.
 
 The directory contains an empty mode-0600 `lock` and mode-0600 `vault`.
 Both must be regular single-link files owned by the supplied UID. Symlinks,
@@ -419,7 +420,7 @@ ciphertext. Publication consumes that snapshot and the transaction. It
 requires the same directory and baseline inode/bytes, or continued absence
 for initial creation. New envelopes start at revision one; subsequent ones
 must retain the vault identity and advance exactly one revision. These are
-structural checks, not authentication: the future backend must authenticate
+structural checks, not authentication: the lifecycle must authenticate
 the retained bytes, prove both initial protectors and authorize the exact
 proposed operation before invoking publication. Raw parsed envelopes confer
 no such authority. The store neither merges nor automatically retries.
@@ -462,8 +463,7 @@ dynamic loading, subprocess crypto and vendoring external implementations
 do not evade this requirement. Host reference implementations may generate
 public test vectors, but do not enter the shipped closure.
 
-The missing primitives are being implemented in separately reviewed safe-Rust
-increments. Before device integration they must have independent positive
+The primitives are safe Rust, reviewed separately. They must have independent positive
 and negative vectors, canonical field/point
 validation, fixed operation schedules for secret scalars and AES, no
 secret-indexed tables, and an explicit analysis of compiler/timing and
@@ -526,7 +526,7 @@ committed literals. These are primitive tests, not PIN or YubiKey evidence.
 
 `td-fido/src/fido_p256.rs` supplies P-256 public-key derivation, raw
 ECDH and ES256 verification. The PIN flow below consumes it through the
-manual hardware diagnostic; there is no notebook consumer. Existing TPM-backed
+manual hardware diagnostic, and the notebook lifecycle consumes it. Existing TPM-backed
 application assertions are unchanged. The
 curve is fixed to secp256r1/P-256 from
 [Standards for Efficient Cryptography 2 (SEC 2)](https://www.secg.org/sec2-v2.pdf).
@@ -678,19 +678,18 @@ Ordinary and td-built tests run
 all four independent PIN transcripts, including creation and proof, through
 real child/socket HID framing with keepalives. They also cover every nonzero
 status, failures at each enrollment exchange, local interruption, late
-results, callback errors and signed backup-flag refusal. There is no
-notebook entry point. The
+results, callback errors and signed backup-flag refusal. The
 actual consumer binary's generated-code inspection remains mandatory before
 hardware admission; these fixtures do not satisfy that gate or establish
-physical YubiKey interoperability. Guix device access, authority/prompt
-integration and durable primary/backup vault lifecycle remain prerequisites.
+physical YubiKey interoperability. Guix device access remains a
+prerequisite there.
 
 ### Manual hardware diagnostic
 
 `td-secret check-portable-token --create-test-credential` explicitly requests
 creation of one nonresident `td.invalid` test credential. It requires a
-root console, exactly one device admitted by the existing root-owned 0600
-USB policy, no swap on storage (td-secret/DESIGN.md's memory rule), a
+root console, exactly one device admitted by the root-owned USB policy
+(DESIGN.md, "USB token transport"), no swap on storage (td-secret/DESIGN.md's memory rule), a
 zero core-dump soft limit, and a controlling
 terminal. It disables the diagnostic process's dumpability and checks that
 setting before reading a PIN. The re-executed HID worker relays encrypted
@@ -928,11 +927,11 @@ counter is available for the future backend to retain and compare.
 
 This is one proof of usable key possession and a UV secret, not a complete
 primary/backup enrollment transaction or a physical hardware result. The
-future backend must repeat salt recovery with independent exchanges, prove
+lifecycle must repeat salt recovery with independent exchanges, prove
 both wrappers open the same notebook, transfer the proved public verification
 keys into the version-2 envelope, and publish only the complete proved
-protector table. The envelope now authenticates those keys; the hardware
-adapter and persistent publication remain prerequisites for usable unlock.
+protector table. The envelope authenticates those keys; the lifecycle below
+supplies publication.
 Cancellation or refusal consumes pending state and produces no enrolled
 credential; a token may still contain an orphan after uncertain creation.
 No operation is automatically retried and no vault bytes are published.
@@ -958,7 +957,8 @@ These remain offline codec tests, not YubiKey interoperability evidence.
 composes the envelope, the ciphertext store and the transaction runner into
 creation, unlock, save, add-key and key replacement. It has no command,
 prompt, device admission, path policy or notebook API; those are adapter
-duties. It is not yet reachable from any entry point.
+duties. td-pass reaches it through `pass::Host`, and td through
+`notebook-service`.
 
 Token access is one private interface. Each call admits one fresh channel,
 presents one key and returns only a verified result: an enrollment's

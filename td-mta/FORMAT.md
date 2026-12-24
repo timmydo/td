@@ -1,10 +1,10 @@
 # Store application format registry
 
-This is the normative application-byte companion to [STORAGE.md](STORAGE.md).
+This is the normative application-byte companion to [POSTGRES.md](POSTGRES.md).
 PostgreSQL owns physical pages, WAL, transactions and recovery. The allocation-free
 scalar, key, row and operation codecs define only bounded transient application
 values. The physical schema persists explicit SQL columns, never encoded row
-payloads or canonical-key shadow blobs. STORAGE.md owns that physical schema.
+payloads or canonical-key shadow blobs. POSTGRES.md owns that physical schema.
 No custom FORMAT/CURRENT/table/manifest/journal container is emitted.
 
 ## 1. Conventions
@@ -28,7 +28,7 @@ There are no skippable unknown fields or implicit default values. Row fields
 are positional within application schema 2, with field numbers for
 documentation; they are not an extensible TLV protocol. A changed layout
 needs a new application schema and atomic caller cutover. Physical-store
-version refusal is specified in STORAGE.md. Reuse of a retired numeric tag
+version refusal is specified in POSTGRES.md. Reuse of a retired numeric tag
 is forbidden.
 
 All times are signed i64 UTC milliseconds since the Unix epoch. Protocol date
@@ -81,7 +81,7 @@ IDs are reported, never silently truncated or replaced with a digest.
 
 Keyword raw bytes are capped at 255. A shorter nonempty keyword key is another
 well-formed key, not evidence of a truncated record; the PostgreSQL record extent supplies that evidence. Header-ID keys use the parsed bytes specified
-in STORAGE section 3; framing does not implement the header parser. Length
+in POLICY.md section 5; framing does not implement the header parser. Length
 prefixes remain little-endian even in keys. Their byte order is canonical
 serialization, independent of the logical field ordering used by store
 scans. Recipient ordinals are the only big-endian numeric key field.
@@ -154,8 +154,8 @@ local field rules and full consumption; `Row::validate_key` additionally checks
 matching table, direct self-parenting, and the import-kind/blob-presence rule.
 It shares `Key::validate_local` with DELETE for canonical keywords and recipient
 ordinals below 1000. Key encode/decode alone checks structural grammar. The shared
-`decode_record(table, key, value)` entry point calls both; service, inspection,
-verification and migration use it for stored records and PUTs. Neither checks live references, authorization, complete SMTP
+`decode_record(table, key, value)` entry point calls both; the operation
+decoder uses it for PUTs. Neither checks live references, authorization, complete SMTP
 address grammar, or queue transitions; those belong to the transaction/protocol
 validators. A checksum alone never substitutes for those validators.
 

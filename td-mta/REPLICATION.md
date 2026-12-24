@@ -182,7 +182,7 @@ No source transaction remains open across API calls.
 ### Passive source-response validation
 
 The client decoder validates complete bounded source responses before they can
-be offered to a future local publisher. It does not open HTTPS connections,
+be offered to the local publisher. It does not open HTTPS connections,
 create accounts, write mail, or advance durable checkpoints. Source identity
 values are checked against an explicit account/epoch binding; verified HTTPS
 origin and credential handling remain the transport caller's responsibility.
@@ -234,8 +234,7 @@ Tests feed actual td-mta read and submission Session documents through discovery
 ### Bounded reusable source transport
 
 The outbound HTTPS helper has an explicit sequential reuse owner for the
-synchronizer. This prepares transport only; no synchronization command or
-local publisher is enabled. One owner borrows immutable source-origin and CA
+synchronizer. This layer is transport only. One owner borrows immutable source-origin and CA
 trust configuration and has one absolute overall deadline. Each connection
 has at most 32 requests and a fixed lifetime of at most 60 seconds, also capped
 by the owner's deadline. It is retired before reuse after four seconds idle.
@@ -268,8 +267,7 @@ The source reader connects Session discovery, inventory, metadata and raw body
 fetching, complete Mailbox/get observations and independent Email/Mailbox
 changes over the bounded reusable HTTPS transport. It sends one closed read
 method per request and obeys the smaller negotiated request and ID limits.
-It has no local database access, publication authority or durable checkpoints;
-there is still no synchronization command or local read service.
+It has no local database access, publication authority or durable checkpoints.
 
 A new reader selects the sole authenticated account and learns its epoch only
 after a complete valid initial inventory response. A resumed reader takes the
@@ -323,8 +321,8 @@ page carries no body, local commit evidence or checkpoint advancement authority.
 ### Local account initialization
 
 The owner-side library can prepare a replica account from a validated first
-inventory page and complete mailbox graph. This is not yet an operator copy
-command. The caller authenticates the source; passive response constructors
+inventory page and complete mailbox graph. `postgres replica-account-init` is
+its operator command. The caller authenticates the source; passive response constructors
 validate supplied data but do not establish transport provenance. Preparation
 binds canonical source origin, epoch, account, initial Email state, independent
 Mailbox state, complete graph and explicit resource limits into an immutable,
@@ -453,7 +451,8 @@ the first window. Deadlines use the existing bounded import allowance, at most
 session, except a missing reusable body whose explicit rollback is acknowledged. An unknown COMMIT remains explicitly indeterminate; a confirmed COMMIT
 remains success even if subsequent connection retirement fails.
 
-This is a library primitive, not an operator copy command or a read service.
+This is a library primitive; `postgres replica-copy` and `postgres
+replica-follow` are the operator commands.
 No resident worker, new default memory allowance, local credentials or source
 configuration is enabled. Copy scheduling
 and completeness validation remain required before a usable full-copy claim.
