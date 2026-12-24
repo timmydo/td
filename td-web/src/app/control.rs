@@ -1193,6 +1193,25 @@ mod tests {
         assert_frames(&mut app);
     }
 
+    #[test]
+    fn scale_two_at_4k_replays_every_pixel_and_keeps_the_link_live() {
+        let mut app = app(Table::default().page(
+            "https://example.org/proof", "text/html",
+            "<style>p{font-size:15.25px;max-width:240px}</style><p>A sentence that wraps before <a href='/next'>the next page</a> ends.</p>",
+        ));
+        assert_eq!(
+            body(&ask(&mut app, "1\t1\tresize\t3840\t2160\t2")),
+            "changed"
+        );
+        open(&mut app, "https://example.org/proof");
+        let laid = app.current.laid().unwrap();
+        assert_eq!(laid.want.scale, 2);
+        assert!(laid.lines().len() > 1);
+        assert_frames(&mut app);
+        assert_eq!(body(&ask(&mut app, "1\t1\taction\tnext-link")), "changed");
+        assert!(has(&state(&mut app), "link=https://example.org/next"));
+    }
+
     /// The seam's recording replays the window's draws: the paint
     /// recorded is the one `Handler::paint` draws, its pictures among
     /// it, here on the cell, with no prose faces on either side.

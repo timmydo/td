@@ -17170,6 +17170,45 @@ mod tests {
         assert!(ink, "the first line is drawn");
     }
 
+    /// Scale four represents quarter-pixel font sizes exactly. Keep the
+    /// CSS width fixed so a changed break cannot be caused by a resize.
+    #[test]
+    #[ignore = "needs the pinned faces in XDG_DATA_HOME"]
+    fn measure_fractional_font_wraps_at_4k() {
+        use td_ui::face_file::Family;
+        let mut faces = td_ui::pinned_face::prose_in(&pinned(Family::SANS)).unwrap();
+        let font = td_ui::font::pinned().unwrap();
+        let mut runs = Vec::new();
+        for scale in [2, 4] {
+            let surface = Surface::new(3840, 2160, Scale::new(scale).unwrap()).unwrap();
+            let mut markup = String::from("<style>p{margin:0;line-height:20px}</style>");
+            for width in (280..=600).step_by(8) {
+                markup.push_str(&format!(
+                    "<p style='width:{width}px;font-size:15.25px'>Read the changes carefully and check the tests before merging.</p>"
+                ));
+            }
+            let table = Table::default().page("https://example.org/rounding", "text/html", &markup);
+            let mut app = App::new(Arc::new(table), surface, Some(faces.data().clone())).unwrap();
+            typed(&mut app, "example.org/rounding");
+            assert!(app.metrics.proportional());
+            assert_eq!(laid(&app).want.scale, scale);
+            let mut pixels = vec![0; surface.width * surface.height * 4];
+            let mut raster = Raster::new(&mut pixels, &font, surface, surface.width * 4)
+                .unwrap()
+                .with_prose(Some(&mut faces));
+            app.paint(&mut raster, surface).unwrap();
+            let lines: Vec<_> = (0..laid(&app).lines().len())
+                .map(|line| line_text(&app, line))
+                .filter(|line| line.starts_with("Read "))
+                .collect();
+            assert_eq!(lines.len(), 41);
+            runs.push(lines);
+        }
+        let changed = runs[0].iter().zip(&runs[1]).filter(|(a, b)| a != b).count();
+        eprintln!("4K 15.25px: first line changed at {changed} of 41 widths");
+        assert!(changed <= 3, "more widths changed than the pinned baseline");
+    }
+
     fn layout_matches_window(mut faces: Option<Faces>) {
         let table = site().page(
             "https://example.org/geometry",

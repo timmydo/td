@@ -1,8 +1,8 @@
 # td-web
 
 **Status: normative; every increment of §9 and §10 has landed,
-through inline pictures (increment 9); increment 7's validation still
-owes what it lists as not yet done.** §10, styled documents, is how
+through inline pictures (increment 9); increment 7 still lacks a
+scale-two compositor run.** §10, styled documents, is how
 td-web makes, lays out and paints a page. The roadmap (§11) is not
 normative; each item there is its own amendment.
 
@@ -6256,11 +6256,16 @@ kinds above alone. A later increment adds `fetch` and
    ms after launch in a release build on the development host; in the
    gate's debug build a 3840x2160 `frame` takes about a second and the
    compositor's capture about two and a half, so the case asks both
-   again past their five-second exchange bounds on a loaded host. Not
-   yet done, and still this increment's
-   though it has landed: the 3840x2160 output at scale two, which needs
-   a headless output of that scale; and whether sizes rounded to device
-   pixels move a page's lines visibly against an unrounded layout.
+   again past their five-second exchange bounds on a loaded host. The
+   in-process window at 3840x2160 and scale two checks replay against
+   the painted pixels and follows keyboard focus. The headless
+   compositor supports only scale one, so a scale-two compositor
+   capture remains open. The optional `measure_fractional_font_wraps_at_4k`
+   uses pinned Noto Sans at 15.25 CSS px and fixed widths from 280
+   through 600 CSS px in steps of eight. Compared with scale four,
+   which represents that size exactly, rounding to 31 device pixels at
+   scale two changed the first line at three of the 41 widths. This
+   comparison includes the quantization of glyph advances at each scale.
 8. **Stylesheets**: `<link rel=stylesheet>` and `@import` as
    "Subresources" says. Landed. Validation through the injected
    fetcher, in-process: cascade order of links, `<style>` elements and
