@@ -18,6 +18,8 @@ mod taskmgr;
 #[path = "../../td-fs/src/temp_dir.rs"]
 #[allow(dead_code, reason = "the VM fixture uses only the scratch guard")]
 mod temp_dir;
+#[path = "launch_web_vm.rs"]
+mod web;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -368,6 +370,9 @@ fn init() {
         fs::read_to_string("/run/user/1000/task-terminal-evidence").unwrap(),
         "uid 1000; null stdio; no authority descriptor\n"
     );
+    if Path::new("/bin/td-web").exists() {
+        web::run();
+    }
     if Path::new("/bin/td-taskmgr").exists() {
         taskmgr::run();
     }
@@ -565,7 +570,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args
         .get(1)
-        .is_some_and(|a| matches!(a.as_str(), "--run-vm" | "--run-taskmgr-vm"))
+        .is_some_and(|a| matches!(a.as_str(), "--run-vm" | "--run-taskmgr-vm" | "--run-web-vm"))
     {
         run_vm(&args[1..]).unwrap();
         return;
@@ -653,16 +658,17 @@ fn artifact(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn run_vm(arguments: &[String]) -> std::io::Result<()> {
+    let browser = arguments.first().is_some_and(|mode| mode == "--run-web-vm");
     let (monitor, kernel, authority, firstboot, login, init, extra, image, log_path) = match arguments {
         [verb, monitor, kernel, authority, firstboot, login, init, log] if verb == "--run-vm" =>
             (monitor, kernel, authority, firstboot, login, init, None, None, log),
         [verb, monitor, kernel, authority, firstboot, login, init, compositor, taskmgr, log]
-            if verb == "--run-taskmgr-vm" =>
+            if verb == "--run-taskmgr-vm" || browser =>
             (monitor, kernel, authority, firstboot, login, init, Some((compositor, taskmgr)), None, log),
         [verb, monitor, kernel, authority, firstboot, login, init, compositor, taskmgr, image, log]
             if verb == "--run-taskmgr-vm" =>
             (monitor, kernel, authority, firstboot, login, init, Some((compositor, taskmgr)), Some(image), log),
-        _ => return Err(std::io::Error::other("usage: terminal-vm --run-vm TD-VMM KERNEL AUTHD FIRSTBOOT LOGIN TD-INIT NEW-LOG; --run-taskmgr-vm adds COMPOSITOR TASKMGR [IMAGE] before NEW-LOG")),
+        _ => return Err(std::io::Error::other("usage: terminal-vm --run-vm TD-VMM KERNEL AUTHD FIRSTBOOT LOGIN TD-INIT NEW-LOG; --run-taskmgr-vm adds COMPOSITOR TASKMGR [IMAGE] and --run-web-vm adds COMPOSITOR WEB before NEW-LOG")),
     };
     for input in [monitor, kernel, authority, firstboot, login, init, log_path]
         .into_iter()
@@ -737,7 +743,14 @@ fn run_vm(arguments: &[String]) -> std::io::Result<()> {
     if let Some((compositor, taskmgr)) = extra {
         for (name, source) in [
             ("bin/td-compositor", compositor),
-            ("bin/td-taskmgr", taskmgr),
+            (
+                if browser {
+                    "bin/td-web"
+                } else {
+                    "bin/td-taskmgr"
+                },
+                taskmgr,
+            ),
         ] {
             entry(
                 &mut archive,
@@ -800,7 +813,9 @@ fn run_vm(arguments: &[String]) -> std::io::Result<()> {
         saved.write_all(chunk)?;
         report.extend_from_slice(chunk);
         let text = String::from_utf8_lossy(&report);
-        let proof = if extra.is_some() {
+        let proof = if browser {
+            proof_verdict(&text).map(|pass| pass && text.lines().any(|line| line == web::PROOF))
+        } else if extra.is_some() {
             taskmgr_verdict(&text, image.is_some())
         } else {
             proof_verdict(&text)

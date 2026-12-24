@@ -552,7 +552,7 @@ mod tests {
                 // This standalone td-vmm driver is host-only diagnostic code.
                 if !matches!(
                     name.as_str(),
-                    "tests/launch_vm.rs" | "tests/launch_taskmgr_vm.rs"
+                    "tests/launch_vm.rs" | "tests/launch_taskmgr_vm.rs" | "tests/launch_web_vm.rs"
                 ) {
                     actual.push(name);
                 }

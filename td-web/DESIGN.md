@@ -749,6 +749,15 @@ support unnamed files and hard links. With the file published the
 worker syncs the directory and reports a failure beside the save.
 Bookmark exports use the same path.
 
+The optional `terminal-vm --run-web-vm` test (td-authd/DESIGN.md)
+boots the target browser and headless compositor with a local fetch
+fixture. Run the browser as UID 1000 with HOME set to /home/td.
+For both a page and a held attachment, check the saved name, owner,
+mode and bytes through the human directory. With a read-only bind
+or no bind, check the grant message and that nothing was written or
+fetched again. This exercises the real mount table but leaves the
+application launch, idmap and syscall allowlist to image testing.
+
 **Opening a PDF.** On a host, where `./install-apps` puts td-pdf-view
 beside td-web (td-ui's `viewer`, td-pdf/DESIGN.md §8.5), a kept reply
 that is a PDF says `Ctrl+O opens it in td-pdf-view` on its page, and
@@ -6559,9 +6568,8 @@ order; each is its own design amendment when it starts:
   show and a page, and checks from the human's side each file's owner
   (1000), mode (0600), name and bytes; then the same with an `ro` row
   and with the row revoked, each refused with nothing written and the
-  status row naming the grant. Nothing yet exercises the jail's branch
-  (the mount table, the view) or the realized static binary under its
-  allowlist: §5's tests run on the host and fake the mount table.
+  status row naming the grant. The guest test in §5 covers the browser's mount
+  checks. A full deployment still needs the jail and grant lifecycle.
 - **Driving in the image.** td-web takes td-ui's seam on a host (§8,
   "Driving"); an oracle booting it driven needs td-jail to bind a
   private socket directory into the `web` jail and `bind`, `listen` and

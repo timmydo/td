@@ -1739,7 +1739,9 @@ kernel and boots it directly under the named td-vmm (td-vmm/DESIGN.md,
 "Direct boot"): one KVM vCPU and 512 MiB, so the host must give td-vmm
 `/dev/kvm`. `--run-taskmgr-vm` adds COMPOSITOR TASKMGR and an optional
 read-only IMAGE, attached with `--disk-ro` as the guest's `/dev/vda`,
-before NEW-LOG. Its primary account is `alice`, exercising `--primary`
+before NEW-LOG. `--run-web-vm` adds COMPOSITOR WEB before NEW-LOG
+and exercises saves in a disposable guest (td-web/DESIGN.md §5).
+The primary account is `alice`, exercising `--primary`
 and a nondefault name through the real
 channel-to-validator-to-credential-helper chain. Missing and duplicate UID-1000 records refuse before channel
 admission. On a private tmpfs it runs the production portal preparation
