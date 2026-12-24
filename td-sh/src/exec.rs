@@ -290,9 +290,10 @@ pub struct Shell {
     /// trap's top level repeats that frame's -- but a function the trap calls gets
     /// a frame of its own, and must not read the dying one as already declared.
     pub pending_floor: usize,
-    /// Environment entries whose NAME does not decode as UTF-8. They are not
-    /// variables -- no expansion can spell one -- but a child still inherits them,
-    /// so they are carried verbatim rather than dropped or mangled.
+    /// Environment entries that do not decode as UTF-8, as they were inherited.
+    /// One with such a NAME is no variable -- no expansion can spell it -- but a
+    /// child still inherits it. One with such a VALUE is a variable that reads
+    /// with U+FFFD, and a child inherits these bytes while it still reads so.
     pub opaque_env: Vec<(OsString, OsString)>,
     pub loop_depth: u32,
     /// Runtime recursion depth (function calls + command substitution), bounded so
@@ -503,9 +504,9 @@ impl Shell {
         let mut vars = HashMap::new();
         let mut opaque_env = Vec::new();
         // `vars_os`, because `vars` ABORTS on an entry that does not decode. An
-        // undecodable VALUE then becomes U+FFFD, the rule `read` and `$( )` already
-        // follow; an undecodable NAME is kept verbatim instead, since no expansion
-        // can spell one and rewriting it could only corrupt what a child inherits.
+        // undecodable VALUE reads as U+FFFD, the rule `read` and `$( )` already
+        // follow, and is kept beside that for the children; an undecodable NAME is
+        // no variable at all, since no expansion can spell one.
         for (k, v) in std::env::vars_os() {
             let k = match k.into_string() {
                 Ok(name) => name,
@@ -514,10 +515,14 @@ impl Shell {
                     continue;
                 }
             };
+            let value = v.to_string_lossy().into_owned();
+            if v.to_str().is_none() {
+                opaque_env.push((OsString::from(&k), v));
+            }
             vars.insert(
                 k,
                 Var {
-                    value: Some(v.to_string_lossy().into_owned()),
+                    value: Some(value),
                     exported: true,
                     readonly: false,
                     localised: false,

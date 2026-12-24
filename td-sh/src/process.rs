@@ -2343,6 +2343,19 @@ fn failed_exec(sh: &mut Shell, code: i32) -> R<()> {
 /// file), reporting the script `not found`.
 const SELF_EXE: &str = "/proc/self/exe";
 
+/// Whether `text` is `raw` with U+FFFD for what does not decode.
+fn reads_as(raw: &OsStr, text: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let mut rest = Some(text);
+    for chunk in raw.as_bytes().utf8_chunks() {
+        rest = rest.and_then(|text| text.strip_prefix(chunk.valid()));
+        if !chunk.invalid().is_empty() {
+            rest = rest.and_then(|text| text.strip_prefix('\u{fffd}'));
+        }
+    }
+    rest == Some("")
+}
+
 /// A `Command` for `program`, with the exported environment, the cwd and
 /// stdio wired to the descriptor table -- a pipe where `piped` says the
 /// shell bridges that descriptor itself.
@@ -2357,11 +2370,18 @@ fn external_command<'a>(
     cmd.arg0(arg0).args(args);
     cmd.env_clear();
     for (k, v) in sh.exported_env() {
-        cmd.env(k, v);
+        // Still the value it was handed, which the shell reads less exactly.
+        let mut handed = sh.opaque_env.iter().filter(|(name, _)| *name == *k);
+        match handed.find(|(_, raw)| reads_as(raw, &v)) {
+            Some((_, raw)) => cmd.env(k, raw),
+            None => cmd.env(k, v),
+        };
     }
     // Names the shell cannot spell still belong to the environment it was handed.
     for (k, v) in &sh.opaque_env {
-        cmd.env(k, v);
+        if k.to_str().is_none() {
+            cmd.env(k, v);
+        }
     }
     cmd.current_dir(&sh.cwd);
     cmd

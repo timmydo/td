@@ -3055,18 +3055,34 @@ fn a_non_utf8_environment_entry_does_not_abort_the_shell() -> Result<(), Box<dyn
         "{entries:?}"
     );
     assert!(entries.contains(&b"TD_SH_\xfd=M".to_vec()), "{entries:?}");
-    // The lossy value is what a CHILD gets too. Reading it back through `printf`
-    // above cannot show that: an implementation that decoded lossily AND kept the
-    // raw bytes aside would satisfy that assertion and still hand the child the
-    // original, since the opaque entries are applied after the exported ones.
-    assert!(
-        entries.contains(&"TD_SH_BADVAL=x\u{fffd}".as_bytes().to_vec()),
-        "{entries:?}"
-    );
-    assert!(
-        !entries.contains(&b"TD_SH_BADVAL=x\xfe".to_vec()),
-        "{entries:?}"
-    );
+    // A child gets the value as it was, once, until the shell changes it.
+    let handed = |src: &str| -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+        let mut entries = child_env(src)?;
+        entries.retain(|e| e.starts_with(b"TD_SH_BADVAL="));
+        Ok(entries)
+    };
+    for (src, want) in [
+        ("exec cat /proc/self/environ", Some(&b"x\xfe"[..])),
+        ("(cat /proc/self/environ)", Some(b"x\xfe")),
+        ("TD_SH_BADVAL=y; exec cat /proc/self/environ", Some(b"y")),
+        ("TD_SH_BADVAL=y exec cat /proc/self/environ", Some(b"y")),
+        (
+            "TD_SH_BADVAL=y cat /proc/self/environ >&2; exec cat /proc/self/environ",
+            Some(b"x\xfe"),
+        ),
+        ("unset TD_SH_BADVAL; exec cat /proc/self/environ", None),
+        ("export -n TD_SH_BADVAL; cat /proc/self/environ", None),
+        (
+            "TD_SH_BADVAL=${TD_SH_BADVAL}z; exec cat /proc/self/environ",
+            Some("x\u{fffd}z".as_bytes()),
+        ),
+    ] {
+        let want: Vec<Vec<u8>> = want
+            .map(|value| [b"TD_SH_BADVAL=", value].concat())
+            .into_iter()
+            .collect();
+        assert_eq!(handed(src)?, want, "{src}");
+    }
     // And nothing EXTRA: an import that both carried the entry and inserted a
     // lossy-named variable for it would pass every `contains` above while sending
     // the child a name ash never sends.
