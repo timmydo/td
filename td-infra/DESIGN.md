@@ -137,8 +137,9 @@ owns DNS record construction and result interpretation. The CLI
 chooses the hosting implementation once from the validated input.
 
 Plan writes a version 2 header and one JSON object per resource, in
-dependency order. Each includes a read URL, creation URL and desired
-body. The literal `$ADDRESS` stands for the reserved address. A plan
+dependency order, each with the phase whose `apply forge` step creates it:
+`provision`, `schedule` or `publish`. Each includes a read URL, creation
+URL and desired body. The literal `$ADDRESS` stands for the reserved address. A plan
 describes a fresh installation and never consults the cloud. Use the
 provider exchange or the built-in cloud driver for observed state. Consume output only after checking
 exit status. Diagnostics go to stderr.
@@ -243,7 +244,8 @@ CRC32C detects accidental corruption. It cannot authenticate a writer.
 The import URL names the live object. Maintain exclusive control of the
 bucket and image throughout, including between verification and import.
 
-Status inspects the provisioned Compute resources only. The DNS token
+Status inspects the provisioned Compute resources and, in production,
+the [daily backup](#daily-disk-backups). The DNS token
 is used only for optional DNS checks and publication. Successful operations emit a single
 JSON receipt. On error, check provider state before any further writes.
 There is no automatic deletion, credential refresh or rollback.
@@ -408,7 +410,7 @@ resource. A surviving web firewall rule makes provision read-only. Never
 boot a previously attached disk through provision. Replacement requires
 manual recovery and fencing of all old writers. Provider-added object
 fields are permitted. Configured lists retain their exact order and
-length. Status checks only the resources in the provision phase. It
+length. Status fails only on the resources in the provision phase. It
 omits the web firewall rule and DNS records. RUNNING establishes VM
 state only. Verify the host
 key and guest health independently before publishing.
@@ -426,32 +428,78 @@ See the [Cloudflare records API](https://developers.cloudflare.com/api/resources
 ## Daily disk backups
 
 ```text
-td-infra --context NAME apply forge schedule 14
-td-infra --context NAME schedule-status forge 14
+td-infra --context NAME apply forge schedule
+td-infra --context NAME status forge
+td-infra --context NAME schedule-status forge
+```
+
+The plan's `schedule` phase is a regional
+[snapshot schedule](https://docs.cloud.google.com/compute/docs/disks/scheduled-snapshots)
+named MACHINE-daily and its attachment to the forge's disk. Google then
+takes one snapshot of that disk each day, starting between 04:00 and
+08:00 UTC, and deletes it after 14 days, so 14 daily copies remain. The
+forge runs no backup job and holds no key for it. Copies stay in the
+project's default snapshot location, apart from the disk's zone. They
+incur [storage charges](#monthly-estimate).
+
+The VM has a single disk, the boot disk, which holds the system, the
+database, the repository objects, the keys and the settings. Its snapshot
+is therefore a whole copy, taken at one instant while the forge runs. It
+is what a power cut at that instant would leave. td-db keeps every
+acknowledged commit through a crash and replays its log at the next start
+([crashes and recovery](../td-db/README.md#crashes-and-recovery)), and the
+forge makes objects durable before the transaction that names them. Only
+work in flight at that instant is missing. A copy of a damaged store is
+damaged too: keep a [logical backup](BACKUP.md), which verifies the store,
+where that matters.
+
+`apply forge schedule` is a separate step, approved like the others. It
+only inserts the policy and adds it to the disk. An existing policy must
+match the plan and the disk must carry no other one, else the command
+stops. No td-infra command replaces, detaches or deletes a policy, and
+none deletes a production disk or any snapshot. Changing the retention or
+the hour of an attached policy is an administrator's work in the Google
+console together with a change of the plan here. A lost reply requires
+checking pending operations before another run. Deleting the disk leaves
+its snapshots, which then no longer expire by themselves.
+
+On a production context, `status forge` adds a `backup` object to its
+receipt: the `state`, the retention, the disk and policy IDs, and the
+`newest` finished snapshot of that disk by that policy with its name, ID
+and `age_hours`. It counts neither manual snapshots nor unfinished or
+failed ones.
+
+* `current`: the newest copy is at most two days old.
+* `pending`: no copy yet, and the policy is at most two days old.
+* `stale`: neither holds. The schedule runs but makes no copies.
+* `missing`: no policy is attached to the disk.
+* `drift`: the policy or the disk's attachment differs from the plan.
+* `unknown`: Google refused a read or its answer was unusable, or the
+  clocks disagree. An attached schedule reads so while the deployment
+  account lacks the `backup` role ([bootstrap](BOOTSTRAP.md)).
+
+Every state but the first two adds a `warning` to the receipt and prints
+`WARNING, daily backup STATE` on stderr. `status forge` still exits zero,
+since its exit answers for the machine. `schedule-status forge` checks the
+backup alone on any context, prints a receipt of type `verified` or
+`alert` and exits nonzero on an alert. Nothing runs either by itself: they
+need a [login](OPERATING.md#how-long-one-sign-in-lasts). Since the copies
+expire after 14 days, act on a stale schedule well before that.
+
+Turning it on and trying a copy are in
+[Daily disk snapshots](OPERATING.md#daily-disk-snapshots).
+
+```text
 td-infra --context NAME apply forge recover-daily SNAPSHOT SNAPSHOT_ID DISK_ID POLICY_ID
 ```
 
-The pipe exchange accepts the same three operations. Use
-[snapshot schedules](https://docs.cloud.google.com/compute/docs/disks/scheduled-snapshots)
-only after deciding to incur ongoing storage charges. Schedule creates
-a regional policy named MACHINE-daily and attaches it to the matching
-zonal boot disk. The daily window starts at 04:00 UTC. Specify 1–365
-days of retention. Google manages expiry, with automatic snapshots
-retained on deletion of the source disk. An existing policy must match.
-The command cannot replace, detach, delete or alter policies. A lost
-reply requires checking pending operations before another run.
-
-Schedule-status only reads. Save its disk and policy IDs independently.
-This receipt proves attachment. It cannot establish that a snapshot
-has completed or that the online filesystem was consistent.
-Monitor snapshot completion in Compute Engine. Keep cold backups and
-verified logical exports on independent storage.
-
-For recovery, select a READY automatic snapshot in the project. Supply
-its name and numeric ID plus the original disk and policy IDs. Recovery
-checks all three identifiers even if the source disk is gone. It creates
-a fresh, unattached disk named MACHINE-r-SNAPSHOT_ID. Follow the same
-fencing procedure as for manual backups. No writer is started.
+This creates a fresh, unattached disk named MACHINE-r-SNAPSHOT_ID from a
+READY automatic snapshot, after checking all three identifiers, even if
+the source disk is gone. It starts no writer. The deployment account's
+roles do not cover it: it needs `compute.snapshots.get` and
+`compute.snapshots.useReadOnly`, which would let that account read every
+copy. The pipe exchange accepts `schedule`, `schedule-status` and
+`recover-daily` too.
 
 ## Backups
 

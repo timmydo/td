@@ -285,8 +285,8 @@ pub(crate) fn run(p: &Profile<'_>, dir: &str, op: &[&str], out: &mut impl Write)
             }
             op
         }
-        ["provision" | "status" | "preflight"]
-        | ["snapshot" | "recover" | "schedule" | "schedule-status", _] => op,
+        ["provision" | "status" | "preflight" | "schedule" | "schedule-status"]
+        | ["snapshot" | "recover", _] => op,
         _ => return Err("invalid cloud action, see --help"),
     };
     exchange::run(p, action, std::io::empty(), out, Some(&driver))

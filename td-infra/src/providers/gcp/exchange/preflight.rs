@@ -37,6 +37,16 @@ pub(in crate::providers::gcp) const COMPUTE: &[&str] = &[
     "compute.instances.setTags",
     "compute.instances.setDeletionProtection",
 ];
+/// The daily snapshot schedule and the age of its newest copy. A role of
+/// its own, so that repeating bootstrap adds it to an older deployment.
+/// It can neither read a snapshot's contents nor delete one.
+pub(in crate::providers::gcp) const BACKUP: &[&str] = &[
+    "compute.disks.addResourcePolicies",
+    "compute.resourcePolicies.create",
+    "compute.resourcePolicies.get",
+    "compute.resourcePolicies.use",
+    "compute.snapshots.list",
+];
 pub(in crate::providers::gcp) const BUCKET: &[&str] =
     &["storage.objects.create", "storage.objects.get"];
 
@@ -50,12 +60,12 @@ fn checked(reply: Value<'_>) -> Result<Value<'_>> {
         .ok_or(IO)
 }
 
-fn granted(v: Value<'_>, required: &[&str]) -> bool {
+fn granted(v: Value<'_>, required: &[&[&str]]) -> bool {
     let Some(perms) = v.get("permissions").and_then(|v| v.as_array()) else {
         return false;
     };
-    perms.len() == required.len()
-        && required.iter().all(|p| {
+    perms.len() == required.iter().map(|group| group.len()).sum::<usize>()
+        && required.iter().copied().flatten().all(|p| {
             v.get("permissions")
                 .and_then(|v| v.as_array())
                 .is_some_and(|mut a| a.any(|item| item.as_str() == Some(*p)))
@@ -70,7 +80,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
         let create=format_into(&mut path,format_args!("https://cloudresourcemanager.googleapis.com/v1/projects/{project}:testIamPermissions")).map_err(|_|IO)?;
         let mut writer = std::io::Cursor::new(body.as_mut_slice());
         writer.write_all(br#"{"permissions":["#).map_err(|_| IO)?;
-        for (i, permission) in COMPUTE.iter().enumerate() {
+        for (i, permission) in COMPUTE.iter().chain(BACKUP).enumerate() {
             let separator = if i == 0 { "" } else { "," };
             write!(writer, r#"{separator}"{permission}""#).map_err(|_| IO)?;
         }
@@ -82,12 +92,15 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
             read: create,
             body: std::str::from_utf8(body.get(..n).ok_or(IO)?).map_err(|_| IO)?,
         };
-        if !granted(checked(self.post(buf, &request)?)?, COMPUTE) {
+        if !granted(checked(self.post(buf, &request)?)?, &[COMPUTE, BACKUP]) {
             return Err("missing project permissions");
         }
 
         let url=format_into(&mut path,format_args!("https://storage.googleapis.com/storage/v1/b/{}/iam/testPermissions?permissions=storage.objects.create&permissions=storage.objects.get",p.bucket())).map_err(|_|IO)?;
-        if !granted(checked(self.get(buf, "bucket-permissions", url)?)?, BUCKET) {
+        if !granted(
+            checked(self.get(buf, "bucket-permissions", url)?)?,
+            &[BUCKET],
+        ) {
             return Err("missing bucket permissions");
         }
         let zone = p.zone();
@@ -114,7 +127,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
             return Err("machine type unavailable");
         }
         let mut storage = Storage::EMPTY;
-        for &step in PROVISION.iter().chain([Step::Web].iter()) {
+        for &step in PROVISION.iter().chain(&[Step::Schedule, Step::Web]) {
             let r = step.resource(p, None, &mut storage)?;
             if observed(step, self.get(buf, r.kind, r.read)?)?.is_some() {
                 return Err("deployment name already in use");

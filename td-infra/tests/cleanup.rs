@@ -36,6 +36,9 @@ impl Cloud {
             .enumerate()
         {
             let r = parse(line).unwrap();
+            if r["phase"] != json!("provision") {
+                continue;
+            }
             let mut item = r["body"].clone();
             item.insert("id", (i + 13).to_string());
             item.insert(

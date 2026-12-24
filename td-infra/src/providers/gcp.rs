@@ -10,7 +10,7 @@ mod resource;
 
 use super::Storage;
 use crate::profile::{exact, field, label, name, Profile, Provider, Result};
-use resource::{PROVISION, PUBLISH};
+use resource::{PROVISION, PUBLISH, SCHEDULE};
 use std::io::Write;
 use td_json::arena::Value;
 
@@ -85,7 +85,11 @@ pub fn plan(p: &Profile<'_>, out: &mut impl Write) -> Result<()> {
     let upload = cloud::upload_url(p, &mut url)?;
     let (bucket, image) = (p.bucket(), p.image());
     writeln!(out,r#"{{"type":"plan","version":2,"provider":"gcp","project":"{}","environment":"{}","service_account":"{}","machine":"{}","requires":"gs://{bucket}/{image}.tar.gz","upload":"{upload}"}}"#,p.project(),p.environment,p.gcp().service_account,p.name()).map_err(|_|"output failed")?;
-    for (phase, steps) in [("provision", PROVISION), ("publish", PUBLISH)] {
+    for (phase, steps) in [
+        ("provision", PROVISION),
+        ("schedule", SCHEDULE),
+        ("publish", PUBLISH),
+    ] {
         if phase == "publish" && p.dns.is_none() {
             continue;
         }

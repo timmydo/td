@@ -236,7 +236,7 @@ impl<R: BufRead, W: Write> Session<'_, R, W> {
             return Err(CONFLICT);
         }
         match step {
-            Step::Schedule(_) => {
+            Step::Schedule => {
                 let current = id(v, "id")?;
                 if self.policy.is_some_and(|prior| prior != current) {
                     return Err(CONFLICT);
@@ -489,17 +489,28 @@ pub(crate) fn run(
                     session.ensure(buf, p, step, Intent::Reconcile)?;
                 }
             }
-            writeln!(
+            let backup = if args == ["status"] && p.environment == "production" {
+                Some(session.backup(buf, p)?)
+            } else {
+                None
+            };
+            write!(
                 session.output,
-                r#"{{"type":"verified","machine":"{}","address":"{address}","dns_verified":{}}}"#,
+                r#"{{"type":"verified","machine":"{}","address":"{address}","dns_verified":{}"#,
                 p.name(),
                 matches!(args, ["publish", _])
             )
-            .map_err(|_| IO)
+            .map_err(|_| IO)?;
+            if let Some(backup) = backup {
+                if let Some(why) = backup.warning {
+                    eprintln!("td-infra: WARNING, daily backup {}: {why}", backup.state);
+                }
+                write!(session.output, r#","backup":{backup}"#).map_err(|_| IO)?;
+            }
+            writeln!(session.output, "}}").map_err(|_| IO)
         }
-        ["schedule" | "schedule-status", days] => {
-            session.schedule(buf, p, days, matches!(args, ["schedule", _]))
-        }
+        ["schedule"] => session.schedule(buf, p),
+        ["schedule-status"] => session.schedule_status(buf, p),
         ["recover-daily", name, snapshot, disk, policy] => {
             session.recover_daily(buf, p, name, [snapshot, disk, policy])
         }

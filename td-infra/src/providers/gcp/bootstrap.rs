@@ -1,6 +1,6 @@
 //! Additive, single-context project setup with explicit ownership checks.
 use super::{
-    exchange::preflight::{BUCKET, COMPUTE},
+    exchange::preflight::{BACKUP, BUCKET, COMPUTE},
     operator::{Api, IO},
 };
 use crate::google::syntax::{activation_name, ACTIVATION_FIELDS};
@@ -22,7 +22,12 @@ const SERVICES: &[&str] = &[
 ];
 const LOGIN: &[&str] = &["iam.serviceAccounts.getAccessToken"];
 const MISMATCH: &str = "existing bootstrap resource differs from plan";
-const ROLES: &[(&str, &[&str])] = &[("compute", COMPUTE), ("upload", BUCKET), ("login", LOGIN)];
+const ROLES: &[(&str, &[&str])] = &[
+    ("compute", COMPUTE),
+    ("upload", BUCKET),
+    ("backup", BACKUP),
+    ("login", LOGIN),
+];
 
 struct List<'a>(&'a [&'a str]);
 impl fmt::Display for List<'_> {
@@ -84,7 +89,7 @@ pub(super) fn plan(p: &Profile<'_>, user: &str, out: &mut impl Write) -> Result<
         let mut id = [0; 64];
         let id = role_id(p, kind, &mut id)?;
         let (scope, principal, email) = match kind {
-            "compute" => ("project", "serviceAccount", p.gcp().service_account),
+            "compute" | "backup" => ("project", "serviceAccount", p.gcp().service_account),
             "upload" => ("bucket", "serviceAccount", p.gcp().service_account),
             _ => ("serviceAccount", "user", user),
         };
@@ -449,7 +454,7 @@ pub(super) fn run(p: &Profile<'_>, user: &str, api: &mut Api<'_>) -> Result<()> 
             let id = role_id(p, kind, &mut id)?;
             let name = render(&mut name, format_args!("projects/{project_id}/roles/{id}"))?;
             let (url, scope, member) = match kind {
-                "compute" => (project_url, Scope::Project, service),
+                "compute" | "backup" => (project_url, Scope::Project, service),
                 "upload" => (bucket_url, Scope::Bucket(p.bucket()), service),
                 "login" => (account_url, Scope::Account, operator),
                 _ => return Err(MISMATCH),

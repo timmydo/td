@@ -478,14 +478,16 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
             return crate::operation(&p, op, rest, out)
         }
         ["apply", "forge"] => &["provision"],
-        ["apply", "forge", op @ ("upload" | "publish" | "schedule" | "snapshot" | "recover"), arg] => {
+        ["apply", "forge", "schedule"] => &["schedule"],
+        ["schedule-status", "forge"] => &["schedule-status"],
+        ["apply", "forge", op @ ("upload" | "publish" | "snapshot" | "recover"), arg] => {
             &[*op, *arg]
         }
         ["apply", "forge", "recover-daily", _, _, _, _] => words.get(2..).ok_or(BAD)?,
         ["status", "forge"] => &["status"],
         ["preflight", "forge"] => &["preflight"],
         ["preflight", "forge", "dns"] => &["preflight", "dns"],
-        [op @ ("verify-upload" | "schedule-status"), "forge", arg] => &[*op, *arg],
+        ["verify-upload", "forge", arg] => &["verify-upload", *arg],
         _ => return Err("invalid operation, see --help"),
     };
     match &p.provider {

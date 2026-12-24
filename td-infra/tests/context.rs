@@ -41,7 +41,7 @@ fn selections_are_explicit_or_local_and_production_needs_an_explicit_target() {
     r.call(&["context", "use", "test"], true);
     let user = "ops@example.org";
     let plan = r.call(&["--context", "test", "plan", "bootstrap", user], true);
-    assert_eq!(plan.lines().count(), 4);
+    assert_eq!(plan.lines().count(), 5);
     assert!(plan.contains("user:ops@example.org"));
     assert!(plan.contains("td_forge_compute_forge_test"));
     assert!(!plan.contains(".delete"));
@@ -62,7 +62,7 @@ fn selections_are_explicit_or_local_and_production_needs_an_explicit_target() {
         &["apply", "forge"][..],
         &["apply", "forge", "publish", "203.0.113.4"],
         &["apply", "forge", "snapshot", "copy"],
-        &["apply", "forge", "schedule", "14"],
+        &["apply", "forge", "schedule"],
         &["enroll", "forge", "--apply", "default", "alpha", "operator"],
     ] {
         assert!(r.call(action, false).contains("require --context"));

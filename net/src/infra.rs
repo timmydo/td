@@ -29,6 +29,8 @@ type Result<T> = std::result::Result<T, &'static str>;
 const GCE: &str = "https://compute.googleapis.com/compute/v1/projects/";
 const CF: &str = "https://api.cloudflare.com/client/v4/zones/";
 const STORAGE: &str = "https://storage.googleapis.com/upload/storage/v1/b/";
+// The one list td-infra reads: when the newest daily snapshot was made.
+const NEWEST_SNAPSHOTS: &str = "?orderBy=creationTimestamp%20desc&maxResults=100&fields=nextPageToken,items(name,id,status,creationTimestamp,sourceDiskId,sourceSnapshotSchedulePolicyId,autoCreated)";
 const REFUSED: &str = "refused provider request";
 const TOKEN: &str = "expected a bearer token in an owned private regular file";
 const ARCHIVE: &str = "expected a private stable IMAGE.tar.gz";
@@ -100,6 +102,13 @@ fn route<'a>(provider: &str, method: &str, url: &'a str) -> Option<Route<'a>> {
                 ".tar.gz?fields=bucket,name,generation,size,crc32c,contentEncoding",
             )?;
             name(image).then_some(Route::Metadata)
+        }
+        ("gcp", "GET") if url.ends_with(NEWEST_SNAPSHOTS) => {
+            let project = url
+                .strip_prefix(GCE)?
+                .strip_suffix(NEWEST_SNAPSHOTS)?
+                .strip_suffix("/global/snapshots")?;
+            project_id(project).then_some(Route::Compute)
         }
         ("gcp", "GET" | "POST") => {
             let mut parts = url.strip_prefix(GCE)?.split('/');
@@ -787,6 +796,31 @@ mod tests {
         ] {
             assert_eq!(route("gcp", "UPLOAD", &url), None);
         }
+    }
+
+    #[test]
+    fn the_newest_snapshot_list_is_one_exact_read() {
+        let base = format!("{GCE}forge1/global/snapshots");
+        let url = format!("{base}{NEWEST_SNAPSHOTS}");
+        assert_eq!(route("gcp", "GET", &url), Some(Route::Compute));
+        assert!(url.ends_with(&Url::parse(&url).unwrap().path_and_query()));
+        for (method, bad) in [
+            ("POST", url.clone()),
+            ("DELETE", url.clone()),
+            ("GET", base),
+            ("GET", format!("{url}&pageToken=a")),
+            (
+                "GET",
+                url.replace("global/snapshots", "global/snapshots/vm"),
+            ),
+            ("GET", url.replace("global/snapshots", "global/images")),
+            ("GET", url.replace("maxResults=100", "maxResults=500")),
+            ("GET", url.replace("forge1", "forge1/../other")),
+            ("GET", url.replace(".com/", ".com.invalid/")),
+        ] {
+            assert_eq!(route("gcp", method, &bad), None, "{bad}");
+        }
+        assert_eq!(route("cloudflare", "GET", &url), None);
     }
 
     fn write(path: &Path, bytes: &[u8]) {

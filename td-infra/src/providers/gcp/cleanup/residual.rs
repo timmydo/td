@@ -82,7 +82,7 @@ pub(super) fn scan(
     };
     let mut report = Report {
         web: present(Step::Web)?,
-        schedule: present(Step::Schedule(1))?,
+        schedule: present(Step::Schedule)?,
         instant: instant(api, p, disk)?,
         ..Report::default()
     };

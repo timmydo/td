@@ -19,7 +19,7 @@ fn plan_is_deterministic_and_has_no_live_address() {
         .lines()
         .map(|s| parse(s).unwrap())
         .collect();
-    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.len(), 12);
     assert!(rows[0]["upload"]
         .as_str()
         .unwrap()
@@ -32,8 +32,28 @@ fn plan_is_deterministic_and_has_no_live_address() {
     assert_eq!(rows[5]["body"]["sourceRanges"], json!(["192.0.2.42/32"]));
     assert_eq!(rows[7]["body"]["disks"][0]["autoDelete"], json!(false));
     assert_eq!(rows[7]["body"]["serviceAccounts"], json!([]));
-    assert_eq!(rows[8]["body"]["allowed"][0]["ports"], json!(["80", "443"]));
-    for row in &rows[9..] {
+    let policy = "https://compute.googleapis.com/compute/v1/projects/td-example/regions/us-central1/resourcePolicies/forge-daily";
+    let disk = "https://compute.googleapis.com/compute/v1/projects/td-example/zones/us-central1-a/disks/forge";
+    assert_eq!(rows[8]["read"], json!(policy));
+    assert_eq!(rows[9]["read"], json!(disk));
+    assert_eq!(
+        rows[9]["create"],
+        json!(format!("{disk}/addResourcePolicies"))
+    );
+    assert_eq!(rows[9]["body"], json!({"resourcePolicies":[policy]}));
+    for row in &rows[8..10] {
+        assert_eq!(row["phase"], json!("schedule"));
+    }
+    let retention = &rows[8]["body"]["snapshotSchedulePolicy"]["retentionPolicy"];
+    assert_eq!(
+        retention,
+        &json!({"maxRetentionDays":14,"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"})
+    );
+    assert_eq!(
+        rows[10]["body"]["allowed"][0]["ports"],
+        json!(["80", "443"])
+    );
+    for row in &rows[11..] {
         assert_eq!(row["body"]["content"], json!("$ADDRESS"));
         assert_eq!(row["body"]["proxied"], json!(false));
     }
@@ -78,6 +98,23 @@ struct Fake {
     deny: Option<&'static str>,
     reads: Vec<String>,
     lose_reply: Option<&'static str>,
+    snapshots: Option<Json>,
+    receipt: Option<Json>,
+    stderr: String,
+}
+
+/// Google's local form of the time HOURS before now.
+fn ago(hours: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let local = td_civil::format_rfc3339_utc(now - hours * 3600 - 8 * 3600);
+    format!("{}.123-08:00", local.strip_suffix('Z').unwrap())
+}
+
+fn copy(name: &str, hours: i64) -> Json {
+    json!({"name":name,"id":"13","status":"READY","creationTimestamp":ago(hours),"sourceDiskId":"12","sourceSnapshotSchedulePolicyId":"97","autoCreated":true})
 }
 
 impl Fake {
@@ -92,6 +129,7 @@ impl Fake {
             .unwrap();
         let mut input = child.stdin.take().unwrap();
         let mut verified = false;
+        self.receipt = None;
         let mut operation = None;
         let mut running = false;
         let mut image_op = false;
@@ -99,8 +137,9 @@ impl Fake {
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let request = parse(&line.unwrap()).unwrap();
             assert!(!verified);
-            if request["type"] == json!("verified") {
-                verified = true;
+            if request["type"] != json!("request") {
+                verified = request["type"] == json!("verified");
+                self.receipt = Some(request);
                 continue;
             }
             assert_eq!(request["type"], json!("request"));
@@ -116,12 +155,29 @@ impl Fake {
                     .as_arr()
                     .unwrap()
                     .contains(&json!("compute.instances.create")));
-                if self.deny == Some(kind) {
+                for grant in [
+                    "compute.disks.addResourcePolicies",
+                    "compute.resourcePolicies.create",
+                    "compute.resourcePolicies.get",
+                    "compute.resourcePolicies.use",
+                    "compute.snapshots.list",
+                ] {
+                    assert!(grants["permissions"]
+                        .as_arr()
+                        .unwrap()
+                        .contains(&json!(grant)));
+                }
+                let withheld = match self.deny {
+                    Some("project-permissions") => "compute.instances.setDeletionProtection",
+                    Some("backup-permissions") => "compute.snapshots.list",
+                    _ => "",
+                };
+                if !withheld.is_empty() {
                     let partial: Vec<_> = grants["permissions"]
                         .as_arr()
                         .unwrap()
                         .iter()
-                        .filter(|grant| **grant != json!("compute.instances.setDeletionProtection"))
+                        .filter(|grant| **grant != json!(withheld))
                         .cloned()
                         .collect();
                     grants = json!({"permissions":partial});
@@ -193,6 +249,11 @@ impl Fake {
                     assert!(url.ends_with("?name.exact=code.tdlinux.org&per_page=5"));
                     let records: Vec<_> = self.data.get(kind).into_iter().cloned().collect();
                     json!({"status":200,"body":{"success":true,"result_info":{"total_count":records.len()},"result":records}})
+                } else if kind == "daily-snapshots" {
+                    assert!(url.ends_with("/projects/td-example/global/snapshots?orderBy=creationTimestamp%20desc&maxResults=100&fields=nextPageToken,items(name,id,status,creationTimestamp,sourceDiskId,sourceSnapshotSchedulePolicyId,autoCreated)"));
+                    self.snapshots
+                        .clone()
+                        .unwrap_or_else(|| json!({"status":200,"body":{}}))
                 } else if let Some(row) = self.data.get(kind) {
                     assert!(url.ends_with(row["name"].as_str().unwrap()));
                     json!({"status":200,"body":row})
@@ -261,6 +322,7 @@ impl Fake {
                     }
                     "schedule" => {
                         body.insert("id", "97");
+                        body.insert("creationTimestamp", ago(1));
                         assert!(url.ends_with("/regions/us-central1/resourcePolicies"));
                         assert_eq!(
                             body["snapshotSchedulePolicy"]["schedule"]["dailySchedule"]
@@ -327,6 +389,7 @@ impl Fake {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(verified, success);
+        self.stderr = String::from_utf8(out.stderr).unwrap();
     }
 }
 
@@ -503,7 +566,18 @@ fn fresh_project_checks_require_all_grants_and_unused_names() {
         assert_eq!(c.reads.last().unwrap(), deny);
         assert!(c.creates.is_empty());
     }
+    let mut c = Fake {
+        deny: Some("backup-permissions"),
+        ..Fake::default()
+    };
+    c.run(&["preflight"], false);
+    assert_eq!(c.reads, ["project-permissions"]);
     let mut c = Fake::default();
+    c.data
+        .insert("schedule".into(), json!({"name":"forge-daily"}));
+    c.run(&["preflight"], false);
+    assert!(c.reads.ends_with(&["schedule".to_owned()]));
+    c.data.clear();
     c.run(&["preflight"], true);
     assert!(!c.reads.iter().any(|k| k == "zone"));
     c.run(&["preflight", "dns"], true);
@@ -517,14 +591,13 @@ fn fresh_project_checks_require_all_grants_and_unused_names() {
 }
 
 #[test]
-fn schedule_is_opt_in_and_idempotent_after_lost_replies() {
+fn schedule_is_its_own_step_and_idempotent_after_lost_replies() {
     let mut c = Fake::default();
-    let add = ["schedule", "14"];
-    let inspect = ["schedule-status", "14"];
+    let add = ["schedule"];
+    let inspect = ["schedule-status"];
     c.run(&["provision"], true);
     c.run(&inspect, false);
-    c.run(&["schedule", "0"], false);
-    c.run(&["schedule", "366"], false);
+    c.run(&["schedule", "14"], false);
     assert_eq!(c.creates.len(), 7);
     for kind in ["schedule", "attach-schedule"] {
         c.lose_reply = Some(kind);
@@ -532,7 +605,6 @@ fn schedule_is_opt_in_and_idempotent_after_lost_replies() {
     }
     c.run(&inspect, true);
     c.run(&add, true);
-    c.run(&["schedule", "12"], false);
     assert_eq!(c.creates.len(), 9);
     c.data
         .get_mut("disk")
@@ -551,7 +623,7 @@ fn schedule_checks_disk_identity_and_attachment_readback() {
             ..Fake::default()
         };
         c.run(&["provision"], true);
-        c.run(&["schedule", "14"], false);
+        c.run(&["schedule"], false);
         assert_eq!(c.creates.len(), count);
     }
 }
@@ -588,17 +660,17 @@ fn restore_daily_identifies_disk_policy_and_snapshot_after_loss() {
 fn schedule_rejects_a_storage_override_before_and_after_attachment() {
     let mut c = Fake::default();
     c.run(&["provision"], true);
-    c.run(&["schedule", "14"], true);
+    c.run(&["schedule"], true);
     c.data
         .get_mut("schedule")
         .unwrap()
         .get_mut("snapshotSchedulePolicy")
         .unwrap()
         .insert("snapshotProperties", json!({"storageLocations":["eu"]}));
-    c.run(&["schedule-status", "14"], false);
+    c.run(&["schedule-status"], false);
     c.data.get_mut("disk").unwrap().remove("resourcePolicies");
     c.data.remove("attach-schedule");
-    c.run(&["schedule", "14"], false);
+    c.run(&["schedule"], false);
     assert_eq!(c.creates.len(), 9);
 }
 
@@ -608,8 +680,9 @@ fn rehearsal_never_emits_publication_requests() {
     let plan = Command::new(BIN).args(["plan", file]).output().unwrap();
     assert!(plan.status.success());
     let plan = std::str::from_utf8(&plan.stdout).unwrap();
-    assert_eq!(plan.lines().count(), 8);
+    assert_eq!(plan.lines().count(), 10);
     assert!(plan.contains("\"environment\":\"rehearsal\""));
+    assert!(plan.contains("forge-test-daily"));
     assert!(!plan.contains("cloudflare"));
     assert!(!plan.contains("publish"));
     for action in [["publish", "203.0.113.7"], ["preflight", "dns"]] {
@@ -684,4 +757,164 @@ fn imported_image_must_have_the_insert_target_identity() {
         c.run(&["provision"], false);
         assert_eq!(c.creates, ["image"]);
     }
+}
+
+fn scheduled() -> Fake {
+    let mut c = Fake::default();
+    c.run(&["provision"], true);
+    c.run(&["schedule"], true);
+    assert_eq!(c.creates.len(), 9);
+    c
+}
+
+/// `status` still reports the machine, so its exit does not change; the
+/// command for the backup alone fails.
+fn backup(c: &mut Fake, state: &str) -> Json {
+    let healthy = matches!(state, "current" | "pending");
+    c.run(&["status"], true);
+    let receipt = c.receipt.take().unwrap();
+    assert_eq!(receipt["address"], json!("198.51.100.45"));
+    let found = receipt["backup"].clone();
+    assert_eq!(found["state"], json!(state), "{found}");
+    assert_eq!(found.get("warning").is_none(), healthy);
+    let line = format!("WARNING, daily backup {state}: ");
+    assert_eq!(c.stderr.contains(&line), !healthy, "{}", c.stderr);
+    c.run(&["schedule-status"], healthy);
+    let alone = c.receipt.take().unwrap();
+    assert_eq!(alone["backup"], found);
+    assert_eq!(
+        alone["type"],
+        json!(if healthy { "verified" } else { "alert" })
+    );
+    assert!(c.creates.len() <= 9);
+    found
+}
+
+#[test]
+fn status_reports_the_age_of_the_newest_daily_copy() {
+    let mut c = Fake::default();
+    c.run(&["provision"], true);
+    backup(&mut c, "missing");
+    c.run(&["schedule"], true);
+    let found = backup(&mut c, "pending");
+    assert!(found.get("newest").is_none());
+
+    let mut manual = copy("manual", 0);
+    manual.remove("autoCreated");
+    let mut other_disk = copy("other-disk", 0);
+    other_disk.insert("sourceDiskId", "18");
+    let mut other_policy = copy("other-policy", 0);
+    other_policy.insert("sourceSnapshotSchedulePolicyId", "98");
+    let mut failed = copy("failed", 0);
+    failed.insert("status", "FAILED");
+    let mut rows = vec![manual, other_disk, other_policy, failed];
+    let list = |rows: &[Json]| Some(json!({"status":200,"body":{"items":rows.to_vec()}}));
+    c.snapshots = list(&rows);
+    backup(&mut c, "pending");
+    // The order of the reply is not trusted.
+    rows.push(copy("forge-old", 71));
+    rows.push(copy("forge-new", 47));
+    c.snapshots = list(&rows);
+    let found = backup(&mut c, "current");
+    assert_eq!(
+        found,
+        json!({"state":"current","retention_days":14,"disk_id":"12","policy_id":"97","newest":{"name":"forge-new","id":"13","age_hours":47}})
+    );
+    rows.pop();
+    rows.push(copy("forge-new", 49));
+    c.snapshots = list(&rows);
+    let found = backup(&mut c, "stale");
+    assert_eq!(found["newest"]["age_hours"], json!(49));
+    c.snapshots = None;
+    c.data
+        .get_mut("schedule")
+        .unwrap()
+        .insert("creationTimestamp", ago(49));
+    backup(&mut c, "stale");
+    assert_eq!(c.creates.len(), 9);
+}
+
+#[test]
+fn schedule_drift_is_reported_and_never_repaired() {
+    for (kind, key, bad, state) in [
+        (
+            "schedule",
+            "snapshotSchedulePolicy",
+            json!({"schedule":{"dailySchedule":{"daysInCycle":1,"startTime":"04:00"}},"retentionPolicy":{"maxRetentionDays":7,"onSourceDiskDelete":"KEEP_AUTO_SNAPSHOTS"}}),
+            "drift",
+        ),
+        ("schedule", "status", json!("INVALID"), "drift"),
+        ("disk", "resourcePolicies", json!(["other"]), "drift"),
+        ("disk", "resourcePolicies", json!([]), "missing"),
+    ] {
+        let mut c = scheduled();
+        c.snapshots = Some(json!({"status":200,"body":{"items":[copy("forge-new", 5)]}}));
+        backup(&mut c, "current");
+        c.data.get_mut(kind).unwrap().insert(key, bad);
+        backup(&mut c, state);
+        if state == "drift" {
+            c.run(&["schedule"], false);
+        }
+        assert_eq!(c.creates.len(), 9);
+    }
+}
+
+#[test]
+fn unusable_snapshot_answers_are_unknown_and_never_current() {
+    let mut c = scheduled();
+    let good = copy("forge-new", 5);
+    let mut replies = vec![
+        json!({"status":403,"body":{}}),
+        json!({"status":404}),
+        json!({"status":200,"body":null}),
+        json!({"status":200,"body":[]}),
+        json!({"status":200,"body":{"items":{}}}),
+        json!({"status":200,"body":{"items":[null]}}),
+        json!({"status":200,"body":{"items":[good.clone(), 123]}}),
+        json!({"status":200,"body":{"items":vec![good.clone(); 101]}}),
+        json!({"status":200,"body":{"items":[],"nextPageToken":"more"}}),
+    ];
+    for (key, bad) in [
+        ("name", json!("bad\"name")),
+        ("id", json!("0")),
+        ("id", json!(13)),
+        ("status", json!("NEW")),
+        ("autoCreated", json!("true")),
+        ("sourceDiskId", json!("x")),
+        ("creationTimestamp", json!(ago(-1))),
+        ("creationTimestamp", json!("2026-12-17")),
+        ("creationTimestamp", json!("2026-13-17T01:00:00Z")),
+        ("creationTimestamp", json!(" 2026-12-17T01:00:00Z")),
+        ("creationTimestamp", json!(null)),
+    ] {
+        let mut row = good.clone();
+        row.insert(key, bad);
+        replies.push(json!({"status":200,"body":{"items":[row]}}));
+    }
+    // An older row is held to the same form as the newest.
+    let mut older = copy("forge-old", 29);
+    older.insert("id", "0");
+    replies.push(json!({"status":200,"body":{"items":[good.clone(), older]}}));
+    for reply in replies {
+        c.snapshots = Some(reply);
+        backup(&mut c, "unknown");
+    }
+    c.snapshots = Some(json!({"status":200,"body":{"items":vec![good; 100]}}));
+    backup(&mut c, "current");
+}
+
+/// Google expires the copies. No request here can replace a disk, detach a
+/// policy or touch a snapshot.
+#[test]
+fn scheduling_only_inserts_a_policy_and_attaches_it() {
+    let mut c = scheduled();
+    let before = c.data.clone();
+    c.run(&["schedule"], true);
+    backup(&mut c, "pending");
+    assert_eq!(c.creates[7..], ["schedule", "attach-schedule"]);
+    assert_eq!(c.data, before);
+    assert_eq!(
+        before["disk"]["resourcePolicies"],
+        before["attach-schedule"]["resourcePolicies"]
+    );
 }

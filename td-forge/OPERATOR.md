@@ -334,8 +334,10 @@ services and builds main from GitHub:
    One that reports `diverged` first is retried with `publish`.
 
 This repairs a build. It does not bring back data that a defect or a
-failed disk destroyed; the periodic whole-disk backup below is for that.
-Restoring one loses every grant, landing and review made since.
+failed disk destroyed; the
+[daily disk snapshots](../td-infra/OPERATING.md#daily-disk-snapshots) that
+td-infra schedules in Google Cloud are for that. Restoring one loses every
+grant, landing and review made since.
 
 ### Watch the database's headroom
 
@@ -393,7 +395,8 @@ interrupted growth.
    `git ls-remote URL refs/heads/main` using independent read access.
    Builders dial out. No inbound SSH to a laptop is needed.
 
-For a whole-disk backup, pause submissions and approvals, set builder
+On Google Cloud the daily snapshots copy the whole disk while the forge
+runs. For a whole-disk backup by hand, on any host, pause submissions and approvals, set builder
 capacity to zero and let active jobs finish. Wait for both mirrors to
 report current. Save their tips, the queue, landing log, builder and
 agent policy, SSH fingerprints and intended grants outside the VM.

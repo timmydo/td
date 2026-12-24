@@ -108,7 +108,8 @@ Confirm the credit and its renewal independently.
    on each enabled machine. The higher number wins among available
    workers. A running laptop offers its slot on battery too. With both
    offline, submissions wait. Checks never run on the forge.
-5. Verify individual approval, mirror reconciliation and an independent
+5. Turn on the [daily disk snapshots](OPERATING.md#daily-disk-snapshots).
+   Verify individual approval, mirror reconciliation and an independent
    [backup and restore](BACKUP.md) before switching writers. Monitor
    [storage, mirrors and worker availability](MONITOR.md) with zero
    minimum online slots when local machines may sleep. Review the

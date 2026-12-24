@@ -79,6 +79,12 @@ nonzero exit, a missing line or an invalid result as an alert. Samples
 can cross independent state changes. Avoid treating a sample as
 authorization for publication, backups or failover.
 
+## Daily disk copies
+
+The sample above does not see them: `td-infra status forge` reports the
+age of the newest [daily snapshot](DESIGN.md#daily-disk-backups) and warns
+past two days, and `schedule-status forge` fails then. Both need a login.
+
 ## Certificate renewal alerts
 
 From a machine that reaches the review HTTPS listener, run the following

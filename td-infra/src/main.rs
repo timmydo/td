@@ -105,9 +105,9 @@ td-infra --context NAME apply bootstrap ABS_DESKTOP_CLIENT_JSON|--session USER_E
 td-infra exchange PROFILE bootstrap USER_EMAIL
 td-infra --context NAME login ABS_DESKTOP_CLIENT_JSON | logout
 td-infra [--context NAME] plan forge | status forge | preflight forge [dns]
-td-infra [--context NAME] verify-upload forge ARCHIVE | schedule-status forge DAYS
+td-infra [--context NAME] verify-upload forge ARCHIVE | schedule-status forge
 td-infra [--context NAME] apply forge [ACTION]
-    ACTION: upload ARCHIVE | publish IP | snapshot TAG | recover TAG | schedule DAYS
+    ACTION: upload ARCHIVE | publish IP | snapshot TAG | recover TAG | schedule
             recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
 Production changes require --context NAME. Apply without ACTION provisions the machine.
 A command given ABS_DESKTOP_CLIENT_JSON signs in to Google. Put --browser desktop|print
@@ -122,7 +122,7 @@ td-infra preflight PROFILE ENROLLMENT_DIR LOGIN.pub ADMIN.pub [RAW]
 td-infra package PROFILE RAW ARCHIVE.tar.gz
 td-infra exchange PROFILE preflight [dns]
 td-infra exchange PROFILE recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
-td-infra exchange PROFILE schedule DAYS|schedule-status DAYS
+td-infra exchange PROFILE schedule|schedule-status
 td-infra exchange PROFILE status|provision|publish IP|snapshot TAG|recover TAG
 td-infra certificates PROFILE --apply ABS_TD_NET DAYS
 td-infra monitor [--apply] OPERATOR_ALIAS OBSERVER_ALIAS MIN_FREE_MIB MIN_ONLINE_SLOTS

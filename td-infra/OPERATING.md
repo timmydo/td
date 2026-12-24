@@ -156,6 +156,107 @@ The agent keeps no token, client file or registry of its own. It never
 copies `gcp.token`, the client file or a sign-in URL off the operator
 computer.
 
+## Daily disk snapshots
+
+Google copies the forge's whole disk every day and keeps 14 copies
+([contract](DESIGN.md#daily-disk-backups)).
+
+### Turn them on
+
+Once per deployment, with a td-infra and td-net built from the same
+trusted checkout:
+
+1. End any operator session and read the plan. Its two `schedule` rows
+   are the policy and its attachment.
+
+   ```sh
+   td-infra --context prod plan forge
+   td-infra --context prod plan bootstrap USER_EMAIL
+   ```
+
+2. Repeat [bootstrap](BOOTSTRAP.md) with the same recipient, unless it
+   already granted the `backup` role. The human signs in as the project
+   administrator. On a deployment set up without that role it adds the
+   role and its grant, and nothing else.
+
+   ```sh
+   td-infra --context prod --browser desktop apply bootstrap /absolute/desktop.json USER_EMAIL
+   ```
+
+3. Log in with the agent Google account, attach the schedule and look.
+   Google can take minutes to apply a new grant: if the first command
+   fails, inspect the state before repeating it.
+
+   ```sh
+   td-infra --context prod --browser desktop login /absolute/desktop.json
+   td-infra --context prod apply forge schedule
+   td-infra --context prod status forge
+   ```
+
+   The state is `pending`. Save the receipt with its disk and policy IDs
+   outside the forge.
+4. Run `status forge` again after two days and require `current`, then
+   whenever you are signed in. Report any `WARNING, daily backup` line to
+   the human.
+
+### Try a restore
+
+**These steps are untried.** They start a second machine from a copy, in a
+network of its own that cannot reach out, and leave the live forge, its
+disk, address, network and DNS name alone. The copy holds the forge's
+host, publisher and TLS keys and starts its publishers at boot, so the
+network must be closed before the machine exists. The project
+administrator does the cloud steps in the Google console: the deployment
+account cannot read a snapshot. The human approves each step.
+
+1. Run `status forge` and note the newest snapshot's name and age. From
+   the live forge save `ssh operator host-key`, `show-ref`, `main-policy`,
+   `agents`, `list-keys`, `issues` and `landing-log`.
+2. Create a VPC network `forge-trial` with a custom subnet
+   `10.43.0.0/24` in the forge's region and no peering. Give it exactly two
+   firewall rules: deny **all egress** to `0.0.0.0/0` with priority 0, and
+   allow ingress on TCP 22 from your own address alone. Check that both
+   name the network `forge-trial`.
+3. Create a balanced disk `forge-trial` from that snapshot, in the
+   forge's zone.
+4. Create a VM `forge-trial` of the forge's machine type with that disk as
+   its boot disk, on that network, with a gVNIC interface, an ephemeral
+   external address, no service account and Secure Boot off. Never select
+   the forge's reserved address. Note the time.
+5. Read the VM's serial console until the login prompt. On the operator
+   computer add an SSH alias `forge-trial` with the VM's ephemeral
+   address, user `td-git`, the operator key and a known-hosts file of its
+   own that pins the saved host key to that address. A different key
+   means the wrong machine: stop.
+6. Compare with what step 1 saved. Main, issues and landings may lag by
+   the copy's age and must otherwise agree.
+
+   ```sh
+   ssh forge-trial main-policy
+   ssh forge-trial show-ref
+   ssh forge-trial agents
+   ssh forge-trial list-keys
+   ssh forge-trial issues
+   ssh forge-trial landing-log
+   ssh forge-trial db-stats
+   ssh forge-trial mirrors
+   ```
+
+   The database answers only after its own recovery. The mirrors must
+   show no newer publication than the copy. Then clone main through an
+   agent key and an alias with that address, and run
+   `git fsck --strict --full` in the clone.
+7. Note how long it took from step 4 until the forge answered, and which
+   snapshot it was.
+8. Delete the VM `forge-trial`, then the disk, the two firewall rules, the
+   subnet and the network of that name, and the two SSH aliases. Read each
+   name before confirming. Delete no snapshot. Finish with `status forge`,
+   which must report the live machine as before.
+
+To replace a lost forge from a copy, follow
+[Deploy and replace a cloud VM](../td-forge/OPERATOR.md#deploy-and-replace-a-cloud-vm):
+fence the old machine first. Everything after the copy is lost.
+
 ## On expiry
 
 - `stale Google credential, repeat login`, or a Google refusal after a

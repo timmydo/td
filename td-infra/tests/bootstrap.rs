@@ -144,6 +144,14 @@ impl Cloud {
                 (key, body["policy"].clone())
             };
             assert_eq!(policy["etag"], json!("ACAB"));
+            // A grant keeps every binding that is already there.
+            if let Some(old) = self.resources.get(&path) {
+                let kept = policy["bindings"].as_arr().unwrap();
+                assert!(old["bindings"].as_arr().unwrap().iter().all(|b| kept
+                    .iter()
+                    .any(|k| k["role"] == b["role"] && k["members"] == b["members"])));
+                self.resources.remove(&path);
+            }
             if self.stale {
                 return ok(policy);
             }
@@ -201,7 +209,7 @@ fn wait_for_account_visibility_without_repeating_creation() {
     };
     cloud.run(true, None);
     assert_eq!(cloud.account_reads, 5);
-    assert_eq!(cloud.changes, 9);
+    assert_eq!(cloud.changes, 11);
 }
 
 #[test]
@@ -260,15 +268,15 @@ fn grants_are_narrow_and_bootstrap_resumes_after_each_lost_reply() {
     let mut cloud = Cloud::default();
     cloud.run(true, None);
     assert_eq!(cloud.polls, 2);
-    assert_eq!(cloud.changes, 9);
+    assert_eq!(cloud.changes, 11);
     let expected = cloud.resources.clone();
     cloud.run(true, None);
-    assert_eq!(cloud.changes, 9);
-    for n in 1..=9 {
+    assert_eq!(cloud.changes, 11);
+    for n in 1..=11 {
         let mut interrupted = Cloud::default();
         interrupted.run(false, Some(n));
         interrupted.run(true, None);
-        assert_eq!(interrupted.changes, 9);
+        assert_eq!(interrupted.changes, 11);
         assert_eq!(interrupted.resources, expected);
     }
     for (key, role) in expected.iter().filter(|(k, _)| k.contains("/roles/")) {
@@ -283,7 +291,19 @@ fn grants_are_narrow_and_bootstrap_resumes_after_each_lost_reply() {
                     json!("storage.objects.get")
                 ]
             );
+        } else if key.contains("_backup_") {
+            assert_eq!(
+                perms,
+                &[
+                    json!("compute.disks.addResourcePolicies"),
+                    json!("compute.resourcePolicies.create"),
+                    json!("compute.resourcePolicies.get"),
+                    json!("compute.resourcePolicies.use"),
+                    json!("compute.snapshots.list"),
+                ]
+            );
         } else {
+            assert!(!perms.contains(&json!("compute.disks.addResourcePolicies")));
             assert!(perms.contains(&json!("compute.instances.create")));
             assert!(perms
                 .iter()
@@ -291,6 +311,35 @@ fn grants_are_narrow_and_bootstrap_resumes_after_each_lost_reply() {
                     && !p.as_str().unwrap().ends_with(".delete")));
         }
     }
+}
+
+/// A project set up before the daily backup gains its role and grant by
+/// repeating bootstrap. Nothing that is already there changes.
+#[test]
+fn an_older_deployment_gains_only_the_backup_role() {
+    let mut cloud = Cloud::default();
+    cloud.run(true, None);
+    let complete = cloud.resources.clone();
+    let id = "td_forge_backup_forge_test";
+    let role = format!("https://iam.googleapis.com/v1/projects/git-forge-1/roles/{id}");
+    assert!(cloud.resources.remove(&role).is_some());
+    let policy = cloud
+        .resources
+        .get_mut(&format!("{PROJECT}:getIamPolicy"))
+        .unwrap();
+    let older: Vec<_> = policy["bindings"]
+        .as_arr()
+        .unwrap()
+        .iter()
+        .filter(|b| !b["role"].as_str().unwrap().ends_with(id))
+        .cloned()
+        .collect();
+    assert_eq!(older.len(), 1);
+    policy.insert("bindings", older);
+    cloud.changes = 0;
+    cloud.run(true, None);
+    assert_eq!(cloud.changes, 2);
+    assert_eq!(cloud.resources, complete);
 }
 
 #[test]
@@ -315,7 +364,7 @@ fn refuse_drift_and_unconfirmed_grants() {
         let mut copy = cloud.clone();
         copy.resources.get_mut(url).unwrap().insert(key, val);
         copy.run(false, None);
-        assert_eq!(copy.changes, 9);
+        assert_eq!(copy.changes, 11);
     }
     Cloud {
         stale: true,
@@ -349,6 +398,6 @@ fn inspect_impersonation_policy_before_any_grant() {
             .resources
             .insert(key, json!({"version":3,"etag":"ACAB","bindings":[grant]}));
         cloud.run(false, None);
-        assert_eq!(cloud.changes, 6);
+        assert_eq!(cloud.changes, 7);
     }
 }

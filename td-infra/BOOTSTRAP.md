@@ -36,7 +36,7 @@ it carefully. It can differ from the administrator who
 approves bootstrap in the browser. IAM changes are additive. Repeating
 with a different recipient can grant access to both.
 
-The plan lists the exact requested services and three project custom
+The plan lists the exact requested services and four project custom
 roles. Their names derive from the service account ID. Scope matters.
 
 * The deployment service account receives the Compute preflight
@@ -46,14 +46,21 @@ roles. Their names derive from the service account ID. Scope matters.
   project. A namespace only separates names. Use this setup in a shared
   project only if each deployment operator can be trusted across that
   project. Review inherited access, existing grants and service agents.
+* The `backup` role lets the same account create, read and attach
+  [snapshot schedules](DESIGN.md#daily-disk-backups) and list snapshots,
+  also at project scope: `compute.resourcePolicies.create`, `.get` and
+  `.use`, `compute.disks.addResourcePolicies` and
+  `compute.snapshots.list`. It cannot detach or delete a schedule, delete
+  a snapshot or make a disk from one. Repeating bootstrap on a project
+  set up without this role adds it and its grant only.
 * The same account can get and create objects in the named staging
   bucket. Keep unrelated data out of it. Uniform bucket-level access
   and public access prevention are required. Local checks cannot rule
   out other authorized writers.
 * Only the named deployment account receives a new binding for the
   human's token-generation permission. No service account keys are
-  issued. The bootstrap roles do not grant deletion, snapshot
-  administration, Cloudflare access or authority to edit IAM policies.
+  issued. The bootstrap roles do not grant deletion, access to a
+  snapshot's contents, Cloudflare access or authority to edit IAM policies.
 
 ## Apply and verify
 

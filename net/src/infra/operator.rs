@@ -73,10 +73,14 @@ fn usage<'a>(method: &str, path: &'a str) -> Option<Route<'a>> {
 }
 
 fn role_id(id: &str) -> bool {
-    let Some(account) = ["td_forge_compute_", "td_forge_upload_", "td_forge_login_"]
-        .iter()
-        .find_map(|stem| id.strip_prefix(stem))
-    else {
+    let Some(account) = [
+        "td_forge_compute_",
+        "td_forge_upload_",
+        "td_forge_backup_",
+        "td_forge_login_",
+    ]
+    .iter()
+    .find_map(|stem| id.strip_prefix(stem)) else {
         return false;
     };
     (6..=30).contains(&account.len())
@@ -341,7 +345,7 @@ mod tests {
             assert!(parsed("GET", &format!("{USAGE}/{svc}?fields=name,state")));
             assert!(!parsed("GET", &format!("{USAGE}/{svc}")));
         }
-        for kind in ["compute", "upload", "login"] {
+        for kind in ["compute", "upload", "backup", "login"] {
             assert!(parsed(
                 "GET",
                 &format!("{IAM}/roles/td_forge_{kind}_forge_test")
