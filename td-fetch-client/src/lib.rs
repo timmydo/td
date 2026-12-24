@@ -342,6 +342,36 @@ pub trait ReplySink {
     fn body(&mut self, len: usize) -> Option<&mut [u8]>;
 }
 
+/// A counted GET or form POST into caller storage, with no redirects.
+/// Even an empty POST carries Some. The caller checks each hop's reach.
+pub fn navigation_into(
+    url: &str,
+    headers: &[(&str, &str)],
+    post: Option<&[u8]>,
+    limit: u64,
+    public: bool,
+    storage: &mut impl ReplySink,
+) -> Result<u16, Error> {
+    let (mut reader, written) = send(
+        if post.is_some() { "POST" } else { "GET" },
+        url,
+        headers,
+        post.unwrap_or_default(),
+        limit,
+        Shape {
+            watch: None,
+            unix_socket: None,
+            tls_ca: None,
+            redirects: Some(0),
+            connect: None,
+            stream: false,
+            public,
+            deadline: None,
+        },
+    )?;
+    settle(receive(&mut reader, limit, storage), written)
+}
+
 /// Send one counted public request. The caller handles redirects and
 /// admission for each new hop. Returns the status only on completion.
 pub fn request_public_within(

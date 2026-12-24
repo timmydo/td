@@ -515,9 +515,10 @@ by who chose them:
   from so a rebound name carries none of it elsewhere
   (td-js/DESIGN.md, "Fetch", "Navigation and windows").
 
-**Bounds.** A navigation takes a body up to `MAX_DOCUMENT` (16 MiB),
-including pictures. A larger body is refused by the service and shown
-as an error. A direct download by Save link can stream 64 MiB (§5). A
+**Bounds.** A navigation asks the service for up to 64 MiB. Before
+reading the counted body, td-web refuses anything over `MAX_DOCUMENT`
+(16 MiB), including pictures, unless a Content-Disposition header
+names an attachment. Save link streams up to 64 MiB (§5). A
 picture is shown within td-ui's bounds (8192 pixels an axis, 16 Mi
 pixels): a larger JPEG, or a larger PNG that is not interlaced, is
 decoded at the largest of td-jpeg's scales that fits (td-picture/
@@ -3088,8 +3089,10 @@ is installed rather than let go when a reply arrives, which would give
 the new one all of `PAGES` but leave a blank pane when `Escape` stops
 it. A page's charges are held in it and returned when it drops: charges
 follow ownership. The body a reply td-web does not show keeps for a
-save (§5, "Saving"), at most `MAX_DOCUMENT`, is charged to its page's
-budget as that page's tree is, and shared (`Held`): a save or a
+save (§5, "Saving") is shared (`Held`). For attachments over 16 MiB,
+reserve the entire body under the root before allocation and keep
+that same charge through background waiting and rendering. Other
+held replies are charged to the page budget. A save or a
 td-pdf-view writer (§5, "Opening a PDF") holds a handle of it, and its
 charge is returned when the last handle drops, which may be after the
 page is gone and on that thread; it stays under the root's `PAGES`
@@ -3334,7 +3337,7 @@ relayout does not fit beside it and lets the old layout go first.
   their key maps and shelves, and the coverage scratch they share
   (td-ui's bound, increment 6; 7.1 MiB measured drawing every glyph of
   the three families at the least and greatest sizes);
-- the navigations' bodies, 67 MB (`MAX_WORKERS` of `MAX_DOCUMENT`, a
+- the navigations' bodies outside the root, 67 MB (`MAX_WORKERS` of `MAX_DOCUMENT`, a
   save's among them, §5), a page's decoded text standing in its body's
   place (§3);
 - the subresources' bodies, 32 MiB (`MAX_SUBRESOURCES` of
@@ -6543,8 +6546,6 @@ order; each is its own design amendment when it starts:
   sprite sheets are used, its referenced elements written out with the
   drawing, bounded; links in a drawing; finding and selecting its
   text.
-- **Large attachments during navigation.** Offer saving a navigated
-  attachment past `MAX_DOCUMENT` without requiring Save link first.
 - **More of saving**: a name and place
   chosen through td-portal's FileChooser, which today admits Firefox
   alone; saving the page as shown (its text) beside its source.

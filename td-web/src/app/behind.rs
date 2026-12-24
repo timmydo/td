@@ -5,7 +5,7 @@ use super::*;
 const LIMIT: usize = 2;
 const HOLD: usize = fetch::MAX_DOCUMENT as usize + (1 << 20);
 
-type Response = Result<fetch::Loaded, String>;
+type Response = Result<(fetch::Loaded, Option<td_alloc::Charge>), String>;
 
 #[derive(Default)]
 pub(super) enum Behind {
@@ -87,6 +87,7 @@ impl App {
             return None;
         }
         let room = root.charge(HOLD).ok()?;
+        let memory = root.try_clone().ok()?;
         let (tx, answer) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         self.workers.fetch_add(1, Ordering::SeqCst);
@@ -95,15 +96,17 @@ impl App {
             .spawn(move || {
                 let _worker = worker;
                 let screen = Screen::navigation(&blocking, &count, &site);
-                let response = fetch::navigate(
+                let mut navigation = fetch::Navigation::new(&memory);
+                let response = fetch::navigate_with_cache(
                     &screen,
                     fetcher.as_ref(),
                     &cookies,
-                    url,
-                    first,
+                    (url, first),
                     &|| cancel.load(Ordering::SeqCst),
                     None,
-                );
+                    (None, &mut navigation),
+                )
+                .map(|loaded| (loaded, navigation.charge));
                 drop(cookies);
                 let _ = tx.send(response);
                 drop(finished);

@@ -20,9 +20,9 @@ pub(crate) mod cache;
 
 /// The most redirects one navigation follows.
 pub const MAX_REDIRECTS: usize = 5;
-/// The most bytes of a body taken; the service refuses one past it.
+/// Ordinary navigation bodies fit in the fetch worker's allowance.
 pub const MAX_DOCUMENT: u64 = 16 << 20;
-/// A download streams up to the service's body limit.
+/// Explicit saves and navigated attachments can reach the service limit.
 pub const MAX_DOWNLOAD: u64 = 64 << 20;
 /// What a navigation asks for: a page, else text, else a picture td-web
 /// shows, else whatever there is.
@@ -197,11 +197,92 @@ fn preflight_headers(origin: &str, method: FetchMethod) -> [(&str, &str); 5] {
     ]
 }
 
+/// A counted navigation can exceed the worker's fixed allowance only
+/// for an attachment charged to the page root before reading its bytes.
+pub struct Navigation<'a> {
+    budget: &'a td_alloc::Budget,
+    pub charge: Option<td_alloc::Charge>,
+}
+
+impl<'a> Navigation<'a> {
+    pub fn new(budget: &'a td_alloc::Budget) -> Self {
+        Self {
+            budget,
+            charge: None,
+        }
+    }
+
+    fn admit(&mut self, reply: &Reply, len: usize) -> Result<(), &'static str> {
+        self.charge = None;
+        if len as u64 > MAX_DOWNLOAD {
+            return Err("attachment exceeds 64 MiB");
+        }
+        if len as u64 > MAX_DOCUMENT {
+            if reply.attachment().is_none() {
+                return Err("document exceeds 16 MiB");
+            }
+            self.charge = Some(
+                self.budget
+                    .charge(len)
+                    .map_err(|_| "no room for attachment")?,
+            );
+        }
+        Ok(())
+    }
+}
+
+struct Incoming<'a, 'b> {
+    reply: Reply,
+    navigation: &'a mut Navigation<'b>,
+    refusal: Option<&'static str>,
+}
+
+impl td_fetch_client::ReplySink for Incoming<'_, '_> {
+    fn header(&mut self, name: &str, value: &str) -> Option<()> {
+        td_fetch_client::ReplySink::header(&mut self.reply, name, value)
+    }
+
+    fn body(&mut self, len: usize) -> Option<&mut [u8]> {
+        if let Err(reason) = self.navigation.admit(&self.reply, len) {
+            self.refusal = Some(reason);
+            return None;
+        }
+        if td_alloc::resize_in(self.navigation.budget, &mut self.reply.body, len, 0).is_err() {
+            self.refusal = Some("no room for the response body");
+            return None;
+        }
+        Some(&mut self.reply.body)
+    }
+}
+
 /// One GET, following no redirect, `cookie` sent as its `cookie` header
 /// unless it is empty; and one POST of a form's body (DESIGN.md §11,
 /// "Forms"), which a fetcher that sends none refuses.
 pub trait Fetcher: Send + Sync {
     fn get(&self, url: &str, ask: Ask, cookie: &str) -> Result<Reply, String>;
+
+    /// Counted fixture transports already hold the body.
+    fn document(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        post: Option<(&str, Body<'_>)>,
+        navigation: &mut Navigation<'_>,
+    ) -> Result<Reply, String> {
+        let ask = Ask {
+            limit: MAX_DOWNLOAD,
+            ..ask
+        };
+        let reply = match post {
+            Some((origin, body)) => self.post(url, ask, cookie, origin, body)?,
+            None => self.get(url, ask, cookie)?,
+        };
+        navigation
+            .admit(&reply, reply.body.len())
+            .map_err(|why| td_alloc::string_in(navigation.budget, why).unwrap_or_default())?;
+        Ok(reply)
+    }
 
     /// A user-initiated download. Only fixtures return counted bodies.
     fn download(
@@ -344,6 +425,58 @@ fn stream(
 }
 
 impl Fetcher for Service {
+    fn document(
+        &self,
+        url: &str,
+        ask: Ask,
+        cookie: &str,
+        post: Option<(&str, Body<'_>)>,
+        navigation: &mut Navigation<'_>,
+    ) -> Result<Reply, String> {
+        let mut incoming = Incoming {
+            reply: Reply::default(),
+            navigation,
+            refusal: None,
+        };
+        let get = [
+            ("accept", ask.accept),
+            ("user-agent", USER_AGENT),
+            ("cookie", cookie),
+        ];
+        let form;
+        let (bytes, all) = match post {
+            Some((origin, body)) => {
+                form = form_headers(ask.accept, origin, body.media, cookie);
+                (Some(body.bytes), form.as_slice())
+            }
+            None => (None, get.as_slice()),
+        };
+        let headers = match all.split_last() {
+            Some((_, without)) if cookie.is_empty() => without,
+            _ => all,
+        };
+        incoming.reply.status = td_fetch_client::navigation_into(
+            url,
+            headers,
+            bytes,
+            MAX_DOWNLOAD,
+            ask.public,
+            &mut incoming,
+        )
+        .map_err(|why| {
+            let budget = incoming.navigation.budget;
+            match incoming.refusal {
+                None if matches!(&why, td_fetch_client::Error::Io(detail) if detail.is_empty()) => {
+                    td_alloc::string_in(budget, "incomplete response from the fetch service").ok()
+                }
+                Some(reason) => td_alloc::string_in(budget, reason).ok(),
+                None => td_alloc::format_in(budget, format_args!("{why}")).ok(),
+            }
+            .unwrap_or_default()
+        })?;
+        Ok(incoming.reply)
+    }
+
     fn download(
         &self,
         url: &str,
@@ -529,6 +662,8 @@ pub struct Loaded {
 /// that answered went, to be sent the same way again. A hop `screen`
 /// blocks is not asked: the navigation ends with td-web's notice of it
 /// (DESIGN.md, "Blocking").
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 pub fn navigate(
     screen: &Screen<'_>,
     fetcher: &dyn Fetcher,
@@ -545,7 +680,10 @@ pub fn navigate(
         (url, first.into()),
         stopped,
         post,
-        None,
+        (
+            None,
+            &mut Navigation::new(&td_alloc::Budget::new(128 << 20).unwrap()),
+        ),
     )
 }
 
@@ -556,7 +694,7 @@ pub(crate) fn navigate_with_cache(
     target: (Url, Resent),
     stopped: &dyn Fn() -> bool,
     post: Option<Post<'_>>,
-    cache: Option<&cache::Access>,
+    (cache, navigation): (Option<&cache::Access>, &mut Navigation<'_>),
 ) -> Result<Loaded, String> {
     follow(
         screen,
@@ -565,7 +703,7 @@ pub(crate) fn navigate_with_cache(
         target.0,
         target.1,
         stopped,
-        Journey::Navigation(post, cache),
+        Journey::Navigation(post, cache, navigation),
     )
     .map(|(loaded, _)| loaded)
 }
@@ -578,6 +716,7 @@ pub(crate) fn refresh(
     url: Url,
     first: Resent,
     stopped: &dyn Fn() -> bool,
+    navigation: &mut Navigation<'_>,
 ) -> Result<Loaded, String> {
     follow(
         screen,
@@ -586,7 +725,7 @@ pub(crate) fn refresh(
         url,
         first,
         stopped,
-        Journey::Refresh,
+        Journey::Refresh(navigation),
     )
     .map(|(loaded, _)| loaded)
 }
@@ -611,9 +750,13 @@ pub fn download(
     )
 }
 
-enum Journey<'a> {
-    Refresh,
-    Navigation(Option<Post<'a>>, Option<&'a cache::Access>),
+enum Journey<'a, 'b> {
+    Refresh(&'a mut Navigation<'b>),
+    Navigation(
+        Option<Post<'a>>,
+        Option<&'a cache::Access>,
+        &'a mut Navigation<'b>,
+    ),
     Download(Instant),
 }
 
@@ -624,13 +767,12 @@ fn follow(
     mut url: Url,
     first: Resent,
     stopped: &dyn Fn() -> bool,
-    journey: Journey<'_>,
+    mut journey: Journey<'_, '_>,
 ) -> Result<(Loaded, Option<td_fetch_client::Download>), String> {
-    let refresh = matches!(journey, Journey::Refresh);
-    let (post, download, cache) = match journey {
-        Journey::Refresh => (None, None, None),
-        Journey::Navigation(post, cache) => (post, None, cache),
-        Journey::Download(deadline) => (None, Some(deadline), None),
+    let refresh = matches!(journey, Journey::Refresh(_));
+    let (post, cache) = match &journey {
+        Journey::Navigation(post, cache, _) => (*post, *cache),
+        _ => (None, None),
     };
     let mut fragment = None;
     let mut inherit_fragment = true;
@@ -674,44 +816,49 @@ fn follow(
             return Err(STOPPED.into());
         }
         let ask = Ask::navigation(public);
-        let (reply, stream) = if let Some(deadline) = download {
-            let ask = Ask {
-                limit: MAX_DOWNLOAD,
-                deadline: Some(deadline),
-                ..ask
-            };
-            let mut reply = Reply::default();
-            let stream = fetcher.download(&url.text(), ask, cookie, stopped, &mut reply)?;
-            (reply, stream)
-        } else {
-            let reply = match post {
-                Some(body) => {
-                    let origin = request_origin(initiator, tainted, &url);
-                    let result = fetcher.post(&url.text(), ask, cookie, origin, body);
-                    cookies.invalidate_documents();
-                    result?
-                }
-                None => {
-                    let text = url.text();
-                    let load = || fetcher.get(&text, ask, cookie);
-                    if let Some(access) = cache.filter(|_| hops == 0) {
-                        access.get(
-                            &text,
-                            (first, cookies.cache_epoch()),
-                            cookie.is_empty() && available,
-                            stopped,
-                            load,
-                        )?
-                    } else {
-                        let reply = load()?;
-                        if hops != 0 {
-                            cookies.invalidate_documents();
-                        }
-                        reply
+        let (reply, stream) = match &mut journey {
+            Journey::Download(deadline) => {
+                let ask = Ask {
+                    limit: MAX_DOWNLOAD,
+                    deadline: Some(*deadline),
+                    ..ask
+                };
+                let mut reply = Reply::default();
+                let stream = fetcher.download(&url.text(), ask, cookie, stopped, &mut reply)?;
+                (reply, stream)
+            }
+            Journey::Navigation(_, _, nav) | Journey::Refresh(nav) => {
+                nav.charge = None;
+                let reply = match post {
+                    Some(body) => {
+                        let origin = request_origin(initiator, tainted, &url);
+                        let result =
+                            fetcher.document(&url.text(), ask, cookie, Some((origin, body)), nav);
+                        cookies.invalidate_documents();
+                        result?
                     }
-                }
-            };
-            (reply, None)
+                    None => {
+                        let text = url.text();
+                        let mut load = || fetcher.document(&text, ask, cookie, None, nav);
+                        if let Some(access) = cache.filter(|_| hops == 0) {
+                            access.get(
+                                &text,
+                                (first, cookies.cache_epoch()),
+                                cookie.is_empty() && available,
+                                stopped,
+                                load,
+                            )?
+                        } else {
+                            let reply = load()?;
+                            if hops != 0 {
+                                cookies.invalidate_documents();
+                            }
+                            reply
+                        }
+                    }
+                };
+                (reply, None)
+            }
         };
         if stopped() {
             return Err(STOPPED.into());
@@ -1556,6 +1703,33 @@ pub mod tests {
     }
 
     #[test]
+    fn only_attachments_can_reserve_more_than_the_worker_allowance() {
+        use td_fetch_client::ReplySink;
+        let max = MAX_DOWNLOAD as usize;
+        let budget = td_alloc::Budget::new(max + td_alloc::Budget::metadata_bytes()).unwrap();
+        let mut nav = Navigation::new(&budget);
+        let mut sink = Incoming {
+            reply: Reply::default(),
+            navigation: &mut nav,
+            refusal: None,
+        };
+        sink.header("content-disposition", "inline").unwrap();
+        assert!(sink.body(max).is_none());
+        assert_eq!(sink.reply.body.capacity(), 0);
+        sink.header("content-disposition", "attachment").unwrap();
+        assert!(sink.body(max + 1).is_none());
+        let other = budget.charge(1).unwrap();
+        assert!(sink.body(max).is_none());
+        assert_eq!(sink.reply.body.capacity(), 0);
+        drop(other);
+        assert_eq!(sink.body(max).unwrap().len(), max);
+        assert_eq!(budget.used(), budget.limit());
+        drop(sink);
+        drop(nav);
+        assert_eq!(budget.used(), td_alloc::Budget::metadata_bytes());
+    }
+
+    #[test]
     fn automatic_refresh_keeps_public_reach_and_refuses_redirects() {
         let at = "https://example.org/log";
         let table = Table::default().redirect(at, "/next");
@@ -1565,7 +1739,16 @@ pub mod tests {
             public: true,
             tainted: false,
         };
-        assert!(refresh(&Screen::NONE, &table, &jar(), url(at), first, &going).is_err());
+        assert!(refresh(
+            &Screen::NONE,
+            &table,
+            &jar(),
+            url(at),
+            first,
+            &going,
+            &mut Navigation::new(&td_alloc::Budget::new(1 << 20).unwrap())
+        )
+        .is_err());
         assert_eq!(table.reach(), [(at.to_owned(), true)]);
     }
 

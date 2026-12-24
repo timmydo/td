@@ -1305,3 +1305,44 @@ fn download_streams_past_the_page_limit_and_cancel_discards_the_partial_file() {
         compositor.stop();
     }
 }
+
+#[test]
+#[ignore = "ready supplies the disposable native compositor"]
+fn a_navigated_attachment_uses_the_counted_body_once() {
+    use td_fs::TempDir;
+    const ADDRESS: &str = "https://example.org/report";
+    let server = TempDir::new_in(Path::new("/dev/shm"), "td-report-seat").unwrap();
+    let mut compositor = Compositor::start(server.path(), Controls::default());
+    let runtime = TempDir::new_in(Path::new("/dev/shm"), "td-report").unwrap();
+    let directory = runtime.join("Downloads");
+    std::fs::create_dir(&directory).unwrap();
+    let service = MockFetch::start_with(
+        runtime.path(),
+        vec![(ADDRESS, "text/html", vec![42; 16777217])],
+        vec![(
+            ADDRESS,
+            "content-disposition: attachment; filename=report.bin",
+        )],
+    );
+    let web = Web::launch(runtime.path(), &compositor.display(), ADDRESS, true);
+    web.placement(&compositor);
+    web.until(&[("loading", "none"), ("status", "200")]);
+    assert!(web.text().contains("attachment"));
+    assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+    web.request(&["action", "save"]);
+    web.until(&[
+        ("saving", "0"),
+        (
+            "line",
+            "saved 16777217 bytes of example.org/report in Downloads as report.bin",
+        ),
+    ]);
+    assert_eq!(
+        std::fs::read(directory.join("report.bin")).unwrap(),
+        vec![42; 16777217]
+    );
+    assert_eq!(service.asked(), [ADDRESS]);
+    web.request(&["action", "close"]);
+    assert!(web.finish());
+    compositor.stop();
+}

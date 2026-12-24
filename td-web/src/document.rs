@@ -99,7 +99,7 @@ pub struct Document {
     /// A reply td-web does not show, kept as it arrived for a save or for
     /// td-pdf-view
     /// (DESIGN.md §5, "Saving"), shared: each takes a handle, and the body
-    /// goes when the last lets go. At most `MAX_DOCUMENT` beside a page of
+    /// goes when the last lets go. At most `MAX_DOWNLOAD` beside a page of
     /// a few lines.
     held: Option<Held>,
     /// Whether the kept reply is a PDF (td-ui's `viewer::is_pdf`), which
@@ -221,7 +221,7 @@ impl Document {
             fonts,
             stopped,
             root,
-            &Delivery::default(),
+            &mut Delivery::default(),
             None,
         )? {
             Ok(doc) => Some(doc),
@@ -269,7 +269,7 @@ impl Document {
         fonts: Option<&FontData>,
         stopped: &AtomicBool,
         root: &Budget,
-        delivery: &Delivery,
+        delivery: &mut Delivery,
         room: Option<&mut Option<(Url, Vec<u8>)>>,
     ) -> Option<Result<Self, Gathered>> {
         let source = reading.2;
@@ -301,7 +301,7 @@ impl Document {
         fonts: Option<&FontData>,
         stopped: &AtomicBool,
         root: &Budget,
-        delivery: &Delivery,
+        delivery: &mut Delivery,
         room: Option<&mut Option<(Url, Vec<u8>)>>,
     ) -> Option<Result<Self, Gathered>> {
         if body.is_empty() && !(200..300).contains(&status) {
@@ -493,8 +493,10 @@ impl Document {
                 let held = match held {
                     Some(body) => {
                         let bytes = body.capacity();
-                        let owned = memory
-                            .charge(bytes)
+                        let owned = delivery
+                            .charge
+                            .take()
+                            .map_or_else(|| memory.charge(bytes), Ok)
                             .and_then(|charge| Resident::new(body, charge, bytes))
                             .and_then(|body| BudgetShared::new(&memory, body));
                         match owned {
@@ -583,6 +585,7 @@ impl ContentType {
 #[derive(Default)]
 pub struct Delivery {
     pub attachment: bool,
+    pub charge: Option<td_alloc::Charge>,
     pub name: Option<String>,
 }
 
@@ -974,7 +977,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         want,
         fonts,
         stopped,
-        delivery,
+        mut delivery,
         ask,
     } = reply;
     let mut script = script;
@@ -996,7 +999,7 @@ fn render_reply(reply: Reply, memory: &Budget) -> Rendered {
         fonts.as_ref().as_ref(),
         &stopped,
         memory,
-        &delivery,
+        &mut delivery,
         ask.then_some(&mut room),
     );
     if stopped.load(Ordering::SeqCst) {
@@ -1418,6 +1421,7 @@ impl Renderer {
             want,
             Delivery {
                 attachment: false,
+                charge: None,
                 name,
             },
             stopped,
@@ -1844,8 +1848,9 @@ pub(crate) mod tests {
             None,
             &AtomicBool::new(false),
             &root,
-            &Delivery {
+            &mut Delivery {
                 attachment: false,
+                charge: None,
                 name: name.map(str::to_owned),
             },
             None,

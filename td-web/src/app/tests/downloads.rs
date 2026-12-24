@@ -313,3 +313,41 @@ fn saving_a_page_restored_from_history_downloads_the_current_bytes() {
         b"<p>latest"
     );
 }
+
+#[test]
+fn a_large_attachment_is_saved_once_but_a_large_page_is_refused() {
+    let temp = home();
+    let bytes = vec![b'a'; fetch::MAX_DOCUMENT as usize + 1];
+    let file = "https://example.org/large";
+    let page = "https://example.org/page";
+    let table = Arc::new(
+        Table::default()
+            .reply(
+                file,
+                200,
+                &[
+                    ("content-type", "text/html"),
+                    ("content-disposition", "attachment; filename=big.html"),
+                ],
+                &bytes,
+            )
+            .reply(page, 200, &[("content-type", "text/html")], &bytes),
+    );
+    let mut a = app_over(table.clone());
+    a.home = Some(temp.to_path_buf());
+    typed(&mut a, file);
+    assert!(a.current.doc.holds());
+    assert!(a.renderer.budget().used() >= bytes.len());
+    assert!(downloaded(&temp).is_empty());
+    key(&mut a, "C-s");
+    assert!(save_done(&mut a).contains("big.html"));
+    assert_eq!(
+        std::fs::read(temp.join("Downloads/big.html")).unwrap(),
+        bytes
+    );
+    typed(&mut a, page);
+    assert!(!a.current.doc.holds());
+    assert!(framed_text(&mut a).contains("document exceeds 16 MiB"));
+    assert_eq!(table.urls(), [file, page]);
+    idle(&a);
+}

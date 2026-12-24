@@ -1279,11 +1279,15 @@ fn arrive(
     // Its hops are turned off by its first's site, so the key on the
     // notice of a redirect blocked lets the navigation through.
     let screen = Screen::navigation(&sheets.blocking, &sheets.tally, &url.destination.host);
+    let mut navigation = fetch::Navigation::new(renderer.budget());
     let response = if let Some(job) = sheets.behind.take() {
         if gone() {
             return None;
         }
-        job.receive(&gone)?
+        job.receive(&gone)?.map(|(loaded, charge)| {
+            navigation.charge = charge;
+            loaded
+        })
     } else if sheets.refresh {
         fetch::refresh(
             &screen,
@@ -1292,6 +1296,7 @@ fn arrive(
             copy_url(renderer.budget(), &url)?,
             sheets.request,
             &gone,
+            &mut navigation,
         )
     } else {
         fetch::navigate_with_cache(
@@ -1301,7 +1306,7 @@ fn arrive(
             (url.clone(), sheets.request),
             &gone,
             post,
-            sheets.cache.take().as_ref(),
+            (sheets.cache.take().as_ref(), &mut navigation),
         )
     };
     match response {
@@ -1364,6 +1369,7 @@ fn arrive(
                 want,
                 document::Delivery {
                     attachment: attachment.is_some(),
+                    charge: navigation.charge,
                     name,
                 },
                 stopped,
