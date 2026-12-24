@@ -1498,13 +1498,18 @@ report's builder; a failed run may carry none. Its entries are the
 builder's attestation from inside the job and rest on the provenance
 rule like the verdict. Reports that begin `td-forge ready 1` carry no
 manifest fields and stay readable. Hash and count the entire output
-stream. Elapsed time covers sandbox startup through exit. Treat the
-log as untrusted bytes. Only the trusted outer process creates the
-response. Prior evidence must match the full digest, passing stage,
-attempt, suite, builder binary, branch, revision, tip, source base and
-selection. On the same ticket also require the original main, result
-and tree. Across tickets the forge supplies the original pass only for
-a clean replay under the same check context. A standalone deployment
+stream. The worker ends the output of a failed check with a list: each
+step or command the manifest records as failed, then the tests the output
+names as failed, at most 16 KiB in all and nothing where there are none.
+It is part of that stream, so the digest, the length and the live log
+cover it, and like the rest of the log it decides nothing. Elapsed time
+covers sandbox startup through exit. Treat the log as untrusted bytes.
+Only the trusted outer process creates the response. Prior
+evidence must match the full digest, passing stage, attempt, suite,
+builder binary, branch, revision, tip, source base and selection.
+On the same ticket also require the original main, result and tree.
+Across tickets the forge supplies the original pass only for a clean
+replay under the same check context. A standalone deployment
 shares the trusted report directory between workers. Keep it private
 and back it up. The worker logs one `td-forge: timings` line per job
 from the manifest, and the report page shows where the run's time

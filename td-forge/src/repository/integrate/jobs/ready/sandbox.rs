@@ -168,6 +168,7 @@ pub(super) fn check(
     let mut child = cmd.spawn()?;
     drop(cmd);
     let mut hash = Sha256::new();
+    let mut failures = failures::Failures::new();
     // The manifest is read beside the log, so a pipe the kernel sized below
     // the manifest's bound never stalls the builder; the scope's end waits
     // for the reader.
@@ -176,20 +177,32 @@ pub(super) fn check(
         let manifest_thread = std::thread::Builder::new()
             .name("ready-manifest".into())
             .spawn_scoped(scope, || kept = fill(manifest_reader, &mut manifest));
-        let read = capture(admission, &mut reader, &mut hash, progress);
+        let read = capture(admission, &mut reader, &mut hash, &mut |part| {
+            failures.read(part);
+            progress(part);
+        });
         if read.is_err() || manifest_thread.is_err() {
             let _ = child.kill();
         }
         (read, child.wait())
     });
     let status = status?;
-    let (length, log) = read?;
+    let (mut length, mut log) = read?;
     manifest.truncate(kept?);
     let verdict = match status.code() {
         Some(0) => "pass",
         Some(code) if code == i32::from(REJECTED) => "fail",
         _ => return Err(io::Error::other("ready sandbox or candidate setup failed").into()),
     };
+    if verdict == "fail" {
+        let mut buf = [0; failures::SUMMARY];
+        let text = failures.summary(&manifest, &mut buf);
+        // Output like the rest: the digest, the length and the live log
+        // all cover it.
+        progress(text);
+        hash.update(text);
+        length = append(admission, &mut log, length, text)?;
+    }
     Ok(Run {
         verdict,
         output: hash.finalize(),
@@ -256,6 +269,22 @@ fn capture(
     let length = length?;
     log.rotate_left(offset);
     Ok((length, log))
+}
+
+/// Add `text` to a captured output of `length` bytes, of which `log` is the
+/// end. The new length.
+fn append(
+    admission: &impl Reservations,
+    log: &mut Vec<u8>,
+    length: u64,
+    text: &[u8],
+) -> Result<u64, Failure> {
+    let start = text.len().saturating_sub(record::LOG);
+    let kept = text.get(start..).ok_or_else(invalid)?;
+    let excess = (log.len() + kept.len()).saturating_sub(record::LOG);
+    log.drain(..excess.min(log.len()));
+    td_alloc::extend_from_slice_in(admission, log, kept).map_err(|_| refs::Error::Allocation)?;
+    Ok(length.checked_add(text.len() as u64).ok_or_else(invalid)?)
 }
 
 fn git(args: &[&str]) -> Command {
@@ -396,6 +425,23 @@ mod tests {
         std::os::unix::fs::symlink("seed-db", root.join("seed-store"))?;
         assert!(check().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn an_added_end_keeps_the_log_the_last_of_the_output() {
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        for len in [0, 5, record::LOG - 3, record::LOG] {
+            let mut all: Vec<_> = (0..len).map(|n| (n % 251) as u8).collect();
+            let mut log = all.clone();
+            let length = append(&alloc, &mut log, 1000 + len as u64, b"what failed");
+            all.extend_from_slice(b"what failed");
+            assert!(length.is_ok_and(|n| n == 1000 + all.len() as u64));
+            let start = all.len().saturating_sub(record::LOG);
+            assert_eq!(Some(log.as_slice()), all.get(start..));
+            let long: Vec<_> = (0..record::LOG + 7).map(|n| (n % 251) as u8).collect();
+            assert!(append(&alloc, &mut log, 0, &long).is_ok_and(|n| n == long.len() as u64));
+            assert_eq!(Some(log.as_slice()), long.get(7..));
+        }
     }
 
     #[test]

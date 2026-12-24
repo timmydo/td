@@ -1,5 +1,6 @@
 //! Optional td policy adapter. Git, build tools and caches stay on the worker.
 use super::*;
+mod failures;
 mod kvm;
 mod log;
 mod manifest;
