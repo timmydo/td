@@ -147,18 +147,7 @@ impl App {
         let Some(click) = click else {
             return false;
         };
-        let target = match click.action {
-            super::Action::Link(node, _) => node,
-            super::Action::Plain => click.target,
-        };
-        if self.focus != Focus::Page
-            || self.blocked_by_prompt()
-            || !self
-                .current
-                .doc
-                .page()
-                .is_some_and(|page| td_page::controls::ringed(page.tree.document(), target))
-        {
+        if self.focus != Focus::Page || self.blocked_by_prompt() || !click.hold_input {
             return false;
         }
         match input {

@@ -93,7 +93,7 @@ impl App {
             return;
         }
         if let Some(invalid) = invalid {
-            if let Action::Link(node, _) = action {
+            if let Action::Link(node, _) | Action::Forwarded(node) = action {
                 if Some(*node) == button {
                     self.report_invalid(form, *node, invalid);
                 }

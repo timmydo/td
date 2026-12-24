@@ -7048,7 +7048,7 @@ impl App {
         let summary = link
             .and_then(|at| self.current.view.ring(&laid).get(at))
             .is_some_and(|&(id, _)| laid.tree().is_summary(id));
-        let label = if (link.is_none() || summary) && self.current.doc.script.is_none() {
+        let label = if link.is_none() || summary {
             self.current
                 .view
                 .node_at(&laid, measure, &pane, x, y)

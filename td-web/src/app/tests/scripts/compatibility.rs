@@ -223,3 +223,134 @@ fn mdn_search_keeps_focus_across_a_result_and_a_pending_style_change() {
     assert!(text.contains("blurred") && text.contains("quiet"), "{text}");
     assert_eq!(table.urls(), [HERE]);
 }
+
+#[test]
+fn a_superseded_label_click_keeps_early_input_private() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<label>Password <input id=p type=password></label>
+        <input id=old><p id=m>waiting</p>
+        <script>
+        const m=document.getElementById('m');
+        setTimeout(()=>m.textContent='changed',0);
+        document.addEventListener('keydown',()=>m.textContent='leaked');
+        </script>"#,
+    );
+    assert!(app.current.task.is_some());
+    let old = by_id(&app, "old");
+    app.focus_control(old);
+    app.click_at(point(&app, 0, 1), 5000);
+    app.renderer.idle();
+    app.poll(0);
+    assert!(page_text(&app).contains("changed"));
+    assert!(app.current.task.is_some());
+    key(&mut app, "x");
+    assert_eq!(app.status_text(), "wait for the field to take focus");
+    computed::poll_until_idle(&mut app);
+    assert!(page_text(&app).contains("changed"));
+    assert_eq!(
+        laid(&app).tree().public(old),
+        Some(td_page::controls::Public::Text(""))
+    );
+}
+
+#[test]
+fn wikipedia_preferences_label_click_is_cancelable_at_either_stage() {
+    for (handler, expected) in [
+        ("", "label check input change"),
+        (
+            "label.onclick=e=>{e.preventDefault();report.textContent='blocked'}",
+            "blocked",
+        ),
+        (
+            "check.onclick=e=>{e.preventDefault();report.textContent=log.join(' ')}",
+            "label check",
+        ),
+        (
+            "label.onclick=()=>{check.disabled=true;report.textContent='disabled'}",
+            "disabled",
+        ),
+    ] {
+        let html = format!(
+            r#"<label for=c>Show references</label>
+            <input id=c type=checkbox><p id=report>waiting</p>
+            <script>
+            const log=[],label=document.querySelector("label"),check=document.getElementById("c"),report=document.getElementById("report");
+            label.addEventListener('click',()=>log.push('label'));
+            check.addEventListener('click',e=>{{if(e.isTrusted)log.push('check')}});
+            check.oninput=()=>log.push('input');
+            check.onchange=()=>{{if(check.checked)report.textContent=log.join(' ')+' change'}};
+            {handler}
+            </script>"#
+        );
+        let (mut app, table) = visit(true, 200, HTML, &html);
+        let check = by_id(&app, "c");
+        app.click_at(point(&app, 0, 1), 5000);
+        computed::poll_until_idle(&mut app);
+        let text = page_text(&app);
+        assert!(text.contains(expected), "{handler} {text}");
+        assert_eq!(
+            laid(&app).tree().public(check),
+            Some(td_page::controls::Public::Checkbox(
+                expected.ends_with("change")
+            ))
+        );
+        assert_eq!(table.urls(), [HERE]);
+    }
+}
+
+#[test]
+fn a_scripted_label_protects_private_input_during_both_clicks() {
+    let (mut app, _) = visit(
+        true,
+        200,
+        HTML,
+        r#"<label>Password <input id=p type=password></label>
+        <input id=old><p id=m>waiting</p>
+        <script>
+        document.addEventListener("keydown",()=>document.getElementById('m').textContent='leaked')
+        </script>"#,
+    );
+    let p = by_id(&app, "p");
+    let old = by_id(&app, "old");
+    app.focus_control(old);
+    app.click_at(point(&app, 0, 1), 5000);
+    for _ in 0..2 {
+        assert!(app.current.task.is_some());
+        key(&mut app, "x");
+        assert_eq!(app.status_text(), "wait for the field to take focus");
+        app.renderer.idle();
+        app.poll(0);
+    }
+    computed::poll_until_idle(&mut app);
+    assert_eq!(app.focused(), Some(p));
+    assert_eq!(app.current.field.as_ref().unwrap().entry.text(), "");
+    assert!(page_text(&app).contains("waiting"));
+}
+
+#[test]
+fn cancelling_a_labelled_submitter_never_sends_the_form() {
+    let (mut app, table) = visit(
+        true,
+        200,
+        HTML,
+        r#"
+    <form action=/submitted method=post><label for=b>Approve</label>
+       <button id=b>Send</button>
+    </form><p id=report>waiting</p>
+    <script>
+    const b=document.getElementById('b');
+    document.querySelector('form').onsubmit=e=>{
+       e.preventDefault();
+       if(e.submitter===b)document.getElementById('report').textContent='cancelled'
+    }
+    </script>"#,
+    );
+    app.click_at(point(&app, 0, 1), 5000);
+    computed::poll_until_idle(&mut app);
+    assert!(page_text(&app).contains("cancelled"));
+    assert_eq!(table.urls(), [HERE]);
+    assert!(table.posts.lock().unwrap().is_empty());
+}

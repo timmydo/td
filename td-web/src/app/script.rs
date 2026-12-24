@@ -119,6 +119,8 @@ struct Follow {
 
 struct Hit {
     driven: bool,
+    // Keep this even if a timer cancels the control's default action.
+    hold_input: bool,
     target: NodeId,
     action: Action,
     x: i64,
@@ -133,6 +135,9 @@ impl PageTask {
 
 enum Action {
     Link(NodeId, bool),
+    // Keep the pointer hit fixed while the control receives its own click.
+    Label(NodeId),
+    Forwarded(NodeId),
     Plain,
 }
 
@@ -195,10 +200,18 @@ impl App {
                 .get(at)
                 .filter(|(node, _)| on_path(laid, hit, *node))
                 .map_or(Action::Plain, |(node, _)| Action::Link(*node, behind)),
+            Click::Activate(Target::Label(id)) if self.label_target(hit) == Some(id) => {
+                Action::Label(id)
+            }
             Click::Activate(Target::Image(..) | Target::Label(_)) => Action::Plain,
+        };
+        let intended = match action {
+            Action::Link(node, _) | Action::Label(node) | Action::Forwarded(node) => node,
+            Action::Plain => hit,
         };
         let click = Hit {
             driven: self.driven,
+            hold_input: td_page::controls::ringed(laid.tree().document(), intended),
             target: hit,
             action,
             x,
@@ -213,6 +226,13 @@ impl App {
         self.post_click(click)
     }
 
+    fn label_target(&self, hit: NodeId) -> Option<NodeId> {
+        let laid = self.current.laid()?;
+        let id = crate::forms::labelled(laid.tree(), hit)?;
+        self.current.view.index_of(laid, id)?;
+        Some(id)
+    }
+
     fn post_click(&mut self, click: Hit) {
         if self.blocked_by_prompt() {
             return;
@@ -221,7 +241,7 @@ impl App {
             return;
         };
         if !script.running() {
-            self.script_default(click.action, click.x, click.y);
+            self.script_default(click);
             return;
         }
         if self.loading.is_some() {
@@ -254,10 +274,13 @@ impl App {
             self.want(),
             self.current.view.frame(&self.pane()).scroll(),
             Event::Click(
-                click.target,
-                match &click.action {
-                    Action::Link(id, _) => Some(*id),
-                    Action::Plain => None,
+                match click.action {
+                    Action::Forwarded(id) => id,
+                    _ => click.target,
+                },
+                match click.action {
+                    Action::Link(id, _) | Action::Forwarded(id) => Some(id),
+                    Action::Label(_) | Action::Plain => None,
                 },
             ),
         ) else {
@@ -275,9 +298,24 @@ impl App {
         });
     }
 
-    fn script_default(&mut self, action: Action, x: i64, y: i64) {
-        let click = match action {
+    fn script_default(&mut self, hit: Hit) {
+        let (x, y) = (hit.x, hit.y);
+        let click = match hit.action {
             Action::Plain => Click::Plain,
+            Action::Label(node) | Action::Forwarded(node) => {
+                if self.script_hit(x, y) != Some(hit.target)
+                    || self.label_target(hit.target) != Some(node)
+                {
+                    return;
+                }
+                if matches!(hit.action, Action::Label(_)) && self.live_edit() {
+                    return self.post_click(Hit {
+                        action: Action::Forwarded(node),
+                        ..hit
+                    });
+                }
+                Click::Activate(Target::Label(node))
+            }
             Action::Link(node, behind) => {
                 let Some(hit) = self.script_hit(x, y) else {
                     return;
@@ -648,7 +686,7 @@ impl App {
             // unchanged. Preserve the live hit check for form clicks.
             let form_click = controls_only
                 && match action {
-                    Action::Link(node, _) => {
+                    Action::Link(node, _) | Action::Label(node) | Action::Forwarded(node) => {
                         submission.is_some()
                             || td_page::controls::submits(page.tree.document(), *node)
                             || matches!(
@@ -686,7 +724,7 @@ impl App {
             // A changed fallback base cannot redirect a pending link.
             if click
                 .as_ref()
-                .is_some_and(|c| matches!(c.action, Action::Link(..)))
+                .is_some_and(|c| !matches!(c.action, Action::Plain))
                 && self.current.visible_url() != Some(&position.current.url)
             {
                 safe = false;
@@ -745,7 +783,7 @@ impl App {
                     self.request_submit(request, &click.action);
                 }
             } else if safe && !prevented {
-                self.script_default(click.action, click.x, click.y)
+                self.script_default(click)
             }
         } else if let Some(keys) = keys {
             self.finish_key(keys, prevented);
@@ -768,7 +806,8 @@ impl App {
                 Action::Link(node, _) => {
                     old.tree.href(*node).is_some() && old.tree.href(*node) == page.tree.href(*node)
                 }
-                _ => true,
+                Action::Label(_) | Action::Forwarded(_) => false,
+                Action::Plain => true,
             };
         // Compare markup to markup. The editor can filter or truncate it.
         let refresh_area = self.current.field.as_ref().is_some_and(|field| {

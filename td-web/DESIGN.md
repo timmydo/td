@@ -2853,7 +2853,8 @@ as relayout. Only one task runs on a page at once. The window polls
 for its answer. A changed document gets a fresh snapshot and layout.
 The window drops stale focus, selection and find positions and keeps
 form edits by node identity. A link or control must lie on the hit
-path at both dispatch and activation. A changed link target or base,
+path at both dispatch and activation, except for label forwarding
+("Form controls"). A changed link target or base,
 a changed tree for a control, or `preventDefault` cancels the action.
 Writes only to public values preserve submit and public checkbox clicks
 when the hit still matches. An explicit request made by clicking the
@@ -5717,14 +5718,19 @@ passing disabled ones, itself or by its group, and stopping at its
 ends. A click acts as `Space` does, and steps a select on, round from
 its last option to its first; it never follows a link the control is
 in. A control's `href` is no link's: neither shown nor followed.
-On a page without a script session, clicking a label focuses its
+Clicking a label focuses its
 usable control. It checks a radio, toggles a checkbox or activates a
 button or file chooser, leaving a select's current option alone.
 An explicit `for` takes the first matching ID in the same tree scope,
 otherwise the first labelable descendant supplies the control.
 An interactive child or image takes its own click, consistent with
 image hover and middle-click. The label adds no tab stop.
-A scripted page does not forward label clicks.
+On a scripted page, dispatch the label hit first. If uncanceled, give
+the associated control a separate cancelable click. Recheck the original
+hit, label association and control in the focus ring before forwarding
+and again before native activation. A tree change cancels forwarding.
+Neither stage redirects input intended for the new focus to a field
+that held focus before the click.
 
 `Space`, `Enter` or a click on a file input asks td-portal's trusted
 file chooser for its files (`pick.rs`; applications/portals.md, "Caller
