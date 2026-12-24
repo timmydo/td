@@ -768,6 +768,9 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             } else if let Some(wants) = opinions::wants(item.gate).filter(|_| link.is_some()) {
                 page.markup(format_args!("<br>{wants}"))?;
             }
+            if let Some(stands) = opinions::stands(item.review).filter(|_| link.is_some()) {
+                page.markup(format_args!("<br>{stands}"))?;
+            }
             page.text("</small></div>")?;
             // The badge is the row's one status, leading to its step.
             let failed = mark(item).and_then(|m| m.waits.as_ref());
@@ -970,6 +973,7 @@ fn detail<W: Write>(
 ) -> Result<(), Failure> {
     let mut reviews = Vec::new();
     let mut gate = opinion::Gate::default();
+    let mut progress = opinion::wanted::Progress::None;
     let mut notes = Page {
         admission: page.admission,
         body: Vec::new(),
@@ -1013,6 +1017,7 @@ fn detail<W: Write>(
                 history::related(db, &mut notes, token, true)?;
                 gate = opinion::gate(page.admission, db, token)?;
                 reviews = opinion::read(page.admission, db, revision)?;
+                progress = opinion::wanted::progress(db, revision, gate)?;
                 let full = origin::read(
                     page.admission,
                     db,
@@ -1111,7 +1116,16 @@ fn detail<W: Write>(
                 admission: page.admission,
                 body: Vec::new(),
             };
-            opinions::show(&mut said, &selected.objects, &reviews, gate)?;
+            opinions::show(
+                &mut said,
+                &selected.objects,
+                token,
+                &reviews,
+                gate,
+                // A selected prefix takes no review.
+                (Some(ticket.through) == Id::from_hex(ticket.format, &ticket.tip))
+                    .then_some(progress),
+            )?;
             // What follows the changes is rendered first, so a failure
             // still chooses the status before any of the page is sent.
             return diff::pr(

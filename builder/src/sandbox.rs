@@ -2053,6 +2053,8 @@ fn proc_fd_name(storage: &mut [u8; 32], fd: std::os::fd::RawFd) -> io::Result<&s
 /// hostile gate: the gate body owns the sandbox's user/mount namespaces
 /// (CAP_SYS_ADMIN inside) and can over-mount the parent — same trust model as
 /// every mount in this sandbox. A listed dir that no bind created is skipped.
+///
+/// `share_network`: stay in the caller's network namespace instead.
 #[allow(clippy::too_many_arguments)]
 pub fn host_shell(
     cmd: &str,
@@ -2066,6 +2068,7 @@ pub fn host_shell(
     ro_dirs: &[String],
     scratch: &Path,
     test_kvm: bool,
+    share_network: bool,
 ) -> io::Result<std::process::ExitStatus> {
     let newroot = scratch.join("root");
     fs::create_dir_all(&newroot)?;
@@ -2228,6 +2231,7 @@ pub fn host_shell(
     // parent" from "the reaper that already adopted me", so both reads agree
     // however early the parent died.
     let outer_parent = i64::from(std::process::id());
+    let network = if share_network { 0 } else { sys::CLONE_NEWNET };
 
     unsafe {
         command.pre_exec(move || {
@@ -2258,7 +2262,7 @@ pub fn host_shell(
                 sys::CLONE_NEWUSER
                     | sys::CLONE_NEWNS
                     | sys::CLONE_NEWPID
-                    | sys::CLONE_NEWNET
+                    | network
                     | sys::CLONE_NEWUTS,
             )
             .map_err(|e| {
@@ -2276,8 +2280,10 @@ pub fn host_shell(
                 .map_err(|e| { sys::warn(b"td-builder host-sandbox: FAILED mapping the identity uid/gid\n"); e })?;
             // Own network namespace (offline by construction, like `guix shell
             // -C`); bring its loopback up to match that posture.
-            sys::bring_loopback_up()
-                .map_err(|e| { sys::warn(b"td-builder host-sandbox: FAILED bringing loopback up\n"); e })?;
+            if network != 0 {
+                sys::bring_loopback_up()
+                    .map_err(|e| { sys::warn(b"td-builder host-sandbox: FAILED bringing loopback up\n"); e })?;
+            }
             // Fork: the child is PID 1 of the new PID namespace and goes on to set
             // up the mounts, then forks the command beneath it and serves as its
             // init; THIS process (the PID-ns parent, still in the outer PID ns)

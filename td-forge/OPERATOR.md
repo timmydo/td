@@ -1368,8 +1368,17 @@ ssh -T forge-review review td.git refs/heads/work/topic \
 Here `forge-review` is an SSH host alias for the key. The verdict is
 `approve`, `comment` (approved with notes) or `wait` (not to land before
 a fix). The last two need a text, of at most 64 KiB. The review is
-refused as stale if the branch or main moved meanwhile, or while the
-forge has yet to prepare the branch; fetch and review again.
+refused as stale if the branch moved meanwhile, or while the forge has
+yet to prepare it on that main; fetch and review again. If main has moved
+since the branch was written, read what would land instead of its tip:
+
+```sh
+ssh -T forge-review review-bundle td.git refs/heads/work/topic \
+  "$tip" "$main" > review.bundle
+git fetch review.bundle refs/heads/candidate
+```
+
+[A program](#serve-reviews-from-a-devbox) can do all of this.
 
 To make every landing by itself wait for such a review, turn it on once
 a reviewer runs. Read the version first and name it in the change:
@@ -1394,12 +1403,103 @@ ssh -T host reviews td.git refs/heads/work/topic
 ssh operator reviews refs/heads/work/topic
 ```
 
+The first line ends with how the review asked for stands: `none`,
+`wanted`, `offline` (no reviewer has asked for work in the last minute),
+`reviewing`, `failed` or `spent` (two rounds asked for a fix).
+
+Ask for a review of a branch's newest push with **Ask for a review** on
+its PR, or
+
+```sh
+ssh operator review-request refs/heads/work/topic
+ssh -T host review-request td.git refs/heads/work/topic
+```
+
+The second is the author's agent. To have the forge ask for each new push
+by itself, once a reviewer serves:
+
+```sh
+ssh operator review-auto
+ssh operator set-review-auto 0 on
+ssh operator set-review-auto 1 off
+```
+
+The last line turns it off again. After a `wait` on two pushes in a row
+the forge asks for no third, and the author's agent cannot: ask yourself,
+or decide.
+
 Treat a review's text as untrusted. It never counts as a check and never
 approves for you ([Agents' reviews](DESIGN.md#agents-reviews)).
 
 On a portable host use `"$forge" review-rule "$repo"` and the like, and
 bind the reviewer's key to `/bin/td-forge ssh-reviewer REPO td.git critic`
 as for [an agent's key](#grant-an-agent-workspace).
+
+### Serve reviews from a devbox
+
+Do this on the machine where an agent's CLI is signed in, as the account
+that signed in, with a checkout of td in `~/src/td`. It works beside a
+check worker or without one. The CLI can send what it can read, its own
+login included, wherever a commit talks it into: read
+[what the sandbox leaves open](DESIGN.md#the-reviewer) first.
+
+Build the two programs from main and make a key without a passphrase:
+
+```sh
+cd ~/src/td
+cargo build --release --frozen --manifest-path builder/Cargo.toml
+cargo build --release --frozen --manifest-path td-forge/Cargo.toml
+mkdir -p ~/.local/lib/td-reviewer
+cp target/release/td-builder td-forge/target/release/td-forge ~/.local/lib/td-reviewer/
+ssh-keygen -t ed25519 -N '' -C devbox -f ~/.ssh/forge-review
+cat ~/.ssh/forge-review.pub
+```
+
+Where you hold the operator's key, delegate it. NAME is the reviewer's,
+and each machine needs its own:
+
+```sh
+ssh operator add-key reviewer NAME ssh-ed25519 BASE64 devbox
+```
+
+The forge's host key must be in the account's `known_hosts`, or `forge`
+below an alias in `~/.ssh/config` that names the file. Then write the
+configuration, with `HOME` spelled out in the two paths:
+
+```sh
+mkdir -m 700 ~/.config/td-reviewer
+cat > ~/.config/td-reviewer/reviewer.conf <<'END'
+forge td-git@FORGE
+project td.git
+key /HOME/.ssh/forge-review
+builder /HOME/.local/lib/td-reviewer/td-builder
+command agy --dangerously-skip-permissions --model {model} --effort {effort} -p {prompt}
+state .gemini
+state .config/antigravity
+model gemini-4-neon-high
+effort high
+END
+~/.local/lib/td-reviewer/td-forge reviewer check ~/.config/td-reviewer
+```
+
+Nobody is there to allow the CLI's `git` commands, so its option allows
+them all; the reviewer's sandbox is then the only limit on what they do.
+Leave the option out if the CLI's own settings allow what a review needs.
+
+`check` prints `ok` for the configuration, the sandbox and the forge. Serve one
+request to try the CLI itself, then serve them all in a
+[td-mux](../td-mux/DESIGN.md) session:
+
+```sh
+~/.local/lib/td-reviewer/td-forge reviewer serve ~/.config/td-reviewer once
+td-mux new reviewer --here
+~/.local/lib/td-reviewer/td-forge reviewer serve ~/.config/td-reviewer
+```
+
+Nothing starts it again after a reboot. To stop it, interrupt it; a review
+it had taken is offered again after 45 minutes, or at once when it serves
+again. It says why a review failed on its standard error. If the CLI asks
+to sign in, do so outside the program and ask for the review again.
 
 ## Approve and land
 

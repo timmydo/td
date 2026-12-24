@@ -388,8 +388,9 @@ fn asked() -> Result<String, Failure> {
     Ok(original)
 }
 
-/// A reviewer's session: a Git read of main and every branch, or one
-/// review. It holds no grant and writes nothing else.
+/// A reviewer's session: a Git read of main and every branch, the next
+/// review asked for, the commits it is of, or one review. It holds no
+/// grant and writes nothing else.
 fn serve_reviewer(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -401,17 +402,24 @@ fn serve_reviewer(
     integrate::check_name(project)?;
     integrate::check_name(reviewer)?;
     let mut words = original.split(' ');
-    let input = io::stdin().lock();
-    if words.next() == Some("review") {
+    if let Some(op @ ("review" | "review-next" | "review-bundle")) = words.next() {
         if words.next() != Some(project) {
             return Err(Failure::Usage);
         }
+        if op == "review-next" {
+            return integrate::opinion::wanted::next(admission, path, reviewer, words, out);
+        }
+        if op == "review-bundle" {
+            return integrate::opinion::wanted::bundle(admission, path, words, out);
+        }
+        let input = io::stdin().lock();
         return integrate::opinion::post(admission, path, reviewer, words, input, out);
     }
     if parse(project, &original)? != Request::Fetch {
         return Err(Failure::AccessDenied);
     }
     let s = admit(admission, path, None)?;
+    let input = io::stdin().lock();
     s.objects
         .upload_refs(admission, s.format, &s.refs, input, out)
 }

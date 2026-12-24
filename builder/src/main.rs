@@ -8887,7 +8887,15 @@ struct HostSandboxArgs {
     /// `td-builder host-sandbox` directly on the host is the operator
     /// debugging the sandbox itself: operator trust, outside the boundary,
     /// same class as pointing TD_RECIPE_EVAL at old code.
-    store_items: Vec<(String, Option<String>)>,
+    ///
+    /// The flag marks `--bind-at SRC DEST` (repeatable), which binds SRC
+    /// writable at DEST. For a program that keeps state of its own between
+    /// runs; no check passes it.
+    store_items: Vec<(String, Option<String>, bool)>,
+    /// `--share-network`: stay in the caller's network namespace. With it
+    /// go the host's loopback services and abstract sockets, so only a
+    /// command that must reach the network gets it; no check does.
+    share_network: bool,
     /// `--no-daemon`: accepted for compatibility. The loop sandbox no longer binds
     /// the host daemon state in either mode.
     no_daemon: bool,
@@ -8904,13 +8912,15 @@ fn parse_host_sandbox_args(args: &[String]) -> Result<HostSandboxArgs, String> {
     let mut job_cwd = false;
     let mut store_from: Option<String> = None;
     let mut store_at: Option<String> = None;
-    let mut store_items: Vec<(String, Option<String>)> = Vec::new();
+    let mut store_items: Vec<(String, Option<String>, bool)> = Vec::new();
+    let mut share_network = false;
     let mut no_daemon = false;
     while i < args.len() && args[i] != "--" {
         match args[i].as_str() {
             "--expose-cwd" => expose_cwd = true,
             "--job-cwd" => job_cwd = true,
             "--no-daemon" => no_daemon = true,
+            "--share-network" => share_network = true,
             "--store-from" => {
                 i += 1;
                 if i >= args.len() || args[i] == "--" {
@@ -8930,13 +8940,14 @@ fn parse_host_sandbox_args(args: &[String]) -> Result<HostSandboxArgs, String> {
                 if i >= args.len() || args[i] == "--" {
                     return Err("--store-item needs a PATH".to_string());
                 }
-                store_items.push((args[i].clone(), None));
+                store_items.push((args[i].clone(), None, false));
             }
-            "--store-item-at" => {
+            flag @ ("--store-item-at" | "--bind-at") => {
                 if i + 2 >= args.len() || args[i + 1] == "--" || args[i + 2] == "--" {
-                    return Err("--store-item-at needs SRC and DEST".to_string());
+                    return Err(flag.to_string() + " needs SRC and DEST");
                 }
-                store_items.push((args[i + 1].clone(), Some(args[i + 2].clone())));
+                let writable = flag == "--bind-at";
+                store_items.push((args[i + 1].clone(), Some(args[i + 2].clone()), writable));
                 i += 2;
             }
             other => return Err(format!("unknown flag `{other}'")),
@@ -8948,7 +8959,7 @@ fn parse_host_sandbox_args(args: &[String]) -> Result<HostSandboxArgs, String> {
     }
     // args[i] is now "--" (or we ran off the end); the command follows it.
     if (expose_cwd && job_cwd) || i >= args.len() || i + 1 >= args.len() {
-        return Err("usage: td-builder host-sandbox [--expose-cwd|--job-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--no-daemon] -- CMD ARGS...".to_string());
+        return Err("usage: td-builder host-sandbox [--expose-cwd|--job-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--bind-at SRC DEST]... [--share-network] [--no-daemon] -- CMD ARGS...".to_string());
     }
     Ok(HostSandboxArgs {
         expose_cwd,
@@ -8956,6 +8967,7 @@ fn parse_host_sandbox_args(args: &[String]) -> Result<HostSandboxArgs, String> {
         store_from,
         store_at,
         store_items,
+        share_network,
         no_daemon,
         cmd: args[i + 1].clone(),
         cmd_args: args[i + 2..].to_vec(),
@@ -11892,7 +11904,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         //                      appears at its canonical /td/store path.
         // Without --store-from/--store-item the sandbox binds no host store.
         // Usage:
-        //   host-sandbox [--expose-cwd|--job-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--no-daemon] -- CMD ARGS...
+        //   host-sandbox [--expose-cwd|--job-cwd] [--store-from DIR [--store-at DEST]] [--store-item PATH]... [--store-item-at SRC DEST]... [--bind-at SRC DEST]... [--share-network] [--no-daemon] -- CMD ARGS...
         Some("host-sandbox") if args.len() >= 4 => {
             let parsed = match parse_host_sandbox_args(&args) {
                 Ok(p) => p,
@@ -11907,6 +11919,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 store_from,
                 store_at,
                 store_items,
+                share_network,
                 no_daemon,
                 cmd,
                 cmd_args,
@@ -11939,12 +11952,12 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 // Per-item store inputs (--store-item / --store-item-at): each
                 // declared input bound READ-ONLY at its own path (or the given
                 // DEST) — the input-only exposure the loop uses instead of
-                // mounting any store directory.
-                for (src, dest) in &store_items {
+                // mounting any store directory. Only --bind-at is writable.
+                for (src, dest, writable) in &store_items {
                     binds.push(sandbox::Bind {
                         src: src.clone(),
                         dest: dest.clone(),
-                        readonly: true,
+                        readonly: !writable,
                         ro_optional: false,
                     });
                 }
@@ -11960,7 +11973,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 // loop's WORKING store prefix (store gates create entries
                 // under it; their own nested jails guard those trees).
                 let mut ro_dirs: Vec<String> = Vec::new();
-                for (src, dest) in &store_items {
+                for (src, dest, _) in &store_items {
                     if dest.is_some() {
                         continue;
                     }
@@ -12114,10 +12127,26 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                     let _ = std::fs::remove_dir_all(&scratch);
                     std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
                 }
+                // Bound first, or it would hide what goes below it.
+                let job = |bind: &sandbox::Bind| bind.dest.as_deref() == Some("/job");
+                let upto = binds.iter().position(job).map_or(0, |at| at + 1);
+                if let Some(head @ [_, ..]) = binds.get_mut(..upto) {
+                    head.rotate_right(1);
+                }
                 let host_env = (!job_cwd).then_some(extra_env.as_slice());
                 let result = sandbox::host_shell(
-                    &cmd, &cmd_args, &binds, &tmpfs, &path_env, &home, &workdir, host_env,
-                    &ro_dirs, &scratch, false,
+                    &cmd,
+                    &cmd_args,
+                    &binds,
+                    &tmpfs,
+                    &path_env,
+                    &home,
+                    &workdir,
+                    host_env,
+                    &ro_dirs,
+                    &scratch,
+                    false,
+                    share_network,
                 )
                 .map_err(|e| e.to_string());
                 // Remove the scratch tree (the sandbox's mounts lived in the
@@ -12181,6 +12210,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                     Some(&[]),
                     &[],
                     &scratch,
+                    false,
                     false,
                 )
                 .map_err(|e| e.to_string());
@@ -13593,6 +13623,32 @@ daemon build START (2/2 active)
     }
 
     #[test]
+    fn host_sandbox_shares_the_network_and_writes_only_when_told() {
+        let p = hs(&["--job-cwd", "--", "true"]).expect("valid");
+        assert!(!p.share_network && p.store_items.is_empty());
+        let p = hs(&[
+            "--job-cwd",
+            "--bind-at",
+            "/h/.state",
+            "/job/home/.state",
+            "--share-network",
+            "--",
+            "true",
+        ])
+        .expect("valid");
+        assert!(p.share_network);
+        let (src, dest) = ("/h/.state".to_string(), "/job/home/.state".to_string());
+        assert_eq!(p.store_items, vec![(src, Some(dest), true)]);
+        for bad in [
+            &["--bind-at"][..],
+            &["--bind-at", "/a"],
+            &["--bind-at", "/a", "--", "true"],
+        ] {
+            assert!(hs(bad).unwrap_err().contains("--bind-at needs"));
+        }
+    }
+
+    #[test]
     fn host_sandbox_flag_errors() {
         assert!(hs(&["--store-from", "--", "true"])
             .unwrap_err()
@@ -13634,10 +13690,11 @@ daemon build START (2/2 active)
         assert_eq!(
             p.store_items,
             vec![
-                ("/seed/store/aaa-rust-1.93.0".to_string(), None),
+                ("/seed/store/aaa-rust-1.93.0".to_string(), None, false),
                 (
                     "/home/u/.td/loop/bbb-busybox-1.37.0".to_string(),
-                    Some("/td/store/bbb-busybox-1.37.0".to_string())
+                    Some("/td/store/bbb-busybox-1.37.0".to_string()),
+                    false
                 )
             ]
         );

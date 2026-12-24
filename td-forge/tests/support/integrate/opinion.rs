@@ -3,6 +3,11 @@ use super::*;
 use std::os::unix::fs::DirBuilderExt;
 use std::process::Stdio;
 
+#[path = "reviewer.rs"]
+mod reviewer;
+#[path = "wanted.rs"]
+mod wanted;
+
 pub(super) const RULE: &[&str] = &["set-review-rule", "repo", "0", "required"];
 
 /// Ask as `reviewer NAME` does over SSH.
@@ -113,7 +118,7 @@ fn a_reviewer_reads_and_posts_and_nothing_else() {
     refused("critic", &good.replace(&p.tip, &base), b"");
     refused("critic", &good.replace(&base, &p.tip), b"");
     refused("critic", &good.replace(TOPIC, "refs/heads/work/none"), b"");
-    let none = format!("{TOPIC} {} 0\n", p.tip);
+    let none = format!("{TOPIC} {} 0 none\n", p.tip);
     assert_eq!(reviews(&f), none);
     // An agent's key posts none, not even about another's branch.
     let agent = f
@@ -165,7 +170,7 @@ fn the_author_reads_reviews_as_data() {
     assert!(posted(&f, "second", &line(&f, "wait"), "Fix it."));
     let shown = reviews(&f);
     let mut rows = shown.lines();
-    assert_eq!(rows.next(), Some(&*format!("{TOPIC} {} 2", p.tip)));
+    assert_eq!(rows.next(), Some(&*format!("{TOPIC} {} 2 none", p.tip)));
     assert!(rows.next().unwrap().contains("untrusted"));
     let head = rows.next().unwrap();
     assert!(head.starts_with("comment critic neon-1 high "), "{head}");
@@ -652,8 +657,10 @@ fn what_was_there_before_reviews_counts_as_unreviewed() {
             Text(&main),
             Uint(1),
             Bool(true),
+            Bool(false),
         ];
-        let count = args.len() - usize::from(!clean);
+        // An older store's command takes neither of the last two.
+        let count = args.len() - 2 * usize::from(!clean);
         write(db, schema, &[("prepare", args.get(..count).unwrap())]);
     };
     let land = |db: &Database, schema: &[u8], ticket: &[u8; 32], tip, g, root: &[u8; 32]| {

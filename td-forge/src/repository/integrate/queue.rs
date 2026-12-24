@@ -18,6 +18,8 @@ pub(super) struct Item {
     pub(super) prepared: Option<Prepared>,
     /// What agents' reviews say of it, where the view asks.
     pub(super) gate: opinion::Gate,
+    /// And how the one asked for stands.
+    pub(super) review: opinion::wanted::Progress,
     pub(super) name: String,
     pub(super) revision: u64,
     pub(super) tip: Id,
@@ -32,6 +34,7 @@ impl Item {
             prepared: None,
             blocked: None,
             gate: opinion::Gate::default(),
+            review: opinion::wanted::Progress::None,
             name: td_alloc::string_in(admission, text(&r, 0)?)
                 .map_err(|_| refs::Error::Allocation)?,
             revision: number(&r, 1)?,

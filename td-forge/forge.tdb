@@ -1,4 +1,4 @@
-store forge version 13;
+store forge version 14;
 
 role forge;
 abort moved = 1;
@@ -563,6 +563,125 @@ table review_rule {
     check (singleton = 1 and version > 0 and actor != ''),
 }
 
+-- Whether the forge asks for a review of each new push by itself.
+table review_auto {
+    singleton u8,
+    version u64,
+    enabled bool,
+    actor text(64),
+    at_ms u64,
+    primary key (singleton),
+    check (singleton = 1 and version > 0 and actor != ''),
+}
+
+-- The review asked for of a push. Only a branch's current push is read.
+table review_requests {
+    revision u64,
+    -- Who asked: an agent, the operator or the owner, or '' for the forge.
+    actor text(64),
+    at_ms u64,
+    -- Reviews of the two pushes before asked to wait, so nothing is asked
+    -- for until the owner does.
+    spent bool,
+    -- No review was posted since it was asked for.
+    open bool,
+    -- How often reviewers took it since.
+    tries u64,
+    primary key (revision),
+    check (revision > 0 and tries <= 2 and (spent = false or open = false)),
+}
+
+-- The reviewers that ask for work, and the push each one reviews now.
+table reviewers {
+    name text(64),
+    asked_ms u64,
+    revision u64,
+    until_ms u64,
+    primary key (name),
+    check (name != '' and (revision > 0 or until_ms = 0)),
+}
+
+query review_auto() for forge {
+    select version, enabled, actor, at_ms from review_auto where singleton = 1
+}
+
+command set_review_auto(previous u64, enabled bool, actor text(64), at_ms u64) for forge {
+    require none review_auto where singleton = 1
+        and (version != $previous or enabled = $enabled) else stale;
+    require one repository where singleton = 1 and ($previous > 0 or $enabled = true) and
+        ($previous = 0 or exists(select version from review_auto where singleton = 1)) else stale;
+    insert review_auto (singleton, version, enabled, actor, at_ms)
+        values (1, $previous + 1, $enabled, $actor, $at_ms)
+        on conflict update set version = $previous + 1, enabled = $enabled, actor = $actor,
+            at_ms = $at_ms;
+}
+
+query review_request(revision u64) for forge {
+    select revision, actor, at_ms, spent, open, tries from review_requests where revision = $revision
+}
+
+-- The same of every branch's current push.
+query review_requests() for forge {
+    select q.revision, q.actor, q.at_ms, q.spent, q.open, q.tries from branches as b
+        join review_requests as q on q.revision = b.submission
+    where b.submission > 0 and b.disposition = 'pending' order by key limit 1025 scan 128
+}
+
+-- Whether a push is its branch's current one and waits for a decision.
+query awaits_review(name text(211), revision u64, tip text(64)) for forge {
+    select submission from branches where name = $name and submission = $revision
+        and tip = $tip and $revision > 0 and disposition = 'pending'
+}
+
+query reviewers() for forge {
+    select name, asked_ms, revision, until_ms from reviewers order by key limit 64
+}
+
+-- Ask for a review of a branch's current push. `reviews` counts those it
+-- had when an agent asked, who may not ask again once one is posted.
+command ask_review(name text(211), revision u64, tip text(64), actor text(64), owner bool,
+                   reviews u32, at_ms u64) for forge {
+    require one branches where name = $name and submission = $revision and tip = $tip
+        and $revision > 0 and disposition = 'pending' else stale;
+    let held = select count(*) from agent_reviews where revision = $revision limit 64;
+    require one repository where singleton = 1 and ($owner = true or held = $reviews) else stale;
+    require none review_requests where revision = $revision
+        and spent = true and $owner = false else stale;
+    insert review_requests (revision, actor, at_ms, spent, open, tries)
+        values ($revision, $actor, $at_ms, false, true, 0)
+        on conflict update set actor = $actor, at_ms = $at_ms, spent = false, open = true, tries = 0;
+}
+
+-- A reviewer asks for work, which ends the review it had taken.
+command reviewer_asks(name text(64), at_ms u64) for forge {
+    let held = select count(*) from reviewers limit 64;
+    require one repository where singleton = 1 and (held < 64 or
+        exists(select name from reviewers where name = $name)) else full;
+    insert reviewers (name, asked_ms, revision, until_ms) values ($name, $at_ms, 0, 0)
+        on conflict update set asked_ms = $at_ms, revision = 0, until_ms = 0;
+}
+
+-- Give a reviewer the review asked for of a branch's current candidate.
+-- `reviews` counts those the push had when it was chosen: another since
+-- may be the one asked for.
+command take_review(ticket bytes(32), epoch bytes(16), reviewer text(64), tries u64,
+                    reviews u32, now_ms u64, until_ms u64) for forge {
+    require one candidates using by_ticket where ticket = $ticket and epoch = $epoch else stale;
+    let c = select topic, tip, revision, sequence, against
+        from candidates using by_ticket where ticket = $ticket;
+    require one branches where name = c.topic and submission = c.revision and tip = c.tip
+        and prepared = c.sequence and disposition = 'pending' else stale;
+    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
+    require one review_requests where revision = c.revision and spent = false
+        and tries = $tries and $tries < 2 else stale;
+    let held = select count(*) from agent_reviews where revision = c.revision limit 64;
+    require one repository where singleton = 1 and held = $reviews else stale;
+    require none reviewers where revision = c.revision and until_ms > $now_ms scan 65 else stale;
+    require one reviewers where name = $reviewer and revision = 0 else stale;
+    update review_requests set tries = $tries + 1 where revision = c.revision;
+    update reviewers set revision = c.revision, until_ms = $until_ms where name = $reviewer;
+}
+
 query review_rule() for forge {
     select version, required, actor, at_ms from review_rule where singleton = 1
 }
@@ -578,7 +697,9 @@ command set_review_rule(previous u64, required bool, actor text(64), at_ms u64) 
             at_ms = $at_ms;
 }
 
--- Post one agent's review of a branch's current candidate. `again` says
+-- Post one agent's review of a candidate of a branch's current push, one
+-- that main has overtaken included: `review_gate` tells whether it covers
+-- a later one. `again` says
 -- that the push before also ended with a review that asked to wait, which
 -- is settled once this one was pushed: the approval to land by itself then
 -- ends, and the owner decides.
@@ -586,12 +707,10 @@ command post_review(ticket bytes(32), epoch bytes(16), reviewer text(64), previo
                     model text(128), effort text(16), verdict text(7), digest bytes(32), size u64,
                     at_ms u64, again bool) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch else stale;
-    let c = select topic, tip, revision, sequence, through, source_base, against, decision, policy, clean
+    let c = select topic, tip, revision, through, source_base, clean
         from candidates using by_ticket where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
-        and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
-    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
-    require one protection where singleton = 1 and version = c.policy else stale;
+        and disposition = 'pending' else stale;
     require none landings where ticket = $ticket else stale;
     let held = select count(*) from agent_reviews where revision = c.revision limit 64;
     require one repository where singleton = 1 and $previous < 16 and held < 64 else full;
@@ -612,6 +731,8 @@ command post_review(ticket bytes(32), epoch bytes(16), reviewer text(64), previo
         values (c.revision, $reviewer, $previous + 1, $ticket, $epoch, c.through, c.source_base,
             c.clean, $model, $effort, $verdict,
             case when $size > 0 then $digest else null end, $size, $at_ms);
+    update review_requests set open = false, spent = false, tries = 0 where revision = c.revision;
+    update reviewers set revision = 0, until_ms = 0 where name = $reviewer and revision = c.revision;
     let stood = select id from consents using standing
         where topic = c.topic and active = true and $again = true and $verdict = 'wait' limit 1;
     for s in stood {
@@ -619,13 +740,18 @@ command post_review(ticket bytes(32), epoch bytes(16), reviewer text(64), previo
     }
 }
 
--- The push before this one, and whether a review of it asked to wait.
+-- The push before this one, whether a review of it asked to wait, and
+-- whether it was one that only the owner asks for. One that was never
+-- prepared could take no review and is passed over.
 query push_before(topic text(211), revision u64) for forge {
     select e.generation, exists(select r.reviewer from agent_reviews as r using current
-        where r.revision = e.generation and r.latest = true and r.verdict = 'wait' scan 130)
+            where r.revision = e.generation and r.latest = true and r.verdict = 'wait' scan 130),
+        exists(select q.revision from review_requests as q
+            where q.revision = e.generation and q.spent = true)
     from events as e using by_topic
     where e.name = $topic and e.generation < $revision and e.submitted = true
-    order by key desc limit 1
+        and exists(select c.sequence from candidates as c where c.revision = e.generation)
+    order by key desc limit 1 scan 128
 }
 
 query push_landed(revision u64) for forge {
@@ -641,6 +767,12 @@ query branch_made(topic text(211), after u64, through u64) for forge {
     select generation from events
     where generation > $after and generation <= $through and name = $topic and old_tip = '-'
     order by key limit 1 scan 1024
+}
+
+-- The newest candidate of a push on a given main.
+query candidate_on(revision u64, against text(64)) for forge {
+    select ticket, tip, through from candidates
+    where revision = $revision and against = $against order by key desc limit 1 scan 256
 }
 
 query newest_push(topic text(211)) for forge {
@@ -1337,7 +1469,7 @@ command prepare(name text(211), revision u64, tip text(64), previous u64,
                 ticket bytes(32), epoch bytes(16), through text(64), against text(64),
                 result text(64), tree text(64), who bytes(..1024), decision u64,
                 policy u64, context bytes(32), source_base text(64), prepared_ms u64,
-                clean bool) for forge {
+                clean bool, spent bool) for forge {
     require one branches where name = $name and submission = $revision and tip = $tip
         and $revision > 0 and prepared = $previous and decision = $decision and disposition = 'pending' else stale;
     require one branches where name = 'refs/heads/main' and tip = $against else stale;
@@ -1349,6 +1481,14 @@ command prepare(name text(211), revision u64, tip text(64), previous u64,
             $result, $tree, $who, $decision, $policy, p.scope, p.suite, $context, $source_base, $prepared_ms,
             $clean);
     update branches set prepared = $previous + 1 where name = $name;
+    -- A new push: the forge asks for its review, or leaves that to the owner.
+    let first = select singleton from repository where singleton = 1 and $previous = 0
+        and ($spent = true or exists(select version from review_auto where singleton = 1 and enabled = true));
+    for f in first {
+        insert review_requests (revision, actor, at_ms, spent, open, tries)
+            values ($revision, '', $prepared_ms, $spent, case when $spent = true then false else true end, 0)
+            on conflict ignore;
+    }
 }
 
 query eligibility(ticket bytes(32), epoch bytes(16)) for forge {

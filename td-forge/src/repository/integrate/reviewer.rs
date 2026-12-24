@@ -1,0 +1,756 @@
+//! The program that serves the reviews the forge asks for, on a machine
+//! where an agent's CLI is signed in (DESIGN.md, "The reviewer").
+use super::*;
+use std::fs;
+use std::path::{Component, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+mod sandbox;
+pub(crate) use sandbox::child;
+
+/// What the forge lets a request for work wait, below its limit.
+const WAIT: &str = "40";
+const CONFIG: usize = 8 << 10;
+const PROMPT: usize = 16 << 10;
+/// The longest run of the command, within the time the forge allows.
+const LONGEST: u64 = 1800;
+/// A run that failed is asked for once more. Not at once, since what
+/// ended it may end the next as well.
+const REST: Duration = Duration::from_secs(30);
+
+/// A problem whose words the operator reads.
+fn wrong(why: &'static str) -> Failure {
+    Failure::Review(why)
+}
+
+/// `reviewer.conf`: a key and its value on each line.
+struct Config<'a> {
+    /// The forge as `ssh` names it, and its project.
+    forge: &'a str,
+    project: &'a str,
+    /// The SSH key of the role `reviewer NAME`.
+    key: &'a str,
+    /// The `td-builder` whose sandbox the command runs in.
+    builder: &'a str,
+    /// The CLI and its arguments, `{model}`, `{effort}` and `{prompt}`
+    /// standing for theirs.
+    command: &'a str,
+    model: &'a str,
+    effort: &'a str,
+    timeout: u64,
+    text: &'a str,
+}
+
+fn lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split_once(' ').map_or((l, ""), |(k, v)| (k, v.trim())))
+}
+
+/// A word for `ssh` and for the shell Git gives it to.
+fn plain(s: &str) -> bool {
+    (1..=255).contains(&s.len())
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._@+/-".contains(&b))
+}
+
+/// A directory of the account's home, by its path within it.
+fn state(s: &str) -> bool {
+    let path = Path::new(s);
+    !s.is_empty()
+        && path.components().all(|c| matches!(c, Component::Normal(_)))
+        && !path.starts_with(".ssh")
+}
+
+impl<'a> Config<'a> {
+    fn parse(text: &'a str) -> Result<Self, Failure> {
+        let mut config = Self {
+            forge: "",
+            project: "",
+            key: "",
+            builder: "",
+            command: "",
+            model: "",
+            effort: "",
+            timeout: 0,
+            text,
+        };
+        for (key, value) in lines(text) {
+            let whole = |s: &str| plain(s) && s.starts_with('/');
+            let (slot, good) = match key {
+                "forge" => (&mut config.forge, plain(value) && !value.contains('/')),
+                "project" => (&mut config.project, plain(value) && !value.contains('/')),
+                "key" => (&mut config.key, whole(value)),
+                "builder" => (&mut config.builder, whole(value)),
+                "command" => (
+                    &mut config.command,
+                    value.split_ascii_whitespace().any(|w| w == "{prompt}")
+                        && !value.starts_with('{')
+                        && !value.contains(char::is_control),
+                ),
+                "model" => (&mut config.model, opinion::valid_model(value)),
+                "effort" => (&mut config.effort, opinion::valid_effort(value)),
+                "timeout" => {
+                    let seconds = revision_number(value).ok().filter(|n| *n <= LONGEST);
+                    let (0, Some(seconds)) = (config.timeout, seconds) else {
+                        return Err(wrong(
+                            "reviewer.conf: `timeout` is one number of seconds, at most 1800",
+                        ));
+                    };
+                    config.timeout = seconds;
+                    continue;
+                }
+                "state" if state(value) => continue,
+                "state" => {
+                    return Err(wrong(
+                        "reviewer.conf: `state` is a path within the home, and never .ssh",
+                    ))
+                }
+                _ => return Err(wrong("reviewer.conf: a line starts with no known key")),
+            };
+            if !good || !slot.is_empty() {
+                return Err(wrong("reviewer.conf: a value is malformed or given twice"));
+            }
+            *slot = value;
+        }
+        let needed = [
+            config.forge,
+            config.project,
+            config.key,
+            config.builder,
+            config.command,
+            config.model,
+            config.effort,
+        ];
+        if needed.contains(&"") {
+            return Err(wrong(
+                "reviewer.conf: forge, project, key, builder, command, model and effort are all needed",
+            ));
+        }
+        if config.timeout == 0 {
+            config.timeout = LONGEST;
+        }
+        Ok(config)
+    }
+
+    /// What the command keeps between runs, its login included.
+    fn states(&self) -> impl Iterator<Item = &'a str> {
+        lines(self.text)
+            .filter(|(k, _)| *k == "state")
+            .map(|(_, v)| v)
+    }
+
+    fn program(&self) -> Result<(&'a str, PathBuf), Failure> {
+        const MISSING: &str = "reviewer.conf: `command` names no program that can run";
+        let word = self
+            .command
+            .split_ascii_whitespace()
+            .next()
+            .ok_or(wrong(MISSING))?;
+        let path = if word.contains('/') {
+            Some(PathBuf::from(word))
+        } else {
+            td_fs::executable_on_path(word)
+        };
+        let path = path
+            .and_then(|p| p.canonicalize().ok())
+            .ok_or(wrong(MISSING))?;
+        managed::executable(&path).map_err(|_| wrong(MISSING))?;
+        let name = Path::new(word).file_name().and_then(|n| n.to_str());
+        Ok((name.ok_or(wrong(MISSING))?, path))
+    }
+}
+
+struct Reviewer<'a> {
+    config: Config<'a>,
+    /// The program's own directory: the configuration, a copy of main and
+    /// the checkout under review.
+    dir: &'a Path,
+    home: PathBuf,
+}
+
+fn home() -> Result<PathBuf, Failure> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(wrong("HOME is not set"))
+}
+
+/// Give a program nothing of this one's environment but these.
+fn bare(cmd: &mut Command) -> &mut Command {
+    cmd.env_clear();
+    for name in ["PATH", "HOME"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    cmd
+}
+
+fn finished(mut child: Child) -> Result<Option<i32>, Failure> {
+    drop(child.stdin.take());
+    Ok(child.wait()?.code())
+}
+
+fn format_of(id: Id) -> Format {
+    match id {
+        Id::Sha1(_) => Format::Sha1,
+        Id::Sha256(_) => Format::Sha256,
+    }
+}
+
+/// A review to give, as the forge named it.
+struct Offer {
+    topic: String,
+    tip: Id,
+    main: Id,
+    /// The push's commits on that main, as they would land.
+    result: Id,
+    prompt: String,
+}
+
+impl Offer {
+    /// Read the reply to a request for work.
+    fn read(admission: &impl Reservations, mut input: impl Read) -> Result<Option<Self>, Failure> {
+        let mut buf = [0; 512];
+        let mut used = 0;
+        loop {
+            let byte = buf.get_mut(used).ok_or_else(invalid)?;
+            input.read_exact(std::slice::from_mut(byte))?;
+            if *byte == b'\n' {
+                break;
+            }
+            used += 1;
+        }
+        let line =
+            std::str::from_utf8(buf.get(..used).ok_or_else(invalid)?).map_err(|_| invalid())?;
+        if line == "none" {
+            crate::require_eof(input)?;
+            return Ok(None);
+        }
+        let mut words = line.split(' ');
+        let mut word = || words.next().ok_or_else(invalid);
+        if word()? != "wanted" {
+            return Err(invalid().into());
+        }
+        let topic = word()?;
+        let id = |s: &str| {
+            Id::from_hex(Format::Sha1, s)
+                .or_else(|| Id::from_hex(Format::Sha256, s))
+                .ok_or_else(invalid)
+        };
+        let (tip, main, result) = (id(word()?)?, id(word()?)?, id(word()?)?);
+        let size = word()?.parse::<usize>().map_err(|_| invalid())?;
+        if words.next().is_some()
+            || !submittable(topic)
+            || format_of(tip) != format_of(main)
+            || format_of(result) != format_of(main)
+            || !(1..=PROMPT).contains(&size)
+        {
+            return Err(invalid().into());
+        }
+        let topic = td_alloc::string_in(admission, topic).map_err(|_| refs::Error::Allocation)?;
+        let mut text =
+            td_alloc::filled_vec(admission, size, 0u8).map_err(|_| refs::Error::Allocation)?;
+        input.read_exact(&mut text)?;
+        crate::require_eof(input)?;
+        let prompt = String::from_utf8(text).map_err(|_| invalid())?;
+        if prompt.contains('\0') {
+            return Err(invalid().into());
+        }
+        Ok(Some(Self {
+            topic,
+            tip,
+            main,
+            result,
+            prompt,
+        }))
+    }
+}
+
+/// The text of a review and its verdict: the reply's last line, and
+/// exactly that.
+fn verdict(reply: &[u8]) -> Option<(&str, &str)> {
+    let reply = std::str::from_utf8(reply).ok()?.trim_end();
+    let (text, last) = reply.rsplit_once('\n').unwrap_or(("", reply));
+    let text = text.trim();
+    let verdict = last.strip_prefix("VERDICT ")?;
+    let says = !text.is_empty() && !text.contains('\0') && text.len() <= opinion::MAX_TEXT;
+    (matches!(verdict, "approve" | "comment" | "wait") && says).then_some((text, verdict))
+}
+
+impl Reviewer<'_> {
+    fn path<'b>(&self, name: &str, buf: &'b mut [u8; 4096]) -> io::Result<&'b Path> {
+        ready::child_path(self.dir, name, buf)
+    }
+
+    fn ssh(&self, request: std::fmt::Arguments<'_>) -> Result<Command, Failure> {
+        let mut buf = [0; 1024];
+        let request = format_into(&mut buf, request).map_err(|_| invalid())?;
+        let mut cmd = Command::new("ssh");
+        bare(&mut cmd)
+            .args(["-T", "-i", self.config.key])
+            .args(OPTIONS.iter().flat_map(|o| ["-o", o]))
+            .args([self.config.forge, request]);
+        Ok(cmd)
+    }
+
+    /// Ask for work. The forge answers at once with `test`, taking nothing.
+    fn next(&self, admission: &impl Reservations, wait: &str) -> Result<Option<Offer>, Failure> {
+        let mut child = self
+            .ssh(format_args!("review-next {} {wait}", self.config.project))?
+            // Held open: its end tells the forge that nobody waits.
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let input = child.stdout.take().ok_or_else(invalid)?;
+        let offer = Offer::read(admission, input);
+        if finished(child)? != Some(0) {
+            return Err(wrong("the forge did not answer a request for work"));
+        }
+        offer
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> Result<(), Failure> {
+        let mut ssh = [0; 1024];
+        let mut words = io::Cursor::new(ssh.as_mut_slice());
+        write!(words, "ssh -i {}", self.config.key)?;
+        for option in OPTIONS {
+            write!(words, " -o {option}")?;
+        }
+        let used = words.position() as usize;
+        let ssh =
+            std::str::from_utf8(ssh.get(..used).ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let done = bare(&mut Command::new("git"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_SSH_COMMAND", ssh)
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()?;
+        if !done.success() {
+            return Err(wrong("Git could not make the checkout"));
+        }
+        Ok(())
+    }
+
+    fn fetch(&self, dir: &Path, spec: std::fmt::Arguments<'_>) -> Result<(), Failure> {
+        let (mut from, mut buf) = ([0; 1024], [0; 1024]);
+        let from = format_into(
+            &mut from,
+            format_args!("{}:{}", self.config.forge, self.config.project),
+        )
+        .map_err(|_| invalid())?;
+        let spec = format_into(&mut buf, spec).map_err(|_| invalid())?;
+        self.git(
+            dir,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                from,
+                spec,
+            ],
+        )
+    }
+
+    /// Get the offered commits as they would land, as a bundle on main.
+    fn download(&self, bundle: &Path, offer: &Offer) -> Result<(), Failure> {
+        let request = format_args!(
+            "review-bundle {} {} {} {}",
+            self.config.project, offer.topic, offer.tip, offer.main
+        );
+        let mut child = self
+            .ssh(request)?
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let input = child.stdout.take().ok_or_else(invalid)?;
+        let most = td_git::pack::MAX_PACK as u64 + 512;
+        let mut file = File::create_new(bundle)?;
+        let copied = io::copy(&mut input.take(most + 1), &mut file);
+        // What it still sends finds nobody, so it ends.
+        let done = finished(child)?;
+        if copied? > most || done != Some(0) {
+            return Err(wrong(
+                "the forge did not give the commits: the branch or main moved on",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check the offered commits out below `job`. It has main, the review
+    /// and no remote; main's objects stay in the program's own copy.
+    fn check_out(&self, work: &Path, job: &Path, offer: &Offer) -> Result<(), Failure> {
+        let mut buf = [0; 48];
+        let format = format_into(
+            &mut buf,
+            format_args!("--object-format={}", format_of(offer.tip).name()),
+        )
+        .map_err(|_| invalid())?;
+        let mut buf = [0; 4096];
+        let base = self.path("base.git", &mut buf)?;
+        if !base.try_exists()? {
+            self.git(
+                self.dir,
+                &["init", "-q", "--template=", format, "--bare", "base.git"],
+            )?;
+        }
+        self.fetch(base, format_args!("+{MAIN}:{MAIN}"))?;
+        self.git(
+            job,
+            &["init", "-q", "--template=", format, "-b", "main", "repo"],
+        )?;
+        let mut buf = [0; 4096];
+        let repo = ready::child_path(job, "repo", &mut buf)?;
+        let (mut from, mut to) = ([0; 4096], [0; 4096]);
+        let mut objects = File::create_new(ready::child_path(
+            repo,
+            ".git/objects/info/alternates",
+            &mut to,
+        )?)?;
+        let from = self.path("base.git/objects", &mut from)?;
+        writeln!(objects, "{}", from.to_str().ok_or_else(invalid)?)?;
+        let (mut result, mut main) = ([0; 64], [0; 64]);
+        let result = schedule::hex(&mut result, offer.result)?;
+        let main = schedule::hex(&mut main, offer.main)?;
+        self.git(repo, &["update-ref", MAIN, main])?;
+        let mut buf = [0; 4096];
+        let bundle = ready::child_path(work, "commits.bundle", &mut buf)?;
+        self.download(bundle, offer)?;
+        let bundle = bundle.to_str().ok_or_else(invalid)?;
+        let mut buf = [0; 128];
+        let spec = format_args!("+refs/heads/candidate:{REVIEWED}");
+        let spec = format_into(&mut buf, spec).map_err(|_| invalid())?;
+        self.git(
+            repo,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                bundle,
+                spec,
+            ],
+        )?;
+        // Only what was offered is reviewed.
+        self.git(repo, &["update-ref", REVIEWED, result, result])
+            .map_err(|_| wrong("the forge gave other commits than it offered"))?;
+        self.git(repo, &["checkout", "-q", "--detach", result])
+    }
+
+    fn post(&self, offer: &Offer, text: &str, verdict: &str) -> Result<(), Failure> {
+        let config = &self.config;
+        for left in [2u8, 1, 0] {
+            let mut child = self
+                .ssh(format_args!(
+                    "review {} {} {} {} {verdict} {} {}",
+                    config.project, offer.topic, offer.tip, offer.main, config.model, config.effort
+                ))?
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()?;
+            let sent = child
+                .stdin
+                .take()
+                .ok_or_else(invalid)?
+                .write_all(text.as_bytes());
+            match finished(child)? {
+                Some(0) if sent.is_ok() => return Ok(()),
+                // `ssh` itself failed, not the forge.
+                Some(255) | None if left > 0 => std::thread::sleep(Duration::from_secs(5)),
+                _ => break,
+            }
+        }
+        Err(wrong("the forge did not take the review"))
+    }
+
+    fn review(&self, admission: &impl Reservations, offer: &Offer) -> Result<(), Failure> {
+        let mut buf = [0; 4096];
+        let work = td_fs::TempDir::new_in(self.path("work", &mut buf)?, "review")?;
+        let mut buf = [0; 4096];
+        let job = ready::child_path(work.path(), "job", &mut buf)?;
+        fs::create_dir(job)?;
+        self.check_out(work.path(), job, offer)?;
+        let mut reply = td_alloc::filled_vec(admission, sandbox::REPLY + 1, 0u8)
+            .map_err(|_| refs::Error::Allocation)?;
+        let used = self.run(work.path(), &offer.prompt, &mut reply)?;
+        let reply = reply.get(..used).ok_or_else(invalid)?;
+        let Some((text, verdict)) = verdict(reply) else {
+            let end = reply.get(used.saturating_sub(512)..).unwrap_or(reply);
+            eprintln!("td-forge reviewer: it ended: {}", end.escape_ascii());
+            return Err(wrong(
+                "the reply has no text and last line `VERDICT approve|comment|wait`",
+            ));
+        };
+        self.post(offer, text, verdict)?;
+        eprintln!(
+            "td-forge reviewer: {verdict} {} {}",
+            offer.topic.escape_debug(),
+            offer.tip
+        );
+        Ok(work.cleanup()?)
+    }
+
+    /// Where a `state` directory really is: in the home, and not all of it
+    /// or its SSH keys, whatever links lead there.
+    fn state(&self, name: &str) -> Result<PathBuf, Failure> {
+        let mut buf = [0; 4096];
+        let path = ready::child_path(&self.home, name, &mut buf)?;
+        path.canonicalize()
+            .ok()
+            .filter(|p| {
+                p.is_dir()
+                    && p.strip_prefix(&self.home)
+                        .is_ok_and(|rest| rest != Path::new("") && !rest.starts_with(".ssh"))
+            })
+            .ok_or(wrong("`state` names no directory of this account's home"))
+    }
+
+    /// Refuse a setup that would show the command more than it needs, or
+    /// that cannot work.
+    fn inspect(&self) -> Result<(), Failure> {
+        use std::os::unix::fs::PermissionsExt;
+        let key = Path::new(self.config.key).canonicalize()?;
+        let meta = key.metadata()?;
+        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(wrong("`key` must be a file only this account can read"));
+        }
+        managed::executable(Path::new(self.config.builder))
+            .map_err(|_| wrong("`builder` names no program that can run"))?;
+        self.config.program()?;
+        for state in self.config.states() {
+            let path = self.state(state)?;
+            if key.starts_with(&path) || self.dir.starts_with(&path) {
+                return Err(wrong("`state` holds the key or this program's directory"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&self, admission: &impl Reservations) -> Result<(), Failure> {
+        self.inspect()?;
+        println!("configuration: ok");
+        self.probe()?;
+        println!("sandbox: ok");
+        self.next(admission, "test")?;
+        println!("forge: ok");
+        println!("Not tried: the command itself, which would use the model.");
+        Ok(())
+    }
+
+    fn serve(&self, admission: &impl Reservations, once: bool) -> Result<(), Failure> {
+        self.inspect()?;
+        let mut buf = [0; 4096];
+        let work = self.path("work", &mut buf)?;
+        // What a run left that was killed. The caller's lock says that
+        // none runs now.
+        if work.try_exists()? {
+            td_fs::remove_owned_tree(work)?;
+        }
+        fs::create_dir(work)?;
+        let mut pause = Duration::ZERO;
+        loop {
+            let started = Instant::now();
+            let rest = match self.next(admission, if once { "0" } else { WAIT }) {
+                Ok(None) if once => return Ok(()),
+                Ok(None) => {
+                    pause = Duration::ZERO;
+                    // The forge waited, unless something is wrong.
+                    Duration::from_secs(1).saturating_sub(started.elapsed())
+                }
+                Ok(Some(offer)) => {
+                    pause = Duration::ZERO;
+                    match self.review(admission, &offer) {
+                        result if once => return result,
+                        Ok(()) => Duration::ZERO,
+                        Err(e) => {
+                            report(e);
+                            REST
+                        }
+                    }
+                }
+                Err(e) if once => return Err(e),
+                Err(e) => {
+                    if pause.is_zero() {
+                        report(e);
+                    }
+                    pause = (pause * 2).clamp(Duration::from_secs(5), Duration::from_secs(60));
+                    pause
+                }
+            };
+            std::thread::sleep(rest);
+        }
+    }
+}
+
+fn report(e: Failure) {
+    let mut err = io::stderr().lock();
+    let _ = err.write_all(b"td-forge reviewer: ");
+    let _ = crate::report(&e, &mut err);
+}
+
+/// The branch under review, in its checkout.
+const REVIEWED: &str = "refs/heads/review";
+const OPTIONS: &[&str] = &[
+    "BatchMode=yes",
+    "IdentitiesOnly=yes",
+    "ConnectTimeout=10",
+    "ServerAliveInterval=15",
+];
+
+/// `reviewer check DIR` and `reviewer serve DIR [once]`.
+pub(crate) fn run(
+    admission: &impl Reservations,
+    op: &str,
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<(), Failure> {
+    let (Some(dir), once, None) = (args.next(), args.next(), args.next()) else {
+        return Err(Failure::Usage);
+    };
+    let once = match (op, once.as_deref().map(arg).transpose()?) {
+        ("check" | "serve", None) => false,
+        ("serve", Some("once")) => true,
+        _ => return Err(Failure::Usage),
+    };
+    td_fs::check_private_dir(Path::new(&dir))?;
+    let dir = Path::new(&dir).canonicalize()?;
+    if !dir.to_str().is_some_and(plain) {
+        return Err(wrong(
+            "the reviewer's directory has a character other than letters, digits and ._@+-",
+        ));
+    }
+    let mut buf = [0; 4096];
+    let file = crate::open_input(ready::child_path(&dir, "reviewer.conf", &mut buf)?)?;
+    let mut text = [0; CONFIG + 1];
+    let mut rest = text.as_mut_slice();
+    let used = io::copy(&mut file.take(CONFIG as u64 + 1), &mut rest)? as usize;
+    let text = text
+        .get(..used)
+        .filter(|t| t.len() <= CONFIG)
+        .and_then(|t| std::str::from_utf8(t).ok())
+        .ok_or(wrong("reviewer.conf is no text of at most 8 KiB"))?;
+    let reviewer = Reviewer {
+        config: Config::parse(text)?,
+        dir: &dir,
+        home: home()?.canonicalize()?,
+    };
+    if op == "check" {
+        return reviewer.check(admission);
+    }
+    let lock = directory(&dir)?;
+    lock.try_lock()
+        .map_err(|_| wrong("another reviewer serves from this directory"))?;
+    reviewer.serve(admission, once)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const GOOD: &str = "# The review machine\nforge git@forge.test\nproject td.git\n\
+        key /home/u/.ssh/forge-review\nbuilder /home/u/td/target/release/td-builder\n\
+        command agy --model {model} --effort {effort} -p {prompt}\n\
+        state .gemini\nstate .config/agy\nmodel neon-1\neffort high\n";
+
+    #[test]
+    fn a_configuration_is_whole_and_plain() {
+        let config = Config::parse(GOOD).ok().unwrap();
+        assert_eq!(config.timeout, LONGEST);
+        assert!(config.states().eq([".gemini", ".config/agy"]));
+        let slow = GOOD.to_owned() + "timeout 60\n";
+        assert_eq!(Config::parse(&slow).ok().unwrap().timeout, 60);
+        for (from, to) in [
+            ("forge git@forge.test\n", ""),
+            ("forge git@forge.test", "forge -oProxyCommand=x"),
+            ("forge git@forge.test", "forge a b"),
+            ("project td.git", "project a/b.git"),
+            ("/home/u/.ssh/forge-review", "~/.ssh/forge-review"),
+            ("/home/u/.ssh/forge-review", "/home/u/$(x)"),
+            ("-p {prompt}", "-p"),
+            ("state .gemini", "state .ssh"),
+            ("state .gemini", "state .ssh/x"),
+            ("state .gemini", "state ../other"),
+            ("state .gemini", "state /etc"),
+            ("state .gemini", "state"),
+            ("model neon-1", "model a;b"),
+            ("effort high", "effort high\neffort low"),
+            ("effort high", "effort high\ntimeout 0"),
+            ("effort high", "effort high\ntimeout 1801"),
+            ("effort high", "effort high\nlogin x"),
+        ] {
+            let bad = GOOD.replacen(from, to, 1);
+            assert_ne!(bad, GOOD, "{from}");
+            assert!(Config::parse(&bad).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn only_an_exact_last_line_is_a_verdict() {
+        let good = verdict(b"One finding.\nVERDICT wait\n\n");
+        assert_eq!(good, Some(("One finding.", "wait")));
+        assert!(verdict(b"Fine.\n\nVERDICT approve").is_some());
+        let long = "x".repeat(opinion::MAX_TEXT + 1) + "\nVERDICT approve";
+        for bad in [
+            &b"Fine."[..],
+            b"",
+            b"VERDICT approve",
+            b"Fine.\nVERDICT approve\nOr not.",
+            b"Fine.\n**VERDICT approve**",
+            b"Fine.\nVERDICT  approve",
+            b"Fine.\nVERDICT approved",
+            b"Fine.\nverdict approve",
+            b"Fine. VERDICT approve",
+            b"\xff\nVERDICT approve",
+            b"a\0b\nVERDICT approve",
+            long.as_bytes(),
+        ] {
+            assert_eq!(verdict(bad), None);
+        }
+    }
+
+    #[test]
+    fn an_offer_is_read_whole_or_not_at_all() {
+        let alloc = td_alloc::Alloc::UNLIMITED;
+        let (tip, main, result) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let head = format!("wanted refs/heads/work/x {tip} {main} {result} 4\n");
+        let read = |text: &str| Offer::read(&alloc, text.as_bytes());
+        let offer = read(&(head.clone() + "Read")).ok().unwrap().unwrap();
+        assert_eq!(
+            (&*offer.topic, &*offer.prompt),
+            ("refs/heads/work/x", "Read")
+        );
+        assert!(matches!(read("none\n"), Ok(None)));
+        for bad in [
+            "",
+            "none",
+            "none\nmore",
+            "some\n",
+            &head,
+            &(head.clone() + "Rea"),
+            &(head.clone() + "Ready"),
+            &(head.clone() + "a\0bc"),
+            &head.replace(" 4", " 0"),
+            &(head.replace("work/x", "main") + "Read"),
+            &(head.replace("refs/heads/work/x", "--upload-pack=x") + "Read"),
+            &(head.replace(&main, &"b".repeat(64)) + "Read"),
+            &(head.replace(&tip, "HEAD") + "Read"),
+            &(head.replace(&result, &"c".repeat(64)) + "Read"),
+            &(head.replace(&format!(" {result}"), "") + "Read"),
+        ] {
+            assert!(read(bad).is_err(), "{bad:?}");
+        }
+    }
+}

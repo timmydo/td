@@ -282,7 +282,7 @@ impl Config {
     }
 }
 
-pub(super) fn child_path<'a>(
+pub(in crate::repository::integrate) fn child_path<'a>(
     dir: &Path,
     name: &str,
     buf: &'a mut [u8; 4096],

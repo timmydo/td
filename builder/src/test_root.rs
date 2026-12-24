@@ -314,6 +314,7 @@ pub fn run(program: &str, args: &[String]) -> io::Result<ExitStatus> {
         locked,
         &scratch.0,
         private_kvm || mode.as_deref() == Some("kvm".as_ref()),
+        false,
     )
 }
 

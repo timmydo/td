@@ -1,0 +1,344 @@
+//! The program that serves the reviews, with a script for a CLI and
+//! another for `ssh`. No model is asked.
+use super::wanted::{stands, AUTO};
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+fn builder() -> std::path::PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    root.join("target/release/td-builder")
+        .canonicalize()
+        .unwrap()
+}
+
+fn script(path: &Path, text: &str) {
+    fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// An account that reviews for `f`, its CLI running `cli`.
+struct Account {
+    home: TempDir,
+}
+
+impl Account {
+    fn new(f: &Fixture, cli: &str) -> Self {
+        // Not below /tmp, which the sandbox replaces.
+        let home = TempDir::new_in(builder().parent().unwrap(), "reviewer-test").unwrap();
+        for dir in ["bin", ".ssh", ".agy", "other", "reviewer"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(home.join(dir))
+                .unwrap();
+        }
+        for file in [".ssh/key", ".agy/login", "other/secret"] {
+            fs::write(home.join(file), format!("{file}\n")).unwrap();
+            fs::set_permissions(home.join(file), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // Runs what the forge's forced command would, once `hook` ran.
+        script(
+            &home.join("bin/ssh"),
+            &format!(
+                "for last; do :; done\n\
+                 if [ -e {home}/hook ]; then case $last in review-bundle*)\n\
+                 mv {home}/hook {home}/ran; . {home}/ran;; esac; fi\n\
+                 export TD_FORGE_RUN={run} SSH_ORIGINAL_COMMAND=\"$last\"\n\
+                 exec {SERVER} ssh-reviewer {repo} td.git critic\n",
+                home = home.path().display(),
+                run = f.db.run().display(),
+                repo = f.scratch.join("repo").display(),
+            ),
+        );
+        script(&home.join("bin/agy"), cli);
+        let account = Self { home };
+        account.configure("", "");
+        account
+    }
+
+    /// Write the configuration, with one part of it replaced.
+    fn configure(&self, from: &str, to: &str) {
+        let home = self.home.path().display();
+        let good = format!(
+            "forge git@forge.test\nproject td.git\nkey {home}/.ssh/key\nbuilder {}\n\
+             command agy --model {{model}} --effort {{effort}} -p {{prompt}}\n\
+             state .agy\nmodel neon-1\neffort high\ntimeout 60\n",
+            builder().display()
+        );
+        assert!(good.contains(from), "{from}");
+        fs::write(
+            self.home.join("reviewer/reviewer.conf"),
+            good.replacen(from, to, 1),
+        )
+        .unwrap();
+    }
+
+    /// Whether it worked, and what it said of it.
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let (op, rest) = args.split_first().unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let out = Command::new(SERVER)
+            .args(["reviewer", op])
+            .arg(self.home.join("reviewer"))
+            .args(rest)
+            .env("PATH", format!("{}/bin:{path}", self.home.path().display()))
+            .env("HOME", self.home.path())
+            .env("TD_REVIEWER_SECRET", "x")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let mut said = String::from_utf8(out.stdout).unwrap();
+        said.push_str(std::str::from_utf8(&out.stderr).unwrap());
+        (out.status.success(), said)
+    }
+
+    fn once(&self) -> (bool, String) {
+        self.run(&["serve", "once"])
+    }
+
+    fn state(&self, name: &str) -> String {
+        fs::read_to_string(self.home.join(".agy").join(name)).unwrap()
+    }
+}
+
+fn wanted() -> (Fixture, String) {
+    let (f, base) = world("branch", RULES);
+    f.run(AUTO);
+    change(&f);
+    ready(&f);
+    (f, base)
+}
+
+/// What the command finds in the sandbox, written to its own state.
+const LOOK: &str = r#"
+exec 2>&1
+{
+  pwd; echo "home $HOME"
+  git rev-parse HEAD refs/heads/main
+  git for-each-ref --format='%(refname)'
+  git remote; git log --format=%s refs/heads/main..HEAD
+  cat a/x.rs | wc -l
+} > "$HOME/.agy/saw"
+readlink /proc/self/ns/net > "$HOME/.agy/net"
+cat "$HOME/.agy/login" > "$HOME/.agy/used"
+env > "$HOME/.agy/env"
+ls -A "$HOME" / /etc > "$HOME/.agy/list"
+for path in $PATHS; do [ -e "$path" ] && echo "$path"; done > "$HOME/.agy/leaked"
+echo x > /tools/cli/agy && echo wrote >> "$HOME/.agy/leaked"
+shift 5; printf '%s' "$1" > "$HOME/.agy/prompt"
+echo 'Medium: a/x.rs:10: one line too many.'
+echo
+echo 'VERDICT comment'
+"#;
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_is_run_on_the_exact_commits_and_posted() {
+    let (f, base) = wanted();
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    let account = Account::new(&f, "");
+    let home = account.home.path().display();
+    let paths = format!(
+        "PATHS='{home}/.ssh {home}/.ssh/key {home}/other {home}/reviewer/reviewer.conf {home}/bin {} {}'",
+        f.scratch.path().display(),
+        f.db.run().display()
+    );
+    script(&account.home.join("bin/agy"), &(paths + LOOK));
+    let (good, said) = account.once();
+    assert!(good, "{said}");
+    assert!(said.contains(&format!("comment {TOPIC} {tip}")), "{said}");
+    let saw = account.state("saw");
+    let want = format!(
+        "/job/repo\nhome /job/home\n{tip}\n{base}\nrefs/heads/main\nrefs/heads/review\na/x.rs\n10\n"
+    );
+    assert_eq!(saw, want);
+    // Its login is its own; nothing else of the account is there.
+    assert_eq!(account.state("used"), ".agy/login\n");
+    assert_eq!(account.state("leaked"), "");
+    let listed = account.state("list");
+    assert!(
+        !listed.contains(".ssh") && !listed.contains("shadow"),
+        "{listed}"
+    );
+    let env = account.state("env");
+    assert!(
+        !env.contains("TD_REVIEWER_SECRET") && !env.contains("SSH"),
+        "{env}"
+    );
+    // The model is reached over the account's own network.
+    let net = fs::read_link("/proc/self/ns/net").unwrap();
+    assert_eq!(account.state("net").trim_end(), net.to_str().unwrap());
+    assert!(account
+        .state("prompt")
+        .contains(&format!("git diff {base} {tip}")));
+    // The author reads what it said, without the line that decides.
+    let shown = reviews(&f);
+    assert!(shown.contains("comment critic neon-1 high "), "{shown}");
+    assert!(shown.contains("    Medium: a/x.rs:10"), "{shown}");
+    assert!(!shown.contains("VERDICT"), "{shown}");
+    assert_eq!(stands(&f), "none");
+    // Nothing of it stays, and a second run has nothing to do.
+    let left = fs::read_dir(account.home.join("reviewer/work")).unwrap();
+    assert_eq!(left.count(), 0);
+    assert_eq!(account.once(), (true, String::new()));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn what_the_forge_merged_is_what_is_reviewed() {
+    let (f, base) = wanted();
+    let theirs = MERGED.to_owned() + &lines("a/x.rs", 9);
+    let onto = land_other(&f, &base, "a/x.rs", &theirs);
+    let p = ready(&f);
+    let cli = "{ git rev-parse HEAD HEAD^; cat a/x.rs; } > \"$HOME/.agy/saw\"\n\
+               echo Fine.; echo VERDICT approve";
+    let account = Account::new(&f, cli);
+    // The author and the reviewer have different commits.
+    let result = schedule::latest(&f, &pin(&f)).tip;
+    assert_ne!(result, f.git(&["rev-parse", "HEAD"]));
+    assert_eq!(result, p.tip);
+    let (good, said) = account.once();
+    assert!(good, "{said}");
+    let merged = MERGED.to_owned() + &lines("a/x.rs", 10);
+    assert_eq!(account.state("saw"), format!("{result}\n{onto}\n{merged}"));
+    assert!(reviews(&f).contains(" 1 none\n"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn only_a_verdict_in_time_is_a_review() {
+    let cases = [
+        ("echo Fine.", "", "last line"),
+        ("echo Fine.; echo 'I say VERDICT approve'", "", "last line"),
+        ("echo Fine.; echo VERDICT approve; exit 3", "", "command failed"),
+        ("echo no login >&2; exit 1", "", "no login"),
+        ("echo Fine.; echo VERDICT approve; exec sleep 60", "timeout 1", "in time"),
+        (
+            "i=0; while [ $i -lt 1100 ]; do echo 0123456789012345678901234567890123456789012345678901234567890123; i=$((i+1)); done; echo VERDICT approve",
+            "",
+            "longer than",
+        ),
+    ];
+    let (f, _) = wanted();
+    let account = Account::new(&f, "");
+    for (cli, timeout, why) in cases {
+        script(&account.home.join("bin/agy"), cli);
+        account.configure(
+            "timeout 60",
+            if timeout.is_empty() {
+                "timeout 60"
+            } else {
+                timeout
+            },
+        );
+        // Once more, and then it is shown as failed.
+        for left in ["wanted", "failed"] {
+            let (good, said) = account.once();
+            assert!(!good && said.contains(why), "{cli}: {said}");
+            assert_eq!(stands(&f), "reviewing");
+            // The next request for work says that this run is over.
+            let probe = ask(&f, "critic", "review-next td.git test", b"");
+            assert!(probe.status.success());
+            if left == "failed" {
+                assert_eq!(account.once(), (true, String::new()));
+                assert_eq!(stands(&f), left);
+            }
+        }
+        assert!(reviews(&f).contains(" 0 failed\n"), "{cli}");
+        f.run(&["review-request", "repo", TOPIC]);
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_branch_that_moved_is_not_reviewed_in_place_of_another() {
+    let (f, _) = wanted();
+    let old = f.git(&["rev-parse", "HEAD"]);
+    let account = Account::new(&f, "echo Fine.; echo VERDICT approve");
+    fs::write(f.scratch.join("a/x.rs"), lines("a/x.rs", 11)).unwrap();
+    f.git(&["commit", "-am", "later"]);
+    let new = f.git(&["rev-parse", "HEAD"]);
+    f.git(&["checkout", "--detach"]);
+    f.git(&["branch", "-D", "work"]);
+    f.git(&["update-ref", TOPIC, "HEAD"]);
+    f.git(&["bundle", "create", "later.bundle", TOPIC]);
+    // The branch moves between the offer and the fetch.
+    fs::write(
+        account.home.join("hook"),
+        format!(
+            "(cd {} && TD_FORGE_RUN={} {SERVER} update-refs repo {TOPIC} {old} later.bundle) >&2\n",
+            f.scratch.path().display(),
+            f.db.run().display()
+        ),
+    )
+    .unwrap();
+    let (good, said) = account.once();
+    assert!(!good && said.contains("moved on"), "{said}");
+    assert!(account.home.join("ran").exists());
+    assert!(f
+        .run(&["show-ref", "repo"])
+        .contains(&format!("{new} {TOPIC}\n")));
+    assert!(reviews(&f).lines().count() == 1);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_setup_is_checked_without_taking_or_running_anything() {
+    let (f, _) = wanted();
+    // It is asked for its version alone, which every CLI answers for free.
+    let cli = "[ \"$*\" = --version ] || echo ran > \"$HOME/.agy/ran\"";
+    let account = Account::new(&f, cli);
+    let (good, said) = account.run(&["check"]);
+    assert!(good, "{said}");
+    for part in ["configuration: ok", "sandbox: ok", "forge: ok", "Not tried"] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert!(!account.home.join(".agy/ran").exists());
+    assert_eq!(stands(&f), "offline");
+    let home = account.home.path().display().to_string();
+    for (from, to, why) in [
+        ("state .agy", "state .none", "no directory"),
+        ("state .agy", "state reviewer", "holds the key"),
+        ("state .agy", "state .ssh", "never .ssh"),
+        ("/.ssh/key", "/.agy/login", "holds the key"),
+        ("command agy", "command none", "no program"),
+        (
+            "command agy",
+            &format!("command {home}/other/secret"),
+            "no program",
+        ),
+        ("model neon-1\n", "", "all needed"),
+    ] {
+        account.configure(from, to);
+        for op in ["check", "serve"] {
+            let (good, said) = account.run(&[op]);
+            assert!(!good && said.contains(why), "{to}: {said}");
+        }
+    }
+    // Links do not lead out of what may be shown.
+    for (link, to) in [("all", "."), ("keys", ".ssh"), ("out", "../..")] {
+        std::os::unix::fs::symlink(to, account.home.join(link)).unwrap();
+        account.configure("state .agy", &format!("state {link}"));
+        let (good, said) = account.run(&["check"]);
+        assert!(!good && said.contains("no directory"), "{to}: {said}");
+    }
+    // A CLI that cannot load, a builder without the sandbox it needs, and a
+    // forge that is away.
+    account.configure("", "");
+    let refused = "did not start in the sandbox";
+    script(&account.home.join("bin/agy"), "exit 127");
+    assert!(account.run(&["check"]).1.contains(refused));
+    script(&account.home.join("bin/agy"), cli);
+    assert!(account.run(&["check"]).0);
+    account.configure(&builder().display().to_string(), "/bin/false");
+    assert!(account.run(&["check"]).1.contains(refused));
+    account.configure("", "");
+    script(&account.home.join("bin/ssh"), "exit 255");
+    assert!(account.run(&["check"]).1.contains("forge did not answer"));
+    let key = account.home.join(".ssh/key");
+    fs::set_permissions(key, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(account.run(&["check"]).1.contains("only this account"));
+    let dir = account.home.join("reviewer");
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!account.run(&["check"]).0);
+    assert_eq!(stands(&f), "offline");
+}

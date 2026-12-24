@@ -1,0 +1,420 @@
+//! The reviews asked for, and the reviewers that take them.
+use super::*;
+use td_db_types::Value::{Bytes, Text, Uint};
+
+pub(super) const AUTO: &[&str] = &["set-review-auto", "repo", "0", "on"];
+const NEXT: &str = "review-next td.git 0";
+
+/// The branch, tip and main of the review `name` is given, if any.
+fn take(f: &Fixture, name: &str) -> Option<[String; 3]> {
+    let out = ask(f, name, NEXT, b"");
+    let said = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if said == "none\n" {
+        return None;
+    }
+    let (head, prompt) = said.split_once('\n').unwrap();
+    let words: Vec<_> = head.split(' ').collect();
+    let [wanted, topic, tip, main, result, size] = words.try_into().unwrap();
+    assert_eq!((wanted, size.parse()), ("wanted", Ok(prompt.len())));
+    assert!(
+        prompt.contains(&format!("git diff {main} {result}")),
+        "{prompt}"
+    );
+    Some([topic, tip, main].map(str::to_owned))
+}
+
+/// How the review of the branch's push stands, for its author.
+pub(super) fn stands(f: &Fixture) -> String {
+    let said = reviews(f);
+    let head = said.lines().next().unwrap();
+    head.rsplit(' ').next().unwrap().to_owned()
+}
+
+/// An agent's request: its reply, or why it is refused.
+fn request(f: &Fixture, actor: &str, topic: &str) -> Result<String, String> {
+    let out = f
+        .command(&["ssh", "repo", "td.git", actor])
+        .env(
+            "SSH_ORIGINAL_COMMAND",
+            format!("review-request td.git {topic}"),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = |b| String::from_utf8(b).unwrap();
+    if out.status.success() {
+        Ok(text(out.stdout))
+    } else {
+        assert!(out.stdout.is_empty());
+        Err(text(out.stderr))
+    }
+}
+
+fn again(f: &Fixture, n: usize) -> Plan {
+    edit(f, "a/x.rs", lines("a/x.rs", n));
+    ready(f)
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_operator_turns_asking_on() {
+    let (f, _) = world("branch", RULES);
+    let show = ["review-auto", "repo"];
+    assert_eq!(f.run(&show), "0 off - 0\n");
+    for bad in [
+        &["set-review-auto", "repo", "0", "off"][..],
+        &["set-review-auto", "repo", "1", "on"],
+        &["set-review-auto", "repo", "0", "required"],
+        &["review-auto", "repo", "extra"],
+    ] {
+        f.reject(bad);
+    }
+    f.run(AUTO);
+    assert!(f.run(&show).starts_with("1 on operator "));
+    f.reject(AUTO);
+    f.run(&["set-review-auto", "repo", "1", "off"]);
+    assert!(f.run(&show).starts_with("2 off operator "));
+    // The other switch is its own.
+    assert_eq!(f.run(&["review-rule", "repo"]), "0 optional - 0\n");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn each_new_push_is_asked_for_while_asking_is_on() {
+    let (f, base) = world("branch", RULES);
+    change(&f);
+    let p = ready(&f);
+    assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "none"));
+    // Turned on, it asks for no push from before, on a moved main either.
+    f.run(AUTO);
+    let main = land_other(&f, &base, "b/y.rs", "other\n");
+    assert_ne!(ready(&f).ticket, p.ticket);
+    assert_eq!(take(&f, "critic"), None);
+    let q = again(&f, 11);
+    assert_eq!(stands(&f), "wanted");
+    // It is given once, for the commits a review then names.
+    let wanted = take(&f, "critic").unwrap();
+    assert_eq!(wanted[0], TOPIC);
+    assert_eq!(wanted[1], pin(&f).split_once(':').unwrap().1);
+    assert_eq!(wanted[2], main);
+    assert_eq!((take(&f, "second"), &*stands(&f)), (None, "reviewing"));
+    // A push withdraws it, and is asked for itself.
+    let old = line(&f, "approve");
+    let next = again(&f, 12);
+    assert_ne!(next.ticket, q.ticket);
+    assert!(!posted(&f, "critic", &old, ""));
+    assert_ne!(take(&f, "second").unwrap()[1], wanted[1]);
+    assert!(posted(&f, "second", &line(&f, "approve"), ""));
+    assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "none"));
+    // Off again, it asks for none.
+    f.run(&["set-review-auto", "repo", "1", "off"]);
+    again(&f, 13);
+    assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "none"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn only_the_owner_asks_for_a_third_round() {
+    for auto in [true, false] {
+        let (f, _) = world("branch", RULES);
+        if auto {
+            f.run(AUTO);
+        }
+        for n in [10, 11] {
+            again(&f, n);
+            assert_eq!(take(&f, "critic").is_some(), auto);
+            review(&f, "wait", "Fix it.");
+            assert_eq!(take(&f, "critic"), None);
+        }
+        // Nor for what follows a push that none reviewed, or that the
+        // forge never prepared.
+        for n in [12, 13] {
+            edit(&f, "a/x.rs", lines("a/x.rs", n + 20));
+            let p = again(&f, n);
+            assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "spent"));
+            let why = request(&f, "alpha", TOPIC).unwrap_err();
+            assert!(why.contains("only the owner"), "{why}");
+            let page = visible(&pr(&f, &p));
+            assert!(page.contains("until you ask"), "{page}");
+            assert!(view(&f, "").contains("two rounds asked for a fix"));
+        }
+        let ask = ["review-request", "repo", TOPIC];
+        assert_eq!(f.run(&ask), format!("{TOPIC} wanted\n"));
+        assert!(take(&f, "critic").is_some());
+        review(&f, "approve", "");
+        // An approval ends the rounds.
+        again(&f, 14);
+        assert_eq!(take(&f, "critic").is_some(), auto);
+        assert!(request(&f, "alpha", TOPIC).is_ok());
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn an_agent_asks_for_its_own_branch() {
+    let (f, _) = world("branch", RULES);
+    let bad = ["refs/heads/main", "work/topic", "refs/heads/draft/x", OTHER];
+    for topic in bad {
+        assert!(request(&f, "alpha", topic).is_err(), "{topic}");
+    }
+    assert!(request(&f, "alpha", &format!("{TOPIC} extra")).is_err());
+    // Nothing is pushed yet.
+    assert!(request(&f, "alpha", TOPIC).is_err());
+    change(&f);
+    f.run(&["set-agent", "repo", "beta", "0", OTHER, "trusted-sha1"]);
+    assert!(request(&f, "beta", TOPIC).unwrap_err().contains("access"));
+    // Right after a push, before the forge has prepared it.
+    let said = |state: &str| Ok(format!("{TOPIC} {state}\n"));
+    assert_eq!(request(&f, "alpha", TOPIC), said("offline"));
+    assert_eq!(take(&f, "critic"), None);
+    ready(&f);
+    assert_eq!(request(&f, "alpha", TOPIC), said("wanted"));
+    assert!(take(&f, "critic").is_some());
+    assert_eq!(request(&f, "alpha", TOPIC), said("reviewing"));
+    // It cannot ask until a reviewer says what it wants to hear.
+    review(&f, "wait", "Fix it.");
+    assert!(request(&f, "alpha", TOPIC)
+        .unwrap_err()
+        .contains("push one"));
+    review(&f, "approve", "");
+    assert!(request(&f, "alpha", TOPIC).unwrap_err().contains("already"));
+    assert_eq!(take(&f, "critic"), None);
+    // The owner can.
+    f.run(&["review-request", "repo", TOPIC]);
+    assert!(take(&f, "critic").is_some());
+    // No reviewer takes what the owner has decided on.
+    review(&f, "approve", "");
+    f.run(&["review-request", "repo", TOPIC]);
+    let of = pin(&f);
+    f.run(&["mark-review", "repo", TOPIC, &of, "0", "deferred"]);
+    assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "none"));
+    assert!(request(&f, "alpha", TOPIC).is_err());
+    // Neither key does the other's part.
+    for (op, name, line) in [
+        (
+            "ssh-reviewer",
+            "critic",
+            format!("review-request td.git {TOPIC}"),
+        ),
+        ("ssh", "alpha", NEXT.to_owned()),
+    ] {
+        let mut c = f.command(&[op, "repo", "td.git", name]);
+        let out = c.env("SSH_ORIGINAL_COMMAND", line).stdin(Stdio::null());
+        assert!(!out.output().unwrap().status.success(), "{op}");
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_that_ends_twice_without_one_failed() {
+    let (f, _) = world("branch", RULES);
+    f.run(AUTO);
+    change(&f);
+    let p = ready(&f);
+    assert_eq!(stands(&f), "offline");
+    let page = visible(&pr(&f, &p));
+    assert!(page.contains("no reviewer online"), "{page}");
+    // To ask again is to have given up.
+    let first = take(&f, "critic");
+    assert!(first.is_some() && take(&f, "critic") == first);
+    assert_eq!(stands(&f), "reviewing");
+    assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "failed"));
+    assert_eq!(take(&f, "second"), None);
+    assert!(view(&f, "").contains("Review failed"));
+    let page = pr(&f, &p);
+    assert!(page.contains("failed twice"), "{page}");
+    // Asked for once more, it has two runs again.
+    done(&f, &form(&page, "ask"));
+    let page = pr(&f, &p);
+    assert!(page.contains("Review wanted. "), "{page}");
+    assert!(!page.contains("name=\"ask\""), "{page}");
+    assert!(take(&f, "second").is_some());
+    assert!(visible(&pr(&f, &p)).contains("Reviewing"));
+    assert!(view(&f, "").contains("<br>Reviewing"));
+    assert!(posted(&f, "second", &line(&f, "comment"), "A note."));
+    let page = pr(&f, &p);
+    assert!(page.contains("Ask for another review"), "{page}");
+    // A page from before a push asks for nothing.
+    let stale = form(&page, "ask");
+    again(&f, 11);
+    let before = stands(&f);
+    post(&f, &stale, 409);
+    post(&f, "ask=x", 400);
+    assert_eq!(stands(&f), before);
+}
+
+/// What the store does as time passes, with times of its own.
+#[test]
+#[ignore = "requires host Git"]
+fn a_reviewer_that_is_gone_keeps_nothing() {
+    let (f, _) = world("branch", RULES);
+    f.run(AUTO);
+    change(&f);
+    let p = ready(&f);
+    let ticket = id32(&p.ticket);
+    let old = [Text("fourth"), Uint(0)];
+    let first = f.db.txn_as(support::SCHEMA, &[("reviewer_asks", &old)]);
+    assert!(first.1);
+    let epoch = first.0.store_epoch;
+    let call =
+        |calls: &[(&str, &[td_db_types::Value<'_>])]| f.db.abort_as(support::SCHEMA, calls).1;
+    let chosen = |name, tries, held, now, until| {
+        let args = [
+            Bytes(&ticket),
+            Bytes(&epoch),
+            Text(name),
+            Uint(tries),
+            Uint(held),
+            Uint(now),
+            Uint(until),
+        ];
+        let asks = [Text(name), Uint(now)];
+        call(&[("reviewer_asks", &asks), ("take_review", &args)])
+    };
+    let took = |name, tries, now, until| chosen(name, tries, 0, now, until);
+    assert_eq!(took("critic", 0, 1_000, 2_000), None);
+    // While one has it no other takes it, and never on an old count.
+    assert!(took("second", 1, 1_999, 9_000).is_some());
+    assert!(took("second", 0, 2_000, 9_000).is_some());
+    // Long past now: it is offered again, and nobody is online.
+    assert_eq!(stands(&f), "offline");
+    assert!(take(&f, "third").is_some());
+    assert_eq!(stands(&f), "reviewing");
+    assert!(took("second", 2, 2_000, 9_000).is_some());
+    // Nor a push that was reviewed after it was chosen.
+    assert!(posted(&f, "third", &line(&f, "approve"), ""));
+    f.run(&["review-request", "repo", TOPIC]);
+    assert!(chosen("second", 0, 0, 2_000, 9_000).is_some());
+    assert_eq!(chosen("second", 0, 1, 2_000, 9_000), None);
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_that_main_overtook_still_counts() {
+    // Replayed cleanly, the same commits need no other.
+    let (f, base) = world("candidate", RULES);
+    f.run(RULE);
+    f.run(AUTO);
+    change(&f);
+    stand(&f, &ready(&f));
+    assert!(take(&f, "critic").is_some());
+    let old = line(&f, "approve");
+    let onto = land_other(&f, &base, "b/y.rs", "other\n");
+    // One it was never prepared on is no main a reviewer read.
+    let unread = old.replace(&base, &onto);
+    assert!(unread != old && !posted(&f, "critic", &unread, ""));
+    ready(&f);
+    assert_eq!(stands(&f), "reviewing");
+    assert!(posted(&f, "critic", &old, ""));
+    assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "none"));
+    assert_eq!(outcome(&f), minor(0));
+    assert_eq!(recorded(&f), "reviewed");
+    drop(f);
+    // Merged by lines, the result is another and is asked for again.
+    let (f, base) = world("candidate", RULES);
+    f.run(RULE);
+    f.run(AUTO);
+    change(&f);
+    stand(&f, &ready(&f));
+    take(&f, "critic").unwrap();
+    let old = line(&f, "approve");
+    let theirs = MERGED.to_owned() + &lines("a/x.rs", 9);
+    let onto = land_other(&f, &base, "a/x.rs", &theirs);
+    ready(&f);
+    assert!(posted(&f, "critic", &old, ""));
+    assert_eq!(stands(&f), "wanted");
+    assert_eq!(take(&f, "critic").unwrap()[2], onto);
+    review(&f, "wait", "The merge is wrong.");
+    assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "none"));
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn two_reviewers_share_the_work() {
+    let (f, _) = world("branch", RULES);
+    f.run(AUTO);
+    change(&f);
+    ready(&f);
+    let given = std::thread::scope(|scope| {
+        let threads = ["one", "two", "three"].map(|n| scope.spawn(|| take(&f, n).is_some()));
+        threads.map(|t| t.join().unwrap())
+    });
+    assert_eq!(given.iter().filter(|g| **g).count(), 1, "{given:?}");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_reviewer_waits_for_work_and_takes_none_once_gone() {
+    let (f, _) = world("branch", RULES);
+    change(&f);
+    ready(&f);
+    for bad in [
+        "review-next td.git",
+        "review-next td.git 41",
+        "review-next td.git x",
+        "review-next td.git 0 0",
+        "review-next other.git 0",
+    ] {
+        assert!(!ask(&f, "critic", bad, b"").status.success(), "{bad}");
+    }
+    // `test` leaves no trace.
+    let tried = ask(&f, "critic", "review-next td.git test", b"");
+    assert_eq!(tried.stdout, b"none\n");
+    f.run(&["review-request", "repo", TOPIC]);
+    assert_eq!(stands(&f), "offline");
+    take(&f, "critic").unwrap();
+    review(&f, "approve", "");
+    let wait = || {
+        f.command(&["ssh-reviewer", "repo", "td.git", "critic"])
+            .env("SSH_ORIGINAL_COMMAND", "review-next td.git 30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    // Its input ended, so nobody would read the answer: at once, with
+    // work at hand, and while it waits.
+    f.run(&["review-request", "repo", TOPIC]);
+    let mut gone = wait();
+    drop(gone.stdin.take());
+    let out = gone.wait_with_output().unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert_eq!(stands(&f), "wanted");
+    take(&f, "critic").unwrap();
+    review(&f, "approve", "");
+    let mut gone = wait();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    drop(gone.stdin.take());
+    assert!(!gone.wait().unwrap().success());
+    let mut child = wait();
+    let held = child.stdin.take();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    f.run(&["review-request", "repo", TOPIC]);
+    let out = child.wait_with_output().unwrap();
+    drop(held);
+    assert!(out.status.success() && out.stdout.starts_with(b"wanted "));
+    assert_eq!(stands(&f), "reviewing");
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_store_from_before_requests_takes_them() {
+    for interrupt in [&[][..], &["prepare", "activate"]] {
+        let mut f = Fixture {
+            db: Database::start_at(13),
+            scratch: TempDir::new("forge-wanted").unwrap(),
+        };
+        f.reject(&["review-auto", "repo"]);
+        let steps = support::migration_steps(13, interrupt);
+        assert_eq!(f.db.migrate(interrupt), steps);
+        f.run(&["init", "repo", "sha1"]);
+        assert_eq!(f.run(&["review-auto", "repo"]), "0 off - 0\n");
+        f.run(AUTO);
+        assert_eq!(take(&f, "critic"), None);
+    }
+}

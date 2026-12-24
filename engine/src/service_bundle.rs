@@ -2060,7 +2060,7 @@ pub(crate) mod tests {
 [service]
 name=forge
 interface=1
-state-version=13
+state-version=14
 image-tools=/bin/git /bin/ssh /bin/ssh-keygen
 config=operator-keys primary backup known-hosts review
 backup=bin/td-forge appliance backup
@@ -2278,7 +2278,7 @@ restart=always
         let service = manifest.service();
         assert_eq!(service.name, "forge");
         assert_eq!(service.interface, 1);
-        assert_eq!(service.state_version, 13);
+        assert_eq!(service.state_version, 14);
         assert_eq!(service.install_timeout, 900);
         assert_eq!(
             service.image_tools.iter().collect::<Vec<_>>(),
@@ -2752,12 +2752,12 @@ restart=always
         );
         for bad in ["-1", "012", "1.0", "18446744073709551616"] {
             refused_with(
-                &edit(FORGE, "state-version=13", &format!("state-version={bad}")),
+                &edit(FORGE, "state-version=14", &format!("state-version={bad}")),
                 Refusal::StateVersion(bad),
             );
         }
         let mut storage = Storage::new();
-        let zero = edit(FORGE, "state-version=13", "state-version=0");
+        let zero = edit(FORGE, "state-version=14", "state-version=0");
         assert_eq!(
             parse(zero.as_bytes(), &mut storage)
                 .unwrap()
@@ -2851,7 +2851,7 @@ restart=always
 
     #[test]
     fn service_fields_are_required_and_checked() {
-        for key in ["name=forge\n", "interface=1\n", "state-version=13\n"] {
+        for key in ["name=forge\n", "interface=1\n", "state-version=14\n"] {
             let missing = key.split('=').next().unwrap();
             let text = edit(FORGE, key, "");
             let error = refusal(&text);
@@ -2966,8 +2966,8 @@ restart=always
     fn structure_is_strict() {
         let text = edit(
             FORGE,
-            "state-version=13",
-            "state-version=13\nstate-version=14",
+            "state-version=14",
+            "state-version=14\nstate-version=15",
         );
         let error = refusal(&text);
         assert_eq!(
@@ -3251,7 +3251,7 @@ restart=always
     fn the_schema_version_is_the_store_header_s() {
         assert_eq!(
             schema_version(include_bytes!("../../td-forge/forge.tdb")),
-            Some(13)
+            Some(14)
         );
         assert_eq!(schema_version(b"store s version 12;"), Some(12));
         assert_eq!(

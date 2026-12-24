@@ -744,7 +744,7 @@ fn warm_clone_and_review_pages_are_bounded() {
     // per PR in the queue (six) or per check would add. The queue already
     // queries each PR's state.
     for (name, query, status, queries, rows) in [
-        ("queue", String::new(), 200, 46, 34),   // (45, 29)
+        ("queue", String::new(), 200, 48, 34),   // (47, 29)
         ("PR", format!("pr={pr}"), 200, 31, 19), // (29, 16)
         ("commit", format!("pr={pr}&commit=1"), 200, 19, 16), // (16, 13)
         ("history", format!("history={pr}"), 200, 27, 14), // (25, 11)
@@ -771,7 +771,7 @@ fn warm_clone_and_review_pages_are_bounded() {
     assert_eq!(f.run(&["land-ready", "repo"]).lines().count(), 6);
     let (html, w) = page(&f, "", 200);
     assert_eq!(html.matches("Needs you: ").count(), 6);
-    limits.at_most("queue of approved PRs", "queries", w.queries, 47); // 46
+    limits.at_most("queue of approved PRs", "queries", w.queries, 49); // 48
 
     // Every one minor and passing, but prepared again on a moved main,
     // whose own check failed for one: four queries more for each PR.

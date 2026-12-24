@@ -322,6 +322,9 @@ pub(super) fn submit(
     if let Some(value) = body.strip_prefix("comment=") {
         return feedback::submit(admission, path, actor, requested, value);
     }
+    if let Some(value) = body.strip_prefix("ask=") {
+        return opinions::submit(admission, path, actor, requested, value);
+    }
     if let Some(value) = body.strip_prefix("override=") {
         let (value, raw) = value.split_once("&reason=").ok_or(Failure::Usage)?;
         let mut scratch = [0; overrides::REASON];

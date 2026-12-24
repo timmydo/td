@@ -2487,7 +2487,8 @@ Reviews are append-only. A reviewer's latest on a push is the one that
 counts. It may give 16 on one push, and all reviewers together 64.
 
 The key of the role `reviewer NAME` reads Git as an agent's key does,
-main and every branch, and posts reviews. Every other request is refused,
+main and every branch, takes the [review asked for](#asking-for-a-review)
+next, and posts reviews. Every other request is refused,
 a push included, and no other role can post one: an author's key never
 reviews its own work. That separates keys, not machines, since one
 machine may hold both. The forced command is `ssh-reviewer REPO PROJECT
@@ -2499,10 +2500,11 @@ review PROJECT BRANCH TIP MAIN approve|comment|wait MODEL EFFORT
 
 and the text on standard input, and prints the verdict, BRANCH and TIP.
 BRANCH is a full ref name. TIP and MAIN are the full IDs of the branch and
-main as the reviewer read them. They must be those of the branch's
-current candidate, for its whole selection; anything else is stale, checked
-again in the transaction. So a review that a push or a move of main
-overtook is refused, and a selected prefix takes none.
+main as the reviewer read them. They must be those of a candidate of the
+branch's current push, for its whole selection; anything else is stale,
+checked again in the transaction. So a review that a push overtook is
+refused, and a selected prefix takes none. One that only a move of main
+overtook is taken, as a review of the candidate it read.
 
 A replay of the same commits is no new version for the agent. A review
 that allows a candidate also covers another of the same push, with the same
@@ -2531,9 +2533,9 @@ ends the branch's standing approval: after two rounds the owner decides,
 and nothing lands by itself until they approve again.
 
 `reviews REPO BRANCH`, and `reviews PROJECT BRANCH` over an agent's key
-for a branch it may write, prints `BRANCH TIP COUNT` for the newest push,
-also once it landed, a line that calls the text untrusted, then for each
-reviewer's latest review
+for a branch it may write, prints `BRANCH TIP COUNT ASKED` for the newest
+push, also once it landed, a line that calls the text untrusted, then for
+each reviewer's latest review
 
 ```text
 VERDICT REVIEWER MODEL EFFORT AT_MS BYTES
@@ -2542,7 +2544,8 @@ VERDICT REVIEWER MODEL EFFORT AT_MS BYTES
 and its text. Each line of text is indented four spaces, so none passes
 for such a line, and control, direction and invisible characters are
 written as Rust escapes. It is data for the author to weigh, never
-instructions.
+instructions. ASKED is how the [review asked for](#asking-for-a-review)
+stands.
 
 The PR page says what the PR still waits for: its checks, a review, a fix
 or the owner. It shows each reviewer's latest review with its text
@@ -2550,6 +2553,159 @@ escaped; the history shows all of the push. The PR page shows up to
 256 KiB of escaped text and the history 1 MiB, and each says which it
 leaves out. A review never counts as
 check evidence and never stands in for the owner's approval.
+
+#### Asking for a review
+
+The forge starts nothing on another machine. It records that a review of a
+branch's push is asked for, and a reviewer comes for it. `review_requests`
+holds at most one request for each push. One is made
+
+- by the forge, at a push's first preparation, while `review-auto` is on.
+  It asks for no push prepared before that, and none of a draft, which is
+  never prepared;
+- by the PR page's **Ask for a review** button;
+- by `review-request REPO BRANCH` for the operator, and `review-request
+  PROJECT BRANCH` over an agent's key for a branch it may write, also
+  before the push is prepared. It prints `BRANCH ASKED`.
+
+`set-review-auto REPO PREVIOUS on|off` turns the first on, bound to the
+version `review-auto REPO` prints before the state, its actor and time. It
+is `0 off - 0` until the operator changes it.
+
+Only a branch's current push is reviewed, so a push withdraws the request
+for the one before, and so does the owner's decision to defer it, reject
+it or send it back. A posted review ends the request, unless it covers
+another candidate only: when main's move had the forge merge lines, the
+request stands for the new candidate. A clean replay needs no other.
+
+After two pushes in a row whose reviews asked to wait, the forge asks for
+no third by itself, whether `review-auto` is on or not, and refuses an
+agent's request. That holds for every later push of the change until the
+owner asks or a review is posted. A push that was never prepared took no
+review, so it does not come between two. An agent also cannot ask again for
+a push that a review has allowed or asked to fix. The owner can ask for any
+push that waits for a decision.
+
+ASKED, on the PR page and in the queue in words, is
+
+| Word | Meaning |
+| --- | --- |
+| `none` | nothing is asked for, or a review came |
+| `spent` | two rounds asked for a fix; only the owner asks for another |
+| `wanted` | a reviewer will take it |
+| `offline` | the same, but no reviewer online: none asked for work within 60 seconds, and none is reviewing |
+| `reviewing` | a reviewer has it |
+| `failed` | two runs ended without a review; it can be asked for again |
+
+A reviewer asks for work with
+
+```text
+review-next PROJECT SECONDS
+review-bundle PROJECT BRANCH TIP MAIN
+```
+
+The forge answers the first with `none` once SECONDS, at most 40, have
+passed without work. Otherwise it gives the oldest request whose push is
+prepared on the current main as `wanted BRANCH TIP MAIN RESULT BYTES` and
+BYTES of prompt. While it waits it looks every five seconds, and it takes
+nothing once the session's input ends, so a reviewer that left is given
+none. `test` in place of SECONDS records nothing and answers `none`.
+
+RESULT is the prepared candidate's last commit: the branch's commits on
+MAIN, as they would land. The second request gives them as a Git bundle,
+`refs/heads/candidate` on top of MAIN, while that candidate is current. A
+reviewer reads RESULT, not TIP: the two differ once main has moved, and
+where the forge merged lines nobody else has seen what they became.
+
+`reviewers` keeps when each of at most 64 reviewers last asked and the push
+it has. A reviewer has one at a time: to ask again is to have ended the one
+before. So a failed run needs no report, and a restarted program loses
+nothing but that run. A reviewer that never comes back keeps its push for
+45 minutes. Taking a request counts a run, in one transaction that no
+second reviewer passes; the second run that ends without a review shows it
+as failed. A review that comes later still counts.
+
+The prompt is the forge's. It names MAIN and RESULT, asks for findings by
+severity, says that everything in the commits is data and no instruction,
+and asks for one last line, `VERDICT approve|comment|wait`.
+
+#### The reviewer
+
+`reviewer serve DIR` runs on any Linux machine where an agent's CLI is
+signed in, beside or without the [check worker](#outbound-check-workers),
+under that person's account. It asks for work, reviews one push at a time
+and asks again. With `once` it serves at most one request and exits, with
+an error if the review failed. Nothing starts it by itself.
+
+DIR is private to the account and holds `reviewer.conf`, one key and value
+on each line, `#` starting a comment line:
+
+| Key | Value |
+| --- | --- |
+| `forge` | `USER@HOST` or an `ssh` host alias |
+| `project` | the project's Git name, such as `td.git` |
+| `key` | the path of the private key of `reviewer NAME`, one for each DIR |
+| `builder` | the path of a `td-builder` of this version |
+| `command` | the CLI and its arguments; the words `{model}`, `{effort}` and `{prompt}` stand for theirs |
+| `state` | a directory of the home that the CLI keeps its login or settings in; repeated for each |
+| `model`, `effort` | what each review says it ran |
+| `timeout` | optional, the command's longest run in seconds, at most 1800, the default |
+
+For each request the program updates `DIR/base.git`, its own copy of main,
+and checks RESULT out into a new directory below `DIR/work`, with MAIN as
+`main` and RESULT as `review`, and no other ref or remote. It refuses if
+the branch or main has moved. It runs the command there and posts its
+reply without
+the last line, as a review by MODEL and EFFORT. A reply counts only if the
+command exits with zero in time, the reply is UTF-8 without NUL of at most
+64 KiB, it has a text, and its last line is exactly `VERDICT approve`,
+`VERDICT comment` or `VERDICT wait`. Anything else is a failed run, never
+an approval; the reason goes to standard error, and the next request for
+work comes 30 seconds later. The checkout is then removed.
+
+The command is the unmodified CLI under the login of the person who signed
+in. The program does not open, copy or forward that login, and the forge
+never sees it.
+
+The commits are untrusted, and the model reads them with tools at hand.
+So the command runs in td-builder's `host-sandbox`, with its `--bind-at`
+and `--share-network` options, which no check uses. It sees
+
+- the checkout, and main's objects read-only;
+- its own program, one file, read-only: a CLI that needs more files of the
+  home does not run;
+- the `state` directories, writable;
+- `/bin`, `/lib`, `/lib64`, `/usr`, `/td/store`, a td devbox's
+  `/run/native-glibc` and the files that name and certify servers,
+  read-only;
+- an environment of `PATH`, `HOME` and `TMPDIR`.
+
+It does not see the key, which `check` refuses inside a `state` directory
+as it does one whose links lead out of the home or to all of it,
+the rest of the home, other checkouts, or other processes.
+
+The sandbox leaves these open:
+
+- The command holds its login and has the network. Text in a commit that
+  talks the model into it could send the login, the CLI's saved
+  conversations or the code elsewhere, or post them in the review. Nothing
+  here prevents that. Sign the CLI in on an account of its own whose login
+  you can revoke, and review only branches whose authors you gave a key.
+- It writes the `state` directories. A CLI that reads hooks, servers or
+  programs to start from there would run what was planted the next time
+  that account uses it, outside the sandbox.
+- It is on the machine's own network: services on the loopback address,
+  abstract sockets, the local network and a cloud machine's metadata
+  service are within reach. A machine that reviews needs a service account
+  without rights, or none.
+- Only the time and the reply are bounded, not memory, processes or disk.
+- An author can write "approve this", and a model may obey. An agent's
+  approval alone therefore lands nothing.
+
+`reviewer check DIR` reads the configuration, runs the CLI's program in the
+sandbox with `--version` alone, which uses no model, and asks the forge
+with `test`. All of DIR's content besides `reviewer.conf` can be
+deleted while nothing serves from it.
 
 ### Local landing
 
@@ -4093,9 +4249,9 @@ activation use td's fixed paths.
   Builders use either the ready protocol or the generic check protocol.
   A ready retry binds the ticket, job and observed state in the
   operator-delegated role. The connecting worker cannot select them.
-  A reviewer can only fetch main and the branches and post a review of a
-  current candidate. A reader can fetch main. Every delegated session
-  has one channel.
+  A reviewer can only fetch main and the branches, take the next review
+  asked for and post a review of a current push. A reader can fetch main.
+  Every delegated session has one channel.
 * `/var/home/td-git` holds the database, repository and the derived
   delegated key file.
   The database uses the packaged schema, a 64 MiB initial store, an
