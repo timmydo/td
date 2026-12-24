@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::time::{Duration, SystemTime};
 use td_db_client::wire::Ready;
+use td_fs::HeldLock;
 
 // A week of logs at 45 jobs a day, more than the TTL's week at 30.
 const SLOTS: usize = 320;
@@ -162,6 +163,7 @@ fn reclaim(root: &File, now: SystemTime) -> io::Result<Option<usize>> {
 pub(in crate::repository::integrate) fn expire_logs(repo: &Path) {
     if let Ok(root) = logs(repo, false) {
         if root.try_lock().is_ok() {
+            let root = HeldLock::new(root);
             let _ = reclaim(&root, SystemTime::now());
         }
     }
@@ -169,7 +171,8 @@ pub(in crate::repository::integrate) fn expire_logs(repo: &Path) {
 
 pub(super) struct Log {
     root: File,
-    file: File,
+    // Unlocks when dropped, so a closed log reads as closed at once.
+    file: HeldLock,
     end: u64,
 }
 
@@ -195,7 +198,11 @@ impl Log {
         file.write_all(id)?;
         file.write_all(&0u64.to_be_bytes())?;
         root.unlock()?;
-        Ok(Self { root, file, end: 0 })
+        Ok(Self {
+            root,
+            file: HeldLock::new(file),
+            end: 0,
+        })
     }
 
     pub(super) fn write_chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -251,6 +258,7 @@ fn page(
     offset: Option<u64>,
 ) -> Result<Option<LogPage>, Failure> {
     root.lock_shared()?;
+    let root = HeldLock::new(root);
     for i in 0..SLOTS {
         let Some(file) = existing(slot(&root, i, &mut [0; 96])?)? else {
             continue;

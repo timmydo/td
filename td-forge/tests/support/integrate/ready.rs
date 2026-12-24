@@ -1579,7 +1579,7 @@ fn managed_guest_crash_reclaims_only_after_fencing() {
         let lease = survivor.then(|| {
             let file = File::open(&path).unwrap();
             file.lock_shared().unwrap();
-            file
+            td_fs::HeldLock::new(file)
         });
         drop(worker);
         drop(lock);
@@ -1670,6 +1670,7 @@ fn interrupted_assignment_acknowledgment_matches_the_reviewed_snapshot() {
     {
         let lock = File::open(&state).unwrap();
         lock.lock().unwrap();
+        let _lock = td_fs::HeldLock::new(lock);
         assert!(!status().contains("reconcile "));
         assert!(!acknowledge("1", "unknown", &original));
     }
@@ -1892,6 +1893,9 @@ fn main(){
         let guard = fs::File::open(state).unwrap();
         guard.lock().unwrap();
         preparing.lock().unwrap();
+        // Dropping these unlocks: a child another test is starting holds a
+        // copy of each until it execs, and a close alone leaves it locked.
+        let _held = [guard, preparing].map(td_fs::HeldLock::new);
         assert_eq!(
             managed(&f, "summary").output().unwrap().stdout,
             b"preparing 2\n"
@@ -1904,7 +1908,10 @@ fn main(){
         String::from_utf8(out.stdout).unwrap()
     };
     let first = settings();
-    assert!(first.starts_with("disabled 2\nhealth offline - 0 0 0 0 0 0 none -\nrefresh "));
+    assert!(
+        first.starts_with("disabled 2\nhealth offline - 0 0 0 0 0 0 none -\nrefresh "),
+        "{first}"
+    );
     let record = first.lines().last().unwrap();
     let token = record.split(' ').nth(1).unwrap();
     assert_eq!(token.len(), 64);
@@ -1931,6 +1938,7 @@ fn main(){
     {
         let lock = File::open(saved.parent().unwrap()).unwrap();
         lock.lock().unwrap();
+        let _lock = td_fs::HeldLock::new(lock);
         assert!(!settings().contains("refresh "));
         assert!(!refresh(&next).status.success());
     }

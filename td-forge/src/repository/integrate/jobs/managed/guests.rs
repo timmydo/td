@@ -204,15 +204,16 @@ mod tests {
         );
         let lease = File::open(&path)?;
         lease.lock_shared()?;
-        let mut held = Some(lease);
+        let mut held = Some(td_fs::HeldLock::new(lease));
         let result = cleanup(&root, job.as_bytes(), note.as_bytes(), || {
             fs::rename(&path, root.join("old"))?;
             td_fs::private_dir(&path)?;
             fs::write(path.join("other"), b"keep")?;
+            // Unlocks, so the next attempt takes it and rechecks the names.
             drop(held.take());
             Ok(())
         });
-        assert!(result.is_err());
+        assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
         assert_eq!(fs::read(path.join("other"))?, b"keep");
         Ok(())
     }
