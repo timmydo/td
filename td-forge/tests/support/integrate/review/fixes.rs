@@ -42,7 +42,7 @@ fn a_landing_closes_the_issues_its_commits_name() {
     // One closed before the landing names no PR, nor does the PR name it.
     store::write(&f, &["issue-close", "repo", "1003", "1"], "done already");
     assert!(!site.get("issue=1003", 200).contains("Closed when"));
-    assert!(!site.get(&pr, 200).contains("#1003"));
+    assert!(!site.get(&pr, 200).contains("?issue=1003"));
     // A decision since makes the candidate stale: it has no page to link to.
     f.run(&["mark-review", "repo", TOPIC, &pin, "0", "deferred"]);
     f.run(&["mark-review", "repo", TOPIC, &pin, "1", "pending"]);
@@ -52,7 +52,7 @@ fn a_landing_closes_the_issues_its_commits_name() {
     let q = prepare(&f, &pin, &base, &first, "1");
     let page = site.get(&format!("pr={}", q.ticket), 200);
     assert!(
-        page.contains("#1001 One") && !page.contains("#1002"),
+        page.contains("#1001 One") && !page.contains("?issue=1002"),
         "{page}"
     );
     let shown = site.get("issue=1001", 200);

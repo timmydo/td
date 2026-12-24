@@ -450,9 +450,9 @@ fn commits(
         page.markup(format_args!(
             "<li><a href=\"?pr={key}&amp;commit={at}\">Commit {at}: <bdi>"
         ))?;
-        diff::excerpt(page, diff::subject(commit.step.subject()))?;
+        let _cut = diff::excerpt(page, diff::subject(commit.step.subject()))?;
         page.text("</bdi></a> by <bdi>")?;
-        diff::excerpt(page, commit.step.author().unwrap_or("(no text author)"))?;
+        let _cut = diff::excerpt(page, commit.step.author().unwrap_or("(no text author)"))?;
         page.text("</bdi>")?;
         if let Some(what) = commit.reworded() {
             page.markup(format_args!(

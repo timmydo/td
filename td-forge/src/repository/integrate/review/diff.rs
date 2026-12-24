@@ -562,6 +562,9 @@ const SERIES_LINKS: usize = 200;
 // Subject excerpts take at most this many raw and escaped bytes.
 const SUBJECT_BYTES: usize = 96;
 const SUBJECT_ESCAPED: usize = 256;
+// The rest of the messages: raw bytes of one, and escaped bytes of all.
+const MESSAGE_BYTES: usize = 16 << 10;
+const MESSAGES_ESCAPED: usize = 128 << 10;
 
 /// A commit's subject, or words for one that is blank or no text.
 pub(super) fn subject(line: Option<&str>) -> &str {
@@ -569,25 +572,73 @@ pub(super) fn subject(line: Option<&str>) -> &str {
         .unwrap_or("(no text subject)")
 }
 
-/// Escape a subject excerpt, ending it with an ellipsis where either
-/// bound cuts it. Markers for CR and directional controls take 15
-/// bytes each, so the escaped bound is what keeps a row small.
-pub(super) fn excerpt(page: &mut Page<'_, impl Reservations>, subject: &str) -> Render {
+/// Escape text up to a raw and an escaped bound, ending it with an
+/// ellipsis and answering true where either cuts it. Markers for CR and
+/// directional controls take 15 bytes each, so the escaped bound is what
+/// keeps the output small.
+fn clip(
+    page: &mut Page<'_, impl Reservations>,
+    text: &str,
+    raw: usize,
+    escaped: usize,
+    source: bool,
+) -> Result<bool, Error> {
     let start = page.body.len();
-    let n = subject.floor_char_boundary(SUBJECT_BYTES);
+    let n = text.floor_char_boundary(raw);
     let mut buf = [0; 4];
-    for c in subject.get(..n).ok_or(Error::Limit)?.chars() {
+    for c in text.get(..n).ok_or(Error::Limit)?.chars() {
         let mark = page.body.len();
-        page.review_text(c.encode_utf8(&mut buf).as_bytes(), false)?;
-        if page.body.len() - start > SUBJECT_ESCAPED {
+        page.review_text(c.encode_utf8(&mut buf).as_bytes(), source)?;
+        if page.body.len() - start > escaped {
             page.body.truncate(mark);
-            return page.text("…");
+            page.text("…")?;
+            return Ok(true);
         }
     }
-    if n < subject.len() {
+    if n < text.len() {
         page.text("…")?;
     }
-    Ok(())
+    Ok(n < text.len())
+}
+
+/// A subject excerpt, small enough for a row, and whether it was cut.
+pub(super) fn excerpt(
+    page: &mut Page<'_, impl Reservations>,
+    subject: &str,
+) -> Result<bool, Error> {
+    clip(page, subject, SUBJECT_BYTES, SUBJECT_ESCAPED, false)
+}
+
+/// A message below its subject, open where it is the PR's only one. What
+/// the bounds leave out is on the commit's page, which the row links.
+fn rest(
+    page: &mut Page<'_, impl Reservations>,
+    rest: &str,
+    open: bool,
+    room: &mut usize,
+) -> Render {
+    let rest = rest.trim_matches('\n');
+    if rest.trim().is_empty() {
+        return Ok(());
+    }
+    if *room == 0 {
+        return page.text("<p>The full message is on the commit's page.</p>");
+    }
+    page.markup(format_args!(
+        "<details{}><summary>Full message</summary><pre class=\"commit\"><span>",
+        if open { " open" } else { "" }
+    ))?;
+    let start = page.body.len();
+    let cut = clip(page, rest, MESSAGE_BYTES, *room, true)?;
+    // Too little left for a message ends the room, as one it cut does, so
+    // the messages shown are the first ones.
+    let left = room.saturating_sub(page.body.len() - start);
+    *room = if left < 1 << 10 { 0 } else { left };
+    page.text(if cut {
+        "</span></pre><p>The rest is on the commit's page.</p></details>"
+    } else {
+        "</span></pre></details>"
+    })
 }
 
 impl Entry<'_> {
@@ -850,16 +901,25 @@ fn summary(
         ))?;
     }
     page.text("<ol id=\"commits\">")?;
+    let mut room = MESSAGES_ESCAPED;
     for (i, revision) in series.iter().take(SERIES_LINKS).enumerate() {
         page.markup(format_args!(
             r#"<li><a href="?pr={key}&amp;commit={}"><bdi>"#,
             i + 1
         ))?;
-        let subject = message(&revision.body)
-            .ok()
-            .and_then(|m| m.split('\n').next());
-        excerpt(page, self::subject(subject))?;
-        page.text("</bdi></a></li>")?;
+        let message = message(&revision.body).ok();
+        let (subject, body) = message.map_or((None, ""), |m| {
+            m.split_once('\n')
+                .map_or((Some(m), ""), |(s, b)| (Some(s), b))
+        });
+        let cut = excerpt(page, self::subject(subject))?;
+        page.text("</bdi></a>")?;
+        match message {
+            // What the row cuts off the subject is not lost from the page.
+            Some(m) => rest(page, if cut { m } else { body }, commits == 1, &mut room)?,
+            None => page.text("<p>The message is not plain text: see the commit's page.</p>")?,
+        }
+        page.text("</li>")?;
     }
     page.text("</ol>")?;
     if commits > SERIES_LINKS {
@@ -1337,7 +1397,7 @@ mod tests {
 
     #[test]
     fn subject_excerpts_bound_raw_and_escaped_bytes() {
-        let show = |s: &str| rendered(|page| Ok(excerpt(page, s)?));
+        let show = |s: &str| rendered(|page| Ok(excerpt(page, s).map(drop)?));
         assert_eq!(show(&"a".repeat(96)), "a".repeat(96));
         for blank in [None, Some(""), Some(" \t")] {
             assert_eq!(show(subject(blank)), "(no text subject)");
@@ -1375,12 +1435,78 @@ mod tests {
         let (list, rest) = list.split_once("</ol>").unwrap();
         assert_eq!(list.matches("<li>").count(), 200);
         assert_eq!(list.matches("…</bdi>").count(), 200);
-        assert!(list.len() <= 80 << 10, "{}", list.len());
+        // Every subject here is cut, so a row holds the whole message, or
+        // says where it is once the room is gone.
+        let rows = |s: &str| list.matches(s).count();
+        assert!(rows("\n\nbody</span></pre>") > 100);
+        assert_eq!(
+            rows("<details>") + rows("The full message is on the commit's page."),
+            200
+        );
+        assert!(!list.contains("<details open>"));
+        assert!(
+            list.len() <= MESSAGES_ESCAPED + (112 << 10),
+            "{}",
+            list.len()
+        );
         let more = format!(
             "<a href=\"?pr={}&amp;commit=201\">1 more in series</a>",
             "0".repeat(64)
         );
         assert!(rest.starts_with(&more), "{rest}");
+    }
+
+    #[test]
+    fn the_pr_page_holds_each_message_within_its_bounds() {
+        let show = |messages: &[String]| {
+            let series: Vec<Revision> = messages
+                .iter()
+                .map(|m| Revision {
+                    id: Id::Sha1([0; 20]),
+                    body: format!("tree 0\n\n{m}").into_bytes(),
+                })
+                .collect();
+            rendered(|page| {
+                let mut raw: &[u8] = b"";
+                let combined = Listing::read(page.admission, Format::Sha1, &mut raw)?;
+                summary(page, &combined, &series, Id::Sha256([0; 32]))
+            })
+        };
+        let one = show(&["Subject\n\nWhy <b>\n\nMore\n".into()]);
+        assert!(one.contains("<details open>"), "{one}");
+        assert!(
+            one.contains("<span>Why &lt;b&gt;\n\nMore</span></pre></details></li>"),
+            "{one}"
+        );
+        assert!(!show(&["Subject\n".into()]).contains("<details"));
+        let long = format!("{} end", "a".repeat(SUBJECT_BYTES));
+        assert!(show(&[long.clone()]).contains(&format!("<span>{long}</span>")));
+        let cut = show(&[format!("S\n\n{}", "a".repeat(MESSAGE_BYTES + 1))]);
+        assert!(cut.contains("a…</span></pre><p>The rest is on the commit's page."));
+        let straddle = show(&[format!("S\n\n{}界", "a".repeat(MESSAGE_BYTES - 1))]);
+        assert!(straddle.contains("a…</span>") && !straddle.contains('界'));
+        // A subject the escaped bound cuts is whole below its row too.
+        let quoted = "\"".repeat(60);
+        let quoted = show(&[format!("{quoted}\n\nbody")]);
+        assert!(quoted.contains("…</bdi></a><details open>"), "{quoted}");
+        assert!(quoted.contains(&format!("<span>{}\n\nbody</span>", "&quot;".repeat(60))));
+        assert!(!show(&["S\n\n \t\n".into()]).contains("<details"));
+        let marks = show(&["S\n\na\rb\u{202e}c".into()]);
+        assert!(marks.contains("<span>a<em>U+000D</em>b<em>U+202E</em>c</span>"));
+        assert!(show(&["S\n\nbody\0".into()]).contains("not plain text"));
+        // One message past the room for all is cut, and ends the room.
+        let wide = format!("S\n\nx{}", "\r".repeat(12 << 10));
+        let mut many = vec![wide, "S\n\nsmall".into()];
+        let two = show(&many);
+        assert!(two.contains("</em>…</span></pre><p>The rest is on the commit's page."));
+        assert!(!two.contains("small"));
+        many.resize(200, "S\n\nsmall".into());
+        let full = show(&many);
+        assert_eq!(full.matches("<details>").count(), 1);
+        let left = "The full message is on the commit's page.";
+        assert_eq!(full.matches(left).count(), 199);
+        assert_eq!(full.matches("</li>").count(), 200);
+        assert!(full.len() < MESSAGES_ESCAPED + (64 << 10), "{}", full.len());
     }
 
     const EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";

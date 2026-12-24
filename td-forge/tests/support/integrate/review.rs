@@ -544,8 +544,12 @@ fn compact_summary_limits_subjects_and_uses_combined_modes() {
     let page = get(&mut request(&f, &format!("pr={}", p.ticket)), 200);
     let (summary, rest) = page.split_once("</section>").unwrap();
     assert!(summary.contains("205 commits · 1 file") && summary.contains("1 newly executable"));
-    assert!(summary.contains(&format!("{}…", "a".repeat(95))));
-    assert!(!summary.contains("界end") && !summary.contains("Last"));
+    assert!(summary.contains(&format!("<bdi>{}…</bdi>", "a".repeat(95))));
+    // The cut subject is whole in its row's details, and nowhere else.
+    assert!(summary.contains(&format!("<pre class=\"commit\"><span>{subject}</span>")));
+    assert_eq!(summary.matches("界end").count(), 1);
+    assert_eq!(summary.matches("<details").count(), 1);
+    assert!(!summary.contains("Last"));
     let link = |n: usize| format!("href=\"?pr={}&amp;commit={n}\"", p.ticket);
     assert!(summary.contains(&format!("{}><bdi>commit 200</bdi>", link(200))));
     assert!(!summary.contains("commit 201"));

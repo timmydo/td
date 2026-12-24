@@ -3387,8 +3387,12 @@ diff without reading blobs. It lists the first 200 commit subjects,
 each linking its commit page, and links the 201st commit's page for
 the rest. Limit each UTF-8 excerpt to 96 bytes and its escaped form,
 where a CR or directional control becomes a 15-byte marker, to 256
-bytes, ending it in an ellipsis where either bound cuts it. The list
-then takes at most 80 KiB of the page. A commit page holds its
+bytes, ending it in an ellipsis where either bound cuts it. The list's
+subjects then take at most 80 KiB of the page. Below each subject, in
+details that are open where the PR has one commit, is the rest of its
+message, or the whole of it where the subject was cut: at most 16 KiB
+of each and 128 KiB escaped of all, in order. Where a bound cuts a
+message, or it is no UTF-8 text, the row points at the commit's page. A commit page holds its
 message, its IDs and headers in details, its diff stat and every
 file's changes, between links to the adjacent commits and the PR. A
 file page links to adjacent files in that same diff and back to the
