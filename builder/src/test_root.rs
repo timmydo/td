@@ -198,7 +198,10 @@ fn bindings<'a>(
         ro_optional: false,
     }];
     for path in paths {
-        binds.push(bind(&path)?);
+        let mut bind = bind(&path)?;
+        // Whole, it can still be the caller's own, as in a forge guest's job.
+        bind.readonly = bind.src == "/etc";
+        binds.push(bind);
     }
     Ok(binds)
 }
@@ -415,7 +418,8 @@ mod tests {
         }
         // Nothing to hide: `/etc` stays one mount.
         let whole = bindings(Path::new("/"), &[], Path::new("/tmp"), &[]).unwrap();
-        assert!(whole.iter().any(|bind| bind.src == "/etc"));
+        let locked = whole.iter().filter(|bind| bind.readonly);
+        assert!(locked.map(|bind| bind.src.as_str()).eq(["/etc"]));
     }
 
     #[test]
@@ -611,11 +615,10 @@ mod tests {
             assert!(!Path::new("/dev/kvm").exists());
             let hidden = fs::symlink_metadata(PRODUCT).unwrap_err();
             assert_eq!(hidden.kind(), io::ErrorKind::NotFound);
-            // Whole or split, `/etc` refuses new entries. Only the shell mode
-            // splits it on every host.
+            // Whole or split, and whoever owns it, `/etc` is read-only.
             let refused = fs::write("/etc/td-test-root-probe", b"").unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::ReadOnlyFilesystem);
             if mode == "shell" {
-                assert_eq!(refused.kind(), io::ErrorKind::ReadOnlyFilesystem);
                 let profile = fs::symlink_metadata(PROFILE).unwrap_err();
                 assert_eq!(profile.kind(), io::ErrorKind::NotFound);
             }

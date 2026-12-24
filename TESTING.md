@@ -213,17 +213,18 @@ outer process. Setup failure fails the test invocation, never skips it or
 falls back to an uncontained execution. The opt-in is read only for test
 artifacts; ordinary `cargo run` is unaffected even if the variable is set.
 
-On an installed td every such root leaves out `/etc/td-app.conf` and
-binds the other entries of `/etc` one by one, in a directory that takes
-no new entries. Programs know an installed td by that file and then ask
+In every such root `/etc` is read-only, whoever owns it outside: in a
+forge guest's job that is the job's own account. On an installed td the
+root leaves out `/etc/td-app.conf` and binds the other entries of `/etc`
+one by one. Programs know an installed td by that file and then ask
 root's services for workspace accounts, so their tests would depend on
 the machine they run on. The installed image's own oracles cover that
 side.
 
 This is an ownership fixture, not a new filesystem security sandbox. Ambient
-resolvable top-level paths remain bound with their existing access; `/proc` and `/dev`
-use the existing host-sandbox private/minimal implementations. The working
-directory and executable remain available, including when located below
+resolvable top-level paths other than `/etc` remain bound with their
+existing access; `/proc` and `/dev` use the existing host-sandbox
+private/minimal implementations. The working directory and executable remain available, including when located below
 `/tmp`. `/tmp` itself cannot be the working directory; the host's `/oldroot`
 is omitted because that name is reserved for pivot cleanup. Dangling
 symlinks at the top level, or in an `/etc` bound entry by entry, are
