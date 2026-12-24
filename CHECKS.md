@@ -427,10 +427,15 @@ workspace, up to a quarter of the CPUs (at most four) at a time. Hosted,
 the request's base grant, or the twin of it the preflights run on beside
 the check targets, pays for one lane, with as many build jobs as it pays
 for at 2 GiB a job (and no more than the CPUs the targets' jobs leave,
-over the lanes);
-each further lane borrows that lane's tokens, all or none and without
+over the lanes). When that is one job, the lanes may number half the
+CPUs the targets leave, still at most four.
+Each further lane borrows that lane's tokens, all or none and without
 waiting, from those no request holds beyond one base and one gate grant,
-and none under memory pressure. When the pool lends too little to beat
+and none under memory pressure. A Forge guest serves one request, so
+while no check target runs beside its lanes they keep back no grant for
+a peer, only what the first lane needs beyond its base: a guest with
+eight CPUs runs four lanes on 16 GiB and two on 8 GiB. When the pool
+lends too little to beat
 the base grant split between lanes at a job each, the run takes that
 split. While more groups remain, a worker that ran a command returns
 one loan at the end of its group and tries to borrow it again if the

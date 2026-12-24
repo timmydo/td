@@ -4237,6 +4237,10 @@ fn run_cargo_groups(
     cmds: &[String],
     beside: Beside<'_>,
 ) -> i32 {
+    let borrow = match lanes_alone(crate::stage0::forge_mode(), beside.jobs) {
+        true => crate::check_memory::borrow_alone,
+        false => crate::check_memory::borrow_spare,
+    };
     run_cargo_groups_on(
         admission,
         root,
@@ -4249,7 +4253,7 @@ fn run_cargo_groups(
             cpus: crate::check_memory::nproc(),
             beside: beside.jobs,
             shared: beside.shared,
-            borrow: &crate::check_memory::borrow_spare,
+            borrow: &borrow,
         }),
     )
 }
@@ -4393,16 +4397,27 @@ fn start_order(
     order
 }
 
+/// Whether nothing but the lanes can want the pool's tokens: a check guest
+/// serves one request, whose targets take grants while they run `beside`.
+fn lanes_alone(forge: bool, beside: usize) -> bool {
+    forge && beside == 0
+}
+
 /// A hosted run's lanes: (width, build jobs per lane, memory tokens a lane
 /// beyond the first borrows). The request's base grant pays for the first
 /// lane, so a lane takes no more jobs than that grant pays for, and the
 /// lanes together no more than the CPUs the `beside` jobs of check targets
-/// running alongside leave.
+/// running alongside leave. Lanes of one job each may be half as many as
+/// those CPUs, still at most `MAX_CARGO_GROUPS`.
 fn hosted_lanes(groups: usize, cpus: usize, beside: usize, base: u64) -> (usize, usize, usize) {
     use crate::check_memory::{jobs_for_budget, BUILD_JOB_TOKEN_BYTES, TOKEN_BYTES};
     let width = cargo_group_width(groups, cpus);
     let free = cpus.saturating_sub(beside).max(1);
     let jobs = jobs_for_budget(base, free).min((free / width.max(1)).max(1));
+    let width = match jobs {
+        1 => width.max((free / 2).min(MAX_CARGO_GROUPS).min(groups)),
+        _ => width,
+    };
     let per_job = usize::try_from(BUILD_JOB_TOKEN_BYTES / TOKEN_BYTES).unwrap_or(usize::MAX);
     (width, jobs, jobs.saturating_mul(per_job))
 }
@@ -16862,6 +16877,14 @@ mod tests {
         assert_eq!(hosted_lanes(87, 16, 2, 4 << 30), (4, 2, 4));
         assert_eq!(hosted_lanes(87, 16, 2, 32 << 30), (4, 3, 6));
         assert_eq!(hosted_lanes(87, 4, 2, 8 << 30), (1, 2, 4));
+        // A 16 GiB check guest's base pays for one job, so its lanes are
+        // half its CPUs.
+        assert_eq!(hosted_lanes(442, 8, 0, 2 << 30), (4, 1, 2));
+        assert_eq!(hosted_lanes(3, 8, 0, 2 << 30), (3, 1, 2));
+        assert_eq!(hosted_lanes(442, 8, 4, 2 << 30), (2, 1, 2));
+        assert_eq!(hosted_lanes(442, 2, 0, 2 << 30), (1, 1, 2));
+        assert!(lanes_alone(true, 0));
+        assert!(!lanes_alone(true, 2) && !lanes_alone(false, 0) && !lanes_alone(false, 2));
     }
 
     #[test]

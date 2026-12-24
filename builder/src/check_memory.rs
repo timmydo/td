@@ -448,6 +448,21 @@ pub fn borrow_spare(tokens: usize) -> Option<MemoryPermit> {
         .ok()?
 }
 
+/// `borrow_spare`, for a check guest's only request while nothing of it
+/// but its preflight lanes runs: no peer's grants are left free.
+pub fn borrow_alone(tokens: usize) -> Option<MemoryPermit> {
+    let pool = TokenPool::from_env().ok()?;
+    let reserve = alone_reserve(tokens, parse_env_usize(BASE_TOKENS_ENV).ok()?);
+    pool.admit(tokens, tokens, reserve, &|| false).ok()?
+}
+
+/// What lanes of `tokens` leave free when alone: what the first lane takes
+/// beyond the base grant that pays for it, as one job does of a one-token
+/// base.
+fn alone_reserve(tokens: usize, base: usize) -> usize {
+    tokens.saturating_sub(base)
+}
+
 /// The tokens a borrower leaves free: one base grant and one gate grant.
 fn borrow_reserve() -> Result<usize, String> {
     Ok(parse_env_usize(BASE_TOKENS_ENV)?.saturating_add(parse_env_usize(GATE_TOKENS_ENV)?))
@@ -916,6 +931,36 @@ mod tests {
             assert_eq!(budget.token_count, tokens, "{gib} GiB host");
             assert_eq!(budget.work_bytes, tokens as u64 * GIB);
             assert_eq!(budget.reserve_bytes, (gib * GIB / 4).max(2 * GIB));
+        }
+    }
+
+    /// How many lanes of one job a check guest's pool pays for, by what a
+    /// borrower leaves: a peer's grants stop every loan, and without them
+    /// the lanes together hold their 2 GiB each.
+    #[test]
+    fn a_check_guest_pays_for_its_lanes_without_a_peer_reserve() {
+        const LANE: usize = 2;
+        // The kernel keeps some of each guest's memory from MemTotal.
+        for (gib, pool, lanes) in [(16, (11, 2, 8), 4), (8, (5, 1, 4), 2)] {
+            let mut budget = HostBudget::from_observed(gib * GIB - GIB / 4, &[]).unwrap();
+            let (count, base) = (budget.token_count, budget.base_tokens);
+            assert_eq!((count, base, budget.gate_tokens), pool);
+            let temp = crate::test_temp::TempDir::new("td-guest-pool").unwrap();
+            // This machine need not have a guest's memory free.
+            budget.reserve_bytes = 0;
+            let pool = TokenPool::create(&temp, &budget).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let late = || std::time::Instant::now() > deadline;
+            let refused = |reserve| pool.acquire(LANE, reserve, &|| true).is_err();
+            let _base = pool.acquire(base, 0, &late).unwrap();
+            assert!(refused(base + budget.gate_tokens));
+            let alone = alone_reserve(LANE, base);
+            let _loans: Vec<_> = (1..lanes)
+                .map(|_| pool.acquire(LANE, alone, &late).unwrap())
+                .collect();
+            assert!(lanes * LANE <= count);
+            // Four lanes are the most a run has.
+            assert!(lanes == 4 || refused(alone), "{gib} GiB guest");
         }
     }
 
