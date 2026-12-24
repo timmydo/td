@@ -637,7 +637,7 @@ mod tests {
             .unwrap()
             .with_alias("org.td.ripgrep")
             .unwrap()
-            .manifest("ripgrep-seed", "15.2.0", ApplicationProvenance::Foreign)
+            .manifest("ripgrep-seed", "16.0.0", ApplicationProvenance::Foreign)
             .unwrap()
     }
 
@@ -802,7 +802,7 @@ mod tests {
                 .with_environment(name, "/app/value")
                 .unwrap();
             let manifest = declaration
-                .manifest("ripgrep-seed", "15.2.0", ApplicationProvenance::Foreign)
+                .manifest("ripgrep-seed", "16.0.0", ApplicationProvenance::Foreign)
                 .unwrap();
             let error = ApplicationSpec::compile(
                 &manifest,
@@ -836,7 +836,7 @@ mod tests {
                 .with_environment(name, "/app/value")
                 .unwrap();
             let manifest = declaration
-                .manifest("ripgrep-seed", "15.2.0", ApplicationProvenance::Foreign)
+                .manifest("ripgrep-seed", "16.0.0", ApplicationProvenance::Foreign)
                 .unwrap();
             let error = ApplicationSpec::compile(
                 &manifest,
@@ -861,7 +861,7 @@ mod tests {
                 .unwrap()
                 .with_environment(name, "dumb")
                 .unwrap()
-                .manifest("ripgrep-seed", "15.2.0", ApplicationProvenance::Foreign)
+                .manifest("ripgrep-seed", "16.0.0", ApplicationProvenance::Foreign)
                 .unwrap();
             let runtime = "/td/store/0123456789abcdfghijklmnpqrsvwxyz-empty-runtime-1";
             let error = ApplicationSpec::compile(

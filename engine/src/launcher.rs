@@ -605,7 +605,7 @@ mod tests {
         let registry = ApplicationRegistry::new(vec![
             (
                 "ripgrep-seed".into(),
-                "/td/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-15.2.0".into(),
+                "/td/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-16.0.0".into(),
             ),
             (
                 "editor".into(),

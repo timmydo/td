@@ -1753,11 +1753,11 @@ members	2
 unmarked	1
 recipe-members	2
 audited-seeds	1
-application	ripgrep-seed	/td/store/<hash>-ripgrep-seed-15.2.0
+application	ripgrep-seed	/td/store/<hash>-ripgrep-seed-16.0.0
 runtime	empty-runtime	/td/store/<hash>-empty-runtime-1
 store	/td/store/<hash>-empty-runtime-1
-store	/td/store/<hash>-ripgrep-seed-15.2.0
-payload	recipe	ripgrep-seed	/td/store/<hash>-ripgrep-seed-15.2.0	retained
+store	/td/store/<hash>-ripgrep-seed-16.0.0
+payload	recipe	ripgrep-seed	/td/store/<hash>-ripgrep-seed-16.0.0	retained
 payload	pin	ripgrep-seed-source	/td/store/<hash>-ripgrep-seed-source	build-only
 ```
 

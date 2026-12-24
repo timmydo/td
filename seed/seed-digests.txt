@@ -147,8 +147,8 @@ ovmf-code-source 9dhkgqdlwqsim0k6ls7yqyzvr7qca3vr-ovmf-code-source
 ovmf-notice-source jvvhf1gkpy8il4bjz67k7y4r959l84fa-ovmf-notice-source
 ovmf-vars-source v1fh4v7w86kw02qib0q81rp6k2p2q7w7-ovmf-vars-source
 postgresql-x86-64-source zznrcwjb1y143v0rwb7ym92qvggiiv00-postgresql-x86-64-source
-ripgrep-seed-source vg4gdaxl18mqlbhybnn2pq7lpwm3wm2q-ripgrep-seed-source
-ripgrep-source 5lqzfa2vx99vmcy2cd3g88wf06pgs3kl-ripgrep-source
+ripgrep-seed-source awhlm8mm4f6rxwxm5igpznb73s4k8zb9-ripgrep-seed-source
+ripgrep-source kimp5cvpk4l00jf6bwlk72y0qb9i1dnv-ripgrep-source
 rust-cargo-dist vv9hjbvrx25p93ai791gkcci9xy5vfzj-rust-cargo-dist
 rust-clippy-dist jrj59nm73bkic24bg9hpwga99xcg79yk-rust-clippy-dist
 rust-rustc-dist 3390kbk5914rr9rgmf7f1br1l9v9zsmr-rust-rustc-dist

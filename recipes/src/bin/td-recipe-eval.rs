@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(pins[0].key, "ripgrep-source");
         assert_eq!(
             pins[0].sha256,
-            "a30750b6d0743bfdd2656ebbaf4555aa278c43144b84bc389bcbfa399485ec71"
+            "bc0622e53bb9c097500ebbd2db7f00e4ec332cd1a2432cad3f127ee21655f41b"
         );
 
         let fd = catalog::lookup("fd").unwrap();

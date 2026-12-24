@@ -233,7 +233,7 @@ mod tests {
         );
         assert!(seed.is_foreign_source());
         assert_eq!(seed.name, "ripgrep-seed");
-        assert_eq!(seed.version, "15.2.0");
+        assert_eq!(seed.version, "16.0.0");
         assert_eq!(seed.source_input.as_deref(), Some("ripgrep-seed-source"));
         assert_eq!(seed.payload_inputs, Some(vec!["empty-runtime".to_string()]));
         let declaration = seed.application.as_ref().expect("application declaration");

@@ -8151,7 +8151,7 @@ mod tests {
         let recipe = catalog::lookup("ripgrep-seed").unwrap();
         let declaration = recipe.application.as_ref().unwrap();
         let package_name = "packaged-ripgrep";
-        let application_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-15.2.0";
+        let application_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-16.0.0";
         let runtime_base = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-empty-runtime-1";
         let pin_path = "/td/store/cccccccccccccccccccccccccccccccc-ripgrep-seed-source";
         let application_path = format!("{TD_STORE_DIR}/{application_base}");
@@ -8221,7 +8221,7 @@ mod tests {
     fn application_store_query_refuses_a_short_or_mismatched_runtime_edge() {
         let recipe = catalog::lookup("ripgrep-seed").unwrap();
         let declaration = recipe.application.as_ref().unwrap();
-        let application_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-15.2.0";
+        let application_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-16.0.0";
         let runtime_base = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-empty-runtime-1";
         let application_path = format!("{TD_STORE_DIR}/{application_base}");
         let runtime_path = format!("{TD_STORE_DIR}/{runtime_base}");

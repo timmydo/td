@@ -6330,14 +6330,14 @@ mod tests {
         let directory = _directory_cleanup.join("fixture");
         let _ = fs::remove_dir_all(&directory);
         let store = directory.join("store");
-        let package = store.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-15.2.0");
+        let package = store.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep-seed-16.0.0");
         fs::create_dir_all(package.join("exports")).unwrap();
         let manifest =
             td_engine::application::ApplicationDeclaration::new("empty-runtime", "/app/bin/rg")
                 .unwrap()
                 .manifest(
                     "ripgrep-seed",
-                    "15.2.0",
+                    "16.0.0",
                     td_engine::application::ApplicationProvenance::Foreign,
                 )
                 .unwrap();

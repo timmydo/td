@@ -1223,18 +1223,18 @@ const PINS: &[PinDef] = &[
         aliases: &[],
         // The upstream x86-64 musl release is a static PIE and is admitted only
         // as the first sandboxed-application seed. It is never a build tool.
-        url: "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz",
-        sha256: "33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c",
-        file: "ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz",
-        version: "15.2.0",
+        url: "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+        sha256: "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
+        file: "ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+        version: "16.0.0",
     },
     PinDef {
         key: "ripgrep-source",
         aliases: &[],
-        url: "https://static.crates.io/crates/ripgrep/ripgrep-15.2.0.crate",
-        sha256: "a30750b6d0743bfdd2656ebbaf4555aa278c43144b84bc389bcbfa399485ec71",
-        file: "ripgrep-15.2.0.crate",
-        version: "15.2.0",
+        url: "https://static.crates.io/crates/ripgrep/ripgrep-16.0.0.crate",
+        sha256: "bc0622e53bb9c097500ebbd2db7f00e4ec332cd1a2432cad3f127ee21655f41b",
+        file: "ripgrep-16.0.0.crate",
+        version: "16.0.0",
     },
     PinDef {
         key: "rust-rustc-dist",

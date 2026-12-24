@@ -8,7 +8,7 @@ use td_engine::permissions::PermissionPolicy;
 // the later compatibility work.
 pub fn recipe() -> Recipe {
     let Ok(declaration) = ApplicationDeclaration::new("empty-runtime", "/app/bin/rg") else {
-        return Recipe::mesboot("ripgrep-seed", "15.2.0")
+        return Recipe::mesboot("ripgrep-seed", "16.0.0")
             .source_input("ripgrep-seed-source")
             .steps(vec![Step::Require {
                 paths: vec!["{out}/invalid-application-declaration".into()],
@@ -18,7 +18,7 @@ pub fn recipe() -> Recipe {
     let Ok(launcher) =
         LauncherDeclaration::new("Ripgrep", &["ripgrep", "rg", "search", "text", "files"])
     else {
-        return Recipe::mesboot("ripgrep-seed", "15.2.0")
+        return Recipe::mesboot("ripgrep-seed", "16.0.0")
             .source_input("ripgrep-seed-source")
             .steps(vec![Step::Require {
                 paths: vec!["{out}/invalid-launcher-declaration".into()],
@@ -41,7 +41,7 @@ pub fn recipe() -> Recipe {
         Step::validate_static_application(&declaration),
     ];
 
-    Recipe::mesboot("ripgrep-seed", "15.2.0")
+    Recipe::mesboot("ripgrep-seed", "16.0.0")
         .source_input("ripgrep-seed-source")
         .payload_inputs(&["empty-runtime"])
         .steps(steps)
