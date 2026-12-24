@@ -1,11 +1,12 @@
 //! ready — `td-builder ready`: the gate an agent runs before pushing a
 //! branch. Readiness lives in the branch rather than in a flag somebody sets
-//! (AGENTS.md), so this reads it back out of the branch: the bounded checks over
-//! the committed diff, plus the review record every commit not yet on the base
-//! has to carry. Landing replays those commits one at a time, so the record is
-//! per commit — a branch-wide claim would say nothing about an earlier commit
-//! that lands as the tip of its own branch. For the same reason each commit
-//! answers for AGENTS.md's word budget.
+//! (AGENTS.md), so this reads it back out of the branch: the review record
+//! every commit not yet on the base has to carry and, without
+//! `--record-only`, the bounded checks over the committed diff, which the
+//! forge runs too. Landing replays those commits one at a time, so the record
+//! is per commit — a branch-wide claim would say nothing about an earlier
+//! commit that lands as the tip of its own branch. For the same reason each
+//! commit answers for AGENTS.md's word budget.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -18,16 +19,17 @@ mod reviewer;
 const HELP: &str = "\
 usage: td-builder ready [options]
 
-  Gate a branch before pushing it: run the bounded checks over the
-  committed diff, verify that every commit not yet on the base carries
-  its review record (AGENTS.md, `Code review`), and refuse a branch that
-  grows AGENTS.md past its word budget.
+  Gate a branch before pushing it: verify that the tree is clean and
+  every commit not yet on the base carries its review record (AGENTS.md,
+  `Code review`), and refuse a branch that grows AGENTS.md past its word
+  budget. Without --record-only, also run the bounded checks over the
+  committed diff here, as the forge does.
 
 options:
   --base <ref>    base to land on (default: origin/main, falling back to main)
-  --record-only   scan the record only; do not run the checks (all a
-                  trivial rebase after a passing ready needs:
-                  DEVELOPMENT.md, `Rebasing after ready`)
+  --record-only   scan the record only; do not run the checks. This is
+                  the normal step before a push: the forge runs the
+                  checks (DEVELOPMENT.md, `Ready`)
   --forge         a forge guest's run (needs TD_CHECK_FORGE=1): answer
                   no check from a writable journal, memo or tool slot, and
                   write the per-check manifest to the pipe on standard
@@ -291,9 +293,8 @@ fn gate(
     };
     let commits: Vec<&str> = rev_list.lines().collect();
 
-    // The checks below run on THIS tree; a replay runs on the base's. Nothing
-    // here fetches — that is the agent's call — but a branch measured against a
-    // base it is behind has been checked in a state that will not exist again.
+    // Only reported: landing replays onto the base. Nothing here fetches —
+    // that is the agent's call.
     let behind = git_try(&root, &["rev-list", "--count", &format!("HEAD..{base}")])
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0);
@@ -362,14 +363,8 @@ fn gate(
     }
     if behind > 0 {
         // Landing rebases onto the current main, so a branch behind it is
-        // pushed as it is. A pass on a stale base still does not license
-        // `--record-only` after a later rebase (DEVELOPMENT.md).
-        let caveat = if record_only {
-            ""
-        } else {
-            ", but this pass does not license --record-only after a rebase"
-        };
-        println!("  note: {base} is {behind} commit(s) ahead; landing rebases onto it{caveat}");
+        // pushed as it is.
+        println!("  note: {base} is {behind} commit(s) ahead; landing rebases onto it");
     }
     if !branch.ends_with("-rolling") && branch != "HEAD" {
         // A note, not a failure: the suffix governs what worktree GC
