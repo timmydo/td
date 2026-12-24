@@ -18,17 +18,17 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
 use crate::ast::{plan_redirection, AndOr, Cmd, List, Plan, PlanError, Redir, Sep, Stage, STDOUT};
 use crate::exec::{
     self, Shell, Sig, EACCES, EEXIST, ELOOP, ENAMETOOLONG, ENOENT, ENOEXEC, ENOTDIR, R,
 };
 use crate::fd_exec::Gate;
+use crate::interrupt::{Interrupted, Interrupts, Worker};
 
 /// One entry in the shell's descriptor table. Everything shareable is behind an
 /// `Arc` so a subshell or pipeline stage inherits the same open file (and its
@@ -195,13 +195,14 @@ impl Clone for Fds {
 /// Write bytes to a shell descriptor. An unwritable or closed descriptor is an
 /// error, surfaced to the caller as an `io::Error` (EBADF-like).
 pub fn write_fd(sh: &Shell, fd: u32, bytes: &[u8]) -> std::io::Result<()> {
-    write_target(&sh.allowance, sh.fds.get(fd), bytes)
+    write_target(&sh.allowance, sh.listening(), sh.fds.get(fd), bytes)
 }
 
 /// Write to a descriptor's target directly, for a caller holding one that is no
 /// longer in the table -- dash's `preverrout`.
 pub fn write_target(
     allowance: &exec::ShellAllowance,
+    who: Interrupts,
     target: Option<&Fd>,
     bytes: &[u8],
 ) -> std::io::Result<()> {
@@ -211,17 +212,17 @@ pub fn write_target(
         }
         Some(Fd::Inherit(1)) => {
             let stdout = std::io::stdout();
-            let mut lock = stdout.lock();
-            lock.write_all(bytes)?;
-            lock.flush()
+            write_waiting(who, 1, &mut stdout.lock(), bytes)
         }
         Some(Fd::Inherit(_)) => {
             let stderr = std::io::stderr();
-            let mut lock = stderr.lock();
-            lock.write_all(bytes)?;
-            lock.flush()
+            write_waiting(who, 2, &mut stderr.lock(), bytes)
         }
-        Some(Fd::File(f)) => file_write(f, bytes),
+        // `&File` is `Write`, so no lock is taken and none is HELD across the
+        // write. Two stages writing one entry interleave exactly as two
+        // processes sharing a descriptor do, which is what a forking shell gives
+        // them anyway.
+        Some(Fd::File(f)) => write_waiting(who, f.as_raw_fd(), &mut &**f, bytes),
         Some(Fd::WriteBuf(b)) => {
             if let Ok(mut v) = b.lock() {
                 v.write_bytes(allowance, bytes)
@@ -233,13 +234,26 @@ pub fn write_target(
     }
 }
 
-/// `&File` is `Write`, so no lock is taken and none is HELD across the write.
-/// Two stages writing one entry interleave exactly as two processes sharing a
-/// descriptor do, which is what a forking shell gives them anyway.
-fn file_write(f: &File, bytes: &[u8]) -> std::io::Result<()> {
-    let mut sink: &File = f;
-    sink.write_all(bytes)?;
-    sink.flush()
+/// Write all of `bytes`, or in a shell that Ctrl-C returns to its prompt as much
+/// as was written before it: a full pipe holds a write until something reads.
+fn write_waiting(
+    who: Interrupts,
+    fd: RawFd,
+    sink: &mut impl Write,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    if !matches!(who, Interrupts::Abandon(_)) {
+        sink.write_all(bytes)?;
+        return sink.flush();
+    }
+    // What poll(2) promises a pipe has room for.
+    const PIPE_BUF: usize = 4096;
+    for chunk in bytes.chunks(PIPE_BUF) {
+        who.before_write(fd)?;
+        sink.write_all(chunk)?;
+        sink.flush()?;
+    }
+    Ok(())
 }
 
 /// ONE unbuffered handle on the real stdin, taken once and kept.
@@ -279,16 +293,19 @@ pub fn stdin_raw() -> std::io::Result<Arc<File>> {
     Ok(f)
 }
 
-/// Read the next byte from a shell descriptor, or `None` at end of input.
+/// Read the next byte from a shell descriptor, or `None` at end of input. An
+/// interrupt that the shell answers is an `Interrupted` error.
 pub fn read_byte(sh: &Shell, fd: u32) -> std::io::Result<Option<u8>> {
     let mut one = [0u8; 1];
     let n = match sh.fds.get(fd) {
         Some(Fd::Inherit(0)) => {
             let handle = stdin_raw()?;
+            sh.listening().before_read(handle.as_raw_fd())?;
             let mut src: &File = &handle;
             src.read(&mut one)?
         }
         Some(Fd::File(f)) => {
+            sh.listening().before_read(f.as_raw_fd())?;
             let mut src: &File = f;
             src.read(&mut one)?
         }
@@ -311,6 +328,8 @@ pub fn read_byte(sh: &Shell, fd: u32) -> std::io::Result<Option<u8>> {
 /// shell's in-memory capture buffer and the
 /// two sinks -- where a read cannot block whatever the kernel would say about
 /// anything, so they answer at once and never spend a syscall.
+///
+/// An interrupt answers `true` as well: `read_byte` returns at once and says so.
 pub fn read_ready(sh: &Shell, fd: u32, timeout_ms: i32) -> Result<bool, String> {
     // No lock is taken for any of this, which is what makes the deadline hold:
     // the wait can be seconds long, and a stage blocked on a sibling's lock
@@ -336,7 +355,7 @@ pub fn read_ready(sh: &Shell, fd: u32, timeout_ms: i32) -> Result<bool, String> 
             return Ok(true);
         }
     };
-    crate::sys::poll_readable(raw, timeout_ms)
+    sh.listening().readable_within(raw, timeout_ms)
 }
 
 /// A descriptor saved by `apply_redirs` so `restore_redirs` can put it back.
@@ -533,6 +552,8 @@ pub fn apply_redirs(sh: &mut Shell, redirs: &[Redir]) -> R<RedirOutcome> {
                 // A recoverable open/dup failure: roll back this command's earlier
                 // redirections, set the failure status, and report "skip".
                 restore_redirs(sh, saved);
+                // A fifo's open an interrupt gave up is one of them.
+                exec::interrupt_pending(sh)?;
                 sh.set_status(REDIR_ERROR);
                 return Ok(RedirOutcome::Failed);
             }
@@ -738,7 +759,10 @@ fn open_failed(
     kind: OpenKind,
     e: &std::io::Error,
 ) -> Result<Opened, ()> {
-    let _ = exec::diag(sh, &open_error(name, kind, e));
+    // `apply_redirs` answers an interrupt, which is no failure of the file's.
+    if e.kind() != std::io::ErrorKind::Interrupted {
+        let _ = exec::diag(sh, &open_error(name, kind, e));
+    }
     Err(())
 }
 
@@ -775,9 +799,53 @@ fn open_file(sh: &mut Shell, name: &str, opts: &OpenOptions, kind: OpenKind) -> 
         return open_failed(sh, name, kind, &std::io::Error::from_raw_os_error(ENOENT));
     }
     let path = sh.resolve(name);
-    match opts.open(&path) {
+    match open_waiting(sh.listening(), &path, opts) {
         Ok(f) => Ok(Opened::To(file_entry(f))),
         Err(e) => open_failed(sh, name, kind, &e),
+    }
+}
+
+/// Open `path`. Opening one end of a fifo waits for the other, so a shell that
+/// Ctrl-C returns to its prompt does it on a thread it can walk away from. That
+/// thread's open ends with whatever opens the other end.
+fn open_waiting(
+    who: Interrupts,
+    path: &std::path::Path,
+    opts: &OpenOptions,
+) -> std::io::Result<File> {
+    use std::os::unix::fs::FileTypeExt;
+    let waits = matches!(who, Interrupts::Abandon(_))
+        && std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_fifo());
+    if !waits {
+        return opts.open(path);
+    }
+    let (opts, path) = (opts.clone(), path.to_path_buf());
+    let opening = Worker::start(std::thread::Builder::new(), move || opts.open(path))?;
+    opening
+        .wait(who)
+        .map_err(|_| std::io::ErrorKind::Interrupted)?;
+    opening
+        .finish()
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::Other.into()))
+}
+
+/// The whole of a file the shell sources.
+pub fn read_file(sh: &Shell, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let who = sh.listening();
+    let mut file = open_waiting(who, path, OpenOptions::new().read(true))?;
+    let mut bytes = Vec::new();
+    let mut block = [0u8; 4096];
+    loop {
+        who.before_read(file.as_raw_fd())?;
+        let n = match file.read(&mut block) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let block = block.get(..n).unwrap_or_default();
+        crate::allocation::extend_from_slice_in(&sh.allowance, &mut bytes, block)
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     }
 }
 
@@ -791,17 +859,20 @@ enum StageError {
     Unstarted(String),
 }
 
-/// Whether the shell ASKING would itself have died of an interrupt. That is what
-/// decides both raising one from a dead child and letting one out of a clone:
-/// under `trap '' INT`, or a SIGINT ignored on entry, the signal would have done
-/// nothing to this process and there is no death to stand in for.
+/// Whether the shell ASKING would itself have died of an interrupt, or gone back
+/// to its prompt. That is what decides both raising one from a dead child and
+/// letting one out of a clone: under `trap '' INT`, or a SIGINT ignored on entry,
+/// the signal would have done nothing to this process and there is no death to
+/// stand in for.
 fn dies_of_interrupt() -> bool {
     // A CONCURRENT stage may be holding the guard, and the guard's whole job is
     // to make the answer `Ignore` -- so asking the kernel while one is standing
     // reads this shell as uninterruptible when it is merely busy, and a Ctrl-C
     // during a pipeline would abort nothing. What the guard SAVED is the honest
-    // answer: it only ever takes a signal it found at `Default`.
-    if let Ok(g) = GUARD.lock() {
+    // answer: it only ever takes a signal it found at `Default`. The lock is held
+    // for the question too, since a spawn moves the disposition under it.
+    let guard = GUARD.lock();
+    if let Ok(g) = &guard {
         if g.depth > 0 {
             // By POSITION in `HELD`, not by index 0: SIGINT happens to be first
             // today, and a signal prepended to that roster would otherwise
@@ -812,7 +883,9 @@ fn dies_of_interrupt() -> bool {
     }
     matches!(
         crate::sys::signal_get(SIGINT),
-        Ok(Some(crate::sys::Disposition::Default))
+        Ok(Some(
+            crate::sys::Disposition::Default | crate::sys::Disposition::Record
+        ))
     )
 }
 
@@ -913,7 +986,9 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
         }
     }
 
-    // Each stage answers with its status, or with the interrupt that ended it.
+    // Each stage answers with its status, or with the interrupt that ended it,
+    // and the last with the interrupts it has answered.
+    let mut answered = sh.interrupts;
     let outcomes: Vec<Result<i32, StageError>> = std::thread::scope(|scope| {
         let handles: Vec<_> = stages
             .into_iter()
@@ -936,7 +1011,9 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
                     // survives. An interrupt is not -- it is carried back and
                     // re-raised on the joining thread, where the enclosing
                     // shell's own disposition is what decides.
-                    let status = match exec::run_command(&mut stage, &staged.cmd) {
+                    let result = exec::run_command(&mut stage, &staged.cmd);
+                    let answered = stage.answered();
+                    let status = match result {
                         Ok(()) => stage.status,
                         // A `return` ends the stage's subshell with its code,
                         // which `pipefail` must see as any other status.
@@ -944,15 +1021,17 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
                         // A stage killed by a signal never reaches an EXIT trap,
                         // so this returns before `run_exit_trap` rather than
                         // through it.
-                        Err(Sig::Interrupt(code)) => return Err(StageError::Interrupted(code)),
-                        Err(Sig::Allocation) => return Err(StageError::Allocation),
+                        Err(Sig::Interrupt(code)) => {
+                            return (Err(StageError::Interrupted(code)), answered)
+                        }
+                        Err(Sig::Allocation) => return (Err(StageError::Allocation), answered),
                         Err(_) => stage.status,
                     };
                     let code = exec::finish_environment(&mut stage, status);
                     if stage.allocation_refused {
-                        Err(StageError::Allocation)
+                        (Err(StageError::Allocation), answered)
                     } else {
-                        Ok(code)
+                        (Ok(code), answered)
                     }
                 })
             })
@@ -968,7 +1047,13 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
                 // to say, so the pipeline would otherwise report SUCCESS for a
                 // command that never happened.
                 Err(e) => Err(StageError::Unstarted(exec::strerror(&e))),
-                Ok(handle) => handle.join().unwrap_or(Err(StageError::Interrupted(128))),
+                Ok(handle) => match handle.join() {
+                    Ok((outcome, who)) => {
+                        answered = who;
+                        outcome
+                    }
+                    Err(_) => Err(StageError::Interrupted(128)),
+                },
             })
             .collect()
     });
@@ -999,8 +1084,13 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
     // tests). An interrupt anywhere in it ends the
     // pipeline, and is asked the same boundary question every other clone is
     // -- once, out here, with every stage's clone already dropped and its
-    // dispositions back.
-    let interrupted = outcomes.iter().find_map(|o| match o {
+    // dispositions back. An interactive shell asks the last stage alone, as bash
+    // does: in `yes | less` the interrupt is `less`'s, and `yes` died of it.
+    let earlier = match sh.interrupts {
+        Interrupts::Fatal => 0,
+        _ => outcomes.len().saturating_sub(1),
+    };
+    let interrupted = outcomes.iter().skip(earlier).find_map(|o| match o {
         Err(StageError::Interrupted(code)) => Some(*code),
         _ => None,
     });
@@ -1027,6 +1117,7 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
             return Err(Sig::Interrupt(code));
         }
     }
+    sh.interrupts.adopt(answered);
     sh.set_status(last_status);
     Ok(())
 }
@@ -1074,6 +1165,7 @@ pub fn run_subshell(sh: &mut Shell, body: &List, redirs: &[Redir]) -> R<()> {
         Err(Sig::Allocation) => return Err(Sig::Allocation),
         Err(_) => child.status,
     };
+    sh.interrupts.adopt(child.answered());
     let status = exec::finish_environment(&mut child, status);
     if child.allocation_refused {
         return Err(Sig::Allocation);
@@ -1202,9 +1294,10 @@ fn is_own_redirected_compound(cmd: &Cmd) -> bool {
     }
 }
 
-/// The shell's own SIGINT and SIGQUIT, ignored while a foreground child runs and
+/// A SCRIPT's own SIGINT and SIGQUIT, ignored while a foreground child runs and
 /// restored after it — which is what lets Ctrl-C end the COMMAND without ending
-/// the shell.
+/// the shell. An interactive shell records the two signals instead and takes no
+/// guard (`interrupt.rs`), and what follows is about scripts.
 ///
 /// The child is unaffected, and that is the trick rather than an accident:
 /// dispositions are copied when the process is created, and this is taken AFTER
@@ -1217,13 +1310,8 @@ fn is_own_redirected_compound(cmd: &Cmd) -> bool {
 /// It covers the WAIT and nothing else. Between commands — expansion, PATH
 /// resolution, the gap after `spawn` returns, and any builtin that blocks, `read`
 /// most of all — the shell is back at `SIG_DFL` and a signal there still ends it.
-/// That is inherent to installing no handler: a shell that ignored the signal
-/// while doing its own work would lose the keystroke instead of surviving it. The
-/// dividing line is not how LONG a command runs but whether an EXTERNAL one runs
-/// at all — a loop of `sleep 0.02` survives a Ctrl-C as reliably as one of `sleep
-/// 0.5`, while `while :; do true; done` takes no guard and dies every time. A
-/// signal landing INSIDE the guard with nothing left to die of it is lost
-/// outright, for the same reason: there is nowhere to record that it arrived.
+/// That is what a script is for: Ctrl-C ends it. A signal landing INSIDE the
+/// guard with nothing left to die of it is lost outright.
 ///
 /// A disposition is PROCESS-global, so the guard is REFERENCE-COUNTED rather than
 /// per-command: the outermost holder takes it, the last one out puts it back,
@@ -1299,6 +1387,13 @@ pub(crate) struct InterruptibleChild {
 /// The shell is briefly exposed while this window is open, which is the same
 /// exposure the guard already documents between commands rather than a new one.
 ///
+/// An interactive shell's `Record` is as good as the default, since `execve`
+/// makes it one, so its foreground children open no window. What its background
+/// jobs start ignores SIGINT and SIGQUIT, as POSIX has it for an asynchronous
+/// list without job control: the job shares the terminal's foreground group, and
+/// the operator's interrupt is for something else. An interrupt that arrives in
+/// that window is lost, and has to be typed again.
+///
 /// A `controlled` child starts with `JOB_STOPS` at default even where the shell
 /// was started with them ignored. Job control is this shell's to provide, and a
 /// job that kept the ignore could not be suspended, or would have its reads
@@ -1331,11 +1426,14 @@ fn spawn_uninherited(
         {
             continue;
         }
-        want.push(if sh.traps.get(&sig).is_some_and(String::is_empty) {
-            (sig, crate::sys::Disposition::Ignore)
-        } else {
-            (sig, crate::sys::Disposition::Default)
-        });
+        let spared = sh.interrupts == Interrupts::Deaf && HELD.contains(&sig);
+        want.push(
+            if spared || sh.traps.get(&sig).is_some_and(String::is_empty) {
+                (sig, crate::sys::Disposition::Ignore)
+            } else {
+                (sig, crate::sys::Disposition::Default)
+            },
+        );
     }
 
     // Under the guard's lock, so two stages cannot interleave here and neither
@@ -1346,6 +1444,8 @@ fn spawn_uninherited(
     let mut saved = Vec::with_capacity(want.len());
     for (sig, want) in &want {
         match crate::sys::signal_get(*sig) {
+            Ok(Some(crate::sys::Disposition::Record))
+                if *want == crate::sys::Disposition::Default => {}
             Ok(Some(now)) if now != *want && crate::sys::signal_set(*sig, *want).is_ok() => {
                 saved.push((*sig, now));
             }
@@ -1376,6 +1476,28 @@ static GUARD: Mutex<GuardState> = Mutex::new(GuardState {
     restore: [false; HELD.len()],
 });
 
+/// Move `signo` for good, and not while a spawn on another thread has moved it for
+/// its child: that spawn would put back what it found, and undo this.
+pub(crate) fn set_disposition(
+    signo: u8,
+    want: crate::sys::Disposition,
+) -> Result<Option<crate::sys::Disposition>, String> {
+    // Held where it is poisoned too: the lock is wanted, not the count.
+    let _guard = GUARD.lock();
+    crate::sys::signal_set(signo, want)
+}
+
+/// Run `during` in the window a spawn opens when it moves `signo` to `want`.
+#[cfg(test)]
+pub(crate) fn in_a_spawns_window(signo: u8, want: crate::sys::Disposition, during: impl FnOnce()) {
+    let _guard = GUARD.lock();
+    let was = crate::sys::signal_set(signo, want);
+    during();
+    if let Ok(Some(was)) = was {
+        let _ = crate::sys::signal_set(signo, was);
+    }
+}
+
 impl InterruptibleChild {
     pub(crate) fn hold(sh: &mut Shell) -> Self {
         // NOT inside a pipeline. A disposition is process-global and a pipeline's
@@ -1386,13 +1508,9 @@ impl InterruptibleChild {
         // strictly worse than the death this guard replaces: `while :; do :;
         // done | cat` needed a SIGKILL from another terminal.
         //
-        // So a pipeline is simply not covered, which is what `bash --posix` does
-        // too — it dies of the signal on every one of those shapes, as this shell
-        // did before pipelines streamed. Covering it properly means either a
-        // handler to record the signal with (the `SA_RESTORER` amendment) or
-        // stages in processes of their own; neither is bought here, and pretending
-        // otherwise costs the operator their only escape.
-        if sh.concurrent {
+        // So a script's pipeline is simply not covered: Ctrl-C ends it and the
+        // script, as it does under bash. An interactive shell needs no cover.
+        if sh.concurrent || sh.interrupts != Interrupts::Fatal {
             return Self { held: false };
         }
         let Ok(mut guard) = GUARD.lock() else {
@@ -1475,8 +1593,10 @@ impl Drop for InterruptibleChild {
 /// process group, and so the ones that reach the shell beside the command the
 /// operator meant them for. Ctrl-\ arrives exactly as Ctrl-C does, and a shell
 /// that survived one and died on the other would be a coin toss from the
-/// keyboard; dash and bash both outlive both.
-const HELD: &[u8] = &[SIGINT, SIGQUIT];
+/// keyboard; dash and bash both outlive both. SIGQUIT is NOT abort-worthy: a
+/// child killed by Ctrl-\ reports 131 and the enclosing script carries on, which
+/// is what both references do -- only SIGINT unwinds a loop.
+const HELD: &[u8] = crate::interrupt::KEYS;
 
 /// The signals that stop a job: SIGTSTP, SIGTTIN and SIGTTOU.
 const JOB_STOPS: &[u8] = &[20, 21, 22];
@@ -1485,11 +1605,6 @@ const JOB_STOPS: &[u8] = &[20, 21, 22];
 /// the crate: `main.rs` reads it to decide whether the editor may treat Ctrl-C
 /// as a keystroke, and a second copy would be a second thing to keep right.
 pub(crate) const SIGINT: u8 = 2;
-
-/// ...and its quit character. Held with SIGINT but NOT abort-worthy: a child
-/// killed by Ctrl-\ reports 131 and the enclosing script carries on, which is
-/// what both references do -- only SIGINT unwinds a loop.
-const SIGQUIT: u8 = 3;
 
 /// The file-creation mask, saved and put back on `Drop`.
 ///
@@ -1587,7 +1702,9 @@ impl Drop for Subshell {
         // a reader only this shell can release. The joins still come last, when
         // the `procsubs` field itself drops.
         self.shell.procsubs.release_all();
-        self.shell.jobs.wait_all();
+        if self.shell.jobs.wait_all(self.shell.listening()).is_err() {
+            self.shell.jobs.abandon();
+        }
         // A clone that never set a mask has none to put back, and putting one
         // back anyway is how a stage came to undo a sibling's. `drop` runs
         // before the fields do, so the scope is still standing to be told.
@@ -1600,9 +1717,9 @@ impl Drop for Subshell {
             let want = if ignored {
                 crate::sys::Disposition::Ignore
             } else {
-                crate::sys::Disposition::Default
+                self.shell.interrupts.unignored(signo)
             };
-            let _ = crate::sys::signal_set(signo, want);
+            let _ = set_disposition(signo, want);
         }
     }
 }
@@ -1683,6 +1800,7 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
         cmdsubst_count: sh.cmdsubst_count,
         errexit_suppressed: sh.errexit_suppressed,
         interactive: false,
+        interrupts: sh.interrupts,
         // Carried, so a subshell inside a stage is still inside the pipeline.
         concurrent: sh.concurrent,
         // Fresh, never cloned: see the field's note.
@@ -1773,6 +1891,7 @@ pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> 
         Err(Sig::Allocation) => return Err(Sig::Allocation),
         Err(_) => child.status,
     };
+    sh.interrupts.adopt(child.answered());
     let status = exec::finish_environment(&mut child, status);
     if child.allocation_refused {
         return Err(Sig::Allocation);
@@ -1783,6 +1902,7 @@ pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> 
     // the pipe until the JOB closes its inherited end too. Reading first would
     // capture whatever had happened to arrive.
     drop(child);
+    exec::interrupt_pending(sh)?;
     // Command substitution updates $? of the enclosing shell.
     sh.set_status(status);
     read_capture(sh, &buf)
@@ -1834,7 +1954,9 @@ pub struct ProcSub {
     /// two events, not one: the end goes at the end of the COMMAND that named
     /// it, and the wait is owed at the end of the shell ENVIRONMENT.
     ours: Option<File>,
-    job: Option<JoinHandle<bool>>,
+    job: Option<Worker<bool>>,
+    /// The interrupts of the shell that owes the wait.
+    who: Interrupts,
 }
 
 impl ProcSub {
@@ -1844,8 +1966,13 @@ impl ProcSub {
         self.ours = None;
     }
 
+    /// Wait for the body, unless an interrupt ends the wait first.
     fn join_refused(&mut self) -> bool {
-        self.job.take().and_then(|job| job.join().ok()) == Some(true)
+        self.job
+            .take()
+            .filter(|job| job.wait(self.who).is_ok())
+            .and_then(|job| job.finish().ok())
+            == Some(true)
     }
 
     /// Whether this shell has already let its end go, so nothing can name the
@@ -1856,7 +1983,7 @@ impl ProcSub {
 
     /// Whether the body has already ended, so joining it cannot block.
     fn ended(&self) -> bool {
-        self.job.as_ref().is_none_or(JoinHandle::is_finished)
+        self.job.as_ref().is_none_or(Worker::is_finished)
     }
 }
 
@@ -1904,15 +2031,23 @@ impl ProcSubs {
         }
     }
 
-    pub(super) fn finish(&mut self, fds: &mut Fds, jobs: &mut crate::jobs::Jobs) -> bool {
+    pub(super) fn finish(
+        &mut self,
+        fds: &mut Fds,
+        jobs: &mut crate::jobs::Jobs,
+        who: Interrupts,
+    ) -> bool {
         if self.0.is_empty() {
             return false;
         }
         fds.release();
         self.release_all();
-        jobs.wait_all();
+        if jobs.wait_all(who).is_err() {
+            jobs.abandon();
+        }
         let mut refused = false;
         for mut worker in self.0.drain(..) {
+            worker.who = who;
             refused |= worker.join_refused();
         }
         refused
@@ -2003,9 +2138,9 @@ pub fn open_procsub(sh: &mut Shell, code: &str, write: bool, line: u32) -> R<Str
     // started leaves a word with nothing to name, so the expansion has no
     // answer to give and this ends the command like any other fatal expansion
     // error.
-    let started = std::thread::Builder::new()
-        .stack_size(SHELL_THREAD_STACK)
-        .spawn(move || {
+    let started = Worker::start(
+        std::thread::Builder::new().stack_size(SHELL_THREAD_STACK),
+        move || {
             let mut child = child;
             let status = match exec::run_list(&mut child, &list) {
                 Ok(()) => child.status,
@@ -2022,7 +2157,8 @@ pub fn open_procsub(sh: &mut Shell, code: &str, write: bool, line: u32) -> R<Str
             };
             exec::finish_environment(&mut child, status);
             child.allocation_refused
-        });
+        },
+    );
     let job = match started {
         Ok(job) => job,
         Err(e) => return Err(sh.fatal(&format!("cannot create thread: {e}"), 1)),
@@ -2033,6 +2169,7 @@ pub fn open_procsub(sh: &mut Shell, code: &str, write: bool, line: u32) -> R<Str
         seq,
         ours: Some(ours),
         job: Some(job),
+        who: sh.listening(),
     });
     Ok(dev_fd_path(raw))
 }
@@ -2155,7 +2292,8 @@ pub fn exec_replace(sh: &mut Shell, argv: &[String], arg0: Option<&str>) -> R<()
     // same one that invariant carries, a shell that does not hand over while a
     // job runs.
     if sh.jobs.any_running() {
-        sh.jobs.wait_all();
+        let who = sh.listening();
+        sh.jobs.wait_all(who)?;
     }
 
     let mut cmd = external_command(
@@ -2518,6 +2656,8 @@ fn run_external(
             .reserve_terminal(&sh.allowance)
             .map_err(|_| Sig::Allocation)?;
     }
+    // One that has already come would not reach the child.
+    exec::interrupt_pending(sh)?;
     let (mut spawned, mut gate) =
         launch(sh, program, resolved.as_os_str(), word, &args, controlled)?;
     // A file the kernel will not execute -- no `#!`, not an ELF -- is a
@@ -2566,30 +2706,42 @@ fn run_external(
         sh.traps.clear();
     }
 
-    // The shell stops listening to Ctrl-C for exactly as long as the child is
+    // A script stops listening to Ctrl-C for exactly as long as the child is
     // alive. Both are in the terminal's foreground process group, so the driver's
-    // SIGINT reaches BOTH -- and a shell whose SIGINT is `SIG_DFL` dies beside the
-    // command the operator meant to interrupt. As the image's login shell that
-    // costs the session, and getty respawning a fresh login is not an answer.
+    // SIGINT reaches BOTH, and it is the child's death that says whether the
+    // command was interrupted or answered the key itself.
     //
     // Keep the guard until capture pipes inherited by descendants close.
     let interrupt_guard = InterruptibleChild::hold(sh);
+    let who = sh.listening();
 
     let status = if controlled {
         let mut task = crate::fd_exec::TerminalJob::new(child, gate);
-        let result = task.foreground(false);
+        let result = task.foreground(false, who);
         if task.exited.is_none() {
             sh.jobs.remember_terminal(task);
         }
         result
     } else {
-        child.wait()
+        // One that came before the child did not reach it, and stays pending.
+        let unanswered = who.pending();
+        child
+            .wait()
+            .inspect(|status| {
+                if ended_by_interrupt(*status) {
+                    who.catch_up();
+                } else if !unanswered {
+                    sh.interrupts.settle();
+                }
+            })
+            .and_then(|status| child.finish_drains(sh.listening()).map(|()| status))
     };
     drop(interrupt_guard);
 
     match status {
         Ok(status) => job_status(sh, status),
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Err(Interrupted.into()),
         Err(e) => {
             let (why, code) = exec_failure(&e);
             let _ = exec::diag(sh, &format!("{program}: {why}"));
@@ -2597,6 +2749,14 @@ fn run_external(
             Ok(())
         }
     }
+}
+
+/// Whether a command that shares the terminal's group with this shell was ended
+/// by the interrupt both of them got. One that ends any other way has answered
+/// it, as an editor or a nested shell does. A script td-sh ran says so with a
+/// status, having waited for the child that died.
+fn ended_by_interrupt(status: std::process::ExitStatus) -> bool {
+    crate::jobs::status_code(status) == 128 + i32::from(SIGINT)
 }
 
 /// A stop or a keyboard interrupt abandons the current interactive unit.

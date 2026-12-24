@@ -78,6 +78,7 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-sh-syntax/src/fields.rs"),
     ),
     ("funcs", include_str!("../../../td-sh/src/funcs.rs")),
+    ("interrupt", include_str!("../../../td-sh/src/interrupt.rs")),
     ("jobs", include_str!("../../../td-sh/src/jobs.rs")),
     ("lexer", include_str!("../../../td-sh-syntax/src/lexer.rs")),
     ("limits", include_str!("../../../td-sh/src/limits.rs")),

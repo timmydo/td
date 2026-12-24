@@ -21,6 +21,7 @@ use crate::ast::{
 };
 use crate::builtin;
 use crate::expand;
+use crate::interrupt::{Interrupted, Interrupts};
 use crate::parser::{self, Aliases};
 use crate::pattern;
 use crate::process::{self, Fds};
@@ -42,8 +43,8 @@ pub enum Sig {
     Abort(i32),
     /// A refused reservation invalidates the enclosing evaluation, including captured output.
     Allocation,
-    /// The terminal interrupted the shell -- inferred from a foreground child
-    /// dying of SIGINT, since td-sh installs no handler to be told directly.
+    /// The terminal interrupted the shell: a foreground child died of SIGINT,
+    /// or an interactive shell counted one itself (`interrupt.rs`).
     ///
     /// Distinct from `Abort` because of where it must NOT stop. A subshell,
     /// a pipeline stage and a command substitution are all in-process CLONES
@@ -57,6 +58,12 @@ pub enum Sig {
 }
 
 pub type R<T> = Result<T, Sig>;
+
+impl From<Interrupted> for Sig {
+    fn from(_: Interrupted) -> Self {
+        Self::Interrupt(128 + i32::from(process::SIGINT))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Var {
@@ -299,6 +306,8 @@ pub struct Shell {
     /// it propagates into compounds nested inside the condition.
     pub errexit_suppressed: u32,
     pub interactive: bool,
+    /// What SIGINT does here. `listening` is what a wait asks.
+    pub interrupts: Interrupts,
     /// This shell runs on a thread of its own beside its siblings — a pipeline
     /// stage or a background job, or something nested in one. It is what decides
     /// that the two PROCESS-global mechanisms are not this shell's to touch: the
@@ -465,6 +474,26 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 impl Shell {
+    /// What a wait in this shell gives up for: nothing under `trap '' INT`, which
+    /// a concurrent clone records without telling the kernel.
+    pub fn listening(&self) -> Interrupts {
+        let ignored = self.traps.get(&process::SIGINT);
+        if ignored.is_some_and(String::is_empty) {
+            Interrupts::Deaf
+        } else {
+            self.interrupts
+        }
+    }
+
+    /// What this clone, having run its commands, leaves its parent to answer.
+    pub fn answered(&self) -> Interrupts {
+        let mut answered = self.interrupts;
+        if self.listening() == Interrupts::Deaf {
+            answered.settle();
+        }
+        answered
+    }
+
     pub fn new() -> Self {
         Self::with_allowance(ShellAllowance::default())
     }
@@ -531,6 +560,7 @@ impl Shell {
             cmdsubst_count: 0,
             errexit_suppressed: 0,
             interactive: false,
+            interrupts: Interrupts::Fatal,
             concurrent: false,
             jobs: crate::jobs::Jobs::new(),
             procsubs: crate::process::ProcSubs::default(),
@@ -667,6 +697,7 @@ impl Shell {
             cmdsubst_count: 0,
             errexit_suppressed: 0,
             interactive: false,
+            interrupts: Interrupts::Fatal,
             concurrent: false,
             jobs: crate::jobs::Jobs::new(),
             procsubs: crate::process::ProcSubs::default(),
@@ -1310,6 +1341,7 @@ pub enum Next {
 /// Run one unit read at an interactive prompt. `Sig::Abort` prompts again, which
 /// is its whole point and the one place it differs from `Sig::Exit`.
 pub fn run_interactive_unit(sh: &mut Shell, list: &List) -> Next {
+    sh.interrupts.settle();
     match run_list(sh, list) {
         Ok(()) => Next::Prompt,
         Err(Sig::Exit(code)) => Next::Exit(code),
@@ -1324,11 +1356,21 @@ pub fn run_interactive_unit(sh: &mut Shell, list: &List) -> Next {
             // survives a top-level recovery, so the mark is 0. An interrupt lands
             // here too: Ctrl-C returns an interactive shell to its prompt.
             unwind_pending_to(sh, 0);
+            end_interrupted_line(sh, code);
             sh.set_status(code);
             Next::PromptAfresh
         }
         // A stray break/continue/return typed at a prompt is not an error.
         Err(_) => Next::Prompt,
+    }
+}
+
+/// After an interrupt the cursor is past the terminal's `^C`, or anywhere in a
+/// line of the command's output.
+pub fn end_interrupted_line(sh: &mut Shell, code: i32) {
+    if code == 128 + i32::from(process::SIGINT) {
+        sh.interrupts.settle();
+        let _ = process::write_fd(sh, 2, b"\n");
     }
 }
 
@@ -1339,7 +1381,8 @@ pub fn finish_environment(sh: &mut Shell, status: i32) -> i32 {
     } else {
         run_exit_trap(sh, status)
     };
-    if sh.procsubs.finish(&mut sh.fds, &mut sh.jobs) {
+    let who = sh.listening();
+    if sh.procsubs.finish(&mut sh.fds, &mut sh.jobs, who) {
         sh.allocation_status()
     } else {
         status
@@ -1627,7 +1670,17 @@ pub fn run_command(sh: &mut Shell, cmd: &Cmd) -> R<()> {
     // is left pending for that guard to step over. The command's own error
     // wins, being the more specific answer.
     result?;
-    epipe_pending(sh)
+    epipe_pending(sh)?;
+    interrupt_pending(sh)
+}
+
+/// Abandon the command list once an interactive shell has counted an interrupt.
+/// Asked at the same choke point, which every turn of a loop passes.
+pub(crate) fn interrupt_pending(sh: &Shell) -> R<()> {
+    if sh.listening().pending() {
+        return Err(Interrupted.into());
+    }
+    Ok(())
 }
 
 /// End the shell if a diagnostic write has met a broken pipe since it was last
@@ -2133,7 +2186,9 @@ fn trace(sh: &mut Shell, parts: &[String], errout: Option<Option<&process::Fd>>)
     let written = note_epipe(
         sh,
         match errout {
-            Some(target) => process::write_target(&sh.allowance, target, line.as_bytes()),
+            Some(target) => {
+                process::write_target(&sh.allowance, sh.listening(), target, line.as_bytes())
+            }
             None => process::write_fd(sh, 2, line.as_bytes()),
         },
     );

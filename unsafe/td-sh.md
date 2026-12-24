@@ -4,10 +4,12 @@ One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
 The shell confines twelve Linux syscalls to one instruction in
-`td-sh/src/sys.rs`. The `umask` and `trap` builtins and process
-guards use `umask(2)` and disposition-only `rt_sigaction(2)`. The
-line editor uses three value-pinned `ioctl(2)` requests, and
-`read -t` uses `poll(2)` on one descriptor.
+`td-sh/src/sys.rs`, and a thirteenth, `rt_sigreturn(2)`, to the
+trampoline its one signal handler returns through. The `umask` and
+`trap` builtins and process guards use `umask(2)` and `rt_sigaction(2)`,
+and an interactive shell installs that handler with the latter. The line
+editor uses three value-pinned `ioctl(2)` requests, and `read -t` and
+the waits an interrupt can end use `poll(2)` on one descriptor.
 
 `ulimit` uses x86-64 `prlimit64(302)` with PID zero and a typed
 resource (CPU, file, data, stack, core, processes, descriptors or address
@@ -143,21 +145,48 @@ that did not take, since the wrong bits surface later as a file created
 with permissions nobody asked for — the same argument that made
 `losetup` re-read its read-only flag out of sysfs.
 
-`rt_sigaction(2)` is deliberately the SMALL half of `trap`. A shell
-wants two things from `trap`: to ignore a signal and to catch one.
-Catching needs a handler, and a handler on x86-64 needs a hand-laid
-`SA_RESTORER` trampoline to return through — so only the ignore is taken
-here, and the type system is what holds the line: `Disposition` has
-exactly two arms, `SIG_DFL` and `SIG_IGN`, neither of which runs any
-code, and no other handler word is constructible outside `sys.rs`. What
-that buys is not shell bookkeeping. POSIX makes `trap '' SIG` a real
-kernel disposition, INHERITED ACROSS `execve`, so it is the half of
-`trap` that has to reach the children a script starts; recording it in a
-table would leave `trap '' INT; long_job` interruptible and every other
-shell's scripts wrong under this one. The catching half stays deferred,
-and `trap 'action' SIG` therefore asks for `SIG_DFL` — honest about the
-shell dying on the signal rather than pretending an action is waiting to
-run.
+`rt_sigaction(2)` installs one of three actions, and the type system is
+what holds the line: `Disposition` has exactly three arms, and no other
+handler word is constructible outside `sys.rs`. `SIG_DFL` and `SIG_IGN`
+run no code. The ignore is not shell bookkeeping. POSIX makes `trap ''
+SIG` a real kernel disposition, INHERITED ACROSS `execve`, so it is the
+half of `trap` that has to reach the children a script starts; recording
+it in a table would leave `trap '' INT; long_job` interruptible and every
+other shell's scripts wrong under this one. The catching half is not
+served, and `trap 'action' SIG` therefore asks for `SIG_DFL` — honest
+about the shell dying on the signal rather than pretending an action is
+waiting to run.
+
+The third, `Record`, is the one HANDLER, and it exists because an
+interactive shell must survive Ctrl-C whatever it is doing, and stop
+doing it. `SIG_DFL` ends the session and `SIG_IGN` loses the key, so the
+signal has to be written down. `record` is that and nothing more: for
+SIGINT it adds one to a static `AtomicU32`, and for SIGQUIT, the other
+signal a shell installs it for, it does nothing. It takes no lock,
+allocates nothing and calls nothing, so it may run on any thread between
+any two instructions. A second signal may interrupt it, so its mask is
+empty.
+
+The kernel returns from a handler through a function the program
+supplies, which on x86-64 is all of `restore`: `mov rax, 15` and
+`syscall`, in a naked function because the kernel's frame must be at the
+stack pointer when `rt_sigreturn(2)` is called. Those are the two
+instructions, in the encoding, by which a debugger or an unwinder
+recognises a signal frame. Its scoped `unsafe_code` allow is for the
+attribute, and it holds no `unsafe` block. Only the kernel calls it.
+`SA_RESTORER` says it is there. `SA_RESTART` has every system call but
+the ones Linux never restarts go on after the handler: of those the
+shell issues `poll`, which counts its remaining time itself, and the
+sleeps and timed waits of `std`, which do the same.
+
+Only a shell reading commands at a prompt installs it: `start_listening`
+does so before the login profiles are read and `stop_listening` puts the
+default back once the session is over, so that Ctrl-C can end a shell
+waiting for its jobs. A script, `-c` and a script on stdin never do, and
+die of the signal. `execve` makes a caught signal the default, so a
+child is never without it: no moment around a spawn has the shell at
+`SIG_DFL`, which one that blocked the signals and waited for them would
+need, since `Command` hands a child the caller's mask.
 
 Inside a PIPELINE that install is deferred to the spawn rather than made
 when `trap` runs, because a disposition is one cell the concurrent stages
@@ -180,13 +209,14 @@ the stage asked to be rid of. SIGCHLD is refused there as it is
 everywhere, since ignoring it is POSIX's request to AUTO-REAP and would
 cost the very status the spawn is about to wait for.
 
-Three things confine the syscall beyond its two-armed argument.
-FIRST, it is disposition-only in the STRUCT as well as the type: `install`
-writes `[handler, 0, 0, 0]` — `sa_flags` 0 (so no `SA_RESTORER`, no
-`SA_SIGINFO`), `sa_restorer` 0, empty `sa_mask` — and the word count is
-pinned because `sys_rt_sigaction` copies `sizeof(struct sigaction)`
-through the pointer with no length negotiation, so a short buffer is an
-out-of-bounds kernel write from code the compiler reads as safe. The
+Three things confine the syscall beyond its three-armed argument.
+FIRST, `action` is the one place an action is written out: the handler
+and three zeros for the two that run no code, and for `Record` the
+handler, `SA_RESTORER | SA_RESTART`, `restore` and an empty mask. The
+word count is pinned because `sys_rt_sigaction` copies `sizeof(struct
+sigaction)` through the pointer with no length negotiation, so a short
+buffer is an out-of-bounds kernel write from code the compiler reads as
+safe. The
 struct is a plain `[usize; 4]` rather than a `#[repr(C)]` type so its
 field ORDER is a tested function, as td-ui's winsize is: a handler
 written at the wrong offset is a well-formed `sa_flags` and a disposition
@@ -241,9 +271,9 @@ Deliberately NOT in that surface: reading the mask out of
 `/proc/self/status`'s `Umask:` field (real and safe, but it answers only
 half the builtin, so it would buy a `/proc` dependency without removing
 the syscall); `chmod`/`fchmod` (`std::fs::set_permissions` covers them);
-`sigaltstack(2)` — this shell runs on no alternate stack; a handler-bearing
-`rt_sigaction`, which is the `SA_RESTORER` question above and lands as its
-own amendment when `trap INT` is served for real.
+`sigaltstack(2)` — this shell runs on no alternate stack; a handler that
+does more than count, or for another signal, which is what running
+`trap`'s actions would need.
 
 An additional syscall or another `ioctl` request is an amendment here;
 `td-sh/src/main.rs`'s confinement tests assert the roster and its
@@ -253,12 +283,13 @@ against, and the one wrapper that issues them — with the five refused
 neighbours (`TCSETSW`, `TCSETSF`, `TIOCSWINSZ`, `TIOCSTI`, `TIOCSCTTY`)
 absent from `sys.rs` entirely, since `TCSETS` mistyped as `0x5404` is
 `TCSETSF` and the in-code roster cannot tell them apart, that the two
-handler words are pinned by value and named in `sys.rs` alone, that the
-installed action is `handler` followed by three zeros, the whole `asm!`
+code-free handler words are pinned by value and named in `sys.rs` alone,
+that the three actions, the body of `record` and the whole of `restore`
+are as written and no other function is `extern "C"`, the whole `asm!`
 block including which register each argument lands in and that
 `options(nomem)` stays absent, that the crate names the unsafe lint only
-at the root denial, two scoped allows and the forbids in the shared
-allocation and hash map modules, that those four modules are the
+at the root denial, three scoped allows and the forbids in the shared
+allocation and hash map modules, that six named modules are the
 wrappers' only callers, that no module aliases OR IMPORTS OUT OF the
 syscall module, that `syscall4` has exactly the admitted call sites and
 that each passes the NAMED number rather than a bare literal (the number
@@ -272,8 +303,10 @@ is one no other assertion can see, and that the pollfd length is pinned
 in the SHIPPED build for the reason the termios and winsize lengths are.
 `sys.rs`'s own tests then exercise the interfaces. Two are checked
 against `/proc/self/status` — `Umask:` for one, the `SigIgn:` mask for
-the other — and `poll` is asked about a real pipe, whose readiness the
-test controls from both ends. `term.rs`'s test issues the fourth against
+the other — `poll` is asked about a real pipe, whose readiness the
+test controls from both ends, and a process of the test's own installs
+`record`, is sent both signals, and goes on. `term.rs`'s test issues the
+`ioctl` against
 a descriptor that is not a terminal and requires `ENOTTY` back, since
 the gate has no terminal to ask. Every assertion above is about source
 TEXT, and a wrapper that returned a plausible value without issuing
@@ -302,40 +335,69 @@ bare `RawFd`: it issues a syscall from `Drop` on a descriptor it does not
 own, so the borrow checker is what stops the terminal being closed — or
 closed and RECYCLED — before the restore reaches it.
 
-Where td-sh DIFFERS from the pager is `ISIG`, and it is worth writing
-down because it looks like a relaxation and is the opposite. td-util
-keeps signal generation on so Ctrl-C can kill a pager stuck on a huge
-file. A shell wants the reverse for a reason particular to this one:
-td-sh installs no signal handler, so `SIG_DFL` for SIGINT would END THE
-SHELL at its own prompt. With `ISIG` cleared, Ctrl-C arrives as a byte
-the editor acts on and the line is abandoned instead. The trade is
-bounded by the guard's lifetime: raw mode is taken PER LINE and dropped
-before any command runs, so a child still gets all three of Ctrl-C,
-Ctrl-\ and Ctrl-Z. A foreground external job can be stopped and resumed
-as described above. Ctrl-C while a command is RUNNING is the other half,
-and `rt_sigaction` serves it too: the shell ignores SIGINT and SIGQUIT
-for exactly as long as it waits, so the driver's signal ends the command
-and leaves the shell. NOT inside a pipeline, though, and that exception
+Where td-sh DIFFERS from the pager is `ISIG`. td-util keeps signal
+generation on so Ctrl-C can kill a pager stuck on a huge file. A shell's
+prompt wants the reverse: with `ISIG` cleared, Ctrl-C arrives as a byte,
+in its place among the keys typed, and the editor abandons the line. The
+trade is bounded by the guard's lifetime: raw mode is taken PER LINE and
+dropped before any command runs, so a child still gets all three of
+Ctrl-C, Ctrl-\ and Ctrl-Z. A foreground external job can be stopped and
+resumed as described above.
+
+Ctrl-C while a command is RUNNING goes to the terminal's whole foreground
+group. For an INTERACTIVE shell that is `Record`, and every shell
+environment of its foreground — the prompt's own, a subshell, a pipeline
+stage — keeps the count its command list started at. A different count
+is an interrupt it has not answered, so one key reaches all of them. Each
+asks after every command it runs and abandons the list, and the prompt's
+shell then sets `$?` to 130, ends the line and prompts again. The count
+does not end a system call another thread is in, so what can wait long
+looks up from it every 50 ms (`td-sh/src/interrupt.rs`): `read`, a write
+to a full pipe, `wait`, a captured command's output, and the opening of a
+fifo, which is done on a thread the shell can leave behind. A child that
+got the interrupt in the shell's own group is waited for, and its end
+says whose the interrupt was: one that died of it, or exited 130, was
+interrupted and so is the list, and any other end means that the child
+answered the key itself, as an editor or a nested shell does, and the
+list goes on. In a pipeline the last stage says it, as in bash. An
+interrupt sent to the shell alone while such a child runs is taken for
+answered too.
+
+A background job of an interactive shell has no count, and SIGINT and
+SIGQUIT are ignored in what it starts, as POSIX has it for an
+asynchronous list without job control: its threads and children share the
+terminal's foreground group with whatever the operator means to
+interrupt. The ignore is process-global for the length of that spawn, and
+a key typed in that moment is lost. The spawn puts back what it found, so
+a change made by another thread in that moment would be undone, and could
+leave the shell deaf for good: `trap`, the end of a subshell and the end
+of the session change a disposition under the lock a spawn holds.
+
+A SCRIPT ends on Ctrl-C, and the rest of this section is about scripts.
+One waiting for a child leaves the decision to the child: the shell
+ignores SIGINT and SIGQUIT for exactly as long as it waits, so the
+driver's signal ends the command, and the shell infers its own interrupt
+from that death. NOT inside a pipeline, though, and that exception
 is load-bearing: stages are threads of one process, so a guard taken by
 the stage waiting on `cat` covers the stage running `while :; do :;
 done` as well — and that one can only ever be stopped by a signal. The
 pipeline would become unkillable with no in-band way out, which is
 strictly worse than the death the guard replaces. So a pipeline is not
-covered, which is also what `bash --posix` does with one — for a signal
+covered, which is also what a bash script does with one — for a signal
 delivered to the process GROUP, which is what the terminal driver sends
 and what the Ctrl-C above means. For one aimed at the SHELL ALONE bash
 does not agree, and that half is a real cost of the exemption rather
 than a tie: `sleep 1 | cat; echo AFTER` under `kill -INT <shell>` prints
 `AFTER` under bash and exits 130 here. Any supervisor that signals a
-shell by pid sees it, so it is not only the interactive case. Closing it
-needs the same thing the rest of this paragraph needs — somewhere to
-RECORD a signal, or stages in processes of their own — since what the
-exemption gives up is the shell's own protection for exactly as long as
-a pipeline runs.
+shell by pid sees it. Closing it needs a script to record the signal as
+an interactive shell does, or stages in processes of their own, since
+what the exemption gives up is the shell's own protection for exactly as
+long as a pipeline runs.
 
-A BACKGROUND JOB is exempt for the same reason and by the same flag,
-which is named `concurrent` rather than `in_pipeline` because a job and
-a stage are the same kind of thing to every mechanism that cares: both
+A script's BACKGROUND JOB is exempt for the same reason and by the same
+flag, which is named `concurrent` rather than `in_pipeline` because a
+job and a stage are the same kind of thing to every mechanism that
+cares: both
 are threads of one process, so neither may take a guard that covers its
 siblings or install a disposition they share. Exempting the job is what
 keeps `while :; do cmd & done` killable: a job that took the guard would
@@ -356,15 +418,11 @@ disposition is copied when a process is created, so one installed later
 cannot reach it. The guard therefore covers the WAIT and nothing else:
 between commands — PATH resolution, expansion, parsing, the gap between
 `spawn` returning and the ignore, and any builtin that blocks (`read`
-most of all) — the shell is back at `SIG_DFL` and a signal there still
-ends it. That is not a narrow race but a real exposure, and what divides
-the covered case from the uncovered one is not how LONG a command runs
-but whether an EXTERNAL command runs at all: under a randomly-timed
-group SIGINT, `while :; do true; done` — `true` is a builtin, so no
-guard is ever taken — dies. A signal that lands INSIDE the guard with
-nothing left to die of it is lost outright rather than deferred, for the
-same reason: with no handler there is nowhere to record that it arrived.
-That is not only a timing tail. `kill -INT $$` is DETERMINISTICALLY
+most of all) — the shell is back at `SIG_DFL` and a signal there ends the
+script, which is what the key is for. A signal that lands INSIDE the
+guard with nothing left to die of it is lost outright rather than
+deferred, since the ignore records nothing. That is not only a timing
+tail. `kill -INT $$` is DETERMINISTICALLY
 swallowed, and it is the POSIX idiom for a script to end itself as if by
 the terminal: this shell has no general-purpose `kill` builtin, so
 `kill` is an external command, always inside the guard, and the signal
@@ -373,13 +431,10 @@ discarded. `sh -c 'kill -INT $$; echo alive'` prints `alive` here where
 dash and bash report 130 — OUTSIDE a pipeline, that is. Inside one no
 guard is held, so `{ kill -INT $$; echo alive; } | cat` is the opposite
 failure and the shell dies of the signal where bash prints `alive`. The
-two are the same missing handler seen from either side. `kill -QUIT $$`
-matches them, since SIGQUIT infers nothing either way. Both are inherent
-to installing none, since a shell that ignored the signal while doing
-its own work would lose the keystroke instead of surviving it. Closing
-either needs somewhere to RECORD the signal — a handler — or the child
-in a process group of its own. Interactive foreground external commands
-use that separate group. The shared-group signal guard serves scripts.
+two are the same missing record seen from either side. `kill -QUIT $$`
+matches them, since SIGQUIT infers nothing either way. Closing either
+needs a script to record the signal, or the child in a process group of
+its own.
 
 A BACKGROUND JOB can run while that guard is held: an interactive `cmd
 &` puts an external command on a terminal whose `ICANON`, `ECHO` and
@@ -403,11 +458,14 @@ that needs a terminal to type can be — the dispatch is driven headlessly
 over a generated keystroke stream, in `line.rs`'s
 `no_keystroke_sequence_panics_the_editor`.
 
-`poll(2)` is the narrowest: it exists for ONE builtin, `read -t`, whose
-whole question is the one poll answers — would a read return without
-waiting, and if not, does that become true within a deadline. `std`
-exposes no readiness primitive at all, and the two safe ways round it
-are each worse than a syscall. A blocking read is the thing the timeout
+`poll(2)` serves `read -t`, whose whole question is the one poll answers
+— would a read return without waiting, and if not, does that become true
+within a deadline — and the reads and writes of an interactive shell,
+which must notice an interrupt while they wait. A write asks for room in
+a pipe first and is made in pieces of at most `PIPE_BUF` bytes, which is
+what the answer promises. `std` exposes no readiness primitive at all,
+and the two safe ways round it are each worse than a syscall. A blocking
+read is the thing the timeout
 exists to avoid. A read on a thread abandoned when the deadline passes
 has already CONSUMED what it read — for a shell that is a line of the
 script's input lost rather than returned late, on a descriptor a parent
@@ -424,20 +482,21 @@ out-of-bounds kernel write from code the compiler reads as
 a length alone is only half the bound — the kernel writes `nfds` structs
 whatever the buffer is, so a bare `2` at the call site reaches past an
 eight-byte one exactly as a short buffer would. And the EVENT is pinned:
-`POLLIN` by value and named three times and no more, the three
-output-only bits by value beside it, and `POLLOUT`/`POLLPRI` absent —
-each of those over the SHIPPED half of `sys.rs`, since the crate's own
-tests name what they assert about, as the `ioctl` roster's scan does.
+`POLLIN` and `POLLOUT` by value and named twice each and no more, once
+in the one wrapper that asks for it, the three output-only bits by value
+beside them, and `POLLPRI` absent — each of those over the SHIPPED half
+of `sys.rs`, since the crate's own tests name what they assert about, as
+the `ioctl` roster's scan does.
 
 The struct is a plain `[u32; 2]` rather than a `#[repr(C)]` type so its
 field ORDER is a tested function, as td-ui's winsize is: the two
 `short`s share the second word, and a swapped pair is a well-formed
 request for a DIFFERENT event, which the kernel accepts and answers.
 Composing and reading that word are two named functions for a reason no
-runtime observation covers — `events` is `POLLIN`, which is itself a
-member of the ready set, so a wrapper that read the REQUEST back as
-though it were the answer would report ready whenever poll returned at
-all and agree with every other test in the file.
+runtime observation covers — the event asked for is itself a member of
+the ready set, so a wrapper that read the REQUEST back as though it were
+the answer would report ready whenever poll returned at all and agree
+with every other test in the file.
 
 Two arguments are refused before the call rather than passed on, and both
 are about an ANSWER rather than a failure — `losetup`'s argument again.
@@ -448,11 +507,12 @@ of "wait forever", which is the one thing this option exists to prevent.
 Neither is reachable from today's callers, which is why they are guards
 rather than error handling.
 
-Three output-only bits count as ready beside `POLLIN`: `POLLERR`,
+Three output-only bits count as ready beside the event: `POLLERR`,
 `POLLHUP` and `POLLNVAL`. The kernel reports them whether or not they
-were asked for, and each means a read returns AT ONCE rather than blocks
-— end of file on a pipe whose writer is gone, an error condition, or a
-descriptor that is not open. That is `read -t`'s question, and it is
+were asked for, and each means a read or write returns AT ONCE rather
+than blocks — end of file on a pipe whose writer is gone, an error
+condition, or a descriptor that is not open. That is `read -t`'s
+question, and it is
 already what this shell answers for a here-document at EOF and for a
 closed descriptor, so the bits agree with the table rather than adding a
 rule to it.
@@ -539,8 +599,7 @@ which would answer the same question by MUTATING a descriptor the shell
 usually does not own — an inherited stdin handed back to a parent
 nonblocking is a different failure for every program that shares it; and
 a deadline built from `alarm(2)` or `setitimer(2)`, which arrives as
-SIGALRM and so needs the handler this surface deliberately cannot
-install.
+SIGALRM and so needs a handler for it.
 
 Process substitution uses a PID-addressed pipe independent of the
 external descriptor handoff. `<(cmd)` expands to a path an arbitrary

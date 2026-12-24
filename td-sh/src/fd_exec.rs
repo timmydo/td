@@ -3,6 +3,7 @@
 //! a private fd table. Only the PID or an error crosses back to the caller.
 use crate::allocation;
 use crate::exec::ShellAllowance;
+use crate::interrupt::{Interrupts, Worker};
 use crate::process::{CaptureBuffer, Fd, Fds};
 use crate::sys;
 use std::fs::OpenOptions;
@@ -11,7 +12,6 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::thread::JoinHandle;
 
 /// The argv[0] that makes a re-executed shell a launcher (`process::launched`).
 pub(super) const LAUNCHER: &str = "td-sh-launcher";
@@ -67,6 +67,9 @@ fn oom(_: allocation::Error) -> io::Error {
     io::ErrorKind::OutOfMemory.into()
 }
 
+/// What copies a capture's pipe into its buffer.
+type Drain = Worker<io::Result<()>>;
+
 struct Capture {
     buffer: Arc<Mutex<CaptureBuffer>>,
     writer: std::io::PipeWriter,
@@ -83,13 +86,13 @@ impl Capture {
         })
     }
 
-    fn start(self, allowance: ShellAllowance) -> io::Result<JoinHandle<io::Result<()>>> {
+    fn start(self, allowance: ShellAllowance) -> io::Result<Drain> {
         let Self {
             buffer: sink,
             mut reader,
             ..
         } = self;
-        std::thread::Builder::new().spawn(move || {
+        Worker::start(std::thread::Builder::new(), move || {
             let mut block = [0; 8192];
             loop {
                 let n = match reader.read(&mut block) {
@@ -290,26 +293,29 @@ enum Process {
 
 pub(super) struct Child {
     process: Process,
-    drains: Vec<JoinHandle<io::Result<()>>>,
+    drains: Vec<Drain>,
 }
 
 impl Child {
+    /// Wait for the process, but not for what it wrote: `finish_drains` does.
     pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
-        let status = match &mut self.process {
+        match &mut self.process {
             Process::Native(c) => c.wait(),
             Process::Pid(pid) => {
                 sys::wait_child(*pid, sys::Wait::Exit)?.ok_or(io::ErrorKind::Other.into())
             }
-        };
-        self.finish_drains()?;
-        status
+        }
     }
 
-    fn finish_drains(&mut self) -> io::Result<()> {
+    /// Wait until every capture is whole. That can be long after the process is
+    /// gone, since a descendant it left behind may still hold the pipe.
+    pub(super) fn finish_drains(&mut self, who: Interrupts) -> io::Result<()> {
         let mut result = Ok(());
         for thread in self.drains.drain(..) {
-            let joined =
-                JoinHandle::join(thread).unwrap_or_else(|_| Err(io::ErrorKind::Other.into()));
+            thread.wait(who).map_err(|_| io::ErrorKind::Interrupted)?;
+            let joined = thread
+                .finish()
+                .unwrap_or_else(|_| Err(io::ErrorKind::Other.into()));
             if result.is_ok()
                 || joined
                     .as_ref()
@@ -365,7 +371,8 @@ impl TerminalJob {
             self.stopped = status.stopped_signal();
             if self.stopped.is_none() && !status.continued() {
                 self.exited = Some(status);
-                self.child.finish_drains()?;
+                // A job of its own captures nothing.
+                self.child.finish_drains(Interrupts::Fatal)?;
             }
         }
         Ok(status)
@@ -379,7 +386,7 @@ impl TerminalJob {
         Ok(())
     }
 
-    pub fn foreground(&mut self, resume: bool) -> io::Result<ExitStatus> {
+    pub fn foreground(&mut self, resume: bool, who: Interrupts) -> io::Result<ExitStatus> {
         use std::os::unix::process::ExitStatusExt;
         let gate = self.gate.take();
         let mut shell_modes = [0; sys::TERMIOS_LEN];
@@ -391,7 +398,8 @@ impl TerminalJob {
             sys::termios_set(0, &shell_modes).map_err(io::Error::other)?;
             return Err(error);
         }
-        if let Some(gate) = gate {
+        // An interrupt from before the handover went to the shell's group.
+        if let Some(gate) = gate.filter(|_| !who.pending()) {
             gate.open();
         }
         let result = (|| {
@@ -458,8 +466,8 @@ pub(super) fn spawn(
     match result {
         Ok(process) => Ok(Child { process, drains }),
         Err(error) => {
-            for handle in drains {
-                let _ = JoinHandle::join(handle);
+            for drain in drains {
+                let _ = drain.finish();
             }
             Err(error)
         }
@@ -495,7 +503,7 @@ mod tests {
             let drain = capture.start(term.share()).unwrap();
             writer.write_all(b"captured").unwrap();
             drop(writer);
-            let result = drain.join().unwrap();
+            let result = drain.finish().unwrap();
             if attempts == 0 {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
                 assert!(sink.lock().unwrap().refused);

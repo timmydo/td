@@ -12,6 +12,8 @@ use td_pty as pty;
 const SUSPEND: &[u8] = &[0x1a];
 /// Ctrl-C, its default VINTR character.
 const INTERRUPT: &[u8] = &[0x03];
+/// Ctrl-\, its default VQUIT character.
+const QUIT: &[u8] = &[0x1c];
 
 struct Session(Child);
 
@@ -63,12 +65,17 @@ impl Transcript {
 struct Fixture {
     transcript: Transcript,
     terminal: pty::Pty,
-    _session: Session,
+    session: Session,
     directory: td_fs::TempDir,
 }
 
 /// `setup` runs in a shell that then becomes the interactive one.
 fn interactive(setup: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
+    started(setup, "exec ./child")
+}
+
+/// `start` is the line that starts the interactive shell.
+fn started(setup: &str, start: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
     let directory = td_fs::TempDir::new("td-sh-job-control")?;
     let shell = Path::new(env!("CARGO_BIN_EXE_td-sh"));
     std::os::unix::fs::symlink(shell, directory.path().join("child"))?;
@@ -76,7 +83,7 @@ fn interactive(setup: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
     let session = Session(pty::spawn(
         &pty::ChildCommand {
             program: shell.into(),
-            arguments: vec!["-c".into(), format!("{setup}; exec ./child").into()],
+            arguments: vec!["-c".into(), format!("{setup}; {start}").into()],
             leads_session: true,
         },
         &[("PS1", "PROMPT "), ("HISTFILE", "")],
@@ -93,7 +100,7 @@ fn interactive(setup: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
     Ok(Fixture {
         transcript,
         terminal,
-        _session: session,
+        session,
         directory,
     })
 }
@@ -476,7 +483,7 @@ fn suspend_and_resume(setup: &str) -> Result<(), Box<dyn std::error::Error>> {
         mut transcript,
         terminal,
         directory,
-        _session,
+        session: _session,
     } = interactive(setup)?;
     let mut input = terminal.master();
     input.write_all(b"./child -c 'echo REA''DY; read line; echo got=$line; exit 7'\n")?;
@@ -556,5 +563,219 @@ fn suspend_and_resume(setup: &str) -> Result<(), Box<dyn std::error::Error>> {
     input.write_all(b"resumed\n")?;
     transcript.until(b"value=resumed\r\n");
     transcript.until(b"foreground=0\r\n");
+    Ok(())
+}
+
+/// Shells to interrupt: one that leads the terminal's foreground group, so that
+/// each command it starts is a job of its own, and one that shares its group.
+const SHELLS: &[&str] = &["exec ./child", "./child; :"];
+
+impl Fixture {
+    fn say(&mut self, line: &str) -> std::io::Result<()> {
+        writeln!(self.terminal.master(), "{line}")
+    }
+
+    /// Interrupt `line` once it has said READY, and check that the rest of it is
+    /// dropped and the prompt comes back on a line of its own.
+    fn interrupted(&mut self, line: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.say(&format!("{line}; echo mis''sed"))?;
+        self.transcript.until(b"READY\r\n");
+        self.terminal.master().write_all(INTERRUPT)?;
+        let shown = self.transcript.through(b"PROMPT ");
+        assert_eq!(position(&shown, b"missed"), None, "{line}");
+        let end = shown.len().saturating_sub(b"PROMPT ".len());
+        let before = shown.get(..end).unwrap_or_default();
+        assert!(
+            position(before, b"\r\n").is_some(),
+            "{line}: {:?}",
+            String::from_utf8_lossy(&shown)
+        );
+        self.say("echo status=$?")?;
+        self.transcript.until(b"status=130\r\n");
+        self.transcript.until(b"PROMPT ");
+        Ok(())
+    }
+
+    fn fifo(&self, name: &str) -> std::io::Result<std::path::PathBuf> {
+        let path = self.directory.path().join(name);
+        let made = std::process::Command::new("mkfifo").arg(&path).status()?;
+        assert!(made.success());
+        Ok(path)
+    }
+}
+
+/// Ctrl-C ends whatever a prompt is running and never the shell, whether the
+/// shell was waiting for a child or doing the work itself.
+#[test]
+fn an_interrupt_returns_to_the_prompt() -> Result<(), Box<dyn std::error::Error>> {
+    for start in SHELLS {
+        let mut shell = started(":", start)?;
+        for name in ["hold", "pair", "full"] {
+            shell.fifo(name)?;
+        }
+        let spin = "echo REA''DY; while :; do :; done";
+        for name in ["spin", "sourced"] {
+            std::fs::write(shell.directory.path().join(name), format!("{spin}\n"))?;
+        }
+        for line in [
+            // Children, in a pipeline, in a list, in a substitution.
+            "./child -c 'echo; read a' | ./child -c 'read b; echo REA\"\"DY; read b'",
+            "./child -c 'echo REA\"\"DY >&2; read a' | { read b; read c; }",
+            "( ./child -c 'echo REA\"\"DY; read a' )",
+            "x=$(./child -c 'echo REA\"\"DY >&2; read a')",
+            "./child spin",
+            // The shell's own work.
+            spin,
+            "{ echo REA''DY >&2; while :; do :; done; } | ./child -c 'read a'",
+            "f() { local PATH=/none; echo REA''DY; while :; do :; done; }; f",
+            "( echo REA''DY; while :; do :; done )",
+            "x=$(echo REA''DY >&2; while :; do :; done)",
+            "eval \"echo REA''DY; while :; do :; done\"",
+            ". ./sourced",
+            // Builtins and redirections that wait.
+            "echo REA''DY; read a",
+            "echo REA''DY; read -t 1000 a",
+            "echo REA''DY | { read a; echo $a; read a < hold; }",
+            "echo REA''DY; : < hold",
+            "echo REA''DY; . ./hold",
+            "exec 9<> pair; echo REA''DY; read a <&9",
+            // 128 KiB, which a pipe does not hold.
+            "exec 8<> full; s=01234567; while [ ${#s} -lt 131072 ]; do s=$s$s; done; \
+             echo REA''DY; echo $s >&8",
+            "trap 'echo caught' INT; echo REA''DY; while :; do :; done",
+            "trap - INT; echo REA''DY; while :; do :; done",
+        ] {
+            shell.interrupted(line)?;
+        }
+    }
+    Ok(())
+}
+
+/// `trap '' INT` has the shell go on, and Ctrl-\ never stops its own work.
+#[test]
+fn an_ignored_interrupt_is_ignored() -> Result<(), Box<dyn std::error::Error>> {
+    for start in SHELLS {
+        let mut shell = started(":", start)?;
+        for (trap, key, echo) in [
+            ("trap '' INT", INTERRUPT, b"^C".as_slice()),
+            ("trap - INT", QUIT, b"^\\"),
+        ] {
+            shell.say(&format!(
+                "{trap}; echo REA''DY; while [ ! -f go ]; do :; done; echo surv''ived"
+            ))?;
+            shell.transcript.until(b"READY\r\n");
+            shell.terminal.master().write_all(key)?;
+            // The driver echoes the key after it has sent the signal.
+            shell.transcript.until(echo);
+            let go = shell.directory.path().join("go");
+            std::fs::write(&go, b"")?;
+            shell.transcript.until(b"survived\r\n");
+            shell.transcript.until(b"PROMPT ");
+            std::fs::remove_file(&go)?;
+        }
+    }
+    Ok(())
+}
+
+/// The interrupt is the innermost interactive shell's. The one outside it goes
+/// on with the list that started it, as it does after any command that answered
+/// an interrupt itself.
+#[test]
+fn a_nested_shell_answers_its_own_interrupts() -> Result<(), Box<dyn std::error::Error>> {
+    for start in SHELLS {
+        let mut shell = started(":", start)?;
+        for outer in ["./child", "( ./child )", "./child -c './child; exit $?'"] {
+            // Only the inner shell shows this, so nothing is typed ahead of it:
+            // an interrupt that finds the outer one still starting it is not
+            // known to have reached both.
+            shell.say(&format!(
+                "PS1='IN''NER PROMPT '; export PS1; {outer}; echo aft''er=$?; PS1='PROMPT '"
+            ))?;
+            shell.transcript.until(b"INNER PROMPT ");
+            shell.say("inner=1; echo se''t")?;
+            shell.transcript.until(b"set\r\n");
+            shell.transcript.until(b"INNER PROMPT ");
+            shell.interrupted("echo REA''DY; while :; do :; done")?;
+            shell.say("exit $((inner + 2))")?;
+            shell.transcript.until(b"after=3\r\n");
+            shell.transcript.until(b"PROMPT ");
+        }
+    }
+    Ok(())
+}
+
+/// A background job, and what it runs, are not the foreground's to interrupt.
+#[test]
+fn a_background_job_outlives_an_interrupt() -> Result<(), Box<dyn std::error::Error>> {
+    for start in SHELLS {
+        let mut shell = started(":", start)?;
+        for name in ["hold", "gate"] {
+            shell.fifo(name)?;
+        }
+        // Reading a fifo says that the job is there, and then that it still is.
+        shell.say("{ ./child -c 'read a < hold; read b < gate; exit $b'; exit $?; } &")?;
+        shell.transcript.until(b"PROMPT ");
+        std::fs::write(shell.directory.path().join("hold"), b"on\n")?;
+        // A key is lost while the job's thread starts something, and the child
+        // can be ahead of that thread. The shell catches both keys again after.
+        shell.say(
+            "until while read k v; do [ $k = SigCgt: ] && break; done < /proc/$$/status; \
+             case $v in *[67ef]) ;; *) false;; esac; do :; done; echo list''ening",
+        )?;
+        shell.transcript.until(b"listening\r\n");
+        shell.transcript.until(b"PROMPT ");
+        shell.interrupted("echo REA''DY; wait")?;
+        shell.interrupted("echo REA''DY; wait $!")?;
+        shell.interrupted("echo REA''DY; while :; do :; done")?;
+        shell.say("echo REA''DY; wait $!; echo waited=$?")?;
+        shell.transcript.until(b"READY\r\n");
+        std::fs::write(shell.directory.path().join("gate"), b"7\n")?;
+        shell.transcript.until(b"waited=7\r\n");
+    }
+    Ok(())
+}
+
+/// Ctrl-C in a login profile drops the rest of the profile, not the session.
+#[test]
+fn an_interrupted_profile_leaves_a_session() -> Result<(), Box<dyn std::error::Error>> {
+    for start in SHELLS {
+        let mut shell = started(":", start)?;
+        std::fs::write(
+            shell.directory.path().join(".profile"),
+            "PS1='LOGIN '\necho REA''DY\nwhile :; do :; done\necho mis''sed\n",
+        )?;
+        shell.say("HOME=$PWD ./child -l")?;
+        shell.transcript.until(b"READY\r\n");
+        shell.terminal.master().write_all(INTERRUPT)?;
+        let shown = shell.transcript.through(b"LOGIN ");
+        assert_eq!(position(&shown, b"missed"), None);
+        shell.say("echo status=$?")?;
+        shell.transcript.until(b"status=130\r\n");
+    }
+    Ok(())
+}
+
+/// A shell on its way out is no longer at a prompt, so Ctrl-C ends the wait for
+/// a job it would otherwise outlive.
+#[test]
+fn an_interrupt_ends_a_shell_that_is_leaving() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut shell = started(":", "exec ./child")?;
+    shell.fifo("hold")?;
+    shell.say("trap 'echo BY''E' EXIT; { : < hold; } & exit")?;
+    shell.transcript.until(b"BYE\r\n");
+    shell.terminal.master().write_all(INTERRUPT)?;
+    assert_eq!(shell.session.0.wait()?.signal(), Some(2));
+    // One whose profile leaves never was at a prompt.
+    let mut shell = started(":", "exec ./child")?;
+    shell.fifo("hold")?;
+    std::fs::write(
+        shell.directory.path().join(".profile"),
+        "trap 'echo BY''E' EXIT\n{ : < hold; } &\nexit\n",
+    )?;
+    shell.say("HOME=$PWD exec ./child -l")?;
+    shell.transcript.until(b"BYE\r\n");
+    shell.terminal.master().write_all(INTERRUPT)?;
+    assert_eq!(shell.session.0.wait()?.signal(), Some(2));
     Ok(())
 }

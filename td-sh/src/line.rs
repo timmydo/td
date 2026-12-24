@@ -1,20 +1,15 @@
 //! The interactive line editor: the one caller of the terminal surface.
 //!
 //! Without it td-sh's prompt is whatever the kernel's canonical line discipline
-//! gives — no cursor movement, no history, and a Ctrl-C that KILLS the shell,
-//! since td-sh installs no signal handler and `SIG_DFL` for SIGINT ends the
-//! process. That last is why the editor clears `ISIG` as well as `ICANON`/`ECHO`
-//! (see `term.rs`): with signal generation off, Ctrl-C arrives as a byte this
-//! module can act on, so the shell abandons the line instead of dying at its own
-//! prompt. Raw mode is taken PER LINE and dropped before the command runs, so a
-//! running child still gets the ordinary Ctrl-C.
+//! gives — no cursor movement and no history. The editor clears `ISIG` as well as
+//! `ICANON`/`ECHO` (see `term.rs`), so that Ctrl-C arrives as a byte this module
+//! can act on, in its place among the others typed. Raw mode is taken PER LINE
+//! and dropped before the command runs, so a running child still gets the
+//! ordinary Ctrl-C.
 //!
 //! Ctrl-C while a command is RUNNING is a different problem and not this
 //! module's: the terminal signals the whole foreground group, so it reaches the
-//! shell beside the command. `process.rs`'s `InterruptibleChild` is what answers
-//! it — the shell stops listening for as long as the child is alive — and the
-//! terminal is in a sane mode throughout, because the guard here is dropped
-//! before any command runs.
+//! shell beside the command, and `interrupt.rs` is what answers it.
 //!
 //! History is per PHYSICAL LINE, as ash's is: recalling a three-line `for` loop
 //! takes three Ups, and a line from a unit later abandoned with Ctrl-C is still
@@ -43,6 +38,7 @@ use std::path::{Path, PathBuf};
 
 use crate::complete;
 use crate::exec::Shell;
+use crate::interrupt::Interrupts;
 use crate::term;
 
 /// What a read ended with.
@@ -295,9 +291,9 @@ impl Editor {
     }
 
     /// Without the editor there is no line for the end of a paste to wait on.
-    fn read_cooked(&mut self, prompt: &str) -> Input {
+    fn read_cooked(&mut self, prompt: &str, interruptible: bool) -> Input {
         self.discard_paste();
-        read_cooked(prompt)
+        read_cooked(prompt, interruptible)
     }
 
     fn read_line(
@@ -316,14 +312,14 @@ impl Editor {
         // per keystroke is the right trade for a key at a time, and it leaves
         // the rest of the input in the KERNEL where the next reader finds it.
         let Ok(dup) = stdin.as_fd().try_clone_to_owned() else {
-            return self.read_cooked(prompt);
+            return self.read_cooked(prompt, interruptible);
         };
         let mut src = std::fs::File::from(dup);
         let Some(mut out) = sink() else {
-            return self.read_cooked(prompt);
+            return self.read_cooked(prompt, interruptible);
         };
         let Ok(raw) = term::raw(stdin.as_fd()) else {
-            return self.read_cooked(prompt);
+            return self.read_cooked(prompt, interruptible);
         };
         let tty = stdin.as_fd();
         // A second dup of the SINK for the size probe: `edit` holds the sink
@@ -1403,7 +1399,7 @@ fn pick_sink(candidates: [std::os::fd::BorrowedFd<'_>; 2]) -> Option<std::fs::Fi
 /// refused raw mode takes the byte-at-a-time one. A non-interactive stdin
 /// script never reaches here at all — `main`'s parser pulls from
 /// `read_script_line` directly.
-fn read_cooked(prompt: &str) -> Input {
+fn read_cooked(prompt: &str, interruptible: bool) -> Input {
     // stderr, as POSIX requires of PS1/PS2 and as ash writes it (`out2`,
     // ash.c:2712): this path is reached with no terminal to draw on, where a
     // prompt on stdout is data in whatever the operator redirected it to.
@@ -1412,6 +1408,15 @@ fn read_cooked(prompt: &str) -> Input {
     let mut err = std::io::stderr();
     let _ = write!(err, "{prompt}");
     let _ = err.flush();
+    // Asked once: a console is readable only when it holds a whole line.
+    if interruptible {
+        if let Err(e) = Interrupts::listening().before_read(0) {
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                let _ = writeln!(err);
+                return Input::Interrupted;
+            }
+        }
+    }
     match read_script_line() {
         // The terminator is not part of what the operator typed, and a console
         // may end a line CRLF. Stripped HERE rather than in the reader, because
@@ -1514,9 +1519,7 @@ fn read_line_bytewise(handle: &std::fs::File) -> Result<Vec<u8>, String> {
     loop {
         match src.read(&mut one) {
             // `read_line`, which this replaces, retried an interrupted read;
-            // treating it as end of input would truncate a script that has
-            // more. Unreachable while td-sh installs no handler, and reachable
-            // the moment `trap 'action'` is served, which UNSAFE.md, td-sh defers.
+            // treating it as end of input would truncate a script that has more.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(crate::exec::strerror(&e)),
             Ok(0) => return Ok(bytes),

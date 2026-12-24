@@ -14,11 +14,10 @@
 //! The confined kernel interface for that handoff, signals, terminal state,
 //! readiness and umask is documented in UNSAFE.md, td-sh and pinned below.
 //!
-//! Catching a signal remains deferred — `trap 'action' SIG` needs a handler, and a handler on
-//! x86-64 needs a hand-laid `SA_RESTORER` trampoline to return through, where
-//! the two code-free dispositions run no handler at all and so need none.
-//! `trap '' SIG` is therefore already real, and reaches the children a script
-//! starts, as POSIX requires. Pipeline stages now STREAM, on threads joined by
+//! The action of `trap 'action' SIG` is recorded and never run. `trap '' SIG` is
+//! real, and reaches the children a script starts, as POSIX requires. An
+//! interactive shell counts SIGINTs and abandons what it was running
+//! (`interrupt.rs`). Pipeline stages now STREAM, on threads joined by
 //! `std::io::pipe` descriptors — no `unsafe`, which is why that was a
 //! refinement rather than a syscall question. Async lists (`&`) now stream too,
 //! on threads of the same shape, with a real `$!` and a `wait` that answers for
@@ -48,6 +47,7 @@ mod fields;
 mod funcs;
 #[path = "../../td-alloc-std/src/hash_map.rs"]
 mod hash_map;
+mod interrupt;
 mod jobs;
 #[path = "../../td-sh-syntax/src/lexer.rs"]
 mod lexer;
@@ -370,8 +370,14 @@ fn run(
     // included, because that is where a login shell's environment is set up and
     // a command that runs without it runs in a different shell than the operator
     // asked for. An `exit` in one ends the shell THERE, so nothing below runs.
+    if matches!(start, Start::Repl) {
+        builtin::start_listening(&mut sh);
+    }
     if login && !no_profile {
         if let Some(code) = read_profiles(&mut sh) {
+            if matches!(start, Start::Repl) {
+                builtin::stop_listening(&mut sh);
+            }
             return Ok(exec::finish_environment(&mut sh, code) & 0xff);
         }
     }
@@ -393,6 +399,7 @@ fn run(
         }
         Start::Repl => {
             let code = repl(&mut sh);
+            builtin::stop_listening(&mut sh);
             Ok(exec::finish_environment(&mut sh, code) & 0xff)
         }
         Start::Stdin => {
@@ -445,7 +452,9 @@ fn read_profiles(sh: &mut Shell) -> Option<i32> {
 /// ends, where a program-shaped run would swallow the first and fire the second
 /// immediately.
 fn read_profile(sh: &mut Shell, path: &str) -> Option<i32> {
-    let mut src = std::fs::read_to_string(path).ok()?;
+    sh.interrupts.settle();
+    let read = crate::process::read_file(sh, std::path::Path::new(path)).ok()?;
+    let mut src = String::from_utf8(read).ok()?;
     exec::drop_nuls(&mut src);
     // A profile is read from a real file, which is ash's `pf_fd > 0`: an
     // INTERACTIVE login still reports the line of a failure inside one, where
@@ -498,6 +507,7 @@ fn read_profile(sh: &mut Shell, path: &str) -> Option<i32> {
             // `f() { local PATH=/bad; : ${x:?}; }; f` in a profile leaves the
             // session holding that `PATH` -- and `$?` is the failure's.
             exec::unwind_pending_to(sh, 0);
+            exec::end_interrupted_line(sh, code);
             sh.set_status(code);
             None
         }
@@ -659,10 +669,9 @@ fn read_complete(editor: &mut line::Editor, sh: &mut Shell, line: u32) -> (ReadR
     // cleared the kernel no longer enforces the second, so this is the only
     // thing that does.
     // A NON-EMPTY `trap 'action' INT` is not consulted: the keystroke
-    // abandons the line and sets `$?`, and the action does not run. That
-    // follows from catching being deferred — the disposition surface can
-    // ask for `SIG_DFL` or `SIG_IGN` and nothing else — and it is where
-    // td-sh differs from dash, which runs the action.
+    // abandons the line and sets `$?`, and the action does not run, as it does
+    // not for an interrupt that reaches a running command. It is where td-sh
+    // differs from dash, which runs the action.
     let ignored_on_entry = !builtin::may_set_signal(sh, SIGINT);
     let interruptible = !ignored_on_entry && !sh.traps.get(&SIGINT).is_some_and(String::is_empty);
     editor.set_terminal(sh.get_var("TERM").as_deref());
@@ -772,6 +781,7 @@ mod confinement {
         ),
         ("fd_exec.rs", include_str!("fd_exec.rs")),
         ("funcs.rs", include_str!("funcs.rs")),
+        ("interrupt.rs", include_str!("interrupt.rs")),
         ("jobs.rs", include_str!("jobs.rs")),
         ("lexer.rs", include_str!("../../td-sh-syntax/src/lexer.rs")),
         ("limits.rs", include_str!("limits.rs")),
@@ -1076,13 +1086,14 @@ mod confinement {
         );
     }
 
-    /// Pin the instruction and the startup descriptor adoption in `sys.rs`.
+    /// Pin the instruction, the startup descriptor adoption and the signal
+    /// return in `sys.rs`.
     ///
     /// Counted on WHITESPACE-STRIPPED code, because `unsafe` and its brace are
     /// two tokens: `unsafe\n{` is the same construct to the compiler and a
     /// different string to a scan, and nothing here enforces rustfmt.
     #[test]
-    fn the_unsafe_surface_is_the_instruction_and_startup_adoption() {
+    fn the_unsafe_surface_is_two_blocks_and_the_signal_return() {
         let allow = concat!("#[allow(", "unsafe", "_code)]");
         let block = concat!("unsafe", "{");
         let all: String = SOURCES
@@ -1090,11 +1101,24 @@ mod confinement {
             .map(|(_, t)| squeeze(&code_only(t)))
             .collect::<Vec<_>>()
             .join("\n");
-        assert_eq!(all.matches(allow).count(), 2);
+        assert_eq!(all.matches(allow).count(), 3);
         assert_eq!(all.matches(block).count(), 2);
         let sys = squeeze(&code_only(source("sys.rs")));
-        assert_eq!(sys.matches(allow).count(), 2);
+        assert_eq!(sys.matches(allow).count(), 3);
         assert_eq!(sys.matches(block).count(), 2);
+        // The third allow is the attribute's. The function is the two
+        // instructions `rt_sigreturn(2)`, number 15, is called by.
+        let naked = concat!("#[", "unsafe", "(");
+        assert_eq!(all.matches(naked).count(), 1);
+        assert!(sys.contains(concat!(
+            "#[allow(",
+            "unsafe",
+            "_code)]#[",
+            "unsafe",
+            "(naked)]extern\"C\"fnrestore(){",
+            "core::arch::naked_",
+            "asm!(\"movrax,15\",\"syscall\")}"
+        )));
         assert!(sys.contains(concat!(
             "iffd<3||syscall",
             "4(SYS_FCNTL,fdasusize,F_GETFD,0,0)!=0{returnOk(None);}",
@@ -1155,7 +1179,7 @@ mod confinement {
 
     #[test]
     fn the_unsafe_lint_is_only_denied_forbidden_or_scoped_in_sys() {
-        assert_eq!(count_code(concat!("unsafe", "_code")), 5);
+        assert_eq!(count_code(concat!("unsafe", "_code")), 6);
         assert!(code_only(source("hash_map.rs")).contains(concat!(
             "#![forbid(",
             "unsafe",
@@ -1295,7 +1319,7 @@ mod confinement {
     /// would be an out-of-bounds kernel write past an eight-byte buffer, from
     /// code the compiler reads as `deny(unsafe_code)` clean.
     #[test]
-    fn the_poll_argument_is_one_descriptor_and_one_event() {
+    fn the_poll_argument_is_one_descriptor_and_one_of_two_events() {
         // The crate's own tests name all of these freely, so the scan stops
         // where they begin -- and comments go too, as the ioctl scan does.
         let shipped = source("sys.rs")
@@ -1305,6 +1329,7 @@ mod confinement {
         let sys = squeeze(&code_only(shipped));
         for decl in [
             concat!("constPOLL", "IN:u32=0x001;"),
+            concat!("constPOLL", "OUT:u32=0x004;"),
             concat!("constPOLL", "ERR:u32=0x008;"),
             concat!("constPOLL", "HUP:u32=0x010;"),
             concat!("constPOLL", "NVAL:u32=0x020;"),
@@ -1330,9 +1355,16 @@ mod confinement {
             1,
             "the pollfd length must stay asserted in the shipped build"
         );
-        // `POLLIN` three times and no more: the declaration, the ready set it
-        // belongs to, and the ONE request that asks for it.
-        assert_eq!(sys.matches(concat!("POLL", "IN")).count(), 3);
+        // Each event twice and no more: the declaration and the ONE wrapper that
+        // asks for it.
+        for event in [concat!("POLL", "IN"), concat!("POLL", "OUT")] {
+            assert_eq!(sys.matches(event).count(), 2);
+            assert_eq!(
+                sys.matches(&format!("poll_ready(fd,{event},timeout_ms)"))
+                    .count(),
+                1
+            );
+        }
         // The count reaches the kernel as an ARGUMENT, so pinning the
         // declaration is not enough on its own -- the call must pass the name.
         assert_eq!(
@@ -1345,10 +1377,9 @@ mod confinement {
             1,
             "the poll call must pass the named descriptor count"
         );
-        // ... and exactly one request is ever built, asking for POLLIN alone.
+        // ... and exactly one request is ever built, from the wrapper's event.
         assert_eq!(
-            sys.matches(concat!("poll", "fd(fd_word,POLL", "IN)"))
-                .count(),
+            sys.matches(concat!("poll", "fd(fd_word,event)")).count(),
             1,
             "one request, one event"
         );
@@ -1356,7 +1387,6 @@ mod confinement {
         // can be asked about, and the two syscalls that ask the same question
         // with a bigger argument.
         for absent in [
-            concat!("POLL", "OUT"),
             concat!("POLL", "PRI"),
             concat!("pp", "oll"),
             concat!("sel", "ect"),
@@ -1369,14 +1399,13 @@ mod confinement {
         }
     }
 
-    /// The `rt_sigaction` surface is DISPOSITION-ONLY, which is what makes it
-    /// small enough to take without an `SA_RESTORER` trampoline: the two handler
-    /// words are pinned by value, `sys.rs` is the only file that names either,
-    /// and each is written in exactly one place — `Disposition`'s two arms.
-    /// A THIRD handler word, or one built by arithmetic, is a handler, and a
-    /// handler is a different surface.
+    /// `rt_sigaction` installs THREE actions: the two code-free handler words,
+    /// pinned by value and named by `sys.rs` alone, and `record`, whose whole body
+    /// is pinned because it can run between any two instructions of the shell.
+    /// Each is written in exactly one place, an arm of `action`. A FOURTH, or one
+    /// built by arithmetic, is a different surface.
     #[test]
-    fn only_the_two_code_free_handlers_are_ever_installed() {
+    fn only_the_three_reviewed_actions_are_ever_installed() {
         // The crate's own tests name both words freely -- they assert what
         // `decode` makes of each -- so the scan stops where they begin.
         let shipped = source("sys.rs")
@@ -1416,12 +1445,29 @@ mod confinement {
         // The struct is four words and the handler is the FIRST, written out
         // rather than indexed so the order is visible at the one write.
         assert!(
-            sys.contains(concat!(
-                "letact:[usize;SIGACTION",
-                "_WORDS]=[handler,0,0,0];"
-            )),
-            "the installed action is no longer `handler` followed by three zeros"
+            sys.contains(concat!("letact:[usize;SIGACTION", "_WORDS]=action(want);")),
+            "the installed action is no longer the mapping's"
         );
+        assert!(
+            sys.contains(concat!(
+                "Disposition::Default=>[SIG",
+                "_DFL,0,0,0],Disposition::Ignore=>[SIG",
+                "_IGN,0,0,0],Disposition::Record=>{",
+                "letrestorer=restoreasextern\"C\"fn()asusize;",
+                "[recorder(),SA_RESTORER|SA_RESTART,restorer,0]}"
+            )),
+            "the three actions changed"
+        );
+        for pin in [
+            "constSA_RESTORER:usize=0x0400_0000;",
+            "constSA_RESTART:usize=0x1000_0000;",
+            "fnrecorder()->usize{recordasextern\"C\"fn(i32)asusize}",
+            "extern\"C\"fnrecord(signo:i32){ifsigno==2{\
+             INTERRUPTS.fetch_add(1,Ordering::SeqCst);}}",
+        ] {
+            assert_eq!(sys.matches(pin).count(), 1, "{pin}");
+        }
+        assert_eq!(count_code("extern \"C\""), 4, "a second handler");
     }
 
     /// The assembly body is pinned WHOLE, including which register each argument
@@ -1451,12 +1497,14 @@ mod confinement {
         assert_eq!(count(concat!("arch::", "asm", "!")), 1, "one asm site only");
     }
 
-    /// THREE modules reach the wrappers and no others: `builtin.rs` for the
+    /// SIX modules reach the wrappers and no others: `builtin.rs` for the
     /// `umask` and `trap` builtins, `process.rs` for the guards that give a
     /// subshell back the process state a fork would have kept for it, for the
     /// one that stops the shell listening to the terminal while a foreground
-    /// child runs, and for the readiness question `read -t` asks, and
-    /// `term.rs` for the terminal mode and size the line editor needs — and
+    /// child runs, `interrupt.rs` for the interrupt count and the readiness
+    /// questions of a wait that watches it, `fd_exec.rs` for a command's
+    /// descriptors, `limits.rs` for `ulimit`, and `term.rs` for the terminal mode
+    /// and size the line editor needs — and
     /// `term.rs` is the ONLY module that knows what a `termios` byte means, so
     /// the layout lives beside the readback that checks it. Nothing renames the
     /// module — an alias would give the audited calls a name no scan looks for.
@@ -1469,7 +1517,8 @@ mod confinement {
         for (name, text) in SOURCES {
             let uses = code_only(text).matches(call).count();
             match *name {
-                "builtin.rs" | "process.rs" | "term.rs" | "fd_exec.rs" | "limits.rs" => {
+                "builtin.rs" | "process.rs" | "term.rs" | "fd_exec.rs" | "limits.rs"
+                | "interrupt.rs" => {
                     assert!(uses > 0, "{name} stopped calling")
                 }
                 _ => assert_eq!(uses, 0, "{name} reaches the syscall module"),

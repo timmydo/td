@@ -70,9 +70,9 @@
 use crate::ast::AndOr;
 use crate::exec::{self, Sig};
 use crate::fd_exec::TerminalJob;
+use crate::interrupt::{Interrupted, Interrupts, Worker};
 use crate::process::{self, Subshell};
 use std::os::unix::process::ExitStatusExt;
-use std::thread::JoinHandle;
 
 pub(super) fn status_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| {
@@ -89,7 +89,7 @@ pub(super) enum Resumed {
 }
 
 enum Task {
-    Thread(JoinHandle<i32>),
+    Thread(Worker<i32>),
     Terminal(TerminalJob),
     Done(i32),
 }
@@ -131,7 +131,7 @@ struct Job {
 }
 
 /// The shell's own background jobs. Not inherited by a clone: a subshell cannot
-/// wait for its parent's jobs, and a `JoinHandle` belongs to one shell.
+/// wait for its parent's jobs, and a `Worker` belongs to one shell.
 pub struct Jobs {
     jobs: Vec<Job>,
     /// Numbers given back by jobs that have left the table, smallest first.
@@ -183,7 +183,7 @@ impl Jobs {
                 Task::Thread(handle) if handle.is_finished() => {
                     if let Task::Thread(handle) = std::mem::replace(&mut job.task, Task::Done(128))
                     {
-                        job.task = Task::Done(handle.join().unwrap_or(128));
+                        job.task = Task::Done(handle.finish().unwrap_or(128));
                     }
                 }
                 Task::Terminal(task) => {
@@ -230,7 +230,7 @@ impl Jobs {
     /// un-waitable, silently. The bound is 2^32 - 2^30 jobs in one shell, which
     /// nothing reaches by accident; a shell that does is out of a resource and
     /// says so.
-    pub fn record(&mut self, handle: JoinHandle<i32>) -> Option<u32> {
+    pub fn record(&mut self, handle: Worker<i32>) -> Option<u32> {
         self.reap();
         // `try_update` rather than `fetch_add`, so exhaustion REFUSES instead of
         // wrapping onto ids that are still in use. The job is TAKEN either way
@@ -386,55 +386,69 @@ impl Jobs {
 
     /// `wait` with no operands: collect every job, discarding statuses. POSIX
     /// gives this 0 whatever the jobs did, which is what "status is lost" in the
-    /// corpus's own comment means.
-    pub fn wait_all(&mut self) {
+    /// corpus's own comment means. The jobs that were not collected when an
+    /// interrupt ends it stay in the table.
+    pub fn wait_all(&mut self, who: Interrupts) -> Result<(), Interrupted> {
         let mut at = self.jobs.len();
         while let Some(index) = at.checked_sub(1) {
-            self.wait_at(index);
+            self.wait_at(index, who)?;
             at = index;
         }
         if self.jobs.is_empty() {
             self.free.clear();
             self.next_number = 1;
         }
+        Ok(())
+    }
+
+    /// Let every job run on without this shell, for a clone whose wait for them
+    /// an interrupt ended.
+    pub fn abandon(&mut self) {
+        self.jobs.clear();
     }
 
     pub fn any_running(&self) -> bool {
         self.jobs.iter().any(|j| matches!(j.task, Task::Thread(_)))
     }
 
-    pub fn wait_id(&mut self, id: u32) -> Option<i32> {
-        let at = self.jobs.iter().position(|j| j.id == Some(id))?;
-        self.wait_at(at)
+    pub fn wait_id(&mut self, id: u32, who: Interrupts) -> Result<Option<i32>, Interrupted> {
+        match self.jobs.iter().position(|j| j.id == Some(id)) {
+            Some(at) => self.wait_at(at, who),
+            None => Ok(None),
+        }
     }
 
-    fn wait_at(&mut self, at: usize) -> Option<i32> {
-        let job = self.jobs.get_mut(at)?;
-        if let Task::Terminal(task) = &mut job.task {
-            // Consume a possible external SIGCONT before consulting the cached stop.
-            task.observe(true).ok()?;
-            if let Some(signal) = task.stopped {
-                return Some(128 + signal);
+    fn wait_at(&mut self, at: usize, who: Interrupts) -> Result<Option<i32>, Interrupted> {
+        let Some(job) = self.jobs.get_mut(at) else {
+            return Ok(None);
+        };
+        match &mut job.task {
+            Task::Terminal(task) => {
+                let Some(status) = wait_terminal(task, who)? else {
+                    return Ok(None);
+                };
+                if task.exited.is_none() {
+                    return Ok(Some(status));
+                }
+                job.task = Task::Done(status);
             }
-            let status = task.observe(false).ok()??;
-            if task.exited.is_none() {
-                return Some(status_code(status));
-            }
-            job.task = Task::Done(status_code(status));
+            Task::Thread(worker) => worker.wait(who)?,
+            Task::Done(_) => {}
         }
         let job = self.jobs.remove(at);
         self.release(job.number);
-        match job.task {
+        Ok(match job.task {
             Task::Done(code) => Some(code),
-            Task::Thread(handle) => Some(handle.join().unwrap_or(128)),
+            Task::Thread(worker) => Some(worker.finish().unwrap_or(128)),
             Task::Terminal(_) => None,
-        }
+        })
     }
 
     pub fn resume(
         &mut self,
         spec: Option<&str>,
         foreground: bool,
+        who: Interrupts,
     ) -> Result<Resumed, &'static str> {
         self.reap();
         let at = self
@@ -449,7 +463,9 @@ impl Jobs {
             task.resume().map_err(|_| "cannot continue job")?;
             return Ok(Resumed::Background(task.child.id()));
         }
-        let status = task.foreground(true).map_err(|_| "cannot foreground job")?;
+        let status = task
+            .foreground(true, who)
+            .map_err(|_| "cannot foreground job")?;
         if task.exited.is_some() {
             let job = self.jobs.remove(at);
             self.release(job.number);
@@ -458,6 +474,27 @@ impl Jobs {
             self.jobs.get_mut(at..).ok_or("no such job")?.rotate_left(1);
         }
         Ok(Resumed::Foreground(status))
+    }
+}
+
+/// Until the job has ended or stopped, or `None` where it cannot be asked.
+fn wait_terminal(task: &mut TerminalJob, who: Interrupts) -> Result<Option<i32>, Interrupted> {
+    loop {
+        // Consume a possible external SIGCONT before consulting the cached stop.
+        let Ok(seen) = task.observe(true) else {
+            return Ok(None);
+        };
+        if let Some(signal) = task.stopped {
+            return Ok(Some(128 + signal));
+        }
+        if let Some(status) = seen.filter(|status| !status.continued()) {
+            return Ok(Some(status_code(status)));
+        }
+        if who.pending() {
+            return Err(Interrupted);
+        }
+        // `wait4` has no time limit to look up from.
+        std::thread::sleep(crate::interrupt::TICK);
     }
 }
 
@@ -471,7 +508,7 @@ impl Drop for Jobs {
     fn drop(&mut self) {
         for job in std::mem::take(&mut self.jobs) {
             if let Task::Thread(handle) = job.task {
-                let _ = handle.join();
+                let _ = handle.finish();
             }
         }
     }
@@ -885,13 +922,15 @@ mod tests {
 /// rather than when `&` returns -- which is what puts back the umask the job
 /// changed, and what joins any job the job itself started. Not the signal
 /// dispositions: a job is `concurrent`, so it never installed one to put back.
-pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<JoinHandle<i32>, String> {
+pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Worker<i32>, String> {
     // Marked HERE rather than by the caller, since this is the only way to make
     // a job and forgetting it is not a thing a call site should be able to do.
     // It is the flag a pipeline stage carries, for the same reason: the
     // interrupt guard and the kernel's signal dispositions are one cell shared
     // with whatever else is running, so neither is a job's to touch.
     child.concurrent = true;
+    // The interactive foreground's interrupt is not for it.
+    child.interrupts = child.interrupts.for_job();
     // POSIX 2.9.3: with job control disabled for asynchronous lists,
     // an asynchronous list's stdin is `/dev/null` BEFORE any explicit
     // redirection. Set on the table here, so a redirect the list writes for
@@ -914,9 +953,9 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<JoinHandle<i32>, Str
     // PANICS when the OS cannot make a thread, and how many jobs a script
     // starts is whatever the operator wrote. This crate does not panic on an
     // error path.
-    std::thread::Builder::new()
-        .stack_size(process::SHELL_THREAD_STACK)
-        .spawn(move || {
+    Worker::start(
+        std::thread::Builder::new().stack_size(process::SHELL_THREAD_STACK),
+        move || {
             // NOT `run_and_or`: `&`'s operand is a node ash treats specially when
             // it is a bare compound carrying redirections. See
             // `process::run_background_operand`.
@@ -931,10 +970,11 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<JoinHandle<i32>, Str
                 // An interrupt does NOT come back out, where every other clone
                 // boundary re-raises it: there is no caller left on this thread
                 // to raise it to, and the parent is somewhere else entirely.
-                // Nothing is swallowed that the operator would miss -- a job
-                // takes no interrupt guard (`concurrent`), so the signal that
-                // ended it reached the whole process and the shell dies of it
-                // too, or was already ignored.
+                // Nothing is swallowed that the operator would miss -- a
+                // script's job takes no interrupt guard (`concurrent`), so the
+                // signal that ended it reached the whole process and the shell
+                // dies of it too, or was already ignored. An interactive
+                // shell's is interrupted only by a signal sent to its child.
                 Err(Sig::Interrupt(code)) => code,
                 Err(Sig::Allocation) => child.allocation_status(),
                 Err(_) => child.status,
@@ -948,6 +988,7 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<JoinHandle<i32>, Str
             // ending normally with 130 -- nothing killed it, so its trap is
             // owed.
             exec::finish_environment(&mut child, status)
-        })
-        .map_err(|e| e.to_string())
+        },
+    )
+    .map_err(|e| e.to_string())
 }

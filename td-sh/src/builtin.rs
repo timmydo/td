@@ -8,6 +8,7 @@
 
 use crate::ast::TimeFormat;
 use crate::exec::{Local, Shell, Sig, R};
+use crate::interrupt::{Interrupts, KEYS};
 use crate::process::{self, write_fd};
 use crate::{ast, exec};
 
@@ -72,10 +73,9 @@ fn run_named(sh: &mut Shell, bi: Builtin, argv: &[String]) -> R<()> {
                 err_line(sh, "expected at most one jobspec");
                 return status(sh, 2);
             }
-            match sh
-                .jobs
-                .resume(argv.get(1).map(String::as_str), matches!(bi, Builtin::Fg))
-            {
+            let who = sh.listening();
+            let spec = argv.get(1).map(String::as_str);
+            match sh.jobs.resume(spec, matches!(bi, Builtin::Fg), who) {
                 Ok(crate::jobs::Resumed::Background(id)) => {
                     sh.last_bg = Some(id);
                     ok(sh)
@@ -169,12 +169,13 @@ fn jobs(sh: &mut Shell, argv: &[String]) -> R<()> {
 /// and the corpus records dash at 2 -- `wait %nonexistent` -- which is the
 /// reference this shell follows.
 fn wait(sh: &mut Shell, argv: &[String]) -> R<()> {
+    let who = sh.listening();
     let operands = match argv.get(1..) {
         None => &[][..],
         Some(rest) => rest,
     };
     if operands.is_empty() {
-        sh.jobs.wait_all();
+        sh.jobs.wait_all(who)?;
         return status(sh, 0);
     }
     // `nextopt` reads options from the FRONT only, so a word past the first
@@ -195,7 +196,7 @@ fn wait(sh: &mut Shell, argv: &[String]) -> R<()> {
         operands = operands.get(1..).unwrap_or(&[]);
     }
     if operands.is_empty() {
-        sh.jobs.wait_all();
+        sh.jobs.wait_all(who)?;
         return status(sh, 0);
     }
     let mut last = 0;
@@ -210,7 +211,7 @@ fn wait(sh: &mut Shell, argv: &[String]) -> R<()> {
                 err_line(sh, &format!("{operand}: no such job"));
                 return status(sh, 2);
             };
-            last = sh.jobs.wait_id(id).unwrap_or(127);
+            last = sh.jobs.wait_id(id, who)?.unwrap_or(127);
             continue;
         }
         // A pid is DIGITS, so this is not `str::parse` -- that accepts a leading
@@ -228,11 +229,10 @@ fn wait(sh: &mut Shell, argv: &[String]) -> R<()> {
         // operand, so the ones after an unknown id are still waited for. bash
         // agrees -- `wait <unknown> $p` reports `$p`'s status and `wait $p
         // <unknown>` reports 127 -- where returning here waited for neither.
-        last = operand
-            .parse::<u32>()
-            .ok()
-            .and_then(|id| sh.jobs.wait_id(id))
-            .unwrap_or(127);
+        last = match operand.parse::<u32>() {
+            Ok(id) => sh.jobs.wait_id(id, who)?.unwrap_or(127),
+            Err(_) => 127,
+        };
     }
     status(sh, last)
 }
@@ -1492,6 +1492,9 @@ fn read(sh: &mut Shell, argv: &[String]) -> R<()> {
                 code = 1;
                 break;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                return Err(crate::interrupt::Interrupted.into())
+            }
             // A read error is SILENT, as in ash: the descriptor being unreadable
             // (`-u` naming a closed one) reports only through the status.
             Err(_) => {
@@ -1815,10 +1818,10 @@ pub fn may_install(sh: &mut Shell, signo: u8) -> bool {
 ///
 /// This is the half of `trap` that leaves the shell: an ignore is inherited
 /// across `execve`, so `trap '' INT` has to reach the CHILDREN a script starts,
-/// and shell-side bookkeeping alone cannot do that. The catching half cannot be
-/// served at all — a handler needs an `SA_RESTORER` trampoline this crate does
-/// not have — so a non-empty action asks for `SIG_DFL`, which is honest: the
-/// shell dies on the signal rather than pretending an action will run.
+/// and shell-side bookkeeping alone cannot do that. The catching half is not
+/// served, so a non-empty action asks for the default, which is honest: the
+/// shell dies on the signal, or an interactive one goes back to its prompt,
+/// rather than pretending an action will run.
 ///
 /// Returns whether it succeeded, so a kernel that disagrees is REPORTED rather
 /// than leaving the table and the process describing different shells.
@@ -1845,7 +1848,11 @@ fn apply_disposition(sh: &mut Shell, signo: u8, want: crate::sys::Disposition) -
     if sh.concurrent {
         return true;
     }
-    let prev = match crate::sys::signal_set(signo, want) {
+    let want = match want {
+        crate::sys::Disposition::Default => sh.interrupts.unignored(signo),
+        other => other,
+    };
+    let prev = match crate::process::set_disposition(signo, want) {
         Ok(prev) => prev,
         Err(e) => {
             err_line(sh, &e);
@@ -1873,9 +1880,30 @@ fn apply_disposition(sh: &mut Shell, signo: u8, want: crate::sys::Disposition) -
     true
 }
 
-/// `trap [action] condition...`. Only EXIT ever fires an ACTION: catching a
-/// signal needs a handler this shell cannot install, so a non-empty action for
-/// any other condition is recorded and reported but never delivered. An EMPTY
+/// Have an interactive shell survive Ctrl-C and Ctrl-\, until `stop_listening`.
+/// One it was started ignoring it goes on ignoring.
+pub fn start_listening(sh: &mut Shell) {
+    sh.interrupts = Interrupts::listening();
+    for &signo in KEYS {
+        if !apply_disposition(sh, signo, crate::sys::Disposition::Default) {
+            return;
+        }
+    }
+}
+
+/// The session is over, and Ctrl-C ends what is left of the shell: its EXIT trap
+/// and the wait for its jobs.
+pub fn stop_listening(sh: &mut Shell) {
+    sh.interrupts = Interrupts::Fatal;
+    for &signo in KEYS {
+        if !sh.sig_installed.contains(&signo) {
+            apply_disposition(sh, signo, crate::sys::Disposition::Default);
+        }
+    }
+}
+
+/// `trap [action] condition...`. Only EXIT ever fires an ACTION: a non-empty one
+/// for any other condition is recorded and reported but never delivered. An EMPTY
 /// action is different — it is POSIX's "ignore", and `apply_disposition` gives
 /// it to the kernel, which is what makes it hold across `exec` and in children.
 fn trap(sh: &mut Shell, argv: &[String]) -> R<()> {
@@ -2861,12 +2889,15 @@ fn dot(sh: &mut Shell, argv: &[String]) -> R<()> {
     // Only a failure to OPEN raises. A read that then fails -- a directory, most
     // often -- reaches dash's input layer as EOF, so it sources nothing and
     // reports 0; `. ./dir/` is pinned that way for dash in the corpus.
-    let text = match std::fs::File::open(&path) {
-        Ok(mut f) => {
-            let mut t = String::new();
-            let _ = std::io::Read::read_to_string(&mut f, &mut t);
+    let text = match process::read_file(sh, &path) {
+        Ok(bytes) => {
+            let mut t = String::from_utf8(bytes).unwrap_or_default();
             exec::drop_nuls(&mut t);
             t
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => String::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            return Err(crate::interrupt::Interrupted.into())
         }
         // ash quotes the name here and nowhere else (`can't open '%s'`,
         // ash.c:11257), and reports through `perror` as `cd` does.
@@ -7935,6 +7966,60 @@ mod tests {
             "trap -- 'echo x' TERM\n"
         );
         assert!(ignored(15), "a catcher un-ignored it");
+    }
+
+    /// A spawn on another thread moves a signal for its child and puts back what
+    /// it found, so nothing else may move that signal in between.
+    #[test]
+    fn a_disposition_does_not_change_under_another_thread_s_spawn() {
+        use crate::process::Subshell;
+        use crate::sys;
+        let _held = Dispositions::held(&[2]);
+        let during = |change: Box<dyn FnOnce() -> Option<Subshell> + Send>| {
+            let (go, started) = std::sync::mpsc::channel();
+            let (done, changed) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let _ = started.recv();
+                let kept = change();
+                let _ = done.send(());
+                kept
+            });
+            crate::process::in_a_spawns_window(2, sys::Disposition::Default, || {
+                let _ = go.send(());
+                // Time for a change that does not wait, and no more: every
+                // spawn of the tests beside this one waits as well.
+                let _ = changed.recv_timeout(std::time::Duration::from_millis(5));
+            });
+            thread.join().expect("changed")
+        };
+
+        let _ = sys::signal_set(2, sys::Disposition::Default);
+        let mut sh = crate::exec::Shell::new();
+        super::prime_signal_entries(&mut sh);
+        let mut trapping = crate::process::fork_shell(&sh);
+        let trapped = during(Box::new(move || {
+            assert!(super::apply_disposition(
+                &mut trapping,
+                2,
+                sys::Disposition::Ignore
+            ));
+            Some(trapping)
+        }));
+        assert!(ignored(2), "a trap was undone");
+        drop(trapped);
+
+        let _ = sys::signal_set(2, sys::Disposition::Default);
+        let mut leaving = crate::process::fork_shell(&sh);
+        assert!(super::apply_disposition(
+            &mut leaving,
+            2,
+            sys::Disposition::Ignore
+        ));
+        during(Box::new(move || {
+            drop(leaving);
+            None
+        }));
+        assert!(defaulted(2), "the end of a subshell was undone");
     }
 
     /// A subshell is a separate PROCESS in every other shell, so its dispositions

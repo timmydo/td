@@ -35,10 +35,9 @@ const VMIN: usize = 6;
 /// so leaving ECHO on would print each one twice.
 ///
 /// `ISIG` is where this differs from `td-util`'s pager, which keeps it so Ctrl-C
-/// can kill a pager stuck on a huge file. A SHELL wants the opposite, and for a
-/// reason particular to this one: td-sh installs no signal handler, so `SIG_DFL`
-/// for SIGINT would END THE SHELL at its own prompt. With signal generation off,
-/// Ctrl-C arrives as byte 0x03 and the editor abandons the line instead. The
+/// can kill a pager stuck on a huge file. A SHELL's prompt wants the opposite.
+/// With signal generation off, Ctrl-C arrives as byte 0x03, in its place among
+/// the keys typed, and the editor abandons the line. The
 /// trade is real and bounded: Ctrl-C, Ctrl-\ and Ctrl-Z send nothing WHILE A
 /// LINE IS BEING EDITED, which is the only time this mode is in force — the
 /// guard is dropped before any command runs, so a child still gets all three.

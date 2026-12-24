@@ -1,0 +1,247 @@
+//! How a shell answers Ctrl-C, and the waits an interactive one can leave.
+//!
+//! A script takes the kernel's default and dies. An interactive shell counts
+//! SIGINTs instead (`sys::Disposition::Record`), and every shell in its
+//! foreground -- the prompt's own, a subshell, a pipeline stage -- remembers
+//! the count its unit started at. A count that has moved on is an interrupt
+//! that shell has not answered, so one keystroke reaches all of them and none
+//! can take it from another. `exec::run_command` asks after each command.
+//!
+//! The signal is handled on whichever thread the kernel picks, so it does not
+//! end the system call another thread is blocked in. A wait that may be long
+//! therefore looks up every `TICK`.
+
+use crate::sys;
+use std::io;
+use std::os::fd::RawFd;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
+
+/// How long a wait goes on before it looks for an interrupt.
+pub const TICK: Duration = Duration::from_millis(50);
+/// The same for `poll(2)`.
+const TICK_MS: i32 = 50;
+
+/// The signals a terminal's keys send that an interactive shell records: SIGINT
+/// and SIGQUIT.
+pub const KEYS: &[u8] = &[2, 3];
+
+/// What SIGINT does to one shell environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interrupts {
+    /// A script: whatever the kernel does with the signal.
+    Fatal,
+    /// The foreground of an interactive shell, which abandons what it runs once
+    /// the count differs from this one.
+    Abandon(u32),
+    /// A job of an interactive shell, or a shell under `trap '' INT`. The
+    /// foreground's interrupt is not for it.
+    Deaf,
+}
+
+/// A wait given up for an interrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interrupted;
+
+impl Interrupts {
+    /// An interactive shell with nothing left to answer.
+    pub fn listening() -> Self {
+        Self::Abandon(sys::interrupts())
+    }
+
+    /// Whether an interrupt has come that this shell has not answered.
+    pub fn pending(self) -> bool {
+        matches!(self, Self::Abandon(seen) if seen != sys::interrupts())
+    }
+
+    /// Count every interrupt so far as answered.
+    pub fn settle(&mut self) {
+        if matches!(self, Self::Abandon(_)) {
+            *self = Self::listening();
+        }
+    }
+
+    /// Take over what a finished clone had answered, where that is more: a
+    /// `less` in it that handled Ctrl-C handled it for this shell too.
+    pub fn adopt(&mut self, clone: Self) {
+        if let (Self::Abandon(own), Self::Abandon(other)) = (*self, clone) {
+            // The count wraps, so the later of two is a signed distance.
+            if other.wrapping_sub(own) < 1 << 31 {
+                *self = clone;
+            }
+        }
+    }
+
+    /// What an asynchronous list started by such a shell gets.
+    pub fn for_job(self) -> Self {
+        match self {
+            Self::Fatal => Self::Fatal,
+            Self::Abandon(_) | Self::Deaf => Self::Deaf,
+        }
+    }
+
+    /// What to give the kernel for a signal this shell does not ignore.
+    pub fn unignored(self, signo: u8) -> sys::Disposition {
+        if self != Self::Fatal && KEYS.contains(&signo) {
+            sys::Disposition::Record
+        } else {
+            sys::Disposition::Default
+        }
+    }
+
+    /// Give the count time to show an interrupt that has already ended a child
+    /// of this shell's group. The kernel signals the whole group before any of it
+    /// can be seen to die, but this process counts when a thread of it next runs.
+    pub fn catch_up(self) {
+        for _ in 0..TICK.as_millis() {
+            if self.pending() || !matches!(self, Self::Abandon(_)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `poll_readable`, which an interrupt ends early with `true`.
+    pub fn readable_within(self, fd: RawFd, timeout_ms: i32) -> Result<bool, String> {
+        if !matches!(self, Self::Abandon(_)) {
+            return sys::poll_readable(fd, timeout_ms);
+        }
+        let mut left = timeout_ms;
+        loop {
+            if self.pending() || sys::poll_readable(fd, left.min(TICK_MS))? {
+                return Ok(true);
+            }
+            left = left.saturating_sub(TICK_MS);
+            if left <= 0 {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Return once a read on `fd` would not block, or as an `Interrupted` error.
+    pub fn before_read(self, fd: RawFd) -> io::Result<()> {
+        self.before(|| sys::poll_readable(fd, TICK_MS))
+    }
+
+    /// The same for a write of at most `PIPE_BUF` bytes.
+    pub fn before_write(self, fd: RawFd) -> io::Result<()> {
+        self.before(|| sys::poll_writable(fd, TICK_MS))
+    }
+
+    fn before(self, ready: impl Fn() -> Result<bool, String>) -> io::Result<()> {
+        if !matches!(self, Self::Abandon(_)) {
+            return Ok(());
+        }
+        loop {
+            if self.pending() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            // A descriptor poll cannot answer for is the operation's to report.
+            if ready() != Ok(false) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Set by a worker's thread as the last thing it does, a panic included.
+#[derive(Default)]
+struct Finished {
+    flag: Mutex<bool>,
+    changed: Condvar,
+}
+
+struct Announce(Arc<Finished>);
+
+impl Drop for Announce {
+    fn drop(&mut self) {
+        *self.0.flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.changed.notify_all();
+    }
+}
+
+/// A thread whose end can be waited for without giving up on an interrupt.
+pub struct Worker<T> {
+    handle: JoinHandle<T>,
+    finished: Arc<Finished>,
+}
+
+impl<T: Send + 'static> Worker<T> {
+    pub fn start(builder: Builder, work: impl FnOnce() -> T + Send + 'static) -> io::Result<Self> {
+        let finished = Arc::new(Finished::default());
+        let announce = Announce(Arc::clone(&finished));
+        let handle = builder.spawn(move || {
+            let _announce = announce;
+            work()
+        })?;
+        Ok(Self { handle, finished })
+    }
+
+    /// Whether `finish` cannot block.
+    pub fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    pub fn finish(self) -> std::thread::Result<T> {
+        JoinHandle::join(self.handle)
+    }
+
+    /// Wait for the end. The worker is left running where that is given up, and
+    /// dropping it then lets it run on by itself.
+    pub fn wait(&self, who: Interrupts) -> Result<(), Interrupted> {
+        let mut flag = self.finished.flag.lock().unwrap_or_else(|e| e.into_inner());
+        while !*flag {
+            if who.pending() {
+                return Err(Interrupted);
+            }
+            flag = if matches!(who, Interrupts::Abandon(_)) {
+                self.finished
+                    .changed
+                    .wait_timeout(flag, TICK)
+                    .map_or_else(|e| e.into_inner().0, |(flag, _)| flag)
+            } else {
+                self.finished
+                    .changed
+                    .wait(flag)
+                    .unwrap_or_else(|e| e.into_inner())
+            };
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn the_later_of_two_answers_stands() {
+        for (own, other, kept) in [(3, 4, 4), (4, 3, 4), (u32::MAX, 0, 0), (0, u32::MAX, 0)] {
+            let mut who = Interrupts::Abandon(own);
+            who.adopt(Interrupts::Abandon(other));
+            assert_eq!(who, Interrupts::Abandon(kept), "{own} {other}");
+        }
+        let mut script = Interrupts::Fatal;
+        script.adopt(Interrupts::Abandon(1));
+        assert_eq!(script, Interrupts::Fatal);
+    }
+
+    #[test]
+    fn only_a_foreground_shell_gives_up_a_wait() {
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let worker = Worker::start(Builder::new(), move || held.recv().is_err()).unwrap();
+        // One interrupt ago, by a count nothing in this process moves.
+        let interrupted = Interrupts::Abandon(sys::interrupts().wrapping_sub(1));
+        assert_eq!(worker.wait(interrupted), Err(Interrupted));
+        assert!(!worker.is_finished());
+        drop(hold);
+        for who in [Interrupts::Fatal, Interrupts::Deaf, Interrupts::listening()] {
+            assert_eq!(worker.wait(who), Ok(()));
+        }
+        // Finished comes before interrupted.
+        assert_eq!(worker.wait(interrupted), Ok(()));
+        assert!(worker.finish().unwrap());
+    }
+}
