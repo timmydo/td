@@ -60,6 +60,13 @@ fn owned(run: &Path) -> io::Result<Runtime> {
 }
 
 impl Runtime {
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            guard: self.guard.try_clone()?,
+            mode: self.mode,
+        })
+    }
+
     pub(crate) fn lock(repo: &Path, run: &Path) -> io::Result<Self> {
         let root = directory(repo)?.metadata()?;
         let runtime = owned(run)?;

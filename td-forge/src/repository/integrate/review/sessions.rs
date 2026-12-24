@@ -1,5 +1,6 @@
 //! Authenticate one fixed integrator. SSH alone approves pairings and new passkeys.
 use super::*;
+mod console;
 mod credentials;
 mod keys;
 pub(super) use keys::inventory;
@@ -246,7 +247,7 @@ fn screen(
 ) -> Result<(), Failure> {
     let mut buf = [0; 8192];
     let html=format_into(&mut buf,format_args!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · td-forge</title><style>body{{font:1rem/1.55 system-ui;max-width:32rem;margin:10vh auto;padding:1.5rem;color:#192e38}}small{{color:#056052;font-weight:650}}code{{display:block;background:#eff5f5;padding:1rem;overflow-wrap:anywhere}}button{{padding:.85rem 1rem;font:inherit;font-weight:600;background:#056052;color:white;border:none;border-radius:.4rem;cursor:pointer}}</style><small>td-forge / Private review</small>{body}</html>"#)).map_err(|_|invalid())?;
-    page_headers(&mut out, status, script)?;
+    page_headers(&mut out, status, script.map(Script::Passkey))?;
     if let Some((id, age)) = set {
         write!(out, "Set-Cookie: {COOKIE}=")?;
         if let Some(id) = id {
@@ -264,7 +265,7 @@ fn screen(
 const START: &str = r#"<h1>Pair this browser</h1><p>Pair only a trusted browser. Operator SSH approval lets you review, approve and land changes here for 24 hours.</p><form method="post" action="/"><button name="pair" value="start">Get pairing code</button></form>"#;
 const CLAIM: &str = r#"<form method="post" action="/"><button name="pair" value="claim">Continue to reviews</button></form>"#;
 
-const LOGIN: &str = r#"<h1>Sign in to review</h1><p>Use a trusted browser. Access to review, approve and land changes expires in 24 hours.</p><form method="post" action="/"><button name="passkey" value="signin">Use a passkey</button><h2>Operator SSH</h2><p>Pair this browser once or set up a passkey for future sign-ins.</p><button name="pair" value="start">Get pairing code</button> <button name="passkey" value="register">Set up a passkey</button></form>"#;
+const LOGIN: &str = r#"<h1>Sign in to review</h1><p>Use a trusted browser. You can review, approve and land changes and control configured devbox terminals for 24 hours.</p><form method="post" action="/"><button name="passkey" value="signin">Use a passkey</button><h2>Operator SSH</h2><p>Pair this browser once or set up a passkey for future sign-ins.</p><button name="pair" value="start">Get pairing code</button> <button name="passkey" value="register">Set up a passkey</button></form>"#;
 const SCRIPT: &str = include_str!("sessions/passkey.js");
 
 fn approval<'a>(
@@ -510,6 +511,7 @@ fn request(
     host: &str,
     actor: &str,
     sessions: &Mutex<Sessions>,
+    consoles: &console::Hub,
 ) -> Result<(), Failure> {
     let mut buf = [0; 32768];
     let r = parse(scgi::frame(&mut stream, &mut buf)?)?;
@@ -600,6 +602,19 @@ fn request(
             if !lock()?.authorized(hash, Instant::now()) {
                 return reply(stream, "401 Unauthorized", start, None);
             }
+            if form.is_none() && r.query == "devboxes" {
+                return console::page(stream, consoles, host);
+            }
+            if let Some(event) = form.and_then(|f| f.strip_prefix("console=")) {
+                return console::event(
+                    stream,
+                    consoles,
+                    sessions,
+                    host,
+                    hash.ok_or_else(invalid)?,
+                    event,
+                );
+            }
             let admission = td_alloc::Alloc::UNLIMITED;
             dispatch(
                 &admission,
@@ -638,8 +653,13 @@ pub(in super::super) fn listen(
     }
     let control = runtime.control()?;
     let web = runtime.bind("review.sock")?;
+    let consoles = console::Hub::new(&table)?;
     let sessions = Mutex::new(table);
     std::thread::scope(|scope| {
+        std::thread::Builder::new().spawn_scoped(scope, || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            consoles.sweep(&sessions);
+        })?;
         std::thread::Builder::new().spawn_scoped(scope, || {
             scgi::serve(
                 &control,
@@ -653,7 +673,7 @@ pub(in super::super) fn listen(
             &web,
             |stream| {
                 let started = Instant::now();
-                if let Err(e) = request(stream, path, host, actor, &sessions) {
+                if let Err(e) = request(stream, path, host, actor, &sessions, &consoles) {
                     let mut err = io::stderr().lock();
                     let ms = started.elapsed().as_millis();
                     let _ = write!(err, "td-forge: review request failed after {ms} ms: ");

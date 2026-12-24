@@ -14,8 +14,9 @@ network, inbound forward and power button exist, and so does the guest
 image, coding agent CLIs included ("Coding agent CLIs"), with its boot
 check (`native-boot-devbox`, [INTEGRATION.md](../INTEGRATION.md));
 whether the server also carries td-sandbox is undecided ("The
-machine"), and the builder and forge parts do not exist. "Increments"
-at the end orders the remaining work.
+machine"). The [browser console](#browser-console) works with existing
+devboxes that the operator configures explicitly. Builder management,
+the registry and proxy are still planned ("Increments").
 The rest of the forge, including check scheduling, is specified in
 [DESIGN.md](DESIGN.md).
 
@@ -384,17 +385,96 @@ these commands with the devbox's names and its `known_hosts` line.
 
 ## Browser console
 
-The browser console reuses the same path with the forge as the SSH
-client. The guest authorizes a per-devbox console key held by the
-forge, restricted by a forced command to attaching td-mux sessions.
-The Devboxes section opens a terminal page that lists the guest's
-td-mux sessions and attaches one.
+For an existing devbox, the review handler connects directly to an
+SSH endpoint it can already reach. It does not create a VM, open a
+listener or set up forwarding. A builder's private Unix socket alone
+is insufficient. Keep using direct SSH for terminals whose contents
+the forge must never see.
 
-This needs a td-written terminal emulator that handles full-screen
-interfaces, a streaming transport between the browser and the review
-handler through td-https, and a content security policy that admits
-the terminal's script by hash on that page alone. Its specification
-belongs here when that increment starts.
+**Trust the forge with the guest account.** The HTTPS gateway, handler
+and every signed-in operator browser can see console traffic and
+control existing sessions. An interactive shell gives the account's
+full authority. Reserve the account for this purpose. Use a separate
+key for each devbox, never the operator, publisher or guest push key.
+Before enabling access, check passkey enrollment and revoke previous
+browser sessions with `revoke-review`.
+
+### Set up an existing devbox
+
+1. Install a td-mux with the `console` command on the devbox. As the
+   review handler account on the forge, work in its private
+   `--passkeys DIR` directory, mode 0700, on the appliance
+   `/var/home/td-git/review-passkeys`. Use trusted stable paths.
+   Generate a dedicated identity there, for example
+   `td-ssh-keygen -t ed25519 -N '' -f lab.key`. Keep the private file
+   mode 0600 on the forge.
+2. In the devbox account's `~/.ssh/authorized_keys`, mode 0600, add
+   the contents of `lab.key.pub` prefixed on the same line with
+   `restrict,command="/bin/td-mux console" ` including the space.
+   Confirm the guest host key through an independent trusted channel.
+   Write `lab.hosts` in DIR as one line `lab ssh-ed25519 BLOB` with
+   that host key. The alias is always the devbox name, even on a
+   nonstandard port. Make both SSH files regular, singly linked and
+   owned by the handler, at most 64 KiB, with no shared write access.
+3. Publish a handler-owned mode-0600 regular file `DIR/devboxes`
+   with one link, up to 8192 bytes. The first line is the exact review
+   hostname. Each following line gives a unique devbox name (the
+   hostname label from Create), account, lowercase DNS name or IPv4
+   address and TCP port, separated by single spaces. List up to 16.
+
+   ```text
+   code.tdlinux.org
+   lab alex lab.example.org 22
+   ```
+
+4. From your usual SSH login inside the isolated devbox, start
+   `td-mux new work --here`, then press Ctrl-] followed by d.
+   Sign in to the forge, open **Devboxes** from the review queue,
+   choose **lab** and attach **work**. Select the devbox again to
+   refresh. Only detached sessions offer attachment. Use **Older**,
+   **Newer** and **Redraw** for scrollback and repaint. **Detach**
+   releases the viewer. Exiting the shell ends the session.
+
+The handler reads the file on each listing of devboxes and each SSH
+open. A missing list disables new connections. To withdraw access,
+remove the entry, revoke review sessions to disconnect existing
+viewers and remove the guest's authorized key. Keep these files out of
+repository backups. After a review hostname change, verify the new
+origin before updating the first line.
+
+### Browser transport
+
+Only paired review serves `?devboxes`. A configured page admits the
+embedded script's SHA-256 and same-origin fetch. Each exchange is a
+query-free form POST to `/` under the usual 1024-byte limit, origin
+and browser session checks. The page lists aliases only. A click
+starts `/bin/ssh` in batch mode with a fixed remote command, no PTY,
+strict host key checking and the selected identity and pin files.
+The SSH connection lasts across requests. The handler holds four
+connections in all. Local reads wait up to 1 ms and writes up to
+250 ms per call. A stalled writer disconnects. Expire connections after
+30 seconds without an exchange or at session expiry, checked every
+two seconds. Sign-out and revocation deny further exchanges at once
+and the same sweep releases their slots.
+
+`console=open.NAME.HEX` carries the [td-mux opening](../td-mux/DESIGN.md#console-transport).
+Each reply gives a fresh 64-hex-digit nonce and up to 48 KiB of
+base64-encoded display data (limit before encoding). The next
+`console=io.NONCE.HEX` spends it under the same browser session.
+Send a piece of the event stream or an empty poll. Close with
+`console=close.NONCE.`. Send requests in sequence and reconnect after
+a lost reply. Never replay input. Keep keys, display and nonces out
+of URLs and logs. The page decodes UTF-8 across replies and paints
+the bounded td-mux grid on a canvas, interpreting cursor, erase,
+style, application cursor and bracketed paste modes. Guest text
+never supplies markup, links or clipboard operations. Use a browser
+with canvas, fetch, ResizeObserver and text codecs. Mouse reporting
+and text selection are unavailable.
+
+To exercise a real shell through the paired handler and loopback
+td-sshd on a td test host, build td-mux, set `TD_FORGE_CONSOLE_MUX`
+to its absolute binary path and run
+`TD_TEST_TRUSTED_ROOT=private cargo test --manifest-path td-forge/Cargo.toml --test client console_round_trip -- --ignored`.
 
 ## Increments
 
@@ -408,4 +488,4 @@ belongs here when that increment starts.
    session, `devbox-proxy` and `devbox-stream`, grant creation and
    revocation, and the Devboxes section with lifecycle forms.
 4. Administration through the builder's key: update, rollback, reboot.
-5. The browser console.
+5. Route managed guests' browser consoles through the builder proxy.

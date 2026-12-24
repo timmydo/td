@@ -133,6 +133,23 @@ finish pending rows and send a final redraw, then up to 200 ms to deliver
 the one-byte status. NUL and SOH mark success and failure on the display
 stream. A missing status is an error unless the viewer itself detached.
 
+## Console transport
+
+`td-mux console` is a non-PTY SSH forced command for the
+[forge browser console](../td-forge/DEVBOXES.md#browser-console).
+It ignores the original SSH command. Standard input starts with
+version byte 1 and one byte of task name length. Zero requests the
+ordinary tab-separated listing followed by NUL. Otherwise read that
+many task bytes and the four grid bytes of an attachment. Require
+the ordinary task and grid grammar and send only an attach handshake
+to the named socket. Return the owner's single reply byte. Only
+after success relay the owner's display and accept keyboard, resize,
+redraw and paging packets. Keyboard payloads use the same Ctrl-]
+controls as a local terminal. EOF releases the viewer. The command
+cannot create, stop or displace a session, but typing in an attached
+shell can do anything that shell can do. Give the key only to a
+party trusted with the account.
+
 ## Local qualification
 
 Run the actual shell and disconnect fixtures with

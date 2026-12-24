@@ -33,7 +33,12 @@ identity owns private submissions, checks, decisions and the database.
 The primary account has no implicit forge authority. UID/GID 981 is
 service-only and owns the outbound SSH keys. The Git account can
 request publication to the fixed peers and must be trusted with that
-authority. The paired review gateway (979) is also service-only. It
+authority. When the operator configures
+[devbox consoles](../td-forge/DEVBOXES.md#browser-console), the Git
+account also holds dedicated guest SSH keys. Trust it, the review
+gateway and signed-in operator browsers with the attached sessions
+and therefore the guest accounts. The keys grant no builder access.
+The paired review gateway (979) is also service-only. It
 has its own persistent keys and can reach only the review handler
 socket. In direct mode the gateway's service launcher passes the two
 fixed TCP listeners on stdin and stdout through `exec-service-as

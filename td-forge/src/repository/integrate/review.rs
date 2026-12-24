@@ -98,7 +98,12 @@ fn headers(out: impl Write, status: &str) -> io::Result<()> {
     page_headers(out, status, None)
 }
 
-fn page_headers(mut out: impl Write, status: &str, script: Option<&str>) -> io::Result<()> {
+enum Script<'a> {
+    Passkey(&'a str),
+    Console(&'a str),
+}
+
+fn page_headers(mut out: impl Write, status: &str, script: Option<Script<'_>>) -> io::Result<()> {
     write!(out, "Status: {status}\r\n")?;
     if status.starts_with("405 ") {
         out.write_all(b"Allow: GET, POST\r\n")?;
@@ -106,6 +111,13 @@ fn page_headers(mut out: impl Write, status: &str, script: Option<&str>) -> io::
     out.write_all(concat!("Content-Type: text/html; charset=utf-8\r\n",
         "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'").as_bytes())?;
     if let Some(script) = script {
+        let script = match script {
+            Script::Passkey(text) => text,
+            Script::Console(text) => {
+                out.write_all(b"; connect-src 'self'")?;
+                text
+            }
+        };
         let mut hash = [0; 44];
         td_encoding::base64_into(&Sha256::digest(script.as_bytes()), &mut hash)
             .ok_or_else(invalid)?;
@@ -686,7 +698,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
     page.text(r#"<div class="row"><h1>Review queue</h1><nav class="tools">"#)?;
     if paired {
         issues::link(page)?;
-        page.text(r#"<a href="?keys">Keys</a>"#)?;
+        page.text(r#"<a href="?devboxes">Devboxes</a><a href="?keys">Keys</a>"#)?;
     }
     page.text(r#"<a href="?builders">Builders</a><a href="?mirrors=">Publication status</a><a href="?">Refresh</a></nav></div>"#)?;
     if queue.items.is_empty() {

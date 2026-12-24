@@ -4,6 +4,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 
+#[path = "console.rs"]
+mod console;
 #[path = "fixes.rs"]
 mod fixes;
 #[path = "issues.rs"]

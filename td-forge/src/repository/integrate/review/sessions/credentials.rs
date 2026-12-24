@@ -20,7 +20,7 @@ pub(super) struct Credential {
 type Records = [Option<Credential>; MAX_KEYS];
 
 pub(super) struct Store {
-    root: Runtime,
+    pub(super) root: Runtime,
     binding: Digest32,
 }
 

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Devboxes · td-forge</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; color:#19332f; background:#f4f7f6; font:16px/1.5 system-ui,sans-serif;
+  height:100vh; height:100dvh; display:grid; grid-template: auto 1fr / 16rem minmax(0,1fr) }
+header, .bar, #tools { display:flex; align-items:center; gap:.6rem; flex-wrap:wrap }
+header { grid-column:1/-1; padding:.75rem 1rem; background:white; border-bottom:1px solid #cfdbd8 }
+header a { color:#056052; text-decoration:none; font-weight:600 }
+h1,h2,p { margin:0 }
+h1 { font-size:1.15rem }
+h2 { font-size:.95rem; margin:.5rem 0 }
+aside { grid-area:2/1; padding:.75rem 1rem; overflow:auto }
+button { font:inherit; font-size:.9rem; font-weight:550; color:#175247; background:white; cursor:pointer;
+  padding:.4rem .75rem; border:1px solid #c4d5d0; border-radius:.4rem; overflow-wrap:anywhere }
+button:hover,button[aria-pressed=true] { color:white; background:#096658 }
+button:disabled { opacity:.6; cursor:default }
+#boxes,#tasks { display:grid; gap:.45rem; grid-template-columns:minmax(0,1fr) }
+#boxes button,#tasks button { text-align:left }
+#tasks small { display:block; font-weight:400 }
+main { grid-area:2/2; min-height:0; padding:1rem; background:#0e191c; color:#dcf0ed;
+  display:flex; gap:.7rem; flex-direction:column; font-size:.9rem }
+.bar strong { overflow-wrap:anywhere }
+#status { margin-right:auto; color:#b2c8c6 }
+#screen { flex:1; position:relative; min-height:0; overflow:hidden; border:1px solid #304747; border-radius:.35rem }
+#screen:focus-within { border-color:#54c9af }
+#screen canvas { position:absolute; top:0; left:0 }
+#input { position:absolute; top:0; left:0; width:1px; height:1px; opacity:0; font-size:16px }
+#tools { gap:.35rem }
+#tools button,main button { color:#d1e5e1; background:#203538; border-color:#405558 }
+#tools button:hover,main button:hover { background:#175247 }
+[hidden] { display:none!important }
+@media(max-width:700px) {
+  body { grid-template:auto auto minmax(0,1fr) / minmax(0,1fr) }
+  main { grid-area:3/1; padding:.5rem }
+  aside { grid-area:2/1; max-height:28vh; padding:.4rem .6rem }
+  #boxes,#tasks { display:flex; flex-wrap:wrap }
+  h2 { margin:.2rem 0 }
+  header { padding:.45rem .6rem }
+  button { padding:.35rem .5rem }
+  body.live aside { display:none }
+}
+</style>
+<header><a href="/">← Review queue</a> / <h1>Devboxes</h1></header>
+<main>
+<div class="bar"><strong id="title">td-mux</strong><span id="status" role="status">Choose a devbox to list its sessions.</span>
+<button hidden id="detach">Detach</button></div>
+<noscript>The browser console needs JavaScript.</noscript>
+<div id="screen"><canvas aria-label="Terminal display"></canvas>
+<textarea id="input" aria-label="Terminal input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" disabled></textarea></div>
+<div id="tools" hidden>
+<button data-key="Escape">Esc</button><button data-key="Tab">Tab</button>
+<button data-key="ArrowUp">↑</button><button data-key="ArrowDown">↓</button>
+<button data-key="ArrowLeft">←</button><button data-key="ArrowRight">→</button>
+<button data-key="Interrupt">Ctrl+C</button>
+<button data-page="U">Older</button><button data-page="N">Newer</button>
+<button data-page="R">Redraw</button>
+</div>
+<p>Terminal output is untrusted. The forge can see what you type. Detaching keeps the shell running.</p>
+</main>
+<aside>
+<div id="sessions" hidden><h2>Sessions</h2><div id="tasks"></div></div>
+<h2>Devboxes</h2><div id="boxes">

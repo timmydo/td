@@ -149,6 +149,69 @@ impl Drop for Client {
 }
 
 #[test]
+fn console_lists_and_attaches_without_a_tty_and_cannot_stop_the_owner() {
+    use std::process::Stdio;
+    let home = Home::new();
+    let mut first = home.client(&["new", "demo", "--here"]);
+    first.await_output(td_mux_core::ENTER);
+    let open = |request: &[u8]| {
+        let mut peer = home
+            .command(&["console"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        peer.stdin.as_mut().unwrap().write_all(request).unwrap();
+        peer
+    };
+    let attach = b"\x01\x04demo\0\x18\0P";
+    assert_eq!(
+        open(b"\x01\0").wait_with_output().unwrap().stdout,
+        b"demo\tattached\n\0"
+    );
+    assert_eq!(open(attach).wait_with_output().unwrap().stdout, b"B");
+    first.send(b"\x1dd");
+    first.wait();
+    home.wait_for("demo\tdetached\n");
+    for bad in [
+        b"\x01S".as_slice(),
+        b"\x01\x04../x\0\x18\0P",
+        b"\x01\x04demo\0\0\0P",
+    ] {
+        assert!(!open(bad).wait().unwrap().success());
+    }
+    let mut peer = open(attach);
+    let mut out = peer.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = out.read(&mut buf) {
+            bytes.extend_from_slice(&buf[..n]);
+            if bytes.windows(12).any(|p| p == b"console-live") {
+                tx.send(bytes).unwrap();
+                break;
+            }
+        }
+    });
+    let input = peer.stdin.as_mut().unwrap();
+    input.write_all(b"G\0\x04\0\x20\0\x60").unwrap();
+    let command = b"value=live; echo console-$value\r";
+    input.write_all(&[b'K', 0, command.len() as u8]).unwrap();
+    input.write_all(command).unwrap();
+    assert_eq!(rx.recv_timeout(WAIT).unwrap().first(), Some(&b'+'));
+    input.write_all(b"K\0\x01\x1dK\0\x01d").unwrap();
+    peer.wait().unwrap();
+    home.wait_for("demo\tdetached\n");
+    let mut again = home.client(&["attach", "demo"]);
+    again.send(b"echo resumed-$value\r");
+    again.await_output("resumed-live");
+    again.send(b"exit\r");
+    again.wait();
+}
+
+#[test]
 fn actual_shell_survives_detach_disconnect_resize_and_reattach() {
     let home = Home::new();
     let mut first = home.client(&["new", "demo", "--here"]);

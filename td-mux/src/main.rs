@@ -14,7 +14,8 @@ use std::{
 };
 use td_alloc::{Alloc, Reservations};
 
-const USAGE:&str = "usage: td-mux new TASK SANDBOX | new TASK --here | attach TASK | list | detach TASK | stop TASK
+const USAGE:&str = "usage: td-mux new TASK SANDBOX | new TASK --here | attach TASK | list | detach TASK | stop TASK | console
+  console serves one binary list or attachment request as an SSH forced command.
   --here starts /bin/sh -i here with your current authority. Supply isolation first.
   Ctrl-] then d detaches, u/n page back/forward, r redraws, Ctrl-] sends Ctrl-].";
 
@@ -79,6 +80,7 @@ fn run(admission: &impl Reservations) -> Result<()> {
             }
             "selftest" => selftest(admission),
             "list" => runtime::Directory::open("x")?.list(),
+            "console" => client::console(),
             _ => Err(USAGE.into()),
         };
     }

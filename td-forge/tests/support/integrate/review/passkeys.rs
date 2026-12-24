@@ -184,6 +184,52 @@ impl Key {
 
 #[test]
 #[ignore = "requires host Git"]
+fn console_only_reaches_configured_devboxes_from_a_paired_browser() {
+    let (f, _) = start("sha256", "candidate");
+    let store = Store::new();
+    let (_service, fd) = configured(&f, USER, &store.options());
+    let session = pair(&f, &fd);
+    let get = || visit(&fd, "devboxes", &session, "", HOST, 200);
+    assert!(get().contains("No devboxes configured"));
+    let config = store.0.join("devboxes");
+    fs::write(&config, format!("{HOST}\nlab tester 127.0.0.1 2222\n")).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(get().contains("Cannot read"));
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let denied = visit(&fd, "devboxes", "", "", HOST, 401);
+    assert!(!denied.contains("data-box") && !denied.contains("connect-src"));
+    let queue = visit(&fd, "", &session, "", HOST, 200);
+    assert!(queue.contains("?devboxes") && !queue.contains("connect-src"));
+    let page = get();
+    assert!(page.contains("data-box=\"lab\"") && !page.contains("127.0.0.1"));
+    let (key, code) = Key::propose(&fd, 1);
+    f.run(&["register-passkey", "gateway", &code]);
+    let passkey = key.login(&fd, 1, 200);
+    assert_eq!(visit(&fd, "devboxes", &passkey, "", HOST, 200), page);
+    let script = page
+        .split_once("<script>")
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    let digest = td_encoding::base64(&Sha256::digest(script.as_bytes()));
+    assert!(page.contains(&format!("connect-src 'self'; script-src 'sha256-{digest}'")));
+    visit(&fd, "", "", "console=open.lab.0100", HOST, 401);
+    visit(
+        &fd,
+        "",
+        &session,
+        "console=open.lab.0100",
+        "wrong.test",
+        403,
+    );
+    visit(&fd, "", &session, "console=open.other.0100", HOST, 409);
+    visit(&fd, "", &session, "console=open.lab.0153", HOST, 409);
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn a_new_host_revokes_the_old_hosts_passkeys_and_sessions() {
     let (f, _) = start("sha256", "candidate");
     let store = Store::new();

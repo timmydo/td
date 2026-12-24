@@ -43,6 +43,93 @@ pub fn attach(stream: UnixStream) -> Result<()> {
     relay(terminal()?, stream)
 }
 
+/// A non-PTY forced command. Only forward bytes after the owner has
+/// accepted an attachment, never during its control handshake.
+pub fn console() -> Result<()> {
+    use std::net::Shutdown;
+    let mut input = File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    let mut header = [0; 2];
+    input.read_exact(&mut header)?;
+    let [1, len] = header else {
+        return Err("unsupported console version".into());
+    };
+    if len == 0 {
+        crate::runtime::Directory::open("x")?.list()?;
+        io::stdout().flush()?;
+        output.write_all(&[wire::DONE])?;
+        return Ok(());
+    }
+    let mut name = [0; 32];
+    let name = name.get_mut(..usize::from(len)).ok_or("bad task")?;
+    input.read_exact(name)?;
+    let name = std::str::from_utf8(name)
+        .ok()
+        .filter(|s| td_mux_core::task(s))
+        .ok_or("bad task")?;
+    let mut size = [0; 4];
+    input.read_exact(&mut size)?;
+    let grid = Grid::decode(size).ok_or("bad grid")?;
+    let mut owner = crate::runtime::Directory::open(name)?.dial(name)?;
+    let code = wire::request(&mut owner, b'A', Some(grid))?;
+    output.write_all(&[code])?;
+    if code != b'+' {
+        return Err("attachment refused".into());
+    }
+    owner.set_read_timeout(None)?;
+    let mut keyboard = owner.try_clone()?;
+    // The process exits with the display even if SSH still has stdin open.
+    std::thread::Builder::new().spawn(move || {
+        let _ = console_input(&mut input, &mut keyboard);
+        let _ = keyboard.shutdown(Shutdown::Both);
+    })?;
+    Ok(forward(&mut owner, &mut output)?)
+}
+
+fn console_input(input: &mut impl Read, owner: &mut UnixStream) -> Result<()> {
+    let mut keys = Keys::default();
+    let mut packet = wire::Packet::new();
+    loop {
+        input.read_exact(&mut packet.header)?;
+        let [kind, _, _] = packet.header;
+        let n = packet.length()?;
+        let bytes = packet.data.get_mut(..n).ok_or("bad packet")?;
+        input.read_exact(bytes)?;
+        match (kind, n) {
+            (b'K', 1..) => {
+                if !keyboard(&mut keys, owner, bytes)? {
+                    return Ok(());
+                }
+            }
+            (b'G', 4) | (b'R' | b'U' | b'N', 0) => wire::send(owner, kind, bytes)?,
+            _ => return Err("bad console event".into()),
+        }
+    }
+}
+
+fn keyboard(keys: &mut Keys, stream: &mut UnixStream, bytes: &[u8]) -> Result<bool> {
+    keys.handle(bytes, |event| match event {
+        Action::Send(data) => wire::send(stream, b'K', data),
+        Action::Redraw => wire::send(stream, b'R', &[]),
+        Action::Older => wire::send(stream, b'U', &[]),
+        Action::Newer => wire::send(stream, b'N', &[]),
+    })
+}
+
+fn forward(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+    let mut buffer = [0; 16384];
+    loop {
+        let n = match input.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        output.write_all(buffer.get(..n).ok_or(io::ErrorKind::InvalidData)?)?;
+    }
+}
+
 fn grid(size: WindowSize) -> Grid {
     Grid::new(size.rows, size.columns)
 }
@@ -140,14 +227,10 @@ fn input(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
-        if !keys.handle(
+        if !keyboard(
+            &mut keys,
+            stream,
             input.get(..count).ok_or("bad terminal read")?,
-            |event| match event {
-                Action::Send(data) => wire::send(stream, b'K', data),
-                Action::Redraw => wire::send(stream, b'R', &[]),
-                Action::Older => wire::send(stream, b'U', &[]),
-                Action::Newer => wire::send(stream, b'N', &[]),
-            },
         )? {
             return Ok(true);
         }

@@ -2942,6 +2942,13 @@ Activity does not extend access. Sign-out removes one pairing or session.
 applies to subsequent authorization checks. A previously admitted
 action can still finish. Do not restore a live process from a snapshot.
 
+The paired operator can also open the [browser console](DEVBOXES.md#browser-console)
+for explicitly configured devboxes. The handler's private passkey
+directory holds the optional origin-bound list and per-guest SSH
+identities. The browser needs either pairing or passkey sign-in.
+The console's streaming exchanges use the same form and session checks.
+The CGI handler has no console.
+
 The paired interface offers the same individual review decisions and
 audit records as CGI. Builder access is read-only. A forged builder
 form is rejected before any database operation. The older operator
@@ -2986,7 +2993,8 @@ fresh random 32-byte challenge to the digest of that cookie. Keep
 32 slots separate from SSH pairing. Consume a challenge on the first
 passkey answer with that cookie. The challenge page has no repository
 data and permits one embedded script by SHA-256 in its content security
-policy. Only this page allows script. Use native form submission and
+policy. Only this page and the configured devbox console allow script,
+each by its own hash. Use native form submission and
 keep the 1024-byte limit, even for authenticators with long IDs.
 
 The script requests a discoverable credential with user verification
@@ -4402,7 +4410,8 @@ yourself and reconnect with `ssh -t builder td-mux attach TASK`.
 Pull [review feedback](#review-feedback) explicitly inside the workspace
 or discuss it directly in that terminal. These logins are
 independent of the outbound check pool. The forge has no access to
-the session, and submitted revisions remain reviewable after its loss.
+the session unless explicitly granted a devbox console key, and
+submitted revisions remain reviewable after its loss.
 [Devboxes](DEVBOXES.md) host such workspaces in persistent td virtual
 machines on the builders, managed from the forge's site and reached
 through it over end-to-end SSH.
