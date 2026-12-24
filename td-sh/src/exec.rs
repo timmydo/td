@@ -1319,9 +1319,10 @@ pub fn run_program(sh: &mut Shell, src: &str) -> i32 {
     let status = match run_source(sh, src) {
         Ok(()) => sh.status,
         Err(Sig::Allocation) => sh.allocation_status(),
-        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Interrupt(code)) => code,
-        // A stray break/continue/return at the top level is not an error worth
-        // aborting the process over; POSIX leaves it unspecified.
+        // A `return` outside a function ends the script with its operand, as in
+        // dash and ash; POSIX leaves it unspecified.
+        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Interrupt(code) | Sig::Return(code)) => code,
+        // A stray break/continue is not an error worth ending the process over.
         Err(_) => sh.status,
     };
     // Narrowed here so the return really is `$?`: an `exit 300` reaches this arm
@@ -5403,6 +5404,23 @@ mod tests {
             (r#"echo "$(echo \"a  b\")""#, "\"a b\"\n"),
         ] {
             assert_eq!(run(src), (0, want.to_string(), String::new()), "{src}");
+        }
+    }
+
+    /// A `return` that ends a shell environment ends it with its own status.
+    #[test]
+    fn a_return_ends_a_substitution_and_a_script_with_its_operand() {
+        for (src, want, status) in [
+            ("f() { x=$(echo a; return 3); echo $?$x; }; f", "3a\n", 0),
+            ("f() { x=`echo a; return 3`; echo $?$x; }; f", "3a\n", 0),
+            ("f() { echo $(false; return 0); echo $?; }; f", "\n0\n", 0),
+            ("set -e; f() { x=$(return 3); echo no; }; f", "", 3),
+            ("x=$(trap 'echo t$?' EXIT; return 3); echo $?$x", "3t3\n", 0),
+            ("echo a; return 3; echo b", "a\n", 3),
+            ("false; return", "", 1),
+            ("trap 'echo t$?' EXIT; true; return 259", "t3\n", 3),
+        ] {
+            assert_eq!(run(src), (status, want.to_string(), String::new()), "{src}");
         }
     }
 

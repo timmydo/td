@@ -2165,6 +2165,7 @@ fn a_stdin_script_still_ends_where_it_should() -> Result<(), Box<dyn std::error:
     // reported and exits 2, where end of input is a script that simply ended.
     for (script, want_out, want_code) in [
         ("echo a\nexit 7\necho never\n", "a\n", 7),
+        ("echo a\nreturn 7\necho never\n", "a\n", 7),
         ("trap 'echo bye' EXIT\necho hi\n", "hi\nbye\n", 0),
         ("set -e\nfalse\necho never\n", "", 1),
         ("printf '<%s>' foo\\", "<foo\\>", 0),

@@ -1892,7 +1892,7 @@ pub fn capture_stdout(sh: &mut Shell, code: &str, line: u32, backtick: bool) -> 
     let outcome = exec::run_list(&mut child, &list);
     let status = match outcome {
         Ok(()) => child.status,
-        Err(Sig::Exit(code) | Sig::Abort(code)) => code,
+        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return(code)) => code,
         // `x=$(sleep 100)` interrupted is the enclosing script's interrupt too,
         // for the same reason a subshell's is: one signal, one process group.
         // When it does not come out, the substitution ends with whatever it had

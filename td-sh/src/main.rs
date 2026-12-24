@@ -642,12 +642,13 @@ fn stdin_script(sh: &mut Shell) -> i32 {
                 Ok(()) => {}
                 Err(exec::Sig::Allocation) => return sh.allocation_status(),
                 Err(
-                    exec::Sig::Exit(code) | exec::Sig::Abort(code) | exec::Sig::Interrupt(code),
+                    exec::Sig::Exit(code)
+                    | exec::Sig::Abort(code)
+                    | exec::Sig::Interrupt(code)
+                    | exec::Sig::Return(code),
                 ) => return code,
-                // Anything else -- a top-level `return`, which `run_source`
-                // propagated with `?` -- ends the script at `$?`, as the
-                // whole-of-stdin path did. `break`/`continue` never reach here;
-                // `run_list` catches those lower down.
+                // `break`/`continue` never reach here; `run_list` catches those
+                // lower down.
                 Err(_) => return sh.status,
             },
             Err(e) if e.is_out_of_memory() => return sh.allocation_status(),
