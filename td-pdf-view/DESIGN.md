@@ -11,8 +11,7 @@ On td it is the `pdf` application, under its own account with its
 document intake on: its launcher card starts it waiting, and the desktop
 portal hands it what the person gives it on the compositor's open-with
 card (td-pdf/DESIGN.md §8.5 states the package, jail and boot evidence).
-Find and links are the roadmap's (td-pdf/DESIGN.md §8.7) until they land
-and state themselves here.
+Links remain on the roadmap (td-pdf/DESIGN.md §8.4).
 
 ## 1. Scope
 
@@ -45,17 +44,16 @@ its pinned monospace face for the window's own text.
 over them until the program ends or a handed document replaces it. It
 opens the document and lays out
 its pages within `OPEN_WORK` (2³² units of td-pdf's) and tells the
-window. Once the window first asks for a tile, it reads td-ui's pinned
+window. Once the window asks for its first job, it reads td-ui's pinned
 Noto Sans, Noto Serif and JetBrains Mono regular faces for unembedded
 fonts, saying on standard error, once each, which it cannot find (and
 for Serif and Mono, that Sans stands in), so a window that never opens
-reads none. It paints one tile at a time; when the window lets it go,
-it stops, its tile cancelled, and is joined. The window and it meet in
-one mailbox under the window's budget (`BudgetShared`): a tile asked, a
-tile done, and a cancel flag the tile's `Request` and `Effort` read.
-Nothing queues: the window asks for a tile only once the one before is
-done. A tile cancelled before the thread takes it up is refused before
-anything is charged for it.
+reads none. It paints one tile or reads one page's text at a time.
+Closing the document cancels its job and joins the thread. The window and it meet in
+one mailbox under the window's budget (`BudgetShared`). The window
+asks for one job, can cancel it at any time, and takes its answer
+before asking for another. A job cancelled before the thread takes it up is
+refused before anything is charged for it.
 
 **Display lists.** The thread paints a tile from its page's display
 list (td-pdf-paint/DESIGN.md §4), playing the page into one the first
@@ -139,9 +137,51 @@ the top, `End` and `G` to the end; `n` and `p` (`C-PageDown`,
 `C-PageUp`) to the top of the page after or before the one at the
 viewport's top, so a turn back undoes a turn on; `+` and `=` (`C-+`,
 `C-=`) zoom in, `-` (`C--`) out, `0`, `w` and `C-0` fit the width; `q`,
-`Escape`, `C-q` and `C-w` quit. The wheel scrolls by lines, and a drag
-the left button began pans. F1 shows these in td-ui's key list,
-spelled as `td_ui::keys::check` requires, which a test holds.
+`C-q` and `C-w` quit. The wheel scrolls by lines. F1 shows the controls
+in td-ui's key list, spelled as `td_ui::keys::check` requires, which a test holds.
+
+**Find and copy.** `C-f` starts a new search. Type or paste (`C-v`)
+up to 256 scalars, erase one with Backspace or clear with `C-u`. Pasted
+whitespace displays as spaces. Searching starts once the query has a
+non-whitespace character so a match always covers a glyph. The
+viewport shrinks to leave room for the query and match counts. An ellipsis
+means the search continues, a plus means it reached 10,000 matches,
+and "incomplete" means at least one page could not be searched.
+The first match is selected as it arrives unless the person has moved
+on. Return moves to the next match, Shift+Return to the previous, wrapping
+among the results so far.
+Escape closes the row, keeping the marks. F3 and `C-g` step even with
+the row closed, backwards with Shift. Escape on the page clears the
+marks and selection, or quits when neither remains.
+
+Drag from text to select on that page in either direction. Drag from
+blank paper or hold Control when pressing to pan. `C-a` selects all
+text on the current page, requesting its text first if needed.
+`C-c` offers the selection, including a selected match, through td-ui's
+budget-owned clipboard. The window reports a refusal, including a
+selection over 1 MiB, without splitting
+the text or clearing the selection. A new document clears the query,
+matches, selection and page text. Scrolling and zooming preserve them.
+
+The render thread takes text from a kept display list, otherwise it
+plays the page into a text device with a tile's scratch and work
+limits. A newly needed tile preempts that work. The window searches
+one page per turn, in document order. Matches are non-overlapping,
+stay on one page and use single-scalar lowercase with each whitespace
+character treated as a space. The original UTF-8 byte ranges name both
+selections and matches. Highlight blending costs at most twice the
+surface area per frame.
+
+Text follows the PDF's drawing order, including invisible OCR text.
+The reader uses the page transform at one point per pixel and the
+glyph advance before extra spacing. A gap over a fifth of an em along
+the baseline supplies a missing space, a change over half an em across
+it a newline. A glyph's selection box uses its advance and an estimated
+ascent and descent of 0.8 and 0.2 em, clipped to the page. A replacement
+span associates all its boxes with the same text if any box is visible
+on the page. These are approximate
+boxes. Text can differ from the visible ink, particularly for clipped
+or covered content, and columns can be interleaved in drawing order.
 
 **Memory**, each a budget of its own:
 
@@ -156,7 +196,11 @@ spelled as `td_ui::keys::check` requires, which a test holds.
   page's paths, image pixels, glyph programs and text, and the lists'
   bookkeeping;
 - the window's, 64 MiB: the layout (24 bytes a page), the title and
-  the mailbox; a handed document's bytes and store a fresh document's
+  the mailbox, query and clipboard offers. Each page of text and boxes
+  has a 2 MiB child budget. The cache keeps ten pages, reserving room
+  for the first eight in view, the selection and the page being searched.
+  One more can be in flight. Folded search strings and matches share
+  another 2 MiB child. A handed document's bytes and store a fresh document's
   budget and its tiles a fresh cache's, the shown document's let go
   once it opens, so two are held only while one opens;
 - uncharged: td-ui's window buffers, its pinned faces and their
@@ -191,4 +235,6 @@ one that is not there: each ends with `REFUSED`.
 `tests/control_process.rs` runs the program under the real headless
 td-compositor (`native-compositor-tests`): its toplevel maps, and its
 captured pixels show the page's two colours where the view lays the
-page at the window's size, and the window's chrome beside it.
+page at the window's size, and the window's chrome beside it. A search
+in an invisible text layer tints
+the match and the compositor sees the window's clipboard offer.

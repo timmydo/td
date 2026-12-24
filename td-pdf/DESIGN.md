@@ -570,7 +570,8 @@ is no operand (`Missing::OPERATOR`).
 
 A `Glyph` carries where its outline is (an embedded TrueType program's
 bytes and the glyph's id in it, or a substitute `Face` and the
-character to find there), its text, `em` (the glyph's em square, one
+character to find there), its text, its advance in ems on the writing
+axis before spacing, `em` (the glyph's em square, one
 unit an em, into user space: the font size, horizontal scaling and
 rise, then the text matrix), the current transform, and its fill and
 stroke by the render mode: fill (0, 4), stroke (1, 5), both (2, 6),
@@ -615,7 +616,9 @@ UTF-8 after its own; else PDFDocEncoding; what does not decode,
 PDFDocEncoding's undefined codes and an odd last byte included,
 U+FFFD) into storage charged to the page's budget, is the text of the
 first glyph handed over inside it, of any font, and the rest have none,
-until the `EMC` that closes the span's level. A span inside a span is
+until the `EMC` that closes the span's level. Each glyph after the
+first in that span carries `continuation` so a selection can cover
+them all without repeating the replacement text. A span inside a span is
 part of the outer; a span that shows no glyph gives its text to none.
 
 **Type 3 fonts.** A `Type3` font's `/FontMatrix` (six finite numbers,
@@ -1010,10 +1013,9 @@ pinning Adobe's metrics or metric-compatible faces: no new pinned
 data, at the cost of that drift.
 
 **Words and lines.** Documents often draw no space glyph: a word's end
-is a `TJ` offset or a move. Text for find and copy gains a space where
-the next glyph starts more than a fraction of the font size past where
-the last ended, and a line break where it starts on another baseline,
-as readers reckon it; the fraction is fixed when find lands (§8.7).
+is a `TJ` offset or a move. The viewer uses the advance
+and the next origin to infer a space past a fifth of an em and a line
+break past half an em across the baseline (td-pdf-view/DESIGN.md).
 
 ### 8.3 Outline and navigation
 
@@ -1416,8 +1418,7 @@ Each a reviewed commit that passes on its own:
    (built: applications/portals.md, OpenURI), with root's handoff
    directory for it (built: td-authd/DESIGN.md, "Portal handoff"). The
    step is built; td-web's route to the viewer on td (§8.5) remains.
-7. Find, selection and copy, with td-web's bounds on a find's scratch
-   and a copy's size as the model.
+7. Find, selection and copy (built, td-pdf-view/DESIGN.md).
 8. Then, in order: the standard security handler from revisions 5 and
    6, Type 1 fonts, soft masks and blend modes, the remaining shadings,
    CMYK JPEG, and JPX, CCITT and JBIG2.

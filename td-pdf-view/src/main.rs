@@ -62,6 +62,7 @@ mod render;
 #[cfg(test)]
 #[path = "../../td-fs/src/temp_dir.rs"]
 mod temp_dir;
+mod text;
 mod window;
 #[path = "../../td-busd/src/wire.rs"]
 #[cfg_attr(

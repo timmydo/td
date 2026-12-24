@@ -1286,6 +1286,8 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             if em.is_finite() {
                 self.device.glyph(&Glyph {
                     source: GlyphSource::Played,
+                    advance: (width, 0.0),
+                    continuation: self.actual.is_some() && !self.actual_pending,
                     text: match (self.actual, core::mem::take(&mut self.actual_pending)) {
                         (None, _) => shown.as_str(),
                         (Some(_), true) => core::str::from_utf8(&self.actual_text).unwrap_or(""),
@@ -1480,6 +1482,11 @@ impl<'i, 'a> Interpreter<'i, 'a> {
             if em.is_finite() {
                 self.device.glyph(&Glyph {
                     source: next.source,
+                    advance: match next.vertical {
+                        Some(v) => (0.0, v.w1y / 1000.0),
+                        None => (next.width / 1000.0, 0.0),
+                    },
+                    continuation: self.actual.is_some() && !self.actual_pending,
                     text: match (self.actual, core::mem::take(&mut self.actual_pending)) {
                         (None, _) => next.text.as_str(),
                         // The span's first glyph takes its text, the rest none.

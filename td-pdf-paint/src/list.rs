@@ -92,6 +92,8 @@ enum Op {
     Glyph {
         source: Source,
         text: Span,
+        advance: (f64, f64),
+        continuation: bool,
         em: Matrix,
         ctm: Matrix,
         fill: Option<Rgba>,
@@ -168,7 +170,7 @@ impl List {
     }
 
     /// Plays the list into `device`, stopping at its first error.
-    fn play(&self, device: &mut dyn Device) -> Result<(), td_pdf::Error> {
+    pub fn play(&self, device: &mut dyn Device) -> Result<(), td_pdf::Error> {
         for op in self.ops.as_slice() {
             match *op {
                 Op::Fill {
@@ -205,6 +207,8 @@ impl List {
                 Op::Glyph {
                     source,
                     text,
+                    advance,
+                    continuation,
                     em,
                     ctm,
                     fill,
@@ -223,6 +227,8 @@ impl List {
                         Source::Face { face, scalar } => GlyphSource::Face { face, scalar },
                         Source::Played => GlyphSource::Played,
                     },
+                    advance,
+                    continuation,
                     text: core::str::from_utf8(text.of(&self.bytes)).unwrap_or(""),
                     em,
                     ctm,
@@ -457,6 +463,8 @@ impl Device for Recorder<'_, '_> {
         self.op(Op::Glyph {
             source,
             text,
+            advance: glyph.advance,
+            continuation: glyph.continuation,
             em: glyph.em,
             ctm: glyph.ctm,
             fill: glyph.fill,

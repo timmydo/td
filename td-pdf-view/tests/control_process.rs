@@ -21,11 +21,11 @@ mod native_compositor {
 
     /// One 200 by 100 page: red over its left half, blue over its right.
     fn document() -> Vec<u8> {
-        let content = "1 0 0 rg 0 0 100 100 re f 0 0 1 rg 100 0 100 100 re f";
+        let content = "1 0 0 rg 0 0 100 100 re f 0 0 1 rg 100 0 100 100 re f BT /F 10 Tf 3 Tr 10 70 Td (Alpha) Tj ET";
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents 4 0 R >>".to_string(),
             format!(
                 "<< /Length {} >>\nstream\n{content}\nendstream",
                 content.len()
@@ -88,11 +88,11 @@ mod native_compositor {
     #[ignore = "ready supplies the disposable native compositor"]
     fn the_window_shows_the_page_as_the_view_lays_it_out() {
         let compositor_directory = Directory::in_memory("td-pdf-view-process");
-        let compositor = Compositor::start(
+        let mut compositor = Compositor::start(
             &compositor_directory.0,
             Controls {
                 capture: true,
-                clipboard: false,
+                clipboard: true,
             },
         );
         let client_directory = Directory::in_memory("td-pdf-view-process");
@@ -102,7 +102,7 @@ mod native_compositor {
 
         let deadline = Instant::now() + TIMEOUT;
         let place = loop {
-            if let Some(place) = compositor.placement("td-pdf-view") {
+            if let Some(place) = compositor.focused_placement("td-pdf-view") {
                 break place;
             }
             assert!(
@@ -138,6 +138,36 @@ mod native_compositor {
             assert!(
                 Instant::now() < deadline,
                 "the page never showed: {left:?} {right:?}; stderr: {}",
+                viewer.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The invisible text layer lies on red paper. Selecting the first
+        // letter must tint it, and the compositor must see our offer.
+        compositor.chord(&[29], 33); // Ctrl+F
+        compositor.tap(30); // a
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let pixel = at(&compositor.tile(&place), x + w * 11 / 200, y + h * 27 / 100);
+            if pixel[2] > 60 && pixel[0] < 220 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no match over red: {pixel:?}, {}",
+                viewer.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        compositor.chord(&[29], 46); // Ctrl+C
+        loop {
+            let reply = compositor.clipboard("arm", &place.window);
+            if reply.contains("state=armed") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no clipboard offer: {reply}, {}",
                 viewer.stderr()
             );
             std::thread::sleep(Duration::from_millis(10));

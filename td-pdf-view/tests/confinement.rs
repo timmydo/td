@@ -53,7 +53,7 @@ const MOUNTED: &[&str] = &[
 
 /// The program: its arguments, the document intake, the render thread
 /// and the window.
-const PROGRAM: &[&str] = &["intake.rs", "main.rs", "render.rs", "window.rs"];
+const PROGRAM: &[&str] = &["intake.rs", "main.rs", "render.rs", "text.rs", "window.rs"];
 
 #[test]
 fn the_manifest_names_its_four_siblings_and_forbids_unsafe() {
@@ -119,7 +119,7 @@ fn the_program_opens_the_document_it_is_named_or_handed_and_runs_nothing() {
     assert_eq!(opens, 1, "the document's path, once");
     // Only main.rs, the program's arguments and the handed copy, touches
     // the filesystem.
-    for source in ["intake.rs", "render.rs", "window.rs"] {
+    for source in ["intake.rs", "render.rs", "text.rs", "window.rs"] {
         let text = production(&read(&format!("src/{source}")));
         assert!(!text.contains("std::fs"), "{source} names std::fs");
     }

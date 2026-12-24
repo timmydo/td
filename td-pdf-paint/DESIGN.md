@@ -177,7 +177,10 @@ of its own (td-font's recorded allocation debt), and the stack.
 its device met it: each call td-pdf makes, in order, its paths, dash
 arrays, image pixels, glyphs' text and shading stops copied, every
 byte charged to the list's budget, and td-pdf's `Missing` for the
-page. `draw_list` paints a tile from it as `draw_tile` paints it from
+page. `List::play` replays those calls into a caller's device,
+including glyph advances and replacement-text continuations. The
+viewer uses this to read text without decoding a painted page again.
+The device can stop replay at any call. `draw_list` paints a tile from it as `draw_tile` paints it from
 the document: the same pixels and the same `Drawn`, since td-pdf's
 calls do not depend on the tile or the scale, and the painter's are
 the same calls with the same values. A tile painted from a list reads

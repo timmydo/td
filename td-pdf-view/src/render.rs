@@ -1,13 +1,14 @@
 //! The render thread (DESIGN.md, "The render thread"): it owns the
 //! document's bytes and the `Document` over them until the window lets
-//! it go, for a handed document or at its end, and paints one tile at a
+//! it go, for a handed document or at its end, and paints one tile or reads one page's text at a
 //! time into a picture for the window.
-//! They meet in one mailbox under the window's budget, a tile asked and a
-//! tile done, so nothing queues and neither waits on the other's work.
+//! They meet in one mailbox under the window's budget, one job asked and one
+//! answer, so nothing queues and neither waits on the other's work.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
+use crate::text::PageText;
 use td_alloc::{Budget, BudgetShared, BudgetVec, Charge};
 use td_pdf::{Document, Effort};
 use td_pdf_paint::view::{Key, Layout};
@@ -49,8 +50,14 @@ pub struct Done {
     pub result: Result<Painted, Error>,
 }
 
+enum Job {
+    Tile(Key, Tile),
+    Text(usize),
+}
+
 struct State {
-    asked: Option<(Key, Tile)>,
+    asked: Option<Job>,
+    text: Option<Result<PageText, td_pdf::Error>>,
     done: Option<Done>,
     quit: bool,
 }
@@ -81,7 +88,17 @@ impl Renderer {
     /// be taken first.
     pub fn ask(&self, key: Key, tile: Tile) {
         self.mailbox.cancel.store(false, Ordering::Relaxed);
-        self.mailbox.lock().asked = Some((key, tile));
+        self.mailbox.lock().asked = Some(Job::Tile(key, tile));
+        self.mailbox.wake.notify_one();
+    }
+
+    pub fn take_text(&self) -> Option<Result<PageText, td_pdf::Error>> {
+        self.mailbox.lock().text.take()
+    }
+
+    pub fn ask_text(&self, page: usize) {
+        self.mailbox.cancel.store(false, Ordering::Relaxed);
+        self.mailbox.lock().asked = Some(Job::Text(page));
         self.mailbox.wake.notify_one();
     }
 
@@ -140,6 +157,7 @@ pub fn start(
         Mailbox {
             state: Mutex::new(State {
                 asked: None,
+                text: None,
                 done: None,
                 quit: false,
             }),
@@ -246,7 +264,7 @@ fn run(
         Some(laid) => opened.tell(Ok(laid)),
         None => return opened.tell(Err(Refused::Resources)),
     }
-    // The faces are read once the window first asks for a tile, so a
+    // The faces are read once the window asks for its first job, so a
     // window that never opens reads and says nothing of them.
     let Some(first) = next(mailbox) else {
         return;
@@ -258,7 +276,19 @@ fn run(
     // None without room for any list: then each tile plays its page.
     let mut lists = Lists::new();
     let mut asked = Some(first);
-    while let Some((key, tile)) = asked.take().or_else(|| next(mailbox)) {
+    while let Some(job) = asked.take().or_else(|| next(mailbox)) {
+        let (key, tile) = match job {
+            Job::Tile(key, tile) => (key, tile),
+            Job::Text(index) => {
+                let list = lists
+                    .as_ref()
+                    .and_then(|lists| lists.kept.iter().find(|(at, _)| *at == index))
+                    .map(|(_, list)| list);
+                let result = read_text(&mut doc, index, list, &faces, &layout, &mailbox.cancel);
+                mailbox.lock().text = Some(result);
+                continue;
+            }
+        };
         let result = paint(
             &mut doc,
             key,
@@ -272,8 +302,31 @@ fn run(
     }
 }
 
-/// The next tile asked, waiting for one; none once the window has gone.
-fn next(mailbox: &Mailbox) -> Option<(Key, Tile)> {
+fn read_text(
+    doc: &mut Document<'_>,
+    index: usize,
+    list: Option<&List>,
+    faces: &Faces<'_>,
+    window: &Budget,
+    cancel: &AtomicBool,
+) -> Result<PageText, td_pdf::Error> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(td_pdf::Error::Cancelled);
+    }
+    let page = doc.page(index).ok_or(td_pdf::Error::Resources)?;
+    PageText::read(&page, faces, window, cancel, |reader| {
+        if let Some(list) = list {
+            return list.play(reader);
+        }
+        let scratch = Budget::new(TILE_BYTES)?;
+        let mut effort = Effort::new(TILE_WORK, cancel);
+        doc.draw_page(&page, reader, &scratch, STREAM_LIMIT, &mut effort)?;
+        Ok(())
+    })
+}
+
+/// The next job asked, waiting for one; none once the window has gone.
+fn next(mailbox: &Mailbox) -> Option<Job> {
     let mut state = mailbox.lock();
     loop {
         if state.quit {
@@ -423,11 +476,14 @@ mod tests {
 
     /// One 100 by 100 page, red over its bottom half.
     fn document() -> Vec<u8> {
-        let content = b"1 0 0 rg 0 0 100 50 re f";
+        fixture(b"1 0 0 rg 0 0 100 50 re f", "")
+    }
+
+    fn fixture(content: &[u8], settings: &str) -> Vec<u8> {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_string(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R {settings} >>"),
             format!(
                 "<< /Length {} >>\nstream\n{}\nendstream",
                 content.len(),
@@ -448,6 +504,74 @@ mod tests {
         table += &format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n",);
         out.extend_from_slice(table.as_bytes());
         out
+    }
+
+    #[test]
+    fn rotated_replacement_text_covers_the_span_with_and_without_a_list() {
+        let data = fixture(b"BT /F 10 Tf 3 Tr 10 70 Td /Span << /ActualText (word) >> BDC (xxx) Tj EMC (!) Tj ET",
+            "/Rotate 90 /CropBox [5 20 95 95] /UserUnit 2 /Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>");
+        opened(&data, |doc, page| {
+            let mut lists = Lists::new().unwrap();
+            let window = Budget::new(4 << 20).unwrap();
+            let cancel = AtomicBool::new(false);
+            let faces = Faces::none();
+            let list = lists
+                .list(doc, 0, page, &faces, &window, &cancel)
+                .unwrap()
+                .unwrap();
+            for source in [None, Some(list)] {
+                let text = read_text(doc, 0, source, &faces, &window, &cancel).unwrap();
+                assert_eq!(text.value, "word!");
+                // Start of the first and end of the third glyph.
+                for y in [11.0, 39.0] {
+                    let span = text.at(0, 103.0, y, false).unwrap();
+                    assert_eq!(text.value.get(span.start..span.end), Some("word"));
+                }
+                assert!(text.at(0, 80.0, 11.0, false).is_none());
+            }
+            cancel.store(true, Ordering::Relaxed);
+            assert!(matches!(
+                read_text(doc, 0, Some(list), &faces, &window, &cancel),
+                Err(td_pdf::Error::Cancelled)
+            ));
+        });
+    }
+
+    #[test]
+    fn a_replacement_needs_one_visible_glyph_anywhere_in_its_span() {
+        let data = fixture(b"BT /F 10 Tf 3 Tr 10 70 Td /Span << /ActualText (word) >> BDC (xxx) Tj EMC (!) Tj 0 -60 Td /Span << /ActualText (hidden) >> BDC (x) Tj EMC ET",
+            "/CropBox [16 20 95 95] /Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>");
+        opened(&data, |doc, _| {
+            let text = read_text(
+                doc,
+                0,
+                None,
+                &Faces::none(),
+                &Budget::new(4 << 20).unwrap(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(text.value, "word!");
+            assert_eq!(text.at(0, 1.0, 24.0, false).unwrap().end, 4);
+        });
+    }
+
+    #[test]
+    fn only_visible_text_sets_the_baseline_for_spacing() {
+        let data = fixture(b"BT /F 10 Tf 3 Tr 10 70 Td (A) Tj /Span << /ActualText () >> BDC (x) Tj EMC (B) Tj 1 0 0 1 200 190 Tm (x) Tj 1 0 0 1 25 70 Tm (C) Tj ET",
+            "/Resources << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>");
+        opened(&data, |doc, _| {
+            let text = read_text(
+                doc,
+                0,
+                None,
+                &Faces::none(),
+                &Budget::new(4 << 20).unwrap(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(text.value, "A BC");
+        });
     }
 
     fn started(data: &[u8]) -> Result<(Renderer, Layout), Refused> {

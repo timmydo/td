@@ -273,6 +273,10 @@ pub struct Glyph<'a> {
     /// The text the glyph stands for, for find and copy; empty where the
     /// font does not say.
     pub text: &'a str,
+    /// Advance in ems before extra character and word spacing, along x or y.
+    pub advance: (f64, f64),
+    /// Shares the first glyph’s replacement text in an ActualText span.
+    pub continuation: bool,
     /// Maps the glyph's em square (one unit an em) into user space: the
     /// font size, horizontal scaling and rise, then the text matrix.
     pub em: Matrix,
