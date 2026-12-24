@@ -746,7 +746,7 @@ fn build(unit: &Unit, report: bool, captured: bool) -> Result<(Command, Vec<Stri
     } else if unit.stop == Stop::Leaf {
         // Behind the start gate: nothing of the instance runs before it is
         // placed, so nothing it forks starts outside its leaf (DESIGN.md I7).
-        crate::pair::leaf_command(&unit.argv, &unit.listen)?
+        crate::pair::leaf_command(&unit.argv)?
     } else {
         let mut command = Command::new(prog);
         command.args(unit.argv.get(1..).unwrap_or(&[]));
@@ -1066,9 +1066,6 @@ pub struct Runtime {
     /// The table this was loaded from, carried only so the "no units" complaint
     /// can name the file an operator has to go look at.
     table_path: String,
-    /// The bundle table `run --bundles` named, which `reload` admits again
-    /// beside the re-read table (DESIGN.md §8).
-    bundles_path: Option<String>,
     /// The shutdown transition, once one has begun. Monotonic (**I6**): it is
     /// set once and never cleared, so nothing can start a service after the
     /// teardown has touched one.
@@ -1113,7 +1110,7 @@ pub struct Runtime {
 
 /// The table admits only canonical absolute paths. Check ancestors in order
 /// before descending so a user cannot supply a redirect or a special file.
-pub(crate) fn configured(path: &str, root: &str, owner: u32) -> io::Result<bool> {
+fn configured(path: &str, root: &str, owner: u32) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let prefixes = path
         .match_indices('/')
@@ -1185,7 +1182,6 @@ impl Runtime {
                 self_pid,
                 self_ids: own,
                 table_path: table_path.to_string(),
-                bundles_path: None,
                 shutdown: None,
                 cad: None,
                 cad_enabled_path: crate::cad::CAD_ENABLED.to_string(),
@@ -2201,7 +2197,7 @@ impl Runtime {
                 return format!("error: reload: cannot read {path}: {e}; kept the running table\n")
             }
         };
-        let (mut units, problems) = crate::table::parse(&text);
+        let (units, problems) = crate::table::parse(&text);
         if !problems.is_empty() {
             return format!(
                 "error: reload: {path} has {} problem(s); kept the running table\n{}",
@@ -2214,19 +2210,6 @@ impl Runtime {
         }
         if units.is_empty() {
             return format!("error: reload: {path} declares no units; kept the running table\n");
-        }
-        // A bundle table is admitted whole beside the new table or the
-        // reload is refused: the running bundles stay as they were rather
-        // than vanish because their table broke.
-        if let Some(bundles) = &self.bundles_path {
-            if let crate::bundles::Outcome::Refused(why) =
-                crate::bundles::load(&mut units, true, bundles)
-            {
-                return crate::logs::said(format_args!(
-                    "error: reload: {}: {bundles}: {why}; kept the running table\n",
-                    crate::bundles::REFUSED_MARKER
-                ));
-            }
         }
         // The primary endpoint and the meaning of an acknowledged recheck
         // belong to this supervisor lifetime.
@@ -3160,11 +3143,6 @@ impl Runtime {
             std::thread::sleep(SILENT_TABLE_COMPLAINT);
             log(&format!("{applet} failed earlier; the machine is still up"));
         }
-    }
-
-    /// The bundle table `reload` re-admits beside the table, if any.
-    pub fn set_bundles(&mut self, path: Option<String>) {
-        self.bundles_path = path;
     }
 
     /// Set what a Ctrl-Alt-Del press does, before `run` arms it.
@@ -4256,7 +4234,7 @@ mod tests {
             .map(|s| s.to_str().unwrap().to_string())
             .collect();
         assert!(
-            matches!(crate::route(&mut argv), crate::Route::LeafExec { leaf } if leaf.argv == unit.argv && leaf.listen.is_empty())
+            matches!(crate::route(&mut argv), crate::Route::LeafExec { argv } if argv == unit.argv)
         );
         let (command, _) = build(&rt.lookup("plain").unwrap().unit, false, false).unwrap();
         assert_eq!(command.get_program(), "/bin/x");
@@ -6052,37 +6030,6 @@ mod tests {
         let mut rt = Runtime::new(units, &path).0;
         rt.table_path = path;
         (rt, dir)
-    }
-
-    /// A reload re-admits the bundle table `run --bundles` named, and one
-    /// td-svc cannot trust or admit refuses the whole reload, keeping the
-    /// running table rather than dropping the running bundles.
-    #[test]
-    fn a_reload_refused_by_its_bundle_table_changes_nothing() {
-        let dir = td_fs::TempDir::new("td-svc-reload-bundles").unwrap();
-        let good = "[a]\ntype=daemon\nexec=/x\nrestart=always\n";
-        let path = dir.path().join("td-svc.conf");
-        std::fs::write(&path, good).unwrap();
-        let (units, problems) = parse(good);
-        assert!(problems.is_empty(), "{problems:?}");
-        let path = path.to_str().unwrap().to_string();
-        let mut rt = Runtime::new(units, &path).0;
-        rt.table_path = path;
-        // This file is the test's, not root's: refused before it is read.
-        let table = dir.path().join("bundles.conf");
-        std::fs::write(&table, "").unwrap();
-        rt.set_bundles(Some(table.to_str().unwrap().to_string()));
-        std::fs::write(&rt.table_path, "[c]\ntype=daemon\nexec=/x\n").unwrap();
-        let reply = rt.control_reload();
-        assert!(
-            reply.starts_with("error: reload: TD-SVC-BUNDLES-REFUSED: "),
-            "{reply}"
-        );
-        assert!(
-            rt.lookup("c").is_none(),
-            "a refused reload changed the table"
-        );
-        assert!(rt.lookup("a").is_some());
     }
 
     /// `reload` is transactional: any diagnostic keeps the running table.

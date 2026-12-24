@@ -389,7 +389,6 @@ name .gitmodules
 
 # Trust documents and agent instructions.
 path TRUST.md
-path SERVICES.md
 name DESIGN.md
 name .claude
 part AGENTS

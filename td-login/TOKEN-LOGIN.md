@@ -814,10 +814,6 @@ metadata offers it. A server ships no login-key enrollment, so it
 stays in the ordinary form unless its login state is unavailable.
 `td-ssh-test` checks the server's two forms with the built `td-sshd -T`
 and `-t` as well.
-Both forms also carry a block for each service bundle SSH entry
-account boot published, its service's root-owned operator keys file and
-its own `.ssh/authorized_keys`, no TTY and one session, and the
-enforced form names it on `AllowUsers` (SERVICES.md, "Accounts").
 
 A devbox (td-forge/DEVBOXES.md) is a server whose volume's builder
 staged the marker `/var/lib/td/devbox`. With `--provisioned-keys` and

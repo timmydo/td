@@ -4538,8 +4538,6 @@ enum VolumeLayout<'a> {
         admission: &'a Alloc,
     },
     Basic,
-    /// `Basic`, with a root-owned bundle table that breaks a bundle rule.
-    RefusedBundles(&'a Alloc),
     Admin(PathBuf),
     Transactional,
     CorruptCurrent,
@@ -4640,7 +4638,7 @@ fn create_persistent_volume_layout(
     let deployment_id = crate::sha256::sha256_file(&manifest)
         .map_err(|e| format!("hash deployment manifest {}: {e}", manifest.display()))?;
     let copies: u64 = match layout {
-        VolumeLayout::Basic | VolumeLayout::RefusedBundles(_) | VolumeLayout::Desktop { .. } => 1,
+        VolumeLayout::Basic | VolumeLayout::Desktop { .. } => 1,
         // Initial/current/previous, repository, verified cache and download.
         VolumeLayout::Admin(_) => 6,
         VolumeLayout::Transactional | VolumeLayout::ForgeLoopback { .. } => 3,
@@ -4692,9 +4690,6 @@ fn create_persistent_volume_layout(
     for (probe, target, name) in probes.each() {
         stage_test_probe(&seed, probe, target, name)?;
     }
-    if let VolumeLayout::RefusedBundles(admission) = &layout {
-        native_server::stage_refused_bundles(admission, &seed)?;
-    }
     if let VolumeLayout::Desktop { keys, admission } = &layout {
         update::desktop::stage(admission, keys, &seed)?;
     }
@@ -4711,9 +4706,7 @@ fn create_persistent_volume_layout(
             update::admin::stage(&fixture, &seed)?;
             deployment_id.clone()
         }
-        VolumeLayout::Desktop { .. } | VolumeLayout::Basic | VolumeLayout::RefusedBundles(_) => {
-            deployment_id.clone()
-        }
+        VolumeLayout::Desktop { .. } | VolumeLayout::Basic => deployment_id.clone(),
         VolumeLayout::Transactional | VolumeLayout::ForgeLoopback { .. } => {
             let channel = seed.join(td_boot_protocol::VOLUME_CHANNEL_DIR);
             let candidate = channel.join(td_boot_protocol::CHANNEL_CANDIDATE);

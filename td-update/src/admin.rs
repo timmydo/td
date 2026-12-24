@@ -13,8 +13,6 @@ use std::time::Duration;
 
 #[path = "publisher_recovery.rs"]
 mod recovery;
-#[path = "services.rs"]
-mod services;
 
 pub(crate) const ADMIN_UID: u32 = 986;
 pub(crate) const BUILD_UID: u32 = 985;
@@ -46,7 +44,7 @@ const OFFICIAL_ROOT: &str = include_str!("official.root");
 const HELP: &str = "td-admin update [--no-reboot] | update-from-source [--no-reboot] | rollback [--no-reboot] | status [JOB] | logs [JOB] | cancel | reboot\nSSH: ssh td-admin@HOST update [--no-reboot]\nUpdates download a valid signed release and reboot by default. Jobs survive disconnects.\nUse update-from-source explicitly to build trusted upstream main.\nLocally, update and update-from-source queue a request; approve H on secure attention.\nAt the machine, Ctrl+Alt+Escape then U builds and installs main with no prompt or reboot.\nLocally, the primary account also reads status and logs; cancel, rollback and reboot stay with the admin key.\nInitial setup: td-admin enroll-key PUBLIC_KEY_FILE, then approve H on secure attention.\nKey recovery: td-admin trust-publisher ROOT_FILE SHA256, then approve H; trusts future releases.\nOne image only: td-update trust-image DIRECTORY SHA256, then approve I.\n";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Request<'a> {
+enum Request {
     Update { reboot: bool },
     SourceUpdate { reboot: bool },
     Rollback { reboot: bool },
@@ -54,10 +52,9 @@ enum Request<'a> {
     Logs(Option<u64>),
     Cancel,
     Reboot,
-    Service(services::Verb<'a>),
 }
 
-fn parse<'a>(words: &[&'a str]) -> Result<Request<'a>> {
+fn parse(words: &[&str]) -> Result<Request> {
     match words {
         ["update"] => Ok(Request::Update { reboot: true }),
         ["update", "--no-reboot"] => Ok(Request::Update { reboot: false }),
@@ -71,7 +68,7 @@ fn parse<'a>(words: &[&'a str]) -> Result<Request<'a>> {
         ["logs", job] => Ok(Request::Logs(Some(job_id(job)?))),
         ["cancel"] => Ok(Request::Cancel),
         ["reboot"] => Ok(Request::Reboot),
-        _ => services::parse(words).map(Request::Service),
+        _ => Err(HELP.into()),
     }
 }
 
@@ -778,27 +775,7 @@ fn rollback(shared: &Shared, reboot: bool) -> Result<()> {
     Ok(())
 }
 
-/// The first report of a job. A service job's names the service in a line
-/// of its own, as every later one does.
-fn first_report(mut text: String, service: Option<&str>) -> Result<String> {
-    if let Some(name) = service {
-        services::name_in(&mut text, name)?;
-    }
-    Ok(text)
-}
-
-/// Whether a job on that service runs now.
-fn works_on(job: &Job, name: &str) -> bool {
-    let named = |line: &str| line.strip_prefix("service ") == Some(name);
-    job.active && job.text.lines().any(named)
-}
-
 fn request(shared: &Shared, request: Request) -> Result<String> {
-    let running = |name: &str| shared.lock().is_ok_and(|job| works_on(&job, name));
-    if let Some(answer) = services::answer(&request, &running) {
-        return answer;
-    }
-    let mut service = None;
     let mut job = shared.lock().map_err(|_| "admin state lock poisoned")?;
     match request {
         Request::Status(id) => {
@@ -855,20 +832,16 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
             return Ok(job.text.clone())
         }
         Request::Update { .. } | Request::SourceUpdate { .. } | Request::Rollback { .. } => {}
-        Request::Service(_) if job.active => return Err(services::BUSY.into()),
-        Request::Service(verb) => service = Some(services::Job::new(&verb)?),
     }
     let (reboot, operation) = match request {
         Request::Update { reboot } => (reboot, "update"),
         Request::SourceUpdate { reboot } => (reboot, "source-update"),
         Request::Rollback { reboot } => (reboot, "rollback"),
-        Request::Service(verb) => verb.queued(),
         _ => return Err("invalid job request".into()),
     };
     let (id, log) = allocate_log(&Path::new(STATE).join("jobs"), job.id)?;
     publish(&Path::new(STATE).join("sequence"), &format!("{id}\n"))?;
     let text = format!("job {id}: queued {operation}\nreboot {reboot}\n");
-    let text = first_report(text, service.as_ref().map(services::Job::name))?;
     publish(
         &Path::new(STATE).join("jobs").join(format!("{id}.status")),
         &text,
@@ -887,9 +860,7 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
             let result = (|| {
                 let _lease = enrollment_lease(Path::new(STATE))?;
                 recovery::finish(Path::new(STATE))?;
-                if let Some(service) = service {
-                    services::run(service, &worker, &log)
-                } else if operation == "update" {
+                if operation == "update" {
                     update(&worker, reboot, &log)
                 } else if operation == "source-update" {
                     update_source(&worker, reboot, &log)
@@ -954,7 +925,6 @@ fn serve() -> Result<()> {
     directory(&Path::new(STATE).join("jobs"), 0, 0, 0o700)?;
     directory(Path::new(BUILD_HOME), BUILD_UID, BUILD_UID, 0o700)?;
     directory(Path::new("/run/td-admin"), 0, ADMIN_UID, 0o710)?;
-    directory(Path::new(services::INCOMING), ADMIN_UID, ADMIN_UID, 0o700)?;
     let lease = io(
         OpenOptions::new()
             .read(true)
@@ -996,7 +966,7 @@ fn serve() -> Result<()> {
     };
     let status = Path::new(STATE).join("status");
     let text = if crate::present(&status)? {
-        let text = services::recovered(recovered_status(id, &read(&status, 16384)?));
+        let text = recovered_status(id, &read(&status, 16384)?);
         publish(
             &Path::new(STATE).join("jobs").join(format!("{id}.status")),
             &text,
@@ -1181,9 +1151,6 @@ fn local_read(words: &[&str]) -> Result<bool> {
 }
 
 fn client(words: &[&str]) -> Result<()> {
-    if let Request::Service(verb) = parse(words)? {
-        return show(&mut std::io::stdout(), services::client(words, &verb)?);
-    }
     show(&mut std::io::stdout(), exchange(SOCKET, words)?)
 }
 
@@ -1493,7 +1460,6 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             join_group(OPERATION_GROUP)?;
             crate::success(fixed("/bin/td-svc").arg("reboot"), "request orderly reboot")
         }
-        ["service-state-child", args @ ..] => services::state_child(args),
         ["git-child", args @ ..] => git_child(args),
         ["build-child", revision] => build_child(revision),
         ["build-worker", revision] => build_worker(revision),
@@ -1523,7 +1489,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         ["trust-publisher", source, digest] => recovery::request(Path::new(source), digest),
         ["accept-publisher", digest] => recovery::accept(digest),
         ["--help" | "-h"] | [] => io(
-            std::io::stdout().write_all(services::help().as_bytes()),
+            std::io::stdout().write_all(HELP.as_bytes()),
             "write admin help",
         ),
         ["-c", "/bin/td-admin ssh"] => {
@@ -1541,23 +1507,6 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    #[test]
-    fn a_service_job_is_known_from_its_first_report() {
-        let mut job = Job {
-            active: true,
-            text: first_report("job 4: queued service-rollback\n".into(), Some("forge")).unwrap(),
-            ..Job::default()
-        };
-        assert!(works_on(&job, "forge"));
-        assert!(!works_on(&job, "for"));
-        job.active = false;
-        assert!(!works_on(&job, "forge"));
-        job.active = true;
-        job.text = first_report("job 5: queued update\n".into(), None).unwrap();
-        assert_eq!(job.text, "job 5: queued update\n");
-        assert!(!works_on(&job, "forge"));
-    }
-
     #[test]
     fn bundled_publisher_is_the_reviewed_nonexpiring_public_root() {
         assert_eq!(OFFICIAL_ENDPOINT, "https://releases.tdlinux.org");
@@ -1786,7 +1735,6 @@ mod tests {
                 .count(),
             2
         );
-        assert!(source.contains("show(&mut std::io::stdout(), services::client("));
         assert_eq!(source.matches("write_all(&printable(").count(), 1);
     }
 

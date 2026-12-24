@@ -90,7 +90,6 @@ if [ -f /root/probe ]; then
     fi
     echo TD-FORGE-OK
 fi
-if [ -f /root/services ]; then . /root/services; fi
 if [ -f /root/session-payload ]; then
     session() { client -i "$identity" -l "$account" "$@"; }
     status=$(session 192.0.2.2 '/bin/td-svc status sshd && /bin/cat /var/log/svc/sshd.log >/dev/null')
@@ -198,8 +197,6 @@ pub(super) struct Peer {
     session_marker: Option<&'static str>,
     admin_marker: Option<&'static str>,
     pub(super) forge: Option<Forge>,
-    /// What the service bundle script reports (services.rs).
-    services: Option<&'static [&'static str]>,
 }
 
 pub(in super::super) use super::super::fixture_path as child;
@@ -344,7 +341,6 @@ impl Peer {
             session_marker: None,
             admin_marker: None,
             forge: None,
-            services: None,
         })
     }
 
@@ -515,72 +511,6 @@ impl Peer {
         Ok(())
     }
 
-    /// The fixture bundles with their digests, and the operator key their
-    /// service is configured with.
-    pub(super) fn provision_services<'a>(
-        &mut self,
-        runner: &RecipeCheckRunner,
-        root: &Path,
-        bundles: impl Iterator<Item = (&'a str, &'a String)>,
-        script: &str,
-        markers: &'static [&'static str],
-    ) -> Result<(), String> {
-        let admission = runner.admission;
-        let private = child(admission, root, "service")?;
-        let keygen = child(admission, &output(runner, "td-ssh")?, "bin/td-ssh-keygen")?;
-        let public = keypair(admission, &keygen, &private)?;
-        let secret = fs::read(private).map_err(|e| error(admission, "read service key", e))?;
-        self.append_archive(
-            admission,
-            &super::super::fixture_archive(
-                admission,
-                &[
-                    file("root/service", 0o600, &secret),
-                    file("root/service.pub", 0o644, public.as_bytes()),
-                ],
-            )?,
-        )?;
-        for (variant, digest) in bundles {
-            let name = line(admission, format_args!("{variant}.nar"))?;
-            let nar = fs::read(child(admission, root, &name)?)
-                .map_err(|e| error(admission, "read fixture bundle", e))?;
-            let nar_name = line(admission, format_args!("root/{variant}.nar"))?;
-            let id_name = line(admission, format_args!("root/{variant}.id"))?;
-            self.append_archive(
-                admission,
-                &super::super::fixture_archive(
-                    admission,
-                    &[
-                        file(&nar_name, 0o400, &nar),
-                        file(&id_name, 0o400, digest.as_bytes()),
-                    ],
-                )?,
-            )?;
-        }
-        // Its script, not the session's, is what uses the admin key.
-        self.admin_marker = None;
-        self.expect_services(admission, script, markers)
-    }
-
-    /// Have the next login run `script`, in place of any earlier one, and
-    /// report `markers`.
-    pub(super) fn expect_services(
-        &mut self,
-        admission: &Alloc,
-        script: &str,
-        markers: &'static [&'static str],
-    ) -> Result<(), String> {
-        self.append_archive(
-            admission,
-            &super::super::fixture_archive(
-                admission,
-                &[file("root/services", 0o644, script.as_bytes())],
-            )?,
-        )?;
-        self.services = Some(markers);
-        Ok(())
-    }
-
     fn append_archive(&self, admission: &Alloc, archive: &[u8]) -> Result<(), String> {
         let len = fs::metadata(&self.initrd)
             .map_err(|e| error(admission, "stat peer archive", e))?
@@ -708,19 +638,10 @@ impl Peer {
             self.session_marker.unwrap_or_default(),
             self.admin_marker.unwrap_or_default(),
         ];
-        let mut services = Vec::new();
-        if let Some(markers) = self.services {
-            for part in [&basic[..], markers] {
-                td_engine::allocation::extend_from_slice_in(admission, &mut services, part)
-                    .map_err(|_| String::new())?;
-            }
-        }
         observe(
             admission,
             &mut serial,
-            if self.services.is_some() {
-                &services
-            } else if self.forge.is_some() {
+            if self.forge.is_some() {
                 &forge
             } else if self.admin_marker.is_some() {
                 &published
@@ -753,7 +674,6 @@ mod tests {
             session_marker: None,
             admin_marker: None,
             forge: None,
-            services: None,
         };
         let mut command = std::process::Command::new("td-vmm");
         peer.arguments(&mut command, "console=ttyS0");

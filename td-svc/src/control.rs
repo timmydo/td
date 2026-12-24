@@ -52,7 +52,7 @@ const STATUS_DIR_MODE: u32 = 0o750;
 const STATUS_SOCKET_MODE: u32 = 0o660;
 /// `O_DIRECTORY | O_NOFOLLOW`: a directory shared by descriptor is the one
 /// checked, never what a link at its path names.
-pub(crate) const O_DIRECTORY_NOFOLLOW: i32 = 0o200000 | 0o400000;
+const O_DIRECTORY_NOFOLLOW: i32 = 0o200000 | 0o400000;
 const MAX_GROUP_FILE: u64 = 1 << 20;
 
 /// The directory is `0700` BEFORE the socket exists inside it.

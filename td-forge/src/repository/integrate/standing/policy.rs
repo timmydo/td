@@ -424,7 +424,6 @@ mod tests {
             "recipes/src/source_pins.rs",
             // Trust documents and agent instructions.
             "TRUST.md",
-            "SERVICES.md",
             "AGENTS.md",
             "CLAUDE.md",
             // The update path.

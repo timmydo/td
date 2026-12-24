@@ -1202,7 +1202,7 @@ for one has to argue past this rather than rediscover it:
 | `td-inflate/src/gzip.rs` | **shared bounded inflater in the control plane and target** — builder source extraction and the bounded deploy importer share this dependency-free, `no_std` gzip/raw-DEFLATE implementation; target callers also include td-util, PNG consumers and td-fetchd; the deploy importer decodes only authenticated Flathub objects |
 | `net/src/http.rs`, `td-feed` | **reuse in the control plane, and on the target through `td-fetchd` and `td-app`** — exact immutable OSTree objects use td-net's bounded HTTP/TLS fetcher and a commit-specific authenticated local cache; the target's network clients are the same tier's fetch service (`applications/updates.md#td-mail-and-td-news`) and td-app's bounded Flathub reader (`applications/updates.md#flathub-applications`), and there is no target repository client |
 | `builder/src/xz.rs`, `bzip2.rs`, `erofs.rs`, `tar.rs`, `oci.rs` | do not port — these serve source extraction or the image writer on the control plane |
-| `engine/src/nar.rs` | **needed, but for applications only in the control plane** — `read_nar` is how host mode materializes a package (`applications/host-mode.md#what-it-is`). On the target only td-admin's service bundle installer extracts an archive (`SERVICES.md`), never an application. |
+| `engine/src/nar.rs` | **needed, but only in the control plane** — `read_nar` is how host mode materializes a package (`applications/host-mode.md#what-it-is`). Nothing on the target extracts an archive. |
 | `engine` SHA-256 | **not needed** — nothing on the target hashes a package; the deployment's manifest is the integrity check |
 
 ## The sandboxed-application marker

@@ -4,7 +4,7 @@ use crate::native_tests::{
     NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_DEVBOX, NATIVE_DMABUF,
     NATIVE_FORGE, NATIVE_HOTPLUG, NATIVE_INSTALL, NATIVE_INSTALL_ENCRYPTED, NATIVE_INSTALL_SYSTEM,
     NATIVE_LIVE, NATIVE_LOGIN, NATIVE_MEDIA, NATIVE_REMOTE, NATIVE_ROLLBACK, NATIVE_SECRET,
-    NATIVE_SECRET_SYSTEM, NATIVE_SERVER, NATIVE_SERVICES, NATIVE_SYSTEM, NATIVE_UEFI,
+    NATIVE_SECRET_SYSTEM, NATIVE_SERVER, NATIVE_SYSTEM, NATIVE_UEFI,
 };
 use std::path::Path;
 use std::process::Command;
@@ -63,11 +63,6 @@ const STEPS: &[Step] = &[
         name: NATIVE_FORGE,
         argv: &[],
         proves: "the persistent forge accepts private Git pushes, checks by builder priority, requires approval and retains both publication receipts across power loss",
-    },
-    Step {
-        name: NATIVE_SERVICES,
-        argv: &[],
-        proves: "a generic server refuses a bundle whose digest is not the named one, installs a fixture bundle over the admin SSH key, starts it at the boot that publishes its account and admits its SSH entry account with the bundle's program as forced shell, updates it, puts the working bundle back when a new one fails to start, rolls back, and removes it",
     },
     Step {
         name: NATIVE_DEVBOX,
@@ -521,7 +516,6 @@ mod tests {
             NATIVE_LOGIN,
             NATIVE_SECRET,
             NATIVE_SECRET_SYSTEM,
-            NATIVE_SERVICES,
             NATIVE_DEVBOX,
         ] {
             assert!(note.contains(name), "{note}");

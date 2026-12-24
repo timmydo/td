@@ -51,7 +51,6 @@ pub const HOST_ONLY: &[&str] = &[
     "allocation_guard.rs",
     "affected.rs",
     "affected/",
-    "bundle_export.rs",
     "check_loop.rs",
     "crypto_api.rs",
     "crypto_build.rs",
@@ -90,7 +89,6 @@ pub const HOST_ONLY: &[&str] = &[
 /// a verb listed here that reaches none.
 pub const HOST_ONLY_VERBS: &[&str] = &[
     "affected-checks",
-    "bundle",
     "check",
     "gate-body",
     "gate-crates",

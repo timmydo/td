@@ -100,18 +100,6 @@ followed by digits, is an application account's reserved form, and
   then on, and the alternative, a passwd account that can speak for a
   ledger account, is the class confusion this section refuses.
 
-A server's service bundle accounts (SERVICES.md, "Accounts") are
-passwd accounts, not ledger lookups. The ledger's `service` rows fix
-their uids, and td-firstboot's projection publishes their records,
-complete and admitted, before consumers start, so td-login resolves
-them from passwd and group as it does an image account, by their
-password fields: `!td-service`, or the unsupported hash
-`td-service-key-only` of an SSH entry account. The ledger reader never
-answers for a service row: no reserved form names one, and a service
-uid, 50000 through 59999 or one of the forge's carried 979 to 981, lies
-outside the ledger's ranges, so the range check above admits their
-entries and none can speak for a workload account.
-
 The graphical session, paired compositor and qualifying browser launches
 can receive GID 983. For the human, ordinary `exec-as` (including
 `exec-primary`) adds

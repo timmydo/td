@@ -1198,11 +1198,6 @@ pub const SERVER_HEALTH_REBOOT_MARKER: &str = "TD-SERVER-HEALTH-REBOOT";
 /// success and leaves the machine running.
 pub const SERVER_HEALTH_STEADY_MARKER: &str = "TD-SERVER-HEALTH-STEADY";
 
-/// Printed by td-svc when it refuses a bundle table and runs the base table
-/// alone (SERVICES.md, "Boot"); td-svc's `bundles::REFUSED_MARKER`, which a
-/// test holds equal.
-pub const TD_SVC_BUNDLES_REFUSED_MARKER: &str = "TD-SVC-BUNDLES-REFUSED";
-
 /// Printed by the system's shutdown script after syncing and unmounting @var.
 pub const SYSTEM_SHUTDOWN_MARKER: &str = "TD-SHUTDOWN-OK";
 

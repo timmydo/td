@@ -43,14 +43,9 @@ either: it kills a whole instance leaf by writing `1` to its
 `cgroup.kill`, and one process of a `session` leaf through the same
 `send_signal`, with `SIGKILL`, to a pid above 1 whose start time it has
 just read back.
-The listeners `listen=` passes and the runtime directories
-`services-prepare` makes add no call either: the `leaf-exec`
-trampoline binds with `std::net::TcpListener` and places each listener
-through `Stdio`, and `services-prepare` uses std's `mkdir`, `fchown`
-and permission calls on a descriptor opened `O_NOFOLLOW`. The power
-button watcher (`td-svc power-button`, `button.rs`) adds none: it reads
-whole `input_event` records from `/dev/input` with `std::fs::File` and
-asks for `poweroff` over the control socket.
+The power button watcher (`td-svc power-button`, `button.rs`) adds
+none: it reads whole `input_event` records from `/dev/input` with
+`std::fs::File` and asks for `poweroff` over the control socket.
 `send_signal_has_one_borrower_and_it_kills_a_checked_pid` holds oom.rs
 to that one call and every other module but supervise.rs to none.
 `td-svc/DESIGN.md` is its normative specification, recording both that

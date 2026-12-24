@@ -129,10 +129,7 @@ assembly remain profiling boundaries. It does not establish this target
 artifact graph's provenance or whole-closure frame-pointer coverage.
 This mirrors the companion naming rule, not index discovery: td-profiler
 currently accepts runtime paths only under canonical `/td/store` children,
-so it does not discover this standalone `/opt` installation. An installed
-service bundle (`SERVICES.md`) carries its companions the same way under
-`/var/opt`, outside the image's object index, so samples in its programs
-also stay unresolved.
+so it does not discover this standalone `/opt` installation.
 
 A package that copies a source-built runtime out of the output that built it,
 as the `mail`, `news` and `web` application packages copy `td-mail`,

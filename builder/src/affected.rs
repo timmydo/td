@@ -355,7 +355,7 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
     ),
     (
         "td-alloc/src/lib.rs",
-        "td-builder source extraction, raw inflate consumers, image decoders, UI picture fitting and td-update's bundle installer",
+        "td-builder source extraction, raw inflate consumers, image decoders, UI picture fitting and td-update's native cache",
     ),
     (
         "td-calendar/src/gregorian.rs",
@@ -380,18 +380,6 @@ const TARGET_INCLUDED_ENGINE_SOURCES: &[(&str, &str)] = &[
     (
         "engine/src/fat.rs",
         "target-static td-install, and td-boot's tests, which build ESP images with it; neither control-plane bin uses it",
-    ),
-    (
-        "engine/src/service_bundle.rs",
-        "td-builder's bundle validation and export, target-static td-firstboot's service account recording, which reads a bundle manifest's accounts, target-static td-svc's bundle table admission, and target-static td-update's bundle installer",
-    ),
-    (
-        "engine/src/bundle_tree.rs",
-        "td-builder's bundle validation and export, and target-static td-update's bundle installer",
-    ),
-    (
-        "engine/src/nar.rs",
-        "td-builder's store hashing and unpacking and bundle export, and target-static td-update's bundle installer",
     ),
 ];
 
@@ -493,10 +481,6 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     (
         "recipes/src/fixtures",
         "recipes/src/recipes/td-forge-test.rs",
-    ),
-    (
-        "recipes/src/fixtures",
-        "recipes/src/recipes/service-fixture.rs",
     ),
     ("recipes/src/probes", "recipes/src/recipes/td-link-test.rs"),
     ("td-profiler/src", "recipes/src/recipes/td-profiler.rs"),
@@ -2478,8 +2462,6 @@ const BOOT_FILES: &[&str] = &[
     "recipes/src/recipes/forge-server-x86-64.rs",
     "recipes/src/recipes/td-forge-test.rs",
     "recipes/src/fixtures/forge_probe.rs",
-    "recipes/src/recipes/service-fixture.rs",
-    "recipes/src/fixtures/service_probe.rs",
     "td-forge/src/appliance.rs",
     "td-forge/src/appliance/",
     "recipes/src/bin/td_recipe_eval/checks/native_boot.rs",
@@ -2911,21 +2893,6 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_contains!("engine/src/cpio.rs", "target-static td-install");
     assert_contains!("engine/src/cpio.rs", "target-static td-boot");
     assert_contains!("engine/src/sha256.rs", "td-install (its live installation");
-    assert_contains!(
-        "engine/src/service_bundle.rs",
-        "target-static td-firstboot's service account recording"
-    );
-    assert_contains!(
-        "engine/src/service_bundle.rs",
-        "target-static td-svc's bundle table admission"
-    );
-    for shared in [
-        "engine/src/service_bundle.rs",
-        "engine/src/bundle_tree.rs",
-        "engine/src/nar.rs",
-    ] {
-        assert_contains!(shared, "target-static td-update's bundle installer");
-    }
 
     assert_contains!("engine/src/flathub_app.rs", "td-software's status reader");
     assert_contains!("engine/src/flathub_app.rs", "target-static td-firstboot");
@@ -2960,9 +2927,6 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
         "engine/src/gpt.rs",
         "engine/src/cpio.rs",
         "engine/src/fat.rs",
-        "engine/src/service_bundle.rs",
-        "engine/src/bundle_tree.rs",
-        "engine/src/nar.rs",
     ];
     let actual_target_included: Vec<&str> = TARGET_INCLUDED_ENGINE_SOURCES
         .iter()
@@ -15655,7 +15619,6 @@ mod tests {
             "td-image-transfer",
             "td-infra",
             "td-mta",
-            "td-svc",
             "td-update",
             "td-vm",
         ] {

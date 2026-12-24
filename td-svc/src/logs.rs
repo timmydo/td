@@ -53,7 +53,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-pub(crate) static ADMISSION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+static ADMISSION: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
 
 /// A diagnostic, or nothing when even that cannot be allocated.
 pub(crate) fn said(args: std::fmt::Arguments<'_>) -> String {
@@ -214,7 +214,7 @@ fn share_file(file: &fs::File, gid: u32) -> io::Result<()> {
 /// root-owned service output appended to a file of the attacker's choosing;
 /// this refuses to follow the link rather than reasoning about which
 /// directories are safe.
-pub(crate) const O_NOFOLLOW: i32 = 0o400000;
+const O_NOFOLLOW: i32 = 0o400000;
 
 /// The queue between a service's drains and its writer.
 #[derive(Default)]

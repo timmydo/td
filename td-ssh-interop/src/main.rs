@@ -63,13 +63,6 @@ const TD_REKEYED: &str = "rekeyed ";
 const STOCK_NEW_KEYS: &str = "SSH2_MSG_NEWKEYS sent";
 /// The primary account the image's policy is rendered for.
 const POLICY_PRIMARY: &str = "alice";
-/// A service bundle's SSH entry account, rendered into the server forms
-/// (SERVICES.md, "Accounts").
-const POLICY_SERVICE_ENTRY: ssh_policy::ServiceEntry<'static> = ssh_policy::ServiceEntry {
-    account: "mail-git",
-    service: "mail",
-    keys: "operator-keys",
-};
 
 /// Bytes that are not their own neighbours, so a dropped or repeated block shows.
 fn pattern(length: usize) -> Vec<u8> {
@@ -1271,8 +1264,6 @@ fn wanted_policy_lines(
         }
         primary_keys = keys;
         &primary_keys
-    } else if !desktop && user == POLICY_SERVICE_ENTRY.account {
-        "/var/opt/mail/config/operator-keys .ssh/authorized_keys"
     } else if forge && user == "td-git" {
         "/var/lib/td/forge-key .ssh/authorized_keys"
     } else if user == "td-admin" {
@@ -1287,9 +1278,8 @@ fn wanted_policy_lines(
     ];
     if desktop || forge || form == Form::Enforced {
         lines.push(format!("allowusers {POLICY_PRIMARY}"));
-        for line in std::iter::once("allowusers td-admin")
-            .chain(forge.then_some("allowusers td-git"))
-            .chain((!desktop).then_some("allowusers mail-git"))
+        for line in
+            std::iter::once("allowusers td-admin").chain(forge.then_some("allowusers td-git"))
         {
             lines.push(line.to_string());
         }
@@ -1299,10 +1289,7 @@ fn wanted_policy_lines(
     if user == "td-admin" {
         lines.push("forcecommand /bin/td-admin ssh".to_string());
     }
-    if user == "td-admin"
-        || (forge && user == "td-git")
-        || (!desktop && user == POLICY_SERVICE_ENTRY.account)
-    {
+    if user == "td-admin" || (forge && user == "td-git") {
         lines.push("permittty no".to_string());
         lines.push("maxsessions 1".to_string());
     }
@@ -1331,17 +1318,10 @@ fn image_policy_in_td_sshd(
         ("devbox ordinary", Form::Ordinary, Provisioned::Devbox),
         ("devbox enforced", Form::Enforced, Provisioned::Devbox),
     ] {
-        let policy = ssh_policy::config(POLICY_PRIMARY, form, provisioned, &[POLICY_SERVICE_ENTRY]);
+        let policy = ssh_policy::config(POLICY_PRIMARY, form, provisioned);
         let file = work.join("image_policy");
         fs::write(&file, &policy).map_err(|error| error.to_string())?;
-        for account in [
-            POLICY_PRIMARY,
-            "tester",
-            "root",
-            "td-admin",
-            "td-git",
-            POLICY_SERVICE_ENTRY.account,
-        ] {
+        for account in [POLICY_PRIMARY, "tester", "root", "td-admin", "td-git"] {
             let output = run(Command::new(&tools.td_sshd)
                 .arg("-T")
                 .arg("-f")
@@ -1414,7 +1394,7 @@ fn desktop_policy_logins(
     fs::set_permissions(&listed, fs::Permissions::from_mode(0o600))
         .map_err(|error| error.to_string())?;
     let render = |form: Form| {
-        ssh_policy::config(user, form, Provisioned::No, &[])
+        ssh_policy::config(user, form, Provisioned::No)
             .replace(
                 "Port 22\nListenAddress 0.0.0.0\n",
                 "Port 0\nListenAddress 127.0.0.1\n",

@@ -5,12 +5,6 @@ const ADMIN_RS: &str = include_str!("../../../td-update/src/admin.rs");
 const OFFICIAL_ROOT: &str = include_str!("../../../td-update/src/official.root");
 const RECOVERY_RS: &str = include_str!("../../../td-update/src/publisher_recovery.rs");
 const PRIMARY_ACCOUNT_RS: &str = include_str!("../../../td-authd/src/primary_account.rs");
-const SERVICES_RS: &str = include_str!("../../../td-update/src/services.rs");
-const SERVICE_STORE_RS: &str = include_str!("../../../td-update/src/service_store.rs");
-const IMAGE_RUNTIME: &str = include_str!("../../../td-update/src/image-runtime.txt");
-const SERVICE_BUNDLE_RS: &str = include_str!("../../../engine/src/service_bundle.rs");
-const BUNDLE_TREE_RS: &str = include_str!("../../../engine/src/bundle_tree.rs");
-const NAR_RS: &str = include_str!("../../../engine/src/nar.rs");
 const ALLOCATION_RS: &str = include_str!("../../../td-alloc/src/lib.rs");
 const APPLY_RS: &str = include_str!("../../../td-update/src/apply.rs");
 const UPSTREAM_RS: &str = include_str!("../../../td-update/src/upstream.rs");
@@ -36,36 +30,6 @@ pub fn recipe() -> Recipe {
         library,
         Step::MkDir {
             path: "{out}/bin".into(),
-        },
-        Step::WriteFile {
-            path: "{src}/td-update/src/services.rs".into(),
-            content: SERVICES_RS.into(),
-            exec: false,
-        },
-        Step::WriteFile {
-            path: "{src}/td-update/src/service_store.rs".into(),
-            content: SERVICE_STORE_RS.into(),
-            exec: false,
-        },
-        Step::WriteFile {
-            path: "{src}/td-update/src/image-runtime.txt".into(),
-            content: IMAGE_RUNTIME.into(),
-            exec: false,
-        },
-        Step::WriteFile {
-            path: "{src}/engine/src/service_bundle.rs".into(),
-            content: SERVICE_BUNDLE_RS.into(),
-            exec: false,
-        },
-        Step::WriteFile {
-            path: "{src}/engine/src/bundle_tree.rs".into(),
-            content: BUNDLE_TREE_RS.into(),
-            exec: false,
-        },
-        Step::WriteFile {
-            path: "{src}/engine/src/nar.rs".into(),
-            content: NAR_RS.into(),
-            exec: false,
         },
         Step::WriteFile {
             path: "{src}/td-alloc/src/lib.rs".into(),

@@ -32,23 +32,10 @@ mod td_fs;
 mod temp_dir;
 mod upstream;
 
-// The service bundle installer and the shared source it mounts, which names
-// these modules at the crate root (SERVICES.md).
+// The native cache names this module at the crate root.
 #[path = "../../td-alloc/src/lib.rs"]
-#[allow(dead_code, reason = "the installer grows its text through td-alloc")]
+#[allow(dead_code, reason = "the native cache only formats through td-alloc")]
 mod allocation;
-#[path = "../../engine/src/bundle_tree.rs"]
-#[allow(dead_code, reason = "the installer checks an exported tree alone")]
-mod bundle_tree;
-#[path = "../../engine/src/nar.rs"]
-#[allow(dead_code, reason = "the installer passes its own allowance")]
-mod nar;
-#[path = "../../engine/src/service_bundle.rs"]
-#[allow(dead_code, reason = "shared service bundle manifest and tree rules")]
-mod service_bundle;
-mod service_store;
-#[cfg(test)]
-use temp_dir as test_temp;
 
 type Result<T> = std::result::Result<T, String>;
 const SOURCE: &str = "/run/td-volume/td/source";

@@ -11,10 +11,7 @@
 //! The serialization streams into any Write — the nar-hash CLI wires it to
 //! the SHA-256 hasher so file contents are never buffered whole.
 //!
-//! td-builder hashes and unpacks store paths with it, and td-admin's service
-//! bundle installer includes it by path (SERVICES.md, "Install and update").
-//! A crate that does mounts `crate::allocation` as here and, for the tests
-//! below, td-fs's `TempDir` module as `crate::test_temp` under `cfg(test)`.
+//! td-builder hashes and unpacks store paths with it.
 //!
 //! The reservations are the caller's: `write_nar_in` and `read_nar_in` take
 //! the allowance, and `write_nar` and `read_nar` have none to keep to.
@@ -167,12 +164,11 @@ pub fn write_nar_in(admission: &Alloc, out: &mut impl Write, path: &Path) -> io:
 }
 
 // ---- read side: restore a NAR stream back onto disk (the inverse of write_nar) ----
-// Used by the substitute consumer to unpack a fetched NAR into the store, and by the
-// service bundle installer. The reader is the exact mirror of the writer above: same
-// little-endian length + zero-pad framing, same node grammar. It is strict on purpose — a
-// truncated or garbled archive (a corrupted download) must ERROR, never restore a partial
-// tree, so the caller can fall back to building. Each of them verifies the NAR hash before
-// this runs; the bounds here are defence-in-depth against a malformed stream.
+// Used by the substitute consumer to unpack a fetched NAR into the store. The reader is the
+// exact mirror of the writer above: same little-endian length + zero-pad framing, same node
+// grammar. It is strict on purpose — a truncated or garbled archive (a corrupted download)
+// must ERROR, never restore a partial tree, so the caller can fall back to building. The
+// caller verifies the NAR hash before this runs; the bounds here are defence-in-depth against a malformed stream.
 
 /// Cap on a framed token/name/symlink-target read (file contents stream separately, so
 /// they are never bound by this): a larger frame means a corrupt or hostile archive.
@@ -180,14 +176,14 @@ const MAX_NAR_TOKEN: u64 = 1 << 20;
 
 /// `O_NOFOLLOW` on Linux/x86-64 (asm-generic `fcntl.h`), spelled here because the engine
 /// is `libc`-free. In an `O_CREAT|O_EXCL` open, which already refuses an existing symlink,
-/// it is only the belt; opening a directory or a bundle's file relies on it. It is pinned
+/// it is only the belt; opening a directory or a file to read relies on it. It is pinned
 /// behaviorally by a test, since a bit the kernel merely ignored is indistinguishable from
 /// the belt working.
 pub const O_NOFOLLOW: i32 = 0o400_000;
 
 /// `O_NONBLOCK` on Linux/x86-64: opening what was a regular file never waits
 /// on what replaced it.
-pub const O_NONBLOCK: i32 = 0o4_000;
+const O_NONBLOCK: i32 = 0o4_000;
 
 /// `O_DIRECTORY` on Linux/x86-64, beside `O_NOFOLLOW` where a directory this
 /// made is opened to set its mode, and pinned by a test as that is.

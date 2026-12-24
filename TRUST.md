@@ -402,50 +402,6 @@ store, and nothing builds into it on the host.
   until `--retire-rollback` removes it seven days after a verified switch
   left it, or sooner with `--all` behind a newer scheduled backup.
 
-## Service bundles
-
-A service bundle (`SERVICES.md`) is a zone-one recipe output delivered
-outside a system deployment. td-builder builds it from the pinned
-recipe graph, on a machine the operator trusts, with the same pins,
-Debian build root and Rust toolchain as any image, so it adds no trust
-root and no class of foreign output or code. Its ELFs are static PIEs
-with debug companions, under the profiling contract below; a bundle
-recipe refuses an ELF that is not a static PIE, an executable or ELF
-outside `bin/`, and any symlink or special file, and `td-builder
-bundle` refuses a closure holding a marked foreign payload.
-
-- Provenance: `td-builder bundle` writes into the bundle the source
-  commit and whether its tree was clean, the recipe output's NAR hash
-  and the closure query's provenance claims for that output. The
-  bundle's identity is the SHA-256 of its NAR, which binds that
-  record. The commit is the build machine's assertion, as a
-  source-built deployment's is. The recipe output hash lets a second
-  builder confirm the build; td does not require one.
-- Entry: only td-admin's root service writes `/var/opt`, and only for
-  a job the designated admin SSH key requested
-  (`td-update/ADMIN.md`). It admits a bundle only at the digest the
-  request names, unpacks it into a root-owned read-only tree, hashes
-  the tree again, refuses any ELF that is not a static PIE, and renames
-  the tree whole into place. `/td/store` is never written, and no
-  bundle byte enters a deployment, an image or a closure.
-- Execution: bundle programs run as td-svc units, as td-admin's one-shot
-  backup and restore of the service's state, and as an SSH entry
-  account's forced shell. Each time they run as a service account their
-  manifest declares and the account ledger allocates, never as root or
-  as an account the image names; `@var` is `nosuid`. The manifest names
-  the image tools they execute; that list is checked against the image,
-  not enforced at run time.
-- Record: each install, update, rollback and removal is a retained
-  td-admin job recording the service, digest, commit, previous digest,
-  state versions and outcome.
-
-td establishes that the bytes that run are the bytes the operator
-named, built from the graph by the operator's builder. It does not
-establish that the builder was honest or that the commit claim is
-true, which is the same limit `td-update trust-image` states for an
-unsigned deployment. An image's closure and provenance claims never
-include a bundle; each bundle's claims are its own.
-
 ## Rust toolchain and dependencies
 
 td uses upstream's prebuilt Rust 1.99.1 for `x86_64-unknown-linux-gnu`: the

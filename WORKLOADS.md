@@ -282,15 +282,6 @@ applications need nor td-agent's workspace rows; a workspace's name is
 one of td-agent's own slots, so spending those only makes slots
 td-agent adopts (td-authd/DESIGN.md, "Workload account ledger").
 
-The same file also holds a server's service bundle accounts, as
-`service` rows with uids from 50000 through 59999 or the forge's carried
-979 to 981 (SERVICES.md, "Accounts"). They are no workload's: no
-workload kind, lookup, delegation, home, grant or jail reaches one, and
-a service account reaches passwd through td-firstboot's boot
-projection, not through the ledger reader. A ledger holding one is
-`td-accounts-v2`, which only a server writes, so a desktop's ledger
-never holds a service row.
-
 The sandbox account's cgroup has two shared leaves. Launches enter
 `session`. A native development sandbox can move its td-builder check
 host and descendants into `builders` through one membership file
