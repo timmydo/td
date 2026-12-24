@@ -5,6 +5,19 @@ edition = "2021"
 license = "MIT"
 description = "Bounded document layout with shared styles and source identity"
 [workspace]
+
+# Tests only (`cargo test`; build, check, clippy and release are untouched):
+# the suite spends over half its time in the crates it depends on. This crate
+# stays unoptimised, so an edit here rebuilds in seconds. Only `opt-level`
+# is set, so `dev`'s debug and overflow assertions stay on.
+# A debugger run gets unoptimised locals in them too with
+# `cargo test --config profile.test.opt-level=0`.
+[profile.test]
+opt-level = 2
+
+[profile.test.package.td-layout]
+opt-level = 0
+
 [dependencies]
 td-font = { path = "../td-font" }
 td-alloc = { path = "../td-alloc" }

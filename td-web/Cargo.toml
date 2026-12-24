@@ -39,6 +39,18 @@ todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
 
+# Tests only (`cargo test`; build, check, clippy and release are untouched):
+# the suite spends most of its time in the crates it depends on. This crate
+# stays unoptimised, so an edit here rebuilds in seconds. Only `opt-level`
+# is set, so `dev`'s debug and overflow assertions stay on.
+# A debugger run gets unoptimised locals in them too with
+# `cargo test --config profile.test.opt-level=0`.
+[profile.test]
+opt-level = 2
+
+[profile.test.package.td-web]
+opt-level = 0
+
 # td's own crates, by the one sibling-dependency spelling the lock guard
 # admits (AGENTS.md 'Rust code'): the fetch service's client, the HTML
 # document tree, layout, the page td-page makes and paints from them,

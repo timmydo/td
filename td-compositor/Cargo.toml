@@ -44,6 +44,14 @@ todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
 
+# Tests only (`cargo test`; build, check, clippy and release are untouched):
+# many tests draw whole screens in software. Only `opt-level` is set, so
+# `dev`'s debug and overflow assertions stay on.
+# A debugger run gets unoptimised locals with
+# `cargo test --config profile.test.opt-level=0`.
+[profile.test]
+opt-level = 1
+
 [profile.release]
 opt-level = "s"
 panic = "abort"
