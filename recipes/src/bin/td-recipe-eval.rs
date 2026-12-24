@@ -724,7 +724,7 @@ mod tests {
         assert_eq!(pin.key, "uutils-source");
         assert_eq!(
             pin.sha256,
-            "a179dc3f3af0389cbd0a8d238ea047abbd72b47225bb49cbadb9a3824a44938e"
+            "0c36f1cd46a6a46d40ccfa4fdcabd0beb3097c5abc1c4357d4bbb5a92bb6224e"
         );
     }
 

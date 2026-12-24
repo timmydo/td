@@ -2,9 +2,9 @@ use crate::types::Recipe;
 
 // uutils ships coreutils as one multicall binary. Select exactly the applets
 // td's read-only root symlinks into /bin (UUTILS_APPLETS in system-x86-64.rs),
-// not a published aggregate: `feat_Tier1`/`unix` drag in ~185 crates we never
+// not a published aggregate: `feat_Tier1`/`unix` drag in crates we never
 // ship -- the checksum tools (sha*sum/md5sum/b2sum/cksum), `factor`, `more`'s
-// pager stack, rand, and `stdbuf`, whose crates.io archive lacks src/libstdbuf
+// pager stack, and `stdbuf`, whose crates.io archive lacks src/libstdbuf
 // and embeds an empty preload library. The resulting closure is the exact
 // union required by the selected applets. Since 0.12.0 `expr` matches with
 // fancy-regex, so the selected closure compiles no C.
@@ -17,7 +17,7 @@ use crate::types::Recipe;
 // `cargo_lock` is the committed, checksum-pinned closure the `--auto` vendor gate
 // verifies against.
 pub fn recipe() -> Recipe {
-    Recipe::rust("uutils", "0.12.0")
+    Recipe::rust("uutils", "0.13.0")
         .source_input("uutils-source")
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])

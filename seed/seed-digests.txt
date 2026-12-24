@@ -155,5 +155,5 @@ rust-rustc-dist 3390kbk5914rr9rgmf7f1br1l9v9zsmr-rust-rustc-dist
 rust-rustfmt-dist vyaq0cvj9af0l67dnk1gxpqr0j5kn1dd-rust-rustfmt-dist
 rust-std-dist pvkrzbqpml6v8y28q7zxib8siydhxm8l-rust-std-dist
 tzdata-source bq34q4np6if18wz4q1ma437fli4zg20p-tzdata-source
-uutils-source lbvl02m37zd8l069hrdcax519pikgjsn-uutils-source
+uutils-source q96zrgyb2anlgd049ghj4aiiifh6pjaa-uutils-source
 zlib-x86-64-source 8avibyadkia14l590f2s9hac9z81v036-zlib-x86-64-source
