@@ -1,33 +1,24 @@
 # Login keys and session lock
 
-This is the normative target for td's login-key tier. td-authd,
+This is the normative contract of td's login-key tier. td-authd,
 td-secret, td-compositor and td-login implement it together; this
-document owns the tier's rules, and each component document states the
-amendments its own contract needs. **Every increment below has landed**,
-increment 5's A5 last ("Increments"): the record codec and store, the
-consent descriptions, the CTAP login primitives, td-secret's private
-`login-operation` worker ("Placement"), td-authd's supervision of it on
-the paired requests `1a` to `1c` with its cutover and reboot guard
-(`td-authd/DESIGN.md`, amendments 1 to 7), firstboot's login directory,
-SSH renders and cutover record, td-login's console refusal
-(`td-login/THREAT-MODEL.md#authentication-policy`), the tier marker on
-every deployment built from increment 4's C10b ("Deployments"), `sshd`'s
-`stop=leaf`, and the compositor's `K` screen, disclosures, PIN field and
-lock surface. Since A5, production admits a first enrollment, an
-addition and a removal: the session owner selects each on the attention
-screen's `K`, and the first enrollment ends automatic console login and
-the unlocked start for that account until its last key is removed. A
-machine with neither a record nor an invalid directory, as every stock
-machine is until its owner enrolls, behaves as
+document owns the tier's rules, and each component document states what
+its own contract adds. The session owner enrolls, adds and removes keys on
+the attention screen's `K`, and the first enrollment ends automatic console
+login and the unlocked start for that account until its last key is
+removed. A machine with neither a record nor an invalid directory, as every
+stock machine is until its owner enrolls, behaves as
 `td-login/THREAT-MODEL.md#authentication-policy` states: it logs in
-automatically and never locks, and it sees only increment 3's exclusion
-of a security key's own keyboard and increment 4's live exceptions
-(`Super+l` consumed, attention `L`, `D`'s text; "Increments").
+automatically and never locks. It differs from a machine without the tier
+only in this: a security key's own keyboard is excluded from secure
+attention, `Super+l` is consumed and does nothing, and the attention menu's
+`L`, and `D` on the login-keys screen, answer `NO LOGIN KEYS ENROLLED`.
+
 `native-login-system` shows the tier end to end on the full system image
 under td-vmm over UHID virtual keys ("Evidence"); td-vmm proves no USB
 controller, YubiKey, lid switch or hardware suspend. The tier's
 acceptance evidence is the hardware record on a ThinkPad T430s
-("Evidence"), which follows this increment: no document, UI or release
+("Evidence"), which is still owed: no document, UI or release
 note may describe the tier as usable before that record exists. Other
 documents point here rather than restate it.
 
@@ -100,7 +91,7 @@ and revocation are specified, and implemented, in `td-authd/DESIGN.md`,
 "Login keys and session lock".
 
 **td-secret**'s root worker owns the login operation's CTAP2 traffic.
-It reuses `PORTABLE.md`'s PIN-authorized hmac-secret flow, transaction
+It reuses `td-secret/PORTABLE.md`'s PIN-authorized hmac-secret flow, transaction
 runner and P-256 verification over USB. td workers serialize through
 `/run/td-fido/operation.lock` (`td-secret/DESIGN.md`, "USB token
 transport"); td-authd's single operation slot, not that lock, covers the
@@ -171,7 +162,7 @@ and the root has no `run/td-admit`, **enrolled** when a valid record is
 present, and **unavailable**
 otherwise. The first test is a directory-and-name check,
 the same predicate in firstboot, td-login and td-authd, one shared
-std-only module (`td-secret/src/login_state.rs`, increment 4) that takes
+std-only module (`td-secret/src/login_state.rs`) that takes
 the root it reads under, and needs no helper; only a name that exists is
 parsed, so nothing about the record's bytes can make an unenrolled
 machine look enrolled or the reverse (`td-authd/DESIGN.md`, login-state
@@ -219,7 +210,7 @@ credential ID, the canonical P-256 public key, a random 32-byte salt and a
 32-byte verifier. Unknown versions, out-of-range counts, duplicate
 credentials and trailing bytes refuse. Keys have no roles and the record
 holds no recovery-policy byte: the slot count is the state, as in
-`PORTABLE.md`. No counter, AAGUID, label or timestamp is stored.
+`td-secret/PORTABLE.md`. No counter, AAGUID, label or timestamp is stored.
 
 **Bytes.** Integers are unsigned big-endian. Version 1 is:
 
@@ -235,7 +226,7 @@ holds no recovery-policy byte: the slot count is the state, as in
 Each slot is a u16 credential length (1 through 1024, td-secret's CTAP
 credential bound), the credential ID, the public key as its 32-byte x and
 32-byte y coordinates, canonical field elements on P-256, the 32-byte salt
-and the 32-byte verifier. Raw coordinates rather than `PORTABLE.md`'s COSE
+and the 32-byte verifier. Raw coordinates rather than `td-secret/PORTABLE.md`'s COSE
 form: the record stores one key type and no algorithm choice. The largest
 record is 46 + 8 * 1154 = 9278 bytes, and a longer file refuses before
 parsing. Every field has exactly one encoding, so re-encoding a decoded
@@ -308,7 +299,7 @@ worker").
 
 Admission, PIN protocols, the 4-to-63-byte printable-ASCII PIN profile,
 ES256, `rk=false`, refusal of signed backup flags and of enterprise
-attestation follow `PORTABLE.md`'s implemented PIN, creation and proof
+attestation follow `td-secret/PORTABLE.md`'s implemented PIN, creation and proof
 flows, including its fixed relying party `td.invalid`; login credentials
 are separated from notebook and application-store credentials by
 credential, challenge domain and salt. Creation uses fixed login display
@@ -364,7 +355,7 @@ No phase may use it.
   enrolled here; any other status fails the operation. The silent response
   selects only; it authenticates nothing, and the fingerprint the next
   step shows is that selection, not proof of which key is connected. This
-  probe is new work: `PORTABLE.md`'s flows do not probe.
+  probe is new work: `td-secret/PORTABLE.md`'s flows do not probe.
 - **Unlock and authorize.** One credential, its salt, the PIN, required
   presence and UV. Verify the RP hash, UP, UV and the signature over
   authenticator data and the hash with the slot's key, then decrypt the
@@ -380,10 +371,10 @@ No phase may use it.
   every enrolled credential and every key already proved in this
   operation that the connected key could identify (Wire choices, below),
   and must fit the key's advertised list and size limits whole, as
-  `PORTABLE.md`'s creation codec requires; a key that cannot take it is
+  `td-secret/PORTABLE.md`'s creation codec requires; a key that cannot take it is
   refused before any PIN. Then a proof, then a repeat assertion on a new
   channel that must reproduce the identical secret, each with its own PIN
-  entry and touch as in `PORTABLE.md`. Right after the repeat, while that
+  entry and touch as in `td-secret/PORTABLE.md`. Right after the repeat, while that
   key is still the connected device, the worker runs the identify probe
   for the new credential and refuses the operation unless the probe finds
   it, so a credential that a later unlock could not select never enters
@@ -594,7 +585,7 @@ td-authd
 reports uncertain (`91 0e`, only after a write's acknowledged commit
 round) shows `RESULT UNCERTAIN` above its kind's rows, or alone for kind
 `0e`; nothing is retried, and the compositor re-reads the state through
-`1a`, as after every login operation (increment 4's C3). Any other kind
+`1a`, as after every login operation. Any other kind
 or detail, or an end td-authd could not have reported, is a protocol
 violation that ends the paired generation: an uncertain end before such
 a commit or a certain one after it; kind `0e` in a certain end; `80`
@@ -603,7 +594,7 @@ addition, a first enrollment or a removal respectively, before any
 description (td-authd refuses those at the worker's baseline); and an
 end without a description once one was given, or after a commit with
 another than the committed step's. td-authd admits every login
-operation to its worker since increment 5's A5, so `9b` carries only a
+operation to its worker, so `9b` carries only a
 nonce and any other start is a protocol violation. With no `1a`
 answer, which only the direct profile lacks, a login selection shows
 `LOGIN KEY STATE NOT KNOWN`. Success shows `SESSION UNLOCKED`, `LOGIN KEYS
@@ -893,21 +884,18 @@ marker is the archive member `etc/td-login-tier`, a regular file whose
 whole content is `td-login-tier-v1`, then at least one version, each
 one the build's record codec reads (`READS`), as a space and a decimal
 number from 1 to 255 without leading zeros, strictly increasing, then
-one newline: an increment-4 build's is `td-login-tier-v1 1\n`. The
+one newline: `td-login-tier-v1 1\n` for a build that reads version 1. The
 deployment ID covers it, being the SHA-256 of the manifest, which holds
 the initramfs's SHA-256.
 
 The marker claims that the deployment honours the record at every entry
-point: the console refusal (increment 4's C5), the locked start (C7), and the session lock on `Super+l`, `L`, lid
-close and resume (C9, C10). Enrollment trusts `current` and `previous`
-on that claim, so a deployment that carried the marker but not that
-enforcement would be a rollback target that boots open on an enrolled
-machine. Deployments therefore carry it only from C10b, the commit after
-C10, and every deployment built from C10b onward carries it; the readers
-below landed earlier, in C4, and read no version from a td-built
-deployment built before C10b.
+point: the console refusal, the locked start, and the session lock on
+`Super+l`, `L`, lid close and resume. Enrollment trusts `current` and
+`previous` on that claim, so a deployment that carried the marker but not
+that enforcement would be a rollback target that boots open on an enrolled
+machine. A deployment without the marker reads no version.
 
-Since C10b the system recipe writes it into the deployment phase's
+The system recipe writes it into the deployment phase's
 `gen_init_cpio` spec only, beside `dir /etc 0755 0 0`, as `file
 /etc/td-login-tier` with mode 0444 and owner 0:0, its content a constant
 of the recipe; the selector initramfs carries none. A recipe test reads
@@ -992,14 +980,13 @@ do not verify or parse, whose marker is absent, duplicated, not a
 regular file or malformed, or that cannot be read in time reads no
 record version, as a deployment without the tier.
 
-`td-secret/src/login_tier.rs` implements this reading (increment 4's
-C4; `td-secret/DESIGN.md`, "Tier marker reader"), with the budget a
+`td-secret/src/login_tier.rs` implements this reading
+(`td-secret/DESIGN.md`, "Tier marker reader"), with the budget a
 parameter of each reader: td-authd's `MARKER_GIVE_UP` of two seconds
 and the worker's `RETAINED_GIVE_UP` of ten. Its tests build their own
 archives, including one passed through `engine::boot_info::append`, the
-production deployment assembly writer; the recipe's writing is C10b's,
-which a recipe test and the build's archive check hold to the placement
-above.
+production deployment assembly writer; a recipe test and the build's
+archive check hold the recipe's writing to the placement above.
 
 A deployment without the marker ignores the record, so booting it
 restores automatic login. Therefore:
@@ -1018,7 +1005,7 @@ A deployment that carries the marker never stops honouring the record.
 Key management opens with `K` on the attention screen of an unlocked
 session. The screen numbers enrolled keys 1 to N in the record's
 canonical slot order and shows each one's fingerprint, the first four
-bytes of the credential ID's SHA-256 as in `PORTABLE.md`, and the cap of
+bytes of the credential ID's SHA-256 as in `td-secret/PORTABLE.md`, and the cap of
 eight. The configured human is the only principal; td-authd refuses any
 other.
 
@@ -1026,7 +1013,7 @@ That list is td-authd's: its enrolled `1a` answer carries the slot
 count and each slot's fingerprint in canonical order, as `inspect-login`
 reports them, and every `1a` answer carries the validated primary
 username and the hostname (`td-authd/DESIGN.md`, amendment 1).
-Increment 4's C3 implements it. What `D` shows without a list, on a
+What `D` shows without a list, on a
 machine with no enrolled record, is `td-compositor/DESIGN.md`'s
 ("Login-key operations"); its digits and request are tested against
 lists the tests supply, through root's answer.
@@ -1093,7 +1080,7 @@ token alone is something anyone who can write the disk can add:
 
 - the volume's 48-digit recovery key, typed into the compositor's PIN
   field on the operation's step, a secure-attention surface no client
-  draws, and tested with `cryptsetup open --test-passphrase` on the
+  draws, and tested with `td-luks test` on the
   keyslot the volume's `recovery-key` marker names, the key on standard
   input; or
 - an authorize-phase assertion from a disk security key, with its PIN
@@ -1101,14 +1088,14 @@ token alone is something anyone who can write the disk can add:
   operation's canonical description, requesting hmac-secret under UV:
   the signature is verified under the header token's public key, that
   token's passphrase derived from the output (ENCRYPTION.md, "FIDO2
-  protectors"), and tested with `cryptsetup open --test-passphrase` on
+  protectors"), and tested with `td-luks test` on
   the keyslot the token names.
 
 The keyslot test runs only through `td-install storage-operation`, the
 running system's one keyslot-test surface (`td-install/DESIGN.md`,
 "Full-system volume consumers"), never in td-secret's login worker. It
 reads only a private copy of the header area the worker verified
-(`--header`), so a repair cryptsetup would make of a stale copy never
+(`--header`), so a repair td-luks would make of a stale copy never
 writes the disk, and its child is killed at the operation's deadline or
 cancellation (`td-install/DESIGN.md`, "Storage operation worker").
 The rest is implemented over the storage-operation wire
@@ -1367,10 +1354,10 @@ page cache, so these guests prove crash consistency of the store's
 syncs, not that a sync reached stable media: a missing write-cache
 flush, torn or reordered sectors and host power loss are not covered,
 and I/O in flight at the kill may land or not. Firstboot's own
-temporary cleanup landed with increment 4's C1 and is tested on the
+temporary cleanup is tested on the
 host (`td-firstboot/src/login_directory.rs`).
 
-Since increment 5, `native-login-system` (`td-secret/DESIGN.md`, "Login
+`native-login-system` (`td-secret/DESIGN.md`, "Login
 system guest") also drives key management through the attention screen,
 the host checking each step's prompt row by row against consent's own
 lines, including each disclosure's approval rows, before the guest
@@ -1414,565 +1401,46 @@ composite key, whose OTP keyboard must come back excluded from secure
 attention (td-compositor/DESIGN.md, "Input hotplug"). No test enrolls,
 resets or changes the PIN of an operator's device.
 
-## Increments
+## Shared sources
 
-Each is independently landable. None is expected to need new `unsafe`;
-one that turns out to amends `UNSAFE.md` in the same landing. Increments
-2 to 4 landed inert, except increment 3's exclusion of a security key's
-own keyboard from secure attention, which is live on every machine with
-or without a record: it denies a security key's own keyboard every
-selection and confirmation, and the only selection it newly admits is
-another keyboard's fresh press of a key the security key's keyboard
-holds. No production path reads the login state until increment 4, whose
-C1 makes firstboot ensure the directory, so its absence, itself a
-damaged directory, never meets a production reader. From then on, that
-exclusion apart, behaviour changes only when a record or an invalid
-directory exists, which no production path created before A5, and the
-state is decided by the directory-and-name check before any helper runs,
-so no helper failure can change an unenrolled machine. Increment 4 has
-exactly three exceptions, live on every machine the paired compositor
-runs, record or not: `Super+l` is consumed, and does nothing while
-unenrolled; the attention menu always shows `L: LOCK SCREEN` below `K`
-(on a row shared with `D: DISPLAY OFF`), and `L` answers `NO LOGIN KEYS
-ENROLLED` while unenrolled; and on the login-keys screen `D` without
-a key list answers `NO LOGIN KEYS ENROLLED` where it answered the
-build refusal that A5 retired. Lid-switch admission and resume sampling are
-no exceptions: they run only while the state is enrolled or unavailable
-(`td-compositor/DESIGN.md`, items 6 and 7). Each lists what it proves
-and the oracle that shows it.
+Shared code lives in one source file each, compiled by its other
+consumers through a reviewed `#[path]` and staged by each consumer's target
+recipe (the compositor's under `auth/`, behind its `cfg_attr` pair, as it
+stages `td-authd/src/consent.rs`):
 
-1. **This amendment.** Documentation only.
-2. **Protector backend, virtual authenticator and authority:** the record
-   codec and versioning, the root `login-operation` worker for enroll, add,
-   remove and unlock, the identify and new-key probes, the consent
-   operations, and td-authd's supervision with requests `1b` and `1c`,
-   which refused enrollment, addition and removal in production until
-   A5.
-   - Host tests: literal vectors for the record, verifier, client-data
-     hashes (including the authorize binding) and consent descriptions;
-     every codec refusal; the virtual authenticator against the committed
-     vectors; host child fixtures and the root session fixture driving
-     `1b` and `1c` through the real paired Session.
-   - `native-secret`-style worker guests with simulated acknowledgements: both
-     enrollment choices, addition to eight and refusal of a ninth, removal,
-     unlock with each key; wrong PIN with a falling count, auth-blocked,
-     blocked, unenrolled key, no key, two keys, denied presence, `alwaysUv`
-     true refused and false admitted, credProtect and too-small list
-     refusals, tampered verifier or public key, replayed assertion (a
-     signature over an earlier unlock's challenge), changed baseline,
-     incompatible record version; guest power cuts before and
-     after publication leaving one whole record and no unenrolled machine
-     locked; leftover temporaries ignored and removed. Twelve guests
-     covering every case above have landed ("Evidence"), the power cuts
-     and temporaries among them.
-   - td-authd's supervision with `1b` and `1c` has landed: host child
-     fixtures over scripted workers, and the root session fixture, the
-     `supervise-login` authority case of `native-secret`, against the
-     production worker's refusals. This increment is complete.
-3. **Compositor trusted PIN entry and lock surface**, driven by fixtures
-   and not yet activated by a record; the compositor sends `1b` and `1c`.
-   - Native compositor and device-dispatcher tests: lock rendering excludes
-     client pixels and cursors; the PIN field takes only physical keys,
-     handles Shift, and refuses injected, automation, control and bridge
-     input; the OTP-keyboard exclusion from every attention selection,
-     confirmation and the PIN field over hand-built sysfs trees (UHID devices
-     have no USB parent, so the guest cannot show it); the K, A, D, 1 and 2
-     selections against a scripted authority, and their refusal by the
-     production one; the chained login lifetime.
-   - A desktop guest with a UHID keyboard drives PIN entry against the
-     worker with a seeded record, with framebuffer bitmap checks: moved
-     to increment 4 as `login-desktop`.
-   - The OTP-keyboard exclusion has landed for the existing selections and
-     Enter confirmation: host tests over hand-built sysfs trees (a
-     composite key, a plain keyboard, a keyboard behind a hub beside a key, nodes
-     with no USB parent, a FIDO page named only by extended usage ranges,
-     truncated, oversized, long-item and empty descriptors)
-     and device-dispatcher tests. The PIN field and the `K` selections
-     must read through the same exclusion when they land. The hardware
-     record of an OTP touch on the attention screen ("Evidence") is still
-     owed.
-   - The private client's login-key operations have landed, with the
-     `K` screen's `1`, `2`, `A` and `D` selections read through that
-     exclusion and one operation per attention lifetime: `1b` for each
-     operation; each description admitted by consent's `login_start` and
-     `login_successor` after its predecessor's receipt, with the
-     addition's authorizing key never named by its new key; the commit
-     only after the last step; the operation's ceiling as the attempt's
-     lifetime; and the failure texts. Host tests drive every operation's
-     status sequence, its refusals, cancellation at each stage and every
-     end kind against a scripted authority, and device-dispatcher tests
-     the selections, their refusal outside attention and from an
-     excluded keyboard. Production root refused `1`, `2` and `A` until
-     A5, and `D` was refused locally until increment 4's C3 supplied the
-     key list; root refused its removal until A5.
-   - The PIN field has landed (`td-compositor/DESIGN.md`, "The PIN
-     field"): root's `0c` for the presented PIN step opens it once the
-     compositor's own memory check passes; it takes fresh presses from
-     devices secure attention reads, made after its own paint was on
-     glass, through the `us` keymap with Shift, 4 to 63 printable bytes,
-     shows only masks beneath the step's prompt, which stays as
-     presented, and Enter sends `1c` from a buffer zeroed as soon as it
-     is written, with Escape before the final check sending nothing; a PIN
-     step with no room for its field is never presented; the client
-     admits a PIN step's successor or commit only after its own `1c`.
-     Host tests drive the
-     whole status sequence of every operation with its `0c` and `1c`,
-     the zeroing on each way out, the deadline while typing, the memory
-     check's refusal and a wrong PIN against a scripted authority, and
-     device-dispatcher tests the keymap, repeats, the bounds and the
-     excluded keyboard. It was inert when it landed: production root
-     refused every operation that would reach a PIN step until A5.
-   - The lock surface has landed (`td-compositor/DESIGN.md`, "The lock
-     surface"), inert until increment 4's C7: the only setter of its
-     state was then compiled into tests alone, so nothing in production
-     could lock. Locked, the
-     output shows only `LOCKED` and `PRESS CTRL+ALT+ESC TO UNLOCK`, no
-     client is focused or given input, and no ordinary binding runs. Its
-     chord, read under the selection rules so that a security key's own
-     keyboard cannot use it, opens one attention lifetime straight into
-     a login unlock, `1b 07` with no menu, which carries the chained
-     unlock with its PIN field; only root's `06` for that unlock's
-     committed step, with no Escape since, leaves the lock surface and
-     closes attention once held input is released, `SESSION UNLOCKED`
-     shown meanwhile. Host and device-dispatcher tests drive the whole
-     unlock through the device dispatcher; a failure's text and Escape
-     before and after the commit, still locked; and forged and
-     out-of-order `06`s, which end the paired generation without
-     unlocking. The next generation starts locked only from increment
-     4's login state at Prepare; until then every generation starts
-     unlocked. This build's root answers an unlock `NO LOGIN KEYS
-     ENROLLED`, or `DIRECTORY DAMAGED` while the directory is missing.
-   - Increment 3 is complete. Its desktop guest moved by decision to
-     increment 4's `login-desktop`: without a fixture entry, which this
-     build deliberately lacks, no guest reaches the lock surface before
-     increment 4's locked boot. The hardware record of an OTP touch
-     stays owed with the T430s evidence.
-4. **Locked boot and session lock:** request `1a` with the login state,
-   the enrolled key list, the primary username and the hostname;
-   firstboot's directory and temporaries; the unavailable state;
-   firstboot's boot-time render of the desktop SSH policy for the enrolled
-   and unavailable states; td-login's console refusal; removal of
-   `build_autologin`'s `login -f` fallback; the tier marker and
-   td-authd's update-consent refusal; the locked start; `Super+l`,
-   attention `L`, lid close and resume detection; and unlock end to end.
-   It lands as these commits after this amendment's documentation-only
-   C0, each one green and independently landable:
-   - C1, landed: the shared login-state predicate ("The login record"),
-     with the root as a parameter, which td-secret's record store now
-     walks through; `td-firstboot ensure-login-directory /sysroot` in
-     stage-1 init before `render-primary-sshd`; and rootcheck's report
-     of `/var/lib/td/login` as a root:root mode-0700 directory, through
-     the read-only `td-firstboot check-login-directory /`, as
-     `TD-LOGIN-DIRECTORY-OK`, a marker of its own outside the flag boot
-     health reads, so the oracles that require it (`native-boot-system`,
-     `native-install-system` and
-     `native-boot-encrypted`) see the directory while a damaged one still
-     boots healthy. It changes every boot, so its landing runs `check
-     integration` by hand.
-   - C2, landed: the read-only `td-secret inspect-login --uid 1000`
-     helper (`td-secret/DESIGN.md`, "Read-only enrollment-state
-     inspection"), sharing inspect-store's admission and reply code and
-     reading through the record store, which nothing runs yet; host
-     tests only, since no guest reaches it before C3.
-   - C3, landed: `1a` end to end (`td-authd/DESIGN.md`, amendment 1):
-     root's predicate, the helper under its two-second deadline, the
-     cache and the `9a` answer; the compositor's `1a` at connect, after
-     Prepare, after every login operation and every 250 ms while the
-     state could not be read, feeding the key list `D` uses. Root then
-     still answered a removal `9b 00`, until A5, and nothing locked yet.
-     Host tests cover each state, the helper missing, slow, malformed
-     and answering, the cache, the helper's pause while unreadable, the
-     live boot, the hostname rules and the exact bytes on root's side,
-     and every malformed `9a`, the connect-time and polled `1a` and `D`
-     over a list or none on the compositor's; `native-secret`'s
-     `supervise-login` case also reads `1a` through the production
-     helper.
-   - C4, landed: the tier marker's readers, not its writing (C10b):
-     `login_tier.rs`, the marker's grammar and bounded newc reader
-     ("Deployments"); the worker's read sets taken from the retained
-     deployments' markers in place of its empty `UNMARKED`
-     (`td-secret/DESIGN.md`, "Login-key worker"); and request 19's
-     refusal (`td-authd/DESIGN.md`, amendment 8), shown as `UPDATE
-     CANNOT READ LOGIN KEYS`. No deployment carried the marker until
-     C10b, so between C4 and C10b the worker read no version and request
-     19 on an enrolled or unavailable machine refused every td-built
-     update; nothing enrolled before increment 5, so neither refusal cost
-     anything. Host tests cover the grammar, every reader bound, the
-     digest chain, the read sets over fixture volumes, request 19 on
-     each state and marker and past its two-second budget, all over
-     archives the tests build, and the compositor's text; the refusal
-     on a full system is `native-login-system`'s (C11). No boot archive
-     changes.
-   - C5, landed: td-login's console refusal through the shared predicate
-     (`td-login/THREAT-MODEL.md#authentication-policy`), compiled into
-     td-login as its second reviewed `#[path]` and staged by its recipe:
-     interactive `login` and `login-primary`, for a caller root in some
-     uid column, read the state on the real root before anything else
-     that could start a session and, unless it is unenrolled, hand the
-     line back to root:root with `TTY_MODE`, write the one fixed line
-     and park; and the deletion of `build_autologin`'s `login -f`
-     branch, a non-primary autologin account now refusing the build and
-     `system_def_is_self_consistent` requiring the autologin account to
-     be the primary account. Host tests cover the decision on each state
-     and cause, a spawned gate on each refusing state that writes the
-     line last within a 30-second deadline and is still alive after a
-     further grace period, an unenrolled one returning, the hand-back's
-     order (owner first, nothing written before a refused chown, a wrong
-     read-back refused), the grant's writes and the recipe's staging;
-     the refusal on a full system is `native-login-system`'s (C11). It
-     changes every boot's greeter path, so its landing runs `check
-     integration` by hand.
-   - Firstboot publishes the desktop SSH policy specified in "SSH".
-   - C7, landed, the activating commit: the compositor's locked start
-     (`td-compositor/DESIGN.md`, "The lock surface"). In the paired
-     profile, the `1a` answer at connect locks an enrolled or
-     unavailable session in the generation's first paint, which takes
-     the place of its first repaint, before any input reader or client;
-     that answer alone decides, never a later poll's, so a state that
-     could not be read at connect starts locked even if a poll reads it
-     unenrolled first. Every generation, a restarted compositor's
-     included, starts locked on that rule; the live medium's root
-     answers unenrolled and the direct development profile has no
-     authority, so neither locks.
-     The lock surface draws the answer's hostname and username above the
-     state's rows and follows each later answer. On it the chord sends
-     `1b` only while the state is enrolled; unavailable shows its cause's
-     rows and unenrolled `NO LOGIN KEYS ENROLLED`, sending nothing.
-     `Scene::lock` lost its test-only gate, its one production caller is
-     that first paint, and the amended source pin holds it; the live
-     entries for `Super+l` and `L` stay test-only until C9. Session units
-     start behind the lock, as "Locked boot" says. Host tests cover the
-     start decision per state, unenrolled and no authority, every frame
-     a recording output is handed, relock per generation, the rows' exact
-     positions and a 63-byte hostname's wrapping, the chord on each
-     state, a state turned unenrolled while locked, and the pin. No
-     oracle reaches the locked path, since the stock image is
-     unenrolled: `login-desktop` (C8) and `native-login-system` (C11) do.
-   - C8, landed: the `login-desktop` guest (below, and "Evidence"), a
-     twelfth `native-secret` login case that `td-recipe-eval native-secret
-     TD-VMM --case login-desktop` runs alone, whose host answers the display
-     checks the guest asks for over ttyS0 (`td-secret/DESIGN.md`,
-     "Login desktop guest").
-   - C9, landed: `Super+l`, the attention screen's `L`, locking an open
-     lifetime ("Session lock") and the help sheet's row
-     (`td-compositor/DESIGN.md`, item 5). The runtime's and the evdev
-     adapter's live entries lost their test-only gates, and the amended
-     source pin holds that they, beside the first paint, are the only
-     production locks: the adapter's entry needs the paired profile and is
-     reached only from the bindings' decision for `Super+l` and `L`.
-     `Super+l` is read before the sheet's and launcher's capture, always
-     consumed, and locks only an enrolled or unavailable session; the
-     direct profile leaves it the client's. `L: LOCK SCREEN`, on a row
-     it shares with `D: DISPLAY OFF`, sits below
-     `K` on the menu alone, where the menu's last row moved to 564 on
-     1280x800 (later rows moved it further; the compositor's DESIGN.md,
-     "The menu's rows", gives the current places) and every
-     other screen's stays at 528. A lock while a
-     lifetime is open ends it through Escape's drain. Host tests cover
-     `Super+l` on each state and profile, under the sheet and launcher
-     and through the device dispatcher; `L` on each state, its refusal
-     elsewhere than the menu and from a security key's own keyboard; a
-     lock before and after an unlock's commit, with a key held; the
-     menu's rows at 1280x800, 800x600 and 320x200; the sheet's row in
-     the paired profile alone; and the pin. `native-login-system` (C11)
-     drives `Super+l` and `L` on a full system.
-   - C10, landed: a lid close and a resume (`td-compositor/DESIGN.md`,
-     items 6 and 7), each locking through the evdev adapter's suspend
-     entry, which needs the paired profile and an enrolled or
-     unavailable last `1a` answer and otherwise does nothing; the
-     amended source pin holds that these two, beside the first paint,
-     `Super+l` and `L`, are the only production locks. A switch-only
-     lid node declaring `SW_LID` in sysfs is read by its own reader,
-     which acts on a close and reads nothing else, and only where the
-     answer at connect is enrolled or unavailable; otherwise, on an
-     unenrolled machine, with no answer and in the direct profile, it is
-     not opened at all, where it was opened and ignored before, and it
-     never reaches the ordinary readers. Resume is a gap of more than two
-     seconds between how far `/proc/uptime` and `Instant` advanced,
-     checked before each input batch is routed and before a reader's
-     teardown releases what it held, before each repaint, focus change
-     and input delivery that could reach a client, which wait while a
-     lock is owed, and at least once a second by a monitor thread, only
-     while the last answer locks. The monitor runs for the generation on
-     every paired machine, enrolled or not, and samples nothing while
-     the last answer is unenrolled. Both need no new
-     syscall, request or `unsafe`. A lid close or a resume during an
-     open lifetime ends it as Escape does, so an unlock, enrollment,
-     addition or removal is cancelled before its commit and drains
-     without its result after it. Host tests replay `SW_LID` events and
-     clock gaps through the adapter: the lid on each state and profile,
-     its admission and classification, its reports kept from every
-     client, gaps over and under two seconds, discarded and unreadable
-     samples, the state rule, a batch, a repaint, focus and input held
-     until the lock, a lost device's releases held until it, a refused
-     lock retaken, the monitor's period and its lock with every reader
-     gone, both triggers during an unlock and a removal before and after
-     the commit, and the pin. A real lid and
-     a real suspend are the hardware evidence's ("Evidence"); td-vmm's
-     S3 is `native-login-system`'s (C11).
-   - C10b, landed, "login: deployments carry the tier marker": the
-     system recipe writes the marker, listing the build's `READS`, into
-     the deployment initramfs as "Deployments" places it, so every
-     deployment from C10b onward carries it; a recipe test holds the
-     constant to `login_record.rs`, the spec and the write before the
-     pack, and the build's archive check finds it in the deployment
-     initramfs and not the selector's. It follows C10 because the
-     marker claims the deployment honours the record at every entry
-     point, which holds only once C5, C6, C7, C9 and C10 have landed: a
-     deployment built between C4 and C10 that carried it would pass
-     increment 5's enrollment check as `current` or `previous` and,
-     rolled back to, boot open. From it, on an enrolled or unavailable
-     machine, request 19 admits a marked deployment that reads the
-     record's version (any marked one while the record cannot be read),
-     and the worker reads the record versions of each retained
-     deployment that carries the marker. Every deployment ID changes,
-     since the initramfs does, so its landing runs `check integration`
-     by hand.
-   - C11, landed, completing increment 4: the `native-login-system`
-     guest (below; `td-secret/DESIGN.md`, "Login system guest"), which
-     depends on C10b's marked deployments: they are what its install
-     and refusal cases tell apart. `td-recipe-eval native-login-system`
-     boots the test-only system image once per phase on one disposable
-     volume whose files are guest root's, as an installation's are, so
-     the worker's production read of the retained deployments' markers
-     sees this build's version. It changes no production behaviour:
-     the guest, its host oracle, a td-vmm direct boot whose ACPI offers
-     S3 for it, and in the test-only image the fixture unit's longer
-     readiness bound, the terminal started without the autotest token,
-     and a reboot to end these boots.
+- `td-secret/src/login_state.rs`, the predicate, compiled by td-firstboot,
+  td-login (`td-login/THREAT-MODEL.md#authentication-policy`) and td-authd;
+- `td-secret/src/login_tier.rs`, std-only: the marker's grammar and the
+  bounded newc reader with its file checks ("Deployments"), compiled by
+  td-authd. It hashes with the `engine/src/sha256.rs` copy each already
+  compiles;
+- `td-firstboot/src/hostname.rs`, `Hostname::parse`: in td-authd for the
+  hostname it sends, and in the compositor for its `9a` admission;
+- `td-authd/src/primary_account.rs`'s `validate_name`: in the compositor
+  for its `9a` admission.
 
-   C7 lands only after the update-consent refusal (C4), the console
-   refusal (C5) and the desktop SSH policy, so no build locks the
-   screen while an update or the console could pass it. C10b landed
-   only after C10, so no deployment carries the marker before it
-   honours the record at every entry point. Each commit
-   before C7 changes behaviour only where a record or an invalid
-   directory exists, apart from C1's directory itself and C3's text for
-   `D` without a list (above). Fixtures seed records through the worker
-   with simulated root acknowledgements, as `login_vm.rs` does
-   ("Evidence"), with both retained deployments taken to read this
-   build's version, since production td-authd refused every write until
-   increment 5.
-   - `login-desktop` (C8), increment 3's desktop guest: a diskless,
-     TPM-free `native-secret` login case in the desktop harness without
-     its TPM measurement, with a UHID keyboard and a UHID key, and a
-     record the worker enrolled before the paired generation starts.
-     The first frame is the lock surface; the chord, the PIN typed on
-     the keyboard and the key's touch unlock it through the production
-     authority and worker; a wrong PIN and a key not in the record stay
-     locked; a damaged directory locks with its cause and its chord
-     sends nothing; a restarted pair locks again, and an unenrolled one
-     does not. The host checks the framebuffer at each step through
-     td-vmm's screen socket: the lock surface's rows, the PIN step's
-     prompt and
-     the field's masks, no client pixel while locked, and the desktop
-     once unlocked. Escape after the commit is the compositor's host
-     tests' ("Evidence").
-   - `native-login-system` (C11): a full-system, TPM-free guest on a
-     disposable volume: a cold boot whose first frame is the lock surface,
-     whose serial greeter prints the exact refusal line and starts no
-     shell, which boot health still accepts, and which each seeded key
-     unlocks; `Super+l` and `L`, unlock, relock after killing the
-     compositor; suspend to RAM under td-vmm, whose ACPI offers S3,
-     held suspended at least 10 seconds once td-vmm reports it and
-     woken by `wake` on td-vmm's control socket, whose first post-wake
-     input, the
-     chord, in one HID report, starts the boot's one login worker since
-     before the suspend under the same compositor and authority, which
-     the chord does only on a locked session: the session was locked
-     when the first post-wake input was routed, in the same generation.
-     After the wake the host admits desktop frames (td-vmm's simpledrm
-     framebuffer is guest RAM, and a flip queued before the suspend may
-     complete after it) until the lock first shows, then only lock
-     pixels, which cannot tell a pre-suspend frame from a fresh one, so
-     the guest then requires the compositor's `resume-state` to count the
-     suspend and no client frame submitted before its lock; and
-     the lock surface itself shows before the chord, which
-     the guest asks for over ttyS0 as soon as the wake returns; the
-     unavailable state, with
-     its screen text and the desktop SSH policy, for a wrong-mode,
-     wrong-owner and non-directory `/var/lib/td/login` and for a record
-     with the wrong mode, two links, truncated bytes or an unknown version,
-     each repaired by the documented recovery and followed by a normal
-     boot; with the `inspect-login` helper made to fail, an unenrolled
-     image that boots unlocked with the desktop SSH policy, and a seeded
-     record that shows `STATE COULD NOT BE READ` and resolves to enrolled
-     once the helper answers; refusal to install a marker-less deployment
-     and a marked deployment that does not read the record's version,
-     and admission of a copy of the booted, C10b-marked deployment to
-     its prompt, which is cancelled. The could-not-be-read case restarts
-     the enrolled boot's pair with the helper failing, rather than
-     booting with it.
-   - Both guests run on KVM only: `login-desktop` by hand, in neither
-     `check` nor `check integration`, and `native-login-system` as a step
-     of `check integration` (`INTEGRATION.md`) and by hand.
-   - Compositor input tests replay recorded `SW_LID` events and clock gaps
-     through the adapter; td-vmm has no lid.
+## Not built
 
-   Shared code lives in one source file each, compiled by its other
-   consumers through a reviewed `#[path]` as td-authd already compiles
-   `td-firstboot/src/principals.rs`, and staged by each consumer's target
-   recipe at the same relative path (the compositor's under `auth/`,
-   behind its `cfg_attr` pair, as it stages `td-authd/src/consent.rs`):
-   - `td-secret/src/login_state.rs`, the predicate, compiled by
-     td-firstboot, td-login
-     (`td-login/THREAT-MODEL.md#authentication-policy`) and td-authd;
-   - `td-secret/src/login_tier.rs`, std-only: the marker's grammar and
-     the bounded newc reader with its file checks ("Deployments"); the
-     worker's own module, and `#[path]` in td-authd. It hashes with the
-     `engine/src/sha256.rs` copy each already compiles, so
-     `TARGET_INCLUDED_ENGINE_SOURCES` (`td-install/DESIGN.md` §7) gains
-     no source;
-   - `td-firstboot/src/hostname.rs`, `Hostname::parse`: in td-authd for
-     the hostname it sends, and in the compositor for its `9a`
-     admission;
-   - `td-authd/src/primary_account.rs`'s `validate_name`: in the
-     compositor for its `9a` admission, the rest of that file under a
-     reasoned `dead_code` allowance, as td-secret compiles the shared
-     hash.
+Release of the application store at login ("Other contracts"), an
+idle-timeout lock, a token's built-in user verification and setting a
+token's PIN.
 
-**Prerequisite:** consent-only elevation with root locked
-(`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`),
-as "Enrollment requires elevation" above requires.
+## Increment names
 
-5. **Activation:** enrollment UI and automatic-login cutover, the
-   in-boot console state check (`td-firstboot console-login-state`), the `stop=leaf`
-   key and `sshd`'s use of it (`td-svc/DESIGN.md`), the `K` screens, the
-   disclosures with their approval, addition and removal, the
-   deployment-marker check on enrollment, and revocation with its reboot
-   guard, which returns the greeter's line to root:root with the pinned
-   mode before it restarts the greeter ("Cutover"). It lands only after
-   the prerequisite, and its oracle uses the
-   `applications/privilege-separation.md#elevation` operations; this
-   activates the tier.
-   - Full-system td-vmm: both enrollment choices through the attention
-     screen; enrollment in a boot whose serial session was logged in and
-     runs a process that ignores TERM, and in which a primary SSH
-     session is open, followed by observation that the SSH session survives, the serial containment
-     empties and the greeter
-     refuses; a root SSH attempt, refused before enrollment
-     (`applications/privilege-separation.md#administration-today-and-retiring-the-escape-hatch`)
-     and after; a cold reboot that is locked with the desktop SSH
-     policy; additions to eight; removal disclosures; removal of every
-     key followed by immediate serial login and an unlocked next boot;
-     enrollment refused while `previous` lacks the marker.
-   - Failure injection: the authority killed between publication and
-     restart, after which the next generation's check completes the
-     revocation; a scripted td-svc that answers once transiently and then
-     succeeds, one that refuses, and one whose containment never empties,
-     the last two ending in the reboot request, a failure at the first
-     check of the boot after an automatic reboot, which holds, and an
-     unwritable reboot guard, which also holds (host child fixtures); an
-     absent `/run/td-login-cutover`; an unenrolled image whose
-     `inspect-login` helper is made to fail, which triggers no cutover;
-     and in the guest a
-     cut followed by a boot whose firstboot renders the enforced form
-     before `sshd` and the greeter start.
+Source comments and other documents still cite the tier's parts by the
+increments that built them:
 
-   Increment 5 is specified as five commits, A1 to A5, in landing
-   order. Only A5 admits a write. Before it, a cutover arises only when
-   the login state changes within a boot, which in production only
-   damage to the directory or the record does. The SSH service uses whole-leaf stopping when explicitly stopped.
-   The login cutover requests a restart of the greeter alone. A1 and A2 each add their live piece to AGENTS.md
-   principle 7's list and to this document's opening when they land.
-   - A1, landed: td-svc `stop=leaf` (`td-svc/DESIGN.md`):
-     - the key, and its validation: `cgroup=service`, no `tty=`, not
-       `pair-exec`;
-     - the leader's launch behind the pair's start gate, so every
-       process of an instance starts in the leaf;
-     - a requested stop, restart or shutdown that TERMs the leaf's
-       members, kills the whole leaf at the KILL deadline and waits for
-       it to empty, through the pair's `cgroup.kill` and
-       `cgroup.events` reader; the stop path opens the controls at the
-       stop, since a leaf whose leader restarted in place is not empty;
-     - a leader crash, which restarts the leader in place;
-     - the shipped `sshd` unit, which sets it.
-
-     Stopping `sshd` now ends the td-sshd sessions in its leaf, as
-     shutdown already did by killing everything. A machine where
-     `sshd`'s placement fails does not start it, as for a pair. The
-     evidence is table and supervisor fixtures, host tests of the
-     trampoline's grant, and a guest whose leader forks a session child
-     in its own session before anything else and holds it through a
-     crash and ends it at a restart.
-   - A2, landed: firstboot’s boot publication and console-state query:
-     - Stage-1's `td-firstboot render-primary-sshd /sysroot` publishes
-       `/sysroot/run/td-sshd.conf` itself, a root:root mode-0600
-       temporary renamed into place, in place of the shell's truncating
-       redirect. It then writes the volatile record
-       `/sysroot/run/td-login-cutover` for the console state it observed.
-       `td-authd/DESIGN.md`'s amendment 7 gives the record's bytes,
-       writers and reader once.
-     - The fixed `td-firstboot console-login-state` verb reads the reduced
-       console state for a running cutover.
-
-     A2 amends `td-login/threat-model/assets-and-adversaries.md`'s render
-     and serialization statements to match.
-   - A3, landed: td-authd's revocation and reboot guard, amendment 7 as stated
-     there: the check and when it runs, the cutover beside the operation
-     slot, the line's hand-back, `9a`'s revocation byte, the reboot and
-     the guard. The compositor decodes the byte, polls `1a` every 250 ms
-     while it reads `01`, and shows `02`'s and `03`'s texts. A recipe
-     test pins the line constant to the greeter unit's `tty=`. On a
-     stock machine the boot's record names the unenrolled state, so the
-     check changes nothing.
-
-     Host child fixtures with a scripted td-svc cover the host-fixture
-     items of the failure injection listed above. Its guest items, the
-     authority killed between publication and restart and the cut
-     followed by a boot, are A5's. `native-login-system`'s seed phase ends
-     its serial session with a cutover rather than its own `stop
-     greeter`: the greeter is stopped only while the unenrolled screens
-     need the line the host answers on, then started again, and after
-     seeding a restarted pair finds the record and the state different.
-     The cutover ends the logged-in serial session, preserves the SSH
-     session, and leaves the record naming the enforced state and a
-     greeter that refuses.
-   - A4, landed: the disclosures' approval, which production reaches
-     since A5 admits a write:
-     - Only a disclosure step awaits approval
-       (`consent::Request::awaits_approval`). That is the first step of
-       a first enrollment (its first `connect`), and the first step of a
-       removal that leaves at most one key (`identify`). Root puts the
-       disclosure on its own first step; the worker repeats that
-       description exactly.
-     - Both are presented before any token I/O, and each disclosure
-       belongs to the whole operation. So one approval confirms the
-       operation, and no later step awaits one.
-     - The step's rows end with the disclosure ("Enrollment, addition
-       and removal") and then the approval rows.
-     - The compositor sends that step's presentation receipt, the exact
-       description, only once Enter approves it under its "Elevation
-       consent" rules; a press that ends the request acts as it does on
-       an elevation's prompt.
-     - Root waits for that receipt, and the worker for root's
-       acknowledgement, until the operation's deadline rather than the
-       usual three and five seconds. A disclosing operation's ceiling
-       adds a reading allowance, the same for root, the worker and the
-       compositor (`td-authd/DESIGN.md`, amendment 6).
-     - A disclosure prompt an output cannot hold whole is refused with
-       a notice before any token I/O; which outputs hold each is
-       `td-compositor/DESIGN.md`'s ("Elevation consent").
-     - The evidence is literal vectors, host tests (among them an
-       approval after ten seconds still proceeds, and a receipt at
-       root's deadline, defence in depth behind the compositor's own
-       deadline, ends as TIMEOUT) and device-dispatcher tests, as for
-       `deploy-rollback`'s prompt.
-   - A5, landed: activation:
-     - `login::WRITES` is gone with its refusal: production admits
-       enrollment, addition and removal, and `9b 00` is no longer sent;
-       the compositor takes it as a protocol violation.
-     - The documents' statements of what is implemented follow. None
-       describes the tier as usable before the hardware evidence below.
-     - Its oracle is this item's full-system td-vmm list, plus the
-       guest-side failure injection, as further `native-login-system`
-       phases that drive the attention screen, the host checking each
-       disclosure's prompt on the screen before the guest approves it
-       ("Evidence").
-
-   A5 landed only after A3 and A4, so no build admits a write whose
-   cutover or disclosure is missing. Increment 5 is complete.
-
-Hardware evidence on the T430s follows increment 5 and precedes any claim
-that the tier is usable. Follow-ups: store release at login, idle-timeout
-lock, a suspend initiator, built-in UV and PIN setup.
+| Name | What it is now |
+| --- | --- |
+| increment 2 | the login-key worker (`td-secret/DESIGN.md`, "Login-key worker") and its supervision (`td-authd/DESIGN.md`) |
+| increment 3 | the compositor's login-key operations, PIN field and lock surface (`td-compositor/DESIGN.md`) |
+| 4's C1, C2 | the login directory ("The login record"); `inspect-login` (`td-secret/DESIGN.md`) |
+| 4's C3 | request `1a` and the login state (`td-authd/DESIGN.md`, amendment 1) |
+| 4's C4, C10b | the tier marker's readers and request 19's refusal; the marker's writing ("Deployments") |
+| 4's C5 | td-login's console refusal (`td-login/THREAT-MODEL.md#authentication-policy`) |
+| 4's C7, C9, C10 | the locked start; `Super+l` and `L`; a lid close and a resume ("Session lock") |
+| 4's C8, C11 | the guests `login-desktop` and `native-login-system` ("Evidence") |
+| 5's A1 | `sshd`'s `stop=leaf` (`td-svc/DESIGN.md`) |
+| 5's A2, A3 | firstboot's cutover record; the revocation and reboot guard (`td-authd/DESIGN.md`, amendment 7) |
+| 5's A4 | a disclosure's approval ("Enrollment, addition and removal"; `td-authd/DESIGN.md`, amendment 6) |
+| 5's A5 | production admits enrollment, addition and removal |

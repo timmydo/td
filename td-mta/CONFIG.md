@@ -17,8 +17,7 @@ owns whole-reader structural loading, with the portable stack qualification
 below. `config::material` decodes bounded signature and relay-password bytes.
 `operator_files` remains the protected-file library. PostgreSQL configuration
 import/check composes database profiles and versioned materials as specified
-in POSTGRES.md. Effective output, publication and the
-remaining CLI stay M04b3/M19 work as assigned in IMPLEMENTATION.md.
+in POSTGRES.md.
 A syntactically accepted statement is not a valid service configuration.
 DESIGN.md §6 owns the administration contract; RESOURCES.md owns the aggregate
 memory budget.
@@ -483,6 +482,8 @@ angle-bracket removal and validates the full SMTP command before lookup.
 All other addresses require an exact canonical alias. A `+` is an ordinary
 literal local-part character: it matches only when that exact alias exists.
 No implicit tag stripping, catch-all, forwarding or nonlocal delivery occurs.
+A later catch-all would be an explicit per-domain fallback after exact
+aliases, without plus addressing, external forwarding or address rewriting.
 `resolve` returns no route for unsupported, malformed or unconfigured spellings;
 this is not an SMTP syntax verdict. The protocol layer owns its reply codes.
 Lookup returns only AccountId. Delivery files once per account. Direct MX

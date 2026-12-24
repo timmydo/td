@@ -5,7 +5,12 @@ trust boundary and lists every part; read it first.
 
 ## Where packages live
 
-Application packages are recipe outputs in `/td/store`, marked as
+A Flathub application is only declared in the image; td-app fetches its
+bytes into an account cache and a runtime store, outside `/td/store` and
+the deployment (`applications/updates.md#flathub-applications`). The rest
+of this section is about the applications the image ships.
+
+These application packages are recipe outputs in `/td/store`, marked as
 sandboxed applications
 (`applications/packages.md#the-sandboxed-application-marker`), delivered
 by the deployment. Only writable state lives in `~/.td/app`
@@ -17,25 +22,22 @@ constraint a later reader will try to relax. `/td/store` is inside
 added to it on a running machine. That argues for a separate writable
 tier, and a tier needs packages *delivered* to it: `system-x86-64.rs`
 ships no `td-builder` and no toolchain, so a booted machine cannot build
-one; `applications/packages.md#deliberately-not-built` refuses a
-target-side fetcher; `applications/no-server.md` refuses anything td
-would have to serve. The deployment bundle is the only delivery td has
-(`applications/updates.md#system-updates-and-the-applications-inside-them`),
-so packages ride it.
+one, and `applications/no-server.md` refuses anything td would have to
+serve. The deployment bundle is the only delivery a td-built application
+has (`applications/updates.md#system-updates-and-the-applications-inside-them`).
 
 **The costs are real and are accepted rather than mitigated:**
 
-- an application update is a whole-system deployment, so a browser point
-  release ships the kernel and userland and spends a reboot;
+- an application update is a whole-system deployment, so a point release
+  ships the kernel and userland and spends a reboot;
 - rolling an application back rolls the system back with it, which can
   undo an unrelated security fix;
-- the boot-attempt counter does **not** cover application execution: the
-  confined Firefox launch is independent guest evidence, so broken
-  application code or mutable application state cannot roll back the
-  whole deployment;
-- every account on the machine gets the same set of applications, and
-  two accounts can no longer disagree about a browser version;
-- the image carries every packaged application and runtime.
+- the boot-attempt counter does **not** cover application execution, so
+  broken application code or mutable application state cannot roll back
+  the whole deployment;
+- every account on the machine gets the same version of a shipped
+  application;
+- the image carries every one of them and its runtime.
 
 **Three size constants bound this today, and large applications still owe a
 reviewed capacity landing**:
@@ -46,8 +48,8 @@ reviewed capacity landing**:
 | the td-vmm oracle's `PERSISTENT_VOLUME_BYTES` / headroom | 14.375 GiB / 1 GiB, `copies = 3` | reserves 384 MiB for three ceiling-sized debug trees, nine GiB for three non-debug deployment copies, four GiB for application caches, and one GiB of Btrfs/headroom. The oracle separately asserts that this remains at or above target admission's 5 GiB floor |
 | `ESP_BYTES` | 512 MiB | **not** a problem — the ESP carries kernel and initramfs only. Named here because a reader would otherwise assume it is the partition that grows |
 
-The disk cost is therefore **2× the browser permanently and 3× across an
-update** — `current` and `previous` are what a machine retains, and the
+The disk cost is therefore **2× each shipped application permanently and 3×
+across an update** — `current` and `previous` are what a machine retains, and the
 third exists only between installing a new deployment and retiring the
 old one. It is the transient peak that has to fit, so
 `MIN_VOLUME_BYTES` is sized for three. Both numbers belong beside the
@@ -1201,7 +1203,7 @@ for one has to argue past this rather than rediscover it:
 | `engine/src/dynamic_application.rs`, `engine/src/ostree_deploy.rs`, `engine/src/elf.rs` | **reuse on the target for `applications/updates.md#flathub-applications` alone** — the dynamic validator, the deploy materializer and the read-only ELF inspection they use; the materializer's no-replace publication is a parameter, so td-engine gains no syscall |
 | `td-inflate/src/gzip.rs` | **shared bounded inflater in the control plane and target** — builder source extraction and the bounded deploy importer share this dependency-free, `no_std` gzip/raw-DEFLATE implementation; target callers also include td-util, PNG consumers and td-fetchd; the deploy importer decodes only authenticated Flathub objects |
 | `net/src/http.rs`, `td-feed` | **reuse in the control plane, and on the target through `td-fetchd` and `td-app`** — exact immutable OSTree objects use td-net's bounded HTTP/TLS fetcher and a commit-specific authenticated local cache; the target's network clients are the same tier's fetch service (`applications/updates.md#td-mail-and-td-news`) and td-app's bounded Flathub reader (`applications/updates.md#flathub-applications`), and there is no target repository client |
-| `builder/src/xz.rs`, `bzip2.rs`, `erofs.rs`, `tar.rs`, `oci.rs` | do not port — these serve source extraction or the image writer on the control plane |
+| `engine/src/xz.rs`, `engine/src/bzip2.rs`, `builder/src/erofs.rs`, `builder/src/tar.rs`, `builder/src/oci.rs` | do not port — these serve source extraction or the image writer on the control plane |
 | `engine/src/nar.rs` | **needed, but only in the control plane** — `read_nar` is how host mode materializes a package (`applications/host-mode.md#what-it-is`). Nothing on the target extracts an archive. |
 | `engine` SHA-256 | **not needed** — nothing on the target hashes a package; the deployment's manifest is the integrity check |
 
@@ -1209,7 +1211,7 @@ for one has to argue past this rather than rediscover it:
 
 A foreign prebuilt payload is admitted to the store by a **type**, not by
 a location. The type exists because the safeguards it must not weaken
-were built for a different threat: #469 is *undeclared* host ingress —
+were built for a different threat, *undeclared* host ingress —
 build-host bits leaking into recipes — which `AssertStatic`
 (`recipes/src/types.rs:201`) reds by refusing a regained `PT_INTERP` or
 `DT_NEEDED` on the pre-libc rungs. A reviewed pin is *declared* ingress.
@@ -1484,7 +1486,7 @@ predicate over the existing one:
 | channel | permitted for a marked path | meaning |
 |---|---|---|
 | `payload_inputs` | **yes** | staged as data — copied into an image, or named as a runtime to be mounted. Never executed, never linked against |
-| `inputs` / `native_inputs` | **refused** | the tool, compilation and execution channel — the ingress #469 exists to stop |
+| `inputs` / `native_inputs` | **refused** | the tool, compilation and execution channel — where undeclared ingress would enter |
 
 and the enforceable claim is **"never a tool, compilation or execution
 input to a source-built output"**. The image-assembly and

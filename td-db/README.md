@@ -21,9 +21,9 @@ and `/srv/tddb/archive`.
   td-mta still stores mail in PostgreSQL
   (`td-mta/POSTGRES.md`); DESIGN §21 "What td-mta uses, mapped" lays
   out what it would use.
-- **Not shipped.** No recipe builds td-db and no td image ships it or a
-  service definition for it. You build it from a checkout and run it
-  yourself, under whatever supervisor you use.
+- **Shipped only with the forge.** The `td-db-server` recipe builds the
+  server, and the forge server image installs and supervises it. Elsewhere
+  you build it from a checkout and run it under your own supervisor.
 - **Linux x86-64 only.** `td-db-server` refuses to compile elsewhere
   (its one raw syscall sets the btrfs no-copy-on-write flag, §3).
 - **Not built yet:** shipping the log to a follower. The admin's
@@ -96,7 +96,7 @@ examples below assume both `target/release` directories are on `PATH`.
 
 `cargo test` in these crates runs under the repository's memory-capped
 test runner, which needs `target/release/td-builder` built first
-(`DEVELOPMENT.md`, "Test binaries run under a memory ceiling").
+(`TESTING.md`, "Test binaries run under a memory ceiling").
 
 ## Quick start
 
@@ -1206,8 +1206,8 @@ when the store or request failed, 2 for a usage or configuration error.
 
 ### Running it as a service user
 
-td ships no service definition for td-db, so this is the layout to
-give your supervisor. The server runs as a dedicated, non-root account
+Outside the forge image td ships no service definition for td-db, so this
+is the layout to give your supervisor. The server runs as a dedicated, non-root account
 that is a member of every role's group; each client program runs as a
 user in its role's group. With roles `delivery` and `reader`, as root:
 

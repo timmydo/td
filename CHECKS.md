@@ -768,13 +768,9 @@ host Cargo with workspace checks. Other paths retain their usual gates.
 The PostgreSQL conversion oracle runs on main.
 
 A file under `builder/src/`, or `builder/Cargo.toml`, runs the
-builder/recipes/engine workspace legs, not every crate's, unless it is
-part of how crate legs are built or checked or runs code only they
-reach: `affected.rs`, the crypto cargo driver, its policy and vendor
-preparation, the native compositor test driver, the check spine, the
-Cargo gate declaration, and the test runner's trusted-root path
-(`run_capped.rs`, `test_root.rs`, `sandbox.rs`, `sys.rs`), and the compiled
-library cache (`rustc_cache.rs`); the list is `CRATE_LEG_SOURCES`. Those
+builder/recipes/engine workspace legs, not every crate's, unless
+`CRATE_LEG_SOURCES` names it: the files that build or check crate legs, or
+run code only those legs reach. Those
 still take every crate, as does any other builder path. Beside a crate the narrowed file still owes its workspace
 legs, and a builder path leaves the recipe-checks run unscoped either
 way.
@@ -1008,6 +1004,30 @@ In the check host a missing grant is one job. The publisher releases its
 build grant before optional checks, signing or uploads. This allocation
 is per user, like the check host; it does not coordinate separate
 accounts' concurrent builds.
+
+# What stop confirms
+
+`td-builder stop` finds runs by the record each writes inside its worktree,
+so it cannot name a run whose record it cannot see. It signals through the
+audited path (next section). It polls every run it signalled together, and
+exits non-zero for a run still alive after the wait or a record it could not
+read, while still stopping everything else it found. That is what makes
+`stop && ready` refuse to start over a client that is still running;
+nothing to stop is success.
+
+What it confirms is that the recorded process has ended. A recorded run is
+one the check host took, so that process owns no build tree of its own; the
+hosted tree is the host's, and comes down on the host's client-went-away
+cancellation shortly after. `stop` does not wait for that. The exception is
+a `build-with-budget` run unhosted ("Image build parallelism"), whose tree
+is a PID namespace that dies with it.
+
+`ready` records its run when it hands selected checks to the shared host.
+Its initial local selection and record scan, including an empty-selection
+completion, have no run record for `stop` to name. Nor do `ready
+--record-only`, a bare `affected-checks`, `gate-run --list`, `build` and
+`realize`. `check-host-stop` is a different command: it stops the shared
+check host, which every worktree uses.
 
 # When something td-builder ran was killed
 

@@ -106,9 +106,10 @@ next thought after `applications/updates.md#deduplication` and it does not work.
 **Retention differs between the tiers, deliberately.** The root image
 retains two and boots one — a machine cannot half-run two kernels, so a
 deployment is atomic and `previous` exists for rollback rather than for
-choice. Applications, once they have a tier of their own, keep several
-versions with a pointer selecting one. **The system runs one thing at a
-time; applications run many.**
+choice. A Flathub application and its runtime keep the same two
+generations of their own, with a pointer selecting one
+(`applications/updates.md#flathub-applications`). **The system runs one
+thing at a time; applications run many.**
 
 ## Deduplication
 
@@ -1133,7 +1134,7 @@ is read as the terminal reader read it, the rows the lists keep shown
 past the selection on each side (`List::reveal_within`,
 `td-ui/DESIGN.md`), so what follows the item being read stays in view.
 `Ctrl-C` copies the selection to the system clipboard through the
-widget window's `Clipboard` (`td-ui/DESIGN.md`, increment 16): the
+widget window's `Clipboard` (`td-ui/DESIGN.md`, "Widget window"): the
 reader captures the selection when the pane asks for a copy and offers
 it while the chord is still being delivered, since the clipboard takes
 a selection only at the press it answers, and the status row says
@@ -1190,7 +1191,7 @@ a draft. A draft past the pane's ceiling is retained and not opened,
 never shortened. Cut, copy and paste are a kill ring in the process, a
 selection captured from any of the pane's documents, a message's
 read-only view included, and pasted into the draft. The system
-clipboard is the widget window's (`td-ui/DESIGN.md`, increment 16): a
+clipboard is the widget window's (`td-ui/DESIGN.md`, "Widget window"): a
 copy or a cut is the kill ring's and then offered as the seat's
 selection while the chord is still being delivered, so it is made at
 the press it answers, and a held key's repeats, which have no press,
@@ -1465,7 +1466,7 @@ that lock instead of a no-replace rename. td-app reaches Flathub from
 outside any jail as the account, as the mail and news fetchers reach
 their servers; td has no per-uid egress filter to widen.
 
-**What td-app answers and removes (td-software/DESIGN.md §6).** Four
+**What td-app answers and removes (td-software/DESIGN.md §4.2).** Four
 more verbs run as the account, each refusing root, the
 runtime account and a foreign `HOME` as `update` does:
 

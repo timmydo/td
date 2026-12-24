@@ -9,9 +9,9 @@ and state contract, and the components that implement them — `td-jail`,
 The one compatibility claim, deliberately narrow, which no commit message
 may widen by accident:
 
-> The curated Firefox package and its declared runtime ship in the image,
-> launch without host `/usr` or host libraries, and commit a Wayland frame
-> that `td-compositor` paints to the framebuffer.
+> The image ships td's declaration of Firefox. Once the session owner has
+> installed it, Firefox and its declared runtime launch without host `/usr`
+> or host libraries and commit a Wayland frame that `td-compositor` paints.
 
 That implies nothing about audio, printing, cameras, screencast, X11,
 arbitrary document access, GPU acceleration, or any application beyond
@@ -90,8 +90,9 @@ binary", and the narrowing is deliberate:
 > input to anything td builds. A curated set of applications ships in
 > the store as marked sandboxed-application outputs — foreign prebuilt
 > payloads that bring their own root and libc, are consumed by nothing,
-> and are reported as such. td RUNS them behind td-owned namespace,
-> seccomp, D-Bus, portal and Wayland boundaries.
+> and are reported as such. A Flathub application's bytes are never in the
+> store. td RUNS them all behind td-owned namespace, seccomp, D-Bus, portal
+> and Wayland boundaries.
 
 "Runs them behind" rather than "they execute only behind":
 `applications/packages.md#the-sandboxed-application-marker` shows that
@@ -117,7 +118,6 @@ section by its anchor, for example
 - [The Wayland protocol gap](applications/wayland-gap.md)
 - [Everything the app expects to find](applications/app-environment.md)
 - [Testing and proof](applications/testing.md)
-- [Milestone ladder](applications/milestones.md)
 - [Risks, unknowns, refusals](applications/risks.md)
 - [Audio](applications/audio.md)
 - [Privilege separation and the threat
@@ -125,7 +125,6 @@ section by its anchor, for example
 - [Hardware rendering](applications/hardware-rendering.md)
 - [Settled questions](applications/settled-questions.md)
 - [Resource caps](applications/resource-caps.md)
-- [What to build first](applications/build-first.md)
 - [Accessibility, and AI agents as a first-class
   consumer](applications/accessibility.md)
 - [Updates](applications/updates.md)

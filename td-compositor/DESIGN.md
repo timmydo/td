@@ -68,7 +68,7 @@ creates `/run/td-audio` and `/run/td-voice`.
 `applications/audio.md#the-daemon-and-its-account` owns that boundary.
 There is no multi-user arbitration, VT switching or live seat
 reassignment. The watcher handles evdev and audio hotplug. Deployment reboot discards
-earlier open descriptors. "Input hotplug (target)", under "Physical
+earlier open descriptors. "Input hotplug", under "Physical
 secure attention", specifies evdev hotplug and records the repository
 owner's decisions on it.
 
@@ -6793,61 +6793,24 @@ Every overlay pixel is clipped to the computed card rectangle, including on
 an output too short for its normal layout. No launcher model or renderer reads
 input devices, sockets, clocks, the filesystem, or ambient environment.
 
-## 8. Deferred UI stack
+## 8. Limits of the UI stack
 
-Focused keyboard and pointer delivery now connect the demo client to the
-existing evdev input path, and the launcher has a filterable
-application registry with a terminal entry, and the terminal is the first
-client the BOOT starts, in place of the demo. Pointer axes are landed on both
-sides: a wheel reaches clients as `wl_pointer.axis`, with the source and notch
-count version 5 asks for, and the terminal binds a `wl_pointer` and scrolls
-its scrollback with one. Client cursor rendering is landed on the COMPOSITOR
-side: a client's own image is drawn where its hotspot says, a null surface
-hides the pointer outright, and td's cross is what is left when no focused
-client has asked for either. No td client sets one yet, so the booted machine
-still shows the cross everywhere — the protocol half is what a toolkit needs
-and the asking half is a client's own increment. Clipboard, hotplug, and real
-DRM/KMS profiles follow. The terminal stack has the separate contract below.
+General Wayland toolkit compatibility is not claimed beyond the globals
+[applications/wayland-gap.md](../applications/wayland-gap.md) lists. niri,
+PipeWire, Xwayland and a C desktop stack are no part of td's UI.
 
-td-term is its own program over the td-ui client toolkit, which carries the
-terminal model, renderer, keyboard encoder, terminfo compiler and PTY;
-[td-term/DESIGN.md](../td-term/DESIGN.md) records what of its contract is
-landed. The compositor keeps the pinned Unifont face, its importer and the
-Unifont index over td-font's validated PSF2 face for its chrome's fallback and its attention request, the devpts
-instance the image mounts at sysinit, and the launcher entry and
-terminal-authority probe that run `/bin/td-term`. The selected Firefox
-application occupies the launcher application entry; the demo has no `/bin`
-name, service or launcher role in the image, although its personality
-remains reachable in the copied compositor store output for lower-level
-protocol tests. General Wayland toolkit compatibility is not claimed until
-the missing core protocols have explicit tests. Hardware acceleration, niri,
-portals, PipeWire, Xwayland, and a C desktop stack remain optional consumers
-rather than foundations of td's UI.
+The demo client has no `/bin` name, service or launcher role in the image;
+its personality stays reachable in the compositor's store output for
+lower-level protocol tests. The compositor keeps the pinned Unifont face,
+its importer and the Unifont index over td-font's validated PSF2 face for
+its chrome's fallback and its attention request.
 
-## 9. td-term boundary and philosophy
-
-Moved to [td-term/DESIGN.md](../td-term/DESIGN.md) §1.
-
-## 10. First terminal profile
-
-Moved to [td-term/DESIGN.md](../td-term/DESIGN.md) §2.
-
-## 11. Font, keyboard, and rendering
-
-Moved to [td-term/DESIGN.md](../td-term/DESIGN.md) §3.
-
-## 12. PTY and process lifecycle
-
-Moved to [td-term/DESIGN.md](../td-term/DESIGN.md) §4.
-
-## 13. Native terminal corpus
-
-Moved to [td-term/DESIGN.md](../td-term/DESIGN.md) §5.
+td-term is its own program over the td-ui client toolkit, governed by
+[td-term/DESIGN.md](../td-term/DESIGN.md).
 
 ## 14. Visual and end-to-end proof
 
-The terminal's proof moved to [td-term/DESIGN.md](../td-term/DESIGN.md) §6.
-The control channel of §15 is proved as follows:
+The terminal's proof is [td-term/DESIGN.md](../td-term/DESIGN.md) §6.
 
 - the control channel is proved through a real socket and a real runtime, not
   a parser and a mock: a request crosses the kernel, moves the session, and is
@@ -7789,7 +7752,7 @@ sent, td-ctl's own parse included, so a newline cannot end the
 directory early. A line that begins `grant ` or `revoke ` may therefore
 be up to 2048 bytes; every other request keeps the socket's 1024.
 `workspace` is refused by name: a workspace takes its views from its
-launches' plans, never grant rows (WORKLOADS.md step 8). The
+launches' plans, never grant rows (WORKLOADS.md, "Grants"). The
 compositor checks the grammar and bounds alone, and that a listing's
 network byte is the one its kind has; the
 path's rules, the account's admission (an application's declaration, a
@@ -8125,7 +8088,7 @@ behavior. Hardware acceptance requires testing the panel, input, Wi-Fi and
 hardware sleep residency on the T14s itself; host tests cannot establish it.
 
 The trusted input boundary includes every evdev device admitted, at startup
-or by the hotplug poll ("Input hotplug (target)"), including USB HID
+or by the hotplug poll ("Input hotplug"), including USB HID
 keyboards and pointers. USB provenance is not device attestation. A
 composite token's separate OTP keyboard interface is an input device and can
 type into the focused application, though not into secure attention ("A
@@ -8137,7 +8100,7 @@ defense against a malicious keyboard or USB peripheral that presents as one.
 Token presence is never inferred from keyboard events.
 
 Seat assignment runs at boot and, through `td-seatd watch`, for each event
-node that appears later ("Input hotplug (target)"); until the watcher
+node that appears later ("Input hotplug"); until the watcher
 assigns it, about one poll period, a late node is root-owned and
 inaccessible to UID 993. Compositor startup skips permission-denied,
 missing, or removed-device nodes with one diagnostic per node. Other open
@@ -8263,7 +8226,7 @@ adapter, which has no FIDO interface, so it is admitted too; a BLE keyboard
 device above it; a FIDO token reached over Bluetooth is admitted either way.
 So is a key whose descriptor is unreadable, oversized, malformed or empty
 once its USB device reads complete, or once the 5 s completeness bound has
-passed ("Probe completeness" under "Input hotplug (target)"), and one whose
+passed ("Probe completeness" under "Input hotplug"), and one whose
 FIDO function is not a HID interface of the same USB device. UHID devices
 have no USB parent, so no guest can show the exclusion; host tests over
 hand-built sysfs trees are its present evidence, and the hardware record
@@ -8416,14 +8379,12 @@ hotplug poll admits a replacement without a restart. Direct-profile readers
 retain their per-device partial-report fast path; they never claim secure
 attention or use the trusted timestamp cutoff.
 
-### Input hotplug (target)
+### Input hotplug
 
-Increments 1 to 3 below have landed; the hotplug boot test is pending. This subsection specifies how keyboards and pointers attached after
-boot become usable and how their removal is handled. The repository
-owner decided the two questions it raised ("Decisions" at its end): a
-late keyboard has parity with a boot-time one, and root assigns late
-nodes through a new `[seat-watch]` unit. The increments below implement
-it in order.
+This subsection specifies how keyboards and pointers attached after
+boot become usable and how their removal is handled. A late keyboard has
+parity with a boot-time one, and root assigns late nodes through the
+`[seat-watch]` unit. The keyboard hotplug boot test is pending.
 
 **What changes and what does not.** Assignment stays root's decision: a
 node is usable only once root has made it the compositor's, and the
@@ -8729,39 +8690,6 @@ parent, so the exclusion itself stays a host test. The implementing
 landing adds to TOKEN-LOGIN.md's "Evidence" the hardware record of a
 suspend and resume that re-enumerates a composite key, whose OTP
 keyboard must come back excluded.
-
-**Increments.** Each compositor change lands before root assigns a
-single late node, because once root does, a generation restart admits
-every assigned node at startup.
-
-1. The compositor's shared roster with unique ids and reader retirement,
-   one diagnostic change. Landed: the fixed-roster paragraph above
-   describes it, and the change is that an unplug's `ENODEV` no longer
-   prints a read error. The roster entry's node name is added with the
-   poll, its first reader.
-2. The hotplug poll, probe completeness at startup and late, the
-   in-lifetime rule, Q1's parity and the announcement, with the
-   `unsafe/td-compositor.md` sentence. On an image it is inert, since
-   nothing yet assigns a late node, except startup's deferral of an
-   incomplete USB device, which makes three sentences false that it
-   rewrites: section 1's "opening all input nodes", the residual's "(a
-   HID device whose driver has not probed by compositor startup reads as
-   zero bytes)", and above, "an empty accessible roster still fails".
-   Landed, with those three rewritten, and with them the fixed-roster
-   paragraph's "has no input hotplug service" and the "Decided once
-   against the fixed roster" comment in `input.rs`.
-3. td-seatd's major check, `watch` and the `[seat-watch]` unit, with
-   `applications/privilege-separation.md#elevation`'s td-seatd row and
-   its item 1, the unit-edge pins, TOKEN-LOGIN.md's "Evidence" addition,
-   and every current-state sentence this makes false rewritten in the
-   same landing: section 1's "There is no ... hotplug"; above, "late USB
-   nodes can remain root-owned", "A restart alone does not assign a new
-   device", "keeps its fixed roster", "The fixed startup roster means a
-   key inserted later adds no keyboard at all" and "requires compositor
-   restart to add a replacement"; and item 6's "Since the roster is
-   fixed". Landed, with those rewritten ("keeps its fixed roster" went
-   with the poll).
-4. The keyboard hotplug boot test.
 
 **Decisions.** Two questions here were the repository owner's, not an
 implementer's, and the owner has answered both.

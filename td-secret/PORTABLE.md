@@ -1419,22 +1419,6 @@ descriptor sites. `HostEvents` is tested to end after loss. Deadline
 expiry is not tested: it would take ten seconds. A real logind and
 elogind, on the supported host, remain acceptance evidence.
 
-## Independently landable increments
-
-1. This contract, td-pass notebook/host scope, bounded authenticated portable
-   envelope and primary/backup oracles using synthetic key material; no
-   device, public unlock or UI.
-2. Reviewed cryptographic backend and PIN/hmac-secret protocol, with
-   independent vectors and failure tests, then real primary/backup token
-   enrollment, unlock and protector replacement without TPM access.
-3. Checked persistent store and reusable td-secret notebook API, host
-   authentication adapter and td-authority integration. Prove identical
-   operations across backends and explicit mode admission.
-4. Shared td-ui/editor components and the td-pass notebook, including
-   confidential buffer lifecycle and clipboard tests.
-5. Source-built artifact and image integration, same-artifact foreign-host
-   acceptance, independent recovery, migration and hardware evidence.
-
 ## Acceptance evidence
 
 Require literal independently generated envelope vectors, both keys opening

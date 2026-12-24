@@ -3402,67 +3402,17 @@ comparing them with equal ones, linear in their size; a page reaches
 MAX_POOL_WORK that way, or MAX_POOL_BYTES first, at some 5,500
 distinct maps (td-css/DESIGN.md, "Computed-style sharing").
 
-## 7. Independently landable increments
+## 7. Not built
 
-1. Design and AGENTS route, documentation only.
-2. Standalone crate, shared computed-style pool and bounded box generation.
-3. Source-preserving inline normalization, metrics and line breaking.
-4. Block geometry, image placeholders, full/windowed layout and resize.
-5. Real-page and 2 MiB cost validation, synthetic regressions and measured
-   memory/latency table. Reconcile the 132 MiB baseline after interning.
+Advanced text needs a design of its own; painting and td-web's integration
+are td-web/DESIGN.md §10's. §5's "Flex" and "Grid" each list their
+departures. Scrolling a `sticky` box is open.
 
-Advanced text needs a subsequent design;
-painting and td-web's integration are td-web/DESIGN.md §10's. Flexbox
-lands in increments: td-css's properties, then one row with
-blockified items, then wrapping, columns, `row-reverse` and
-`align-content` (§5, "Flex"), then inline-flex, items' paint order,
-baseline alignment and a row's `order`; re-laying a grown or stretched
-item's content, `wrap-reverse`, `column-reverse` and a column's
-wrapping and shrinking after. Grid lands in increments too: td-css's
-properties (a), then `display: grid` with placement, track sizing,
-bands of rows, alignment and grid items' paint order (b, §5, "Grid"),
-then `inline-grid`, a grid's first baseline in cells and flex lines,
-and `justify-self` and content alignment pinned (d); `dense`, baseline
-self-alignment, `order` and §12.1's rerun after. Open for
-tables: a windowed layout
-holds the lines above its window in the row being laid and in rows a
-rowspan holds open (§5, "Tables", "Windows"). A window past 524,288
-lines held in one row is refused `MAX_PAGE_BYTES`, as the lines vector
-would double past the page budget: on a page that is one cell of a
-million lines, any window past 10,485,763 px, about 52% of it.
-Filtering a cell's lines at its row's end whatever rowspans remain
-open would bound that to the open spans' own lines; a row's own lines
-above the window cannot be dropped before the row's height is known.
-td-web consumes this library (td-web/DESIGN.md §10, increment 7); its
-integration (increment 6) needed a style pool that admits The Guardian's
-front page, as td-css's does (§6, "Style-pool work on The Guardian").
-Basic table layout, the automatic and fixed algorithms,
-`colspan` and `rowspan` within HTML's bounds and MAX_TABLE_COLUMNS,
-separated borders with collapse approximated, vertical alignment and
-captions, is §5's "Tables". List markers as a fragment kind of their own, outside and
-inside, numbered as HTML numbers list items, are §5's "List markers".
-Intrinsic sizes for replaced elements supplied by the caller, a change
-needing a layout and no cascade, are §5's "Intrinsic sizes". Floats,
-placed in their block formatting contexts, the lines beside them
-shortened, `clear`, contexts' roots holding their floats and moving
-beside others, and a float laid first and moved where its line places
-it, are §5's "Floats". Inline-blocks and inline tables, laid apart as
-floats are and placed whole in their lines at their baselines, are
-§5's "Inline-blocks". Absolutely and fixed positioned boxes, pseudo-
-elements among them, laid apart as floats are and placed out of flow
-against their containing blocks, those waiting for a block's height
-moved once it is known, are §5's "Positioning"; `sticky` laid where
-static is, and scrolling it, are open. The input
-limit a caller sets, the
-cascade without style attributes and the byte limit per layout request
-are §6's "Caller-set limits"; each line's block and end (`Line::block`,
-`Line::end`) are §3's and §4's "Line ends"; the block's tab stops where
-white space is preserved, a tab costing no fragment, and a line past
-MAX_LINE_SCALARS cut and marked, or broken where it wraps, rather than
-refused, are §4's "Tab stops" and "Long lines". A tabbed text page costs
-what an untabbed one of its laid lines does. Counting a text page's
-lines in a viewport through layout's own sizing and breaking without
-laying it out, and cutting it where the count, its dropped indents
-included, would pass a cap, within the source line that passes it, so
-the page td-web cuts at its least width fits two layouts at every width,
-is §6's "Text pages" (`text::fit`).
+A windowed layout holds the lines above its window in the row being laid
+and in rows a rowspan holds open (§5, "Tables", "Windows"). A window past
+524,288 lines held in one row is refused `MAX_PAGE_BYTES`, as the lines
+vector would double past the page budget: on a page that is one cell of a
+million lines, any window past 10,485,763 px, about 52% of it. Filtering a
+cell's lines at its row's end whatever rowspans remain open would bound that
+to the open spans' own lines; a row's own lines above the window cannot be
+dropped before the row's height is known.

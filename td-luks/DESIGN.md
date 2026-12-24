@@ -1,36 +1,28 @@
 # td-luks: td's LUKS2 volume tool
 
-td-luks replaces cryptsetup on td's boot and installation paths. It is
+td-luks is the LUKS2 tool of td's boot and installation paths. It is
 a dependency-free Rust program that reads and writes standard LUKS2
 headers and activates them through the kernel's device mapper and
 dm-crypt. It implements only the one LUKS2 profile td formats
 (td-install/ENCRYPTION.md "Device-bound formatting") and the operations
 td-protector's runner performs on it, and it refuses everything else.
 
-The boot and installation paths use td-luks. "Increments" records the
-implementation boundaries. Source citations describe the protocol;
+Source citations describe the protocol;
 compatibility claims are checked against the pinned cryptsetup 2.8.8
 binary. The tests below state what is checked so far.
 
 ## Why
 
-The replaced cryptsetup was built with its kernel crypto backend, so LUKS2's PBKDF2
-and keyslot encryption run through AF_ALG sockets. Linux 7.2 deprecates
+cryptsetup built with its kernel crypto backend runs LUKS2's PBKDF2 and
+keyslot encryption through AF_ALG sockets. Linux 7.2 deprecates
 AF_ALG (`Documentation/crypto/userspace-if.rst`): every
 `CONFIG_CRYPTO_USER_API_*` option is now marked deprecated, the
 interface "regularly has vulnerabilities", and the kernel recommends
-moving programs to userspace crypto and turning the options off. td previously compiled the hash and skcipher interfaces for cryptsetup
-alone, exposing them to every unjailed process.
-
-The cutover removes:
-
-- the AF_ALG interfaces from td's kernel;
-- cryptsetup and the four C libraries it alone needs: LVM2's
-  device-mapper library, json-c, popt, and util-linux's libuuid and
-  libblkid;
-- the frozen `linux-source` 4.14.67 header seed, whose only consumers are
-  those libraries, and the json-c hold;
-- the last C program on td's boot path (td-install/DESIGN.md D6).
+moving programs to userspace crypto and turning the options off. An
+interface compiled in for cryptsetup would be exposed to every unjailed
+process. With td-luks the kernel compiles none of them (the kernel recipe
+asserts it), the image needs neither cryptsetup nor its C libraries, and no
+C program is on td's boot path (td-install/DESIGN.md D6).
 
 td-luks is not a new disk format. Volumes stay standard LUKS2, so stock
 cryptsetup opens, inspects and repairs them, and resumes their
@@ -477,8 +469,7 @@ does not guess which queued application I/O can safely resume on an error.
 ## Reencryption
 
 Online reencryption keeps cryptsetup 2.8.8's on-disk protocol, so that
-either program resumes what the other interrupted. Increment D builds it
-from these parts:
+either program resumes what the other interrupted. Its parts are:
 
 - **Requirement:** exactly `online-reencrypt-v2` in
   `config.requirements.mandatory`.
@@ -510,11 +501,10 @@ Start, every resume point and the end must work in both directions:
 td-luks to cryptsetup and cryptsetup to td-luks. The interop oracle
 holds that for every resume point.
 
-Opening a header that carries the requirement is part of this increment,
-not increment C. That open verifies both volume keys and the reencryption
+Opening a header that carries the requirement verifies both volume keys and the reencryption
 digest, syncs the authenticated metadata, runs crash recovery, which writes
 data, and loads a multi-segment table. Explicit-slot and raw-volume-key
-opens are refused during reencryption. No runtime command ships until E.
+opens are refused during reencryption.
 
 ### Metadata and digest admission
 
@@ -535,14 +525,12 @@ fields separately. It does not change the input or perform I/O.
 `reencrypt::digest` encodes version 2 with the fixed backup profile into
 a bounded, zeroed-on-drop buffer: 274 bytes for checksum and 263 for
 journal. The caller must validate the metadata separately and authenticate
-the resulting digest before trusting recovery parameters. D1 provides
-validation and digest calculation; ordinary activation and mutations
-continue to refuse the reencryption requirement.
+the resulting digest before trusting recovery parameters. The verbs that
+change an ordinary header refuse one that carries the requirement.
 
 ### Metadata transitions
 
-D2 adds the header protocol without enabling reencryption commands or
-production data writes. `reencrypt::load` preserves binary identity and
+`reencrypt::load` preserves binary identity and
 validates the layout against the held device size. `unlock` opens both
 keys from their enabled keyslots and authenticates the v2 digest before
 returning them. Wrong passphrases and mismatched verification metadata
@@ -573,7 +561,7 @@ start and final header write/sync and check the surviving header.
 
 ### Runtime ordering
 
-D3b adds the command controller and device stack in `bin/reencrypt*.rs`.
+The command controller and device stack are in `bin/reencrypt*.rs`.
 After authenticating keys and metadata it syncs the held metadata device
 before recovery writes or resilience reuse: a previous process may have
 left its last checksummed header visible but not durable. Start verifies
@@ -649,13 +637,13 @@ no unbound slots and refusal of a wrong key or in-progress header. A
 separate volatile/durable fixture stops finalization before its first sync,
 persists cleanup's first erase out of order and then simulates power loss;
 the surviving dirty header must never have lost its journal.
-D2's metadata APIs alone do not perform cleanup.
+The metadata APIs alone do not perform cleanup.
 
 The last hotzone stays marked `in-reencryption` through its data sync.
 There is no intervening commit with one all-new active segment while the
 reencryption requirement remains: cryptsetup 2.8.8 mistakes that clean
 layout for offset zero, rewrites the new ciphertext as though it used the
-old key, and returns success with corrupted plaintext. B4b's replayed
+old key, and returns success with corrupted plaintext. The replayed
 stock write prefixes reproduce this under checksum and journal resilience.
 The final commit above goes directly from the last dirty hotzone to the
 final segments without the requirement; a torn commit selects either a
@@ -664,19 +652,13 @@ recoverable last hotzone or the finished volume.
 cryptsetup 2.8.8 also destroys the old keyslots before dropping the
 requirement, and a power cut between them leaves a header no resumption
 opens (ENCRYPTION.md "Re-encrypting upgrade"). With td-luks's order,
-the intended invariant is that every commit leaves a header both
-programs open or resume. Increment D must prove this for every
-intermediate header against the pinned binary before shipping. A crash
+the invariant is that every commit leaves a header both programs open or
+resume; the interop oracle checks every intermediate header against the
+pinned binary ("Tests"). A crash
 during the end leaves unbound keyslots and no requirement.
 `kill-unbound`, run by the selector before it chooses the recovery
 keyslot in U1 and U3, removes them. It also removes the stray keyslot a
 crash in cryptsetup's own start leaves.
-
-The atomic E cutover amends ENCRYPTION.md's U1 and U3 definitions, the
-selector's recovery-keyslot rule, post-commit free-area cleanup and the gap
-paragraph together with its runner. Until then the shipped selector still
-runs cryptsetup. These amendments require the D interop evidence that stock
-accepts every intermediate header.
 
 ## Detached test
 
@@ -696,7 +678,7 @@ detached form, and it writes nothing.
   regular files in both directions: cryptsetup dumps, opens and leaves
   unrepaired what td-luks writes, and td-luks opens what cryptsetup
   writes with td-protector's own format arguments, to the same volume
-  key. They need the host's AF_ALG and leave with cryptsetup. One of
+  key. They need the host's AF_ALG. One of
   them captured the keyslot known answer `src/keyslot.rs` pins in the
   ordinary unit tests: a cryptsetup keyslot's first area sector, its
   plaintext, and its digest of the dumped volume key.
@@ -709,86 +691,12 @@ detached form, and it writes nothing.
   still carrying the requirement is retained as negative evidence and
   must never be emitted by td-luks. A recorded procedure regenerates them
   in a td-vmm guest using the monitor's write log for reencryption
-  prefixes (`fixtures/reencrypt/README.md`). They keep
-  the interoperability evidence after cryptsetup leaves the tree.
+  prefixes (`fixtures/reencrypt/README.md`).
 - **Interop oracle:** a td-vmm guest with both programs runs each verb
   with td-luks and checks the result with cryptsetup, and the other way
   round. It covers activation tables, locking and reencryption with
-  interruption and resumption at each step. It runs until the cutover,
-  which retires it in favour of the fixtures and the existing encrypted
-  install and boot oracles.
-- **Existing tests:** td-protector's ignored host tests
-  (`tests/header_fit.rs`, `tests/keyslot_test.rs`) move to td-luks, which
-  needs no AF_ALG.
-
-## Increments
-
-Each increment is one landable commit, or a short series:
-
-- **A.** This design. Status: landed.
-- **B.** Libraries and the verbs that need no device mapper:
-  - **B1.** In td-fido: PBKDF2 and XTS. Status: landed.
-  - **B2.** The reader moved from td-protector, with td-protector
-    switched onto it (`src/header.rs`). Status: landed.
-  - **B3a.** The writer library: header commits through the `Medium`
-    trait (`src/write.rs`), the AF splitter and keyslot cryptography
-    (`src/keyslot.rs`), and the operations behind `format`, `add-key`,
-    `kill-slot`, `kill-unbound`, `token-*`, `metadata`, `volume-key`
-    and `test`, with the profile check, fault-injection tests, the
-    reader's format-only refusal tests moved from td-protector, and
-    ignored interop tests against the pinned cryptsetup
-    (`tests/cryptsetup_interop.rs`). Status: landed.
-  - **B3b.** The `td-luks` program (`bin/main.rs`): the verbs that
-    need no device mapper, their exit statuses and key input over that
-    library, `format`'s `O_EXCL` open of a block device, and
-    cryptsetup's lock protocol (`bin/lock.rs`, "Locking"), with CLI
-    tests (`tests/cli.rs`) and the program in the interop tests. No
-    recipe ships it until E. Status: landed.
-  - **B4a.** Ordinary cryptsetup fixtures: fresh format, added slot and
-    token, killed slot and unbound slot, captured in a VM by
-    `fixtures/generate.rs`; `fixtures/README.md` records the procedure.
-    `tests/fixtures.rs` consumes the committed answers without AF_ALG.
-  - **B4b.** Reencryption fixtures under both resilience modes:
-    `fixtures/generate_reencrypt.rs` captures stock block writes and
-    validates every retained prefix under td-vmm. `tests/reencryption_fixtures.rs`
-    checks their headers, keyslots, ciphertext and resilience bytes
-    offline. `fixtures/reencrypt/README.md` records the replay boundary
-    and the stock end-state failure retained as negative evidence.
-- **C.** The device-mapper surface: `open`, `open-volume-key`, `close`
-  and `status` for headers without the reencryption requirement, with
-  `unsafe/td-luks.md` and the interop oracle for activation. The binary
-  uses `bin/dm.rs` and `bin/dm_sys.rs`; `tests/activation.rs` and
-  `tests/confinement.rs` hold authorization and the syscall boundary.
-  `fixtures/activation.rs` runs the pinned stock comparison under td-vmm;
-  `fixtures/ACTIVATION.md` records its scope and procedure.
-- **D.** Reencryption: `reencrypt`, `reencrypt-resume` and `open` on a
-  header mid-reencryption, in both directions, with the ordered start
-  and end and the ENCRYPTION.md amendments above.
-  - **D1.** Read-only layout admission and the v2 verification digest
-    (`src/reencrypt.rs`, `src/reencrypt_profile.rs`). Offline tests match
-    the digest for all 106 stock prefixes, accept the 92 recoverable
-    layouts and refuse the 14 unsafe all-new layouts, with malformed
-    layout cases. No reencryption command or data rewriting is enabled.
-  - **D2.** Authenticated header loading, atomic start and hotzone/end
-    metadata transitions (`src/reencrypt_metadata.rs` and
-    `src/reencrypt_transition.rs`), with commit fault injection and
-    the pinned stock metadata recovery oracle. Reencryption commands
-    and production data rewriting remain disabled.
-  - **D3a.** Repeatable authenticated free-keyslot-space erasure before
-    `kill-unbound` retires old normal slots, with journal cleanup and
-    interruption tests. This establishes the cleanup operation required
-    by the runtime; production data reencryption remains disabled.
-  - **D3b.** Device stacks, authenticated recovery, online data rewriting,
-    UUID exclusion, deferred temporary-map cleanup and the bidirectional
-    runtime oracle. U1/U3 selector changes join E's atomic runner cutover.
-- **E.** The cutover, in one landing (AGENTS.md principle 4):
-  - td-protector's runner and every caller switch to td-luks;
-  - the image ships `/bin/td-luks` where it ships cryptsetup;
-  - the recipes are deleted: cryptsetup, libdevmapper, json-c, popt,
-    util-linux-libs, the `linux-source` 4.14.67 seed, and their pins and
-    watches;
-  - the kernel recipe drops `CONFIG_CRYPTO_USER_API_*` and asserts it
-    absent;
-  - ENCRYPTION.md, td-install/DESIGN.md D6 and D7,
-    td-protector/DESIGN.md "LUKS runner", UNSAFE.md, UPDATING.md
-    and AGENTS.md are amended to match.
+  interruption and resumption at each step. It is run by hand
+  (`fixtures/ACTIVATION.md`, `fixtures/METADATA.md`,
+  `fixtures/REENCRYPTION.md`); no recipe provides cryptsetup, and the
+  committed fixtures and the encrypted install and boot oracles run in
+  the ordinary checks.

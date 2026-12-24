@@ -15,60 +15,44 @@ budget or a format was measured against a Z 8 file (8280x5520 samples, one
 55 MB strip, a 1620x1080 baseline JPEG preview and an 8256x5504 one). Other
 Nikon bodies that write the same container and codec work when their colour
 matrix is in the camera table; other makers, DNG, and Nikon's High
-Efficiency codec are later increments, not silent partial support.
+Efficiency codec are refused, not silently half supported.
 
-## Status and scope
+## Modules and verbs
 
-Implemented: the bounded TIFF container reader (`tiff`), the NEF reader
-over it (`nef`: the raw sub-image, the embedded previews, the exposure
-facts, and the maker-note white balance, black level, sensor crop and
-linearization table), the Nikon Huffman decoder for every tree dcraw
-names with the 14-bit lossless tree verified against a real Z 8 frame
-and the others against the test encoder only, the camera table with the
-Z 8's colour matrix (`camera`), the linear colour math and the sRGB
-transfer (`color`), the look format with its built-in set (`look`), the
-superpixel demosaic, area resampler and headless development pipeline
-with the look in it, and the full-resolution bilinear demosaic export
-runs in row bands (`develop`), the PPM writer and reader over td-jpeg's
-RGB buffer (`image`), the thumbnail rule over td-jpeg's preview decoder
-and the pool td-jpeg's baseline encoder spreads its transform over as
-export writes through it (`jpeg`), the AV1
-still-picture encoder (`av1` adapting td-av1's `intra`) and the AVIF container (`avif`) export writes through instead
-when asked, the thumbnail rule and the thumbnail cache, the library's
-sidecar grammar, roll rules and dating rule (`library`), the cull and
-develop controller over td-ui's driven seam with its action table and
-scene (`ui`), the window over it with its thumbnail pool and control
-socket (`window`), and the command line `td-photo probe FILE`, `td-photo
-develop FILE OUT.ppm`, `td-photo export FILE`, `td-photo auto-picks
-ROLL`, `td-photo thumb FILE OUT.ppm`, `td-photo cache`, `td-photo
-looks`, `td-photo import SRC DEST`, `td-photo list ROLL`, `td-photo flag
-FILE`, `td-photo edit FILE`, `td-photo open [ROLL]` (a bare `td-photo`
-is `open`), `td-photo --replay`, `td-photo --preview` and `td-photo
---help actions`. Every read of a camera file is bounded by
-`MAX_FILE_BYTES`, of a sidecar by `MAX_SIDECAR_BYTES` and of a look by
-`MAX_LOOK_BYTES`, trusting neither the length the file system reported;
-`develop` and `thumb` refuse an `OUT.ppm` (or `OUT.ppm.tmp`) that
-already exists rather than replace it, `export` takes the first free
-numbered name and refuses a stale `STEM.jpg.tmp`, and `import` a copy
-that differs, publishing the finished temporary by a hard link so a name
-that appeared meanwhile is not replaced either; the sidecar is the one
-file td-photo replaces, and only through its own temporary. The crate
-depends on td-ui, by path, for the driven seam, the raster and bands the
-scene is laid out with, the pinned outline face the live window draws
-its text in and the Wayland client the window runs on; the window's
-develop mode lands over its own slices: the mode, its keys and the
-develop edits over the seam and the socket are in, as are the developed
-preview and the crop drag with its edge and corner handles and the look
-palette; the `export` verb and the window's `export` action are in,
-`delete-rejected` with them, and the export view with its settings and
-the picks' export close the export increment, AVIF included. The crate
-is packaged: the `td-photo` target recipe builds it static over the
-staged td-photo-core, td-av1, td-calendar, td-civil, td-jpeg, td-ui and td-compositor trees, the image
-copies its output and links `/bin/td-photo`, and `td-photo-test` runs
-the built binary's verbs over a synthetic frame (Packaging below).
+- `tiff`, `nef`, `camera`, `color`: the bounded TIFF container reader, the
+  NEF reader over it (raw sub-image, embedded previews, exposure facts and
+  maker-note white balance, black level, sensor crop and linearization
+  table), the camera table and the linear colour math. The Nikon Huffman
+  decoder has every tree dcraw names; the 14-bit lossless tree is verified
+  against a real Z 8 frame and the others against the test encoder only.
+- `look`, `develop`, `image`: the look format with its built-in set, the
+  pipelines, and the PPM writer and reader over td-jpeg's RGB buffer.
+- `jpeg`, `av1`, `avif`: the thumbnail rule and the encoder pool over
+  td-jpeg, the AV1 still-picture encoder over td-av1's `intra`, and the AVIF
+  container.
+- `library`: the sidecar grammar, roll rules and dating rule.
+- `ui`, `window`: the controller over td-ui's driven seam with its action
+  table and scene, and the window with its pool and control socket.
 
-The rules below define version 1; the increments identify the order of
-implementation, not choices left to each implementing agent.
+The command line is `td-photo open [ROLL]` (a bare `td-photo` is `open`),
+`import SRC DEST`, `list ROLL`, `flag FILE`, `edit FILE`, `develop FILE
+OUT.ppm`, `export FILE`, `export-picks ROLL`, `auto-picks ROLL`,
+`match-look`, `default-look`, `delete-rejected`, `looks`, `probe FILE`,
+`thumb FILE OUT.ppm`, `cache`, `--replay`, `--preview` and `--help actions`.
+
+Every read of a camera file is bounded by `MAX_FILE_BYTES`, of a sidecar by
+`MAX_SIDECAR_BYTES` and of a look by `MAX_LOOK_BYTES`, trusting neither the
+length the file system reported. `develop` and `thumb` refuse an `OUT.ppm`
+(or `OUT.ppm.tmp`) that already exists rather than replace it, `export`
+takes the first free numbered name and refuses a stale `STEM.jpg.tmp`, and
+`import` a copy that differs, publishing the finished temporary by a hard
+link so a name that appeared meanwhile is not replaced either. The sidecar
+is the one file td-photo replaces, and only through its own temporary.
+
+The crate depends on td-ui, by path, for the driven seam, the raster and
+bands the scene is laid out with, the outline face the live window draws
+its text in and the Wayland client the window runs on. "Packaging" states
+its target recipe.
 
 ## Purpose and trust position
 
@@ -936,7 +920,7 @@ The library is folders of originals; there is no database.
   under it; the source itself may be one, as a mounted card often is. A roll is
   listed by name, regular files only, and a folder of more than 100,000 entries
   is refused; a supported file is one whose extension is `nef` or `NEF` (JPEG
-  and DNG are later increments), and `NAME.part`, a dotfile or a name with a
+  and DNG are not supported), and `NAME.part`, a dotfile or a name with a
   control character in it is not one.
 - **Import** copies through `NAME.part` in the destination folder, syncs, then
   links it to `NAME` and unlinks `NAME.part` (the publication every write but
@@ -1639,10 +1623,8 @@ scaled under the outline while the drag is live, so the crop previews before
 release, is a later slice.
 Resizing the window recomputes level 2. Switching photo recomputes level 1
 from the cached level 0, or decodes when the photo is no longer cached. The
-window holds these levels and this memoization from increment 5(d)'s second
-slice, described here; its first slice developed the preview correctly but
-reran the whole pipeline on each edit. Its third slice prefetches the
-neighbouring level-0 frames in the background (Concurrency and memory), so
+window prefetches the neighbouring level-0 frames in the background
+(Concurrency and memory), so
 a cursor move to a neighbour reruns level 1, not the codec, as a return to
 a recently shown photo does; the raw cache holds the current photo, those
 recently shown and the neighbours decoded ahead, evicting the least
@@ -1741,7 +1723,7 @@ one); a neighbour outside the sensor crop is left out of the mean, so an
 edge pixel averages the neighbours it has. It is black-subtracted and
 scaled like `superpixel`, a level 1 at full resolution, and a region of it
 is that window of the whole, read at the sensor's CFA phase, not the
-crop's. A better full-resolution demosaic is a later increment.
+crop's. A better full-resolution demosaic is not built.
 
 The encoder is td-jpeg's (`td_jpeg::Encoder`, `td-jpeg/DESIGN.md`, "The
 encoder"), at the settings' quality (`jpeg::QUALITY`, 92, at first). It
@@ -1901,7 +1883,7 @@ not in that set). Those styles are built from darktable's `primaries`,
 `colorcontrast`, `colorbalancergb`, `agx` and `monochrome` modules; td-photo
 does not execute darktable's pipeline and does not claim to reproduce those
 styles. A converter that reads a `.dtstyle` and emits the nearest `.look` for
-that module subset is a later increment and is a translation the user runs,
+that module subset is not built; it would be a translation the user runs,
 not a runtime dependency. The looks are listed sorted by stem, so with more
 than nine the `C-1`..`C-9` shortcuts reach the first nine of that order and the
 band and the palette the rest (the palette laying a list taller than its
@@ -2245,8 +2227,8 @@ a capture to.
 
 Performance contract: no decode or resample runs on the turn loop's thread. The
 roll's listing and its sidecars' reads and writes do, as they do in the replay,
-bounded by `MAX_PHOTOS` and `MAX_SIDECAR_TOTAL`; a worker for them is a later
-increment's if a roll shows the need. Workers post results; `end_turn` drains
+bounded by `MAX_PHOTOS` and `MAX_SIDECAR_TOTAL`; a worker for them comes
+if a roll shows the need. Workers post results; `end_turn` drains
 them, marks damage and, while
 any job is outstanding, sets the transport wait to at most 16 ms so results
 appear within a frame of arriving; with nothing outstanding the wait is the
@@ -3173,168 +3155,9 @@ stay with the crate's own tests under the native harness on the host
 preflight. A td-photo, td-ui or td-compositor edit selects this check in
 `td-builder affected-checks` beside the crate's cargo gate.
 
-## Independently landable increments
+## Not built
 
-1. Crate and codec: this document, the container and NEF readers, the
-   Nikon Huffman decoder with the real-frame oracle, the camera table,
-   colour math, superpixel demosaic, resampler, and `probe` and `develop`
-   headless. Landed with this document.
-2. Previews: the baseline JPEG decoder with reduced-IDCT scaling and its
-   oracle (since moved to td-jpeg), the thumbnail rule and cache,
-   `td-photo thumb FILE OUT.ppm`,
-   `td-photo cache`, and preview facts and hashes in `probe`. Landed.
-3. Library: rolls, the sidecar reader and writer, `import`, `list`,
-   `flag` and `edit` headless, with the never-overwrite and never-unlink
-   oracles. Landed.
-4. Window, cull mode, in two landings. (a) The td-ui dependency,
-   `ui::Controller` over the driven seam with its action table and
-   `--help actions`, `--replay` with the seam's vocabulary over the cull
-   actions, the grid with flags, filters and the single-photo view as a
-   scene, and `tests/ui.rs`. Landed. (b) The window itself as a
-   `td_ui::client::App`, the worker pool and the thumbnails blitted into
-   the grid, `wait-idle`, `--preview`, `--control-socket`, and
-   `tests/control_process.rs` under the native compositor harness the
-   sibling crates use. Landed.
-5. Develop mode, in landings. (a) The look format with the built-in set
-   (`look`), the look in the headless pipeline, `td-photo looks` and
-   `develop --look`. Landed. (b) The develop model: the `cull`/`develop`
-   mode, the develop actions in the table (enter and leave, exposure in and
-   out coarse and fine, `look`, `crop` by fractions, `reset`), their gating
-   to the mode, exposure as a file-relative delta and `look` and `crop`
-   absolute, over `--replay` and the control socket, with `tests/ui.rs`.
-   Landed. (c) The develop pipeline as reusable levels in `develop`: level
-   2 (the `u16` level 1 resampled to the canvas directly, then oriented,
-   the one `f32` buffer) and level 3 (the per-pixel tail), and
-   `RAW_CACHE_BYTES`, with `render` their composition. Landed. (d) The
-   developed preview in the develop view over the window, in two slices.
-   First: the developed preview blitted into the develop box from a
-   `Preview` pool job off the turn thread, the develop box geometry shared
-   by the scene, the window and `--preview`, `--preview --develop` of a
-   developed frame and the native test; this slice re-develops from the raw
-   on each edit, correct but not yet incremental. Landed. Second: the level
-   memoization and the level-0 cache, so an exposure or look edit reruns
-   level 3 alone, a resize or crop edit level 2, and a
-   photo switch level 1 from the cached level 0; the pool plans each develop
-   from the window's memo and the raw cache evicts the least recently shown
-   under `RAW_CACHE_BYTES`. Landed. Third: the neighbouring level-0 frames
-   decoded ahead as the pool's lowest class of work, one at a time into the
-   cache's room, so an arrow key in develop reruns level 1, not the codec.
-   Landed. (e) First: the user crop applied to level 2 (the crop
-   of level 1), mapped through the inverse of the orientation so an
-   uncropped develop is byte-identical, in the window preview, `--preview`
-   and the headless verb's `--crop`. Landed. Second: the crop drag over the
-   develop preview — a marquee the pointer arms, rubber-bands and commits on
-   release as a sub-region of the current crop, through the same `Edit` the
-   `crop` action makes, the window reporting the developed image's fitted
-   rectangle as the drag's canvas. Landed. Third: the crop drag handles — a
-   crop-adjust sub-mode toggled with `c` that develops the frame uncropped
-   and overlays the crop's rectangle with edge, corner and interior handles;
-   grabbing one and dragging resizes or moves the crop and commits it on
-   release through the same `Edit`, clearing the crop when the rectangle
-   covers the whole frame. Landed. Fourth: the aspect presets — the `aspect`
-   action locks the crop drag to free, 3:2, 4:3, 1:1 or 16:9, a transient
-   crop-tool setting (not a sidecar key). The ratio is a pixel ratio held in
-   the reported canvas's pixel space, so a locked marquee, corner or edge drag
-   keeps it; picking a ratio only arms the lock. The immediate snap that would
-   reshape the current crop the moment a ratio is picked is deferred with the
-   scaled preview under the tighten marquee: the window now reports a fit
-   only for the frame the mode wants (8(d)), so a snap would wait for the
-   uncropped fit rather than read a stale cropped aspect, but it is still
-   a later slice. Landed. Fifth: a
-   look palette — the `looks` action (`l`) toggles a list of the available
-   looks (built-in and user stems, a `set_looks` fact) over the develop box
-   with the current one marked. It is a frame-witnessed sub-mode, mutually
-   exclusive with crop-adjust. Landed. Sixth: picking from the palette — a
-   press on a name sets that look through the same `Edit` the `look` action
-   makes, so the mark rides the edit's settle and the palette stays open; a
-   press off the names, or on a surface too small for the box, picks nothing.
-   Landed. The live scaled preview under the marquee remains a later slice.
-6. Export, in landings. (a) The banded full-resolution bilinear demosaic
-   and the export geometry in `develop`, the JPEG encoder in `jpeg`
-   (since moved to td-jpeg), the
-   `exported/` naming, and `td-photo export FILE` headless. Landed. (b) The
-   `export` action in the window: the `Export` pool job over the raw cache,
-   running the verb's runner off the turn thread, its outcome the status
-   row's note; the replay running it on the request. Landed. (c)
-   `delete-rejected`, the action (`Delete`) and its verb that move rejects
-   and their sidecars into `rejected/` by the publication rule, the names
-   there refused first, the model taking the moved photos out. Landed.
-   (d) The roll chooser: `choose` (`o`) over td-ui's shared directory
-   finder, the `List` effect and `list_folder`, the chooser owning the
-   keys, the pointer and the area while it is open, `C-Return` opening the
-   folder in view through the `open` path, and a bare `td-photo` opening
-   the window. Landed. (e) The mode strip and the filter strip over
-   td-ui's bezelled button strip, the mode strip a target in every mode.
-   Landed. (f) The export view: `export-mode` (`E`, the strip's Export)
-   over the area, the quality and long-edge settings (`settings`, the
-   user's `export` file, the `quality` and `long-edge` actions and the
-   `Settings` effect), the area shrink (`image::Shrink`) in the
-   export runner, `export-picks` (`C-e`, the button, the `ExportPicks`
-   effect, the batch note) and `td-photo export-picks ROLL`. Landed.
-   (g) AVIF, in landings: the AV1 still-picture encoder in pure `std`
-   (`transform`, `cdf`, `av1`), held to dav1d. Landed. The HEIF
-   container (`avif`), the export settings' `format` and `--format` on
-   the export verbs. Landed. The view's format row, its buttons and the
-   `format` action. Landed. The raw's camera, lens and exposure as the
-   AVIF's Exif item (`exif`). Landed. The same as the JPEG's APP1.
-   Landed.
-7. Packaging: the cargo recipe staging td-ui, the image entry, and the
-   recipe check that develops the synthetic frame in the built artifact.
-   Landed.
-8. The develop history, in landings. (a) The sidecar history: `step-N` lines
-   with the develop keys their summary, seeded from a file without one, `undo`,
-   a step toggled or deleted, `reset` clearing it, and `edit FILE undo`; the
-   history pane at the develop view's left with its Toggle, Delete and Undo
-   buttons, `Up` and `Down` walking its selection in develop, the `undo` (`z`),
-   `step-toggle` (`t`) and `step-delete` (`Backspace`) actions and their
-   effects, and the step count and selection in `state`. Landed; a run of
-   edits to one key folding into its step landed after. (b) The develop
-   controls: a tool strip above the preview with the crop, uncrop, undo and
-   reset buttons and the exposure in a td-ui slider (`chrome::Slider`) beside
-   its step buttons, a look strip with the looks on `C-1`..`C-9`, and the status
-   row naming the crop sub-mode. Landed. (c) A filmstrip of the shown photos
-   under the preview, `Left` and `Right` or a press moving between them. Landed.
-   (d) The crop tool: a press off the crop in crop-adjust (or off its handles,
-   with no crop) draws a fresh crop over the whole frame the sub-mode develops,
-   its handles adjust it, and leaving the sub-mode applies it, so the crop is
-   chosen and adjusted over its own content before the preview crops. Landed.
-   (e) The zoom: Fit and 100% on the tool band, `Z`, `f`, `]` and `[`, the
-   wheel stepping 25, 50 and 100 percent from the fit, a pan over the
-   zoomed box, the zoomed level 2 from level 1 through half zoom and from
-   level 0 past it, and `--preview --zoom`. Landed. (f) The photo's contrast:
-   a develop key before the look, `.` and `,`, `contrast`. Landed. (g) Auto:
-   the rule (`auto`), one step setting exposure and contrast, `a` and `edit
-   FILE auto`, measured on the pool. Landed. The picks' auto: `A`,
-   `auto-picks`, `AutoPicks`, the batch note and `td-photo auto-picks ROLL`.
-   Landed. (h) The look's intensity: a develop key blending the look with
-   what it was given, `'` and `;`, `look-intensity`, a slider in the look
-   band. Landed; up to twice the look after. (i) The pane's sliders:
-   labelled rows between the history and its buttons, Contrast first.
-   Landed. (j) The tonal regions: highlights, shadows, whites and
-   blacks, four develop keys and one luminance curve after the contrast,
-   their actions and rows in the pane. Landed. (k) Clarity: a develop
-   key raising or smoothing local contrast in the midtones about a
-   blurred map of the whole frame, its action and row in the pane.
-   Landed. (l) Matching the camera: `match-look`, a look fitted to the
-   roll's embedded previews. Landed. (m) The default look:
-   `default-look`, the look a sidecar without one develops with, and
-   `look none`. Landed. (n) Comparing with the camera: `\` shows the
-   raw's embedded JPEG in the develop box. Landed. (o) The shadows'
-   keys: `s` and `S` nudge the shadows a twentieth (`shadows-in`,
-   `shadows-out`). Landed. (p) The default look from the window: `D`
-   (`default-look`) makes the photo's look the default. Landed. (q) The
-   camera match from the window: `M` (`match-look`) fits the open roll
-   on the pool into the next free `camera-match` stem. Landed. (r) The
-   clarity's keys: `k` and `K` nudge the clarity a twentieth
-   (`clarity-in`, `clarity-out`). Landed. (s) The spot meter:
-   `spot-auto X Y`, a Control press on the develop and `edit FILE spot
-   X Y` expose for a face or any spot the user points at. Landed. (t)
-   Lighting: an Active D-Lighting-style local tone map, a develop key
-   lifting dark neighbourhoods and holding bright ones about an
-   edge-aware map of the frame's light, its keys `i`/`I`, action and
-   pane row. Landed. (u) The histogram: the shown frame's channels in a
-   band over the pane's labelled rows, so an exposure's shift and a
-   shadow lift's stretch read apart. Landed.
-9. Later: DNG and JPEG rolls, the Nikon High Efficiency codec, a
-   better full-resolution demosaic, highlight reconstruction, the
-   `.dtstyle` translator, and ratings.
+DNG and JPEG rolls, the Nikon High Efficiency codec, a better
+full-resolution demosaic, highlight reconstruction, the `.dtstyle`
+translator, ratings, a live scaled preview under the crop marquee, and
+reshaping the current crop when an aspect ratio is picked.

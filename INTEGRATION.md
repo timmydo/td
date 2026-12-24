@@ -121,9 +121,9 @@ Run the forge variant with `td-recipe-eval native-boot-forge
 /absolute/path/to/td-vmm`. It boots a persistent disk and a private SSH
 peer. The peer transfers a disposable client to the primary account.
 That client imports main and clones with stock Git. It submits eight
-successive changes, checking the higher priority of two outbound slots
-verifies each bundle. Each round requires refusal before approval,
-explicit approval and landing.
+successive changes. Two outbound workers of different priority wait, and
+the higher one must check each change and verify its bundle with stock Git.
+Each round requires refusal before approval, explicit approval and landing.
 The enrolled review gateway must answer no request through those
 landings.
 Check refusal of delegated and mismatched certificate approvals,
@@ -562,15 +562,9 @@ memory like any check, so a host of its own keeps it out of the agents'
 way. No branch's
 `ready` runs it, so the integration boots run after landing: the
 selection prints that the tier is deferred to main, and names in its
-notes a change to the boot path — the code, manifest, lock or build
-script of td-boot, td-btrfs, td-btrfs-format, td-desktop-peer, td-firstboot,
-td-init, td-install, td-install-consent, td-install-plan,
-td-install-vm-test, td-json, td-kexec, td-login, td-protector, td-sh, td-sh-syntax,
-td-svc, td-svc-model, td-tpm, td-vmm or td-vtpm, or the recipe of the same name; the linux-x86-64,
-kernel-probe-initramfs,
-system-x86-64, server-x86-64, builder-server-x86-64 or
-forge-server-x86-64 recipe; the
-oracles' code, td-nocloud's seed writer among it; or the integration and native test dispatch in `builder/src/`. The cost is that a
+notes a change to the boot path, which is the crates and files
+`BOOT_CRATES` and `BOOT_FILES` name in `builder/src/affected.rs`, a boot
+crate's recipe among them. The cost is that a
 boot-breaking change is found on main, after it lands. A branch that
 expects to touch the boot can run the tier by hand with `td-builder
 check integration` before pushing.

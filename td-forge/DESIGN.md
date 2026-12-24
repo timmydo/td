@@ -5,9 +5,8 @@ repository, accept private contributions, review them from a phone or a
 workstation and authorize what lands. A coding agent is one
 kind of contributor. An ordinary Git client is sufficient to contribute.
 
-This is the target contract for td-forge and its native Git library,
-td-git. The **available surface** below is the implementation boundary.
-The rest describes the constraints on services as they are added.
+This is the contract of td-forge and its native Git library, td-git. The
+**available surface** below is what exists today.
 
 ## Available surface
 

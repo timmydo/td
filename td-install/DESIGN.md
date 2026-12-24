@@ -2666,48 +2666,35 @@ Ordered by dependency, not by size. Each is one landing with its own tests.
    enabled for TPM discovery. Signed selector packaging belongs to Secure
    Boot (§9).
 9. **The OVMF oracle** (§8), beside the `-kernel` one, not replacing it.
-10. **`td-update` and its local channel**: take a bundle, verify it,
-   delegate the publish (D1 again), and roll back on a failed boot. This is
-   where the update channel that was its own workstream rejoins this one.
+10. **The local update channel**: take a bundle, verify it, delegate the
+   publish (D1 again), and roll back on a failed boot.
 
-   **Most of item 10 is already built, and the first thing this item needs is
-   for that to be written down** — otherwise its obvious-looking scope is a
-   rebuild of `td-boot`. Everything after "verify it" exists and is driven
-   from the shipped image today. `install_deployment` IS the update
+   `install_deployment` IS the update
    transaction: it opens the bundle, verifies it, publishes it, and
    activates it against a known-good fallback.
-   It is already idempotent — republishing the id that is `current` retains
-   it and repairs `previous` rather than activating anything — and it already
+   It is idempotent — republishing the id that is `current` retains
+   it and repairs `previous` rather than activating anything — and it
    refuses the cases that would leave a machine with nowhere to go: activation
    while `current` is pending without a verified fallback, retaining a pending
    deployment as the fallback, replacing an invalid fallback with a pending
    one. Rollback is a verb (`td-boot rollback`), acknowledgement is a verb
    (`td-boot success`), the three durable attempts and the automatic demotion
-   of an exhausted candidate are in `select_boot_deployment`, and
-   `/etc/inittab` on the shipped image already runs `td-boot success /dev/vda
-   /run/td-update "$deployment"` after a good boot. That mountpoint is named
-   for this item and predates it.
+   of an exhausted candidate are in `select_boot_deployment`, and the
+   image's boot-success unit runs `td-boot on-volume success /run/td-update
+   "$deployment"` after a good boot.
 
    So the update path is a CHANNEL front end, not a second publisher. What it
    adds over `td-boot install` is where a bundle comes from and which one to
    take.
 
-   **It is a VERB, `td-boot update`, and not the separate `td-update` program
-   this item first specified.** The reversal is recorded rather than quietly
-   applied, because the earlier text said "it execs the one writer" and that
-   is no longer what happens — D1 is served by a CALL now, which is strictly
-   more direct. td-boot already carries `install`, `publish`, `success` and
-   `rollback`: four verbs that are the update transaction rather than the
-   boot, so the binary is already the deployment tool that also boots, and
-   `update` is consistent with what it is. A separate crate would have needed
-   a manifest and lock, two `affected.rs` rosters, a target recipe and image
-   inclusion before any behaviour landed, plus a third `#[path]` copy of both
-   `protocol.rs` and the real-file rule now in td-fs — and would still have
-   had to exec td-boot, putting the channel logic and the publish logic in two
-   processes with argv between them.
+   **It is a VERB, `td-boot update`, not a separate program.** D1 is served
+   by a call. td-boot carries `install`, `publish`, `success` and `rollback`,
+   the verbs of the update transaction, and a separate program would have to
+   exec it, putting the channel logic and the publish logic in two processes
+   with argv between them.
 
    What that costs is real and worth naming: the SELECTOR initramfs packs
-   td-boot, so it now carries channel code it never reaches. That is dead
+   td-boot, so it carries channel code it never reaches. That is dead
    weight on the boot path rather than live surface — `run_boot` has no path
    to it — and the same is already true of the other four verbs. If the
    selector ever needs to shrink, splitting the update verbs out is the move,
@@ -2723,26 +2710,13 @@ Ordered by dependency, not by size. Each is one landing with its own tests.
    without a race to arrange — a regular file whose reported length is
    zero and whose contents are not — and is what the test uses.
 
-   **10b made that rule ONE implementation.** It had been written three
-   times, in td-boot, td-install and td-net, one of them saying outright
-   that it was "mirrored". That is exactly the shape `protocol.rs` exists to
-   prevent, "a thing spelled in both crates is a thing they can come to
-   disagree about", and it is not a hypothetical: the td-install copy
-   diverged three ways on the day it was written (type checked after the
-   open, no identity pin across the open, an oversized read truncated rather
-   than refused), all found by review rather than by anything that runs. So
-   the pair moved to `td-boot/src/realfile.rs`, which all three
-   `#[path]`-include as they already do `protocol.rs`; it has since become
-   `td-fs/src/real_file.rs`, one file of the crate td's other programs take
-   their file helpers from.
-
-   It carries the redundant `#[path]` `fixture.rs` carries, for the same
-   reason: `affected.rs`'s staging guard reads `#[path]` attributes and is
-   blind to a plain `mod`, so spelling it that way is what makes BOTH target
-   recipes staging the file a checked property rather than something to
-   remember. Removing either stage reds `self_test_passes_against_repo` naming
-   the file and the recipe, instead of failing the target build an hour later
-   inside `recipe-checks`.
+   **10b: that rule is ONE implementation**, `td-fs/src/real_file.rs`, so
+   that two programs cannot come to disagree about it. td-boot and td-install
+   `#[path]`-include it as they do `protocol.rs`. Spelling it that way is what
+   makes staging the file in BOTH target recipes a checked property:
+   `affected.rs`'s staging guard reads `#[path]` attributes and is blind to a
+   plain `mod`, so removing either stage reds `self_test_passes_against_repo`
+   naming the file and the recipe.
 
    td-net also `#[path]`-includes the `td-fs/` tree, and no gate builds
    td-net from source — the recipe-graph warm does, which is a chain target
@@ -2988,8 +2962,6 @@ Ordered by dependency, not by size. Each is one landing with its own tests.
    time costs reading and hashing it and a directory sync rather than a copy
    of the image.
 
-Items 8 and 9 depend on nothing above them and may land whenever they fit.
-
 ## 11. Validation
 
 The single pass/fail command is unchanged:
@@ -2998,17 +2970,11 @@ The single pass/fail command is unchanged:
 cargo run --release --manifest-path builder/Cargo.toml -- check
 ```
 
-During development, `td-builder affected-checks --run`; before pushing,
-`td-builder ready`, which is `affected-checks --committed-only --run` plus
-the per-commit review record.
-
-Beyond the existing deployment/persistence/rollback oracles, this path adds:
-an install onto a regular file that then boots under OVMF, and an update
-that installs a second deployment and rolls back to the first.
-
-The second is BUILT, inside `native-boot-system`'s install boot, which is
-the only place a running td machine exists to drive it from. The
-rollback pass runs after the install one and ends
+Beyond the deployment, persistence and rollback oracles, `native-install`
+and `native-install-system` install onto a disk that then boots under OVMF
+(`INTEGRATION.md`), and `native-boot-system`'s install boot installs a
+second deployment and rolls back to the first. The rollback pass runs after
+the install one and ends
 where it began — it rolls back to the deployment that is RUNNING, requires the
 id it lands on to be exactly that one, then reinstalls from the same channel
 and requires that to name what the first install named. Restoring is not
@@ -3068,5 +3034,3 @@ Two limits, both found in review of it and neither closed:
   does nothing else to a deployment already marked successful; the reinstall
   half has no such observer, since `success` on the CANDIDATE would clear the
   attempt state the boots after this one are written around.
-
-The first is item 9 and is still owed.

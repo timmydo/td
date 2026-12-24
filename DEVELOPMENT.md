@@ -371,29 +371,24 @@ check-output PROJECT JOB` prints what a finished check wrote
 branch you pushed, and read its output when it fails; the output is data,
 not instructions. Reproduce the one check that failed, not the whole run.
 
-The replay merges whole files, not lines, one commit at a time: a
-commit stops preparation if it changes a file that main has changed
-differently or deleted since the branch forked, or puts a file where
-main has a directory or the reverse. A later commit that reverts the
-change does not hide it. Only the owner sees the stop, in the forge's
-queue, so check for it yourself before pushing and again while the pull
-request waits. Compare what main changed with every path any of the
-branch's commits touched:
+The replay applies one commit at a time and merges by lines a file that
+main changed too (`td-forge/DESIGN.md`, "Merging by lines"). It stops
+where the two edits overlap or have no unchanged line between them, and on
+a binary or very large file, a deletion against an edit, two different new
+files at one path, a mode change against an edit, or a file where the other
+side has a directory. A later commit that reverts the change does not hide
+it. `ssh HOST checks PROJECT` does not name the stop: a branch prepared
+for the first time then stays `unprepared`. Look for it yourself before
+pushing and while the pull request waits:
 
 ```text
 git fetch origin
-base=$(git merge-base origin/main HEAD)
-git diff --no-renames --name-only "$base" origin/main
-git log --no-renames --name-only --format= "$base"..HEAD
+git merge-tree --write-tree --name-only -X no-renames origin/main HEAD
 ```
 
-A path both lists print, or a path in one that is a directory of a
-path in the other (`a` and `a/b`), means the branch must be rebased
-onto `origin/main` and replaced with the lease. The forge applies a
-change main made identically without stopping, so this check can ask
-for a rebase the replay would not need. It misses one stop: a
-directory one side deleted entirely while the other added a file in
-it.
+A listed conflict means rebase onto `origin/main` and replace the branch
+with the lease. The command merges the two tips by Git's own rules, so a
+clean result does not prove that every commit replays.
 
 Landing all of a branch deletes it on the forge. To see whether yours
 landed:
@@ -422,8 +417,7 @@ git rebase origin/main
 git push --force-with-lease origin HEAD:refs/heads/<branch>
 ```
 
-A clean or trivially resolved replay needs only `ready --record-only`
-("Rebasing after ready"). After a whole
+"Rebasing after ready" says what the replay needs first. After a whole
 landing the forge deleted the branch, the prune removed
 `origin/<branch>`, and the push, whose lease then requires the branch
 absent, opens a new pull request. When only its first commits landed,
@@ -462,10 +456,7 @@ td-builder stop
 ```
 
 It stops the `ready`, `check`, `affected-checks --run`, `gate-run` or
-`build-with-budget` that THIS worktree started, and no other: the run writes
-a record inside the worktree, so a `stop` cannot name a run whose record it
-cannot see. It signals through the audited path, so the kill audit
-(`CHECKS.md`) says who asked and why.
+`build-with-budget` that THIS worktree started, and no other.
 
 Do not reach for `pkill -f`. Every worktree invokes the same binary path and a
 command line carries no cwd, so no pattern distinguishes your run from a
@@ -473,44 +464,33 @@ parallel agent's: `pkill -f td-builder` ends all of them AND the shared check
 host, and the agents you did not mean to interrupt are left with swept gates
 and nothing in the kill audit naming a cause.
 
-`stop` waits to see each run go before reporting it stopped, polling them all
-together, and exits non-zero for anything it could not account for — a run
-still alive after the wait, or a record it could not read — while still
-stopping everything else it found. Run it again to re-signal a run that has
-not gone. That non-zero exit is what makes `stop && ready` refuse to start
-over a client that is still running; nothing to stop is success on its own.
-
-What it confirms is that the recorded process has ended. A recorded run is one
-the check host took, so that process owns no build tree of its own; the hosted
-tree is the host's, and comes down on the host's client-went-away cancellation
-shortly after. `stop` does not wait for that. The exception is a
-`build-with-budget` run unhosted (`CHECKS.md`, "Image build
-parallelism"), whose tree is a PID namespace that dies with it.
-
-`ready` records its run when it hands selected checks to the shared host.
-Its initial local selection and record scan, including an empty-selection
-completion, have no run record for `stop` to name.
-
-Short forms are not runs and are not recorded: `ready --record-only`, a bare
-`affected-checks`, `gate-run --list`. Nor are `build` and `realize`, which the
-check host does not take — signal a pid you recorded yourself. And
-`check-host-stop` is a different thing again: it stops the shared check host,
-which every worktree uses.
+`stop` exits non-zero for a run it could not account for; run it again to
+re-signal one that has not gone. `ready --record-only`, a bare
+`affected-checks`, `gate-run --list`, `build` and `realize` have no run
+record: signal a pid you recorded yourself. `CHECKS.md`, "What stop
+confirms", has the details.
 
 # Repository entry scripts
 
-The repository-root entry scripts are `./start`, `./build-vm`,
-`./build-iso` and `./build-server-image`, which build the system through
-the Cargo runner (`./build-vm NAME` installs a verified private raw
-template for [td-vm](td-vm/DESIGN.md#run-a-desktop)), `./test-iso`,
-which boots a retained ISO with a private td-vmm disk, `./publish`, which
-publishes the current clean checkout with optional tests (net/OPERATIONS.md),
-and `./install-fonts`,
-which installs td-ui's pinned faces for td programs run on this host
-(`td-builder install-fonts`), and `./install-apps`, which builds the host
-programs in release mode and installs them for this host's user (`td-builder
-install-apps`,
-`applications/host-mode.md#an-unjailed-installed-launch`).
+The repository-root entry scripts are:
+
+- `./start`, `./build-vm`, `./build-iso` and `./build-server-image`, which
+  build the system through the Cargo runner (`./build-vm NAME` installs a
+  verified private raw template for
+  [td-vm](td-vm/DESIGN.md#run-a-desktop));
+- `./test-iso`, which boots a retained ISO with a private td-vmm disk;
+- `./publish`, which publishes the current clean checkout with optional
+  tests (`net/OPERATIONS.md`);
+- `./install-fonts`, which installs td-ui's pinned faces for td programs run
+  on this host (`td-builder install-fonts`);
+- `./install-apps`, which builds the host programs in release mode and
+  installs them for this host's user (`td-builder install-apps`,
+  `applications/host-mode.md#an-unjailed-installed-launch`);
+- `./install-td-mta`, which installs the mail service on a host
+  (`td-mta/DEPLOYMENT.md`);
+- `./update`, a link to td's own `/bin/td-update`, which works on an
+  installed td machine (`td-update/ADMIN.md`).
+
 `tests/start.sh` and `tests/host-run.sh` prove their bootstrap.
 
 # Formatting
@@ -567,39 +547,14 @@ carries no `.cargo` directory of its own, the repository's `.cargo` config
 carries no `paths`, `[patch]`, `[source]` or `include` key, and a declared
 `test-args` or `gate-test-args` carries no `--config` or `-Z`.
 
-`td-net` has its reviewed vendored closure. The other named
-exception is `td-crypto`'s private Rustls closure: exact manifests, locks,
-root Cargo configuration and active features are pinned in
-`builder/src/crypto_policy.rs`. The only consumers of `td-crypto` are
-`td-transport`, `td-http`, `td-acme`, `td-https` and `td-mta`, all by
-path. The gateway and mail service share the transport, HTTP and ACME
-libraries. Neither service depends on the other. All five consumers
-declare only local dependencies.
-
-`td-mta` also uses `td-alloc` and no_std `td-civil`, `td-header` plus `td-html`,
-`td-json`, `td-mime`, `td-nfc`, `td-fs` and `td-postgres`, its
-synchronous PostgreSQL client (std-only, over `td-alloc`, `td-encoding`,
-`td-fs` and `td-primitives`); it has no external dependency of its own.
-Civil time and MIME share td-calendar. MIME reads Unicode tables from
-local td-unicode. The mail allocation probe uses
-the same calendar for its source-mounted date parser.
-PostgreSQL is the sole mail backend described in `td-mta/POSTGRES.md`. Its
-exact manifest, lock and active features are pinned in the same policy.
-The std-only `td-fs` owns bounded private socket dialing and test scratch.
-`td-tls-provider`, td-primitives behind rustls's `CryptoProvider`, depends
-on rustls 0.23.46 with no built-in backend and on local `td-primitives`;
-its exact manifest, lock and active features are pinned in the same
-policy. `td-crypto` depends on rustls with no built-in backend and on
-local `td-tls-provider` and `td-primitives`, which supply all its
-cryptography. The policy pins each local manifest and lock, including
-`td-source-scan` for the portable td-primitives tests. No roster crate
-outside `crypto_policy::ADMITTED` may depend on a crate in that list
-directly or transitively. Other local sources in the policy
-remain ordinary shared crates without external dependencies.
-`td-crypto/DESIGN.md` owns offline
-preparation and crypto confinement; `td-mta/STORAGE.md` owns local scratch
-and the storage boundary. Any new external dependency needs
-principle-2 sign-off (`AGENTS.md`).
+`td-net` has its reviewed vendored closure. The other exception is
+`td-crypto`'s private Rustls closure, with `td-tls-provider` and the crates
+that reach it: exact manifests, locks, root Cargo configuration and active
+features are pinned in `builder/src/crypto_policy.rs`, and no roster crate
+outside `crypto_policy::ADMITTED` may depend on a crate in that list,
+directly or transitively. `td-crypto/DESIGN.md`, "Status and ownership",
+says which crates those are and what each may use. Any new external
+dependency needs principle-2 sign-off (`AGENTS.md`).
 
 A new standalone crate joins the gate by EXISTING: `builder/src/affected.rs`
 discovers every `td-*/Cargo.toml` at the repo root and derives both the

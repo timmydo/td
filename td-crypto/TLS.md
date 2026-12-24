@@ -12,9 +12,8 @@ key and retirement state. The private algorithm provider implements the
 fixed suite/group/signature lists below; configurations apply their
 fixed policies and immutable name routing. DESIGN.md records implemented
 acceptance and output contracts. td-mta's listeners and outgoing
-connections use them (td-mta/IMPLEMENTATION.md, M07 "Status"). The
-resource/failure qualification in DESIGN.md and rows 1 and 5 below, which
-were to precede that use, remain open.
+connections use them. The resource/failure qualification in DESIGN.md and
+rows 1 and 5 below remain open ("Open qualification").
 
 All public types are td-owned and expose only std or td-crypto types.
 Backend configuration, certificate, verifier, error and connection objects
@@ -516,8 +515,23 @@ records; the adapter also closes the socket. Close/abort are idempotent.
    generations, all admitted sessions and worker warm-up. Qualify
    normal and refused peers on the isolated musl artifact, then enable service.
 
-td-mta enabled service after row 4 with rows 1 and 5 incomplete; their
-qualification remains open (td-mta/IMPLEMENTATION.md, M07 "Status").
+### Open qualification
+
+td-mta serves with rows 1 and 5 incomplete. What remains open is:
+
+- Gateway authorization reaches no runtime. Verified pin and peer-address
+  evidence and `check_gateway_policy` exist, but `serve` refuses gateway
+  listeners and receiving refuses a session carrying gateway evidence.
+- The shared clock's serialized callback cuts four busy established
+  sessions' record throughput to under a third of what private clocks give
+  (DESIGN.md, "Health and clock contention"). Removing it changes
+  `UtcClock`'s contract, and its cost at service load is not measured.
+- Retained peer state, decoded-message expansion, separate header and body
+  polling, and admission of concurrent sessions and simultaneous traffic are
+  not all accounted.
+- Handshake, certificate and backend allocations are not qualified, nor is
+  row 5's measurement of complete generations, all admitted sessions and
+  worker warm-up.
 
 No row authorizes new dependencies or unsafe surfaces. Every implementation
 increment receives the normal review and ready workflow. Tests contact only

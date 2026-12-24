@@ -522,8 +522,8 @@ Their connections follow the handshake pace, but timed requests do not. Each
 connection stays within the server's 32-request cap. They measure sustained
 throughput at the reported concurrency, not maximum supported capacity.
 
-This is a first slice of DESIGN section 15 and IMPLEMENTATION M23, not
-their qualification: no 1 GiB corpus, search, queue retry or
+This is a first slice of DESIGN section 15, not
+its qualification: no 1 GiB corpus, search, queue retry or
 certificate rotation, one account, one host, loopback only, and RSS
 sampled every 20 ms, so a shorter peak can be missed; VmHWM bounds it.
 Page cache and cgroup memory are not recorded.

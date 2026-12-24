@@ -91,10 +91,7 @@ including Save As for untitled tabs and cancellation during a pending save.
 Save conflicts now offer Reload / Save As / Cancel. Dirty Reload requires
 a separate explicit discard answer and uses an atomic model/baseline handoff.
 
-The rules below define version 1; milestones identify the
-order of implementation, not choices left to each implementing agent.
-The deliverable is a usable editor, reached through independently tested
-core, UI, and integration increments. The separate GPU prerequisite is
+The rules below define version 1. The separate GPU prerequisite is
 described under Rendering and reuse.
 
 The implementation uses Rust and `std`, with no external Cargo dependencies,
@@ -1404,10 +1401,10 @@ moved out of it, named from the repository root:
 | `font.rs`, `font_data.rs` | Reuse the checked PSF2 decoder and pinned Unifont face; carry font provenance and license into standalone packaging. |
 | `wire.rs` | Reuse the existing framing codec as shared source, including its malformed-input tests. |
 | `conn.rs` | Reference for object allocation and descriptor lifetime; the editor's connection is td-ui's `wayland::Connection`, kept separate from this module because it imports td's exact keymap. |
-| `td-term/src/app.rs` (was `term_client.rs`) | Reference for configure/ack, release, resize, clipboard and focus lifecycle over td-ui's client; do not fork the terminal loop into the editor. |
-| `td-widgets/src/vt_render.rs` (was `render.rs`) | Reuse bounded glyph drawing and pixel-oracle approach, not terminal `Snapshot`/SGR data structures. |
+| `td-term/src/app.rs` | Reference for configure/ack, release, resize, clipboard and focus lifecycle over td-ui's client; do not fork the terminal loop into the editor. |
+| `td-widgets/src/vt_render.rs` | Reuse bounded glyph drawing and pixel-oracle approach, not terminal `Snapshot`/SGR data structures. |
 | `socket.rs` | Reference for explicit socket lifecycle and refusal of live endpoints; editor control must enforce its own path ownership. |
-| `keyboard.rs`, `td-widgets/src/vt_keys.rs` (was `keys.rs`) | Reuse repeat/chord concepts and td test fixtures; terminal escape sequences and the fixed US keymap are not portable editor input. The editor gets the XKB compiler and repeat policy through `td-ui`. |
+| `keyboard.rs`, `td-widgets/src/vt_keys.rs` | Reuse repeat/chord concepts and td test fixtures; terminal escape sequences and the fixed US keymap are not portable editor input. The editor gets the XKB compiler and repeat policy through `td-ui`. |
 | `buffer.rs` | Compositor surface-storage and accounting design reference, not an editable text buffer. |
 | `ui.rs` | Reference for pure rendering and input models, not a toolkit or the editor's state model. |
 
@@ -3853,31 +3850,11 @@ td-builder's automatic cargo test/clippy gate and commits a `Cargo.lock`
 listing itself and, at most, the sibling roster crates it depends on by
 path. Target recipe/image work also owes the profiler contract.
 
-## Independently landable increments
+## Not built
 
-1. Tested safe editor core: the specified scalar transactions, tabs,
-   undo/redo, both key profiles, paragraph filling and headless command
-   replay, with the exact limits above.
-2. First usable Wayland window: shared codecs and audited descriptor/file
-   adapter, reference bitmap rendering, US keyboard input, open/save, prompts
-   and clipboard; deterministic protocol/pixel proof and the Weston US test.
-   The safe layout, bitmap reference renderer and input controller are landed
-   prerequisites; they do not by themselves complete this window milestone.
-3. On-demand whole-document spelling and complete local control: explicit
-   scans, result marking/invalidation, paged semantic queries and frame
-   synchronization. Exercise the production dispatcher through both inputs.
-4. Source-built recipe and td-mail jail integration: staged shared sources and
-   data licenses, runtime closure, file grants, `$EDITOR`, debug companions,
-   and a test of the actual caller's child lifetime, draft retention and
-   explicit user removal.
-5. GPU editor rendering after the separately specified graphics producer and
-   jail/compositor prerequisites. Validate both reference and GPU backends
-   against the same scene operations and image oracles. A software-only
-   milestone does not complete this objective.
-6. Embeddable document view: `Geometry::pane`, the pane controller with
-   `Event::Frame` and `Event::ReadOnly`, the pixel oracle holding a pane to
-   a window's document region, and this document's embedding contract, so
-   td-news and td-mail can show and compose text in their own windows.
+GPU editor rendering waits for the graphics producer and the jail and
+compositor prerequisites. It must be validated against the same scene
+operations and image oracles as the reference renderer.
 
 More keyboard layouts, grapheme/IME editing, language-aware filling,
 multilingual spelling and mail submission are outside version 1. They need

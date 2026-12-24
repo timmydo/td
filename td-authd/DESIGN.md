@@ -917,7 +917,7 @@ a ledger name, and one that begins with a digit or a hyphen (`1box`,
 `-x`) is not, so td-sandbox's one-time import reports and drops such a
 profile, as the repository user decided (td-sandbox/DESIGN.md,
 "Import"); its names now are the ledger's. A workspace's account is a
-td-agent slot (WORKLOADS.md step 8), reused once a deletion frees it,
+td-agent slot (WORKLOADS.md), reused once a deletion frees it,
 and root admits no other workspace name, at allocation and preparation
 alike (`workspace_slot`): `agent-N`, a conversation's, for N from 1
 through 960 (`AGENT_SLOTS`), and `review-N`, a review's, for N from 1
@@ -1143,10 +1143,10 @@ account's current rows. After this transition, changes come only from
 "Grant requests" below or root editing the file, and take effect at the
 account's next launch.
 
-Rolling back to a deployment from before this table (WORKLOADS.md step 6's
-first landing) re-grants Firefox's `Downloads` by that deployment's own
-boot unit whatever the table says, and leaves the table and the view tree
-in place, harmless: nothing there reads them.
+Rolling back to a deployment from before this table re-grants Firefox's
+`Downloads` by that deployment's own boot unit whatever the table says, and
+leaves the table and the view tree in place, harmless: nothing there reads
+them.
 
 ## Grant requests
 
@@ -1955,10 +1955,9 @@ blocking wait, as `application-start`'s admission child does; a serving
 authority must run it as its own process rather than in its loop.
 
 None of these is elevation (td-software/DESIGN.md §3): each runs the
-application's own account on its own cache or state, which a first
-launch and the forced check did before td-software's cutover
-(td-software/DESIGN.md §6.4), or the runtime account on the runtime
-store, which holds only what an application's install asked for. The
+application's own account on its own cache or state, or the runtime
+account on the runtime store, which holds only runtimes the owner asked
+to install or an application's install needed. The
 confinement test pins the one program, the two accounts and argument
 shapes, the order of parse, startup audit, admission or allocation and
 spawn, td-firstboot's two verbs, and no environment beyond the cleared
@@ -2520,7 +2519,7 @@ publication.
 
 A workspace instance is td-agent's jailed tool host (td-agent/DESIGN.md)
 run in a slot as the slot's `workspace` ledger account `tdwUID`
-(WORKLOADS.md, step 8), reaching the human's directories only through
+(WORKLOADS.md, "A launch"), reaching the human's directories only through
 views root publishes for it from the instance's plan. The unconfined
 td-agent workspace stays the human's and never comes here. `workspace
 launch SLOT PROFILE RUNTIME WORD...` names td-jail's profile,

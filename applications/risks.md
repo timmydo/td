@@ -21,9 +21,8 @@ Ranked by how likely they are to change the plan:
    divergence is an app that works in testing and hangs on a filtered
    signal in life. Mitigated by a pure, vectored policy engine and the
    real-GLib-client harness.
-4. **The curated set's maintenance cost is td's**, which is the
-   standing cost `applications/build-first.md` accepted rather than a
-   surprise. A seed bump is a pin review plus a rebuild; the risk is
+4. **The curated set's maintenance cost is td's.** A seed bump is a pin
+   review plus a rebuild; the risk is
    that it is *nobody's job* by default, and the mitigation is that
    every package's pin is a reviewed line in one file rather than an
    update policy in code.

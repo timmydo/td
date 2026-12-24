@@ -133,8 +133,8 @@ keeps these invariants:
    optional signed image delivery materializes a complete deployment from that
    graph, without changing its target trust roots. System deployments retain
    `current` and `previous` and boot
-   one; the future application tier retains versions side by side and selects
-   one with a pointer. The system runs one thing; applications run many.
+   one; a Flathub application keeps the same two and selects one with a
+   pointer. The system runs one thing; applications run many.
 7. **Passwordless, not authorization-less.** Human authentication defaults to
    TPM plus PIN, with FIDO2 plus PIN as an alternative. PINs authorize
    hardware-protected keys; TPM possession alone is device binding, not user

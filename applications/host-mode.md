@@ -254,10 +254,7 @@ broker.
 
 ## Interface and acceptance test
 
-A thing with no milestone, no interface and no acceptance test is how a
-required thing quietly becomes a permanent one
-(`applications/milestones.md`). So host mode gets an interface and an
-acceptance test:
+Host mode has an interface and an acceptance test:
 
 - **`--host`, explicit and never inferred.** Not auto-detection, which is
   precisely how a fixture becomes a supported configuration. Absent the

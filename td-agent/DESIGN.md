@@ -3228,7 +3228,7 @@ Interrupting closes the fetch connection. Not every provider stops
 generating, or billing, when the stream closes; the interrupt says so.
 
 **Requests.** A request that does not stream is made with
-`td_fetch::post`, `stream` absent, the reply capped at 512 KiB so
+td-fetch-client's `post`, `stream` absent, the reply capped at 512 KiB so
 it fits a log line. `http-referer` is `https://github.com/timmydo/td`.
 
 - **The body** is `HEAD`, the prefix and the messages, in the shape
@@ -3335,12 +3335,11 @@ it fits a log line. `http-referer` is `https://github.com/timmydo/td`.
 
 **Streaming.** A turn's request streams. Its head has
 `"stream":true` after `max_tokens`, so the logged head still rebuilds
-the exact body; it is sent with `td_fetch::post_stream`, the frames'
+the exact body; it is sent with td-fetch-client's `post_stream`, the frames'
 sum bounded at 32 MiB, since every delta is a JSON object of its own,
 many times the text it carries. A title request stays counted, with
-`td_fetch::post` and its 512 KiB cap: it is short, drawn nowhere and
-never interrupted. `td_fetch` was then td-news's copy, unedited; it is
-now the td-fetch-client crate.
+`post` and its 512 KiB cap: it is short, drawn nowhere and never
+interrupted.
 
 - **The stream** is read on a thread of the conversation process's own,
   which hands its head and each frame to the turn through the channel
@@ -3405,9 +3404,8 @@ now the td-fetch-client crate.
   stream's, its turn finishes with `C-r` offered and an outcome saying
   the stream was closed but not every provider stops generating, or
   billing, when a stream closes. The connection itself closes when the
-  stream's thread wakes for its next frame: `td_fetch`'s `Stream` can be
-  closed only by the thread reading it, and the shared client (now the
-  td-fetch-client crate) is not edited here. OpenRouter's
+  stream's thread wakes for its next frame: td-fetch-client's `Stream` can
+  be closed only by the thread reading it. OpenRouter's
   `: OPENROUTER PROCESSING` comments make that prompt, and the service's
   two-minute idle deadline bounds it
   against a silent origin; a request interrupted before its head came

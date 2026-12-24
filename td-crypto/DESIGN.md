@@ -738,7 +738,7 @@ are unchanged. This is an algorithm policy component, not a configuration
 handle, key-signing bridge or session API. Version selection, role policy,
 SNI, ALPN, clock and resumption followed in later increments; resource
 qualification, also set before service use, remains open
-(td-mta/IMPLEMENTATION.md, M07 "Status"). td-tls-provider's key provider is
+(TLS.md, "Open qualification"). td-tls-provider's key provider is
 not restricted by these algorithm lists; it loads only one P-256 PKCS#8
 shape. Production configurations use the owned P-256 signing bridge and
 never load keys through with_single_cert or equivalent APIs.
@@ -899,7 +899,7 @@ verification time and the raw-IP SNI hazard. Backend connections in these
 fixtures do not substitute for public session enforcement. Constructors and
 provider work allocate within the still-unqualified TLS allowance. td-mta
 enabled service before M07e completed its remaining contracts, which stay
-open (td-mta/IMPLEMENTATION.md, M07 "Status").
+open (TLS.md, "Open qualification").
 
 ### Socket-free client sessions
 
@@ -1226,17 +1226,19 @@ TLS engine means the crate is not std-only. Reuse of the existing engine
 SHA/Ed25519 and td-fido P-256 implementations confers no unproven
 side-channel claim and does not migrate those consumers into this
 external-dependency crate. Cross-component primitive consolidation has its
-design in `td-primitives/DESIGN.md`. td-mta/IMPLEMENTATION.md F04 owns mail
-integration staging. Each primitive needs independent cryptographic and
-exact-artifact side-channel review, including compiler/flags/target, nonce
+design in `td-primitives/DESIGN.md`. Each primitive needs independent
+cryptographic and exact-artifact side-channel review, repeated whenever the
+reviewed code, compiler, flags or target change, including nonce
 generation and entropy/optimization-barrier choices; passing functional tests
 alone is insufficient. td-primitives/DESIGN.md states the source-level
 claims and what is not claimed. Do not prebuild unused primitive interfaces.
 
 Side-channel review scope. A model-run side-channel review (Claude Opus
-5.5) of the secret paths td-crypto uses (td-mta/IMPLEMENTATION.md F04 step 2
-lists them; private-key PEM decoding included) found no secret-dependent
-branch, secret-indexed load or nonce flaw. It covered their source and the
+5.5) of the secret paths td-crypto uses found no secret-dependent
+branch, secret-indexed load or nonce flaw. Those paths are P-256 key
+generation and signing with its RFC 6979 nonce; X25519, P-256 and P-384
+ECDH; AES-GCM; ChaCha20-Poly1305; HMAC and HKDF; comparison; entropy; and
+private-key PEM decoding. It covered their source and the
 disassembly of the crypto-cargo gate's host build and of the portable td-mta
 artifacts PORTABLE.md's builds produce for x86_64-unknown-linux-musl and
 aarch64-unknown-linux-musl: pinned Rust 1.99.1 and LLD 23.1.1, the release
@@ -1455,8 +1457,8 @@ The same tests run on the portable musl artifact as named smoke cases
 (PORTABLE.md); its aarch64 cross-build compiles them but runs none.
 Allocation, stack and RSS evidence is in td-mta/RESOURCES.md and
 PORTABLE.md. The model-run cryptographic and side-channel reviews are
-scoped above; the M07 mail/TLS service integration remains open
-(td-mta/IMPLEMENTATION.md F04).
+scoped above; the TLS service's resource qualification remains open
+(TLS.md, "Open qualification").
 
 ### Exact issued DNS identifiers
 

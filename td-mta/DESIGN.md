@@ -51,9 +51,8 @@ The current contract is organized by responsibility:
 | Local read-only account replicas and recovery boundaries | [REPLICATION.md](REPLICATION.md) |
 | Logs and diagnostic counters | [OBSERVABILITY.md](OBSERVABILITY.md) |
 
-[IMPLEMENTATION.md](IMPLEMENTATION.md) retains component task sequencing and
-evidence references. It is not the current deployment status or an instruction
-to implement every historical task again.
+[IMPLEMENTATION.md](IMPLEMENTATION.md) says what the milestone names cited
+in comments and documents, such as M07, refer to.
 
 ## 2. Invariants and trust boundaries
 
@@ -76,7 +75,8 @@ to implement every historical task again.
    uses the explicitly admitted private PostgreSQL boundary. No shell subprocesses
    implement mail, certificates, configuration, or administration.
 8. Protocol tests run offline against local fixtures. Neither Migadu nor a
-   public CA nor the deployment host is a test endpoint.
+   public CA nor the deployment host is a test endpoint, and no check
+   downloads an unpinned container image.
 
 Adversaries include unauthenticated SMTP/HTTPS peers, malicious message and
 MIME contents, authenticated clients sending malformed requests, forged
@@ -865,8 +865,8 @@ factory, opaque P-256 operations, ClientConfig, ServerConfig, the shared
 clock and public client/server sessions. Direct streaming digests use
 td-owned inline SHA-256 without heap allocation or provider calls. The mail
 record pump composes the sessions, and td-mta's listeners and relay serve
-through it; IMPLEMENTATION.md tracks their remaining qualification and what
-of the cryptography's qualification remains before deployment.
+through it; `td-crypto/TLS.md`, "Open qualification", lists what of their
+qualification remains.
 
 td-crypto holds the approved Rustls closure and its td-owned cryptography,
 `td-primitives` through `td-tls-provider`; no other crate in td-mta's closure
@@ -1036,7 +1036,9 @@ SPF result is in Authentication-Results, and the client address, HELO and
 envelope sender that field would repeat are already in Received and
 Return-Path, so any Received-SPF in a stored message is the peer's
 untrusted claim. Direct MX files a definitive DMARC failure in Junk when the
-effective policy requests quarantine or rejection. SMTP accepts custody and
+effective policy requests quarantine or rejection. td-mta sends no DMARC
+aggregate or failure reports, and leaves outbound DKIM signing to the smart
+host. SMTP accepts custody and
 the recipient can recover the message. Other results follow ordinary Inbox
 delivery. JMAP clients that negotiate td's sender-authentication
 capability read the rows as the read-only Email property
@@ -1379,8 +1381,8 @@ every combination of account count, body size, backup epoch, live reader,
 history pruning and fence ownership merely because it can be tested. Existing
 fixture measurements remain evidence for their exact inputs; their exclusions
 are limits on claims, not an instruction to implement every excluded case.
-Whole-service memory/fairness evaluation follows functional integration, as
-IMPLEMENTATION.md sequences it, with targeted earlier measurement where a
+Whole-service memory/fairness evaluation follows functional integration,
+with targeted earlier measurement where a
 concrete risk warrants it. A measured leak, attacker-controlled unbounded
 growth or broken refusal must be fixed when found; deferring performance
 tuning never excuses those.
@@ -3101,7 +3103,7 @@ build is useful for other distros but is not a td target-graph artifact.
 
 ## 14. Implementation ownership
 
-[IMPLEMENTATION.md](IMPLEMENTATION.md) sequences the remaining tasks. Freeze
+Freeze
 formats and API shapes before parallel consumers implement them. An
 unresolved design decision is written down before implementing dependent
 code; it is not delegated to whichever worker arrives first. Measured

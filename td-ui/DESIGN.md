@@ -1,252 +1,40 @@
 # td-ui
 
-td-ui is the std-only Rust toolkit that td-owned graphical programs
-share. Today it carries the pinned Unifont face and wire codec, the XKB
-keyboard translation, repeat policy and pointer decoding, the clipped XRGB
-raster with its palette and scrollbar geometry, the Wayland client
-connection over its own raw descriptor transport, and the client over it
-(object table, registry, one toplevel surface with its buffers and frame
-callback, the seat with its keyboard and pointer, the clipboard's data
-device with its offers and sources, the pointer image and the turn loop),
-all moved out of td-editor, with the chrome bands (`chrome`: the menu bar
-and its panel, the wrapped text block, the tab strip and the status row)
-that td-editor draws, and the paged list `List` built on the panel's row
-painter, the single-line text entry `TextEntry`, the button strip
-`Buttons` and the slider `Slider`, the widgets no scene drew, and the
-terminal's reusable half: the VT parser and model, its renderer, the
-keyboard chord encoder and the terminfo compiler; the PTY with its
-threads is td-pty's (`td-pty/DESIGN.md`). td-editor is its first consumer; the installer front end
-`td-setup` (its welcome page landed), td-portal's file chooser, td-photo,
-the terminal `td-term` and the disk usage analyzer `td-dua` follow.
+td-ui is the std-only Rust toolkit that td-owned graphical programs share:
+the Wayland client and its descriptor transport, keyboard, pointer and
+clipboard handling, the clipped XRGB raster with its faces and themes, the
+shared widgets, the editor and terminal cores, and the control transport
+that drives a program. The PTY is td-pty's (`td-pty/DESIGN.md`).
 This document is the component contract and the starting point for
 successive agents; the root `AGENTS.md` and `DEVELOPMENT.md` still govern
 changes and submission.
 
-## Status and scope
+## What lives where
 
-The crate exists and carries, unchanged in behaviour, what has moved out of
-td-editor so far: the bounded XKB text-v1 keymap compiler (`keyboard`,
-`xkb`), the explicit-clock held-key and repeat policy (`repeat`),
-`wl_pointer` event decoding with axis-frame accumulation (`pointer`), the
-core data-device decoding with the offer record and its budgets (`data`),
-and the clipped, allocation-free XRGB painter over the pinned face
-(`raster`): rectangle and glyph primitives, the integer scale, the warm
-palette, scrollbar geometry, the text-run painter and the `Raster` that
-writes a `Composition`'s draws into a caller-owned buffer, with the face's
-provenance and licence texts embedded in `notices`; and the Wayland client
-connection (`wayland`): display endpoint resolution from explicit
-environment values, the bounded connect, request framing with at most one
-descriptor per send, the receive path that owns every delivered right until
-an event's consumer takes it, the startup and write deadlines, the unlinked
-private pool file and the pointer image, over the private raw module `sys`
-that `unsafe/td-ui.md` records; the same module's receive behind a safe
-call (`rights::receive`) for a program that takes descriptors beside a
-Unix stream's bytes from a peer of its own, at most `MAX_RIGHTS` (4) a
-receive, each handed out as a `File` (td-web's file chooser answer,
-td-web/DESIGN.md, "Form controls"); and the client over that connection
-(`client`): the object table with its fixed and dynamic ids, the registry
-with its budgets, the three globals every consumer binds, one toplevel
-surface with SHM or imported DMA-BUF images and a shared frame callback,
-the seat with the keyboard
-and pointer its capabilities give (the keymap right consumed and compiled,
-focus, held keys, the modifier snapshot and repeat timing applied, pointer
-events decoded and the pointer image shown on enter), the clipboard's data
-device with its offers, barriers and sources (the send right consumed and
-handed on), and the turn loop that drives a consumer's `App` under the
-startup deadline; and the chrome bands over the raster (`chrome`: the menu
-bar with its drop-down panel, the wrapped text block, the tab strip and the
-status row, which td-editor's scene composes and paints, and the list, text
-entry, button strip and slider later consumers asked for). It mounts the
-compositor's `proc_status` source. It reexports the shared `wire`,
-`font` and `reportable` modules through `td-widgets`, so there is one Unifont face, one wire codec,
-one rule for which characters a report prints and one reading of a
-process's effective uid in the tree, and it owns the 8x16 cell constants every
-consumer lays text out on.
-td-editor depends on it by path and uses those modules through the crate's
-public surface.
+The no_std `td-widgets` crate holds the controls, raster, editor core,
+terminal model and codecs, and td-ui reexports them ("Public surface").
+td-ui adds what needs a system: the Wayland connection, client and
+clipboard transfers, the widget window, the driven control transport,
+files (themes, faces, XDG directories) and the message list. There is one
+Unifont face, one wire codec, one rule for which characters a report
+prints and one reading of a process's effective uid in the tree.
 
-Newly built: `td-setup`, the second consumer, is a new crate whose
-`welcome` page renders from the toolkit and whose Wayland turn loop
-presents it as a live `App`, proven under the native compositor harness
-(increment 6). Moved: td-portal's file chooser, the third consumer, renders
-from the toolkit's raster and chrome bands (increment 7(c)) and its private
-transport is now a live `App` over the shared client (increment 7(d)), the
-old hand-rolled Wayland transport deleted. Its dialog is the first `App` to
-own a Wayland object of its own, the privileged `td_portal_manager_v1` it
-binds through its `Tag`. td-editor's window is the first `App` and
-td-setup's the second; each of those owns no Wayland objects of its own.
+`td-widgets` also holds the terminal's native corpus and PPM goldens
+(`td-widgets/spec/vt`, `td-widgets/spec/vt_render`), and td-ui the libvterm
+importer `td-ui-import-libvterm`. The PTY with its threads is td-pty's
+(`unsafe/td-pty.md`), so a program or test that needs only a terminal
+device does not depend on the toolkit; `td-term/DESIGN.md` is the contract
+for the terminal.
 
-Moved (increment 8(a)): the transport of td-editor's driven UI, the layer
-an agent or a test operates a program through. `control` carries the
-length-prefixed frame, the tab-separated ASCII envelope, the scalar and
-byte codecs and the response formatters. `control_socket` publishes the
-private Unix listener under td-editor's path and ownership contract;
-`control_worker` is that transport's bounded thread, now generic over the
-consumer's request type behind `Parse`; and `replay::run` is the
-consecutive-frame runner behind a headless `--replay`. td-editor's control
-socket, worker and replay run on them, wire-compatible with its
-CONTROL.md; what a request means, and whether it may read or act, stays
-the consumer's. Newly built (increment 8(b)): `driven`, the semantic
-half, a `Controller` a consumer implements once over its own action
-table, the generic verbs routed over the envelope, the text read back
-from the draw stream and the painted frame, digested and paged; and the
-raster's one XRGB-to-PPM writer, which td-setup's and td-editor's
-previews now use. td-photo consumes the seam in its next increment.
+The `mail`, `news` and `web` jails allow neither the PTY's requests nor
+everything else this crate can call
+(`applications/jail.md#per-application-allowlists`), so a program in those
+packages that starts using more of the crate re-derives its list.
 
-Built and deleted (increments 11 and 13): the cell screen, a styled grid
-a program written for a terminal painted in rows and columns, and the
-window that presented it and polled the program's handler. td-news and
-td-mail drew in it until increment 12, when each moved onto the widget
-window below; a grid kept the terminal's shape, and that was the wrong
-abstraction for a reader whose views are lists and texts. Nothing draws
-in it now; the widget window kept its loop, without the grid, and its
-section below describes that loop whole.
-
-Newly built (increment 12): the widget window under "Widget window"
-below. `window` is the same loop for a program that lays toolkit widgets
-and an embedded document pane out over its surface instead of a grid:
-its handler paints into a raster over the surface and reads the
-keyboard's chords, the left button's press, drag and release in surface
-pixels with Shift, wheel travel, the surface on configure, focus and the
-close request. td-news and td-mail have moved onto it, with their lists
-and td-editor's pane (`applications/updates.md#td-mail-and-td-news`),
-and the cell screen and its window are deleted (increment 13).
-
-Moved and newly built (increment 16): the clipboard's transfer owners
-under `clipboard`, td-editor's `Outgoing` moved here with the destination
-owner that makes the send's right nonblocking through the raw module's
-two pinned `fcntl` status commands, and a bounded `Incoming` that reads
-the selection's text whole; and the widget window's clipboard, a
-`Clipboard` handed to the handler with every input, through which it
-offers text as the selection at the press it is answering and asks the
-selection for its text, which the window delivers as `Input::Paste`. The
-editor's window keeps its own clipboard half over the moved writer. A
-consumer can request a smaller text limit with `Incoming::begin_bounded`.
-The receiver enforces it as bytes arrive.
-
-Newly built (increments 17 and 18): the outline reader `sfnt` and its
-coverage rasterizer `coverage`, and the atlas executor over them: the
-coverage page `atlas`, the outline face `face` at one pixel size with its
-`Cell`, and `Raster::with_face`, which executes the unchanged draw
-stream's glyphs through that face (see "Outline faces and the glyph
-atlas" below).
-
-Pinned (increment 19): the JetBrains Mono Nerd Font as pinned upstream
-data, at `/etc/fonts/jetbrains-mono-nerd` in the image and in the jail of
-a program on `static-runtime`.
-
-Newly built (increment 20): `Face::fit`, which fits an outline face to the
-bitmap grid's cell; `typeface`, the style bytes and a face fitted at the
-current scale; `pinned_face`, which reads the pinned face; and the widget
-window's typeface, through which td-news and td-mail draw their text
-(see "The grid fit" below).
-
-Newly built (increment 21): the programs with their own windows take the
-face for their live windows too, through `Raster::with_typeface`:
-td-editor's file window and window preview, td-setup, the portal's file
-chooser (`DialogConfig::typeface`, read once when the service starts),
-td-photo and the task manager. Their still-image `--preview` output,
-`--render-check` and in-process tests stay on the bitmap face, and each
-`--font-license` output names where the outline face's notices ship.
-
-Newly built (increment 22): `face_file`, the outline face's paths and
-bounded read; the italic and bold italic styles (`Face::with_slant`,
-`Face::style` over bold and italic); and td-term's cell painter
-(`vt_render::render_with`), which draws through a face fitted to its grid
-(see "td-term" below).
-
-The toolkit reexports the terminal model and parser (`vt`), renderer
-(`vt_render`), keyboard and pointer encoder (`vt_keys`) and terminfo
-codec (`vt_terminfo`) from the no_std `td-widgets` crate. The native
-corpus and PPM goldens live under `td-widgets/spec/vt` and
-`td-widgets/spec/vt_render`. The toolkit owns the libvterm importer
-`td-ui-import-libvterm`. The PTY with its reader, writer and
-waiter threads is td-pty's (`UNSAFE.md`
-§29), so that programs and tests needing only a terminal device do not
-depend on the toolkit. The `mail`,
-`news` and `web` jails allow neither the PTY's requests nor everything else this crate can call
-(`applications/jail.md#per-application-allowlists`), so a program in
-those packages that starts using more of the crate re-derives its list.
-Newly built beside them: `vt_keys`, the chord encoder that replaces the
-compositor's evdev key table, so the terminal reads the chords the
-toolkit's keymap makes of any compositor's map rather than verifying
-td's byte for byte; and the client's `activated`, `presented` and
-`focus_serial` accessors the terminal's readiness and proof read.
-`td-term/DESIGN.md` is the normative contract for all of it; this
-document records only the toolkit's side.
-
-Newly built (increment 24): a program run outside the image finds the
-face on its host. `face_file::find` searches the user's and the host's
-font directories after the image's, and `./install-fonts` installs the
-pinned face, verified, where that search looks (see "Delivery and trust
-position" below). A program that draws with Unifont for want of the face
-says to run it.
-
-Moved (increment 27): the editor core. td-editor's document model and
-the controller, key profiles, layout, scene, clipboard capture, filling,
-text bounds and dialog permits over it are `editor` and the `editor_*`
-modules, so a program embeds the document pane through the toolkit alone
-(see "Editor core" below).
-
-Moved (increment 30): td-review, the integrator's branch review and
-landing tool, from a raw terminal of its own (`stty`, the alternate
-screen, its own escape decoder and a `less` pager) onto the widget
-window. Its panes are rows of styled text over a scrolled region, so it
-paints them in the raster's cells through `text_run` with the warm
-palette and a `Scrollbar`, and reads the window's chords. It is the first
-consumer to run its state machine off the window thread: every key can
-start a git process that takes as long as the network does, so a worker
-owns the program and the window paints the frame it sent last. Inputs
-cross to the worker stamped with the newest frame painted whole a dwell
-before the window read them, and the program's typeahead drop discards
-those stamped before the frame that raised a confirmation (td-review's
-`window.rs`). The toolkit
-is unchanged. td-review is a recipe consumer packed into the image.
-Its review pane then moved into the editor core's read-only document
-pane (increment 31), so a diff is selected and copied as an article is
-in td-news; the pane's inks keep its colours, and the reading keys,
-selection and copy stay on the window thread, outside the stamps.
-
-Newly built (increment 32): the message list `messages`, a chat
-transcript with selectable text and whole-message copy, under "Shared
-message list" below. td-agent (`td-agent/DESIGN.md` §4) is its planned
-first consumer; nothing draws it yet.
-
-Newly built (increment 33): the colour themes under "Themes" below.
-`theme` holds six fixed palettes over the shared palette's roles, and
-`Raster::with_theme` paints a draw stream's palette colours in one of
-them. The widget window paints in its program's theme, moves to the
-next on `F12` and keeps the choice in `theme_file`'s one-line file
-under the program's configuration directory, so td-news, td-mail,
-td-review, td-agent, td-dua and td-pass each keep their own. td-review's
-three status inks moved here as `SUCCESS`, `WARNING` and `ACCENT`, so a
-theme recolours its diff lines too.
-
-Newly built (increment 34): `theme_file::Kept`, a window's theme with
-the file it is kept in, which the widget window now holds and the
-programs with windows of their own hold alike: td-editor, td-setup,
-td-photo and the task manager paint their live windows in their theme
-and move it on `F12`, each keeping its own file; the live installer
-wizard runs without a home and keeps none. td-term and the portal's
-chooser stay in `SAND` (see "Themes").
-
-Newly built (increment 35): the key list `keys`, a program's keys and
-the window's own shown over the frame on `F1`, under "Key list" below.
-The widget window shows it for every program it serves, asking the
-handler for its sections when it opens; a program that lists none shows
-the window's own keys alone.
-
-Newly built (increment 36): `keys::Overlay`, the key list as a window
-keeps it, which the widget window now holds, so a program with a window
-of its own keeps the same list by routing its keys, wheel and resizes
-to it and painting it last.
-
-Newly built (increment 37): one spelling and style for the key list's
-rows. `keys::check` holds a program's rows to the keymap's own spelling
-of its chords and to the list's style, `lines` shows every description
-as a sentence, a left press closes the open list (`Overlay::press`, and
-the widget window itself), and `keys::BUTTON` and `keys::ITEM` label a
-program's pointer entry to it (see "Key list").
+A consumer whose keys can start slow work runs its state machine on a
+worker, as td-review does: the window stamps each input with the newest
+frame painted whole a dwell before, so that keys typed before a
+confirmation appeared never answer it (td-review's `window.rs`).
 
 ## Purpose and trust position
 
@@ -2200,7 +1988,7 @@ and the packed RGB body from the original XRGB storage.
   face's cell, so it keeps the cell model only for a composition laid
   out on that cell; the widgets lay out on the bitmap grid, so a
   consumer opts in with a face fitted to that grid (`Face::fit`) until
-  runtime cells (increment 25). Prose is that remodel for the glyphs
+  runtime cells ("Runtime cells"). Prose is that remodel for the glyphs
   that name a prose family alone: a prose consumer emits the positions
   `prose::wrap` measured, and `Raster::with_prose` draws them from the
   faces measured; every `Cell` glyph's draw is unchanged.
@@ -3393,7 +3181,7 @@ word. `check_style` is the same without the spelling, alternatives still
 joined by an unspaced `/`, for a program whose rows show its own menus'
 spelling: td-editor's key profiles, which keep `Ctrl+N` or `C-x C-s` as
 their menus show them. Each program's tests are to run one of them over
-every list it shows, as their landings follow increment 37.
+every list it shows.
 
 `lines` adds the section titles and blank separators. The no_std
 `td_draw::cells::KeyLayout` yields each indented row as lines of
@@ -5044,7 +4832,7 @@ that URL are what ship, and pinning the texts from their own upstreams
 is a separate reviewed change. The notices travel as files beside the
 faces, in the image and in `static-runtime` alike; a program with a
 `--font-license` output names that directory beside the embedded
-Unifont texts once it reads the face (increment 21).
+Unifont texts once it reads the face.
 
 ### Reader and coverage
 
@@ -5172,9 +4960,10 @@ not.
 ### Runtime cells
 
 `CELL_WIDTH` and `CELL_HEIGHT` are constants because the bitmap face fixes
-them. Runtime cells (increment 25) make them a `Cell` value derived from
-the face at the surface's pixel size, so a face can be drawn at a size
-the grid does not fix:
+them. td-term derives its cell from its face when given a font size. In
+the toolkit's own widgets runtime cells are not built. They would make the
+constants a `Cell` value derived from the face at the surface's pixel
+size, so a face can be drawn at a size the grid does not fix:
 
 - the cell width is the rounded advance of `0` (else `M`);
 - the baseline is the rounded ascender;
@@ -5356,13 +5145,11 @@ glyphs it shows, once.
 
 ## Proportional faces
 
-**Status: increments 38 to 42 landed: the faces are pinned, delivered,
-found and loaded, and td-ui measures, wraps and draws prose in them, at
-the prose size or any size within a bound (see "Sizes").
-td-web, its first consumer, draws its pages in prose (td-web/DESIGN.md
-§5, its increment 5); the shared message list draws a styled section in
-prose when its owner gives it faces, as td-agent's transcript does
-(Shared message list, Styled sections).** Every face above lays text on a
+td-ui measures, wraps and draws prose in the pinned proportional faces, at
+the prose size or any size within a bound ("Sizes"). td-web draws its
+pages in prose (td-web/DESIGN.md §5); the shared message list draws a
+styled section in prose when its owner gives it faces, as td-agent's
+transcript does ("Styled sections"). Every face above lays text on a
 cell: one advance for every scalar, glyphs clipped to it. Prose reads
 better in a face whose glyphs take their own widths, and td-web, which
 shows documents, needs one. This section adds two proportional families
@@ -5811,285 +5598,7 @@ exact geometry says it through its own verbs, and one that draws no
 glyph for a space reads its words together; the message list's `shown`
 read-back gives its rows' text whatever face draws it.
 
-## Independently landable increments
-
-The task-manager widget sequence is tracked in
-[td-taskmgr's delivery plan](../td-taskmgr/DESIGN.md#validation-and-delivery):
-menus, confirmations and resource tabs, followed by charts, a split pane
-and a tree table, each with shared-widget oracles and existing consumer
-regressions. Those increments extend the original sequence below.
-
-1. Rule and crate: the lock guard admits sibling roster dependencies; the
-   crate exists with the input layer, the shared codecs and the cell
-   constants. Landed.
-2. Raster: `Rect`, `Scale`, `Weight`, `GlyphStyle`, `Primitive`, `Draw`,
-   `Surface`, `Composition`, `Raster`, the scrollbar geometry, the text-run
-   painter, the palette and the font-licence strings. td-editor's
-   `Geometry` and `Scene` compose them and `--preview` stays
-   byte-identical. Landed.
-3. Transport, in two landings. (a) `sys` (sendmsg, recvmsg, the pinned
-   fcntl request) with `unsafe/td-ui.md`, and `wayland` with the endpoint,
-   connect, `Connection`, pool files, the pointer image and `peer::drain`;
-   td-editor's window drives the connection from its own loop and its
-   transport tests moved. Landed. (b) `client::Client` with the object
-   table, registry, SHM buffers, frame callback, pointer image and the
-   turn loop `run` behind the `App` trait, a consumer's own objects held
-   in the table under its `Tag`; td-editor is the first `App`, its nine
-   presentation tests moved, and the probe consumer in `tests/client.rs`
-   drives the client. Landed.
-4. Devices, in two landings. (a) The seat, keyboard and pointer inside the
-   client: bound and created there, the keymap right consumed there, the
-   keyboard's state owned there and its events delivered typed with their
-   serials; td-editor acts on the outcomes and keeps its gestures. Landed.
-   (b) The clipboard's data-device lifecycle: manager, device, offers with
-   their budgets and retirement barriers, and sources, delivered typed;
-   td-editor keeps its transfers. Landed.
-5. Widgets. (a) The chrome bands td-editor already draws, as `chrome`:
-   the menu bar and its panel, the wrapped text block, the tab strip
-   and the status row, each with a draw-stream oracle and the status
-   band rasterized whole to pixels; td-editor's `Geometry` and `Scene`
-   delegate and `--preview` stays byte-identical. Landed. (b) The new
-   widgets a scene did not draw, in two landings. (i) `List`, the
-   panel's row painter over a scrolling, selectable window with a
-   scrollbar and an optional right-aligned column, for the file chooser
-   and choice lists, with a draw-stream and a pixel oracle. Landed.
-   (ii) `TextEntry`, the single-line field with a caret, selection,
-   placeholder, right-scrolling window and a masked mode a consumer
-   applies under its own trust rules, for the second and third
-   consumers, with a draw-stream and a pixel oracle. Landed.
-6. `td-setup`: the installer front end's first page as the second
-   consumer, in two landings. (a) The crate, and its `welcome` page built
-   from the raster and the chrome bands: a chrome ground, a heading over a
-   hairline rule, the wrapped disclosure prose in a `Block` and a `Status`
-   footer, disclosing that storage is unencrypted and the account signs in
-   automatically with no password or PIN field, per
-   td-install/INSTALLER.md; the prose is word-wrapped in the crate, with
-   draw-stream and pixel oracles and no live compositor. Landed. (b) The
-   Wayland turn loop making it a live `App`. A minimal copy of td-editor's
-   native compositor harness launches the client against the real headless
-   compositor, reads the tile it is placed in and asserts the captured
-   pixels equal the crate's own `preview` of that surface. Landed.
-7. td-portal: the file chooser on td-ui, its private handshake and second
-   rasterizer deleted, and its recipe converted to stage sibling trees.
-   (a) The recipe becomes a generic `Recipe::rust` cargo build that stages
-   td-portal beside the sibling trees its `#[path]` modules name — td-secret,
-   td-busd, td-compositor, and (through td-secret's sha256) engine — the same
-   shape td-net uses, so (c) can add the toolkit by naming one more tree. The
-   static-shape and selftest proofs the hand-rolled recipe ran inline move to
-   a td-portal-test companion, the split td-ui-test makes for the compositor.
-   Landed. (b) The second private Wayland client — the boot channel probe —
-   and its `TD-PORTAL-CHANNEL-READY` marker, boot-evidence service unit and
-   boot assertion retired; the private registry it pinned moves to the
-   surviving dialog. Landed. (c) The file chooser's render on td-ui's raster
-   and chrome bands — a `Composition` with a chrome ground, the title over a
-   hairline rule, the guest path and selection-status lines, the filter as a
-   `TextEntry` and the entries as a `List`, on the shared light palette — its
-   own second rasterizer and font mount deleted and its render oracles regolded
-   from a byte fingerprint to named palette colours. Landed. (d) Its transport
-   a td-ui `App`, the private dialog client deleted, under the native
-   compositor harness.
-8. Driving, in two landings. (a) The transport lifted from td-editor:
-   `control` (frame, envelope, codecs, response lines, `Parse`),
-   `control_socket` moved intact, `control_worker` generic over the
-   consumer's request type, and `replay::run`; td-editor cut over
-   atomically and wire-compatibly, its framing, socket and worker tests
-   and their confinement pins moved, its own `Refusal` and worker types
-   specialisations of the toolkit's. Landed. (b) The semantic seam under
-   "Driving": `driven` with the input event, outcome, `Controller`
-   trait, action table and generic verbs, `text` read back from a
-   `Composition`'s draw stream and one XRGB-to-PPM writer, proven with a
-   toy controller in the crate's tests. Landed; td-photo consumes it
-   next.
-9. Directory finder, in two landings. (a) `finder`, the shared directory
-   finder over a consumer-supplied listing (see "Shared directory
-   finder"), with its oracles; td-photo's roll chooser is its first
-   consumer. Landed. (b) td-portal's file chooser over `finder`: its
-   filesystem model stays (descriptors, no-follow, the bounds and the
-   guest-path mapping) and hands the widget a `Listing` per folder, its
-   own filter, selection, scroll window and `ChooserView` deleted, the
-   multi-select mark added to the widget's `Entry` for the multiple-file
-   mode, and its render oracles regolded over the widget's bands. Landed.
-10. Button strip: `chrome::Buttons`, a row of bezelled `Button`s on one
-    band (see "Shared action button"), the button's text centred in its
-    height; td-photo's mode and filter strips are its first consumer.
-    Landed; the strip wrapping to more rows on a narrow band, with a
-    left and width of its own, landed after (td-photo's develop and
-    history bands are consumers too).
-11. The cell screen: `screen`, a styled grid as a `Composition` with a
-    key vocabulary and chord translation, and `screen_app`, the window
-    that presented it and polled a `Handler`, proven with a recording
-    handler against a scripted peer. Landed; td-news and td-mail drew
-    in it, each landed in its own increment with its recipe, package
-    and unit; both moved off it in
-    increment 12 and it is deleted in increment 13.
-12. The widget window under "Widget window": `window`, the same loop
-    without the grid, whose handler paints into a raster over the
-    surface and reads chords, button phases and wheel travel in surface
-    pixels, proven with a recording handler against the scripted peer.
-    td-news has moved onto it with the toolkit's `List` and td-editor's
-    document pane (`applications/updates.md#td-mail-and-td-news`), and
-    td-mail likewise, reading a message in the pane; td-mail's composing
-    increment follows.
-13. The cell screen deleted: `screen`, `screen_app` and their two test
-    files are gone, with their public surface, their "Cell screen"
-    section and their oracles here; the widget window's section stands
-    on its own. Landed.
-14. Slider: `chrome::Slider`, a knob on a track over `steps + 1`
-    positions with the pointer-to-position inverse (see "Shared
-    slider"); td-photo's exposure control is its first consumer. Landed.
-15. Shortcut hints: the hint face (`hint`), the `Mark` primitive and
-    `hint_run`, `Button::emit_hinted` and `Buttons::emit_hinted`, the
-    held roles (`keyboard::Held`, `Keymap::held`) reported by the client
-    as `KeyboardEvent::Held` and driven as `Input::Held` through the
-    `held` verb; td-photo shows its chords while Alt is held. The widget
-    window and the other consumers ignore the event (the task manager's
-    remote answers `held` ignored). Landed.
-16. The clipboard: `clipboard` with td-editor's `Outgoing` and its
-    destination owner moved here, under the raw module's two pinned
-    `fcntl` status commands, and a bounded `Incoming`; the widget
-    window's `Clipboard` with `copy`, `paste` and `Input::Paste`, its
-    serial, focus and idle-turn rules the editor's, proven against the
-    scripted peer; td-editor's window on the moved writer,
-    its own raw module down to two syscalls. Landed. td-mail and
-    td-news copy and paste through it in their own increment
-    (`applications/updates.md#td-mail-and-td-news`, "Composing in
-    place").
-    The primary selection, the client's second board under the same
-    rules, landed after for td-term, which sets it from a selection and
-    pastes it on a middle click.
-17. Outline reader and coverage: `sfnt` and `coverage` under "Outline
-    faces and the glyph atlas", pure, proven against fonts the tests
-    encode, with pixel and closed-form area oracles. Landed.
-18. The atlas executor: `atlas` with its page, shelf packing, epochs and
-    dirty band; the face's `Cell` at a pixel size; and `Raster` executing
-    `Glyph` through an outline face, opt-in, with the Unifont fallback
-    and the explicit-background blend, under pixel oracles over encoded
-    fonts. The draw stream is unchanged. Landed.
-19. The face pin: a data recipe fetching the Nerd Fonts v3.5.1
-    `JetBrainsMono.tar.xz` by URL and SHA-256, extracting the four Mono
-    styles and the notices into an output the image carries read-only at
-    `/etc/fonts/jetbrains-mono-nerd`, with a copy in `static-runtime`
-    for jailed programs, and the AGENTS.md amendment naming pinned
-    upstream data. Landed.
-20. The grid fit: `Face::fit`, `typeface` and `pinned_face` under "The
-    grid fit", and the widget window's typeface, which td-news and
-    td-mail load at startup, falling back to Unifont with a note. Every
-    oracle stays on the bitmap face. Landed.
-21. The other consumers on the grid fit: td-editor's window, td-setup,
-    the file chooser, td-photo and the task manager load the pinned face
-    for their live windows, and their `--font-license` output names
-    where its notices are. Landed.
-22. td-term on the outline face: its cell painter draws through a face
-    fitted to its grid in four styles, with the attribute mapping above.
-    Its PPM oracles stay on the bitmap face. Landed.
-23. td-term on td-ui: td-term its own crate and static binary over the
-    toolkit, out of the compositor multicall: the VT model and its
-    corpus, the renderer and its goldens, the terminfo compiler, and the
-    PTY with its four ioctl requests (now td-pty's, `unsafe/td-pty.md`)
-    moved here;
-    `vt_keys`, the chord encoder, and the client's `activated`,
-    `presented` and `focus_serial` accessors newly built; `reportable`
-    and `proc_status` mounted; td-term's window, session policy and
-    readiness socket in its own crate, which forbids `unsafe`; the
-    `td-term`, `td-term-terminfo` and `td-term-test` recipes. Landed.
-24. The host face: `face_file`'s bounded search of the user's and the
-    host's font directories after the image's, used by every consumer
-    and td-term; `td-builder install-fonts` and its `./install-fonts`
-    entry, installing the font recipe's files from its verified pins
-    under the XDG data home; and the Unifont note naming it. Landed.
-25. Runtime cells: `Cell` replaces the constants in layout, hit testing
-    and painting, so a face is drawn at a size the grid does not fix.
-    The editor core goes first, since the other consumers lay out over
-    its pane; td-term already derives its cell this way when given a
-    font size.
-26. Client rendering through the shared DMA-BUF presentation path,
-    with GPU pixels checked against the CPU raster's oracles.
-27. The editor core: td-editor's text bounds, model, fill planner, key
-    profiles, layout, clipboard capture, dialog permits, controller and
-    scene moved here as `editor` and the `editor_*` modules, with their
-    refusals as `editor_error` and their tests; td-mail and td-news
-    embed the pane through the toolkit alone and drop td-editor, which
-    keeps its window, file session, control socket, replay, spelling,
-    prompts and preview. Landed.
-28. The vault-document policy: `Event::Fillable` and `Event::Clear`,
-    `Snapshot::capture_selection`, and find's history moved from
-    td-editor as `editor_search`, with their tests in
-    `tests/editor_policy.rs`; the codec's line-ending policy written
-    down. td-pass's notebook pane is their first user. Landed.
-29. The entry and list controllers: `entry_model` and `list_model`, the
-    editing and selection state over the `TextEntry` and `List`
-    painters, for td-pass's search field and title list first. The
-    hand-rolled entries and lists in td-taskmgr, td-setup, td-mail,
-    td-news, `finder` and `confirmations` may adopt them, each in its
-    own landing. Landed.
-30. td-review on the widget window: the integrator's tool paints its
-    panes as styled rows through `text_run` and reads the window's
-    chords, its state machine on a worker thread with frame-stamped
-    inputs, its terminal layer and pager deleted. Landed.
-31. td-review's review in the document pane: the preview a frame hands
-    the window whole, shown read-only in `editor::Controller::pane`
-    with `Scene::inks` colouring its diff lines, scrolled by the reading
-    keys and the wheel, selected by drag, word and line, and copied on
-    `C-c` through the window's clipboard. Landed.
-32. The message list: `messages` under "Shared message list", a chat
-    transcript with collapsing, scrolling, selection across messages
-    and whole-message and tool-result copy through the window's
-    clipboard, with its oracles; td-agent's transcript is its first
-    consumer, in that program's own increment.
-33. Themes: `theme`'s six palettes over the shared palette's roles,
-    `Raster::with_theme`, the widget window's `F12` and the per-program
-    file `theme_file` keeps, with td-review's status inks moved into the
-    palette. Landed.
-34. Themes in the programs with their own windows: `theme_file::Kept`,
-    held by the widget window and by td-editor, td-setup, td-photo and
-    the task manager, each painting its live window in its theme and
-    moving it on `F12`; td-term and the portal's chooser stay in `SAND`.
-    Landed.
-35. The key list: `keys`, shown by the widget window on `F1` over the
-    frame with the handler's sections and the window's own, scrolled and
-    closed by its own keys, and opened by a handler's help key through
-    `take_show_keys`. Landed.
-36. The key list in the programs with their own windows:
-    `keys::Overlay`, the list's state, sections and laid-out lines,
-    held by the widget window, and the rules a window routes to it by.
-37. One spelling and style for the key list, and the list from the
-    pointer: `keys::check` and `check_style` over the keymap's own key
-    names and the fixed words, descriptions shown as sentences, a left
-    press closing the open list (`Overlay::press` and the widget
-    window), and the `BUTTON` and `ITEM` labels. Each program's rows,
-    check tests and pointer entry follow in its own landing.
-38. Noto's faces as pinned data ("Proportional faces"): the `noto-fonts`
-    recipe and its nine pins and watches, the image's `/etc/fonts/noto`
-    link, `static-runtime`'s copy, `./install-fonts`' plan of several
-    faces, and `face_file`'s families, with the AGENTS.md amendment
-    naming the class's new member. No program draws them yet. Landed.
-39. Prose: `GlyphStyle`'s family and the prose glyph semantics, a
-    raster's set of faces, `prose::Metrics` and `prose::wrap`, and the
-    loader of the prose faces, with oracles on the bitmap face and on
-    the pinned faces read from a checkout's install. td-web is the first
-    consumer, in its own increment. Landed.
-40. Prose at a size ("Sizes"): `prose::Size` in `GlyphStyle`, its bound
-    (`MIN_SIZE`, `MAX_SIZE`), `Metrics` at a size, `overhang` an em at
-    each size, `reach_at` and `top_at` for placing lines and glyphs of
-    several sizes, an outline past the mask axis covered smaller, and
-    at most `PAGES` pages of other sizes within `ATLAS`, a new size
-    reusing the eldest's storage and one shared scratch, for td-web's
-    styled pages (td-web/DESIGN.md §10, increment 6). The prose size
-    draws and measures as before. Landed.
-41. Prose in the message list ("Shared message list", "Styled
-    sections"): `Controller::set_prose` and `proportional`, a styled
-    section's rows `Kind::Styled`, a prose line tall, wrapped by
-    measured advances (`wrap_by`), and one measuring walk for painting,
-    hits, tooltips and laid widths; code and `Look::MONO` in `Mono`,
-    prefixes in `Mono` a cell a character; without faces the cell
-    model exactly.
-    td-agent's transcript is its first consumer (td-agent/DESIGN.md §4,
-    Markdown). Landed.
-42. Sizes in the message list ("Styled sections"): `Look::LARGE` and
-    `Look::LARGER`, a styled row's size class its largest text's, its
-    height and baseline that size's line, a smaller glyph on the row's
-    baseline (`top_at`), measured by `advance_at`; plain on the cell.
-    td-agent's top two heading levels are its first consumer. Landed.
+## Allocation
 
 Allocation helpers use the sibling `td-alloc` implementation under its
 reservation and error contract (`td-alloc/DESIGN.md`).

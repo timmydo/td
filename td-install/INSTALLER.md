@@ -4,12 +4,13 @@ This is the contract for td's offline graphical installer. It extends
 [DESIGN.md](DESIGN.md), which owns the disk layout and the single
 deployment publisher. Version 1's profile is active, which claims this:
 `./build-iso` composes its installation image ([README](../README.md),
-[MEDIA.md](MEDIA.md)), and that image installs td onto a disk through UEFI on KVM, as increment 7's end-to-end evidence shows. `native-boot-live` is
-that evidence, run on demand rather than by `check` or `ready`; it boots
+[MEDIA.md](MEDIA.md)), and that image installs td onto a disk through UEFI
+on KVM. `native-boot-live` is the end-to-end evidence ("Evidence"), run on
+demand rather than by `check` or `ready`; it boots
 the medium as optical media, `./test-iso` boots it as optical media by hand,
 and `native-install-system` boots its own media both ways.
 `native-boot-media` checks optical and raw-disk discovery on KVM. Version 1 fixes the keyboard layout at `us`: a choice of layout waits
-for a keyboard catalog, a later increment. The selector's disk-recovery
+for a keyboard catalog. The selector's disk-recovery
 prompt reads the kernel's US keymap whatever layout is chosen
 (ENCRYPTION.md "Keyboard console"). Every home-path consumer
 now follows the installed account ("Media, boot and persistence").
@@ -663,7 +664,7 @@ Its progress and completion views are pure views of the service's
 reports, described below. A live boot starts the window in the graphical
 session ("Live startup"); the end-to-end installation evidence is in place
 with the medium booted as USB mass storage, and version 1's profile is
-active (increment 7), with the parts named at the top remaining.
+active, with the parts named at the top remaining.
 
 ### Live startup
 
@@ -2147,42 +2148,21 @@ offline selection. Source-built td glibc's compiled `TZDIR` is
 must explicitly connect the selected data to native readers; libc does
 not discover `/etc/zoneinfo` automatically.
 
-## Independently landable increments and evidence
+## Evidence
 
-1. Record the agreed v1 scope and its activation boundaries here.
-2. Add EFI-capable kernel artifacts and verify their realized format. Finish
-   fixed-stub/initramfs packaging and a firmware boot oracle; keep the
-   existing direct-kernel oracle as a separate test.
-3. Implement deterministic hybrid media composition and the read-only live
-   boot profile. Boot the same artifact as optical media and USB mass
-   storage, without a host-supplied kernel or initramfs.
-4. Add validated persistent machine configuration and its installed-profile
-   consumers, including volume discovery across selector and deployment
-   boots. Test settings retention across a deployment update.
-5. Add bounded device discovery, immutable plans, trusted destructive
-   consent and the service's installation execution. Prove refusal of
-   installation media, in-use targets, stale identities, unsupported
-   destinations and invalid plans without modifying their bytes. The
-   service opens its consent channel within this increment, proven by the
-   full-system td-vmm oracle driving it as both peers; td-authd's intake and
-   the compositor's presentation are proven end to end in increment 6.
-6. Add the native wizard, target recipe and live startup integration. Use
-   native compositor tests for navigation, rendering, input, errors and
-   progress; fixtures cannot grant ordinary clients installer confirmation. A live
-   boot starts the wizard ("Live startup"), and `native-boot-live` drives it
-   with physical keys through the service's review and the compositor's
-   consent to an installed disposable disk, which then cold-boots through
-   firmware as the configured account and host.
-7. Activate version 1's profile only after the end-to-end firmware boot evidence:
-   boot the ISO, complete the UI flow onto a disposable disk, detach the
-   media, boot that disk through firmware, and observe the configured
-   account in the compositor with its settings and persistent home.
-   Increment 6 proves the flow and the firmware boots with the account,
-   host and home reported, the zone named by the compositor's clock and
-   shown on it, and the account's login shell keeping a file in the same
-   home across both boots, and `native-boot-live` boots the ISO itself
-   through firmware as optical media. The profile is active; the parts
-   of version 1 named at the top of this document remain.
+Version 1's profile rests on this evidence:
+
+- `native-boot-live` boots the ISO itself through firmware as optical media,
+  drives the wizard with physical keys through the service's review and the
+  compositor's consent to an installed disposable disk, detaches the media
+  and cold-boots that disk through firmware. It observes the configured
+  account, host and home, the zone named by the compositor's clock and shown
+  on it, and the account's login shell keeping a file in the same home
+  across both boots.
+- The direct-kernel oracle stays a separate test.
+- The service refuses installation media, in-use targets, stale identities,
+  unsupported destinations and invalid plans without modifying their bytes.
+- Fixtures cannot grant ordinary clients installer confirmation.
 
 Use per-run disposable disks and firmware variables. No test discovers or
 opens an operator's real disk for writing. Exercise both supported media

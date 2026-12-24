@@ -1,8 +1,6 @@
 # td-web
 
-**Status: normative; every increment of §9 and §10 has landed,
-through inline pictures (increment 9); increment 7 still lacks a
-scale-two compositor run.** §10, styled documents, is how
+This document is normative. §10, styled documents, is how
 td-web makes, lays out and paints a page. The roadmap (§11) is not
 normative; each item there is its own amendment.
 
@@ -220,7 +218,7 @@ window term. Mixed rendering adds at most 32 MiB of CPU scratch.
 `memory-high` is 1,416 MiB and `memory-max` 1,544 MiB. A test (`the_page_budgets_fit_the_jail`) holds §10's sum
 at least 20 MB under `memory-high`. Measured in-process over the
 pinned faces (`app::tests::measure_window`, one frame buffer and no
-fetch client, §10's "Increments"), the costliest page td-layout
+fetch client, §10's "Measuring and checking"), the costliest page td-layout
 measures, 2 MiB of blocks (115.9 MiB declared), shown with the same
 made beside it peaks at 171 MiB resident (VmHWM) at 1920x1200 and 193
 MiB (202 MB) at 3840x2160: with td-ui's two further buffers, about 266
@@ -2228,35 +2226,10 @@ prints the action table.
   directory the person keeps private (mode 0700), with the person's
   authority over the window.
 
-## 9. Increments
-
-1. **This design** and its AGENTS.md route.
-2. **`td-url`**: td-agent's strict `Url` and `Destination` move into a
-   shared crate, td-agent reading them from there, with the browser's
-   reference resolution (an `href` joined against a base, its
-   fragment kept, spaces and non-ASCII characters percent-encoded,
-   non-`http(s)` schemes classified rather than fetched).
-3. **The `td-web` crate**: §4-§8 over td-html's rich output, runnable on
-   a host through `./install-apps` with a private fetch service
-   (`td-net launch`), tested without a network through an injected
-   fetcher. Inline pictures, which are subresources, wait for §10.
-4. **Packaging**: the `td-web` and `web` recipes, the `web`
-   `ShippedApplication` at 65540, its fetch service and application
-   units, its launcher card and its permissions (§3). Landed.
-5. **Proportional text**, after td-ui's increments 38 and 39
-   (td-ui/DESIGN.md, "Proportional faces"): the page in prose as §5
-   says, hit testing, find and link focus by pixel, `F8` between Sans
-   and Serif (not kept), and the faces loaded at startup beside the
-   monospace one, a missing one said once and the page drawn on the
-   cell. Landed.
-
-Increments 6 onward are §10's; 6 to 9 have landed.
-
 ## 10. Styled documents
 
 A page is a document tree, styled by td-css, laid out by td-layout and
-painted. Increments 8 and 9 (below), stylesheets and inline pictures
-fetched as subresources, have landed; this section is the contract.
+painted; its stylesheets and inline pictures are fetched as subresources.
 The making, laying out and painting, and the places over a layout, are
 td-page's (td-page/DESIGN.md), a crate of their own so another program
 can show a page, and this section governs them; the fetching, the
@@ -2297,7 +2270,7 @@ a time:
 
 Every job carries a cancel flag, which td-web sets when the job is
 superseded or its navigation stopped, and which td-layout checks
-between elements as it cascades and as it lays out (increment 6); so
+between elements as it cascades and as it lays out; so
 `Escape` stops the cascade and the layout, not only the waiting for
 them, and the render thread takes the next job. Decoding, parsing and
 compiling are bounded by their limits but not cancelled: a stopped job
@@ -3196,7 +3169,7 @@ grown, and their fetches' URLs, each at most `MAX_URL`,
 `gather::MAX_HELD`, in a child of the page's budget, and the
 compilation's child is the sheets term less what they hold. Measured
 (`subresource::tests::measure_sheets`, the corpus of
-increment 8 with every sheet it links and imports, the least child
+"Measuring and checking" with every sheet it links and imports, the least child
 that compiles them found by halving), a page's sheets need at most
 27.2 MiB of the term, GitHub's 23 sheets of 3.6 MiB of text, which
 compile to a set of 13.7 MiB; The Guardian's inline sheets 11.7 MiB;
@@ -3348,7 +3321,7 @@ relayout does not fit beside it and lets the old layout go first.
 - `ATLAS`, td-ui's pages for prose at sizes other than its own, 13.5
   MB: at most td-ui's `prose::PAGES` (8) atlas pages of 1 MiB with
   their key maps and shelves, and the coverage scratch they share
-  (td-ui's bound, increment 6; 7.1 MiB measured drawing every glyph of
+  (td-ui's bound; 7.1 MiB measured drawing every glyph of
   the three families at the least and greatest sizes);
 - the navigations' bodies outside the root, 67 MB (`MAX_WORKERS` of `MAX_DOCUMENT`, a
   save's among them, §5), a page's decoded text standing in its body's
@@ -3504,15 +3477,15 @@ again without cascading it; on text whose own family names a generic
 it changes nothing. A weight of 600 or more is bold; italic and
 oblique are italic; a size is its computed pixels times the scale,
 rounded to a whole device pixel and clamped to td-ui's prose size
-bound, `prose::MIN_SIZE` to `MAX_SIZE` (6 to 192, `Size::clamped`,
-increment 6), the same size in td-layout's measuring and in the paint.
+bound, `prose::MIN_SIZE` to `MAX_SIZE` (6 to 192, `Size::clamped`),
+the same size in td-layout's measuring and in the paint.
 Small caps, `text-transform` and `text-indent` are not applied
 (td-layout keeps the last two unapplied); `letter-spacing` is, as
 td-layout lays it.
 
 ### Subresources
 
-A page's stylesheets (increment 8) are its first subresources (§4):
+A page's stylesheets are its first subresources (§4):
 each `<link>` whose `rel` holds `stylesheet` and not `alternate`
 (ASCII case-insensitively), with an `href` not blank, no `disabled`
 attribute and a `type` empty or of MIME essence `text/css` (a
@@ -3539,7 +3512,7 @@ apply it. Every sheet is fetched whatever its
 media, so what is fetched says nothing of the viewport. A `<link>`'s
 URL is joined against the page's `<base href>`, else the page's URL;
 an import's against the URL its sheet answered from, after redirects.
-Inline pictures (increment 9) are each `img` whose `src`, ASCII white
+Inline pictures are each `img` whose `src`, ASCII white
 space trimmed, is not blank, or with a `srcset` not blank and within
 `MAX_SRCSET_BYTES` (64 KiB, a longer one counted absent), or whose
 parent `<picture>` has such a `srcset` on a `<source>` before it, and
@@ -3737,7 +3710,7 @@ sheet not applied, a failed fetch, a wrong type, mixed content, a
 is counted in the status row's `N of the page's style sheets were not
 applied`. A page naming no sheet to gather, no `<link>` and no
 `<style>` that imports, holds no gathered sheets at all. Measured on
-the corpus of increment 8 (below), a
+the corpus ("Measuring and checking"), a
 page links and imports at most 23 sheets, GitHub's, holding 3.6 MiB of
 text, the nearest the corpus comes to either bound; the others 0 to
 17 sheets and at most 0.24 MiB. A picture asks `accept:
@@ -5476,7 +5449,7 @@ passed by. td-web derives that index and the boxes' tree order from
 td-layout's postorder geometry. A
 line's glyphs are drawn up to one em of its largest size past its clip
 (the pane, or the box that clips it), td-ui's `prose::overhang` at that
-size (increment 6). A line of several sizes puts each piece's glyphs
+size. A line of several sizes puts each piece's glyphs
 on its baseline with `Metrics::top_at`; td-ui's `draw` alone
 top-aligns them. Ink so passes a line's box vertically: each glyph is
 drawn down td-ui's line box at its size from that top, which a tight
@@ -6083,7 +6056,7 @@ painted after the in-flow boxes around them ("Painting") but their
 lines with the page's, not each painted whole as CSS 2.2 appendix E
 does; an inline-block's `vertical-align` other than `baseline` is
 td-layout's later increment; table layout beyond
-td-layout's automatic one (increment 6); of generated content
+td-layout's automatic one; of generated content
 (td-layout/DESIGN.md, "Generated content"), counters and images in
 `content`; the `quotes` property, which td does not compute, so every
 `open-quote` and `close-quote` shows the English marks and a page's
@@ -6149,274 +6122,40 @@ kinds above alone. A later increment adds `fetch` and
 `XMLHttpRequest`, whose reach td-js/DESIGN.md, "Fetch", gives. A
 `data:` URL makes none. No executable memory (§2).
 
-### Increments
+### Measuring and checking
 
-6. **This design**, documentation only. Landed, with each
-   prerequisite below a landing of its own in its crate, with that
-   crate's design and validation, before the cutover:
-   - **td-ui** (available): prose at a size (td-ui/DESIGN.md,
-     "Sizes"): a glyph's `prose::Size` (`GlyphStyle::with_size`,
-     `Size::clamped`), 6 to 192 device pixels per em
-     (`prose::MIN_SIZE`, `MAX_SIZE`); `Metrics::advance_at`, `width_at`
-     and `line_at`; `prose::overhang`, an em at a size; `reach_at`, ink
-     past a line box above and below, and `top_at`, a glyph's top for a
-     baseline; and at most `prose::PAGES` (8) pages of other sizes, a
-     new size covering into the storage of the one drawn from longest
-     ago, within `prose::ATLAS` (13.5 MB, pages, key maps and shared
-     scratch; 7.1 MiB measured drawing every glyph at the least and
-     greatest sizes). A frame interleaving more than eight family and
-     size pairs glyph by glyph remakes a page per glyph (4 µs each at
-     20 pixels per em, up to 47 µs at 192), so a paint orders its
-     glyphs by family and size.
-   - **td-layout** (available): a declared-charge split excluding
-     independently owned tree, DOM and CSS storage (above, "Memory";
-     `StyledDocument::charges`, td-layout/DESIGN.md §2, "Whole-page
-     memory"), each charge named by the owner holding it, so the tree
-     term takes the document's once and the styled term none of it or
-     of construction's index and scratch, though the pool's charge
-     conservatively includes strings a computed style shares with its
-     sheets; a styled document holding its
-     document by shared ownership (`StyledDocument::shared`), so a page
-     passes between threads, as td-web, which forbids `unsafe`, cannot
-     hold a borrowed one beside its owner; a text page's lines counted
-     at a width through layout's own sizing and breaking, without laying
-     it out, and the page cut where they would pass a cap
-     (`text::fit`, td-layout/DESIGN.md §6, "Text pages"); a basic table
-     layout, so a page's tables line up rather than stacking as
-     blocks: the automatic and fixed
-     width algorithms, rows and cells with `colspan` and `rowspan`
-     within HTML's bounds, refused past `MAX_TABLE_COLUMNS`, border
-     spacing with collapsed borders approximated, cells' vertical
-     alignment and captions, a box's part read by
-     `StyledDocument::table_role`; lines stay in tree order, row by row
-     and cell by cell left to right, which is not y order inside a
-     table, so the index of lines by height must take each table's
-     contiguous run of lines apart, by y and then x
-     (td-layout/DESIGN.md §5, "Tables"); list markers as a fragment kind of their own
-     (`Layout::markers`, each a `MarkerFragment` naming its item, its
-     ordinal and type, its line and its box, and no DOM byte), outside
-     and inside, the ordinals HTML gives `ol`, `ul` and `menu` items
-     (`start`, `reversed` and `value`, clamped to `i32`), in disc,
-     circle, square, decimal, decimal with a leading zero, roman and
-     alphabetic, roman and alphabetic falling back to decimal outside
-     their ranges (td-layout/DESIGN.md §5, "List markers"); a replaced
-     element's intrinsic size from the
-     caller (`Request::intrinsic`: a width, a height and a ratio, each
-     optional), used after its `width` and `height` attributes in place
-     of its 300 by 150 placeholder. td-web gives as that intrinsic size
-     its `alt` text's line, measured in the image's own font from the
-     style the lookup is asked with, before the layout or with its own
-     metrics since layout holds its metrics meanwhile, or nothing (0 by
-     0), until increment 9, and its picture's after. A ratio, the
-     picture's or the attributes' (their own proportions where both are
-     given), is kept through `min-` and `max-` sizes, and a changed size needs a layout and no cascade
-     (td-layout/DESIGN.md §5, "Intrinsic sizes"); a page-wide cascade
-     work ceiling in its
-     `Limits` (`MAX_CASCADE_WORK`), summing each element's weighted
-     match steps, declarations, custom names, inherited custom copies
-     and substitution charges, refused by name; a cancel flag (`Limits::cancel`,
-     `Request::cancel`) read between elements as it cascades and every
-     4,096 work units as it lays out, refusing with `Cancelled`; an
-     input limit a caller sets (`Limits::input`), up to `MAX_INPUT`
-     (4 MiB) for a text page's single text node, beside its 2 MiB
-     `MAX_PAGE_INPUT` for markup; a cascade without `style` attributes
-     (`Limits::style_attributes`); a byte limit for each layout
-     request (`Request::bytes`), in place of the one fixed when the
-     page was cascaded (td-layout/DESIGN.md §3 and §6); tab stops
-     every eight columns where white space is preserved (`pre`,
-     `pre-wrap`, `break-spaces`), a tab coalescing with its text so it
-     costs no fragment, its advance and byte replayed by
-     `inline::replay`; and a line past `MAX_LINE_SCALARS` cut and
-     marked (`Layout::cuts`: the lines cut and the first one's place)
-     where it does not wrap, broken there where it does, rather than
-     refused (td-layout/DESIGN.md §4, "Tab stops" and "Long lines").
-   - **td-css** (available): the owned-budget API supplies compilation
-     admission; `rgb()`, `hsl()`, CSS Color 4's named colours and the
-     `background` shorthand's colour; `list-style-position` and the
-     `list-style` shorthand; and `StyleSet::from_sheets`, media
-     conditions for each sheet given to a set, and one compilation that
-     leaves out each sheet a per-sheet bound refuses and names it
-     (td-css/DESIGN.md §3, §4 and §5). Whether a changed environment
-     changes which rules apply is §11's.
-   - **td-alloc** (available): `Charge::shrink_to`, which returns the difference
-     between a charged ceiling and the actual, so td-web need not
-     return the whole charge and charge the actual anew.
-7. **The cutover**, one landing. Landed: the steps above behind
-   `Document`, which stays the boundary between the render and window
-   threads, with its page, picture and resource-failure bodies; the
-   user-agent sheet, `<style>` and `style`; the budgets, places, find,
-   selection, copying, links, scrolling, cuts and painting above, and
-   `F9`; td-css, td-dom and td-layout joining §2's closure. td-mail and
-   td-news keep td-html's renderer. A staged cutover would have put two
-   producers behind one view, or a view over geometry its places cannot
-   name, which AGENTS.md's principle 4 forbids; so the other crates'
-   work came first, in increment 6. Validation: tests of each of the
-   above in-process on the cell, §8's behaviours carried over, each
-   rung of the cuts by a lowered limit, a page's and a let-go
-   relayout's, and a relayout kept beside refused whole; a job
-   cancelled at each step, at td-layout's reads and between rungs; and
-   each step's charge refused, the last reservation of its own refused
-   in turn on a finite child budget and every charge
-   returned, and shrunk once the step is done to what the page keeps;
-   the cell measurements above (in "Relayout", "Memory", "Painting" and
-   "Time"); the allowlist derived again and unchanged; and main's system boot still printing
-   `TD-WEB-RUNNING`. Measured on the host over the pinned faces
-   (`./install-fonts` into a scratch `XDG_DATA_HOME`), through the
-   whole window in-process (`app::tests::measure_window`, release
-   build, a process a page and output) at 1920x1200 and 3840x2160:
-   seven of the eight corpus pages (td-dom/DESIGN.md's URLs, captured
-   to scratch 2026-11-16, never committed; GitHub's not fetched),
-   td-layout's 2 MiB shapes, td-html's hostile ones (one-letter
-   paragraphs in 62 quotes, list items in 62, a 2 MiB word), hostile
-   sheets (5,000 universal `:not()` rules, a `var()` of 30,000 tokens
-   on every element, 1.5 and 0.9 MiB of custom properties) and many
-   families and sizes on one page; the make, relayout and paint times,
-   the owned storage and the resident peaks above ("Relayout",
-   "Memory", "Painting" and "Time", and §3). Measured with increment 8
-   (below): the WHATWG HTML and ECMAScript specifications cut to 2 MiB,
-   SANE's list of backends and long Wikipedia articles, the sheets term
-   and `WORKING` for parsing and compiling. Run as a process under a
-   headless td-compositor at 1920x1200 and 3840x2160, each at scale one,
-   the headless compositor's only scale (`tests/control_process.rs`,
-   the gate's native case, over a mock td-fetch service): the window
-   fills the output but for td-compositor's frame, fetches a page and
-   its picture, reads back as its words over the control socket, and
-   the compositor's capture of it has the digest of the seam's frame of
-   it, both on the cell face (`TD_UI_FACE=bitmap`), with the picture's
-   pixels on it; the seat's Tab and Return follow a link, and Ctrl+Q
-   closes the window. The state first read the page loaded 343 and 500
-   ms after launch in a release build on the development host; in the
-   gate's debug build a 3840x2160 `frame` takes about a second and the
-   compositor's capture about two and a half, so the case asks both
-   again past their five-second exchange bounds on a loaded host. The
-   in-process window at 3840x2160 and scale two checks replay against
-   the painted pixels and follows keyboard focus. The headless
-   compositor supports only scale one, so a scale-two compositor
-   capture remains open. The optional `measure_fractional_font_wraps_at_4k`
-   uses pinned Noto Sans at 15.25 CSS px and fixed widths from 280
-   through 600 CSS px in steps of eight. Compared with scale four,
-   which represents that size exactly, rounding to 31 device pixels at
-   scale two changed the first line at three of the 41 widths. This
-   comparison includes the quantization of glyph advances at each scale.
-8. **Stylesheets**: `<link rel=stylesheet>` and `@import` as
-   "Subresources" says. Landed. Validation through the injected
-   fetcher, in-process: cascade order of links, `<style>` elements and
-   imports; media chains, every sheet fetched; imports four deep and the
-   fifth left out, a cycle left out; `MAX_SHEET_FETCHES` and one past
-   it; a sheet past the service's 1 MiB, one decoded past td-css's, the
-   4 MiB of gathered text; mixed content at a redirect, never asked; a
-   `data:` sheet, asked of no one; a `404` and a wrong type, noted; a
-   slow sheet past `STYLE_WAIT`, the page shown meanwhile, then a reload
-   applying it; stopped fetches holding the slots past the next page's
-   `STYLE_WAIT`; `Escape` while styles load, the page shown staying and
-   the root's charges returned exactly, the page dropped on the render
-   thread within a tick, both while its sheets are out and between its
-   jobs; a stopped page's sheet asking no hop past the one out; a page
-   whose sheets never answer, against a model of the service's eight
-   workers, the next navigation served at once (red at four); each
-   request's `Ask` (public, its accept, 1 MiB, its deadline); a link's
-   `disabled`, `type` essence and the preferred set; sibling imports in
-   order and imports joined against a redirect's URL; a link's
-   fallback to the page's encoding and a label beating `@charset`; the
-   head ending at another statement and a bad string; a `data:` URL's
-   fragment; a reply with no type; the compilation's child the sheets
-   term less the gathered sheets, and rungs 2 and 3 letting them go;
-   no answer lost however fast sheets are refused (32 refused at once,
-   and a good sheet among twenty refused, each page styled at once), and
-   a page gone freeing its answers' slots; a stopped page handed for its
-   styles dropped on the render thread; a page naming no sheet holding
-   none; imports naming `layer` or `supports()` counted; td-launch giving
-   td-web's service eight workers; and, in td-fetchd over its socket,
-   `--workers 2` serving two at once while a third waits, each given up
-   at the `deadline` it asked of an origin that never answers.
-   Measured on the host (`subresource::tests::measure_sheets` and
-   `app::tests::measure_window` over a `fetch::tests::Corpus`, a
-   process a page and output, release build, the pinned faces): the
-   corpus of increment 7, GitHub's included, with the WHATWG HTML and
-   ECMAScript specifications cut to 2 MiB, SANE's list of backends and
-   Wikipedia's World War II and United States articles, each asked for
-   at its own URL with every sheet it links and imports, 84 answers
-   captured to scratch 2026-11-17 and never committed, sheets found by
-   td-web's own gathering; the sheets term, `WORKING`, `STYLE_WAIT` and
-   `MAX_SHEET_FETCHES` as "Memory" and "Subresources" say. Styled by
-   their sheets, the thirteen pages are made in 4.7 to 814 ms at
-   1920x1200 and 4.3 to 795 ms at 3840x2160, the WHATWG specification
-   the slowest, laid out again two thirds as wide in 3.3 to 758 ms and
-   3.1 to 762 ms, and painted whole in 4.2 to 6.3 ms warm (9.7 to
-   13.1 ms first) and 11.3 to 20.6 ms (30.7 to 43.5 ms first), under
-   a load average of about 7; a page holds 0.4 to 31.1 MiB of td-alloc's
-   owned storage and declares 0.9 to 56.0 MiB, and a process peaks at
-   42 to 87 MiB resident at 1920x1200 and 65 to 110 MiB at 3840x2160.
-9. **Inline pictures**, as "Subresources" says. Landed. Validation
-   through the injected fetcher, in-process: placeholders shown first
-   and becoming pictures, drawn by pixel at their own size, at twice it
-   at scale two with no copy, and as a copy where the page sizes them;
-   pictures come together laid by one relayout at `PICTURE_SETTLE`,
-   none before it, the top kept, a fitted copy kept by the next layout
-   at its size, and a relayout for another cause laying only those
-   settled; a refused picture keeping its placeholder and its `alt`
-   text, noted (no route, a `404`, an XML type, a body that does not
-   decode, another scheme never asked, a picture sniffed whatever its
-   type, markup not declared SVG); SVG pictures, an `img`'s, a
-   `data:` one's and a `2x` candidate's of each, painted at scale two
-   and laid at their natural size, a `<source type=image/svg+xml>`
-   passed over for its `img`; an SVG of a viewBox alone filling its
-   width at its ratio, one of a width and a viewBox at its size, a
-   tall one laid past td-ui's bounds drawn soft from a copy at 2; an
-   unlinked picture opened by a click, a linked one following its link;
-   mixed content at a redirect, never asked, and an `http` page's
-   `http` picture shown; `MAX_PICTURES` and two past
-   it, the first in tree order each asked once; the pictures term
-   refusing a decoding and a copy, each kept as a placeholder; a
-   decoding charged its whole reckoned peak first, refused a byte short,
-   then exactly its pixels, and a copy exactly its own; a `data:`
-   picture, asked of no one; each request's `Ask` (public, its accept,
-   4 MiB, within its wait); `Escape` stopping a navigation before the
-   pictures and the pictures after, those not come never shown, then a
-   reload asking again; a picture not asked while a navigation is out;
-   a page overtaken while a picture is out letting its pictures, decoded
-   pictures and fitted copies go on the render thread and returning
-   every charge; each answer put once and none after its page has
-   gone, an untaken one going with its pictures, an owed one answered
-   failed as it drops; a page of pictures whose origin never answers
-   holding two slots, the next page's sheet fetched and styled at once;
-   a layout's copies within its work, the rest placeholders noted; a
-   navigation cancelling the page shown's relayout, the page laid again
-   once it is stopped; block-level, floated and linked pictures laid
-   and drawn, a refused one framed with its `alt`; copies refused beside
-   the old layout's made again with it let go, at every resize; a
-   `data:` picture past `MAX_URL` decoded; a slot held until its
-   picture is decoded; a picture in the marked link framed; no settle
-   while a relayout is out; a step down or a refusal letting the
-   pictures go, their fetches told at once; a relayout stepped down to
-   rung 2 laying its pictures, rung 3 none; a picture charged its
-   pixels, `BLEND` times them when translucent, and knowing it; a
-   navigation leaving a relayout that let the layout go running; a
-   copy no room holds laid again once a want; `data:` pictures on the
-   lane one at a time; a JPEG decoded at half scale laid at its frame's
-   size; and `alt` text drawn inside its box. Measured on
-   the host (`app::tests::measure_window` and
-   `pictures::tests::measure_decoding` over a `fetch::tests::Corpus`, a
-   process a page, output or picture, release build, the pinned faces):
-   increment 8's pages but the specifications and SANE's list, every
-   picture each names, 342 answers captured to scratch 2026-11-17 and
-   never committed, replayed at their captured times, and a page of
-   large pictures; the pictures term, `MAX_PICTURES`, `PICTURE_SETTLE`,
-   `PICTURE_SLOTS` and the decoding's reckoned peak as "Memory",
-   "Subresources" and "Slots" say. With their pictures, a process
-   peaks at 44 to 97 MiB resident at 1920x1200, the Guardian's the
-   most, and 67 to 141 MiB at 3840x2160, the United States article's.
-   `MAX_PICTURES` is 128, the Guardian's front page naming 108, where
-   64 left 44 of them placeholders.
+The figures in this section come from these programs, release builds over
+the pinned faces (`./install-fonts` into a scratch `XDG_DATA_HOME`), a
+process a page, output or picture, at 1920x1200 and 3840x2160:
 
-### Open questions
+- `app::tests::measure_window` drives the whole window in-process and
+  gives make, relayout and paint times, owned storage and the resident
+  peak;
+- `subresource::tests::measure_sheets` finds the least sheets term that
+  compiles a page's sheets;
+- `pictures::tests::measure_decoding` holds a decoding's reckoned peak;
+- `measure_fractional_font_wraps_at_4k` compares first-line wraps between
+  scales two and four.
 
-td-layout's cascade work ceiling, in match steps and substitution
-charges together, has no figure set here, only that it hold a page to
-a few seconds of the render thread on the development host, which the
-cell measurement above ("Time") holds for the `:not()` sheet and
-increments 7's and 8's runs for the corpus, the slowest page made in
-0.8 s.
+They read the corpus: td-dom/DESIGN.md's pages, the WHATWG HTML and
+ECMAScript specifications cut to 2 MiB, SANE's list of backends and long
+Wikipedia articles, each with every sheet and picture it names, captured
+to scratch and replayed through `fetch::tests::Corpus`. No capture is
+committed. The in-process measurements also take td-layout's 2 MiB shapes
+and hostile markup and sheets.
+
+`tests/control_process.rs`, the gate's native case, runs td-web as a
+process under a headless td-compositor over a mock td-fetch service, at
+1920x1200 and 3840x2160. The window fills the output but for
+td-compositor's frame, fetches a page and its picture and reads back as
+its words over the control socket; the compositor's capture has the digest
+of the seam's frame, both on the cell face (`TD_UI_FACE=bitmap`); the
+seat's Tab and Return follow a link, and Ctrl+Q closes the window. The
+headless compositor supports only scale one, so scale two is checked
+in-process and has no compositor capture.
+
+Source comments name the parts by the order they were built: increment 7
+is the styled page, 8 stylesheets ("Subresources") and 9 inline pictures.
 
 ## The forge's review site
 

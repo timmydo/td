@@ -153,10 +153,9 @@ and its licences, Noto's eight faces and their licence), per commit.
 
    Where upstream publishes only a signature (tzdata), verify
    it with the maintainer's key, then hash the verified bytes. Where it
-   publishes neither (json-c's S3 tarball, LVM2's sha512 list, popt, Noto's
-   files at a repository commit), hash the download and cross-check it
-   against a second upstream copy or digest (for Noto, the same file in
-   that family's GitHub release archive).
+   publishes neither (Noto's files at a repository commit), hash the
+   download and cross-check it against a second upstream copy or digest
+   (for Noto, the same file in that family's GitHub release archive).
    Name the source of each hash in the commit message.
 
 3. Find every other place that restates the old version, and change each
@@ -181,19 +180,22 @@ and its licences, Noto's eight faces and their licence), per commit.
    decides; a catalog test (`td-jail-seccomp-probe.rs`) reds until a reviewer
    states the new series there.
 
-5. Run the checks it reaches:
+5. Rebuild the evaluator and run the check of the recipe whose pin moved,
+   or `build-run` in place of `check-run` where the recipe has none:
 
    ```text
-   td-builder affected-checks --run
+   target/release/td-recipe-eval check-run RECIPE
    ```
+
+   A pin re-keys every recipe that uses its source; the forge runs those
+   checks after the push (`DEVELOPMENT.md`, "Ready").
 
    A kernel or Debian build root pin can move the kernel's resolved config:
    if it does, the build stops at "Kernel config lock" below until that is
    reviewed.
 
-   A source pin re-keys every recipe check. A change to the boot path (the
-   kernel, `system-x86-64`, the boot crates `INTEGRATION.md` names) also
-   deserves the integration tier before pushing:
+   A change to the boot path (`BOOT_CRATES` and `BOOT_FILES` in
+   `builder/src/affected.rs`) deserves the integration tier before pushing:
    `td-builder check integration`. A new kernel series can change the order
    output reaches the console as well as what it prints, and the oracles read
    that console, so run the tier before pushing one.
@@ -431,8 +433,8 @@ The commit names the old and new commits and the source of each hash.
 # When a check goes red
 
 A red during a refresh is the bump's until shown otherwise, and a red that
-goes away on a rerun is a bug nobody has explained yet. Rerunning can get a
-branch through `ready`, but report the failure. Do not call it a flake:
+goes away on a rerun is a bug nobody has explained yet. Rerunning can turn a
+check green, but report the failure. Do not call it a flake:
 intermittent reds in this procedure have turned out to be a production bug and
 a line another program split.
 
@@ -466,16 +468,7 @@ advisories taken, the source of each hash, and the checks run, naming the tree
 for any that ran before a rebase. Then push as for any other change
 (`DEVELOPMENT.md`, "Ready").
 
-A refresh outlives several landings on main, so rebase before the last checks.
-`ready` notes when main has moved since the last fetch. To see whether a
-rebase would conflict, without moving anything:
-
-```text
-git fetch origin
-git merge-tree --write-tree --name-only origin/main HEAD
-```
-
-It merges the tips, so a clean result does not prove each commit replays. Do
-not use `git replay` for this: since git 2.53 it moves refs by default. Read
-what the rebase brought as well as whether it applied, since code new on main
-can repeat what a commit in the stack just fixed everywhere else.
+A refresh outlives several landings on main, so rebase before the last
+tests; `DEVELOPMENT.md`, "Landing", shows how to see whether main conflicts.
+Read what the rebase brought as well as whether it applied, since code new on
+main can repeat what a commit in the stack just fixed everywhere else.
