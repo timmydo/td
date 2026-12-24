@@ -30,6 +30,15 @@ todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
 
+# Tests only (`cargo test`; build, check, clippy and release are untouched):
+# many tests collect and verify the heap at every safepoint, minutes of work
+# unoptimised. Only `opt-level` is set, so `dev`'s debug and overflow
+# assertions stay on.
+# A debugger run gets unoptimised locals with
+# `cargo test --config profile.test.opt-level=0`.
+[profile.test]
+opt-level = 2
+
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-calendar = { path = "../td-calendar" }

@@ -482,7 +482,8 @@ fn budget_only_crate(root: &Path, name: &str) -> Result<(), String> {
 }
 
 /// One library at `src/lib.rs`, no build script or other production target, and
-/// dependencies among the budget-only crates and td-alloc. The reading
+/// dependencies among the budget-only crates and td-alloc. The test
+/// profile may set its opt-level and nothing else. The reading
 /// is by line, so what TOML could spell past it is refused: a key before
 /// the first table, a quoted or dotted key (`"build"`, `lib.path`), and a
 /// multi-line string, whose lines could pose as a table.
@@ -506,6 +507,7 @@ fn budget_only_manifest(manifest: &str) -> Result<(), String> {
                     | "[package.metadata.td-gate]"
                     | "[lints.rust]"
                     | "[lints.clippy]"
+                    | "[profile.test]"
             ) {
                 return Err(format!("a budget-only crate has no {line} table"));
             }
@@ -523,7 +525,10 @@ fn budget_only_manifest(manifest: &str) -> Result<(), String> {
                 "a budget-only crate's manifest sets only bare keys inside a table: {line}"
             ));
         }
-        if (section == "[package]" && key == "build") || (section == "[lib]" && key == "path") {
+        if (section == "[package]" && key == "build")
+            || (section == "[lib]" && key == "path")
+            || (section == "[profile.test]" && key != "opt-level")
+        {
             return Err(format!("a budget-only crate sets no {section} {key}"));
         }
         if section == "[dependencies]" {
@@ -1936,10 +1941,18 @@ mod tests {
             // `build` is still [package]'s: the string ends at `end = """`.
             "[package]\nname = \"td-js\"\ndescription = \"\"\"\n[dev-dependencies]\nend = \"\"\"\nbuild = \"gen.rs\"\n",
             "[package]\nname = \"td-js\"\ndescription = '''\n[dev-dependencies]\nend = '''\nbuild = \"gen.rs\"\n",
+            "[package]\nname = \"td-js\"\n[profile.test]\nrustflags = [\"--cfg\", \"x\"]\n",
+            "[package]\nname = \"td-js\"\n[profile.test]\noverflow-checks = false\n",
+            "[package]\nname = \"td-js\"\n[profile.release]\nopt-level = 2\n",
+            "[package]\nname = \"td-js\"\n[profile.test.package.td-alloc]\nopt-level = 2\n",
         ] {
             assert!(budget_only_manifest(text).is_err(), "{text}");
         }
         budget_only_manifest(BUDGET_ONLY_MANIFEST).unwrap();
+        budget_only_manifest(&format!(
+            "{BUDGET_ONLY_MANIFEST}\n[profile.test]\nopt-level = 2\n"
+        ))
+        .unwrap();
     }
 
     #[test]

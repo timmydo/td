@@ -254,10 +254,10 @@ own such a name, `push_back` included, rather than the guard following
 imports), and dependencies only on td-alloc and budget-only crates,
 each declared as `{ path = "../NAME" }` in a manifest of bare keys under
 known tables with no multi-line string, which its line reading could
-misplace. A crate failing it fails the guard, never falls back to
-counting. Such a
-crate names its methods as the language it implements does, never to
-steer around the scanner.
+misplace, and a test profile that sets only `opt-level`. A crate failing
+it fails the guard, never falls back to counting. Such a crate names its
+methods as the language it implements does, never to steer around the
+scanner.
 
 To come, open from the guard's last review:
 
