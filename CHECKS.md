@@ -993,8 +993,9 @@ On failure the coordinator stops scheduling and waits for the other
 workers before returning.
 
 A nested wrapper reuses an inherited grant. Lower-level build-plan
-commands acquire no further memory while holding cache locks. One
-started with no grant, such as `./start`'s, sizes itself from the CPUs
+commands acquire no further memory while holding cache locks. A build
+plan started with no grant, such as `./start`'s, or a `stage0-place` or
+`recipe-eval-place` that has to compile without one, sizes itself from the CPUs
 and the memory free past the host's reserve, at two GiB a job, and
 prints the count. That reserves nothing, so two of them can overcommit.
 In the check host a missing grant is one job. The publisher releases its

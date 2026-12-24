@@ -152,7 +152,9 @@ graph. It receives the exact builder just compiled through
 `build-with-budget` wrapper (CHECKS.md, "Image build parallelism"),
 which takes a memory grant from the account's check host and sizes the
 kernel's `make -j` and recipe Cargo jobs from it at two GiB a job, up to
-the CPUs. Warming holds no grant. The wrapper says when it starts waiting
+the CPUs. Warming holds no grant; stage0 and the evaluator, where it
+compiles them, size themselves from the free memory. The wrapper says when
+it starts waiting
 and what it was granted: admission can wait behind the account's other
 hosted checks or memory pressure. The host cancels the build when memory
 falls below its emergency reserve, or when the terminal reads none of its

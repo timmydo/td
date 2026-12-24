@@ -587,19 +587,50 @@ pub fn build_jobs() -> usize {
         .unwrap_or(1)
 }
 
-/// Size a build started with no grant from the memory free now, past the
-/// check host's reserve, and pass that on as its grant, so every step and
-/// worker of the plan reads one figure. Nothing is reserved: two such builds
-/// can overcommit, which is why the image commands ask the host instead.
-pub fn adopt_standalone_budget() {
-    if request_job_budget().is_some() || std::env::var_os(HOST_CHILD_ENV).is_some() {
-        return;
-    }
-    let free = physical_memory()
-        .ok()
-        .and_then(|physical| memory_admission_bytes((physical / 4).max(MIN_RESERVE_BYTES)));
-    let jobs = jobs_for_budget(free.unwrap_or(0), nproc());
+/// Jobs for a build nobody granted memory: from FREE bytes and the CPUs. A
+/// granted build has its answer already, and one the check host started may
+/// not size itself past its admission.
+fn ungranted_jobs(
+    grant: Option<u64>,
+    hosted: bool,
+    free: impl FnOnce() -> u64,
+    cpu: usize,
+) -> Option<usize> {
+    (grant.is_none() && !hosted).then(|| jobs_for_budget(free(), cpu))
+}
+
+/// [`ungranted_jobs`] from the memory free now, past the check host's
+/// reserve, saying so. Nothing is reserved: two such builds can overcommit,
+/// which is why the image commands ask the host instead.
+fn standalone_jobs() -> Option<usize> {
+    let free = || {
+        physical_memory()
+            .ok()
+            .and_then(|physical| memory_admission_bytes((physical / 4).max(MIN_RESERVE_BYTES)))
+            .unwrap_or(0)
+    };
+    let jobs = ungranted_jobs(
+        request_job_budget(),
+        std::env::var_os(HOST_CHILD_ENV).is_some(),
+        free,
+        nproc(),
+    )?;
     eprintln!("td-builder: no memory grant; {jobs} compiler job(s) from the CPUs and free memory");
+    Some(jobs)
+}
+
+/// Jobs for one compile that is a whole command's work, such as placing a
+/// tool: the grant's, or a standalone build's own. Ask only when compiling.
+pub fn compile_jobs() -> usize {
+    standalone_jobs().unwrap_or_else(build_jobs)
+}
+
+/// Pass a standalone build's own size on as its grant, so every step and
+/// worker of the plan reads one figure.
+pub fn adopt_standalone_budget() {
+    let Some(jobs) = standalone_jobs() else {
+        return;
+    };
     let mut text = [0; 32];
     let bytes = (jobs as u64).saturating_mul(BUILD_JOB_TOKEN_BYTES);
     if let Ok(text) = allocation::format_into(&mut text, format_args!("{bytes}")) {
@@ -897,6 +928,20 @@ fn parse_env_u64(name: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_ungranted_unhosted_build_sizes_itself() {
+        let free = || 11 * GIB;
+        assert_eq!(ungranted_jobs(None, false, free, 8), Some(5));
+        assert_eq!(ungranted_jobs(None, false, free, 2), Some(2));
+        assert_eq!(ungranted_jobs(None, false, || 0, 8), Some(1));
+        // The check host's child without a grant keeps `build_jobs`' one job,
+        // and neither it nor a granted build reads the memory figures.
+        let unread = || -> u64 { panic!("read the free memory") };
+        assert_eq!(ungranted_jobs(None, true, unread, 8), None);
+        assert_eq!(ungranted_jobs(Some(4 * GIB), false, unread, 8), None);
+        assert_eq!(ungranted_jobs(Some(4 * GIB), true, unread, 8), None);
+    }
 
     #[test]
     fn jobs_follow_memory_before_cpu() {

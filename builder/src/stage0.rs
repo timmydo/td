@@ -886,7 +886,7 @@ fn bootstrap_stage0(
         .env("CARGO_HOME", work.join("cargo"))
         .env(
             "CARGO_BUILD_JOBS",
-            crate::check_memory::build_jobs().to_string(),
+            crate::check_memory::compile_jobs().to_string(),
         )
         // Encoded flags outrank host Cargo wrappers. Explicit --target keeps
         // static flags off host-kind build scripts and proc macros.
@@ -1446,7 +1446,7 @@ fn evaluator_cargo(
         .env("CARGO_HOME", home)
         .env(
             "CARGO_BUILD_JOBS",
-            crate::check_memory::build_jobs().to_string(),
+            crate::check_memory::compile_jobs().to_string(),
         )
         .stdin(Stdio::null());
     let output = provisioning_output(&mut cargo, !release)
