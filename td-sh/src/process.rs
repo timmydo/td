@@ -1311,7 +1311,11 @@ fn is_own_redirected_compound(cmd: &Cmd) -> bool {
         // `Simple`/`Cond` are `NCMD` and `Subshell` is `NSUBSHELL`; each has a node
         // of its own, so `&` wraps it. A subshell still reports the fatal status,
         // but through `run_subshell` rather than here.
-        Cmd::Simple { .. } | Cmd::Cond { .. } | Cmd::Subshell { .. } | Cmd::FuncDef { .. } => false,
+        Cmd::Simple { .. }
+        | Cmd::Cond { .. }
+        | Cmd::Arith { .. }
+        | Cmd::Subshell { .. }
+        | Cmd::FuncDef { .. } => false,
     }
 }
 

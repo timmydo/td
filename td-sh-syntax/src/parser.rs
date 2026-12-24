@@ -733,6 +733,7 @@ impl<'input> Units<'input> {
             None | Some(Tok::Eof) => "end of file".to_string(),
             Some(Tok::Newline) => "newline".to_string(),
             Some(Tok::IoNumber(_)) => "redirection".to_string(),
+            Some(Tok::Arith(_)) => "\"((\"".to_string(),
             Some(Tok::Op(op)) if op.is_redirect() => "redirection".to_string(),
             Some(Tok::Op(op)) => format!("\"{}\"", op.text()),
             Some(Tok::Word(w)) => match w.plain() {
@@ -774,6 +775,7 @@ impl<'input> Units<'input> {
             Some(Tok::Newline) => "newline".to_string(),
             Some(Tok::Op(op)) => format!("`{}`", op.text()),
             Some(Tok::IoNumber(n)) => format!("`{n}`"),
+            Some(Tok::Arith(_)) => "`((`".to_string(),
             Some(Tok::Word(w)) => match w.plain() {
                 Some(t) => format!("`{t}`"),
                 None => "a word".to_string(),
@@ -1029,6 +1031,12 @@ impl<'input> Units<'input> {
             self.expect_op(Op::RParen)?;
             let redirs = self.parse_redirs()?;
             return Ok(Cmd::Subshell { body, redirs });
+        }
+        if let Some(Tok::Arith(expr)) = self.peek() {
+            let expr = expr.clone();
+            self.bump();
+            let redirs = self.parse_redirs()?;
+            return Ok(Cmd::Arith { expr, redirs });
         }
         match self.peek_reserved() {
             Some("if") => return self.parse_if(),
@@ -1922,6 +1930,73 @@ mod tests {
             }
         }
         panic!("complete prompt never admitted");
+    }
+
+    /// `((` may be an expression under the name bash, and asks for no line that
+    /// two subshells would not.
+    #[test]
+    fn a_double_paren_keeps_no_prompt_waiting() {
+        for (text, lines) in [
+            ("((echo a # it's\n); echo b)\n", 2),
+            ("((read x <<E; echo $x\nit's ((\nE\n); echo b)\n", 4),
+            ("((echo ${a:-'}'}); echo b)\n", 1),
+            ("((echo ${a:-'\"'}); echo b)\n", 1),
+            ("((echo $'\\''); echo b)\n", 1),
+            ("((echo \"${a:-'}\"); echo b)\n", 1),
+            ("((echo a \\\n); echo b)\n", 2),
+            ("((echo \"${a#'}\"}))'}\"); echo b)\n", 1),
+            ("(( x = 1 +\n 1 ))\n", 2),
+            ("((echo a # it's\n&;\n", 2),
+            ("(( x &;\n", 1),
+            ("((echo 'a\nb'); echo b)\n", 2),
+            ("((echo $(echo a # it's\n)); echo b)\n", 2),
+            ("((echo `echo \"a\n\"`); echo b)\n", 2),
+            ("((echo $(case x in x) echo \"'\";; esac)); echo b)\n", 1),
+        ] {
+            for bash in [false, true] {
+                let mut rest = text.split_inclusive('\n').chain(["echo more\n"; 3]);
+                let mut reads = 0;
+                let parsed = prompt_unit(
+                    &ShellAllowance::default(),
+                    &Aliases::new(),
+                    1,
+                    bash,
+                    &mut || {
+                        reads += 1;
+                        rest.next().map_or(More::Eof, |l| More::Line(l.into()))
+                    },
+                );
+                assert_eq!(parsed.is_ok(), !text.contains("&;"), "{text} {bash}");
+                assert_eq!(reads, lines, "{text} {bash}");
+            }
+        }
+    }
+
+    /// Neither reading of a `((` reads the ones within it both ways again.
+    #[test]
+    fn nested_double_parens_do_not_multiply_the_work() {
+        for open in [
+            "((echo $( ",
+            "((echo ${a:-$( ",
+            "((echo \n$( ",
+            "((echo $( ((1)); ",
+        ] {
+            let close = if open.contains('{') {
+                " )}\n); :) "
+            } else {
+                " )\n); :) "
+            };
+            let text = format!("{}:{}", open.repeat(40), close.repeat(40));
+            let list = parse_subst_body(
+                &ShellAllowance::default(),
+                &text,
+                &Aliases::new(),
+                1,
+                false,
+                true,
+            );
+            assert!(list.is_ok(), "{open}");
+        }
     }
 
     #[test]

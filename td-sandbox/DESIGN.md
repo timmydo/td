@@ -280,6 +280,17 @@ When invoked as `bash`, and only then, td-sh also:
   format, or POSIX's after either option, and keeping the pipeline's
   status. Processor time comes from `/proc/self/stat`, so its resolution
   is 10 ms. `TIMEFORMAT` is not read;
+- reads `((` where a command can start as an arithmetic command, up to
+  the matching `))`: status 0 when the value is not zero, 1 when it is or
+  when the expression is malformed, which is reported. It is two
+  subshells, as under any other name, if the closing parentheses are not
+  together, or if two subshells would end before them. One over several
+  lines comes before a here-document that its first line began, as in
+  bash. A prompt and a
+  script on standard input arrive by the line, and there it is also two
+  subshells if the matching `))` has yet to arrive. `for ((` and
+  `function NAME ((...))` are errors, as is an array element inside the
+  expression;
 - has the `builtin` builtin, which skips functions and answers 1 for a
   name that is not a builtin;
 - takes `local`'s `-r`, `-x`, `+r` and `+x`, alone or clustered with the `-a`
@@ -287,7 +298,8 @@ When invoked as `bash`, and only then, td-sh also:
   accepted and take nothing away, since no name has those attributes. Any
   other option, `-i` and `-A` among them, is an error that ends the script;
 - sets the indexed `PIPESTATUS` array to the statuses of the last
-  pipeline, or to the one status of a simple command, subshell or `[[ ]]`.
+  pipeline, or to the one status of a simple command, subshell, `[[ ]]`
+  or `(( ))`.
 
 A script without `#!` runs under the name of the shell that started it,
 `bash` or otherwise `sh`. Under any other name the conformance corpus

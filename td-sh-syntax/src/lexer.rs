@@ -80,6 +80,8 @@ pub enum Tok {
     Op(Op),
     /// Digits written immediately before a redirection operator (`2>file`).
     IoNumber(u32),
+    /// bash's `((...))` where a command can start.
+    Arith(Word),
     Newline,
     Eof,
 }
@@ -711,6 +713,9 @@ const BACKTICK_LINE: u32 = 1;
 /// script's nesting.
 const MAX_EXPANSION_DEPTH: u32 = 100;
 
+/// How deep the parentheses of a `((...))` command may nest.
+const MAX_ARITH_COMMAND_DEPTH: usize = 100;
+
 /// Lex all of `src`, failing on the first error. For text that must be whole to
 /// mean anything at all -- an alias replacement, an expansion operand.
 /// `line` numbers the text's first line. Alias substitution is why it is a
@@ -818,6 +823,7 @@ impl Scan {
                 regex_word: false,
                 in_braces: false,
                 bash,
+                within: 0,
             },
             sealed: false,
         }
@@ -1078,6 +1084,7 @@ fn lexer_over(
         regex_word: false,
         in_braces: false,
         bash,
+        within: 0,
     })
 }
 
@@ -1178,6 +1185,8 @@ struct Lexer {
     in_braces: bool,
     /// The shell was invoked as `bash`, so `time` is a reserved word.
     bash: bool,
+    /// How many `((` around the cursor are being looked over for their ends.
+    within: u32,
 }
 
 impl Lexer {
@@ -1271,6 +1280,14 @@ impl Lexer {
                 return Ok(Tok::Word(word?));
             }
             self.regex_next = false;
+            if c == '(' {
+                if let Some(expr) = self.scan_arith_command()? {
+                    self.cond_continues = false;
+                    self.command_at = CommandAt::No;
+                    self.assign = AssignPos::NONE;
+                    return Ok(Tok::Arith(expr));
+                }
+            }
             // `<(` and `>(` are the one place a redirection operator's own
             // character opens a WORD instead. ash decides it in the word
             // scanner, which is why the whole token is one (ash.c:12676); this
@@ -2282,13 +2299,13 @@ impl Lexer {
                     matches!(self.sc.peek(), Some('(' | '{'))
                 } =>
                 {
-                    self.copy_dollar(&mut out)?;
+                    self.copy_dollar(true, &mut out)?;
                     continue;
                 }
                 // Copied verbatim rather than through `scan_backtick`, which
                 // DECODES its escapes: this text is lexed again later.
                 '`' if quotes_off => {
-                    self.copy_backtick(&mut out)?;
+                    self.copy_escaped('`', &mut out)?;
                     continue;
                 }
                 // As in `count_paren_body`: only a `$'...'` escapes its own
@@ -2300,62 +2317,15 @@ impl Lexer {
                 } =>
                 {
                     out.push('$');
-                    out.push('\'');
                     self.sc.bump();
-                    loop {
-                        let Some(q) = self.sc.bump() else {
-                            return Err(SynErr::incomplete(
-                                "syntax error: unterminated quoted string",
-                            ));
-                        };
-                        out.push(q);
-                        if q == '\\' {
-                            if let Some(n) = self.sc.bump() {
-                                out.push(n);
-                            }
-                            continue;
-                        }
-                        if q == '\'' {
-                            break;
-                        }
-                    }
+                    self.copy_escaped('\'', &mut out)?;
                     continue;
                 }
                 // Inside double quotes a `'` quotes nothing, so it neither
                 // opens a run nor protects a brace; it falls through below.
                 '\'' if quotes_off => {}
                 '\'' | '"' => {
-                    out.push(c);
-                    // Copy the quoted run verbatim so a `}` inside it is not
-                    // mistaken for the closing brace. A substitution within a
-                    // double-quoted run has quotes of its own, so it is copied
-                    // whole.
-                    loop {
-                        let Some(q) = self.sc.bump() else {
-                            return Err(SynErr::incomplete(
-                                "syntax error: unterminated quoted string",
-                            ));
-                        };
-                        if c == '"' && q == '`' {
-                            self.copy_backtick(&mut out)?;
-                            continue;
-                        }
-                        if c == '"' && q == '$' {
-                            self.sc.skip_folds();
-                            self.copy_dollar(&mut out)?;
-                            continue;
-                        }
-                        out.push(q);
-                        if q == '\\' && c == '"' {
-                            if let Some(n) = self.sc.bump() {
-                                out.push(n);
-                            }
-                            continue;
-                        }
-                        if q == c {
-                            break;
-                        }
-                    }
+                    self.copy_quoted(c, &mut out)?;
                     continue;
                 }
                 _ => {}
@@ -2364,11 +2334,44 @@ impl Lexer {
         }
     }
 
-    /// Copy the `$(...)` or `${...}` within double quotes whose `$` is consumed,
-    /// or that `$` alone. The operand it stands in is lexed again one level
+    /// Copy the run a consumed `quote` opens, so that nothing in it is taken for
+    /// the end of what it stands in. A substitution within a double-quoted run
+    /// has quotes of its own, so it is copied whole.
+    fn copy_quoted(&mut self, quote: char, out: &mut String) -> Syn<()> {
+        out.push(quote);
+        loop {
+            let Some(q) = self.sc.bump() else {
+                return Err(SynErr::incomplete(
+                    "syntax error: unterminated quoted string",
+                ));
+            };
+            if quote == '"' && q == '`' {
+                self.copy_escaped(q, out)?;
+                continue;
+            }
+            if quote == '"' && q == '$' {
+                self.sc.skip_folds();
+                self.copy_dollar(true, out)?;
+                continue;
+            }
+            out.push(q);
+            if q == '\\' && quote == '"' {
+                if let Some(n) = self.sc.bump() {
+                    out.push(n);
+                }
+                continue;
+            }
+            if q == quote {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Copy the `$(...)` or `${...}` whose `$` is consumed, within double quotes
+    /// or not, or that `$` alone. The operand it stands in is lexed again one level
     /// down, so nesting past that pass's cap is refused here as well, before
     /// the recursion runs out of stack.
-    fn copy_dollar(&mut self, out: &mut String) -> Syn<()> {
+    fn copy_dollar(&mut self, in_dq: bool, out: &mut String) -> Syn<()> {
         let (open, inner, close) = match self.sc.peek() {
             Some('(') => {
                 self.sc.bump();
@@ -2384,7 +2387,7 @@ impl Lexer {
                 }
                 self.sc.bump();
                 self.depth += 1;
-                let inner = self.scan_braced(true);
+                let inner = self.scan_braced(in_dq);
                 self.depth -= 1;
                 ("${", inner?, "}")
             }
@@ -2399,18 +2402,20 @@ impl Lexer {
         Ok(())
     }
 
-    /// Copy a backquoted run, whose opening quote is consumed, escapes and all.
-    fn copy_backtick(&mut self, out: &mut String) -> Syn<()> {
-        out.push('`');
+    /// Copy a backquoted or `$'...'` run, whose opening `quote` is consumed,
+    /// escapes and all.
+    fn copy_escaped(&mut self, quote: char, out: &mut String) -> Syn<()> {
+        out.push(quote);
         loop {
             let Some(q) = self.sc.bump() else {
-                return Err(SynErr::incomplete(
-                    "syntax error: EOF in backquote substitution",
-                ));
+                return Err(SynErr::incomplete(match quote {
+                    '`' => "syntax error: EOF in backquote substitution",
+                    _ => "syntax error: unterminated quoted string",
+                }));
             };
             out.push(q);
             match q {
-                '`' => return Ok(()),
+                _ if q == quote => return Ok(()),
                 '\\' => {
                     if let Some(n) = self.sc.bump() {
                         out.push(n);
@@ -2445,6 +2450,9 @@ impl Lexer {
             return self.count_paren_body();
         }
         let mut lx = self.nested_at_cursor(self.depth.saturating_add(1));
+        // Its commands may have a `((` of their own, with a `<<` in it that is no
+        // here-document. One level of them, for the cost of each.
+        lx.bash |= self.within == 1;
         let found = close_paren(&mut lx);
         // Back before `?`: the source is MOVED rather than copied -- the input
         // left to scan can be the whole script, and copying it at every `$(`
@@ -2589,6 +2597,121 @@ impl Lexer {
             regex_word: false,
             in_braces: false,
             bash: self.bash,
+            within: self.within,
+        }
+    }
+
+    /// The expression of a `((...))` with its first `(` under the cursor. As in
+    /// bash, one whose matching `)` has no second beside it is two subshells, and
+    /// so it is under any other name.
+    ///
+    /// It is two subshells as well while its end has not arrived, or a prompt
+    /// would ask for lines under this name alone; and where two subshells end
+    /// before it does, since an apostrophe in a comment of theirs can carry this
+    /// reading on into the commands after them.
+    fn scan_arith_command(&mut self) -> Syn<Option<Word>> {
+        if !self.bash
+            || self.command_at == CommandAt::No
+            || self.cond_depth > 0
+            || self.sc.peek_at(1) != Some('(')
+        {
+            return Ok(None);
+        }
+        let start = self.mark();
+        self.sc.bump();
+        self.sc.bump();
+        let line = self.sc.line;
+        // A `((` within is looked over as two subshells, or each level of them
+        // would double the work of the one around it.
+        self.bash = false;
+        self.within += 1;
+        let read = self.copy_arith_command();
+        self.within -= 1;
+        self.bash = true;
+        let end = self.mark();
+        self.restore(start);
+        let text = match read {
+            Ok(Some(text)) => text,
+            Err(e) if e.is_out_of_memory() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        if end.line != line {
+            match self.subshells_end() {
+                Err(e) if e.is_out_of_memory() => return Err(e),
+                Ok(at) if at < end.pos => return Ok(None),
+                _ => {}
+            }
+        }
+        self.restore(end);
+        // Only where it ends is asked for there.
+        let text = if self.within > 0 { "0" } else { text.as_str() };
+        arith_from_str_at(&self.allowance, text, self.depth + 1, line, self.bash).map(Some)
+    }
+
+    /// The end of the two subshells that a `((` at the cursor opens.
+    fn subshells_end(&mut self) -> Syn<usize> {
+        let mut lx = self.nested_at_cursor(self.depth);
+        lx.bash = false;
+        lx.within += 1;
+        lx.sc.bump();
+        let found = close_paren(&mut lx);
+        // Moved and not copied; see `scan_paren_body`.
+        self.sc.src = core::mem::take(&mut lx.sc.src);
+        found.map(|(_, end)| end)
+    }
+
+    /// Text up to the `))` matching an already-consumed `((`, or `None` where the
+    /// first of the two has no second beside it. Quotes and expansions are
+    /// copied as the words of a command have them, since it may yet be one.
+    fn copy_arith_command(&mut self) -> Syn<Option<String>> {
+        let mut out = String::new();
+        let mut depth = 1usize;
+        loop {
+            let Some(mut c) = self.sc.bump() else {
+                return Err(SynErr::incomplete("syntax error: missing '))'"));
+            };
+            match c {
+                // Deeper than an expression goes, and every `((` in a run of
+                // them reads on from there.
+                '(' if depth >= MAX_ARITH_COMMAND_DEPTH => return Ok(None),
+                '(' => depth = depth.saturating_add(1),
+                ')' if depth > 1 => depth = depth.saturating_sub(1),
+                ')' => {
+                    if self.sc.eat_folded(')') {
+                        return Ok(Some(out));
+                    }
+                    return match self.sc.peek() {
+                        Some(_) => Ok(None),
+                        None => Err(SynErr::incomplete("syntax error: missing '))'")),
+                    };
+                }
+                '\'' | '"' => {
+                    self.copy_quoted(c, &mut out)?;
+                    continue;
+                }
+                '`' => {
+                    self.copy_escaped(c, &mut out)?;
+                    continue;
+                }
+                '$' => {
+                    self.sc.skip_folds();
+                    if self.sc.eat('\'') {
+                        out.push(c);
+                        self.copy_escaped('\'', &mut out)?;
+                    } else {
+                        self.copy_dollar(false, &mut out)?;
+                    }
+                    continue;
+                }
+                '\\' => {
+                    if let Some(next) = self.sc.bump() {
+                        out.push(c);
+                        c = next;
+                    }
+                }
+                _ => {}
+            }
+            out.push(c);
         }
     }
 
@@ -2694,6 +2817,7 @@ fn heredoc_body_word(allowance: &ShellAllowance, body: &str, line: u32, bash: bo
         regex_word: false,
         in_braces: false,
         bash,
+        within: 0,
     };
     let mut buf = WordBuf::default();
     buf.open_quoted();
@@ -3707,6 +3831,7 @@ mod tests {
                 Tok::Word(w) => out.push_str(w.plain().unwrap_or("<expansion>")),
                 Tok::Op(op) => out.push_str(&format!("{op:?}")),
                 Tok::IoNumber(n) => out.push_str(&format!("Io{n}")),
+                Tok::Arith(_) => out.push_str("Arith"),
                 Tok::Newline => out.push_str("NL"),
                 Tok::Eof => out.push_str("EOF"),
             }

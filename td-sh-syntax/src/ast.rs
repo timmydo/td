@@ -544,6 +544,9 @@ pub enum Cmd {
     /// syntax. busybox ash provides it under `ASH_BASH_COMPAT`, which td's
     /// defconfig enables, so it is in this shell's model.
     Cond { expr: CondExpr, redirs: Vec<Redir> },
+    /// `(( expr ))` — bash's arithmetic command, read only under its name. The
+    /// word is what `$(( ))` holds.
+    Arith { expr: Word, redirs: Vec<Redir> },
     /// `name() compound` — `Arc` so a call site can hold the body while the
     /// definition is redefined out from under it. `line` is the definition's
     /// own, kept because it is not the body's: dash reports `$LINENO` inside a

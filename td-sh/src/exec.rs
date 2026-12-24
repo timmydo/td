@@ -1699,7 +1699,7 @@ fn checks_errexit(pipe: &Pipeline) -> bool {
         Cmd::Simple { .. } | Cmd::Subshell { .. } => true,
         // busybox ash parses `[[` into an ordinary command word list and serves
         // it from the `test` builtin, so it is an `NCMD` like any other.
-        Cmd::Cond { .. } => true,
+        Cmd::Cond { .. } | Cmd::Arith { .. } => true,
         Cmd::Group { .. }
         | Cmd::If { .. }
         | Cmd::For { .. }
@@ -1750,9 +1750,9 @@ fn run_untimed(sh: &mut Shell, pipe: &Pipeline) -> R<()> {
         sh.set_status(i32::from(sh.status == 0));
     }
     // After the `!`, where every other command's is before it: bash records a
-    // `[[ ]]` once its status is final.
+    // `[[ ]]` or `(( ))` once its status is final.
     if let [Stage {
-        cmd: Cmd::Cond { .. },
+        cmd: Cmd::Cond { .. } | Cmd::Arith { .. },
         ..
     }] = pipe.cmds.as_slice()
     {
@@ -1866,6 +1866,7 @@ fn run_command_dispatch(sh: &mut Shell, cmd: &Cmd) -> R<()> {
         }
         Cmd::Group { body, redirs } => with_redirs(sh, redirs, |sh| run_list(sh, body)),
         Cmd::Cond { expr, redirs } => with_redirs(sh, redirs, |sh| run_cond(sh, expr)),
+        Cmd::Arith { expr, redirs } => with_redirs(sh, redirs, |sh| run_arith(sh, expr)),
         Cmd::If {
             arms,
             otherwise,
@@ -2014,6 +2015,24 @@ fn run_cond(sh: &mut Shell, expr: &CondExpr) -> R<()> {
             sh.set_status(status);
         }
     }
+    Ok(())
+}
+
+/// `(( expr ))`: 0 where the value is not zero. A malformed expression is
+/// reported and false, as in bash, where `$(( ))` ends a script.
+fn run_arith(sh: &mut Shell, expr: &Word) -> R<()> {
+    let text = expand::expand_single(sh, expr)?;
+    let status = match arith::try_eval(sh, &text) {
+        Ok(value) => i32::from(value == 0),
+        Err(stop) => {
+            let CondError { msg, status } = operand_error(&sh.allowance, stop)?;
+            if let Some(msg) = msg {
+                let _ = diag(sh, &format!("((: {msg}"));
+            }
+            status
+        }
+    };
+    sh.set_status(status);
     Ok(())
 }
 
@@ -5608,6 +5627,103 @@ mod tests {
         let (status, out, err) = run(&deep);
         assert_eq!((status, out.as_str()), (2, ""));
         assert!(err.contains("expansion nested too deeply"), "{err:.200}");
+    }
+
+    /// bash's arithmetic command, under its name only: elsewhere `((` is two
+    /// subshells, whose `>` writes a file.
+    #[test]
+    fn a_double_paren_is_an_arithmetic_command_under_the_name_bash() {
+        let dir = td_fs::TempDir::new("td-sh-arith-command").unwrap();
+        let at = dir.path().display();
+        let bash = |src: &str| crate::process::run_capturing_bash(&format!("cd '{at}'; {src}"));
+        for (src, want) in [
+            ("x=11; if (( x > 10 )); then echo yes; fi", "yes\n"),
+            ("x=9; (( x > 10 )) || echo no$?", "no1\n"),
+            ("x=9; ((x<10&&x>3)) && echo in", "in\n"),
+            (
+                "(( 0 )); echo $?; (( -1 )); echo $?; (( )); echo $?",
+                "1\n0\n1\n",
+            ),
+            ("i=0; while ((i++ < 3)); do echo $i; done", "1\n2\n3\n"),
+            ("a=(4 5); ((x = ${a[1]} + 2)); echo $x", "7\n"),
+            ("((x = (1 + 2) * 3)); echo $x", "9\n"),
+            ("y=4; (( x = $y + $(echo 1) )) && echo $x", "5\n"),
+            ("(( x = 0x1F + 16#a + $# )); echo $x", "41\n"),
+            ("(( x = 1 +\n 1 )); echo $x", "2\n"),
+            ("(( x = 1 << 2 |\n 1 )); echo $x", "5\n"),
+            ("case=1; (( case == 1 )) && echo $((case + 1))", "2\n"),
+            ("case=1; ((case + 1)); (( x = case + 1 )); echo $x", "2\n"),
+            ("(( x = ${y:-$((1 + 2))} * 2 )); echo $x", "6\n"),
+            ("(( x = $( (( 1 << 2 )) && echo 5 ) )); echo $x", "5\n"),
+            (
+                "(( x = 1 +\n $( (( 1 << 2 )) && echo 5 ) )); echo $x",
+                "6\n",
+            ),
+            ("((echo $( (( 1 << 2 )) && echo 5 )); echo b)", "5\nb\n"),
+            ("(( x = $( (( 1 << 2 ))\n echo 5 ) )); echo $x", "5\n"),
+            ("((echo $( (( 1 << 2 ))\n echo 5 )); echo b)", "5\nb\n"),
+            ("! (( 1 )); echo $? ${PIPESTATUS[0]}", "1 1\n"),
+            ("f() (( $1 > 2 )); f 3 && echo big", "big\n"),
+            ("case a in a) ((1)) && echo arm;; esac", "arm\n"),
+            ("echo $( (( 2 > 1 )) && echo sub )", "sub\n"),
+            ("((1)) 2> /dev/null; echo $?", "0\n"),
+            ("(( 1 )) & wait $!; echo $?", "0\n"),
+            ("echo $((1)) $(((1)+(1)))", "1 2\n"),
+            // Two subshells: the parentheses do not close together.
+            ("((echo a); echo b)", "a\nb\n"),
+            ("((echo a) | (read x; echo $x))", "a\n"),
+            ("( (echo a))", "a\n"),
+            ("((echo \"))\"); echo b)", "))\nb\n"),
+            ("((echo \"(a\"); echo b)", "(a\nb\n"),
+            ("((echo '((a'); echo b)\n", "((a\nb\n"),
+            ("((echo \\)\\)); echo b)", "))\nb\n"),
+            ("((echo `echo '))'`); echo b)", "))\nb\n"),
+            ("((echo a # it's\n); echo b)", "a\nb\n"),
+            ("((echo a # it's\n); echo b)\n# that's all))", "a\nb\n"),
+            ("((echo $(case x in x) echo a;; esac)); echo b)", "a\nb\n"),
+            ("((echo ${a:-'}))'}); echo b)", "}))\nb\n"),
+            ("((echo $'\\'))'); echo b)", "'))\nb\n"),
+            ("a=x; ((echo \"${a#'}\"}))'}\"); echo b)", "x\nb\n"),
+            ("((echo \"${a:-it's}\"); echo '))')", "it's\n))\n"),
+            ("((read x <<E; echo $x\nit's\nE\n); echo b)", "it's\nb\n"),
+            ("((echo $(echo '))')\"$(echo \"(\")\"); echo b)", "))(\nb\n"),
+            (
+                "read l <<E; (( x = 1 + 2 )); echo $l $x\nit ))\nE\n",
+                "it )) 3\n",
+            ),
+            (
+                "read l <<E; (( x = 1 + \\\n2 )); echo $l $x\nit ))\nE\n",
+                "it )) 3\n",
+            ),
+            // One that goes on past its line does so before the here-document.
+            (
+                "read l <<E && (( x = 1 +\n2 )) && echo $l $x\nit ))\nE\n",
+                "it )) 3\n",
+            ),
+            ("read l <<E; (( x = 1 +\n2 ))\nE\necho \"$l,$x\"\n", ",3\n"),
+            ("[[ ((a == a)) ]] && echo cond", "cond\n"),
+            ("set -e; ((0)) || echo on; ((0)); echo never", "on\n"),
+        ] {
+            let (_, out, err) = bash(src);
+            assert_eq!((out.as_str(), err.as_str()), (want, ""), "{src}");
+        }
+        let (status, out, err) = bash("(( 1 + )); echo $?; (( 1 / 0 )); echo $?");
+        assert_eq!((status, out.as_str()), (0, "1\n1\n"));
+        assert_eq!(err.matches("((: ").count(), 2, "{err}");
+        let (_, out, err) = bash("a=(4 5); (( a[0] )); echo $?; (( a[0] = 1 )); echo $?");
+        assert_eq!((out.as_str(), err.matches("((: ").count()), ("1\n1\n", 2));
+        for src in [
+            "((1)) x",
+            "echo ((1))",
+            "((1)",
+            "for ((i = 0; i < 1; i++)); do :; done",
+            "function f ((1))",
+            "read l <<E; (( echo a\n))\nE\n); echo b)\n",
+        ] {
+            assert_eq!(bash(src).0, 2, "{src}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(run("((echo two)); (( echo ) )").1, "two\n\n");
     }
 
     /// The working directory is a directory and not its path.
