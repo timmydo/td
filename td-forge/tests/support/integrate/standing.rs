@@ -2,6 +2,8 @@
 use super::review::{done, form, post, view, visible};
 use super::*;
 
+#[path = "line.rs"]
+mod line;
 #[path = "opinion.rs"]
 mod opinion;
 
@@ -666,9 +668,14 @@ fn an_approval_binds_a_current_selection_and_store() {
     f.reject(&["land-when-ready", "repo", &p.ticket, &p.tip]);
     stand(&f, &q);
     q.pass(&f, &pin, 0);
-    // A restored store is another epoch: nothing before it authorizes.
+    // A restored store is another epoch: nothing before it authorizes, and
+    // no approval from before it takes a mark.
+    let id = standing(&f).first().unwrap().clone();
     f.db.restore(f.scratch.path());
     assert!(standing(&f).is_empty());
+    for action in ["hold-landing", "front-landing"] {
+        f.reject(&[action, "repo", &id]);
+    }
     f.reject(&["land-when-ready", "repo", &q.ticket, &q.tip]);
     let r = ready(&f);
     r.pass(&f, &pin, 0);
@@ -730,6 +737,9 @@ fn the_landing_transaction_rechecks_every_condition() {
         }),
         ("cancel", |f, _, id| {
             f.run(&["cancel-landing", "repo", id]);
+        }),
+        ("hold", |f, _, id| {
+            f.run(&["hold-landing", "repo", id]);
         }),
         ("decision", |f, _, _| {
             f.run(&["mark-review", "repo", TOPIC, &pin(f), "0", "deferred"]);
@@ -827,7 +837,7 @@ fn the_landing_transaction_rechecks_every_condition() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn one_pass_lands_one_candidate_oldest_approval_first() {
+fn one_pass_lands_one_candidate() {
     let (f, base, p) = approved("branch");
     let q = other(&f, &base, "b/y.rs", "other\n");
     stand(&f, &q);
@@ -924,12 +934,11 @@ fn a_moved_main_needs_the_full_check_on_the_exact_candidate() {
         let fields = standing(&f);
         assert_eq!(fields.get(10), failed.get(12));
         assert_eq!(fields.get(11), failed.first());
-        assert_eq!(fields.len(), 12);
+        // Failed there, it is out of the line.
+        assert_eq!(fields.get(12..), Some(&["-".to_owned()][..]));
         let log = f.run(&["job-log", "repo", TOPIC, &pin(&f), key]);
-        assert!(
-            log.starts_with(&format!("1 {} ", fields.last().unwrap())),
-            "{log}"
-        );
+        let job = failed.first().unwrap();
+        assert!(log.starts_with(&format!("1 {job} ")), "{log}");
         assert_eq!((f.run(LAND), f.run(CLAIM)), (String::new(), String::new()));
         assert!(p.status(&f).starts_with("pass "));
         // A retry names it like any other check.
@@ -1196,6 +1205,11 @@ fn an_exact_check_yields_to_others_and_to_a_change_of_plan() {
     let call = || f.db.txn_as(support::SCHEMA, &[("claim_check", &args)]).1;
     assert!(!call());
     f.run(&["resume-landing", "repo"]);
+    // Nor one made just before a hold.
+    let id = row.first().unwrap();
+    f.run(&["hold-landing", "repo", id]);
+    assert!(!call());
+    f.run(&["release-landing", "repo", id]);
     // It was no lost attempt, so it is handed out again.
     assert!(call());
     let log = f.run(&["job-log", "repo", TOPIC, &pin(&f), &was.0]);

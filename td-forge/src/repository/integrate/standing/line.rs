@@ -1,0 +1,133 @@
+//! The line of branches that are checked and land by themselves
+//! (DESIGN.md, "The line").
+use super::*;
+
+/// Where a branch with a standing approval stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum Place {
+    /// In the line, the first being 1.
+    Nth(u64),
+    /// Kept out by the owner.
+    Held,
+    Out,
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nth(n) => write!(f, "{n}"),
+            Self::Held => f.write_str("held"),
+            Self::Out => f.write_str("-"),
+        }
+    }
+}
+
+/// A review that comes in minutes and may ask to wait.
+pub(super) fn awaited(review: Progress) -> bool {
+    matches!(review, Progress::Wanted | Progress::Reviewing)
+}
+
+impl Mark {
+    /// Whether the candidate may be checked in order to land by itself.
+    pub(super) fn may(&self) -> bool {
+        self.minor() && self.free()
+    }
+
+    fn free(&self) -> bool {
+        !self.consent.held && !self.gate.holds() && !self.reviewing()
+    }
+
+    pub(in super::super) fn reviewing(&self) -> bool {
+        awaited(self.review)
+    }
+
+    fn stands(&self) -> bool {
+        // The very candidate approved is not compared yet, but will be minor.
+        (self.minor() || (self.same && self.weight.is_none()))
+            && self.free()
+            && !self.given_up
+            && !self.waits.as_ref().is_some_and(Main::failed)
+            && matches!(
+                self.state,
+                "unchecked" | "running" | "canceled" | "await-record" | "pass"
+            )
+    }
+}
+
+/// Give each branch its place. They are in order already.
+pub(super) fn number(marks: &mut [Mark]) {
+    let mut last = 0;
+    for mark in marks {
+        mark.place = if mark.consent.held {
+            Place::Held
+        } else if mark.stands() {
+            last += 1;
+            Place::Nth(last)
+        } else {
+            Place::Out
+        };
+    }
+}
+
+/// Every standing approval with its branch's current candidate, in the
+/// order of the line.
+pub(in super::super) fn line(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+) -> Result<Vec<Mark>, Failure> {
+    let mut list = Vec::new();
+    for consent in all(admission, db)? {
+        let mut ticket = None;
+        db.query(
+            "prepared_ticket",
+            &[Arg::Value(Text(&consent.topic))],
+            |r| {
+                ticket = Some(bytes::<32>(&r, 0)?);
+                Ok(())
+            },
+        )?;
+        let mark = match ticket {
+            None => Mark::unprepared(consent),
+            Some(ticket) => {
+                let gate = opinion::gate(admission, db, &ticket)?;
+                Mark::load(admission, db, consent, &ticket, gate)?
+            }
+        };
+        td_alloc::push_in(admission, &mut list, mark).map_err(|_| refs::Error::Allocation)?;
+    }
+    number(&mut list);
+    Ok(list)
+}
+
+/// Keep a branch out of the line, or let it back in.
+pub(in super::super) fn hold(path: &Path, id: &[u8; 32], held: bool) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        let epoch = db.ready.store_epoch;
+        let args = [
+            Arg::Value(Bytes(id)),
+            Arg::Value(Bytes(&epoch)),
+            Arg::Value(Value::Bool(held)),
+        ];
+        apply(db, "hold_consent", &args)
+    })
+}
+
+pub(in super::super) fn front(path: &Path, id: &[u8; 32]) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        let epoch = db.ready.store_epoch;
+        // After the last move, whatever the clock says.
+        let mut at_ms = checks::timestamp_ms();
+        db.query("standing", &[], |r| {
+            at_ms = at_ms.max(super::super::number(&r, 9)?.saturating_add(1));
+            Ok(())
+        })?;
+        let args = [
+            Arg::Value(Bytes(id)),
+            Arg::Value(Bytes(&epoch)),
+            Arg::Value(Uint(at_ms)),
+        ];
+        apply(db, "front_consent", &args)
+    })
+}

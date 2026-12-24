@@ -24,7 +24,7 @@ fn escaped(text: &[u8], out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-fn show(item: &queue::Item, out: &mut impl Write) -> io::Result<()> {
+fn show(item: &queue::Item, place: standing::Place, out: &mut impl Write) -> io::Result<()> {
     write!(
         out,
         "{} {}:{} {}",
@@ -49,7 +49,7 @@ fn show(item: &queue::Item, out: &mut impl Write) -> io::Result<()> {
             }
         }
     }
-    writeln!(out)
+    writeln!(out, " {place}")
 }
 
 /// Run an agent's request. It needs the access a push needs, and covers
@@ -74,7 +74,7 @@ pub(in crate::repository) fn agent<'a>(
         }
         _ => return Err(Failure::Usage),
     };
-    let mut items = Vec::new();
+    let (mut items, mut line) = (Vec::new(), Vec::new());
     // Nothing is sent while the snapshot is held: a slow reader would pin it.
     // A job that is unknown, unfinished or another branch's gets one answer.
     let (grant, report) = connect(|db| {
@@ -86,6 +86,9 @@ pub(in crate::repository) fn agent<'a>(
                 queue::read(admission, db, format, &mut items, |name| {
                     receive::covers(&grant, name)
                 })?;
+                if !items.is_empty() {
+                    line = standing::line(admission, db)?;
+                }
                 return Ok((grant, None));
             };
             let digest = ready::report_digest(db, &job)?.ok_or(Failure::MissingReport)?;
@@ -94,7 +97,9 @@ pub(in crate::repository) fn agent<'a>(
     })?;
     let Some((objects, job, digest)) = report else {
         for item in &items {
-            show(item, &mut out)?;
+            let mark = line.iter().find(|m| m.consent.topic == item.name);
+            let place = mark.map_or(standing::Place::Out, |m| m.place);
+            show(item, place, &mut out)?;
         }
         return Ok(out.flush()?);
     };

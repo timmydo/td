@@ -158,9 +158,10 @@ fn agent_reads_its_checks(f: &Fixture, format: &str, pass: bool, tip: &str) {
     };
     let list = ask("alpha", "checks td.git");
     let fields: Vec<_> = list.trim_end_matches('\n').split(' ').collect();
-    let [branch, pin, state, full, full_job, record, record_job]: [&str; 7] =
+    let [branch, pin, state, full, full_job, record, record_job, place]: [&str; 8] =
         fields.try_into().unwrap();
     assert_eq!((branch, pin), (TOPIC, format!("3:{tip}").as_str()));
+    assert_eq!(place, "-");
     let verdict = if pass { "pass" } else { "fail" };
     assert_eq!((state, full), (verdict, verdict));
     let mut jobs = vec![(full_job, "full", if pass { "READY:" } else { "NOT READY:" })];
@@ -686,13 +687,13 @@ fn agents_list_unprepared_and_running_checks() {
         assert!(r.status.success(), "{r:?}");
         String::from_utf8(r.stdout).unwrap()
     };
-    assert_eq!(list(), format!("{TOPIC} {pin} unprepared - - - -\n"));
+    assert_eq!(list(), format!("{TOPIC} {pin} unprepared - - - - -\n"));
     prepare(&f, &pin, &base, &tip, "0");
-    let idle = format!("{TOPIC} {pin} unchecked unchecked - unchecked -\n");
+    let idle = format!("{TOPIC} {pin} unchecked unchecked - unchecked - -\n");
     assert_eq!(list(), idle);
     let line = f.run(&["claim-check", "repo", SUITE]);
     let job = line.split(' ').next().unwrap();
-    let running = format!("{TOPIC} {pin} running running {job} unchecked -\n");
+    let running = format!("{TOPIC} {pin} running running {job} unchecked - -\n");
     assert_eq!(list(), running);
     let output = format!("check-output td.git {job}");
     let r = as_agent(&f, "alpha", &output);

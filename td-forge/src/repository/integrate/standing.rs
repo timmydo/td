@@ -2,8 +2,11 @@
 //! branch once its checks pass, if only minor changes followed the
 //! candidate they approved.
 use super::*;
+mod line;
 mod policy;
 mod weigh;
+pub(super) use line::{front, hold, line, Place};
+use opinion::wanted::Progress;
 pub(super) use policy::{state as policy_of, State as Policy, NAME as POLICY};
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;
@@ -20,6 +23,10 @@ pub(super) struct Consent {
     pub(super) at_ms: u64,
     change: [u8; 32],
     size: u64,
+    pub(super) held: bool,
+    front_ms: u64,
+    /// The branch's current push.
+    pub(super) revision: u64,
 }
 
 impl Consent {
@@ -32,6 +39,9 @@ impl Consent {
         if bytes::<16>(r, 3)? != *epoch {
             return Ok(None);
         }
+        let Some(Value::Bool(held)) = r.get(8) else {
+            return Err(invalid().into());
+        };
         Ok(Some(Self {
             id: bytes(r, 0)?,
             ticket: bytes(r, 1)?,
@@ -41,12 +51,16 @@ impl Consent {
             at_ms: number(r, 5)?,
             change: bytes(r, 6)?,
             size: number(r, 7)?,
+            held,
+            front_ms: number(r, 9)?,
+            revision: number(r, 10)?,
         }))
     }
 }
 
-/// Every active standing approval, oldest first.
-pub(super) fn all(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Vec<Consent>, Failure> {
+/// Every active standing approval: what the owner moved to the front, the
+/// latest move first, then by the branch's current push.
+fn all(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Vec<Consent>, Failure> {
     let epoch = db.ready.store_epoch;
     let mut list = Vec::new();
     db.query("standing", &[], |r| {
@@ -59,6 +73,7 @@ pub(super) fn all(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Vec<
         }
         Ok(())
     })?;
+    list.sort_unstable_by_key(|c| (std::cmp::Reverse(c.front_ms), c.revision));
     Ok(list)
 }
 
@@ -80,13 +95,20 @@ impl Weight {
 /// A branch's standing approval as it bears on its current candidate.
 pub(super) struct Mark {
     pub(super) consent: Consent,
+    /// The candidate, once prepared, and its state.
+    pub(super) ticket: Option<[u8; 32]>,
+    state: &'static str,
     pub(super) weight: Option<Weight>,
+    /// A check of its own was given up.
+    pub(super) given_up: bool,
     /// The candidate is the very one approved.
     pub(super) same: bool,
     /// The full check on the current main, while its other checks pass.
     pub(super) waits: Option<Main>,
     /// What agents' reviews say of the candidate.
     pub(super) gate: opinion::Gate,
+    review: Progress,
+    pub(super) place: Place,
 }
 
 /// The full check a candidate has not passed on the main it lands on,
@@ -99,7 +121,7 @@ pub(super) struct Main {
 
 impl Main {
     pub(super) fn failed(&self) -> bool {
-        self.check.state == "fail"
+        self.check.failed()
     }
 }
 
@@ -121,21 +143,56 @@ impl Mark {
         consent: Consent,
         ticket: &[u8; 32],
         weight: Option<Weight>,
-        checks: &Checks,
-        state: &str,
+        (checks, state): (&Checks, &'static str),
         gate: opinion::Gate,
+        review: Progress,
     ) -> Result<Self, Failure> {
         let mut mark = Self {
+            ticket: Some(*ticket),
+            state,
+            given_up: checks.given_up(),
             same: *ticket == consent.ticket,
-            consent,
             weight,
-            waits: None,
             gate,
+            review,
+            ..Self::unprepared(consent)
         };
-        if state == "pass" && mark.weight.is_some() && !mark.asks() {
+        if state == "pass" && mark.minor() {
             mark.waits = on_main(db, ticket, checks)?;
         }
         Ok(mark)
+    }
+
+    fn load(
+        admission: &impl Reservations,
+        db: &mut Db<'_>,
+        consent: Consent,
+        ticket: &[u8; 32],
+        gate: opinion::Gate,
+    ) -> Result<Self, Failure> {
+        let weight = weight(admission, db, &consent.id, ticket)?;
+        let (checks, state) = read_status(db, ticket)?;
+        let review = opinion::wanted::progress(db, consent.revision, gate)?;
+        Self::new(db, consent, ticket, weight, (&checks, state), gate, review)
+    }
+
+    fn unprepared(consent: Consent) -> Self {
+        Self {
+            consent,
+            ticket: None,
+            state: "unprepared",
+            weight: None,
+            given_up: false,
+            same: false,
+            waits: None,
+            gate: opinion::Gate::default(),
+            review: Progress::None,
+            place: Place::Out,
+        }
+    }
+
+    fn minor(&self) -> bool {
+        self.weight.is_some() && !self.asks()
     }
 
     /// The candidate waits for the owner.
@@ -177,18 +234,18 @@ pub(super) fn marks(
                             .iter()
                             .position(|(id, ticket, _)| *id == consent.id && *ticket == p.ticket);
                         let weight = at.map(|at| weights.swap_remove(at).2);
-                        Mark::new(db, consent, &p.ticket, weight, &p.checks, p.state, gate)?
+                        let review = item.map(|i| i.review).unwrap_or_default();
+                        let status = (&p.checks, p.state);
+                        Mark::new(db, consent, &p.ticket, weight, status, gate, review)?
                     }
                     None => Mark {
-                        consent,
-                        weight: None,
-                        same: false,
-                        waits: None,
                         gate,
+                        ..Mark::unprepared(consent)
                     },
                 };
                 td_alloc::push_in(admission, &mut list, mark).map_err(short)?;
             }
+            line::number(&mut list);
             Ok((pause(db)?, list))
         })
     })
@@ -218,7 +275,8 @@ pub(super) fn mark_of(
     })
 }
 
-/// The branch's standing approval, weighed against one candidate.
+/// The branch's standing approval, weighed against one candidate. Its
+/// place takes a look at every other branch, so it is left out.
 pub(super) fn mark(
     admission: &impl Reservations,
     db: &mut Db<'_>,
@@ -232,14 +290,10 @@ pub(super) fn mark(
         found = Consent::read(admission, &r, &epoch)?;
         Ok(())
     })?;
-    let Some(consent) = found else {
-        return Ok(None);
-    };
-    let weight = weight(admission, db, &consent.id, ticket)?;
-    let (checks, state) = read_status(db, ticket)?;
-    Ok(Some(Mark::new(
-        db, consent, ticket, weight, &checks, state, gate,
-    )?))
+    match found {
+        Some(consent) => Mark::load(admission, db, consent, ticket, gate).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// What the candidate was found to change beyond the approval, once
@@ -920,46 +974,29 @@ pub(super) struct Wanted {
     pub(super) check: Check,
 }
 
-/// The checks automatic landing waits for among these branches: minor
-/// candidates whose required checks passed, but not on this main.
+/// The checks automatic landing waits for: of minor candidates whose
+/// required checks passed, but not on this main.
 pub(super) fn wanted(
     admission: &impl Reservations,
-    items: &[queue::Item],
+    line: Vec<Mark>,
 ) -> Result<Vec<Wanted>, Failure> {
-    connect(|db| {
-        db.snapshot(|db| {
-            let mut list = Vec::new();
-            if pause(db)?.paused {
-                return Ok(list);
-            }
-            for consent in all(admission, db)? {
-                let item = items.iter().find(|i| i.name == consent.topic);
-                let Some(prepared) = item
-                    .and_then(|i| i.prepared.as_ref())
-                    .filter(|p| p.state == "pass")
-                else {
-                    continue;
-                };
-                let ticket = prepared.ticket;
-                if weight(admission, db, &consent.id, &ticket)?
-                    .is_none_or(|w| w.verdict != Verdict::Minor)
-                {
-                    continue;
-                }
-                if let Exact::Waits(main) = exact(db, &ticket, &prepared.checks.full)? {
-                    let want = Wanted {
-                        ticket,
-                        consent: consent.id,
-                        key: main.key,
-                        check: main.check,
-                    };
-                    td_alloc::push_in(admission, &mut list, want)
-                        .map_err(|_| refs::Error::Allocation)?;
-                }
-            }
-            Ok(list)
-        })
-    })
+    let mut list = Vec::new();
+    if connect(pause)?.paused {
+        return Ok(list);
+    }
+    for mark in line.into_iter().filter(Mark::may) {
+        let (Some(ticket), Some(main)) = (mark.ticket, mark.waits) else {
+            continue;
+        };
+        let want = Wanted {
+            ticket,
+            consent: mark.consent.id,
+            key: main.key,
+            check: main.check,
+        };
+        td_alloc::push_in(admission, &mut list, want).map_err(|_| refs::Error::Allocation)?;
+    }
+    Ok(list)
 }
 
 // The most running checks one pass ends; the next one ends the rest.
@@ -1022,10 +1059,10 @@ fn own(failure: &Failure) -> bool {
     )
 }
 
-/// One automatic landing pass over the active standing approvals, oldest
-/// first: weigh each prepared candidate once and land at most one whose
-/// checks pass. Main then moved, so the caller prepares again before the
-/// next. Whether it landed one.
+/// One automatic landing pass over the active standing approvals, in the
+/// order of the line: weigh each prepared candidate once and land at most
+/// one whose checks pass. Main then moved, so the caller prepares again
+/// before the next. Whether it landed one.
 pub(super) fn pass(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -1072,11 +1109,12 @@ fn one(
                 "prepared_ticket",
                 &[Arg::Value(Text(&consent.topic))],
                 |r| {
-                    ticket = Some(bytes::<32>(&r, 0)?);
+                    ticket = Some((bytes::<32>(&r, 0)?, number(&r, 1)?));
                     Ok(())
                 },
             )?;
-            let Some(ticket) = ticket else {
+            // The branch may have been pushed since the approvals were read.
+            let Some((ticket, revision)) = ticket else {
                 return Ok(None);
             };
             let (checks, state) = read_status(db, &ticket)?;
@@ -1085,8 +1123,10 @@ fn one(
                 return Ok(None);
             }
             let weight = weight(admission, db, &consent.id, &ticket)?;
+            let gate = opinion::gate(admission, db, &ticket)?;
+            let review = opinion::wanted::progress(db, revision, gate)?;
             let ready = Ready {
-                held: opinion::gate(admission, db, &ticket)?.holds(),
+                held: consent.held || gate.holds() || line::awaited(review),
                 exact: match state {
                     "pass" => Some(exact(db, &ticket, &checks.full)?),
                     _ => None,
@@ -1128,7 +1168,7 @@ struct Ready {
     exact: Option<Exact>,
     weight: Option<Weight>,
     paused: bool,
-    /// Agents' reviews do not let it land by itself.
+    /// The owner or agents' reviews do not let it land by itself.
     held: bool,
 }
 
@@ -1204,12 +1244,8 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
             } else {
                 writeln!(out, "{state} {} {}", switch.actor.as_str(), switch.at_ms)?;
             }
-            for c in all(admission, db)? {
-                let mut ticket = None;
-                db.query("prepared_ticket", &[Arg::Value(Text(&c.topic))], |r| {
-                    ticket = Some(bytes::<32>(&r, 0)?);
-                    Ok(())
-                })?;
+            for mark in line(admission, db)? {
+                let c = &mark.consent;
                 write!(
                     out,
                     "{} {} {} {} {}",
@@ -1219,29 +1255,19 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                     c.actor.as_str(),
                     c.at_ms
                 )?;
-                match ticket {
-                    None => writeln!(out, " unprepared - unweighed 0 - - -")?,
+                match mark.ticket {
+                    None => write!(out, " unprepared - unweighed 0 - - -")?,
                     Some(ticket) => {
-                        let (checks, mut state) = read_status(db, &ticket)?;
-                        let weight = weight(admission, db, &c.id, &ticket)?;
-                        let minor = weight.as_ref().is_some_and(|w| w.verdict == Verdict::Minor);
-                        let mut waits = None;
-                        if state == "pass" && minor {
-                            if let Exact::Waits(main) = exact(db, &ticket, &checks.full)? {
-                                state = if main.failed() {
-                                    "fail-main"
-                                } else {
-                                    "await-main"
-                                };
-                                waits = Some((main.key, main.check.job));
-                            }
-                        }
-                        let gate = opinion::gate(admission, db, &ticket)?;
-                        if state == "pass" && gate.wait {
-                            state = "await-fix";
-                        } else if state == "pass" && gate.missing() {
-                            state = "await-review";
-                        }
+                        let waits = mark.waits.as_ref();
+                        let state = match waits {
+                            Some(main) if main.failed() => "fail-main",
+                            Some(_) => "await-main",
+                            None if mark.state != "pass" => mark.state,
+                            None if mark.gate.wait => "await-fix",
+                            None if mark.gate.missing() => "await-review",
+                            None => mark.state,
+                        };
+                        let weight = mark.weight.as_ref();
                         let (verdict, lines, basis) = weight.map_or(("unweighed", 0, "-"), |w| {
                             (w.verdict.name(), w.lines, w.basis.name())
                         });
@@ -1251,15 +1277,15 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                             Id::Sha256(ticket)
                         )?;
                         // What `job-log` and `retry-check` take.
-                        for id in [waits.map(|w| w.0), waits.and_then(|w| w.1)] {
+                        for id in [waits.map(|w| w.key), waits.and_then(|w| w.check.job)] {
                             match id {
                                 Some(id) => write!(out, " {}", Id::Sha256(id))?,
                                 None => out.write_all(b" -")?,
                             }
                         }
-                        writeln!(out)?;
                     }
                 }
+                writeln!(out, " {}", mark.place)?;
             }
             Ok(())
         })
@@ -1270,6 +1296,9 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
 pub(super) const COMMANDS: &[&str] = &[
     "land-when-ready",
     "cancel-landing",
+    "hold-landing",
+    "release-landing",
+    "front-landing",
     "standing-approvals",
     "pause-landing",
     "resume-landing",
@@ -1300,6 +1329,11 @@ pub(super) fn run(
         ("cancel-landing", (Some(id), None, None)) => {
             cancel(path, &checks::digest(arg(id)?)?, overrides::CLI_ACTOR)
         }
+        ("hold-landing" | "release-landing", (Some(id), None, None)) => {
+            let id = checks::digest(arg(id)?)?;
+            hold(path, &id, command == "hold-landing")
+        }
+        ("front-landing", (Some(id), None, None)) => front(path, &checks::digest(arg(id)?)?),
         ("pause-landing", (None, None, None)) => pause_landing(path, overrides::CLI_ACTOR),
         ("resume-landing", (None, None, None)) => resume_landing(path, None, overrides::CLI_ACTOR),
         ("standing-approvals", (None, None, None)) => list(admission, path, out),

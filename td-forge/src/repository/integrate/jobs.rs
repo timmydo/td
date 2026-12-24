@@ -1,5 +1,6 @@
 //! Only the trusted operator can claim or attest check work.
 use super::*;
+use standing::Place;
 mod bridge;
 pub(crate) mod managed;
 mod pull;
@@ -8,7 +9,7 @@ pub(crate) use pull::worker;
 
 // Automatic claims of a key stop after this many lost attempts, the
 // lost_count query's limit.
-const LOST_RETRIES: u64 = 2;
+pub(super) const LOST_RETRIES: u64 = 2;
 
 struct Retry {
     ticket: [u8; 32],
@@ -199,10 +200,28 @@ fn claim(
     if &queue.policy.suite != suite {
         return Err(refs::Error::Stale.into());
     }
-    // Within a turn the older push goes first, whatever its branch's name.
-    queue.items.sort_unstable_by_key(|item| item.revision);
+    // Within a turn the line goes first, then the older push.
+    let line = if queue.items.is_empty() {
+        Vec::new()
+    } else {
+        connect(|db| db.snapshot(|db| standing::line(admission, db)))?
+    };
+    let place = |item: &queue::Item| {
+        let mark = line.iter().find(|m| m.consent.topic == item.name);
+        mark.map_or(Place::Out, |m| m.place)
+    };
+    queue
+        .items
+        .retain(|item| retry.is_some() || place(item) != Place::Held);
+    queue.items.sort_unstable_by_key(|item| {
+        let nth = match place(item) {
+            Place::Nth(n) => n,
+            Place::Held | Place::Out => u64::MAX,
+        };
+        (nth, item.revision)
+    });
     let queue = queue;
-    let wanted = standing::wanted(admission, &queue.items)?;
+    let wanted = standing::wanted(admission, line)?;
     let turns = [Turn::Result, Turn::Full, Turn::Last].into_iter();
     let turns = turns.flat_map(|turn| queue.items.iter().map(move |item| (turn, item)));
     for (turn, item) in turns.filter(|(turn, item)| turn.takes(item)) {
@@ -226,8 +245,7 @@ fn claim(
         // its key lost LOST_RETRIES attempts, which waits for a retry.
         let claimable = |check: &Check| {
             retry.map_or(
-                check.state == "unchecked"
-                    || (check.state == "canceled" && check.lost < LOST_RETRIES),
+                check.state == "unchecked" || (check.state == "canceled" && !check.given_up()),
                 |r| check.state == r.state,
             )
         };

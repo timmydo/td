@@ -248,6 +248,53 @@ fn a_review_that_ends_twice_without_one_failed() {
     assert_eq!(stands(&f), before);
 }
 
+/// A review takes minutes and may ask to wait, a check takes hours.
+#[test]
+#[ignore = "requires host Git"]
+fn a_branch_is_out_of_the_line_while_its_review_runs() {
+    let place = |f: &Fixture| standing(f).last().unwrap().clone();
+    let (f, _) = world("branch", RULES);
+    f.run(AUTO);
+    change(&f);
+    let p = ready(&f);
+    stand(&f, &p);
+    p.pass(&f, &pin(&f), 0);
+    // Reviewing.
+    assert!(take(&f, "critic").is_some());
+    assert!(!lands(&f));
+    assert_eq!(place(&f), "-");
+    assert!(pr(&f, &p).contains("Waiting for its review"));
+    let queue = view(&f, "");
+    assert!(queue.contains("Waiting for its review") && !queue.contains("in line"));
+    // Wanted again: the reviewer gave it up.
+    let first = again(&f, 11);
+    first.pass(&f, &pin(&f), 0);
+    assert_eq!(stands(&f), "wanted");
+    assert!(!lands(&f));
+    assert_eq!(place(&f), "-");
+    review(&f, "comment", "Fine.");
+    assert_eq!(place(&f), "1");
+    assert!(lands(&f));
+    // Nobody online, or two failed runs, keep nothing back.
+    for failed in [false, true] {
+        let (f, _) = world("branch", RULES);
+        f.run(AUTO);
+        change(&f);
+        let p = ready(&f);
+        stand(&f, &p);
+        f.run(LAND);
+        if failed {
+            for _ in 0..3 {
+                take(&f, "critic");
+            }
+        }
+        assert_eq!(stands(&f), if failed { "failed" } else { "offline" });
+        assert_eq!(place(&f), "1");
+        p.pass(&f, &pin(&f), 0);
+        assert!(lands(&f));
+    }
+}
+
 /// What the store does as time passes, with times of its own.
 #[test]
 #[ignore = "requires host Git"]

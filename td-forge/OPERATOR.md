@@ -1632,11 +1632,17 @@ own tests and their documents
 ([standing approval](DESIGN.md#standing-approval)). Otherwise nothing
 lands, `standing-approvals` names the reason, and you approve the new
 candidate or decide otherwise. A failed check waits for a fix or a
-retry. For `fail-main` the line ends with the check's key and job:
+retry. For `fail-main` the check's key and job come before the branch's
+place in the line:
 
 ```sh
 ssh operator retry-check "$suite" "$prepared" "$job" fail
 ```
+
+A check that lost its builder twice ended without a result. It is not run
+again by itself, and its branch leaves the line. Once the builder is well,
+retry it with `canceled` in place of `fail`; the queue's badge leads to
+the log of that job, whose address ends in the job's ID.
 
 Take back one approval by the ID the list prints first, or stop all
 automatic landing and start it again:
@@ -1646,6 +1652,20 @@ ssh operator cancel-landing "$approval"
 ssh operator pause-landing
 ssh operator resume-landing
 ```
+
+Approved branches form one line, the oldest push first; checks and
+landings follow it, and the list prints each branch's place last. Move
+one to the front, or keep one out until you release it:
+
+```sh
+ssh operator front-landing "$approval"
+ssh operator hold-landing "$approval"
+ssh operator release-landing "$approval"
+```
+
+A branch on hold is neither checked nor landed. A new approval of the
+branch ends the hold and gives it its ordinary place again
+([the line](DESIGN.md#the-line)).
 
 The [review site](#make-a-decision) does all of this too. A pause keeps
 every standing approval and ends the checks that only an automatic
@@ -2003,7 +2023,9 @@ a disposable repository first.
    land on main**. Choose **Land when ready** again to accept it, or any
    other decision. **Cancel automatic landing** takes the approval back,
    and **Pause automatic landing** on the queue stops all of them until
-   you resume. The decision history says **Landed automatically** and
+   you resume. The queue starts with these PRs in the order they are
+   checked and land. **Move to front** puts one before the others, and
+   **Hold** keeps one out until you choose **Release**. The decision history says **Landed automatically** and
    under whose approval.
 5. To stop a review, open **Other decisions**. Deferring, requesting
    changes and rejecting apply to the entire submission and withdraw

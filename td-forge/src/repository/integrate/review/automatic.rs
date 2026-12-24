@@ -1,7 +1,7 @@
 //! Landing when ready: the owner's standing approval, what a candidate
 //! changes beyond it, and the pause (DESIGN.md, "Standing approval").
 use super::*;
-use standing::{Basis, Beyond, Consent, Mark, Pause, Verdict, Weight};
+use standing::{Basis, Beyond, Consent, Mark, Pause, Place, Verdict, Weight};
 
 /// A count of changed lines, which long ones raise.
 struct About(u64);
@@ -86,6 +86,14 @@ fn decided(state: &str) -> bool {
     matches!(state, "approved" | "overridden")
 }
 
+/// Where the branch stands in the line, if it does.
+fn place(page: &mut Page<'_, impl Reservations>, mark: &Mark) -> Render {
+    match mark.place {
+        Place::Nth(n) => page.markup(format_args!("{} in line. ", history::Nth(n))),
+        Place::Held | Place::Out => Ok(()),
+    }
+}
+
 /// A standing approval's state in a few words.
 fn words(
     page: &mut Page<'_, impl Reservations>,
@@ -93,15 +101,21 @@ fn words(
     pause: &Pause,
     state: &str,
 ) -> Render {
+    place(page, mark)?;
     match &mark.weight {
         _ if decided(state) && pause.paused => {
             page.text("Yours to land; automatic landing is paused")
         }
         _ if decided(state) => page.text("Yours to land; later pushes still land when ready"),
         Some(weight) if mark.asks() => page.markup(format_args!("{}", Needs(weight))),
+        _ if mark.consent.held => page.text("On hold: not checked and not landed"),
         _ if pause.paused => page.text("Automatic landing is paused"),
         _ if mark.gate.wait => page.text("Waiting for a fix: a review asks for one"),
         None if !mark.same => page.text("Comparing with what you approved"),
+        _ if mark.reviewing() => page.text("Waiting for its review"),
+        _ if mark.given_up || mark.waits.as_ref().is_some_and(|w| w.check.given_up()) => {
+            page.text("Check ended twice without a result: lands once a new push or a retry passes")
+        }
         _ => page.text(match (mark.waits.as_ref().map(|w| w.check.state), state) {
             (Some("fail"), _) => {
                 "Check failed on the current main: lands once a new push or a retry passes"
@@ -115,14 +129,26 @@ fn words(
     }
 }
 
-/// The form names the PR, whose branch says what stands if this approval
-/// has ended meanwhile.
-fn cancel_form(page: &mut Page<'_, impl Reservations>, consent: &Consent) -> Render {
-    page.markup(format_args!(
-        r#"<form method="post" action="?"><button name="cancel" value="{}.{}">Cancel automatic landing</button></form>"#,
-        Id::Sha256(consent.id),
-        Id::Sha256(consent.ticket)
-    ))
+/// What the owner can do with a standing approval. The form names the PR,
+/// whose branch says what stands if this approval has ended meanwhile.
+fn form(page: &mut Page<'_, impl Reservations>, mark: &Mark, cancel: bool) -> Render {
+    let consent = &mark.consent;
+    let first = matches!(mark.place, Place::Nth(1));
+    let buttons = [
+        ("front", "Move to front", !first && !consent.held),
+        ("hold", "Hold", !consent.held),
+        ("release", "Release", consent.held),
+        ("cancel", "Cancel automatic landing", cancel),
+    ];
+    page.text(r#"<form method="post" action="?">"#)?;
+    for (name, label, _) in buttons.iter().filter(|(.., shown)| *shown) {
+        page.markup(format_args!(
+            r#"<button name="{name}" value="{}.{}">{label}</button> "#,
+            Id::Sha256(consent.id),
+            Id::Sha256(consent.ticket)
+        ))?;
+    }
+    page.text("</form>")
 }
 
 /// The queue row's line, with a way to cancel where the row's own state
@@ -137,13 +163,15 @@ pub(super) fn note(
     page.text("<br>")?;
     if linked {
         words(page, mark, pause, state)?;
-        if !decided(state) {
+        if mark.asks() && !decided(state) {
             return Ok(());
         }
+    } else if mark.consent.held {
+        page.text("On hold: not checked and not landed")?;
     } else {
         page.text("Approved to land when ready")?;
     }
-    cancel_form(page, &mark.consent)
+    form(page, mark, decided(state) || !linked)
 }
 
 fn approval(page: &mut Page<'_, impl Reservations>, consent: &Consent) -> Render {
@@ -188,7 +216,7 @@ pub(super) fn panel(
         ))?;
     }
     page.text("</p>")?;
-    cancel_form(page, &mark.consent)?;
+    form(page, mark, true)?;
     page.text("</div>")
 }
 
@@ -281,8 +309,14 @@ pub(super) fn switch(page: &mut Page<'_, impl Reservations>, pause: &Pause) -> R
     ))
 }
 
-/// Apply a cancellation, a pause or a resumption. `None` for any other
-/// form. A refusal says what stands now.
+/// The approval and the PR a form names.
+fn named(value: &str) -> Result<([u8; 32], [u8; 32]), Failure> {
+    let (id, ticket) = value.split_once('.').ok_or(Failure::Usage)?;
+    Ok((checks::digest(id)?, checks::digest(ticket)?))
+}
+
+/// Apply a change of the line, a cancellation, a pause or a resumption.
+/// `None` for any other form. A refusal says what stands now.
 pub(super) fn submit(
     admission: &impl Reservations,
     path: &Path,
@@ -294,8 +328,7 @@ pub(super) fn submit(
     let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
     match action {
         "cancel" => {
-            let (id, ticket) = value.split_once('.').ok_or(Failure::Usage)?;
-            let (id, ticket) = (checks::digest(id)?, checks::digest(ticket)?);
+            let (id, ticket) = named(value)?;
             let key = Id::Sha256(ticket);
             *requested = Target::Ticket(key);
             if let Err(e) = standing::cancel(path, &id, actor) {
@@ -308,6 +341,22 @@ pub(super) fn submit(
                         // Claim nothing about what could not be read.
                         _ => "This approval had already ended. Check the queue for a later one.",
                     };
+                    *requested = Target::Notice(text, Some(key));
+                }
+                return Err(e);
+            }
+        }
+        "front" | "hold" | "release" => {
+            let (id, ticket) = named(value)?;
+            let key = Id::Sha256(ticket);
+            *requested = Target::Ticket(key);
+            let done = match action {
+                "front" => standing::front(path, &id),
+                _ => standing::hold(path, &id, action == "hold"),
+            };
+            if let Err(e) = done {
+                if stale(&e) {
+                    let text = "That had been done already, or the approval has ended. Check the queue for where the PR stands.";
                     *requested = Target::Notice(text, Some(key));
                 }
                 return Err(e);

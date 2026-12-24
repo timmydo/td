@@ -812,6 +812,16 @@ impl Check {
         Ok(check)
     }
 
+    /// Its builder was lost too often: only a retry runs it again.
+    fn given_up(&self) -> bool {
+        self.state == "canceled" && self.lost >= jobs::LOST_RETRIES
+    }
+
+    /// Only a retry or a new push can still pass.
+    fn failed(&self) -> bool {
+        self.state == "fail" || self.given_up()
+    }
+
     fn matches(&self, p: Pass) -> bool {
         self.state == "pass" && self.attempt == p.attempt && self.evidence == Some(p.evidence)
     }
@@ -853,6 +863,12 @@ impl Checks {
             approval: approved(db, ticket)?,
             overridden: overrides::exists(db, ticket)?,
         })
+    }
+
+    /// Whether the check due next was given up.
+    fn given_up(&self) -> bool {
+        let record = self.record.as_ref().filter(|_| self.full.state == "pass");
+        record.unwrap_or(&self.full).given_up()
     }
 
     /// Whether these results, or the override for attempt 0, can approve.

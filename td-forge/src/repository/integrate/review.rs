@@ -19,7 +19,7 @@ mod sessions;
 mod stat;
 use crate::html::{Page, Render};
 pub(super) use sessions::{control, listen};
-use standing::{Main, Mark};
+use standing::{Main, Mark, Place};
 use std::env;
 use td_git::pack::Error;
 
@@ -596,7 +596,9 @@ fn badge(
     } else if matches!(
         state,
         "fail" | "conflict" | "headers" | "nonlinear" | "empty"
-    ) {
+    ) || (matches!(state, "await-record" | "canceled")
+        && checks.is_some_and(Checks::given_up))
+    {
         "badge del"
     } else {
         "badge"
@@ -608,11 +610,12 @@ fn badge(
 }
 
 const GROUPS: &[(&str, &str)] = &[
+    ("standing", "Landing when ready"),
     ("stopped", "Needs you after two reviews"),
     ("again", "Changed since you approved"),
     ("land", "Ready to land"),
     ("approve", "Ready to approve"),
-    ("standing", "Landing when ready"),
+    ("hold", "On hold"),
     ("fix", "Waiting for a fix"),
     ("failed", "Failed checks"),
     ("blocked", "Preparation blocked"),
@@ -632,7 +635,9 @@ fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static str, &'static
         item.blocked
             .unwrap_or_else(|| item.prepared.as_ref().map_or("unprepared", |p| p.state))
     };
+    let given_up = item.prepared.as_ref().is_some_and(|p| p.checks.given_up());
     let group = match state {
+        "await-record" | "canceled" if given_up => "failed",
         "approved" => "land",
         "pass" | "overridden" => "approve",
         "fail" => "failed",
@@ -644,8 +649,10 @@ fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static str, &'static
     let open = matches!(group, "approve" | "failed" | "checks");
     let group = match mark {
         None if open && item.gate.wait && item.gate.again => "stopped",
-        Some(mark) if mark.asks() && matches!(state, "pass" | "fail") => "again",
-        Some(mark) if mark.asks() && group == "checks" => "again",
+        Some(mark) if mark.asks() && (state == "pass" || matches!(group, "failed" | "checks")) => {
+            "again"
+        }
+        Some(mark) if mark.consent.held && open && state != "overridden" => "hold",
         _ if open && item.gate.wait => "fix",
         Some(mark) if mark.waits.as_ref().is_some_and(Main::failed) => "failed",
         Some(_) if state == "pass" || group == "checks" => "standing",
@@ -689,7 +696,7 @@ fn short(page: &mut Page<'_, impl Reservations>, id: Id) -> Render {
 }
 
 fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> Result<(), Failure> {
-    let queue =
+    let mut queue =
         queue::select(page.admission, path, queue::View::Blockers).map_err(|err| match err {
             Failure::Refs(refs::Error::Stale) => Failure::Io(invalid()),
             other => other,
@@ -705,6 +712,14 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
     }
     let (pause, marks) = standing::marks(page.admission, path, &queue.items)?;
     let mark = |item: &queue::Item| marks.iter().find(|m| m.consent.topic == item.name);
+    // The line in its order, then the rest by name.
+    let nth = |item: &queue::Item| match mark(item).map(|m| m.place) {
+        Some(Place::Nth(n)) => n,
+        _ => u64::MAX,
+    };
+    queue
+        .items
+        .sort_unstable_by(|a, b| (nth(a), &a.name).cmp(&(nth(b), &b.name)));
     automatic::switch(page, &pause)?;
     page.text(r#"<nav class="groups" aria-label="Submissions by status">"#)?;
     for &(group, heading) in GROUPS {
@@ -1221,7 +1236,10 @@ fn decision(
             record_origin,
         )?;
     }
-    let failed = main.as_ref().is_some_and(|(m, _)| m.failed());
+    let failed = main
+        .as_ref()
+        .filter(|(m, _)| m.failed())
+        .map(|(m, _)| m.check.given_up());
     if let Some((main, origin)) = main {
         check_info(
             page,
@@ -1250,9 +1268,14 @@ fn decision(
     ))?;
     branch(page, &ticket.topic)?;
     page.text(" → main</p>")?;
-    if failed {
+    if let Some(given_up) = failed {
+        let but = if given_up {
+            "ended twice without a result"
+        } else {
+            "failed"
+        };
         page.markup(format_args!(
-            r##"<p id="failed-on-main"><strong>The {passed} passed on an older main, but failed on the current one.</strong> <a href="#checks">See the checks</a> before you land this.</p>"##
+            r##"<p id="failed-on-main"><strong>The {passed} passed on an older main, but {but} on the current one.</strong> <a href="#checks">See the checks</a> before you land this.</p>"##
         ))?;
     }
     if merged.is_some() {

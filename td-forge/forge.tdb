@@ -1,4 +1,4 @@
-store forge version 14;
+store forge version 15;
 
 role forge;
 abort moved = 1;
@@ -430,6 +430,9 @@ table consents {
     ended text(8) default '-',
     ended_by text(64) default '-',
     ended_ms u64 default 0,
+    -- The owner keeps the branch out of the line, or moved it to the front.
+    held bool default false,
+    front_ms u64 default 0,
     primary key (id),
     unique index standing (topic) where active = true,
     index by_age (at_ms) where active = true,
@@ -1196,7 +1199,8 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
     require one repository where singleton = 1 and
         ($standing = x'0000000000000000000000000000000000000000000000000000000000000000' or
          ($stage = 'full'
-            and exists(select id from consents where id = $standing and active = true and topic = c.topic)
+            and exists(select id from consents where id = $standing and active = true and held = false
+                and topic = c.topic)
             and exists(select verdict from weighings where consent = $standing and ticket = $ticket
                 and verdict = 'minor'))) else stale;
     require none landing_pause where singleton = 1 and paused = true and
@@ -1262,12 +1266,12 @@ command lose_job(job bytes(32), lost_ms u64) for forge {
 
 -- Every running check of an exact candidate, whose key is not the
 -- candidate's reusable one, and whether a landing may still wait for it:
--- its main is current and its branch has a standing approval.
+-- its main is current and its branch has a standing approval not on hold.
 query exact_running() for forge {
     select j.job, exists(select name from branches as m
             where m.name = 'refs/heads/main' and m.tip = c.against)
         and exists(select id from consents as s using standing
-            where s.topic = c.topic and s.active = true)
+            where s.topic = c.topic and s.active = true and s.held = false)
     from attempts as a using running
         join check_jobs as j on j.revision = a.revision and j.context = a.context and j.attempt = a.attempt
         join candidates as c using by_ticket on c.ticket = j.ticket
@@ -1804,13 +1808,26 @@ command cancel_consent(id bytes(32), actor text(64), at_ms u64) for forge {
         where id = $id;
 }
 
+command hold_consent(id bytes(32), epoch bytes(16), held bool) for forge {
+    require one consents where id = $id and epoch = $epoch and active = true
+        and held != $held else stale;
+    update consents set held = $held where id = $id;
+}
+
+command front_consent(id bytes(32), epoch bytes(16), at_ms u64) for forge {
+    require one consents where id = $id and epoch = $epoch and active = true else stale;
+    update consents set front_ms = $at_ms where id = $id;
+}
+
 query standing() for forge {
-    select id, ticket, topic, epoch, actor, at_ms, change, size from consents using by_age
-    where active = true order by key limit 1025
+    select s.id, s.ticket, s.topic, s.epoch, s.actor, s.at_ms, s.change, s.size, s.held, s.front_ms,
+        b.submission
+    from consents as s using by_age join branches as b on b.name = s.topic
+    where s.active = true order by key limit 1025
 }
 
 query prepared_ticket(topic text(211)) for forge {
-    select c.ticket from branches as b
+    select c.ticket, c.revision from branches as b
         join candidates as c on c.revision = b.submission and c.sequence = b.prepared
     where b.name = $topic
 }
@@ -1860,8 +1877,10 @@ query standing_weights() for forge {
 }
 
 query standing_for(topic text(211)) for forge {
-    select id, ticket, topic, epoch, actor, at_ms, change, size from consents using standing
-    where topic = $topic and active = true
+    select s.id, s.ticket, s.topic, s.epoch, s.actor, s.at_ms, s.change, s.size, s.held, s.front_ms,
+        b.submission
+    from consents as s using standing join branches as b on b.name = s.topic
+    where s.topic = $topic and s.active = true
 }
 
 query consents_on(ticket bytes(32)) for forge {
@@ -1915,8 +1934,8 @@ command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_m
             and attempt = $tested and ticket = $origin and stage = 'full')
          and exists(select attempt from attempts where revision = c.revision and context = $context
             and attempt = $tested and latest = true and state = 'pass'))) else stale;
-    require one consents where id = $consent and active = true and epoch = $epoch
-        and topic = c.topic else stale;
+    require one consents where id = $consent and active = true and held = false
+        and epoch = $epoch and topic = c.topic else stale;
     require one weighings where consent = $consent and ticket = $ticket
         and verdict = 'minor' else stale;
     require none overrides where ticket = $ticket else stale;

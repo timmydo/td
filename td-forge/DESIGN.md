@@ -1293,10 +1293,11 @@ The local operator runs `claim-check REPO SUITE` with the expected
 suite digest. Refuse a configuration mismatch. Scan current pending
 tickets for result checks first, which take seconds and are all their
 landings wait for, then for full checks, then for those only a landing
-by itself needs, each in the order of the pushes. Claim at most one
-unchecked key, returning nothing if none can be claimed. A key whose latest attempt an
-[override](#check-override) canceled counts as unchecked for a later
-ticket. Skip an overridden ticket. Never retry, supersede ongoing work,
+by itself needs: each time [the line](#the-line) in its order, then the
+others by push. A branch on hold gets no check but by a retry. Claim at
+most one unchecked key, returning nothing if none can be claimed. A key
+whose latest attempt an [override](#check-override) canceled counts as
+unchecked for a later ticket. Skip an overridden ticket. Never retry, supersede ongoing work,
 approve or land. Concurrent callers can dispatch different jobs.
 The start, unique random job ID and ticket association commit together
 under the active pin, epoch, policy, decision, preparation and main.
@@ -1948,10 +1949,11 @@ check-output PROJECT JOB
 ```
 
 `checks` prints one line for each queued branch the key's grant lets it
-write: `BRANCH REVISION:TIP STATE FULL JOB RECORD JOB`. STATE is the
+write: `BRANCH REVISION:TIP STATE FULL JOB RECORD JOB PLACE`. STATE is the
 [queue's](#integration-queue). FULL and RECORD are the latest attempts of
 the full and the result check, `-` where there is none, each followed by
-its job or `-`. `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
+its job or `-`. PLACE is the branch's number in [the line](#the-line),
+`held` or `-`. `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
 SHOWN LENGTH` and then the SHOWN bytes the report retains of the LENGTH
 the check wrote. Printable ASCII, tabs and line feeds are unchanged and
 every other byte is `\xNN`, so the reply is safe on a terminal. It is
@@ -2429,16 +2431,16 @@ database that cannot be reached, or that refuses, says nothing of the
 candidate: the pass ends and the loop repeats it.
 
 `prepare-live` runs a landing pass after each preparation pass. For each
-standing approval, oldest first, whose prepared candidate is minor,
-whose required checks pass, both under split policy, and whose full
-check ran on the exact candidate, it lands that candidate as "Local
-landing" describes, unless [agents' reviews](#agents-reviews) hold it.
+branch of [the line](#the-line), in its order, whose required checks
+pass, both under split policy, and whose full check ran on the exact
+candidate, it lands that candidate as "Local landing" describes.
 One transaction rechecks that automatic landing is
-not paused, the standing approval and its verdict, the exact check, the
+not paused, the standing approval, that it is not on hold, its verdict,
+the exact check, the
 reviews, the absence of an override, and every guard of an approval and a
 landing, then records the approval, the landing and the standing
-approval that authorized it. A push, retry, decision, cancellation, pause
-or a review that commits first and holds it aborts it. A failed,
+approval that authorized it. A push, retry, decision, cancellation, hold,
+pause or a review that commits first and holds it aborts it. A failed,
 canceled or running check waits. An override never combines with a
 standing approval, and a candidate the owner approved is theirs to land.
 One pass lands at most one candidate; since main then moved, the loop
@@ -2457,8 +2459,8 @@ main. Otherwise, once the required checks pass, `claim-check` and the
 endpoints also hand out a `full` job for the candidate under a key of its
 own: the SHA-256 of `td-forge exact candidate v1` and a zero byte, the
 raw CONTEXT, and the hexadecimal main and tree, each ending with a zero
-byte. The claim requires the standing approval, its minor verdict and
-that automatic landing is not paused, and one is handed out only when no
+byte. The claim requires the standing approval, not on hold, its minor
+verdict and that automatic landing is not paused, and one is handed out only when no
 branch has another `full` or `record` check due. Its result changes
 neither the candidate's state nor what the owner may land; `job-log`
 lists it under its key, and a failed one waits for `retry-check` or a
@@ -2466,7 +2468,8 @@ push.
 
 Each landing pass first ends, as `canceled`, every running check of this
 kind whose candidate is not on the current main, whose branch has no
-standing approval any more, or while automatic landing is paused. That
+standing approval any more or is on hold, or while automatic landing is
+paused. That
 frees its builder, and it is no lost attempt: the check is handed out
 again when it is wanted again. So each move of main starts it over. Of
 several branches ready at once one lands and the others check again, and
@@ -2481,10 +2484,11 @@ without `prepare-live`. It prints `VERDICT BRANCH LINES` for each
 candidate it weighs, `landed BRANCH TICKET` and `moved BRANCH`.
 
 `standing-approvals REPO` prints `running` or `paused`, the last actor
-and time (`-` and 0 before any), then one line per standing approval:
+and time (`-` and 0 before any), then one line per standing approval, in
+the order of [the line](#the-line):
 
 ```text
-APPROVAL BRANCH TICKET ACTOR AT_MS STATE PREPARED VERDICT LINES BASIS KEY JOB
+APPROVAL BRANCH TICKET ACTOR AT_MS STATE PREPARED VERDICT LINES BASIS KEY JOB PLACE
 ```
 
 TICKET is the approved candidate and PREPARED the current one with its
@@ -2495,7 +2499,38 @@ and JOB its latest job, which `retry-check` takes with PREPARED; else
 each is `-`. `await-fix` and `await-review` say that every check passes
 and an agent's review asks to wait, or that a required one is missing.
 `unprepared -` has no candidate, and `unweighed 0 -` no
-verdict yet.
+verdict yet. PLACE is the branch's number in the line, `held` or `-`.
+
+### The line
+
+The branches that are to land by themselves are checked and landed in one
+order. A branch is in the line while it has a standing approval that is
+not on hold, its current candidate is minor and neither approved,
+overridden nor failed, also on the current main, and no [agent's
+review](#agents-reviews) holds it. While its review is `wanted` or
+`reviewing` it is not in the line either: one that asks to wait would
+waste a check of hours. With no reviewer online, or after failed runs, it
+does not wait. A pause leaves the line as it is.
+
+A check of its own that [lost two attempts](#lost-jobs) counts as failed
+here, since nothing runs it again: the branch leaves the line, so it holds
+up nobody behind it. The queue lists it under "Failed checks" and says
+that its check ended twice without a result. A retry or a new push puts it
+back in. `fail-main` names one lost so on the current main, too.
+
+The place is by the branch's current push, the oldest first, so a branch
+that keeps changing does not keep the others back. When the owner
+approved does not matter. The owner changes the line with
+
+- `front-landing REPO APPROVAL`, which moves the branch before all
+  others, the one moved last being the first;
+- `hold-landing REPO APPROVAL`, which keeps it out: it is neither checked
+  nor landed, though a check of its own that runs goes on to its end;
+- `release-landing REPO APPROVAL`, which ends the hold.
+
+Both marks belong to the standing approval and end with it; another
+approval of the branch starts without them. A hold of what is held, and a
+release of what is not, are refused.
 
 ### Agents' reviews
 
@@ -3380,8 +3415,10 @@ group. Show the applicable check stages and mark retries for eligible
 PRs, including prefixes. Displaced or decided PRs link to
 history only.
 A PR under a standing approval has a second line, such as "Lands when
-checks pass", and groups of its own: "Landing when ready", or "Changed
-since you approved" when it needs the owner. One that an agent's review
+checks pass", with its place in [the line](#the-line), such as "2nd in
+line", and groups of its own: "Landing when ready", which comes before all
+others and is in the order of the line, "On hold", or "Changed since you
+approved" when it needs the owner. One that an agent's review
 holds is under "Waiting for a fix", or "Needs you after two reviews"
 ([Agents' reviews](#agents-reviews)). One whose full check failed
 on the current main is under "Failed checks", and its badge says so and
@@ -3476,7 +3513,8 @@ its own, so a reload reads that page again and never repeats the form. A
 landing, check override or disposition leads to the PR's history,
 sending drafts to the history's task handoff (`#handoff`), a saved draft
 to its file page, a builder edit to Builders, a standing approval to the
-PR and its cancellation, a pause or a resumption to the queue. Each
+PR and its cancellation, a hold, a release, a move to the front, a pause
+or a resumption to the queue. Each
 shows the result from stored state; no query flag or cookie carries it.
 A POST refused with a 4xx, or a 503 while indexing, answers its error
 page and has changed nothing. A 500 leaves the outcome unknown, since
@@ -3550,6 +3588,11 @@ needs the owner, "Land when ready" again for what is there now. A branch
 without a current PR, and one that is the owner's to land, is also
 canceled from its queue row.
 
+"Move to front", "Hold" and, on hold, "Release" are on the PR page and on
+the queue row, except on a row whose PR needs the owner. The row of
+the first in the line has no "Move to front". The PR page does not name
+the place: that takes a look at every other approved branch.
+
 Where the required checks passed on another main, the Checks section also
 shows the full check on the current one, under the name of the one that
 passed, with its state and log, once it ran or while an automatic landing
@@ -3560,6 +3603,7 @@ The queue pauses and resumes automatic landing. A pause always succeeds,
 from however old a page. Resuming binds the pause it was shown. A stale
 resumption or cancellation answers 409 and says what stands now, also
 that the PR has just landed; what it could not look up it does not claim.
+A stale hold, release or move answers 409 too.
 
 GET with `since=TICKET` shows what a current PR changed since the owner
 approved. It names each commit that is not an approved one replayed by
