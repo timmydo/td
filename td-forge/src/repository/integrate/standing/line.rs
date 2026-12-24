@@ -2,6 +2,9 @@
 //! (DESIGN.md, "The line").
 use super::*;
 
+// How long the line waits for a branch to be weighed.
+const WEIGHED_MS: u64 = 120_000;
+
 /// Where a branch with a standing approval stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) enum Place {
@@ -29,8 +32,20 @@ pub(super) fn awaited(review: Progress) -> bool {
 
 impl Mark {
     /// Whether the candidate may be checked in order to land by itself.
-    pub(super) fn may(&self) -> bool {
+    pub(in super::super) fn may(&self) -> bool {
         self.minor() && self.free()
+    }
+
+    /// Whether the landing pass is about to weigh the candidate, which it
+    /// does seconds after an approval or a new main. If it does not, the
+    /// others go on without it.
+    pub(in super::super) fn fresh(&self, prepared: &queue::Prepared, now_ms: u64) -> bool {
+        self.weight.is_none()
+            && self.ticket == Some(prepared.ticket)
+            && self.free()
+            && !self.given_up
+            && self.pending()
+            && recent(self.consent.at_ms, prepared.prepared_ms, now_ms)
     }
 
     fn free(&self) -> bool {
@@ -47,11 +62,22 @@ impl Mark {
             && self.free()
             && !self.given_up
             && !self.waits.as_ref().is_some_and(Main::failed)
-            && matches!(
-                self.state,
-                "unchecked" | "running" | "canceled" | "await-record" | "pass"
-            )
+            && self.pending()
     }
+
+    /// Neither failed, decided nor stale.
+    fn pending(&self) -> bool {
+        matches!(
+            self.state,
+            "unchecked" | "running" | "canceled" | "await-record" | "pass"
+        )
+    }
+}
+
+/// Whether the later of the approval and the preparation is that recent.
+fn recent(at_ms: u64, prepared_ms: u64, now_ms: u64) -> bool {
+    let since = now_ms.checked_sub(at_ms.max(prepared_ms));
+    since.is_some_and(|ms| ms < WEIGHED_MS)
 }
 
 /// Give each branch its place. They are in order already.
@@ -130,4 +156,21 @@ pub(in super::super) fn front(path: &Path, id: &[u8; 32]) -> Result<(), Failure>
         ];
         apply(db, "front_consent", &args)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_branch_never_weighed_is_not_waited_for() {
+        let (old, new) = (5, 5 + WEIGHED_MS);
+        for (at, prepared) in [(old, new), (new, old)] {
+            assert!(recent(at, prepared, new));
+            assert!(recent(at, prepared, new + WEIGHED_MS - 1));
+            assert!(!recent(at, prepared, new + WEIGHED_MS));
+            // The clock went back.
+            assert!(!recent(at, prepared, new - 1));
+        }
+    }
 }

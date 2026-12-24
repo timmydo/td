@@ -19,6 +19,8 @@ pub(super) enum Intent<'a> {
     Standing {
         consent: &'a [u8; 32],
         proof: &'a standing::Proof,
+        /// The proof is a group's pass, which becomes the passes named.
+        grouped: bool,
         full: Pass,
         record: Pass,
     },
@@ -115,32 +117,44 @@ impl Advance<'_> {
                 Intent::Standing {
                     consent,
                     proof,
+                    grouped,
+                    full,
                     record,
-                    ..
                 } => {
                     let [key, tested, origin] = proof.args();
                     let approve =
                         approval_args([ticket, epoch, result, attempt, evidence], &record);
-                    db.txn(&[
-                        first,
-                        CallIn {
-                            statement: db.statement("land_standing")?,
+                    let stand = CallIn {
+                        statement: db.statement("land_standing")?,
+                        args: &[
+                            Arg::Value(Bytes(consent)),
+                            ticket,
+                            epoch,
+                            Arg::Value(Uint(at_ms)),
+                            key,
+                            tested,
+                            origin,
+                        ],
+                    };
+                    let approve = CallIn {
+                        statement: db.statement("approve")?,
+                        args: &approve,
+                    };
+                    if grouped {
+                        let vouch = CallIn {
+                            statement: db.statement("vouch")?,
                             args: &[
-                                Arg::Value(Bytes(consent)),
-                                ticket,
-                                epoch,
-                                Arg::Value(Uint(at_ms)),
                                 key,
-                                tested,
-                                origin,
+                                ticket,
+                                evidence,
+                                Arg::Value(Uint(full.attempt.saturating_sub(1))),
+                                Arg::Value(Uint(record.attempt.saturating_sub(1))),
                             ],
-                        },
-                        CallIn {
-                            statement: db.statement("approve")?,
-                            args: &approve,
-                        },
-                        change,
-                    ])?
+                        };
+                        db.txn(&[first, stand, vouch, approve, change])?
+                    } else {
+                        db.txn(&[first, stand, approve, change])?
+                    }
                 }
                 Intent::OverrideAndLand { actor, reason } => {
                     let waiver = CallIn {
@@ -217,6 +231,11 @@ pub(super) fn run(
             let checks = Checks::read(db, revision, &context, token, split)?;
             let pass = match intent {
                 Intent::Approved(_) => checks.accepted(),
+                Intent::Standing {
+                    grouped: true,
+                    full,
+                    ..
+                } => (checks.approval.is_none() && !checks.overridden).then_some(full),
                 Intent::ApproveAndLand { full, record, .. }
                 | Intent::Standing { full, record, .. } => (checks.approval.is_none()
                     && checks.admits(full, checks.record.as_ref().and(Some(record))))
@@ -226,7 +245,9 @@ pub(super) fn run(
                 }
             }
             .ok_or(refs::Error::Stale)?;
-            let exact = pass == Pass::NONE || standing::on_main(db, token, &checks)?.is_none();
+            let exact = pass == Pass::NONE
+                || matches!(intent, Intent::Standing { grouped: true, .. })
+                || standing::on_main(db, token, &checks)?.is_none();
             Ok((pass, exact))
         })?;
     let pair = ticket.pair(selected)?;

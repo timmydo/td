@@ -1618,12 +1618,19 @@ ssh operator standing-approvals
 ```
 
 `prepare-live` lands it when every required check passes on the exact
-result and [agents' reviews](#let-an-agent-review) allow it. If main
-moved after the full check passed, your builders run it again on the new
-candidate, and the list shows `await-main` until then; you can still
-land it by hand on the earlier pass. That check starts over each time
-main moves and comes after every other check that is due, so while main
-moves faster than a full check runs, nothing lands by itself.
+result and [agents' reviews](#let-an-agent-review) allow it. When several
+approved branches need a check, your builders check up to eight of them
+together, and one pass lands them all, in order; the list shows
+`await-group` for each. A branch approved meanwhile joins the next group.
+If the group fails, each of its branches is checked by itself, so the good
+ones still land. The check starts over when you land another branch by
+hand, except the group's next one, and when a branch of the group is
+pushed, held, canceled or told to wait
+([a group](DESIGN.md#a-group)).
+
+A single branch keeps its own check. If main moved after that passed, it
+runs again on the new candidate, and the list shows `await-main` until
+then; you can still land it by hand on the earlier pass.
 
 A push after your approval is still covered while it is minor: within the
 limits of `auto-land.policy` on main, which count changed commit messages
@@ -1668,8 +1675,9 @@ branch ends the hold and gives it its ordinary place again
 ([the line](DESIGN.md#the-line)).
 
 The [review site](#make-a-decision) does all of this too. A pause keeps
-every standing approval and ends the checks that only an automatic
-landing waits for. `landing-policy` shows whether
+every standing approval and ends the checks that only a single branch's
+automatic landing waits for. A group's check goes on, and it lands once
+you resume. `landing-policy` shows whether
 main has a valid policy; without one nothing lands automatically.
 `review-audit` says whose standing approval landed a candidate.
 
@@ -2025,8 +2033,12 @@ a disposable repository first.
    and **Pause automatic landing** on the queue stops all of them until
    you resume. The queue starts with these PRs in the order they are
    checked and land. **Move to front** puts one before the others, and
-   **Hold** keeps one out until you choose **Release**. The decision history says **Landed automatically** and
-   under whose approval.
+   **Hold** keeps one out until you choose **Release**. Several of them
+   are checked at once: each says **Checking together with** the others,
+   and where landing a PR by hand would start that check over, a line
+   above the buttons says so. The decision history says **Landed
+   automatically**, under whose approval, and which PRs were checked
+   together.
 5. To stop a review, open **Other decisions**. Deferring, requesting
    changes and rejecting apply to the entire submission and withdraw
    approval. They leave refs unchanged. To send saved comments, use

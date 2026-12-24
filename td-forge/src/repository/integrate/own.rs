@@ -24,7 +24,13 @@ fn escaped(text: &[u8], out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 
-fn show(item: &queue::Item, place: standing::Place, out: &mut impl Write) -> io::Result<()> {
+/// A branch that waits on a group has that check in place of its full one.
+fn show(
+    item: &queue::Item,
+    place: standing::Place,
+    group: Option<&Check>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     write!(
         out,
         "{} {}:{} {}",
@@ -35,7 +41,7 @@ fn show(item: &queue::Item, place: standing::Place, out: &mut impl Write) -> io:
     )?;
     let checks = item.prepared.as_ref().map(|p| &p.checks);
     for check in [
-        checks.map(|c| &c.full),
+        group.or(checks.map(|c| &c.full)),
         checks.and_then(|c| c.record.as_ref()),
     ] {
         match check {
@@ -88,25 +94,29 @@ pub(in crate::repository) fn agent<'a>(
                 })?;
                 if !items.is_empty() {
                     line = standing::line(admission, db)?;
+                    group::tell(admission, db, &mut line)?;
                 }
                 return Ok((grant, None));
             };
             let digest = ready::report_digest(db, &job)?.ok_or(Failure::MissingReport)?;
-            Ok((grant, Some((objects, job, digest))))
+            let group = group::of_job(admission, db, &job)?;
+            Ok((grant, Some((objects, job, digest, group))))
         })
     })?;
-    let Some((objects, job, digest)) = report else {
+    let Some((objects, job, digest, group)) = report else {
         for item in &items {
             let mark = line.iter().find(|m| m.consent.topic == item.name);
             let place = mark.map_or(standing::Place::Out, |m| m.place);
-            show(item, place, &mut out)?;
+            let group = mark.and_then(|m| m.group.as_ref());
+            show(item, place, group.map(|g| &g.check), &mut out)?;
         }
         return Ok(out.flush()?);
     };
     let data = ready::load_report(admission, &objects, &job, &digest)?;
     let record = ready::Record::parse(&data)?;
     let [branch, pin, ..] = record.request.selection;
-    if !receive::covers(&grant, branch) {
+    let mut names = std::iter::once(branch).chain(group.iter().map(|m| m.topic.as_str()));
+    if !names.any(|name| receive::covers(&grant, name)) {
         return Err(Failure::MissingReport);
     }
     let stage = match record.request.prior {

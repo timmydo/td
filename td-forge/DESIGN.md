@@ -1294,7 +1294,9 @@ suite digest. Refuse a configuration mismatch. Scan current pending
 tickets for result checks first, which take seconds and are all their
 landings wait for, then for full checks, then for those only a landing
 by itself needs: each time [the line](#the-line) in its order, then the
-others by push. A branch on hold gets no check but by a retry. Claim at
+others by push. An endpoint and `run-check` take [a group](#a-group)
+before any other full check. A branch on hold gets no check but by a
+retry. Claim at
 most one unchecked key, returning nothing if none can be claimed. A key
 whose latest attempt an [override](#check-override) canceled counts as
 unchecked for a later ticket. Skip an overridden ticket. Never retry, supersede ongoing work,
@@ -1307,9 +1309,9 @@ Only a successful claim with complete output authorizes dispatch.
 JOB STAGE TICKET BRANCH REV:TIP SOURCE_BASE THROUGH AGAINST RESULT TREE SCOPE SUITE KEY ATTEMPT FULL_ATTEMPT FULL_EVIDENCE
 ```
 
-STAGE is `full` for CONTEXT, or for the key of its own an automatic
-landing needs ("Standing approval"), or `record` for a split result under
-TICKET. Schedule a record only after a full pass. Give that worker
+STAGE is `full` for CONTEXT, for the key of its own an automatic landing
+needs ("Standing approval") or for a group's key, or `record` for a split
+result under TICKET. Schedule a record only after a full pass. Give that worker
 the exact full attempt and digest to verify. Use `0 -` for a full
 job. A job ID is a correlation value, never authentication. Keep
 operator access away from workers. The operator is responsible for
@@ -1952,16 +1954,17 @@ check-output PROJECT JOB
 write: `BRANCH REVISION:TIP STATE FULL JOB RECORD JOB PLACE`. STATE is the
 [queue's](#integration-queue). FULL and RECORD are the latest attempts of
 the full and the result check, `-` where there is none, each followed by
-its job or `-`. PLACE is the branch's number in [the line](#the-line),
+its job or `-`; for a branch of the open [group](#a-group) FULL is the
+group's check. PLACE is the branch's number in [the line](#the-line),
 `held` or `-`. `check-output` prints `VERDICT STAGE BRANCH REVISION:TIP
-SHOWN LENGTH` and then the SHOWN bytes the report retains of the LENGTH
+SHOWN LENGTH`, BRANCH being the last of a group, and then the SHOWN bytes the report retains of the LENGTH
 the check wrote. Printable ASCII, tabs and line feeds are unchanged and
 every other byte is `\xNN`, so the reply is safe on a terminal. It is
 still text that submitted code chose: a reader treats it as data.
 
 Both need the access a push needs, checked when the request arrives, and
 change nothing. A job that is unknown, unfinished, without a report or of
-a branch outside the grant gets the same refusal, which tells an agent
+a branch outside the grant, or a group of none in it, gets the same refusal, which tells an agent
 nothing about another's checks. An agent has no request to start or retry
 a check, approve or land.
 
@@ -2452,7 +2455,8 @@ by lines: no pass has seen that text, so the approval and the landing
 are refused and the PR offers "Land when ready" instead. Without a valid
 policy the way on is a rebase, which gets checks of its own. An
 automatic landing always needs a pass on the very tree and main it
-lands. A pass counts if the policy's scope is `candidate`, if this is
+lands, or of [the group](#a-group) it lands in. A pass counts if the
+policy's scope is `candidate`, if this is
 the push's first preparation, or if the
 scheduled job that passed ran for a candidate with the same tree and
 main. Otherwise, once the required checks pass, `claim-check` and the
@@ -2471,10 +2475,10 @@ kind whose candidate is not on the current main, whose branch has no
 standing approval any more or is on hold, or while automatic landing is
 paused. That
 frees its builder, and it is no lost attempt: the check is handed out
-again when it is wanted again. So each move of main starts it over. Of
-several branches ready at once one lands and the others check again, and
-an automatic landing waits for as long as main keeps moving faster than
-a full check runs. The owner can still land by hand on the reusable pass.
+again when it is wanted again. So each move of main starts it over, unless
+it is one of the group's own landings, and an automatic landing waits for
+as long as the owner keeps moving main faster than a full check runs. The
+owner can still land by hand on the reusable pass.
 
 `pause-landing REPO` stops all automatic landing, also when it is
 stopped already, and `resume-landing REPO` allows it again, each
@@ -2495,8 +2499,10 @@ TICKET is the approved candidate and PREPARED the current one with its
 `candidate-status` state. In place of `pass`, `await-main` says that the
 full check has yet to pass on the current main, and `fail-main` that it
 failed there. For those two KEY is that check's, which `job-log` takes,
-and JOB its latest job, which `retry-check` takes with PREPARED; else
-each is `-`. `await-fix` and `await-review` say that every check passes
+and JOB its latest job, which `retry-check` takes with PREPARED. `await-group`
+says that the branch waits for the check of the open [group](#a-group) or
+for its turn to land on it, and KEY and JOB are that check's; a group's
+check takes no retry. Else each is `-`. `await-fix` and `await-review` say that every check passes
 and an agent's review asks to wait, or that a required one is missing.
 `unprepared -` has no candidate, and `unweighed 0 -` no
 verdict yet. PLACE is the branch's number in the line, `held` or `-`.
@@ -2520,7 +2526,8 @@ back in. `fail-main` names one lost so on the current main, too.
 
 The place is by the branch's current push, the oldest first, so a branch
 that keeps changing does not keep the others back. When the owner
-approved does not matter. The owner changes the line with
+approved does not matter. What the line needs next is checked as [a
+group](#a-group). The owner changes the line with
 
 - `front-landing REPO APPROVAL`, which moves the branch before all
   others, the one moved last being the first;
@@ -2531,6 +2538,83 @@ approved does not matter. The owner changes the line with
 Both marks belong to the standing approval and end with it; another
 approval of the branch starts without them. A hold of what is held, and a
 release of what is not, are refused.
+
+### A group
+
+Where two or more branches of [the line](#the-line) need a full check,
+one check covers up to eight of them together, as they would land one
+after the other. A pass lands them all. A branch that is the only one
+keeps its own checks ("Standing approval").
+
+A group is put together when an endpoint, or `run-check`, asks for a full
+check, no result check is due, no group is open, automatic landing is not
+paused, and no branch of the line is being checked or about to land, which
+would move main. `claim-check` hands out no group, since its caller
+fetches the commits by ticket. The forge goes down the line and replays
+each branch onto the result of the one before, as "Local landing preview"
+does onto main. One that does not go there cleanly is left for later. The
+group also ends where one more would pass the 64 increments of main's
+pack series, and before a branch whose last group failed. The very
+branches that failed together are not put together again. Its packs are
+installed like those of a landing that may yet be refused, and its bundle
+holds the commits of all, on main.
+
+The job is a `full` one that names the group's last branch, with the
+group's RESULT and TREE. `ready` selects by everything the group changes
+and reads every commit's record, so its branches need no result check. It
+runs main's `td-builder` ("The check tool"), so a rule that one branch
+changes does not yet judge the others in its group.
+
+The key is the SHA-256 of `td-forge group v1` and a zero byte, the raw
+tree and the raw ticket of each branch in order. The attempts are the
+last branch's revision's under that key. The claim's transaction records
+the group and each branch's place, ticket, push, standing approval and
+the tree main has once it landed, and requires that all of them are still
+current, approved, minor and not on hold.
+
+At most one group is open. While it is, no branch of the line gets a full
+check of its own or lands by itself, and newer ones wait for the next
+group. Of several callers that put one together at once, one gets it and
+the others leave the line alone. Branches outside the line are checked as
+ever.
+
+The landing pass weighs a branch seconds after its approval, and again
+after each preparation on a new main. Where two or more branches could be
+checked together and one of them is still to be weighed, none is checked,
+so that no branch overtakes it or is checked alone for want of it. The
+line waits so for at most 2 minutes after the approval or the
+preparation, the later of the two, and not for a branch that is on hold
+or does not go onto main. A forge whose landing pass fails thus still
+checks the others.
+
+Each landing pass first looks at the open group. It stays open while main
+is where the group started, or has since taken the group's next branches
+alone, each with its recorded tree; while the policy is the same; and
+while each branch that has not landed has the same push and standing
+approval, is not on hold, sent back, approved or overridden by the owner,
+does not need the owner, and no review keeps it from landing. New
+approvals, other pushes, a new order and a pause leave it open, as does
+landing the next branch by hand. Otherwise it could land nothing any
+more: the pass closes it and cancels its running check, which is no lost
+attempt. A group is not cut down to the branches that are left, since no
+check saw them without the others; they form a new one.
+
+After a pass the branches land in order, one in each landing pass, as
+"Local landing" describes. Only the next one is looked at, on the main it
+lands on. Its transaction requires that the group is open where main is,
+that the group's latest attempt passed, and that the candidate has the
+tree recorded for that place; it then records the pass, with the group's
+evidence, as the next attempt of each of the candidate's own checks, which
+the approval binds. The same transaction moves the group on, also when a
+branch lands by hand, and ends its check once the last one has. So a
+restart between two landings loses nothing.
+
+If the check fails, or two attempts of it were lost, the pass closes the
+group, and each of its branches that has not landed is checked by itself
+until it is pushed again: the good ones land, and the bad one waits for a
+fix or a retry.
+
+`automatic_landings` names the group a landing rests on.
 
 ### Agents' reviews
 
@@ -3587,6 +3671,15 @@ a minor push changed, offers "Cancel automatic landing" and, when the PR
 needs the owner, "Land when ready" again for what is there now. A branch
 without a current PR, and one that is the owner's to land, is also
 canceled from its queue row.
+
+A PR in the open [group](#a-group) says "Checking together with BRANCH and
+2 others", or "Passed together" with them, "landing". On the queue its
+badge is the group's check and leads to its log, whose page names every
+branch. While that check would start over, the decision says so beside the
+buttons: "3 PRs have been checked together for 50 min. Landing this one
+starts that check over." The next PR of the group has no such line. After
+a failure each says "Failed together with others; it is now checked by
+itself", and a landed one's history names those it was checked with.
 
 "Move to front", "Hold" and, on hold, "Release" are on the PR page and on
 the queue row, except on a row whose PR needs the owner. The row of

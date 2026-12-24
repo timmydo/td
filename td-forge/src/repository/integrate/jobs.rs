@@ -2,6 +2,7 @@
 use super::*;
 use standing::Place;
 mod bridge;
+pub(super) use bridge::collect;
 pub(crate) mod managed;
 mod pull;
 pub(crate) mod ready;
@@ -42,6 +43,8 @@ struct Job<'a> {
     prepared: &'a queue::Prepared,
     prerequisite: Option<Pass>,
     exact: Option<&'a standing::Wanted>,
+    // The branch is the last of a group, which is checked as a whole.
+    group: Option<&'a group::Formed>,
 }
 
 impl Job<'_> {
@@ -63,7 +66,16 @@ impl Job<'_> {
         }
     }
 
-    fn start(&self, path: &Path, slot: Option<&pool::Slot<'_>>) -> Result<bool, Failure> {
+    fn start(
+        &self,
+        admission: &impl Reservations,
+        path: &Path,
+        slot: Option<&pool::Slot<'_>>,
+    ) -> Result<bool, Failure> {
+        let opening = match self.group {
+            Some(group) => Some(group.opening(admission, self.queue.policy.version)?),
+            None => None,
+        };
         let full = self.prerequisite.unwrap_or(Pass {
             attempt: 0,
             evidence: [0; 32],
@@ -90,10 +102,20 @@ impl Job<'_> {
                 Arg::Value(Text(self.expected)),
                 Arg::Value(Bytes(self.exact.map_or(&[0; 32], |e| &e.consent))),
             ];
+            let claim = CallIn {
+                statement: db.statement("claim_check")?,
+                args,
+            };
+            let mut calls = Vec::new();
+            if let Some(opening) = &opening {
+                opening.calls(admission, db, &mut calls)?;
+            }
+            td_alloc::push_in(admission, &mut calls, claim).map_err(|_| refs::Error::Allocation)?;
             if let Some(slot) = slot {
                 let root = directory(path)?;
                 root.lock()?;
                 slot.assign(
+                    admission,
                     db,
                     &root,
                     &self.id,
@@ -103,20 +125,21 @@ impl Job<'_> {
                         self.prerequisite
                             .map(|_| self.prepared.checks.full.finished_ms),
                     ),
-                    CallIn {
-                        statement: db.statement("claim_check")?,
-                        args,
-                    },
+                    calls,
                 )
-            } else {
-                apply(db, "claim_check", args)?;
+            } else if db.txn(&calls)? {
                 Ok(true)
+            } else {
+                Err(refs::Error::Stale.into())
             }
         })
     }
 
     fn write(&self, mut out: impl Write) -> io::Result<()> {
         let p = self.prepared;
+        let (result, tree) = self
+            .group
+            .map_or((p.result, p.tree), |g| (g.result, g.tree));
         let policy = &self.queue.policy;
         write!(
             out,
@@ -130,8 +153,8 @@ impl Job<'_> {
             p.source,
             p.through,
             self.queue.main,
-            p.result,
-            p.tree,
+            result,
+            tree,
             policy.scope.name(),
             Id::Sha256(policy.suite),
             Id::Sha256(*self.context()),
@@ -161,11 +184,13 @@ enum Dispatch<'a> {
 }
 
 /// Which check goes first. A result check takes seconds and is all that
-/// its landing still waits for, so no full check holds it up. One that
-/// only an automatic landing needs yields to every check a PR needs.
+/// its landing still waits for, so no full check holds it up. Then goes a
+/// group of the line's first branches. A check that only an automatic
+/// landing needs yields to every check a PR needs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
     Result,
+    Group,
     Full,
     Last,
 }
@@ -179,13 +204,13 @@ impl Turn {
         match self {
             Self::Result => passed,
             Self::Full => !passed,
-            Self::Last => true,
+            Self::Group | Self::Last => true,
         }
     }
 }
 
 fn claim(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     path: &Path,
     suite: &[u8; 32],
     retry: Option<&Retry>,
@@ -206,9 +231,13 @@ fn claim(
     } else {
         connect(|db| db.snapshot(|db| standing::line(admission, db)))?
     };
-    let place = |item: &queue::Item| {
-        let mark = line.iter().find(|m| m.consent.topic == item.name);
-        mark.map_or(Place::Out, |m| m.place)
+    let mark = |item: &queue::Item| line.iter().find(|m| m.consent.topic == item.name);
+    let place = |item: &queue::Item| mark(item).map_or(Place::Out, |m| m.place);
+    let now = checks::timestamp_ms();
+    // About to be in the line.
+    let fresh = |item: &queue::Item| {
+        let both = mark(item).zip(item.prepared.as_ref());
+        both.is_some_and(|(m, p)| m.fresh(p, now))
     };
     queue
         .items
@@ -216,16 +245,46 @@ fn claim(
     queue.items.sort_unstable_by_key(|item| {
         let nth = match place(item) {
             Place::Nth(n) => n,
+            Place::Out if fresh(item) => u64::MAX - 1,
             Place::Held | Place::Out => u64::MAX,
         };
         (nth, item.revision)
     });
     let queue = queue;
-    let wanted = standing::wanted(admission, line)?;
-    let turns = [Turn::Result, Turn::Full, Turn::Last].into_iter();
-    let turns = turns.flat_map(|turn| queue.items.iter().map(move |item| (turn, item)));
-    for (turn, item) in turns.filter(|(turn, item)| turn.takes(item)) {
+    let in_line = |item: &queue::Item| matches!(place(item), Place::Nth(_)) || fresh(item);
+    let lined = queue.items.iter().filter(|item| in_line(item)).count();
+    // `claim-check` prints a job whose commits the operator then fetches by
+    // ticket, which does not give a group's.
+    let grouping = matches!(
+        dispatch,
+        Dispatch::Pool(..) | Dispatch::Offer | Dispatch::One(_)
+    );
+    let mut line = Some(line);
+    let mut wait = false;
+    let (mut formed, mut packed) = (None, None);
+    let mut wanted = Vec::new();
+    let turns = [Turn::Result, Turn::Group, Turn::Full, Turn::Last].into_iter();
+    let turns = turns.flat_map(|turn| {
+        (0..)
+            .zip(&queue.items)
+            .map(move |(i, item)| (turn, i, item))
+    });
+    for (turn, i, item) in turns.filter(|(turn, _, item)| turn.takes(item)) {
         let last = turn == Turn::Last;
+        // Only once no result check is due.
+        if let Some(line) = line.take_if(|_| turn != Turn::Result) {
+            if retry.is_none() {
+                let next = group::next(admission, path, &queue, &line, grouping)?;
+                (formed, packed) = next.group.unzip();
+                // If it is not claimed, another caller was first or the
+                // line changed: a check of one's own is no substitute.
+                wait = next.wait || formed.is_some();
+            }
+            wanted = standing::wanted(admission, line)?;
+        }
+        if wait && i < lined && matches!(turn, Turn::Full | Turn::Last) {
+            continue;
+        }
         let Some(prepared) = item
             .prepared
             .as_ref()
@@ -249,12 +308,17 @@ fn claim(
                 |r| check.state == r.state,
             )
         };
-        let exact = wanted
-            .iter()
-            .find(|w| last && w.ticket == prepared.ticket && claimable(&w.check));
+        let group = formed
+            .as_ref()
+            .filter(|g| turn == Turn::Group && g.wanted.ticket == prepared.ticket);
+        let exact = group.map(|g| &g.wanted).or_else(|| {
+            wanted
+                .iter()
+                .find(|w| last && w.ticket == prepared.ticket && claimable(&w.check))
+        });
         let (selected, prerequisite) = if let Some(exact) = exact {
             (&exact.check, None)
-        } else if last {
+        } else if last || turn == Turn::Group {
             continue;
         } else if claimable(&checks.full) {
             (&checks.full, None)
@@ -294,6 +358,7 @@ fn claim(
             prepared,
             prerequisite,
             exact,
+            group,
         };
         let mut buf = [0; pull::HEADER];
         let proof = if matches!(dispatch, Dispatch::Pool(_, true)) {
@@ -305,24 +370,26 @@ fn claim(
             None
         };
         let input = if !matches!(dispatch, Dispatch::Print) {
-            match Ticket::load(admission, path, &prepared.ticket, |_, _, _, _, _| Ok(())) {
-                Ok((ticket, selected, ())) => {
-                    let bundle = bridge::prepare(admission, ticket, selected)?;
-                    let route = match program {
-                        Some(p) => Route::Program(p),
-                        None => {
-                            let header = pull::frame(&job, bundle.len(), &mut buf)?;
-                            let transfer = proof
-                                .map(|prior| ready::Transfer::prepare(&job, prior, header, &bundle))
-                                .transpose()?;
-                            Route::Worker(header, transfer)
-                        }
-                    };
-                    Some((route, bundle))
+            let bundle = if group.is_some() {
+                packed.take().ok_or_else(invalid)?
+            } else {
+                match Ticket::load(admission, path, &prepared.ticket, |_, _, _, _, _| Ok(())) {
+                    Ok((ticket, selected, ())) => bridge::prepare(admission, ticket, selected)?,
+                    Err(Failure::Refs(refs::Error::Stale)) => continue,
+                    Err(e) => return Err(e),
                 }
-                Err(Failure::Refs(refs::Error::Stale)) => continue,
-                Err(e) => return Err(e),
-            }
+            };
+            let route = match program {
+                Some(p) => Route::Program(p),
+                None => {
+                    let header = pull::frame(&job, bundle.len(), &mut buf)?;
+                    let transfer = proof
+                        .map(|prior| ready::Transfer::prepare(&job, prior, header, &bundle))
+                        .transpose()?;
+                    Route::Worker(header, transfer)
+                }
+            };
+            Some((route, bundle))
         } else {
             None
         };
@@ -333,7 +400,7 @@ fn claim(
         } else {
             None
         };
-        match job.start(path, slot) {
+        match job.start(admission, path, slot) {
             Ok(false) => return Ok(()),
             Ok(true) => {
                 let Some((program, bundle)) = input else {
@@ -485,7 +552,7 @@ pub(super) fn interval(mode: &str) -> Result<Option<std::time::Duration>, Failur
 }
 
 fn watch(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     path: &Path,
     identity: &str,
     mut args: impl Iterator<Item = OsString>,
@@ -520,7 +587,7 @@ fn watch(
 }
 
 pub(super) fn run(
-    admission: &impl Reservations,
+    admission: &(impl Reservations + Sync),
     command: &str,
     path: &Path,
     mut args: impl Iterator<Item = OsString>,

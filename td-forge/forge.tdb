@@ -471,10 +471,45 @@ table automatic_landings {
     ticket bytes(32),
     consent bytes(32),
     at_ms u64,
+    -- The group whose check this landing rests on, if one.
+    checked_by bytes(32)?,
     primary key (ticket),
     index by_consent (consent),
     foreign key (ticket) references landings,
     foreign key (consent) references consents,
+}
+
+-- One full check for the first branches of the line, as they would land.
+-- `revision` is the last one's, under which the attempts of `key` are
+-- kept; `tip` is where the group left main.
+table check_groups {
+    key bytes(32),
+    revision u64,
+    policy u64,
+    tip text(64),
+    size u64,
+    landed u64,
+    open bool,
+    at_ms u64,
+    primary key (key),
+    unique index opened (open) where open = true,
+    check (revision > 0 and size > 1 and size <= 8 and landed <= size),
+}
+
+-- A branch in its place, with the tree main has once it landed.
+table check_group_members {
+    key bytes(32),
+    position u64,
+    ticket bytes(32),
+    revision u64,
+    consent bytes(32),
+    tree text(64),
+    -- The group's check failed: this push is checked by itself.
+    alone bool default false,
+    primary key (key, position),
+    index by_consent (consent, revision) where alone = true,
+    foreign key (key) references check_groups,
+    check (position > 0 and position <= 8),
 }
 
 table landing_pause {
@@ -1276,6 +1311,7 @@ query exact_running() for forge {
         join check_jobs as j on j.revision = a.revision and j.context = a.context and j.attempt = a.attempt
         join candidates as c using by_ticket on c.ticket = j.ticket
     where a.state = 'running' and j.stage = 'full' and j.context != c.context
+        and not exists(select g.key from check_groups as g where g.key = j.context)
     limit 256
 }
 
@@ -1696,7 +1732,7 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
         and result = $result else stale;
     let c = select topic, tip, revision, sequence, through, result, against, decision, policy, context,
-            source_base, clean
+            source_base, clean, tree
         from candidates using by_ticket where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
@@ -1741,6 +1777,23 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     insert events (generation, position, name, old_tip, new_tip, pack, series)
         values ($g, 0, 'refs/heads/main', c.against, c.result,
             case when $series > 0 then $root else $digest end, $series);
+    -- An open group goes on if this was its next branch, whoever lands it.
+    let groups = select key, revision, landed, size from check_groups using opened
+        where open = true and tip = c.against;
+    for n in groups {
+        let next = select position from check_group_members
+            where key = n.key and position = n.landed + 1 and revision = c.revision and tree = c.tree;
+        for m in next {
+            update check_groups set tip = c.result, landed = m.position,
+                open = case when m.position < n.size then true else false end where key = n.key;
+            let needless = select attempt from attempts using by_current where revision = n.revision
+                and context = n.key and latest = true and state = 'running' and m.position = n.size;
+            for x in needless {
+                update attempts set state = 'canceled'
+                    where revision = n.revision and context = n.key and attempt = x.attempt;
+            }
+        }
+    }
     insert landings (ticket, generation, review) values ($ticket, $g, 'none');
     let allowed = select reviewer from agent_reviews using current
         where revision = c.revision and latest = true and verdict != 'wait' and epoch = $epoch
@@ -1808,6 +1861,118 @@ command cancel_consent(id bytes(32), actor text(64), at_ms u64) for forge {
         where id = $id;
 }
 
+-- Put a group together in the transaction that claims its check. At most
+-- one is open; one put together again as it was starts over.
+command open_group(key bytes(32), revision u64, policy u64, tip text(64), size u64, at_ms u64) for forge {
+    require none check_groups using opened where open = true else stale;
+    require one branches where name = 'refs/heads/main' and tip = $tip else stale;
+    require one protection where singleton = 1 and version = $policy else stale;
+    let before = select position from check_group_members where key = $key order by key limit 8;
+    for m in before {
+        delete from check_group_members where key = $key and position = m.position;
+    }
+    insert check_groups (key, revision, policy, tip, size, landed, open, at_ms)
+        values ($key, $revision, $policy, $tip, $size, 0, true, $at_ms)
+        on conflict update set tip = $tip, landed = 0, open = true, at_ms = $at_ms;
+}
+
+command join_group(key bytes(32), position u64, ticket bytes(32), consent bytes(32), tree text(64)) for forge {
+    require one candidates using by_ticket where ticket = $ticket else stale;
+    let c = select topic, tip, revision, sequence, against, decision
+        from candidates using by_ticket where ticket = $ticket;
+    require one branches where name = c.topic and submission = c.revision and tip = c.tip
+        and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
+    require one check_groups where key = $key and tip = c.against else stale;
+    require none approvals where ticket = $ticket else stale;
+    require none overrides where ticket = $ticket else stale;
+    require one consents where id = $consent and active = true and held = false
+        and topic = c.topic else stale;
+    require one weighings where consent = $consent and ticket = $ticket
+        and verdict = 'minor' else stale;
+    insert check_group_members (key, position, ticket, revision, consent, tree)
+        values ($key, $position, $ticket, c.revision, $consent, $tree);
+}
+
+query blocked_on(revision u64, against text(64)) for forge {
+    select reason from preparation_blocks where revision = $revision and against = $against limit 1
+}
+
+query landed_group(ticket bytes(32)) for forge {
+    select g.key, g.revision from automatic_landings as a
+        join check_groups as g on g.key = a.checked_by
+    where a.ticket = $ticket
+}
+
+query job_group(job bytes(32)) for forge {
+    select g.key from check_jobs as j using by_job join check_groups as g on g.key = j.context
+    where j.job = $job
+}
+
+query the_group() for forge {
+    select key, revision, policy, tip, size, landed, at_ms from check_groups using opened
+    where open = true
+}
+
+query group_members(key bytes(32)) for forge {
+    select m.position, m.ticket, m.revision, m.consent, m.tree, c.topic from check_group_members as m
+        join candidates as c using by_ticket on c.ticket = m.ticket
+    where m.key = $key order by key limit 8
+}
+
+-- End a group. Its running check ends without a verdict, and is no lost
+-- attempt. Where the check failed, the branches left are checked alone.
+command close_group(key bytes(32), failed bool) for forge {
+    require one check_groups where key = $key and open = true else stale;
+    let g = select revision, landed from check_groups where key = $key;
+    update check_groups set open = false where key = $key;
+    let running = select attempt from attempts using by_current
+        where revision = g.revision and context = $key and latest = true and state = 'running';
+    for a in running {
+        update attempts set state = 'canceled'
+            where revision = g.revision and context = $key and attempt = a.attempt;
+    }
+    let left = select position from check_group_members
+        where key = $key and position > g.landed and $failed = true order by key limit 8;
+    for m in left {
+        update check_group_members set alone = true where key = $key and position = m.position;
+    }
+}
+
+-- The group's pass as the next branch's own, in the transaction that lands
+-- it: the later branches were in the tree the check ran on.
+command vouch(key bytes(32), ticket bytes(32), evidence bytes(32), full u64, record u64) for forge {
+    require one candidates using by_ticket where ticket = $ticket else stale;
+    let c = select revision, context, scope, against, tree
+        from candidates using by_ticket where ticket = $ticket;
+    require one check_groups where key = $key and open = true and tip = c.against else stale;
+    let g = select revision, landed from check_groups where key = $key;
+    require one check_group_members where key = $key and position = g.landed + 1
+        and revision = c.revision and tree = c.tree else stale;
+    require one attempts using by_current where revision = g.revision and context = $key
+        and latest = true and state = 'pass' and evidence = $evidence else stale;
+    require none attempts where revision = c.revision and context = c.context
+        and attempt > $full else stale;
+    require none attempts where revision = c.revision and context = $ticket
+        and attempt > $record else stale;
+    update automatic_landings set checked_by = $key where ticket = $ticket;
+    let p = select finished_ms from attempts using by_current
+        where revision = g.revision and context = $key and latest = true;
+    update attempts set latest = false,
+        state = case when state = 'running' then 'superseded' else state end
+        where revision = c.revision and context = c.context and attempt = $full;
+    insert attempts (revision, context, attempt, state, evidence, finished_ms)
+        values (c.revision, c.context, $full + 1, 'pass', $evidence, p.finished_ms);
+    let split = select ticket from candidates using by_ticket
+        where ticket = $ticket and scope = 'split';
+    for s in split {
+        update attempts set latest = false,
+            state = case when state = 'running' then 'superseded' else state end
+            where revision = c.revision and context = $ticket and attempt = $record;
+        insert attempts (revision, context, attempt, state, evidence, finished_ms)
+            values (c.revision, $ticket, $record + 1, 'pass', $evidence, p.finished_ms);
+    }
+}
+
 command hold_consent(id bytes(32), epoch bytes(16), held bool) for forge {
     require one consents where id = $id and epoch = $epoch and active = true
         and held != $held else stale;
@@ -1821,7 +1986,9 @@ command front_consent(id bytes(32), epoch bytes(16), at_ms u64) for forge {
 
 query standing() for forge {
     select s.id, s.ticket, s.topic, s.epoch, s.actor, s.at_ms, s.change, s.size, s.held, s.front_ms,
-        b.submission
+        b.submission,
+        exists(select m.key from check_group_members as m using by_consent
+            where m.consent = s.id and m.revision = b.submission and m.alone = true)
     from consents as s using by_age join branches as b on b.name = s.topic
     where s.active = true order by key limit 1025
 }
@@ -1878,7 +2045,9 @@ query standing_weights() for forge {
 
 query standing_for(topic text(211)) for forge {
     select s.id, s.ticket, s.topic, s.epoch, s.actor, s.at_ms, s.change, s.size, s.held, s.front_ms,
-        b.submission
+        b.submission,
+        exists(select m.key from check_group_members as m using by_consent
+            where m.consent = s.id and m.revision = b.submission and m.alone = true)
     from consents as s using standing join branches as b on b.name = s.topic
     where s.topic = $topic and s.active = true
 }
@@ -1908,7 +2077,8 @@ command set_landing_pause(previous u64, paused bool, actor text(64), at_ms u64) 
 -- check the candidate and its passing checks. An override never combines
 -- with it. A full check must have passed on this tree and this main: the
 -- approved one if its key says so, else attempt `tested` of `context`,
--- which ran for ticket `origin`. No agent's review of the push may ask to
+-- which ran for ticket `origin`, or for the open group `context`, whose next
+-- branch this is and whose pass `vouch` reads. No agent's review of the push may ask to
 -- wait, and where the project requires one, it must allow this candidate as
 -- `review_gate` reads it.
 command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_ms u64,
@@ -1926,7 +2096,12 @@ command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_m
                 and r.epoch = $epoch and (r.ticket = $ticket or (r.clean = true and c.clean = true
                     and r.through = c.through and r.source_base = c.source_base)) scan 130)) else stale;
     require one candidates using by_ticket where ticket = $ticket
-        and ($tested > 0 or scope = 'candidate' or sequence = 1) else stale;
+        and ($tested > 0 or scope = 'candidate' or sequence = 1
+            or (exists(select g.key from check_groups as g
+                    where g.key = $context and g.open = true and g.tip = c.against)
+                and exists(select m.key from check_group_members as m
+                    where m.key = $context and m.revision = c.revision and m.tree = c.tree
+                        and m.consent = $consent scan 8))) else stale;
     require one candidates using by_ticket where ticket = $origin and revision = c.revision
         and against = c.against and tree = c.tree else stale;
     require one repository where singleton = 1 and ($tested = 0 or

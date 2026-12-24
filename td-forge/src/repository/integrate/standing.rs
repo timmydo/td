@@ -25,6 +25,8 @@ pub(super) struct Consent {
     size: u64,
     pub(super) held: bool,
     front_ms: u64,
+    /// The check of a group with this push failed: it is checked alone.
+    pub(super) alone: bool,
     /// The branch's current push.
     pub(super) revision: u64,
 }
@@ -39,7 +41,7 @@ impl Consent {
         if bytes::<16>(r, 3)? != *epoch {
             return Ok(None);
         }
-        let Some(Value::Bool(held)) = r.get(8) else {
+        let (Some(Value::Bool(held)), Some(Value::Bool(alone))) = (r.get(8), r.get(11)) else {
             return Err(invalid().into());
         };
         Ok(Some(Self {
@@ -52,6 +54,7 @@ impl Consent {
             change: bytes(r, 6)?,
             size: number(r, 7)?,
             held,
+            alone,
             front_ms: number(r, 9)?,
             revision: number(r, 10)?,
         }))
@@ -97,7 +100,7 @@ pub(super) struct Mark {
     pub(super) consent: Consent,
     /// The candidate, once prepared, and its state.
     pub(super) ticket: Option<[u8; 32]>,
-    state: &'static str,
+    pub(super) state: &'static str,
     pub(super) weight: Option<Weight>,
     /// A check of its own was given up.
     pub(super) given_up: bool,
@@ -109,6 +112,8 @@ pub(super) struct Mark {
     pub(super) gate: opinion::Gate,
     review: Progress,
     pub(super) place: Place,
+    /// The open group it is in, once told.
+    pub(super) group: Option<group::Together>,
 }
 
 /// The full check a candidate has not passed on the main it lands on,
@@ -188,6 +193,7 @@ impl Mark {
             gate: opinion::Gate::default(),
             review: Progress::None,
             place: Place::Out,
+            group: None,
         }
     }
 
@@ -246,6 +252,9 @@ pub(super) fn marks(
                 td_alloc::push_in(admission, &mut list, mark).map_err(short)?;
             }
             line::number(&mut list);
+            if !list.is_empty() {
+                group::tell(admission, db, &mut list)?;
+            }
             Ok((pause(db)?, list))
         })
     })
@@ -884,10 +893,10 @@ pub(super) enum Exact {
 }
 
 /// The attempt that ran on the candidate, 0 if its key says so, and the
-/// ticket it ran for.
+/// ticket it ran for. Under an open group the key is the group's.
 #[derive(Clone, Copy)]
 pub(super) struct Proof {
-    key: [u8; 32],
+    pub(super) key: [u8; 32],
     attempt: u64,
     origin: [u8; 32],
 }
@@ -1061,8 +1070,9 @@ fn own(failure: &Failure) -> bool {
 
 /// One automatic landing pass over the active standing approvals, in the
 /// order of the line: weigh each prepared candidate once and land at most
-/// one whose checks pass. Main then moved, so the caller prepares again
-/// before the next. Whether it landed one.
+/// one whose checks pass; while a group is open, none but its next branch.
+/// Main then moved, so the caller prepares again before the next. Whether
+/// it landed one.
 pub(super) fn pass(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -1074,8 +1084,9 @@ pub(super) fn pass(
         end_displaced(db)?;
         db.snapshot(|db| all(admission, db))
     })?;
+    let turn = group::turn(admission, path)?;
     for consent in &consents {
-        match one(admission, path, consent, retries, &mut out) {
+        match one(admission, path, consent, &turn, retries, &mut out) {
             Ok(false) => {}
             Ok(true) => {
                 out.flush()?;
@@ -1099,6 +1110,7 @@ fn one(
     admission: &(impl Reservations + Sync),
     path: &Path,
     consent: &Consent,
+    turn: &group::Turn,
     retries: &mut Retries,
     out: &mut impl Write,
 ) -> Result<bool, Failure> {
@@ -1127,8 +1139,24 @@ fn one(
             let review = opinion::wanted::progress(db, revision, gate)?;
             let ready = Ready {
                 held: consent.held || gate.holds() || line::awaited(review),
-                exact: match state {
-                    "pass" => Some(exact(db, &ticket, &checks.full)?),
+                proof: match turn {
+                    group::Turn::None if state == "pass" => {
+                        match exact(db, &ticket, &checks.full)? {
+                            Exact::Met(proof) => Some(proof),
+                            Exact::Waits(_) => None,
+                        }
+                    }
+                    group::Turn::Land(next) if next.covers(db, consent, revision, &ticket)? => {
+                        Some(Proof {
+                            key: next.key,
+                            attempt: 0,
+                            origin: ticket,
+                        })
+                    }
+                    _ => None,
+                },
+                vouched: match turn {
+                    group::Turn::Land(next) => Some(next.evidence),
                     _ => None,
                 },
                 paused: pause(db)?.paused,
@@ -1164,8 +1192,10 @@ fn one(
 struct Ready {
     ticket: [u8; 32],
     checks: Checks,
-    /// Set once the required checks pass.
-    exact: Option<Exact>,
+    /// Set once the required checks passed on what would land.
+    proof: Option<Proof>,
+    /// The evidence of the group's pass, where that is the proof.
+    vouched: Option<[u8; 32]>,
     weight: Option<Weight>,
     paused: bool,
     /// The owner or agents' reviews do not let it land by itself.
@@ -1183,7 +1213,8 @@ fn attempt(
     let Ready {
         ticket,
         checks,
-        exact,
+        proof,
+        vouched: vouched_by,
         weight,
         paused,
         held,
@@ -1197,8 +1228,8 @@ fn attempt(
             weight
         }
     };
-    let proof = match exact {
-        Some(Exact::Met(proof)) if weight.verdict == Verdict::Minor && !paused && !held => proof,
+    let proof = match proof {
+        Some(proof) if weight.verdict == Verdict::Minor && !paused && !held => proof,
         _ => return Ok(false),
     };
     let mut result = None;
@@ -1217,14 +1248,34 @@ fn attempt(
             evidence: check.evidence.ok_or_else(invalid)?,
         })
     };
+    let vouched = |after: u64, evidence| {
+        Ok::<_, Failure>(Pass {
+            attempt: after.checked_add(1).ok_or_else(invalid)?,
+            evidence,
+        })
+    };
+    let (full, record) = match (vouched_by, &checks.record) {
+        (Some(evidence), record) => (
+            vouched(checks.full.attempt, evidence)?,
+            match record {
+                Some(check) => vouched(check.attempt, evidence)?,
+                None => Pass::NONE,
+            },
+        ),
+        (None, record) => (
+            bound(&checks.full)?,
+            match record {
+                Some(check) => bound(check)?,
+                None => Pass::NONE,
+            },
+        ),
+    };
     let intent = land::Intent::Standing {
         consent: &consent.id,
         proof: &proof,
-        full: bound(&checks.full)?,
-        record: match &checks.record {
-            Some(check) => bound(check)?,
-            None => Pass::NONE,
-        },
+        grouped: vouched_by.is_some(),
+        full,
+        record,
     };
     land::run(admission, path, &ticket, result, intent)?;
     writeln!(out, "landed {} {}", consent.topic, Id::Sha256(ticket))?;
@@ -1244,7 +1295,9 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
             } else {
                 writeln!(out, "{state} {} {}", switch.actor.as_str(), switch.at_ms)?;
             }
-            for mark in line(admission, db)? {
+            let mut marks = line(admission, db)?;
+            group::tell(admission, db, &mut marks)?;
+            for mark in marks {
                 let c = &mark.consent;
                 write!(
                     out,
@@ -1259,7 +1312,9 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                     None => write!(out, " unprepared - unweighed 0 - - -")?,
                     Some(ticket) => {
                         let waits = mark.waits.as_ref();
+                        let group = mark.group.as_ref();
                         let state = match waits {
+                            _ if group.is_some() => "await-group",
                             Some(main) if main.failed() => "fail-main",
                             Some(_) => "await-main",
                             None if mark.state != "pass" => mark.state,
@@ -1277,7 +1332,11 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                             Id::Sha256(ticket)
                         )?;
                         // What `job-log` and `retry-check` take.
-                        for id in [waits.map(|w| w.key), waits.and_then(|w| w.check.job)] {
+                        let ids = match group {
+                            Some(g) => [Some(g.key), g.check.job],
+                            None => [waits.map(|w| w.key), waits.and_then(|w| w.check.job)],
+                        };
+                        for id in ids {
                             match id {
                                 Some(id) => write!(out, " {}", Id::Sha256(id))?,
                                 None => out.write_all(b" -")?,

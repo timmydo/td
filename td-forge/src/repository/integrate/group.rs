@@ -1,0 +1,664 @@
+//! One full check for several approved branches (DESIGN.md, "A group").
+use super::*;
+use standing::{Mark, Place, Wanted};
+use td_git::object::{Commit, Committer};
+
+/// The most branches in one group, as `group_members` reads.
+const MOST: usize = 8;
+// Where the index of a group's trees is cached. An index is read only for
+// the packs it was made of, so a branch of this name just loses its own.
+const TREES: &str = "refs/heads/td-forge/group";
+
+/// A branch as its group checks it, with the tree main then has.
+pub(super) struct Member {
+    ticket: [u8; 32],
+    pub(super) revision: u64,
+    pub(super) consent: [u8; 32],
+    tree: Name,
+    pub(super) topic: String,
+}
+
+type Name = td_alloc::SmallText<64>;
+
+fn name(hex: &str) -> Result<Name, Failure> {
+    Ok(Name::copy(hex).ok_or_else(invalid)?)
+}
+
+/// A group to be checked.
+pub(super) struct Formed {
+    pub(super) wanted: Wanted,
+    pub(super) result: Id,
+    pub(super) tree: Id,
+    main: Name,
+    members: Vec<Member>,
+}
+
+/// How the line's branches are checked next: each by itself, unless told.
+#[derive(Default)]
+pub(super) struct Next {
+    /// None for now: a group is open, or one of them is checked or about
+    /// to land.
+    pub(super) wait: bool,
+    /// These together, and the bundle of their commits.
+    pub(super) group: Option<(Formed, Vec<u8>)>,
+}
+
+impl Next {
+    const ALONE: Self = Self {
+        wait: false,
+        group: None,
+    };
+    const WAIT: Self = Self {
+        wait: true,
+        group: None,
+    };
+}
+
+impl Mark {
+    /// The state of the check its landing waits for.
+    fn check(&self) -> &'static str {
+        match (&self.waits, self.state) {
+            (Some(main), "pass") => main.check.state,
+            (_, state) => state,
+        }
+    }
+}
+
+/// What the line's next full check is. A group ends before a branch that
+/// is to be checked alone, so newer branches do not overtake it.
+pub(super) fn next(
+    admission: &(impl Reservations + Sync),
+    path: &Path,
+    queue: &queue::Queue,
+    line: &[Mark],
+    grouping: bool,
+) -> Result<Next, Failure> {
+    let (open, pause) = connect(|db| db.snapshot(|db| Ok((open(db)?, standing::pause(db)?))))?;
+    if open.is_some() {
+        return Ok(Next::WAIT);
+    }
+    if pause.paused || !grouping {
+        return Ok(Next::ALONE);
+    }
+    let own = |mark: &Mark| {
+        let mut prepared = queue.items.iter().filter_map(|i| i.prepared.as_ref());
+        prepared.find(|p| Some(p.ticket) == mark.ticket)
+    };
+    let now = checks::timestamp_ms();
+    let fresh = |mark: &Mark| own(mark).is_some_and(|p| mark.fresh(p, now));
+    let result = |mark: &Mark| {
+        let record = own(mark).and_then(|p| p.checks.record.as_ref());
+        record.is_some_and(|r| r.state == "running")
+    };
+    let line = || {
+        line.iter()
+            .filter(|m| matches!(m.place, Place::Nth(_)) || fresh(m))
+    };
+    // Its landing would end the group.
+    let lands = |m: &Mark| m.check() == "pass" && (m.may() || fresh(m));
+    if line().any(|m| m.check() == "running" || lands(m) || result(m)) {
+        return Ok(Next::WAIT);
+    }
+    let due = || {
+        line()
+            .take_while(|m| !m.consent.alone)
+            .filter(|m| m.may() || fresh(m))
+    };
+    if due().count() < 2 {
+        return Ok(Next::ALONE);
+    }
+    if due().any(fresh) {
+        return Ok(Next::WAIT);
+    }
+    let mut chain = None;
+    for mark in due() {
+        if chain.as_ref().is_some_and(Chain::full) {
+            break;
+        }
+        let Some(ticket) = mark.ticket else {
+            continue;
+        };
+        let (ticket, selected, ()) =
+            match Ticket::load(admission, path, &ticket, |_, _, _, _, _| Ok(())) {
+                Ok(loaded) => loaded,
+                Err(Failure::Refs(refs::Error::Stale)) => continue,
+                Err(e) => return Err(e),
+            };
+        if chain.is_none() {
+            // Main moved since the queue was read.
+            if selected.target.id != queue.main {
+                return Ok(Next::WAIT);
+            }
+            // Fewer than two more fit.
+            if selected.target.parts.len().saturating_add(2) > MAX_INCREMENTS {
+                return Ok(Next::ALONE);
+            }
+            chain = Some(Chain {
+                head: selected.target,
+                name: MAIN,
+                members: Vec::new(),
+                objects: selected.objects,
+            });
+        }
+        if let Some(chain) = &mut chain {
+            chain.add(admission, &ticket, &selected.submission, mark)?;
+        }
+    }
+    match chain {
+        Some(chain) if chain.members.len() > 1 => chain.form(admission, path, queue),
+        _ => Ok(Next::ALONE),
+    }
+}
+
+/// Main with the branches so far on top.
+struct Chain {
+    objects: Objects,
+    head: Head,
+    // The branch name its index is cached under.
+    name: &'static str,
+    members: Vec<Member>,
+}
+
+impl Chain {
+    // One more would write main's packs anew.
+    fn full(&self) -> bool {
+        self.members.len() == MOST || self.head.parts.len() >= MAX_INCREMENTS
+    }
+
+    /// Put a branch on top, unless it does not go there cleanly.
+    fn add(
+        &mut self,
+        admission: &(impl Reservations + Sync),
+        ticket: &Ticket,
+        submission: &Head,
+        mark: &Mark,
+    ) -> Result<(), Failure> {
+        let format = ticket.format;
+        let tip = checked_tip(format, &ticket.topic, &ticket.tip, submission)?;
+        let mut buf = [0; 64];
+        let onto = td_git::Tip::from_ref(format, schedule::hex(&mut buf, self.head.id)?, self.name)
+            .ok_or_else(invalid)?;
+        let who = Committer::parse(&ticket.who).ok_or_else(invalid)?;
+        let mut data = Vec::new();
+        let replayed = self.objects.inspect(admission, submission, tip, |topic| {
+            self.objects.inspect(admission, &self.head, onto, |target| {
+                if let Some(id) = submission.integrated {
+                    topic.replay_after(id)?;
+                }
+                let mut commits = Vec::new();
+                topic.landing_series(target, ticket.through, who, &mut commits)?;
+                let last = commits.last().ok_or_else(invalid)?;
+                let commit = Commit::parse(format, &last.body).ok_or_else(invalid)?;
+                topic.landing_bundle(target, ticket.through, who, last.id, &mut data)?;
+                Ok((last.id, commit.tree))
+            })
+        });
+        use td_git::pack::Error;
+        let mut hex = [0; 64];
+        let (id, tree) = match replayed {
+            Ok(replayed) => replayed,
+            Err(
+                Failure::Conflict(..)
+                | Failure::ExtraHeaders(_)
+                | Failure::NoSelection
+                | Failure::Pack(Error::NonLinear | Error::Limit | Error::Exceeds(_)),
+            ) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut buf = [0; 256];
+        let header = td_git::pack::candidate_header(&mut buf, format, self.head.id, id)?;
+        let incoming = data.strip_prefix(header.as_bytes()).ok_or_else(invalid)?;
+        let mut buf = [0; 64];
+        let tip = td_git::Tip::from_ref(format, schedule::hex(&mut buf, id)?, TREES)
+            .ok_or_else(invalid)?;
+        let base = Some(&self.head);
+        let received = self
+            .objects
+            .receive_pack(admission, base, self.name, tip, incoming);
+        let installed = match received {
+            Ok(installed) => installed,
+            Err(Failure::Pack(Error::Limit | Error::Exceeds(_))) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let short = |_| Failure::Refs(refs::Error::Allocation);
+        let member = Member {
+            ticket: mark.ticket.ok_or_else(invalid)?,
+            revision: mark.consent.revision,
+            consent: mark.consent.id,
+            tree: name(schedule::hex(&mut hex, tree)?)?,
+            topic: td_alloc::string_in(admission, &ticket.topic).map_err(short)?,
+        };
+        td_alloc::push_in(admission, &mut self.members, member).map_err(short)?;
+        td_alloc::push_in(admission, &mut self.head.bases, self.head.id).map_err(short)?;
+        td_alloc::push_in(admission, &mut self.head.parts, installed.branch.1.digest)
+            .map_err(short)?;
+        self.head.id = id;
+        self.name = TREES;
+        if let Some(index) = installed.index {
+            self.objects.cache_branch(TREES, &index);
+        }
+        Ok(())
+    }
+
+    fn form(
+        self,
+        admission: &(impl Reservations + Sync),
+        path: &Path,
+        queue: &queue::Queue,
+    ) -> Result<Next, Failure> {
+        let last = self.members.last().ok_or_else(invalid)?;
+        let (result, tree) = (self.head.id, id(last.tree.as_str())?);
+        let format = match result {
+            Id::Sha1(_) => Format::Sha1,
+            Id::Sha256(_) => Format::Sha256,
+        };
+        // A ticket stands for its push, main and the policy.
+        let mut hash = Sha256::new();
+        hash.update(b"td-forge group v1\0");
+        hash.update(tree.as_bytes());
+        for member in &self.members {
+            hash.update(&member.ticket);
+        }
+        let key = hash.finalize();
+        let check = connect(|db| db.snapshot(|db| Check::read(db, last.revision, &key)))?;
+        let state = check.state;
+        // These very branches failed together before.
+        if check.failed() {
+            return Ok(Next::ALONE);
+        }
+        let wanted = Wanted {
+            ticket: last.ticket,
+            consent: last.consent,
+            key,
+            check,
+        };
+        let mut hex = [0; 64];
+        let formed = Formed {
+            wanted,
+            result,
+            tree,
+            main: name(schedule::hex(&mut hex, queue.main)?)?,
+            members: self.members,
+        };
+        // Put together again as it was when it passed.
+        if state == "pass" {
+            let opening = formed.opening(admission, queue.policy.version)?;
+            connect(|db| {
+                Objects::open(path, &db.ready.store_id, false)?;
+                if db.ready.store_epoch != queue.ready.store_epoch {
+                    return Err(refs::Error::Stale.into());
+                }
+                let mut calls = Vec::new();
+                opening.calls(admission, db, &mut calls)?;
+                db.txn(&calls)
+            })?;
+            return Ok(Next::WAIT);
+        }
+        let mut buf = [0; 64];
+        let tip = td_git::Tip::from_ref(format, schedule::hex(&mut buf, result)?, TREES)
+            .ok_or_else(invalid)?;
+        let suffix = self
+            .objects
+            .suffix(admission, &self.head, tip, queue.main)?
+            .ok_or_else(invalid)?;
+        let mut buf = [0; 256];
+        let header = td_git::pack::candidate_header(&mut buf, format, queue.main, result)?;
+        let bundle = jobs::collect(admission, |out| {
+            suffix.send(admission, header.as_bytes(), out)
+        })?;
+        Ok(Next {
+            wait: false,
+            group: Some((formed, bundle)),
+        })
+    }
+}
+
+/// The arguments of the calls that open a group.
+pub(super) struct Opening<'a> {
+    open: [Arg<'a>; 6],
+    joins: Vec<[Arg<'a>; 5]>,
+}
+
+impl Formed {
+    pub(super) fn opening(
+        &self,
+        admission: &impl Reservations,
+        policy: u64,
+    ) -> Result<Opening<'_>, Failure> {
+        let last = self.members.last().ok_or_else(invalid)?;
+        let key = Arg::Value(Bytes(&self.wanted.key));
+        let mut joins = Vec::new();
+        for (position, member) in (1..).zip(&self.members) {
+            let join = [
+                key,
+                Arg::Value(Uint(position)),
+                Arg::Value(Bytes(&member.ticket)),
+                Arg::Value(Bytes(&member.consent)),
+                Arg::Value(Text(member.tree.as_str())),
+            ];
+            td_alloc::push_in(admission, &mut joins, join).map_err(|_| refs::Error::Allocation)?;
+        }
+        Ok(Opening {
+            open: [
+                key,
+                Arg::Value(Uint(last.revision)),
+                Arg::Value(Uint(policy)),
+                Arg::Value(Text(self.main.as_str())),
+                Arg::Value(Uint(self.members.len() as u64)),
+                Arg::Value(Uint(checks::timestamp_ms())),
+            ],
+            joins,
+        })
+    }
+}
+
+impl<'a> Opening<'a> {
+    pub(super) fn calls(
+        &'a self,
+        admission: &impl Reservations,
+        db: &mut Db<'_>,
+        calls: &mut Vec<CallIn<'a>>,
+    ) -> Result<(), Failure> {
+        let open = CallIn {
+            statement: db.statement("open_group")?,
+            args: &self.open,
+        };
+        let statement = db.statement("join_group")?;
+        let joins = self.joins.iter().map(|args| CallIn { statement, args });
+        for call in std::iter::once(open).chain(joins) {
+            td_alloc::push_in(admission, calls, call).map_err(|_| refs::Error::Allocation)?;
+        }
+        Ok(())
+    }
+}
+
+/// The open group.
+pub(super) struct Open {
+    pub(super) key: [u8; 32],
+    revision: u64,
+    policy: u64,
+    tip: Id,
+    pub(super) size: u64,
+    landed: u64,
+    pub(super) at_ms: u64,
+}
+
+pub(super) fn open(db: &mut Db<'_>) -> Result<Option<Open>, Failure> {
+    let mut open = None;
+    db.query("the_group", &[], |r| {
+        open = Some(Open {
+            key: bytes(&r, 0)?,
+            revision: number(&r, 1)?,
+            policy: number(&r, 2)?,
+            tip: id(text(&r, 3)?)?,
+            size: number(&r, 4)?,
+            landed: number(&r, 5)?,
+            at_ms: number(&r, 6)?,
+        });
+        Ok(())
+    })?;
+    Ok(open)
+}
+
+fn id(hex: &str) -> Result<Id, Failure> {
+    let id = Id::from_hex(Format::Sha1, hex).or(Id::from_hex(Format::Sha256, hex));
+    Ok(id.ok_or_else(invalid)?)
+}
+
+impl Open {
+    fn check(&self, db: &mut Db<'_>) -> Result<Check, Failure> {
+        Check::read(db, self.revision, &self.key)
+    }
+}
+
+/// A group's branches in order, by its key.
+pub(super) fn members(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    key: &[u8; 32],
+) -> Result<Vec<Member>, Failure> {
+    let short = |_| Failure::Refs(refs::Error::Allocation);
+    let mut list = Vec::new();
+    db.query("group_members", &[Arg::Value(Bytes(key))], |r| {
+        let member = Member {
+            ticket: bytes(&r, 1)?,
+            revision: number(&r, 2)?,
+            consent: bytes(&r, 3)?,
+            tree: name(text(&r, 4)?)?,
+            topic: td_alloc::string_in(admission, text(&r, 5)?).map_err(short)?,
+        };
+        td_alloc::push_in(admission, &mut list, member).map_err(short)
+    })?;
+    Ok(list)
+}
+
+/// A branch's group, as the pages and lists tell of it.
+pub(super) struct Together {
+    pub(super) key: [u8; 32],
+    pub(super) check: Check,
+    /// The next to land, which leaves the check as it is.
+    pub(super) next: bool,
+    /// Another branch in it, and how many there are besides the two.
+    pub(super) with: String,
+    pub(super) more: usize,
+}
+
+/// Tell the marked branches that wait on the open group so.
+pub(super) fn tell(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    marks: &mut [Mark],
+) -> Result<Option<Open>, Failure> {
+    let Some(open) = open(db)? else {
+        return Ok(None);
+    };
+    let members = members(admission, db, &open.key)?;
+    for (at, member) in (0..).zip(&members) {
+        let mut marks = marks.iter_mut();
+        let mark =
+            marks.find(|m| m.consent.id == member.consent && m.consent.revision == member.revision);
+        let other = members.iter().find(|m| m.revision != member.revision);
+        let (Some(mark), Some(other)) = (mark.filter(|_| at >= open.landed), other) else {
+            continue;
+        };
+        // A part of the branch leaves another main than the group's.
+        let next = at == open.landed
+            && match &mark.ticket {
+                Some(ticket) => leaves(db, ticket, &member.tree)?,
+                None => false,
+            };
+        mark.group = Some(Together {
+            key: open.key,
+            check: open.check(db)?,
+            next,
+            with: td_alloc::string_in(admission, &other.topic)
+                .map_err(|_| refs::Error::Allocation)?,
+            more: members.len().saturating_sub(2),
+        });
+    }
+    Ok(Some(open))
+}
+
+/// The branches one job checks together; none for a branch's own check.
+pub(super) fn of_job(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    job: &[u8; 32],
+) -> Result<Vec<Member>, Failure> {
+    let mut key = None;
+    db.query("job_group", &[Arg::Value(Bytes(job))], |r| {
+        key = Some(bytes(&r, 0)?);
+        Ok(())
+    })?;
+    key.map_or(Ok(Vec::new()), |key| members(admission, db, &key))
+}
+
+/// The branches a landed one was checked with, itself included, and the
+/// check.
+pub(super) fn of_landing(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    ticket: &[u8; 32],
+) -> Result<Option<(Vec<Member>, Check)>, Failure> {
+    let mut group = None;
+    db.query("landed_group", &[Arg::Value(Bytes(ticket))], |r| {
+        group = Some((bytes(&r, 0)?, number(&r, 1)?));
+        Ok(())
+    })?;
+    let Some((key, revision)) = group else {
+        return Ok(None);
+    };
+    let check = Check::read(db, revision, &key)?;
+    Ok(Some((members(admission, db, &key)?, check)))
+}
+
+/// What an open group lets the landing pass do.
+pub(super) enum Turn {
+    /// Every branch lands by its own checks.
+    None,
+    /// None lands while the check runs.
+    Checking,
+    Land(Vouched),
+}
+
+/// The next branch of a group whose check passed.
+pub(super) struct Vouched {
+    pub(super) key: [u8; 32],
+    pub(super) evidence: [u8; 32],
+    consent: [u8; 32],
+    revision: u64,
+    tree: Name,
+}
+
+impl Vouched {
+    /// Whether this candidate is that branch, with the tree checked.
+    pub(super) fn covers(
+        &self,
+        db: &mut Db<'_>,
+        consent: &standing::Consent,
+        revision: u64,
+        ticket: &[u8; 32],
+    ) -> Result<bool, Failure> {
+        Ok(self.consent == consent.id
+            && self.revision == revision
+            && leaves(db, ticket, &self.tree)?)
+    }
+}
+
+/// Whether landing the candidate gives main this tree.
+fn leaves(db: &mut Db<'_>, ticket: &[u8; 32], tree: &Name) -> Result<bool, Failure> {
+    let mut same = false;
+    db.query("exactness", &[Arg::Value(Bytes(ticket))], |r| {
+        same = text(&r, 3)? == tree.as_str();
+        Ok(())
+    })?;
+    Ok(same)
+}
+
+/// Whether the group's branches can still land on its check, main being
+/// where the group is: each unlanded one is the same push under the same
+/// approval, not on hold, and nothing asks for the owner or a fix.
+fn holds(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    open: &Open,
+    left: &[Member],
+) -> Result<bool, Failure> {
+    let mut main = None;
+    db.query("branch", &[Arg::Value(Text(MAIN))], |r| {
+        main = Some(id(text(&r, 0)?)?);
+        Ok(())
+    })?;
+    if main != Some(open.tip) || policy(db)?.is_none_or(|p| p.version != open.policy) {
+        return Ok(false);
+    }
+    let line = standing::line(admission, db)?;
+    let mut next = true;
+    for member in left {
+        let Some(mark) = line.iter().find(|m| m.consent.id == member.consent) else {
+            return Ok(false);
+        };
+        if mark.consent.held
+            || mark.consent.revision != member.revision
+            || mark.gate.wait
+            || (mark.gate.missing() && !mark.reviewing())
+            || mark.asks()
+            || matches!(mark.state, "approved" | "overridden")
+        {
+            return Ok(false);
+        }
+        if std::mem::take(&mut next) {
+            // Prepared on this main, it must be what was checked.
+            let ready = mark.ticket.filter(|_| mark.state != "stale");
+            if let Some(ticket) = ready {
+                if !leaves(db, &ticket, &member.tree)? {
+                    return Ok(false);
+                }
+            } else if blocked(db, member.revision, open.tip)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn blocked(db: &mut Db<'_>, revision: u64, main: Id) -> Result<bool, Failure> {
+    let mut buf = [0; 64];
+    let args = [
+        Arg::Value(Uint(revision)),
+        Arg::Value(Text(schedule::hex(&mut buf, main)?)),
+    ];
+    let mut blocked = false;
+    db.query("blocked_on", &args, |_| {
+        blocked = true;
+        Ok(())
+    })?;
+    Ok(blocked)
+}
+
+/// Look at the open group: end it if its check gave no pass or nothing
+/// could land on one any more, and say what may land.
+pub(super) fn turn(admission: &impl Reservations, path: &Path) -> Result<Turn, Failure> {
+    enum Found {
+        Turn(Turn),
+        End([u8; 32], bool),
+    }
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        let found = db.snapshot(|db| {
+            let Some(open) = open(db)? else {
+                return Ok(Found::Turn(Turn::None));
+            };
+            let check = open.check(db)?;
+            let (lost, failed) = (check.state == "canceled", check.failed());
+            let landed = usize::try_from(open.landed).map_err(|_| invalid())?;
+            let all = members(admission, db, &open.key)?;
+            let left = all.get(landed..).unwrap_or_default();
+            if failed || lost || !holds(admission, db, &open, left)? {
+                return Ok(Found::End(open.key, failed));
+            }
+            let Some(evidence) = check.evidence else {
+                return Ok(Found::Turn(Turn::Checking));
+            };
+            let next = left.first().ok_or_else(invalid)?;
+            Ok(Found::Turn(Turn::Land(Vouched {
+                key: open.key,
+                evidence,
+                consent: next.consent,
+                revision: next.revision,
+                tree: name(next.tree.as_str())?,
+            })))
+        })?;
+        match found {
+            Found::Turn(turn) => Ok(turn),
+            Found::End(key, failed) => {
+                let args = [Arg::Value(Bytes(&key)), Arg::Value(Value::Bool(failed))];
+                match apply(db, "close_group", &args) {
+                    // It landed whole meanwhile.
+                    Ok(()) | Err(Failure::Refs(refs::Error::Stale)) => Ok(Turn::None),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    })
+}

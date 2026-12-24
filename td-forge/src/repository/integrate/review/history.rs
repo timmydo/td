@@ -215,6 +215,7 @@ fn render(
         count += 1;
         Ok(())
     })?;
+    let mut grouped = false;
     // Say the outcome here: a decision's POST redirects to this page.
     if state == "landed" {
         let result = result.ok_or_else(invalid)?;
@@ -235,6 +236,7 @@ fn render(
         short(page, result)?;
         page.text(".")?;
         page.text(opinions::landed(db, token)?)?;
+        grouped = automatic::checked(db, page, token)?;
         page.markup(format_args!(
             "</p><details><summary>Commit ID</summary><code>{result}</code></details>"
         ))?;
@@ -268,20 +270,23 @@ fn render(
         page.text("<p>Approved using these check results.</p>")?;
         let (format, _) = super::current(db)?;
         evidence(page, "Full check", a.full)?;
-        origin::show(
-            page,
-            token,
-            origin::read(
-                page.admission,
-                db,
-                format,
-                revision,
-                &context,
-                a.full.attempt,
-            )?,
-            true,
-        )?;
-        if let Some(r) = a.record {
+        // The group's check is linked above.
+        if !grouped {
+            origin::show(
+                page,
+                token,
+                origin::read(
+                    page.admission,
+                    db,
+                    format,
+                    revision,
+                    &context,
+                    a.full.attempt,
+                )?,
+                true,
+            )?;
+        }
+        if let Some(r) = a.record.filter(|_| !grouped) {
             evidence(page, "Result check", r)?;
             origin::show(
                 page,

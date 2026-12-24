@@ -345,21 +345,24 @@ The owner reviews each pull request on the forge's review site and, once
 its checks pass, lands it in the browser. Or, as soon as it is pushed,
 they choose "Land when ready" once the big picture is right, a standing approval, and the forge
 lands it when the full checks pass on the current main
-(`td-forge/DESIGN.md`, "Standing approval"). A later push keeps that
-approval only if it is minor: at most the lines `auto-land.policy`
-allows in total since the approval, only in files the pull request
-already touched or their own tests and documents, and in none the policy
-reserves. Every commit that was not approved counts in full, message
-included, even one a later commit undoes, and an amended commit is a new
-one. Rewording an approved commit counts the changed lines of its
-message; another author or an empty commit asks. Any other push returns
-the pull request to the owner, so fix an approved change in a small
-commit of its own and put unrelated work on another branch. The check on
-the current main starts over whenever main moves, so while main moves
-faster than a full check runs, the owner lands by hand. Landing rebases
-the branch's commits onto the current main, keeping each commit's
-author, message and review record; a branch that already contains main's
-tip lands with its commit IDs unchanged. The owner lands a whole branch;
+(`td-forge/DESIGN.md`, "Standing approval"). The forge checks up to eight
+approved pull requests together and lands them one after the other ("A
+group"); if that check fails, it checks each by itself. A later push
+keeps that approval only if it is minor: at most the lines
+`auto-land.policy` allows in total since the approval, only in files the
+pull request already touched or their own tests and documents, and in
+none the policy reserves. Every commit that was not approved counts in
+full, message included, even one a later commit undoes, and an amended
+commit is a new one. Rewording an approved commit counts the changed
+lines of its message; another author or an empty commit asks. Any other
+push returns the pull request to the owner, so fix an approved change in
+a small commit of its own and put unrelated work on another branch. A
+push to a pull request that is being checked with others starts that
+check over for all of them, so if the pull request can land without a
+fix, push the fix on a new branch once it has. Landing rebases the
+branch's commits onto the current main, keeping each commit's author,
+message and review record; a branch that already contains main's tip
+lands with its commit IDs unchanged. The owner lands a whole branch;
 to land only its first commits, push a branch at the last of them, which
 is its own pull request. The forge then publishes main to GitHub, which
 `td-admin update-from-source` reads, and to the backup mirror.

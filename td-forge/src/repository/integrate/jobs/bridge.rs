@@ -66,7 +66,7 @@ pub(super) fn parse(bytes: &[u8; RECEIPT], id: Id) -> Option<Receipt> {
     Some(Receipt::Recorded(Report { verdict, evidence }))
 }
 
-struct Bundle<'a, A> {
+pub(in super::super) struct Bundle<'a, A> {
     admission: &'a A,
     data: Vec<u8>,
     refused: bool,
@@ -90,12 +90,22 @@ pub(super) fn prepare(
     ticket: Ticket,
     selected: Selected,
 ) -> Result<Vec<u8>, Failure> {
+    collect(admission, |out| {
+        ticket.inspect(admission, selected, "candidate-bundle", out)
+    })
+}
+
+/// What `send` writes, in memory.
+pub(in super::super) fn collect<A: Reservations>(
+    admission: &A,
+    send: impl FnOnce(&mut Bundle<'_, A>) -> Result<(), Failure>,
+) -> Result<Vec<u8>, Failure> {
     let mut bundle = Bundle {
         admission,
         data: Vec::new(),
         refused: false,
     };
-    let result = ticket.inspect(admission, selected, "candidate-bundle", &mut bundle);
+    let result = send(&mut bundle);
     if bundle.refused {
         return Err(refs::Error::Allocation.into());
     }

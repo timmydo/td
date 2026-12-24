@@ -789,7 +789,20 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
             page.text("</small></div>")?;
             // The badge is the row's one status, leading to its step.
             let failed = mark(item).and_then(|m| m.waits.as_ref());
-            if let Some(main) = failed.filter(|m| m.failed()) {
+            if let Some(group) = mark(item).and_then(|m| m.group.as_ref()) {
+                let lead = Lead::check(&group.check, prepared.map(|p| &p.ticket));
+                lead.open(page)?;
+                page.markup(format_args!(
+                    " class=\"badge{}\">{}",
+                    match group.check.state {
+                        "pass" => " good",
+                        "fail" => " del",
+                        _ => "",
+                    },
+                    label(group.check.state)
+                ))?;
+                page.text(lead.close())?;
+            } else if let Some(main) = failed.filter(|m| m.failed()) {
                 let lead = Lead::check(&main.check, prepared.map(|p| &p.ticket));
                 lead.open(page)?;
                 page.text(" class=\"badge del\">Failed on the current main")?;
@@ -1097,13 +1110,18 @@ fn detail<W: Write>(
     let older = main.is_some();
     // Whether landing is paused, where the PR offers to land when ready.
     let mut offered = None;
+    // The group whose check a landing by hand starts over.
+    let mut open = None;
     if matches!(view, diff::View::Pr) {
         let (mark, pause) = connect(|db| {
             db.snapshot(|db| {
                 if paired {
                     issues::named(page, db, token)?;
                 }
-                let mark = standing::mark(page.admission, db, &ticket.topic, token, gate)?;
+                let mut mark = standing::mark(page.admission, db, &ticket.topic, token, gate)?;
+                let told = group::tell(page.admission, db, mark.as_mut_slice())?;
+                let next = mark.as_ref().and_then(|m| m.group.as_ref());
+                open = told.filter(|_| next.is_none_or(|g| !g.next));
                 Ok((mark, standing::pause(db)?))
             })
         })?;
@@ -1175,6 +1193,7 @@ fn detail<W: Write>(
                         drafts,
                         &offer,
                         merged.then_some(older),
+                        open.as_ref(),
                     )
                 },
             );
@@ -1209,6 +1228,7 @@ fn decision(
     drafts: Option<u64>,
     offer: &automatic::Offer,
     merged: Option<bool>,
+    open: Option<&group::Open>,
 ) -> Result<(), Failure> {
     page.text("<h2 id=\"checks\">Checks</h2>")?;
     let (name, passed) = if matches!(policy.scope, Scope::Candidate) {
@@ -1282,6 +1302,9 @@ fn decision(
         page.text("<p id=\"merged\">Main changed some of the same files. The forge combined both sides' edits, which touch different lines.</p>")?;
     }
     let unchecked = merged == Some(true);
+    if let Some(open) = open {
+        automatic::cost(page, open)?;
+    }
     actions::buttons(
         page,
         token,

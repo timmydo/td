@@ -42,7 +42,7 @@ fn at(rows: &[(&str, &str)]) -> Vec<(String, String)> {
     rows.iter().map(own).collect()
 }
 
-fn act(f: &Fixture, action: &str, topic: &str) {
+pub(super) fn act(f: &Fixture, action: &str, topic: &str) {
     let [_, id, _] = listed(f).into_iter().find(|r| r[0] == topic).unwrap();
     assert_eq!(f.run(&[action, "repo", &id]), "");
 }

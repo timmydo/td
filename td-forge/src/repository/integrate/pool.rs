@@ -369,29 +369,34 @@ impl<'a> Slot<'a> {
 
     pub fn assign(
         &self,
+        admission: &impl Reservations,
         db: &mut Db<'_>,
         root: &File,
         job: &[u8; 32],
         eligible_ms: u64,
-        claim: CallIn<'_>,
+        claim: Vec<CallIn<'_>>,
     ) -> Result<bool, Failure> {
         self.marker.set_modified(SystemTime::now())?;
         let Some((version, turn)) = self.selection(db, root)? else {
             return Ok(false);
         };
+        let args = [
+            Arg::Value(Bytes(job)),
+            Arg::Value(Text(self.name)),
+            Arg::Value(Uint(version)),
+            Arg::Value(Uint(turn)),
+            Arg::Value(Uint(eligible_ms)),
+            Arg::Value(Uint(checks::timestamp_ms())),
+            Arg::Value(Uint(self.index)),
+        ];
         let assign = CallIn {
             statement: db.statement("assign_builder")?,
-            args: &[
-                Arg::Value(Bytes(job)),
-                Arg::Value(Text(self.name)),
-                Arg::Value(Uint(version)),
-                Arg::Value(Uint(turn)),
-                Arg::Value(Uint(eligible_ms)),
-                Arg::Value(Uint(checks::timestamp_ms())),
-                Arg::Value(Uint(self.index)),
-            ],
+            args: &args,
         };
-        if !db.txn(&[claim, assign])? {
+        // Shortens the calls' lifetime to that of these arguments.
+        let mut calls = claim;
+        td_alloc::push_in(admission, &mut calls, assign).map_err(|_| refs::Error::Allocation)?;
+        if !db.txn(&calls)? {
             return Err(refs::Error::Stale.into());
         }
         self.marker

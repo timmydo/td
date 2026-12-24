@@ -25,6 +25,8 @@ struct Summary {
     ticket: Id,
     finished: u64,
     builder: Option<(String, u64)>,
+    // The branches a group's check is for, this one last.
+    group: Vec<group::Member>,
 }
 
 impl Summary {
@@ -50,10 +52,12 @@ impl Summary {
                 ticket: Id::Sha256(bytes(&r, 5)?),
                 finished: number(&r, 6)?,
                 builder: None,
+                group: Vec::new(),
             });
             Ok(())
         })?;
         if let Some(s) = &mut summary {
+            s.group = group::of_job(admission, db, job)?;
             db.query("job_builder", &[Arg::Value(Bytes(job))], |r| {
                 s.builder = Some((string(text(&r, 0)?)?, number(&r, 3)?));
                 Ok(())
@@ -65,9 +69,13 @@ impl Summary {
     /// "Full check of BRANCH @ COMMIT on BUILDER", its state and times.
     fn show(&self, page: &mut Page<'_, impl Reservations>) -> Render {
         page.markup(format_args!(r#"<div class="row"><h1>{} of "#, self.stage))?;
-        branch(page, &self.topic)?;
-        page.text(" @ ")?;
-        history::short_hex(page, &self.through)?;
+        if self.group.is_empty() {
+            branch(page, &self.topic)?;
+            page.text(" @ ")?;
+            history::short_hex(page, &self.through)?;
+        } else {
+            automatic::names(page, self.group.iter().map(|m| m.topic.as_str()))?;
+        }
         page.markup(format_args!(
             r#"</h1><span class="{}">{}</span></div><p>"#,
             self.style, self.words
@@ -376,6 +384,7 @@ mod tests {
             ticket: Id::Sha256([7; 32]),
             finished: 65_000,
             builder: Some(("laptop".to_owned(), 5_000)),
+            group: Vec::new(),
         };
         assert!(summary.show(&mut page).is_ok());
         let html = String::from_utf8_lossy(&page.body).into_owned();

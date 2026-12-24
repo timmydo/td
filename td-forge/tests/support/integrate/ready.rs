@@ -3,7 +3,7 @@ use super::*;
 #[path = "qualify.rs"]
 mod qualify;
 
-fn inputs(f: &Fixture) -> (TempDir, [String; 6]) {
+pub(super) fn inputs(f: &Fixture) -> (TempDir, [String; 6]) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let builder = root.join("target/release/td-builder");
     let scratch = TempDir::new_in(&root.join("target/release"), "ready-test").unwrap();
@@ -612,7 +612,12 @@ fn refuses_bad_candidate_and_unverifiable_prior() {
     f.reject(&plan.land());
 }
 
-fn work(f: &Fixture, paths: &[String; 6], name: &str, retry: &[&str]) -> (String, String) {
+pub(super) fn work(
+    f: &Fixture,
+    paths: &[String; 6],
+    name: &str,
+    retry: &[&str],
+) -> (String, String) {
     let (job, state, digest) = attempt(f, paths, name, retry);
     assert_eq!(state, "pass", "{}", f.run(&["check-report", "repo", &job]));
     (job, digest)

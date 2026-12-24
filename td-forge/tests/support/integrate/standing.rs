@@ -2,6 +2,8 @@
 use super::review::{done, form, post, view, visible};
 use super::*;
 
+#[path = "group.rs"]
+mod group;
 #[path = "line.rs"]
 mod line;
 #[path = "opinion.rs"]

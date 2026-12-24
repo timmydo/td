@@ -1,4 +1,4 @@
-# Stacked pull requests and one check for several
+# Stacked pull requests
 
 A design for what is left to build. What the forge does today is in
 `DESIGN.md`; where the two disagree, `DESIGN.md` holds. Each increment
@@ -6,8 +6,8 @@ moves what it builds into `DESIGN.md`, `OPERATOR.md` and `DEVELOPMENT.md`;
 the last one deletes this document.
 
 An agent goes on working while its pull request waits, by putting the next
-one on top. Approved PRs stand in one line, and one full check covers
-several of them.
+one on top. Approved PRs already stand in one line, and one full check
+covers several of them; what is left there is to find a bad one sooner.
 
 ## What people see
 
@@ -24,17 +24,11 @@ line](DESIGN.md#the-line). A stack stands in it from its bottom, and
 ended twice without a result, leaves the line and keeps back only the PRs
 on top of it. Its page says so, and a retry or a new push puts it back.
 
-**One check.** When a builder is free, the forge puts the first PRs of the
-line together as they would land and checks the result once. A pass lands
-them all, in order. After a failure the forge checks smaller groups: the
-good ones land, and the bad one goes back to its author. A PR approved
-while a check runs joins the next one.
+**After a failure** the forge checks smaller groups: the good ones land,
+and the bad one goes back to its author.
 
-**By hand.** The owner can still land a PR on its own passed checks, or
-without checks. While a group is being checked, the form says what that
-costs: "3 PRs have been checked together for 50 minutes. Landing this one
-starts that check over." Moving the PR to the front does not. A PR on top
-of another cannot be landed by hand before the one below.
+**By hand.** A PR on top of another cannot be landed by hand before the
+one below.
 
 ## Stacks
 
@@ -135,82 +129,20 @@ reviewer does not have the commits below, and the reviewer program sets
 its `main` only after fetching it. The prompt says that the commits below
 are context and not under review.
 
-## The line
+## The line and a group
 
-[The line](DESIGN.md#the-line) orders what goes into a group. A PR on
-another is in it only while the PR below has landed or is in it too.
-
-Pausing automatic landing starts no new group. It no longer ends a
-running check; if the group still holds when landing resumes, it lands.
-
-## A group
-
-### What goes in
-
-A group is put together when a builder takes it, so a PR can join until
-then. The forge goes down the line and replays each PR onto the result of
-the one before. A PR that conflicts there, and those on top of it, are
-left for the next group. The group ends at eight PRs, where one more would
-pass the limits of one series, or after a PR that changes the check tool
-(below). While a failure is narrowed it is smaller (below).
-
-A builder takes result checks first, then a group, then the full check of
-a PR outside the line, oldest push first: that gives early evidence, and
-the PR may land on it at once, though a new approval can wait for such a
-check to finish. A PR on top of another gets no
-full check outside a group: it is checked with the lower one, or on main
-once that has landed. An approved PR whose own checks passed on the exact
-tree and main lands as today, but only while no group is open.
-
-### What the check binds
-
-The worker needs no change. The job is a `full` check that names the last
-PR as its branch, main's tip as AGAINST and the group's result and tree.
-`ready` then selects by everything the group changes and reads every
-commit's record, so the PRs need no result check of their own.
-
-The key is the SHA-256 of a tag, the store, its epoch, the policy version
-and suite, main's tip, the group's tree and, for each PR in order, its
-revision, source base and last commit. This replaces the exact candidate
-check of "Standing approval", which each landing starts over.
-
-### While it runs
-
-The group *holds* while every PR of it that has not landed is still in the
-line with the same push and source base, and main is where the group
-started or has since taken only the group's next PRs, each with the tree
-the group has at that step.
-
-The check runs on for as long as the group holds. New approvals, pushes of
-other PRs and changes of order do not end it, nor does the owner landing
-the group's next PR by hand.
-
-Once it does not hold, nothing could land on its pass. The next landing
-pass ends the check as `canceled`, not as lost, and the line forms a new
-group. That happens when a PR of the group is pushed, held, sent back,
-withdrawn or told to `wait`, and when main moves in any other way. A group
-is never cut down to the PRs that are left: no check saw them without the
-others. A follow-up to a PR that is being checked therefore belongs in a
-PR on top of it.
-
-### Landing
-
-The PRs land one at a time, each in its own transaction as today. Before
-the first, one snapshot must show that the whole group holds. Between two
-of them the forge prepares only the next. The transaction checks the
-group's pass, that the PR has the group's tree at that step, and what
-`land_standing` checks now, and it advances the group. The approval
-records attempt zero, as under an override, and the landing names the
-group. `landing-log` says `group` where it says `override`.
-
-One transaction for the whole group is possible but not proposed: it would
-rewrite the landing's pack and series handling to close a gap of seconds.
-Mirrors publish each landing in order ("Publish a landing"), so GitHub's
-main passes through the steps within a group either way.
+[The line](DESIGN.md#the-line) orders what goes into [a
+group](DESIGN.md#a-group). A PR on another is in the line only while the
+PR below has landed or is in it too. One that is left out of a group takes
+those on top of it along. A PR on top of another gets no full check
+outside a group: it is checked with the lower one, or on main once that
+has landed. A follow-up to a PR that is being checked belongs in a PR on
+top of it, since a push to the PR itself starts the check over.
 
 ### Narrowing a failure
 
-After a failed group of several PRs, the next group is the first half,
+After a failed group each of its PRs is checked by itself today, which for
+eight takes nine checks. Instead, the next group is the first half,
 rounded up, of those still unlanded and unchanged. Each pass lands its
 PRs, which shortens the rest. If the failed group ended with a PR that
 changes the check tool, the next is all the others instead. A PR goes back
@@ -250,34 +182,12 @@ PR changes the check tool". Landing it without checks stays the owner's
 decision. The second result from the PR's own tool, which the issue asks
 for, is not part of this design.
 
-## When something breaks
-
-- **A builder disappears.** The attempt is lost and claimed again ("Lost
-  jobs"). An unchanged group has the same key, so the limit of two lost
-  attempts holds.
-- **The forge restarts.** The group, its pass and how many have landed are
-  in the store. Landing goes on with the next PR if the group still holds.
-- **Something intervenes between two landings**, such as a push to the
-  next PR. The rest forms a new group. Main's tip is then a commit that
-  was checked only as part of a group, until the next one passes. That is
-  rare, and preventing it needs the single transaction of "Landing".
-- **A restored backup** has a new epoch, which ends groups as it ends
-  standing approvals.
-
 ## Pages and commands
 
-- In the **queue** a bracket joins the PRs checked together, with one
-  state and one log: "Checking together, 50 min". No page shows a group's
-  ID.
-- The **PR page** links the PRs below and above and says which holds:
-  "Lands after BRANCH", "Checking with BRANCH and 2 others", "Passed;
-  landing", "Failed with BRANCH and 2 others; checking fewer" or "Failed
-  on its own".
-- **`checks`** appends BELOW, the branch it sits on or `-`. FULL and its
-  JOB are the group's while there is one. STATE gains `waits`, `in-line`,
-  `landing` and `returned`.
-- **`check-output`** of a group's job names its branches. A key that may
-  write any of them may read it; today only the job's own branch counts.
+- The **PR page** links the PRs below and above and says "Lands after
+  BRANCH" where that holds, and "Failed with BRANCH and 2 others; checking
+  fewer" or "Failed on its own" after a failure.
+- **`checks`** appends BELOW, the branch it sits on or `-`.
 
 ## Store
 
@@ -288,43 +198,22 @@ increment, the next one takes the next version.
 - `candidates`: `below`, the candidate it goes on, null for main; `main`,
   main's tip under the stack.
 
-- `check_groups`: key, epoch, policy version, main, result, tree,
-  committer, time, number of PRs, number landed, where the group left
-  main, and `open`. At most one is open.
-- `check_group_members` (group, position): candidate, revision, standing
-  approval, and the tree at that step.
-- `automatic_landings`: `checked_by`, the group, or null.
-
-The check's attempt is stored under the last PR's revision, so jobs, logs,
-reports and builders work unchanged.
-
 ## Bounds
 
-- A group has at most eight PRs. At most eight unlanded PRs of a stack are
-  prepared; one above them waits.
-- One series' limits, 1,024 commits and 16 MiB of bodies, and the replay's
-  and pack's limits hold for a whole group.
+- At most eight unlanded PRs of a stack are prepared; one above them
+  waits.
 - A new branch must meet a tip of main within 64 commits, those of the PRs
   below included ("Where a branch meets main").
-- A group must finish within a full check's 4 hours. It runs the union of
-  its PRs' checks, not their sum.
 
 ## Increments
 
 Each lands with its tests and amends the sections named.
 
-
-- **Groups** of independent PRs, in place of the exact candidate check.
-  After a failure its PRs are checked one at a time. Tests: the landed
-  trees are the checked ones; each event of "While it runs"; a restart
-  after each landing; a pause; an override. Amends "Check scheduling",
-  "Approval", "Standing approval", "Local landing", "Shared ready reports"
-  and `DEVELOPMENT.md` ("Landing").
 - **Narrowing by halves**, the pause on a broken main and the `tool`
   directive. An unknown directive turns automatic landing off, so main's
   file uses it only once the forge that knows it is deployed. Tests: the
   table, for each position of the bad PR; a failure that does not repeat.
-  Amends "Landing policy" and "The check tool".
+  Amends "A group", "Landing policy" and "The check tool".
 - **Stacks.** The boundary, the candidate on the one below and its page.
   Until the next two increments a stacked PR is reviewed and approved once
   it is on main. Tests: each row of both tables; reused names, circles and
@@ -338,5 +227,5 @@ Each lands with its tests and amends the sections named.
   the PR below asks. Amends "Standing approval".
 
 The incremental result check (`WARM-CHECKS.md`) finds a PR's earlier
-report by the PR's own check key. Once groups exist it must also accept a
-group's report for each PR in it.
+report by the PR's own check key. It must also accept a group's report for
+each PR in it.

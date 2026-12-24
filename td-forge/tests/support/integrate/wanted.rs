@@ -6,7 +6,7 @@ pub(super) const AUTO: &[&str] = &["set-review-auto", "repo", "0", "on"];
 const NEXT: &str = "review-next td.git 0";
 
 /// The branch, tip and main of the review `name` is given, if any.
-fn take(f: &Fixture, name: &str) -> Option<[String; 3]> {
+pub(in super::super) fn take(f: &Fixture, name: &str) -> Option<[String; 3]> {
     let out = ask(f, name, NEXT, b"");
     let said = String::from_utf8(out.stdout).unwrap();
     assert!(
@@ -36,7 +36,7 @@ pub(super) fn stands(f: &Fixture) -> String {
 }
 
 /// An agent's request: its reply, or why it is refused.
-fn request(f: &Fixture, actor: &str, topic: &str) -> Result<String, String> {
+pub(in super::super) fn request(f: &Fixture, actor: &str, topic: &str) -> Result<String, String> {
     let out = f
         .command(&["ssh", "repo", "td.git", actor])
         .env(

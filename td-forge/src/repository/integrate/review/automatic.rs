@@ -94,6 +94,48 @@ fn place(page: &mut Page<'_, impl Reservations>, mark: &Mark) -> Render {
     }
 }
 
+/// The names of branches as a sentence has them.
+pub(super) fn names<'a>(
+    page: &mut Page<'_, impl Reservations>,
+    names: impl ExactSizeIterator<Item = &'a str>,
+) -> Render {
+    let last = names.len().saturating_sub(1);
+    for (at, name) in names.enumerate() {
+        page.text(match at {
+            0 => "",
+            _ if at == last => " and ",
+            _ => ", ",
+        })?;
+        branch(page, name)?;
+    }
+    Ok(())
+}
+
+/// What the branch's group does.
+fn together(page: &mut Page<'_, impl Reservations>, group: &group::Together) -> Render {
+    let (did, then) = match group.check.state {
+        "pass" => ("Passed", "; landing"),
+        _ => ("Checking", ""),
+    };
+    page.markup(format_args!("{did} together with "))?;
+    branch(page, &group.with)?;
+    match group.more {
+        0 => (),
+        1 => page.text(" and 1 other")?,
+        n => page.markup(format_args!(" and {n} others"))?,
+    }
+    page.text(then)
+}
+
+/// What landing a PR by hand does to the open group.
+pub(super) fn cost(page: &mut Page<'_, impl Reservations>, open: &group::Open) -> Render {
+    let minutes = checks::timestamp_ms().saturating_sub(open.at_ms) / 60_000;
+    page.markup(format_args!(
+        r#"<p id="group">{} PRs have been checked together for {minutes} min. Landing this one starts that check over.</p>"#,
+        open.size
+    ))
+}
+
 /// A standing approval's state in a few words.
 fn words(
     page: &mut Page<'_, impl Reservations>,
@@ -113,19 +155,27 @@ fn words(
         _ if mark.gate.wait => page.text("Waiting for a fix: a review asks for one"),
         None if !mark.same => page.text("Comparing with what you approved"),
         _ if mark.reviewing() => page.text("Waiting for its review"),
-        _ if mark.given_up || mark.waits.as_ref().is_some_and(|w| w.check.given_up()) => {
-            page.text("Check ended twice without a result: lands once a new push or a retry passes")
+        _ => match &mark.group {
+            Some(group) => together(page, group),
+            None => page.text(alone(mark, state)),
+        },
+    }
+}
+
+fn alone(mark: &Mark, state: &str) -> &'static str {
+    if mark.given_up || mark.waits.as_ref().is_some_and(|w| w.check.given_up()) {
+        return "Check ended twice without a result: lands once a new push or a retry passes";
+    }
+    match (mark.waits.as_ref().map(|w| w.check.state), state) {
+        (Some("fail"), _) => {
+            "Check failed on the current main: lands once a new push or a retry passes"
         }
-        _ => page.text(match (mark.waits.as_ref().map(|w| w.check.state), state) {
-            (Some("fail"), _) => {
-                "Check failed on the current main: lands once a new push or a retry passes"
-            }
-            (Some(_), _) => "Waiting for checks on the current main",
-            (None, "fail") => "Check failed: lands once a new push or a retry passes",
-            (None, "pass") if mark.gate.missing() => "Waiting for an agent's review",
-            _ if mark.gate.missing() => "Lands when checks pass and an agent's review allows it",
-            _ => "Lands when checks pass",
-        }),
+        (None, "fail") => "Check failed: lands once a new push or a retry passes",
+        (None, "pass") if mark.gate.missing() => "Waiting for an agent's review",
+        _ if mark.gate.missing() => "Lands when checks pass and an agent's review allows it",
+        _ if mark.consent.alone => "Failed together with others; it is now checked by itself",
+        (Some(_), _) => "Waiting for checks on the current main",
+        _ => "Lands when checks pass",
     }
 }
 
@@ -702,6 +752,28 @@ pub(super) fn landed(
         Ok(page.text(" as ")?)
     })?;
     Ok(found)
+}
+
+/// The other branches a landed one was checked with, and that check.
+/// Whether there were any.
+pub(super) fn checked(
+    db: &mut Db<'_>,
+    page: &mut Page<'_, impl Reservations>,
+    ticket: &[u8; 32],
+) -> Result<bool, Failure> {
+    let Some((members, check)) = group::of_landing(page.admission, db, ticket)? else {
+        return Ok(false);
+    };
+    page.text(" Checked together: ")?;
+    names(page, members.iter().map(|m| m.topic.as_str()))?;
+    if let Some(job) = check.job {
+        page.markup(format_args!(
+            r#" (<a href="?log={}">log</a>)"#,
+            Id::Sha256(job)
+        ))?;
+    }
+    page.text(".")?;
+    Ok(true)
 }
 
 #[cfg(test)]

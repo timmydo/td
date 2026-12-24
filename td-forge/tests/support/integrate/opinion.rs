@@ -6,7 +6,7 @@ use std::process::Stdio;
 #[path = "reviewer.rs"]
 mod reviewer;
 #[path = "wanted.rs"]
-mod wanted;
+pub(super) mod wanted;
 
 pub(super) const RULE: &[&str] = &["set-review-rule", "repo", "0", "required"];
 
