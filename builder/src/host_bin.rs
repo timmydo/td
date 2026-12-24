@@ -158,6 +158,7 @@ pub(crate) fn run_preflight_line(
         };
     let mut cmd = Command::new("sh");
     preflight_environment(&mut cmd, jobs);
+    crate::rustc_cache::configure(&mut cmd, root, script);
     cmd.arg("-c")
         .arg(script_line)
         .current_dir(root)

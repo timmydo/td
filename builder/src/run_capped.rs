@@ -160,6 +160,7 @@ fn test_command_for(
         }
     }
     command.args(args);
+    crate::rustc_cache::detach(&mut command);
     command
 }
 

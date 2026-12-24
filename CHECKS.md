@@ -272,6 +272,9 @@ rebuilds, run
 CARGO_PROFILE_DEV_DEBUG=2 CARGO_PROFILE_DEV_INCREMENTAL=true td-builder ready
 ```
 
+The Cargo groups also take unchanged td libraries another crate or worktree
+compiled (`BUILD-CACHE.md`, "Compiled libraries").
+
 These defaults override Cargo config files. Explicit environment values
 take precedence and enter the Cargo groups' host key. The network tests
 run separately and do not use the verdict journal. When a selection
@@ -400,8 +403,9 @@ so a second run in the worktree waits. Other worktrees can run in
 parallel. A red recorded after a concurrent pass still outweighs it. A gate
 does not recheck the content, so do not edit a worktree under a running
 `ready`. The journals do not see the rest of the host; `TD_CHECK_FULL`
-runs every gate and preflight, forgetting each gate's pass and marking
-each preflight `fail` on this content before it runs.
+runs every gate and preflight and compiles every library, forgetting each
+gate's pass and marking each preflight `fail` on this content before it
+runs.
 
 ## Live job output
 
@@ -657,7 +661,9 @@ before the lookup that would read it:
 - no recipe check answers from its verdict memo, a deferral or the
   build-run memo, and the shell proof cache lives in the run's scratch;
 - the stage0 and evaluator placements a check uses take nothing from
-  the checkout's placement memos or the shared tool slots.
+  the checkout's placement memos or the shared tool slots;
+- the Cargo groups compile every library themselves (`BUILD-CACHE.md`,
+  "Compiled libraries").
 
 Passes are still recorded where the run needs them; they are only never
 read. The preflights' Cargo commands run without `TD_CHECK_FORGE`: the
@@ -767,9 +773,9 @@ part of how crate legs are built or checked or runs code only they
 reach: `affected.rs`, the crypto cargo driver, its policy and vendor
 preparation, the native compositor test driver, the check spine, the
 Cargo gate declaration, and the test runner's trusted-root path
-(`run_capped.rs`, `test_root.rs`, `sandbox.rs`, `sys.rs`); the list is
-`CRATE_LEG_SOURCES`. Those still take every crate, as does any other
-builder path. Beside a crate the narrowed file still owes its workspace
+(`run_capped.rs`, `test_root.rs`, `sandbox.rs`, `sys.rs`), and the compiled
+library cache (`rustc_cache.rs`); the list is `CRATE_LEG_SOURCES`. Those
+still take every crate, as does any other builder path. Beside a crate the narrowed file still owes its workspace
 legs, and a builder path leaves the recipe-checks run unscoped either
 way.
 

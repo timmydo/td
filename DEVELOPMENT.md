@@ -20,8 +20,8 @@ its topic.
 - `INTEGRATION.md`: the post-landing PostgreSQL and KVM oracles
   (`td-builder check integration`) and main's integration runner.
 - `BUILD-CACHE.md`: reclaiming the shared build cache and landed
-  worktrees, the shell proof and Cargo archive caches, and local-source
-  identity and staging.
+  worktrees, the compiled library, shell proof and Cargo archive caches,
+  and local-source identity and staging.
 
 # Branches and rolling workstreams: land on green
 

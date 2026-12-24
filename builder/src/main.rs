@@ -72,6 +72,7 @@ mod ready;
 mod repo;
 mod run_capped;
 mod run_record;
+mod rustc_cache;
 mod sandbox;
 mod scan;
 mod seed_gc;
@@ -9133,7 +9134,7 @@ fn main() -> ExitCode {
         Some("td-crypto-decoy") => crypto_isolated::decoy_applet().into(),
         _ => None,
     };
-    if let Some(code) = applet_code {
+    if let Some(code) = applet_code.or_else(|| rustc_cache::wrapper(&args)) {
         return code;
     }
     let command = args.get(1..).unwrap_or_default();

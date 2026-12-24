@@ -7669,8 +7669,8 @@ fn narrow_cargo_commands(
 /// what they check, or that run code only a crate leg reaches: the roster,
 /// its commands and lock guards (`affected.rs`, which `main.rs` dispatches
 /// `gate-crates` to in one line), the crypto admission, its cargo driver
-/// and vendor preparation (`host_bin.rs`), the native compositor test
-/// driver, the check spine, the Cargo gate declaration,
+/// and vendor preparation (`host_bin.rs`), the compiled libraries it
+/// shares (`rustc_cache.rs`), the native compositor test driver, the check spine, the Cargo gate declaration,
 /// and the test runner's trusted-root path (`run_capped.rs`, `test_root.rs`
 /// and the `sandbox.rs` and `sys.rs` it enters), which only crates that
 /// opt in take. A change to one of these takes every crate's legs; any
@@ -7690,6 +7690,7 @@ const CRATE_LEG_SOURCES: &[&str] = &[
     "builder/src/host_bin.rs",
     "builder/src/native_tests.rs",
     "builder/src/run_capped.rs",
+    "builder/src/rustc_cache.rs",
     "builder/src/sandbox.rs",
     "builder/src/sys.rs",
     "builder/src/test_root.rs",

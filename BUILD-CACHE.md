@@ -1,6 +1,7 @@
 # Shared build cache and local sources
 
-How td's host caches and landed worktrees are kept and reclaimed, and
+How td's host caches and landed worktrees are kept and reclaimed, what a
+new worktree reuses, and
 how a recipe built from the checkout's own trees is identified.
 `DEVELOPMENT.md`, "Seed tables", gives the regeneration commands a change
 runs; read this for disk space, cache or worktree collection, or before
@@ -161,6 +162,46 @@ the cache's; elsewhere it copies. Either way the copy is hashed before
 it is published, and a clone is copy-on-write. Like `~/.td/sources` it
 has no override and is not collected (delete it to reclaim the space);
 unlike it, no sandbox binds it. Without a HOME nothing is shared.
+
+# Compiled libraries
+
+Cargo names a path crate by its absolute path, so nothing it compiles in
+one worktree is fresh in another, and each standalone crate's `target`
+compiles its own copy of every td library it uses. The Cargo groups of
+`ready` and `affected-checks --run` therefore set td-builder as Cargo's
+`RUSTC_WRAPPER` (`builder/src/rustc_cache.rs`), which keeps each td library
+they compile in `~/.td/rustc-libs-v1` and hands it to the next compile of
+the same content, in any crate or worktree of the host.
+
+A library is keyed on the compiler and its driver library, every argument,
+and the bytes of each library it links; an entry then lists each file and
+environment variable the compiler says it read, by content, and all must
+match. The checkout's path is replaced throughout, and the compiler is given
+a crate hash and file suffix taken from the key and told to record source
+paths relative to the checkout, so two worktrees compile one content to the
+same bytes.
+Panics and backtraces in a td library therefore name `td-std/src/lib.rs`,
+not an absolute path. Restored files are checked against their recorded
+SHA-256 and copied, which btrfs serves by sharing extents.
+
+Only a library is kept: never a test, binary, build script or procedural
+macro, nor one that printed a warning, read a variable naming the checkout
+(`CARGO_MANIFEST_DIR`, `OUT_DIR`), read a file changed since the compile
+began, or lies outside the checkout. The wrapper knows the arguments Cargo
+gives such a compile; with any other it runs the compiler untouched.
+
+Only the preflight lines that are themselves a `cargo` command use the
+cache, and the test binaries they run do not inherit it. `TD_CHECK_FULL=1` and forge
+mode turn it off, as does a compiler wrapper set in the environment; one in
+a Cargo config file is replaced for these commands. A Cargo command
+run by hand, stage0, the evaluator, the `no-std` checks, the crypto builds,
+recipes and images never use it: it can only change what a preflight tests
+on this host. Like the verdict journal, which can already say a crate
+passed, it is the user's own, and code a branch's tests run could write it.
+
+A run sweeps it at most every six hours, dropping entries unused for three
+days and then the least recently used past 8 GiB. Deleting it costs only
+compile time.
 
 # Composed release state
 
