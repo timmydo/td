@@ -163,8 +163,8 @@ builder/src/scan.rs	allocating-conversion	2
 builder/src/scan.rs	allocation-macro	2
 builder/src/scan.rs	unchecked-growth-or-clone	7
 builder/src/stage0.rs	allocating-constructor	1
-builder/src/stage0.rs	allocating-conversion	103
-builder/src/stage0.rs	allocation-macro	101
+builder/src/stage0.rs	allocating-conversion	97
+builder/src/stage0.rs	allocation-macro	100
 builder/src/stage0.rs	unchecked-growth-or-clone	8
 builder/src/store.rs	allocating-constructor	2
 builder/src/store.rs	allocating-conversion	25

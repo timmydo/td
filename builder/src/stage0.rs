@@ -73,6 +73,9 @@ pub(crate) struct ProvisionEnv {
     pub(crate) native_td: bool,
     /// The host has a `/usr`: on td, a Flathub runtime's ([`HostFacts`]).
     pub(crate) has_usr: bool,
+    /// TD_STAGE0_TARGET_DIR — where the updater just built this checkout's
+    /// builder ([`update_target`]).
+    pub(crate) stage0_target: Option<String>,
 }
 
 impl ProvisionEnv {
@@ -88,6 +91,7 @@ impl ProvisionEnv {
             search_path: std::env::var("PATH").unwrap_or_default(),
             native_td: host.native_td,
             has_usr: host.has_usr,
+            stage0_target: nonempty(td_engine::native_cache::STAGE0_TARGET_ENV),
         }
     }
 
@@ -711,18 +715,18 @@ pub(crate) fn control_plane_flags(env: &ProvisionEnv, cc: &Path) -> Result<Strin
     if !env.native_td {
         return Ok(musl_static_encoded_rustflags());
     }
-    let linker = cc
-        .to_str()
-        .filter(|path| !path.contains('\u{1f}'))
-        .ok_or_else(|| "native linker path cannot be encoded as Rust flags".to_string())?;
-    Ok([
-        "-Ctarget-feature=+crt-static".to_string(),
-        "-Crelocation-model=static".to_string(),
-        format!("-Clinker={linker}"),
-        "-Cforce-frame-pointers=yes".to_string(),
-        "-Cdebuginfo=line-tables-only".to_string(),
-    ]
-    .join("\u{1f}"))
+    td_engine::native_cache::static_flags(cc)
+}
+
+/// The target directory td-update built this checkout's builder in, when it
+/// named one: only on td, whose updater uses the placed builder's own flags,
+/// and only inside this checkout's cache. Cargo still judges what it holds,
+/// so a build of other source or flags costs a compile, never a wrong builder.
+fn update_target(root: &Path, penv: &ProvisionEnv) -> Option<PathBuf> {
+    let named = penv.stage0_target.as_deref().filter(|_| penv.native_td)?;
+    let target = std::fs::canonicalize(named).ok()?;
+    let cache = std::fs::canonicalize(root.join(".td-build-cache")).ok()?;
+    (target != cache && target.starts_with(&cache) && target.is_dir()).then_some(target)
 }
 
 /// The rustc flags that fully-static-link a control-plane binary for
@@ -822,11 +826,15 @@ pub(crate) fn target_linker_var(triple: &str) -> String {
 /// Both target configurations require a static binary with no startup runtime
 /// closure. Musl uses its bundled linker; native td uses the declared C linker.
 /// The host build script links with the provisioned cc and is never placed.
+///
+/// PREBUILT ([`update_target`]) is a target directory to build in instead of
+/// a fresh one.
 fn bootstrap_stage0(
     root: &Path,
     penv: &ProvisionEnv,
     out_dir: &Path,
     resume_cold: bool,
+    prebuilt: Option<PathBuf>,
 ) -> Result<(PathBuf, &'static str), String> {
     // Keep missing tools distinct from a compiler that failed.
     let rustpath = provision_rust(penv).map_err(|e| e.tagged())?;
@@ -849,7 +857,6 @@ fn bootstrap_stage0(
         .ok_or_else(|| format!("no cc/gcc on the provisioned toolchain PATH ({bootpath})"))?;
     let host_triple = rustc_host_triple(&rustc)?;
     let target = control_plane_target(penv);
-    let flags = control_plane_flags(penv, &cc)?;
     // Even a resumed cold placement provisions the toolchain with Guix
     // hidden. Only the independent compilation can be reused.
     let cold = if resume_cold {
@@ -872,26 +879,35 @@ fn bootstrap_stage0(
     if resume_cold {
         shared::ColdBuild::invalidate(root)?;
     }
+    // A build there may predate this run, so it is not a cold comparison's
+    // baseline ("built").
+    let how = if prebuilt.is_some() {
+        "update"
+    } else {
+        "built"
+    };
+    let target_dir = prebuilt.unwrap_or_else(|| work.join("target"));
     let mut build = Command::new(&cargo);
+    build.env_clear();
+    // Encoded flags outrank host Cargo wrappers. Explicit --target keeps
+    // static flags off host-kind build scripts and proc macros.
+    if penv.native_td {
+        td_engine::native_cache::configure(&mut build, &cc)?;
+    } else {
+        build
+            .envs(td_engine::native_cache::STATIC_SETTINGS.iter().copied())
+            .env("CARGO_ENCODED_RUSTFLAGS", control_plane_flags(penv, &cc)?)
+            .env(target_linker_var(&host_triple), &cc);
+    }
     build
-        .env_clear()
         .env("PATH", &bootpath)
         .env("RUSTC", &rustc)
-        .env("RUSTC_WRAPPER", "")
-        .env("RUSTC_WORKSPACE_WRAPPER", "")
-        // Local ThinLTO embeds scratch-dependent hashes in promoted names.
-        // The store address covers the entire host builder, symbols included.
-        .env("CARGO_PROFILE_RELEASE_LTO", "off")
         .env("HOME", &work)
         .env("CARGO_HOME", work.join("cargo"))
         .env(
             "CARGO_BUILD_JOBS",
             crate::check_memory::compile_jobs().to_string(),
         )
-        // Encoded flags outrank host Cargo wrappers. Explicit --target keeps
-        // static flags off host-kind build scripts and proc macros.
-        .env("CARGO_ENCODED_RUSTFLAGS", flags)
-        .env(target_linker_var(&host_triple), &cc)
         .args([
             "build",
             "--release",
@@ -903,7 +919,7 @@ fn bootstrap_stage0(
         ])
         .arg(root.join("builder/Cargo.toml"))
         .arg("--target-dir")
-        .arg(work.join("target"))
+        .arg(&target_dir)
         .current_dir(root)
         .stdin(Stdio::null());
     let build = provisioning_output(&mut build, false)
@@ -913,7 +929,7 @@ fn bootstrap_stage0(
         return Err("the stage0 cargo build failed (see stderr)".to_string());
     }
 
-    let built = work.join("target").join(target).join("release/td-builder");
+    let built = target_dir.join(target).join("release/td-builder");
     let bin_dir = out_dir.join("bin");
     std::fs::create_dir_all(&bin_dir).map_err(|e| format!("mkdir {}: {e}", bin_dir.display()))?;
     let dest = bin_dir.join("td-builder");
@@ -943,7 +959,7 @@ fn bootstrap_stage0(
     if let Some(cache) = cold {
         cache.publish(&dest);
     }
-    Ok((dest, "built"))
+    Ok((dest, how))
 }
 
 /// The DERIVED builder-lineage registry dir (re #469 round-10 P0 #2): one
@@ -1051,6 +1067,8 @@ fn eval_memo(share: bool, hit: impl FnOnce() -> Result<String, String>) -> Resul
 /// present and intact. Returns the memoized canonical store path.
 #[derive(Clone, Copy)]
 enum Stage0Use {
+    /// The `stage0-place` verb, which may build where the updater did.
+    Placement,
     Standalone,
     Check,
     ColdBaseline,
@@ -1560,6 +1578,11 @@ pub(crate) fn stage0_place(root: &Path, base: &Path) -> Result<String, String> {
     stage0_inner(root, base, Stage0Use::Standalone, &mut "")
 }
 
+/// [`stage0_place`] for the `stage0-place` verb, which td-update's warm runs.
+pub(crate) fn stage0_place_command(root: &Path, base: &Path) -> Result<String, String> {
+    stage0_inner(root, base, Stage0Use::Placement, &mut "")
+}
+
 /// Called by the warm builder only after entering the Guix-free namespace.
 pub(crate) fn cold_placement(root: &Path, base: &Path, resume: bool) -> Result<String, String> {
     let fresh = !shared::shared_tools_allowed();
@@ -1662,7 +1685,12 @@ fn stage0_inner(
                 "td-builder: stage0-place: preparing under {} — {why}",
                 base.display()
             );
-            bootstrap_stage0(root, &penv, &s0_dir, matches!(usage, Stage0Use::ColdResume))?
+            let prebuilt = (matches!(usage, Stage0Use::Placement)
+                && shared::shared_tools_allowed())
+            .then(|| update_target(root, &penv))
+            .flatten();
+            let resume = matches!(usage, Stage0Use::ColdResume);
+            bootstrap_stage0(root, &penv, &s0_dir, resume, prebuilt)?
         }
     };
     if !is_exec(&s0) {
@@ -1783,7 +1811,11 @@ mod tests {
                 for usage in [Stage0Use::Check, Stage0Use::ColdBaseline] {
                     assert_eq!(check_memo(usage, planted).is_ok(), !forge);
                 }
-                for usage in [Stage0Use::Standalone, Stage0Use::ColdResume] {
+                for usage in [
+                    Stage0Use::Placement,
+                    Stage0Use::Standalone,
+                    Stage0Use::ColdResume,
+                ] {
                     assert!(check_memo(usage, planted).is_ok());
                 }
                 assert_eq!(eval_memo(true, planted).is_ok(), !forge);
@@ -1900,7 +1932,68 @@ mod tests {
             search_path: String::new(),
             native_td: false,
             has_usr: false,
+            stage0_target: None,
         }
+    }
+
+    /// Only a directory inside this checkout's cache, and only on td.
+    #[test]
+    fn an_updater_target_is_confined_to_the_checkouts_cache() {
+        let root = scratch("update-target");
+        let tools = root.join(".td-build-cache/update-tools/key");
+        let other = root.join("other");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let file = root.join(".td-build-cache/file");
+        std::fs::write(&file, "").unwrap();
+        let mut env = base_env();
+        env.native_td = true;
+        let mut named = |env: &mut ProvisionEnv, path: &Path| {
+            env.stage0_target = Some(path.to_string_lossy().into_owned());
+            update_target(&root, env)
+        };
+        assert_eq!(
+            named(&mut env, &tools),
+            Some(std::fs::canonicalize(&tools).unwrap())
+        );
+        for refused in [
+            other.clone(),
+            root.join(".td-build-cache"),
+            root.join(".td-build-cache/../other"),
+            root.join(".td-build-cache/absent"),
+            file,
+        ] {
+            assert_eq!(named(&mut env, &refused), None, "{}", refused.display());
+        }
+        let link = root.join(".td-build-cache/link");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert_eq!(named(&mut env, &link), None);
+        env.native_td = false;
+        assert_eq!(named(&mut env, &tools), None);
+        env.native_td = true;
+        env.stage0_target = None;
+        assert_eq!(update_target(&root, &env), None);
+    }
+
+    /// The cold gate compares two independent compiles, so only the
+    /// `stage0-place` verb may build where the updater did.
+    #[test]
+    fn only_the_placement_verb_builds_in_the_updaters_target() {
+        let source = include_str!("stage0.rs");
+        let (source, _) = source.split_once("\nmod tests {").unwrap();
+        assert_eq!(source.matches("update_target(root, &penv)").count(), 1);
+        assert_eq!(
+            source
+                .matches("matches!(usage, Stage0Use::Placement)")
+                .count(),
+            1
+        );
+        assert_eq!(source.matches("base, Stage0Use::Placement,").count(), 1);
+        // Named once here, where it is defined, and by the verb.
+        let entry = "stage0_place_command(";
+        assert_eq!(source.matches(entry).count(), 1);
+        assert_eq!(include_str!("main.rs").matches(entry).count(), 1);
+        assert!(!include_str!("crypto_isolated.rs").contains(entry));
     }
 
     #[test]
@@ -2051,6 +2144,24 @@ mod tests {
         ));
         assert!(!marker.exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_shared_configuration_names_td_s_own_linker_variable() {
+        let mut cargo = Command::new("cargo");
+        td_engine::native_cache::configure(&mut cargo, Path::new("/bin/cc")).unwrap();
+        let set = |name: &str| {
+            let (_, value) = cargo.get_envs().find(|(key, _)| *key == name).unwrap();
+            value.unwrap().to_str().unwrap().to_string()
+        };
+        assert_eq!(set(&target_linker_var(GNU_TARGET)), "/bin/cc");
+        let mut env = base_env();
+        env.native_td = true;
+        let flags = control_plane_flags(&env, Path::new("/bin/cc")).unwrap();
+        assert_eq!(set("CARGO_ENCODED_RUSTFLAGS"), flags);
+        assert_eq!(set("CARGO_PROFILE_RELEASE_LTO"), "off");
+        assert_eq!(set("RUSTC_WRAPPER"), "");
+        assert_eq!(set("RUSTC_WORKSPACE_WRAPPER"), "");
     }
 
     #[test]
@@ -2593,8 +2704,12 @@ mod tests {
         std::fs::write(&meta, format!("fp1\n{cb}\nshared\n")).unwrap();
         assert!(cold().is_err());
         assert!(stage0_memo_hit(&meta, "fp1", &store, &db, Stage0Use::Check).is_ok());
-        std::fs::write(&meta, format!("fp1\n{cb}\nresumed\n")).unwrap();
-        assert!(cold().is_err());
+        for origin in ["resumed", "update"] {
+            std::fs::write(&meta, format!("fp1\n{cb}\n{origin}\n")).unwrap();
+            assert!(cold().is_err(), "{origin}");
+            let placed = stage0_memo_hit(&meta, "fp1", &store, &db, Stage0Use::Placement);
+            assert_eq!(placed.unwrap(), cb);
+        }
         std::fs::write(&meta, format!("fp1\n{cb}\nbuilt\n")).unwrap();
         assert_eq!(cold().unwrap(), cb);
         // A CHANGED builder-source fingerprint must rebuild — and SAY so. A miss

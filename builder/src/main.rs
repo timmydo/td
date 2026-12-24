@@ -11045,7 +11045,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         Some("stage0-place") if args.len() == 3 => {
             let run = || -> Result<String, String> {
                 let root = std::env::current_dir().map_err(|e| format!("getcwd: {e}"))?;
-                stage0::stage0_place(&root, Path::new(&args[2]))
+                stage0::stage0_place_command(&root, Path::new(&args[2]))
             };
             match run() {
                 Ok(cb) => {

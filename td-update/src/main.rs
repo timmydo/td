@@ -428,8 +428,12 @@ fn build_with_tools(
         }
     }
     eprintln!("td-update: preparing build tools from this checkout");
+    // Stage0 placement, inside `warm`, wants this builder too: built with
+    // its settings, Cargo there finds the work done.
+    let mut tools = command(cargo, root, home);
+    native_cache::configure(&mut tools, Path::new("/bin/cc"))?;
     success(
-        command(cargo, root, home)
+        tools
             .args([
                 "build",
                 "--offline",
@@ -463,7 +467,8 @@ fn build_with_tools(
     success(
         command(&bin.join("td-recipe-eval"), root, home)
             .args(["warm", profile])
-            .env("TD_BUILDER_SELF", bin.join("td-builder")),
+            .env("TD_BUILDER_SELF", bin.join("td-builder"))
+            .env(native_cache::STAGE0_TARGET_ENV, target),
         "warm system",
     )?;
     eprintln!("td-update: building the system image");
@@ -768,6 +773,12 @@ fn main() {
             "x86_64-unknown-linux-gnu", "--target-dir", root.join(".td-build-cache/update-tools").to_str().unwrap()]);
         assert_eq!(args.len(), 13);
         assert_eq!(env::var("RUSTC").unwrap(), "/bin/rustc");
+        assert_eq!(env::var("CARGO_PROFILE_RELEASE_LTO").unwrap(), "off");
+        assert_eq!(env::var("RUSTC_WRAPPER").unwrap(), "");
+        assert_eq!(env::var("RUSTC_WORKSPACE_WRAPPER").unwrap(), "");
+        assert!(env::var("CARGO_ENCODED_RUSTFLAGS").unwrap().split('\u{1f}')
+            .any(|flag| flag == "-Clinker=/bin/cc"));
+        assert_eq!(env::var("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER").unwrap(), "/bin/cc");
         fs::create_dir_all(&bin).unwrap();
         for helper in ["td-builder", "td-recipe-eval"] {
             fs::copy(env::current_exe().unwrap(), bin.join(helper)).unwrap();
@@ -792,6 +803,8 @@ fn main() {
         assert_eq!(args[0] == "build-run", wrapped, "only the image build holds a compiler grant");
         assert_eq!(PathBuf::from(env::var_os("TD_BUILDER_SELF").unwrap()), bin.join("td-builder"));
         assert!(bin.join("td-builder").is_file());
+        assert_eq!(env::var_os("TD_STAGE0_TARGET_DIR").map(PathBuf::from),
+            (args[0] == "warm").then(|| root.join(".td-build-cache/update-tools")));
         args[0].as_str()
     };
     let mut log = fs::OpenOptions::new().append(true).create(true).open(root.join("calls")).unwrap();

@@ -717,6 +717,7 @@ mod deployed_applet_tests {
             search_path: bin.to_string_lossy().into_owned(),
             native_td: true,
             has_usr: false,
+            stage0_target: None,
         };
         assert_eq!(deployed_applet(&penv, "td-feed"), Some(bin.join("td-feed")));
         // A td system with a runtime's /usr is refused, not served.

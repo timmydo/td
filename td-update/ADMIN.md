@@ -367,6 +367,19 @@ td-update's normal source build and deployment assembly. No source code is
 executed as root; source-built control-plane programs remain host control
 plane under TRUST.md's build model.
 
+Each job deletes the previous checkout, and with it every tool that job
+compiled. A later job could not tell a kept tool from one an earlier job
+altered, and keeping one would save little: the tools' inputs change
+between most updates, and a job compiles its builder and evaluator
+together once (td-update/DESIGN.md, "Build command"), and the evaluator
+again only to fetch sources it lacks.
+
+The account's home does keep downloaded sources, which each build checks
+against its own pins, and the recipe output cache (BUILD-CACHE.md), whose
+outputs are keyed by their declared inputs. That cache is as trustworthy
+as the trusted-main commits this account has built: its files are the
+account's own.
+
 That build takes its compiler grant from a check host of the
 `td-admin-build` account (td-update/DESIGN.md, "Build command"), up to two
 GiB per CPU and uncoordinated with the human's own checks. Since only

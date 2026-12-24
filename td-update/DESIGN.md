@@ -95,6 +95,16 @@ The builder uses the same key for the recipe evaluator's native Cargo
 target directory; source warming can rebuild that evaluator independently.
 Its completed static executable retains the existing content-bound memo
 and can still be reused without provisioning a compiler.
+The two tools are compiled with the placed stage0 builder's own
+configuration (`engine/src/native_cache.rs`), and warming passes this target
+directory on as `TD_STAGE0_TARGET_DIR`. Placing stage0 then runs Cargo in
+it, which finds the builder already built, byte for byte the one a fresh
+target gives, instead of compiling the same source again. Cargo decides
+that: a checkout whose stage0 wants other flags than the installed
+updater's costs one more compile. Only the `stage0-place` command uses the
+directory, only on td and inside the checkout's own `.td-build-cache`, and
+not under `TD_CHECK_FULL` or forge mode; no check's placement and no
+cold-start comparison does.
 These locally compiled helpers retain
 control-plane roles; this does not admit them as target recipe tools.
 
