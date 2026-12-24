@@ -39,6 +39,11 @@ pub fn trim_auth(auth: &[u8]) -> &[u8] {
 /// KDFa with HMAC-SHA256 for 256 bits: one block, the
 /// label with its terminating zero octet.
 pub(crate) fn kdfa(key: &[u8], label: &[u8], context_u: &[u8], context_v: &[u8]) -> [u8; 32] {
+    kdfa_block(key, label, context_u, context_v, 256)
+}
+
+/// KDFa's first block. `bits` is the length asked for, which the block covers.
+fn kdfa_block(key: &[u8], label: &[u8], context_u: &[u8], context_v: &[u8], bits: u32) -> [u8; 32] {
     td_fido::hmac_sha256(
         key,
         &[
@@ -47,7 +52,7 @@ pub(crate) fn kdfa(key: &[u8], label: &[u8], context_u: &[u8], context_v: &[u8])
             &[0],
             context_u,
             context_v,
-            &256u32.to_be_bytes(),
+            &bits.to_be_bytes(),
         ],
     )
 }
@@ -914,6 +919,62 @@ pub(crate) mod tests {
             .call(POLICY_AUTH_VALUE, &[0x0300_0000], None, &[], false)
             .unwrap();
         assert_eq!(sent.borrow().as_slice(), [vector("policy_auth_value")]);
+    }
+
+    /// NIST's one-pass DH answers for KDFe, which is SP 800-56C's one-step
+    /// SHA-256 KDF over FixedInfo of label, zero octet, PartyUInfo and
+    /// PartyVInfo: these rows' FixedInfo holds a zero octet to split at. Then
+    /// the TCG reference code's own KDFa self test. Neither has a longer output.
+    #[test]
+    fn the_kdfs_give_nist_s_and_tcg_s_published_answers() {
+        fn hex(text: &str) -> Vec<u8> {
+            (0..text.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+                .collect()
+        }
+        let (mut kdfe_rows, mut kdfa_rows) = (0, 0);
+        for line in include_str!("../tests/published_vectors.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            match line.split(' ').collect::<Vec<_>>()[..] {
+                ["kdfe", scalar, x, y, info, z, out] => {
+                    let scalar = Box::new(hex(scalar).try_into().unwrap());
+                    let peer = PublicKey::from_coordinates(
+                        &hex(x).try_into().unwrap(),
+                        &hex(y).try_into().unwrap(),
+                    )
+                    .unwrap();
+                    let shared = SecretScalar::from_bytes(scalar)
+                        .unwrap()
+                        .agree(&peer)
+                        .unwrap();
+                    assert_eq!(shared.bytes().to_vec(), hex(z));
+                    let info = hex(info);
+                    let zero = info.iter().position(|byte| *byte == 0).unwrap();
+                    let (party_u, party_v) = info[zero + 1..].split_at(8);
+                    let derived = kdfe(shared.bytes(), &info[..zero], party_u, party_v);
+                    let out = hex(out);
+                    assert_eq!(derived[..out.len()], out);
+                    kdfe_rows += 1;
+                }
+                ["kdfa", key, label, context_u, context_v, bits, out] => {
+                    let derived = kdfa_block(
+                        &hex(key),
+                        &hex(label),
+                        &hex(context_u),
+                        &hex(context_v),
+                        bits.parse().unwrap(),
+                    );
+                    let out = hex(out);
+                    assert_eq!(derived[..out.len()], out);
+                    kdfa_rows += 1;
+                }
+                _ => panic!("row"),
+            }
+        }
+        assert_eq!((kdfe_rows, kdfa_rows), (3, 1));
     }
 
     #[test]

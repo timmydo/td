@@ -123,6 +123,51 @@ mod tests {
         assert_eq!(count, 60);
     }
 
+    // SP 800-38A F.5.5 (F.5.6 is its inverse), then RFC 3686 6 #7 to #9, whose
+    // counter block is the nonce, the IV and a 32-bit one.
+    #[test]
+    fn every_backend_answers_sp_800_38a_and_rfc_3686() {
+        let mut count = 0;
+        for [key, iv, plain, sealed] in [
+            [
+                "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+                "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+                "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51\
+                 30c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710",
+                "601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c5\
+                 2b0930daa23de94ce87017ba2d84988ddfc9c58db67aada613c2dd08457941a6",
+            ],
+            [
+                "776beff2851db06f4c8a0542c8696f6c6a81af1eec96b4d37fc1d689e6c1c104",
+                "00000060db5672c97aa8f0b200000001",
+                "53696e676c6520626c6f636b206d7367",
+                "145ad01dbf824ec7560863dc71e3e0c0",
+            ],
+            [
+                "f6d66d6bd52d59bb0796365879eff886c66dd51a5b6a99744b50590c87a23884",
+                "00faac24c1585ef15a43d87500000001",
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                "f05e231b3894612c49ee000b804eb2a9b8306b508f839d6a5530831d9344af1c",
+            ],
+            [
+                "ff7a617ce69148e4f1726e2f43581de2aa62d9f805532edff1eed687fb54153d",
+                "001cc5b751a51d70a1c1114800000001",
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\
+                 20212223",
+                "eb6c52821d0bbbf7ce7594462aca4faab407df866569fd07f48cc0b583d6071f\
+                 1ec0e6b8",
+            ],
+        ] {
+            for mut ctr in on_each_backend(&hex(key), &hex(iv).try_into().unwrap()) {
+                let mut data = hex(plain);
+                ctr.apply(&mut data);
+                assert_eq!(data, hex(sealed), "{iv}");
+            }
+            count += 1;
+        }
+        assert_eq!(count, 4);
+    }
+
     // AES-GCM's own counter is held to one block at a time elsewhere; this holds the
     // carries it cannot do, a word at a time, against the block a 16-byte call makes,
     // for every length around a batch and a counter crossing each word.

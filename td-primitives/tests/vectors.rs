@@ -10,6 +10,7 @@ use td_primitives::aes_gcm::AesGcm;
 use td_primitives::chacha20_poly1305;
 use td_primitives::curve25519::{ed25519, x25519};
 use td_primitives::ec::{p256, p384, p521};
+use td_primitives::ed448;
 use td_primitives::hmac::mac;
 use td_primitives::rsa;
 use td_primitives::sha::{sha1, Digest, Sha256, Sha384, Sha512};
@@ -383,6 +384,21 @@ fn ed25519_agrees_with_wycheproof() {
         },
     );
     assert_eq!(tally.counts(), ED25519_COUNTS, "{tally:?}");
+}
+
+#[test]
+fn ed448_agrees_with_wycheproof() {
+    let tally = signature_corpus(
+        include_str!("wycheproof/ed448.txt"),
+        |key, message, signature| {
+            let public: [u8; 57] = hex(key[1]).try_into().unwrap();
+            let Ok(signature) = <[u8; 114]>::try_from(signature) else {
+                return false;
+            };
+            ed448::verify(&public, message, &signature).is_ok()
+        },
+    );
+    assert_eq!(tally.counts(), ED448_COUNTS, "{tally:?}");
 }
 
 #[test]
@@ -957,6 +973,7 @@ const X25519_COUNTS: [usize; 4] = [264, 0, 223, 31];
 const P256_ECDH_COUNTS: [usize; 4] = [330, 24, 0, 1];
 const P384_ECDH_COUNTS: [usize; 4] = [771, 18, 0, 1];
 const ED25519_COUNTS: [usize; 4] = [117, 64, 29, 0];
+const ED448_COUNTS: [usize; 4] = [17, 70, 0, 0];
 const ECDSA_COUNTS: [usize; 4] = [1236, 1862, 0, 0];
 const EC_POINT_COUNTS: &[((&str, &str), usize)] = &[
     (("p256", "invalid"), 24),

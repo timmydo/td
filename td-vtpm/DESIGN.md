@@ -430,7 +430,8 @@ flipped bit, a short file, a newer version, version 1, a wrong magic
 and an unknown enable bit are each refused. Resume, Restart and Reset
 are tested for their PCRs, enables, null seed and `orderly` report.
 td-tpm's `tests/session_vectors.txt`, from an independent Python model
-of the TPM side, is replayed (`src/tests/vectors.rs`): the salt and both
+of the TPM side, is replayed (`src/tests/vectors.rs`), after the few KDF
+answers NIST and the TCG publish (td-tpm/DESIGN.md): the salt and both
 sessionKeys, CFB both ways, and the trial policy digest are the
 model's; `Unseal` in the salted policy session with the vector's
 object and nonces answers the model's reply byte for byte; and

@@ -79,7 +79,7 @@ def signature(directory, name, key_of, label):
     return rows, 0
 
 
-def ed25519_key(group):
+def eddsa_key(group):
     return group["publicKey"]["pk"]
 
 
@@ -149,32 +149,60 @@ def ec_points(directory, _name):
 
 
 def mldsa87(directory):
-    selected = {1, 3, 4, 5, 6, 34, 37, 38, 39, 40, 41, 42, 43, 44}
-    rows = []
+    """K rows of a seed and its public key's SHA-256, T rows of a case's ID,
+    message, context and its signature's SHA-256 or "invalid"."""
+    rows, dropped = [], 0
     for group in load(directory, "mldsa_87_sign_seed")["testGroups"]:
+        seed, kept = group["privateSeed"], []
         for test in group["tests"]:
-            if test["tcId"] not in selected:
+            if len(seed) != 64 or "msg" not in test or "rnd" in test:
+                dropped += 1
                 continue
-            assert group["privateSeed"] == "2a" * 32
             expected = test["result"]
             if expected == "valid":
                 expected = hashlib.sha256(bytes.fromhex(test["sig"])).hexdigest()
-            rows.append(f"{test['tcId']} {field(test['msg'])} {field(test.get('ctx'))} {expected}")
-    assert len(rows) == len(selected)
+            else:
+                assert expected == "invalid"
+            kept.append(
+                f"T {test['tcId']} {field(test['msg'])} {field(test.get('ctx'))} {expected}"
+            )
+        if kept:
+            public = hashlib.sha256(bytes.fromhex(group["publicKey"])).hexdigest()
+            rows += [f"K {seed} {public}"] + kept
     write("wycheproof/mldsa87.txt", rows)
+    print(f"wycheproof/mldsa87.txt: {dropped} dropped")
+
+
+def mldsa87_verify(directory):
+    """z at its bound (151, 152), malformed hint sections (163 to 165, 173),
+    UseHint on a zero low part (174, 175), a missing NTT reduction (240, 241)."""
+    selected = {151, 152, 163, 164, 165, 173, 174, 175, 240, 241}
+    rows, count = [], 0
+    for group in load(directory, "mldsa_87_verify")["testGroups"]:
+        kept = [test for test in group["tests"] if test["tcId"] in selected]
+        if kept:
+            rows.append("K " + group["publicKey"])
+        for test in kept:
+            assert not test.get("ctx")
+            rows.append(f"T {test['tcId']} {field(test['msg'])} {field(test['sig'])} {test['result']}")
+            count += 1
+    assert count == len(selected)
+    write("wycheproof/mldsa87_verify.txt", rows)
 
 
 def main():
     directory = sys.argv[1]
     os.makedirs("wycheproof", exist_ok=True)
     mldsa87(directory)
+    mldsa87_verify(directory)
     outputs = [
         ("wycheproof/aes_gcm.txt", [("aes_gcm", aead, ((128, 256),))]),
         ("wycheproof/chacha20_poly1305.txt", [("chacha20_poly1305", aead, ((256,),))]),
         ("wycheproof/x25519.txt", [("x25519", key_exchange, ())]),
         ("wycheproof/ecdh_p256.txt", [("ecdh_secp256r1_ecpoint", key_exchange, ())]),
         ("wycheproof/ecdh_p384.txt", [("ecdh_secp384r1_ecpoint", key_exchange, ())]),
-        ("wycheproof/ed25519.txt", [("ed25519", signature, (ed25519_key, "ed25519"))]),
+        ("wycheproof/ed25519.txt", [("ed25519", signature, (eddsa_key, "ed25519"))]),
+        ("wycheproof/ed448.txt", [("ed448", signature, (eddsa_key, "ed448"))]),
         (
             "wycheproof/ecdsa.txt",
             [

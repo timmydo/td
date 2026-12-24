@@ -6,12 +6,13 @@
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::panic)]
 
-use crate::crypto::{kdfa, kdfe, SessionValue};
+use crate::crypto::{kdfa, kdfa_block, kdfe, SessionValue};
 use crate::object::{sealed, Object, Secret, TRANSIENT};
 use crate::session::{Kind, Session};
 use crate::state::Auth;
 use crate::{Environment, Tpm, OWNER, RESPONSE_MAX};
 use std::collections::VecDeque;
+use td_primitives::ec::p256::SecretKey;
 
 const VECTORS: &str = include_str!("../../../td-tpm/tests/session_vectors.txt");
 const UNSEAL: u32 = 0x15e;
@@ -131,6 +132,51 @@ fn the_salt_and_session_keys_are_the_models() {
             .unwrap();
         assert_eq!(sized[2..], vector(name)[..], "{name}");
     }
+}
+
+/// td-tpm's rows from NIST and the TCG, which its session.rs explains.
+#[test]
+fn the_kdfs_give_nist_s_and_tcg_s_published_answers() {
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+    let (mut kdfe_rows, mut kdfa_rows) = (0, 0);
+    for line in include_str!("../../../td-tpm/tests/published_vectors.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+    {
+        match line.split(' ').collect::<Vec<_>>()[..] {
+            ["kdfe", scalar, x, y, info, z, out] => {
+                let secret = SecretKey::from_bytes(&hex(scalar).try_into().unwrap()).unwrap();
+                let shared = secret.agree(&[vec![4], hex(x), hex(y)].concat()).unwrap();
+                assert_eq!(shared.to_vec(), hex(z));
+                let info = hex(info);
+                let zero = info.iter().position(|byte| *byte == 0).unwrap();
+                let (party_u, party_v) = info[zero + 1..].split_at(8);
+                let derived = kdfe(&shared, &info[..zero], party_u, party_v);
+                let out = hex(out);
+                assert_eq!(derived[..out.len()], out);
+                kdfe_rows += 1;
+            }
+            ["kdfa", key, label, context_u, context_v, bits, out] => {
+                let derived = kdfa_block(
+                    &hex(key),
+                    &hex(label),
+                    &[&hex(context_u)],
+                    &[&hex(context_v)],
+                    bits.parse().unwrap(),
+                );
+                let out = hex(out);
+                assert_eq!(derived[..out.len()], out);
+                kdfa_rows += 1;
+            }
+            _ => panic!("row"),
+        }
+    }
+    assert_eq!((kdfe_rows, kdfa_rows), (3, 1));
 }
 
 #[test]

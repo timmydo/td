@@ -8,6 +8,9 @@ use crate::genl::Bss;
 // "correct horse battery", SSID "td-test", AA 02:00:00:00:00:01, SPA
 // 02:00:00:00:00:02, ANonce 0x10..0x2f, SNonce 0x40..0x5f, GTK 0xa0..0xaf at
 // index 1 with RSC 5, then GTK 0xc0..0xcf at index 2 with RSC 9.
+// No published vectors for whole EAPOL-Key handshake frames are known. The
+// layers below have them: RFC 2202, RFC 6070 and IEEE 802.11 in sha1.rs, IEEE
+// 802.11's PRF here, and RFC 3394 for the key wrap in td-fido.
 const PMK: &str = "f19859fa67d0e6e157b1ee33b92610aa7f3dfa3ddd400d41162b3591bf2e5508";
 const PTK: &str = "318123a4c614043643ff1504d3ef9acc17131817b181000064a6e828e25024ba9ec055cf586c3f1e6f85bcb3e9d477dc";
 const M1: &str = "0203005f02008a00100000000000000001101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";

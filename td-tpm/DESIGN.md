@@ -382,7 +382,19 @@ I/O, each session kind's handle class, and a session left owned after a
 forged or malformed success reply. td-fido's tests pin AES-128
 against FIPS 197 and CFB against SP 800-38A.
 
-The lockout commands' unit tests pin, against the same vectors, the
+Where a published answer exists, `tests/published_vectors.txt` holds it,
+and td-vtpm's tests read the same rows. KDFe is SP 800-56C's one-step
+SHA-256 KDF with the label, a zero octet and the two parties' values as
+its FixedInfo. Three rows of NIST's CAVP file `KASTestVectorsECC2014.zip`
+(SHA-256
+`293f25702327dedec32205612ee4000ae5f404f9de645564e8d3ed9ebf64dfaf`), whose
+FixedInfo has a zero octet to split at, hold the P-256 ECDH and the first
+128 bits of the KDF. KDFa has the TCG reference code's one self-test
+answer, of 160 bits. No published vector is known for a salted session, a
+session HMAC, cpHash and rpHash, or parameter encryption under a KDFa key:
+for those the evidence is the Python model above.
+
+The lockout commands' unit tests pin, against the session vectors, the
 whole TPM2_HierarchyChangeAuth command with its newAuth encrypted (the
 new value absent from it), TPM2_SetPrimaryPolicy with the empty
 authPolicy and `TPM_ALG_NULL`, TPM2_DictionaryAttackParameters with

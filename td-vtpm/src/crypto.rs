@@ -40,6 +40,17 @@ pub(crate) fn kdfa(
     context_u: &[&[u8]],
     context_v: &[&[u8]],
 ) -> [u8; DIGEST] {
+    kdfa_block(key, label, context_u, context_v, 256)
+}
+
+/// KDFa's first block. `bits` is the length asked for, which the block covers.
+pub(crate) fn kdfa_block(
+    key: &[u8],
+    label: &[u8],
+    context_u: &[&[u8]],
+    context_v: &[&[u8]],
+    bits: u32,
+) -> [u8; DIGEST] {
     let mut mac = hmac::Hmac::<Sha256>::new(key);
     mac.update(&1u32.to_be_bytes());
     mac.update(label);
@@ -47,7 +58,7 @@ pub(crate) fn kdfa(
     for part in context_u.iter().chain(context_v) {
         mac.update(part);
     }
-    mac.update(&256u32.to_be_bytes());
+    mac.update(&bits.to_be_bytes());
     mac.finalize()
 }
 

@@ -682,6 +682,10 @@ detached form, and it writes nothing.
   them captured the keyslot known answer `src/keyslot.rs` pins in the
   ordinary unit tests: a cryptsetup keyslot's first area sector, its
   plaintext, and its digest of the dumped volume key.
+  The anti-forensic split and the keyslot area have no published vectors:
+  the LUKS1 format specification gives none and cryptsetup's own vector test
+  (`tests/crypto-vectors.c`) covers neither, so their known answers are
+  cryptsetup's output.
 - **Committed fixtures:** headers and keyslot areas that cryptsetup
   2.8.8 produced with known keys. The set covers a fresh format, added
   keyslots and tokens, a killed keyslot, and reencryption interrupted at

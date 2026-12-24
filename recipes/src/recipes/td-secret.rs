@@ -115,6 +115,10 @@ const TEST_VECTORS: &[(&str, &str)] = &[
         include_str!("../../../td-tpm/tests/session_vectors.txt"),
     ),
     (
+        "{src}/td-tpm/tests/published_vectors.txt",
+        include_str!("../../../td-tpm/tests/published_vectors.txt"),
+    ),
+    (
         "{src}/td-fido/tests/aes_vectors.txt",
         include_str!("../../../td-fido/tests/aes_vectors.txt"),
     ),

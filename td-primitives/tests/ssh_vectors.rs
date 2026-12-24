@@ -1,6 +1,7 @@
 //! Known answers for what td-ssh takes from this crate, from sources independent of it:
-//! NIST's ACVP, OpenSSL, Python's hashlib and hmac, OpenBSD's regress vectors,
-//! ssh-keygen's own files and the naive references of `ssh_vectors.py` (DESIGN.md).
+//! NIST's ACVP and CAVP, Wycheproof, OpenSSL, Python's hashlib and hmac, OpenBSD's
+//! regress vectors, ssh-keygen's own files and the naive references of
+//! `ssh_vectors.py` (DESIGN.md).
 //! Each corpus states its row count, so a truncated or filtered file reds rather than
 //! passing on less.
 
@@ -111,6 +112,78 @@ fn keccak_agrees_with_python_at_every_block_boundary() {
         }
     }
     assert_eq!(seen, [63, 63, 67, 67]);
+}
+
+/// NIST's CAVP answers: the empty message, one byte, one short of the rate and the
+/// rate itself, two blocks and more, the longest SHAKE output, then the first three
+/// checkpoints of each Monte Carlo chain, 1000 calls apart.
+#[test]
+fn keccak_agrees_with_nist_cavp() {
+    fn hash(algorithm: &str, message: &[u8], length: usize) -> Vec<u8> {
+        let mut out = vec![0u8; length];
+        match algorithm {
+            "sha3_256" => out.copy_from_slice(&sha3_256(message)),
+            "sha3_512" => out.copy_from_slice(&sha3_512(message)),
+            "shake128" => {
+                let mut xof = Shake128::new();
+                xof.absorb(message);
+                xof.squeeze(&mut out);
+            }
+            "shake256" => {
+                let mut xof = Shake256::new();
+                xof.absorb(message);
+                xof.squeeze(&mut out);
+            }
+            other => panic!("{other}"),
+        }
+        out
+    }
+    let (mut messages, mut checkpoints) = (0, 0);
+    let mut chain = Vec::new();
+    let mut length = 0;
+    for row in rows(include_str!("ssh/keccak_cavp.txt")) {
+        match row[..] {
+            [algorithm, "Seed", seed] => {
+                chain = hex(seed);
+                length = match algorithm {
+                    "shake128" => 140,
+                    "shake256" => 250,
+                    _ => chain.len(),
+                };
+            }
+            [algorithm, "Monte", _, output] => {
+                // The shortest and longest outputs of the SHAKE files, in bytes.
+                let range = match algorithm {
+                    "shake128" => Some((16, 140)),
+                    "shake256" => Some((2, 250)),
+                    _ => None,
+                };
+                for _ in 0..1000 {
+                    let Some((shortest, longest)) = range else {
+                        chain = hash(algorithm, &chain, length);
+                        continue;
+                    };
+                    chain.resize(16, 0);
+                    chain = hash(algorithm, &chain, length);
+                    let end = u16::from_be_bytes(*chain.last_chunk().unwrap());
+                    length = shortest + usize::from(end) % (longest - shortest + 1);
+                }
+                assert_eq!(chain, hex(output), "{algorithm}");
+                checkpoints += 1;
+            }
+            [algorithm, kind, message, output] => {
+                let output = hex(output);
+                assert_eq!(
+                    hash(algorithm, &hex(message), output.len()),
+                    output,
+                    "{algorithm} {kind}"
+                );
+                messages += 1;
+            }
+            _ => panic!("row"),
+        }
+    }
+    assert_eq!((messages, checkpoints), (22, 12));
 }
 
 #[test]
@@ -779,23 +852,26 @@ fn aes256_ctr_agrees_with_openssl_across_counter_wraps() {
     assert_eq!(count, 60);
 }
 
+/// Every signing case of Wycheproof's seed corpus that this interface can state.
 #[test]
 fn mldsa87_seed_and_deterministic_signatures_match_wycheproof() {
     use td_primitives::{
         mldsa87,
         sha::{Digest, Sha256},
     };
-    let seed = [0x2a; 32];
+    let mut seed = [0; 32];
     let mut public = [0; mldsa87::PUBLIC_LEN];
-    mldsa87::public_key(&seed, &mut public).unwrap();
-    assert_eq!(
-        Sha256::digest(&public),
-        array("d43128fa8a8c785c1d44c9e7db538dbf9dd88fe6c8ad911a344bcec1017c6d54")
-    );
-    let mut count = 0;
+    let (mut keys, mut valid, mut invalid) = (0, 0, 0);
     for row in rows(include_str!("wycheproof/mldsa87.txt")) {
-        let [id, message, context, expected] = row[..] else {
-            panic!("bad row")
+        let ["T", id, message, context, expected] = row[..] else {
+            let ["K", private, digest] = row[..] else {
+                panic!("bad row")
+            };
+            seed = array(private);
+            mldsa87::public_key(&seed, &mut public).unwrap();
+            assert_eq!(Sha256::digest(&public), array(digest), "{private}");
+            keys += 1;
+            continue;
         };
         let mut signature = [0; mldsa87::SIGNATURE_LEN];
         let message = hex(message);
@@ -803,6 +879,7 @@ fn mldsa87_seed_and_deterministic_signatures_match_wycheproof() {
         let result = mldsa87::sign(&seed, &context, &message, &mut signature);
         if expected == "invalid" {
             assert_eq!(result, Err(Refused), "{id}");
+            invalid += 1;
         } else {
             result.unwrap();
             assert_eq!(Sha256::digest(&signature), array(expected), "{id}");
@@ -811,10 +888,61 @@ fn mldsa87_seed_and_deterministic_signatures_match_wycheproof() {
                 Ok(()),
                 "{id}"
             );
+            valid += 1;
         }
+    }
+    assert_eq!((keys, valid, invalid), (21, 74, 1));
+}
+
+/// Wycheproof signatures that no signer here makes: a response at the bound, hint
+/// sections that run backwards, overrun or overlap, UseHint on a zero low part, and
+/// the pair that tells apart a verifier missing an NTT reduction.
+#[test]
+fn mldsa87_verification_edges_match_wycheproof() {
+    use td_primitives::mldsa87::{verify, PUBLIC_LEN};
+    let mut public = [0; PUBLIC_LEN];
+    let (mut valid, mut invalid) = (0, 0);
+    for row in rows(include_str!("wycheproof/mldsa87_verify.txt")) {
+        let ["T", id, message, signature, verdict] = row[..] else {
+            let ["K", key] = row[..] else {
+                panic!("bad row")
+            };
+            public = array(key);
+            continue;
+        };
+        let result = verify(&public, b"", &hex(message), &array(signature));
+        match verdict {
+            "valid" => {
+                assert_eq!(result, Ok(()), "{id}");
+                valid += 1;
+            }
+            "invalid" => {
+                assert_eq!(result, Err(Refused), "{id}");
+                invalid += 1;
+            }
+            other => panic!("{other}"),
+        }
+    }
+    assert_eq!((valid, invalid), (2, 8));
+}
+
+#[test]
+fn mldsa87_key_generation_agrees_with_nist_acvp() {
+    use td_primitives::{
+        mldsa87,
+        sha::{Digest, Sha256},
+    };
+    let mut count = 0;
+    for row in rows(include_str!("ssh/mldsa87_acvp.txt")) {
+        let [id, seed, digest] = row[..] else {
+            panic!("row")
+        };
+        let mut public = [0; mldsa87::PUBLIC_LEN];
+        mldsa87::public_key(&array(seed), &mut public).unwrap();
+        assert_eq!(Sha256::digest(&public), array(digest), "{id}");
         count += 1;
     }
-    assert_eq!(count, 14);
+    assert_eq!(count, 25);
 }
 
 #[test]

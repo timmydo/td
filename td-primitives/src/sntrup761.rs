@@ -431,6 +431,7 @@ pub fn decaps(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::panic, clippy::unwrap_used)]
     use super::*;
     use crate::sha::Sha256;
     fn hex(bytes: &[u8]) -> String {
@@ -465,5 +466,47 @@ mod tests {
                 *row
             );
         }
+    }
+
+    /// Counts 0 to 4 of the round 3 submission's `kat_kem.rsp`. Its keys and
+    /// ciphertexts come from another random stream than SHAKE256, so key
+    /// generation and encapsulation are held to the file from f, 1/g and r on.
+    #[test]
+    fn round_3_submission_known_answers() {
+        fn bytes<const N: usize>(text: &str) -> [u8; N] {
+            crate::test_corpus::hex(text).try_into().unwrap()
+        }
+        let mut count = 0;
+        for row in include_str!("../tests/sntrup761_kat.txt")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+        {
+            let fields: Vec<&str> = row.split(' ').collect();
+            let [id, public, secret, ct, shared] = fields[..] else {
+                panic!("row")
+            };
+            let public: [u8; PUBLIC_LEN] = bytes(public);
+            let secret: [u8; SECRET_LEN] = bytes(secret);
+            let ct: [u8; CIPHER_LEN] = bytes(ct);
+            let shared: [u8; 32] = bytes(shared);
+            assert_eq!(decaps(&public, &secret, &ct), shared, "{id}");
+            let mut changed = ct;
+            changed[CIPHER_LEN - 1] ^= 1;
+            assert_ne!(decaps(&public, &secret, &changed), shared, "{id}");
+
+            // keygen's last steps: h = g / 3f, encoded.
+            let f = unpack_small(&secret[..SMALL]);
+            let (g, invertible) = inverse::<3>(&unpack_small(&secret[SMALL..2 * SMALL]));
+            assert!(invertible);
+            assert_eq!(f.iter().filter(|c| **c != 0).count(), W);
+            let (inverse_3f, invertible) = inverse::<Q>(&f.map(|c| 3 * c));
+            assert!(invertible);
+            let mut h = multiply::<Q>(&inverse_3f, &g).map(|c| c + HALF);
+            let mut encoded = [0; PUBLIC_LEN];
+            PUBLIC_LAYOUT.encode(&mut h, &mut encoded);
+            assert_eq!(encoded, public, "{id}");
+            count += 1;
+        }
+        assert_eq!(count, 5);
     }
 }

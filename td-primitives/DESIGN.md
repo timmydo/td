@@ -472,10 +472,12 @@ inventory and the vendor's instruction documentation.
 | `tests/wycheproof/` | Wycheproof at the commit `THIRD-PARTY.md` names | `python3 -I wycheproof_import.py DIR`, from `tests/`, over the downloaded JSON |
 | `tests/digest_vectors.txt` | Python's `hashlib` and `hmac` | `python3 -I digest_vectors.py > digest_vectors.txt`, from `tests/` |
 | `tests/sntrup761.txt` | Three deterministic OpenSSH 10.6p2 sntrup761 answers. Rows 0 through 2 use SHAKE256 of ASCII `sntrup761 keygen` followed by 32 copies of the row number as the keypair randombytes stream. Encapsulation starts a fresh stream with `sntrup761 encaps` and the byte row+3. | Run upstream keypair, encapsulate and decapsulate on little-endian words. Each row holds SHA-256 of the public key, concatenated packed f, packed inverse g and rho and ciphertext, then the shared secret and the rejection secret after flipping bit 0 of ciphertext byte 0. |
+| `tests/sntrup761_kat.txt` | The round 3 NTRU Prime submission's known answers, `https://ntruprime.cr.yp.to/nist/ntruprime-20201007/KAT/kem/sntrup761/kat_kem.rsp.html` (SHA-256 `347e53921848a218889766714cabeee0dde308a33711b879c75ed2253be8e749`), counts 0 to 4 of 100; draft-josefsson-ntruprime-streamlined prints count 0 too. Its random stream is NIST's AES DRBG, not SHAKE256, so the rows hold decapsulation whole, which re-encrypts, and key generation from f and 1/g on | none: copied, with `sk` cut to its f, 1/g and rho, as it repeats the public key and ends in that key's hash |
 | `tests/aead_long.txt` | A naive reference in `aead_long.py`, written for this purpose and sharing no code with the crate: table AES, bit-at-a-time GHASH, big-integer Poly1305. Its rows were also checked against OpenSSL in review. Wycheproof's longest message is 513 bytes, and these reach TLS records and pass 2^16 counter blocks | `python3 -I aead_long.py > aead_long.txt`, from `tests/` |
 | `tests/edge_vectors.txt` | Python big integers in `edge_vectors.py`: P-256, P-384 and P-521 points with a coordinate that fits again after adding p, a P-256 signature over SHA-384, P-521 signatures over SHA-256, SHA-384 and a 66-byte digest, a 2049-bit RSA key for PSS's short encoded message and an 8192-bit key at the top of the range, signatures made here | `python3 -I edge_vectors.py > edge_vectors.txt`, from `tests/` |
 | `tests/ssh/ed448-rfc8032.txt` | All seven pure Ed448 empty-context examples in RFC 8032 §7.4 | Seed, public key, message (a dash denotes empty), signature in hex |
 | `tests/ssh/keccak.txt`, `hmac_sha1.txt` | Python's `hashlib` and `hmac` over OpenSSL 3.5.7, at every sponge and block boundary, 260 and 110 rows | `python3 -I ssh_vectors.py keccak > ssh/keccak.txt`, likewise `hmac_sha1`, from `tests/` |
+| `tests/ssh/keccak_cavp.txt` | NIST's CAVP files `sha-3bytetestvectors.zip` and `shakebytetestvectors.zip` (SHA-256 `cd07701af2e47f5cc889d642528b4bf11f8b6eb55797c7307a96828ed8d8fc8c` and `debfebc3157b3ceea002b84ca38476420389a3bf7e97dc5f53ea4689a16de4c7`): per function the ShortMsg rows of 0, 1, rate - 1 and rate bytes, the first LongMsg row, SHAKE's last VariableOut row, and the first three Monte Carlo checkpoints, 38 rows | none: copied |
 | `tests/ssh/aes256ctr.txt` | OpenSSL 3.5.7's `enc -aes-256-ctr` over zeros, 60 rows, carrying past 32, 64 and 128 bits. The table AES in `ssh_vectors.py` reproduces it byte for byte | `python3 -I ssh_vectors.py aes256ctr > ssh/aes256ctr.txt`, from `tests/` |
 | `tests/ssh/chachapoly.txt` | `chacha20-poly1305@openssh.com` composed from OpenSSL 3.5.7's ChaCha20 and Poly1305, framing checked against OpenSSH's `cipher-chachapoly.c`, 52 rows. The textbook ChaCha20 and big-integer Poly1305 in `ssh_vectors.py` reproduce it byte for byte | `python3 -I ssh_vectors.py chachapoly > ssh/chachapoly.txt`, from `tests/` |
 | `tests/ssh/poly1305.txt` | OpenSSL 3.5.7's Poly1305 at every length around a block, with RFC 8439's vectors as the last 8 of its 79 rows. Poly1305 is reached in a unit test, as it is no API | `python3 -I ssh_vectors.py poly1305 ssh/poly1305.txt`, which keeps each row's random key and message and answers again |
@@ -483,23 +485,26 @@ inventory and the vendor's instruction documentation.
 | `tests/ssh/bcrypt_layout.txt` | Whole outputs at lengths with no OpenBSD vector, up to 1024 bytes, 11 rows, from a Blowfish with its tables computed from pi and OpenBSD's output loop, in `ssh_vectors.py`, which holds itself to the 9 rows above first | `python3 -I ssh_vectors.py bcrypt_layout ssh/bcrypt_pbkdf.txt > ssh/bcrypt_layout.txt`, from `tests/` |
 | `tests/ssh/mlkem768_acvp.txt` | NIST's ACVP-Server `gen-val/json-files`, `ML-KEM-keyGen-FIPS203` and `ML-KEM-encapDecap-FIPS203` `internalProjection.json` at the commit `THIRD-PARTY.md` names, vsId 42, ML-KEM-768 only, 34 rows | `python3 -I mlkem768_import.py KEYGEN.json ENCAPDECAP.json > ssh/mlkem768_acvp.txt`, from `tests/` |
 | `tests/ssh/mlkem768_openssl.txt` | OpenSSL 3.5.7, with one bit of each ciphertext flipped for its implicit rejection, 16 rows | The `genpkey`, `pkey` and `pkeyutl` commands its header names, over random seeds |
+| `tests/ssh/mldsa87_acvp.txt` | NIST's ACVP-Server, `ML-DSA-keyGen-FIPS204` `internalProjection.json` at the commit `THIRD-PARTY.md` names for ML-KEM's: all 25 ML-DSA-87 rows, the public key as its SHA-256. ACVP's signing rows give an expanded private key and no seed, which this interface does not take | none: copied |
 | `tests/ssh/ed25519_edges.txt` | RFC 8032 5.1.7 answers from a Python reference, with what OpenSSL 3.5.7 said beside them, 28 rows, the eight torsion points among them. Kept beyond Wycheproof for those, and for non-canonical spellings of A | none: copied |
 | `tests/ssh/openssh_ed25519_{a2,a16,chachapoly}.txt` | OpenSSH 10.3's `ssh-keygen`: real files, the only second implementation of `bcrypt_pbkdf` to be had here. Throwaway keys, passphrases in their headers | `ssh-keygen -t ed25519` with the `-a` and `-Z` each header names |
 | `tests/bignum_vectors.txt` | Python big integers in `bignum_vectors.py`: `bignum`'s Montgomery multiplication, addition, subtraction, entry, exit, inversion and exponentiation, as raw limbs, modulo P-256's, P-384's and P-521's field primes and orders at 4, 6 and 9 limbs, over 0, 1, 2, m - 1, m - 2, the halves of m, a value a limb below m and two drawn values, every pair for the binary operations, and entry of m, m + 1 and all ones. 2,298 rows; the curves' own moduli are checked equal to the file's | `python3 -I bignum_vectors.py > bignum_vectors.txt`, from `tests/` |
-| `tests/wycheproof/mldsa87.txt` | Selected deterministic ML-DSA-87 seed vectors from the pinned Wycheproof corpus. The 14 cases cover contexts, nonce retries and rejection boundaries. | `mldsa_87_sign_seed_test.json`, retaining the test ID, message, context and SHA-256 of the signature or the invalid verdict |
+| `tests/wycheproof/mldsa87.txt` | Wycheproof's `mldsa_87_sign_seed_test.json`, every case this interface can state: 75 in 21 key groups, covering contexts, nonce retries and rejection boundaries. Dropped are 21: seeds of the wrong length, a randomized signature, and messages given only as mu | `wycheproof_import.py`, keeping SHA-256 of each public key and signature |
+| `tests/wycheproof/mldsa87_verify.txt` | `mldsa_87_verify_test.json`, 10 of 241 cases, for signatures no signer here makes: z at its bound, malformed hint sections, UseHint on a zero low part, and a missing NTT reduction. The importer names them | `wycheproof_import.py` |
 | `tests/ecdsa_retry.txt` | Python's `hmac` and big integers in `ecdsa_retry.py`: P-256 signatures after the first nonce candidates are replaced by ones out of range, zero, or making s zero, so the signature comes from RFC 6979's later blocks. The script first reproduces RFC 6979 A.2.5's k and r | `python3 -I ecdsa_retry.py > ecdsa_retry.txt`, from `tests/` |
-| Inline | FIPS 180, FIPS 197, SP 800-38A F.3.13 and F.3.14 (CFB128-AES128), td-tpm's two CFB session vectors (`td-tpm/tests/session_vectors.txt`, from its standard-library `session_vectors.py`), RFC 4231, RFC 5903, RFC 6979, RFC 7748, RFC 7914 11's PBKDF2-HMAC-SHA256 pair, RFC 8032, RFC 8439 including A.3's reduction edges, a few values from Python big integers, and PBKDF2 outputs from Python's `hashlib.pbkdf2_hmac` ending inside a block and at one, empty passwords and salts among them, each marked where it stands | none |
+| Inline | FIPS 180, FIPS 197, SP 800-38A F.3.13 and F.3.14 (CFB128-AES128) and F.5.5 (CTR-AES256), RFC 3686's three AES-256-CTR vectors, RFC 2202's seven for HMAC-SHA-1, draft-ietf-sshm-chacha20-poly1305-04 Appendix A's SSH packet, td-tpm's two CFB session vectors (`td-tpm/tests/session_vectors.txt`, from its standard-library `session_vectors.py`), RFC 4231, RFC 5903, RFC 6979, RFC 7748, RFC 7914 11's PBKDF2-HMAC-SHA256 pair, RFC 8032, RFC 8439 including A.3's reduction edges, a few values from Python big integers, and PBKDF2 outputs from Python's `hashlib.pbkdf2_hmac` ending inside a block and at one, empty passwords and salts among them, each marked where it stands | none |
 
 `tests/vectors.rs` and `tests/ssh_vectors.rs` go through the public API, so on a
 given CPU they reach only one backend. Unit tests beside each backend therefore run
 the corpora on every one this machine has, the software path always: the AES-GCM and
 ChaCha20-Poly1305 Wycheproof files and `aead_long.txt`, `digest_vectors.txt`'s
-SHA-1 and SHA-256 rows, `ssh/aes256ctr.txt`, `ssh/chachapoly.txt`, and SP 800-38A's and
-td-tpm's CFB rows. AES-GCM's backends also agree on a list of lengths around their
-batch sizes, with each of those below 300 as AAD, open each other's records, and
-continue GHASH across a split at each of those up to 576. Both ciphers' counters
-are checked against one block at a time through a 32-bit wrap inside a batch.
-Scalar multiplication is checked against one bit at a time. Each `detect` is
+SHA-1 and SHA-256 rows, `ssh/aes256ctr.txt`, `ssh/chachapoly.txt`, the inline CTR and
+SSH packet answers, and SP 800-38A's and td-tpm's CFB rows. AES-GCM's backends also
+agree on a list of lengths around their batch sizes, with each of those below 300 as
+AAD, open each other's records, and continue GHASH across a split at each of those up
+to 576. Both ciphers' counters are checked against one block at a time through a
+32-bit wrap inside a batch. Scalar multiplication is checked against one bit at a
+time. Each `detect` is
 compared with the kernel's `/proc/cpuinfo`, so one that wrongly says no shows up
 rather than quietly leaving a backend untested. On a CPU without the
 instructions, those tests have only the software path to run. A scratch copy with
@@ -542,12 +547,13 @@ P-521, with no exchange, has only `ec_points.txt`'s other keys. The S-box is als
 definition, for all 256 values in every lane.
 
 `ssh/` holds what td-ssh takes from this crate, and leaves out what Wycheproof
-already covers: X25519, and Ed25519 beyond the edges above. ChaCha20 rows past a
-32-bit counter are left out too, because that counter is what `OpenSshAead` refuses to
-leave. `tests/ssh_vectors.rs` also decrypts all three ssh-keygen files and checks what
-is inside. Its chacha20-poly1305 one holds K_2, the payload counter of 1, and the MAC's
-short last block to real OpenSSH output, not only the tag: a key file has no length
-field, so the test reads its keystream through `seal` over four zero length bytes.
+already covers: X25519, and Ed25519 beyond the edges above; Ed448 and ML-DSA-87 have
+rows in both. ChaCha20 rows past a 32-bit counter are left out too, because that
+counter is what `OpenSshAead` refuses to leave. `tests/ssh_vectors.rs` also decrypts
+all three ssh-keygen files and checks what is inside. Its chacha20-poly1305 one holds
+K_2, the payload counter of 1, and the MAC's short last block to real OpenSSH output,
+not only the tag: a key file has no length field, so the test reads its keystream
+through `seal` over four zero length bytes.
 
 A passing corpus is only evidence if it can fail. A change to a primitive runs
 a mutation of the changed line against the suite and records in its commit

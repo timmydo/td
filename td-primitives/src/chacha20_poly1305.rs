@@ -617,6 +617,50 @@ mod tests {
         assert_eq!(count, 52);
     }
 
+    // draft-ietf-sshm-chacha20-poly1305-04 Appendix A: one channel data packet,
+    // sequence number 7, with Figures 4, 5, 8, 11 and 17.
+    #[test]
+    fn every_backend_answers_the_ssh_drafts_worked_example() {
+        let key = hex(
+            "8bbff6855fc102338c373e73aac0c914f076a905b2444a32eecaffeae22becc5
+             e9b7a7a5825a8249346ec1c28301cf394543fc7569887d76e168f37562ac0740",
+        );
+        let plain = hex(
+            "00000048065e00000000000000384c6f72656d20697073756d20646f6c6f7220
+             73697420616d65742c20636f6e7365637465747572206164697069736963696e
+             6720656c69744e43e804dc6c",
+        );
+        let sealed = hex(
+            "2c3ecce4a5bc05895bf07a7ba956b6c68829ac7c83b780b7000ecde745afc705
+             bbc378ce03a280236b87b53bed5839662302b164b6286a48cd1e097138e3cb90
+             9b8b2b829dd18d2a35ff82d9",
+        );
+        let tag = hex("95349e855bf02c298ef775f2d1a7e8b8");
+
+        let aead = super::OpenSshAead::new(&key.clone().try_into().unwrap());
+        let mut packet = plain.clone();
+        assert_eq!(aead.seal(7, &mut packet).unwrap().to_vec(), tag);
+        assert_eq!(packet, sealed);
+        assert_eq!(
+            aead.decrypt_length(7, sealed.first_chunk().unwrap()),
+            [0, 0, 0, 0x48]
+        );
+        aead.open(7, &mut packet, &tag.clone().try_into().unwrap())
+            .unwrap();
+        assert_eq!(packet[4..], plain[4..]);
+
+        let cipher = Cipher {
+            key: key_words(&key[..32]),
+            nonce: openssh_nonce(7),
+        };
+        assert_eq!(cipher.bare_tag(&sealed).to_vec(), tag);
+        for backend in backends() {
+            let mut data = plain[4..].to_vec();
+            backend(&cipher, 1, &mut data);
+            assert_eq!(data, sealed[4..]);
+        }
+    }
+
     // RFC 8439 2.3.2.
     #[test]
     fn rfc_8439_block() {
