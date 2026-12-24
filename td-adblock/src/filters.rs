@@ -470,15 +470,15 @@ fn host_of(url: &[u8]) -> (usize, usize) {
     (start, start + len)
 }
 
-/// Whether two hosts are of one party. With no public suffix list, a
-/// host's party is its last two labels, an address its whole: so hosts
-/// under one two-label public suffix (`co.uk`) count as one party, and
-/// a rule asking `$third-party` is not applied between them.
+/// Match the two shared hosting boundaries in the browser contract.
+/// These exceptions apply to network filters only. Never use this
+/// approximation for cookie scope.
 fn same_party(a: &[u8], b: &[u8]) -> bool {
     party(a).eq_ignore_ascii_case(party(b))
 }
 
 fn party(host: &[u8]) -> &[u8] {
+    let host = host.strip_suffix(b".").unwrap_or(host);
     if host.starts_with(b"[") || host.iter().all(|&b| b.is_ascii_digit() || b == b'.') {
         return host;
     }
@@ -488,9 +488,16 @@ fn party(host: &[u8]) -> &[u8] {
         .rev()
         .filter(|(_, &b)| b == b'.')
         .map(|(at, _)| at);
-    match (dots.next(), dots.next()) {
-        (Some(_), Some(at)) => host.get(at + 1..).unwrap_or(host),
-        _ => host,
+    let Some(at) = dots.nth(1) else {
+        return host;
+    };
+    let pair = host.get(at + 1..).unwrap_or(host);
+    if pair.eq_ignore_ascii_case(b"co.uk") || pair.eq_ignore_ascii_case(b"github.io") {
+        dots.next()
+            .and_then(|at| host.get(at + 1..))
+            .unwrap_or(host)
+    } else {
+        pair
     }
 }
 
@@ -733,6 +740,34 @@ mod tests {
         let f = index("||x.example^|\n");
         assert!(blocked(&f, "https://x.example/path", PAGE, Kind::Image));
         assert!(blocked(&f, "https://x.example", PAGE, Kind::Image));
+    }
+
+    #[test]
+    fn tenant_boundaries_apply_in_both_party_directions() {
+        let f = index("||cdn.alpha.github.io^$third-party\n||stats.paper.co.uk^$~third-party\n");
+        for (url, first, third, expected) in [
+            (
+                "https://cdn.alpha.github.io/a",
+                "https://alpha.github.io/",
+                "https://beta.github.io/",
+                false,
+            ),
+            (
+                "https://stats.paper.co.uk/p",
+                "https://www.paper.co.uk/",
+                "https://press.co.uk/",
+                true,
+            ),
+        ] {
+            assert_eq!(blocked(&f, url, first, Kind::Image), expected);
+            assert_eq!(blocked(&f, url, third, Kind::Image), !expected);
+        }
+        assert!(same_party(b"static.Alpha.GitHub.IO.", b"alpha.github.io"));
+        assert!(!same_party(b"github.io", b"alpha.github.io"));
+        assert!(!same_party(b"one.CO.UK.", b"two.co.uk"));
+        assert!(same_party(b"a.notgithub.io", b"b.notgithub.io"));
+        assert!(same_party(b"static.example.com.", b"example.com"));
+        assert!(!same_party(b"192.0.2.1.", b"198.51.2.1"));
     }
 
     #[test]

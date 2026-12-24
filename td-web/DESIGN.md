@@ -6600,11 +6600,10 @@ order; each is its own design amendment when it starts:
   sheet of `display: none !important` within a bound (td-adblock counts
   those rules and does not read them); and a pinned public suffix list
   deciding a request's party (td-adblock/DESIGN.md, "Party"), as the
-  cookie jar's roadmap item would decide a site. Until then a host's
-  party is its last two labels, so hosts under a two-label public
-  suffix, `a.co.uk` and `b.co.uk` or `a.github.io` and `b.github.io`,
-  are one party: a `$third-party` rule is not applied between them, and
-  a `$~third-party` one is.
+  cookie jar's roadmap item would decide a site. The network filters currently
+  separate tenants under `co.uk` and `github.io` and use the last two
+  labels for other DNS names. This approximation can group unrelated
+  sites on other shared suffixes and never authorizes cookie sharing.
 - **Primary selection**: the page's selection offered as the primary
   selection, and a middle click off a link pasting it into the address
   row, once td-ui's widget window binds it.

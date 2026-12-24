@@ -73,16 +73,17 @@ it errs the other way, keeping an exception the list withdrew.
 ## Party
 
 A request is third-party when its host and its page's are of different
-parties. td has no public suffix list, so a host's party is its last two
-labels and an IP address is its own: `static.example.com` and
-`www.example.com` are one party, `example.com` and `example.net` two.
-Hosts under a two-label public suffix (`a.co.uk` and `b.co.uk`, or
-`a.github.io` and `b.github.io`) are taken for one party, so a
-`$third-party` rule is not applied between them and a `$~third-party`
-one is. Of the rules in EasyList and EasyPrivacy, about 6,000 ask
-`$third-party` and about 500 `$~third-party`, so the approximation errs
-mostly toward a request left unblocked, never toward a site's own host
-blocked as another's.
+parties. Compare hosts case-insensitively without the final DNS root
+dot. An IP address is its own party. For DNS names use the last two
+labels, except under `co.uk` and `github.io` where the next label
+identifies the tenant. So `static.a.github.io` and `a.github.io` are
+one party and `b.github.io` is another. A suffix alone is separate
+from any tenant.
+
+This is an approximation for network rules only. Without a public
+suffix list, other shared suffixes can still count separate tenants
+as one party, missing a `$third-party` rule or applying a
+`$~third-party` one. Cookie scope stays host-only.
 
 ## The index
 
