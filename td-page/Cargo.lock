@@ -136,6 +136,7 @@ dependencies = [
  "td-pixels",
  "td-std",
  "td-svg-paint",
+ "td-unicode",
  "td-url",
 ]
 
@@ -198,6 +199,10 @@ dependencies = [
  "td-pixels",
  "td-svg",
 ]
+
+[[package]]
+name = "td-unicode"
+version = "0.1.0"
 
 [[package]]
 name = "td-url"

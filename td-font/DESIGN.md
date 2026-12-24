@@ -288,7 +288,8 @@ A caller may supply an immutable 16×16 bitmap fallback with
 scalar followed by 16 MSB-first two-byte rows. Search the ordered
 records by halves only after the outline families and page faces miss.
 `Source::Wide` advances two bitmap cells at the size's whole scale.
-With this table enabled, ZWNJ, ZWJ and variation selectors in
+With this table enabled, ZWNJ, ZWJ, directional marks, Unicode
+embedding, override and isolate controls, and variation selectors in
 U+FE00–FE0F and U+E0100–E01EF have no ink or advance in prose
 (`Source::Invisible`). Fixed cells never consult this table.
 

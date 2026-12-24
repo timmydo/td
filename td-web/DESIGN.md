@@ -5498,8 +5498,11 @@ inks nothing; and it takes at most
 index passed by, each fragment and replaced box looked at, each scalar
 replayed or measured, a tabbed fragment's bytes, which td-layout scans
 whole before replaying it, and each ancestor stepped through for a
-ground. Past any bound it stops, walks no further box, line or
-marker, and the status row says the page was painted in part.
+ground. Paint also charges each non-ASCII fragment by byte for direction
+classification, then three steps per byte for bidirectional replay or
+24 with explicit embedding or isolate controls. Past any bound it
+stops, walks no further box, line or marker, and the status row says
+the page was painted in part.
 `MAX_PAINT` is four times the glyphs a 3840x2160 pane of 8 px cells
 shows, about 62,600, so a pane of text, its lines' visits and its
 fills are painted whole. `MAX_PAINT_WORK` is four steps a draw:
@@ -6461,7 +6464,7 @@ SHA-256 in `script-src`.
 
 Plain text in `<bdi>` isolates Hebrew and Arabic runs within each
 source fragment. The arrow between names stays outside. Copy keeps
-source order (td-page/DESIGN.md, "Isolated names").
+source order (td-page/DESIGN.md, "Bidirectional prose").
 
 The forge declares `color-scheme:light dark`. Replaced controls follow
 the td-ui palette, including after a live theme change. An explicit
@@ -6643,5 +6646,7 @@ order; each is its own design amendment when it starts:
 - **Owned budgets** in td-css and td-layout, each replacing
   its declared charge in §10's memory with storage held in a td-alloc
   budget.
-- **Toward replacing Firefox.** Bidirectional text and shaping,
-  and becoming a link handler (§7).
+- **Toward replacing Firefox.** Paragraph-level ordering across markup,
+  full shaping and becoming a link handler (§7). Bidirectional prose
+  within a source fragment uses inherited HTML direction, Unicode 17
+  classes and contextual Arabic forms (td-page/DESIGN.md).

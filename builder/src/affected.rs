@@ -14941,7 +14941,16 @@ mod tests {
             ("td-nfc", &["td-js", "td-js-web", "td-web", "td-mime"]),
             (
                 "td-unicode",
-                &["td-ecma-regex", "td-js", "td-js-web", "td-web", "td-mime"],
+                &[
+                    "td-ecma-regex",
+                    "td-js",
+                    "td-js-web",
+                    "td-web",
+                    "td-mime",
+                    "td-page",
+                    "td-mail",
+                    "td-web-site",
+                ],
             ),
         ];
         for &(name, readers) in chains {
@@ -15443,7 +15452,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 consumers,
-                ["td-ecma-regex", "td-js", "td-mime"],
+                ["td-ecma-regex", "td-js", "td-mime", "td-page"],
                 "td-unicode gained a reader; revisit its affected-check mapping"
             );
             let consumers = readers

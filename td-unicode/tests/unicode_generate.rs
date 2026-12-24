@@ -16,6 +16,21 @@ fn exact_offline_regeneration_and_compiled_table_bounds() {
         generator::generate(&root.join("unicode/17.0.0")).unwrap(),
         generated
     );
+    assert_eq!(tables::BIDI.len(), 810);
+    assert_eq!(tables::ARABIC_FORMS.len(), 76);
+    assert_eq!(
+        size_of_val(tables::BIDI) + size_of_val(tables::ARABIC_FORMS),
+        10_632
+    );
+    assert!(tables::BIDI
+        .windows(2)
+        .all(|w| w.first().unwrap().1 < w.get(1).unwrap().0));
+    assert!(tables::BIDI
+        .iter()
+        .all(|&(first, last, class)| first <= last && class != tables::Bidi::L));
+    assert!(tables::ARABIC_FORMS
+        .windows(2)
+        .all(|w| w.first().unwrap().0 < w.get(1).unwrap().0));
     assert!(tables::DECOMPOSITION
         .windows(2)
         .all(|w| w.first().unwrap().0 < w.get(1).unwrap().0));

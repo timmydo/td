@@ -9,23 +9,31 @@ Replaced controls use td-ui palette keys for normal and dual CSS color
 schemes. A single inherited light or dark scheme fixes the control face,
 frame, placeholder and text colours. Focus and selection follow td-ui.
 
-## Isolated names
+## Bidirectional prose
 
-For a direct text child of HTML `bdi` containing Hebrew or Arabic
-letters, resolve direction within each laid source fragment. Use
-an explicit ltr or rtl direction, otherwise its first alphabetic
-character. Group adjacent right-to-left letters and keep digits
-and embedded left-to-right words in reading order. Surrounding text,
-including the arrow between two file names, stays in place.
+Tree construction records inherited HTML `dir` alongside disclosure
+bits. The default is ltr. For `auto` and implicit `bdi`, take the first
+strong direction outside Unicode isolates in each laid source fragment.
+Each such fragment resolves its own embedding, override and isolate
+controls up to explicit level 125. The class table comes from
+td-unicode. Resolve marks, numbers, separators and neutrals in their
+isolating runs. Match common paired brackets with a stack of 63.
+Reverse ranges of indices from the highest level down to one. This
+preserves digit order inside right-to-left runs.
 
 One preliminary replay measures advances into fixed stack buffers
-bounded by td-layout's MAX_FRAGMENT_SCALARS. Reverse index ranges
-for embedded left-to-right runs and then for right-to-left spans.
-The normal replay visits source places in logical order with those
-visual positions. Paint, hit halves and caret positions agree. Copy
-and find remain logical. This subset does not shape Arabic letters,
-mirror brackets, implement embeddings or reorder across markup or
-fragment boundaries.
+bounded by td-layout's MAX_FRAGMENT_SCALARS. The normal replay visits
+source places in logical order with those visual positions. Paint,
+hit halves and caret positions agree. Copy, find and page descriptions
+keep the source scalars. Only painted glyphs mirror common brackets
+and use contextual Arabic presentation forms. Nonspacing marks allow
+joining, as do tatweel and ZWJ. ZWNJ interrupts it. A page font that
+lacks the presentation glyph keeps the original scalar. Layout uses
+the original advances.
+
+This is fragment-local. There is no reordering across markup, collapsed
+space fragments or wrap boundaries, CSS direction override, general
+OpenType shaping, ligature substitution or complete Unicode mirror map.
 
 ## 1. What it is
 

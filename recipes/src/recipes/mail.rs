@@ -71,7 +71,7 @@ pub fn recipe() -> Recipe {
     };
 
     Recipe::mesboot(APPLICATION_NAME, "0.1")
-        .inputs(&[PROGRAM_RECIPE, "td-secret", OPENER])
+        .inputs(&[PROGRAM_RECIPE, "td-secret", OPENER, "td-charset-notice"])
         .payload_inputs(&["static-runtime"])
         .steps(vec![
             Step::MkDir {
@@ -119,6 +119,16 @@ pub fn recipe() -> Recipe {
                 files: vec![format!("{{in:{OPENER}}}/lib/debug/bin/{OPENER}.debug")],
                 dest: "{out}/lib/debug/files/bin".into(),
             },
+            Step::CopyFile {
+                file: "{in:td-charset-notice}/share/licenses/td-unicode/LICENSE-UNICODE".into(),
+                to: "{out}/files/share/licenses/td-unicode/LICENSE-UNICODE".into(),
+                exec: false,
+            },
+            Step::CopyFile {
+                file: "{in:td-charset-notice}/share/licenses/td-charset/LICENSE-WHATWG".into(),
+                to: "{out}/files/share/licenses/td-charset/LICENSE-WHATWG".into(),
+                exec: false,
+            },
             Step::validate_static_application(&declaration),
         ])
         .application(declaration)
@@ -159,7 +169,8 @@ mod tests {
             Some(vec![
                 PROGRAM_RECIPE.into(),
                 "td-secret".into(),
-                OPENER.into()
+                OPENER.into(),
+                "td-charset-notice".into()
             ])
         );
         assert_eq!(recipe.payload_inputs, Some(vec!["static-runtime".into()]));
@@ -189,6 +200,13 @@ mod tests {
                 if files == &[format!("{{in:{PROGRAM_RECIPE}}}/bin/{PROGRAM}")]
                     && dest == "{out}/files/bin"
         )));
+        for notice in ["td-unicode/LICENSE-UNICODE", "td-charset/LICENSE-WHATWG"] {
+            assert!(steps.iter().any(|step| matches!(
+                step, Step::CopyFile { file, to, exec: false }
+                if file == &format!("{{in:td-charset-notice}}/share/licenses/{notice}")
+                    && to == &format!("{{out}}/files/share/licenses/{notice}")
+            )));
+        }
         // The companion lands where the object index derives it from the
         // copied runtime, `lib/debug/files/bin/<program>.debug`, and the marker
         // at the root of that tree.

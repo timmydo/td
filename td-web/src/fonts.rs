@@ -726,9 +726,13 @@ pub(crate) mod tests {
             digest,
             "cd103bd359985459d7be0a14b08c317211a7b18259cc6badf283bd1c0c1ae73a"
         );
+        let pinned = td_ui::font::pinned().unwrap();
+        for c in ['\u{fe8e}', '\u{fe90}', '\u{fe91}', '\u{fe92}', '\u{fb58}'] {
+            assert!(pinned.covers(c));
+        }
         let faces = with_wide(prose());
         let mut last = None;
-        for row in WIDE.chunks_exact(36) {
+        for row in WIDE.as_chunks::<36>().0 {
             let scalar = char::from_u32(u32::from_be_bytes(row[..4].try_into().unwrap())).unwrap();
             assert!(last.is_none_or(|previous| previous < scalar));
             last = Some(scalar);
@@ -738,7 +742,14 @@ pub(crate) mod tests {
         let mut m = Metrics::new(Some(&faces), Scale::new(2).unwrap());
         assert_eq!(m.source(sans, regular, 'm'), Source::Family);
         assert_eq!(m.source(sans, regular, 'a'), Source::Bitmap);
-        for c in ['\u{200d}', '\u{fe0f}', '\u{e0100}'] {
+        for c in [
+            '\u{200d}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{202e}',
+            '\u{2069}',
+            '\u{61c}',
+        ] {
             assert_eq!(m.source(sans, regular, c), Source::Invisible);
             assert_eq!(m.advance_at(Size::new(48).unwrap(), sans, regular, c), 0);
         }
@@ -780,7 +791,7 @@ pub(crate) mod tests {
             // U+4E00 is one horizontal stroke, FFFE on row seven.
             let scale = usize::from(scale);
             let row = 10 + baseline as usize - (CELL_BASELINE - 7) * scale;
-            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
                 let lit = (row..row + scale).contains(&(index / 96))
                     && (10..10 + 15 * scale).contains(&(index % 96));
                 assert_eq!(pixel[3] != 0, lit, "{index}");

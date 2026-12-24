@@ -1658,11 +1658,11 @@ pub fn extents_until(
     f: &TextFragment,
     mut each: impl FnMut(Extent) -> ControlFlow<()>,
 ) -> bool {
-    directed(laid, measure, line, f, |e, _| each(e))
+    directed(laid, measure, line, f, |e, _, _| each(e))
 }
 
-pub(crate) fn isolated(laid: &Laid, f: &TextFragment) -> bool {
-    isolate::base(laid, f).is_some()
+pub(crate) fn direction(laid: &Laid, f: &TextFragment) -> Option<bool> {
+    isolate::base(laid, f)
 }
 
 fn directed(
@@ -1670,12 +1670,23 @@ fn directed(
     measure: &mut (impl FontMetrics + ?Sized),
     line: &Line,
     f: &TextFragment,
-    mut each: impl FnMut(Extent, bool) -> ControlFlow<()>,
+    each: impl FnMut(Extent, bool, char) -> ControlFlow<()>,
 ) -> bool {
-    if let Some(rtl) = isolate::base(laid, f) {
+    replay(laid, measure, line, f, direction(laid, f), each)
+}
+
+pub(crate) fn replay(
+    laid: &Laid,
+    measure: &mut (impl FontMetrics + ?Sized),
+    line: &Line,
+    f: &TextFragment,
+    direction: Option<bool>,
+    mut each: impl FnMut(Extent, bool, char) -> ControlFlow<()>,
+) -> bool {
+    if let Some(rtl) = direction {
         isolate::replay(laid, measure, line, f, rtl, each)
     } else {
-        plain(laid, measure, line, f, |e| each(e, false))
+        plain(laid, measure, line, f, |e| each(e, false, e.shown))
     }
 }
 
@@ -1971,7 +1982,7 @@ fn place_on(
                 // Whether a scalar with an advance came before: a mark of
                 // none after it is its, and `settle` keeps them together.
                 let mut based = false;
-                directed(laid, measure, line, f, |e, rtl| {
+                directed(laid, measure, line, f, |e, rtl, _| {
                     if e.width > 0.0 {
                         based = true;
                         if x >= e.x && x < e.x + e.width {
@@ -2056,9 +2067,9 @@ pub fn locate(laid: &Laid, measure: &mut dyn FontMetrics, place: Place) -> Optio
                     continue;
                 };
                 x = f.x + f.width;
-                if place < item.end || (place == item.end && isolated(laid, f)) {
+                if place < item.end || (place == item.end && direction(laid, f).is_some()) {
                     let mut based = false;
-                    directed(laid, measure, line, f, |e, rtl| {
+                    directed(laid, measure, line, f, |e, rtl, _| {
                         if place <= e.start {
                             // Marks draw at the glyph pen. The RTL caret
                             // after their base stays on its left edge.
@@ -3422,6 +3433,28 @@ mod tests {
             ControlFlow::Continue(())
         });
         assert_eq!(out, "1. first\n2.\n");
+    }
+
+    #[test]
+    fn ordinary_mixed_text_keeps_source_offsets_and_rtl_hit_halves() {
+        let laid = laid("<p>Aبب(אב)Z");
+        assert_eq!(all(&laid), "Aبب(אב)Z");
+        let mut m = crate::pipeline::tests::measure(crate::page::tests::WANT);
+        let line = &laid.lines()[0];
+        let mut visual = Vec::new();
+        assert!(extents(&laid, &mut m, line, &line.fragments[0], |e| visual.push(e)));
+        assert_eq!(
+            visual.iter().map(|e| e.shown).collect::<String>(),
+            "Aبب(אב)Z"
+        );
+        let e = visual.iter().find(|e| e.shown == 'ב').unwrap();
+        assert_eq!(
+            place_at(&laid, &mut m, e.x + 0.25 * e.width, line.y + 2.)
+                .unwrap()
+                .0,
+            e.end
+        );
+        assert_eq!(locate(&laid, &mut m, e.start).unwrap().1, e.x + e.width);
     }
 
     #[test]

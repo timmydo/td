@@ -774,6 +774,42 @@ mod tests {
     }
 
     #[test]
+    fn invisible_controls_do_not_hide_the_next_visible_glyph() {
+        let faces = proportional().with_wide(&[[0; 36]]);
+        let mut measure = Measure::new(
+            Metrics::with_budget_provider(Some(&faces), Scale::new(1).unwrap(), Budget::new),
+            WANT.body,
+        );
+        for c in ['\u{200e}', '\u{200f}', '\u{200d}', '\u{fe0f}'] {
+            let controls = c.to_string().repeat(crate::paint::MAX_STACKED);
+            let markup = format!("<p>{controls}A</p><input value='{controls}A'>");
+            let laid = laid_in(&markup, &mut measure);
+            let memory = Budget::new(64 << 20).unwrap();
+            let mut drawn = String::new();
+            let mut described = String::new();
+            crate::paint::paint_described(
+                &laid,
+                &mut measure,
+                &frame(),
+                frame().pane,
+                &Marks::default(),
+                &mut Scratch::new(&memory),
+                &mut |d| {
+                    if let Primitive::Glyph { scalar, .. } = d.primitive {
+                        drawn.push(scalar);
+                    }
+                },
+                Some(&mut |e| {
+                    described.push(e.scalar);
+                    true
+                }),
+            );
+            assert_eq!(drawn, "AA", "{markup:?}");
+            assert_eq!(described, "A");
+        }
+    }
+
+    #[test]
     fn a_paint_draws_each_scalar_from_the_font_that_measured_it() {
         let laid = laid_in(
             "<p style='font-family:Fira, Icons;margin:0'>mq\u{e000}",

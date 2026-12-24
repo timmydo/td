@@ -60,7 +60,7 @@ struct Tables {
     rank: BudgetVec<u32>,
     /// Each node's nearest `a` or `area` with an `href`, itself included.
     link: BudgetVec<Option<NodeId>>,
-    /// Fieldset and disclosure bits, indexed by node.
+    /// Fieldset, disclosure and inherited direction bits, indexed by node.
     fieldset: BudgetVec<u8>,
     /// `style` elements whose type is CSS's and `<link rel=stylesheet>`s
     /// with an `href`, in tree order.
@@ -239,6 +239,9 @@ const DISABLING: u8 = 4;
 const SUMMARY: u8 = 8;
 const DISCLOSURE: u8 = 16;
 const OPEN: u8 = 32;
+const AUTO: u8 = 64;
+const RTL: u8 = 128;
+// Only in the separate user toggles vector.
 const CHANGED: u8 = 64;
 
 /// Whether `id`, a child of `parent` met in tree order, is disabled by a
@@ -571,6 +574,12 @@ impl Tree {
         self.tables.disclosures
     }
 
+    /// Inherited HTML dir. Auto leaves the base to the text fragment.
+    pub(crate) fn rtl(&self, node: NodeId) -> Option<bool> {
+        let bits = *self.tables.fieldset.get(node.index())?;
+        (bits & AUTO == 0).then_some(bits & RTL != 0)
+    }
+
     pub fn is_summary(&self, node: NodeId) -> bool {
         self.tables
             .fieldset
@@ -707,6 +716,10 @@ impl Tree {
                 .and_then(|parent| link.get(parent.index()).copied())
                 .flatten();
             let mut own = inherited;
+            let mut direction = node
+                .and_then(|node| node.parent())
+                .and_then(|parent| fieldset.get(parent.index()))
+                .map_or(0, |bits| bits & (RTL | AUTO));
             // Nothing inside a foreign subtree is the page's: an `img`,
             // sheet, `base` or `title` in a `foreignObject`, `title` or
             // `desc` is a drawing's content, never fetched nor applied.
@@ -715,6 +728,13 @@ impl Tree {
                 .filter(|_| foreign.is_none());
             if let Some(element) = element.filter(|e| e.namespace == Namespace::Html) {
                 let name = element.name.as_str();
+                direction = match element.attribute("dir") {
+                    Some(s) if s.eq_ignore_ascii_case("rtl") => RTL,
+                    Some(s) if s.eq_ignore_ascii_case("ltr") => 0,
+                    Some(s) if s.eq_ignore_ascii_case("auto") => AUTO,
+                    _ if name == "bdi" => AUTO,
+                    _ => direction,
+                };
                 let href = element.attribute("href");
                 let shadow = document.in_shadow_tree(id);
                 if !shadow && NAMING.contains(&name) && element.attribute("form").is_some() {
@@ -798,7 +818,7 @@ impl Tree {
             let disabling = html_element(&document, id)
                 .is_some_and(|e| e.name == "fieldset" && e.attribute("disabled").is_some());
             if let Some(slot) = fieldset.get_mut(id.index()) {
-                *slot |= u8::from(disabling) * DISABLING;
+                *slot |= direction | (u8::from(disabling) * DISABLING);
             }
             if let Some(slot) = link.get_mut(id.index()) {
                 *slot = own;

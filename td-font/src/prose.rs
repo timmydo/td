@@ -517,6 +517,20 @@ impl Metrics {
         glyph.at(pixels, BITMAP.advance_at(pixels))
     }
 
+    /// A snapshot of which scalars have no ink or advance. A painter
+    /// can skip them while the metrics replay a run's advances.
+    pub fn invisible(&self, family: TextFamily) -> impl Fn(char) -> bool + use<> {
+        let enabled =
+            family != TextFamily::Cell && self.data().is_some_and(|bytes| !bytes.wide.is_empty());
+        move |scalar| {
+            enabled
+                && matches!(scalar,
+                    '\u{061c}' | '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+                    '\u{2066}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+                )
+        }
+    }
+
     /// Which face draws `scalar` in `family` and `style`, at every size:
     /// the family's style, else its regular; else the monospace face in
     /// its style or regular, or its stand-in; else the bitmap face.
@@ -561,6 +575,9 @@ impl Metrics {
             return None;
         }
         let bytes = self.bytes.as_ref()?;
+        if self.invisible(family)(scalar) {
+            return Some((Glyph::Invisible, 0));
+        }
         let key = (family, style, scalar);
         if let Some(value) = self.measures.get(key) {
             return Some(value);
@@ -579,13 +596,6 @@ impl Metrics {
     ) -> cache::Value {
         let (family, style, scalar) = key;
         let pixels = default_pixels(scale);
-        // A decomposed emoji sequence has no separate ink for its joiner
-        // or presentation selectors, even if a font maps their codepoints.
-        if !bytes.wide.is_empty()
-            && matches!(scalar, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
-        {
-            return (Glyph::Invisible, 0);
-        }
         // A page's font where it maps the scalar; elsewhere Sans's.
         if let TextFamily::Page(place) = family {
             let in_page = bytes.page.get(place).and_then(|bytes| {

@@ -5,6 +5,32 @@ mod unicode_tables;
 use core::cmp::Ordering;
 use unicode_tables as tables;
 
+pub use tables::Bidi;
+
+/// The assigned scalar's Bidi_Class. Unassigned values default to L.
+pub fn bidi_class(value: char) -> Bidi {
+    let code = u32::from(value);
+    let index = tables::BIDI.partition_point(|row| row.1 < code);
+    tables::BIDI
+        .get(index)
+        .filter(|row| row.0 <= code)
+        .map_or(Bidi::L, |row| row.2)
+}
+
+/// Isolated, final, initial and medial forms of a single Arabic letter
+/// where Unicode defines those presentation characters.
+pub fn arabic_forms(value: char) -> Option<[Option<char>; 4]> {
+    let index = tables::ARABIC_FORMS
+        .binary_search_by_key(&u32::from(value), |row| row.0)
+        .ok()?;
+    Some(
+        tables::ARABIC_FORMS
+            .get(index)?
+            .1
+            .map(|v| char::from_u32(u32::from(v)).filter(|&c| c != '\0')),
+    )
+}
+
 /// Table-free scalar classification; callers own filtering and diagnostics.
 pub fn is_noncharacter(value: char) -> bool {
     let code = u32::from(value);

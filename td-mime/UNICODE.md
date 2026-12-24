@@ -147,6 +147,11 @@ re-exports these lookups under its unicode module and uses them with
 td-nfc. Its mail-specific cursor and admission policy stay in td-mime.
 The 58,720-byte payload above covers the mail tables alone.
 
+For td-page the generator adds 10,632 bytes of array payload from
+UnicodeData. It stores 810 contiguous ranges with a Bidi_Class
+other than L and 76 Arabic letters with up to four single-letter
+presentation forms each. Unassigned scalars default to L.
+
 For td-js the generator adds 123,912 bytes of array payload plus
 the single unconditional lowercase expansion as a constant. Derived
 core properties supply ID_Start, ID_Continue, Cased and Case_Ignorable.

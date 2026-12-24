@@ -1644,13 +1644,25 @@ fn paint_text(
             return;
         }
     }
-    let isolated = text::isolated(laid, f);
-    if isolated && !p.work(text::fragment_text(laid, f).len()) {
+    let source = text::fragment_text(laid, f);
+    if !source.is_ascii() && !p.work(source.len()) {
         return;
+    }
+    let direction = text::direction(laid, f);
+    let isolated = direction.is_some();
+    if isolated {
+        // Embedded runs can take up to 126 reordering passes.
+        let explicit = source
+            .chars()
+            .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'));
+        if !p.work(source.len().saturating_mul(if explicit { 24 } else { 3 })) {
+            return;
+        }
     }
     // Taken past every return but the replay's end, so it goes back.
     let mut resolver = measure.resolver(font);
-    let ok = text::extents_until(laid, measure, line, f, |e| {
+    let invisible = measure.metrics().invisible(font.family);
+    let ok = text::replay(laid, measure, line, f, direction, |e, _, glyph| {
         if !p.work(1) {
             return ControlFlow::Break(());
         }
@@ -1691,7 +1703,7 @@ fn paint_text(
                 run = Some((x, end, mark));
             }
         }
-        if stack.admits(x) {
+        if !invisible(e.shown) && stack.admits(x) {
             if let Some(slot) = glyphs.get_mut(pending) {
                 if reading.report.is_some()
                     && !f.generated
@@ -1712,7 +1724,17 @@ fn paint_text(
                         );
                     }
                 }
-                *slot = (x, shown(e.shown), mark, resolver.font(e.shown));
+                let font = resolver.font(e.shown);
+                // Keep a page font if only it covers the original letter.
+                let glyph = if glyph != e.shown
+                    && matches!(font.family, td_font::prose::TextFamily::Page(_))
+                    && resolver.font(glyph).family != font.family
+                {
+                    e.shown
+                } else {
+                    glyph
+                };
+                *slot = (x, shown(glyph), mark, font);
                 pending += 1;
             }
         }
@@ -1778,11 +1800,12 @@ fn paint_run(
     let top = measure.metrics().top_at(font.size, baseline);
     let mut pen = x;
     let mut stack = Stack::NEW;
+    let invisible = measure.metrics().invisible(font.family);
     for c in text.take(crate::page::MAX_ALT_SCALARS) {
         if frame.x(pen) > clip.x + i64::from(clip.width) || !p.work(1) {
             break;
         }
-        if c.is_control() {
+        if c.is_control() || invisible(c) {
             continue;
         }
         let at = frame.x(pen);
@@ -4483,6 +4506,54 @@ mod tests {
         assert!(joins_highlight(8, 32, 32, 40));
         assert!(!joins_highlight(8, 32, 0, 0));
         assert!(!joins_highlight(8, 32, 0, 4));
+    }
+
+    #[test]
+    fn mixed_prose_uses_direction_numbers_brackets_and_joining() {
+        for (markup, expected) in [
+            ("<p>Aאב12.34גדZ", "Aדג12.34באZ"),
+            ("<p dir=rtl><em>אב(abc)</em>", "(abc)בא"),
+            ("<p dir=rtl><em dir=ltr>אב(abc)</em>", "בא(abc)"),
+            ("<p dir=auto>אב(12)ג", "ג(12)בא"),
+            ("<p dir=rtl>Aב12", "12בA"),
+            ("<p dir=rtl>אב 12,345.6 גד", "דג 12,345.6 בא"),
+            ("<p>ببب", "\u{fe90}\u{fe92}\u{fe91}"),
+            ("<p>باپ", "پ\u{fe8e}\u{fe91}"),
+            ("<p>پب", "\u{fe90}\u{fb58}"),
+            ("<p>ت١٢٫٣ب", "ب١٢٫٣ت"),
+        ] {
+            let (out, _) = draws(markup, Marks::default());
+            let mut glyphs = glyph_draws(&out);
+            glyphs.sort_by_key(|g| g.1);
+            assert_eq!(
+                glyphs.iter().map(|g| g.0).collect::<String>(),
+                expected,
+                "{markup}"
+            );
+        }
+    }
+
+    #[test]
+    fn joined_ink_does_not_change_the_reading_stream() {
+        let laid = laid("<p>Aبب(אב)Z");
+        let mut text = String::new();
+        let mut out = Vec::new();
+        let memory = Budget::new(64 << 20).unwrap();
+        paint_described(
+            &laid,
+            &mut measure(WANT),
+            &frame(),
+            frame().pane,
+            &Marks::default(),
+            &mut Scratch::new(&memory),
+            &mut |d| out.push(d),
+            Some(&mut |e| {
+                text.push(e.scalar);
+                true
+            }),
+        );
+        assert_eq!(text, "Aبب(אב)Z");
+        assert!(glyphs(&out).contains("\u{fe91}\u{fe90}"));
     }
 
     #[test]

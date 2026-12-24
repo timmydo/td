@@ -15,6 +15,8 @@ use std::{
 struct Tables {
     decomposition: BTreeMap<u32, Vec<u32>>,
     classes: BTreeMap<u32, u8>,
+    bidi: BTreeMap<u32, &'static str>,
+    forms: BTreeMap<u32, [u16; 4]>,
     lowercase: BTreeMap<u32, u32>,
     compatibility: BTreeMap<u32, Vec<u32>>,
     uppercase: BTreeMap<u32, Vec<u32>>,
@@ -63,7 +65,46 @@ fn properties<'a, 'b>(fields: &'a [&'b str]) -> io::Result<&'a [&'b str]> {
         .ok_or_else(|| invalid("missing range properties"))
 }
 
+const BIDI: &[&str] = &[
+    "L", "R", "Al", "En", "Es", "Et", "An", "Cs", "Nsm", "Bn", "B", "S", "Ws", "On", "Lre", "Lro",
+    "Rle", "Rlo", "Pdf", "Lri", "Rli", "Fsi", "Pdi",
+];
+
 impl Tables {
+    fn render_text(&self, out: &mut String) -> io::Result<()> {
+        writeln!(
+            out,
+            "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub enum Bidi {{"
+        )
+        .map_err(io::Error::other)?;
+        for kind in BIDI {
+            writeln!(out, "    {kind},").map_err(io::Error::other)?;
+        }
+        writeln!(out, "}}\npub static BIDI: &[(u32, u32, Bidi)] = &[").map_err(io::Error::other)?;
+        let mut values = self.bidi.iter().peekable();
+        while let Some((&start, &kind)) = values.next() {
+            let mut end = start;
+            while values
+                .next_if(|(&code, &next)| code == end + 1 && next == kind)
+                .is_some()
+            {
+                end += 1;
+            }
+            writeln!(out, "    (0x{start:04X}, 0x{end:04X}, Bidi::{kind}),")
+                .map_err(io::Error::other)?;
+        }
+        writeln!(out, "];\npub static ARABIC_FORMS: &[(u32, [u16; 4])] = &[")
+            .map_err(io::Error::other)?;
+        for (&code, &[i, f, s, m]) in &self.forms {
+            writeln!(
+                out,
+                "    (0x{code:04X}, [0x{i:04X}, 0x{f:04X}, 0x{s:04X}, 0x{m:04X}]),"
+            )
+            .map_err(io::Error::other)?;
+        }
+        writeln!(out, "];").map_err(io::Error::other)
+    }
+
     fn parse(data: &str, props: &str) -> io::Result<Self> {
         let mut tables = Self::default();
         let mut previous = None;
@@ -81,6 +122,7 @@ impl Tables {
             let name = field(&fields, 1)?;
             let category = field(&fields, 2)?;
             let class = field(&fields, 3)?.parse::<u8>().map_err(io::Error::other)?;
+            let bidi = field(&fields, 4)?;
             let mapping = field(&fields, 5)?;
             let upper = field(&fields, 12)?;
             let lower = field(&fields, 13)?;
@@ -109,6 +151,7 @@ impl Tables {
                     || !lower.is_empty()
                     || !upper.is_empty()
                     || category == "Zs"
+                    || bidi != "L"
                 {
                     return Err(invalid("range has unsupported nondefault table properties"));
                 }
@@ -121,6 +164,14 @@ impl Tables {
             char::from_u32(code).ok_or_else(|| invalid("surrogate outside First/Last range"))?;
             if category == "Cs" {
                 return Err(invalid("scalar has surrogate category"));
+            }
+            if bidi != "L" {
+                let kind = BIDI
+                    .iter()
+                    .copied()
+                    .find(|v| v.eq_ignore_ascii_case(bidi))
+                    .ok_or_else(|| invalid("unknown Bidi_Class"))?;
+                tables.bidi.insert(code, kind);
             }
             if class != 0 {
                 tables.classes.insert(code, class);
@@ -150,6 +201,17 @@ impl Tables {
                 }
                 if values.is_empty() || (!compatibility && values.len() > 2) {
                     return Err(invalid("invalid decomposition arity"));
+                }
+                if let [base] = values.as_slice() {
+                    let tags = ["<isolated>", "<final>", "<initial>", "<medial>"];
+                    if let Some(index) = tags.iter().position(|&tag| head == tag) {
+                        let row = tables.forms.entry(*base).or_default();
+                        let slot = row.get_mut(index).ok_or_else(|| invalid("bad form"))?;
+                        if *slot != 0 {
+                            return Err(invalid("duplicate Arabic presentation form"));
+                        }
+                        *slot = u16::try_from(code).map_err(io::Error::other)?;
+                    }
                 }
                 if !compatibility {
                     tables.decomposition.insert(code, values);
@@ -276,6 +338,7 @@ impl Tables {
             "pub const SPECIAL_LOWERCASE: (u32, u32, u32) = (0x{code:04X}, 0x{a:04X}, 0x{b:04X});"
         )
         .map_err(io::Error::other)?;
+        self.render_text(&mut out)?;
         writeln!(out, "pub static CLASSES: &[(u32, u32, u8)] = &[").map_err(io::Error::other)?;
         let mut range: Option<(u32, u32, u8)> = None;
         for (&code, &class) in &self.classes {

@@ -15,6 +15,12 @@ Simple lowercase maps one scalar to one scalar. A compiled mapping
 outside the generated bounds returns `InvalidTable`. Noncharacter
 classification uses the scalar value directly.
 
+For assigned scalars `bidi_class` returns UnicodeData's Bidi_Class.
+Other scalars default to L. The table omits L and merges contiguous
+ranges of the same class. `arabic_forms` inverts the single-scalar
+isolated, final, initial and medial compatibility mappings. A missing
+form stays absent. Callers decide run order and joining.
+
 `normalization_decomposition` returns the full recursive mapping for
 canonical or compatibility normalization, with room for 18 scalars.
 The compatibility table stores only mappings that differ from their

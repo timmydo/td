@@ -6,6 +6,40 @@ mod inputs;
 use td_unicode as unicode;
 
 #[test]
+fn assigned_bidi_classes_and_single_letter_forms_match_the_corpus() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("unicode/17.0.0");
+    let corpus = inputs::load(&root).unwrap();
+    let data = corpus
+        .iter()
+        .find(|i| i.pin.name == "UnicodeData.txt")
+        .unwrap();
+    for line in data.text.lines() {
+        let mut fields = line.split(';');
+        let code = u32::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let Some(c) = char::from_u32(code) else {
+            continue;
+        };
+        let kind = fields.nth(3).unwrap();
+        assert!(
+            format!("{:?}", unicode::bidi_class(c)).eq_ignore_ascii_case(kind),
+            "{line}"
+        );
+        let mut parts = fields.next().unwrap().split_ascii_whitespace();
+        if let (Some(tag), Some(single), None) = (parts.next(), parts.next(), parts.next()) {
+            let Some(i) = ["<isolated>", "<final>", "<initial>", "<medial>"]
+                .iter()
+                .position(|&v| v == tag)
+            else {
+                continue;
+            };
+            let base = char::from_u32(u32::from_str_radix(single, 16).unwrap()).unwrap();
+            assert_eq!(unicode::arabic_forms(base).unwrap().get(i), Some(&Some(c)));
+        }
+    }
+    assert_eq!(unicode::arabic_forms('A'), None);
+}
+
+#[test]
 fn every_official_hangul_vector_matches_and_composes_back() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("unicode/17.0.0");
     let corpus = inputs::load(&root).unwrap();

@@ -258,6 +258,7 @@ dependencies = [
  "td-pixels",
  "td-std",
  "td-svg-paint",
+ "td-unicode",
  "td-url",
 ]
 

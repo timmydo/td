@@ -40,4 +40,5 @@ td-pixels = { path = "../td-pixels" }
 td-picture = { path = "../td-picture" }
 td-std = { path = "../td-std" }
 td-svg-paint = { path = "../td-svg-paint" }
+td-unicode = { path = "../td-unicode" }
 td-url = { path = "../td-url" }
