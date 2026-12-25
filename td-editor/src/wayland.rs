@@ -3851,11 +3851,8 @@ impl Window {
         if let (Some(said), "") = (&self.notice, readiness) {
             // What the last key was answered, over the text it was about.
             let shown = crate::path_entry::Shown::of(&prompt.text);
-            return td_alloc::format_in(
-                &td_alloc::Alloc::UNLIMITED,
-                format_args!("{closing}{said}\n{shown}"),
-            )
-            .ok();
+            let admission = td_alloc::Alloc::UNLIMITED;
+            return td_alloc::format_in(&admission, format_args!("{closing}{said}\n{shown}")).ok();
         }
         Some(format!("{readiness}{closing}{}", prompt.notice()))
     }
