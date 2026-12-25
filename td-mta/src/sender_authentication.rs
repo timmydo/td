@@ -325,6 +325,7 @@ mod tests {
                     key_bits: Some(1024),
                 }],
                 incomplete: false,
+                unavailable: false,
             },
             dmarc: dmarc::Report {
                 outcome: dmarc::Outcome::Fail,

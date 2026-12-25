@@ -224,6 +224,7 @@ fn psd_boundary_uses_one_label_child_and_prefers_its_own_policy() {
         let dkim = dkim::Report {
             signatures: vec![signature(signer, dkim::Outcome::Pass)],
             incomplete: false,
+            unavailable: false,
         };
         let report = check(
             "mx.giant.bank.example",
@@ -256,6 +257,7 @@ fn direct_strict_policy_overrides_relaxed_ancestor_and_unaligned_pass() {
     let dkim = dkim::Report {
         signatures: vec![signature("s.mail.example.test", dkim::Outcome::Pass)],
         incomplete: false,
+        unavailable: false,
     };
     let report = check(
         "mail.example.test",
@@ -299,6 +301,7 @@ fn dns_errors_and_missing_authentication_evidence_never_become_definite_failures
         let dkim = dkim::Report {
             signatures: vec![signature(domain, dkim::Outcome::Temperror)],
             incomplete: false,
+            unavailable: false,
         };
         assert_eq!(
             check("example.test", None, spf::Outcome::None, &dkim, &mut zone).outcome,
@@ -350,6 +353,7 @@ fn deferred_spf_uses_its_final_verdict_and_any_aligned_dkim_pass_is_decisive() {
             signature("EXAMPLE.TEST", dkim::Outcome::Pass),
         ],
         incomplete: true,
+        unavailable: true,
     };
     assert_eq!(
         check(
@@ -494,6 +498,7 @@ fn report_records_the_governing_policy_and_the_aligned_identifier() {
     let signed = dkim::Report {
         signatures: vec![signature("example.test", dkim::Outcome::Pass)],
         incomplete: false,
+        unavailable: false,
     };
     let report = check("example.test", None, spf::Outcome::None, &signed, &mut zone);
     assert_eq!(report.outcome, Outcome::Pass);
@@ -643,6 +648,7 @@ fn verified_1024_bit_rsa_counts_for_dmarc_with_unaligned_spf() {
         let dkim = dkim::Report {
             signatures: vec![sig, signature("mailer.example", dkim::Outcome::Pass)],
             incomplete: false,
+            unavailable: false,
         };
         let report = check(
             "example.test",

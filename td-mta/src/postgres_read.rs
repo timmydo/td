@@ -433,6 +433,8 @@ fn authentication(
         dkim: dkim::Report {
             signatures,
             incomplete: !first.try_get::<_, bool>(2).map_err(|_| Error::Integrity)?,
+            // Only the evaluation that produced the DMARC result uses it.
+            unavailable: false,
         },
         dmarc: dmarc::Report {
             outcome: stored_word(&first, 3, stored::dmarc)?.ok_or(Error::Integrity)?,

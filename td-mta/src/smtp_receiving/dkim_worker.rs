@@ -17,6 +17,11 @@ use std::{
 pub(crate) const STACK_BYTES: usize = 1024 * 1024;
 /// One message's DKIM and DMARC budget, from the moment a worker takes it.
 const BUDGET_MS: u64 = 2_000;
+/// DKIM's part of what is left. Signing domains that answer slowly must
+/// leave time to find the author's policy.
+const fn dkim_part(remaining: u64) -> u64 {
+    remaining / 2
+}
 /// A peer holds at most `SMTP_DATA_PER_PEER` resident DATA jobs, so one more
 /// worker keeps another peer's verification from waiting on it.
 pub(crate) const WORKERS: usize = crate::limits::SMTP_DATA_PER_PEER + 1;
@@ -60,13 +65,18 @@ struct Message<'a> {
     spf: Option<crate::spf::Outcome>,
 }
 
-fn evaluate_message(
+fn evaluate_message<D: Dns>(
     admission: &td_alloc::Alloc,
     message: Message<'_>,
-    dns: &mut impl Dns,
+    dns: &mut D,
     now: u64,
     current: &dyn Fn() -> bool,
+    dkim_done: &dyn Fn(&mut D),
 ) -> MessageAuthentication {
+    let author = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dmarc::author::domain(admission, message.raw, message.header_limit, current)
+    }))
+    .unwrap_or(Err(dmarc::author::Error::Unavailable));
     let dkim = dkim::evaluate(
         admission,
         message.raw,
@@ -74,18 +84,19 @@ fn evaluate_message(
         dns,
         now,
         current,
+        author.as_deref().ok(),
     );
+    dkim_done(dns);
     let observe_dmarc = || {
-        let author =
-            match dmarc::author::domain(admission, message.raw, message.header_limit, current) {
-                Ok(author) => author,
-                Err(dmarc::author::Error::Invalid) => {
-                    return dmarc::PendingReport::complete(dmarc::Report::invalid_author());
-                }
-                Err(dmarc::author::Error::Unavailable) => {
-                    return dmarc::PendingReport::complete(dmarc::Report::unavailable());
-                }
-            };
+        let author = match author {
+            Ok(author) => author,
+            Err(dmarc::author::Error::Invalid) => {
+                return dmarc::PendingReport::complete(dmarc::Report::invalid_author());
+            }
+            Err(dmarc::author::Error::Unavailable) => {
+                return dmarc::PendingReport::complete(dmarc::Report::unavailable());
+            }
+        };
         let domain =
             crate::spf::mailfrom_identity(&message.envelope.ehlo, &message.envelope.reverse_path)
                 .map(|(_, domain)| domain);
@@ -144,10 +155,12 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                     let time = self.clock.sample().ok()?;
                     let remaining = until.0.checked_sub(time.monotonic.0)?.min(BUDGET_MS);
                     let deadline = Deadline::after(origin, remaining).ok()?;
+                    let dkim_end = Deadline::after(origin, dkim_part(remaining)).ok()?;
+                    let part = std::cell::Cell::new(dkim_end);
                     let current = || {
                         !finished.load(Ordering::Acquire)
                             && !control.stop_requested()
-                            && clock.monotonic().is_ok_and(|now| !deadline.expired(now))
+                            && clock.monotonic().is_ok_and(|now| !part.get().expired(now))
                     };
                     if !current() {
                         return None;
@@ -166,7 +179,10 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                             )
                             .ok()
                         })
-                        .map(|resolver| resolver.while_current(&current));
+                        .map(|mut resolver| {
+                            resolver.set_deadline(dkim_end);
+                            resolver.while_current(&current)
+                        });
                     let envelope = slot
                         .connection
                         .as_ref()?
@@ -185,6 +201,12 @@ impl<'s, 'cfg, B: Storage> Receiving<'s, 'cfg, B> {
                         &mut ObservationDns(dns),
                         u64::try_from(time.utc_ms.div_euclid(1000)).ok()?,
                         &current,
+                        &|dns: &mut ObservationDns<'_>| {
+                            part.set(deadline);
+                            if let Some(resolver) = &mut dns.0 {
+                                resolver.set_deadline(deadline);
+                            }
+                        },
                     ))
                 };
                 // A verifier failure must release the transaction for ordinary custody.
@@ -254,13 +276,15 @@ mod tests {
                     &mut Policy,
                     0,
                     &|| true,
+                    &|_| (),
                 )
             };
             let mut completed = false;
             for limit in 0..=10 {
                 let report = run(limit);
                 assert!(report.dkim.signatures.is_empty());
-                assert_eq!(report.dkim.incomplete, limit == 0);
+                // The author and the first field take one each.
+                assert_eq!(report.dkim.incomplete, limit < 2);
                 let outcome = report.dmarc.finish(spf).outcome;
                 if outcome == dmarc::Outcome::Temperror {
                     assert!(!completed);
@@ -271,5 +295,135 @@ mod tests {
             }
             assert!(completed);
         }
+    }
+
+    /// Four slow signing domains, or more signatures and tags than the
+    /// verifier examines, leave a forged author a definite failure.
+    #[test]
+    fn a_sender_cannot_soften_the_authors_policy() {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        struct Slow<'a> {
+            now: &'a std::cell::Cell<u64>,
+            until: &'a std::cell::Cell<u64>,
+        }
+        impl Dns for Slow<'_> {
+            fn exists(&mut self, _: &str) -> Result<bool, DnsError> {
+                Err(DnsError::Unavailable)
+            }
+            fn lookup(&mut self, name: &str, kind: Query) -> Result<Option<Vec<Record>>, DnsError> {
+                if self.now.get() >= self.until.get() {
+                    return Err(DnsError::Unavailable);
+                }
+                if name.ends_with(".slow.example") {
+                    self.now.set(self.until.get());
+                    return Err(DnsError::Unavailable);
+                }
+                if name.ends_with("._domainkey.author.example") {
+                    return Ok(None);
+                }
+                self.now.set(self.now.get() + 100);
+                Policy.lookup(name, kind)
+            }
+        }
+        let signature = |domain: &str, extra: &str| {
+            format!(
+                "DKIM-Signature: v=1; a=ed25519-sha256; d={domain}; s=s; h=from; bh={}=; b=QQ==;{extra}\r\n",
+                "A".repeat(43)
+            )
+        };
+        let long = format!(" x={};", "y".repeat(16 * 1024));
+        let tags = (0..64).map(|n| format!(" x{n}=;")).collect::<String>();
+        let envelope = crate::smtp_session::Envelope {
+            ehlo: "other.example".into(),
+            reverse_path: "sender@other.example".into(),
+            recipients: Vec::new(),
+            eight_bit: false,
+            declared_bytes: None,
+        };
+        for (fields, reported) in [
+            (signature("slow.example", ""), 1),
+            (signature("slow.example", "").repeat(4), 4),
+            (
+                format!(
+                    "{}{}DKIM-Signature: garbage\r\n",
+                    signature("slow.example", ""),
+                    signature("late.example", "")
+                ),
+                3,
+            ),
+            (signature("author.example", "").repeat(5), 4),
+            ("DKIM-Signature: garbage\r\n".repeat(5), 4),
+            (signature("author.example", &long), 1),
+            (signature("author.example", &tags), 1),
+            ("X: 1\r\n".repeat(2_000), 0),
+        ] {
+            let raw = format!("{fields}From: Sender <owner@author.example>\r\n\r\nbody\r\n");
+            let now = std::cell::Cell::new(0);
+            let until = std::cell::Cell::new(dkim_part(BUDGET_MS));
+            let report = evaluate_message(
+                &admission,
+                Message {
+                    raw: raw.as_bytes(),
+                    header_limit: 256 * 1024,
+                    envelope: &envelope,
+                    spf: Some(spf::Outcome::Fail),
+                },
+                &mut Slow {
+                    now: &now,
+                    until: &until,
+                },
+                0,
+                &|| now.get() < until.get(),
+                &|_| until.set(BUDGET_MS),
+            );
+            assert_eq!(report.dkim.signatures.len(), reported, "{fields:.60}");
+            let dmarc = report.dmarc.finish(spf::Outcome::Fail);
+            assert_eq!(dmarc.outcome, dmarc::Outcome::Fail, "{fields:.60}");
+            assert!(dmarc.junk());
+        }
+        // A key of the author's own domain that cannot be read stays open,
+        // even behind signatures of others.
+        struct Down;
+        impl Dns for Down {
+            fn exists(&mut self, _: &str) -> Result<bool, DnsError> {
+                Err(DnsError::Unavailable)
+            }
+            fn lookup(&mut self, name: &str, kind: Query) -> Result<Option<Vec<Record>>, DnsError> {
+                if name == "s._domainkey.author.example" {
+                    return Err(DnsError::Temporary);
+                }
+                Policy.lookup(name, kind)
+            }
+        }
+        let raw = format!(
+            "{}{}From: Sender <owner@author.example>\r\n\r\nbody\r\n",
+            "DKIM-Signature: garbage\r\n".repeat(4),
+            signature("author.example", "")
+        );
+        let report = evaluate_message(
+            &admission,
+            Message {
+                raw: raw.as_bytes(),
+                header_limit: 4096,
+                envelope: &envelope,
+                spf: Some(spf::Outcome::Fail),
+            },
+            &mut Down,
+            0,
+            &|| true,
+            &|_| (),
+        );
+        assert_eq!(
+            report
+                .dkim
+                .signatures
+                .first()
+                .and_then(|s| s.domain.as_deref()),
+            Some("author.example")
+        );
+        assert_eq!(
+            report.dmarc.finish(spf::Outcome::Fail).outcome,
+            dmarc::Outcome::Temperror
+        );
     }
 }

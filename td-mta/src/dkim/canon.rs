@@ -46,7 +46,7 @@ impl<'a> Headers<'a> {
             match step.status {
                 Status::Field(field) => {
                     if fields.len() == MAX_FIELDS {
-                        return Err(Error::Unavailable);
+                        return Err(Error::Limit);
                     }
                     td_alloc::push_in(admission, &mut fields, field)?;
                 }

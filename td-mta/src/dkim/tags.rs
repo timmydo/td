@@ -19,6 +19,16 @@ fn trim(s: &str) -> &str {
     s.trim_matches([' ', '\t', '\r', '\n'])
 }
 
+/// The `d=` value as written, before any validation.
+pub(super) fn claimed_domain(raw: &[u8]) -> Option<&str> {
+    std::str::from_utf8(raw)
+        .ok()?
+        .split(';')
+        .filter_map(|part| part.split_once('='))
+        .find(|(name, _)| trim(name) == "d")
+        .map(|(_, value)| trim(value))
+}
+
 struct Tag<'a> {
     name: &'a str,
     value: &'a str,
@@ -30,7 +40,7 @@ pub(super) struct Tags<'a>(Vec<Tag<'a>>);
 impl<'a> Tags<'a> {
     pub fn read(admission: &td_alloc::Alloc, raw: &'a [u8]) -> Checked<Self> {
         if raw.len() > MAX_TAG_BYTES {
-            return Err(Error::Unavailable);
+            return Err(Error::Limit);
         }
         let mut scan = raw;
         while let Some((&byte, rest)) = scan.split_first() {
@@ -52,7 +62,7 @@ impl<'a> Tags<'a> {
                 break;
             }
             if tags.len() == MAX_TAGS {
-                return Err(Error::Unavailable);
+                return Err(Error::Limit);
             }
             let (name, value) = part.split_once('=').ok_or_else(invalid)?;
             let start = at + name.len() + 1;
@@ -283,7 +293,7 @@ impl<'a> Signature<'a> {
         let mut signed = Vec::new();
         for name in tags.need("h")?.split(':').map(trim) {
             if signed.len() == MAX_SIGNED {
-                return Err(Error::Unavailable);
+                return Err(Error::Limit);
             }
             if !field_name(name) {
                 return Err(invalid());

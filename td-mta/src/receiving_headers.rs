@@ -686,6 +686,7 @@ mod authentication_tests {
         dkim::Report {
             signatures: Vec::new(),
             incomplete: false,
+            unavailable: false,
         }
     }
 
@@ -791,6 +792,7 @@ mod authentication_tests {
             let full = dkim::Report {
                 signatures: (0..dkim::MAX_SIGNATURES).map(|_| row(outcome)).collect(),
                 incomplete: true,
+                unavailable: false,
             };
             let dmarc = dmarc::Report {
                 outcome: *dmarc_outcomes.get(index % dmarc_outcomes.len()).unwrap(),
@@ -849,6 +851,7 @@ mod authentication_tests {
                 selector: None,
             }],
             incomplete: false,
+            unavailable: false,
         };
         let author = dmarc::Report {
             outcome: dmarc::Outcome::Pass,
@@ -877,6 +880,7 @@ mod authentication_tests {
                 selector: None,
             }],
             incomplete: false,
+            unavailable: false,
         };
         let aligned = |identifier| dmarc::Report {
             outcome: dmarc::Outcome::Pass,

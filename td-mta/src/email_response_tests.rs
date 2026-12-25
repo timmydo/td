@@ -272,6 +272,7 @@ fn sender_authentication_is_opt_in_and_names_every_recorded_value() {
                 ]
                 .into(),
                 incomplete: true,
+                unavailable: true,
             },
             dmarc: dmarc::Report {
                 outcome: dmarc::Outcome::Pass,

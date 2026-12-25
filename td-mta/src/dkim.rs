@@ -29,6 +29,8 @@ impl Outcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Error {
     Invalid,
+    /// The message or a key record exceeds a verifier limit.
+    Limit,
     RemoteDns,
     Unavailable,
 }
@@ -53,13 +55,34 @@ pub struct Report {
     pub signatures: Vec<SignatureResult>,
     /// More signatures may exist, or limits prevented examining all of them.
     pub incomplete: bool,
+    /// Time or memory ran out before the domain of every signature within
+    /// the limits was known. A limit the message exceeds is not that: the
+    /// sender chooses it.
+    pub(crate) unavailable: bool,
 }
 impl Report {
     pub fn unavailable() -> Self {
         Self {
             signatures: Vec::new(),
             incomplete: true,
+            unavailable: true,
         }
+    }
+}
+
+/// How many trailing labels a signature's domain shares with the author's.
+/// Signatures are examined from the closest, so one that cannot align never
+/// uses up the signature limit or the time before one that can: an aligned
+/// domain shares the whole organizational domain.
+fn closeness(author: Option<&str>, value: &[u8]) -> usize {
+    match author.zip(tags::claimed_domain(value)) {
+        Some((author, claimed)) if author.eq_ignore_ascii_case(claimed) => usize::MAX,
+        Some((author, claimed)) => author
+            .rsplit('.')
+            .zip(claimed.rsplit('.'))
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count(),
+        None => 0,
     }
 }
 
@@ -115,7 +138,6 @@ impl<D: Dns> Evaluation<'_, D> {
         field: td_mime::headers::Field,
         observation: &mut SignatureResult,
     ) -> Checked<Outcome> {
-        alive(self.current)?;
         let tags = tags::Tags::read(self.admission, self.headers.value(field)?)?;
         observation.domain = tags
             .domain()
@@ -126,6 +148,11 @@ impl<D: Dns> Evaluation<'_, D> {
             .map(|s| td_alloc::string_in(self.admission, s))
             .transpose()?;
         observation.algorithm = tags.algorithm();
+        if observation.domain.is_none() {
+            return Err(Error::Invalid);
+        }
+        // Even without time, DMARC learns which domain was left unverified.
+        alive(self.current)?;
         let signature = tags::Signature::read(self.admission, &tags, self.now)?;
         let mut storage = [0; 253];
         let name = td_alloc::format_into(
@@ -189,9 +216,16 @@ pub(crate) fn evaluate(
     dns: &mut impl Dns,
     now_unix: u64,
     current: &dyn Fn() -> bool,
+    author: Option<&str>,
 ) -> Report {
-    let Ok(headers) = canon::Headers::read(admission, raw, header_limit, current) else {
-        return Report::unavailable();
+    let headers = match canon::Headers::read(admission, raw, header_limit, current) {
+        Ok(headers) => headers,
+        Err(error) => {
+            return Report {
+                unavailable: error == Error::Unavailable,
+                ..Report::unavailable()
+            }
+        }
     };
     let mut evaluation = Evaluation {
         admission,
@@ -202,17 +236,30 @@ pub(crate) fn evaluate(
         current,
     };
     let mut report = Report::default();
-    for index in 0..evaluation.headers.fields.len() {
-        let Some(&field) = evaluation.headers.fields.get(index) else {
-            return Report::unavailable();
+    let mut last = None;
+    loop {
+        let headers = &evaluation.headers;
+        let next = headers
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| {
+                headers
+                    .name(**field)
+                    .is_ok_and(|s| s.eq_ignore_ascii_case(b"DKIM-Signature"))
+            })
+            .map(|(index, field)| {
+                let rank = headers
+                    .value(*field)
+                    .map_or(0, |value| closeness(author, value));
+                (rank, std::cmp::Reverse(index), *field)
+            })
+            .filter(|(rank, index, _)| last.is_none_or(|last| (*rank, *index) < last))
+            .max_by_key(|(rank, index, _)| (*rank, *index));
+        let Some((rank, index, field)) = next else {
+            break;
         };
-        if !evaluation
-            .headers
-            .name(field)
-            .is_ok_and(|s| s.eq_ignore_ascii_case(b"DKIM-Signature"))
-        {
-            continue;
-        }
+        last = Some((rank, index));
         if report.signatures.len() == MAX_SIGNATURES {
             report.incomplete = true;
             break;
@@ -227,19 +274,22 @@ pub(crate) fn evaluate(
         let result = evaluation.verify(field, &mut item);
         let timely = current();
         item.outcome = match (timely, result) {
+            (_, Err(Error::Invalid)) => Outcome::Permerror,
+            (_, Err(Error::Limit)) => {
+                report.incomplete = true;
+                Outcome::Permerror
+            }
             (true, Ok(outcome)) => outcome,
-            (true, Err(Error::Invalid)) => Outcome::Permerror,
             (true, Err(Error::RemoteDns)) => Outcome::Temperror,
             (false, _) | (_, Err(Error::Unavailable)) => {
                 report.incomplete = true;
                 Outcome::Temperror
             }
         };
+        report.unavailable |= item.outcome == Outcome::Temperror && item.domain.is_none();
         if td_alloc::push_in(admission, &mut report.signatures, item).is_err() {
             report.incomplete = true;
-            break;
-        }
-        if !timely {
+            report.unavailable = true;
             break;
         }
     }

@@ -522,7 +522,9 @@ two of them, so another peer's message always finds a free verifier or
 waits for one message's budget at most. If fewer verifiers started it can
 wait longer, bounded by the receiver's wait, after which DKIM is recorded
 as incomplete. Each message's DKIM and DMARC work has its own two-second
-budget from the moment a verifier takes it, within the receiver's wait.
+budget from the moment a verifier takes it, within the receiver's wait. DKIM
+may use the first half of what is left, so slow signing domains leave the
+other half for the author's policy.
 Each worker handles one message at a time with a 1 MiB stack and 3 MiB of
 scratch, including the DNS packet and header descriptors. Verification
 examines up to four signatures, 1,024 fields in the first 256 KiB of
@@ -531,7 +533,7 @@ key tag list. Repeated body canonicalization modes and lengths reuse a
 digest within the message. The same worker evaluates DMARC, using the
 original From field and the SPF result published for this envelope. It
 uses the same resolver, scratch reservation and deadline. The author scan
-examines up to 1,024 fields and 256 KiB of headers, with at most 16 KiB
+examines up to 256 KiB of headers, with at most 16 KiB
 for From. Policy discovery visits at most eight names in each DNS tree
 walk and shares answers between walks in this message. A distinct inherited
 `np` can add one author-domain existence lookup on the same budget. A slot reserves 1

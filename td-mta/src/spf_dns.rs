@@ -57,6 +57,12 @@ impl<'a> Resolver<'a> {
         })
     }
 
+    /// End lookups then instead, also a socket wait already under way. The
+    /// work allowance goes on.
+    pub(crate) fn set_deadline(&mut self, deadline: Deadline) {
+        self.deadline = deadline;
+    }
+
     pub(crate) fn while_current(mut self, current: &'a dyn Fn() -> bool) -> Self {
         self.current = current;
         self

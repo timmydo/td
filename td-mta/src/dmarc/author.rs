@@ -8,7 +8,6 @@ use td_mime::{
 };
 
 const MAX_HEADERS: usize = 256 * 1024;
-const MAX_FIELDS: usize = 1_024;
 const MAX_FROM: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,7 +33,6 @@ impl Scan<'_> {
         let prefix = raw.get(..limit + 2).unwrap_or(raw);
         let mut scanner = headers::Scanner::new(0, limit as u64);
         let mut from = None;
-        let mut fields = 0;
         let mut pos = 0;
         loop {
             self.running()?;
@@ -45,10 +43,6 @@ impl Scan<'_> {
             pos += step.consumed;
             match step.status {
                 headers::Status::Field(f) => {
-                    fields += 1;
-                    if fields > MAX_FIELDS {
-                        return Err(Error::Unavailable);
-                    }
                     let name = prefix
                         .get(f.name_start as usize..f.name_end as usize)
                         .ok_or(Error::Invalid)?;
@@ -327,12 +321,13 @@ mod tests {
             domain(&UNLIMITED, raw, MAX_HEADERS, &|| false),
             Err(Error::Unavailable)
         );
+        // The sender cannot hide the author behind many short fields.
         let mut raw = b"From: a@example.org\r\n".to_vec();
-        for _ in 0..MAX_FIELDS {
-            raw.extend_from_slice(b"X: 1\r\n");
+        while raw.len() + b"X:\r\n\r\n".len() <= MAX_HEADERS {
+            raw.extend_from_slice(b"X:\r\n");
         }
         raw.extend_from_slice(b"\r\n");
-        assert_eq!(extract(&raw), Err(Error::Unavailable));
+        assert_eq!(extract(&raw).as_deref(), Ok("example.org"));
         let oversized = format!("From: {} <a@example.org>\r\n\r\n", "x".repeat(MAX_FROM));
         assert_eq!(extract(oversized.as_bytes()), Err(Error::Unavailable));
         assert_eq!(

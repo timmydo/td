@@ -31,7 +31,7 @@ fn evaluate(
     now: u64,
     current: &dyn Fn() -> bool,
 ) -> Report {
-    super::evaluate(&UNLIMITED, raw, header_limit, dns, now, current)
+    super::evaluate(&UNLIMITED, raw, header_limit, dns, now, current, None)
 }
 
 static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
@@ -253,6 +253,67 @@ fn distinguishes_unsigned_malformed_missing_dns_unavailable_and_work_limits() {
     assert_eq!(calls.get(), 4);
 }
 
+/// Under co.uk an attacker's domain shares two labels with the author, but
+/// never as many as one that can align.
+#[test]
+fn signatures_are_examined_from_the_closest_domain_and_late_ones_keep_theirs() {
+    let raw = [
+        "slow.co.uk",
+        "other.example",
+        "mail.bank.co.uk",
+        "BANK.co.uk",
+        "new.bank.co.uk",
+    ]
+    .iter()
+    .map(|domain| {
+        format!(
+            "DKIM-Signature: v=1; a=ed25519-sha256; d={domain}; s=s; h=from; bh={}=; b=QQ==\r\n",
+            "A".repeat(43)
+        )
+    })
+    .collect::<String>()
+        + "From: a@bank.co.uk\r\n\r\nbody\r\n";
+    let current = std::cell::Cell::new(true);
+    let mut asked = Vec::new();
+    let mut zone = Zone(|name: &str| {
+        asked.push(name.to_owned());
+        if name.ends_with("mail.bank.co.uk") {
+            current.set(false);
+            return Err(DnsError::Unavailable);
+        }
+        Ok(None)
+    });
+    let report = super::evaluate(
+        &UNLIMITED,
+        raw.as_bytes(),
+        65536,
+        &mut zone,
+        0,
+        &|| current.get(),
+        Some("bank.co.uk"),
+    );
+    let seen = report
+        .signatures
+        .iter()
+        .map(|s| (s.domain.as_deref().unwrap(), s.outcome))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        seen,
+        [
+            ("BANK.co.uk", Outcome::Permerror),
+            ("mail.bank.co.uk", Outcome::Temperror),
+            ("new.bank.co.uk", Outcome::Temperror),
+            ("slow.co.uk", Outcome::Temperror),
+        ]
+    );
+    assert_eq!(
+        asked,
+        ["s._domainkey.BANK.co.uk", "s._domainkey.mail.bank.co.uk"]
+    );
+    assert!(report.incomplete);
+    assert!(!report.unavailable);
+}
+
 #[test]
 fn local_incompletion_retains_partial_rows_and_distinguishes_remote_dns_errors() {
     let raw = std::str::from_utf8(vectors::MESSAGE).unwrap();
@@ -269,7 +330,9 @@ fn local_incompletion_retains_partial_rows_and_distinguishes_remote_dns_errors()
     ] {
         let partial = check(raw.replacen(replace, &new, 1).as_bytes());
         assert!(partial.incomplete, "limit on {replace}");
-        assert_eq!(partial.signatures[0].outcome, Outcome::Temperror);
+        // The signer chose to exceed it; nothing here is temporary.
+        assert_eq!(partial.signatures[0].outcome, Outcome::Permerror);
+        assert!(!partial.unavailable);
         assert_eq!(partial.signatures[1].outcome, Outcome::Pass);
     }
     for (error, incomplete) in [(DnsError::Unavailable, true), (DnsError::Temporary, false)] {
@@ -308,6 +371,7 @@ fn local_incompletion_retains_partial_rows_and_distinguishes_remote_dns_errors()
             &mut Zone(dns),
             2_000_000_000,
             &|| true,
+            None,
         );
         if report.signatures.len() != 2
             || report.signatures.iter().any(|s| s.outcome != Outcome::Pass)

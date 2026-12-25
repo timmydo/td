@@ -1023,8 +1023,9 @@ Return-Path, so any Received-SPF in a stored message is the peer's
 untrusted claim. Direct MX files a definitive DMARC failure in Junk when the
 effective policy requests quarantine or rejection. td-mta sends no DMARC
 aggregate or failure reports, and leaves outbound DKIM signing to the smart
-host. SMTP accepts custody and
-the recipient can recover the message. Other results follow ordinary Inbox
+host. SMTP accepts custody and the recipient can recover the message. A
+sender cannot avoid this by exceeding a DKIM limit or by a slow signing
+domain. Other results follow ordinary Inbox
 delivery. JMAP clients that negotiate td's sender-authentication
 capability read the rows as the read-only Email property
 `senderAuthentication`. POSTGRES.md, [Direct-MX sender authentication results](POSTGRES.md#direct-mx-sender-authentication-results),

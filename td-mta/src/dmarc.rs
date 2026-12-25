@@ -256,7 +256,7 @@ pub(crate) fn evaluate(
         {
             return Ok((Outcome::Pass, Some(Identifier::Spf), Ok(false)));
         }
-        let mut dkim_result = if dkim.incomplete {
+        let mut dkim_result = if dkim.unavailable {
             Outcome::Temperror
         } else {
             Outcome::Fail
@@ -265,8 +265,8 @@ pub(crate) fn evaluate(
             if !matches!(sig.outcome, dkim::Outcome::Pass | dkim::Outcome::Temperror) {
                 continue;
             }
+            // `unavailable` covers one whose domain could not be read.
             let Some(domain) = sig.domain.as_deref() else {
-                dkim_result = combine(dkim_result, Outcome::Temperror);
                 continue;
             };
             match align.aligned(domain, policy.strict_dkim, &mut discovery) {

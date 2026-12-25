@@ -570,8 +570,17 @@ fn large_dkim_key_verifies_over_udp_and_after_tcp_fallback() {
             }
         });
         with_resolver(&[endpoint], |dns| {
-            let mut observe =
-                || crate::dkim::evaluate(&UNLIMITED, MESSAGE.as_bytes(), 65536, dns, 0, &|| true);
+            let mut observe = || {
+                crate::dkim::evaluate(
+                    &UNLIMITED,
+                    MESSAGE.as_bytes(),
+                    65536,
+                    dns,
+                    0,
+                    &|| true,
+                    None,
+                )
+            };
             let udp = observe();
             let fallback = observe();
             assert_eq!(udp, fallback);
@@ -581,6 +590,27 @@ fn large_dkim_key_verifies_over_udp_and_after_tcp_fallback() {
             assert_eq!(udp.signatures[0].key_bits, Some(2048));
         });
         upstream.join().unwrap();
+    });
+}
+
+/// A lookup started just before the part ends must not wait out the
+/// server's own second, which belongs to the next part.
+#[test]
+fn a_shorter_deadline_ends_a_wait_and_a_later_one_admits_new_lookups() {
+    let silent = udp();
+    with_resolver(&[silent.local_addr().unwrap()], |dns| {
+        let whole = dns.deadline;
+        dns.set_deadline(Deadline::after(dns.clock.monotonic().unwrap(), 50).unwrap());
+        // Its own idle second would make this a remote, temporary failure.
+        assert!(matches!(
+            dns.lookup("slow.example", Query::Txt),
+            Err(DnsError::Unavailable)
+        ));
+        dns.set_deadline(whole);
+        assert!(matches!(
+            dns.lookup("slow.example", Query::Txt),
+            Err(DnsError::Temporary)
+        ));
     });
 }
 

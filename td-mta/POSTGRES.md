@@ -4771,7 +4771,11 @@ names it `smtp.helo`; `none` means no applicable policy or
 usable sender domain, and `temperror` includes DNS and local timeouts.
 `dkim_complete` is false when the verifier could not examine every
 signature within its work and time limits; the field then adds
-`dkim=temperror (verification incomplete)`. `dmarc_result` is the DMARC
+`dkim=temperror (verification incomplete)`. A signature or key record that
+exceeds a limit is `permerror`. Such a limit is the sender's choice, so it
+never makes DMARC temporary: what was not verified does not authenticate.
+Only a local or DNS failure on a signature that could align with the author
+does. `dmarc_result` is the DMARC
 outcome, `dmarc_author` the visible From domain and `dmarc_policy_domain`
 the domain that published the governing policy. `dmarc_policy` is the
 published disposition for the author. Subdomains inherit `sp` or `p`;
@@ -4782,7 +4786,9 @@ The stored disposition retains its published value. The alignment modes are in
 `dmarc_strict_spf` and `dmarc_strict_dkim`. `dmarc_aligned` names the
 identifier, `spf` or `dkim`, whose alignment produced `pass`.
 
-`email_dkim_signatures` holds up to four rows per Email in signature order:
+`email_dkim_signatures` holds up to four rows per Email in the order
+examined: the author's own domain first, then the others from the one that
+shares the most trailing labels with it, each in field order:
 `result`, `algorithm`, signing `domain`, `selector` and `key_bits`, the
 exact RSA modulus or Ed25519 key size. A valid 1,024-bit RSA signature
 records `pass` and 1024. A DKIM domain or selector, or a DMARC domain, that
@@ -4829,7 +4835,7 @@ without a row, and otherwise states the rows of this section:
   "aligned": "dkim"}}
 ```
 
-Members mirror the columns, in signature order; a column that is NULL is
+Members mirror the columns, in row order; a column that is NULL is
 `null`, `identity` is `helo` when `spf_helo` is true, and `policy` is
 `null` when no policy governed. The property reads the Email's own
 snapshot. With the Email/get metadata prefetch, one
