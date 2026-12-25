@@ -137,6 +137,9 @@ impl Block {
     pub(super) fn set_seed_id(&mut self) {
         self.id = b"td-vmm-disk000000001";
     }
+    pub(super) fn set_data_id(&mut self) {
+        self.id = b"td-vmm-disk000000002";
+    }
     /// The same disk over a duplicated descriptor, for the storage worker
     /// to serve requests with while the bus stays free.
     pub(super) fn duplicate(&self) -> io::Result<Self> {

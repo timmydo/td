@@ -37,7 +37,9 @@ The default is one vCPU. A direct boot with `--acpi` accepts
 in one package. More vCPUs than host CPUs is valid: each vCPU is a host
 thread the host scheduler shares. `td-vmm --limits` prints
 `cpus 64 memory-mib 65536` and LF, so a caller that sizes a guest asks
-the monitor it will run. Multiple vCPUs accept `--control` for status,
+the monitor it will run. `td-vmm --limits --data-disk-rw` prints the same,
+and a monitor without that option refuses it. Multiple vCPUs accept
+`--control` for status,
 the power button and forced power cuts. Precise serial cuts (`--cut-at`)
 and S3 resume require a single vCPU. Firmware boots keep one vCPU. The
 MADT, for any number of vCPUs, names each enabled local APIC, the I/O
@@ -374,6 +376,12 @@ Append `--disk-ro IMAGE` to present one raw disk as `/dev/vda`.
 and takes an exclusive file lock. Use a disposable copy for installation
 and recovery tests. Read-only sessions use a shared lock and open the
 image read-only. Images have a nonzero size in whole 512-byte sectors.
+
+`--data-disk-rw IMAGE` adds one more writable virtio disk to a direct
+boot, with an exclusive lock and the serial `td-vmm-disk000000002`. It
+takes PCI device 3, the network device's, so it does not go with `--net`.
+Linux names it after the other virtio disks: `/dev/vdc` beside `--disk-rw`
+and `--install-target`.
 
 For offline write-prefix tests, `--write-log NEW` creates a private,
 exclusive log for the primary writable virtio disk (`--disk-rw`).

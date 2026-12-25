@@ -455,6 +455,18 @@ impl Bus {
         })
     }
 
+    /// A virtio disk after the others, in the slot a network device takes.
+    pub(super) fn data_disk(&mut self, mut disk: Block) -> io::Result<()> {
+        match self.slots.last_mut() {
+            Some(slot @ None) => {
+                disk.set_data_id();
+                *slot = Some(Device::new(Backend::Disk(disk), 0xc081));
+                Ok(())
+            }
+            _ => Err(invalid("--data-disk-rw does not go with --net")),
+        }
+    }
+
     pub(super) fn display_config(&self, port: u16) -> Option<usize> {
         ((0xcfc..=0xcff).contains(&port) && self.address & 0x80ffff00 == 0x80002800)
             .then(|| ((self.address & 0xfc) + u32::from(port - 0xcfc)) as usize)
@@ -1744,8 +1756,10 @@ mod tests {
         let dir = td_fs::TempDir::new("td-vmm-storage-turn")?;
         let first = dir.path().join("first");
         let second = dir.path().join("second");
-        fs::write(&first, [0; 512])?;
-        fs::write(&second, [0; 512])?;
+        let third = dir.path().join("third");
+        for image in [&first, &second, &third] {
+            fs::write(image, [0; 512])?;
+        }
         let mut bus = Bus::new(
             Some(Medium::Disk(Block::open(&first, true)?)),
             Some(Companion::InstallTarget(Block::install_target(
@@ -1753,6 +1767,13 @@ mod tests {
             )?)),
             None,
         )?;
+        bus.data_disk(Block::open(&third, true)?)?;
+        // No fourth, and none where the network device is.
+        let spare = dir.path().join("spare");
+        fs::write(&spare, [0; 512])?;
+        assert!(bus.data_disk(Block::open(&spare, true)?).is_err());
+        let mut wired = Bus::new(None, None, Some(network::Nic::isolated()))?;
+        assert!(wired.data_disk(Block::open(&spare, true)?).is_err());
         let disks: Vec<usize> = bus
             .slots
             .iter()
@@ -1763,7 +1784,7 @@ mod tests {
             })
             .map(|(slot, _)| slot)
             .collect();
-        assert_eq!(disks.len(), 2, "two disks");
+        assert_eq!(disks, [0, 1, 2]);
         let kick = |bus: &mut Bus| {
             for device in bus.slots.iter_mut().flatten() {
                 device.command = 5;
@@ -1773,7 +1794,7 @@ mod tests {
             }
         };
         let mut served = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..6 {
             kick(&mut bus);
             let work = bus.take_disk_work()?.ok_or_else(|| invalid("no work"))?;
             served.push(work.slot);

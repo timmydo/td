@@ -135,6 +135,8 @@ fn cpu_count(text: &str) -> Option<u8> {
     text.parse().ok().filter(|n| (1..=MAX_CPUS).contains(n))
 }
 
+const DATA_DISK: &str = "--data-disk-rw";
+
 /// A caller sizing a guest asks the monitor it will run.
 fn limits(out: &mut impl io::Write) -> io::Result<()> {
     writeln!(out, "cpus {MAX_CPUS} memory-mib {MAX_MEMORY_MIB}")?;
@@ -144,12 +146,13 @@ fn limits(out: &mut impl io::Write) -> io::Result<()> {
 fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let usage = || {
         invalid(
-            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--net isolated|user|public|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--forward-ssh SOCKET] [--cloud azure|ec2|gce] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..65536] [--cpus 1..64] | --limits",
+            "usage: td-vmm (KERNEL INITRAMFS 'kernel command line' | --ovmf CODE VARS) [--disk-ro RAW | --disk-rw RAW [--write-log NEW] | --cdrom-ro ISO [--cdrom-bus ahci] | --usb-ro RAW | --install-source-ro RAW] [--seed-ro RAW | --install-target RAW | --install-target-ro RAW] [--install-sector-size 512|4096] [--install-bus virtio|nvme|ahci] [--data-disk-rw RAW] [--net isolated|user|public|pair-server|pair-client|feed-guest|feed-server] [--dns ADDRESS] [--forward-ssh SOCKET] [--cloud azure|ec2|gce] [--endpoint-dir DIR DEVICE INODE] [--control SOCKET [--pause-on-full]] [--sound silent|NEW-WAV (up to twice)] [--sound-hotplug SOCKET] [--screen SOCKET] [--keyboard SOCKET] [--pointer SOCKET] [--vm-port SOCKET] [--serial-input SOCKET] [--acpi] [--tpm STATE] [--side-serial FILE] [--cut-at LINE] [--rtc-base YYYY-MM-DDTHH:MM:SSZ] [--memory-mib 256..65536] [--cpus 1..64] | --limits",
         )
     };
     let first = args.next().ok_or_else(usage)?;
     if first == "--limits" {
-        if args.next().is_some() {
+        // Naming the option asks whether this monitor has it.
+        if args.next().is_some_and(|arg| arg != DATA_DISK) || args.next().is_some() {
             return Err(usage());
         }
         return limits(&mut io::stdout().lock());
@@ -158,6 +161,7 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
     let third = args.next().ok_or_else(usage)?;
     let mut medium = None;
     let mut companion = None;
+    let mut data_disk = None;
     let mut install_sector_size = None;
     let mut bus_choice = None;
     let mut sata_cdrom = false;
@@ -199,6 +203,8 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
                 path.as_ref(),
                 flag == "--disk-rw",
             )?));
+        } else if flag == DATA_DISK && data_disk.is_none() {
+            data_disk = Some(block::Block::open(path.as_ref(), true)?);
         } else if flag == "--write-log" && write_log.is_none() {
             write_log = Some(path);
         } else if flag == "--install-source-ro" && first == "--ovmf" && medium.is_none() {
@@ -411,6 +417,12 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
         interface,
         bytes.min(boot::LOW_LIMIT),
     )?;
+    if let Some(disk) = data_disk {
+        if ovmf {
+            return Err(invalid("--data-disk-rw requires a direct boot"));
+        }
+        bus.data_disk(disk)?;
+    }
     if vm_port.is_some() {
         bus.vm_port = Some(modern::Function::with_backend(
             vm_port::Port::default(),
@@ -823,8 +835,11 @@ mod tests {
         let mut out = Vec::new();
         limits(&mut out)?;
         assert_eq!(out, b"cpus 64 memory-mib 65536\n");
+        // Seen as success only where the option exists.
+        run(["--limits", DATA_DISK].into_iter().map(Into::into))?;
         for args in [
             &["--limits", "extra"][..],
+            &["--limits", DATA_DISK, "extra"],
             &["kernel", "initrd", "cmdline", "--limits"],
         ] {
             let error = run(args.iter().map(Into::into)).unwrap_err();
