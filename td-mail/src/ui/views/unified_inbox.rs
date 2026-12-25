@@ -44,11 +44,6 @@ const KEYS: &[Key] = &[
     Key::Char('q'),
 ];
 
-/// The first operation number: a message view this list opens numbers
-/// its own from 1 on the same account, and its late answers reach this
-/// view too.
-const FIRST_OP: u64 = 1 << 40;
-
 /// An account's inbox as the view is given it: the account's place in
 /// the session, its name, its backend, the From its replies and drafts
 /// use, the folders an archive or a delete moves to, and its folders as
@@ -125,7 +120,6 @@ pub struct UnifiedInboxView {
     pending_click: bool,
     /// The part a message was last opened from, refreshed on return.
     opened: Option<usize>,
-    next_op_id: u64,
     pending: HashMap<(usize, u64), Pending>,
 }
 
@@ -162,7 +156,6 @@ impl UnifiedInboxView {
             status_message: None,
             pending_click: false,
             opened: None,
-            next_op_id: FIRST_OP,
             pending: HashMap::new(),
         };
         view.refresh();
@@ -334,12 +327,6 @@ impl UnifiedInboxView {
         }
     }
 
-    fn next_op(&mut self) -> u64 {
-        let op = self.next_op_id;
-        self.next_op_id = self.next_op_id.wrapping_add(1);
-        op
-    }
-
     /// `command` for the selected message's account, remembered as
     /// `pending` once sent; whether it was.
     fn send_op(
@@ -434,7 +421,7 @@ impl UnifiedInboxView {
 
     /// The message marked read or unread on its account.
     fn mark(&mut self, part: usize, id: &str, seen: bool) {
-        let op_id = self.next_op();
+        let op_id = super::next_write_id();
         let command = if seen {
             BackendCommand::MarkEmailRead {
                 op_id,
@@ -467,7 +454,7 @@ impl UnifiedInboxView {
             return;
         }
         let flagged = !email.keywords.contains_key("$flagged");
-        let op_id = self.next_op();
+        let op_id = super::next_write_id();
         let command = BackendCommand::SetEmailFlagged {
             op_id,
             id: id.clone(),
@@ -509,7 +496,7 @@ impl UnifiedInboxView {
         let Some(email) = part.emails.get(email_index).cloned() else {
             return;
         };
-        let op_id = self.next_op();
+        let op_id = super::next_write_id();
         let command = BackendCommand::MoveEmail {
             op_id,
             id: email.id.clone(),
@@ -1422,7 +1409,7 @@ mod tests {
 
     /// `u` and `f` toggle the selected message on its account, a refusal
     /// putting it back; an answer with the operation's number but another
-    /// message (a message view's own, numbered from 1) is not its answer.
+    /// message is not its answer.
     #[test]
     fn toggles_go_to_the_messages_account_and_answers_match_the_message() {
         let (mut view, _home_rx, work_rx) = two(50);
@@ -1432,7 +1419,6 @@ mod tests {
             Ok(BackendCommand::MarkEmailRead { op_id, id }) if id == "w1" => op_id,
             _ => panic!("expected the work account to mark it read"),
         };
-        assert!(read >= FIRST_OP);
         assert!(!view.row(0).marked);
         view.handle_key(Key::Char('f'), 10);
         let flag = match work_rx.try_recv() {
@@ -1450,6 +1436,7 @@ mod tests {
             action: crate::backend::EmailMutationAction::SetFlagged(true),
             result: Err("refused".to_string()),
         };
+        assert_ne!(flag, read);
         assert!(!view.on_account_response(1, &answer(flag, "other")));
         assert!(view.row(0).label.starts_with("F "));
         assert!(view.on_account_response(1, &answer(flag, "w1")));

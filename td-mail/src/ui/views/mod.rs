@@ -31,6 +31,57 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 use td_civil::Zone;
 
+/// Replies reach every view on an account, including views opened after
+/// the sender closed. Only the sender may consume a mutation's answer.
+fn next_write_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn mutation_label(action: &crate::backend::EmailMutationAction) -> &'static str {
+    use crate::backend::EmailMutationAction::*;
+    match action {
+        MarkRead => "Mark read",
+        MarkUnread => "Mark unread",
+        SetFlagged(_) => "Flag update",
+        Move => "Move",
+        Destroy => "Expire",
+    }
+}
+
+enum PendingWriteOp {
+    Flag {
+        email_id: String,
+        old_flagged: bool,
+    },
+    Seen {
+        email_id: String,
+        old_seen: bool,
+    },
+    Move {
+        email: Box<crate::jmap::types::Email>,
+        from_index: usize,
+    },
+}
+
+impl PendingWriteOp {
+    fn take(
+        writes: &mut std::collections::HashMap<u64, Self>,
+        op_id: u64,
+        id: &str,
+    ) -> Option<Self> {
+        let expected = match writes.get(&op_id)? {
+            Self::Flag { email_id, .. } | Self::Seen { email_id, .. } => email_id,
+            Self::Move { email, .. } => &email.id,
+        };
+        if expected != id {
+            return None;
+        }
+        writes.remove(&op_id)
+    }
+}
+
 /// The system zone, read once. `td_civil_std::local_zone` opens and parses `/etc/localtime`,
 /// and this is called from a render path.
 static ZONE: OnceLock<Zone> = OnceLock::new();

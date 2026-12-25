@@ -1,4 +1,4 @@
-use crate::backend::{BackendCommand, BackendResponse, EmailMutationAction, PictureUnavailable};
+use crate::backend::{BackendCommand, BackendResponse, PictureUnavailable};
 use crate::compose;
 use crate::jmap::types::{Email, Mailbox};
 use crate::rules;
@@ -123,8 +123,16 @@ fn extract_urls(text: &str) -> Vec<String> {
 }
 
 enum PendingWriteOp {
-    Flag { old_flagged: bool },
-    Seen { old_seen: bool },
+    Flag { old_flagged: bool, email_id: String },
+    Seen { old_seen: bool, email_id: String },
+}
+
+impl PendingWriteOp {
+    fn email_id(&self) -> &str {
+        match self {
+            Self::Flag { email_id, .. } | Self::Seen { email_id, .. } => email_id,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -151,7 +159,7 @@ pub struct EmailView {
     pending_forward: bool,
     pending_compose: Option<compose::ComposeDraft>,
     status_message: Option<std::borrow::Cow<'static, str>>,
-    next_write_op_id: u64,
+    // Navigation can leave a previous message's write in flight.
     pending_write_ops: HashMap<u64, PendingWriteOp>,
     attachment_picking: bool,
     attachment_cursor: usize,
@@ -221,7 +229,6 @@ impl EmailView {
             pending_forward: false,
             pending_compose: None,
             status_message: None,
-            next_write_op_id: 1,
             pending_write_ops: HashMap::new(),
             attachment_picking: false,
             attachment_cursor: 0,
@@ -298,7 +305,7 @@ impl EmailView {
             id: self.email_id.clone(),
         });
         if !self.read_only {
-            let op_id = self.next_op_id();
+            let op_id = super::next_write_id();
             let _ = self.cmd_tx.send(BackendCommand::MarkEmailRead {
                 op_id,
                 id: self.email_id.clone(),
@@ -536,12 +543,6 @@ impl EmailView {
         });
     }
 
-    fn next_op_id(&mut self) -> u64 {
-        let id = self.next_write_op_id;
-        self.next_write_op_id = self.next_write_op_id.wrapping_add(1);
-        id
-    }
-
     fn set_flagged(&mut self, flagged: bool) {
         if let Some(ref mut email) = self.email {
             if flagged {
@@ -751,12 +752,21 @@ impl EmailView {
     }
 
     fn rollback_pending_write(&mut self, op: PendingWriteOp) {
+        let shown = self
+            .email
+            .as_ref()
+            .is_some_and(|mail| mail.id == op.email_id());
         match op {
-            PendingWriteOp::Flag { old_flagged } => self.set_flagged(old_flagged),
-            PendingWriteOp::Seen { old_seen } => {
-                self.set_seen(old_seen);
-                let id = self.email_id.clone();
-                self.set_nav_unread(&id, !old_seen);
+            PendingWriteOp::Flag { old_flagged, .. } => {
+                if shown {
+                    self.set_flagged(old_flagged);
+                }
+            }
+            PendingWriteOp::Seen { old_seen, email_id } => {
+                if shown {
+                    self.set_seen(old_seen);
+                }
+                self.set_nav_unread(&email_id, !old_seen);
             }
         }
     }
@@ -773,7 +783,7 @@ impl EmailView {
             return ViewAction::Continue;
         };
 
-        let op_id = self.next_op_id();
+        let op_id = super::next_write_id();
         let send_result = self.cmd_tx.send(BackendCommand::MoveEmail {
             op_id,
             id: self.email_id.clone(),
@@ -790,7 +800,7 @@ impl EmailView {
     }
 
     fn move_to_mailbox_id(&mut self, target_id: String) -> ViewAction {
-        let op_id = self.next_op_id();
+        let op_id = super::next_write_id();
         let send_result = self.cmd_tx.send(BackendCommand::MoveEmail {
             op_id,
             id: self.email_id.clone(),
@@ -849,7 +859,7 @@ impl EmailView {
             return ViewAction::Continue;
         }
 
-        let op_id = self.next_op_id();
+        let op_id = super::next_write_id();
         let send_result = self.cmd_tx.send(BackendCommand::DestroyEmail {
             op_id,
             id: self.email_id.clone(),
@@ -1165,6 +1175,17 @@ impl View for EmailView {
             return ViewAction::Continue;
         }
 
+        // Navigation changes the target before its body and keywords arrive.
+        if matches!(key, Key::Char('*' | 'u'))
+            && (self.loading
+                || self
+                    .email
+                    .as_ref()
+                    .is_none_or(|mail| mail.id != self.email_id))
+        {
+            return ViewAction::Continue;
+        }
+
         // Reading the message is the pane's; the view keeps only the keys
         // that mean something else here.
         if let Some(scroll) = text_scroll(key) {
@@ -1244,17 +1265,23 @@ impl View for EmailView {
                 if let Some(ref email) = self.email {
                     let old_flagged = email.keywords.contains_key("$flagged");
                     let new_flagged = !old_flagged;
-                    let op_id = self.next_op_id();
-                    self.pending_write_ops
-                        .insert(op_id, PendingWriteOp::Flag { old_flagged });
+                    let op_id = super::next_write_id();
+                    self.pending_write_ops.insert(
+                        op_id,
+                        PendingWriteOp::Flag {
+                            old_flagged,
+                            email_id: self.email_id.clone(),
+                        },
+                    );
                     self.set_flagged(new_flagged);
                     if let Err(e) = self.cmd_tx.send(BackendCommand::SetEmailFlagged {
                         op_id,
                         id: self.email_id.clone(),
                         flagged: new_flagged,
                     }) {
-                        self.pending_write_ops.remove(&op_id);
-                        self.set_flagged(old_flagged);
+                        if let Some(op) = self.pending_write_ops.remove(&op_id) {
+                            self.rollback_pending_write(op);
+                        }
                         self.status_message = Some(format!("Flag update failed: {}", e).into());
                     }
                 }
@@ -1264,12 +1291,17 @@ impl View for EmailView {
                 if let Some(ref email) = self.email {
                     let old_seen = email.keywords.contains_key("$seen");
                     let new_seen = !old_seen;
-                    let op_id = self.next_op_id();
-                    self.pending_write_ops
-                        .insert(op_id, PendingWriteOp::Seen { old_seen });
-                    self.set_seen(new_seen);
+                    let op_id = super::next_write_id();
                     let id = self.email_id.clone();
                     self.set_nav_unread(&id, !new_seen);
+                    self.pending_write_ops.insert(
+                        op_id,
+                        PendingWriteOp::Seen {
+                            old_seen,
+                            email_id: id,
+                        },
+                    );
+                    self.set_seen(new_seen);
                     let send_result = if new_seen {
                         self.cmd_tx.send(BackendCommand::MarkEmailRead {
                             op_id,
@@ -1282,8 +1314,9 @@ impl View for EmailView {
                         })
                     };
                     if let Err(e) = send_result {
-                        self.pending_write_ops.remove(&op_id);
-                        self.set_seen(old_seen);
+                        if let Some(op) = self.pending_write_ops.remove(&op_id) {
+                            self.rollback_pending_write(op);
+                        }
                         self.status_message =
                             Some(format!("Read state update failed: {}", e).into());
                     }
@@ -1580,7 +1613,6 @@ impl View for EmailView {
                         self.rerender_text();
                         self.ask_pictures();
                         self.error = None;
-                        self.pending_write_ops.clear();
                     }
                     Err(e) => {
                         self.error = Some(format!("Failed to load email: {}", e));
@@ -1639,17 +1671,15 @@ impl View for EmailView {
                 id,
                 action,
                 result,
-            } if *id == self.email_id => {
+            } if self
+                .pending_write_ops
+                .get(op_id)
+                .is_some_and(|op| op.email_id() == id) =>
+            {
                 if let Some(pending) = self.pending_write_ops.remove(op_id) {
                     if let Err(e) = result {
                         self.rollback_pending_write(pending);
-                        let action_label = match action {
-                            EmailMutationAction::MarkRead => "Mark read",
-                            EmailMutationAction::MarkUnread => "Mark unread",
-                            EmailMutationAction::SetFlagged(_) => "Flag update",
-                            EmailMutationAction::Move => "Move",
-                            EmailMutationAction::Destroy => "Expire",
-                        };
+                        let action_label = super::mutation_label(action);
                         self.status_message =
                             Some(format!("{} failed: {}", action_label, e).into());
                     }
@@ -2805,7 +2835,70 @@ mod tests {
         assert!(page_of(&view).is_none());
     }
 
-    /// The key of the text the scene shows, and the text itself.
+    #[test]
+    fn failed_seen_write_after_navigation_restores_only_the_previous_message() {
+        let (mut view, receiver) = loaded_view("preview");
+        view.nav_entries = vec![
+            EmailNavEntry {
+                id: "e1".into(),
+                unread: true,
+            },
+            EmailNavEntry {
+                id: "e2".into(),
+                unread: true,
+            },
+        ];
+        view.handle_key(Key::Char('u'), 10);
+        let op_id = receiver
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                BackendCommand::MarkEmailRead { op_id, .. } => Some(op_id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(view.navigate_unread(true));
+        while receiver.try_recv().is_ok() {}
+        for key in ['*', 'u'] {
+            view.handle_key(Key::Char(key), 10);
+        }
+        assert!(receiver.try_recv().is_err());
+        assert!(!view.on_response(&BackendResponse::EmailMutation {
+            op_id,
+            id: "e2".into(),
+            action: crate::backend::EmailMutationAction::MarkRead,
+            result: Err("wrong message".into()),
+        }));
+        let mut next = make_email("e2", "second", "preview");
+        next.keywords.insert("$seen".into(), true);
+        view.on_response(&BackendResponse::EmailBody {
+            id: "e2".into(),
+            result: Box::new(Ok(next)),
+        });
+        assert!(view.on_response(&BackendResponse::EmailMutation {
+            op_id,
+            id: "e1".into(),
+            action: crate::backend::EmailMutationAction::MarkRead,
+            result: Err("refused".into()),
+        }));
+        assert!(view.nav_entries.first().unwrap().unread);
+        assert!(!view.nav_entries.last().unwrap().unread);
+        assert!(view.email.as_ref().unwrap().keywords.contains_key("$seen"));
+    }
+
+    #[test]
+    fn a_disconnected_sender_restores_the_unread_navigation_entry() {
+        let (mut view, receiver) = loaded_view("preview");
+        view.nav_entries.push(EmailNavEntry {
+            id: "e1".into(),
+            unread: true,
+        });
+        drop(receiver);
+        view.handle_key(Key::Char('u'), 10);
+        assert!(view.pending_write_ops.is_empty());
+        assert!(!view.email.as_ref().unwrap().keywords.contains_key("$seen"));
+        assert!(view.nav_entries.first().unwrap().unread);
+    }
+
     #[test]
     fn read_only_unread_navigation_preserves_flags() {
         let (mut view, receiver) = loaded_view("preview");

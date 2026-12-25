@@ -1,4 +1,5 @@
-use crate::backend::{BackendCommand, BackendResponse, EmailMutationAction};
+use super::PendingWriteOp;
+use crate::backend::{BackendCommand, BackendResponse};
 use crate::compose;
 use crate::jmap::types::{Email, Mailbox};
 use crate::rules;
@@ -32,21 +33,6 @@ const KEYS: &[Key] = &[
     Key::Char('q'),
 ];
 
-enum PendingWriteOp {
-    Flag {
-        email_id: String,
-        old_flagged: bool,
-    },
-    Seen {
-        email_id: String,
-        old_seen: bool,
-    },
-    Move {
-        email: Box<Email>,
-        from_index: usize,
-    },
-}
-
 pub struct ThreadView {
     read_only: bool,
     cmd_tx: mpsc::Sender<BackendCommand>,
@@ -59,7 +45,6 @@ pub struct ThreadView {
     error: Option<String>,
     pending_click: bool,
     status_message: Option<String>,
-    next_write_op_id: u64,
     pending_write_ops: HashMap<u64, PendingWriteOp>,
     mailboxes: Vec<Mailbox>,
     archive_folder: String,
@@ -100,7 +85,6 @@ impl ThreadView {
             error: None,
             pending_click: false,
             status_message: None,
-            next_write_op_id: 1,
             pending_write_ops: HashMap::new(),
             mailboxes,
             archive_folder,
@@ -206,12 +190,6 @@ impl ThreadView {
         }
     }
 
-    fn next_op_id(&mut self) -> u64 {
-        let id = self.next_write_op_id;
-        self.next_write_op_id = self.next_write_op_id.wrapping_add(1);
-        id
-    }
-
     fn set_email_flag_state(&mut self, email_id: &str, flagged: bool) {
         if let Some(email) = self.emails.iter_mut().find(|e| e.id == email_id) {
             if flagged {
@@ -277,7 +255,7 @@ impl ThreadView {
             id: email_id.clone(),
         });
         if !was_seen && !self.read_only {
-            let op_id = self.next_op_id();
+            let op_id = super::next_write_id();
             self.pending_write_ops.insert(
                 op_id,
                 PendingWriteOp::Seen {
@@ -290,8 +268,9 @@ impl ThreadView {
                 op_id,
                 id: email_id.clone(),
             }) {
-                self.pending_write_ops.remove(&op_id);
-                self.set_email_seen_state(&email_id, false);
+                if let Some(op) = self.pending_write_ops.remove(&op_id) {
+                    self.rollback_pending_write(op);
+                }
                 self.status_message = Some(format!("Mark read failed: {}", e));
             }
         }
@@ -313,62 +292,59 @@ impl ThreadView {
             ));
             return;
         };
-        let Some(email) = self.emails.get(self.cursor).cloned() else {
+        if self.cursor >= self.emails.len() {
             return;
-        };
+        }
         let from_index = self.cursor;
-        let op_id = self.next_op_id();
+        let op_id = super::next_write_id();
+        let email = self.emails.remove(from_index);
+        let id = email.id.clone();
         self.pending_write_ops.insert(
             op_id,
             PendingWriteOp::Move {
-                email: Box::new(email.clone()),
+                email: Box::new(email),
                 from_index,
             },
         );
         let send_result = self.cmd_tx.send(BackendCommand::MoveEmail {
             op_id,
-            id: email.id.clone(),
+            id,
             to_mailbox_id: target_id,
         });
-        self.emails.remove(from_index);
         if self.cursor >= self.emails.len() && self.cursor > 0 {
             self.cursor -= 1;
         }
         if let Err(e) = send_result {
-            self.pending_write_ops.remove(&op_id);
-            let insert_at = from_index.min(self.emails.len());
-            self.emails.insert(insert_at, email);
-            self.cursor = insert_at;
+            if let Some(op) = self.pending_write_ops.remove(&op_id) {
+                self.rollback_pending_write(op);
+            }
             self.status_message = Some(format!("{} failed: {}", action_label, e));
         }
     }
 
     fn expire_selected_now(&mut self) {
-        let Some(email) = self.emails.get(self.cursor).cloned() else {
+        if self.cursor >= self.emails.len() {
             return;
-        };
+        }
         let from_index = self.cursor;
-        let op_id = self.next_op_id();
+        let op_id = super::next_write_id();
+        let email = self.emails.remove(from_index);
+        let id = email.id.clone();
         self.pending_write_ops.insert(
             op_id,
             PendingWriteOp::Move {
-                email: Box::new(email.clone()),
+                email: Box::new(email),
                 from_index,
             },
         );
-        let send_result = self.cmd_tx.send(BackendCommand::DestroyEmail {
-            op_id,
-            id: email.id.clone(),
-        });
-        self.emails.remove(from_index);
+        let send_result = self.cmd_tx.send(BackendCommand::DestroyEmail { op_id, id });
         if self.cursor >= self.emails.len() && self.cursor > 0 {
             self.cursor -= 1;
         }
         if let Err(e) = send_result {
-            self.pending_write_ops.remove(&op_id);
-            let insert_at = from_index.min(self.emails.len());
-            self.emails.insert(insert_at, email);
-            self.cursor = insert_at;
+            if let Some(op) = self.pending_write_ops.remove(&op_id) {
+                self.rollback_pending_write(op);
+            }
             self.status_message = Some(format!("Expire failed: {}", e));
         }
     }
@@ -458,7 +434,7 @@ impl View for ThreadView {
                     let email_id = email.id.clone();
                     let old_flagged = email.keywords.contains_key("$flagged");
                     let new_flagged = !old_flagged;
-                    let op_id = self.next_op_id();
+                    let op_id = super::next_write_id();
                     self.pending_write_ops.insert(
                         op_id,
                         PendingWriteOp::Flag {
@@ -472,8 +448,9 @@ impl View for ThreadView {
                         id: email_id.clone(),
                         flagged: new_flagged,
                     }) {
-                        self.pending_write_ops.remove(&op_id);
-                        self.set_email_flag_state(&email_id, old_flagged);
+                        if let Some(op) = self.pending_write_ops.remove(&op_id) {
+                            self.rollback_pending_write(op);
+                        }
                         self.status_message = Some(format!("Flag update failed: {}", e));
                     }
                 }
@@ -484,7 +461,7 @@ impl View for ThreadView {
                     let email_id = email.id.clone();
                     let old_seen = email.keywords.contains_key("$seen");
                     let new_seen = !old_seen;
-                    let op_id = self.next_op_id();
+                    let op_id = super::next_write_id();
                     self.pending_write_ops.insert(
                         op_id,
                         PendingWriteOp::Seen {
@@ -505,8 +482,9 @@ impl View for ThreadView {
                         })
                     };
                     if let Err(e) = send_result {
-                        self.pending_write_ops.remove(&op_id);
-                        self.set_email_seen_state(&email_id, old_seen);
+                        if let Some(op) = self.pending_write_ops.remove(&op_id) {
+                            self.rollback_pending_write(op);
+                        }
                         self.status_message = Some(format!("Read state update failed: {}", e));
                     }
                 }
@@ -599,11 +577,12 @@ impl View for ThreadView {
             }
             BackendResponse::EmailMutation {
                 op_id,
-                id: _,
+                id,
                 action,
                 result,
             } => {
-                if let Some(pending) = self.pending_write_ops.remove(op_id) {
+                if let Some(pending) = PendingWriteOp::take(&mut self.pending_write_ops, *op_id, id)
+                {
                     match result {
                         Ok(_) => {
                             // No refresh: optimistic update + cache already
@@ -611,13 +590,7 @@ impl View for ThreadView {
                         }
                         Err(e) => {
                             self.rollback_pending_write(pending);
-                            let action_label = match action {
-                                EmailMutationAction::MarkRead => "Mark read",
-                                EmailMutationAction::MarkUnread => "Mark unread",
-                                EmailMutationAction::SetFlagged(_) => "Flag update",
-                                EmailMutationAction::Move => "Move",
-                                EmailMutationAction::Destroy => "Expire",
-                            };
+                            let action_label = super::mutation_label(action);
                             self.status_message = Some(format!("{} failed: {}", action_label, e));
                         }
                     }
@@ -737,6 +710,35 @@ mod tests {
             None,
         );
         (view, cmd_rx)
+    }
+
+    #[test]
+    fn thread_move_rollback_uses_the_pending_message() {
+        let (mut view, receiver) = make_view(None);
+        view.on_response(&messages("mbox-inbox"));
+        view.move_selected_to_folder("Archive", "Archive");
+        let op_id = receiver
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                BackendCommand::MoveEmail { op_id, .. } => Some(op_id),
+                _ => None,
+            })
+            .unwrap();
+        let refusal = |id: &str| BackendResponse::EmailMutation {
+            op_id,
+            id: id.into(),
+            action: crate::backend::EmailMutationAction::Move,
+            result: Err("move refused".into()),
+        };
+        assert!(!view.on_response(&refusal("e2")));
+        assert_eq!(view.emails.len(), 1);
+        assert!(view.on_response(&refusal("e1")));
+        assert_eq!(view.emails.len(), 2);
+        drop(receiver);
+        view.expire_selected_now();
+        assert_eq!(view.emails.len(), 2);
+        assert_eq!(view.emails.first().unwrap().id, "e1");
+        assert!(view.pending_write_ops.is_empty());
     }
 
     #[test]
