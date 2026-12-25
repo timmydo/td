@@ -1749,15 +1749,30 @@ impl Lines {
 /// bidirectional characters that could make one command look like
 /// another.
 pub fn visible(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    for c in line.chars() {
-        if hidden(c) {
-            out.push_str(&format!("<U+{:04X}>", u32::from(c)));
-        } else {
-            out.push(c);
+    Visible(line).to_string()
+}
+
+/// What it holds, as `visible` shows it, for a caller's own storage.
+pub struct Visible<T>(pub T);
+
+impl<T: std::fmt::Display> std::fmt::Display for Visible<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        struct Shown<'a, 'b>(&'a mut std::fmt::Formatter<'b>);
+        impl Write for Shown<'_, '_> {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                for c in text.chars() {
+                    if hidden(c) {
+                        write!(self.0, "<U+{:04X}>", u32::from(c))?;
+                    } else {
+                        self.0.write_char(c)?;
+                    }
+                }
+                Ok(())
+            }
         }
+        write!(Shown(f), "{}", self.0)
     }
-    out
 }
 
 pub(crate) fn hidden(c: char) -> bool {

@@ -1174,6 +1174,141 @@ fn repository_holding(path: &Path) -> Option<&Path> {
     git_directory.or(is_repository(path).then_some(path))
 }
 
+/// How far below a writable directory git repositories are looked for,
+/// how many entries are read doing it, and how many are named, each by a
+/// name of at most so many bytes.
+const LOOK_DEPTH: usize = 3;
+const LOOK_ENTRIES: usize = 4096;
+const LOOK_NAMED: usize = 3;
+const LOOK_NAME_BYTES: usize = 256;
+
+/// The git repositories a workspace that may write `path` could change
+/// (DESIGN.md §8, "What the jail does not protect"), said for the human:
+/// `path` itself, or those a bounded look below it finds, through no link
+/// and into no repository found. None where the whole look found none.
+pub fn repositories_warning(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+) -> Result<Option<String>, td_alloc::Error> {
+    const RISK: &str = "What runs in the workspace can change their hooks and configuration, which git obeys when you run it there. For work to be committed, use a repository template with the repository's path as its remote instead.";
+    if is_repository(path) {
+        let own = format_args!("This is a git repository. {RISK}");
+        return said(admission, own).map(Some);
+    }
+    let (named, more, whole) = repositories_below(admission, path)?;
+    if named.is_empty() && more == 0 {
+        if whole {
+            return Ok(None);
+        }
+        let unknown =
+            format_args!("This may hold git repositories: it is too large to look through. {RISK}");
+        return said(admission, unknown).map(Some);
+    }
+    let found = Found { named, more };
+    let rest = if whole {
+        ""
+    } else {
+        ", and perhaps others, as it is too large to look through"
+    };
+    let below = format_args!("This holds git repositories: {found}{rest}. {RISK}");
+    said(admission, below).map(Some)
+}
+
+/// `text` in admitted storage.
+fn said(
+    admission: &td_alloc::Alloc,
+    text: std::fmt::Arguments<'_>,
+) -> Result<String, td_alloc::Error> {
+    td_alloc::format_in(admission, text).map_err(|_| td_alloc::Error)
+}
+
+/// Repositories as a warning lists them: some by name, and how many more.
+struct Found {
+    named: Vec<String>,
+    more: usize,
+}
+
+impl std::fmt::Display for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (at, name) in self.named.iter().enumerate() {
+            let before = if at == 0 { "" } else { ", " };
+            write!(f, "{before}{name}")?;
+        }
+        match (self.named.is_empty(), self.more) {
+            (true, more) => write!(f, "{more}"),
+            (false, 0) => Ok(()),
+            (false, more) => write!(f, " and {more} more"),
+        }
+    }
+}
+
+/// The repositories found below `path`, the nearest first: the first few
+/// by name, as a card shows it, how many more, and whether everything
+/// within the depth was looked at.
+fn repositories_below(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+) -> Result<(Vec<String>, usize, bool), td_alloc::Error> {
+    let mut named: Vec<String> = Vec::new();
+    let mut found = 0usize;
+    // Directories yet to be read, a level after another; none is `path`.
+    let mut level: Vec<PathBuf> = Vec::new();
+    let mut entries = 0usize;
+    let mut whole = true;
+    'look: for depth in 0..LOOK_DEPTH {
+        let mut below = Vec::new();
+        let top = (depth == 0).then_some(path);
+        for dir in top.into_iter().chain(level.iter().map(PathBuf::as_path)) {
+            // One that cannot be read is one the human's git cannot enter.
+            let Ok(listing) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in listing.flatten() {
+                entries += 1;
+                if entries > LOOK_ENTRIES {
+                    whole = false;
+                    break 'look;
+                }
+                if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let dir = entry.path();
+                if !is_repository(&dir) {
+                    td_alloc::push_in(admission, &mut below, dir)?;
+                    continue;
+                }
+                found += 1;
+                let Ok(name) = dir.strip_prefix(path) else {
+                    continue;
+                };
+                let name = said(
+                    admission,
+                    format_args!("{}", crate::tools::Visible(name.display())),
+                )?;
+                if name.len() <= LOOK_NAME_BYTES {
+                    td_alloc::push_in(admission, &mut named, name)?;
+                }
+            }
+        }
+        level = below;
+    }
+    named.sort_unstable_by(|a, b| {
+        let depth = |name: &str| name.matches('/').count();
+        depth(a).cmp(&depth(b)).then_with(|| a.cmp(b))
+    });
+    named.truncate(LOOK_NAMED);
+    let more = found - named.len();
+    Ok((named, more, whole))
+}
+
+/// The git directory `path` is inside, or a work tree's `.git` it is: a
+/// bare repository's own top is none.
+fn inside_git_directory(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|dir| {
+        dir.file_name() == Some(".git".as_ref()) || (*dir != path && is_git_directory(dir))
+    })
+}
+
 /// The repository a template's remote would name for `chosen`, which
 /// `admit_directory` refuses as being in it: its work tree's top, or a
 /// bare repository itself.
@@ -1241,7 +1376,18 @@ pub fn admit_shared(configured: &[Shared], places: &Places) -> (Vec<Shared>, Vec
                 continue;
             }
         };
-        if let Some(why) = untextual(&path).or_else(|| places.refusal(&path, shared.write)) {
+        let in_git = || {
+            let git = inside_git_directory(&path).filter(|_| shared.write)?;
+            Some(format!(
+                "{} is in the git directory {}, whose hooks and configuration the human's git obeys",
+                path.display(),
+                git.display()
+            ))
+        };
+        if let Some(why) = untextual(&path)
+            .or_else(|| places.refusal(&path, shared.write))
+            .or_else(in_git)
+        {
             notes.push(format!("shared directory refused: {why}"));
             continue;
         }
@@ -2324,7 +2470,85 @@ mod tests {
             ]
         );
         assert_eq!(notes.len(), 3, "{notes:?}");
+        // Inside a git directory only reading is shared; a repository's
+        // top is, with a warning.
+        for (path, write, admitted) in [
+            ("src/repo/.git", true, false),
+            ("src/repo/.git/hooks", true, false),
+            ("src/bare.git/objects", true, false),
+            ("src/repo/.git/hooks", false, true),
+            ("src/repo", true, true),
+            ("src/bare.git", true, true),
+            ("src/repo/sub", true, true),
+        ] {
+            let path = home.join(path);
+            let (given, notes) = admit_shared(&[Shared { path, write }], &places);
+            assert_eq!(given.len() == 1, admitted, "{notes:?}");
+            assert_eq!(
+                notes.iter().any(|note| note.contains("git directory")),
+                !admitted,
+                "{notes:?}"
+            );
+        }
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A repository is found where it is, or a few levels below, and the
+    /// look ends somewhere, saying so.
+    #[test]
+    fn repositories_a_grant_reaches_are_named_within_a_bound() {
+        let owned = td_fs::TempDir::new("td-agent-repositories").unwrap();
+        let base = fs::canonicalize(owned.path()).unwrap();
+        for dir in [
+            "src/td/.git",
+            "src/td/nested/.git",
+            "src/group/bare.git/objects",
+            "src/group/bare.git/refs",
+            "src/a/b/deep/.git",
+            "src/a/b/c/deeper/.git",
+            "plain/a/b/c/d/.git",
+            "large",
+        ] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        fs::write(base.join("src/group/bare.git/HEAD"), "ref: x\n").unwrap();
+        // A linked worktree's or submodule's `.git` is a file.
+        fs::create_dir(base.join("src/linked\nname")).unwrap();
+        fs::write(base.join("src/linked\nname/.git"), "gitdir: /x\n").unwrap();
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        let said = |dir: &str| repositories_warning(&unlimited, &base.join(dir)).unwrap();
+        let whole = said("src/td").unwrap();
+        assert!(whole.starts_with("This is a git repository. "), "{whole}");
+        assert!(whole.contains("repository template"), "{whole}");
+        assert!(said("src/group/bare.git").is_some());
+        let below = said("src").unwrap();
+        assert!(
+            below.starts_with(
+                "This holds git repositories: linked<U+000A>name, td, group/bare.git and 1 more. "
+            ),
+            "{below}"
+        );
+        assert_eq!(said("plain"), None);
+        std::os::unix::fs::symlink(base.join("src/td"), base.join("plain/link")).unwrap();
+        assert_eq!(said("plain"), None);
+        for n in 0..=LOOK_ENTRIES {
+            fs::write(base.join(format!("large/{n}")), "").unwrap();
+        }
+        let large = said("large").unwrap();
+        assert!(
+            large.starts_with("This may hold git repositories"),
+            "{large}"
+        );
+        // Every path's warning fits a line of a card.
+        for n in 0..4 {
+            let long = format!("long/{n}{}", "\u{202e}".repeat(80));
+            fs::create_dir_all(base.join(long).join(".git")).unwrap();
+        }
+        let long = said("long").unwrap();
+        assert!(
+            long.starts_with("This holds git repositories: 4. "),
+            "{long}"
+        );
     }
 
     #[test]

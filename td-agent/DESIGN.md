@@ -4573,9 +4573,12 @@ directory when it is chosen, before the
 conversation exists, and says a refusal by name (§8, Admission). A
 repository's top, a work tree's or a bare one, and anything inside a git
 directory are refused too; a work tree's subdirectory is admitted, since
-its `.git` is out of the jail's reach. The shared directories,
+its `.git` is out of the jail's reach, and so is a directory with
+repositories below it, which a note names (§8, "What the jail does not
+protect"). The shared directories,
 `[[shared]]` in configuration, none by default, are admitted once at
-the window's start, each refused one named and left out. Without the
+the window's start, each refused one named and left out, and each a
+workspace may write that is or holds a repository said. Without the
 launch's td-jail and td-txt no workspace is made
 ("Templates"). A conversation's `meta` records its workspace,
 `{"kind": "scratch"}` or `{"kind": "directory", "path": …}`, fixed at
@@ -4942,7 +4945,10 @@ of it acts with no decision by the human:
   links the jail planted there. The human reviews through td-agent's
   diff view or the publish repository, not by committing in a worktree;
 - git repositories other than td-agent's own: a nested `.git` the jail
-  creates inside a worktree, which the human's git or prompt may read;
+  creates inside a worktree, which the human's git or prompt may read,
+  and the human's own repositories in a directory a workspace may write,
+  whose hooks and configuration the jail can change and the human's git
+  then obeys;
 - the human's global git configuration acting on jail-written content: a
   `.gitattributes` naming a filter the human configured, such as LFS;
 - and the ordinary case: a build script, Makefile, `.cargo/config.toml`
@@ -4953,6 +4959,20 @@ inherent to the product. td-agent shows the diff of each step's file
 changes, and its workspace card recommends against opening an untrusted
 workspace in tools that execute on open. The design claims no more than
 this.
+
+The human's own repositories are named before they are given
+(`repositories_warning`): on `request_directory`'s card for writing, and
+in a note for a directory workspace and for a shared directory, a
+template's included, that workspaces may write. The look is at the
+directory itself and three levels below, at most 4,096 entries, through
+no link and into no repository found; past the entries it says there may
+be more, and never refuses for that. The warning points to a repository
+template, whose workspace commits without reaching the human's `.git`.
+Read-only `.git` mounts are not used: they would stop commits, and a
+nested repository can be renamed away and another made in its place. What
+is refused is a directory inside a git directory, which nobody's work
+needs written: as a directory workspace always, and as a shared directory
+or a grant when it is to be written.
 
 **Admission.** Every worktree, shared directory, the workspace root, any
 extra directory granted later, and every mount of the git chain passes the
@@ -6989,7 +7009,9 @@ directory and git tools, as far as the workspace has what they act on.
   default, `write`, or `revoke`; an unconfined workspace (§8) refuses it,
   every directory being reachable already. At most 16 grants are
   retained in trusted conversation metadata. New or changed access always requires a fresh human
-  card, including in auto mode; rules cannot release it. Revocation narrows
+  card, including in auto mode; rules cannot release it. A card for writing
+  names the git repositories the directory is or holds (§8, "What the jail
+  does not protect"). Revocation narrows
   access without a card. Grants are checked against sensitive places and
   admitted local remotes before/after consent and on each preparation, then
   pass td-jail's mount admission. Paths are canonical; a replaced symlink

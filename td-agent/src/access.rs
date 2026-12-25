@@ -46,6 +46,30 @@ pub fn admitted(state: &StateDir, requested: &[Shared]) -> Result<Vec<Shared>, S
     Ok(grants)
 }
 
+/// What a grant's card says beneath its title.
+pub fn card(
+    admission: &td_alloc::Alloc,
+    path: &Path,
+    write: bool,
+) -> Result<Vec<String>, td_alloc::Error> {
+    let shown = format_args!("{}", crate::tools::Visible(path.display()));
+    let shown = td_alloc::format_in(admission, shown).map_err(|_| td_alloc::Error)?;
+    let kept = "This conversation's commands and tools will retain this directory grant until revoked or deleted. Programs in it can run with the workspace's authority.";
+    let mut details = td_alloc::with_capacity_in(admission, 3)?;
+    td_alloc::push_in(admission, &mut details, shown)?;
+    td_alloc::push_in(
+        admission,
+        &mut details,
+        td_alloc::string_in(admission, kept)?,
+    )?;
+    if write {
+        if let Some(warning) = workspace::repositories_warning(admission, path)? {
+            td_alloc::push_in(admission, &mut details, warning)?;
+        }
+    }
+    Ok(details)
+}
+
 pub fn disjoint(grants: &[Shared], policy: &jail::Policy) -> Result<(), String> {
     for grant in grants {
         let paths = policy
@@ -102,6 +126,32 @@ mod tests {
         policy.home = PathBuf::new();
         policy.read.push("/home/tester/data/subdir".into());
         assert!(disjoint(&grants, &policy).is_err());
+    }
+    /// The person who grants a repository, or a directory of them, for
+    /// writing is told so on the card.
+    #[test]
+    fn a_write_card_names_the_git_repositories_it_reaches() {
+        let owned = td_fs::TempDir::new("grant-card").unwrap();
+        let root = std::fs::canonicalize(owned.path()).unwrap();
+        std::fs::create_dir_all(root.join("td/.git")).unwrap();
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        let card = |path: &Path, write| card(&unlimited, path, write).unwrap();
+        assert_eq!(card(&root, false).len(), 2);
+        let above = card(&root, true);
+        assert!(above.last().unwrap().contains("git repositories: td. "));
+        let itself = card(&root.join("td"), true);
+        assert!(itself.last().unwrap().contains("is a git repository"));
+        // A refused allocation is an error, never a card without the
+        // warning.
+        for attempts in 0..8 {
+            let few = td_alloc::Alloc::new(attempts);
+            if let Ok(card) = super::card(&few, &root, true) {
+                assert_eq!(card, above);
+            }
+        }
+        assert!(super::card(&td_alloc::Alloc::new(3), &root, true).is_err());
+        std::fs::remove_dir(root.join("td/.git")).unwrap();
+        assert_eq!(card(&root, true).len(), 2);
     }
     #[test]
     fn revoke_matches_aliases_and_replaced_stored_paths() {

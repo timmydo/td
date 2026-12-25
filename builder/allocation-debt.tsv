@@ -861,8 +861,8 @@ td-agent/src/confirm.rs	allocating-conversion	10
 td-agent/src/confirm.rs	allocation-macro	37
 td-agent/src/confirm.rs	unchecked-growth-or-clone	15
 td-agent/src/conversation.rs	allocating-constructor	1
-td-agent/src/conversation.rs	allocating-conversion	160
-td-agent/src/conversation.rs	allocation-macro	234
+td-agent/src/conversation.rs	allocating-conversion	159
+td-agent/src/conversation.rs	allocation-macro	233
 td-agent/src/conversation.rs	heap-owner	3
 td-agent/src/conversation.rs	unchecked-growth-or-clone	361
 td-agent/src/cost.rs	allocating-conversion	1
@@ -1065,10 +1065,10 @@ td-agent/src/toolhost.rs	allocating-conversion	12
 td-agent/src/toolhost.rs	allocation-macro	23
 td-agent/src/toolhost.rs	heap-owner	4
 td-agent/src/toolhost.rs	unchecked-growth-or-clone	26
-td-agent/src/tools.rs	allocating-constructor	2
-td-agent/src/tools.rs	allocating-conversion	96
-td-agent/src/tools.rs	allocation-macro	141
-td-agent/src/tools.rs	unchecked-growth-or-clone	30
+td-agent/src/tools.rs	allocating-constructor	1
+td-agent/src/tools.rs	allocating-conversion	97
+td-agent/src/tools.rs	allocation-macro	140
+td-agent/src/tools.rs	unchecked-growth-or-clone	28
 td-agent/src/ui.rs	allocating-conversion	99
 td-agent/src/ui.rs	allocation-macro	145
 td-agent/src/ui.rs	heap-owner	2
@@ -1097,7 +1097,7 @@ td-agent/src/wire.rs	allocation-macro	18
 td-agent/src/wire.rs	unchecked-growth-or-clone	20
 td-agent/src/workspace.rs	allocating-constructor	1
 td-agent/src/workspace.rs	allocating-conversion	89
-td-agent/src/workspace.rs	allocation-macro	83
+td-agent/src/workspace.rs	allocation-macro	84
 td-agent/src/workspace.rs	heap-owner	1
 td-agent/src/workspace.rs	unchecked-growth-or-clone	70
 td-alloc-std/src/hash_map.rs	direct-reservation	1

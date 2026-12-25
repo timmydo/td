@@ -5954,9 +5954,19 @@ impl Session {
             {
                 return Ok(Err(why));
             }
-            if let Err(why) = self.explicit_access(started, "request_directory", None,
-                format!("Grant {access} directory access"), vec![tools::visible(&path.display().to_string()),
-                "This conversation's commands and tools will retain this directory grant until revoked or deleted. Programs in it can run with the workspace's authority.".into()])? { return Ok(Err(why)); }
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let Ok(details) = crate::access::card(&admission, &path, access == "write") else {
+                return Ok(Err("there is no memory for the grant's card".into()));
+            };
+            if let Err(why) = self.explicit_access(
+                started,
+                "request_directory",
+                None,
+                format!("Grant {access} directory access"),
+                details,
+            )? {
+                return Ok(Err(why));
+            }
             if let Err(why) = crate::access::admitted(&state, &grants) {
                 return Ok(Err(why));
             }

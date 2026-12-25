@@ -422,7 +422,9 @@ td-sandbox inspect default
 Use `--read` for read-only access. From Super+Enter, choose
 `td-term (sandbox)`, then `default`. Run `cd ~/src/project` in the
 new shell. Files saved elsewhere in the sandbox home stay private. For a normal clone the grant includes its
-`.git` directory. A linked worktree whose `.git` file points outside
+`.git` directory: with `--write`, programs in the sandbox can change its
+hooks and configuration, which your own git obeys when you next run it in
+that checkout, so share a separate clone where you do not trust them. A linked worktree whose `.git` file points outside
 the grant also needs access to the backing repository at its original
 path. To revoke the share, run `td-sandbox unshare default ~/src/project`
 in the regular terminal. Existing sessions retain their view until exit.

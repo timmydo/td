@@ -1005,7 +1005,15 @@ impl Session {
             None => Workspace::Scratch,
             Some(folder) => {
                 match workspace::admit_directory(&folder, places, &self.client.shared) {
-                    Ok(admitted) => Workspace::Directory(admitted),
+                    Ok(admitted) => {
+                        let admission = td_alloc::Alloc::UNLIMITED;
+                        match directory_warning(&admission, &admitted) {
+                            Ok(None) => {}
+                            Ok(Some(warning)) => self.view.note(warning),
+                            Err(_) => self.view.note(UNLOOKED),
+                        }
+                        Workspace::Directory(admitted)
+                    }
                     Err(why) => {
                         self.view.note(format!("no conversation there: {why}"));
                         // A repository is a template's remote: the dialog
@@ -1121,7 +1129,17 @@ impl Session {
                 workspace::plan(&template, &id, data, &places.root, shared)?;
             }
         }
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut warnings = Vec::new();
+        let own_shared = own.as_deref().unwrap_or_default();
+        let looked = repository_warnings(&admission, own_shared, &mut warnings);
         self.keep_templates(next, Some((template.name.as_str(), own)))?;
+        for warning in warnings {
+            self.view.note(warning);
+        }
+        if looked.is_err() {
+            self.view.note(UNLOOKED);
+        }
         let refused = match refused.as_slice() {
             [] => String::new(),
             notes => format!("; its workspaces are not given: {}", notes.join("; ")),
@@ -3444,10 +3462,15 @@ pub fn run(
     match &places {
         Ok(places) => {
             let (shared, mut notes) = workspace::admit_shared(&config.shared(&places.home), places);
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let mut warnings = Vec::new();
+            let mut looked = repository_warnings(&admission, &shared, &mut warnings);
             // A template's own list, admitted as the top-level one is; one
             // that names none takes the top level's.
             for template in &templates {
                 let (shared, refused) = own_shared(template, Some(places));
+                let own = shared.as_deref().unwrap_or_default();
+                looked = looked.and(repository_warnings(&admission, own, &mut warnings));
                 notes.extend(
                     refused
                         .into_iter()
@@ -3467,6 +3490,14 @@ pub fn run(
                     "{} shared directories are not given to workspaces; see serve.log",
                     more.len()
                 )),
+            }
+            for warning in warnings {
+                logged!("td-agent: {warning}");
+                view.note(warning);
+            }
+            if looked.is_err() {
+                logged!("td-agent: {UNLOOKED}");
+                view.note(UNLOOKED);
             }
             client.shared = shared;
             // Every conversation process is handed the lists in its setup
@@ -3739,6 +3770,47 @@ fn own_shared(
     }
 }
 
+/// Said where memory ran out for a look for repositories.
+const UNLOOKED: &str = "directories that workspaces may write could not be looked through for git repositories: there is no memory for it";
+
+/// What is said of a directory workspace at `path` that holds the human's
+/// git repositories, or may.
+fn directory_warning(
+    admission: &td_alloc::Alloc,
+    path: &std::path::Path,
+) -> Result<Option<String>, td_alloc::Error> {
+    let Some(warning) = workspace::repositories_warning(admission, path)? else {
+        return Ok(None);
+    };
+    td_alloc::format_in(admission, format_args!("{}: {warning}", path.display()))
+        .map(Some)
+        .map_err(|_| td_alloc::Error)
+}
+
+/// Adds to `warnings`, once each, what is said of each of `shared` that
+/// workspaces may write and that holds the human's git repositories, or
+/// may.
+fn repository_warnings(
+    admission: &td_alloc::Alloc,
+    shared: &[crate::workspace::Shared],
+    warnings: &mut Vec<String>,
+) -> Result<(), td_alloc::Error> {
+    for shared in shared.iter().filter(|shared| shared.write) {
+        let Some(warning) = directory_warning(admission, &shared.path)? else {
+            continue;
+        };
+        let warning = td_alloc::format_in(
+            admission,
+            format_args!("shared with workspaces for writing: {warning}"),
+        )
+        .map_err(|_| td_alloc::Error)?;
+        if !warnings.contains(&warning) {
+            td_alloc::push_in(admission, warnings, warning)?;
+        }
+    }
+    Ok(())
+}
+
 /// How many conversations' workspaces name the template `name`.
 fn orphans(metas: &[crate::store::Meta], name: &str) -> usize {
     metas
@@ -3999,7 +4071,7 @@ mod tests {
     use super::{
         as_staged, default_model, ended_pushes, forget_rules, held, local_remote, merged_templates,
         names, orphans, own_shared, pushing_entry, reached, refetched, remember, remember_crossing,
-        set_mode, template_shared, with_template, Client, TemplateShared,
+        repository_warnings, set_mode, template_shared, with_template, Client, TemplateShared,
     };
     use super::{kept_template_shared, template_entry};
     use crate::protocol::Down;
@@ -4343,6 +4415,28 @@ mod tests {
         );
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(refused.first().unwrap().contains("gone"), "{refused:?}");
+        // One that holds a repository is said, where it may be written.
+        std::fs::create_dir_all(home.join("notes/own/.git")).unwrap();
+        let mut given = admitted.unwrap();
+        let look = |given: &[crate::workspace::Shared]| {
+            let unlimited = td_alloc::Alloc::UNLIMITED;
+            let mut warnings = Vec::new();
+            // Said once, however many lists share it.
+            for _ in 0..2 {
+                repository_warnings(&unlimited, given, &mut warnings).unwrap();
+            }
+            warnings
+        };
+        let warnings = look(&given);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|w| w.contains("git repositories: own.")),
+            "{warnings:?}"
+        );
+        given.iter_mut().for_each(|shared| shared.write = false);
+        assert!(look(&given).is_empty());
         let (admitted, refused) = own_shared(
             &template(Some(vec![shared("~/gone", false)])),
             Some(&places),
