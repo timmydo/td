@@ -76,7 +76,11 @@ The client sends an X25519 share and answers a HelloRetryRequest for the
 other two. The server takes the first suite of these that the client lists,
 since a client knows which its machine is quick at, and the first group above
 that the client sent a share of. It asks for a share, once, only from a
-client that sent none it can use. A server signs with a P-256 key.
+client that sent none it can use, and only once it knows that all else can
+be settled. The second hello must have that one share and no other, and
+repeat the first in everything but early data, which must be gone, tickets,
+padding and an encrypted hello; the server keeps a digest for that. A server
+signs with a P-256 key.
 
 ### Extensions
 
@@ -85,7 +89,7 @@ groups, signature algorithms, key share, cookie, ALPN, and in TLS 1.2 the
 extended master secret, point formats and renegotiation information. A
 client refuses an extension it did not offer. A server ignores one it does
 not know. A repeated extension is refused, known or not, and a message has
-at most 64.
+at most 64. The same holds for the groups of a client's key shares.
 
 ### Left out
 
@@ -214,7 +218,9 @@ says how long it is), lends it with an output buffer, and writes what comes
 back. `ClientHandshake::receive` takes the handshake by value and returns
 either the handshake, still going, or an established connection. An error
 returns neither, so a failed handshake cannot be continued. With the error
-comes the alert to send, already sealed under the keys in force.
+comes the alert to send, already sealed under the keys in force. A server's
+flight that fails before it is whole takes its ServerHello with it, so that
+alert goes in the clear.
 
 `ServerHandshake` has the same form. It takes a `Service` with each record:
 how to choose an identity, the application protocols, and whom a client must

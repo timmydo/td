@@ -5,6 +5,8 @@ use super::exchange::Group;
 use super::signature::SCHEMES;
 use super::suite::Suite;
 use super::Error;
+use td_primitives::sha::{Digest, Sha256};
+use td_x509::ServerName;
 
 pub(crate) const HEADER: usize = 4;
 
@@ -25,8 +27,18 @@ const ALPN: u16 = 16;
 const SUPPORTED_VERSIONS: u16 = 43;
 const COOKIE: u16 = 44;
 const KEY_SHARE: u16 = 51;
+const EARLY_DATA: u16 = 42;
+/// What a client's second hello may have otherwise: its share, early data,
+/// tickets and padding (4.1.2), and a hello encrypted for another server.
+const RENEWED: &[u16] = &[KEY_SHARE, EARLY_DATA, 41, 21, 0xfe0d];
 
-/// The most extensions in one message, several times what any peer sends.
+/// The longest message but a Certificate: 16 KiB, as no other needs one.
+pub(crate) const MAX_MESSAGE: usize = 1 << 14;
+/// A CertificateVerify holds one signature, of an RSA key of 8192 bits at most.
+pub(crate) const MAX_VERIFY: usize = 4 + 1024;
+/// The whole of what its 24-bit length can say is refused by the storage.
+pub(crate) const MAX_CERTIFICATES: usize = (1 << 24) - 1;
+/// The most extensions, or key shares, in one message, several times what any peer sends.
 const MAX_EXTENSIONS: usize = 64;
 
 const LEGACY_VERSION: u16 = 0x0303;
@@ -57,7 +69,7 @@ impl Protocol {
     }
 }
 
-/// The application protocols a client offers, the preferred first.
+/// The application protocols a side takes, the preferred first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alpn {
     /// No ALPN extension.
@@ -67,7 +79,7 @@ pub enum Alpn {
 }
 
 impl Alpn {
-    const fn offered(self) -> &'static [Protocol] {
+    const fn taken(self) -> &'static [Protocol] {
         match self {
             Self::None => &[],
             Self::Http1 => &[Protocol::Http1],
@@ -124,13 +136,11 @@ impl ClientHello<'_> {
         extension(w, SUPPORTED_GROUPS, |w| {
             w.run16(|w| Group::ALL.iter().try_for_each(|group| w.u16(group.code())))
         })?;
-        extension(w, SIGNATURE_ALGORITHMS, |w| {
-            w.run16(|w| SCHEMES.iter().try_for_each(|scheme| w.u16(scheme.code)))
-        })?;
+        schemes(w)?;
         if self.alpn != Alpn::None {
             extension(w, ALPN, |w| {
                 w.run16(|w| {
-                    let mut names = self.alpn.offered().iter();
+                    let mut names = self.alpn.taken().iter();
                     names.try_for_each(|protocol| w.run8(|w| w.bytes(protocol.name())))
                 })
             })?;
@@ -153,29 +163,383 @@ fn extensions<'a>(
     mut each: impl FnMut(u16, &'a [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut list = Reader::new(list);
-    let mut seen = [None; MAX_EXTENSIONS];
+    let mut seen = Seen::new();
     while !list.is_empty() {
         let kind = list.u16()?;
         let value = list.run16()?;
-        if seen.contains(&Some(kind)) {
-            return Err(Error::Illegal);
-        }
-        let slot = seen.iter_mut().find(|slot| slot.is_none());
-        *slot.ok_or(Error::Limit)? = Some(kind);
+        seen.once(kind)?;
         each(kind, value)?;
     }
     Ok(())
 }
 
-/// An extension that is one list of 16-bit codes, some at least.
-fn codes(value: &[u8]) -> Result<&[[u8; 2]], Error> {
-    let mut value = Reader::new(value);
-    let (codes, half) = value.run16()?.as_chunks();
-    value.end()?;
-    if codes.is_empty() || !half.is_empty() {
+/// The codes met in a list that may have each only once.
+struct Seen([Option<u16>; MAX_EXTENSIONS]);
+
+impl Seen {
+    fn new() -> Self {
+        Self([None; MAX_EXTENSIONS])
+    }
+
+    fn once(&mut self, code: u16) -> Result<(), Error> {
+        if self.0.contains(&Some(code)) {
+            return Err(Error::Illegal);
+        }
+        let slot = self.0.iter_mut().find(|slot| slot.is_none());
+        *slot.ok_or(Error::Limit)? = Some(code);
+        Ok(())
+    }
+}
+
+/// A list of 16-bit codes, some at least.
+#[derive(Clone, Copy)]
+struct Codes<'a>(&'a [[u8; 2]]);
+
+impl<'a> Codes<'a> {
+    fn new(list: &'a [u8]) -> Result<Self, Error> {
+        let (codes, half) = list.as_chunks();
+        if codes.is_empty() || !half.is_empty() {
+            return Err(Error::Decode);
+        }
+        Ok(Self(codes))
+    }
+
+    /// An extension that is one list, behind a 16-bit length.
+    fn whole(value: &'a [u8]) -> Result<Self, Error> {
+        let mut value = Reader::new(value);
+        let list = value.run16()?;
+        value.end()?;
+        Self::new(list)
+    }
+
+    fn all(self) -> impl Iterator<Item = u16> + use<'a> {
+        self.0.iter().map(|code| u16::from_be_bytes(*code))
+    }
+
+    fn has(self, code: u16) -> bool {
+        self.all().any(|other| other == code)
+    }
+}
+
+/// A ClientHello as a server reads it. Codes it does not know are let by:
+/// clients put some in to see that they are.
+pub(crate) struct Greeting<'a> {
+    pub(crate) session: &'a [u8],
+    /// The DNS name asked for. An address is no name (RFC 6066 3), so a client
+    /// that sends one has asked for none.
+    pub(crate) host: Option<&'a str>,
+    /// Whether it means to send early data.
+    pub(crate) early: bool,
+    suites: Codes<'a>,
+    groups: Codes<'a>,
+    schemes: Codes<'a>,
+    shares: &'a [u8],
+    /// The names of application protocols, each behind its length.
+    protocols: Option<&'a [u8]>,
+}
+
+impl<'a> Greeting<'a> {
+    pub(crate) fn parse(body: &'a [u8]) -> Result<Self, Error> {
+        let mut body = Reader::new(body);
+        // Which means nothing beside `supported_versions` (4.1.2).
+        let _legacy = body.u16()?;
+        let _random = body.array::<32>()?;
+        let session = body.run8()?;
+        if session.len() > 32 {
+            return Err(Error::Decode);
+        }
+        let suites = Codes::new(body.run16()?)?;
+        let compression = body.run8()?;
+        // An older client may end here.
+        let list = if body.is_empty() { &[] } else { body.run16()? };
+        body.end()?;
+        let (mut name, mut groups, mut schemes) = (None, None, None);
+        let (mut protocols, mut versions, mut shares) = (None, None, None);
+        let mut early = false;
+        extensions(list, |kind, value| {
+            match kind {
+                SERVER_NAME => name = Some(value),
+                SUPPORTED_GROUPS => groups = Some(value),
+                SIGNATURE_ALGORITHMS => schemes = Some(value),
+                ALPN => protocols = Some(value),
+                SUPPORTED_VERSIONS => versions = Some(value),
+                KEY_SHARE => shares = Some(value),
+                EARLY_DATA => early = true,
+                _ => {}
+            }
+            Ok(())
+        })?;
+        let mut versions = Reader::new(versions.ok_or(Error::Version)?);
+        let offered = Codes::new(versions.run8()?)?;
+        versions.end()?;
+        if !offered.has(TLS13) {
+            return Err(Error::Version);
+        }
+        if compression != [0] {
+            return Err(Error::Illegal);
+        }
+        let mut shares = Reader::new(shares.ok_or(Error::Missing)?);
+        let list = shares.run16()?;
+        shares.end()?;
+        let (mut entries, mut seen) = (Reader::new(list), Seen::new());
+        while !entries.is_empty() {
+            seen.once(share(&mut entries)?.0)?;
+        }
+        Ok(Self {
+            session,
+            host: name.map(host).transpose()?.flatten(),
+            early,
+            suites,
+            groups: Codes::whole(groups.ok_or(Error::Missing)?)?,
+            schemes: Codes::whole(schemes.ok_or(Error::Missing)?)?,
+            shares: list,
+            protocols: protocols.map(names).transpose()?,
+        })
+    }
+
+    /// The first the client lists of those td takes: it knows which its
+    /// machine is quick at.
+    pub(crate) fn suite(&self) -> Result<Suite, Error> {
+        let mut known = self.suites.all().filter_map(|c| Suite::from_code(c).ok());
+        known.next().ok_or(Error::Negotiation)
+    }
+
+    /// The group to agree on, and the client's share of it if it sent one:
+    /// a group it has a share of comes before any other.
+    pub(crate) fn group(&self) -> Result<(Group, Option<&'a [u8]>), Error> {
+        let mut without = None;
+        for group in Group::ALL.iter().filter(|g| self.groups.has(g.code())) {
+            if let Some(share) = self.share(*group)? {
+                return Ok((*group, Some(share)));
+            }
+            without = without.or(Some(*group));
+        }
+        Ok((without.ok_or(Error::Negotiation)?, None))
+    }
+
+    fn share(&self, group: Group) -> Result<Option<&'a [u8]>, Error> {
+        let mut entries = Reader::new(self.shares);
+        while !entries.is_empty() {
+            let (code, key) = share(&mut entries)?;
+            if code == group.code() {
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The share of the group a HelloRetryRequest asked for, which is all that
+    /// the hello after it may have (4.1.2).
+    pub(crate) fn only_share(&self, group: Group) -> Result<&'a [u8], Error> {
+        let mut entries = Reader::new(self.shares);
+        if entries.is_empty() {
+            return Err(Error::Illegal);
+        }
+        match share(&mut entries)? {
+            (code, key) if code == group.code() && entries.is_empty() => Ok(key),
+            _ => Err(Error::Illegal),
+        }
+    }
+
+    /// Whether the client verifies signatures of this scheme.
+    pub(crate) fn takes(&self, scheme: u16) -> bool {
+        self.schemes.has(scheme)
+    }
+
+    /// The first of the server's protocols that the client offers. One that
+    /// offers only others is refused (RFC 7301 3.2).
+    pub(crate) fn protocol(&self, alpn: Alpn) -> Result<Option<Protocol>, Error> {
+        let Some(offered) = self.protocols.filter(|_| alpn != Alpn::None) else {
+            return Ok(None);
+        };
+        for protocol in alpn.taken() {
+            let mut offered = Reader::new(offered);
+            while !offered.is_empty() {
+                if offered.run8()? == protocol.name() {
+                    return Ok(Some(*protocol));
+                }
+            }
+        }
+        Err(Error::Protocol)
+    }
+}
+
+/// The digest of all that a client's hello must repeat in its second.
+pub(crate) fn repeated(body: &[u8]) -> Result<[u8; 32], Error> {
+    let mut rest = Reader::new(body);
+    let mut hash = Sha256::new();
+    hash.update(&rest.u16()?.to_be_bytes());
+    hash.update(rest.array::<32>()?);
+    for field in [rest.run8()?, rest.run16()?] {
+        hash.update(&field.len().to_be_bytes());
+        hash.update(field);
+    }
+    // TLS 1.3 has one value for it.
+    let _compression = rest.run8()?;
+    extensions(rest.run16()?, |kind, value| {
+        if !RENEWED.contains(&kind) {
+            hash.update(&kind.to_be_bytes());
+            hash.update(&value.len().to_be_bytes());
+            hash.update(value);
+        }
+        Ok(())
+    })?;
+    Ok(hash.finalize())
+}
+
+/// One entry of a client's `key_share`.
+fn share<'a>(entries: &mut Reader<'a>) -> Result<(u16, &'a [u8]), Error> {
+    let group = entries.u16()?;
+    let key = entries.run16()?;
+    if key.is_empty() {
         return Err(Error::Decode);
     }
-    Ok(codes)
+    Ok((group, key))
+}
+
+/// The one name of a client's `server_name`. Only host names were ever
+/// defined, and only one may be sent.
+fn host(value: &[u8]) -> Result<Option<&str>, Error> {
+    let mut value = Reader::new(value);
+    let mut list = Reader::new(value.run16()?);
+    value.end()?;
+    let kind = list.u8()?;
+    let name = list.run16()?;
+    if kind != 0 || !list.is_empty() {
+        return Err(Error::Illegal);
+    }
+    let name = core::str::from_utf8(name).map_err(|_| Error::Illegal)?;
+    match ServerName::parse(name) {
+        Ok(ServerName::Dns(name)) => Ok(Some(name.as_str())),
+        Ok(ServerName::Ip(_)) => Ok(None),
+        Err(_) => Err(Error::Illegal),
+    }
+}
+
+/// A client's list of application protocols, which has some and none empty.
+fn names(value: &[u8]) -> Result<&[u8], Error> {
+    let mut value = Reader::new(value);
+    let list = value.run16()?;
+    value.end()?;
+    let mut names = Reader::new(list);
+    loop {
+        if names.run8()?.is_empty() {
+            return Err(Error::Decode);
+        }
+        if names.is_empty() {
+            return Ok(list);
+        }
+    }
+}
+
+/// A ServerHello, or with `RETRY` for its random a HelloRetryRequest.
+fn answer(
+    w: &mut Writer<'_>,
+    random: &[u8; 32],
+    session: &[u8],
+    suite: Suite,
+    share: impl FnOnce(&mut Writer<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    w.bytes(&[SERVER_HELLO])?;
+    w.run24(|w| {
+        w.u16(LEGACY_VERSION)?;
+        w.bytes(random)?;
+        w.run8(|w| w.bytes(session))?;
+        w.u16(suite.code())?;
+        w.bytes(&[0])?;
+        w.run16(|w| {
+            extension(w, SUPPORTED_VERSIONS, |w| w.u16(TLS13))?;
+            extension(w, KEY_SHARE, share)
+        })
+    })
+}
+
+pub(crate) fn server_hello(
+    w: &mut Writer<'_>,
+    random: &[u8; 32],
+    session: &[u8],
+    suite: Suite,
+    group: Group,
+    share: &[u8],
+) -> Result<(), Error> {
+    answer(w, random, session, suite, |w| {
+        w.u16(group.code())?;
+        w.run16(|w| w.bytes(share))
+    })
+}
+
+/// Ask for a hello with a share of `group`.
+pub(crate) fn retry(
+    w: &mut Writer<'_>,
+    session: &[u8],
+    suite: Suite,
+    group: Group,
+) -> Result<(), Error> {
+    answer(w, &RETRY, session, suite, |w| w.u16(group.code()))
+}
+
+/// EncryptedExtensions: that the name asked for was looked at, and the
+/// application protocol.
+pub(crate) fn server_extensions(
+    w: &mut Writer<'_>,
+    named: bool,
+    protocol: Option<Protocol>,
+) -> Result<(), Error> {
+    w.bytes(&[ENCRYPTED_EXTENSIONS])?;
+    w.run24(|w| {
+        w.run16(|w| {
+            if named {
+                extension(w, SERVER_NAME, |_| Ok(()))?;
+            }
+            if let Some(protocol) = protocol {
+                extension(w, ALPN, |w| {
+                    w.run16(|w| w.run8(|w| w.bytes(protocol.name())))
+                })?;
+            }
+            Ok(())
+        })
+    })
+}
+
+/// A CertificateRequest. It does not say which authorities would do.
+pub(crate) fn ask_certificate(w: &mut Writer<'_>) -> Result<(), Error> {
+    w.bytes(&[CERTIFICATE_REQUEST])?;
+    w.run24(|w| {
+        w.run8(|_| Ok(()))?;
+        w.run16(schemes)
+    })
+}
+
+/// A Certificate message of the certificates in `chain`, DER end to end.
+pub(crate) fn certificate(w: &mut Writer<'_>, chain: &[u8]) -> Result<(), Error> {
+    let mut chain = td_x509::Reader::new(chain);
+    w.bytes(&[CERTIFICATE])?;
+    w.run24(|w| {
+        w.run8(|_| Ok(()))?;
+        w.run24(|w| {
+            while !chain.is_empty() {
+                let certificate = chain.any()?.encoded;
+                w.run24(|w| w.bytes(certificate))?;
+                w.u16(0)?;
+            }
+            Ok(())
+        })
+    })
+}
+
+/// A CertificateVerify.
+pub(crate) fn verify(w: &mut Writer<'_>, scheme: u16, signature: &[u8]) -> Result<(), Error> {
+    w.bytes(&[CERTIFICATE_VERIFY])?;
+    w.run24(|w| {
+        w.u16(scheme)?;
+        w.run16(|w| w.bytes(signature))
+    })
+}
+
+fn schemes(w: &mut Writer<'_>) -> Result<(), Error> {
+    extension(w, SIGNATURE_ALGORITHMS, |w| {
+        w.run16(|w| SCHEMES.iter().try_for_each(|scheme| w.u16(scheme.code)))
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -298,7 +662,7 @@ pub(crate) fn encrypted_extensions(
             value.end()?;
             let chosen = names.run8()?;
             names.end()?;
-            let offered = alpn.offered().iter().find(|own| own.name() == chosen);
+            let offered = alpn.taken().iter().find(|own| own.name() == chosen);
             protocol = Some(*offered.ok_or(Error::Illegal)?);
             Ok(())
         }
@@ -316,7 +680,7 @@ pub(crate) fn certificate_request(body: &[u8]) -> Result<(), Error> {
     let mut algorithms = false;
     extensions(list, |kind, value| {
         if kind == SIGNATURE_ALGORITHMS {
-            codes(value)?;
+            Codes::whole(value)?;
             algorithms = true;
         }
         Ok(())
@@ -325,6 +689,11 @@ pub(crate) fn certificate_request(body: &[u8]) -> Result<(), Error> {
         return Err(Error::Illegal);
     }
     Ok(())
+}
+
+/// Whether a Certificate says its sender has none.
+pub(crate) fn is_empty_certificate(body: &[u8]) -> bool {
+    *body == [0, 0, 0, 0]
 }
 
 /// A Certificate message's certificates in DER, the leaf first.

@@ -81,6 +81,16 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Joiner<S> {
         self.have = 0;
     }
 
+    /// The storage behind what is kept, to make a message of this side's in;
+    /// the one last joined is done with.
+    pub(crate) fn room(&mut self) -> &mut [u8] {
+        self.have = 0;
+        self.storage
+            .as_mut()
+            .get_mut(self.kept..)
+            .unwrap_or_default()
+    }
+
     /// Keep this message and join the next behind it.
     pub(crate) fn keep(&mut self) {
         self.kept += self.have;

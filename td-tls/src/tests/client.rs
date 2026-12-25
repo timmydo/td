@@ -1,38 +1,22 @@
 //! The client against a server that does as it is told, right or wrong.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 #![allow(clippy::type_complexity)] // Tables of closures.
-use super::super::client::{ClientHandshake, Entropy, Established, Progress, MAX_FLIGHT};
+use super::super::client::{ClientHandshake, MAX_FLIGHT};
 use super::super::connection::{Connection, Failure, Received};
+use super::super::entropy::Entropy;
 use super::super::exchange::{Group, KeyShare};
 use super::super::message::{Alpn, Protocol};
+use super::super::peer;
 use super::super::proof::Trust;
-use super::super::record::{self, Kind, Opener, Sealer, MAX_CONTENT, OVERHEAD};
+use super::super::record::{self, Kind, Opener, Sealer, MAX_CONTENT};
 use super::super::schedule::{HandshakeSecrets, Transcript};
 use super::super::suite::Suite;
 use super::super::Error;
 use super::mint::{self, Cert};
+use super::mutate::Mutator;
+use super::{chain, extension, message, open, records, root, rounds, run, seal};
+use super::{NOW, SESSION, SUITE};
 use td_x509::{Anchor, ServerName};
-
-const NOW: u64 = 1_893_456_000;
-const SUITE: Suite = Suite::ChaCha20Poly1305Sha256;
-/// Where a hello's session is: record and message headers, version, random,
-/// and its length.
-const SESSION: usize = 5 + 4 + 2 + 32 + 1;
-
-fn message(kind: u8, body: &[u8]) -> Vec<u8> {
-    let length = (body.len() as u32).to_be_bytes();
-    [&[kind], &length[1..], body].concat()
-}
-
-/// A run behind a length of `width` bytes.
-fn run(width: usize, bytes: &[u8]) -> Vec<u8> {
-    let length = (bytes.len() as u32).to_be_bytes();
-    [&length[4 - width..], bytes].concat()
-}
-
-fn extension(kind: u16, value: &[u8]) -> Vec<u8> {
-    [&kind.to_be_bytes()[..], &run(2, value)].concat()
-}
 
 const VERSION: &[u8] = b"\0\x2b\0\x02\x03\x04";
 
@@ -82,6 +66,8 @@ struct Server {
     opener: Option<Opener>,
     application: Option<(Sealer, Opener)>,
     master: Option<super::super::schedule::Master>,
+    /// Damages one message, after letting so many by.
+    damage: Option<(usize, Mutator)>,
 }
 
 impl Server {
@@ -96,6 +82,7 @@ impl Server {
             opener: None,
             application: None,
             master: None,
+            damage: None,
         };
         server.hear(hello);
         server
@@ -115,7 +102,11 @@ impl Server {
 
     fn hello(&self) -> Hello {
         let key = KeyShare::new(self.group, &[0x42; 48]).unwrap();
-        let share = [&self.group.code().to_be_bytes()[..], &run(2, key.public())].concat();
+        let share = [
+            &self.group.code().to_be_bytes()[..],
+            &run(2, key.public.as_bytes()),
+        ]
+        .concat();
         Hello {
             legacy: [3, 3],
             random: [7; 32],
@@ -169,7 +160,7 @@ impl Server {
     /// The step's message, in the transcript.
     fn message(&mut self, step: &Step) -> Vec<u8> {
         let transcript = self.transcript.digest().unwrap();
-        let message = match step {
+        let mut message = match step {
             Step::Extensions(extensions) => message(8, &run(2, &extensions.concat())),
             Step::Request(body) => message(13, body),
             Step::Certificate(chain) => {
@@ -198,6 +189,7 @@ impl Server {
             }
             Step::Raw(message) => message.clone(),
         };
+        super::damage(&mut self.damage, &mut message);
         self.transcript.update(&message);
         if matches!(step, Step::Finished(_)) {
             let hash = self.transcript.digest().unwrap();
@@ -209,12 +201,6 @@ impl Server {
         }
         message
     }
-}
-
-fn seal(sealer: &mut Sealer, kind: Kind, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![0; content.len() + OVERHEAD];
-    sealer.seal(kind, content, &mut out).unwrap();
-    out
 }
 
 #[derive(Clone)]
@@ -238,13 +224,6 @@ const VERIFY: Step = Step::Verify {
 };
 const FINISHED: Step = Step::Finished(|_| {});
 
-fn chain() -> Vec<Vec<u8>> {
-    vec![
-        Cert::leaf("middle", 8).der(),
-        Cert::authority("middle", 8, "root", 9).der(),
-    ]
-}
-
 fn flight() -> Vec<Step> {
     vec![
         Step::Extensions(vec![]),
@@ -255,7 +234,9 @@ fn flight() -> Vec<Step> {
 }
 
 type Handshake = ClientHandshake<Vec<u8>>;
-type Outcome = Result<(Established<Vec<u8>>, Vec<u8>), Error>;
+type Progress = peer::Progress<Handshake, Vec<u8>>;
+type Established = peer::Established<Vec<u8>>;
+type Outcome = Result<(Established, Vec<u8>), Error>;
 
 fn start(alpn: Alpn) -> (Handshake, Vec<u8>) {
     let mut out = vec![0; MAX_FLIGHT];
@@ -267,9 +248,9 @@ fn start(alpn: Alpn) -> (Handshake, Vec<u8>) {
 }
 
 /// Lend the handshake one record, as a caller with one trusted root.
-fn receive(handshake: Handshake, record: &[u8]) -> Result<(Progress<Vec<u8>>, Vec<u8>), Failure> {
-    let root = Cert::authority("root", 9, "root", 9).der();
-    let anchors = [Anchor::from_certificate(&root).unwrap()];
+fn receive(handshake: Handshake, record: &[u8]) -> Result<(Progress, Vec<u8>), Failure> {
+    let root = root();
+    let anchors = [Anchor::from_certificate(root).unwrap()];
     let trust = Trust {
         anchors: &anchors,
         now: NOW,
@@ -329,24 +310,6 @@ fn error(steps: &[Step]) -> Error {
         Ok(_) => panic!("the handshake was completed"),
         Err(error) => error,
     }
-}
-
-/// The records in what a client sent.
-fn records(mut bytes: &[u8]) -> Vec<Vec<u8>> {
-    let mut all = vec![];
-    while !bytes.is_empty() {
-        let length = record::frame(bytes).unwrap().unwrap();
-        all.push(bytes[..length].to_vec());
-        bytes = &bytes[length..];
-    }
-    all
-}
-
-fn open(opener: &mut Opener, record: &[u8]) -> (Kind, Vec<u8>) {
-    let mut record = record.to_vec();
-    let (_, header, body) = record::split(&mut record).unwrap();
-    let (kind, content) = opener.open(&header, body).unwrap();
-    (kind, content.to_vec())
 }
 
 /// The server's half of the end: the client's flight is what it should be.
@@ -411,7 +374,7 @@ fn every_suite_and_group_completes() {
             let (established, out) = feed(handshake, &[greeting, sealed]).ok().unwrap();
             assert_eq!(established.suite, *suite);
             assert_eq!(established.protocol, Some(Protocol::Http2));
-            let certificates = established.peer.certificates().unwrap();
+            let certificates = established.peer.certificates().unwrap().unwrap();
             assert!(certificates.eq(chain().iter().map(Vec::as_slice)));
             check_flight(&mut server, &out, retried, true);
         }
@@ -1245,4 +1208,77 @@ fn fixed_and_kernel_entropy() {
     assert_ne!(one[11..43], other[11..43]);
     assert_ne!(one[SESSION..SESSION + 32], other[SESSION..SESSION + 32]);
     assert_ne!(one[one.len() - 32..], other[other.len() - 32..]);
+}
+
+/// Whatever a server makes of its messages, the client returns, and takes only
+/// the one whose certificate it is.
+#[test]
+fn damaged_flights_are_survived() {
+    const ROUNDS: usize = rounds(1_000);
+    let request = [run(1, &[]), run(2, &extension(13, &run(2, &[4, 3])))].concat();
+    let mut steps = flight();
+    steps.insert(1, Step::Request(request));
+    let (mut taken, mut refused) = (0, 0);
+    for seed in 0..ROUNDS as u64 {
+        let mut mutator = Mutator::new(0x7d51_0000 + 2 * seed);
+        let at = mutator.below(steps.len());
+        let cut = [1 << 14, 200, 7][mutator.below(3)];
+        let (handshake, hello) = start(Alpn::Http2OrHttp1);
+        let mut server = Server::new(SUITE, &hello);
+        let mut records = vec![server.greet()];
+        server.damage = Some((at, mutator));
+        let messages: Vec<u8> = steps.iter().flat_map(|step| server.message(step)).collect();
+        for part in messages.chunks(cut) {
+            records.push(server.seal(Kind::Handshake, part));
+        }
+        match feed(handshake, &records) {
+            Ok((established, _)) => {
+                let mut sent = established.peer.certificates().unwrap().unwrap();
+                assert_eq!(sent.next().unwrap(), chain()[0]);
+                taken += 1;
+            }
+            Err(error) => {
+                assert!(!matches!(error, Error::Buffer | Error::Random));
+                refused += 1;
+            }
+        }
+    }
+    assert!(taken > 0 && refused > ROUNDS / 2, "{taken} {refused}");
+}
+
+/// Records well sealed around anything at all, on a connection that is up.
+#[test]
+fn damaged_data_is_survived() {
+    let ticket = message(TICKET, &[7; 90]);
+    let whole = [
+        message(KEY_UPDATE, &[1]),
+        [&ticket[..], &message(KEY_UPDATE, &[0])].concat(),
+        ticket,
+    ];
+    let mut mutator = Mutator::new(0x7d52_0001);
+    let mut heard = 0;
+    const ROUNDS: usize = rounds(200);
+    for _ in 0..ROUNDS {
+        let (mut connection, mut sealer, _) = connected();
+        for _ in 0..40 {
+            let mut content = whole[mutator.below(whole.len())].clone();
+            if mutator.below(3) == 0 {
+                mutator.damage(&mut content, &whole[1]);
+            }
+            let kinds = [Kind::Handshake, Kind::Handshake, Kind::Application];
+            let kind = kinds[mutator.below(kinds.len())];
+            let record = seal(&mut sealer, kind, &content);
+            let Ok(data) = deliver(&mut connection, &record) else {
+                break;
+            };
+            heard += 1;
+            let data_sent = kind == Kind::Application && !content.is_empty();
+            assert_eq!(data.is_some(), data_sent);
+            let update = [0, 1].map(|asks| message(KEY_UPDATE, &[asks]));
+            if !data_sent && update.iter().any(|update| content.ends_with(update)) {
+                sealer.update().unwrap();
+            }
+        }
+    }
+    assert!(heard > ROUNDS, "{heard}");
 }

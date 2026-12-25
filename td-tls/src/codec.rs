@@ -66,6 +66,31 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// A run of at most `N` bytes, kept past what it was read from.
+#[derive(Clone, Copy)]
+pub(crate) struct Short<const N: usize> {
+    bytes: [u8; N],
+    length: usize,
+}
+
+impl<const N: usize> Short<N> {
+    pub(crate) fn new(from: &[u8]) -> Result<Self, Error> {
+        let mut bytes = [0; N];
+        let place = bytes.get_mut(..from.len()).ok_or(Error::Limit)?;
+        for (to, from) in place.iter_mut().zip(from) {
+            *to = *from;
+        }
+        Ok(Self {
+            bytes,
+            length: from.len(),
+        })
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.bytes.get(..self.length).unwrap_or(&[])
+    }
+}
+
 /// Fills a caller's buffer from its start.
 pub(crate) struct Writer<'a> {
     out: &'a mut [u8],

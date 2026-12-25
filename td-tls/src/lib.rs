@@ -8,22 +8,29 @@
 mod client;
 mod codec;
 mod connection;
+mod entropy;
 mod error;
 mod exchange;
 mod joiner;
 mod message;
+mod peer;
 mod proof;
 mod record;
 mod schedule;
+mod server;
 mod signature;
 mod suite;
 #[cfg(test)]
 mod tests;
+mod wire;
 
-pub use client::{ClientHandshake, Entropy, Established, Peer, Progress, MAX_FLIGHT};
+pub use client::{ClientHandshake, MAX_FLIGHT};
 pub use connection::{Connection, Failure, Received};
+pub use entropy::Entropy;
 pub use error::Error;
 pub use message::{Alpn, Certificates, Protocol};
+pub use peer::{Established, Peer, Progress};
 pub use proof::Trust;
 pub use record::{frame, MAX_CONTENT, MAX_RECORD};
+pub use server::{Identity, ServerHandshake, Service, MAX_CHAIN, MAX_SERVER_FLIGHT};
 pub use suite::Suite;

@@ -72,6 +72,8 @@ pub enum Received<'r> {
 pub struct Connection {
     opener: Opener,
     sealer: Sealer,
+    /// Whether the peer is a server, which alone may send tickets.
+    served: bool,
     ticket: Skip,
     /// The peer asked for a KeyUpdate that it has not been sent.
     owed: bool,
@@ -95,10 +97,11 @@ impl Connection {
     /// What `send` needs beside the data: a KeyUpdate may go before it.
     pub const ROOM: usize = OVERHEAD + UPDATE.len() + OVERHEAD;
 
-    pub(crate) fn new(_handshake: Confirmed, opener: Opener, sealer: Sealer) -> Self {
+    pub(crate) fn new(_handshake: Confirmed, opener: Opener, sealer: Sealer, served: bool) -> Self {
         Self {
             opener,
             sealer,
+            served,
             ticket: Skip::default(),
             owed: false,
             quiet: 0,
@@ -182,6 +185,7 @@ impl Connection {
                 let [kind, length @ ..] = self.ticket.header;
                 self.ticket.left = Reader::new(&length).u24()?;
                 match kind {
+                    NEW_SESSION_TICKET if !self.served => return Err(Error::Unexpected),
                     NEW_SESSION_TICKET if self.ticket.left <= MAX_TICKET => {}
                     NEW_SESSION_TICKET => return Err(Error::Limit),
                     KEY_UPDATE if self.ticket.left == 1 => {}

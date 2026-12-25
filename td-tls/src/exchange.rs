@@ -1,4 +1,5 @@
 //! Ephemeral key exchange on the groups td takes.
+use super::codec::Short;
 use super::Error;
 use td_primitives::ct;
 use td_primitives::curve25519::x25519;
@@ -53,8 +54,7 @@ impl Drop for Private {
 /// One side's ephemeral key.
 pub(crate) struct KeyShare {
     private: Private,
-    public: [u8; MAX_SHARE],
-    length: usize,
+    pub(crate) public: Short<MAX_SHARE>,
 }
 
 /// What both sides computed. Wiped when dropped.
@@ -90,34 +90,23 @@ impl KeyShare {
     /// drawn again: that is one P-256 key in 2^32.
     pub(crate) fn new(group: Group, seed: &[u8; 48]) -> Result<Self, Error> {
         let short = seed.first_chunk::<32>().ok_or(Error::Random)?;
-        let mut public = [0; MAX_SHARE];
-        let mut place = |bytes: &[u8]| {
-            for (to, from) in public.iter_mut().zip(bytes) {
-                *to = *from;
-            }
-            bytes.len()
-        };
-        let (private, length) = match group {
+        let (private, public) = match group {
             Group::X25519 => {
-                let private = Private::X25519(*short);
-                (private, place(&x25519::public_key(short)))
+                let public = Short::new(&x25519::public_key(short))?;
+                (Private::X25519(*short), public)
             }
             Group::P256 => {
                 let key = p256::SecretKey::from_bytes(short).map_err(|_| Error::Random)?;
-                let length = place(&key.public_key().map_err(|_| Error::Random)?);
-                (Private::P256(key), length)
+                let public = Short::new(&key.public_key().map_err(|_| Error::Random)?)?;
+                (Private::P256(key), public)
             }
             Group::P384 => {
                 let key = p384::SecretKey::from_bytes(seed).map_err(|_| Error::Random)?;
-                let length = place(&key.public_key().map_err(|_| Error::Random)?);
-                (Private::P384(key), length)
+                let public = Short::new(&key.public_key().map_err(|_| Error::Random)?)?;
+                (Private::P384(key), public)
             }
         };
-        Ok(Self {
-            private,
-            public,
-            length,
-        })
+        Ok(Self { private, public })
     }
 
     pub(crate) fn group(&self) -> Group {
@@ -126,10 +115,6 @@ impl KeyShare {
             Private::P256(_) => Group::P256,
             Private::P384(_) => Group::P384,
         }
-    }
-
-    pub(crate) fn public(&self) -> &[u8] {
-        self.public.get(..self.length).unwrap_or(&[])
     }
 
     /// With the peer's share of the same group. A point of low order, off its
@@ -170,7 +155,8 @@ mod tests {
                 )
             };
             let ((one, other), (again, _)) = (pair(), pair());
-            let (public, others) = (one.public().to_vec(), other.public().to_vec());
+            let public = one.public.as_bytes().to_vec();
+            let others = other.public.as_bytes().to_vec();
             let shared = one.agree(&others).unwrap();
             assert_eq!(shared.as_bytes(), other.agree(&public).unwrap().as_bytes());
             assert!(!shared.as_bytes().is_empty());

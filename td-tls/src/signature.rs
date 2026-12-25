@@ -1,5 +1,7 @@
 //! Handshake signatures (RFC 8446 4.2.3, 4.4.3).
+use super::codec::{Short, Writer};
 use super::Error;
+use td_primitives::ec::p256::SecretKey;
 use td_x509::{Algorithm, PublicKey};
 
 pub(crate) struct Scheme {
@@ -11,7 +13,7 @@ const fn scheme(code: u16, algorithm: Algorithm) -> Scheme {
     Scheme { code, algorithm }
 }
 
-/// What a client offers, for the handshake and for certificates alike.
+/// What either side takes, for the handshake and for certificates alike.
 pub(crate) const SCHEMES: &[Scheme] = &[
     scheme(0x0403, Algorithm::EcdsaSha256),
     scheme(0x0503, Algorithm::EcdsaSha384),
@@ -25,13 +27,38 @@ pub(crate) const SCHEMES: &[Scheme] = &[
     scheme(0x0601, Algorithm::RsaPkcs1Sha512),
 ];
 
-const SPACES: [u8; 64] = [b' '; 64];
-const SERVER: &[u8] = b"TLS 1.3, server CertificateVerify\0";
-const MAX_SIGNED: usize = SPACES.len() + SERVER.len() + 48;
+/// What a server signs with: td issues itself P-256 certificates.
+pub(crate) const SERVER_SCHEME: u16 = 0x0403;
 
-/// Whether `key` made a server's CertificateVerify over this transcript.
-pub(crate) fn verify_server(
+/// Whose CertificateVerify it is, which is part of what is signed.
+#[derive(Clone, Copy)]
+pub(crate) enum Side {
+    Client,
+    Server,
+}
+
+const SPACES: [u8; 64] = [b' '; 64];
+const MAX_SIGNED: usize = SPACES.len() + 34 + 48;
+
+/// What the CertificateVerify over this transcript signs.
+fn signed(side: Side, transcript: &[u8]) -> Result<Short<MAX_SIGNED>, Error> {
+    let context: &[u8] = match side {
+        Side::Client => b"TLS 1.3, client CertificateVerify\0",
+        Side::Server => b"TLS 1.3, server CertificateVerify\0",
+    };
+    let mut bytes = [0; MAX_SIGNED];
+    let mut w = Writer::new(&mut bytes);
+    w.bytes(&SPACES)?;
+    w.bytes(context)?;
+    w.bytes(transcript)?;
+    let length = w.len();
+    Short::new(bytes.get(..length).unwrap_or(&[]))
+}
+
+/// Whether `key` made this side's CertificateVerify over this transcript.
+pub(crate) fn verify(
     key: &PublicKey<'_>,
+    side: Side,
     code: u16,
     transcript: &[u8],
     signature: &[u8],
@@ -56,17 +83,14 @@ pub(crate) fn verify_server(
     if !allowed {
         return Err(Error::Illegal);
     }
-    let mut signed = [0; MAX_SIGNED];
-    let mut length = 0;
-    let parts = SPACES.iter().chain(SERVER).chain(transcript);
-    for (to, from) in signed.iter_mut().zip(parts) {
-        *to = *from;
-        length += 1;
-    }
-    key.verify(
-        scheme.algorithm,
-        signed.get(..length).unwrap_or(&[]),
-        signature,
-    )
-    .map_err(|_| Error::Signature)
+    let signed = signed(side, transcript)?;
+    key.verify(scheme.algorithm, signed.as_bytes(), signature)
+        .map_err(|_| Error::Signature)
+}
+
+/// A server's signature over this transcript, by `SERVER_SCHEME`. Its nonce is
+/// derived, so bad randomness cannot give the key away.
+pub(crate) fn sign_server(key: &SecretKey, transcript: &[u8]) -> Result<impl AsRef<[u8]>, Error> {
+    key.sign_sha256(signed(Side::Server, transcript)?.as_bytes())
+        .map_err(|_| Error::Signature)
 }

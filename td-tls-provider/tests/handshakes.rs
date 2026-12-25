@@ -1,8 +1,8 @@
-//! td-tls's client against Rustls's server: every suite and group, both
+//! td-tls against Rustls, as client and as server: every suite and group, both
 //! directions of data, key updates, and each refusing what it should. The
 //! sources are mounted, not depended on, as this crate's manifest and lock are
 //! pinned (builder/src/crypto_policy.rs).
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 #![allow(dead_code, unused_imports, clippy::duplicate_mod)] // Of what is mounted.
 
 extern crate self as td_x509;
@@ -17,19 +17,23 @@ mod td_tls;
 pub use mounted::*;
 
 use mint::{tlv, Cert};
+use rustls::crypto::{ActiveKeyExchange, SharedSecret, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::version::{TLS12, TLS13};
 use rustls::{AlertDescription, CipherSuite, NamedGroup, ProtocolVersion, RootCertStore};
+use rustls::{ClientConfig, ClientConnection, ConnectionCommon, SideData};
 use rustls::{ServerConfig, ServerConnection};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use td_tls::{
     frame, Alpn, ClientHandshake, Connection, Entropy, Error as TlsError, Established, Failure,
-    Progress, Protocol, Received, Suite, Trust, MAX_CONTENT, MAX_FLIGHT, MAX_RECORD,
+    Identity, Progress, Protocol, Received, ServerHandshake, Service, Suite, Trust, MAX_CONTENT,
+    MAX_FLIGHT, MAX_RECORD, MAX_SERVER_FLIGHT,
 };
 
 const OLDER: &[&rustls::SupportedProtocolVersion] = &[&TLS12];
+const NEWER: &[&rustls::SupportedProtocolVersion] = &[&TLS13];
 /// 2030-01-01.
 const NOW: u64 = 1_893_456_000;
 
@@ -75,7 +79,7 @@ impl Server {
         group: None,
         asks: false,
         alpn: vec![],
-        versions: &[&TLS13],
+        versions: NEWER,
     };
 
     fn start(self) -> ServerConnection {
@@ -110,19 +114,22 @@ impl Server {
     }
 }
 
-/// Everything the server has to say.
-fn drain(server: &mut ServerConnection) -> Vec<u8> {
+/// Everything Rustls's side has to say.
+fn drain<T: SideData>(peer: &mut ConnectionCommon<T>) -> Vec<u8> {
     let mut bytes = vec![];
-    while server.wants_write() {
-        server.write_tls(&mut bytes).unwrap();
+    while peer.wants_write() {
+        peer.write_tls(&mut bytes).unwrap();
     }
     bytes
 }
 
-fn hear(server: &mut ServerConnection, mut bytes: &[u8]) -> Result<(), rustls::Error> {
+fn hear<T: SideData>(
+    peer: &mut ConnectionCommon<T>,
+    mut bytes: &[u8],
+) -> Result<(), rustls::Error> {
     while !bytes.is_empty() {
-        server.read_tls(&mut bytes).unwrap();
-        server.process_new_packets()?;
+        peer.read_tls(&mut bytes).unwrap();
+        peer.process_new_packets()?;
     }
     Ok(())
 }
@@ -181,7 +188,7 @@ fn connect(server: Server, name: &str, alpn: Alpn) -> Result<Done, (Failure, rus
     }
 }
 
-/// What the client reads from the server's records, all of them.
+/// What td reads from its peer's records, all of them.
 fn read(connection: &mut Connection, mut said: Vec<u8>) -> Vec<u8> {
     let mut data = vec![];
     while let Some(mut record) = next(&mut said) {
@@ -194,49 +201,46 @@ fn read(connection: &mut Connection, mut said: Vec<u8>) -> Vec<u8> {
     data
 }
 
-fn write(connection: &mut Connection, server: &mut ServerConnection, data: &[u8]) -> Vec<u8> {
+fn write<T: SideData>(
+    connection: &mut Connection,
+    peer: &mut ConnectionCommon<T>,
+    data: &[u8],
+) -> Vec<u8> {
     let mut out = vec![0; MAX_CONTENT + Connection::ROOM];
     let mut heard = vec![];
     for part in data.chunks(MAX_CONTENT) {
         let length = connection.send(part, &mut out).unwrap();
-        hear(server, &out[..length]).unwrap();
+        hear(peer, &out[..length]).unwrap();
         let mut plain = vec![0; part.len()];
-        server.reader().read_exact(&mut plain).unwrap();
+        peer.reader().read_exact(&mut plain).unwrap();
         heard.extend(plain);
     }
     heard
 }
 
 /// Data both ways, across key updates of either side, to an orderly close.
-fn converse(done: Done) {
-    let (established, mut server, said) = done;
-    let mut connection = established.connection;
-    // Rustls's tickets are among this, and are dropped.
-    assert_eq!(read(&mut connection, said), b"");
+fn converse<T: SideData>(mut connection: Connection, server: &mut ConnectionCommon<T>) {
     let long: Vec<u8> = (0..40_000u32).map(|n| (n % 251) as u8).collect();
     for round in 0..2 {
-        assert_eq!(
-            write(&mut connection, &mut server, b"question"),
-            b"question"
-        );
-        assert_eq!(write(&mut connection, &mut server, &long), long);
+        assert_eq!(write(&mut connection, server, b"question"), b"question");
+        assert_eq!(write(&mut connection, server, &long), long);
         for part in long.chunks(30_000) {
             server.writer().write_all(part).unwrap();
         }
-        let said = drain(&mut server);
+        let said = drain(server);
         assert_eq!(read(&mut connection, said), long, "{round}");
         // Asks for ours in return.
         server.refresh_traffic_keys().unwrap();
-        let said = drain(&mut server);
+        let said = drain(server);
         assert_eq!(read(&mut connection, said), b"");
     }
     server.send_close_notify();
-    let said = drain(&mut server);
+    let said = drain(server);
     read(&mut connection, said);
     assert!(connection.is_peer_closed());
     let mut out = [0; 64];
     let length = connection.close(&mut out).unwrap();
-    hear(&mut server, &out[..length]).unwrap();
+    hear(server, &out[..length]).unwrap();
     assert_eq!(server.reader().read(&mut [0]).unwrap(), 0);
 }
 
@@ -267,9 +271,9 @@ fn every_suite_and_group_carries_data() {
                 asks: group == NamedGroup::secp256r1,
                 ..Server::ANY
             };
-            let done = connect(server, "host.example", Alpn::None).ok().unwrap();
-            assert_eq!(done.0.suite, ours);
-            let server = &done.1;
+            let (established, mut server, said) =
+                connect(server, "host.example", Alpn::None).ok().unwrap();
+            assert_eq!(established.suite, ours);
             assert_eq!(server.protocol_version(), Some(ProtocolVersion::TLSv1_3));
             assert_eq!(server.negotiated_cipher_suite().unwrap().suite(), suite);
             assert_eq!(
@@ -279,9 +283,12 @@ fn every_suite_and_group_carries_data() {
             assert_eq!(server.server_name(), Some("host.example"));
             // Asked for a certificate, the client had none.
             assert!(server.peer_certificates().is_none());
-            let presented = done.0.peer.certificates().unwrap();
+            let presented = established.peer.certificates().unwrap().unwrap();
             assert!(presented.eq(chain().iter().map(|der| der.as_ref())));
-            converse(done);
+            let mut connection = established.connection;
+            // Rustls's tickets, which are dropped.
+            assert_eq!(read(&mut connection, said), b"");
+            converse(connection, &mut server);
         }
     }
 }
@@ -348,4 +355,291 @@ fn each_side_says_why_it_refuses() {
         ours,
         TlsError::Alert(u8::from(AlertDescription::NoApplicationProtocol))
     );
+}
+
+/// A group td does not have, for a client to send its first share of.
+#[derive(Debug)]
+struct Foreign;
+
+impl SupportedKxGroup for Foreign {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        Ok(Box::new(Self))
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::secp521r1
+    }
+}
+
+impl ActiveKeyExchange for Foreign {
+    fn complete(self: Box<Self>, _: &[u8]) -> Result<SharedSecret, rustls::Error> {
+        Err(rustls::Error::General("never agreed on".into()))
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &[4; 133]
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::secp521r1
+    }
+}
+
+#[derive(Clone)]
+struct Client {
+    suite: Option<CipherSuite>,
+    group: Option<NamedGroup>,
+    /// Whether its first share is of a group td has.
+    direct: bool,
+    certified: bool,
+    alpn: Vec<Vec<u8>>,
+    versions: &'static [&'static rustls::SupportedProtocolVersion],
+    name: &'static str,
+}
+
+impl Client {
+    const ANY: Self = Self {
+        suite: None,
+        group: None,
+        direct: true,
+        certified: false,
+        alpn: vec![],
+        versions: &[&TLS12, &TLS13],
+        name: "host.example",
+    };
+
+    fn start(self) -> ClientConnection {
+        let mut provider = (*td_tls_provider::shared()).clone();
+        provider
+            .cipher_suites
+            .retain(|suite| self.suite.is_none_or(|only| suite.suite() == only));
+        provider
+            .kx_groups
+            .retain(|group| self.group.is_none_or(|only| group.name() == only));
+        if !self.direct {
+            provider.kx_groups.insert(0, &Foreign);
+        }
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(Cert::authority("root", 9, "root", 9).der().into())
+            .unwrap();
+        let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(self.versions)
+            .unwrap()
+            .with_root_certificates(roots);
+        let mut config = if self.certified {
+            builder
+                .with_client_auth_cert(chain(), private_key().into())
+                .unwrap()
+        } else {
+            builder.with_no_client_auth()
+        };
+        config.alpn_protocols = self.alpn;
+        ClientConnection::new(Arc::new(config), self.name.try_into().unwrap()).unwrap()
+    }
+}
+
+type Served = (Established<Vec<u8>>, ClientConnection);
+
+/// Serve `client` as host.example, and tell how each side took it.
+fn accept(client: Client, alpn: Alpn, asks: bool) -> Result<Served, (Failure, rustls::Error)> {
+    let root = Cert::authority("root", 9, "root", 9).der();
+    let anchors = [Anchor::from_certificate(&root).unwrap()];
+    let certificates: Vec<u8> = chain().iter().flat_map(|der| der.to_vec()).collect();
+    let key = mint::key(1);
+    let mine = Identity {
+        chain: &certificates,
+        key: &key,
+    };
+    mine.check().unwrap();
+    let service = Service {
+        identity: &|name| (name == Some("host.example")).then_some(mine),
+        alpn,
+        clients: asks.then_some(Trust {
+            anchors: &anchors,
+            now: NOW,
+        }),
+    };
+    let mut client = client.start();
+    let mut handshake = ServerHandshake::new(Entropy::system().unwrap(), vec![0; 1 << 16]);
+    let mut out = vec![0; MAX_SERVER_FLIGHT];
+    let mut said = drain(&mut client);
+    let mut refusal = None;
+    loop {
+        if said.is_empty() {
+            said = drain(&mut client);
+        }
+        let mut record = next(&mut said).unwrap();
+        match handshake.receive(&mut record, &service, &mut out) {
+            Ok(Progress::More(more, length)) => {
+                refusal = refusal.or(hear(&mut client, &out[..length]).err());
+                handshake = more;
+            }
+            Ok(Progress::Done(established, length)) => {
+                assert_eq!((length, said.len()), (0, 0));
+                assert!(!client.is_handshaking());
+                return Ok((established, client));
+            }
+            Err(failure) => {
+                let heard = hear(&mut client, &out[..failure.written]).err();
+                return Err((failure, refusal.or(heard).unwrap()));
+            }
+        }
+    }
+}
+
+#[test]
+fn every_suite_and_group_is_served() {
+    for (suite, ours) in [
+        (
+            CipherSuite::TLS13_AES_256_GCM_SHA384,
+            Suite::Aes256GcmSha384,
+        ),
+        (
+            CipherSuite::TLS13_AES_128_GCM_SHA256,
+            Suite::Aes128GcmSha256,
+        ),
+        (
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            Suite::ChaCha20Poly1305Sha256,
+        ),
+    ] {
+        for (group, direct, asks) in [
+            (NamedGroup::X25519, true, false),
+            (NamedGroup::X25519, false, true),
+            (NamedGroup::secp256r1, true, true),
+            (NamedGroup::secp384r1, false, false),
+        ] {
+            let client = Client {
+                suite: Some(suite),
+                group: Some(group),
+                direct,
+                certified: asks,
+                versions: NEWER,
+                ..Client::ANY
+            };
+            let (established, mut client) = accept(client, Alpn::None, asks).ok().unwrap();
+            assert_eq!(established.suite, ours);
+            assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+            assert_eq!(client.negotiated_cipher_suite().unwrap().suite(), suite);
+            assert_eq!(
+                client.negotiated_key_exchange_group().unwrap().name(),
+                group
+            );
+            let retried = rustls::HandshakeKind::FullWithHelloRetryRequest;
+            assert_eq!(client.handshake_kind() == Some(retried), !direct);
+            assert_eq!(client.peer_certificates().unwrap(), chain());
+            let presented = established.peer.certificates().unwrap();
+            assert_eq!(presented.is_some(), asks);
+            assert!(presented.is_none_or(|all| all.eq(chain().iter().map(|der| der.as_ref()))));
+            converse(established.connection, &mut client);
+        }
+    }
+}
+
+#[test]
+fn application_protocols_are_served() {
+    for (offer, takes, agreed) in [
+        (&["h2", "http/1.1"][..], Alpn::Http1, Some(Protocol::Http1)),
+        (
+            &["http/1.1", "h2"],
+            Alpn::Http2OrHttp1,
+            Some(Protocol::Http2),
+        ),
+        (&["h2"], Alpn::None, None),
+        (&[], Alpn::Http1, None),
+    ] {
+        let client = Client {
+            alpn: offer.iter().map(|name| name.as_bytes().to_vec()).collect(),
+            ..Client::ANY
+        };
+        let (established, client) = accept(client, takes, false).ok().unwrap();
+        assert_eq!(established.protocol, agreed);
+        let theirs = client.alpn_protocol().map(<[u8]>::len);
+        assert_eq!(
+            theirs,
+            agreed.map(|protocol| match protocol {
+                Protocol::Http1 => 8,
+                Protocol::Http2 => 2,
+            })
+        );
+    }
+}
+
+#[test]
+fn each_side_says_why_it_will_not_be_served() {
+    let refused = |client, asks| {
+        let (failure, theirs) = accept(client, Alpn::Http1, asks).err().unwrap();
+        (failure.error, theirs)
+    };
+    let told = |alert| rustls::Error::AlertReceived(alert);
+    let other = Client {
+        name: "other.example",
+        ..Client::ANY
+    };
+    let (ours, theirs) = refused(other, false);
+    assert_eq!(ours, TlsError::Host);
+    assert_eq!(theirs, told(AlertDescription::UnrecognisedName));
+    let older = Client {
+        versions: OLDER,
+        ..Client::ANY
+    };
+    let (ours, theirs) = refused(older, false);
+    assert_eq!(ours, TlsError::Version);
+    assert_eq!(theirs, told(AlertDescription::ProtocolVersion));
+    let http2 = Client {
+        alpn: vec![b"h2".to_vec()],
+        ..Client::ANY
+    };
+    let (ours, theirs) = refused(http2, false);
+    assert_eq!(ours, TlsError::Protocol);
+    assert_eq!(theirs, told(AlertDescription::NoApplicationProtocol));
+    // The client is done by the time it hears this.
+    let (ours, theirs) = refused(Client::ANY, true);
+    assert_eq!(ours, TlsError::Uncertified);
+    assert_eq!(theirs, told(AlertDescription::CertificateRequired));
+}
+
+/// The client's own refusal, of a name the server's certificate has not.
+#[test]
+fn a_client_that_refuses_the_server_is_heard() {
+    let root = Cert::authority("root", 7, "root", 7).der();
+    let mut roots = RootCertStore::empty();
+    roots.add(root.into()).unwrap();
+    let config = ClientConfig::builder_with_provider(td_tls_provider::shared())
+        .with_protocol_versions(NEWER)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = "host.example".try_into().unwrap();
+    let mut client = ClientConnection::new(Arc::new(config), name).unwrap();
+    let certificates: Vec<u8> = chain().iter().flat_map(|der| der.to_vec()).collect();
+    let key = mint::key(1);
+    let mine = Identity {
+        chain: &certificates,
+        key: &key,
+    };
+    let service = Service {
+        identity: &|_| Some(mine),
+        alpn: Alpn::None,
+        clients: None,
+    };
+    let mut out = vec![0; MAX_SERVER_FLIGHT];
+    let mut said = drain(&mut client);
+    let mut handshake = ServerHandshake::new(Entropy::system().unwrap(), vec![0; 1 << 16]);
+    let failure = loop {
+        if said.is_empty() {
+            said = drain(&mut client);
+        }
+        let mut record = next(&mut said).unwrap();
+        match handshake.receive(&mut record, &service, &mut out) {
+            Ok(Progress::More(more, length)) => {
+                handshake = more;
+                assert_eq!(hear(&mut client, &out[..length]).is_err(), length > 0);
+            }
+            Ok(Progress::Done(..)) => panic!("served all the same"),
+            Err(failure) => break failure,
+        }
+    };
+    assert!(matches!(failure.error, TlsError::Alert(_)));
 }

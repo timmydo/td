@@ -17,6 +17,14 @@ pub enum Error {
     Illegal,
     /// An extension that was not offered.
     Extension,
+    /// An extension the protocol requires is not there.
+    Missing,
+    /// This server is not the one the client asks for.
+    Host,
+    /// No application protocol both sides take.
+    Protocol,
+    /// A client that was asked for a certificate has none.
+    Uncertified,
     /// No version both sides take.
     Version,
     /// No suite, group or signature both sides take.
@@ -58,7 +66,11 @@ impl Error {
             Self::Signature | Self::Finished => 51,
             Self::Version => 70,
             Self::Limit | Self::Random | Self::Buffer => 80,
+            Self::Missing => 109,
             Self::Extension => 110,
+            Self::Host => 112,
+            Self::Uncertified => 116,
+            Self::Protocol => 120,
         })
     }
 }
@@ -74,6 +86,10 @@ impl core::fmt::Display for Error {
             Self::Unexpected => "TLS message out of order",
             Self::Illegal => "TLS value the peer may not choose",
             Self::Extension => "TLS extension that was not offered",
+            Self::Missing => "a required TLS extension is missing",
+            Self::Host => "no TLS identity for the name asked for",
+            Self::Protocol => "no application protocol in common",
+            Self::Uncertified => "no TLS certificate",
             Self::Version => "no TLS version in common",
             Self::Negotiation => "no TLS algorithms in common",
             Self::Record => "TLS record does not authenticate",

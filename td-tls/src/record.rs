@@ -178,6 +178,14 @@ impl Keys {
     }
 }
 
+/// The dummy message middleboxes want before a protected flight (RFC 8446
+/// D.4).
+pub(crate) const COMPATIBILITY: &[u8] = &[1];
+
+pub(crate) fn compatibility(out: &mut [u8]) -> Result<usize, Error> {
+    plain(Kind::ChangeCipherSpec, 3, COMPATIBILITY, out)
+}
+
 /// Protects what this side sends.
 pub(crate) struct Sealer {
     suite: Suite,

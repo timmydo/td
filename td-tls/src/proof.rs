@@ -1,15 +1,17 @@
 //! The two proofs a connection rests on. Each type is made only here, by the
 //! check it stands for, and is spent by the step after it, so a handshake that
 //! leaves one out does not compile.
+//!
+//! A server that asks its client for nothing says so by `unasked`, once.
 use super::message::{certificate_verify, Certificates};
 use super::record::Opener;
 use super::schedule::Digest;
-use super::signature::verify_server;
+use super::signature::{self, Side};
 use super::Error;
 use td_primitives::ct;
-use td_x509::{Anchor, Chain, ServerName};
+use td_x509::{Anchor, Chain, ServerName, VerifiedLeaf};
 
-/// What a client judges a server's certificates by.
+/// What a peer's certificates are judged by.
 #[derive(Clone, Copy)]
 pub struct Trust<'a> {
     pub anchors: &'a [Anchor<'a>],
@@ -17,7 +19,8 @@ pub struct Trust<'a> {
     pub now: u64,
 }
 
-/// The server holds the key of a certificate valid for the name asked for.
+/// The peer holds the key of a certificate valid for it: a server's for the
+/// name asked for, a client's from an authority the server names.
 pub(crate) struct Authenticated(());
 
 impl Authenticated {
@@ -32,20 +35,47 @@ impl Authenticated {
     ) -> Result<Self, Error> {
         let chain = Chain::parse(Certificates::parse(certificate)?)?;
         let leaf = chain.verify_server(trust.anchors, name, trust.now)?;
+        Self::signed(leaf, Side::Server, verify, transcript)
+    }
+
+    /// Whose certificate it is stays the caller's question.
+    pub(crate) fn client(
+        trust: &Trust<'_>,
+        certificate: &[u8],
+        verify: &[u8],
+        transcript: &Digest,
+    ) -> Result<Self, Error> {
+        let chain = Chain::parse(Certificates::parse(certificate)?)?;
+        let leaf = chain.verify_client(trust.anchors, trust.now)?;
+        Self::signed(leaf, Side::Client, verify, transcript)
+    }
+
+    /// A client that nobody asked who it is.
+    pub(crate) fn unasked() -> Self {
+        Self(())
+    }
+
+    fn signed(
+        leaf: VerifiedLeaf<'_>,
+        side: Side,
+        verify: &[u8],
+        transcript: &Digest,
+    ) -> Result<Self, Error> {
         let (scheme, signature) = certificate_verify(verify)?;
-        verify_server(leaf.public_key(), scheme, transcript.as_bytes(), signature)?;
+        let key = leaf.public_key();
+        signature::verify(key, side, scheme, transcript.as_bytes(), signature)?;
         Ok(Self(()))
     }
 }
 
-/// An authenticated server saw the same handshake this side did.
+/// An authenticated peer saw the same handshake this side did.
 pub(crate) struct Confirmed(());
 
 impl Confirmed {
     /// From the keys the peer's records open under, the transcript before its
     /// Finished, and that message's body.
     pub(crate) fn new(
-        _server: Authenticated,
+        _peer: Authenticated,
         opener: &Opener,
         transcript: &Digest,
         body: &[u8],
