@@ -327,7 +327,11 @@ fn a_device_revoked_before_a_change_is_not_told_that_there_is_none() {
     let changes = service
         .changes(ALICE, &device, &clock, end, entropy)
         .unwrap();
-    let nothing = |expected| changes.apply(expected, |_, _| Ok(Nothing)).map(|_| ());
+    let nothing = |expected| {
+        changes
+            .apply(expected, None, |_, _| Ok(Nothing))
+            .map(|_| ())
+    };
     let old = Some((StoreEpoch::from_bytes(EPOCH), Sequence::from_u64(1000)));
     assert_eq!(nothing(None), Ok(()));
     assert_eq!(nothing(old), Err(Error::Conflict));

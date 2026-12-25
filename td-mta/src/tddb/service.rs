@@ -40,6 +40,8 @@ pub struct Selection {
 pub struct Quotas {
     pub body_bytes: u64,
     pub blob_count: u64,
+    /// Of the body bytes, those of uploads no message uses yet.
+    pub upload_bytes: u64,
 }
 
 /// The configuration selected by now, none if there never was one.

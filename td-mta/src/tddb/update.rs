@@ -71,7 +71,7 @@ impl EmailMutator for Changes<'_> {
         if updates.len() > MAX_UPDATES {
             return Err(Error::Capacity.into());
         }
-        let done = self.apply(request.expected, |db, last| {
+        let done = self.apply(request.expected, None, |db, last| {
             Updates::plan(&self.service, db, self.account, last, updates)
         })?;
         Ok(EmailUpdateCompletion {
@@ -93,7 +93,7 @@ impl EmailMutator for Changes<'_> {
         if emails.len() > MAX_UPDATES {
             return Err(Error::Capacity.into());
         }
-        let done = self.apply(request.expected, |db, last| {
+        let done = self.apply(request.expected, None, |db, last| {
             Deletions::plan(self.service.budget, db, self.account, last, emails)
         })?;
         Ok(EmailDestroyCompletion {

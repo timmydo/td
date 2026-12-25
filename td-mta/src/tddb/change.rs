@@ -3,7 +3,7 @@
 //! transaction when anything else changed the account after the snapshot;
 //! the change is then decided again from what the account holds by now.
 use super::{
-    publish::{refusal, until, Stop},
+    publish::{refusal, until, upload, Content, Stop},
     service::{sequence, Service},
     view::{admitted, credential},
     RoleSocket,
@@ -104,20 +104,31 @@ impl Changes<'_> {
     }
 
     /// Make the change `plan` finds in the account, whose last change it is
-    /// given. [`Error::Conflict`] says that the account is not as expected.
+    /// given. The change may store `content`. [`Error::Conflict`] says that
+    /// the account is not as expected.
     pub(super) fn apply<P: Plan>(
         &self,
         expected: Expected,
+        content: Option<Content<'_>>,
         mut plan: impl FnMut(&mut Writer<'_, RoleSocket>, u64) -> Result<P, snapshot::Error>,
     ) -> Result<Done<P>, Error> {
         let service = &self.service;
         let mut link = self.link.try_borrow_mut().map_err(|_| Error::Busy)?;
         let Link { db, entropy } = &mut *link;
+        let mut sent = None;
         loop {
             let mut writer = match db.take() {
                 Some(writer) => writer,
-                None => service.connect(Role::Frontend, self.job, entropy)?,
+                None => {
+                    // What a lost connection had sent is gone with it.
+                    sent = None;
+                    service.connect(Role::Frontend, self.job, entropy)?
+                }
             };
+            if let (None, Some(content)) = (sent, content) {
+                let content = (content.bytes, &content.digest);
+                sent = Some(upload(&mut writer, content, self.job, |_| Ok(()))?);
+            }
             let (last, plan) = service.read(&mut writer, |db| {
                 // The store looks at the device with each change, but there
                 // may be nothing to change.
@@ -131,7 +142,7 @@ impl Changes<'_> {
                 }
                 Ok(Ok((last, plan(db, last)?)))
             })??;
-            let mut calls = Calls::new(service.budget)?;
+            let mut calls = Calls::new(service.budget, sent.as_ref())?;
             plan.calls(&mut calls)?;
             let next = if calls.list.is_empty() {
                 Ok(last)
@@ -192,7 +203,8 @@ impl Changes<'_> {
         for call in &calls.list {
             let values = calls.values.get(call.values.clone());
             let values = values.ok_or(Error::Corrupt)?.iter().copied();
-            for value in [account, Value::Uint(next)].into_iter().chain(values) {
+            let next = call.numbered.then_some(Value::Uint(next));
+            for value in std::iter::once(account).chain(next).chain(values) {
                 arg(Arg::Value(value))?;
             }
             if !call.items.is_empty() {
@@ -209,7 +221,8 @@ impl Changes<'_> {
         add("publish_begin", begin.as_slice())?;
         let mut rest = args.as_slice();
         for call in &calls.list {
-            let used = call.values.len() + 2 + usize::from(!call.items.is_empty());
+            let optional = [call.numbered, !call.items.is_empty()];
+            let used = 1 + call.values.len() + optional.map(usize::from).iter().sum::<usize>();
             let (own, after) = rest.split_at_checked(used).ok_or(Error::Corrupt)?;
             add(call.name, own)?;
             rest = after;
@@ -219,9 +232,11 @@ impl Changes<'_> {
 }
 
 /// The calls of one transaction after `publish_begin`. Each takes the
-/// account and the number of the change, then its own values, then its list
-/// if it has one.
+/// account and, but for a few, the number of the change, then its own values,
+/// then its list if it has one.
 pub(super) struct Calls<'a> {
+    /// The stored handle of the change's content.
+    content: Option<&'a [u8; 32]>,
     values: BudgetVec<Value<'a>>,
     items: BudgetVec<Value<'a>>,
     list: BudgetVec<Call>,
@@ -229,6 +244,7 @@ pub(super) struct Calls<'a> {
 
 struct Call {
     name: &'static str,
+    numbered: bool,
     /// Which of the values are its own.
     values: Range<usize>,
     /// Which of the items are its own; none if it takes no list.
@@ -236,13 +252,19 @@ struct Call {
 }
 
 impl<'a> Calls<'a> {
-    pub(super) fn new(budget: &Budget) -> Result<Self, Error> {
+    fn new(budget: &Budget, content: Option<&'a [u8; 32]>) -> Result<Self, Error> {
         let new = || BudgetVec::new(budget).map_err(|_| Error::Capacity);
         Ok(Self {
+            content,
             values: new()?,
             items: new()?,
             list: BudgetVec::new(budget).map_err(|_| Error::Capacity)?,
         })
+    }
+
+    /// The content of the change, as a value of the one call that stores it.
+    pub(super) fn content(&self) -> Result<Value<'a>, Error> {
+        self.content.map(Value::Blob).ok_or(Error::Corrupt)
     }
 
     /// Put this id in the list of the next call to be added.
@@ -253,6 +275,20 @@ impl<'a> Calls<'a> {
     }
 
     pub(super) fn add(&mut self, name: &'static str, values: &[Value<'a>]) -> Result<(), Error> {
+        self.put(name, true, values)
+    }
+
+    /// Add a call that does not take the number of the change.
+    pub(super) fn add_unnumbered(&mut self, name: &'static str) -> Result<(), Error> {
+        self.put(name, false, &[])
+    }
+
+    fn put(
+        &mut self,
+        name: &'static str,
+        numbered: bool,
+        values: &[Value<'a>],
+    ) -> Result<(), Error> {
         let (first, item) = self
             .list
             .last()
@@ -262,6 +298,7 @@ impl<'a> Calls<'a> {
             .map_err(|_| Error::Capacity)?;
         let call = Call {
             name,
+            numbered,
             values: first..self.values.len(),
             items: item..self.items.len(),
         };

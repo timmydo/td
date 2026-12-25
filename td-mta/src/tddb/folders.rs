@@ -60,7 +60,7 @@ impl MailboxMutator for Changes<'_> {
                 id: self.random()?,
             });
         }
-        let done = self.apply(request.expected, |db, last| {
+        let done = self.apply(request.expected, None, |db, last| {
             let mut results =
                 td_alloc::with_capacity_in(budget, entries.len()).map_err(capacity)?;
             results.extend(entries.iter().map(|entry| match entry.name {
@@ -124,7 +124,7 @@ impl MailboxMutator for Changes<'_> {
     ) -> Result<MailboxDeleteCompletion, UploadError> {
         self.allow(request.account, request.device)?;
         let folder = request.mailbox.map(|id| *id.as_bytes());
-        let done = self.apply(request.expected, |db, last| {
+        let done = self.apply(request.expected, None, |db, last| {
             // An id this server never gives out names no folder.
             let Some(folder) = folder else {
                 return Ok(Deletion {

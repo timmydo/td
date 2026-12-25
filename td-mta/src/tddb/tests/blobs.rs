@@ -1,0 +1,155 @@
+//! Bytes a device uploads and downloads.
+use super::*;
+use crate::{https_download, https_upload};
+
+const LINE: &str = "text/plain; charset=utf-8";
+
+/// The id of `bytes`, uploaded with `password`.
+pub(super) fn upload(
+    service: Service<'_>,
+    password: &DevicePassword,
+    bytes: &[u8],
+) -> Result<String, Error> {
+    web(
+        service,
+        password.expose(),
+        |api, device, credentials, deadline| {
+            let request = https_upload::Request {
+                account: ALICE,
+                device,
+                credentials,
+                framing: Framing::Length(bytes.len() as u64),
+                content_type: LINE,
+                prefix: &[],
+                deadline,
+                body_deadline: deadline,
+                expect_continue: false,
+            };
+            let mut wire = Wire(bytes, Vec::new());
+            let answer = api.receive(request, &mut wire, &Control::default())?;
+            let answer: Json = td_json::parse_slice(answer.bytes()?).unwrap();
+            assert_eq!(answer["accountId"], json!(local(ALICE)));
+            assert_eq!(answer["size"], json!(bytes.len()));
+            assert_eq!(answer["type"], json!(LINE));
+            Ok(answer["blobId"].as_str().unwrap().to_owned())
+        },
+    )
+}
+
+/// The bytes of `blob`, downloaded with `password`.
+fn download(site: &Site, password: &DevicePassword, blob: &str) -> Result<Vec<u8>, Error> {
+    let target = format!(
+        "/jmap/download/{}/{blob}/a.txt?type=text%2Fplain",
+        local(ALICE)
+    );
+    let target = https_download::Target::parse(&target).unwrap();
+    web(
+        site.service(),
+        password.expose(),
+        |api, device, credentials, deadline| {
+            let request = https_download::Request {
+                keep_alive: false,
+                target: &target,
+                device,
+                credentials,
+                deadline,
+            };
+            let mut wire = Wire(&[], Vec::new());
+            match api.download(request, &mut wire, &Control::default()) {
+                Ok(_) => Ok(wire.body().to_vec()),
+                Err(Unserved::Before(error)) => Err(error),
+                Err(error) => panic!("{error:?}"),
+            }
+        },
+    )
+}
+
+/// What Alice's account uses: body bytes, bodies and bytes of uploads.
+fn usage(site: &Site) -> [u64; 3] {
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let args = [Arg::Value(Value::Bytes(ALICE.as_bytes()))];
+    let mut used = [0; 3];
+    td_mta_schema::snapshot::service(&mut db, 60_000, &EPOCH, |db| {
+        td_mta_schema::snapshot::rows(db, "account_usage", &args, |row| {
+            for (column, used) in used.iter_mut().enumerate() {
+                match row.get(column) {
+                    Some(Value::Uint(value)) => *used = value,
+                    other => panic!("{other:?}"),
+                }
+            }
+            Ok(())
+        })
+    })
+    .unwrap();
+    used
+}
+
+#[test]
+fn an_upload_is_its_devices_until_a_message_uses_it() {
+    let site = Site::new();
+    let bytes: Vec<u8> = (0..100_000u32).map(|n| (n % 251) as u8).collect();
+    let blob = upload(site.service(), &site.password, &bytes).unwrap();
+    assert_eq!(download(&site, &site.password, &blob).unwrap(), bytes);
+    let other = download(&site, &site.phone, &blob);
+    assert_eq!(other, Err(Error::NotFound));
+    assert_eq!(usage(&site), [100_000, 1, 100_000]);
+    // Nothing is stored for a device or an account that is not Alice's.
+    let foreign = upload(site.service(), &site.bobs, b"x");
+    assert_eq!(foreign, Err(Error::Forbidden));
+    let empty = upload(site.service(), &site.password, b"").unwrap();
+    assert_eq!(download(&site, &site.password, &empty).unwrap(), b"");
+    // Received mail is every device's.
+    deliver(site.service(), &["alice@example.test"], MESSAGE);
+    let args = json!({"ids": changes::emails(&site), "properties": ["blobId"]});
+    let answer = changes::ask(site.service(), &site.phone, "Email/get", args);
+    let blob = answer["list"][0]["blobId"].as_str().unwrap();
+    let mail = download(&site, &site.phone, blob).unwrap();
+    assert!(mail.ends_with(MESSAGE.as_bytes()));
+}
+
+#[test]
+fn uploads_have_their_own_limit_and_expire() {
+    let site = Site::new();
+    let fill = vec![7; 1 << 20];
+    let first = upload(site.service(), &site.password, &fill).unwrap();
+    let more = |bytes: &[u8]| upload(site.service(), &site.password, bytes);
+    assert_eq!(more(b"x"), Err(Error::Quota));
+    let clock = RuntimeClock::new();
+    let expire = |keep_ms| {
+        let mut service = site.service();
+        service.quotas.upload_bytes *= 2;
+        let device = Presented::parse(site.password.expose()).unwrap();
+        let end = Instant::now() + Duration::from_secs(300);
+        let entropy = SystemEntropy::try_new().unwrap();
+        let changes = service.changes(ALICE, &device, &clock, end, entropy);
+        let blob = changes.unwrap().upload(&fill, keep_ms).unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        local(blob)
+    };
+    let second = expire(10);
+    let gone = download(&site, &site.password, &second);
+    assert_eq!(gone, Err(Error::NotFound));
+    assert_eq!(usage(&site), [2 << 20, 2, 2 << 20]);
+    // The next upload takes the room of the one that expired, and no other.
+    assert_eq!(more(b"x"), Err(Error::Quota));
+    let third = expire(60_000);
+    assert_eq!(usage(&site), [2 << 20, 2, 2 << 20]);
+    for blob in [first, third] {
+        assert_eq!(download(&site, &site.password, &blob).unwrap(), fill);
+    }
+}
+
+#[test]
+fn an_upload_whose_answer_is_lost_is_stored_once() {
+    let mut site = Site::new();
+    let run = site.run.clone();
+    for (count, cut) in [Cut::Before, Cut::After].into_iter().enumerate() {
+        let relay = Relay::new(&run, Role::Frontend, cut, 1);
+        site.run = relay.run();
+        let blob = upload(site.service(), &site.password, b"once").unwrap();
+        assert_eq!(relay.cuts.load(Ordering::SeqCst), 0);
+        site.run.clone_from(&run);
+        assert_eq!(download(&site, &site.password, &blob).unwrap(), b"once");
+        assert_eq!(usage(&site)[1], count as u64 + 1);
+    }
+}

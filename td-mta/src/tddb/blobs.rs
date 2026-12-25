@@ -1,0 +1,301 @@
+//! The bytes an account keeps: those its devices upload, to use in a message
+//! before they expire, and those they download.
+use super::{
+    change::{Calls, Changes, Plan},
+    emails::with_capacity,
+    publish::Content,
+    service::{capacity, id, sequence, sequence_within, uint, Service},
+    view::{admitted, digest, read_body, time, Body},
+    Api, RoleSocket,
+};
+use crate::{
+    admission::work::{Charge, Meter},
+    device_credentials::Presented,
+    format::row::BlobRow,
+    https_api::Completion,
+    https_download::{send_verified, Failure, Request as Download},
+    https_exchange::Sender,
+    https_upload::{Request, Response},
+    https_upload_body::Plan as Ingress,
+    ids::{AccountId, BlobId, DeviceId},
+    limits::MIB,
+    ports::{Clock, CommitFailure, Deadline, Error, Tick, Transport},
+    smtp_receiving::Control,
+    store_fs::PinnedBlob,
+};
+use std::time::Instant;
+use td_alloc::{Budget, Buffer};
+use td_crypto::SystemEntropy;
+use td_db_client::wire::Arg;
+use td_db_types::Value;
+use td_mta_schema::{
+    snapshot::{self, singleton},
+    write::{Role, Writer},
+};
+
+/// The most bytes one stored body has.
+pub(super) const MAX_BYTES: u64 = 32 * MIB as u64;
+/// How long storing an upload or reading a download may take.
+const STORE_MS: u64 = 60_000;
+const DOWNLOAD_MS: u64 = 30_000;
+/// The most expired uploads one new upload removes, and one call for them.
+const EXPIRED: usize = 64;
+const EXPIRED_CALL: usize = 16;
+
+/// A stored body an account's device may read.
+pub(super) struct Found {
+    pub(super) row: BlobRow,
+    body: [u8; 32],
+}
+
+/// The body `blob` of `account`, if one of its emails or submissions has it
+/// or `device` uploaded it and it is not expired at `now`.
+pub(super) fn find(
+    db: &mut Writer<'_, RoleSocket>,
+    (account, device): (AccountId, DeviceId),
+    last: u64,
+    blob: BlobId,
+    now: i64,
+) -> Result<Option<Found>, snapshot::Error> {
+    let args = [
+        Value::Bytes(account.as_bytes()),
+        Value::Bytes(blob.as_bytes()),
+    ]
+    .map(Arg::Value);
+    let found = singleton(db, "blob_read", &args, |row| {
+        sequence_within(row, 3, last)?;
+        let (Some(Value::Bytes(sum)), Some(Value::Blob(body))) = (row.get(1), row.get(4)) else {
+            return Err(snapshot::Error::Integrity);
+        };
+        let found = Found {
+            row: BlobRow {
+                length: uint(row, 0)?,
+                digest: digest(sum)?,
+                created_at: time(row, 2)?,
+            },
+            body: *body,
+        };
+        let used = [row.get(5), row.get(6)].contains(&Some(Value::Bool(true)));
+        Ok((found, used))
+    })?;
+    let Some((found, used)) = found else {
+        return Ok(None);
+    };
+    let own = used
+        || singleton(db, "blob_lease", &args, |row| {
+            Ok(id(row, 0)? == *device.as_bytes() && time(row, 1)? > now)
+        })?
+        .unwrap_or(false);
+    Ok(own.then_some(found))
+}
+
+impl Found {
+    /// The whole body, verified.
+    pub(super) fn read(
+        &self,
+        db: &mut Writer<'_, RoleSocket>,
+        budget: &Budget,
+    ) -> Result<Buffer<u8>, snapshot::Error> {
+        let length = usize::try_from(self.row.length).map_err(capacity)?;
+        let mut bytes = Buffer::filled(budget, length, 0u8).map_err(capacity)?;
+        read_body(db, &self.body, &self.row.digest, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+struct Upload<'a> {
+    content: Content<'a>,
+    blob: [u8; 16],
+    device: DeviceId,
+    /// How long it stays unless a message uses it.
+    keep_ms: i64,
+    /// The uploads to remove.
+    expired: Vec<[u8; 16]>,
+    caps: [u64; 3],
+}
+
+impl Plan for Upload<'_> {
+    fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error> {
+        for expired in self.expired.chunks(EXPIRED_CALL) {
+            for blob in expired {
+                calls.id(blob)?;
+            }
+            calls.add_unnumbered("lease_reclaim")?;
+        }
+        let [body, count, uploads] = self.caps.map(Value::Uint);
+        calls.add(
+            "upload_publish",
+            &[
+                Value::Bytes(self.device.as_bytes()),
+                Value::Bytes(&self.blob),
+                calls.content()?,
+                Value::Uint(self.content.bytes.len() as u64),
+                Value::Bytes(&self.content.digest),
+                Value::Time(self.keep_ms),
+                body,
+                count,
+                uploads,
+            ],
+        )
+    }
+}
+
+impl Changes<'_> {
+    /// Keep `bytes` for this device to use, for as long as `keep_ms`. The
+    /// store may or may not have them if this returns no id.
+    pub(super) fn upload(&self, bytes: &[u8], keep_ms: i64) -> Result<Option<BlobId>, Error> {
+        let content = Content::of(bytes)?;
+        let blob = self.random()?;
+        let quotas = self.service.quotas;
+        let now = self.clock.sample()?.utc_ms;
+        let done = self.apply(None, Some(content), |db, _| {
+            let mut expired = with_capacity(self.service.budget, EXPIRED)?;
+            let args = [Value::Bytes(self.account.as_bytes()), Value::Time(now)].map(Arg::Value);
+            let mut bytes = 0u64;
+            // The next upload removes what this one leaves.
+            let _ = snapshot::page(db, "expired_leases", &args, |row| {
+                // One transaction removes no more than two of the largest.
+                bytes = bytes.saturating_add(uint(row, 2)?);
+                if bytes <= 2 * MAX_BYTES && expired.len() < EXPIRED {
+                    expired.push(id(row, 0)?);
+                }
+                Ok(())
+            })?;
+            Ok(Upload {
+                content,
+                blob,
+                device: self.device,
+                keep_ms,
+                expired,
+                caps: [quotas.body_bytes, quotas.blob_count, quotas.upload_bytes],
+            })
+        })?;
+        match done.outcome {
+            Ok(_) => Ok(Some(BlobId::from_bytes(blob))),
+            Err(CommitFailure::Indeterminate(_)) => Ok(None),
+            Err(CommitFailure::Rejected(error)) => Err(error),
+        }
+    }
+}
+
+impl Service<'_> {
+    /// The verified body `blob` for a device that may read it.
+    fn download(
+        &self,
+        account: AccountId,
+        device: &Presented,
+        (blob, now): (BlobId, i64),
+        end: Instant,
+    ) -> Result<(BlobRow, Buffer<u8>), Error> {
+        let mut entropy = SystemEntropy::try_new()?;
+        let mut db = self.connect(Role::Frontend, end, &mut entropy)?;
+        self.read(&mut db, |db| {
+            let last = sequence(db, account)?;
+            if !admitted(db, account, device)? {
+                return Ok(Err(Error::Forbidden));
+            }
+            let Some(found) = find(db, (account, device.id()), last, blob, now)? else {
+                return Ok(Err(Error::NotFound));
+            };
+            if found.row.length > MAX_BYTES {
+                return Ok(Err(Error::Capacity));
+            }
+            Ok(Ok((found.row, found.read(db, self.budget)?)))
+        })?
+    }
+}
+
+impl Api<'_, '_, '_> {
+    /// Take an upload. The answer to one that may or may not be stored is
+    /// left out, so that the client sends it again; the other copy expires.
+    pub(super) fn upload(
+        &self,
+        request: &Request<'_>,
+        transport: &mut dyn Transport,
+        control: &Control,
+    ) -> Result<Response, Error> {
+        if request.account != self.account {
+            return Err(Error::Forbidden);
+        }
+        let device = self.device(request.device, request.credentials)?;
+        let limits = self.resources.limits();
+        let maximum = MAX_BYTES.min(limits.message_bytes as u64);
+        let (plan, mut meter) =
+            Ingress::start(request, self.clock, control, self.admission.work(), maximum)?;
+        let mut sender = Sender::new(
+            transport,
+            control,
+            self.clock,
+            self.timeouts,
+            plan.body_deadline,
+        )?;
+        let bytes = plan.read(request, &mut sender, &mut meter, self.service.budget)?;
+        let now = self.clock.sample()?.monotonic;
+        let until = Deadline::after(now, STORE_MS)?.min(request.deadline);
+        let changes = self.service.changes(
+            self.account,
+            &device,
+            self.clock,
+            self.clock.deadline_instant(until)?,
+            SystemEntropy::try_new()?,
+        )?;
+        let keep = i64::try_from(limits.upload_expiry_seconds).map_err(|_| Error::Invalid)?;
+        let keep = keep.checked_mul(1000).ok_or(Error::Invalid)?;
+        let length = bytes.len() as u64;
+        match changes.upload(&bytes, keep)? {
+            Some(blob) => {
+                Response::created(self.account, blob, length, request.content_type, false)
+            }
+            None => Ok(Response::uncertain()),
+        }
+    }
+
+    /// Send a stored body. The store is asked before the client gets a byte.
+    pub(super) fn send(
+        &self,
+        request: &Download<'_>,
+        transport: &mut dyn Transport,
+        control: &Control,
+    ) -> Result<Completion, Failure> {
+        let deadline = request.deadline;
+        let mut sender = Sender::new(transport, control, self.clock, self.timeouts, deadline)
+            .map_err(Failure::Before)?;
+        sender.completion.keep_alive = request.keep_alive;
+        self.send_body(request, &mut sender).map_err(|error| {
+            if sender.started {
+                Failure::Started(error)
+            } else {
+                Failure::Before(error)
+            }
+        })?;
+        Ok(sender.completion)
+    }
+
+    fn send_body(&self, request: &Download<'_>, sender: &mut Sender<'_>) -> Result<(), Error> {
+        let target = request.target;
+        if target.account() != self.account {
+            return Err(Error::NotFound);
+        }
+        let device = self.device(request.device, request.credentials)?;
+        let started: Tick = sender.last;
+        let until = Deadline::after(started, DOWNLOAD_MS)?.min(request.deadline);
+        sender.deadline = until;
+        let end = self.clock.deadline_instant(until)?;
+        let blob = (target.blob(), self.clock.sample()?.utc_ms);
+        let (row, bytes) = self.service.download(self.account, &device, blob, end)?;
+        let mut source = Body { bytes: &bytes, end };
+        let mut pin = PinnedBlob::from_verified(&mut source, target.blob(), row)?;
+        let work = self.admission.work();
+        let mut meter = Meter::new(
+            until,
+            Charge {
+                io_bytes: work.foreground_io_bytes,
+                records: work.foreground_records,
+                output_bytes: work.foreground_io_bytes,
+                ..Charge::default()
+            },
+        );
+        let limits = self.resources.limits();
+        send_verified(&mut pin, &mut meter, target, limits, started, until, sender)
+    }
+}

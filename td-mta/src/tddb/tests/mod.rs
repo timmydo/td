@@ -20,11 +20,13 @@ use crate::{
     },
     device_credentials::{self, DevicePassword, Presented},
     dkim, dmarc,
+    http_auth::BasicCredentials,
     http_request::Framing,
     https_api::Request,
     https_api_storage::RequestMemory,
     https_download::Failure as Unserved,
-    ids::{AccountId, EmailId, MailboxId, StoreEpoch},
+    https_upload::Backend as _,
+    ids::{AccountId, DeviceId, EmailId, MailboxId, StoreEpoch},
     jmap_session::{Concurrency, Session as JmapSession},
     ownership::SlotState,
     ports::{Clock, CommitFailure, Deadline, Error, FlushProgress, IoProgress, Transport},
@@ -51,6 +53,7 @@ use td_db_types::Value;
 use td_json::{json, Json};
 use td_mta_schema::write::{Failure, Role, Writer};
 
+mod blobs;
 mod changes;
 mod relay;
 mod search;
@@ -199,6 +202,7 @@ impl Site {
             quotas: Quotas {
                 body_bytes: 1 << 30,
                 blob_count: 100_000,
+                upload_bytes: 1 << 20,
             },
         }
     }
@@ -362,21 +366,27 @@ impl Transport for Wire<'_> {
     fn abort(&mut self) {}
 }
 
+impl Wire<'_> {
+    /// The body of the response, which says that all went well.
+    fn body(&self) -> &[u8] {
+        let split = self.1.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&self.1[..split]).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        &self.1[split + 4..]
+    }
+}
+
 fn local(id: impl wire::LocalId) -> String {
     let mut text = [0; wire::IdKind::WIRE_BYTES];
     wire::encode_id(id, &mut text).unwrap().to_owned()
 }
 
-/// The body of the answer to `calls` on Alice's account.
-fn request(service: Service<'_>, password: &[u8], calls: Json) -> Result<Json, Error> {
-    let body = json!({
-        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-        "methodCalls": calls,
-    });
-    post(service, password, body)
-}
-
-fn post(service: Service<'_>, password: &[u8], body: Json) -> Result<Json, Error> {
+/// What `run` does with Alice's web service, as her device with `password`.
+fn web<V>(
+    service: Service<'_>,
+    password: &[u8],
+    run: impl FnOnce(&Api<'_, '_, '_>, DeviceId, &BasicCredentials, Deadline) -> V,
+) -> V {
     let files = Fixture::new();
     let mut root = files.locked();
     let clock = Arc::new(RuntimeClock::new());
@@ -417,33 +427,46 @@ fn post(service: Service<'_>, password: &[u8], body: Json) -> Result<Json, Error
         memory: &RequestMemory::new(&resources).unwrap(),
         session: &session,
         response_maximum: plan.disk().response_bytes,
+        admission: &plan,
         clock: &clock,
         timeouts: &NetworkLimits::default().plan(&plan).unwrap(),
     };
+    let login = base64(&[b"alice:".as_slice(), password].concat());
+    let credentials = crate::http_auth::parse_basic(Some(&format!("Basic {login}"))).unwrap();
+    let device = Presented::parse(password).unwrap().id();
+    run(&api, device, &credentials, deadline)
+}
+
+/// The body of the answer to `calls` on Alice's account.
+fn request(service: Service<'_>, password: &[u8], calls: Json) -> Result<Json, Error> {
+    let body = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "methodCalls": calls,
+    });
+    post(service, password, body)
+}
+
+fn post(service: Service<'_>, password: &[u8], body: Json) -> Result<Json, Error> {
     let body = body.to_string();
     // Of a body the head's reader sees only the beginning.
     let (first, rest) = body.as_bytes().split_at(body.len().min(1024));
-    let login = base64(&[b"alice:".as_slice(), password].concat());
-    let credentials = crate::http_auth::parse_basic(Some(&format!("Basic {login}"))).unwrap();
-    let request = Request {
-        keep_alive: false,
-        device: Presented::parse(password).unwrap().id(),
-        credentials: &credentials,
-        framing: Framing::Length(body.len() as u64),
-        prefix: first,
-        expect_continue: false,
-        deadline,
-    };
-    let mut wire = Wire(rest, Vec::new());
-    match api.serve(&request, &mut wire, &Control::default()) {
-        Ok(_) => {}
-        Err(Unserved::Before(error)) => return Err(error),
-        Err(error) => panic!("{error:?}"),
-    }
-    let split = wire.1.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = std::str::from_utf8(&wire.1[..split]).unwrap();
-    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
-    Ok(td_json::parse_slice(&wire.1[split + 4..]).unwrap())
+    web(service, password, |api, device, credentials, deadline| {
+        let request = Request {
+            keep_alive: false,
+            device,
+            credentials,
+            framing: Framing::Length(body.len() as u64),
+            prefix: first,
+            expect_continue: false,
+            deadline,
+        };
+        let mut wire = Wire(rest, Vec::new());
+        match api.api(request, &mut wire, &Control::default()) {
+            Ok(_) => Ok(td_json::parse_slice(wire.body()).unwrap()),
+            Err(Unserved::Before(error)) => Err(error),
+            Err(error) => panic!("{error:?}"),
+        }
+    })
 }
 
 /// The methods' answers to one request of Alice's device.

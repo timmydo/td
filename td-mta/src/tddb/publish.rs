@@ -3,7 +3,7 @@
 use super::service::{aborted, client_error, transient, Service};
 use crate::ports::Error;
 use std::time::{Duration, Instant};
-use td_crypto::SystemEntropy;
+use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
 use td_db_client::{
     client::{self, Refusal, Resolved},
     wire::{AbortReason, BLOB_DATA_MAX, UPLOAD_TIMEOUT_MAX_MS},
@@ -33,6 +33,23 @@ impl From<Error> for Stop {
 impl From<td_alloc::Error> for Stop {
     fn from(_: td_alloc::Error) -> Self {
         Self::Refused(Error::Capacity)
+    }
+}
+
+/// Bytes for a transaction to store.
+#[derive(Clone, Copy)]
+pub(super) struct Content<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) digest: [u8; 32],
+}
+impl<'a> Content<'a> {
+    pub(super) fn of(bytes: &'a [u8]) -> Result<Self, Error> {
+        let mut hash = Provider.sha256()?;
+        hash.update(bytes)?;
+        Ok(Self {
+            bytes,
+            digest: hash.finish()?,
+        })
     }
 }
 

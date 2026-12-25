@@ -1,15 +1,18 @@
-//! JMAP requests for one account. A batch that only changes its emails or its
+//! One account over HTTPS: its uploads, its downloads and its JMAP requests. A
+//! batch that only changes its emails or its
 //! folders makes that change; every other one is answered from one snapshot.
 use super::service::Service;
 use crate::{
-    admission::timers::TimeoutPlan,
+    admission::{timers::TimeoutPlan, Plan},
     clock::RuntimeClock,
     device_credentials::Presented,
+    http_auth::BasicCredentials,
     https_api::{self, dispatch_error, ApiError, Completion, Exchange, Request},
     https_api_storage::RequestMemory,
-    https_download::Failure,
+    https_download::{self, Failure},
     https_exchange::Sender,
-    ids::AccountId,
+    https_upload::{self, Backend, Response},
+    ids::{AccountId, DeviceId},
     jmap_request::{dispatch, Mutation},
     jmap_session::Session,
     limits::ResourcePlan,
@@ -31,14 +34,41 @@ pub struct Api<'s, 'sr, 'a> {
     pub memory: &'s RequestMemory,
     pub session: &'s Session,
     pub response_maximum: u64,
+    pub admission: &'s Plan,
     pub clock: &'s RuntimeClock,
     pub timeouts: &'s TimeoutPlan,
 }
 
-impl Api<'_, '_, '_> {
-    pub fn serve(
+impl Backend for Api<'_, '_, '_> {
+    fn account(&self) -> AccountId {
+        self.account
+    }
+
+    fn session(&self) -> Option<&Session> {
+        Some(self.session)
+    }
+
+    fn receive(
         &self,
-        request: &Request<'_>,
+        request: https_upload::Request<'_>,
+        transport: &mut dyn Transport,
+        control: &Control,
+    ) -> Result<Response, Error> {
+        self.upload(&request, transport, control)
+    }
+
+    fn download(
+        &self,
+        request: https_download::Request<'_>,
+        transport: &mut dyn Transport,
+        control: &Control,
+    ) -> Result<Completion, Failure> {
+        self.send(&request, transport, control)
+    }
+
+    fn api(
+        &self,
+        request: Request<'_>,
         transport: &mut dyn Transport,
         control: &Control,
     ) -> Result<Completion, Failure> {
@@ -46,14 +76,25 @@ impl Api<'_, '_, '_> {
         let sender = Sender::new(transport, control, self.clock, self.timeouts, deadline)
             .map_err(Failure::Before)?;
         https_api::answer(sender, self.responses, |sender| {
-            self.execute(request, sender)
+            self.execute(&request, sender)
         })
+    }
+}
+
+impl Api<'_, '_, '_> {
+    /// What the client presented as the device its request names.
+    pub(super) fn device(
+        &self,
+        id: DeviceId,
+        credentials: &BasicCredentials,
+    ) -> Result<Presented, Error> {
+        Presented::parse(credentials.password())
+            .filter(|device| device.id() == id)
+            .ok_or(Error::Forbidden)
     }
 
     fn execute(&self, request: &Request<'_>, sender: &mut Sender<'_>) -> Result<(), ApiError> {
-        let device = Presented::parse(request.credentials.password())
-            .filter(|device| device.id() == request.device)
-            .ok_or(Error::Forbidden)?;
+        let device = self.device(request.device, request.credentials)?;
         let exchange = Exchange {
             memory: self.memory,
             capabilities: self.session.capabilities(),

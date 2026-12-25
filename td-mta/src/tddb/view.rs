@@ -196,7 +196,7 @@ pub(super) fn digest(bytes: &[u8]) -> Result<[u8; 32], snapshot::Error> {
     bytes.try_into().map_err(|_| snapshot::Error::Integrity)
 }
 
-fn time(row: Row<'_>, column: usize) -> Result<i64, snapshot::Error> {
+pub(super) fn time(row: Row<'_>, column: usize) -> Result<i64, snapshot::Error> {
     match row.get(column) {
         Some(Value::Time(value)) => Ok(value),
         _ => Err(snapshot::Error::Integrity),
