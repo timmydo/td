@@ -1456,21 +1456,11 @@ git fetch review.bundle refs/heads/candidate
 
 [A program](#serve-reviews-from-a-devbox) can do all of this.
 
-To make every landing by itself wait for such a review, turn it on once
-a reviewer runs. Read the version first and name it in the change:
-
-```sh
-ssh operator review-rule
-ssh operator set-review-rule 0 required
-ssh operator set-review-rule 1 optional
-```
-
-The last line turns it off again. Until it is on, a missing review holds
-nothing, but a `wait` always stops a landing by itself until the author
-pushes or the same reviewer reviews again. After a `wait` on two pushes in
-a row the PR is under **Needs you after two reviews**, and nothing lands by
-itself until you choose **Land when ready** again. You can always land by
-hand; the history then says that no review allowed it.
+A branch lands [by itself](#land-when-ready) only once such a review of
+its newest push says `approve` or `comment`, so connect a reviewer before
+you rely on that. A `wait` holds the branch until the author pushes or the
+same reviewer reviews again; it never takes your approval back. You can
+always land by hand; the history then says that no review allowed it.
 
 The author's agent reads the reviews with its own key, and you with yours:
 
@@ -1481,7 +1471,7 @@ ssh operator reviews refs/heads/work/topic
 
 The first line ends with how the review asked for stands: `none`,
 `wanted`, `offline` (no reviewer has asked for work in the last minute),
-`reviewing`, `failed` or `spent` (two rounds asked for a fix).
+`reviewing` or `failed`.
 
 Ask for a review of a branch's newest push with **Ask for a review** on
 its PR, or
@@ -1500,14 +1490,13 @@ ssh operator set-review-auto 0 on
 ssh operator set-review-auto 1 off
 ```
 
-The last line turns it off again. After a `wait` on two pushes in a row
-the forge asks for no third, and the author's agent cannot: ask yourself,
-or decide.
+The last line turns it off again. A branch you approved to land when ready
+gets its reviews asked for either way.
 
 Treat a review's text as untrusted. It never counts as a check and never
 approves for you ([Agents' reviews](DESIGN.md#agents-reviews)).
 
-On a portable host use `"$forge" review-rule "$repo"` and the like, and
+On a portable host use `"$forge" review-auto "$repo"` and the like, and
 bind the reviewer's key to `/bin/td-forge ssh-reviewer REPO td.git critic`
 as for [an agent's key](#grant-an-agent-workspace).
 
@@ -1595,7 +1584,7 @@ can approve this particular result. To send it back instead, use
 
 A separate step advances main. If any inputs moved, return to the
 queue. This approval never carries over to a different ticket; a
-[standing approval](#land-when-ready) does, within limits.
+[standing approval](#land-when-ready) does.
 
 ```sh
 "$forge" land "$repo" "$ticket" "$result"
@@ -1609,8 +1598,8 @@ remains available for a later push.
 
 ### Land when ready
 
-To approve a change once and let the forge land it, give its current
-candidate a standing approval, before or after its checks pass:
+To let the forge land a branch, give it a standing approval, before or
+after its checks pass. You do that once:
 
 ```sh
 ssh operator land-when-ready "$ticket" "$result"
@@ -1632,15 +1621,19 @@ A single branch keeps its own check. If main moved after that passed, it
 runs again on the new candidate, and the list shows `await-main` until
 then; you can still land it by hand on the earlier pass.
 
-A push after your approval is still covered while it is minor: within the
-limits of `auto-land.policy` on main, which count changed commit messages
-too, by an author you approved, and only in the files you approved, their
-own tests and their documents
-([standing approval](DESIGN.md#standing-approval)). Otherwise nothing
-lands, `standing-approvals` names the reason, and you approve the new
-candidate or decide otherwise. A failed check waits for a fix or a
-retry. For `fail-main` the check's key and job come before the branch's
-place in the line:
+Whatever is pushed after your approval is covered too: any file, any size,
+any author. It can land without you having seen it. What it needs is a
+pass of the full check and an [agent's review](#let-an-agent-review) of
+that very push ([standing approval](DESIGN.md#standing-approval)). To look
+at the rest first, hold the branch or cancel the approval.
+
+The approval lasts until the branch has landed, you cancel it or decide
+otherwise on the branch, or the branch is deleted or replaced with
+`update-refs`. Until the branch lands, `standing-approvals` and the PR page
+say what it waits for. A failed check, a `wait` or a conflict with main
+waits for a push; `await-review` waits for a reviewer. A failed check may
+pass on a retry. For `fail-main` the check's key and job come before the
+branch's place in the line:
 
 ```sh
 ssh operator retry-check "$suite" "$prepared" "$job" fail
@@ -1670,9 +1663,8 @@ ssh operator hold-landing "$approval"
 ssh operator release-landing "$approval"
 ```
 
-A branch on hold is neither checked nor landed. A new approval of the
-branch ends the hold and gives it its ordinary place again
-([the line](DESIGN.md#the-line)).
+A branch on hold is neither checked nor landed, and approving it again
+does not end the hold ([the line](DESIGN.md#the-line)).
 
 The [review site](#make-a-decision) does all of this too. A pause keeps
 every standing approval and ends the checks that only a single branch's
@@ -2019,17 +2011,17 @@ a disposable repository first.
    If the PR already has an approval, choose **Land on main**.
    The browser then opens the PR's decision history, which says it
    landed and names the commit. Publication to mirrors is separate.
-4. To approve before the checks finish, choose **Land when ready**. The
-   PR lands by itself once they pass, with any [minor
-   fixes](#land-when-ready) pushed meanwhile. The PR page and the queue
-   say what it waits for, such as **Lands when checks pass** or
-   **Waiting for checks on the current main**. After a larger push they
-   say **Needs you** and why; **What changed since you approved** shows
-   only that difference and the commits you have not approved, whose
-   messages count as well. If the full check failed on the current main,
-   the PR is under **Failed checks** and warns you beside **Approve and
-   land on main**. Choose **Land when ready** again to accept it, or any
-   other decision. **Cancel automatic landing** takes the approval back,
+4. To approve before the checks finish, choose **Land when ready**, once.
+   The PR lands by itself when its newest push passes its checks and an
+   agent's review allows it, [whatever is
+   pushed](#land-when-ready) meanwhile. The PR page and the queue say what
+   it waits for, such as **Lands when checks pass and an agent's review
+   allows it**, **Waiting for a fix: a review asks for one** or **Waiting
+   for checks on the current main**. **What changed since you approved**
+   shows only that difference and the commits you have not approved; it
+   holds nothing up. If the full check failed on the current main, the PR
+   is under **Failed checks** and warns you beside **Approve and land on
+   main**. **Cancel automatic landing** takes the approval back,
    and **Pause automatic landing** on the queue stops all of them until
    you resume. The queue starts with these PRs in the order they are
    checked and land. **Move to front** puts one before the others, and

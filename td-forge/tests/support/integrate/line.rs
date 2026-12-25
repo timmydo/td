@@ -2,7 +2,7 @@
 use super::*;
 
 /// The main topic, pushed first, and `work/other`, approved first. Both
-/// are weighed.
+/// have an agent's review that allows them.
 fn two() -> (Fixture, Plan, Plan) {
     two_in("branch")
 }
@@ -13,8 +13,10 @@ fn two_in(scope: &str) -> (Fixture, Plan, Plan) {
     let (pin, _) = pushed(&f, &base, "b/y.rs", "other\n");
     let p = ready(&f);
     let q = schedule::latest_on(&f, OTHER, &pin);
-    stand(&f, &q);
-    stand(&f, &p);
+    for (topic, plan) in [(OTHER, &q), (TOPIC, &p)] {
+        stand(&f, plan);
+        opinion::review_on(&f, topic, "approve", "");
+    }
     f.run(LAND);
     (f, p, q)
 }
@@ -96,16 +98,17 @@ fn the_latest_move_wins_whatever_the_clock_said() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn an_approval_is_in_the_line_at_once() {
-    let (f, _, p) = approved("branch");
-    let q = [(TOPIC, "1")];
-    assert_eq!(places(&f), at(&q));
-    // A later push is only once it was compared.
+fn an_approved_push_is_in_the_line_once_reviewed() {
+    let (f, _, p) = unreviewed("branch");
+    let (out, first) = (at(&[(TOPIC, "-")]), at(&[(TOPIC, "1")]));
+    assert_eq!(places(&f), out);
+    allow(&f);
+    assert_eq!(places(&f), first);
     edit(&f, "a/x.rs", lines("a/x.rs", 11));
     assert_ne!(ready(&f).ticket, p.ticket);
-    assert_eq!(places(&f), at(&[(TOPIC, "-")]));
-    f.run(LAND);
-    assert_eq!(places(&f), at(&q));
+    assert_eq!(places(&f), out);
+    allow(&f);
+    assert_eq!(places(&f), first);
 }
 
 /// Nothing runs such a check again, so its branch must not keep others back.
@@ -192,16 +195,25 @@ fn a_branch_on_hold_is_neither_checked_nor_landed() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn marks_end_with_the_approval() {
+fn marks_last_as_long_as_the_approval() {
     let (f, p, _) = two();
     act(&f, "hold-landing", TOPIC);
     act(&f, "front-landing", OTHER);
     act(&f, "front-landing", TOPIC);
+    // Approving it once more lifts no hold.
+    stand(&f, &p);
+    f.run(LAND);
+    assert_eq!(places(&f), at(&[(TOPIC, "held"), (OTHER, "1")]));
+    let id = |topic| {
+        let [_, id, _] = listed(&f).into_iter().find(|r| r[0] == topic).unwrap();
+        id
+    };
+    f.run(&["cancel-landing", "repo", &id(TOPIC)]);
     stand(&f, &p);
     f.run(LAND);
     assert_eq!(places(&f), at(&[(OTHER, "1"), (TOPIC, "2")]));
     // An ended approval takes no mark.
-    let [_, id, _] = listed(&f).into_iter().find(|r| r[0] == OTHER).unwrap();
+    let id = id(OTHER);
     f.run(&["cancel-landing", "repo", &id]);
     for action in ["hold-landing", "release-landing", "front-landing"] {
         f.reject(&[action, "repo", &id]);

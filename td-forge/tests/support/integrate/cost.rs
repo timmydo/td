@@ -760,20 +760,21 @@ fn warm_clone_and_review_pages_are_bounded() {
         // A page view changes nothing.
         limits.at_most(name, "transactions", w.transactions, 0);
     }
-    // Every PR under a standing approval, weighed: one query more, for
-    // all of the verdicts.
+    // Every PR under a standing approval, with the queries for main's
+    // policy.
     let queue = f.run(&["queue", "repo"]);
     for line in queue.lines().skip(1) {
         let fields: Vec<_> = line.split(' ').collect();
         let (ticket, result) = (fields.get(6).unwrap(), fields.get(8).unwrap());
         f.run(&["land-when-ready", "repo", ticket, result]);
     }
-    assert_eq!(f.run(&["land-ready", "repo"]).lines().count(), 6);
+    assert_eq!(f.run(&["land-ready", "repo"]), "");
     let (html, w) = page(&f, "", 200);
-    assert_eq!(html.matches("Needs you: ").count(), 6);
-    limits.at_most("queue of approved PRs", "queries", w.queries, 49); // 48
+    let off = "Automatic landing is off: main has no <code>auto-land.policy</code> file";
+    assert_eq!(html.matches(off).count(), 6);
+    limits.at_most("queue of approved PRs", "queries", w.queries, 53); // 51
 
-    // Every one minor and passing, but prepared again on a moved main,
+    // Every one reviewed and passing, but prepared again on a moved main,
     // whose own check failed for one: four queries more for each PR.
     let end = |line: &str, verdict| {
         let job = line.split_whitespace().next().unwrap();
@@ -783,8 +784,15 @@ fn warm_clone_and_review_pages_are_bounded() {
     for _ in 1..6 {
         end(&f.run(&["claim-check", "repo", SUITE]), "pass");
     }
+    for (name, tip) in &tips {
+        let line = format!("review td.git refs/heads/work/{name} {tip} {base} approve m high");
+        let mut review = f.command(&["ssh-reviewer", "repo", "td.git", "critic"]);
+        review.env("SSH_ORIGINAL_COMMAND", line);
+        let said = review.stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(said.status.success(), "{said:?}");
+    }
     branch(&f, "rules");
-    let rules = "auto-land 1\nlines 0\n";
+    let rules = "auto-land 1\n";
     fs::write(f.scratch.join("client/auto-land.policy"), rules).unwrap();
     f.git(&["-C", "client", "add", "auto-land.policy"]);
     f.git(&["-C", "client", "commit", "-q", "-m", "rules"]);
@@ -795,8 +803,7 @@ fn warm_clone_and_review_pages_are_bounded() {
     for (name, tip) in &tips {
         prs.push(prepare_pr(&f, name, tip, &moved, 1).0);
     }
-    let weighed = f.run(&["land-ready", "repo"]);
-    assert_eq!(weighed.matches("minor ").count(), 6, "{weighed}");
+    assert_eq!(f.run(&["land-ready", "repo"]), "");
     let line = f.run(&["claim-check", "repo", SUITE]);
     let failed = line.split_whitespace().nth(2).unwrap().to_owned();
     assert!(prs.contains(&failed), "{line}");
@@ -808,10 +815,10 @@ fn warm_clone_and_review_pages_are_bounded() {
         5
     );
     assert_eq!(html.matches("Check failed on the current main").count(), 1);
-    limits.at_most("queue on a moved main", "queries", w.queries, 74); // 70
+    limits.at_most("queue on a moved main", "queries", w.queries, 77); // 75
     let (html, w) = page(&f, &format!("pr={failed}"), 200);
     assert!(html.contains("id=\"failed-on-main\""));
-    limits.at_most("PR on a moved main", "queries", w.queries, 50); // 47
+    limits.at_most("PR on a moved main", "queries", w.queries, 56); // 54
     limits.finish();
 }
 

@@ -351,26 +351,6 @@ pub(super) fn submit(
     if let Some(after) = automatic::submit(admission, path, actor, requested, body)? {
         return Ok(after);
     }
-    // It waits for the checks, so it binds the commits and not how far
-    // their checks have come.
-    if let Some(value) = body.strip_prefix("stand=") {
-        let (ticket, result) = value.split_once('.').ok_or(Failure::Usage)?;
-        let token = checks::digest(ticket)?;
-        if Id::from_hex(Format::Sha1, result).is_none()
-            && Id::from_hex(Format::Sha256, result).is_none()
-        {
-            return Err(Failure::Usage);
-        }
-        *requested = Target::Ticket(Id::Sha256(token));
-        standing::create(admission, path, &token, result, actor, |db| {
-            let (_, state) = read_status(db, &token)?;
-            if matches!(state, "stale" | "landed" | "approved" | "overridden") {
-                return Err(refs::Error::Stale.into());
-            }
-            Ok(())
-        })?;
-        return Ok(After::Pr(Id::Sha256(token)));
-    }
     let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
     if !matches!(
         action,

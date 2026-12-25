@@ -2259,188 +2259,102 @@ jobs": past it the endpoint cancels its job as lost and exits.
 
 ### Landing policy
 
-What may still change after the owner's approval without asking them
-again is a reviewed rule of the repository, not of the forge. It is the
-file `auto-land.policy` in the root of protected main. A candidate's own
-copy is never read, and a change to the file always needs the owner,
-whatever the file says.
+Whether anything lands by itself is a reviewed choice of the repository,
+not of the forge: the file `auto-land.policy` in the root of protected
+main turns it on. A candidate's own copy is never read.
 
 The file is UTF-8, at most 64 KiB, and ends with a line feed. A line
-starting with `#` and an empty line say nothing. The first other line is
-`auto-land 1`. Each one after it is a directive, one space and its
-value:
+starting with `#` and an empty line say nothing. There is exactly one
+other line, `auto-land 1`. A missing file, a symlink or executable in its
+place, or any other line leaves the repository without a policy. Then
+nothing lands by itself, the pages say why, and every standing approval
+stays as it is until main's file is valid again.
 
-- `lines N`: the most changed lines, exactly once, 0 through 10000;
-- `open N`: the root's file or directory named N may change. An entry of
-  the root without this line always needs the owner, so a new one is
-  closed until a reviewed change opens it;
-- `path P`: the file P, or everything below the directory P;
-- `name N`: any path with a component named N;
-- `part T`: any path with a component containing T;
-- `text T`: any added or removed line containing T;
-- `word SUFFIX W`: any changed file whose path ends in SUFFIX and that
-  holds W as a whole word before or after the change. Letters, digits
-  and `_` form words.
-
-All but `lines` and `open` name changes that always need the owner, also
-below an open entry. Matching is
-literal and case sensitive. A missing file, a symlink or executable in
-its place, or a line outside this grammar leaves the repository without
-a policy; no part of a malformed file applies.
-
-In td's own file every entry of the root is either open or reserved. All
-code compiled into the builder, the recipes, `net`, `engine`, this forge
-or any reserved crate is reserved, through path dependencies, `#[path]`
-and `include!`; development dependencies are not followed. So a library
-of an application is open only while no login, secret, encryption,
-update, installation or trusted prompt program is made of it. The
-builder's tests hold both, since they run for a change to any of that
-code. Within the open crates that handle credentials the file names
-their files, and its `word` rules cover every Rust file that holds one of
-their credential types.
-
-The builder reads the rules about paths and the names of tests with code
-of its own. `tests/auto-land.cases` holds that reading and the forge's to
-the same cases.
-
-`landing-policy REPO` prints `valid LINES RULES`, `malformed LINE`, with
-line 0 when the file as a whole is wrong, or `missing`.
-
-td's own file also protects the safe code around `unsafe`: its `word`
-rule covers every Rust file holding that word, because the soundness of
-an unsafe block rests on the lines beside it.
+`landing-policy REPO` prints `valid`, `malformed LINE`, with line 0 when
+the file as a whole is wrong, or `missing`.
 
 ### Standing approval
 
-A standing approval says: land this branch once its checks pass, and ask
-again only if what follows is more than minor. The owner approves the
-change once; the forge then lands it, minor fixes included, by itself.
+A standing approval says: land this branch once its checks pass and an
+agent's review allows it. It belongs to the branch, not to what was
+pushed when it was given. The owner gives it once, and nothing that is
+pushed later asks them again.
 
-`land-when-ready REPO TICKET RESULT` records one for a current,
-undecided candidate of a protected repository, whether or not its checks
-have run. It names the approved ticket, and so the candidate's exact
-base, tip, selection and result, with the actor, the time and the store
-epoch. It is no landing approval ("Approval"): it changes no ref and no
-check state, and a candidate that already has an approval or a check
-override takes none. A branch has at most one active; approving a newer
-candidate replaces it.
+So what is pushed after the approval can land without the owner having
+seen it, whoever wrote it and whatever it changes: the checks, the landing
+rules and this forge included. What stands between a push and main is the
+full check and the agent's review of that very push. An owner who wants to
+see the rest first holds the branch, cancels the approval or lands by
+hand.
 
-A push does not end a standing approval. These do: `cancel-landing REPO
-APPROVAL`, any decision but pending, any landing of the branch, its
-removal or its replacement by an operator, `set-main` from it, and a
-second push in a row whose agent's review asks to wait
-([Agents' reviews](#agents-reviews)). A
-store restore ends it too, since its epoch is gone. Nothing revives it.
+`land-when-ready REPO TICKET RESULT` records one for the branch of a
+prepared candidate of a protected repository, whether or not its checks
+have run. The candidate says which branch the owner meant and what they
+saw. It need not be current any more: a push, or another landing, may have
+come while they read, and the approval is the branch's all the same. It is
+refused, in words that say why, when that branch has landed whole, was
+deleted or was replaced by an operator since, also if one of the same name
+was pushed anew; when its current candidate has a landing approval
+("Approval") or a check override, which leave the landing to the owner;
+and when the owner has closed its newest push. A draft takes none.
+
+The record holds the approved ticket, the actor, the time and the store
+epoch. It changes no ref and no check state. A branch has at most one that
+stands, and approving again leaves it, its hold and its place as they are.
+All this holds in the transaction that records it, so of clicks that race
+the first gives the approval, and an approval or override of the candidate
+that comes first refuses it.
+
+These end it:
+
+- a landing of the branch up to its tip. A landing of its first commits
+  leaves it standing for the rest;
+- `cancel-landing REPO APPROVAL`, or another decision of the owner on the
+  branch: to defer it, reject it or send it back;
+- the branch's removal. One pushed anew under the same name is another
+  branch;
+- an operator's replacement of the branch, or `set-main` from it;
+- a store restore, since its epoch is gone.
+
+Nothing revives it. No push ends or suspends it, nor does a rebase,
+another author, a file, a mode, the size of a change, a review, a failed
+check, a conflict, or main moving or being replaced.
+
+The branch lands when its newest push has
+
+- a candidate on the current main, made without a conflict;
+- a pass of the full check on that very candidate, as below;
+- an [agent's review](#agents-reviews) of that push that is `approve` or
+  `comment`, and none whose latest word is `wait`.
+
+Each of these that is missing holds the branch until a push, a retry or a
+review brings it. A review is always needed: without one, what no person
+and no agent has read would land. The landing pass therefore asks for the
+review of every approved branch that is not on hold
+([Asking for a review](#asking-for-a-review)). While no reviewer is
+connected the branch waits, and its page says so; the owner can land it by
+hand.
+
+A candidate of a branch's first commits, which only a person selects,
+never lands by itself: no agent reviews one.
 
 The forge keeps what was approved in a retained file: the candidate's
 raw changes against its main, combined and by commit, its commits with
 their authors and messages, and the text of every file they leave, up to
-8 MiB. A rewritten branch no longer holds those contents, and reading
-them must not depend on it.
-
-Each prepared candidate of the branch is weighed once against the
-approval, whether or not automatic landing is paused. The verdict and
-the lines counted are stored; both sides are immutable. The policy is
-main's, read at the candidate's base ("Landing policy"). Without a valid
-one the verdict is `policy`.
-
-Replaying the approved commits themselves onto a newer main is minor
-with nothing to count: the same tip, selection and source base. This
-holds also where the replay merged files by lines, protected ones
-included: each side of such a merge was approved by itself, and the full
-check on the exact result precedes the landing.
-
-A branch may hold a change main had too when it was approved. The owner
-was not shown it, and once main takes it back the branch would bring it
-again. So the approved commits ask (`moved`) if one of them touches a
-file that main changed both between the branch's fork and the approval
-and since, or changed since at all if that takes too much to tell or
-commits of the branch have landed already. Any candidate asks if main no
-longer contains the approved base.
-
-Any other candidate is weighed twice. By result: compare by content,
-path by path over both changes, what the candidate leaves with what a
-clean replay of the approved change onto the candidate's main would have
-left. By commit: main keeps and the mirrors publish every commit, so
-what one adds and another removes counts too. A commit whose raw changes
-are exactly those of an approved one is that one replayed, once for
-each. If its message is another, the lines that differ between the two
-messages count. Every other commit is new and is weighed whole: its
-message, and its files against the commit below it. An amended, split or
-squashed commit is therefore a new one.
-
-If the approved commits still lie unchanged below new ones, that replay
-is the forge's own, merged by lines where it had to be, and only the
-commits on top are weighed: by result what they change together, and
-each by itself. If the branch was rewritten instead, the comparison goes
-by whole files. A file that both the approval and main have changed since
-then asks the owner (`moved`).
-
-Files equal on both sides are not a difference. Each other file, and
-each file such a commit changes, must
-
-- not be reserved by the policy (`protected`);
-- be a file the approved change touched, or a document or test of one
-  (`untouched`). Its crate is its directory in the repository's root; a
-  file in the root covers only itself. Its documents end in `.md` and are
-  in its own directory, in the crate's or below the crate's `docs`. Its
-  tests are `tests.rs`, `*_test.rs` and `*_tests.rs` in its own directory
-  or its module's, and, for a file of module M, `M.rs`, `M_test.rs` and
-  `M_tests.rs` below the crate's `tests`;
-- keep every line of such a test that the approved change did not touch
-  (`removed`). An added line can still weaken a check: the record check
-  requires that commit's review, which is what looks at it;
-- stay a plain file of the same mode, or appear or disappear as a
-  non-executable one (`mode`);
-- have an exact line comparison: UTF-8 text within the file page's
-  bounds, still held by the approval's record, the branch or main
-  (`contents`);
-- change no line longer than 400 bytes (`long`);
-- hold none of the policy's reserved text in an added or removed line,
-  and no reserved word in a file of that kind (`text`).
-
-A commit of the candidate's own must also
-
-- name as its author the one of the commit it replays, or for a new
-  commit one of the approved commits' authors, by name and address
-  (`author`);
-- change a file, unless it replays an approved commit that changes none
-  (`empty`);
-- have a message that compares exactly (`contents`) and whose new or
-  changed lines hold at most 400 bytes (`long`). The policy's text rules
-  are not applied to messages. A header that a replay would refuse counts
-  as part of the message.
-
-Dates and the committer are free, since a rebase sets them. The verdict
-of a rule about commits names no file.
-
-At most 256 files may differ, and the new commits may change at most 256
-between them (`files`). Every added and removed line counts once for each
-100 bytes it holds or starts. Neither the lines of the result nor those
-of all the candidate's own commits together, with their messages, may
-pass the policy's limit (`lines`); the larger is the count shown. Only
-then is a candidate `minor`. Every other verdict leaves the candidate to
-the owner, who approves the new one or decides otherwise.
-
-The verdict is stored with its basis: `result` if the files decided it,
-`commits` if the commits did, or `rewrite` if they did while every file
-is as a replay of the approval leaves it.
-
-A record or object that is missing, damaged or past a bound makes the
-candidate `unreadable` at once. Any other failure to weigh or land it,
-such as short memory, is retried after 15 and then 30 more seconds; the
-third in a row makes it `unreadable` too, even if it was minor. A
-database that cannot be reached, or that refuses, says nothing of the
-candidate: the pass ends and the loop repeats it.
+8 MiB. A rewritten branch no longer holds those contents. It serves only
+the page of what changed since ("Private review CGI"), which decides
+nothing: a record that is missing or damaged costs that page alone. Where
+the candidate was no longer current when it was approved, or is over the
+limits, the record says that nothing was kept, and so does the page.
 
 `prepare-live` runs a landing pass after each preparation pass. For each
 branch of [the line](#the-line), in its order, whose required checks
 pass, both under split policy, and whose full check ran on the exact
 candidate, it lands that candidate as "Local landing" describes.
 One transaction rechecks that automatic landing is
-not paused, the standing approval, that it is not on hold, its verdict,
-the exact check, the
-reviews, the absence of an override, and every guard of an approval and a
+not paused, the standing approval, that it is not on hold, the exact
+check, the review that allows the candidate, that none asks to wait, the
+absence of an override, and every guard of an approval and a
 landing, then records the approval, the landing and the standing
 approval that authorized it. A push, retry, decision, cancellation, hold,
 pause or a review that commits first and holds it aborts it. A failed,
@@ -2448,6 +2362,12 @@ canceled or running check waits. An override never combines with a
 standing approval, and a candidate the owner approved is theirs to land.
 One pass lands at most one candidate; since main then moved, the loop
 prepares again before the next.
+
+A landing that fails for a reason of its own, such as a missing object or
+short memory, is logged and tried again after 15 seconds, then after 15
+more for each failure in a row, up to 5 minutes, for as long as the
+candidate is current. A database that cannot be reached, or that refuses,
+says nothing of the candidate: the pass ends and the loop repeats it.
 
 A branch or split policy reuses a full pass after main moved. That is the
 owner's to rely on when landing by hand, unless the replay merged a file
@@ -2463,8 +2383,8 @@ main. Otherwise, once the required checks pass, `claim-check` and the
 endpoints also hand out a `full` job for the candidate under a key of its
 own: the SHA-256 of `td-forge exact candidate v1` and a zero byte, the
 raw CONTEXT, and the hexadecimal main and tree, each ending with a zero
-byte. The claim requires the standing approval, not on hold, its minor
-verdict and that automatic landing is not paused, and one is handed out only when no
+byte. The claim requires the standing approval, not on hold, and that
+automatic landing is not paused, and one is handed out only when no
 branch has another `full` or `record` check due. Its result changes
 neither the candidate's state nor what the owner may land; `job-log`
 lists it under its key, and a failed one waits for `retry-check` or a
@@ -2482,47 +2402,41 @@ owner can still land by hand on the reusable pass.
 
 `pause-landing REPO` stops all automatic landing, also when it is
 stopped already, and `resume-landing REPO` allows it again, each
-recorded with actor and time. Weighing and standing approvals continue
-while paused. `land-ready REPO` runs one pass by hand, for a repository
-without `prepare-live`. It prints `VERDICT BRANCH LINES` for each
-candidate it weighs, `landed BRANCH TICKET` and `moved BRANCH`.
+recorded with actor and time. Standing approvals stay while it is paused.
+`land-ready REPO` runs one pass by hand, for a repository without
+`prepare-live`. It prints `landed BRANCH TICKET` and `moved BRANCH`.
 
 `standing-approvals REPO` prints `running` or `paused`, the last actor
 and time (`-` and 0 before any), then one line per standing approval, in
 the order of [the line](#the-line):
 
 ```text
-APPROVAL BRANCH TICKET ACTOR AT_MS STATE PREPARED VERDICT LINES BASIS KEY JOB PLACE
+APPROVAL BRANCH TICKET ACTOR AT_MS STATE PREPARED KEY JOB PLACE
 ```
 
 TICKET is the approved candidate and PREPARED the current one with its
-`candidate-status` state. In place of `pass`, `await-main` says that the
-full check has yet to pass on the current main, and `fail-main` that it
-failed there. For those two KEY is that check's, which `job-log` takes,
-and JOB its latest job, which `retry-check` takes with PREPARED. `await-group`
+`candidate-status` state. In place of `pass`, `await-fix` says that an
+agent's review asks to wait, `await-review` that none allows the candidate
+yet, and `await-main` that the full check has yet to pass on the current
+main. `fail-main` says that it failed there. While it waits for that check
+or the check failed, KEY is that check's, which `job-log` takes, and JOB
+its latest job, which `retry-check` takes with PREPARED. `await-group`
 says that the branch waits for the check of the open [group](#a-group) or
 for its turn to land on it, and KEY and JOB are that check's; a group's
-check takes no retry. Else each is `-`. `await-fix` and `await-review` say that every check passes
-and an agent's review asks to wait, or that a required one is missing.
-`unprepared -` has no candidate, and `unweighed 0 -` no
-verdict yet. PLACE is the branch's number in the line, `held` or `-`.
+check takes no retry. Else each is `-`. `unprepared -` has no candidate.
+PLACE is the branch's number in the line, `held` or `-`.
 
 ### The line
 
 The branches that are to land by themselves are checked and landed in one
 order. A branch is in the line while it has a standing approval that is
-not on hold, its current candidate is minor and neither approved,
-overridden nor failed, also on the current main, and no [agent's
-review](#agents-reviews) holds it. While its review is `wanted` or
-`reviewing` it is not in the line either: one that asks to wait would
-waste a check of hours. With no reviewer online, or after failed runs, it
-does not wait. A pause leaves the line as it is.
-
-A check of its own that [lost two attempts](#lost-jobs) counts as failed
-here, since nothing runs it again: the branch leaves the line, so it holds
-up nobody behind it. The queue lists it under "Failed checks" and says
-that its check ended twice without a result. A retry or a new push puts it
-back in. `fail-main` names one lost so on the current main, too.
+not on hold, its current candidate is neither approved, overridden nor
+failed, also on the current main, and an [agent's
+review](#agents-reviews) allows it while none holds it. Until its review
+has come it is not in the line, nor while another one is `wanted` or
+`reviewing`: one that asks to wait would waste a check of hours. A branch
+outside the line that is not on hold still gets the checks every push gets,
+after those of the line. A pause leaves the line as it is.
 
 The place is by the branch's current push, the oldest first, so a branch
 that keeps changing does not keep the others back. When the owner
@@ -2570,7 +2484,7 @@ tree and the raw ticket of each branch in order. The attempts are the
 last branch's revision's under that key. The claim's transaction records
 the group and each branch's place, ticket, push, standing approval and
 the tree main has once it landed, and requires that all of them are still
-current, approved, minor and not on hold.
+current, approved and not on hold.
 
 At most one group is open. While it is, no branch of the line gets a full
 check of its own or lands by itself, and newer ones wait for the next
@@ -2578,21 +2492,17 @@ group. Of several callers that put one together at once, one gets it and
 the others leave the line alone. Branches outside the line are checked as
 ever.
 
-The landing pass weighs a branch seconds after its approval, and again
-after each preparation on a new main. Where two or more branches could be
-checked together and one of them is still to be weighed, none is checked,
-so that no branch overtakes it or is checked alone for want of it. The
-line waits so for at most 2 minutes after the approval or the
-preparation, the later of the two, and not for a branch that is on hold
-or does not go onto main. A forge whose landing pass fails thus still
-checks the others.
+What a branch's review allowed was the branch on main. Where a group's
+branch lands on another one and that merged a file by lines, the result
+wants a [review](#agents-reviews) of its own. The group waits for it while
+a reviewer is connected, and ends otherwise.
 
 Each landing pass first looks at the open group. It stays open while main
 is where the group started, or has since taken the group's next branches
 alone, each with its recorded tree; while the policy is the same; and
 while each branch that has not landed has the same push and standing
 approval, is not on hold, sent back, approved or overridden by the owner,
-does not need the owner, and no review keeps it from landing. New
+and no review keeps it from landing. New
 approvals, other pushes, a new order and a pause leave it open, as does
 landing the next branch by hand. Otherwise it could land nothing any
 more: the pass closes it and cancels its running check, which is no lost
@@ -2609,7 +2519,8 @@ the approval binds. The same transaction moves the group on, also when a
 branch lands by hand, and ends its check once the last one has. So a
 restart between two landings loses nothing.
 
-If the check fails, or two attempts of it were lost, the pass closes the
+If the check fails, two attempts of it were lost, or a landing on its pass
+failed three times in a row, the pass closes the
 group, and each of its branches that has not landed is checked by itself
 until it is pushed again: the good ones land, and the bad one waits for a
 fix or a retry.
@@ -2656,27 +2567,18 @@ that allows a candidate also covers another of the same push, with the same
 selection and source base, if neither replay merged a file by lines
 ([Merging by lines](#merging-by-lines)). `candidates` records whether its
 replay did. A candidate from before store version 13 counts as merged,
-and a store restore leaves earlier approvals behind. A review covers
-nothing else: every push is a new version.
 
 A `wait` is about the commits, so it holds every candidate of its push,
 merged or not, until the branch is pushed again or that reviewer reviews
-it again. Another reviewer's approval does not lift it.
+it again. Another reviewer's approval does not lift it. It never ends a
+standing approval, however many pushes in a row are sent back.
 
 Landing by itself, under a [standing approval](#standing-approval), needs
-that no reviewer's latest review of the push is `wait`, and, where the
-project requires it, that one covers the candidate and allows it. The
-landing's transaction checks both, so a `wait` and a landing exclude each
-other. `set-review-rule REPO PREVIOUS required|optional` sets whether it
-is required, bound to the version `review-rule REPO` prints before the
-rule, its actor and time. It is `0 optional - 0` until the operator, who
-alone may change it, does. The owner can always land by hand; the landing
-records what the reviews said, for `landing-log` and the history.
-
-If the PR's push before also ended with a `wait`, a `wait`
-ends the branch's standing approval: after two rounds the owner decides,
-and nothing lands by itself until they approve again.
-
+that a review covers the candidate and allows it, and that no reviewer's
+latest review of the push is `wait`. The landing's transaction checks
+both, so a `wait` and a landing exclude each other. The owner can always
+land by hand; the landing records what the reviews said, for `landing-log`
+and the history.
 `reviews REPO BRANCH`, and `reviews PROJECT BRANCH` over an agent's key
 for a branch it may write, prints `BRANCH TIP COUNT ASKED` for the newest
 push, also once it landed, a line that calls the text untrusted, then for
@@ -2723,20 +2625,19 @@ it or send it back. A posted review ends the request, unless it covers
 another candidate only: when main's move had the forge merge lines, the
 request stands for the new candidate. A clean replay needs no other.
 
-After two pushes in a row whose reviews asked to wait, the forge asks for
-no third by itself, whether `review-auto` is on or not, and refuses an
-agent's request. That holds for every later push of the change until the
-owner asks or a review is posted. A push that was never prepared took no
-review, so it does not come between two. An agent also cannot ask again for
-a push that a review has allowed or asked to fix. The owner can ask for any
-push that waits for a decision.
+Landing by itself always needs a review, so each landing pass asks for one
+of every branch with a [standing approval](#standing-approval) whose push
+has none and was never asked for, whether `review-auto` is on or not. It
+asks for none of a branch on hold.
+
+An agent cannot ask again for a push that a review has allowed or asked to
+fix. The owner can ask for any push that waits for a decision.
 
 ASKED, on the PR page and in the queue in words, is
 
 | Word | Meaning |
 | --- | --- |
 | `none` | nothing is asked for, or a review came |
-| `spent` | two rounds asked for a fix; only the owner asks for another |
 | `wanted` | a reviewer will take it |
 | `offline` | the same, but no reviewer online: none asked for work within 60 seconds, and none is reviewing |
 | `reviewing` | a reviewer has it |
@@ -3501,12 +3402,12 @@ history only.
 A PR under a standing approval has a second line, such as "Lands when
 checks pass", with its place in [the line](#the-line), such as "2nd in
 line", and groups of its own: "Landing when ready", which comes before all
-others and is in the order of the line, "On hold", or "Changed since you
-approved" when it needs the owner. One that an agent's review
-holds is under "Waiting for a fix", or "Needs you after two reviews"
+others and is in the order of the line, and "On hold". One that an agent's
+review holds is under "Waiting for a fix"
 ([Agents' reviews](#agents-reviews)). One whose full check failed
 on the current main is under "Failed checks", and its badge says so and
-leads to that check's log.
+leads to that check's log. One that conflicts with main is with the
+blocked ones.
 The web surface calls a prepared submission a PR: its URLs name the
 ticket `pr=TICKET` and its pages say "PR", while the CLI, database
 and wire keep "ticket". No `ticket=` query is accepted.
@@ -3648,29 +3549,31 @@ show "Checks overridden: REASON (by ACTOR, TIME)".
 
 The same reviews offer "Land when ready", which records a
 [standing approval](#standing-approval) under the generation guard. The
-form binds the PR and its result, not its checks, since it waits for
-them: a check that starts or fails meanwhile refuses nothing, while a
-push, a main move, an approval or an override does. Where main has no
-valid landing policy the page says that automatic landing is off and why
-instead, and beside the button it says when automatic landing is paused.
+form names the PR and its result, which say what branch the owner saw. It
+is taken however old the page is, whatever happened to that PR's checks
+and whatever was pushed since, unless the branch has landed, was deleted
+or replaced, the owner has approved, overridden or closed its current PR, or
+the store was restored. Then the answer is a 409 that says which. The PR
+page follows, or the queue if the branch's newest push has none yet.
+Where main has no valid landing policy the page says that automatic
+landing is off and why instead. Beside the button it says when automatic
+landing is paused, and that whatever is pushed meanwhile lands too.
 A passing PR offers "Approve and land on main", which needs no waiting,
-and "Land when ready" beside it only while [agents'
-reviews](#agents-reviews) hold it.
+and "Land when ready" beside it only while it lacks the agent's
+[review](#agents-reviews) that landing by itself needs. A PR of a branch's
+first commits offers no "Land when ready".
 
-The PR page then says what the approval waits for: "Lands when checks
-pass", "Waiting for checks on the current main", a failed check and that
-a new push or a retry lands it, "Automatic landing is paused" or, when a
-later push was not minor, "Needs you:" with the reason, such as "about
-312 lines changed since you approved", and the file that decided it. The
-words follow the basis of the verdict: where commits decided it the
-reason speaks of a commit the owner has not approved, and says when the
-files are as they approved. A count reads "about", since long lines
-raise it. An approved or overridden PR says "Yours to land; later pushes
-still land when ready". It names who approved and when, counts the lines
-a minor push changed, offers "Cancel automatic landing" and, when the PR
-needs the owner, "Land when ready" again for what is there now. A branch
-without a current PR, and one that is the owner's to land, is also
-canceled from its queue row.
+The PR page then says what the approval waits for, in plain words: its
+checks, also on the current main, or a failed one and that a push or a
+retry lands it; an agent's review, and whether one reads it now, no
+reviewer is connected or it failed twice; a fix that a review asks for; a
+conflict with main, which a push resolves; its turn; "On hold"; or that
+automatic landing is paused or off, and why. An approved or overridden PR
+says "Yours to land; later pushes still land when ready". The page names
+who approved and when, says that the approval lasts whatever is pushed,
+links what changed since, and offers "Cancel automatic landing". No page
+asks the owner to approve the branch again. A branch without a current PR,
+and one that is the owner's to land, is also canceled from its queue row.
 
 A PR in the open [group](#a-group) says "Checking together with BRANCH and
 2 others", or "Passed together" with them, "landing". On the queue its
@@ -3682,9 +3585,9 @@ a failure each says "Failed together with others; it is now checked by
 itself", and a landed one's history names those it was checked with.
 
 "Move to front", "Hold" and, on hold, "Release" are on the PR page and on
-the queue row, except on a row whose PR needs the owner. The row of
-the first in the line has no "Move to front". The PR page does not name
-the place: that takes a look at every other approved branch.
+the queue row. The row of the first in the line has no "Move to front".
+The PR page does not name the place: that takes a look at every other
+approved branch.
 
 Where the required checks passed on another main, the Checks section also
 shows the full check on the current one, under the name of the one that
@@ -3705,11 +3608,11 @@ none, or that only its message or author is another, then every file
 that differs from a clean replay of the approved change onto the PR's
 main, as added, deleted or modified, then each in hunks, from the
 approval's own record where the branch no longer holds the file. The
-lists stay when the page has no room for all hunks. It is what the
-weighing compares, so main's own changes are left out, and it says that
-the order of commits, their dates and committers are not compared. It
-says so when main changed the same file, or was rewritten, and there is
-nothing to compare with; the PR page then links no comparison.
+lists stay when the page has no room for all hunks. The page is
+information and holds nothing up. Main's own changes are left out, and it
+says that the order of commits, their dates and committers are not
+compared. When main changed the same file, or was replaced, or the
+approval kept no copy, there is nothing to compare with, and it says so.
 
 Defer, request changes or reject from a current review, including
 one with an existing approval. Check the decision number, preparation,
@@ -4717,11 +4620,12 @@ has no dependency on the builder.
   under the repository's rebase rules. Display its original revision.
   Substantive changes need new checks and review. Main's KVM integration
   remains separate and runs after landing.
-- An [agent's review](#agents-reviews) can hold a landing or, where the
-  project requires one, must allow it. Check conflicts
+- An [agent's review](#agents-reviews) can hold a landing, and must allow
+  one that happens by itself. Check conflicts
   with other submissions separately. The human approves each change
-  that lands; `auto-land.policy` says which fixes may follow a
-  [standing approval](#standing-approval) unseen. GitHub main remains a source for trusted td updates. Its
+  that lands; what follows a
+  [standing approval](#standing-approval) can land unseen. GitHub main
+  remains a source for trusted td updates. Its
   publication status must be visible independently of backup mirrors.
 
 ## Task workers

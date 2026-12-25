@@ -1,83 +1,13 @@
 //! Landing when ready: the owner's standing approval, what a candidate
 //! changes beyond it, and the pause (DESIGN.md, "Standing approval").
 use super::*;
-use standing::{Basis, Beyond, Consent, Mark, Pause, Place, Verdict, Weight};
+use opinion::wanted::Progress;
+use standing::{Beyond, Consent, Mark, Pause, Place};
 
-/// A count of changed lines, which long ones raise.
-struct About(u64);
-
-impl std::fmt::Display for About {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = if self.0 == 1 { "" } else { "s" };
-        write!(f, "about {} line{s}", self.0)
-    }
-}
-
-/// Why a candidate needs the owner, in a few words. A commit can decide
-/// while every file is as approved, so each reason says which did.
-struct Needs<'a>(&'a Weight);
-
-impl std::fmt::Display for Needs<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Needs you: ")?;
-        let said = self.0.path.is_empty();
-        let files = self.0.basis == Basis::Result;
-        if self.0.basis == Basis::Rewrite {
-            f.write_str("the files are as you approved, but ")?;
-        }
-        f.write_str(match self.0.verdict {
-            Verdict::Lines => {
-                let about = About(self.0.lines);
-                return match self.0.basis {
-                    Basis::Result => write!(f, "{about} changed since you approved"),
-                    Basis::Commits | Basis::Rewrite => write!(f, "{about} {FRESH}"),
-                };
-            }
-            Verdict::Files if files => "many files changed since you approved",
-            Verdict::Files => "commits you have not approved change many files",
-            Verdict::Untouched if files => "a file outside what you approved changed",
-            Verdict::Untouched => {
-                "a commit you have not approved changes a file outside what you approved"
-            }
-            Verdict::Protected if files => "a protected file changed since you approved",
-            Verdict::Protected => "a commit you have not approved changes a protected file",
-            Verdict::Text if files => "protected code changed since you approved",
-            Verdict::Text => "a commit you have not approved changes protected code",
-            Verdict::Long if files => "a very long line changed since you approved",
-            Verdict::Long if said => "a commit message you have not approved has a very long line",
-            Verdict::Long => "a commit you have not approved changes a very long line",
-            Verdict::Removed if files => "lines were removed from a test you did not see",
-            Verdict::Removed => {
-                "a commit you have not approved removes lines from a test you did not see"
-            }
-            Verdict::Contents if files => {
-                "a binary file, or one too large to compare, changed since you approved"
-            }
-            Verdict::Contents if said => {
-                "a commit message you have not approved cannot be compared"
-            }
-            Verdict::Contents => {
-                "a commit you have not approved changes a binary file, or one too large to compare"
-            }
-            Verdict::Mode if files => "a file's type or mode changed since you approved",
-            Verdict::Mode => "a commit you have not approved changes a file's type or mode",
-            Verdict::Author => "a commit names a different author than you approved",
-            Verdict::Empty => "a commit you have not approved changes no files",
-            Verdict::Moved if said => "main was rewritten since you approved",
-            Verdict::Moved => "main changed a file you approved",
-            Verdict::Policy => "main has no valid landing policy",
-            Verdict::Minor | Verdict::Unreadable => "the changes could not be compared",
-        })
-    }
-}
-
-/// What a count of lines in commits says of them.
-const FRESH: &str = "are in commits you have not approved, messages included";
-
-/// Whether the page of what changed has anything to compare.
-fn compares(mark: &Mark) -> bool {
-    let verdict = mark.weight.as_ref().map(|w| w.verdict);
-    !mark.same && !matches!(verdict, Some(Verdict::Moved | Verdict::Unreadable))
+/// What keeps every approved branch from landing by itself.
+pub(super) struct Switch<'a> {
+    pub(super) pause: &'a Pause,
+    pub(super) policy: standing::Policy,
 }
 
 /// The PR's own approval or override is the owner's to land; the
@@ -136,48 +66,93 @@ pub(super) fn cost(page: &mut Page<'_, impl Reservations>, open: &group::Open) -
     ))
 }
 
-/// A standing approval's state in a few words.
+/// Why main lets nothing land by itself.
+fn off(page: &mut Page<'_, impl Reservations>, policy: standing::Policy) -> Render {
+    const NAME: &str = standing::POLICY;
+    match policy {
+        standing::Policy::Malformed(0) => {
+            page.markup(format_args!("main's <code>{NAME}</code> is malformed"))
+        }
+        standing::Policy::Malformed(line) => page.markup(format_args!(
+            "line {line} of main's <code>{NAME}</code> is malformed"
+        )),
+        _ => page.markup(format_args!("main has no <code>{NAME}</code> file")),
+    }
+}
+
+/// What an approved branch waits for, in a few words. `state` is the PR's,
+/// or why the push could not be prepared.
 fn words(
     page: &mut Page<'_, impl Reservations>,
     mark: &Mark,
-    pause: &Pause,
+    switch: &Switch<'_>,
     state: &str,
 ) -> Render {
     place(page, mark)?;
-    match &mark.weight {
-        _ if decided(state) && pause.paused => {
-            page.text("Yours to land; automatic landing is paused")
+    if decided(state) {
+        return page.text(if switch.pause.paused {
+            "Yours to land; automatic landing is paused"
+        } else {
+            "Yours to land; later pushes still land when ready"
+        });
+    }
+    if mark.consent.held {
+        return page.text("On hold: not checked and not landed");
+    }
+    if switch.pause.paused {
+        return page.text("Automatic landing is paused");
+    }
+    if switch.policy != standing::Policy::Valid {
+        page.text("Automatic landing is off: ")?;
+        return off(page, switch.policy);
+    }
+    if let (true, Some(group)) = (mark.gate.allowed && !mark.gate.wait, &mark.group) {
+        return together(page, group);
+    }
+    page.text(alone(mark, state))
+}
+
+fn alone(mark: &Mark, state: &str) -> &'static str {
+    let failed = "Check failed: lands once a new push or a retry passes";
+    let review = match mark.review {
+        _ if !mark.gate.missing() => None,
+        Progress::Reviewing => Some("Waiting for its review: an agent reads it now"),
+        Progress::Offline => Some("Waiting for an agent's review: no reviewer is connected"),
+        Progress::Failed => Some("Waiting for an agent's review: it failed twice, ask for another"),
+        Progress::None | Progress::Wanted => Some("Waiting for an agent's review"),
+    };
+    match (state, mark.waits.as_ref().map(|w| &w.check)) {
+        ("conflict", _) => "Conflicts with main: lands once a push resolves that",
+        ("nonlinear" | "headers" | "empty", _) => {
+            "Its commits cannot be put on main: lands once a push changes that"
         }
-        _ if decided(state) => page.text("Yours to land; later pushes still land when ready"),
-        Some(weight) if mark.asks() => page.markup(format_args!("{}", Needs(weight))),
-        _ if mark.consent.held => page.text("On hold: not checked and not landed"),
-        _ if pause.paused => page.text("Automatic landing is paused"),
-        _ if mark.gate.wait => page.text("Waiting for a fix: a review asks for one"),
-        None if !mark.same => page.text("Comparing with what you approved"),
-        _ if mark.reviewing() => page.text("Waiting for its review"),
-        _ => match &mark.group {
-            Some(group) => together(page, group),
-            None => page.text(alone(mark, state)),
+        ("stale" | "landed" | "unprepared", _) => "Approved to land when ready: being prepared",
+        _ if mark.part => "Only its first commits are selected: yours to land",
+        _ if mark.gate.wait => "Waiting for a fix: a review asks for one",
+        (_, Some(check)) if check.given_up() => GIVEN_UP,
+        _ if mark.given_up => GIVEN_UP,
+        ("fail", _) => failed,
+        (_, Some(check)) if check.failed() => {
+            "Check failed on the current main: lands once a new push or a retry passes"
+        }
+        ("pass", waits) => match (review, waits) {
+            (Some(review), _) => review,
+            _ if mark.reviewing() => "Waiting for another review",
+            _ if mark.consent.alone && waits.is_some() => ALONE,
+            (_, Some(_)) => "Waiting for checks on the current main",
+            _ => "Checks passed: lands in its turn",
+        },
+        _ => match review {
+            Some(_) => "Lands when checks pass and an agent's review allows it",
+            _ if mark.consent.alone => ALONE,
+            _ => "Lands when checks pass",
         },
     }
 }
 
-fn alone(mark: &Mark, state: &str) -> &'static str {
-    if mark.given_up || mark.waits.as_ref().is_some_and(|w| w.check.given_up()) {
-        return "Check ended twice without a result: lands once a new push or a retry passes";
-    }
-    match (mark.waits.as_ref().map(|w| w.check.state), state) {
-        (Some("fail"), _) => {
-            "Check failed on the current main: lands once a new push or a retry passes"
-        }
-        (None, "fail") => "Check failed: lands once a new push or a retry passes",
-        (None, "pass") if mark.gate.missing() => "Waiting for an agent's review",
-        _ if mark.gate.missing() => "Lands when checks pass and an agent's review allows it",
-        _ if mark.consent.alone => "Failed together with others; it is now checked by itself",
-        (Some(_), _) => "Waiting for checks on the current main",
-        _ => "Lands when checks pass",
-    }
-}
+const GIVEN_UP: &str =
+    "Check ended twice without a result: lands once a new push or a retry passes";
+const ALONE: &str = "Failed together with others; it is now checked by itself";
 
 /// What the owner can do with a standing approval. The form names the PR,
 /// whose branch says what stands if this approval has ended meanwhile.
@@ -206,21 +181,12 @@ fn form(page: &mut Page<'_, impl Reservations>, mark: &Mark, cancel: bool) -> Re
 pub(super) fn note(
     page: &mut Page<'_, impl Reservations>,
     mark: &Mark,
-    pause: &Pause,
+    switch: &Switch<'_>,
     state: &str,
     linked: bool,
 ) -> Render {
     page.text("<br>")?;
-    if linked {
-        words(page, mark, pause, state)?;
-        if mark.asks() && !decided(state) {
-            return Ok(());
-        }
-    } else if mark.consent.held {
-        page.text("On hold: not checked and not landed")?;
-    } else {
-        page.text("Approved to land when ready")?;
-    }
+    words(page, mark, switch, state)?;
     form(page, mark, decided(state) || !linked)
 }
 
@@ -234,33 +200,16 @@ pub(super) fn panel(
     page: &mut Page<'_, impl Reservations>,
     token: &[u8; 32],
     mark: &Mark,
-    pause: &Pause,
+    switch: &Switch<'_>,
     state: &str,
 ) -> Render {
     let key = Id::Sha256(*token);
     page.text(r#"<div class="overview" id="standing"><strong>"#)?;
-    words(page, mark, pause, state)?;
-    page.text("</strong>")?;
-    let weight = mark.weight.as_ref();
-    if let Some(weight) = weight.filter(|w| !decided(state) && !w.path.is_empty()) {
-        page.text(": <bdi>")?;
-        page.review_text(&weight.path, false)?;
-        page.text("</bdi>")?;
-    }
-    page.text("<p>Approved to land when ready by ")?;
+    words(page, mark, switch, state)?;
+    page.text("</strong><p>Approved to land when ready by ")?;
     approval(page, &mark.consent)?;
-    page.text(".")?;
-    if let Some(weight) = mark.weight.as_ref().filter(|w| !mark.asks() && w.lines > 0) {
-        let about = About(weight.lines);
-        match weight.basis {
-            Basis::Result => page.markup(format_args!(" Since then {about} changed."))?,
-            Basis::Commits => page.markup(format_args!(" Since then, {about} {FRESH}."))?,
-            Basis::Rewrite => page.markup(format_args!(
-                " The files are as approved, but {about} {FRESH}."
-            ))?,
-        }
-    }
-    if compares(mark) {
+    page.text(". That lasts, whatever is pushed, until the PR lands, its branch is deleted or you end it.")?;
+    if !mark.same {
         page.markup(format_args!(
             r#" <a href="?since={key}">What changed since you approved</a>"#
         ))?;
@@ -278,8 +227,6 @@ pub(super) enum Offer {
     Off(standing::Policy),
     Yes {
         paused: bool,
-        /// Landing by itself needs an agent's review too.
-        reviewed: bool,
     },
 }
 
@@ -302,7 +249,6 @@ impl Offer {
         result: Id,
         why: Why,
     ) -> Render {
-        const NAME: &str = standing::POLICY;
         match self {
             Self::No if why != Why::Unpassed => Ok(()),
             Self::No => page.text("<p>Approval requires passing checks.</p>"),
@@ -312,24 +258,12 @@ impl Offer {
                     Why::Unpassed => "<p>Approval requires passing checks. Automatic landing is off: ",
                     Why::Reviews => "<p>Automatic landing is off: ",
                 })?;
-                match policy {
-                    standing::Policy::Malformed(0) => {
-                        page.markup(format_args!("main's <code>{NAME}</code> is malformed.</p>"))
-                    }
-                    standing::Policy::Malformed(line) => page.markup(format_args!(
-                        "line {line} of main's <code>{NAME}</code> is malformed.</p>"
-                    )),
-                    _ => page.markup(format_args!("main has no <code>{NAME}</code> file.</p>")),
-                }
+                off(page, *policy)?;
+                page.text(".</p>")
             }
-            Self::Yes { paused, reviewed } => {
-                let review = if *reviewed {
-                    " and an agent's review allows it"
-                } else {
-                    ""
-                };
+            Self::Yes { paused } => {
                 page.markup(format_args!(
-                    r#"<form method="post" action="?"><button name="stand" value="{}.{result}">Land when ready</button></form><p>Approves this PR now. It lands by itself once its checks pass{review}, with any minor fixes pushed meanwhile. Any other change comes back to you.</p>"#,
+                    r#"<form method="post" action="?"><button name="stand" value="{}.{result}">Land when ready</button></form><p>Approves this branch once and for all. It lands by itself when its newest push passes its checks and an agent's review allows that push. Whatever is pushed meanwhile lands too, without asking you again.</p>"#,
                     Id::Sha256(*token)
                 ))?;
                 if *paused {
@@ -365,7 +299,8 @@ fn named(value: &str) -> Result<([u8; 32], [u8; 32]), Failure> {
     Ok((checks::digest(id)?, checks::digest(ticket)?))
 }
 
-/// Apply a change of the line, a cancellation, a pause or a resumption.
+/// Apply an approval, a change of the line, a cancellation, a pause or a
+/// resumption.
 /// `None` for any other form. A refusal says what stands now.
 pub(super) fn submit(
     admission: &impl Reservations,
@@ -377,6 +312,27 @@ pub(super) fn submit(
     let stale = |e: &Failure| matches!(e, Failure::Refs(refs::Error::Stale));
     let (action, value) = body.split_once('=').ok_or(Failure::Usage)?;
     match action {
+        // It binds the branch by the candidate the owner saw, and not how
+        // far that candidate's checks have come or what was pushed since.
+        "stand" => {
+            let (ticket, result) = value.split_once('.').ok_or(Failure::Usage)?;
+            let token = standing::seen(ticket, result)?;
+            let key = Id::Sha256(token);
+            *requested = Target::Ticket(key);
+            match standing::create(admission, path, &token, result, actor)? {
+                Ok(given) => {
+                    return Ok(Some(
+                        given
+                            .page
+                            .map_or(After::Queue, |ticket| After::Pr(Id::Sha256(ticket))),
+                    ));
+                }
+                Err(refused) => {
+                    *requested = Target::Notice(refused.why(), Some(key));
+                    return Err(refs::Error::Stale.into());
+                }
+            }
+        }
         "cancel" => {
             let (id, ticket) = named(value)?;
             let key = Id::Sha256(ticket);
@@ -461,15 +417,18 @@ pub(super) fn since<A: Reservations>(
         r#"</h1></div><div class="tools"><a href="?pr={key}">PR</a><a href="?history={key}">Decision history</a></div><h2>What changed since you approved</h2><p>Approved to land when ready by "#
     ))?;
     approval(page, &mark.consent)?;
-    page.text(". This compares the PR with that change replayed onto the PR's main, so what main itself changed is left out.</p>")?;
-    if let Some(weight) = mark.weight.as_ref().filter(|_| mark.asks()) {
-        page.markup(format_args!("<p><strong>{}</strong></p>", Needs(weight)))?;
-    }
+    page.text(". This compares the PR with that change replayed onto the PR's main, so what main itself changed is left out. It holds nothing up.</p>")?;
     let admission = page.admission;
-    standing::beyond(admission, path, &mark.consent, token, |_, beyond| {
+    standing::beyond(admission, path, &mark.consent, token, |beyond| {
         let (deltas, fresh, contents) = match beyond {
             Beyond::Nothing => {
                 return Ok(page.text("<p>Nothing: these are the commits you approved.</p>")?);
+            }
+            Beyond::Unknown => {
+                page.markup(format_args!(
+                    r#"<p>The forge kept no copy of what you approved, since main or the branch had already moved on when you did, or it was too large. <a href="?pr={key}">Review the whole PR</a>.</p>"#
+                ))?;
+                return Ok(());
             }
             Beyond::Moved(file) => {
                 match file {
@@ -489,7 +448,6 @@ pub(super) fn since<A: Reservations>(
                 deltas,
                 fresh,
                 contents,
-                ..
             } => (deltas, fresh, contents),
         };
         if deltas.is_empty() {
@@ -774,104 +732,4 @@ pub(super) fn checked(
     }
     page.text(".")?;
     Ok(true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_count_and_a_reason_read_as_sentences() {
-        let says = |verdict, basis, lines, path: &str| {
-            let path = path.as_bytes().to_vec();
-            let weight = Weight {
-                verdict,
-                basis,
-                lines,
-                path,
-            };
-            Needs(&weight).to_string()
-        };
-        for (verdict, basis, lines, path, expected) in [
-            (Verdict::Lines, Basis::Result, 312, "", "about 312 lines changed since you approved"),
-            (Verdict::Lines, Basis::Result, 1, "", "about 1 line changed since you approved"),
-            (
-                Verdict::Lines,
-                Basis::Commits,
-                312,
-                "",
-                "about 312 lines are in commits you have not approved, messages included",
-            ),
-            (
-                Verdict::Lines,
-                Basis::Rewrite,
-                312,
-                "",
-                "the files are as you approved, but about 312 lines are in commits you have not approved, messages included",
-            ),
-            (
-                Verdict::Protected,
-                Basis::Result,
-                0,
-                "x",
-                "a protected file changed since you approved",
-            ),
-            (
-                Verdict::Protected,
-                Basis::Rewrite,
-                0,
-                "x",
-                "the files are as you approved, but a commit you have not approved changes a protected file",
-            ),
-            (
-                Verdict::Protected,
-                Basis::Commits,
-                0,
-                "x",
-                "a commit you have not approved changes a protected file",
-            ),
-            (
-                Verdict::Author,
-                Basis::Rewrite,
-                0,
-                "",
-                "the files are as you approved, but a commit names a different author than you approved",
-            ),
-            (
-                Verdict::Long,
-                Basis::Commits,
-                0,
-                "",
-                "a commit message you have not approved has a very long line",
-            ),
-            (
-                Verdict::Long,
-                Basis::Commits,
-                0,
-                "x",
-                "a commit you have not approved changes a very long line",
-            ),
-            (Verdict::Policy, Basis::Result, 0, "", "main has no valid landing policy"),
-            (Verdict::Moved, Basis::Result, 0, "", "main was rewritten since you approved"),
-            (Verdict::Moved, Basis::Result, 0, "x", "main changed a file you approved"),
-        ] {
-            assert_eq!(
-                says(verdict, basis, lines, path),
-                format!("Needs you: {expected}")
-            );
-        }
-        // No reason a commit gives speaks of what changed since.
-        for &(verdict, _) in Verdict::ALL {
-            let main = matches!(
-                verdict,
-                Verdict::Moved | Verdict::Policy | Verdict::Minor | Verdict::Unreadable
-            );
-            for path in ["", "x"] {
-                let text = says(verdict, Basis::Rewrite, 2, path);
-                assert!(main || text.contains("commit"), "{text}");
-                assert!(main || !text.contains("changed since"), "{text}");
-                assert!(main || text.contains("files are as you approved"), "{text}");
-            }
-        }
-    }
 }

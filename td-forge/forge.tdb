@@ -1,4 +1,4 @@
-store forge version 15;
+store forge version 16;
 
 role forge;
 abort moved = 1;
@@ -72,6 +72,8 @@ table branches {
     prepared u64 default 0,
     integrated text(64) default '-',
     disposition text(8) default 'pending',
+    -- When an operator last put another tip here, which begins a new branch.
+    replaced u64 default 0,
     primary key (name),
     check (disposition in ('pending', 'changes', 'deferred', 'rejected')),
     check (submission > 0 or (decision = 0 and prepared = 0)),
@@ -179,6 +181,8 @@ table events {
     -- Main's states also need position = 0 and submitted = false, which
     -- main_tip filters: a partial predicate is one conjunct.
     index main_tips (new_tip) where name = 'refs/heads/main',
+    -- When a branch was deleted, or landed whole.
+    index ended (name) where new_tip = '-',
     foreign key (pack) references external_objects,
 }
 
@@ -414,9 +418,9 @@ table main_sets {
     check (generation > 0 and actor != '' and reason != '' and old_tip != new_tip),
 }
 
--- The owner's standing approvals: land the branch once its checks pass and
--- only minor changes followed the approved candidate. `change` names the
--- retained record of what was approved.
+-- The owner's standing approvals: land the branch, whatever is pushed to
+-- it, once its checks pass and an agent's review allows it. `change` names
+-- the retained record of what was approved.
 table consents {
     id bytes(32),
     ticket bytes(32),
@@ -447,9 +451,7 @@ table consents {
     check ((ended = 'canceled' and ended_by != '-') or (ended != 'canceled' and ended_by = '-' and ended_ms = 0)),
 }
 
--- What one candidate changes beyond a standing approval. Both are
--- immutable, so each pair is weighed once. Only `unreadable` replaces a
--- verdict.
+-- Unused, as `briefings` is: a migration cannot drop a table.
 table weighings {
     consent bytes(32),
     ticket bytes(32),
@@ -590,7 +592,7 @@ table agent_reviews {
     check ((digest is null and size = 0) or (digest is not null and size > 0 and size <= 65536)),
 }
 
--- Whether a landing by itself also needs an agent's review.
+-- Unused, as `briefings` is: a migration cannot drop a table.
 table review_rule {
     singleton u8,
     version u64,
@@ -618,8 +620,7 @@ table review_requests {
     -- Who asked: an agent, the operator or the owner, or '' for the forge.
     actor text(64),
     at_ms u64,
-    -- Reviews of the two pushes before asked to wait, so nothing is asked
-    -- for until the owner does.
+    -- Only a store of an earlier version sets it. It reads as `open`.
     spent bool,
     -- No review was posted since it was asked for.
     open bool,
@@ -655,12 +656,12 @@ command set_review_auto(previous u64, enabled bool, actor text(64), at_ms u64) f
 }
 
 query review_request(revision u64) for forge {
-    select revision, actor, at_ms, spent, open, tries from review_requests where revision = $revision
+    select revision, actor, at_ms, open = true or spent = true, tries from review_requests where revision = $revision
 }
 
 -- The same of every branch's current push.
 query review_requests() for forge {
-    select q.revision, q.actor, q.at_ms, q.spent, q.open, q.tries from branches as b
+    select q.revision, q.actor, q.at_ms, q.open = true or q.spent = true, q.tries from branches as b
         join review_requests as q on q.revision = b.submission
     where b.submission > 0 and b.disposition = 'pending' order by key limit 1025 scan 128
 }
@@ -683,8 +684,6 @@ command ask_review(name text(211), revision u64, tip text(64), actor text(64), o
         and $revision > 0 and disposition = 'pending' else stale;
     let held = select count(*) from agent_reviews where revision = $revision limit 64;
     require one repository where singleton = 1 and ($owner = true or held = $reviews) else stale;
-    require none review_requests where revision = $revision
-        and spent = true and $owner = false else stale;
     insert review_requests (revision, actor, at_ms, spent, open, tries)
         values ($revision, $actor, $at_ms, false, true, 0)
         on conflict update set actor = $actor, at_ms = $at_ms, spent = false, open = true, tries = 0;
@@ -710,7 +709,7 @@ command take_review(ticket bytes(32), epoch bytes(16), reviewer text(64), tries 
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and disposition = 'pending' else stale;
     require one branches where name = 'refs/heads/main' and tip = c.against else stale;
-    require one review_requests where revision = c.revision and spent = false
+    require one review_requests where revision = c.revision
         and tries = $tries and $tries < 2 else stale;
     let held = select count(*) from agent_reviews where revision = c.revision limit 64;
     require one repository where singleton = 1 and held = $reviews else stale;
@@ -720,30 +719,12 @@ command take_review(ticket bytes(32), epoch bytes(16), reviewer text(64), tries 
     update reviewers set revision = c.revision, until_ms = $until_ms where name = $reviewer;
 }
 
-query review_rule() for forge {
-    select version, required, actor, at_ms from review_rule where singleton = 1
-}
-
-command set_review_rule(previous u64, required bool, actor text(64), at_ms u64) for forge {
-    require none review_rule where singleton = 1
-        and (version != $previous or required = $required) else stale;
-    require one repository where singleton = 1 and ($previous > 0 or $required = true) and
-        ($previous = 0 or exists(select version from review_rule where singleton = 1)) else stale;
-    insert review_rule (singleton, version, required, actor, at_ms)
-        values (1, $previous + 1, $required, $actor, $at_ms)
-        on conflict update set version = $previous + 1, required = $required, actor = $actor,
-            at_ms = $at_ms;
-}
-
 -- Post one agent's review of a candidate of a branch's current push, one
 -- that main has overtaken included: `review_gate` tells whether it covers
--- a later one. `again` says
--- that the push before also ended with a review that asked to wait, which
--- is settled once this one was pushed: the approval to land by itself then
--- ends, and the owner decides.
+-- a later one.
 command post_review(ticket bytes(32), epoch bytes(16), reviewer text(64), previous u64,
                     model text(128), effort text(16), verdict text(7), digest bytes(32), size u64,
-                    at_ms u64, again bool) for forge {
+                    at_ms u64) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch else stale;
     let c = select topic, tip, revision, through, source_base, clean
         from candidates using by_ticket where ticket = $ticket;
@@ -771,40 +752,6 @@ command post_review(ticket bytes(32), epoch bytes(16), reviewer text(64), previo
             case when $size > 0 then $digest else null end, $size, $at_ms);
     update review_requests set open = false, spent = false, tries = 0 where revision = c.revision;
     update reviewers set revision = 0, until_ms = 0 where name = $reviewer and revision = c.revision;
-    let stood = select id from consents using standing
-        where topic = c.topic and active = true and $again = true and $verdict = 'wait' limit 1;
-    for s in stood {
-        update consents set active = false, ended = 'waits' where id = s.id;
-    }
-}
-
--- The push before this one, whether a review of it asked to wait, and
--- whether it was one that only the owner asks for. One that was never
--- prepared could take no review and is passed over.
-query push_before(topic text(211), revision u64) for forge {
-    select e.generation, exists(select r.reviewer from agent_reviews as r using current
-            where r.revision = e.generation and r.latest = true and r.verdict = 'wait' scan 130),
-        exists(select q.revision from review_requests as q
-            where q.revision = e.generation and q.spent = true)
-    from events as e using by_topic
-    where e.name = $topic and e.generation < $revision and e.submitted = true
-        and exists(select c.sequence from candidates as c where c.revision = e.generation)
-    order by key desc limit 1 scan 128
-}
-
-query push_landed(revision u64) for forge {
-    select c.sequence from candidates as c
-    where c.revision = $revision
-        and exists(select l.generation from landings as l where l.ticket = c.ticket)
-    order by key desc limit 1 scan 256
-}
-
--- Whether the name was made a branch anew after one push of it and by
--- another: a landing, deletion or `set-main` ends the branch before that.
-query branch_made(topic text(211), after u64, through u64) for forge {
-    select generation from events
-    where generation > $after and generation <= $through and name = $topic and old_tip = '-'
-    order by key limit 1 scan 1024
 }
 
 -- The newest candidate of a push on a given main.
@@ -818,13 +765,11 @@ query newest_push(topic text(211)) for forge {
     where name = $topic and submitted = true order by key desc limit 1
 }
 
--- What agents' reviews say of a candidate: whether the project requires
--- one, whether one of its push asks to wait, and whether one allows it.
--- That one is of this very candidate, or of another with the same commits
--- where neither replay merged lines.
+-- What agents' reviews say of a candidate: whether one of its push asks to
+-- wait, and whether one allows it. That one is of this very candidate, or
+-- of another with the same commits where neither replay merged lines.
 query review_gate(ticket bytes(32)) for forge {
-    select c.ticket, c.topic, c.revision,
-        exists(select version from review_rule where singleton = 1 and required = true),
+    select c.ticket, c.revision,
         exists(select r.reviewer from agent_reviews as r using current
             where r.revision = c.revision and r.latest = true and r.verdict = 'wait' scan 130),
         exists(select r.reviewer from agent_reviews as r using current
@@ -836,8 +781,7 @@ query review_gate(ticket bytes(32)) for forge {
 
 -- The same of every branch's current candidate, for the queue.
 query review_gates() for forge {
-    select c.ticket, c.topic, c.revision,
-        exists(select version from review_rule where singleton = 1 and required = true),
+    select c.ticket, c.revision,
         exists(select r.reviewer from agent_reviews as r using current
             where r.revision = c.revision and r.latest = true and r.verdict = 'wait' scan 130),
         exists(select r.reviewer from agent_reviews as r using current
@@ -1096,12 +1040,14 @@ command publish(g u64, pos u8, name text(211), old text(64), tip text(64),
         update attempts set state = 'canceled'
             where revision = a.revision and context = a.context and attempt = a.attempt;
     }
-    insert branches (name, tip, pack, submission) values ($name, $tip, $pack, case when $received then $g else 0 end)
+    insert branches (name, tip, pack, submission, replaced)
+        values ($name, $tip, $pack, case when $received then $g else 0 end, 0)
         on conflict update set tip = $tip, pack = $pack, series = 0,
             integrated = case when $received then integrated else '-' end,
+            replaced = case when $received then replaced else $g end,
             submission = case when $received then $g else 0 end,
             decision = 0, prepared = 0, disposition = 'pending';
-    -- A push is weighed against a standing approval; any other move ends it.
+    -- A standing approval outlasts a push; any other move ends it.
     let stood = select id from consents using standing
         where topic = $name and active = true and $received = false limit 1;
     for s in stood {
@@ -1235,9 +1181,7 @@ command claim_check(job bytes(32), ticket bytes(32), epoch bytes(16), suite byte
         ($standing = x'0000000000000000000000000000000000000000000000000000000000000000' or
          ($stage = 'full'
             and exists(select id from consents where id = $standing and active = true and held = false
-                and topic = c.topic)
-            and exists(select verdict from weighings where consent = $standing and ticket = $ticket
-                and verdict = 'minor'))) else stale;
+                and topic = c.topic))) else stale;
     require none landing_pause where singleton = 1 and paused = true and
         $standing != x'0000000000000000000000000000000000000000000000000000000000000000' else stale;
     require one candidates using by_ticket where ticket = $ticket and
@@ -1509,7 +1453,7 @@ command prepare(name text(211), revision u64, tip text(64), previous u64,
                 ticket bytes(32), epoch bytes(16), through text(64), against text(64),
                 result text(64), tree text(64), who bytes(..1024), decision u64,
                 policy u64, context bytes(32), source_base text(64), prepared_ms u64,
-                clean bool, spent bool) for forge {
+                clean bool) for forge {
     require one branches where name = $name and submission = $revision and tip = $tip
         and $revision > 0 and prepared = $previous and decision = $decision and disposition = 'pending' else stale;
     require one branches where name = 'refs/heads/main' and tip = $against else stale;
@@ -1521,13 +1465,12 @@ command prepare(name text(211), revision u64, tip text(64), previous u64,
             $result, $tree, $who, $decision, $policy, p.scope, p.suite, $context, $source_base, $prepared_ms,
             $clean);
     update branches set prepared = $previous + 1 where name = $name;
-    -- A new push: the forge asks for its review, or leaves that to the owner.
+    -- A new push: the forge asks for its review.
     let first = select singleton from repository where singleton = 1 and $previous = 0
-        and ($spent = true or exists(select version from review_auto where singleton = 1 and enabled = true));
+        and exists(select version from review_auto where singleton = 1 and enabled = true);
     for f in first {
         insert review_requests (revision, actor, at_ms, spent, open, tries)
-            values ($revision, '', $prepared_ms, $spent, case when $spent = true then false else true end, 0)
-            on conflict ignore;
+            values ($revision, '', $prepared_ms, false, true, 0) on conflict ignore;
     }
 }
 
@@ -1807,8 +1750,10 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     for r in waits {
         update landings set review = 'wait' where ticket = $ticket;
     }
+    -- The approval ends with its branch, not when only its first commits land.
     let stood = select id from consents using standing
-        where topic = c.topic and active = true limit 1;
+        where topic = c.topic and active = true and exists(select b.name from branches as b
+            where b.name = c.topic and b.tip = c.through) limit 1;
     for s in stood {
         update consents set active = false, ended = 'landed' where id = s.id;
     }
@@ -1832,27 +1777,56 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     }
 }
 
-command stand(id bytes(32), ticket bytes(32), epoch bytes(16), result text(64), actor text(64),
-              at_ms u64, change bytes(32), size u64) for forge {
+-- Approve a branch once and for all. `ticket` is the candidate the owner
+-- saw, which a push or a landing may have replaced since. The caller finds
+-- the branch by `approvable`, binding what it read to the generation. What
+-- moves no ref is required here: `prepared` is still the branch's newest
+-- candidate, `current` is that one if it can still land, with no approval
+-- of its own, and no approval of the branch stands.
+command stand(id bytes(32), ticket bytes(32), topic text(211), epoch bytes(16), actor text(64),
+              at_ms u64, change bytes(32), size u64, prepared u64, current bytes(32)) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
-        and result = $result else stale;
-    let c = select topic, tip, revision, sequence, against, decision, policy
-        from candidates using by_ticket where ticket = $ticket;
-    require one branches where name = c.topic and submission = c.revision and tip = c.tip
-        and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
-    require one branches where name = 'refs/heads/main' and tip = c.against else stale;
-    require one protection where singleton = 1 and version = c.policy else stale;
-    require none approvals where ticket = $ticket else stale;
-    require none overrides where ticket = $ticket else stale;
+        and topic = $topic else stale;
+    require one branches where name = $topic and submission > 0 and disposition = 'pending'
+        and prepared = $prepared else stale;
+    require none approvals where ticket = $current else stale;
+    require none overrides where ticket = $current else stale;
+    require none consents using standing where topic = $topic and active = true
+        and epoch = $epoch else stale;
     insert external_objects (digest, size) values ($change, $size) on conflict ignore;
     require one external_objects where digest = $change and size = $size else wrong_size;
+    -- One from before a store restore authorizes nothing.
     let stood = select id from consents using standing
-        where topic = c.topic and active = true limit 1;
+        where topic = $topic and active = true limit 1;
     for s in stood {
         update consents set active = false, ended = 'replaced' where id = s.id;
     }
     insert consents (id, ticket, topic, epoch, actor, at_ms, change, size)
-        values ($id, $ticket, c.topic, $epoch, $actor, $at_ms, $change, $size);
+        values ($id, $ticket, $topic, $epoch, $actor, $at_ms, $change, $size);
+}
+
+-- What an approval needs of a candidate's branch: whether the candidate is
+-- of this store's epoch, whether the branch it was made for still exists,
+-- and whether the owner has not closed that branch's newest push. A branch
+-- that ended since or that an operator replaced is another one.
+query approvable(ticket bytes(32), epoch bytes(16)) for forge {
+    select c.topic, c.result, c.revision, c.epoch = $epoch,
+        exists(select b.name from branches as b where b.name = c.topic and b.submission > 0
+                and b.replaced <= c.revision)
+            and not exists(select e.generation from events as e using ended
+                where e.name = c.topic and e.new_tip = '-' and e.generation > c.revision),
+        exists(select b.name from branches as b where b.name = c.topic
+            and b.disposition = 'pending')
+    from candidates as c using by_ticket where c.ticket = $ticket
+}
+
+-- How the branch with this push ended: whether it landed whole.
+query branch_end(topic text(211), revision u64) for forge {
+    select exists(select l.ticket from landings as l using by_generation
+        where l.generation = e.generation)
+    from events as e using ended
+    where e.name = $topic and e.new_tip = '-' and e.generation > $revision
+    order by key limit 1
 }
 
 command cancel_consent(id bytes(32), actor text(64), at_ms u64) for forge {
@@ -1887,8 +1861,6 @@ command join_group(key bytes(32), position u64, ticket bytes(32), consent bytes(
     require none overrides where ticket = $ticket else stale;
     require one consents where id = $consent and active = true and held = false
         and topic = c.topic else stale;
-    require one weighings where consent = $consent and ticket = $ticket
-        and verdict = 'minor' else stale;
     insert check_group_members (key, position, ticket, revision, consent, tree)
         values ($key, $position, $ticket, c.revision, $consent, $tree);
 }
@@ -1994,23 +1966,13 @@ query standing() for forge {
 }
 
 query prepared_ticket(topic text(211)) for forge {
-    select c.ticket, c.revision from branches as b
+    select c.ticket, c.revision, c.sequence from branches as b
         join candidates as c on c.revision = b.submission and c.sequence = b.prepared
     where b.name = $topic
 }
 
 query source_base(ticket bytes(32)) for forge {
     select source_base from candidates using by_ticket where ticket = $ticket
-}
-
-command weigh(consent bytes(32), ticket bytes(32), verdict text(10), lines u64,
-              path bytes(..4096), basis text(8)) for forge {
-    require one consents where id = $consent and active = true else stale;
-    insert weighings (consent, ticket, verdict, lines, path, basis)
-        values ($consent, $ticket, $verdict, $lines, $path, $basis) on conflict ignore;
-    -- A candidate that turns out unreadable when landing asks after all.
-    update weighings set verdict = 'unreadable', lines = 0, path = $path, basis = $basis
-        where consent = $consent and ticket = $ticket and $verdict = 'unreadable';
 }
 
 -- What a candidate's reusable check key binds. The last column says that a
@@ -2028,19 +1990,6 @@ query ran_on(revision u64, context bytes(32), attempt u64, ticket bytes(32)) for
         where c.ticket = $ticket and c.against = o.against and c.tree = o.tree)
     from check_jobs as j join candidates as o using by_ticket on o.ticket = j.ticket
     where j.revision = $revision and j.context = $context and j.attempt = $attempt
-}
-
-query weighing(consent bytes(32), ticket bytes(32)) for forge {
-    select verdict, lines, path, basis from weighings where consent = $consent and ticket = $ticket
-}
-
--- Every standing approval's verdict on its branch's current candidate.
-query standing_weights() for forge {
-    select s.id, w.ticket, w.verdict, w.lines, w.path, w.basis from consents as s using by_age
-        join branches as b on b.name = s.topic
-        join candidates as c on c.revision = b.submission and c.sequence = b.prepared
-        join weighings as w on w.consent = s.id and w.ticket = c.ticket
-    where s.active = true order by key limit 1025
 }
 
 query standing_for(topic text(211)) for forge {
@@ -2078,9 +2027,9 @@ command set_landing_pause(previous u64, paused bool, actor text(64), at_ms u64) 
 -- with it. A full check must have passed on this tree and this main: the
 -- approved one if its key says so, else attempt `tested` of `context`,
 -- which ran for ticket `origin`, or for the open group `context`, whose next
--- branch this is and whose pass `vouch` reads. No agent's review of the push may ask to
--- wait, and where the project requires one, it must allow this candidate as
--- `review_gate` reads it.
+-- branch this is and whose pass `vouch` reads. An agent's review must allow
+-- this candidate as `review_gate` reads it, and none of the push may ask to
+-- wait.
 command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_ms u64,
                       context bytes(32), tested u64, origin bytes(32)) for forge {
     require none landing_pause where singleton = 1 and paused = true else stale;
@@ -2090,11 +2039,10 @@ command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_m
     require none agent_reviews using current where revision = c.revision and latest = true
         and verdict = 'wait' scan 130 else stale;
     require one repository where singleton = 1 and
-        (not exists(select version from review_rule where singleton = 1 and required = true)
-         or exists(select r.reviewer from agent_reviews as r using current
+        exists(select r.reviewer from agent_reviews as r using current
             where r.revision = c.revision and r.latest = true and r.verdict != 'wait'
                 and r.epoch = $epoch and (r.ticket = $ticket or (r.clean = true and c.clean = true
-                    and r.through = c.through and r.source_base = c.source_base)) scan 130)) else stale;
+                    and r.through = c.through and r.source_base = c.source_base)) scan 130) else stale;
     require one candidates using by_ticket where ticket = $ticket
         and ($tested > 0 or scope = 'candidate' or sequence = 1
             or (exists(select g.key from check_groups as g
@@ -2111,8 +2059,6 @@ command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_m
             and attempt = $tested and latest = true and state = 'pass'))) else stale;
     require one consents where id = $consent and active = true and held = false
         and epoch = $epoch and topic = c.topic else stale;
-    require one weighings where consent = $consent and ticket = $ticket
-        and verdict = 'minor' else stale;
     require none overrides where ticket = $ticket else stale;
     insert automatic_landings (ticket, consent, at_ms) values ($ticket, $consent, $at_ms);
 }
@@ -2223,7 +2169,6 @@ query queued(revision u64, sequence u64) for forge {
     select ticket, through, result, context, source_base, tree, prepared_ms from candidates
     where revision = $revision and sequence = $sequence
 }
-
 
 query main_at(g u64) for forge {
     select new_tip, pack, series from events

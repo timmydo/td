@@ -61,7 +61,6 @@ fn entry(
 pub(super) fn stands(progress: Progress) -> Option<&'static str> {
     match progress {
         Progress::None => None,
-        Progress::Spent => Some("No review until you ask: two rounds asked for a fix"),
         Progress::Wanted => Some("Review wanted"),
         Progress::Offline => Some("Review wanted: no reviewer online"),
         Progress::Reviewing => Some("Reviewing"),
@@ -79,7 +78,6 @@ fn asked(
     let says = match progress {
         Progress::None if reviewed => "",
         Progress::None => "No agent has reviewed this push yet.",
-        Progress::Spent => "Reviews of the two pushes before asked for a fix, so no agent reviews this one until you ask. You can also decide without one.",
         Progress::Wanted => "Review wanted. A reviewer takes it when it is free.",
         Progress::Offline => "Review wanted, but no reviewer online: none has asked for work in the last minute.",
         Progress::Reviewing => "Reviewing: an agent reads this push now.",
@@ -183,9 +181,7 @@ pub(super) fn history(
 
 /// What the reviews make a candidate wait for, in a few words.
 pub(super) fn wants(gate: Gate) -> Option<&'static str> {
-    if gate.wait && gate.again {
-        Some("Needs you: reviews of two pushes in a row asked for a fix")
-    } else if gate.wait {
+    if gate.wait {
         Some("Waiting for a fix: a review asks for one")
     } else if gate.missing() {
         Some("Waiting for an agent's review")
@@ -225,9 +221,6 @@ pub(super) fn waits(page: &mut Page<'_, impl Reservations>, state: &str, gate: G
         page.text(part)?;
     }
     page.text("</strong>.")?;
-    if gate.wait && gate.again {
-        page.text(" Reviews of two pushes in a row asked for a fix, so nothing lands by itself until you approve again.")?;
-    }
     page.text("</p>")
 }
 

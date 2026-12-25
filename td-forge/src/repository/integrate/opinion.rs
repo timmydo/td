@@ -37,9 +37,9 @@ impl Verdict {
     }
 }
 
-/// One of the operator's switches: whether a landing by itself needs an
-/// agent's review, or whether the forge asks for each push's, who said so
-/// and when. The version, 0 before the first change, binds the next one.
+/// The operator's switch: whether the forge asks for a review of each push,
+/// who said so and when. The version, 0 before the first change, binds the
+/// next one.
 #[derive(Default)]
 struct Switch {
     version: u64,
@@ -56,9 +56,9 @@ fn flag(r: &Row<'_>, at: usize) -> Result<bool, Failure> {
 }
 
 impl Switch {
-    fn load(db: &mut Db<'_>, query: &str) -> Result<Self, Failure> {
+    fn load(db: &mut Db<'_>) -> Result<Self, Failure> {
         let mut switch = Self::default();
-        db.query(query, &[], |r| {
+        db.query("review_auto", &[], |r| {
             switch = Self {
                 version: number(&r, 0)?,
                 on: flag(&r, 1)?,
@@ -76,12 +76,8 @@ impl Switch {
 pub(super) struct Gate {
     /// A reviewer's latest review of this push asks to wait.
     pub(super) wait: bool,
-    /// So did one of the push before.
-    pub(super) again: bool,
     /// A review allows this very candidate.
     pub(super) allowed: bool,
-    /// Landing by itself needs one that does.
-    pub(super) required: bool,
 }
 
 impl Gate {
@@ -93,17 +89,8 @@ impl Gate {
 
     /// Whether it still needs an agent's review.
     pub(super) fn missing(self) -> bool {
-        self.required && !self.allowed
+        !self.allowed
     }
-}
-
-/// The push before another of the same change.
-struct Before {
-    revision: u64,
-    /// A review of it asked to wait.
-    waited: bool,
-    /// It took no review unless the owner asked, and none came.
-    spent: bool,
 }
 
 /// The candidate of a branch's current push that a review names, by the
@@ -135,53 +122,6 @@ fn named(
     Ok((ticket.ok_or(refs::Error::Stale)?, revision))
 }
 
-/// The push before `revision`, if one of these holds of it. After one that
-/// landed or whose branch ended comes a new change.
-fn before(db: &mut Db<'_>, topic: &str, revision: u64) -> Result<Option<Before>, Failure> {
-    let mut before = None;
-    let args = [Arg::Value(Text(topic)), Arg::Value(Uint(revision))];
-    db.query("push_before", &args, |r| {
-        before = Some(Before {
-            revision: number(&r, 0)?,
-            waited: flag(&r, 1)?,
-            spent: flag(&r, 2)?,
-        });
-        Ok(())
-    })?;
-    let Some(before) = before.filter(|b| b.waited || b.spent) else {
-        return Ok(None);
-    };
-    let mut same = true;
-    let made = [
-        Arg::Value(Text(topic)),
-        Arg::Value(Uint(before.revision)),
-        Arg::Value(Uint(revision)),
-    ];
-    for (query, args) in [
-        ("push_landed", &[Arg::Value(Uint(before.revision))][..]),
-        ("branch_made", &made),
-    ] {
-        db.query(query, args, |_| {
-            same = false;
-            Ok(())
-        })?;
-    }
-    Ok(same.then_some(before))
-}
-
-fn waited_before(db: &mut Db<'_>, topic: &str, revision: u64) -> Result<bool, Failure> {
-    Ok(before(db, topic, revision)?.is_some_and(|b| b.waited))
-}
-
-/// Whether only the owner asks for a review of this push: those of the two
-/// before it asked to wait, or the one before it was such a push itself.
-pub(super) fn spent(db: &mut Db<'_>, topic: &str, revision: u64) -> Result<bool, Failure> {
-    let Some(last) = before(db, topic, revision)? else {
-        return Ok(false);
-    };
-    Ok(last.spent || (last.waited && waited_before(db, topic, last.revision)?))
-}
-
 /// The ticket of a branch's current candidate.
 pub(super) fn prepared(db: &mut Db<'_>, topic: &str) -> Result<Option<[u8; 32]>, Failure> {
     let mut ticket = None;
@@ -203,36 +143,25 @@ fn newest(db: &mut Db<'_>, format: Format, topic: &str) -> Result<(u64, Id), Fai
 }
 
 impl Gate {
-    /// A `review_gate` row, `again` left out.
     fn read(r: &Row<'_>) -> Result<Self, Failure> {
         Ok(Self {
-            required: flag(r, 3)?,
-            wait: flag(r, 4)?,
-            again: false,
-            allowed: flag(r, 5)?,
+            wait: flag(r, 2)?,
+            allowed: flag(r, 3)?,
         })
     }
 }
 
-pub(super) fn gate(
-    admission: &impl Reservations,
-    db: &mut Db<'_>,
-    ticket: &[u8; 32],
-) -> Result<Gate, Failure> {
+pub(super) fn gate(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<Gate, Failure> {
     let mut found = None;
     db.query("review_gate", &[Arg::Value(Bytes(ticket))], |r| {
-        let topic =
-            td_alloc::string_in(admission, text(&r, 1)?).map_err(|_| refs::Error::Allocation)?;
-        found = Some((topic, number(&r, 2)?, Gate::read(&r)?));
+        found = Some(Gate::read(&r)?);
         Ok(())
     })?;
-    let (topic, revision, mut gate) = found.ok_or(Failure::MissingCandidate)?;
-    gate.again = gate.wait && waited_before(db, &topic, revision)?;
-    Ok(gate)
+    found.ok_or(Failure::MissingCandidate)
 }
 
 /// The same for every prepared item of the queue, and how its review
-/// stands: three queries, and one more for each that a review asks to wait.
+/// stands.
 pub(super) fn gates(db: &mut Db<'_>, items: &mut [queue::Item]) -> Result<(), Failure> {
     db.query("review_gates", &[], |r| {
         let ticket = bytes(&r, 0)?;
@@ -244,9 +173,6 @@ pub(super) fn gates(db: &mut Db<'_>, items: &mut [queue::Item]) -> Result<(), Fa
         }
         Ok(())
     })?;
-    for item in items.iter_mut().filter(|i| i.gate.wait) {
-        item.gate.again = waited_before(db, &item.name, item.revision)?;
-    }
     wanted::mark(db, items)
 }
 
@@ -359,14 +285,14 @@ pub(in crate::repository) fn post<'a>(
     connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         let epoch = db.ready.store_epoch;
-        let (ticket, previous, again) = db.snapshot(|db| {
+        let (ticket, previous) = db.snapshot(|db| {
             let (format, _) = current(db)?;
             let (ticket, revision) = named(db, format, [topic, tip, main])?;
             let previous = self::read(admission, db, revision)?
                 .iter()
                 .find(|r| r.latest && r.reviewer.as_str() == reviewer)
                 .map_or(0, |r| r.ordinal);
-            Ok((ticket, previous, waited_before(db, topic, revision)?))
+            Ok((ticket, previous))
         })?;
         let digest = if data.is_empty() {
             [0; 32]
@@ -387,7 +313,6 @@ pub(in crate::repository) fn post<'a>(
                 Arg::Value(Bytes(&digest)),
                 Arg::Value(Uint(data.len() as u64)),
                 Arg::Value(Uint(checks::timestamp_ms())),
-                Arg::Value(Value::Bool(again)),
             ],
         )
     })?;
@@ -437,7 +362,7 @@ pub(in crate::repository) fn show(
                 }
             }
             let (revision, tip) = newest(db, format, topic)?;
-            let (_, state) = wanted::standing(admission, db, topic, revision, tip)?;
+            let (_, state) = wanted::standing(db, topic, revision, tip)?;
             Ok((objects, tip, read(admission, db, revision)?, state))
         })
     })?;
@@ -468,23 +393,15 @@ pub(in crate::repository) fn show(
 pub(super) const COMMANDS: &[&str] = &[
     "reviews",
     "review-request",
-    "review-rule",
-    "set-review-rule",
     "review-auto",
     "set-review-auto",
 ];
 
-/// A switch's store query and command, and what it prints on and off.
-type Words = (&'static str, &'static str, [&'static str; 2]);
-const RULE: Words = ("review_rule", "set_review_rule", ["required", "optional"]);
-const AUTO: Words = ("review_auto", "set_review_auto", ["on", "off"]);
-
-fn show_switch(path: &Path, words: Words, mut out: impl Write) -> Result<(), Failure> {
-    let (query, _, [on, off]) = words;
+fn show_auto(path: &Path, mut out: impl Write) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
-        let switch = Switch::load(db, query)?;
-        let state = if switch.on { on } else { off };
+        let switch = Switch::load(db)?;
+        let state = if switch.on { "on" } else { "off" };
         let actor = match switch.version {
             0 => "-",
             _ => switch.actor.as_str(),
@@ -494,21 +411,22 @@ fn show_switch(path: &Path, words: Words, mut out: impl Write) -> Result<(), Fai
     })
 }
 
-fn set_switch(path: &Path, words: Words, previous: &str, state: &str) -> Result<(), Failure> {
-    let (_, command, [on, off]) = words;
+fn set_auto(path: &Path, previous: &str, state: &str) -> Result<(), Failure> {
     let previous = previous_number(previous)?;
     previous.checked_add(1).ok_or(Failure::Usage)?;
-    if state != on && state != off {
-        return Err(Failure::Usage);
-    }
+    let on = match state {
+        "on" => true,
+        "off" => false,
+        _ => return Err(Failure::Usage),
+    };
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         apply(
             db,
-            command,
+            "set_review_auto",
             &[
                 Arg::Value(Uint(previous)),
-                Arg::Value(Value::Bool(state == on)),
+                Arg::Value(Value::Bool(on)),
                 Arg::Value(Text(overrides::CLI_ACTOR)),
                 Arg::Value(Uint(checks::timestamp_ms())),
             ],
@@ -529,13 +447,9 @@ pub(super) fn run(
         ("review-request", (Some(topic), None, None)) => {
             wanted::request(admission, path, None, arg(topic)?, out)
         }
-        ("review-rule", (None, None, None)) => show_switch(path, RULE, out),
-        ("review-auto", (None, None, None)) => show_switch(path, AUTO, out),
-        ("set-review-rule", (Some(previous), Some(state), None)) => {
-            set_switch(path, RULE, arg(previous)?, arg(state)?)
-        }
+        ("review-auto", (None, None, None)) => show_auto(path, out),
         ("set-review-auto", (Some(previous), Some(state), None)) => {
-            set_switch(path, AUTO, arg(previous)?, arg(state)?)
+            set_auto(path, arg(previous)?, arg(state)?)
         }
         _ => Err(Failure::Usage),
     }
@@ -569,15 +483,9 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_holds_whatever_the_rule_says() {
-        let gate = |wait, allowed, required| Gate {
-            wait,
-            again: false,
-            allowed,
-            required,
-        };
-        assert!(!gate(false, false, false).holds() && !gate(false, true, true).holds());
-        assert!(gate(false, false, true).holds() && gate(false, false, true).missing());
-        assert!(gate(true, true, false).holds() && !gate(true, true, true).missing());
+    fn only_a_review_that_allows_it_and_none_that_asks_to_wait_let_it_land() {
+        let holds = |wait, allowed| Gate { wait, allowed }.holds();
+        assert!(!holds(false, true));
+        assert!(holds(false, false) && holds(true, false) && holds(true, true));
     }
 }

@@ -534,7 +534,7 @@ impl Request<'_> {
             Arg::Value(Uint(self.pin.revision)),
             Arg::Value(Text(self.pin.tip)),
         ];
-        let (pair, (policy, decision, spent)) = select_with(
+        let (pair, (policy, decision)) = select_with(
             admission,
             path,
             (self.pin.name, self.pin.tip),
@@ -549,10 +549,7 @@ impl Request<'_> {
                     }
                     Ok(())
                 })?;
-                // Only a push's first preparation asks for its review.
-                let spent =
-                    self.previous == 0 && opinion::spent(db, self.pin.name, self.pin.revision)?;
-                Ok((p, decision.ok_or(refs::Error::Stale)?, spent))
+                Ok((p, decision.ok_or(refs::Error::Stale)?))
             },
         )?;
         if let Some((queue, n)) = expected {
@@ -615,7 +612,6 @@ impl Request<'_> {
                 Arg::Value(Text(source)),
                 Arg::Value(Uint(checks::timestamp_ms())),
                 Arg::Value(Value::Bool(clean)),
-                Arg::Value(Value::Bool(spent)),
             ];
             let prepare = CallIn {
                 statement: db.statement("prepare")?,

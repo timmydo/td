@@ -84,31 +84,19 @@ pub(super) fn next(
         let mut prepared = queue.items.iter().filter_map(|i| i.prepared.as_ref());
         prepared.find(|p| Some(p.ticket) == mark.ticket)
     };
-    let now = checks::timestamp_ms();
-    let fresh = |mark: &Mark| own(mark).is_some_and(|p| mark.fresh(p, now));
     let result = |mark: &Mark| {
         let record = own(mark).and_then(|p| p.checks.record.as_ref());
         record.is_some_and(|r| r.state == "running")
     };
-    let line = || {
-        line.iter()
-            .filter(|m| matches!(m.place, Place::Nth(_)) || fresh(m))
-    };
+    let line = || line.iter().filter(|m| matches!(m.place, Place::Nth(_)));
     // Its landing would end the group.
-    let lands = |m: &Mark| m.check() == "pass" && (m.may() || fresh(m));
+    let lands = |m: &Mark| m.check() == "pass" && m.may();
     if line().any(|m| m.check() == "running" || lands(m) || result(m)) {
         return Ok(Next::WAIT);
     }
-    let due = || {
-        line()
-            .take_while(|m| !m.consent.alone)
-            .filter(|m| m.may() || fresh(m))
-    };
+    let due = || line().take_while(|m| !m.consent.alone).filter(|m| m.may());
     if due().count() < 2 {
         return Ok(Next::ALONE);
-    }
-    if due().any(fresh) {
-        return Ok(Next::WAIT);
     }
     let mut chain = None;
     for mark in due() {
@@ -557,7 +545,7 @@ fn leaves(db: &mut Db<'_>, ticket: &[u8; 32], tree: &Name) -> Result<bool, Failu
 
 /// Whether the group's branches can still land on its check, main being
 /// where the group is: each unlanded one is the same push under the same
-/// approval, not on hold, and nothing asks for the owner or a fix.
+/// approval, not on hold, and its review asks for no fix.
 fn holds(
     admission: &impl Reservations,
     db: &mut Db<'_>,
@@ -582,7 +570,6 @@ fn holds(
             || mark.consent.revision != member.revision
             || mark.gate.wait
             || (mark.gate.missing() && !mark.reviewing())
-            || mark.asks()
             || matches!(mark.state, "approved" | "overridden")
         {
             return Ok(false);
@@ -652,13 +639,26 @@ pub(super) fn turn(admission: &impl Reservations, path: &Path) -> Result<Turn, F
         match found {
             Found::Turn(turn) => Ok(turn),
             Found::End(key, failed) => {
-                let args = [Arg::Value(Bytes(&key)), Arg::Value(Value::Bool(failed))];
-                match apply(db, "close_group", &args) {
-                    // It landed whole meanwhile.
-                    Ok(()) | Err(Failure::Refs(refs::Error::Stale)) => Ok(Turn::None),
-                    Err(e) => Err(e),
-                }
+                close_in(db, &key, failed)?;
+                Ok(Turn::None)
             }
         }
     })
+}
+
+/// End a group. After a failure its branches are checked by themselves.
+pub(super) fn close(path: &Path, key: &[u8; 32], failed: bool) -> Result<(), Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        close_in(db, key, failed)
+    })
+}
+
+fn close_in(db: &mut Db<'_>, key: &[u8; 32], failed: bool) -> Result<(), Failure> {
+    let args = [Arg::Value(Bytes(key)), Arg::Value(Value::Bool(failed))];
+    match apply(db, "close_group", &args) {
+        // It landed whole meanwhile.
+        Ok(()) | Err(Failure::Refs(refs::Error::Stale)) => Ok(()),
+        Err(e) => Err(e),
+    }
 }

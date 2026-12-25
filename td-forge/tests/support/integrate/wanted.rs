@@ -79,8 +79,6 @@ fn the_operator_turns_asking_on() {
     f.reject(AUTO);
     f.run(&["set-review-auto", "repo", "1", "off"]);
     assert!(f.run(&show).starts_with("2 off operator "));
-    // The other switch is its own.
-    assert_eq!(f.run(&["review-rule", "repo"]), "0 optional - 0\n");
 }
 
 #[test]
@@ -119,39 +117,56 @@ fn each_new_push_is_asked_for_while_asking_is_on() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn only_the_owner_asks_for_a_third_round() {
+fn every_round_is_asked_for() {
     for auto in [true, false] {
         let (f, _) = world("branch", RULES);
         if auto {
             f.run(AUTO);
         }
-        for n in [10, 11] {
+        for n in 10..14 {
             again(&f, n);
-            assert_eq!(take(&f, "critic").is_some(), auto);
+            if !auto {
+                assert_eq!(take(&f, "critic"), None);
+                assert!(request(&f, "alpha", TOPIC).is_ok());
+            }
+            assert!(take(&f, "critic").is_some(), "{n}");
             review(&f, "wait", "Fix it.");
             assert_eq!(take(&f, "critic"), None);
         }
-        // Nor for what follows a push that none reviewed, or that the
-        // forge never prepared.
-        for n in [12, 13] {
-            edit(&f, "a/x.rs", lines("a/x.rs", n + 20));
-            let p = again(&f, n);
-            assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "spent"));
-            let why = request(&f, "alpha", TOPIC).unwrap_err();
-            assert!(why.contains("only the owner"), "{why}");
-            let page = visible(&pr(&f, &p));
-            assert!(page.contains("until you ask"), "{page}");
-            assert!(view(&f, "").contains("two rounds asked for a fix"));
-        }
-        let ask = ["review-request", "repo", TOPIC];
-        assert_eq!(f.run(&ask), format!("{TOPIC} wanted\n"));
-        assert!(take(&f, "critic").is_some());
-        review(&f, "approve", "");
-        // An approval ends the rounds.
-        again(&f, 14);
-        assert_eq!(take(&f, "critic").is_some(), auto);
-        assert!(request(&f, "alpha", TOPIC).is_ok());
     }
+}
+
+/// An approved branch cannot land without a review, so its review is asked
+/// for though the forge asks for none by itself.
+#[test]
+#[ignore = "requires host Git"]
+fn an_approved_branch_always_gets_its_review() {
+    let (f, _) = world("branch", RULES);
+    change(&f);
+    let p = ready(&f);
+    f.run(LAND);
+    assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "none"));
+    stand(&f, &p);
+    // Not while it is on hold.
+    line::act(&f, "hold-landing", TOPIC);
+    f.run(LAND);
+    assert_eq!(stands(&f), "none");
+    line::act(&f, "release-landing", TOPIC);
+    f.run(LAND);
+    assert_eq!(stands(&f), "wanted");
+    for n in 11..14 {
+        assert!(take(&f, "critic").is_some(), "{n}");
+        review(&f, "wait", "Fix it.");
+        // Asked for once: the reviewer said what it wants.
+        f.run(LAND);
+        assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "none"));
+        again(&f, n);
+        assert_eq!(take(&f, "critic"), None);
+        f.run(LAND);
+    }
+    assert!(take(&f, "critic").is_some());
+    review(&f, "approve", "");
+    assert!(outcome(&f));
 }
 
 #[test]
@@ -275,7 +290,7 @@ fn a_branch_is_out_of_the_line_while_its_review_runs() {
     review(&f, "comment", "Fine.");
     assert_eq!(place(&f), "1");
     assert!(lands(&f));
-    // Nobody online, or two failed runs, keep nothing back.
+    // Nobody online, or two failed runs: it waits, and the page says so.
     for failed in [false, true] {
         let (f, _) = world("branch", RULES);
         f.run(AUTO);
@@ -289,9 +304,21 @@ fn a_branch_is_out_of_the_line_while_its_review_runs() {
             }
         }
         assert_eq!(stands(&f), if failed { "failed" } else { "offline" });
-        assert_eq!(place(&f), "1");
+        assert_eq!(place(&f), "-");
         p.pass(&f, &pin(&f), 0);
-        assert!(lands(&f));
+        assert!(!lands(&f));
+        let says = if failed {
+            "Waiting for an agent's review: it failed twice, ask for another"
+        } else {
+            "Waiting for an agent's review: no reviewer is connected"
+        };
+        let page = pr(&f, &p);
+        assert!(visible(&page).contains(says), "{page}");
+        assert!(visible(&view(&f, "")).contains(says));
+        // The owner can still land it by hand.
+        done(&f, &form(&page, "approve-land"));
+        assert_eq!(main_id(&f), p.tip);
+        assert_eq!(recorded(&f), "unreviewed");
     }
 }
 
@@ -345,7 +372,6 @@ fn a_reviewer_that_is_gone_keeps_nothing() {
 fn a_review_that_main_overtook_still_counts() {
     // Replayed cleanly, the same commits need no other.
     let (f, base) = world("candidate", RULES);
-    f.run(RULE);
     f.run(AUTO);
     change(&f);
     stand(&f, &ready(&f));
@@ -359,12 +385,11 @@ fn a_review_that_main_overtook_still_counts() {
     assert_eq!(stands(&f), "reviewing");
     assert!(posted(&f, "critic", &old, ""));
     assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "none"));
-    assert_eq!(outcome(&f), minor(0));
+    assert!(outcome(&f));
     assert_eq!(recorded(&f), "reviewed");
     drop(f);
     // Merged by lines, the result is another and is asked for again.
     let (f, base) = world("candidate", RULES);
-    f.run(RULE);
     f.run(AUTO);
     change(&f);
     stand(&f, &ready(&f));

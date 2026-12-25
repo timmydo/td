@@ -335,8 +335,6 @@ const FORWARDED: &[&str] = &[
     "task",
     "reviews",
     "review-request",
-    "review-rule",
-    "set-review-rule",
     "review-auto",
     "set-review-auto",
     "builders",

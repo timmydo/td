@@ -292,50 +292,6 @@ pub(in crate::repository::integrate) fn comparable(data: &[u8]) -> bool {
     preview(data, b"").is_ok() || data.is_empty()
 }
 
-/// Visits each line an exact comparison adds or removes.
-struct Tally<F>(F);
-
-impl<'l, F: FnMut(char, &str)> Rows<'l> for Tally<F> {
-    fn begin(&mut self, exact: bool) -> Render {
-        if exact {
-            Ok(())
-        } else {
-            Err(Error::Limit)
-        }
-    }
-
-    fn line(&mut self, sign: char, _old: usize, _new: usize, line: &'l str) -> Render {
-        if sign != ' ' {
-            (self.0)(sign, line);
-        }
-        Ok(())
-    }
-}
-
-/// Visit each line that is added (`+`) or removed (`-`). Whether the file
-/// view can compare the contents exactly; if not, nothing was counted.
-pub(in crate::repository::integrate) fn tally(
-    admission: &impl Reservations,
-    old: &[u8],
-    new: &[u8],
-    visit: impl FnMut(char, &str),
-) -> Result<bool, Error> {
-    if old == new {
-        return Ok(true);
-    }
-    let Ok((old, new)) = preview(old, new) else {
-        return Ok(false);
-    };
-    let (mut a, mut b) = (Vec::new(), Vec::new());
-    split(admission, old, &mut a)?;
-    split(admission, new, &mut b)?;
-    if !Span::new(&a, &b)?.exact() {
-        return Ok(false);
-    }
-    compare(admission, &mut Tally(visit), &a, &b)?;
-    Ok(true)
-}
-
 pub(super) fn show(
     page: &mut Page<'_, impl Reservations>,
     old: &[u8],

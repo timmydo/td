@@ -10,7 +10,7 @@ pub(super) mod feedback;
 mod history;
 mod issues;
 mod lines;
-pub(super) use lines::{comparable, tally};
+pub(super) use lines::comparable;
 mod log;
 mod opinions;
 mod origin;
@@ -611,8 +611,6 @@ fn badge(
 
 const GROUPS: &[(&str, &str)] = &[
     ("standing", "Landing when ready"),
-    ("stopped", "Needs you after two reviews"),
-    ("again", "Changed since you approved"),
     ("land", "Ready to land"),
     ("approve", "Ready to approve"),
     ("hold", "On hold"),
@@ -648,10 +646,6 @@ fn status_of(item: &queue::Item, mark: Option<&Mark>) -> (&'static str, &'static
     };
     let open = matches!(group, "approve" | "failed" | "checks");
     let group = match mark {
-        None if open && item.gate.wait && item.gate.again => "stopped",
-        Some(mark) if mark.asks() && (state == "pass" || matches!(group, "failed" | "checks")) => {
-            "again"
-        }
         Some(mark) if mark.consent.held && open && state != "overridden" => "hold",
         _ if open && item.gate.wait => "fix",
         Some(mark) if mark.waits.as_ref().is_some_and(Main::failed) => "failed",
@@ -711,6 +705,15 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
         page.text("<p>No submissions.</p>")?;
     }
     let (pause, marks) = standing::marks(page.admission, path, &queue.items)?;
+    let switch = automatic::Switch {
+        pause: &pause,
+        // Only an approved branch waits for it.
+        policy: if marks.is_empty() {
+            standing::Policy::Valid
+        } else {
+            standing::policy(page.admission, path)?
+        },
+    };
     let mark = |item: &queue::Item| marks.iter().find(|m| m.consent.topic == item.name);
     // The line in its order, then the rest by name.
     let nth = |item: &queue::Item| match mark(item).map(|m| m.place) {
@@ -779,11 +782,14 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                 ))?;
             }
             if let Some(mark) = mark(item) {
-                automatic::note(page, mark, &pause, state, link.is_some())?;
+                automatic::note(page, mark, &switch, state, link.is_some())?;
             } else if let Some(wants) = opinions::wants(item.gate).filter(|_| link.is_some()) {
                 page.markup(format_args!("<br>{wants}"))?;
             }
-            if let Some(stands) = opinions::stands(item.review).filter(|_| link.is_some()) {
+            // An approved branch's own line says how the review it lacks stands.
+            let told = mark(item).is_some() && item.gate.missing() && !item.gate.wait;
+            let stands = opinions::stands(item.review);
+            if let Some(stands) = stands.filter(|_| link.is_some() && !told) {
                 page.markup(format_args!("<br>{stands}"))?;
             }
             page.text("</small></div>")?;
@@ -1043,7 +1049,7 @@ fn detail<W: Write>(
                 }
 
                 history::related(db, &mut notes, token, true)?;
-                gate = opinion::gate(page.admission, db, token)?;
+                gate = opinion::gate(db, token)?;
                 reviews = opinion::read(page.admission, db, revision)?;
                 progress = opinion::wanted::progress(db, revision, gate)?;
                 let full = origin::read(
@@ -1082,7 +1088,8 @@ fn detail<W: Write>(
     let candidate = matches!(policy.scope, Scope::Candidate);
     badge(page, state, candidate, Some(token), Some(&checks))?;
     page.text("</div>")?;
-    let selection = if Some(ticket.through) == Id::from_hex(ticket.format, &ticket.tip) {
+    let part = Some(ticket.through) != Id::from_hex(ticket.format, &ticket.tip);
+    let selection = if !part {
         "Full submission"
     } else {
         "Prefix only"
@@ -1120,13 +1127,22 @@ fn detail<W: Write>(
                 }
                 let mut mark = standing::mark(page.admission, db, &ticket.topic, token, gate)?;
                 let told = group::tell(page.admission, db, mark.as_mut_slice())?;
+                if let Some(mark) = &mut mark {
+                    mark.part = part;
+                }
                 let next = mark.as_ref().and_then(|m| m.group.as_ref());
                 open = told.filter(|_| next.is_none_or(|g| !g.next));
                 Ok((mark, standing::pause(db)?))
             })
         })?;
         match &mark {
-            Some(mark) => automatic::panel(page, token, mark, &pause, state)?,
+            Some(mark) => {
+                let switch = automatic::Switch {
+                    pause: &pause,
+                    policy: standing::policy(page.admission, path)?,
+                };
+                automatic::panel(page, token, mark, &switch, state)?;
+            }
             None => opinions::waits(page, state, gate)?,
         }
         // Unless it ran, only an automatic landing makes it due.
@@ -1135,7 +1151,7 @@ fn detail<W: Write>(
         // Only these states show the offer.
         let shown =
             actions::OVERRIDABLE.contains(&state) || (state == "pass" && (older || gate.holds()));
-        if shown && mark.is_none_or(|m| m.asks()) {
+        if shown && mark.is_none() && !part {
             offered = Some(pause.paused);
         }
     }
@@ -1156,8 +1172,7 @@ fn detail<W: Write>(
                 &reviews,
                 gate,
                 // A selected prefix takes no review.
-                (Some(ticket.through) == Id::from_hex(ticket.format, &ticket.tip))
-                    .then_some(progress),
+                (!part).then_some(progress),
             )?;
             // What follows the changes is rendered first, so a failure
             // still chooses the status before any of the page is sent.
@@ -1172,11 +1187,8 @@ fn detail<W: Write>(
                     let needed = merged || held || actions::OVERRIDABLE.contains(&state);
                     let offer = match offered.filter(|_| needed) {
                         None => automatic::Offer::No,
-                        Some(paused) => match standing::policy_of(onto)? {
-                            standing::Policy::Valid => automatic::Offer::Yes {
-                                paused,
-                                reviewed: gate.required,
-                            },
+                        Some(paused) => match standing::policy_at(onto)? {
+                            standing::Policy::Valid => automatic::Offer::Yes { paused },
                             other => automatic::Offer::Off(other),
                         },
                     };

@@ -22,8 +22,6 @@ const MAX_REVIEWERS: usize = 64;
 pub(in super::super) enum Progress {
     #[default]
     None,
-    /// Reviews of the two pushes before asked to wait: only the owner asks.
-    Spent,
     Wanted,
     /// Wanted, and no reviewer has asked for work lately.
     Offline,
@@ -35,7 +33,6 @@ impl Progress {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::Spent => "spent",
             Self::Wanted => "wanted",
             Self::Offline => "offline",
             Self::Reviewing => "reviewing",
@@ -47,7 +44,6 @@ impl Progress {
 struct Ask {
     revision: u64,
     at_ms: u64,
-    spent: bool,
     open: bool,
     tries: u64,
 }
@@ -57,23 +53,20 @@ impl Ask {
         Ok(Self {
             revision: number(r, 0)?,
             at_ms: number(r, 2)?,
-            spent: flag(r, 3)?,
-            open: flag(r, 4)?,
-            tries: number(r, 5)?,
+            open: flag(r, 3)?,
+            tries: number(r, 4)?,
         })
     }
 
     /// Whether it still needs a review: none came since it was asked for,
     /// or the one that did covers another result only.
     fn due(&self, gate: Gate) -> bool {
-        !self.spent && (self.open || !(gate.allowed || gate.wait))
+        self.open || !(gate.allowed || gate.wait)
     }
 
     fn progress(&self, gate: Gate, reviewers: &Reviewers) -> Progress {
         if reviewers.reads(self.revision) {
             Progress::Reviewing
-        } else if self.spent {
-            Progress::Spent
         } else if !self.due(gate) {
             Progress::None
         } else if self.tries >= TRIES {
@@ -189,7 +182,7 @@ pub(in super::super) fn ask(
                 }
             }
             let (revision, tip) = newest(db, format, topic)?;
-            let (gate, state) = standing(admission, db, topic, revision, tip)?;
+            let (gate, state) = standing(db, topic, revision, tip)?;
             Ok((revision, tip, gate, state))
         };
         let (revision, tip, held, asked) = db.snapshot(|db| {
@@ -200,16 +193,10 @@ pub(in super::super) fn ask(
             }
             let ask = ask_of(db, revision)?;
             if let By::Agent(_) = by {
-                let spent = match &ask {
-                    Some(ask) => ask.spent,
-                    None => spent(db, topic, revision)?,
-                };
                 let refused = if gate.wait {
                     Some("a review of this push asks for a fix: push one")
                 } else if gate.allowed {
                     Some("a review already allows this push")
-                } else if spent {
-                    Some("reviews of the two pushes before asked for a fix: only the owner asks for another")
                 } else {
                     None
                 };
@@ -229,29 +216,91 @@ pub(in super::super) fn ask(
             By::Agent(actor) => (actor, false),
             By::Owner(actor) => (actor, true),
         };
-        let mut id = [0; 64];
-        apply(
-            db,
-            "ask_review",
-            &[
-                Arg::Value(Text(topic)),
-                Arg::Value(Uint(revision)),
-                Arg::Value(Text(schedule::hex(&mut id, tip)?)),
-                Arg::Value(Text(actor)),
-                Arg::Value(Value::Bool(owner)),
-                Arg::Value(Uint(held as u64)),
-                Arg::Value(Uint(checks::timestamp_ms())),
-            ],
-        )?;
+        request_in(db, topic, (revision, tip), actor, owner, held)?;
         db.snapshot(|db| Ok(look(db)?.3))
     })
+}
+
+fn request_in(
+    db: &mut Db<'_>,
+    topic: &str,
+    (revision, tip): (u64, Id),
+    actor: &str,
+    owner: bool,
+    held: usize,
+) -> Result<(), Failure> {
+    let mut id = [0; 64];
+    apply(
+        db,
+        "ask_review",
+        &[
+            Arg::Value(Text(topic)),
+            Arg::Value(Uint(revision)),
+            Arg::Value(Text(schedule::hex(&mut id, tip)?)),
+            Arg::Value(Text(actor)),
+            Arg::Value(Value::Bool(owner)),
+            Arg::Value(Uint(held as u64)),
+            Arg::Value(Uint(checks::timestamp_ms())),
+        ],
+    )
+}
+
+/// Ask for the reviews that approved branches need to land and that were
+/// never asked for: of a push from before the approval, or while the forge
+/// asks for none by itself.
+pub(in super::super) fn needed(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    consents: &[standing::Consent],
+) -> Result<(), Failure> {
+    if consents.is_empty() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let format = db.snapshot(|db| {
+        db.query("review_gates", &[], |r| {
+            let (revision, gate) = (number(&r, 1)?, Gate::read(&r)?);
+            let mut consents = consents.iter();
+            let approved = consents.position(|c| !c.held && c.revision == revision);
+            if let Some(at) = approved.filter(|_| gate.missing() && !gate.wait) {
+                td_alloc::push_in(admission, &mut missing, (revision, at))
+                    .map_err(|_| refs::Error::Allocation)?;
+            }
+            Ok(())
+        })?;
+        if !missing.is_empty() {
+            db.query("review_requests", &[], |r| {
+                let asked = Ask::read(&r)?.revision;
+                missing.retain(|(revision, _)| *revision != asked);
+                Ok(())
+            })?;
+        }
+        Ok(current(db)?.0)
+    })?;
+    for (revision, at) in missing {
+        let Some(consent) = consents.get(at) else {
+            continue;
+        };
+        let (push, held) = db.snapshot(|db| {
+            let held = read(admission, db, revision)?.len();
+            Ok((newest(db, format, &consent.topic)?, held))
+        })?;
+        if push.0 != revision {
+            continue;
+        }
+        match request_in(db, &consent.topic, push, "", false, held) {
+            // Pushed, reviewed or decided on meanwhile.
+            Ok(()) | Err(Failure::Refs(refs::Error::Stale)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// What a branch's push at `revision` says of itself: its gate, none if it
 /// is no longer the branch's current one or the owner has decided on it,
 /// and how its review stands.
 pub(super) fn standing(
-    admission: &impl Reservations,
     db: &mut Db<'_>,
     topic: &str,
     revision: u64,
@@ -273,7 +322,7 @@ pub(super) fn standing(
     }
     // Not prepared yet, no review can have been posted.
     let gate = match prepared(db, topic)? {
-        Some(ticket) => gate(admission, db, &ticket)?,
+        Some(ticket) => gate(db, &ticket)?,
         None => Gate::default(),
     };
     Ok((Some(gate), progress(db, revision, gate)?))
@@ -299,7 +348,7 @@ fn oldest(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Option<Found
     let mut asks: Vec<(Ask, Option<[u8; 32]>)> = Vec::new();
     db.query("review_requests", &[], |r| {
         let ask = Ask::read(&r)?;
-        if !ask.spent && ask.tries < TRIES && !reviewers.reads(ask.revision) {
+        if ask.tries < TRIES && !reviewers.reads(ask.revision) {
             td_alloc::push_in(admission, &mut asks, (ask, None))
                 .map_err(|_| refs::Error::Allocation)?;
         }
@@ -309,7 +358,7 @@ fn oldest(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Option<Found
         return Ok(None);
     }
     db.query("review_gates", &[], |r| {
-        let (ticket, revision, gate) = (bytes(&r, 0)?, number(&r, 2)?, Gate::read(&r)?);
+        let (ticket, revision, gate) = (bytes(&r, 0)?, number(&r, 1)?, Gate::read(&r)?);
         if let Some((ask, of)) = asks.iter_mut().find(|(ask, _)| ask.revision == revision) {
             *of = ask.due(gate).then_some(ticket);
         }
@@ -556,16 +605,10 @@ mod tests {
 
     #[test]
     fn a_request_stands_as_its_reviews_and_reviewers_say() {
-        let gate = |wait, allowed| Gate {
-            wait,
-            again: false,
-            allowed,
-            required: false,
-        };
-        let ask = |spent, open, tries| Ask {
+        let gate = |wait, allowed| Gate { wait, allowed };
+        let ask = |open, tries| Ask {
             revision: 7,
             at_ms: 1,
-            spent,
             open,
             tries,
         };
@@ -574,68 +617,17 @@ mod tests {
         let mut busy = REST;
         busy.reading[1] = 7;
         for (asked, gate, reviewers, is) in [
-            (
-                ask(false, true, 0),
-                gate(false, false),
-                &REST,
-                Progress::Wanted,
-            ),
-            (
-                ask(false, true, 1),
-                gate(false, false),
-                &away,
-                Progress::Offline,
-            ),
-            (
-                ask(false, true, 1),
-                gate(false, false),
-                &busy,
-                Progress::Reviewing,
-            ),
-            (
-                ask(false, true, 2),
-                gate(false, false),
-                &busy,
-                Progress::Reviewing,
-            ),
-            (
-                ask(false, true, 2),
-                gate(false, false),
-                &REST,
-                Progress::Failed,
-            ),
-            (
-                ask(true, false, 0),
-                gate(false, false),
-                &REST,
-                Progress::Spent,
-            ),
+            (ask(true, 0), gate(false, false), &REST, Progress::Wanted),
+            (ask(true, 1), gate(false, false), &away, Progress::Offline),
+            (ask(true, 1), gate(false, false), &busy, Progress::Reviewing),
+            (ask(true, 2), gate(false, false), &busy, Progress::Reviewing),
+            (ask(true, 2), gate(false, false), &REST, Progress::Failed),
             // Reviewed since, and the review counts for this result or not.
-            (
-                ask(false, false, 0),
-                gate(true, false),
-                &REST,
-                Progress::None,
-            ),
-            (
-                ask(false, false, 0),
-                gate(false, true),
-                &REST,
-                Progress::None,
-            ),
-            (
-                ask(false, false, 0),
-                gate(false, false),
-                &REST,
-                Progress::Wanted,
-            ),
+            (ask(false, 0), gate(true, false), &REST, Progress::None),
+            (ask(false, 0), gate(false, true), &REST, Progress::None),
+            (ask(false, 0), gate(false, false), &REST, Progress::Wanted),
             // Asked for again after it.
-            (
-                ask(false, true, 0),
-                gate(true, false),
-                &REST,
-                Progress::Wanted,
-            ),
+            (ask(true, 0), gate(true, false), &REST, Progress::Wanted),
         ] {
             assert!(asked.progress(gate, reviewers) == is, "{}", is.name());
         }

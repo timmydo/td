@@ -5,7 +5,7 @@ use line::act;
 const THIRD: &str = "refs/heads/work/third";
 const NAMES: &[&str] = &[TOPIC, OTHER, THIRD];
 
-/// A forge with approved branches, weighed and prepared, oldest first.
+/// A forge with approved, reviewed and prepared branches, oldest first.
 struct Line {
     f: Fixture,
     base: String,
@@ -38,13 +38,6 @@ fn push_on(f: &Fixture, base: &str, topic: &str, file: &str, text: &str) {
     f.git(&["checkout", "-q", "work"]);
 }
 
-fn pin_on(f: &Fixture, topic: &str) -> String {
-    let inbox = f.run(&["inbox", "repo"]);
-    let line = inbox.lines().find(|l| l.contains(topic)).unwrap();
-    let fields: Vec<_> = line.split(' ').collect();
-    format!("{}:{}", fields.first().unwrap(), fields.last().unwrap())
-}
-
 /// The job a line names.
 fn id(fields: &[String]) -> &str {
     fields.first().unwrap()
@@ -61,7 +54,7 @@ impl Line {
         }
         line.f.run(PREPARE);
         for (topic, _) in NAMES.iter().zip(files).rev() {
-            stand(&line.f, &line.plan(topic));
+            line.approve(topic);
         }
         line.f.run(LAND);
         line
@@ -69,6 +62,12 @@ impl Line {
 
     fn push(&self, topic: &str, file: &str, text: &str) {
         push_on(&self.f, &self.base, topic, file, text);
+    }
+
+    /// The owner approves a branch, and an agent's review allows it.
+    fn approve(&self, topic: &str) {
+        stand(&self.f, &self.plan(topic));
+        opinion::review_on(&self.f, topic, "approve", "");
     }
 
     fn plan(&self, topic: &str) -> Plan {
@@ -221,22 +220,6 @@ fn a_group_ends_once_its_pass_could_land_nothing() {
     let events: &[(&str, Event)] = &[
         ("push", |l| l.push(OTHER, TWO, "again\n")),
         ("push to the first", |l| l.push(TOPIC, ONE, "again\n")),
-        ("needs the owner", |l| {
-            use td_db_types::Value::{Bytes, Text, Uint};
-            let list = l.f.run(&["standing-approvals", "repo"]);
-            let consent = list.lines().nth(1).unwrap().split(' ').next().unwrap();
-            let (consent, ticket) = (id32(consent), id32(&l.plan(TOPIC).ticket));
-            // As after a landing that failed again and again.
-            let args = [
-                Bytes(&consent),
-                Bytes(&ticket),
-                Text("unreadable"),
-                Uint(0),
-                Bytes(b""),
-                Text("result"),
-            ];
-            l.f.db.call_as(support::SCHEMA, "weigh", &args);
-        }),
         ("hold", |l| act(&l.f, "hold-landing", OTHER)),
         ("cancel", |l| act(&l.f, "cancel-landing", OTHER)),
         ("sent back", |l| {
@@ -248,7 +231,7 @@ fn a_group_ends_once_its_pass_could_land_nothing() {
             opinion::review(&l.f, "wait", "No.");
         }),
         ("told to wait while another reads it", |l| {
-            opinion::wanted::request(&l.f, "alpha", TOPIC).unwrap();
+            l.f.run(&["review-request", "repo", TOPIC]);
             opinion::wanted::take(&l.f, "second").unwrap();
             opinion::review(&l.f, "wait", "No.");
         }),
@@ -313,7 +296,7 @@ fn a_check_ends_with_the_group_s_last_landing() {
     }
     line.push(OTHER, TWO, "one\n");
     f.run(PREPARE);
-    stand(f, &line.plan(OTHER));
+    line.approve(OTHER);
     f.run(LAND);
     let job = line.start();
     assert_eq!(job.get(BRANCH).unwrap(), OTHER);
@@ -351,7 +334,7 @@ fn branches_that_failed_together_are_not_checked_together_again() {
         // The same pushes, approved anew.
         for topic in [TOPIC, OTHER] {
             act(&line.f, "cancel-landing", topic);
-            stand(&line.f, &line.plan(topic));
+            line.approve(topic);
         }
         line.f.run(LAND);
         for topic in [TOPIC, OTHER] {
@@ -359,92 +342,6 @@ fn branches_that_failed_together_are_not_checked_together_again() {
             assert_eq!(line.land(), [topic]);
         }
     }
-}
-
-/// Approve the same push anew, not weighed yet.
-fn anew(line: &Line, topic: &str) {
-    act(&line.f, "cancel-landing", topic);
-    stand(&line.f, &line.plan(topic));
-}
-
-/// The landing pass weighs a branch seconds after its approval, and again
-/// on each new main. A builder that asks before then waits.
-#[test]
-#[ignore = "requires host Git"]
-fn a_group_waits_for_its_branches_to_be_weighed() {
-    let later = "refs/heads/work/later";
-    let events: &[(&str, fn(&Line))] = &[
-        ("the first is approved", |l| anew(l, TOPIC)),
-        ("the last is approved", |l| anew(l, THIRD)),
-        ("all are approved", |l| {
-            NAMES.iter().for_each(|t| anew(l, t));
-        }),
-        ("main moved", |l| {
-            by_hand(&l.f, &l.plan("refs/heads/work/later"));
-            l.f.run(PREPARE);
-        }),
-    ];
-    for (name, event) in events {
-        let line = Line::new("branch", FILES);
-        line.push(later, "a/later.rs", "later\n");
-        line.f.run(PREPARE);
-        event(&line);
-        // Others are checked meanwhile.
-        if *name != "main moved" {
-            assert_eq!(line.check("pass").get(BRANCH).unwrap(), later, "{name}");
-        }
-        assert!(line.check("pass").is_empty(), "{name}");
-        line.f.run(LAND);
-        assert_eq!(line.check("pass").get(BRANCH).unwrap(), THIRD, "{name}");
-        assert_eq!(line.land(), NAMES, "{name}");
-    }
-}
-
-#[test]
-#[ignore = "requires host Git"]
-fn a_branch_that_is_not_weighed_holds_up_nobody() {
-    use td_db_types::Value::{Bytes, Text, Uint};
-    // The approval's time is not one the forge waits for.
-    let never = |l: &Line, topic: &str| {
-        act(&l.f, "cancel-landing", topic);
-        let log = l.f.run(&["ref-log", "repo"]);
-        let last = log.lines().last().unwrap().split(' ').next().unwrap();
-        let last = [Uint(last.parse().unwrap())];
-        let ready = l.f.db.call_as(support::SCHEMA, "guard_generation", &last);
-        let p = l.plan(topic);
-        let args = [
-            Bytes(&id32(&p.ticket)),
-            Bytes(&id32(&p.ticket)),
-            Bytes(&ready.store_epoch),
-            Text(&p.tip),
-            Text("operator"),
-            Uint(1 << 50),
-            Bytes(&[9; 32]),
-            Uint(1),
-        ];
-        l.f.db.call_as(support::SCHEMA, "stand", &args);
-    };
-    let line = Line::new("branch", FILES);
-    never(&line, TOPIC);
-    assert_eq!(line.check("pass").get(BRANCH).unwrap(), THIRD);
-    let line = Line::new("branch", FILES);
-    NAMES.iter().for_each(|t| never(&line, t));
-    assert_eq!(line.check("pass").get(BRANCH).unwrap(), TOPIC);
-    // Nor does one that is not to be weighed.
-    let events: &[fn(&Line)] = &[
-        |l| act(&l.f, "hold-landing", TOPIC),
-        |l| opinion::review(&l.f, "wait", "No."),
-    ];
-    for event in events {
-        let line = Line::new("branch", FILES);
-        anew(&line, TOPIC);
-        event(&line);
-        assert_eq!(line.check("pass").get(BRANCH).unwrap(), THIRD);
-    }
-    let line = Line::new("branch", FILES);
-    anew(&line, TOPIC);
-    line.f.run(&["pause-landing", "repo"]);
-    assert_eq!(line.check("pass").get(BRANCH).unwrap(), TOPIC);
 }
 
 /// One that no longer goes onto main is not prepared, so not waited for.
@@ -455,10 +352,9 @@ fn a_branch_that_conflicts_with_main_holds_up_nobody() {
     let later = "refs/heads/work/later";
     line.push(later, ONE, "other\n");
     line.f.run(PREPARE);
-    anew(&line, TOPIC);
     by_hand(&line.f, &line.plan(later));
     line.f.run(PREPARE);
-    // The landing pass weighs the others on the new main.
+
     line.f.run(LAND);
     assert_eq!(line.check("pass").get(BRANCH).unwrap(), THIRD);
     assert_eq!(line.land(), [OTHER, THIRD]);
@@ -549,7 +445,7 @@ fn the_store_gives_a_group_s_pass_to_its_next_branch_only() {
         let tickets = [TOPIC, OTHER].map(|t| id32(&line.plan(t).ticket));
         let job = line.start();
         let list = line.f.run(&["standing-approvals", "repo"]);
-        let key = id32(list.lines().nth(1).unwrap().split(' ').nth(10).unwrap());
+        let key = id32(list.lines().nth(1).unwrap().split(' ').nth(7).unwrap());
         (line, tickets, job, key)
     };
     let vouch = |line: &Line, key: &[u8; 32], ticket: &[u8; 32], evidence: &[u8; 32]| {
@@ -588,11 +484,16 @@ fn two_changes_to_one_file_land_as_they_were_checked_merged() {
         line.push(OTHER, "b/y.rs", &lines("b/y.rs", 10));
         line.f.run(PREPARE);
         for topic in [TOPIC, OTHER] {
-            stand(&line.f, &line.plan(topic));
+            line.approve(topic);
         }
-        line.f.run(LAND);
+        assert_eq!(opinion::wanted::take(&line.f, "critic"), None);
         assert_eq!(line.check("pass").get(BRANCH).unwrap(), OTHER);
-        assert_eq!(line.land(), [TOPIC, OTHER]);
+        // The merge is another result, which wants a review of its own;
+        // the group waits for it.
+        assert_eq!(line.land(), [TOPIC]);
+        opinion::review_on(&line.f, OTHER, "approve", "");
+        assert_eq!(line.land(), [OTHER]);
+        assert!(line.check("pass").is_empty());
         ssh::git_ssh(&line.f, &["fetch", "host:td.git", MAIN], true);
         let want = MERGED.to_owned() + &lines("b/y.rs", 10);
         assert_eq!(line.f.git(&["show", "FETCH_HEAD:b/y.rs"]), want.trim_end());
@@ -607,7 +508,7 @@ fn a_group_goes_on_past_what_does_not_concern_it() {
     // A new approval, a push and a change of order.
     line.push(THIRD, THREE, "third\n");
     line.f.run(PREPARE);
-    stand(&line.f, &line.plan(THIRD));
+    line.approve(THIRD);
     line.f.run(LAND);
     act(&line.f, "front-landing", THIRD);
     act(&line.f, "front-landing", OTHER);
@@ -677,7 +578,8 @@ fn after_a_failure_each_branch_is_checked_alone() {
     // Fixed, it joins a group again.
     line.push(OTHER, TWO, "fixed\n");
     line.f.run(PREPARE);
-    stand(&line.f, &line.plan(later));
+    line.approve(later);
+    opinion::review_on(&line.f, OTHER, "approve", "");
     line.f.run(LAND);
     assert_eq!(line.check("pass").get(BRANCH).unwrap(), OTHER);
     assert_eq!(line.land(), [later, OTHER]);
@@ -702,7 +604,7 @@ fn a_branch_that_conflicts_is_left_for_later() {
     }
     line.push(THIRD, THREE, "third\n");
     line.f.run(PREPARE);
-    NAMES.iter().for_each(|t| stand(&line.f, &line.plan(t)));
+    NAMES.iter().for_each(|t| line.approve(t));
     line.f.run(LAND);
     assert_eq!(line.check("pass").get(BRANCH).unwrap(), THIRD);
     assert_eq!(line.land(), [TOPIC, THIRD]);
@@ -711,17 +613,18 @@ fn a_branch_that_conflicts_is_left_for_later() {
 
 #[test]
 #[ignore = "requires host Git"]
-fn only_what_the_owner_approved_goes_into_a_group() {
-    let line = Line::new("branch", &[TWO, THREE]);
-    // Older than both, passed, and not approved.
-    line.push(THIRD, "a/four.rs", "four\n");
-    line.f.run(PREPARE);
-    // A push that is not minor takes its branch out.
+fn only_what_was_approved_and_reviewed_goes_into_a_group() {
+    let line = Line::new("branch", FILES);
+    // Not approved.
+    line.push("refs/heads/work/later", "a/later.rs", "later\n");
+    // Approved, but no agent has reviewed what was pushed.
     line.push(TOPIC, "c/other.rs", "more\n");
     line.f.run(PREPARE);
-    line.f.run(LAND);
-    assert_eq!(line.check("pass").get(BRANCH).unwrap(), OTHER);
-    assert_eq!(line.land(), [OTHER]);
+    assert_eq!(line.check("pass").get(BRANCH).unwrap(), THIRD);
+    assert_eq!(line.land(), [OTHER, THIRD]);
+    opinion::review(&line.f, "approve", "");
+    line.check("pass");
+    assert_eq!(line.land(), [TOPIC]);
 }
 
 #[test]
@@ -754,7 +657,7 @@ fn the_site_and_the_lists_tell_of_the_group() {
     assert_eq!(queue.matches(&format!("?log={}", id(&job))).count(), 3);
     // No page names the group.
     let list = f.run(&["standing-approvals", "repo"]);
-    let key = list.lines().nth(1).unwrap().split(' ').nth(10).unwrap();
+    let key = list.lines().nth(1).unwrap().split(' ').nth(7).unwrap();
     assert_eq!(key.len(), 64);
     assert!(
         !queue.contains(key)
@@ -871,7 +774,7 @@ fn a_group_has_at_most_eight_branches() {
         line.push(topic, &format!("a/n{n}.rs"), "new\n");
     }
     line.f.run(PREPARE);
-    topics.iter().for_each(|t| stand(&line.f, &line.plan(t)));
+    topics.iter().for_each(|t| line.approve(t));
     line.f.run(LAND);
     let (last, group) = topics.split_last().unwrap();
     assert_eq!(line.check("pass").get(BRANCH), group.last());

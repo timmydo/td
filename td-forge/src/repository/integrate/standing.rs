@@ -1,17 +1,17 @@
 //! The owner's standing approval (DESIGN.md, "Standing approval"): land a
-//! branch once its checks pass, if only minor changes followed the
-//! candidate they approved.
+//! branch once its checks pass and an agent's review allows it, whatever
+//! is pushed to it meanwhile.
 use super::*;
+mod compare;
 mod line;
 mod policy;
-mod weigh;
+pub(super) use compare::{Contents, Delta, Fresh};
 pub(super) use line::{front, hold, line, Place};
 use opinion::wanted::Progress;
-pub(super) use policy::{state as policy_of, State as Policy, NAME as POLICY};
+pub(super) use policy::{of_main as policy, state as policy_at, State as Policy, NAME as POLICY};
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;
 use td_git::pack::{Error, Revision};
-pub(super) use weigh::{Basis, Contents, Delta, Fresh, Step, Verdict, Weight};
 
 /// One active standing approval.
 pub(super) struct Consent {
@@ -80,28 +80,12 @@ fn all(admission: &impl Reservations, db: &mut Db<'_>) -> Result<Vec<Consent>, F
     Ok(list)
 }
 
-impl Weight {
-    /// Read a verdict, its lines, its path and its basis from column `at` on.
-    fn read(admission: &impl Reservations, r: &Row<'_>, at: usize) -> Result<Self, Failure> {
-        let Some(Bytes(path)) = r.get(at + 2) else {
-            return Err(invalid().into());
-        };
-        Ok(Self {
-            verdict: Verdict::parse(text(r, at)?).ok_or_else(invalid)?,
-            basis: Basis::parse(text(r, at + 3)?).ok_or_else(invalid)?,
-            lines: number(r, at + 1)?,
-            path: td_alloc::copy_vec(admission, path).map_err(|_| refs::Error::Allocation)?,
-        })
-    }
-}
-
 /// A branch's standing approval as it bears on its current candidate.
 pub(super) struct Mark {
     pub(super) consent: Consent,
     /// The candidate, once prepared, and its state.
     pub(super) ticket: Option<[u8; 32]>,
     pub(super) state: &'static str,
-    pub(super) weight: Option<Weight>,
     /// A check of its own was given up.
     pub(super) given_up: bool,
     /// The candidate is the very one approved.
@@ -110,7 +94,9 @@ pub(super) struct Mark {
     pub(super) waits: Option<Main>,
     /// What agents' reviews say of the candidate.
     pub(super) gate: opinion::Gate,
-    review: Progress,
+    pub(super) review: Progress,
+    /// Only the branch's first commits are selected, which no agent reviews.
+    pub(super) part: bool,
     pub(super) place: Place,
     /// The open group it is in, once told.
     pub(super) group: Option<group::Together>,
@@ -147,7 +133,6 @@ impl Mark {
         db: &mut Db<'_>,
         consent: Consent,
         ticket: &[u8; 32],
-        weight: Option<Weight>,
         (checks, state): (&Checks, &'static str),
         gate: opinion::Gate,
         review: Progress,
@@ -157,28 +142,25 @@ impl Mark {
             state,
             given_up: checks.given_up(),
             same: *ticket == consent.ticket,
-            weight,
             gate,
             review,
             ..Self::unprepared(consent)
         };
-        if state == "pass" && mark.minor() {
+        if state == "pass" {
             mark.waits = on_main(db, ticket, checks)?;
         }
         Ok(mark)
     }
 
     fn load(
-        admission: &impl Reservations,
         db: &mut Db<'_>,
         consent: Consent,
         ticket: &[u8; 32],
         gate: opinion::Gate,
     ) -> Result<Self, Failure> {
-        let weight = weight(admission, db, &consent.id, ticket)?;
         let (checks, state) = read_status(db, ticket)?;
         let review = opinion::wanted::progress(db, consent.revision, gate)?;
-        Self::new(db, consent, ticket, weight, (&checks, state), gate, review)
+        Self::new(db, consent, ticket, (&checks, state), gate, review)
     }
 
     fn unprepared(consent: Consent) -> Self {
@@ -186,31 +168,20 @@ impl Mark {
             consent,
             ticket: None,
             state: "unprepared",
-            weight: None,
             given_up: false,
             same: false,
             waits: None,
             gate: opinion::Gate::default(),
             review: Progress::None,
+            part: false,
             place: Place::Out,
             group: None,
         }
     }
-
-    fn minor(&self) -> bool {
-        self.weight.is_some() && !self.asks()
-    }
-
-    /// The candidate waits for the owner.
-    pub(super) fn asks(&self) -> bool {
-        self.weight
-            .as_ref()
-            .is_some_and(|w| w.verdict != Verdict::Minor)
-    }
 }
 
-/// The pause and every standing approval on the queue's branches, each
-/// weighed against the branch's listed candidate.
+/// The pause and every standing approval on the queue's branches, each on
+/// the branch's listed candidate.
 pub(super) fn marks(
     admission: &impl Reservations,
     path: &Path,
@@ -221,28 +192,18 @@ pub(super) fn marks(
         Objects::open(path, &db.ready.store_id, false)?;
         db.snapshot(|db| {
             let consents = all(admission, db)?;
-            let mut weights = Vec::new();
-            if !consents.is_empty() {
-                db.query("standing_weights", &[], |r| {
-                    let (id, ticket) = (bytes::<32>(&r, 0)?, bytes::<32>(&r, 1)?);
-                    let weight = Weight::read(admission, &r, 2)?;
-                    td_alloc::push_in(admission, &mut weights, (id, ticket, weight)).map_err(short)
-                })?;
-            }
             let mut list = Vec::new();
             for consent in consents {
                 let item = items.iter().find(|i| i.name == consent.topic);
                 let gate = item.map(|i| i.gate).unwrap_or_default();
                 let mark = match item.and_then(|i| i.prepared.as_ref()) {
                     Some(p) => {
-                        // The queue was read before this snapshot.
-                        let at = weights
-                            .iter()
-                            .position(|(id, ticket, _)| *id == consent.id && *ticket == p.ticket);
-                        let weight = at.map(|at| weights.swap_remove(at).2);
                         let review = item.map(|i| i.review).unwrap_or_default();
                         let status = (&p.checks, p.state);
-                        Mark::new(db, consent, &p.ticket, weight, status, gate, review)?
+                        Mark {
+                            part: item.is_some_and(|i| i.tip != p.through),
+                            ..Mark::new(db, consent, &p.ticket, status, gate, review)?
+                        }
                     }
                     None => Mark {
                         gate,
@@ -278,14 +239,14 @@ pub(super) fn mark_of(
                 Ok(())
             })?;
             let topic = topic.ok_or(Failure::MissingCandidate)?;
-            let gate = opinion::gate(admission, db, ticket)?;
+            let gate = opinion::gate(db, ticket)?;
             Ok(mark(admission, db, &topic, ticket, gate)?.map(|mark| (topic, mark)))
         })
     })
 }
 
-/// The branch's standing approval, weighed against one candidate. Its
-/// place takes a look at every other branch, so it is left out.
+/// The branch's standing approval on one candidate. Its place takes a look
+/// at every other branch, so it is left out.
 pub(super) fn mark(
     admission: &impl Reservations,
     db: &mut Db<'_>,
@@ -300,26 +261,9 @@ pub(super) fn mark(
         Ok(())
     })?;
     match found {
-        Some(consent) => Mark::load(admission, db, consent, ticket, gate).map(Some),
+        Some(consent) => Mark::load(db, consent, ticket, gate).map(Some),
         None => Ok(None),
     }
-}
-
-/// What the candidate was found to change beyond the approval, once
-/// weighed.
-pub(super) fn weight(
-    admission: &impl Reservations,
-    db: &mut Db<'_>,
-    consent: &[u8; 32],
-    ticket: &[u8; 32],
-) -> Result<Option<Weight>, Failure> {
-    let mut found = None;
-    let args = [Arg::Value(Bytes(consent)), Arg::Value(Bytes(ticket))];
-    db.query("weighing", &args, |r| {
-        found = Some(Weight::read(admission, &r, 0)?);
-        Ok(())
-    })?;
-    Ok(found)
 }
 
 /// The standing approval under which a candidate landed by itself.
@@ -439,13 +383,13 @@ pub(super) fn cancel(path: &Path, id: &[u8; 32], actor: &str) -> Result<(), Fail
 /// branch no longer reaches what it replaced, then the pinned closures.
 struct Closures<'r, 't, 'o, 'c, A> {
     format: Format,
-    approved: Option<&'r weigh::Approved<'c>>,
+    approved: Option<&'r compare::Approved<'c>>,
     admission: &'r A,
     topic: &'r mut Reader<'t, A>,
     onto: &'r mut Reader<'o, A>,
 }
 
-impl<A: Reservations> weigh::Contents for Closures<'_, '_, '_, '_, A> {
+impl<A: Reservations> compare::Contents for Closures<'_, '_, '_, '_, A> {
     fn read(&mut self, id: &str) -> Result<Option<Vec<u8>>, Failure> {
         if let Some(kept) = self.approved.and_then(|a| a.text(id)) {
             return Ok(Some(
@@ -499,34 +443,6 @@ fn changes<A: Reservations>(
     Ok((raw, commits))
 }
 
-/// The paths where the approved commits may bring back what main had when
-/// they were approved, and the approval so did not show: those main changed
-/// both between `fork` and that base, `against`, and since, in `moved`. Every
-/// path in `moved` if that takes too much to tell, or if the branch starts
-/// after commits of its own that landed, which main has as others.
-fn returning<'a, A: Reservations>(
-    admission: &A,
-    onto: &mut Reader<'_, A>,
-    (fork, against): (Id, Id),
-    moved: &[review::Change<'a>],
-) -> Result<Vec<&'a [u8]>, Failure> {
-    if fork == against || moved.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut whole = Vec::new();
-    match onto.diff_paths(fork, &mut whole) {
-        Ok(()) => weigh::twice(admission, &weigh::records(admission, &whole)?, moved),
-        Err(Error::Missing | Error::Limit) => {
-            let mut all = Vec::new();
-            for change in moved {
-                td_alloc::push_in(admission, &mut all, change.path).map_err(Error::from)?;
-            }
-            Ok(all)
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
 fn bodies(commits: &[Revision]) -> impl Iterator<Item = &[u8]> {
     commits.iter().map(|c| c.body.as_slice())
 }
@@ -540,57 +456,200 @@ fn source_base(db: &mut Db<'_>, format: Format, ticket: &[u8; 32]) -> Result<Id,
     Ok(base.ok_or_else(invalid)?)
 }
 
-/// Record the owner's standing approval of one prepared candidate.
-/// `verify` rechecks what they saw, in the snapshot whose generation the
-/// transaction then requires.
+/// Why a branch takes no approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    Landed,
+    Deleted,
+    /// Its candidate is approved or overridden: the owner lands that.
+    Decided,
+    /// The owner closed this push: changes requested, deferred or rejected.
+    Closed,
+}
+
+impl Refused {
+    pub(super) fn why(self) -> &'static str {
+        match self {
+            Self::Landed => "This PR has landed, so there is nothing left to approve.",
+            Self::Deleted => "This PR's branch was deleted or replaced, so there is nothing left to approve.",
+            Self::Decided => "This PR or its exception is already approved. Land it from its page.",
+            Self::Closed => "This PR is closed until its next push: changes were requested, or it was deferred or rejected.",
+        }
+    }
+}
+
+/// The candidate an approval names, checked with its result's form.
+pub(super) fn seen(ticket: &str, result: &str) -> Result<[u8; 32], Failure> {
+    if Id::from_hex(Format::Sha1, result).is_none()
+        && Id::from_hex(Format::Sha256, result).is_none()
+    {
+        return Err(Failure::Usage);
+    }
+    checks::digest(ticket)
+}
+
+/// The branch an approval is given to.
+pub(super) struct Approved {
+    pub(super) topic: String,
+    /// The candidate the approval names.
+    ticket: [u8; 32],
+    /// Its current candidate, whose page the owner can open.
+    pub(super) page: Option<[u8; 32]>,
+    /// That candidate's place among the push's, 0 before the first.
+    prepared: u64,
+    /// It has an approval that stands.
+    stands: bool,
+}
+
+/// The branch of a candidate the owner saw, whatever was pushed since. One
+/// made anew after its end, or replaced by an operator, is another one.
+fn target(
+    admission: &impl Reservations,
+    db: &mut Db<'_>,
+    seen: &[u8; 32],
+    result: &str,
+) -> Result<Result<Approved, Refused>, Failure> {
+    let epoch = db.ready.store_epoch;
+    let args = [Arg::Value(Bytes(seen)), Arg::Value(Bytes(&epoch))];
+    let mut found = None;
+    db.query("approvable", &args, |r| {
+        let flag = |n| match r.get(n) {
+            Some(Value::Bool(flag)) => Ok(flag),
+            _ => Err(Failure::from(invalid())),
+        };
+        if text(&r, 1)? != result {
+            return Err(Failure::CandidateMismatch);
+        }
+        if !flag(3)? {
+            return Err(refs::Error::Stale.into());
+        }
+        let topic =
+            td_alloc::string_in(admission, text(&r, 0)?).map_err(|_| refs::Error::Allocation)?;
+        found = Some((topic, number(&r, 2)?, flag(4)?, flag(5)?));
+        Ok(())
+    })?;
+    let (topic, revision, lives, open) = found.ok_or(Failure::MissingCandidate)?;
+    // Whatever prepared a draft before drafts had no PR.
+    if is_draft(&topic) {
+        return Err(refs::Error::Stale.into());
+    }
+    if !lives {
+        let mut landed = false;
+        let args = [Arg::Value(Text(&topic)), Arg::Value(Uint(revision))];
+        db.query("branch_end", &args, |r| {
+            landed = r.get(0) == Some(Value::Bool(true));
+            Ok(())
+        })?;
+        return Ok(Err(if landed {
+            Refused::Landed
+        } else {
+            Refused::Deleted
+        }));
+    }
+    if !open {
+        return Ok(Err(Refused::Closed));
+    }
+    let (mut ticket, mut page, mut sequence) = (*seen, None, 0);
+    db.query("prepared_ticket", &[Arg::Value(Text(&topic))], |r| {
+        let prepared = bytes::<32>(&r, 0)?;
+        // The same push, perhaps on a newer main.
+        if number(&r, 1)? == revision {
+            ticket = prepared;
+        }
+        page = Some(prepared);
+        sequence = number(&r, 2)?;
+        Ok(())
+    })?;
+    if let Some(current) = page {
+        match read_status(db, &current)?.1 {
+            "approved" | "overridden" => return Ok(Err(Refused::Decided)),
+            "stale" | "landed" => page = None,
+            _ => (),
+        }
+    }
+    let mut stands = false;
+    db.query("standing_for", &[Arg::Value(Text(&topic))], |r| {
+        stands = Consent::read(admission, &r, &epoch)?.is_some();
+        Ok(())
+    })?;
+    Ok(Ok(Approved {
+        topic,
+        ticket,
+        page,
+        prepared: sequence,
+        stands,
+    }))
+}
+
+/// What the owner approves, kept for the page that shows what changed
+/// since. It holds nothing where the candidate is no longer current or is
+/// too large to keep.
+fn kept(admission: &impl Reservations, path: &Path, token: &[u8; 32]) -> Result<Vec<u8>, Failure> {
+    let record = Ticket::load(admission, path, token, |_, _, _, _, _| Ok(())).and_then(
+        |(ticket, selected, ())| {
+            ticket.pair(selected)?.inspect(admission, |topic, onto| {
+                let (raw, commits) = changes(&ticket, topic, onto)?;
+                let mut contents = Closures {
+                    format: ticket.format,
+                    approved: None,
+                    admission,
+                    topic,
+                    onto,
+                };
+                compare::record(admission, &raw, || bodies(&commits), &mut contents)
+            })
+        },
+    );
+    match record {
+        Err(
+            Failure::Refs(refs::Error::Stale)
+            | Failure::StaleTip
+            | Failure::MissingBranch
+            | Failure::Pack(Error::Limit | Error::Exceeds(_)),
+        ) => Ok(td_alloc::copy_vec(admission, compare::NOTHING).map_err(Error::from)?),
+        record => record,
+    }
+}
+
+/// Approve the branch of a candidate the owner saw, once and for all. An
+/// approval that stands is left as it is, with its place in the line.
 pub(super) fn create(
     admission: &impl Reservations,
     path: &Path,
-    token: &[u8; 32],
+    seen: &[u8; 32],
     result: &str,
     actor: &str,
-    verify: impl Fn(&mut Db<'_>) -> Result<(), Failure>,
-) -> Result<(), Failure> {
-    let (ticket, selected, ()) = Ticket::load(admission, path, token, |db, _, _, _, _| {
-        if approved(db, token)?.is_some() || overrides::exists(db, token)? {
-            return Err(refs::Error::Stale.into());
-        }
-        verify(db)
+) -> Result<Result<Approved, Refused>, Failure> {
+    let first = connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| target(admission, db, seen, result))
     })?;
-    if Id::from_hex(ticket.format, result) != Some(ticket.result) {
-        return Err(Failure::CandidateMismatch);
-    }
-    let record = ticket.pair(selected)?.inspect(admission, |topic, onto| {
-        let (raw, commits) = changes(&ticket, topic, onto)?;
-        let mut contents = Closures {
-            format: ticket.format,
-            approved: None,
-            admission,
-            topic,
-            onto,
-        };
-        weigh::record(admission, &raw, || bodies(&commits), &mut contents)
-    })?;
+    let ticket = match first {
+        Err(refused) => return Ok(Err(refused)),
+        Ok(target) if target.stands => return Ok(Ok(target)),
+        Ok(target) => target.ticket,
+    };
+    let record = kept(admission, path, &ticket)?;
     let mut id = [0u8; 32];
     td_primitives::random::fill(&mut id).map_err(|_| io::Error::other("approval ID"))?;
     let at_ms = checks::timestamp_ms();
     connect(|db| {
-        if db.ready.store_id != ticket.ready.store_id
-            || db.ready.store_epoch != ticket.ready.store_epoch
-        {
-            return Err(refs::Error::Stale.into());
-        }
         let objects = Objects::open(path, &db.ready.store_id, false)?;
         let digest = reports::retain(admission, objects.external(), &record)?;
         let epoch = db.ready.store_epoch;
         let guard = db.statement("guard_generation")?;
         let stand = db.statement("stand")?;
         for _ in 0..32 {
-            let previous = db.snapshot(|db| {
-                verify(db)?;
-                Ok(current(db)?.1)
+            let (target, previous) = db.snapshot(|db| {
+                let target = target(admission, db, seen, result)?;
+                Ok((target, current(db)?.1))
             })?;
-            let committed = db.txn(&[
+            let target = match target {
+                Err(refused) => return Ok(Err(refused)),
+                Ok(target) if target.stands => return Ok(Ok(target)),
+                Ok(target) => target,
+            };
+            let committed = match db.txn(&[
                 CallIn {
                     statement: guard,
                     args: &[Arg::Value(Uint(previous))],
@@ -599,18 +658,24 @@ pub(super) fn create(
                     statement: stand,
                     args: &[
                         Arg::Value(Bytes(&id)),
-                        Arg::Value(Bytes(token)),
+                        Arg::Value(Bytes(&ticket)),
+                        Arg::Value(Text(&target.topic)),
                         Arg::Value(Bytes(&epoch)),
-                        Arg::Value(Text(result)),
                         Arg::Value(Text(actor)),
                         Arg::Value(Uint(at_ms)),
                         Arg::Value(Bytes(&digest)),
                         Arg::Value(Uint(record.len() as u64)),
+                        Arg::Value(Uint(target.prepared)),
+                        Arg::Value(Bytes(&target.page.unwrap_or_default())),
                     ],
                 },
-            ])?;
+            ]) {
+                // Another decision came first: see what stands now.
+                Err(Failure::Refs(refs::Error::Stale)) => false,
+                result => result?,
+            };
             if committed {
-                return Ok(());
+                return Ok(Ok(target));
             }
         }
         Err(io::Error::from(io::ErrorKind::WouldBlock).into())
@@ -621,10 +686,11 @@ pub(super) fn create(
 pub(super) enum Beyond<'r, 'c> {
     /// The approved commits themselves, perhaps on a newer main.
     Nothing,
+    /// The approval kept nothing to compare with.
+    Unknown,
     /// Main changed this file as well or, with no path, was rewound.
     Moved(Option<&'c [u8]>),
     Files {
-        approved: (&'r [review::Change<'c>], &'r [Step<'c>]),
         deltas: &'r [Delta<'c>],
         /// The commits that are not approved ones replayed.
         fresh: &'r [Fresh<'c>],
@@ -632,168 +698,86 @@ pub(super) enum Beyond<'r, 'c> {
     },
 }
 
-/// Compare a current candidate with what the owner approved. `visit`
-/// also gets main's policy file at the candidate's base, never the
-/// candidate's own.
+/// Compare a current candidate with what the owner approved.
 pub(super) fn beyond<T, A: Reservations>(
     admission: &A,
     path: &Path,
     consent: &Consent,
     token: &[u8; 32],
-    visit: impl FnOnce(Option<&[u8]>, Beyond<'_, '_>) -> Result<T, Failure>,
+    visit: impl FnOnce(Beyond<'_, '_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let (ticket, selected, (same, against, fork)) =
+    let (ticket, selected, (same, against)) =
         Ticket::load(admission, path, token, |db, format, _, _, _| {
-            let mut first = None;
-            db.query("ticket", &[Arg::Value(Bytes(&consent.ticket))], |r| {
-                let id = |n| Ok::<_, Failure>(Id::from_hex(format, text(&r, n)?));
-                first = Some((id(1)?, id(2)?, id(3)?));
-                Ok(())
-            })?;
-            let (tip, through, against) = first.ok_or_else(invalid)?;
-            let mut now = None;
-            db.query("ticket", &[Arg::Value(Bytes(token))], |r| {
-                now = Some((
-                    Id::from_hex(format, text(&r, 1)?),
-                    Id::from_hex(format, text(&r, 2)?),
-                ));
-                Ok(())
-            })?;
-            // The same commits replayed onto a newer main.
-            let fork = source_base(db, format, token)?;
-            let same =
-                now == Some((tip, through)) && source_base(db, format, &consent.ticket)? == fork;
-            Ok((same, against.ok_or_else(invalid)?, fork))
+            let read = |db: &mut Db<'_>, ticket: &[u8; 32]| {
+                let mut found = None;
+                db.query("ticket", &[Arg::Value(Bytes(ticket))], |r| {
+                    let id = |n| Ok::<_, Failure>(Id::from_hex(format, text(&r, n)?));
+                    found = Some((id(1)?, id(2)?, id(3)?));
+                    Ok(())
+                })?;
+                let (tip, through, against) = found.ok_or_else(invalid)?;
+                let base = source_base(db, format, ticket)?;
+                Ok::<_, Failure>(((tip, through, base), against.ok_or_else(invalid)?))
+            };
+            let (approved, against) = read(db, &consent.ticket)?;
+            // The same commits, perhaps replayed onto a newer main.
+            Ok((read(db, token)?.0 == approved, against))
         })?;
+    if same {
+        return visit(Beyond::Nothing);
+    }
     let objects = connect(|db| Ok(Objects::open(path, &db.ready.store_id, false)?))?;
     let format = ticket.format;
     ticket.pair(selected)?.inspect(admission, |topic, onto| {
-        let policy = match policy::read(onto)? {
-            policy::Found::File(data) => Some(data),
-            policy::Found::Missing => None,
-        };
-        let policy = policy.as_deref();
-        // Main was rewound past the approval's base.
-        if !onto.contains(against)? {
-            return visit(policy, Beyond::Moved(None));
-        }
-        let mut moved = Vec::new();
-        onto.diff_paths(against, &mut moved)?;
-        let moved = weigh::records(admission, &moved)?;
-        if same {
-            let paths = returning(admission, onto, (fork, against), &moved)?;
-            if !paths.is_empty() {
-                let (raw, commits) = changes(&ticket, topic, onto)?;
-                let (_, steps) = weigh::series(admission, &raw, bodies(&commits))?;
-                if let Some(path) = weigh::touched(admission, &paths, &steps)? {
-                    return visit(policy, Beyond::Moved(Some(path)));
-                }
-            }
-            return visit(policy, Beyond::Nothing);
-        }
         let (raw, commits) = changes(&ticket, topic, onto)?;
-        let (combined, steps) = weigh::series(admission, &raw, bodies(&commits))?;
+        let (combined, steps) = compare::series(admission, &raw, bodies(&commits))?;
         let size = usize::try_from(consent.size).map_err(|_| invalid())?;
-        if size > weigh::MAX_RECORD {
+        if size > compare::MAX_RECORD {
             return Err(invalid().into());
         }
         let record = reports::load(admission, objects.external(), &consent.change, size)?;
-        let approved = weigh::Approved::parse(admission, &record)?;
+        if record == compare::NOTHING {
+            return visit(Beyond::Unknown);
+        }
+        let approved = compare::Approved::parse(admission, &record)?;
+        let mut moved = Vec::new();
         // Where the approved commits lie unchanged below new ones, the replay
         // itself says what they leave, merged by lines or not.
-        if let Some((below, new)) = weigh::on_top(&approved.steps, &steps) {
-            let paths = returning(admission, onto, (fork, against), &moved)?;
-            if let Some(path) = weigh::touched(admission, &paths, below)? {
-                return visit(policy, Beyond::Moved(Some(path)));
+        let (deltas, fresh) = if let Some(new) = compare::on_top(&approved.steps, &steps) {
+            compare::above(admission, new)?
+        } else {
+            // Main was rewound past the approval's base.
+            if !onto.contains(against)? {
+                return visit(Beyond::Moved(None));
             }
-            let (deltas, fresh) = weigh::above(admission, new)?;
-            let mut contents = Closures {
-                format,
-                approved: Some(&approved),
-                admission,
-                topic,
-                onto,
-            };
-            return visit(
-                policy,
-                Beyond::Files {
-                    approved: (&approved.changes, &approved.steps),
-                    deltas: &deltas,
-                    fresh: &fresh,
-                    contents: &mut contents,
-                },
-            );
-        }
-        let candidate = weigh::records(admission, combined)?;
-        let fresh = weigh::unapproved(admission, &approved.steps, &steps)?;
-        match weigh::deltas(admission, &approved.changes, &moved, &candidate)? {
-            Err(path) => visit(policy, Beyond::Moved(Some(path))),
-            Ok(deltas) => {
-                let mut contents = Closures {
-                    format,
-                    approved: Some(&approved),
-                    admission,
-                    topic,
-                    onto,
-                };
-                visit(
-                    policy,
-                    Beyond::Files {
-                        approved: (&approved.changes, &approved.steps),
-                        deltas: &deltas,
-                        fresh: &fresh,
-                        contents: &mut contents,
-                    },
-                )
+            onto.diff_paths(against, &mut moved)?;
+            let moved = compare::records(admission, &moved)?;
+            let candidate = compare::records(admission, combined)?;
+            match compare::deltas(admission, &approved.changes, &moved, &candidate)? {
+                Err(path) => return visit(Beyond::Moved(Some(path))),
+                Ok(deltas) => (
+                    deltas,
+                    compare::unapproved(admission, &approved.steps, &steps)?,
+                ),
             }
-        }
-    })
-}
-
-/// Weigh a current candidate under main's policy.
-fn assess(
-    admission: &impl Reservations,
-    path: &Path,
-    consent: &Consent,
-    token: &[u8; 32],
-) -> Result<Weight, Failure> {
-    beyond(admission, path, consent, token, |policy, beyond| {
-        let Some(Ok(policy)) = policy.map(policy::Policy::parse) else {
-            return Ok(Weight::plain(Verdict::Policy));
         };
-        match beyond {
-            Beyond::Nothing => Ok(Weight::plain(Verdict::Minor)),
-            Beyond::Moved(path) => Ok(Weight {
-                verdict: Verdict::Moved,
-                basis: Basis::Result,
-                lines: 0,
-                path: td_alloc::copy_vec(admission, path.unwrap_or_default())
-                    .map_err(Error::from)?,
-            }),
-            Beyond::Files {
-                approved,
-                deltas,
-                fresh,
-                contents,
-            } => weigh::weigh(admission, &policy, approved, deltas, fresh, contents),
-        }
+        let mut contents = Closures {
+            format,
+            approved: Some(&approved),
+            admission,
+            topic,
+            onto,
+        };
+        visit(Beyond::Files {
+            deltas: &deltas,
+            fresh: &fresh,
+            contents: &mut contents,
+        })
     })
 }
 
-/// Whether a failure may pass on its own. A record that is missing or
-/// wrong stays so, and anything else about the candidate's contents does.
-fn transient(failure: &Failure) -> bool {
-    use io::ErrorKind::{InvalidData, NotFound, UnexpectedEof};
-    match failure {
-        Failure::Io(e) => !matches!(e.kind(), InvalidData | NotFound | UnexpectedEof),
-        Failure::Pack(e) => matches!(e, Error::Allocation | Error::Read),
-        Failure::Refs(e) => matches!(e, refs::Error::Allocation),
-        _ => false,
-    }
-}
-
-/// Failures in a row on one candidate, each followed by a longer wait,
-/// after which the owner is asked. Kept by the process that lands.
+/// Failures in a row to land one candidate, each followed by a longer wait.
+/// Kept by the process that lands.
 #[derive(Default)]
 pub(super) struct Retries(Vec<Retry>);
 
@@ -805,8 +789,10 @@ struct Retry {
 }
 
 impl Retries {
-    const LIMIT: u32 = 3;
     const WAIT: Duration = Duration::from_secs(15);
+    const LONGEST: Duration = Duration::from_secs(300);
+    /// Failures after which a group's branches are checked by themselves.
+    const GROUP: u32 = 3;
 
     fn waits(&self, consent: &[u8; 32], ticket: &[u8; 32], now: Instant) -> bool {
         self.0
@@ -814,72 +800,30 @@ impl Retries {
             .any(|r| r.consent == *consent && r.ticket == *ticket && now < r.until)
     }
 
-    /// Count a failure. Whether to stop trying.
+    /// Count a failure. How many there were in a row.
     fn failed(
         &mut self,
         admission: &impl Reservations,
         consent: &[u8; 32],
         ticket: &[u8; 32],
         now: Instant,
-    ) -> bool {
+    ) -> u32 {
         // Only a branch's current candidate counts.
         self.0
             .retain(|r| r.consent != *consent || r.ticket == *ticket);
-        let failed = 1 + self
-            .0
-            .iter()
-            .find(|r| r.consent == *consent)
-            .map_or(0, |r| r.failed);
+        let last = self.0.iter().find(|r| r.consent == *consent);
+        let failed = last.map_or(0, |r| r.failed).saturating_add(1);
         self.0.retain(|r| r.consent != *consent);
-        if failed >= Self::LIMIT {
-            return true;
-        }
         let retry = Retry {
             consent: *consent,
             ticket: *ticket,
             failed,
-            until: now + Self::WAIT * failed,
+            until: now + Self::WAIT.saturating_mul(failed).min(Self::LONGEST),
         };
-        // Memory too short to count a failure is a failure to count.
-        td_alloc::push_in(admission, &mut self.0, retry).is_err()
+        // Without memory to count it, the next pass tries again.
+        let _ = td_alloc::push_in(admission, &mut self.0, retry);
+        failed
     }
-}
-
-/// Weigh one candidate and store the verdict.
-fn settle(
-    admission: &impl Reservations,
-    path: &Path,
-    consent: &Consent,
-    ticket: &[u8; 32],
-) -> Result<Weight, Failure> {
-    let weight = assess(admission, path, consent, ticket)?;
-    store(path, consent, ticket, &weight)?;
-    Ok(weight)
-}
-
-/// Store a verdict. The first one stands, but for one that turned out
-/// unreadable when landing.
-fn store(
-    path: &Path,
-    consent: &Consent,
-    ticket: &[u8; 32],
-    weight: &Weight,
-) -> Result<(), Failure> {
-    connect(|db| {
-        Objects::open(path, &db.ready.store_id, false)?;
-        apply(
-            db,
-            "weigh",
-            &[
-                Arg::Value(Bytes(&consent.id)),
-                Arg::Value(Bytes(ticket)),
-                Arg::Value(Text(weight.verdict.name())),
-                Arg::Value(Uint(weight.lines)),
-                Arg::Value(Bytes(&weight.path)),
-                Arg::Value(Text(weight.basis.name())),
-            ],
-        )
-    })
 }
 
 /// What a candidate's checks passed on. A reusable check may have run on
@@ -975,7 +919,7 @@ pub(super) fn exact(db: &mut Db<'_>, ticket: &[u8; 32], full: &Check) -> Result<
     }))
 }
 
-/// A full check a minor candidate still needs on the main it lands on.
+/// A full check an approved branch still needs on the main it lands on.
 pub(super) struct Wanted {
     pub(super) ticket: [u8; 32],
     pub(super) consent: [u8; 32],
@@ -983,7 +927,7 @@ pub(super) struct Wanted {
     pub(super) check: Check,
 }
 
-/// The checks automatic landing waits for: of minor candidates whose
+/// The checks automatic landing waits for: of approved branches whose
 /// required checks passed, but not on this main.
 pub(super) fn wanted(
     admission: &impl Reservations,
@@ -1068,11 +1012,11 @@ fn own(failure: &Failure) -> bool {
     )
 }
 
-/// One automatic landing pass over the active standing approvals, in the
-/// order of the line: weigh each prepared candidate once and land at most
-/// one whose checks pass; while a group is open, none but its next branch.
-/// Main then moved, so the caller prepares again before the next. Whether
-/// it landed one.
+/// One automatic landing pass over the active standing approvals: ask for
+/// the reviews they lack and, in the order of the line, land at most one
+/// whose checks and review allow it; while a group is open, none but its
+/// next branch. Main then moved, so the caller prepares again before the
+/// next. Whether it landed one.
 pub(super) fn pass(
     admission: &(impl Reservations + Sync),
     path: &Path,
@@ -1082,7 +1026,9 @@ pub(super) fn pass(
     let consents = connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
         end_displaced(db)?;
-        db.snapshot(|db| all(admission, db))
+        let consents = db.snapshot(|db| all(admission, db))?;
+        opinion::wanted::needed(admission, db, &consents)?;
+        Ok(consents)
     })?;
     let turn = group::turn(admission, path)?;
     for consent in &consents {
@@ -1134,37 +1080,37 @@ fn one(
             if matches!(state, "stale" | "landed" | "approved" | "overridden") {
                 return Ok(None);
             }
-            let weight = weight(admission, db, &consent.id, &ticket)?;
-            let gate = opinion::gate(admission, db, &ticket)?;
-            let review = opinion::wanted::progress(db, revision, gate)?;
-            let ready = Ready {
-                held: consent.held || gate.holds() || line::awaited(review),
-                proof: match turn {
-                    group::Turn::None if state == "pass" => {
-                        match exact(db, &ticket, &checks.full)? {
-                            Exact::Met(proof) => Some(proof),
-                            Exact::Waits(_) => None,
-                        }
-                    }
-                    group::Turn::Land(next) if next.covers(db, consent, revision, &ticket)? => {
-                        Some(Proof {
-                            key: next.key,
-                            attempt: 0,
-                            origin: ticket,
-                        })
-                    }
-                    _ => None,
+            let gate = opinion::gate(db, &ticket)?;
+            if consent.held || gate.holds() || pause(db)?.paused {
+                return Ok(None);
+            }
+            // Another review was asked for, and may ask to wait.
+            if line::awaited(opinion::wanted::progress(db, revision, gate)?) {
+                return Ok(None);
+            }
+            let proof = match turn {
+                group::Turn::None if state == "pass" => match exact(db, &ticket, &checks.full)? {
+                    Exact::Met(proof) => Some(proof),
+                    Exact::Waits(_) => None,
                 },
+                group::Turn::Land(next) if next.covers(db, consent, revision, &ticket)? => {
+                    Some(Proof {
+                        key: next.key,
+                        attempt: 0,
+                        origin: ticket,
+                    })
+                }
+                _ => None,
+            };
+            Ok(proof.map(|proof| Ready {
+                ticket,
+                checks,
+                proof,
                 vouched: match turn {
                     group::Turn::Land(next) => Some(next.evidence),
                     _ => None,
                 },
-                paused: pause(db)?.paused,
-                ticket,
-                checks,
-                weight,
-            };
-            Ok(Some(ready))
+            }))
         })
     })?;
     let Some(ready) = ready else {
@@ -1174,13 +1120,12 @@ fn one(
     if retries.waits(&consent.id, &ticket, Instant::now()) {
         return Ok(false);
     }
-    match attempt(admission, path, consent, ready, out) {
+    match attempt(admission, path, consent, &ready, out) {
         Err(e) if own(&e) => {
             report(&consent.topic, "landing", &e);
-            if !transient(&e) || retries.failed(admission, &consent.id, &ticket, Instant::now()) {
-                let weight = Weight::plain(Verdict::Unreadable);
-                store(path, consent, &ticket, &weight)?;
-                writeln!(out, "{} {} 0", weight.verdict.name(), consent.topic)?;
+            let failed = retries.failed(admission, &consent.id, &ticket, Instant::now());
+            if let (Some(_), Retries::GROUP..) = (ready.vouched, failed) {
+                group::close(path, &ready.proof.key, true)?;
             }
             Ok(false)
         }
@@ -1188,26 +1133,22 @@ fn one(
     }
 }
 
-/// A prepared candidate as one snapshot shows it.
+/// A prepared candidate that may land, as one snapshot shows it.
 struct Ready {
     ticket: [u8; 32],
     checks: Checks,
-    /// Set once the required checks passed on what would land.
-    proof: Option<Proof>,
+    /// That the required checks passed on what would land.
+    proof: Proof,
     /// The evidence of the group's pass, where that is the proof.
     vouched: Option<[u8; 32]>,
-    weight: Option<Weight>,
-    paused: bool,
-    /// The owner or agents' reviews do not let it land by itself.
-    held: bool,
 }
 
-/// Weigh the candidate if it is new, and land it if it may.
+/// Land the candidate if main's policy lets anything land by itself.
 fn attempt(
     admission: &(impl Reservations + Sync),
     path: &Path,
     consent: &Consent,
-    ready: Ready,
+    ready: &Ready,
     out: &mut impl Write,
 ) -> Result<bool, Failure> {
     let Ready {
@@ -1215,26 +1156,13 @@ fn attempt(
         checks,
         proof,
         vouched: vouched_by,
-        weight,
-        paused,
-        held,
     } = ready;
-    let weight = match weight {
-        Some(weight) => weight,
-        None => {
-            let weight = settle(admission, path, consent, &ticket)?;
-            let (verdict, lines) = (weight.verdict.name(), weight.lines);
-            writeln!(out, "{verdict} {} {lines}", consent.topic)?;
-            weight
-        }
-    };
-    let proof = match proof {
-        Some(proof) if weight.verdict == Verdict::Minor && !paused && !held => proof,
-        _ => return Ok(false),
-    };
+    if policy(admission, path)? != Policy::Valid {
+        return Ok(false);
+    }
     let mut result = None;
     connect(|db| {
-        db.query("ticket", &[Arg::Value(Bytes(&ticket))], |r| {
+        db.query("ticket", &[Arg::Value(Bytes(ticket))], |r| {
             result = Id::from_hex(Format::Sha1, text(&r, 4)?)
                 .or(Id::from_hex(Format::Sha256, text(&r, 4)?));
             Ok(())
@@ -1255,7 +1183,7 @@ fn attempt(
         })
     };
     let (full, record) = match (vouched_by, &checks.record) {
-        (Some(evidence), record) => (
+        (&Some(evidence), record) => (
             vouched(checks.full.attempt, evidence)?,
             match record {
                 Some(check) => vouched(check.attempt, evidence)?,
@@ -1272,18 +1200,18 @@ fn attempt(
     };
     let intent = land::Intent::Standing {
         consent: &consent.id,
-        proof: &proof,
+        proof,
         grouped: vouched_by.is_some(),
         full,
         record,
     };
-    land::run(admission, path, &ticket, result, intent)?;
-    writeln!(out, "landed {} {}", consent.topic, Id::Sha256(ticket))?;
+    land::run(admission, path, ticket, result, intent)?;
+    writeln!(out, "landed {} {}", consent.topic, Id::Sha256(*ticket))?;
     Ok(true)
 }
 
 /// `standing-approvals REPO`: the switch, then each active approval with
-/// its candidate's state and weight.
+/// what its branch waits for.
 fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
@@ -1309,28 +1237,20 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                     c.at_ms
                 )?;
                 match mark.ticket {
-                    None => write!(out, " unprepared - unweighed 0 - - -")?,
+                    None => write!(out, " unprepared - - -")?,
                     Some(ticket) => {
                         let waits = mark.waits.as_ref();
                         let group = mark.group.as_ref();
                         let state = match waits {
                             _ if group.is_some() => "await-group",
                             Some(main) if main.failed() => "fail-main",
+                            _ if mark.state != "pass" => mark.state,
+                            _ if mark.gate.wait => "await-fix",
+                            _ if mark.gate.missing() => "await-review",
                             Some(_) => "await-main",
-                            None if mark.state != "pass" => mark.state,
-                            None if mark.gate.wait => "await-fix",
-                            None if mark.gate.missing() => "await-review",
                             None => mark.state,
                         };
-                        let weight = mark.weight.as_ref();
-                        let (verdict, lines, basis) = weight.map_or(("unweighed", 0, "-"), |w| {
-                            (w.verdict.name(), w.lines, w.basis.name())
-                        });
-                        write!(
-                            out,
-                            " {state} {} {verdict} {lines} {basis}",
-                            Id::Sha256(ticket)
-                        )?;
+                        write!(out, " {state} {}", Id::Sha256(ticket))?;
                         // What `job-log` and `retry-check` take.
                         let ids = match group {
                             Some(g) => [Some(g.key), g.check.job],
@@ -1375,15 +1295,11 @@ pub(super) fn run(
     let rest = (args.next(), args.next(), args.next());
     match (command, &rest) {
         ("land-when-ready", (Some(ticket), Some(result), None)) => {
-            let ticket = checks::digest(arg(ticket)?)?;
             let result = arg(result)?;
-            if Id::from_hex(Format::Sha1, result).is_none()
-                && Id::from_hex(Format::Sha256, result).is_none()
-            {
-                return Err(Failure::Usage);
-            }
-            let actor = overrides::CLI_ACTOR;
-            create(admission, path, &ticket, result, actor, |_| Ok(()))
+            let ticket = seen(arg(ticket)?, result)?;
+            create(admission, path, &ticket, result, overrides::CLI_ACTOR)?
+                .map(|_| ())
+                .map_err(|refused| Failure::Review(refused.why()))
         }
         ("cancel-landing", (Some(id), None, None)) => {
             cancel(path, &checks::digest(arg(id)?)?, overrides::CLI_ACTOR)
@@ -1411,50 +1327,38 @@ mod tests {
     use td_alloc::Alloc;
 
     #[test]
-    fn a_wrong_record_is_final_and_short_memory_is_not() {
-        let io = |kind| Failure::Io(kind);
-        for (failure, passes) in [
-            (io(io::ErrorKind::NotFound.into()), false),
-            (invalid().into(), false),
-            (io(io::ErrorKind::UnexpectedEof.into()), false),
-            (Error::Checksum.into(), false),
-            (Error::Missing.into(), false),
-            (Failure::MergeCommit, false),
-            (io(io::ErrorKind::OutOfMemory.into()), true),
-            (io(io::ErrorKind::WouldBlock.into()), true),
-            (Error::Allocation.into(), true),
-            (refs::Error::Allocation.into(), true),
+    fn a_failure_of_the_connection_or_a_push_is_not_the_candidate_s() {
+        for failure in [
+            Failure::from(Error::Checksum),
+            Failure::MergeCommit,
+            invalid().into(),
         ] {
-            assert_eq!(transient(&failure), passes);
             assert!(own(&failure));
         }
         assert!(!own(&refs::Error::Stale.into()));
-        // The database's socket gone for a moment says nothing of a record.
-        for kind in [io::ErrorKind::NotFound, io::ErrorKind::InvalidData] {
-            assert!(!own(&Failure::Unreached(kind.into())));
-        }
+        assert!(!own(&Failure::Unreached(io::ErrorKind::NotFound.into())));
     }
 
     #[test]
-    fn failures_in_a_row_wait_longer_and_then_ask() {
+    fn failures_in_a_row_wait_longer_and_never_stop() {
         let (all, none) = (Alloc::UNLIMITED, Alloc::new(0));
         let mut r = Retries::default();
         let (a, b, t, u) = ([1; 32], [2; 32], [3; 32], [4; 32]);
         let start = Instant::now();
         let after = |s| start + Duration::from_secs(s);
         assert!(!r.waits(&a, &t, start));
-        assert!(!r.failed(&all, &a, &t, start));
+        assert_eq!(r.failed(&all, &a, &t, start), 1);
         assert!(r.waits(&a, &t, after(14)) && !r.waits(&a, &t, after(15)));
         assert!(!r.waits(&b, &t, start) && !r.waits(&a, &u, start));
-        assert!(!r.failed(&all, &a, &t, after(15)));
+        assert_eq!(r.failed(&all, &a, &t, after(15)), 2);
         assert!(r.waits(&a, &t, after(44)) && !r.waits(&a, &t, after(45)));
-        // Another candidate starts over, another approval counts alone.
-        assert!(!r.failed(&all, &b, &t, start));
-        assert!(r.failed(&all, &a, &t, after(45)));
-        assert!(!r.failed(&all, &a, &t, after(46)));
-        assert!(!r.failed(&all, &a, &u, after(47)));
-        assert!(!r.failed(&all, &a, &u, after(48)));
-        assert!(r.failed(&all, &a, &u, after(49)));
-        assert!(Retries::default().failed(&none, &a, &u, start));
+        // Another approval counts alone, another candidate starts over.
+        assert_eq!(r.failed(&all, &b, &t, start), 1);
+        for n in 3..50 {
+            assert_eq!(r.failed(&all, &a, &t, start), n);
+        }
+        assert!(r.waits(&a, &t, after(299)) && !r.waits(&a, &t, after(300)));
+        assert_eq!(r.failed(&all, &a, &u, start), 1);
+        assert_eq!(Retries::default().failed(&none, &a, &u, start), 1);
     }
 }

@@ -233,25 +233,18 @@ fn claim(
     };
     let mark = |item: &queue::Item| line.iter().find(|m| m.consent.topic == item.name);
     let place = |item: &queue::Item| mark(item).map_or(Place::Out, |m| m.place);
-    let now = checks::timestamp_ms();
-    // About to be in the line.
-    let fresh = |item: &queue::Item| {
-        let both = mark(item).zip(item.prepared.as_ref());
-        both.is_some_and(|(m, p)| m.fresh(p, now))
-    };
     queue
         .items
         .retain(|item| retry.is_some() || place(item) != Place::Held);
     queue.items.sort_unstable_by_key(|item| {
         let nth = match place(item) {
             Place::Nth(n) => n,
-            Place::Out if fresh(item) => u64::MAX - 1,
             Place::Held | Place::Out => u64::MAX,
         };
         (nth, item.revision)
     });
     let queue = queue;
-    let in_line = |item: &queue::Item| matches!(place(item), Place::Nth(_)) || fresh(item);
+    let in_line = |item: &queue::Item| matches!(place(item), Place::Nth(_));
     let lined = queue.items.iter().filter(|item| in_line(item)).count();
     // `claim-check` prints a job whose commits the operator then fetches by
     // ticket, which does not give a group's.

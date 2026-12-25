@@ -8,8 +8,6 @@ mod reviewer;
 #[path = "wanted.rs"]
 pub(super) mod wanted;
 
-pub(super) const RULE: &[&str] = &["set-review-rule", "repo", "0", "required"];
-
 /// Ask as `reviewer NAME` does over SSH.
 fn ask(f: &Fixture, name: &str, line: &str, input: &[u8]) -> std::process::Output {
     use std::io::Write;
@@ -26,13 +24,15 @@ fn ask(f: &Fixture, name: &str, line: &str, input: &[u8]) -> std::process::Outpu
     child.wait_with_output().unwrap()
 }
 
-/// The request for a review of the branch's tip against main.
+/// The request for a review of a branch's tip against main.
+fn line_on(f: &Fixture, topic: &str, verdict: &str) -> String {
+    let tip = pin_on(f, topic).split_once(':').unwrap().1.to_owned();
+    let main = main_id(f);
+    format!("review td.git {topic} {tip} {main} {verdict} neon-1 high")
+}
+
 fn line(f: &Fixture, verdict: &str) -> String {
-    let tip = pin(f).split_once(':').unwrap().1.to_owned();
-    format!(
-        "review td.git {TOPIC} {tip} {} {verdict} neon-1 high",
-        main_id(f)
-    )
+    line_on(f, TOPIC, verdict)
 }
 
 fn posted(f: &Fixture, name: &str, line: &str, text: &str) -> bool {
@@ -42,8 +42,13 @@ fn posted(f: &Fixture, name: &str, line: &str, text: &str) -> bool {
     out.status.success()
 }
 
+pub(super) fn review_on(f: &Fixture, topic: &str, verdict: &str, text: &str) {
+    let line = line_on(f, topic, verdict);
+    assert!(posted(f, "critic", &line, text), "{topic} {verdict}");
+}
+
 pub(super) fn review(f: &Fixture, verdict: &str, text: &str) {
-    assert!(posted(f, "critic", &line(f, verdict), text), "{verdict}");
+    review_on(f, TOPIC, verdict, text);
 }
 
 /// The candidate's state in `standing-approvals`.
@@ -68,9 +73,9 @@ fn lands(f: &Fixture) -> bool {
     main_id(f) != main
 }
 
-/// An approved change with passing checks.
+/// An approved change with passing checks, not reviewed yet.
 fn passing() -> (Fixture, String, Plan) {
-    let (f, base, p) = approved("branch");
+    let (f, base, p) = unreviewed("branch");
     f.run(LAND);
     p.pass(&f, &pin(&f), 0);
     (f, base, p)
@@ -79,7 +84,7 @@ fn passing() -> (Fixture, String, Plan) {
 #[test]
 #[ignore = "requires host Git"]
 fn a_reviewer_reads_and_posts_and_nothing_else() {
-    let (f, base, p) = approved("branch");
+    let (f, base, p) = unreviewed("branch");
     let good = line(&f, "approve");
     let refused = |name: &str, line: &str, text: &[u8]| {
         let out = ask(&f, name, line, text);
@@ -161,7 +166,7 @@ fn a_reviewer_reads_and_posts_and_nothing_else() {
 #[test]
 #[ignore = "requires host Git"]
 fn the_author_reads_reviews_as_data() {
-    let (f, _, p) = approved("branch");
+    let (f, _, p) = unreviewed("branch");
     review(
         &f,
         "comment",
@@ -206,120 +211,75 @@ fn the_author_reads_reviews_as_data() {
     assert!(read("alpha", TOPIC).unwrap().contains("    Fine.\n"));
 }
 
-#[test]
-#[ignore = "requires host Git"]
-fn the_operator_alone_requires_a_review() {
-    let (f, ..) = approved("branch");
-    let show = ["review-rule", "repo"];
-    assert_eq!(f.run(&show), "0 optional - 0\n");
-    for bad in [
-        &["set-review-rule", "repo", "0", "optional"][..],
-        &["set-review-rule", "repo", "1", "required"],
-        &["set-review-rule", "repo", "0", "on"],
-        &["set-review-rule", "repo", "0"],
-        &["review-rule", "repo", "extra"],
-    ] {
-        f.reject(bad);
-    }
-    f.run(RULE);
-    assert!(f.run(&show).starts_with("1 required operator "));
-    f.reject(RULE);
-    f.reject(&["set-review-rule", "repo", "1", "required"]);
-    f.run(&["set-review-rule", "repo", "1", "optional"]);
-    assert!(f.run(&show).starts_with("2 optional operator "));
-}
-
 /// The owner approves before any check or review ran, and it lands by
 /// itself once both allow it.
 #[test]
 #[ignore = "requires host Git"]
 fn an_early_approval_waits_for_the_checks_and_a_review() {
     for verdict in ["approve", "comment"] {
-        for first in ["checks", "review"] {
-            let (f, _, p) = approved("branch");
-            f.run(RULE);
-            f.run(LAND);
-            for step in [
-                first,
-                if first == "checks" {
-                    "review"
-                } else {
-                    "checks"
-                },
-            ] {
-                assert!(!lands(&f), "{verdict} {first}");
-                if step == "checks" {
+        for steps in [["checks", "review"], ["review", "checks"]] {
+            let (f, _, p) = unreviewed("branch");
+            for (n, step) in steps.iter().enumerate() {
+                assert!(!lands(&f), "{verdict} {steps:?}");
+                if *step == "checks" {
                     p.pass(&f, &pin(&f), 0);
-                    if first == "checks" {
+                    if n == 0 {
                         assert_eq!(awaits(&f), "await-review");
                     }
                 } else {
                     review(&f, verdict, "Reads well.");
                 }
             }
-            assert!(lands(&f), "{verdict} {first}");
+            assert!(lands(&f), "{verdict} {steps:?}");
             assert_eq!(recorded(&f), "reviewed");
         }
     }
-    // Off, nothing waits for a review; the record still says there was none.
-    let (f, ..) = passing();
-    f.run(RULE);
-    assert!(!lands(&f));
-    f.run(&["set-review-rule", "repo", "1", "optional"]);
-    assert!(lands(&f));
-    assert_eq!(recorded(&f), "unreviewed");
 }
 
 #[test]
 #[ignore = "requires host Git"]
 fn a_wait_holds_until_that_reviewer_or_a_push_ends_it() {
-    for required in [false, true] {
-        let (f, ..) = passing();
-        if required {
-            f.run(RULE);
-        }
-        // A later wait counts after an approval, and one reviewer's
-        // approval does not lift another's wait.
-        review(&f, "approve", "");
-        review(&f, "wait", "Not yet.");
-        assert_eq!(awaits(&f), "await-fix");
-        assert!(!lands(&f));
-        assert!(posted(&f, "second", &line(&f, "approve"), ""));
-        assert!(!lands(&f));
-        review(&f, "comment", "Good now.");
-        assert!(lands(&f));
-        assert_eq!(recorded(&f), "reviewed");
-    }
-    // A push is a new version: the wait is over, and so is an approval.
+    // A later wait counts after an approval, and one reviewer's approval
+    // does not lift another's wait.
     let (f, ..) = passing();
-    f.run(RULE);
-    review(&f, "wait", "Fix a line.");
-    edit(&f, "a/x.rs", lines("a/x.rs", 11));
-    assert_eq!(outcome(&f), (format!("minor {TOPIC} 2\n"), false));
-    assert_eq!(awaits(&f), "await-review");
     review(&f, "approve", "");
+    review(&f, "wait", "Not yet.");
+    assert_eq!(awaits(&f), "await-fix");
+    assert!(!lands(&f));
+    assert!(posted(&f, "second", &line(&f, "approve"), ""));
+    assert!(!lands(&f));
+    review(&f, "comment", "Good now.");
     assert!(lands(&f));
+    assert_eq!(recorded(&f), "reviewed");
+    // A push is a new version: the wait is over, and so is an approval.
+    for verdict in ["wait", "approve"] {
+        let (f, ..) = passing();
+        review(&f, verdict, "Fix a line.");
+        edit(&f, "a/x.rs", lines("a/x.rs", 11));
+        assert!(!outcome(&f));
+        assert_eq!(awaits(&f), "await-review");
+        review(&f, "approve", "");
+        assert!(lands(&f));
+    }
 }
 
 /// Main moves under a reviewed candidate.
 #[test]
 #[ignore = "requires host Git"]
 fn a_review_covers_only_a_clean_replay_of_its_commits() {
-    let (f, base, p) = approved("candidate");
-    f.run(RULE);
+    let (f, base, p) = unreviewed("candidate");
     review(&f, "approve", "");
     land_other(&f, &base, "b/y.rs", "other\n");
     assert_ne!(ready(&f).ticket, p.ticket);
-    assert_eq!(outcome(&f), minor(0));
+    assert!(outcome(&f));
     assert_eq!(recorded(&f), "reviewed");
     // Merged by lines, before or after the review, it covers nothing else.
     let theirs = MERGED.to_owned() + &lines("a/x.rs", 9);
     drop(f);
-    let (f, base, _) = approved("candidate");
-    f.run(RULE);
+    let (f, base, _) = unreviewed("candidate");
     review(&f, "approve", "");
     land_other(&f, &base, "a/x.rs", &theirs);
-    assert_eq!(outcome(&f), (format!("minor {TOPIC} 0\n"), false));
+    assert!(!outcome(&f));
     assert_eq!(awaits(&f), "await-review");
     let p = schedule::latest(&f, &pin(&f));
     let page = pr(&f, &p);
@@ -327,109 +287,52 @@ fn a_review_covers_only_a_clean_replay_of_its_commits() {
     review(&f, "approve", "");
     let onto = main_id(&f);
     land_other(&f, &onto, "b/y.rs", "other\n");
-    assert_eq!(outcome(&f), (format!("minor {TOPIC} 0\n"), false));
+    assert!(!outcome(&f));
     review(&f, "comment", "Still good.");
     assert!(lands(&f));
     // The same commits pushed again after a rebase are a new version.
     drop(f);
-    let (f, base, _) = approved("candidate");
-    f.run(RULE);
+    let (f, base, _) = unreviewed("candidate");
     review(&f, "approve", "");
     let onto = land_other(&f, &base, "b/y.rs", "other\n");
     f.git(&["rebase", "--committer-date-is-author-date", &onto]);
     push(&f);
-    assert_eq!(outcome(&f), (format!("minor {TOPIC} 0\n"), false));
+    assert!(!outcome(&f));
     // A wait asks about the commits, so a replay does not end it.
     drop(f);
-    let (f, base, _) = approved("candidate");
+    let (f, base, _) = unreviewed("candidate");
     review(&f, "wait", "No.");
     land_other(&f, &base, "a/x.rs", &theirs);
-    assert_eq!(outcome(&f), (format!("minor {TOPIC} 0\n"), false));
+    assert!(!outcome(&f));
     assert_eq!(awaits(&f), "await-fix");
 }
 
+/// However often reviews ask for a fix, the push that has it lands
+/// without another click.
 #[test]
 #[ignore = "requires host Git"]
-fn two_waits_in_a_row_bring_the_owner_back() {
-    let (f, _, p) = passing();
-    review(&f, "wait", "One.");
-    // Another one of the same push is not a second round.
-    assert!(posted(&f, "second", &line(&f, "wait"), "One, too."));
-    assert!(!standing(&f).is_empty());
-    edit(&f, "a/x.rs", lines("a/x.rs", 11));
-    let q = ready(&f);
-    review(&f, "wait", "Two.");
-    assert!(standing(&f).is_empty());
-    let page = pr(&f, &q);
-    assert!(page.contains("two pushes in a row"), "{page}");
-    assert!(page.contains("name=\"stand\""), "{page}");
-    let queue = view(&f, "");
-    assert!(queue.contains("Needs you after two reviews"), "{queue}");
-    let history = view(&f, &format!("history={}", p.ticket));
-    assert!(
-        history.contains("Ended when reviews of two pushes"),
-        "{history}"
-    );
-    // Not even an approving review lands it now, until the owner does.
-    review(&f, "approve", "");
-    q.pass(&f, &pin(&f), 0);
-    assert!(!lands(&f));
-    stand(&f, &q);
-    assert!(lands(&f));
-    // An approved push in between starts over.
-    drop(f);
-    let (f, ..) = passing();
-    review(&f, "wait", "One.");
-    for (n, verdict) in [(11, "approve"), (12, "wait")] {
-        edit(&f, "a/x.rs", lines("a/x.rs", n));
-        ready(&f);
-        review(&f, verdict, "Next.");
+fn a_fix_lands_after_any_number_of_waits() {
+    for waits in [1, 2, 4] {
+        let (f, ..) = passing();
+        let id = standing(&f).first().unwrap().clone();
+        for n in 1..=waits {
+            review(&f, "wait", "Fix it.");
+            assert!(posted(&f, "second", &line(&f, "wait"), "Me, too."));
+            assert!(!outcome(&f));
+            assert_eq!(standing(&f).first(), Some(&id));
+            assert_eq!(awaits(&f), "await-fix");
+            for page in [pr(&f, &ready(&f)), view(&f, "")] {
+                assert!(page.contains("Waiting for a fix"), "{page}");
+                assert!(!page.contains("Needs you"), "{page}");
+            }
+            edit(&f, "a/x.rs", lines("a/x.rs", 10 + n));
+            assert!(!outcome(&f));
+            assert_eq!(awaits(&f), "await-review");
+        }
+        review(&f, "approve", "");
+        assert!(lands(&f), "{waits}");
+        assert!(standing(&f).is_empty());
     }
-    assert!(!standing(&f).is_empty());
-}
-
-/// Two rounds are two pushes of one PR, a rebased one included.
-#[test]
-#[ignore = "requires host Git"]
-fn only_pushes_of_the_same_pr_make_two_rounds() {
-    let (f, base, _) = passing();
-    review(&f, "wait", "One.");
-    rewrite(&f, &base, &lines("a/x.rs", 11));
-    stand(&f, &ready(&f));
-    review(&f, "wait", "Two.");
-    assert!(standing(&f).is_empty());
-    // A branch of that name made anew is another PR.
-    let gone = format!(":{TOPIC}");
-    ssh::git_ssh(&f, &["push", "host:td.git", &gone], true);
-    push(&f);
-    stand(&f, &ready(&f));
-    review(&f, "wait", "One of another.");
-    assert!(!standing(&f).is_empty());
-    drop(f);
-    // So is what follows a landed part, whichever preparation landed.
-    let (f, base, _) = approved("branch");
-    let first = f.git(&["rev-parse", "HEAD"]);
-    edit(&f, "a/x.rs", lines("a/x.rs", 11));
-    ready(&f);
-    review(&f, "wait", "One.");
-    land_other(&f, &base, "b/y.rs", "other\n");
-    let whole = ready(&f);
-    let sequence = f.run(&["candidate-log", "repo", TOPIC, &pin(&f)]);
-    let q = prepare(
-        &f,
-        &pin(&f),
-        &main_id(&f),
-        &first,
-        &sequence.lines().count().to_string(),
-    );
-    assert_ne!(q.ticket, whole.ticket);
-    q.pass(&f, &pin(&f), 0);
-    q.approve(&f, "1");
-    f.run(&q.land());
-    edit(&f, "a/x.rs", lines("a/x.rs", 12));
-    stand(&f, &ready(&f));
-    review(&f, "wait", "One of the rest.");
-    assert!(!standing(&f).is_empty());
 }
 
 /// As many reviewers as a push takes: every review is still found.
@@ -437,7 +340,6 @@ fn only_pushes_of_the_same_pr_make_two_rounds() {
 #[ignore = "requires host Git"]
 fn a_push_reviewed_as_often_as_allowed_still_lands() {
     let (f, ..) = passing();
-    f.run(RULE);
     let request = line(&f, "approve");
     for n in 0..64 {
         assert!(posted(&f, &format!("r{n:02}"), &request, ""), "{n}");
@@ -462,7 +364,6 @@ fn the_owner_lands_by_hand_without_a_review() {
         (Some("approve"), "reviewed", "An agent's review allowed it"),
     ] {
         let (f, _) = world("branch", RULES);
-        f.run(RULE);
         change(&f);
         let p = ready(&f);
         if let Some(verdict) = verdict {
@@ -491,7 +392,6 @@ fn the_owner_lands_by_hand_without_a_review() {
 #[ignore = "requires host Git"]
 fn the_site_says_what_a_pr_waits_for() {
     let (f, _) = world("branch", RULES);
-    f.run(RULE);
     change(&f);
     let p = ready(&f);
     // Offered before any check or review.
@@ -504,7 +404,8 @@ fn the_site_says_what_a_pr_waits_for() {
         page.contains("No agent has reviewed this push yet"),
         "{page}"
     );
-    assert!(page.contains("once its checks pass and an agent's review allows it"));
+    let offer = "when its newest push passes its checks and an agent's review allows";
+    assert!(page.contains(offer), "{page}");
     done(&f, &form(&pr(&f, &p), "stand"));
     f.run(LAND);
     let says = |text: &str| {
@@ -558,13 +459,14 @@ fn the_site_says_what_a_pr_waits_for() {
 fn a_landing_and_a_wait_exclude_each_other() {
     for _ in 0..4 {
         let (f, base, _) = passing();
+        assert!(posted(&f, "second", &line(&f, "approve"), ""));
         let request = line(&f, "wait");
         let pass = f.command(LAND).stdout(Stdio::null()).spawn().unwrap();
         let held = posted(&f, "critic", &request, "Stop.");
         assert!(pass.wait_with_output().unwrap().status.success());
         assert_eq!(main_id(&f) == base, held);
         if !held {
-            assert_eq!(recorded(&f), "unreviewed");
+            assert_eq!(recorded(&f), "reviewed");
         }
     }
 }
@@ -657,10 +559,9 @@ fn what_was_there_before_reviews_counts_as_unreviewed() {
             Text(&main),
             Uint(1),
             Bool(true),
-            Bool(false),
         ];
-        // An older store's command takes neither of the last two.
-        let count = args.len() - 2 * usize::from(!clean);
+        // An older store's command does not take the last one.
+        let count = args.len() - usize::from(!clean);
         write(db, schema, &[("prepare", args.get(..count).unwrap())]);
     };
     let land = |db: &Database, schema: &[u8], ticket: &[u8; 32], tip, g, root: &[u8; 32]| {
@@ -725,7 +626,7 @@ fn what_was_there_before_reviews_counts_as_unreviewed() {
     // A review of the old candidate covers no later one, however clean.
     let mut post = vec![Bytes(&open), Bytes(&epoch), Text("critic"), Uint(0)];
     post.extend([Text("m"), Text("high"), Text("approve"), Bytes(&none)]);
-    post.extend([Uint(0), Uint(1), Bool(false)]);
+    post.extend([Uint(0), Uint(1)]);
     let now = support::SCHEMA;
     write(&f.db, now, &[("post_review", &post)]);
     prepare(&f.db, now, OTHER, 3, &two, &again, 1, &one, true);
@@ -741,7 +642,7 @@ fn a_store_from_before_reviews_takes_them() {
             db: Database::start_at(12),
             scratch: TempDir::new("forge-reviews").unwrap(),
         };
-        f.reject(&["review-rule", "repo"]);
+        f.reject(&["review-auto", "repo"]);
         let steps = support::migration_steps(12, interrupt);
         assert_eq!(f.db.migrate(interrupt), steps);
         f.run(&["init", "repo", "sha1"]);
@@ -758,10 +659,181 @@ fn a_store_from_before_reviews_takes_them() {
         f.run(&["fork-ref", "repo", MAIN, &base, TOPIC]);
         f.git(&["checkout", "-b", "work"]);
         change(&f);
-        f.run(RULE);
         stand(&f, &ready(&f));
-        assert_eq!(outcome(&f), (format!("minor {TOPIC} 0\n"), false));
+        assert!(!outcome(&f));
         review(&f, "approve", "");
         assert!(lands(&f));
+    }
+}
+
+/// An approval that the forge held back for the owner lands after the
+/// update, and a review it left to the owner is asked for.
+#[test]
+#[ignore = "requires host Git"]
+fn an_approval_that_needed_the_owner_lands_after_the_update() {
+    use td_db_types::Value::{Bool, Bytes, Text, Uint};
+    const BEFORE: &[u8] = include_bytes!("../../../schema/forge-v14.tdb");
+    const NOW: &[u8] = support::SCHEMA;
+    let none = [0; 32];
+    let write = |db: &Database, schema: &[u8], calls: &[(&str, &[td_db_types::Value<'_>])]| {
+        let (ready, why) = db.abort_as(schema, calls);
+        assert!(why.is_none(), "{:?}: {why:?}", calls.first().map(|c| c.0));
+        ready
+    };
+    for (verdict, count) in [("protected", 0), ("lines", 900), ("policy", 0)] {
+        let mut f = Fixture {
+            db: Database::start_at(14),
+            scratch: TempDir::new("forge-approved").unwrap(),
+        };
+        let (main, tip) = ("a".repeat(40), "b".repeat(40));
+        let format = [Text("sha1")];
+        write(&f.db, BEFORE, &[("initialize", &format)]);
+        for (g, name, tip) in [(1, MAIN, &main), (2, TOPIC, &tip)] {
+            let pack = [g as u8; 32];
+            let publish = [
+                Uint(g),
+                Uint(0),
+                Text(name),
+                Text("-"),
+                Text(tip),
+                Bytes(&pack),
+                Uint(1),
+                Bool(name == TOPIC),
+                Bytes(&none),
+                Uint(0),
+            ];
+            let advance = [Uint(g - 1)];
+            let calls: &[(&str, &[_])] = &[("advance", &advance), ("publish", &publish)];
+            write(&f.db, BEFORE, calls);
+        }
+        let (suite, ticket, consent) = ([9; 32], [10; 32], [11; 32]);
+        let protect = [Text(&main), Uint(0), Text("topic"), Bytes(&suite)];
+        let ready = write(&f.db, BEFORE, &[("protect", &protect)]);
+        let epoch = ready.store_epoch;
+        let prepare = [
+            Text(TOPIC),
+            Uint(2),
+            Text(&tip),
+            Uint(0),
+            Bytes(&ticket),
+            Bytes(&epoch),
+            Text(&tip),
+            Text(&main),
+            Text(&tip),
+            Text(&tip),
+            Bytes(b"who"),
+            Uint(0),
+            Uint(1),
+            Bytes(&suite),
+            Text(&main),
+            Uint(1),
+            Bool(true),
+            // Reviews of two pushes before asked for a fix.
+            Bool(true),
+        ];
+        write(&f.db, BEFORE, &[("prepare", &prepare)]);
+        let stand = [
+            Bytes(&consent),
+            Bytes(&ticket),
+            Bytes(&epoch),
+            Text(&tip),
+            Text("alex"),
+            Uint(5),
+            Bytes(&[12; 32]),
+            Uint(1),
+        ];
+        write(&f.db, BEFORE, &[("stand", &stand)]);
+        let weigh = [
+            Bytes(&consent),
+            Bytes(&ticket),
+            Text(verdict),
+            Uint(count),
+            Bytes(b"a/key"),
+            Text("result"),
+        ];
+        write(&f.db, BEFORE, &[("weigh", &weigh)]);
+        let steps = support::migration_steps(14, &[]);
+        assert_eq!(f.db.migrate(&[]), steps);
+
+        let hex: String = ready.store_id.iter().map(|b| format!("{b:02x}")).collect();
+        let root = f.scratch.join("repo");
+        for dir in [&root, &root.join(format!("objects-{hex}"))] {
+            fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+        }
+        let id = "0b".repeat(32);
+        assert_eq!(standing(&f).first(), Some(&id), "{verdict}");
+        assert_eq!(awaits(&f), "unchecked");
+        assert_eq!(wanted::stands(&f), "offline");
+        let pin = pin(&f);
+        let context = "09".repeat(32);
+        let start = ["start-check", "repo", TOPIC, &pin, &context, "0"];
+        f.run(&start);
+        f.run(&[
+            "finish-check",
+            "repo",
+            TOPIC,
+            &pin,
+            &context,
+            "1",
+            "pass",
+            EVIDENCE,
+        ]);
+        assert_eq!(awaits(&f), "await-review");
+        let post = [
+            Bytes(&ticket),
+            Bytes(&epoch),
+            Text("critic"),
+            Uint(0),
+            Text("m"),
+            Text("high"),
+            Text("approve"),
+            Bytes(&none),
+            Uint(0),
+            Uint(1),
+        ];
+        write(&f.db, NOW, &[("post_review", &post)]);
+        assert_eq!(awaits(&f), "pass");
+        let evidence = id32(EVIDENCE);
+        let bound = [
+            Bytes(&ticket),
+            Bytes(&epoch),
+            Text(&tip),
+            Uint(1),
+            Bytes(&evidence),
+        ];
+        let land_standing = [
+            Bytes(&consent),
+            Bytes(&ticket),
+            Bytes(&epoch),
+            Uint(1),
+            Bytes(&none),
+            Uint(0),
+            Bytes(&ticket),
+        ];
+        let approve = [&bound[..], &[Uint(0), Bytes(&none)]].concat();
+        let rest = [
+            Uint(3),
+            Bytes(&[4; 32]),
+            Uint(1),
+            Bytes(&[1; 32]),
+            Uint(0),
+            Uint(0),
+            Uint(0),
+            Bytes(&none),
+            Uint(0),
+        ];
+        let land = [&bound[..], &rest].concat();
+        write(
+            &f.db,
+            NOW,
+            &[
+                ("advance", &[Uint(2)]),
+                ("land_standing", &land_standing),
+                ("approve", &approve),
+                ("land", &land),
+            ],
+        );
+        assert_eq!(recorded(&f), "reviewed");
+        assert!(standing(&f).is_empty());
     }
 }

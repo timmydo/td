@@ -92,28 +92,24 @@ keeps it as a cache beside the branch indexes.
 | sent back, deferred, in conflict | waits; its last page stays readable |
 | branch deleted, not landed | takes over the commits it still holds |
 
-In the last case the approval and reviews did not cover those commits, so
-both are asked for again. The page says "BRANCH was closed; its 3 commits
-are now part of this PR". To drop them, the author rebases.
+In the last case the reviews did not cover those commits, so another is
+asked for. The page says "BRANCH was closed; its 3 commits are now part of
+this PR". To drop them, the author rebases.
 
 ### Approval of an upper PR
 
 A standing approval of an upper PR covers its own commits, never those
 below, which wait for an approval of their own. It survives every clean
-replay, merged by lines or not, as it does when main moves. A later push
-is weighed as today.
+replay and every later push, as any standing approval does, and lands them
+on the same terms: a pass of the full check and an agent's review of the
+newest push. `auto-land.policy` is read from main, never from an unlanded
+PR below.
 
-Two rules of the weighing cannot stay as they are for such a PR:
-
-- **"Any candidate asks if main no longer contains the approved base."**
-  That base is an unlanded result, which main never gets once anything
-  below is replayed, so every such approval would ask. The rule applies to
-  main's tip under the stack instead. What changed below since is told
-  file by file, since the approval's record names the old side of every
-  file the approved change touches.
-- **"The policy is main's, read at the candidate's base."** That base may
-  hold an unlanded `auto-land.policy`. It is read from main's tip under
-  the stack.
+The page of what changed since the approval compares with the approved
+base, which is an unlanded result that main never gets once anything below
+is replayed. For such a PR it compares with main's tip under the stack.
+What changed below since is told file by file, since the approval's record
+names the old side of every file the approved change touches.
 
 ### Agents' reviews of an upper PR
 
@@ -161,7 +157,7 @@ well be the cause. So a flaky failure costs runs, but returns no PR unless
 it also strikes the check of that PR alone.
 
 A PR that went back leaves the line with those on top of it, keeping its
-approval. A minor push puts it back, as does the owner approving it again,
+approval. A push puts it back, as does the owner approving it again,
 which also repeats a check that failed by chance. Main moving does not.
 
 If two PRs in a row fail alone on the same main, main itself may be
@@ -223,8 +219,9 @@ Each lands with its tests and amends the sections named.
   a review survives a clean replay and not a changed source base. Amends
   "Agents' reviews".
 - **Approvals of an upper PR**, and stacks in groups. Tests: an approval
-  survives an amended PR below; an unlanded policy is never read; closing
-  the PR below asks. Amends "Standing approval".
+  survives an amended PR below and a push; an unlanded policy is never read;
+  the commits a closed PR below leaves are reviewed. Amends "Standing
+  approval".
 
 The incremental result check (`WARM-CHECKS.md`) finds a PR's earlier
 report by the PR's own check key. It must also accept a group's report for
