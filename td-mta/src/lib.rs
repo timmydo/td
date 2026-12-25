@@ -201,6 +201,7 @@ pub mod reference_sweep;
 pub mod root_headers;
 pub mod row_references;
 pub mod sender_authentication;
+mod smtp_admission;
 pub mod smtp_network;
 pub mod smtp_rate;
 pub mod smtp_receiving;

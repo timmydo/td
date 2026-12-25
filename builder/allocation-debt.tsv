@@ -2893,7 +2893,7 @@ td-mta/src/postgres_search_prepare.rs	heap-owner	1
 td-mta/src/postgres_search_prepare.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_selection.rs	heap-owner	1
 td-mta/src/postgres_selection.rs	unchecked-growth-or-clone	1
-td-mta/src/postgres_smtp_storage.rs	unchecked-growth-or-clone	8
+td-mta/src/postgres_smtp_storage.rs	unchecked-growth-or-clone	6
 td-mta/src/postgres_submission_cancel.rs	heap-owner	1
 td-mta/src/postgres_submission_cancel.rs	unchecked-growth-or-clone	8
 td-mta/src/postgres_submission_cancel/snapshot.rs	direct-reservation	1

@@ -1,6 +1,6 @@
 //! Admitted DATA memory with PostgreSQL publication on the SMTP worker.
 use crate::{
-    admission::work::{Charge, Meter, Stop},
+    admission::work::{Charge, Meter},
     clock::RuntimeClock,
     format::{
         row::{ReceiptRecipients, ReceiptTls, SmtpReceipt, MAX_RECEIPT_BYTES},
@@ -10,10 +10,9 @@ use crate::{
     ports::{Clock, Commit, CommitFailure, Deadline, Error},
     postgres_receiving::{self, Message},
     postgres_smtp_receiving::{self as owner, Receiving},
-    smtp_rate::PeerKey,
+    smtp_admission::{charge, Accepted, Admissions, Permit, Window},
     smtp_storage::{Begin, Commits, Completion, Failure, Job, Recipient, Storage},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     net::IpAddr,
     sync::{Arc, Mutex, TryLockError},
@@ -176,51 +175,6 @@ impl Backend<'_> {
         result
     }
 }
-struct Admissions {
-    occupied: [AtomicBool; crate::limits::SMTP_DATA_JOBS],
-    peers: Mutex<[Option<PeerKey>; crate::limits::SMTP_DATA_JOBS]>,
-}
-impl Admissions {
-    fn new() -> Self {
-        Self {
-            occupied: [const { AtomicBool::new(false) }; crate::limits::SMTP_DATA_JOBS],
-            peers: Mutex::new([None; crate::limits::SMTP_DATA_JOBS]),
-        }
-    }
-    fn acquire(&self, peer: IpAddr) -> Result<Permit<'_>, Failure> {
-        let key = PeerKey::from(peer);
-        let mut peers = self.peers.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => Failure::Retry,
-            TryLockError::Poisoned(_) => Failure::Refused(Error::Invalid),
-        })?;
-        if self
-            .occupied
-            .iter()
-            .zip(peers.iter())
-            .filter(|(busy, label)| busy.load(Ordering::Acquire) && **label == Some(key))
-            .count()
-            >= crate::limits::SMTP_DATA_PER_PEER
-        {
-            return Err(Failure::Retry);
-        }
-        for (occupied, label) in self.occupied.iter().zip(peers.iter_mut()) {
-            if occupied
-                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                *label = Some(key);
-                return Ok(Permit(occupied));
-            }
-        }
-        Err(Failure::Retry)
-    }
-}
-struct Permit<'a>(&'a AtomicBool);
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
 enum Stage {
     Writing,
     Prepared(Deadline, Option<crate::sender_authentication::Observed>),
@@ -297,54 +251,25 @@ impl<'b> Storage for Backend<'b> {
         input: Begin<'_, '_>,
         _random: &mut td_crypto::SystemEntropy,
     ) -> Result<Self::Job<'_>, Failure> {
-        let shared: Arc<dyn Clock> = self.clock.clone();
-        if !Arc::ptr_eq(&shared, &input.clock) || input.config_generation != self.generation {
-            return Err(Failure::Refused(Error::Forbidden));
+        let Accepted {
+            permit,
+            settings,
+            envelope,
+            extended,
+            maximum,
+            mut meter,
+        } = Window {
+            generation: self.generation,
+            clock: &self.clock,
+            capacity: self.capacity(),
+            header: self.owner.binding.header_maximum(),
+            recipients: self.owner.binding.recipient_maximum(),
+            work: self.owner.binding.work(),
         }
-        let (settings, envelope, extended) =
-            input.session.delivery_context().map_err(Failure::Refused)?;
-        let allowance = crate::receiving_headers::trace_allowance(settings.hostname)
-            .map_err(Failure::Refused)?;
-        if envelope.recipients.is_empty()
-            || envelope
-                .recipients
-                .iter()
-                .any(|recipient| self.owner.binding_for(recipient.account).is_none())
-            || settings.message_bytes as u64 > self.capacity()
-            || settings.trace_bytes < allowance
-            || input.header_bytes == 0
-            || input.header_bytes > self.owner.binding.header_maximum()
-            || input.header_bytes > settings.message_bytes
-            || envelope.recipients.len() > self.owner.binding.recipient_maximum()
-        {
-            return Err(Failure::Refused(Error::Invalid));
-        }
-        let permit = self.admitted.acquire(input.peer)?;
+        .start(&self.admitted, &input, |account| {
+            self.owner.binding_for(account).is_some()
+        })?;
         let admission = input.admission;
-        let limits = self.owner.binding.work();
-        let maximum = input.session.incoming_limit();
-        let mut meter = Meter::new(
-            input.deadline,
-            Charge {
-                io_bytes: limits.foreground_io_bytes,
-                records: limits.foreground_records,
-                output_bytes: self.capacity() * 2
-                    + 1024 * 1024
-                    + crate::limits::SMTP_FANOUT_METADATA_BYTES as u64,
-                ..Charge::default()
-            },
-        );
-        // Admit the resident DATA buffer and bounded receipt copies before 354.
-        charge(
-            &self.clock,
-            &mut meter,
-            Charge {
-                io_bytes: 4 * crate::format::MAX_VALUE_BYTES as u64,
-                output_bytes: maximum as u64 + 2 * crate::format::MAX_VALUE_BYTES as u64,
-                records: 1,
-                ..Charge::default()
-            },
-        )?;
         let bytes = td_alloc::with_capacity_in(&admission, maximum)
             .map_err(|_| Failure::Refused(Error::Capacity))?;
         let mut recipients = td_alloc::with_capacity_in(&admission, MAX_RECEIPT_BYTES)
@@ -352,45 +277,25 @@ impl<'b> Storage for Backend<'b> {
         recipients.resize(MAX_RECEIPT_BYTES, 0);
         let mut addresses = td_alloc::with_capacity_in(&admission, envelope.recipients.len())
             .map_err(|_| Failure::Refused(Error::Capacity))?;
-        addresses.extend(
-            envelope
-                .recipients
-                .iter()
-                .map(|recipient| recipient.address.as_str()),
-        );
-        let length = ReceiptRecipients::encode(&addresses, &mut recipients)
-            .map_err(|_| Failure::Refused(Error::Invalid))?
-            .encoded()
-            .len();
+        addresses.resize(envelope.recipients.len(), "");
+        let length =
+            crate::smtp_admission::encode_envelope(envelope, &mut addresses, &mut recipients)?;
         recipients.truncate(length);
         let mut account_recipients =
             td_alloc::with_capacity_in(&admission, crate::config::identities::MAX_ACCOUNTS)
                 .map_err(|_| Failure::Refused(Error::Capacity))?;
-        for recipient in &envelope.recipients {
-            if account_recipients
-                .iter()
-                .any(|(account, _)| *account == recipient.account)
-            {
-                continue;
-            }
-            addresses.clear();
-            addresses.extend(
-                envelope
-                    .recipients
-                    .iter()
-                    .filter(|entry| entry.account == recipient.account)
-                    .map(|entry| entry.address.as_str()),
-            );
+        crate::smtp_admission::groups(envelope, &mut addresses, |account, group| {
             let mut encoded = td_alloc::with_capacity_in(&admission, MAX_RECEIPT_BYTES)
                 .map_err(|_| Failure::Refused(Error::Capacity))?;
             encoded.resize(MAX_RECEIPT_BYTES, 0);
-            let length = ReceiptRecipients::encode(&addresses, &mut encoded)
+            let length = ReceiptRecipients::encode(group, &mut encoded)
                 .map_err(|_| Failure::Refused(Error::Invalid))?
                 .encoded()
                 .len();
             encoded.truncate(length);
-            account_recipients.push((recipient.account, encoded));
-        }
+            account_recipients.push((account, encoded));
+            Ok(())
+        })?;
         let hostname = copy(&admission, settings.hostname)?;
         let ehlo = copy(&admission, &envelope.ehlo)?;
         let reverse = copy(&admission, &envelope.reverse_path)?;
@@ -615,17 +520,6 @@ impl Job for Delivery<'_, '_> {
 fn copy(admission: &td_alloc::Alloc, value: &str) -> Result<String, Failure> {
     td_alloc::string_in(admission, value).map_err(|_| Failure::Refused(Error::Capacity))
 }
-fn charge(clock: &RuntimeClock, meter: &mut Meter, amount: Charge) -> Result<(), Failure> {
-    meter
-        .charge(clock.monotonic().map_err(Failure::Refused)?, amount)
-        .map_err(|error| {
-            Failure::Refused(if error == Stop::Deadline {
-                Error::Deadline
-            } else {
-                Error::Capacity
-            })
-        })
-}
 fn owner_error(error: owner::Error) -> Error {
     use postgres_receiving::Error as P;
     match error {
@@ -635,43 +529,5 @@ fn owner_error(error: owner::Error) -> Error {
         owner::Error::Publication(P::Quota) => Error::Quota,
         owner::Error::Publication(P::Indeterminate) => Error::WriterStopped,
         _ => Error::Busy,
-    }
-}
-
-#[cfg(test)]
-mod admission_tests {
-    #![allow(clippy::unwrap_used)]
-    use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr};
-
-    #[test]
-    fn peer_capacity_preserves_other_peers_and_releases_without_lock() {
-        let slots = Admissions::new();
-        let v4 = Ipv4Addr::new(192, 0, 2, 1);
-        let first = IpAddr::V4(v4);
-        let mapped = IpAddr::V6(v4.to_ipv6_mapped());
-        let second = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1));
-        let sibling = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 2));
-        let a = slots.acquire(first).unwrap();
-        let b = slots.acquire(mapped).unwrap();
-        assert!(matches!(slots.acquire(first), Err(Failure::Retry)));
-        let c = slots.acquire(second).unwrap();
-        let d = slots.acquire(sibling).unwrap();
-        assert!(matches!(
-            slots.acquire(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            Err(Failure::Retry)
-        ));
-        let lock = slots.peers.lock().unwrap();
-        std::thread::scope(|scope| scope.spawn(|| drop(a)).join().unwrap());
-        assert!(matches!(slots.acquire(first), Err(Failure::Retry)));
-        drop(lock);
-        assert!(matches!(slots.acquire(second), Err(Failure::Retry)));
-        let replacement = slots.acquire(first).unwrap();
-        assert!(matches!(slots.acquire(first), Err(Failure::Retry)));
-        drop((b, c, d, replacement));
-        let fresh = slots.acquire(second).unwrap();
-        let fresh2 = slots.acquire(second).unwrap();
-        assert!(matches!(slots.acquire(second), Err(Failure::Retry)));
-        drop((fresh, fresh2));
     }
 }
