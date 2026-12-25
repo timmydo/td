@@ -687,6 +687,8 @@ impl Viewer {
                 // Whatever else the bar says is newer to the person.
                 if self.message.is_empty() {
                     self.message = UNDRAWN;
+                    // Though the cache may have no room for the tile.
+                    self.redraw = true;
                 }
                 (None, None)
             }
@@ -1637,6 +1639,23 @@ mod tests {
             viewer.keep(Done { key, result });
             assert_eq!(viewer.message, after);
         }
+        // With the cache full of tiles in view it is drawn at once too.
+        viewer.cache.clear();
+        while viewer.cache.len() < MAX_CACHED {
+            let shown = Cached {
+                key,
+                picture: None,
+                _charge: None,
+                used: viewer.clock,
+            };
+            assert!(viewer.cache.push_within_capacity(shown).is_ok());
+        }
+        viewer.message = "";
+        viewer.redraw = false;
+        let result = Err(td_pdf_paint::Error::Tile);
+        viewer.keep(Done { key, result });
+        assert_eq!(viewer.cache.len(), MAX_CACHED);
+        assert!(viewer.needs_redraw() && viewer.message == UNDRAWN);
     }
 
     /// An intake gone while nothing is shown leaves the window nothing to
