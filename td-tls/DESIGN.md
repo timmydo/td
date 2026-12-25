@@ -175,8 +175,9 @@ to an anchor. On it:
 
 An anchor is a name, a key and optional limits: name constraints, a path
 length and extended key usage, as its own certificate states them. One whose
-usage names neither servers nor clients is refused. That certificate's dates
-and signature mean nothing: being in the caller's list is what trusts it.
+usage names neither servers nor clients is refused, and one whose key td takes
+no signature from. That certificate's dates and signature mean nothing: being
+in the caller's list is what trusts it.
 
 The peer chooses what the search costs, so it is bounded: 128 issuers tried,
 24 signatures checked and 100,000 comparisons of a name with a constraint in

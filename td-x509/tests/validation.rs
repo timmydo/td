@@ -264,6 +264,31 @@ fn an_anchor_is_a_ca() {
     assert_eq!(refused(nameless), Error::Encoding);
 }
 
+/// Nor is one whose key verifies nothing: a point off its curve, an Ed25519
+/// key of small order, and an RSA modulus of 1024 bits.
+#[test]
+fn an_anchor_has_a_key_of_use() {
+    let mut point = key(9).public_key().unwrap();
+    *point.last_mut().unwrap() ^= 1;
+    let mut small = [0; 33];
+    small[1] = 1;
+    let ed25519 = [
+        &tlv(0x30, &[b"\x06\x03\x2b\x65\x70"])[..],
+        &tlv(3, &[&small]),
+    ]
+    .concat();
+    for public in [p256(&point), ed25519, rsa(128)] {
+        let cert = Cert {
+            public: Some(public.clone()),
+            ..cases::root()
+        };
+        let der = cert.der();
+        let refused = |judged: Result<(), Error>| assert_eq!(judged, Err(Error::Unsupported));
+        refused(Anchor::from_certificate(&der).map(|_| ()));
+        refused(Anchor::from_parts(&cert.subject, &public, None, None).map(|_| ()));
+    }
+}
+
 fn unhex(text: &str) -> Vec<u8> {
     let digits = text.as_bytes().chunks(2);
     digits

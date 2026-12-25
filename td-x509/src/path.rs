@@ -33,11 +33,11 @@ pub struct Anchor<'a> {
 
 impl<'a> Anchor<'a> {
     /// From a CA's own certificate, for a list the caller was handed. One for
-    /// neither servers nor clients is refused; one for either alone anchors
-    /// only those.
+    /// neither servers nor clients is refused, as is one whose key td takes no
+    /// signature from; one for either alone anchors only those.
     pub fn from_certificate(der: &'a [u8]) -> Result<Self, Error> {
         let certificate = Certificate::parse(der)?;
-        certificate.public_key()?;
+        certificate.public_key()?.check()?;
         certificate
             .check_authority_usage(Purpose::Server)
             .or_else(|_| certificate.check_authority_usage(Purpose::Client))?;
@@ -61,7 +61,7 @@ impl<'a> Anchor<'a> {
         path_length: Option<u8>,
     ) -> Result<Self, Error> {
         let (identifier, bits) = split_key(key)?;
-        PublicKey::from_parts(identifier, bits)?;
+        PublicKey::from_parts(identifier, bits)?.check()?;
         if subject.is_empty() {
             return Err(Error::Encoding);
         }
