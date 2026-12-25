@@ -12,43 +12,8 @@ pub(super) struct AccountState {
     pub repaired: bool,
     pub dispatch_at: Instant,
 }
-// Only a complete empty pass increases the wait; no lease or custody lives here.
-struct IdlePause(Duration);
-impl IdlePause {
-    fn new() -> Self {
-        Self(Duration::from_millis(250))
-    }
-    fn wake(&mut self) {
-        *self = Self::new();
-    }
-    fn after_round(&mut self, active: bool, empty: bool) -> Duration {
-        if active {
-            self.0 = Duration::from_millis(250);
-        }
-        let pause = self.0;
-        if !active {
-            self.0 = self.0.saturating_mul(2).min(Duration::from_secs(2));
-        }
-        if empty {
-            Duration::from_secs(30)
-        } else {
-            pause
-        }
-    }
-}
-// Hold the next account's place across a shared expiry rate-limit refusal.
-pub(super) struct ExpiryTurn {
-    cursor: usize,
-    count: usize,
-}
-impl ExpiryTurn {
-    fn current(&self, index: usize) -> bool {
-        self.cursor == index
-    }
-    pub(super) fn advance(&mut self) {
-        self.cursor = (self.cursor + 1) % self.count;
-    }
-}
+pub(super) use crate::relay_schedule::ExpiryTurn;
+use crate::relay_schedule::IdlePause;
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum IdlePoll {
     Observed(Option<i64>),
@@ -350,7 +315,7 @@ pub(super) fn run(
     let mut active_round = false;
     let mut empty_round = false;
     let mut round_subscription = idle_reader.subscription();
-    let mut expiry_turn = ExpiryTurn { cursor: 0, count };
+    let mut expiry_turn = ExpiryTurn::new(count).ok_or(Error::Custody)?;
     let result = std::thread::scope(|scope| {
         let renew = std::thread::Builder::new()
             .name("relay-lease".into())
@@ -472,41 +437,6 @@ mod tests {
     use crate::queue_clock::Guard;
 
     #[test]
-    fn empty_rounds_bound_scan_rate_and_activity_restores_prompt_polling() {
-        let mut idle = IdlePause::new();
-        let mut elapsed = Duration::ZERO;
-        let mut scans = 0;
-        while elapsed < Duration::from_secs(60) {
-            let pause = idle.after_round(false, false);
-            assert!(pause <= Duration::from_secs(2));
-            elapsed += pause;
-            scans += 1;
-        }
-        assert!(
-            scans <= 34,
-            "idle queue scanned {scans} times in one minute"
-        );
-        // Activity in any account restores the ordinary whole-pass wait.
-        for _ in 0..10 {
-            assert_eq!(idle.after_round(true, false), Duration::from_millis(250));
-        }
-        assert_eq!(idle.after_round(false, false), Duration::from_millis(250));
-        assert_eq!(idle.after_round(false, false), Duration::from_millis(500));
-        assert_eq!(idle.after_round(false, false), Duration::from_secs(1));
-        assert_eq!(idle.after_round(false, false), Duration::from_secs(2));
-        // Only proven absence for every account admits the longer hint wait.
-        assert_eq!(idle.after_round(false, true), Duration::from_secs(30));
-        idle.wake();
-        // A fresh arrival during a retry turn keeps fairness, but waits only
-        // the reset interval before the following fresh turn.
-        assert_eq!(idle.after_round(false, false), Duration::from_millis(250));
-        assert_eq!(idle.after_round(false, false), Duration::from_millis(500));
-        assert_eq!(idle.after_round(false, true), Duration::from_secs(30));
-        assert_eq!(idle.after_round(false, false), Duration::from_secs(2));
-        assert_eq!(idle.after_round(true, false), Duration::from_millis(250));
-    }
-
-    #[test]
     fn busy_idle_account_yields_expiry_to_the_next_account() {
         use crate::postgres_queue_candidates::Error as PollError;
         let sample = |ms| Time {
@@ -515,10 +445,7 @@ mod tests {
         };
         let mut guard = Guard::new(sample(0)).unwrap();
         guard.confirm(sample(300_000)).unwrap();
-        let mut turn = ExpiryTurn {
-            cursor: 0,
-            count: 2,
-        };
+        let mut turn = ExpiryTurn::new(2).unwrap();
         let mut expired = Vec::new();
         for cycle in 0..6 {
             for account in 0..2 {
@@ -542,51 +469,16 @@ mod tests {
             }
         }
         assert_eq!(expired, vec![1; 6]);
-        let prior = turn.cursor;
+        let prior = turn.index();
         assert_eq!(
             idle_poll_result(Err(PollError::Policy), Some(&mut turn)),
             Err(PollError::Policy)
         );
-        assert_eq!(turn.cursor, prior);
+        assert_eq!(turn.index(), prior);
         assert_eq!(
             idle_poll_result(Err(PollError::Busy), None),
             Ok(IdlePoll::Deferred)
         );
-        assert_eq!(turn.cursor, prior);
-    }
-
-    #[test]
-    fn competing_expiry_backlogs_alternate_across_rate_limits() {
-        let sample = |ms| Time {
-            utc_ms: ms as i64,
-            monotonic: Tick(ms),
-        };
-        let mut guard = Guard::new(sample(0)).unwrap();
-        guard.confirm(sample(300_000)).unwrap();
-        let mut turn = ExpiryTurn {
-            cursor: 0,
-            count: 2,
-        };
-        let mut admitted = Vec::new();
-        for cycle in 0..24 {
-            for index in 0..2 {
-                if !turn.current(index) {
-                    continue;
-                }
-                match guard.admit_expiry(sample(300_000 + cycle * 270 + index as u64 * 10)) {
-                    Ok(_) => {
-                        admitted.push(index);
-                        turn.advance();
-                    }
-                    Err(error) => assert_eq!(error, crate::queue_clock::Error::RateLimited),
-                }
-            }
-        }
-        assert!(admitted.len() >= 5);
-        assert!(admitted.windows(2).all(|pair| pair.first() != pair.get(1)));
-        // Accounts without a lease or due work yield their place immediately.
-        let previous = turn.cursor;
-        turn.advance();
-        assert_ne!(previous, turn.cursor);
+        assert_eq!(turn.index(), prior);
     }
 }

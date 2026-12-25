@@ -1,6 +1,6 @@
 //! One foreground route worker; SMTP custody never crosses scheduling turns.
 use crate::{
-    admission::work::{Charge, Meter},
+    admission::work::Meter,
     clock::RuntimeClock,
     ids::BootId,
     ports::{self, Clock, Deadline, Time},
@@ -14,15 +14,18 @@ use crate::{
     postgres_relay_data::Retained,
     postgres_route_owners as owners,
     postgres_runtime_profile::PublishedProfile,
-    postgres_submission_retention::Step as RetentionStep,
-    queue_clock::{evidence::Journal, ClockControl, RetentionTime},
+    queue_clock::{evidence::Journal, RetentionTime},
+    relay_schedule::{
+        log_capacity, meter, pause, RetentionCycle, RetentionStep, CAPACITY_PAUSE, RETENTION_PAUSE,
+        RETENTION_STEP_MINIMUM,
+    },
     smtp_receiving::Control,
     tls_admission::HandshakePool,
     tls_io::TLS_WIRE_BYTES,
 };
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -51,43 +54,7 @@ fn database<T>(value: Result<T, impl std::fmt::Debug>) -> Result<T, Error> {
 fn until(clock: &RuntimeClock, ms: u64) -> Result<Deadline, Error> {
     Ok(Deadline::after(clock.sample()?.monotonic, ms)?)
 }
-fn meter(until: Deadline) -> Meter {
-    Meter::new(
-        until,
-        Charge {
-            io_bytes: 1024 * 1024 * 1024,
-            output_bytes: 1024 * 1024 * 1024,
-            records: 2 * 1024 * 1024,
-            ..Default::default()
-        },
-    )
-}
-const CAPACITY_PAUSE: Duration = Duration::from_secs(5);
-fn log_capacity(control: &Control, stage: crate::observability::RelayStep) {
-    control.log(
-        crate::observability::Kind::RelayStepFailed { stage },
-        None,
-        None,
-    );
-}
-/// Between empty retention passes for one account.
-const RETENTION_PAUSE: Duration = Duration::from_secs(600);
-/// Leave a step for the next turn when little of the owner deadline remains.
-const RETENTION_STEP_MINIMUM: Duration = Duration::from_secs(1);
-
-struct RetentionCycle {
-    next: RetentionStep,
-    progress: bool,
-}
-
 impl RetentionCycle {
-    fn new() -> Self {
-        Self {
-            next: RetentionStep::Retire,
-            progress: false,
-        }
-    }
-
     /// Try each independent transaction once per cycle, across as many
     /// turns as the shared deadlines require. Failed steps also advance.
     fn run(
@@ -97,21 +64,9 @@ impl RetentionCycle {
     ) -> (Duration, bool) {
         let mut failed = false;
         loop {
-            let count = step(self.next);
+            let count = step(self.next());
             failed |= count.is_none();
-            self.progress |= count.is_some_and(|count| count > 0);
-            self.next = match self.next {
-                RetentionStep::Retire => RetentionStep::UploadLeases,
-                RetentionStep::UploadLeases => RetentionStep::AbandonedOwners,
-                RetentionStep::AbandonedOwners => RetentionStep::IdleAttempts,
-                RetentionStep::IdleAttempts => RetentionStep::Retire,
-            };
-            if self.next == RetentionStep::Retire {
-                let wait = if std::mem::take(&mut self.progress) {
-                    Duration::ZERO
-                } else {
-                    RETENTION_PAUSE
-                };
+            if let Some(wait) = self.advance(count.is_some_and(|count| count > 0)) {
                 return (wait, failed);
             }
             if !has_time() {
@@ -128,68 +83,7 @@ fn retention_due(
 ) -> Option<RetentionTime> {
     time.filter(|_| Instant::now() >= state.retention_at)
 }
-fn pause(control: &Control, duration: Duration) {
-    let end = Instant::now() + duration;
-    while !control.stop_requested() && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-/// The database address remains pinned for this generation. A reload or restart
-/// selects a different primary, and starts a new retry clock guard of the
-/// worker's minimum retry interval.
-#[derive(Default)]
-pub struct QueueControl {
-    clock: Arc<ClockControl>,
-    repair: AtomicU64,
-}
-impl QueueControl {
-    pub fn request_confirmation(&self) -> bool {
-        self.clock.request()
-    }
-    pub fn clock_status(&self) -> &'static str {
-        self.clock.status()
-    }
-    pub fn request_repair(&self) {
-        let mut current = self.repair.load(Ordering::Acquire);
-        for _ in 0..32 {
-            if !matches!(current & 3, 0 | 3) {
-                return;
-            }
-            let Some(next) = (current & !3).checked_add(4).map(|next| next | 1) else {
-                return;
-            };
-            match self.repair.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-    fn repair_request(&self) -> Option<u64> {
-        let current = self.repair.load(Ordering::Acquire);
-        (current & 3 == 1).then_some(current)
-    }
-    fn finish_repair(&self, request: u64, success: bool) {
-        let _ = self.repair.compare_exchange(
-            request,
-            (request & !3) | if success { 2 } else { 3 },
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-    pub fn repair_status(&self) -> &'static str {
-        match self.repair.load(Ordering::Acquire) & 3 {
-            1 => "requested",
-            2 => "repaired",
-            3 => "refused",
-            _ => "idle",
-        }
-    }
-}
+pub use crate::relay_schedule::QueueControl;
 pub struct Worker<'a, 'r> {
     pub queue: &'a QueueControl,
     pub request: &'a Request<'r>,
@@ -1073,21 +967,5 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::Database)));
         assert_eq!((publishes, inspections), (1, 0));
-    }
-    #[test]
-    fn repair_completion_cannot_finish_a_newer_request() {
-        let control = QueueControl::default();
-        assert_eq!(control.repair_status(), "idle");
-        control.request_repair();
-        let old = control.repair_request().unwrap();
-        control.finish_repair(old, false);
-        assert_eq!(control.repair_status(), "refused");
-        control.request_repair();
-        let new = control.repair_request().unwrap();
-        assert_ne!(old, new);
-        control.finish_repair(old, true);
-        assert_eq!(control.repair_status(), "requested");
-        control.finish_repair(new, true);
-        assert_eq!(control.repair_status(), "repaired");
     }
 }

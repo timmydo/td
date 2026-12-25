@@ -4,6 +4,7 @@ mod control;
 pub(crate) use control::ClockControl;
 #[path = "queue_clock_evidence.rs"]
 pub(crate) mod evidence;
+pub(crate) mod retry;
 use crate::ports::Time;
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -50,6 +50,8 @@ pub mod postgres_queue_expiry;
 pub mod postgres_submission_cancel;
 pub mod postgres_submission_retention;
 pub mod queue_clock;
+mod queue_retention;
+mod relay_schedule;
 pub use td_mime::encoded_word;
 pub mod external_sort;
 pub mod filter_logic;

@@ -9,15 +9,10 @@ use crate::{
 };
 use std::time::Instant;
 
-/// QUEUE.md: completed records stay 30 days after completion.
-pub const RETENTION_MS: i64 = 30 * 86_400_000;
-/// One retirement transaction stays far inside the statement timeout and
-/// the account lock stays short: blob chunks cascade in one statement.
-pub const MAX_SUBMISSIONS: i64 = 64;
-pub const MAX_RECIPIENTS: i64 = 2048;
-pub const MAX_BYTES: i64 = 64 * 1024 * 1024;
-/// The database clock must still agree with the relay's stable observation.
-pub const CLOCK_SLACK_MS: i64 = 60_000;
+use crate::queue_retention::fits;
+pub use crate::queue_retention::{
+    CLOCK_SLACK_MS, MAX_BYTES, MAX_RECIPIENTS, MAX_SUBMISSIONS, RETENTION_MS,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -30,14 +25,7 @@ pub enum Error {
     Clock,
 }
 
-/// Independent upkeep operations under one account's current relay claim.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Step {
-    Retire,
-    UploadLeases,
-    AbandonedOwners,
-    IdleAttempts,
-}
+pub use crate::relay_schedule::RetentionStep as Step;
 
 impl Step {
     /// Reclaim one bounded batch and return its committed count. The next
@@ -102,13 +90,6 @@ fn lock(
         return Err(Error::Clock);
     }
     Ok(now.min(stable_at.cutoff))
-}
-
-/// Whether a candidate fits after earlier ones, with `recipients` and
-/// `bytes` totals including it. The first always fits: one submission holds
-/// at most 1000 recipients and one 32 MiB blob.
-fn fits(taken: usize, recipients: i64, bytes: i64) -> bool {
-    taken == 0 || (recipients <= MAX_RECIPIENTS && bytes <= MAX_BYTES)
 }
 
 fn retire_locked(client: &Client, account: &[u8], now: i64) -> Result<u64, Error> {
