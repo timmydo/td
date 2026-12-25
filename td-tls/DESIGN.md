@@ -225,7 +225,8 @@ either the handshake, still going, or an established connection. An error
 returns neither, so a failed handshake cannot be continued. With the error
 comes the alert to send, already sealed under the keys in force. A server's
 flight that fails before it is whole takes its ServerHello with it, so that
-alert goes in the clear.
+alert goes in the clear. A header that `frame` refuses is one more record to
+lend: `receive` refuses it for the same reason, and has the alert.
 
 `ServerHandshake` has the same form. It takes a `Service` with each record:
 how to choose an identity, the application protocols, and whom a client must

@@ -638,9 +638,10 @@ fn a_finished_is_exact() {
     };
     assert_eq!(with(|body| body[0] ^= 1), Error::Finished);
     assert_eq!(with(|body| body[31] ^= 0x80), Error::Finished);
-    assert_eq!(with(|body| body.truncate(31)), Error::Finished);
-    assert_eq!(with(|body| body.clear()), Error::Finished);
-    assert_eq!(with(|body| body.push(0)), Error::Limit);
+    assert_eq!(with(|body| body.truncate(31)), Error::Decode);
+    assert_eq!(with(|body| body.clear()), Error::Decode);
+    assert_eq!(with(|body| body.push(0)), Error::Decode);
+    assert_eq!(with(|body| body.resize(1029, 0)), Error::Limit);
 }
 
 #[test]
@@ -843,6 +844,8 @@ fn other_records_during_the_handshake() {
     assert_eq!(sealed(Kind::Alert, &[2, 80]), Err(Error::Alert(80)));
     assert_eq!(sealed(Kind::Alert, &[1, 0]), Err(Error::Closed));
     assert_eq!(sealed(Kind::Alert, &[1]), Err(Error::Decode));
+    assert_eq!(sealed(Kind::Alert, &[]), Err(Error::Unexpected));
+    assert_eq!(plain(&[21, 3, 3, 0, 0]), Err(Error::Unexpected));
     assert_eq!(plain(&[23, 3, 3, 0, 1, 0]), Err(Error::Unexpected));
     assert_eq!(plain(&[20, 3, 3, 0, 1, 2]), Err(Error::Unexpected));
     assert_eq!(plain(&[22, 3, 3, 0, 0]), Err(Error::Unexpected));
@@ -908,6 +911,37 @@ fn an_error_is_told_under_the_keys_in_force() {
     let (handshake, _) = start(Alpn::None);
     let failure = receive(handshake, &[21, 3, 3, 0, 2, 2, 40]).err().unwrap();
     assert_eq!(failure.written, 0);
+}
+
+/// `frame` has no alert to give, so what it refuses is lent all the same.
+#[test]
+fn a_header_refused_is_answered() {
+    for (header, error, code) in [
+        (&b"H"[..], Error::Unexpected, 10),
+        (b"HTTP/1.1", Error::Unexpected, 10),
+        (&[22, 2, 0, 0, 9], Error::Version, 70),
+        (&[22, 3, 3, 0x40, 1], Error::Overflow, 22),
+        (&[23, 3, 3, 0x41, 1], Error::Overflow, 22),
+    ] {
+        assert_eq!(record::frame(header), Err(error));
+        let mut out = vec![0; MAX_FLIGHT];
+        let trust = Trust {
+            anchors: &[],
+            now: NOW,
+        };
+        let (handshake, _) = start(Alpn::None);
+        let failure = handshake.receive(&mut header.to_vec(), &trust, &mut out);
+        let failure = failure.err().unwrap();
+        assert_eq!(failure.error, error);
+        assert_eq!(out[..failure.written], [21, 3, 3, 0, 2, 2, code]);
+
+        let (mut connection, _, mut opener) = connected();
+        let mut record = header.to_vec();
+        let failure = connection.receive(&mut record, &mut out).unwrap_err();
+        assert_eq!(failure.error, error);
+        let told = open(&mut opener, &out[..failure.written]);
+        assert_eq!(told, (Kind::Alert, vec![2, code]));
+    }
 }
 
 #[test]
@@ -1099,6 +1133,8 @@ fn what_an_established_connection_refuses() {
     let close = (Kind::Alert, vec![1, 0]);
     assert_eq!(refused(&[half, close]), Error::Unexpected);
     assert_eq!(refused(&[(Kind::Alert, vec![2, 80])]), Error::Alert(80));
+    assert_eq!(refused(&[(Kind::Alert, vec![])]), Error::Unexpected);
+    assert_eq!(refused(&[(Kind::Alert, vec![1])]), Error::Decode);
     let empty = (Kind::Application, vec![]);
     assert_eq!(refused(&vec![empty.clone(); 33]), Error::Limit);
 

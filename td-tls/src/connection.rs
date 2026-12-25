@@ -54,6 +54,7 @@ pub(crate) fn alert(content: &[u8]) -> Result<bool, Error> {
         [_, CLOSE_NOTIFY] => Ok(true),
         [_, USER_CANCELED] => Ok(false),
         [_, code] => Err(Error::Alert(*code)),
+        [] => Err(Error::Unexpected),
         _ => Err(Error::Decode),
     }
 }

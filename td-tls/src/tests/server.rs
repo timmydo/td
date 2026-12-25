@@ -612,9 +612,10 @@ fn a_finished_is_exact() {
     let with = |tweak| error(false, &[Step::Finished(tweak)]);
     assert_eq!(with(|body| body[0] ^= 1), Error::Finished);
     assert_eq!(with(|body| body[31] ^= 0x80), Error::Finished);
-    assert_eq!(with(|body| body.truncate(31)), Error::Finished);
-    assert_eq!(with(|body| body.clear()), Error::Finished);
-    assert_eq!(with(|body| body.push(0)), Error::Limit);
+    assert_eq!(with(|body| body.truncate(31)), Error::Decode);
+    assert_eq!(with(|body| body.clear()), Error::Decode);
+    assert_eq!(with(|body| body.push(0)), Error::Decode);
+    assert_eq!(with(|body| body.resize(1029, 0)), Error::Limit);
 }
 
 fn answer(hello: &Hello, alpn: Alpn) -> Result<Vec<u8>, Error> {
@@ -838,6 +839,24 @@ fn a_flight_that_fails_is_told_in_the_clear() {
     assert!(least > chain().concat().len(), "{least}");
 }
 
+/// As the client's does, and an established connection.
+#[test]
+fn a_header_refused_is_answered() {
+    for (header, error, code) in [
+        (&b"GET / HTTP/1.1"[..], Error::Unexpected, 10),
+        (&[22, 2, 0, 0, 9], Error::Version, 70),
+        (&[22, 3, 1, 0x40, 1], Error::Overflow, 22),
+        (&[20, 2, 0, 0, 1], Error::Version, 70),
+        (&[20, 3, 3, 0x40, 1], Error::Overflow, 22),
+        (CCS, Error::Unexpected, 10),
+    ] {
+        let framed = record::frame(header).err();
+        assert!(framed.is_none_or(|framed| framed == error));
+        let refused = serve(fresh(), header, Alpn::None, false).err().unwrap();
+        assert_eq!(refused.0.error, error, "{header:?}");
+        assert_eq!(refused.1, [21, 3, 3, 0, 2, 2, code]);
+    }
+}
 
 #[test]
 fn one_retry_that_is_answered() {

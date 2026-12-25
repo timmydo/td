@@ -134,7 +134,7 @@ impl State {
             | (Self::Certificate { asked: false, .. }, CERTIFICATE_REQUEST) => Ok(MAX_MESSAGE),
             (Self::Certificate { .. }, CERTIFICATE) => Ok(MAX_CERTIFICATES),
             (Self::CertificateVerify { .. }, CERTIFICATE_VERIFY) => Ok(MAX_VERIFY),
-            (Self::Finished { agreed, .. }, FINISHED) => Ok(agreed.suite.hash().len()),
+            (Self::Finished { .. }, FINISHED) => Ok(MAX_VERIFY),
             _ => Err(Error::Unexpected),
         }
     }

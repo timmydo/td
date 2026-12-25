@@ -35,6 +35,7 @@ const RENEWED: &[u16] = &[KEY_SHARE, EARLY_DATA, 41, 21, 0xfe0d];
 /// The longest message but a Certificate: 16 KiB, as no other needs one.
 pub(crate) const MAX_MESSAGE: usize = 1 << 14;
 /// A CertificateVerify holds one signature, of an RSA key of 8192 bits at most.
+/// A Finished is far shorter, and one of a wrong length is told apart later.
 pub(crate) const MAX_VERIFY: usize = 4 + 1024;
 /// The whole of what its 24-bit length can say is refused by the storage.
 pub(crate) const MAX_CERTIFICATES: usize = (1 << 24) - 1;

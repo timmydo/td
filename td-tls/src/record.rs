@@ -46,7 +46,8 @@ impl Kind {
 }
 
 /// How long the record `bytes` begins with is, or `None` while its header is
-/// not all there. The caller reads that many bytes before lending them.
+/// not all there. The caller reads that many bytes before lending them. On an
+/// error it lends what it has, once, for the alert to send.
 pub fn frame(bytes: &[u8]) -> Result<Option<usize>, Error> {
     let Some(header) = bytes.first_chunk::<HEADER>() else {
         // A peer that does not speak TLS is told apart at its first byte.

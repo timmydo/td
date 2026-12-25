@@ -108,7 +108,7 @@ impl State {
             (Self::ClientHello { .. }, CLIENT_HELLO) => Ok(MAX_MESSAGE),
             (Self::Certificate(_), CERTIFICATE) => Ok(MAX_CERTIFICATES),
             (Self::CertificateVerify(_), CERTIFICATE_VERIFY) => Ok(MAX_VERIFY),
-            (Self::Finished { agreed, .. }, FINISHED) => Ok(agreed.suite.hash().len()),
+            (Self::Finished { .. }, FINISHED) => Ok(MAX_VERIFY),
             _ => Err(Error::Unexpected),
         }
     }
@@ -199,6 +199,7 @@ impl State {
         // The compatibility message has nothing to be compatible with yet.
         let first = matches!(self, Self::ClientHello { retried: None, .. });
         if first && record.first() == Some(&Kind::ChangeCipherSpec.code()) {
+            record::frame(record)?;
             return Err(Error::Unexpected);
         }
         let mut content = wire.open(record)?;

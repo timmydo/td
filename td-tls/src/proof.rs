@@ -80,7 +80,10 @@ impl Confirmed {
         transcript: &Digest,
         body: &[u8],
     ) -> Result<Self, Error> {
-        if ct::eq(opener.finished(transcript)?.as_bytes(), body) {
+        let expected = opener.finished(transcript)?;
+        if body.len() != expected.as_bytes().len() {
+            Err(Error::Decode)
+        } else if ct::eq(expected.as_bytes(), body) {
             Ok(Self(()))
         } else {
             Err(Error::Finished)
