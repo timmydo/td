@@ -206,9 +206,13 @@ steps were found on the disk. The load average is the host's.
 | – the kernel's check | 96 | 1 |
 | – the Rust toolchain's | 34 | 24 |
 
-Of the toolchain's check, 18 minutes are a test that builds programs of
-its own and stores nothing, so no disk saves them. The kept disk took
-5.7 GB, and the three disks of the first check 10.7 GB at their end.
+In both checks 18 minutes of the toolchain's were a test that compiles
+three programs with `td shell`; its cache of them now lies on the kept disk
+too (`BUILD-CACHE.md`, "Shell proof cache"). The tools were compiled with
+one job each, and now borrow idle memory (`CHECKS.md`, "Host preparation
+and sandbox gates").
+Neither is in the table. The kept disk took 5.7 GB, and the three disks of
+the first check 10.7 GB at their end.
 
 Not measured: a check that starts from main's disk and changes a leaf
 crate. It also builds that crate's recipes and those that use it. Nor was

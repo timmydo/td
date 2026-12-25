@@ -20,7 +20,13 @@ const DATA: &str = "/dev/vdc";
 const OUTPUTS: &str = "/work/job/home/.td/build-daemon/ladder-shared-v1";
 /// What of them a later check may start from: outputs, their registrations
 /// and the builds that needed them. The rest are verdicts and leftovers.
-const KEPT: &[&str] = &["build-cache", "seed-db", "seed-store", "gc-roots"];
+const KEPT: &[&str] = &[
+    "build-cache",
+    "seed-db",
+    "seed-store",
+    "gc-roots",
+    "td-shell-cache",
+];
 /// The first line of a record of what a build needed.
 const ROOTS: &str = "td-gc-roots 1";
 const MONITOR: &str = "td-vmm";
@@ -1664,7 +1670,10 @@ mod tests {
             .map(|entry| Ok(entry?.file_name()))
             .collect::<io::Result<Vec<_>>>()?;
         names.sort();
-        assert_eq!(names, ["build-cache", "gc-roots", "seed-store"]);
+        assert_eq!(
+            names,
+            ["build-cache", "gc-roots", "seed-store", "td-shell-cache"]
+        );
         assert_eq!(fs::read(dir.join("build-cache/file"))?, b"build-cache");
         Ok(())
     }

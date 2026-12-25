@@ -4562,7 +4562,7 @@ impl<'a> RecipeCheckRunner<'a> {
     /// `builder_engine_fingerprint` of the staged builder, asked once and
     /// held for the run, an error included: a builder that reports none
     /// reports none for every check.
-    fn builder_engine_fingerprint(&self) -> Result<String, String> {
+    pub(crate) fn builder_engine_fingerprint(&self) -> Result<String, String> {
         self.engine_fp
             .get_or_init(|| builder_engine_fingerprint(&self.tb))
             .clone()

@@ -1730,8 +1730,9 @@ fits the job starts from an empty one. The rules that keep a disk correct:
 - The host never mounts such a disk. It reads the size of the file.
 
 A disk carries outputs, never verdicts. Before a job and after it, PID 1
-removes from the disk all but `build-cache`, `seed-db`, `seed-store` and
-`gc-roots`, and so every verdict memo; forge mode reads none in any case
+removes from the disk all but `build-cache`, `seed-db`, `seed-store`,
+`td-shell-cache` (`BUILD-CACHE.md`, "Shell proof cache") and `gc-roots`,
+and so every verdict memo; forge mode reads none in any case
 (`CHECKS.md`, "Forge mode"). After it the adapter's PID 1 also runs the
 trusted builder's `store-gc-unused` with the outputs that the last build of
 each target recorded in `gc-roots` (`BUILD-CACHE.md`, "Reclaiming the

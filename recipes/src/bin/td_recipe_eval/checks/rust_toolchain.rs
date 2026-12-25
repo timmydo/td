@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
@@ -169,14 +170,14 @@ fn prove_td_shell_userland(
     // Held exclusively: checks share the ladder, and two `td shell`s must
     // not build into one cache. Emptied when the toolchain moves, since
     // every package's derivation moves with it.
-    // In forge mode it lives in this run's scratch, so nothing an earlier
-    // step of the run wrote can answer for a package (CHECKS.md, "Forge
-    // mode").
-    let lw = if crate::check_runner::forge_mode() {
-        product.as_path()
-    } else {
-        runner.ladder_work_dir()
+    // A forge check may find an earlier check's cache, so there the stamp
+    // names the engine too: a changed one must show that it still builds.
+    let lw = runner.ladder_work_dir();
+    let engine = match crate::check_runner::forge_mode() {
+        true => Some(runner.builder_engine_fingerprint()?),
+        false => None,
     };
+    let stamp = shell_cache_stamp(&lock, engine.as_deref());
     let shell_cache = lw.join(SHELL_CACHE_DIR);
     let shell_cache_lock = lw.join(format!("{SHELL_CACHE_DIR}.lock"));
     // A peer's proof can hold it for a cold build; say so rather than sit
@@ -194,7 +195,7 @@ fn prove_td_shell_userland(
         );
     }
     let _shell_cache_lock = crate::check_runner::lock_file(&shell_cache_lock)?;
-    reset_shell_cache_on_toolchain_change(&shell_cache, &lock)?;
+    reset_shell_cache(&shell_cache, &stamp)?;
 
     // The toolchain's and td-link's plans each vouch their own outputs.
     let mut dbs = Vec::new();
@@ -340,22 +341,44 @@ fn prove_td_shell_userland(
 /// ladder work dir: `clear-store` drops it with the rest, `gc-store` leaves it.
 const SHELL_CACHE_DIR: &str = "td-shell-cache";
 
-/// The toolchain lock the cache's builds were made against, in the cache.
+/// What the cache's builds were made with, in the cache.
 const SHELL_CACHE_STAMP: &str = "toolchain.lock";
 
-/// Empty `cache` unless it was filled against exactly `toolchain`, then
-/// record `toolchain`: a build against another toolchain is another
+/// The toolchain a cache's builds were made against, and the engine that
+/// made them if `engine` binds the cache to it. In parts, to need no copy.
+fn shell_cache_stamp<'a>(toolchain: &'a str, engine: Option<&'a str>) -> [&'a str; 4] {
+    match engine {
+        Some(engine) => [toolchain, "engine ", engine, "\n"],
+        None => [toolchain, "", "", ""],
+    }
+}
+
+fn is_joined(text: &str, parts: &[&str]) -> bool {
+    let rest = parts
+        .iter()
+        .try_fold(text, |rest, part| rest.strip_prefix(part));
+    rest == Some("")
+}
+
+/// Empty `cache` unless it was filled under exactly `made_with`, then
+/// record that: a build against another toolchain is another
 /// derivation, which the cache would only hold beside the current one.
-fn reset_shell_cache_on_toolchain_change(cache: &Path, toolchain: &str) -> Result<(), String> {
+fn reset_shell_cache(cache: &Path, made_with: &[&str]) -> Result<(), String> {
     let stamp = cache.join(SHELL_CACHE_STAMP);
-    if fs::read_to_string(&stamp).is_ok_and(|held| held == toolchain) {
+    if fs::read_to_string(&stamp).is_ok_and(|held| is_joined(&held, made_with)) {
         return Ok(());
     }
     // Made writable first: the realized trees in it may hold directories a
     // build left without owner write.
     crate::check_runner::remove_path_if_exists(cache)?;
     fs::create_dir_all(cache).map_err(|e| format!("create {}: {e}", cache.display()))?;
-    fs::write(&stamp, toolchain).map_err(|e| format!("write {}: {e}", stamp.display()))
+    let write = || {
+        let mut file = fs::File::create(&stamp)?;
+        made_with
+            .iter()
+            .try_for_each(|part| file.write_all(part.as_bytes()))
+    };
+    write().map_err(|e| format!("write {}: {e}", stamp.display()))
 }
 
 fn path_str(path: &Path) -> Result<&str, String> {
@@ -383,13 +406,13 @@ mod tests {
             std::env::temp_dir().join(format!("td-rust-shell-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&cache);
         fs::create_dir_all(cache.join("ripgrep")).unwrap();
-        super::reset_shell_cache_on_toolchain_change(&cache, "tc-1\n").unwrap();
+        super::reset_shell_cache(&cache, &["tc-1\n"]).unwrap();
         assert!(
             !cache.join("ripgrep").exists(),
             "an unstamped cache is emptied"
         );
         fs::create_dir_all(cache.join("ripgrep")).unwrap();
-        super::reset_shell_cache_on_toolchain_change(&cache, "tc-1\n").unwrap();
+        super::reset_shell_cache(&cache, &["tc-1\n"]).unwrap();
         assert!(
             cache.join("ripgrep").exists(),
             "the same toolchain keeps it"
@@ -399,7 +422,7 @@ mod tests {
         fs::create_dir_all(&sealed).unwrap();
         fs::write(sealed.join("rg"), b"x").unwrap();
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555)).unwrap();
-        super::reset_shell_cache_on_toolchain_change(&cache, "tc-2\n").unwrap();
+        super::reset_shell_cache(&cache, &["tc-2\n"]).unwrap();
         assert!(
             !cache.join("ripgrep").exists(),
             "another toolchain empties it"
@@ -409,6 +432,27 @@ mod tests {
             "tc-2\n"
         );
         fs::remove_dir_all(cache).unwrap();
+    }
+
+    /// Another engine empties a cache bound to one, so what a forge check
+    /// finds there was built by the engine under check.
+    #[test]
+    fn a_bound_cache_is_kept_only_for_its_own_engine() {
+        let owned = crate::test_temp::TempDir::new("td-shell-engine").unwrap();
+        let cache = owned.join("cache");
+        for (engine, kept) in [
+            (Some("a"), false),
+            (Some("a"), true),
+            (Some("b"), false),
+            (None, false),
+            (None, true),
+            (Some("b"), false),
+        ] {
+            let stamp = super::shell_cache_stamp("tc\n", engine);
+            super::reset_shell_cache(&cache, &stamp).unwrap();
+            assert_eq!(cache.join("ripgrep").exists(), kept, "{engine:?}");
+            fs::create_dir_all(cache.join("ripgrep")).unwrap();
+        }
     }
 
     /// The proof exercises exactly the builds the runner declares, so the

@@ -138,10 +138,15 @@ rebuild; a miss rebuilds on an emptied `newstore`, never beside the build
 it replaces. The check holds it exclusively while it runs, saying so when
 it waits, and empties it when the toolchain the packages link changes, so
 it holds one toolchain's builds; two worktrees on different toolchains
-empty it in turn. `gc-store` leaves it and `clear-store` drops it. In
-forge mode (`CHECKS.md`, "Forge mode") the proof keeps the cache in the
-run's own scratch instead, so nothing an earlier step of the run wrote
-answers for a package.
+empty it in turn. `gc-store` leaves it and `clear-store` drops it.
+
+A forge check may find the cache of the landed main's check on its disk
+(`td-forge/WARM-CHECKS.md`). In forge mode the check therefore empties it
+also when the engine changed, by the digest the verdict memo keys hold
+(`td-builder engine-fingerprint`), so the packages compile again when the
+toolchain, their sources, lock or recipe, or td's building code moves.
+The proof runs the programs in every check. A cache filled outside forge
+mode names no engine and is emptied.
 
 # Cargo registry archives
 
