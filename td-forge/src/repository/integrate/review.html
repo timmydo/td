@@ -26,7 +26,12 @@ article a {font-weight:650}
 .tools a {padding:.55rem 0}
 h1 bdi {font:inherit}
 .row h1 {margin-bottom:.3rem}
-.branch {padding:.65rem 0;gap:.4rem 1rem}
+article.branch[id] {padding:.65rem 0;gap:.4rem 1rem}
+.branch>.badge {margin-left:auto}
+.act {display:flex;flex-wrap:wrap;align-items:center;gap:.4rem 1rem}
+.act button {min-height:2.9rem}
+.act button[name=cancel],.act details button {background:var(--soft);color:var(--ink);border:1px solid var(--line)}
+.act details button {margin:.4rem .7rem .4rem 0}
 .branch>div {display:flex;flex-wrap:wrap;align-items:center;gap:0 .9rem}
 .branch>div>a bdi {font-weight:700;font-size:1rem}
 .branch details,.check details {margin:0;font-size:.9rem}
@@ -117,6 +122,8 @@ button:hover {text-decoration:underline}
   .groups a {justify-content:center}
   .overview a {padding:.55rem 0}
   #decision button {width:100%}
+  .act {flex-basis:100%;margin:.35rem 0 .5rem}
+  .act>button {width:100%}
 }
 .options {display:flex;gap:.7rem;flex-wrap:wrap}
 .options button {background:var(--soft);color:var(--ink);border:1px solid var(--line)}

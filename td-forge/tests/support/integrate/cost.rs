@@ -741,11 +741,12 @@ fn warm_clone_and_review_pages_are_bounded() {
     let mut limits = Limits::new("review-page-queries");
     // Each limit sits a little above what the page does today for this
     // fixture (in parentheses: queries, rows), below what one more query
-    // per PR in the queue (six) or per check would add. The queue already
+    // per PR in the queue (six) or per check would add. The queue also reads
+    // main's landing policy once, for the buttons that approve. It already
     // queries each PR's state.
     for (name, query, status, queries, rows) in [
-        ("queue", String::new(), 200, 48, 34),   // (47, 29)
-        ("PR", format!("pr={pr}"), 200, 31, 19), // (29, 16)
+        ("queue", String::new(), 200, 51, 34),   // (50, 32)
+        ("PR", format!("pr={pr}"), 200, 31, 19), // (31, 16)
         ("commit", format!("pr={pr}&commit=1"), 200, 19, 16), // (16, 13)
         ("history", format!("history={pr}"), 200, 27, 14), // (25, 11)
         ("builders", "builders".to_owned(), 200, 6, 4), // (4, 2)

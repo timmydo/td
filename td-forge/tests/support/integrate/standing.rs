@@ -1,5 +1,5 @@
 //! Landing by itself under the owner's standing approval.
-use super::review::{done, follow, form, post, view, visible};
+use super::review::{done, follow, form, post, submit, view, visible};
 use super::*;
 
 #[path = "group.rs"]
@@ -1891,6 +1891,212 @@ fn an_approval_from_an_older_page_is_the_branch_s() {
     }
 }
 
+/// The queue's row of one branch, up to the next.
+fn row<'a>(queue: &'a str, topic: &str) -> &'a str {
+    let name = topic.strip_prefix("refs/heads/").unwrap();
+    let rows = queue.split("<article ").skip(1);
+    rows.map(|r| r.split_once("</article>").unwrap().0)
+        .find(|r| r.contains(&format!("<bdi>{name}</bdi>")))
+        .unwrap()
+}
+
+/// What the row's button to approve posts.
+fn offer(row: &str) -> String {
+    assert!(row.contains(r#"<input type="hidden" name="on" value="queue">"#));
+    form(row, "stand") + "&on=queue"
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_queue_approves_and_cancels() {
+    let (f, base) = world("candidate", RULES);
+    change(&f);
+    let p = ready(&f);
+    other(&f, &base, "b/y.rs", "other\n");
+    let queue = view(&f, "");
+    assert_eq!(queue.matches("name=\"stand\"").count(), 2, "{queue}");
+    assert!(!queue.contains("name=\"override\"") && !queue.contains("name=\"land\""));
+    let stand = offer(row(&queue, TOPIC));
+    // The page of the PR asks for the very same.
+    assert_eq!(stand, form(&pr(&f, &p), "stand") + "&on=queue");
+    // Nothing but the forge's own form is taken.
+    let send = |origin: Option<&str>| {
+        let mut c = submit(&f, &stand);
+        match origin {
+            Some(origin) => c.env("HTTP_ORIGIN", origin),
+            None => c.env_remove("HTTP_ORIGIN"),
+        };
+        super::review::send(&mut c, &stand)
+    };
+    for origin in [None, Some("https://elsewhere.example.test")] {
+        super::review::response(send(origin), 403);
+    }
+    let token = |c: &str| stand.replacen(&p.ticket, &c.repeat(64), 1);
+    for (bad, status) in [
+        (token("1"), 404),
+        (token("x"), 400),
+        (stand.replacen(&p.tip, &base, 1), 409),
+        (stand.replacen("=queue", "=elsewhere", 1), 400),
+        (stand.clone() + "&on=queue", 400),
+        (stand.clone() + "&reason=x", 400),
+    ] {
+        post(&f, &bad, status);
+    }
+    assert!(standing(&f).is_empty());
+
+    // It answers with the queue at that very PR, which says what is next.
+    let at = done(&f, &stand);
+    let queue = follow(&f, &at);
+    let id = at.strip_prefix('#').unwrap();
+    let now = row(&queue, TOPIC);
+    assert!(now.contains(&format!(r#"id="{id}""#)), "{at}: {now}");
+    let shown = visible(&queue);
+    let says = "Lands when checks pass and an agent's review allows it";
+    assert!(shown.contains(says), "{shown}");
+    for hidden in [&p.ticket, standing(&f).first().unwrap(), id] {
+        assert!(!shown.contains(hidden), "{shown}");
+    }
+    assert!(!now.contains("name=\"stand\""), "{now}");
+    assert!(row(&queue, OTHER).contains("name=\"stand\""));
+    // Its place in the line is not beside the button that cancels.
+    let (first, rest) = now.split_once("<details>").unwrap();
+    assert!(first.contains(">Cancel</button>"), "{first}");
+    assert!(!first.contains("name=\"hold\"") && rest.contains("name=\"hold\""));
+
+    allow(&f);
+    let queue = view(&f, "");
+    assert!(row(&queue, TOPIC).contains("Lands when checks pass"));
+    p.pass(&f, &pin(&f), 0);
+    let queue = view(&f, "");
+    assert!(row(&queue, TOPIC).contains("Checks passed: lands in its turn"));
+    // Back where it was, the PR can be approved again.
+    let cancel = form(row(&queue, TOPIC), "cancel");
+    assert_eq!(done(&f, &cancel), at);
+    assert!(standing(&f).is_empty());
+    assert_eq!(f.run(LAND), "");
+    let queue = view(&f, "");
+    done(&f, &offer(row(&queue, TOPIC)));
+    assert!(f.run(LAND).contains("landed "));
+    let refused = post(&f, &cancel, 409);
+    assert!(refused.contains("already ended"), "{refused}");
+}
+
+/// A row whose PR changed, or ended, after the page was drawn.
+#[test]
+#[ignore = "requires host Git"]
+fn an_older_queue_approves_the_branch_or_says_why_not() {
+    let (f, base) = world("candidate", RULES);
+    change(&f);
+    ready(&f);
+    let stand = offer(row(&view(&f, ""), TOPIC));
+    // Pushed again, and not prepared yet: the branch is approved.
+    edit(&f, "a/x.rs", lines("a/x.rs", 11));
+    let queue = view(&f, "");
+    let early = row(&queue, TOPIC);
+    assert!(early.contains("You can approve it once it is prepared."));
+    assert!(!early.contains("name=\"stand\""), "{early}");
+    let at = done(&f, &stand);
+    let queue = follow(&f, &at);
+    let now = row(&queue, TOPIC);
+    assert!(now.contains("Approved to land when ready: being prepared"));
+    let cancel = form(now, "cancel");
+    assert_eq!(done(&f, &cancel), at);
+
+    // In conflict since main moved, it is still there to approve.
+    ready(&f);
+    let theirs = lines("a/x.rs", 9) + "theirs\n";
+    land_other(&f, &base, "a/x.rs", &theirs);
+    assert!(f.run(PREPARE).starts_with("conflict "));
+    let queue = view(&f, "");
+    let queue = follow(&f, &done(&f, &offer(row(&queue, TOPIC))));
+    assert!(
+        row(&queue, TOPIC).contains("Conflicts with main"),
+        "{queue}"
+    );
+
+    for (landed, says) in [(true, "This PR has landed"), (false, "was deleted")] {
+        let (f, _) = world("candidate", RULES);
+        change(&f);
+        let p = ready(&f);
+        let stand = offer(row(&view(&f, ""), TOPIC));
+        if landed {
+            p.pass(&f, &pin(&f), 0);
+            p.approve(&f, "1");
+            // The owner's own approval is theirs to land from its page.
+            let queue = view(&f, "");
+            assert!(!row(&queue, TOPIC).contains("name=\"stand\""));
+            assert!(post(&f, &stand, 409).contains("is already approved"));
+            f.run(&p.land());
+        } else {
+            ssh::git_ssh(&f, &["push", "host:td.git", &format!(":{TOPIC}")], true);
+        }
+        let refused = post(&f, &stand, 409);
+        assert!(refused.contains(says), "{refused}");
+        assert!(refused.contains("viewport") && refused.contains("\"?\""));
+    }
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn the_queue_offers_no_approval_that_could_not_land() {
+    let (f, _) = world("candidate", RULES);
+    change(&f);
+    f.run(&[
+        "set-agent",
+        "repo",
+        "beta",
+        "0",
+        "refs/heads/draft/",
+        "trusted-sha1",
+    ]);
+    let draft = "refs/heads/draft/topic";
+    let root = f.scratch.path();
+    let receive = format!(r#"--receive-pack="$TD_FORGE_TEST" receive-pack {draft}"#);
+    let url = format!("file://{}/repo", root.display());
+    f.run(&["fork-ref", "repo", MAIN, &main_id(&f), draft]);
+    let to = format!("HEAD:{draft}");
+    git_run(root, &["push", &receive, &url, &to], f.db.run());
+    let p = ready(&f);
+    let queue = view(&f, "");
+    assert!(!row(&queue, draft).contains("<button"), "{queue}");
+    assert_eq!(queue.matches("name=\"stand\"").count(), 1);
+    // A decision closes the PR until its next push.
+    done(&f, &form(&pr(&f, &p), "deferred"));
+    assert!(!view(&f, "").contains("name=\"stand\""));
+    // First commits the owner selected are theirs to land. What is left of
+    // the branch can be approved once it is prepared.
+    let (f, base) = world("candidate", RULES);
+    change(&f);
+    let first = f.git(&["rev-parse", "HEAD"]);
+    edit(&f, "a/y.rs", lines("a/y.rs", 9));
+    ready(&f);
+    let p = plan_on(&f, TOPIC, &pin(&f), &base, &first, "1");
+    let later = "You can approve it once it is prepared.";
+    let queue = view(&f, "");
+    assert!(!queue.contains("name=\"stand\"") && !queue.contains(later));
+    p.pass(&f, &pin(&f), 0);
+    p.approve(&f, "1");
+    f.run(&p.land());
+    let queue = view(&f, "");
+    assert!(!queue.contains("name=\"stand\""), "{queue}");
+    assert!(row(&queue, TOPIC).contains(later), "{queue}");
+    ready(&f);
+    let queue = view(&f, "");
+    assert!(row(&queue, TOPIC).contains("name=\"stand\""), "{queue}");
+    // Without main's leave nothing lands by itself, and the page says so.
+    let (f, _) = world("candidate", "auto-land 2\n");
+    change(&f);
+    for prepared in [false, true] {
+        if prepared {
+            ready(&f);
+        }
+        let queue = view(&f, "");
+        assert!(!queue.contains("name=\"stand\""), "{queue}");
+        assert!(!queue.contains(later), "{queue}");
+        assert!(queue.contains("Automatic landing is off, so no PR can be approved"));
+        assert!(queue.contains("line 1 of main's"), "{queue}");
+    }
+}
 #[test]
 #[ignore = "requires host Git"]
 fn a_cancellation_that_comes_too_late_says_that_the_pr_landed() {
@@ -1934,7 +2140,8 @@ fn the_site_cancels_and_pauses() {
     assert!(post(&f, &resume, 409).contains("It is still paused."));
     assert_eq!(done(&f, &form(&view(&f, ""), "resume")), "");
     let cancel = form(&pr(&f, &p), "cancel");
-    assert_eq!(done(&f, &cancel), "");
+    let at = done(&f, &cancel);
+    assert!(at.starts_with("#pr-"), "{at}");
     assert!(post(&f, &cancel, 409).contains("This approval had already ended."));
     assert_eq!(f.run(LAND), "");
     assert_eq!(main_id(&f), base);
@@ -1947,12 +2154,12 @@ fn the_site_cancels_and_pauses() {
     let shown = form(&pr(&f, &p), "cancel");
     edit(&f, "a/x.rs", lines("a/x.rs", 12));
     f.run(PREPARE);
-    assert_eq!(done(&f, &shown), "");
+    assert_eq!(done(&f, &shown), at);
     let p = ready(&f);
     stand(&f, &p);
     edit(&f, "a/x.rs", lines("a/x.rs", 11));
     let queue = view(&f, "");
     assert!(queue.contains("Approved to land when ready"), "{queue}");
-    assert_eq!(done(&f, &form(&queue, "cancel")), "");
+    assert_eq!(done(&f, &form(&queue, "cancel")), at);
     assert!(standing(&f).is_empty());
 }

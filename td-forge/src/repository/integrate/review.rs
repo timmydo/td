@@ -33,6 +33,29 @@ enum Target {
     Notice(&'static str, Option<Id>),
 }
 
+/// Where the queue shows a branch's PR: its name's digest, so that a new
+/// push or candidate leaves a link to it good.
+#[derive(Clone, Copy)]
+struct Spot([u8; 8]);
+
+impl Spot {
+    fn of(branch: &str) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(branch.as_bytes());
+        let mut spot = [0; 8];
+        for (to, from) in spot.iter_mut().zip(hash.finalize()) {
+            *to = from;
+        }
+        Self(spot)
+    }
+}
+
+impl std::fmt::Display for Spot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pr-{:016x}", u64::from_be_bytes(self.0))
+    }
+}
+
 /// The page that shows what a POST changed, where its 303 sends the
 /// browser. `{:#}` writes it for an HTML attribute.
 #[derive(Clone, Copy)]
@@ -43,6 +66,8 @@ enum After {
     Builders,
     Pr(Id),
     Queue,
+    /// The queue, at one PR.
+    Row(Spot),
     Issue(u64),
 }
 
@@ -56,6 +81,7 @@ impl std::fmt::Display for After {
             Self::Builders => f.write_str("?builders"),
             Self::Pr(key) => write!(f, "?pr={key}"),
             Self::Queue => f.write_str("?"),
+            Self::Row(spot) => write!(f, "?#{spot}"),
             // Its form went to another path than the page is at.
             Self::Issue(number) => write!(f, "/?issue={number}"),
         }
@@ -707,8 +733,13 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
     let (pause, marks) = standing::marks(page.admission, path, &queue.items)?;
     let switch = automatic::Switch {
         pause: &pause,
-        // Only an approved branch waits for it.
-        policy: if marks.is_empty() {
+        // Only a branch that is approved or can be waits for it.
+        policy: if marks.is_empty()
+            && !queue
+                .items
+                .iter()
+                .any(|item| automatic::offered(item) || automatic::early(item))
+        {
             standing::Policy::Valid
         } else {
             standing::policy(page.admission, path)?
@@ -723,7 +754,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
     queue
         .items
         .sort_unstable_by(|a, b| (nth(a), &a.name).cmp(&(nth(b), &b.name)));
-    automatic::switch(page, &pause)?;
+    automatic::switch(page, &switch)?;
     page.text(r#"<nav class="groups" aria-label="Submissions by status">"#)?;
     for &(group, heading) in GROUPS {
         let count = queue
@@ -750,7 +781,10 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                 shown = true;
             }
             let prepared = item.prepared.as_ref();
-            page.text(r#"<article class="branch"><div>"#)?;
+            page.markup(format_args!(
+                r#"<article class="branch" id="{}"><div>"#,
+                Spot::of(&item.name)
+            ))?;
             let link = prepared.filter(|_| {
                 item.blocked.is_none()
                     && !matches!(state, "stale" | "landed")
@@ -782,9 +816,11 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                 ))?;
             }
             if let Some(mark) = mark(item) {
-                automatic::note(page, mark, &switch, state, link.is_some())?;
+                automatic::note(page, mark, &switch, state)?;
             } else if let Some(wants) = opinions::wants(item.gate).filter(|_| link.is_some()) {
                 page.markup(format_args!("<br>{wants}"))?;
+            } else if switch.policy == standing::Policy::Valid && automatic::early(item) {
+                page.text("<br>You can approve it once it is prepared.")?;
             }
             // An approved branch's own line says how the review it lacks stands.
             let told = mark(item).is_some() && item.gate.missing() && !item.gate.wait;
@@ -822,6 +858,7 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                     prepared.map(|p| &p.checks),
                 )?;
             }
+            automatic::act(page, item, mark(item), &switch)?;
             page.text("</article>")?;
         }
     }

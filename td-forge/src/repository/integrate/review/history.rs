@@ -93,6 +93,9 @@ pub(super) fn related(
     Ok(())
 }
 
+/// Lets a phone show a refusal in its own size of text.
+const FIT: &str = r#"<meta name="viewport" content="width=device-width,initial-scale=1">"#;
+
 pub(super) fn problem(
     out: impl Write,
     status: &str,
@@ -105,16 +108,18 @@ pub(super) fn problem(
         Target::Ticket(key) => format_into(
             &mut buf,
             format_args!(
-                "{message} <a href=\"?history={key}\">Decision history</a> &middot; {queue}"
+                "{FIT}{message} <a href=\"?history={key}\">Decision history</a> &middot; {queue}"
             ),
         ),
         Target::Notice(text, Some(key)) => format_into(
             &mut buf,
-            format_args!("{text} <a href=\"?history={key}\">Decision history</a> &middot; {queue}"),
+            format_args!(
+                "{FIT}{text} <a href=\"?history={key}\">Decision history</a> &middot; {queue}"
+            ),
         ),
-        Target::Notice(text, None) => format_into(&mut buf, format_args!("{text} {queue}")),
+        Target::Notice(text, None) => format_into(&mut buf, format_args!("{FIT}{text} {queue}")),
         Target::Queue | Target::Builders => {
-            format_into(&mut buf, format_args!("Review unavailable. {queue}"))
+            format_into(&mut buf, format_args!("{FIT}Review unavailable. {queue}"))
         }
     }
     .map_err(|_| invalid())?;

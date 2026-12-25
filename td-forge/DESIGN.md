@@ -3497,10 +3497,14 @@ A POST that changes state answers `303 See Other` with a relative
 its own, so a reload reads that page again and never repeats the form. A
 landing, check override or disposition leads to the PR's history,
 sending drafts to the history's task handoff (`#handoff`), a saved draft
-to its file page, a builder edit to Builders, a standing approval to the
-PR and its cancellation, a hold, a release, a move to the front, a pause
-or a resumption to the queue. Each
-shows the result from stored state; no query flag or cookie carries it.
+to its file page, a builder edit to Builders, a pause or a resumption to
+the queue. A standing approval leads to the PR if it was given there, and
+to the PR's row on the queue if it was given on the queue; its
+cancellation, a hold, a release or a move to the front leads to that row.
+A row's fragment is made from the branch's name, so it stays good when the
+branch gets another candidate, and the browser marks the row it leads to.
+Each shows the result from stored state; no query flag or cookie carries
+it.
 A POST refused with a 4xx, or a 503 while indexing, answers its error
 page and has changed nothing. A 500 leaves the outcome unknown, since
 the reply to a commit can be lost: read the history, or `builder-log`
@@ -3572,8 +3576,23 @@ automatic landing is paused or off, and why. An approved or overridden PR
 says "Yours to land; later pushes still land when ready". The page names
 who approved and when, says that the approval lasts whatever is pushed,
 links what changed since, and offers "Cancel automatic landing". No page
-asks the owner to approve the branch again. A branch without a current PR,
-and one that is the owner's to land, is also canceled from its queue row.
+asks the owner to approve the branch again.
+
+The queue gives and takes back the approval too, so that several PRs can
+be approved in a row, also on a phone. The row of each open PR without one
+has "Land when ready", the PR page's own form with `&on=queue` after it,
+which only says where the answer leads. A row has no button when the PR is
+a draft, is closed by a decision, is approved or overridden, or holds only
+the branch's first commits. Nor has it one while the newest push, or what
+is left of it after its first commits landed, has no candidate yet; then
+the row says that it can be approved once prepared. While main has no
+valid landing policy no row has a button or says so, and the queue says
+why once, at the top. An approved PR's row says
+what it waits for in the same words as its page and has "Cancel" instead.
+Its other buttons are under "Change its place", away from that one. The
+queue has no button that lands without checks. On a narrow page a row's
+button is on a line of its own. It costs the queue one read of main's
+policy, however many PRs it lists.
 
 A PR in the open [group](#a-group) says "Checking together with BRANCH and
 2 others", or "Passed together" with them, "landing". On the queue its
@@ -3585,7 +3604,8 @@ a failure each says "Failed together with others; it is now checked by
 itself", and a landed one's history names those it was checked with.
 
 "Move to front", "Hold" and, on hold, "Release" are on the PR page and on
-the queue row. The row of the first in the line has no "Move to front".
+the queue row of an approved PR. The row of the first in the line has no
+"Move to front".
 The PR page does not name the place: that takes a look at every other
 approved branch.
 

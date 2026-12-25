@@ -154,40 +154,102 @@ const GIVEN_UP: &str =
     "Check ended twice without a result: lands once a new push or a retry passes";
 const ALONE: &str = "Failed together with others; it is now checked by itself";
 
-/// What the owner can do with a standing approval. The form names the PR,
-/// whose branch says what stands if this approval has ended meanwhile.
-fn form(page: &mut Page<'_, impl Reservations>, mark: &Mark, cancel: bool) -> Render {
-    let consent = &mark.consent;
-    let first = matches!(mark.place, Place::Nth(1));
-    let buttons = [
-        ("front", "Move to front", !first && !consent.held),
-        ("hold", "Hold", !consent.held),
-        ("release", "Release", consent.held),
-        ("cancel", "Cancel automatic landing", cancel),
-    ];
-    page.text(r#"<form method="post" action="?">"#)?;
-    for (name, label, _) in buttons.iter().filter(|(.., shown)| *shown) {
-        page.markup(format_args!(
-            r#"<button name="{name}" value="{}.{}">{label}</button> "#,
-            Id::Sha256(consent.id),
-            Id::Sha256(consent.ticket)
-        ))?;
-    }
-    page.text("</form>")
+/// One change of a standing approval. It names the PR, whose branch says
+/// what stands if this approval has ended meanwhile.
+fn button(
+    page: &mut Page<'_, impl Reservations>,
+    consent: &Consent,
+    name: &str,
+    label: &str,
+) -> Render {
+    page.markup(format_args!(
+        r#"<button name="{name}" value="{}.{}">{label}</button> "#,
+        Id::Sha256(consent.id),
+        Id::Sha256(consent.ticket)
+    ))
 }
 
-/// The queue row's line, with a way to cancel where the row's own state
-/// or the lack of a PR page would hide one.
+/// The buttons that move a branch in the line.
+fn moves(page: &mut Page<'_, impl Reservations>, mark: &Mark) -> Render {
+    let consent = &mark.consent;
+    if consent.held {
+        return button(page, consent, "release", "Release");
+    }
+    if !matches!(mark.place, Place::Nth(1)) {
+        button(page, consent, "front", "Move to front")?;
+    }
+    button(page, consent, "hold", "Hold")
+}
+
+/// The queue row's line.
 pub(super) fn note(
     page: &mut Page<'_, impl Reservations>,
     mark: &Mark,
     switch: &Switch<'_>,
     state: &str,
-    linked: bool,
 ) -> Render {
     page.text("<br>")?;
-    words(page, mark, switch, state)?;
-    form(page, mark, decided(state) || !linked)
+    words(page, mark, switch, state)
+}
+
+/// Whether the owner can approve an open PR from the queue: all of it is
+/// prepared and not landed, and it is neither approved nor overridden for
+/// them to land.
+pub(super) fn offered(item: &queue::Item) -> bool {
+    open(item)
+        && item
+            .prepared
+            .as_ref()
+            .is_some_and(|p| p.through == item.tip && p.state != "landed" && !decided(p.state))
+}
+
+/// Whether an open PR has no candidate to approve yet: its newest push, or
+/// what is left of it after its first commits landed.
+pub(super) fn early(item: &queue::Item) -> bool {
+    open(item) && item.prepared.as_ref().is_none_or(|p| p.state == "landed")
+}
+
+fn open(item: &queue::Item) -> bool {
+    item.disposition == "pending" && !is_draft(&item.name)
+}
+
+/// What the owner can do with a PR from the queue: approve it or, once it
+/// is approved, cancel that. Anything else stays closed, away from the
+/// button that is hit most.
+pub(super) fn act(
+    page: &mut Page<'_, impl Reservations>,
+    item: &queue::Item,
+    mark: Option<&Mark>,
+    switch: &Switch<'_>,
+) -> Render {
+    if let Some(mark) = mark {
+        page.text(r#"<form class="act" method="post" action="?">"#)?;
+        button(page, &mark.consent, "cancel", "Cancel")?;
+        page.text("<details><summary>Change its place</summary>")?;
+        moves(page, mark)?;
+        return page.text("</details></form>");
+    }
+    let Some(p) = item.prepared.as_ref().filter(|_| offered(item)) else {
+        return Ok(());
+    };
+    if switch.policy != standing::Policy::Valid {
+        return Ok(());
+    }
+    page.text(r#"<form class="act" method="post" action="?">"#)?;
+    stand(page, &p.ticket, p.result)?;
+    page.markup(format_args!(
+        r#"<input type="hidden" name="on" value="{QUEUE}"></form>"#
+    ))
+}
+
+/// Where an approval's form was, if not on the PR's page.
+const QUEUE: &str = "queue";
+
+fn stand(page: &mut Page<'_, impl Reservations>, token: &[u8; 32], result: Id) -> Render {
+    page.markup(format_args!(
+        r#"<button name="stand" value="{}.{result}">Land when ready</button>"#,
+        Id::Sha256(*token)
+    ))
 }
 
 fn approval(page: &mut Page<'_, impl Reservations>, consent: &Consent) -> Render {
@@ -215,7 +277,10 @@ pub(super) fn panel(
         ))?;
     }
     page.text("</p>")?;
-    form(page, mark, true)?;
+    page.text(r#"<form method="post" action="?">"#)?;
+    moves(page, mark)?;
+    button(page, &mark.consent, "cancel", "Cancel automatic landing")?;
+    page.text("</form>")?;
     page.text("</div>")
 }
 
@@ -262,10 +327,9 @@ impl Offer {
                 page.text(".</p>")
             }
             Self::Yes { paused } => {
-                page.markup(format_args!(
-                    r#"<form method="post" action="?"><button name="stand" value="{}.{result}">Land when ready</button></form><p>Approves this branch once and for all. It lands by itself when its newest push passes its checks and an agent's review allows that push. Whatever is pushed meanwhile lands too, without asking you again.</p>"#,
-                    Id::Sha256(*token)
-                ))?;
+                page.text(r#"<form method="post" action="?">"#)?;
+                stand(page, token, result)?;
+                page.text("</form><p>Approves this branch once and for all. It lands by itself when its newest push passes its checks and an agent's review allows that push. Whatever is pushed meanwhile lands too, without asking you again.</p>")?;
                 if *paused {
                     page.text("<p>Automatic landing is paused, so it waits until you resume it on the queue.</p>")?;
                 }
@@ -275,8 +339,14 @@ impl Offer {
     }
 }
 
-/// The queue's switch for all automatic landing.
-pub(super) fn switch(page: &mut Page<'_, impl Reservations>, pause: &Pause) -> Render {
+/// The queue's switch for all automatic landing, and whether main allows it.
+pub(super) fn switch(page: &mut Page<'_, impl Reservations>, switch: &Switch<'_>) -> Render {
+    let pause = switch.pause;
+    if switch.policy != standing::Policy::Valid {
+        page.text("<p>Automatic landing is off, so no PR can be approved to land when ready: ")?;
+        off(page, switch.policy)?;
+        page.text(".</p>")?;
+    }
     let (name, value, label) = if pause.paused {
         page.text(
             r#"<div class="overview" id="automatic"><strong>Automatic landing is paused</strong> (by "#,
@@ -299,6 +369,15 @@ fn named(value: &str) -> Result<([u8; 32], [u8; 32]), Failure> {
     Ok((checks::digest(id)?, checks::digest(ticket)?))
 }
 
+/// The queue at a candidate's branch. What was asked for is done, so the
+/// top of the queue has to do if the name cannot be read.
+fn row(path: &Path, ticket: &[u8; 32]) -> After {
+    match standing::topic(path, ticket) {
+        Ok(Some(topic)) => After::Row(Spot::of(topic.as_str())),
+        _ => After::Queue,
+    }
+}
+
 /// Apply an approval, a change of the line, a cancellation, a pause or a
 /// resumption.
 /// `None` for any other form. A refusal says what stands now.
@@ -315,17 +394,22 @@ pub(super) fn submit(
         // It binds the branch by the candidate the owner saw, and not how
         // far that candidate's checks have come or what was pushed since.
         "stand" => {
+            // The queue's button leads back to the queue.
+            let (value, queue) = match value.split_once("&on=") {
+                Some((value, QUEUE)) => (value, true),
+                Some(_) => return Err(Failure::Usage),
+                None => (value, false),
+            };
             let (ticket, result) = value.split_once('.').ok_or(Failure::Usage)?;
             let token = standing::seen(ticket, result)?;
             let key = Id::Sha256(token);
             *requested = Target::Ticket(key);
             match standing::create(admission, path, &token, result, actor)? {
                 Ok(given) => {
-                    return Ok(Some(
-                        given
-                            .page
-                            .map_or(After::Queue, |ticket| After::Pr(Id::Sha256(ticket))),
-                    ));
+                    return Ok(Some(match given.page {
+                        Some(ticket) if !queue => After::Pr(Id::Sha256(ticket)),
+                        _ => After::Row(Spot::of(&given.topic)),
+                    }));
                 }
                 Err(refused) => {
                     *requested = Target::Notice(refused.why(), Some(key));
@@ -351,6 +435,7 @@ pub(super) fn submit(
                 }
                 return Err(e);
             }
+            return Ok(Some(row(path, &ticket)));
         }
         "front" | "hold" | "release" => {
             let (id, ticket) = named(value)?;
@@ -367,6 +452,7 @@ pub(super) fn submit(
                 }
                 return Err(e);
             }
+            return Ok(Some(row(path, &ticket)));
         }
         // Stopping is always safe, so a pause binds nothing it was shown.
         "pause" => {

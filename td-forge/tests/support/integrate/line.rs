@@ -253,10 +253,14 @@ fn the_site_shows_the_line_and_moves_it() {
     // The first has nowhere to move to.
     assert_eq!(queue.matches("name=\"front\"").count(), 1);
     let front = form(&page, "front");
-    assert_eq!(done(&f, &front), "");
+    let at = done(&f, &front);
+    assert!(
+        view(&f, "").contains(&format!("id=\"{}\"", &at[1..])),
+        "{at}"
+    );
     before(&view(&f, ""), &two, &one);
     let hold = form(&view(&f, &two), "hold");
-    assert_eq!(done(&f, &hold), "");
+    assert_eq!(done(&f, &hold), at);
     assert!(post(&f, &hold, 409).contains("That had been done already"));
     let page = view(&f, &two);
     assert!(page.contains("On hold: not checked and not landed"));
@@ -264,7 +268,7 @@ fn the_site_shows_the_line_and_moves_it() {
     let queue = view(&f, "");
     before(&queue, "Landing when ready</h2>", "On hold</h2>");
     before(&queue, &one, &two);
-    assert_eq!(done(&f, &form(&page, "release")), "");
+    assert_eq!(done(&f, &form(&page, "release")), at);
     before(&view(&f, ""), &two, &one);
     for bad in ["front=1", "hold=", "release=x.y"] {
         post(&f, bad, 400);

@@ -2011,24 +2011,25 @@ a disposable repository first.
    If the PR already has an approval, choose **Land on main**.
    The browser then opens the PR's decision history, which says it
    landed and names the commit. Publication to mirrors is separate.
-4. To approve before the checks finish, choose **Land when ready**, once.
-   The PR lands by itself when its newest push passes its checks and an
-   agent's review allows it, [whatever is
-   pushed](#land-when-ready) meanwhile. The PR page and the queue say what
+4. To approve before the checks finish, choose **Land when ready**, once,
+   on the PR page or in the PR's row on the queue. The PR lands by itself
+   when its newest push passes its checks and an agent's review allows it,
+   [whatever is pushed](#land-when-ready) meanwhile. Both pages say what
    it waits for, such as **Lands when checks pass and an agent's review
    allows it**, **Waiting for a fix: a review asks for one** or **Waiting
    for checks on the current main**. **What changed since you approved**
    shows only that difference and the commits you have not approved; it
    holds nothing up. If the full check failed on the current main, the PR
    is under **Failed checks** and warns you beside **Approve and land on
-   main**. **Cancel automatic landing** takes the approval back,
-   and **Pause automatic landing** on the queue stops all of them until
-   you resume. The queue starts with these PRs in the order they are
-   checked and land. **Move to front** puts one before the others, and
-   **Hold** keeps one out until you choose **Release**. Several of them
-   are checked at once: each says **Checking together with** the others,
-   and where landing a PR by hand would start that check over, a line
-   above the buttons says so. The decision history says **Landed
+   main**. **Cancel automatic landing**, or **Cancel** in the row, takes
+   the approval back, and **Pause automatic landing** on the queue stops
+   all of them until you resume. The queue starts with these PRs in the
+   order they are checked and land. **Move to front** puts one before the
+   others, and **Hold** keeps one out until you choose **Release**; in the
+   row they are under **Change its place**. Several of them are checked at
+   once: each says **Checking together with** the others, and where landing
+   a PR by hand would start that check over, a line above the buttons says
+   so. The decision history says **Landed
    automatically**, under whose approval, and which PRs were checked
    together.
 5. To stop a review, open **Other decisions**. Deferring, requesting

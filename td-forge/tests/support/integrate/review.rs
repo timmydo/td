@@ -786,7 +786,7 @@ pub(super) fn form(html: &str, name: &str) -> String {
     format!("{name}={}", value.split_once('"').unwrap().0)
 }
 
-fn submit(f: &Fixture, body: &str) -> Command {
+pub(super) fn submit(f: &Fixture, body: &str) -> Command {
     let mut c = request(f, "");
     c.env("REQUEST_METHOD", "POST")
         .env("CONTENT_LENGTH", body.len().to_string())

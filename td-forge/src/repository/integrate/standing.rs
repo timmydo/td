@@ -221,6 +221,19 @@ pub(super) fn marks(
     })
 }
 
+/// A candidate's branch.
+pub(super) fn topic(path: &Path, ticket: &[u8; 32]) -> Result<Option<SmallText<211>>, Failure> {
+    connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        let mut topic = None;
+        db.query("ticket", &[Arg::Value(Bytes(ticket))], |r| {
+            topic = SmallText::copy(text(&r, 0)?);
+            Ok(())
+        })?;
+        Ok(topic)
+    })
+}
+
 /// A candidate's branch and its standing approval, if it has one.
 pub(super) fn mark_of(
     admission: &impl Reservations,

@@ -1467,7 +1467,7 @@ fn a_draft_is_listed_apart_and_never_prepared() {
         let page = review::get(&mut review::request(&f, ""), 200);
         assert!(page.contains(r##"<a href="#draft"><b>1</b> Drafts</a>"##));
         assert!(
-            page.contains("<article class=\"branch\"><div><bdi>draft/topic</bdi><small>"),
+            page.contains("\"><div><bdi>draft/topic</bdi><small>"),
             "{page}"
         );
         assert!(!page.contains("?pr=") && !page.contains("?history="));
