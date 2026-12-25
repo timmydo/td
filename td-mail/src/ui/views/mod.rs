@@ -49,17 +49,21 @@ const DESTROY_ELSEWHERE: &str = "Only messages in the deleted folder can be dele
 /// The row chosen is no longer the message the question was about.
 const DESTROY_CHANGED: &str = "Nothing was deleted: the list changed while it was asked";
 
-/// Whether the message is in the folder the settings name `folder`.
-fn in_folder(
-    email: &crate::jmap::types::Email,
+/// The id of the folder the settings name `folder`, if the message is in it.
+fn held_folder<'a>(
+    email: &'a crate::jmap::types::Email,
     folder: &str,
     mailboxes: &[crate::jmap::types::Mailbox],
-) -> bool {
-    let holds = |id: &String| email.mailbox_ids.contains_key(id);
+) -> Option<&'a str> {
+    let held = |id: &str| {
+        let entry = email.mailbox_ids.get_key_value(id);
+        entry.map(|(id, _)| id.as_str())
+    };
     mailboxes
         .iter()
-        .any(|mailbox| mailbox.name.eq_ignore_ascii_case(folder) && holds(&mailbox.id))
-        || crate::rules::resolve_mailbox_id(folder, mailboxes).is_some_and(|id| holds(&id))
+        .filter(|mailbox| mailbox.name.eq_ignore_ascii_case(folder))
+        .find_map(|mailbox| held(&mailbox.id))
+        .or_else(|| crate::rules::resolve_mailbox_id(folder, mailboxes).and_then(|id| held(&id)))
 }
 
 /// What `key` answers a question that deletes: yes, no, or nothing yet,

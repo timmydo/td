@@ -1132,16 +1132,16 @@ impl View for MailboxListView {
             BackendResponse::RetentionExecuted { result } => {
                 match result {
                     Ok(exec) => {
-                        if exec.failed_batches.is_empty() {
-                            self.status_message =
-                                Some(format!("Deleted {} old message(s)", exec.deleted));
-                        } else {
-                            self.status_message = Some(format!(
-                                "Deleted {} old message(s), {} batch(es) failed",
-                                exec.deleted,
-                                exec.failed_batches.len()
-                            ));
+                        use std::fmt::Write;
+                        let mut said = format!("Deleted {} old message(s)", exec.deleted);
+                        if exec.kept > 0 {
+                            let _ = write!(said, ", kept {} moved since", exec.kept);
                         }
+                        if !exec.failed_batches.is_empty() {
+                            let _ =
+                                write!(said, ", {} batch(es) failed", exec.failed_batches.len());
+                        }
+                        self.status_message = Some(said);
                         self.request_refresh("mailbox_list.retention_executed");
                     }
                     Err(e) => {
@@ -1297,6 +1297,15 @@ mod tests {
             Ok(BackendCommand::ExecuteRetentionExpiry { policies }) if policies.len() == 1
         ));
         assert!(view.scene().status.starts_with("Deleting old mail..."));
+        view.on_response(&BackendResponse::RetentionExecuted {
+            result: Ok(crate::backend::RetentionExecutionResult {
+                deleted: 2,
+                kept: 1,
+                failed_batches: Vec::new(),
+            }),
+        });
+        let said = "Deleted 2 old message(s), kept 1 moved since";
+        assert!(view.scene().status.starts_with(said));
     }
 
     /// The folders in the order the view sorts them: the inbox, the

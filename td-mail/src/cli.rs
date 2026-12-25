@@ -1223,6 +1223,7 @@ fn cmd_destroy(state: &mut CliState, input: &Value) -> Value {
         if let Err(e) = state.send_cmd(BackendCommand::DestroyEmail {
             op_id,
             id: id.clone(),
+            mailbox_id: None,
         }) {
             results.push(json!({"id": id, "ok": false, "error": e}));
             continue;

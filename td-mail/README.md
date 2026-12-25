@@ -303,9 +303,13 @@ d moves a message to the deleted folder. D, on a message in that folder,
 deletes it for good, and X on the folder list deletes at once all the mail
 the `[retention.NAME]` rules no longer keep. Neither can be undone, so each
 asks first: y deletes, and n, Escape or Return keeps the mail. A message
-no longer shown in that folder when y is pressed is kept. x lists the mail
-that X would delete, also as the answer to its question. D elsewhere, and
-X without a rule, only say so.
+no longer shown in that folder when y is pressed is kept, and so is one that
+another device has moved out of it: td-mail names the state it saw the
+message there in (`ifInState`), and the server deletes nothing in a later
+one. The same holds for a deletion made offline once it is sent, and for
+each message X deletes: X says how many it kept. x lists the mail that X
+would delete, also as the answer to its question. D elsewhere, and X
+without a rule, only say so.
 
 ## Local drafts
 

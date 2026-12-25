@@ -519,6 +519,75 @@ impl Cache {
         txn.commit().is_ok()
     }
 
+    /// Puts a message where the server has it: its row, its place in the
+    /// folder lists held here, and the folders' counts.
+    pub fn place_email(&self, mut email: Email) -> bool {
+        let mut txn = self.store.write();
+        let key = Key::from_str(&email.id);
+        let cached = txn.get(EMAILS, &key).and_then(decode_email);
+        if let Some(cached) = &cached {
+            email.retain_cached_body(cached);
+        }
+        txn.insert(EMAILS, &key, &encode(&email));
+
+        let was_in = |id: &String| {
+            cached
+                .as_ref()
+                .is_some_and(|cached| cached.mailbox_ids.contains_key(id))
+        };
+        let now_in = |id: &String| email.mailbox_ids.contains_key(id);
+        let before = cached.iter().flat_map(|cached| cached.mailbox_ids.keys());
+        for mailbox_id in before.filter(|id| !now_in(id)) {
+            let index_key = Key::from_str(mailbox_id);
+            if let Some(mut ids) = txn.get(MAILBOX_INDEX, &index_key).and_then(decode_ids) {
+                ids.retain(|id| *id != email.id);
+                txn.insert(MAILBOX_INDEX, &index_key, &encode(&ids));
+            }
+        }
+        for mailbox_id in email.mailbox_ids.keys() {
+            let index_key = Key::from_str(mailbox_id);
+            let listed = txn.get(MAILBOX_INDEX, &index_key).and_then(decode_ids);
+            // A folder with no list here is listed when it is opened.
+            let Some(mut ids) = listed.filter(|ids| !ids.contains(&email.id)) else {
+                continue;
+            };
+            let older = |id: &String| {
+                txn.get(EMAILS, &Key::from_str(id))
+                    .and_then(decode_email)
+                    .is_some_and(|other| other.received_at < email.received_at)
+            };
+            let at = ids.iter().position(older).unwrap_or(ids.len());
+            ids.insert(at, email.id.clone());
+            txn.insert(MAILBOX_INDEX, &index_key, &encode(&ids));
+        }
+
+        let unread = |email: &Email| !email.keywords.contains_key("$seen");
+        let was_unread = cached.as_ref().is_some_and(unread);
+        let shifted = |count: u32, was: bool, now: bool| {
+            count
+                .saturating_add(u32::from(now))
+                .saturating_sub(u32::from(was))
+        };
+        let mailboxes_key = Key::from_str(MAILBOXES_ROW);
+        if let Some(mut mailboxes) = txn
+            .get(MAILBOXES, &mailboxes_key)
+            .and_then(decode_mailboxes)
+        {
+            for mailbox in &mut mailboxes {
+                let (was, now) = (was_in(&mailbox.id), now_in(&mailbox.id));
+                mailbox.total_emails = shifted(mailbox.total_emails, was, now);
+                mailbox.unread_emails = shifted(
+                    mailbox.unread_emails,
+                    was && was_unread,
+                    now && unread(&email),
+                );
+            }
+            txn.insert(MAILBOXES, &mailboxes_key, &encode(&mailboxes));
+        }
+
+        txn.commit().is_ok()
+    }
+
     pub fn apply_mark_mailbox_read(&self, mailbox_id: &str) -> usize {
         let mut txn = self.store.write();
 

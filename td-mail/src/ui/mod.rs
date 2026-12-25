@@ -2781,6 +2781,16 @@ impl Handler for Session {
                         }
                         mutation
                     }
+                    // A message kept because it had moved changed two folders.
+                    kept @ BackendResponse::EmailMutation {
+                        action: EmailMutationAction::Destroy,
+                        ..
+                    } => {
+                        if let Some(live) = self.live.get_mut(index) {
+                            live.request_refresh(MailboxRefresh::Counts);
+                        }
+                        kept
+                    }
                     other => other,
                 };
                 if let BackendResponse::Mailboxes(result) = &response {
@@ -3617,7 +3627,9 @@ mod frame_tests {
 
     #[test]
     fn acknowledged_writes_refresh_only_the_affected_accounts_folder_counts() {
-        use crate::backend::EmailMutationAction::{MarkRead, MarkUnread, Move, SetFlagged};
+        use crate::backend::EmailMutationAction::{
+            Destroy, MarkRead, MarkUnread, Move, SetFlagged,
+        };
         let (mut session, _state, test_cmds, work_cmds, answers) = two_accounts_answering();
         test_cmds.try_iter().for_each(drop);
         work_cmds.try_iter().for_each(drop);
@@ -3685,6 +3697,21 @@ mod frame_tests {
         ));
         assert!(test_cmds.try_recv().is_err());
         assert!(work_cmds.try_recv().is_err());
+        // A deletion that kept its message says it is in another folder.
+        answers[1]
+            .send(BackendResponse::RefreshedMailboxes(
+                MailboxRefresh::QueuedCounts,
+                Ok(vec![mailbox("w1", "INBOX", "inbox", 5, 1)]),
+            ))
+            .unwrap();
+        answers[1]
+            .send(answer(Destroy, Err("kept".into())))
+            .unwrap();
+        session.poll(0);
+        assert!(matches!(
+            work_cmds.try_recv(),
+            Ok(BackendCommand::RefreshMailboxes(MailboxRefresh::Counts))
+        ));
     }
 
     #[test]
@@ -4340,6 +4367,7 @@ mod frame_tests {
             .map(|n| crate::backend::RetentionCandidate {
                 id: n.to_string(),
                 mailbox: "Trash".to_string(),
+                mailbox_id: "trash".to_string(),
                 policy: "trash".to_string(),
                 received_at: "2026-01-01".to_string(),
                 from: "a@example.com".to_string(),

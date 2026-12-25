@@ -11,6 +11,9 @@ use td_json::{json, Json, ObjectBuilder, ToJson};
 const RESPONSE_LIMIT: Option<u64> = None;
 const FLAG_BATCH_MAX: usize = 256;
 const METADATA_GET_BATCH_MAX: usize = 256;
+/// How often a deletion is asked again when something else changed the
+/// account between reading the message's folder and deleting it.
+const STATE_TRIES: usize = 4;
 
 // An oversized or incomplete reconciliation remains uncertain; it never
 // authorizes another send. Each get stays below td-mta's object limit.
@@ -1635,6 +1638,83 @@ impl JmapClient {
             self.confirm_destructions(&response, chunk)?;
         }
         Ok(())
+    }
+
+    /// Deletes the message for good if it is in `folder`, or gives it back
+    /// as the server has it if it is not: none is a message now gone. The
+    /// server makes the deletion only in the state the folder was read in,
+    /// so a move on another device is never overtaken.
+    pub fn destroy_email_in(&self, folder: &str, id: &str) -> Result<Option<Email>, JmapError> {
+        self.require_writable()?;
+        let ids = [id.to_string()];
+        for _ in 0..STATE_TRIES {
+            let request = |method, arguments| JmapRequest {
+                using: vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                method_calls: vec![MethodCall(method, arguments, "0".to_string())],
+            };
+            let response = self.call(request(
+                "Email/get",
+                json!({"accountId": self.account_id, "ids": ids, "properties": ["id", "mailboxIds"]}),
+            ))?;
+            let Some((state, held)) = self.held_in(&response, folder, id)? else {
+                // Already gone, which is what was asked.
+                return Ok(None);
+            };
+            if !held {
+                return Ok(self.get_email_summaries(&ids)?.into_iter().next());
+            }
+            let response = self.call(request(
+                "Email/set",
+                json!({"accountId": self.account_id, "ifInState": state, "destroy": ids}),
+            ))?;
+            let mismatch = response.method_responses.first().is_some_and(|reply| {
+                reply.0 == "error"
+                    && reply.2 == "0"
+                    && reply.1.get("type").and_then(Json::as_str) == Some("stateMismatch")
+            });
+            if !mismatch {
+                return self.confirm_destructions(&response, &ids).map(|()| None);
+            }
+        }
+        Err(JmapError::Api(
+            "the mailbox kept changing while the message was to be deleted".into(),
+        ))
+    }
+
+    /// The state an `Email/get` of one message answered in and whether the
+    /// message is in `folder`; none if there is no such message.
+    fn held_in<'a>(
+        &self,
+        response: &'a JmapResponse,
+        folder: &str,
+        id: &str,
+    ) -> Result<Option<(&'a str, bool)>, JmapError> {
+        let reply = response
+            .method_responses
+            .first()
+            .ok_or_else(|| JmapError::Api("Empty response for Email/get".into()))?;
+        if reply.0 != "Email/get" || reply.2 != "0" {
+            return Err(Self::method_error("Email/get", reply));
+        }
+        let invalid = || JmapError::Api("Invalid Email/get of a message's folders".into());
+        if reply.1.get("accountId").and_then(Json::as_str) != Some(self.account_id.as_str()) {
+            return Err(invalid());
+        }
+        let state = reply.1.get("state").and_then(Json::as_str);
+        let list = reply.1.get("list").and_then(Json::as_array);
+        let (state, list) = state.zip(list).ok_or_else(invalid)?;
+        let named = |value: &Json| value.as_str() == Some(id);
+        if let Some(email) = list.iter().find(|email| email.get("id").is_some_and(named)) {
+            let folders = email.get("mailboxIds").ok_or_else(invalid)?;
+            folders.as_object().ok_or_else(invalid)?;
+            let held = folders.get(folder).and_then(Json::as_bool) == Some(true);
+            return Ok(Some((state, held)));
+        }
+        let missing = reply.1.get("notFound").and_then(Json::as_array);
+        if missing.is_some_and(|ids| ids.iter().any(named)) {
+            return Ok(None);
+        }
+        Err(invalid())
     }
 
     fn confirm_destructions(

@@ -855,22 +855,20 @@ impl EmailView {
         ViewAction::Continue
     }
 
-    /// Whether the message shown may be deleted for good: it was opened
+    /// The folder the message shown may be deleted for good in: it was opened
     /// from the deleted folder, and is in it, which one of a thread over
     /// all folders may not be.
-    fn deletable(&self) -> bool {
-        self.can_expire_now
-            && self
-                .email
-                .as_ref()
-                .is_some_and(|email| super::in_folder(email, &self.deleted_folder, &self.mailboxes))
+    fn deletable(&self) -> Option<&str> {
+        let email = self.email.as_ref().filter(|_| self.can_expire_now)?;
+        super::held_folder(email, &self.deleted_folder, &self.mailboxes)
     }
 
-    fn destroy(&mut self) -> ViewAction {
+    fn destroy(&mut self, mailbox_id: String) -> ViewAction {
         let op_id = super::next_write_id();
         let send_result = self.cmd_tx.send(BackendCommand::DestroyEmail {
             op_id,
             id: self.email_id.clone(),
+            mailbox_id: Some(mailbox_id),
         });
 
         match send_result {
@@ -1017,7 +1015,7 @@ impl EmailView {
             } else {
                 ""
             };
-            let expire_hint = if self.deletable() {
+            let expire_hint = if self.deletable().is_some() {
                 " D:delete-for-good"
             } else {
                 ""
@@ -1085,16 +1083,17 @@ impl View for EmailView {
         }
     }
 
-    fn handle_key_in(&mut self, _admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
+    fn handle_key_in(&mut self, admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
         if self.destroying {
             let Some(yes) = super::deletes(key) else {
                 return text_scroll(key).map_or(ViewAction::Continue, ViewAction::Scroll);
             };
             self.destroying = false;
-            if yes && self.deletable() {
-                return self.destroy();
-            }
             if yes {
+                if let Some(folder) = self.deletable() {
+                    let folder = td_alloc::string_in(admission, folder);
+                    return folder.map_or(ViewAction::Continue, |folder| self.destroy(folder));
+                }
                 self.status_message = Some(super::DESTROY_ELSEWHERE.into());
             }
             return ViewAction::Continue;
@@ -1355,7 +1354,7 @@ impl View for EmailView {
                 ViewAction::Continue
             }
             Key::Char('D') => {
-                self.destroying = !self.loading && self.deletable();
+                self.destroying = !self.loading && self.deletable().is_some();
                 if !self.loading && !self.destroying {
                     self.status_message = Some(super::DESTROY_ELSEWHERE.into());
                 }
@@ -1911,9 +1910,10 @@ mod tests {
     fn deleting_an_open_message_for_good_asks() {
         let (mut view, receiver) = loaded_view("text");
         let destroyed = || {
-            receiver
-                .try_iter()
-                .any(|cmd| matches!(cmd, BackendCommand::DestroyEmail { id, .. } if id == "e1"))
+            receiver.try_iter().any(|cmd| {
+                matches!(cmd, BackendCommand::DestroyEmail { id, mailbox_id, .. }
+                    if id == "e1" && mailbox_id.as_deref() == Some("trash"))
+            })
         };
         view.can_expire_now = true;
         view.mailboxes = vec![Mailbox {

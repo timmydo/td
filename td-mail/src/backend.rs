@@ -82,6 +82,8 @@ pub enum BackendCommand {
     DestroyEmail {
         op_id: u64,
         id: String,
+        /// The folder the message must still be in, if it was asked in one.
+        mailbox_id: Option<String>,
     },
     QueryThreadEmails {
         thread_id: String,
@@ -330,6 +332,7 @@ pub struct ClassifyEntry {
 pub struct RetentionCandidate {
     pub id: String,
     pub mailbox: String,
+    pub mailbox_id: String,
     pub policy: String,
     pub received_at: String,
     pub from: String,
@@ -341,9 +344,11 @@ pub struct RetentionPreviewResult {
     pub candidates: Vec<RetentionCandidate>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RetentionExecutionResult {
     pub deleted: usize,
+    /// Moved out of their folder since they were found.
+    pub kept: usize,
     pub failed_batches: Vec<String>,
 }
 
@@ -413,6 +418,7 @@ enum QueuedMutation {
     DestroyEmail {
         op_id: u64,
         id: String,
+        mailbox_id: Option<String>,
     },
     DestroyThread {
         op_id: u64,
@@ -485,9 +491,16 @@ impl ToJson for QueuedMutation {
                     .set("thread_id", thread_id)
                     .set("to_mailbox_id", to_mailbox_id),
             ),
-            QueuedMutation::DestroyEmail { op_id, id } => tagged(
+            QueuedMutation::DestroyEmail {
+                op_id,
+                id,
+                mailbox_id,
+            } => tagged(
                 "destroy_email",
-                ObjectBuilder::new().set("op_id", *op_id).set("id", id),
+                ObjectBuilder::new()
+                    .set("op_id", *op_id)
+                    .set("id", id)
+                    .set("mailbox_id", mailbox_id),
             ),
             QueuedMutation::DestroyThread { op_id, thread_id } => tagged(
                 "destroy_thread",
@@ -596,6 +609,11 @@ impl QueuedMutation {
             "destroy_email" => Ok(QueuedMutation::DestroyEmail {
                 op_id: queue_u64(value, "op_id")?,
                 id: queue_str(value, "id")?,
+                mailbox_id: match value.get("mailbox_id") {
+                    // An entry an earlier td-mail queued names none.
+                    None | Some(Json::Null) => None,
+                    Some(_) => Some(queue_str(value, "mailbox_id")?),
+                },
             }),
             "destroy_thread" => Ok(QueuedMutation::DestroyThread {
                 op_id: queue_u64(value, "op_id")?,
@@ -876,16 +894,22 @@ fn process_mutation_via_queue(
         cache,
         true,
     )
-    .map(|deferred| {
-        if deferred.is_some() {
-            WriteState::Queued
-        } else {
-            WriteState::Confirmed
-        }
+    .and_then(|outcome| match outcome {
+        Outcome::Confirmed => Ok(WriteState::Confirmed),
+        Outcome::Deferred(_) => Ok(WriteState::Queued),
+        Outcome::Kept => Err(LEFT_FOLDER.into()),
     })
 }
 
-/// None confirms the remote result; Some retains durable intent and its refusal.
+/// What became of a change made while online.
+enum Outcome {
+    Confirmed,
+    /// Its intent is retained, with what the server or the way there said.
+    Deferred(String),
+    /// A deletion that kept its message (`Applied::LeftFolder`).
+    Kept,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_online_mutation(
     client: &JmapClient,
@@ -896,7 +920,7 @@ fn process_online_mutation(
     my_email_regex: &UserRegex,
     cache: Option<&Cache>,
     optimistic: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Outcome, String> {
     client
         .require_writable()
         .map_err(|error| error.to_string())?;
@@ -914,10 +938,23 @@ fn process_online_mutation(
             my_email_regex,
             None,
         )
-        .map(|()| None);
+        .map(|applied| match applied {
+            Applied::Done => Outcome::Confirmed,
+            Applied::LeftFolder => Outcome::Kept,
+        });
     };
     let seq = queue_mutation(Some(cache), op)?;
-    if optimistic {
+    // A deletion the server may refuse shows once it has answered, or once
+    // its answer is waited for.
+    let refusable = matches!(
+        op,
+        QueuedMutation::DestroyEmail {
+            mailbox_id: Some(_),
+            ..
+        }
+    );
+    let early = optimistic && !refusable;
+    if early {
         apply_local_mutation(Some(cache), op);
     }
 
@@ -931,12 +968,16 @@ fn process_online_mutation(
         my_email_regex,
         Some(cache),
     ) {
-        Ok(()) => {
-            if !optimistic {
+        Ok(Applied::Done) => {
+            if !early {
                 apply_local_mutation(Some(cache), op);
             }
             let _ = cache.remove_queued_operation(seq);
-            Ok(None)
+            Ok(Outcome::Confirmed)
+        }
+        Ok(Applied::LeftFolder) => {
+            let _ = cache.remove_queued_operation(seq);
+            Ok(Outcome::Kept)
         }
         Err(e) => {
             log_warn!(
@@ -945,7 +986,10 @@ fn process_online_mutation(
                 op,
                 e
             );
-            Ok(Some(e))
+            if optimistic && !early {
+                apply_local_mutation(Some(cache), op);
+            }
+            Ok(Outcome::Deferred(e))
         }
     }
 }
@@ -1414,10 +1458,15 @@ fn handle_offline_command(
                 result: result.map(|_| WriteState::Queued),
             });
         }
-        BackendCommand::DestroyEmail { op_id, id, .. } => {
+        BackendCommand::DestroyEmail {
+            op_id,
+            id,
+            mailbox_id,
+        } => {
             let op = QueuedMutation::DestroyEmail {
                 op_id: *op_id,
                 id: id.clone(),
+                mailbox_id: mailbox_id.clone(),
             };
             let result = queue_offline(cache.as_ref(), &op, reason);
             let _ = resp_tx.send(BackendResponse::EmailMutation {
@@ -1552,6 +1601,7 @@ fn handle_offline_command(
             let _ = resp_tx.send(BackendResponse::RetentionExecuted {
                 result: result.map(|_| RetentionExecutionResult {
                     deleted: 0,
+                    kept: 0,
                     failed_batches: Vec::new(),
                 }),
             });
@@ -1629,8 +1679,8 @@ fn execute_remote_mutation(
     custom_headers: &[String],
     my_email_regex: &UserRegex,
     cache: Option<&Cache>,
-) -> Result<(), String> {
-    match op {
+) -> Result<Applied, String> {
+    let done = match op {
         QueuedMutation::MarkRead { id, .. } => {
             client.mark_email_read(id).map_err(|e| e.to_string())
         }
@@ -1660,7 +1710,16 @@ fn execute_remote_mutation(
             }
             Ok(())
         }
-        QueuedMutation::DestroyEmail { id, .. } => client
+        QueuedMutation::DestroyEmail {
+            id,
+            mailbox_id: Some(mailbox_id),
+            ..
+        } => return destroy_in(client, cache, mailbox_id, id),
+        QueuedMutation::DestroyEmail {
+            id,
+            mailbox_id: None,
+            ..
+        } => client
             .destroy_emails(std::slice::from_ref(id))
             .map_err(|e| e.to_string()),
         QueuedMutation::DestroyThread { thread_id, .. } => {
@@ -1727,22 +1786,82 @@ fn execute_remote_mutation(
         QueuedMutation::ExecuteRetentionExpiry { policies } => {
             let policies: Vec<RetentionPolicyConfig> =
                 policies.iter().map(RetentionPolicyConfig::from).collect();
-            let candidates = collect_retention_candidates(client, cached_mailboxes, &policies)?;
-            let ops = queued_mutations_for_retention(&candidates);
-            for op in &ops {
-                process_mutation_via_queue(
-                    client,
-                    op,
-                    cached_mailboxes,
-                    rules,
-                    custom_headers,
-                    my_email_regex,
-                    cache,
-                )?;
-            }
-            Ok(())
+            let done = expire_mail(
+                client,
+                &policies,
+                cached_mailboxes,
+                rules,
+                custom_headers,
+                my_email_regex,
+                cache,
+            )?;
+            done.failed_batches.into_iter().next().map_or(Ok(()), Err)
+        }
+    };
+    done.map(|()| Applied::Done)
+}
+
+/// What became of a queued change. Either way its entry has done its work.
+enum Applied {
+    Done,
+    /// Nothing was deleted: the message was no longer in the folder the
+    /// deletion was asked in. The cache has it where it is now.
+    LeftFolder,
+}
+
+const LEFT_FOLDER: &str = "the message was moved out of this folder, so it was kept";
+
+/// Deletes the message if it is still in the folder. The cache may have
+/// dropped it when the deletion was asked, so one that is kept is put back.
+fn destroy_in(
+    client: &JmapClient,
+    cache: Option<&Cache>,
+    mailbox_id: &str,
+    id: &str,
+) -> Result<Applied, String> {
+    let kept = client
+        .destroy_email_in(mailbox_id, id)
+        .map_err(|e| e.to_string())?;
+    let Some(email) = kept else {
+        return Ok(Applied::Done);
+    };
+    if cache.is_some_and(|cache| !cache.place_email(email)) {
+        return Err("the kept message could not be put back in the cache".into());
+    }
+    Ok(Applied::LeftFolder)
+}
+
+/// Deletes the mail the rules no longer keep. A message that is kept or
+/// cannot be asked about does not hold up the others.
+#[allow(clippy::too_many_arguments)]
+fn expire_mail(
+    client: &JmapClient,
+    policies: &[RetentionPolicyConfig],
+    cached_mailboxes: &mut Vec<Mailbox>,
+    rules: &[CompiledRule],
+    custom_headers: &[String],
+    my_email_regex: &UserRegex,
+    cache: Option<&Cache>,
+) -> Result<RetentionExecutionResult, String> {
+    let candidates = collect_retention_candidates(client, cached_mailboxes, policies)?;
+    let mut done = RetentionExecutionResult::default();
+    for op in &queued_mutations_for_retention(&candidates) {
+        match process_online_mutation(
+            client,
+            op,
+            cached_mailboxes,
+            rules,
+            custom_headers,
+            my_email_regex,
+            cache,
+            true,
+        ) {
+            Ok(Outcome::Confirmed | Outcome::Deferred(_)) => done.deleted += 1,
+            Ok(Outcome::Kept) => done.kept += 1,
+            Err(e) => done.failed_batches.push(e),
         }
     }
+    Ok(done)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1755,7 +1874,7 @@ fn execute_queued_mutation(
     custom_headers: &[String],
     my_email_regex: &UserRegex,
     cache: Option<&Cache>,
-) -> Result<(), String> {
+) -> Result<Applied, String> {
     let mut pending = op.clone();
     if let QueuedMutation::RunRulesForMailbox { mailbox_id } = &pending {
         let mut actions = Vec::new();
@@ -1802,7 +1921,7 @@ fn execute_queued_mutation(
                 cache.advance_queued_operation(seq, next)?;
             }
         }
-        return Ok(());
+        return Ok(Applied::Done);
     }
     if let QueuedMutation::MarkMailboxRead {
         mailbox_id,
@@ -1848,6 +1967,7 @@ fn execute_queued_mutation(
                 }
                 Ok(())
             })
+            .map(|()| Applied::Done)
             .map_err(|e| e.to_string());
     }
     execute_remote_mutation(
@@ -1941,7 +2061,7 @@ fn replay_queued_mutations(
         );
 
         match result {
-            Ok(()) => {
+            Ok(Applied::Done) => {
                 if matches!(
                     op,
                     QueuedMutation::MoveEmail { .. }
@@ -1952,6 +2072,14 @@ fn replay_queued_mutations(
                 ) {
                     apply_local_mutation(Some(cache), &op);
                 }
+                let _ = cache.remove_queued_operation(seq);
+            }
+            Ok(Applied::LeftFolder) => {
+                log_warn!(
+                    "[Backend] queued deletion of seq={} kept its message: {}",
+                    seq,
+                    LEFT_FOLDER
+                );
                 let _ = cache.remove_queued_operation(seq);
             }
             Err(e) => {
@@ -2588,14 +2716,15 @@ fn backend_loop(
                                             cache.as_ref(),
                                             false,
                                         ) {
-                                            Ok(None) => {
+                                            Ok(Outcome::Confirmed) => {
                                                 if let QueuedMutation::MoveEmail { id, .. } = op {
                                                     removed_ids.insert(id.clone());
                                                 }
                                             }
-                                            Ok(Some(error)) => {
+                                            Ok(Outcome::Deferred(error)) => {
                                                 rule_failure.get_or_insert(format!("Automatic filing pending; reconnect to retry: {error}"));
                                             }
+                                            Ok(Outcome::Kept) => {}
                                             Err(error) => {
                                                 durable = false;
                                                 rule_failure.get_or_insert(format!(
@@ -2886,10 +3015,15 @@ fn backend_loop(
                     result,
                 });
             }
-            BackendCommand::DestroyEmail { op_id, id } => {
+            BackendCommand::DestroyEmail {
+                op_id,
+                id,
+                mailbox_id,
+            } => {
                 let op = QueuedMutation::DestroyEmail {
                     op_id,
                     id: id.clone(),
+                    mailbox_id,
                 };
                 let result = process_mutation_via_queue(
                     client,
@@ -3047,35 +3181,15 @@ fn backend_loop(
                 let _ = resp_tx.send(BackendResponse::RetentionPreview { result });
             }
             BackendCommand::ExecuteRetentionExpiry { policies } => {
-                let result = (|| {
-                    let candidates =
-                        collect_retention_candidates(client, &cached_mailboxes, &policies)?;
-                    let ops = queued_mutations_for_retention(&candidates);
-                    let mut deleted = 0usize;
-                    let mut failed_batches = Vec::new();
-                    for op in &ops {
-                        match process_mutation_via_queue(
-                            client,
-                            op,
-                            &mut cached_mailboxes,
-                            &rules,
-                            &custom_headers,
-                            &my_email_regex,
-                            cache.as_ref(),
-                        ) {
-                            Ok(_) => {
-                                deleted += 1;
-                            }
-                            Err(e) => {
-                                failed_batches.push(e);
-                            }
-                        }
-                    }
-                    Ok(RetentionExecutionResult {
-                        deleted,
-                        failed_batches,
-                    })
-                })();
+                let result = expire_mail(
+                    client,
+                    &policies,
+                    &mut cached_mailboxes,
+                    &rules,
+                    &custom_headers,
+                    &my_email_regex,
+                    cache.as_ref(),
+                );
                 let _ = resp_tx.send(BackendResponse::RetentionExecuted { result });
             }
             BackendCommand::PreviewRulesForMailbox {
@@ -4240,6 +4354,7 @@ fn queued_mutations_for_retention(candidates: &[RetentionCandidate]) -> Vec<Queu
         .map(|c| QueuedMutation::DestroyEmail {
             op_id: next_generated_op_id(),
             id: c.id.clone(),
+            mailbox_id: Some(c.mailbox_id.clone()),
         })
         .collect()
 }
@@ -4309,6 +4424,7 @@ fn collect_retention_candidates(
                 candidates.push(RetentionCandidate {
                     id: email.id,
                     mailbox: mailbox_name.clone(),
+                    mailbox_id: mailbox_id.clone(),
                     policy: policy.name.clone(),
                     received_at,
                     from,
@@ -4503,7 +4619,10 @@ mod tests {
             false,
         )
         .unwrap();
-        assert!(result.is_some(), "queued is not remotely confirmed");
+        assert!(
+            matches!(result, Outcome::Deferred(_)),
+            "queued is not remotely confirmed"
+        );
         assert_eq!(cache.queued_operations().len(), 1);
         assert!(cache
             .get_email("message")
@@ -4602,6 +4721,382 @@ mod tests {
             .contains_key("inbox"));
         assert!(cache.get_mailbox_emails("inbox").unwrap().is_empty());
         assert_eq!(cache.get_mailbox_emails("archive").unwrap().len(), 1);
+    }
+
+    /// Answers one request with each of `replies`, whose method names it
+    /// checks, and gives back the requests' arguments.
+    fn answering(
+        listener: std::os::unix::net::UnixListener,
+        replies: Vec<(&'static str, Json)>,
+    ) -> thread::JoinHandle<Vec<Json>> {
+        use std::io::{BufRead, Read, Write};
+        listener.set_nonblocking(true).unwrap();
+        thread::spawn(move || {
+            let wait = std::time::Duration::from_secs(5);
+            let mut asked = Vec::new();
+            for (method, reply) in replies {
+                let deadline = std::time::Instant::now() + wait;
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "no {method}");
+                            thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(wait)).unwrap();
+                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\n" {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("body ") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; length];
+                reader.read_exact(&mut bytes).unwrap();
+                let request = td_json::parse_slice(&bytes).unwrap();
+                let call = &request["methodCalls"][0];
+                assert_eq!(call[0].as_str(), Some(method));
+                asked.push(call[1].clone());
+                let name = if reply.get("type").is_some() {
+                    "error"
+                } else {
+                    method
+                };
+                let id = match reply.get("answers") {
+                    Some(_) => td_json::json!("1"),
+                    None => call[2].clone(),
+                };
+                let body = td_json::json!({"methodResponses": [[name, reply, id]]}).to_string();
+                write!(
+                    socket,
+                    "td-fetch 1\nstatus 200\nbody {}\n\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            asked
+        })
+    }
+
+    /// Message `id` in `folder`, as td-mail reads it from the server.
+    fn message(id: &str, folder: &str, received: &str) -> Json {
+        td_json::json!({
+            "id": id, "subject": "about", "receivedAt": received, "preview": "text",
+            "keywords": {}, "mailboxIds": {folder: true}
+        })
+    }
+
+    /// The server's answer that `messages` are there, in `state`.
+    fn found(state: &str, messages: &[Json]) -> (&'static str, Json) {
+        (
+            "Email/get",
+            td_json::json!({"accountId": "account", "state": state, "list": messages, "notFound": []}),
+        )
+    }
+
+    /// The server's refusal of a deletion in a state now past.
+    fn mismatch() -> (&'static str, Json) {
+        ("Email/set", td_json::json!({"type": "stateMismatch"}))
+    }
+
+    fn destroyed(id: &str) -> (&'static str, Json) {
+        (
+            "Email/set",
+            td_json::json!({"accountId": "account", "destroyed": [id]}),
+        )
+    }
+
+    fn delete_in_trash(id: &str) -> QueuedMutation {
+        QueuedMutation::DestroyEmail {
+            op_id: 1,
+            id: id.into(),
+            mailbox_id: Some("trash".into()),
+        }
+    }
+
+    /// The folders "trash" and "inbox", as a cache holds them.
+    fn trash_and_inbox(trash: u32, inbox: u32) -> [Mailbox; 2] {
+        [("trash", trash, trash), ("inbox", inbox, 0)].map(|(id, total, unread)| {
+            Mailbox::from_json(&td_json::json!({
+                "id": id, "name": id, "role": id, "totalEmails": total, "unreadEmails": unread
+            }))
+            .unwrap()
+        })
+    }
+
+    /// Runs `work` with `replies` for the server's answers, and gives its
+    /// requests' arguments back.
+    fn answered(
+        dir: &Path,
+        replies: Vec<(&'static str, Json)>,
+        work: impl FnOnce(&JmapClient),
+    ) -> Vec<Json> {
+        let socket = dir.join("td-fetch/socket");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let server = answering(listener, replies);
+        work(&JmapClient::unreachable_for_tests());
+        std::fs::remove_file(&socket).unwrap();
+        server.join().unwrap()
+    }
+
+    /// Deleting for good reaches only a message still in the folder it was
+    /// asked in, also when another device moves it while it is asked. One
+    /// that is kept leaves nothing queued, and the cache has it in the
+    /// folder it is in: asked online, offline, or as the connection drops.
+    #[test]
+    fn deleting_for_good_keeps_a_message_moved_elsewhere() {
+        let _env = crate::testing::env_lock();
+        let dir = td_fs::TempDir::new("mail-destroy-in").unwrap();
+        std::env::set_var("XDG_CACHE_HOME", dir.path());
+        std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+        std::fs::create_dir(dir.join("td-fetch")).unwrap();
+        let cache = Cache::open("destroy-in").unwrap();
+        let pattern = UserRegex::compile(".*").unwrap();
+        let held = |state: &str, folder: &str| found(state, &[message("m", folder, "2026-02-01")]);
+        let gone = || {
+            (
+                "Email/get",
+                td_json::json!({"accountId": "account", "state": "s1", "list": [], "notFound": ["m"]}),
+            )
+        };
+        let op = delete_in_trash("m");
+        let ask = |client: &JmapClient| {
+            process_mutation_via_queue(
+                client,
+                &op,
+                &mut Vec::new(),
+                &[],
+                &[],
+                &pattern,
+                Some(&cache),
+            )
+        };
+        let listed = |folder: &str| -> Vec<String> {
+            let emails = cache.get_mailbox_emails(folder).unwrap();
+            emails.into_iter().map(|email| email.id).collect()
+        };
+        for (replies, deleted, states) in [
+            (
+                vec![held("s1", "inbox"), held("s1", "inbox")],
+                false,
+                &[][..],
+            ),
+            (
+                vec![
+                    held("s1", "trash"),
+                    mismatch(),
+                    held("s2", "inbox"),
+                    held("s2", "inbox"),
+                ],
+                false,
+                &["s1"][..],
+            ),
+            (
+                vec![
+                    held("s1", "trash"),
+                    mismatch(),
+                    held("s2", "trash"),
+                    destroyed("m"),
+                ],
+                true,
+                &["s1", "s2"][..],
+            ),
+            (vec![gone()], true, &[][..]),
+        ] {
+            for way in ["online", "offline", "dropped"] {
+                cache.put_mailboxes(&trash_and_inbox(1, 2));
+                for (id, folder, received) in [
+                    ("new", "inbox", "2026-03-01"),
+                    ("m", "trash", "2026-02-01"),
+                    ("old", "inbox", "2026-01-01"),
+                ] {
+                    let email = Email::from_json(&message(id, folder, received)).unwrap();
+                    cache.put_emails(&[email]);
+                }
+                cache.put_mailbox_index("trash", &["m".into()]);
+                cache.put_mailbox_index("inbox", &["new".into(), "old".into()]);
+                match way {
+                    "offline" => queue_offline(Some(&cache), &op, None).unwrap(),
+                    "dropped" => {
+                        let asked = ask(&JmapClient::unreachable_for_tests());
+                        assert_eq!(asked, Ok(WriteState::Queued));
+                    }
+                    _ => {}
+                }
+                if way != "online" {
+                    assert!(listed("trash").is_empty(), "shown as deleted at once");
+                }
+                let asked = answered(dir.path(), replies.clone(), |client| {
+                    if way != "online" {
+                        replay_queued_mutations(
+                            client,
+                            &mut Vec::new(),
+                            &[],
+                            &[],
+                            &pattern,
+                            &cache,
+                        );
+                        return;
+                    }
+                    match ask(client) {
+                        Ok(state) => assert!(deleted && state == WriteState::Confirmed),
+                        Err(error) => assert!(!deleted && error == LEFT_FOLDER, "{error}"),
+                    }
+                });
+                let named: Vec<_> = asked
+                    .iter()
+                    .filter(|args| args.get("destroy").is_some())
+                    .map(|args| args["ifInState"].as_str().unwrap())
+                    .collect();
+                assert_eq!(named, states);
+                assert!(!cache.has_queued_operations());
+
+                assert!(listed("trash").is_empty(), "{way}");
+                let counts = cache.get_mailboxes().unwrap();
+                let counts = [&counts[0], &counts[1]].map(|m| (m.total_emails, m.unread_emails));
+                let email = cache.get_email("m");
+                if deleted {
+                    assert_eq!(listed("inbox"), ["new", "old"], "{way}");
+                    assert_eq!(counts, [(0, 0), (2, 0)], "{way}");
+                    assert!(email.is_none(), "{way}");
+                } else {
+                    assert_eq!(listed("inbox"), ["new", "m", "old"], "{way}");
+                    assert_eq!(counts, [(0, 0), (3, 1)], "{way}");
+                    let email = email.unwrap();
+                    assert_eq!(email.subject.as_deref(), Some("about"));
+                    // What was read of it online is still there.
+                    assert_eq!(email.is_summary(), way != "online");
+                }
+            }
+        }
+    }
+
+    /// The rules' deletions go on past a message that has left its folder,
+    /// and so does what was queued after them.
+    #[test]
+    fn expiry_goes_on_past_a_message_moved_elsewhere() {
+        let _env = crate::testing::env_lock();
+        let dir = td_fs::TempDir::new("mail-expiry-kept").unwrap();
+        std::env::set_var("XDG_CACHE_HOME", dir.path());
+        std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+        std::fs::create_dir(dir.join("td-fetch")).unwrap();
+        let cache = Cache::open("expiry-kept").unwrap();
+        let pattern = UserRegex::compile(".*").unwrap();
+        let policies = [RetentionPolicyConfig {
+            name: "old".into(),
+            folder: "trash".into(),
+            days: 30,
+            account: None,
+        }];
+        let moved = || found("s1", &[message("moved", "inbox", "2020-01-01")]);
+        let still = || message("still", "trash", "2020-01-02");
+        let mut replies = vec![
+            (
+                "Email/query",
+                td_json::json!({
+                    "accountId": "account", "queryState": "q", "position": 0,
+                    "ids": ["moved", "still"], "total": 2
+                }),
+            ),
+            found("s1", &[message("moved", "trash", "2020-01-01"), still()]),
+            moved(),
+            moved(),
+            found("s1", &[still()]),
+            destroyed("still"),
+        ];
+        let mut mailboxes = trash_and_inbox(2, 0).into();
+        for cache in [None, Some(&cache)] {
+            answered(dir.path(), replies.clone(), |client| {
+                let done =
+                    expire_mail(client, &policies, &mut mailboxes, &[], &[], &pattern, cache)
+                        .unwrap();
+                assert_eq!((done.deleted, done.kept), (1, 1));
+                assert!(done.failed_batches.is_empty());
+            });
+        }
+
+        let op = QueuedMutation::ExecuteRetentionExpiry {
+            policies: policies.iter().map(RetentionPolicySnapshot::from).collect(),
+        };
+        queue_mutation(Some(&cache), &op).unwrap();
+        queue_mutation(Some(&cache), &delete_in_trash("later")).unwrap();
+        replies.push(found("s1", &[message("later", "trash", "2020-01-03")]));
+        replies.push(destroyed("later"));
+        answered(dir.path(), replies, |client| {
+            replay_queued_mutations(client, &mut mailboxes, &[], &[], &pattern, &cache);
+        });
+        assert!(!cache.has_queued_operations());
+        assert!(cache.get_email("moved").is_some());
+    }
+
+    /// A deletion that cannot be settled now stays queued, and one from a
+    /// read-only account asks the server nothing.
+    #[test]
+    fn a_deletion_the_server_does_not_settle_stays_queued() {
+        let _env = crate::testing::env_lock();
+        let dir = td_fs::TempDir::new("mail-destroy-unsettled").unwrap();
+        std::env::set_var("XDG_CACHE_HOME", dir.path());
+        std::env::set_var("XDG_RUNTIME_DIR", dir.path());
+        std::fs::create_dir(dir.join("td-fetch")).unwrap();
+        let cache = Cache::open("destroy-unsettled").unwrap();
+        let pattern = UserRegex::compile(".*").unwrap();
+        let held = || found("s1", &[message("m", "trash", "2026-02-01")]);
+        let malformed = || {
+            (
+                "Email/get",
+                td_json::json!({"accountId": "account", "state": "s1", "list": [{"id": "m"}]}),
+            )
+        };
+        let another = || {
+            (
+                "Email/set",
+                td_json::json!({"type": "stateMismatch", "answers": "another call"}),
+            )
+        };
+        queue_offline(Some(&cache), &delete_in_trash("m"), None).unwrap();
+        for replies in [
+            (0..4).flat_map(|_| [held(), mismatch()]).collect(),
+            vec![held(), another()],
+            vec![malformed()],
+        ] {
+            answered(dir.path(), replies, |client| {
+                replay_queued_mutations(client, &mut Vec::new(), &[], &[], &pattern, &cache);
+            });
+            assert!(cache.has_queued_operations());
+        }
+        let refused = JmapClient::read_only_for_tests().destroy_email_in("trash", "m");
+        assert!(refused.unwrap_err().to_string().contains("read-only"));
+    }
+
+    /// A deletion an earlier td-mail queued names no folder.
+    #[test]
+    fn a_queued_deletion_keeps_its_folder() {
+        for mailbox_id in [None, Some("trash".to_string())] {
+            let op = QueuedMutation::DestroyEmail {
+                op_id: 1,
+                id: "m".into(),
+                mailbox_id,
+            };
+            let read = QueuedMutation::from_json(&op.to_json()).unwrap();
+            assert_eq!(read.to_json().to_string(), op.to_json().to_string());
+        }
+        let old = td_json::json!({"kind": "destroy_email", "op_id": 1, "id": "m"});
+        assert!(matches!(
+            QueuedMutation::from_json(&old),
+            Ok(QueuedMutation::DestroyEmail {
+                mailbox_id: None,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -5626,6 +6121,7 @@ mod tests {
             RetentionCandidate {
                 id: "e1".to_string(),
                 mailbox: "Trash".to_string(),
+                mailbox_id: "trash".to_string(),
                 policy: "p".to_string(),
                 received_at: "2024-01-01".to_string(),
                 from: "a@example.com".to_string(),
@@ -5634,6 +6130,7 @@ mod tests {
             RetentionCandidate {
                 id: "e2".to_string(),
                 mailbox: "Trash".to_string(),
+                mailbox_id: "trash".to_string(),
                 policy: "p".to_string(),
                 received_at: "2024-01-02".to_string(),
                 from: "b@example.com".to_string(),

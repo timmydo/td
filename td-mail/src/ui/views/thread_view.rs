@@ -173,7 +173,7 @@ impl ThreadView {
             "q:back g:refresh".to_string()
         } else {
             let selected = self.emails.get(self.cursor);
-            let expire_hint = if selected.is_some_and(|email| self.deletable(email)) {
+            let expire_hint = if selected.is_some_and(|email| self.deletable(email).is_some()) {
                 " D:delete-for-good"
             } else {
                 ""
@@ -323,14 +323,16 @@ impl ThreadView {
         }
     }
 
-    /// Whether the message may be deleted for good: this thread was opened
+    /// The folder the message may be deleted for good in: this thread was opened
     /// from the deleted folder, and the message is in it, which one of a
     /// thread over all folders may not be.
-    fn deletable(&self, email: &Email) -> bool {
-        self.can_expire_now && super::in_folder(email, &self.deleted_folder, &self.mailboxes)
+    fn deletable<'a>(&self, email: &'a Email) -> Option<&'a str> {
+        self.can_expire_now
+            .then(|| super::held_folder(email, &self.deleted_folder, &self.mailboxes))
+            .flatten()
     }
 
-    fn destroy_selected(&mut self) {
+    fn destroy_selected(&mut self, mailbox_id: String) {
         if self.cursor >= self.emails.len() {
             return;
         }
@@ -345,7 +347,11 @@ impl ThreadView {
                 from_index,
             },
         );
-        let send_result = self.cmd_tx.send(BackendCommand::DestroyEmail { op_id, id });
+        let send_result = self.cmd_tx.send(BackendCommand::DestroyEmail {
+            op_id,
+            id,
+            mailbox_id: Some(mailbox_id),
+        });
         if self.cursor >= self.emails.len() && self.cursor > 0 {
             self.cursor -= 1;
         }
@@ -415,19 +421,22 @@ impl View for ThreadView {
         if let Some(asked) = &self.destroying {
             let selected = self.emails.get(self.cursor);
             let chosen = selected.filter(|email| email.id == *asked);
-            let refused = match chosen {
-                Some(email) if self.deletable(email) => None,
-                Some(_) => Some(super::DESTROY_ELSEWHERE),
-                None => Some(super::DESTROY_CHANGED),
+            let folder = match chosen {
+                Some(email) => self.deletable(email).ok_or(super::DESTROY_ELSEWHERE),
+                None => Err(super::DESTROY_CHANGED),
             };
             let Some(yes) = super::deletes(key) else {
                 return ViewAction::Continue;
             };
             self.destroying = None;
             if yes {
-                match refused {
-                    None => self.destroy_selected(),
-                    Some(why) => self.status_message = td_alloc::string_in(admission, why).ok(),
+                match folder {
+                    Ok(mailbox_id) => {
+                        if let Ok(id) = td_alloc::string_in(admission, mailbox_id) {
+                            self.destroy_selected(id);
+                        }
+                    }
+                    Err(why) => self.status_message = td_alloc::string_in(admission, why).ok(),
                 }
             }
             return ViewAction::Continue;
@@ -545,7 +554,7 @@ impl View for ThreadView {
             }
             Key::Char('D') => {
                 let selected = self.emails.get(self.cursor);
-                if selected.is_none_or(|email| self.deletable(email)) {
+                if selected.is_none_or(|email| self.deletable(email).is_some()) {
                     self.destroying =
                         selected.and_then(|email| td_alloc::string_in(admission, &email.id).ok());
                 } else {
@@ -774,7 +783,10 @@ mod tests {
             receiver
                 .try_iter()
                 .filter_map(|cmd| match cmd {
-                    BackendCommand::DestroyEmail { id, .. } => Some(id),
+                    BackendCommand::DestroyEmail { id, mailbox_id, .. } => {
+                        assert_eq!(mailbox_id.as_deref(), Some("mbox-trash"));
+                        Some(id)
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -833,7 +845,7 @@ mod tests {
         assert!(view.on_response(&refusal("e1")));
         assert_eq!(view.emails.len(), 2);
         drop(receiver);
-        view.destroy_selected();
+        view.destroy_selected("mbox-trash".to_string());
         assert_eq!(view.emails.len(), 2);
         assert_eq!(view.emails.first().unwrap().id, "e1");
         assert!(view.pending_write_ops.is_empty());

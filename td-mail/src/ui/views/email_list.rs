@@ -674,7 +674,11 @@ impl EmailListView {
         );
         // Always destroy only this single email (not the whole thread) so that
         // this only affects the current folder.
-        let send_result = self.cmd_tx.send(BackendCommand::DestroyEmail { op_id, id });
+        let send_result = self.cmd_tx.send(BackendCommand::DestroyEmail {
+            op_id,
+            id,
+            mailbox_id: Some(self.mailbox_id.clone()),
+        });
         if self.cursor >= self.emails.len() && self.cursor > 0 {
             self.cursor -= 1;
         }
@@ -1975,7 +1979,10 @@ mod tests {
             cmd_rx
                 .try_iter()
                 .filter_map(|cmd| match cmd {
-                    BackendCommand::DestroyEmail { id, .. } => Some(id),
+                    BackendCommand::DestroyEmail { id, mailbox_id, .. } => {
+                        assert_eq!(mailbox_id.as_deref(), Some("mbox-trash"));
+                        Some(id)
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
