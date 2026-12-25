@@ -1274,23 +1274,14 @@ impl Snapshot<'_> {
     pub(crate) fn search_candidates(
         &mut self,
         query: EmailQuery,
-        pattern: Option<&str>,
+        term: Option<&str>,
     ) -> Result<EmailPage, Error> {
         if query.calculate_total {
             return self.retain(Err(Error::Invalid));
         }
-        let pattern = if let Some(pattern) = pattern {
-            if pattern.len() > 20482 || pattern.contains('\0') {
-                return self.retain(Err(Error::Invalid));
-            }
-            let mut owned = String::new();
-            owned
-                .try_reserve_exact(pattern.len())
-                .map_err(|_| Error::Capacity)?;
-            owned.push_str(pattern);
-            Some(owned)
-        } else {
-            None
+        let pattern = match term.map(like).transpose() {
+            Ok(pattern) => pattern,
+            Err(error) => return self.retain(Err(error)),
         };
         self.query_emails_filtered(query, pattern)
     }
@@ -1463,10 +1454,37 @@ pub(crate) fn snapshot_error(error: postgres_snapshot::Error) -> Error {
     }
 }
 
+/// The LIKE pattern of the texts that contain `term`.
+fn like(term: &str) -> Result<String, Error> {
+    if term.len() > 20480 || term.contains('\0') {
+        return Err(Error::Invalid);
+    }
+    let special = |c: &char| matches!(c, '%' | '_' | '\\');
+    let mut pattern = String::new();
+    pattern
+        .try_reserve_exact(term.len() + term.chars().filter(special).count() + 2)
+        .map_err(|_| Error::Capacity)?;
+    pattern.push('%');
+    for c in term.chars() {
+        if special(&c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    Ok(pattern)
+}
+
 #[cfg(test)]
 mod slot_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    #[test]
+    fn a_term_is_found_as_it_is() {
+        assert_eq!(super::like("100%_\\a").unwrap(), "%100\\%\\_\\\\a%");
+        assert!(super::like("a\0b").is_err());
+    }
+
     #[test]
     fn cached_summary_validates_all_fields_before_charging_to_keep_them() {
         let valid: &[&[u8]] = &[b"[]", b"null", b"[]", br#""subject""#];

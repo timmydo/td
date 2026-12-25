@@ -344,7 +344,7 @@ trait MailRead: crate::email_response::Source<Error = crate::storage::read::Erro
     fn search_candidates(
         &mut self,
         query: crate::storage::read::EmailQuery,
-        pattern: Option<&str>,
+        term: Option<&str>,
     ) -> Result<crate::storage::read::EmailPage, Error>;
     fn query_submissions(
         &mut self,
@@ -463,9 +463,9 @@ impl MailRead for crate::storage::read::Snapshot<'_> {
     fn search_candidates(
         &mut self,
         query: crate::storage::read::EmailQuery,
-        pattern: Option<&str>,
+        term: Option<&str>,
     ) -> Result<crate::storage::read::EmailPage, Error> {
-        self.search_candidates(query, pattern)
+        self.search_candidates(query, term)
             .map_err(postgres_read_error)
     }
     fn query_submissions(

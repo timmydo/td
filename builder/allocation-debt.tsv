@@ -2538,7 +2538,7 @@ td-mta/src/jmap_request/email_query.rs	allocating-conversion	4
 td-mta/src/jmap_request/email_query.rs	direct-reservation	1
 td-mta/src/jmap_request/email_query.rs	unchecked-growth-or-clone	19
 td-mta/src/jmap_request/email_search.rs	direct-reservation	10
-td-mta/src/jmap_request/email_search.rs	unchecked-growth-or-clone	14
+td-mta/src/jmap_request/email_search.rs	unchecked-growth-or-clone	11
 td-mta/src/jmap_request/email_search_body.rs	direct-reservation	3
 td-mta/src/jmap_request/email_search_body.rs	unchecked-growth-or-clone	8
 td-mta/src/jmap_request/email_set.rs	unchecked-growth-or-clone	9
@@ -2845,7 +2845,7 @@ td-mta/src/postgres_queue_expiry.rs	direct-reservation	1
 td-mta/src/postgres_queue_expiry.rs	heap-owner	1
 td-mta/src/postgres_queue_expiry.rs	unchecked-growth-or-clone	5
 td-mta/src/postgres_read.rs	direct-reservation	11
-td-mta/src/postgres_read.rs	unchecked-growth-or-clone	15
+td-mta/src/postgres_read.rs	unchecked-growth-or-clone	18
 td-mta/src/postgres_read_search.rs	direct-reservation	4
 td-mta/src/postgres_read_search.rs	unchecked-growth-or-clone	4
 td-mta/src/postgres_read_submissions.rs	direct-reservation	1

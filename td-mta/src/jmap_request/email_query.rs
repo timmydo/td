@@ -227,12 +227,12 @@ impl Worker<'_, '_, '_, '_, '_> {
             .ids
             .try_reserve_exact(query.limit)
             .map_err(|_| Error::StorageCapacity)?;
-        let pattern = if crate::storage::search::compatible(limits) {
-            search.candidate_pattern()?
+        let term = if crate::storage::search::compatible(limits) {
+            search.candidate_term()?
         } else {
             None
         };
-        let batch = if pattern.is_some() { 256 } else { 32 };
+        let batch = if term.is_some() { 256 } else { 32 };
         let (mut offset, mut matches, mut skipped) = (0u64, 0u64, 0u64);
         while query.calculate_total || result.ids.len() < query.limit {
             self.check()?;
@@ -244,7 +244,7 @@ impl Worker<'_, '_, '_, '_, '_> {
                     calculate_total: false,
                     ..query
                 },
-                pattern.as_deref(),
+                term.as_deref(),
             )?;
             if page.state != result.state || page.position != offset || page.ids.len() > batch {
                 return Err(Error::State);
