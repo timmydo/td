@@ -1681,3 +1681,39 @@ impl Fixture {
         }
     }
 }
+
+/// `kill` at a prompt knows a signal by the names the program does, in any case,
+/// and a group given by its number beside a job.
+#[test]
+fn kill_knows_its_signal_beside_any_operand() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let spin = "( ./child -c 'echo REA\"\"DY >&2; while :; do :; done'; : )";
+    for (kill, news) in [
+        ("kill -s term %1", "Terminated"),
+        ("kill -s sigkill %1", "Killed"),
+        ("kill -s SigHup %1", "Hangup"),
+    ] {
+        shell.ready(spin)?;
+        shell.key(SUSPEND)?;
+        let shown = shell.shown("kill -s cont %1; jobs")?;
+        assert!(shown.contains("[1]+  Running "), "{shown:?}");
+        shell.say("fg")?;
+        shell.transcript.until(b" )\r\n");
+        shell.job_group()?;
+        shell.key(SUSPEND)?;
+        let shown = shell.shown(kill)?;
+        shell.told(shown, news)?;
+    }
+    if !shell.shown(&format!("{spin} &"))?.contains("READY\r\n") {
+        shell.transcript.until(b"READY\r\n");
+    }
+    shell.ready(spin)?;
+    shell.key(SUSPEND)?;
+    let mut shown = shell.shown("kill -TERM -$! %2")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shown.matches("Terminated").count() < 2 {
+        assert!(Instant::now() < deadline, "{shown:?}");
+        shown.push_str(shell.shown(":")?.trim_start());
+    }
+    Ok(())
+}

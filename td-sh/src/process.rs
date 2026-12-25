@@ -2548,6 +2548,10 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
     let mut operands = 1;
     let mut ended = false;
     while let Some(option) = argv.get(operands).and_then(|arg| arg.strip_prefix('-')) {
+        // Once the signal is known, a number with a `-` is a group.
+        if signal.is_some() && option.parse::<u32>().is_ok() {
+            break;
+        }
         operands += 1;
         match option {
             "-" => {
@@ -2600,12 +2604,19 @@ fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>)
         }
     }
     run_external(sh, &words, path, arg0, false)?;
-    let name = signal.map(|name| name.strip_prefix("SIG").unwrap_or(name));
-    let ends = matches!(
-        name,
-        None | Some("TERM" | "15" | "HUP" | "1" | "KILL" | "9")
-    );
-    let resumes = matches!(name, Some("CONT" | "18"));
+    let is = |names: &[&str]| {
+        signal.is_some_and(|given| {
+            let (sig, rest) = given.split_at_checked(3).unwrap_or_default();
+            let given = if sig.eq_ignore_ascii_case("SIG") {
+                rest
+            } else {
+                given
+            };
+            names.iter().any(|name| name.eq_ignore_ascii_case(given))
+        })
+    };
+    let ends = signal.is_none() || is(&["TERM", "15", "HUP", "1", "KILL", "9"]);
+    let resumes = is(&["CONT", "18"]);
     if sh.status == 0 {
         for (at, _) in &named {
             if ends {
