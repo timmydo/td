@@ -117,11 +117,15 @@ impl Pricing {
         u64::try_from(total).unwrap_or(u64::MAX)
     }
 
-    /// The most completion tokens `reserve` prices within `left`.
+    /// The most completion tokens `reserve` prices within `left`: none when
+    /// the prompt alone costs more.
     pub fn affords(&self, prompt: u64, left: u64) -> u64 {
-        left.saturating_sub(Self::reserve(self, prompt, 0))
-            .checked_div(self.completion.max(self.reasoning))
-            .unwrap_or(u64::MAX)
+        match left.checked_sub(Self::reserve(self, prompt, 0)) {
+            Some(rest) => rest
+                .checked_div(self.completion.max(self.reasoning))
+                .unwrap_or(u64::MAX),
+            None => 0,
+        }
     }
 
     /// What a request cost by its token counts, where the response named
@@ -216,6 +220,23 @@ pub fn within(name: &str, limit: Option<u64>, spent: u64, reserved: u64) -> Resu
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_prompt_past_what_is_left_affords_no_reply_even_a_free_one() {
+        let mut pricing = Pricing {
+            prompt: 2,
+            completion: 0,
+            request: 5,
+            reasoning: 0,
+            cache_write: 0,
+            cache_read: 0,
+        };
+        assert_eq!(pricing.affords(10, 24), 0);
+        assert_eq!(pricing.affords(10, 25), u64::MAX);
+        pricing.completion = 3;
+        assert_eq!(pricing.affords(10, 24), 0);
+        assert_eq!(pricing.affords(10, 31), 2);
+    }
 
     #[test]
     fn decimals_are_read_exactly_in_pico_credits() {
