@@ -57,6 +57,8 @@ struct Script {
     /// The records those go in.
     packed: fn(Records) -> Records,
     finished: fn(&mut Vec<u8>),
+    /// What its record has behind that.
+    behind: Vec<u8>,
     /// The records after the client's turn: ChangeCipherSpec and Finished.
     last: Last,
     /// How many messages the client can make in its turn.
@@ -85,6 +87,7 @@ impl Script {
             damage: None,
             packed: |records| records,
             finished: |_| {},
+            behind: vec![],
             last: |_, records| records,
             turn: usize::MAX,
         }
@@ -204,9 +207,10 @@ impl Script {
         let mut verify = verify.to_vec();
         (self.finished)(&mut verify);
         let mut spare = Sealer::tls12(suite, &server).unwrap();
+        let finished = [message(20, &verify), self.behind].concat();
         let last = vec![
             vec![20, 3, 3, 0, 1, 1],
-            seal(&mut sealer, Kind::Handshake, &message(20, &verify)),
+            seal(&mut sealer, Kind::Handshake, &finished),
         ];
         let last = (self.last)(&mut spare, last);
         match feed(handshake, &last)? {
@@ -479,7 +483,7 @@ fn the_extensions_a_server_must_and_may_send() {
     assert_eq!(adding(11, &[1, 0]), Ok(None));
     assert_eq!(adding(11, &[3, 1, 0, 2]), Ok(None));
     assert_eq!(adding(11, &[1, 1]), Err(Error::Illegal));
-    assert_eq!(adding(11, &[0]), Err(Error::Illegal));
+    assert_eq!(adding(11, &[0]), Err(Error::Decode));
     assert_eq!(adding(11, &[2, 0]), Err(Error::Decode));
     assert_eq!(adding(10, &[0, 2, 0, 29]), Ok(None));
     assert_eq!(adding(10, &[0, 1, 0]), Err(Error::Decode));
@@ -719,6 +723,8 @@ fn a_certificate_asked_for_is_refused_politely() {
         |m| m.insert(3, message(13, &[1, 64, 0, 1, 4, 0, 0])),
         |m| m.insert(3, message(13, &[1, 64, 0, 2, 4, 3, 0, 1, 0])),
         |m| m.insert(3, message(13, &[1, 64, 0, 2, 4, 3, 0, 0, 0])),
+        // An authority of no name.
+        |m| m.insert(3, message(13, &[1, 64, 0, 2, 4, 3, 0, 2, 0, 0])),
     ];
     for (at, flight) in malformed.iter().enumerate() {
         let script = Script {
@@ -809,6 +815,8 @@ fn messages_come_in_any_records() {
 fn change_cipher_spec_has_one_place() {
     const CHANGE: [u8; 6] = [20, 3, 3, 0, 1, 1];
     let early: &[fn(Records) -> Records] = &[
+        // Before the hello, where a TLS 1.3 server's would be let by.
+        |r| [vec![CHANGE.to_vec()], r].concat(),
         |r| [vec![r[0].clone(), CHANGE.to_vec()], r[1..].to_vec()].concat(),
         |r| [r[..2].to_vec(), vec![CHANGE.to_vec()], r[2..].to_vec()].concat(),
         |r| [r[..3].to_vec(), vec![CHANGE.to_vec()], r[3..].to_vec()].concat(),
@@ -882,11 +890,10 @@ fn a_finished_is_exact() {
     assert_eq!(finished(|v| v.clear()), Error::Decode);
     // Nothing shares its record.
     let script = Script {
-        finished: |v| v.extend(message(0, &[])),
-        last: |_, r| r,
+        behind: message(0, &[]),
         ..Script::new()
     };
-    assert_eq!(script.error(), Error::Decode);
+    assert_eq!(script.error(), Error::Unexpected);
 }
 
 #[test]

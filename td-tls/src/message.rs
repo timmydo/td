@@ -309,11 +309,21 @@ impl<'a> Greeting<'a> {
                     return Err(Error::Decode);
                 }
                 EARLY_DATA => early = true,
-                PRE_SHARED_KEY => resumes = true,
-                PSK_KEY_EXCHANGE_MODES => modes = true,
+                PRE_SHARED_KEY => {
+                    tickets(value)?;
+                    resumes = true;
+                }
+                PSK_KEY_EXCHANGE_MODES => {
+                    octets(value)?;
+                    modes = true;
+                }
                 message_tls12::EXTENDED_MASTER_SECRET => bound = true,
-                message_tls12::RENEGOTIATION => renegotiation = Some(value),
-                message_tls12::POINT_FORMATS => points = Some(value),
+                message_tls12::RENEGOTIATION => {
+                    let mut value = Reader::new(value);
+                    renegotiation = Some(value.run8()?);
+                    value.end()?;
+                }
+                message_tls12::POINT_FORMATS => points = Some(octets(value)?),
                 _ => {}
             }
             Ok(())
@@ -334,9 +344,9 @@ impl<'a> Greeting<'a> {
         if resumes && !modes {
             return Err(Error::Missing);
         }
-        let shares = match version {
-            Version::Tls12 => &[][..],
-            Version::Tls13 => entries(shares.ok_or(Error::Missing)?)?,
+        let shares = match (version, shares.map(entries).transpose()?) {
+            (Version::Tls12, _) => &[][..],
+            (Version::Tls13, shares) => shares.ok_or(Error::Missing)?,
         };
         Ok(Self {
             version,
@@ -361,10 +371,16 @@ impl<'a> Greeting<'a> {
         if !self.bound {
             return Err(Error::Negotiation);
         }
-        if self.renegotiation.is_some_and(|value| *value != [0]) {
+        if self
+            .renegotiation
+            .is_some_and(|earlier| !earlier.is_empty())
+        {
             return Err(Error::Negotiation);
         }
-        self.points.map_or(Ok(()), message_tls12::uncompressed)
+        match self.points {
+            Some(formats) if !formats.contains(&0) => Err(Error::Illegal),
+            _ => Ok(()),
+        }
     }
 
     /// What a TLS 1.2 server's hello answers of this one.
@@ -478,6 +494,38 @@ pub(crate) fn repeated(body: &[u8]) -> Result<[u8; 32], Error> {
         Ok(())
     })?;
     Ok(hash.finalize())
+}
+
+/// An extension that is one list of octets, some at least.
+pub(crate) fn octets(value: &[u8]) -> Result<&[u8], Error> {
+    let mut value = Reader::new(value);
+    let list = value.run8()?;
+    value.end()?;
+    if list.is_empty() {
+        return Err(Error::Decode);
+    }
+    Ok(list)
+}
+
+/// A client's `pre_shared_key`, for its form alone: tickets, each with its age,
+/// and as many binders, each a digest of 32 bytes at least.
+fn tickets(value: &[u8]) -> Result<(), Error> {
+    let mut value = Reader::new(value);
+    let mut tickets = Reader::new(value.run16()?);
+    let mut binders = Reader::new(value.run16()?);
+    value.end()?;
+    loop {
+        let ticket = tickets.run16()?;
+        tickets.take(4)?;
+        if ticket.is_empty() || binders.run8()?.len() < 32 {
+            return Err(Error::Decode);
+        }
+        match (tickets.is_empty(), binders.is_empty()) {
+            (true, true) => return Ok(()),
+            (false, false) => {}
+            _ => return Err(Error::Illegal),
+        }
+    }
 }
 
 /// The version a client's hello leads to: the newest that both have.

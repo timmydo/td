@@ -36,6 +36,17 @@ pub(super) fn key(group: Group) -> KeyShare {
     KeyShare::new(group, &[0x24; 48]).unwrap()
 }
 
+/// So many tickets, and so many binders for them.
+fn tickets(tickets: usize, binders: usize) -> Vec<u8> {
+    let ticket = [run(2, b"t"), vec![0; 4]].concat();
+    let binder = run(1, &[7; 32]);
+    [
+        run(2, &ticket.repeat(tickets)),
+        run(2, &binder.repeat(binders)),
+    ]
+    .concat()
+}
+
 fn shares(groups: &[Group]) -> Vec<u8> {
     let entries: Vec<u8> = groups
         .iter()
@@ -616,7 +627,7 @@ fn a_finished_is_exact() {
     assert_eq!(with(|body| body.truncate(31)), Error::Decode);
     assert_eq!(with(|body| body.clear()), Error::Decode);
     assert_eq!(with(|body| body.push(0)), Error::Decode);
-    assert_eq!(with(|body| body.resize(1029, 0)), Error::Limit);
+    assert_eq!(with(|body| body.resize(1029, 0)), Error::Decode);
 }
 
 fn answer(hello: &Hello, alpn: Alpn) -> Result<Vec<u8>, Error> {
@@ -644,10 +655,18 @@ fn hellos() {
         &|h| h.extensions.insert(0, (0x2a2a, vec![])),
         &|h| {
             h.set(PSK_MODES, vec![1, 1]);
-            h.set(PRE_SHARED_KEY, vec![7; 90]);
+            h.set(PRE_SHARED_KEY, tickets(1, 1));
+        },
+        &|h| {
+            h.set(PSK_MODES, vec![2, 0, 9]);
+            h.set(PRE_SHARED_KEY, tickets(3, 3));
         },
         &|h| h.set(PSK_MODES, vec![1, 1]),
         &|h| h.extensions.extend([(23, vec![]), (42, vec![])]),
+        // What only TLS 1.2 heeds: compressed points alone, an earlier
+        // connection's Finished.
+        &|h| h.extensions.push((11, vec![1, 1])),
+        &|h| h.extensions.push((0xff01, vec![1, 7])),
         &|h| h.set(VERSIONS, run(1, &[0x7a, 0x7a, 3, 3, 3, 4])),
         &|h| h.set(GROUPS, run(2, &[0x3a, 0x3a, 0x11, 0xec, 0, 29])),
         &|h| h.set(SCHEMES, run(2, &[8, 4, 4, 3, 2, 1])),
@@ -691,12 +710,12 @@ fn hellos() {
         ),
         (
             &|h| {
-                h.set(PRE_SHARED_KEY, vec![7; 90]);
+                h.set(PRE_SHARED_KEY, tickets(1, 1));
                 h.set(PSK_MODES, vec![1, 1]);
             },
             Error::Illegal,
         ),
-        (&|h| h.set(PRE_SHARED_KEY, vec![7; 90]), Error::Missing),
+        (&|h| h.set(PRE_SHARED_KEY, tickets(1, 1)), Error::Missing),
         // Twice, though it is not one td knows.
         (
             &|h| h.extensions.extend([(9, vec![]), (9, vec![])]),
@@ -724,9 +743,53 @@ fn hellos() {
         // An extended master secret and early data that say more than that.
         (&|h| h.extensions.push((23, vec![0])), Error::Decode),
         (&|h| h.extensions.push((42, vec![0; 4])), Error::Decode),
+        // What td does not use, in a form it cannot have: none, an empty list,
+        // too short a one and something after it.
+        (&|h| h.set(PSK_MODES, vec![]), Error::Decode),
+        (&|h| h.set(PSK_MODES, vec![0]), Error::Decode),
+        (&|h| h.set(PSK_MODES, vec![3, 1]), Error::Decode),
+        (&|h| h.set(PSK_MODES, vec![1, 1, 0]), Error::Decode),
+        (&|h| h.extensions.push((11, vec![0])), Error::Decode),
+        (&|h| h.extensions.push((11, vec![1, 0, 0])), Error::Decode),
+        (&|h| h.extensions.push((0xff01, vec![])), Error::Decode),
+        (&|h| h.extensions.push((0xff01, vec![0, 0])), Error::Decode),
     ];
     for (at, (tweak, error)) in refused.iter().enumerate() {
         assert_eq!(judge(tweak), Err(*error), "case {at}");
+    }
+}
+
+/// Though they are not used: td keeps none.
+#[test]
+fn a_clients_tickets_are_whole() {
+    let judge = |offered: Vec<u8>| {
+        let hello = Hello::new().with(PSK_MODES, vec![1, 1]);
+        answer(&hello.with(PRE_SHARED_KEY, offered), Alpn::None).map(|_| ())
+    };
+    assert_eq!(judge(tickets(2, 2)), Ok(()));
+    for (count, binders) in [(1, 2), (2, 1)] {
+        assert_eq!(judge(tickets(count, binders)), Err(Error::Illegal));
+    }
+    let ticket = run(2, &[&run(2, b"t")[..], &[0; 4]].concat());
+    let nameless = run(2, &[0; 6]);
+    let binder = run(2, &run(1, &[7; 32]));
+    let short = run(2, &run(1, &[7; 31]));
+    for malformed in [
+        vec![],
+        tickets(0, 0),
+        tickets(1, 0),
+        tickets(0, 1),
+        ticket.clone(),
+        [&ticket[..], &short].concat(),
+        [&nameless[..], &binder].concat(),
+        [&run(2, &run(2, b"t"))[..], &binder].concat(),
+        [&tickets(1, 1)[..], &[0]].concat(),
+    ] {
+        assert_eq!(
+            judge(malformed.clone()),
+            Err(Error::Decode),
+            "{malformed:x?}"
+        );
     }
 }
 
@@ -949,7 +1012,7 @@ fn one_retry_that_is_answered() {
         assert_eq!(second(&|h| h.set(kind, vec![0; 9])), Ok(()), "{kind}");
     }
     let mut hello = Hello::new().with(PSK_MODES, vec![1, 1]);
-    hello.set(PRE_SHARED_KEY, vec![0; 9]);
+    hello.set(PRE_SHARED_KEY, tickets(1, 1));
     let record = plain(&message(1, &hello.body()));
     let retried_with_modes = retried_with(PSK_MODES, vec![1, 1]);
     assert!(serve(retried_with_modes, &record, Alpn::None, false).is_ok());

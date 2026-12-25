@@ -25,6 +25,8 @@ pub(crate) struct Wire<S> {
     /// Whether this is a client that would take a TLS 1.2 server and does not
     /// know yet if it has one.
     pub(crate) undecided: bool,
+    /// Whether a ChangeCipherSpec was let by as TLS 1.3 has it.
+    pub(crate) changed: bool,
     /// Whether the peer may yet send an alert in the clear though this side
     /// has keys: a client that refuses the ServerHello has none.
     hears_plain: bool,
@@ -47,6 +49,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
             sealer: None,
             unannounced: false,
             undecided: false,
+            changed: false,
             hears_plain,
             quiet: 0,
             last: false,
@@ -111,7 +114,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
             false => self.version,
         };
         match kind {
-            Kind::ChangeCipherSpec if *content == *COMPATIBILITY => {}
+            Kind::ChangeCipherSpec if *content == *COMPATIBILITY => self.changed = true,
             Kind::Alert if alert(content, version)? => return Err(Error::Closed),
             Kind::Alert => {}
             _ => return Err(Error::Unexpected),

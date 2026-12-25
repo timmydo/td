@@ -3,7 +3,7 @@
 use super::codec::{Reader, Writer};
 use super::exchange::{Group, KeyShare};
 use super::message::{
-    self, chosen_protocol, extensions, say_extension, Alpn, Codes, Protocol, CERTIFICATE,
+    self, chosen_protocol, extensions, octets, say_extension, Alpn, Codes, Protocol, CERTIFICATE,
     LEGACY_VERSION, SERVER_HELLO,
 };
 use super::signature;
@@ -38,11 +38,9 @@ pub(crate) fn offer(w: &mut Writer<'_>) -> Result<(), Error> {
     say_extension(w, POINT_FORMATS, |w| w.bytes(&[1, 0]))
 }
 
-/// Whether a peer's point formats have the one there is.
-pub(crate) fn uncompressed(value: &[u8]) -> Result<(), Error> {
-    let mut value = Reader::new(value);
-    let formats = value.run8()?;
-    value.end()?;
+/// Whether a server's point formats have the one there is.
+fn uncompressed(value: &[u8]) -> Result<(), Error> {
+    let formats = octets(value)?;
     formats.contains(&0).then_some(()).ok_or(Error::Illegal)
 }
 
@@ -264,7 +262,9 @@ pub(crate) fn certificate_request(body: &[u8]) -> Result<(), Error> {
         return Err(Error::Decode);
     }
     while !authorities.is_empty() {
-        authorities.run16()?;
+        if authorities.run16()?.is_empty() {
+            return Err(Error::Decode);
+        }
     }
     Ok(())
 }

@@ -95,6 +95,10 @@ client refuses an extension it did not offer. A server ignores one it does
 not know. A repeated extension is refused, known or not, and a message has
 at most 64. The same holds for the groups of a client's key shares.
 
+What a hello has that td knows is read whole, though this version or this
+server has no use for it: a client's tickets and how they may be used, TLS
+1.3's shares in a TLS 1.2 hello, and point formats in a TLS 1.3 one.
+
 `certificate_authorities`, which may say whose certificates a peer takes, is
 not one td knows. So its value is not read and a malformed one is passed over,
 as RFC 8446 4.1.2 and 4.3.2 ask for what a side does not recognise. A hello's
@@ -338,7 +342,8 @@ other is an unexpected message and ends it.
   taken once: when this side has the key too, before
   the Finished. Earlier, it would let another choose the keys
   (CVE-2014-0224); once this side waits for it, nothing but an alert is read
-  in the clear.
+  in the clear. One before the ServerHello is let by until that is seen to be
+  TLS 1.2's, and then ends the handshake.
 - A TLS 1.2 record sealed with AES-GCM carries this side's sequence number as
   its part of the nonce. What the peer carries is taken as it is, since the
   number that orders its records is sealed with them.

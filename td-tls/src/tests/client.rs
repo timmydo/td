@@ -660,7 +660,7 @@ fn a_finished_is_exact() {
     assert_eq!(with(|body| body.truncate(31)), Error::Decode);
     assert_eq!(with(|body| body.clear()), Error::Decode);
     assert_eq!(with(|body| body.push(0)), Error::Decode);
-    assert_eq!(with(|body| body.resize(1029, 0)), Error::Limit);
+    assert_eq!(with(|body| body.resize(1029, 0)), Error::Decode);
 }
 
 #[test]
@@ -887,7 +887,7 @@ fn other_records_during_the_handshake() {
 
     // The compatibility record may come, but not without end nor inside a
     // message, whose parts are otherwise as the server cuts them.
-    let several = |count, inside: bool| {
+    let several = |count, at, inside: bool| {
         let (handshake, hello) = start(Alpn::None);
         let mut server = Server::new(SUITE, &hello);
         let mut all = vec![server.greet()];
@@ -900,13 +900,16 @@ fn other_records_during_the_handshake() {
                 all.push(server.seal(Kind::Handshake, part));
             }
         }
-        all.splice(1..1, std::iter::repeat_n(ccs.clone(), count));
+        all.splice(at..at, std::iter::repeat_n(ccs.clone(), count));
         feed(handshake, &all).map(|_| ())
     };
-    assert_eq!(several(0, false), Ok(()));
-    assert_eq!(several(32, false), Ok(()));
-    assert_eq!(several(33, false), Err(Error::Limit));
-    assert_eq!(several(0, true), Err(Error::Unexpected));
+    assert_eq!(several(0, 1, false), Ok(()));
+    // Before the ServerHello too, once the client has said hello (RFC 8446 5).
+    for at in [0, 1] {
+        assert_eq!(several(32, at, false), Ok(()));
+        assert_eq!(several(33, at, false), Err(Error::Limit));
+    }
+    assert_eq!(several(0, 1, true), Err(Error::Unexpected));
 }
 
 #[test]

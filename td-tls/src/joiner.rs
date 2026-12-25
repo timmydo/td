@@ -1,6 +1,7 @@
 //! Handshake messages joined from records in the caller's storage.
 use super::codec::Reader;
-use super::message::HEADER;
+use super::message::{FINISHED, HEADER};
+use super::message_tls12::{CLIENT_KEY_EXCHANGE, SERVER_HELLO_DONE};
 use super::Error;
 
 /// The message being joined lies behind one kept from before: the peer's
@@ -39,11 +40,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Joiner<S> {
         };
         let [kind, high, middle, low] = *header;
         let length = Reader::new(&[high, middle, low]).u24()?;
-        match limit(kind)? {
-            // It has none in any form, so this is no matter of size.
-            0 if length > 0 => return Err(Error::Decode),
-            limit if length > limit => return Err(Error::Limit),
-            _ => {}
+        if length > limit(kind)? {
+            return Err(match kind {
+                // None is so long in any form, so this is no matter of size.
+                FINISHED | SERVER_HELLO_DONE | CLIENT_KEY_EXCHANGE => Error::Decode,
+                _ => Error::Limit,
+            });
         }
         self.fill(input, HEADER + length)?;
         Ok(self.have == HEADER + length)
