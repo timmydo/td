@@ -320,32 +320,31 @@ pub fn read_byte(sh: &Shell, fd: u32) -> std::io::Result<Option<u8>> {
     let n = match sh.fds.get(fd) {
         Some(Fd::Inherit(0)) => {
             let handle = stdin_raw()?;
-            let _loan = borrow_terminal(sh, fd)?;
-            sh.listening().before_read(handle.as_raw_fd())?;
-            let mut src: &File = &handle;
-            src.read(&mut one)?
+            read_open(sh, fd, &handle, &mut one)?
         }
-        Some(Fd::File(f)) => {
-            let _loan = borrow_terminal(sh, fd)?;
-            sh.listening().before_read(f.as_raw_fd())?;
-            let mut src: &File = f;
-            src.read(&mut one)?
-        }
+        Some(Fd::File(f)) => read_open(sh, fd, f, &mut one)?,
         Some(Fd::Null) => 0,
         _ => return Err(std::io::Error::other("descriptor not open for reading")),
     };
     Ok(if n == 0 { None } else { Some(one[0]) })
 }
 
-/// A job of a prompt has the terminal in the shell's place, so a thread of it
-/// that reads the terminal has to have it back meanwhile.
-fn borrow_terminal(sh: &Shell, fd: u32) -> std::io::Result<Option<crate::group::Loan>> {
-    match &sh.group {
-        Some(member) if sh.fds.is_terminal(fd) => {
-            member.group().borrow_terminal(sh.listening()).map(Some)
+fn read_open(sh: &Shell, fd: u32, mut open: &File, into: &mut [u8]) -> std::io::Result<usize> {
+    let who = sh.listening();
+    match terminal_job(sh, fd) {
+        Some(job) => job.read(who, open, into),
+        None => {
+            who.before_read(open.as_raw_fd())?;
+            open.read(into)
         }
-        _ => Ok(None),
     }
+}
+
+/// The job this shell is a part of, where `fd` is the terminal: the job has it in
+/// the prompt's place, so a thread of it that reads it has to have it back.
+fn terminal_job(sh: &Shell, fd: u32) -> Option<&'static crate::group::Group> {
+    let member = sh.group.as_ref()?;
+    sh.fds.is_terminal(fd).then(|| member.group())
 }
 
 /// Whether a read on `fd` would return without waiting, blocking up to
@@ -388,10 +387,12 @@ pub fn read_ready(sh: &Shell, fd: u32, timeout_ms: i32) -> Result<bool, String> 
             return Ok(true);
         }
     };
-    let Ok(_loan) = borrow_terminal(sh, fd) else {
+    let who = sh.listening();
+    let loan = terminal_job(sh, fd).map(|job| job.borrow_terminal(who));
+    if matches!(loan, Some(Err(_))) {
         return Ok(true);
-    };
-    sh.listening().readable_within(raw, timeout_ms)
+    }
+    who.readable_within(raw, timeout_ms)
 }
 
 /// A descriptor saved by `apply_redirs` so `restore_redirs` can put it back.
@@ -1540,9 +1541,14 @@ pub(crate) fn set_disposition(
     signo: u8,
     want: crate::sys::Disposition,
 ) -> Result<Option<crate::sys::Disposition>, String> {
+    undisturbed(|| crate::sys::signal_set(signo, want))
+}
+
+/// Run `work` while no spawn on another thread has moved a disposition.
+pub(crate) fn undisturbed<T>(work: impl FnOnce() -> T) -> T {
     // Held where it is poisoned too: the lock is wanted, not the count.
     let _guard = GUARD.lock();
-    crate::sys::signal_set(signo, want)
+    work()
 }
 
 /// Run `during` in the window a spawn opens when it moves `signo` to `want`.

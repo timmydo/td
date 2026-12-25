@@ -1476,3 +1476,115 @@ fn an_interrupt_ends_a_read_under_a_prompt_that_ignores_it(
     }
     Ok(())
 }
+
+impl Fixture {
+    /// `fg`, with Ctrl-C typed before it hands the terminal over: its output has
+    /// been stopped with Ctrl-S, and the key lets it go on. What follows `fg` in
+    /// the line is `rest`.
+    fn interrupted_fg(&mut self, rest: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let go = self.directory.path().join("go");
+        self.ready(&format!(
+            "echo REA''DY; while [ ! -f go ]; do :; done; fg{rest}"
+        ))?;
+        self.terminal.master().write_all(b"\x13")?;
+        std::fs::write(&go, b"")?;
+        self.at_rest()?;
+        let shown = self.key(INTERRUPT)?;
+        std::fs::remove_file(go)?;
+        Ok(shown)
+    }
+
+    /// Leave, which nothing is to hold up.
+    fn leaves(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.say("exit")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.session.0.try_wait()?.is_none() {
+            assert!(Instant::now() < deadline, "the shell did not leave");
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    /// The children of the shell that lead or are in a job's group, by the state
+    /// the kernel gives each: one that nobody has waited for is a `Z`.
+    fn job_processes(&self) -> std::io::Result<String> {
+        let shell = self.session.0.id().to_string();
+        let mut states = String::new();
+        for entry in std::fs::read_dir("/proc")? {
+            let stat = std::fs::read_to_string(entry?.path().join("stat")).unwrap_or_default();
+            let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
+            let (state, parent, group) = (fields.next(), fields.next(), fields.next());
+            if parent == Some(&shell) && group != Some(&shell) {
+                states.push_str(state.unwrap_or_default());
+            }
+        }
+        Ok(states)
+    }
+}
+
+/// A job that waits for the terminal stays where it is when Ctrl-C comes before
+/// `fg` has handed it over, and what is typed next is the prompt's.
+#[test]
+fn a_job_not_brought_forward_reads_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let line = "{ read a; echo got=$a; }";
+    let shown = shell.shown(&format!("{line} &"))?;
+    shell.told(shown, "[1]+  Stopped ")?;
+    for _ in 0..3 {
+        shell.interrupted_fg("")?;
+        shell.at_rest()?;
+        assert!(shell.shown("echo ty''ped")?.contains("typed\r\n"));
+        assert!(shell.shown("jobs")?.contains("[1]+  Stopped "));
+    }
+    shell.brought_forward(line)?;
+    shell.prompt();
+    Ok(())
+}
+
+/// A job that stops while the shell's part of it reads the terminal reads no
+/// more until it goes on.
+#[test]
+fn a_stopped_job_reads_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let line = "./child -c 'echo $$ > pid; read x < hold' | { read a < /dev/tty; echo got=$a; }";
+    let hold = shell.fifo("hold")?;
+    shell.say(line)?;
+    let path = shell.directory.path().join("pid");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid = loop {
+        let pid = std::fs::read_to_string(&path).unwrap_or_default();
+        if pid.ends_with('\n') {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "the job did not start");
+        std::thread::yield_now();
+    };
+    shell.at_rest()?;
+    let sent = std::process::Command::new("kill")
+        .args(["-STOP", pid.trim()])
+        .status()?;
+    assert!(sent.success());
+    let shown = shell.prompt();
+    assert!(shown.contains("[1]+  Stopped "), "{shown:?}");
+    assert!(shell.shown("echo ty''ped")?.contains("typed\r\n"));
+    shell.brought_forward(line)?;
+    let_on(&hold)?;
+    shell.prompt();
+    Ok(())
+}
+
+/// A job whose thread cannot be started leaves no process, and nothing for the
+/// shell to wait for.
+#[test]
+fn a_job_that_cannot_start_leaves_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    // Room for less than the stack of one more thread.
+    shell.shown("read -r pages rest < /proc/$$/statm; ulimit -S -v $((pages * 4 + 6000))")?;
+    for line in ["( : )", ": | :", "( : ) &", "{ :; :; } &"] {
+        let shown = shell.shown(line)?;
+        assert!(shown.contains("cannot run job"), "{line}: {shown:?}");
+        assert_eq!(shell.job_processes()?, "", "{line}");
+    }
+    assert_eq!(shell.shown("wait; jobs")?.trim(), "");
+    shell.leaves()
+}
