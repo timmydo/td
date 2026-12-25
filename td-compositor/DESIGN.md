@@ -2902,7 +2902,7 @@ every buffer ceiling is fed one: the scene's surface total and its
 inactive-surface reservations, the per-client cursor allowance, the
 per-client buffer ceiling `client_surface_total` enforces. What a ceiling
 BOUNDS is still a byte count named per resource — `BufferCeiling` carries
-`host_bytes` and `device_bytes` — so `MAX_SCENE_BYTES` and its neighbours
+`host_bytes` and `device_bytes` — so `MIN_SCENE_BYTES` and its neighbours
 keep their names, and prose naming the LIMIT stays right to call them byte
 ceilings. Prose about the MEASURED side drops the word, because that side is
 a charge: `fits` takes one, which is what stops a kind being admitted by a
@@ -2949,10 +2949,11 @@ The four sites state their device limits:
   would count a dmabuf shown on two surfaces twice.
   Device memory across every client is bounded where each held buffer is
   charged once, by the runtime's leases (`Runtime::lease_dmabuf`), at
-  `MAX_SCENE_DEVICE_BYTES` (512 MiB): four times what the scene may copy,
-  since a held dmabuf keeps a client's allocation alive rather than growing
-  td's own memory, and about three clients' worth of the per-client limit
-  at UHD. On the target APUs device memory is ordinary RAM ("Device
+  `MAX_SCENE_DEVICE_BYTES` (512 MiB) whatever the output's size: at least
+  what the scene may copy, since a held dmabuf keeps a client's allocation
+  alive rather than growing td's own memory, and about three clients' worth
+  of the per-client limit at UHD. On the target APUs device memory is
+  ordinary RAM ("Device
   memory" in `applications/hardware-rendering.md`);
 - the per-client cursor allowance allows none. A cursor is drawn from
   linear bytes when it is committed, and a dmabuf has none until a copy
@@ -5610,9 +5611,17 @@ still make it materialise an image of full output size at once. Its buffer is
 released either way, because a client left waiting on a buffer it is entitled
 to reuse stops drawing altogether — a worse failure than the cursor it asked
 for not appearing. The complete
-scene retains at most 128 MiB. Rendering clips rows and columns to the output
-before visiting pixels. These are availability bounds against a same-user
-client, not isolation between mutually distrusting users.
+scene retains at most sixteen output frames of td's own memory at four
+bytes per pixel, never less than 128 MiB and, since a frame is at most
+32 MiB, never more than 512 MiB. It is one total for every client because
+windows on other workspaces and behind tabs keep their pixels, each a whole
+output: sixteen copied windows fit on any output, or eight GPU ones, which
+cost a snapshot and a copy destination each. Past it, the client whose
+commit does not fit is disconnected. No one connection reaches it, since
+its own budget above is at most 64 MiB, but several together can. Rendering
+clips rows and columns to the output before visiting pixels. These are
+availability bounds on what clients make td hold, not isolation between
+mutually distrusting users.
 
 A full seat queue closes that client's runtime subscription instead of
 blocking the evdev reader. The seat worker drains the bounded queue and

@@ -1347,6 +1347,7 @@ impl Runtime {
         };
         let mut scene = Scene::new();
         scene.set_cursor_plane(backend.cursor_plane());
+        scene.bound_to_output(backend.output().dimensions);
         Runtime {
             admission: crate::allocation::Alloc::UNLIMITED,
             scene,
