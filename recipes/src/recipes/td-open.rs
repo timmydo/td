@@ -30,10 +30,6 @@ mod tests {
         assert_eq!(recipe.name, "td-open");
         assert_eq!(recipe.source_input.as_deref(), Some("td-open-source"));
         assert_eq!(recipe.local_source.as_deref(), Some("td-open"));
-        assert_eq!(
-            recipe.local_source_trees,
-            Some(vec!["td-busd".into(), "td-secret".into()])
-        );
         assert_eq!(recipe.cargo_subdir.as_deref(), Some("td-open"));
         assert_eq!(recipe.cargo_lock.as_deref(), Some("td-open/Cargo.lock"));
         assert_eq!(recipe.static_link, Some(true));

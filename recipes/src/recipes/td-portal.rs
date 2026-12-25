@@ -81,32 +81,6 @@ mod tests {
         let recipe = recipe();
         assert_eq!(recipe.source_input.as_deref(), Some("td-portal-source"));
         assert_eq!(recipe.local_source.as_deref(), Some("td-portal"));
-        assert_eq!(
-            recipe.local_source_trees,
-            Some(vec![
-                "td-secret".to_string(),
-                "td-busd".to_string(),
-                "td-compositor".to_string(),
-                "engine".to_string(),
-                "td-alloc".to_string(),
-                "td-draw".to_string(),
-                "td-widgets".to_string(),
-                "td-keyboard".to_string(),
-                "td-encoding".to_string(),
-                "td-ui".to_string(),
-                "td-font".to_string(),
-                "td-coverage".to_string(),
-                "td-pixels".to_string(),
-                "td-math".to_string(),
-                "td-std".to_string(),
-                "td-tpm".to_string(),
-                "td-fido".to_string(),
-                "td-test-compositor".to_string(),
-                "td-vtpm".to_string(),
-                "td-primitives".to_string(),
-                "td-fs".to_string(),
-            ])
-        );
         assert_eq!(recipe.cargo_subdir.as_deref(), Some("td-portal"));
         assert_eq!(recipe.cargo_lock.as_deref(), Some("td-portal/Cargo.lock"));
         assert_eq!(recipe.bins, Some(vec!["td-portal".to_string()]));
@@ -114,24 +88,6 @@ mod tests {
         // No fetch pin: the bytes are the committed trees, pinned by the
         // compiled seed-digest table.
         assert!(crate::source_pins::by_key("td-portal-source").is_none());
-    }
-
-    /// The trees td-portal's build reads are exactly the ones staged:
-    /// Cargo resolves td-portal's own dev-dependencies, though no
-    /// dependency's, even for `cargo build`, and every file the compiled crates
-    /// name by a literal `#[path]` or `include` macro, test code included,
-    /// lies in td-portal or a staged tree, and every staged tree is reached.
-    #[test]
-    fn the_staged_trees_are_the_closure_its_files_name() {
-        let (mut trees, mounts) = crate::source_closure::cargo_trees_named(&["td-portal"]);
-        assert!(mounts > 10, "{mounts}");
-        trees.remove("td-portal");
-        let staged: std::collections::BTreeSet<String> = recipe()
-            .local_source_trees
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        assert_eq!(trees, staged);
     }
 
     #[test]

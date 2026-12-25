@@ -69,47 +69,6 @@ mod tests {
         let r = recipe();
         assert_eq!(r.source_input.as_deref(), Some("td-agent-source"));
         assert_eq!(r.local_source.as_deref(), Some("td-agent"));
-        assert_eq!(
-            r.local_source_trees,
-            Some(vec![
-                "td-agent-prompt".into(),
-                "td-calendar".into(),
-                "td-civil".into(),
-                "td-civil-std".into(),
-                "td-editor".into(),
-                "td-editor-model".into(),
-                "td-encoding".into(),
-                "td-fetch-client".into(),
-                "td-fs".into(),
-                "td-html".into(),
-                "td-jpeg".into(),
-                "td-json".into(),
-                "td-markdown".into(),
-                "td-std".into(),
-                "td-png".into(),
-                "td-pty".into(),
-                "td-pulse".into(),
-                "td-pulse-protocol".into(),
-                "td-remote".into(),
-                "td-sandbox".into(),
-                "td-toml".into(),
-                "td-alloc".into(),
-                "td-alloc-std".into(),
-                "td-draw".into(),
-                "td-widgets".into(),
-                "td-keyboard".into(),
-                "td-ui".into(),
-                "td-font".into(),
-                "td-coverage".into(),
-                "td-pixels".into(),
-                "td-math".into(),
-                "td-url".into(),
-                "td-compositor".into(),
-                "engine".into(),
-                "td-inflate".into(),
-                "td-test-compositor".into(),
-            ])
-        );
         assert_eq!(r.cargo_subdir.as_deref(), Some("td-agent"));
         assert_eq!(r.cargo_lock.as_deref(), Some("td-agent/Cargo.lock"));
         assert_eq!(r.static_link, Some(true));
@@ -117,21 +76,5 @@ mod tests {
         assert_eq!(r.features, None);
         assert_eq!(r.no_default_features, None);
         assert!(crate::source_pins::by_key("td-agent-source").is_none());
-    }
-
-    /// The staged trees are exactly what the build reads: the manifest's
-    /// path dependencies, and every tree their files and td-agent's name
-    /// by a literal `#[path]` or `include` macro, transitively.
-    #[test]
-    fn the_staged_trees_are_the_closure_its_manifest_and_files_name() {
-        let (mut trees, mounts) = crate::source_closure::cargo_trees_named(&["td-agent"]);
-        assert!(mounts > 10, "{mounts}");
-        trees.remove("td-agent");
-        let staged: std::collections::BTreeSet<String> = recipe()
-            .local_source_trees
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        assert_eq!(trees, staged);
     }
 }

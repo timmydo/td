@@ -788,9 +788,6 @@ recipes/src/shared.rs	allocating-conversion	25
 recipes/src/shared.rs	allocation-macro	40
 recipes/src/shared.rs	heap-owner	1
 recipes/src/shared.rs	unchecked-growth-or-clone	15
-recipes/src/source_closure.rs	allocating-conversion	14
-recipes/src/source_closure.rs	allocation-macro	1
-recipes/src/source_closure.rs	unchecked-growth-or-clone	10
 recipes/src/source_pins.rs	allocating-conversion	4
 recipes/src/source_watches.rs	allocation-macro	2
 recipes/src/source_watches.rs	unchecked-growth-or-clone	1

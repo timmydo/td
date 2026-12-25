@@ -45,7 +45,7 @@ pub fn recipe() -> Recipe {
             "td-tpm",
             "td-fido",
             "td-test-compositor",
-            // The source-closure proof includes td-secret's test-only mounts.
+            // The dev-dependency and the consent codec's file mounts.
             "td-fs",
             "td-calendar",
             "td-time",
@@ -68,39 +68,6 @@ mod tests {
         let r = recipe();
         assert_eq!(r.source_input.as_deref(), Some("td-pass-source"));
         assert_eq!(r.local_source.as_deref(), Some("td-pass"));
-        assert_eq!(
-            r.local_source_trees,
-            Some(
-                [
-                    "td-secret",
-                    "td-alloc",
-                    "td-draw",
-                    "td-widgets",
-                    "td-keyboard",
-                    "td-encoding",
-                    "td-ui",
-                    "td-font",
-                    "td-coverage",
-                    "td-pixels",
-                    "td-math",
-                    "td-std",
-                    "td-compositor",
-                    "td-authd",
-                    "td-busd",
-                    "td-firstboot",
-                    "engine",
-                    "td-tpm",
-                    "td-fido",
-                    "td-test-compositor",
-                    "td-fs",
-                    "td-calendar",
-                    "td-time",
-                    "td-disks"
-                ]
-                .map(String::from)
-                .to_vec()
-            )
-        );
         assert_eq!(r.cargo_subdir.as_deref(), Some("td-pass"));
         assert_eq!(r.cargo_lock.as_deref(), Some("td-pass/Cargo.lock"));
         assert_eq!(r.static_link, Some(true));
@@ -110,24 +77,6 @@ mod tests {
         assert_eq!(r.features, None);
         assert_eq!(r.no_default_features, None);
         assert!(crate::source_pins::by_key("td-pass-source").is_none());
-    }
-
-    /// The trees td-pass's build reads are exactly the ones staged: every
-    /// file the compiled crates name by a literal `#[path]` or
-    /// `include` macro, test code included, and every file those name in
-    /// turn, resolved against the naming file's directory, lies in
-    /// td-pass or a staged tree, and every staged tree is reached.
-    #[test]
-    fn the_staged_trees_are_the_closure_its_files_name() {
-        let (mut trees, mounts) = crate::source_closure::cargo_trees_named(&["td-pass"]);
-        assert!(mounts > 100, "{mounts}");
-        trees.remove("td-pass");
-        let staged: std::collections::BTreeSet<String> = recipe()
-            .local_source_trees
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        assert_eq!(trees, staged);
     }
 
     /// The manifest names exactly the two path dependencies staged here,

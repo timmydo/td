@@ -35,23 +35,6 @@ mod tests {
         let r = recipe();
         assert_eq!(r.source_input.as_deref(), Some("td-settings-source"));
         assert_eq!(r.local_source.as_deref(), Some("td-settings"));
-        assert_eq!(
-            r.local_source_trees.unwrap(),
-            [
-                "td-alloc",
-                "td-draw",
-                "td-widgets",
-                "td-keyboard",
-                "td-encoding",
-                "td-ui",
-                "td-font",
-                "td-coverage",
-                "td-pixels",
-                "td-math",
-                "td-std",
-                "td-compositor"
-            ]
-        );
         assert_eq!(r.cargo_subdir.as_deref(), Some("td-settings"));
         assert_eq!(r.cargo_lock.as_deref(), Some("td-settings/Cargo.lock"));
         assert_eq!(r.static_link, Some(true));

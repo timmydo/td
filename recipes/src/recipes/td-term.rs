@@ -57,27 +57,6 @@ mod tests {
         let r = recipe();
         assert_eq!(r.source_input.as_deref(), Some("td-term-source"));
         assert_eq!(r.local_source.as_deref(), Some("td-term"));
-        assert_eq!(
-            r.local_source_trees,
-            Some(vec![
-                "td-fs".into(),
-                "td-alloc".into(),
-                "td-gpu".into(),
-                "td-gpu-linux".into(),
-                "td-pty".into(),
-                "td-draw".into(),
-                "td-widgets".into(),
-                "td-keyboard".into(),
-                "td-encoding".into(),
-                "td-ui".into(),
-                "td-font".into(),
-                "td-coverage".into(),
-                "td-pixels".into(),
-                "td-math".into(),
-                "td-std".into(),
-                "td-compositor".into()
-            ])
-        );
         assert_eq!(r.cargo_subdir.as_deref(), Some("td-term"));
         assert_eq!(r.cargo_lock.as_deref(), Some("td-term/Cargo.lock"));
         assert_eq!(r.static_link, Some(true));

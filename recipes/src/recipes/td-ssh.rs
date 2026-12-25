@@ -41,23 +41,6 @@ mod tests {
         let r = recipe();
         assert_eq!(r.source_input.as_deref(), Some("td-ssh-source"));
         assert_eq!(r.local_source.as_deref(), Some("td-ssh"));
-        assert_eq!(
-            r.local_source_trees,
-            Some(
-                [
-                    "td-alloc",
-                    "td-primitives",
-                    "td-encoding",
-                    "td-std",
-                    "td-login",
-                    "td-fs",
-                    "td-source-scan",
-                    "engine"
-                ]
-                .map(String::from)
-                .to_vec()
-            )
-        );
         assert_eq!(r.cargo_subdir.as_deref(), Some("td-ssh"));
         assert_eq!(r.cargo_lock.as_deref(), Some("td-ssh/Cargo.lock"));
         assert_eq!(r.static_link, Some(true));

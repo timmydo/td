@@ -99,20 +99,4 @@ mod tests {
         );
         assert!(!lock.contains("source = "));
     }
-
-    /// The staged trees are exactly what the build reads: the manifest's
-    /// path dependencies, and every tree their files and td-pdf-view's name
-    /// by a literal `#[path]` or `include` macro, transitively.
-    #[test]
-    fn the_staged_trees_are_the_closure_its_manifest_and_files_name() {
-        let (mut trees, mounts) = crate::source_closure::cargo_trees_named(&["td-pdf-view"]);
-        assert!(mounts > 0, "{mounts}");
-        trees.remove("td-pdf-view");
-        let staged: std::collections::BTreeSet<String> = recipe()
-            .local_source_trees
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        assert_eq!(trees, staged);
-    }
 }

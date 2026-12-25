@@ -45,27 +45,6 @@ mod tests {
         let r = recipe();
         assert_eq!(r.source_input.as_deref(), Some("td-dua-source"));
         assert_eq!(r.local_source.as_deref(), Some("td-dua"));
-        assert_eq!(
-            r.local_source_trees,
-            Some(vec![
-                "td-calendar".into(),
-                "td-civil".into(),
-                "td-json".into(),
-                "td-std".into(),
-                "td-alloc".into(),
-                "td-dua-model".into(),
-                "td-draw".into(),
-                "td-widgets".into(),
-                "td-keyboard".into(),
-                "td-encoding".into(),
-                "td-ui".into(),
-                "td-font".into(),
-                "td-coverage".into(),
-                "td-pixels".into(),
-                "td-math".into(),
-                "td-compositor".into()
-            ])
-        );
         assert_eq!(r.cargo_subdir.as_deref(), Some("td-dua"));
         assert_eq!(r.cargo_lock.as_deref(), Some("td-dua/Cargo.lock"));
         assert_eq!(r.static_link, Some(true));

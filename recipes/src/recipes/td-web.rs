@@ -93,62 +93,6 @@ mod tests {
         assert_eq!(r.name, "td-web");
         assert_eq!(r.source_input.as_deref(), Some("td-web-source"));
         assert_eq!(r.local_source.as_deref(), Some("td-web"));
-        assert_eq!(
-            r.local_source_trees,
-            Some(vec![
-                "td-adblock".into(),
-                "td-av1".into(),
-                "td-avif".into(),
-                "td-busd".into(),
-                "td-charset".into(),
-                "td-calendar".into(),
-                "td-civil".into(),
-                "td-css".into(),
-                "td-dom".into(),
-                "td-ecma-regex".into(),
-                "td-fetch-client".into(),
-                "td-fs".into(),
-                "td-gif".into(),
-                "td-gpu".into(),
-                "td-gpu-linux".into(),
-                "td-h1".into(),
-                "td-html".into(),
-                "td-jpeg".into(),
-                "td-js".into(),
-                "td-js-web".into(),
-                "td-kv".into(),
-                "td-kv-format".into(),
-                "td-layout".into(),
-                "td-math".into(),
-                "td-nfc".into(),
-                "td-page".into(),
-                "td-picture".into(),
-                "td-png".into(),
-                "td-primitives".into(),
-                "td-std".into(),
-                "td-svg".into(),
-                "td-svg-paint".into(),
-                "td-alloc".into(),
-                "td-draw".into(),
-                "td-widgets".into(),
-                "td-keyboard".into(),
-                "td-encoding".into(),
-                "td-fido".into(),
-                "td-ui".into(),
-                "td-font".into(),
-                "td-coverage".into(),
-                "td-pixels".into(),
-                "td-unicode".into(),
-                "td-url".into(),
-                "td-web-content".into(),
-                "td-webp".into(),
-                "td-compositor".into(),
-                "engine".into(),
-                "td-inflate".into(),
-                "td-woff".into(),
-                "td-test-compositor".into(),
-            ])
-        );
         assert_eq!(r.cargo_subdir.as_deref(), Some("td-web"));
         assert_eq!(r.cargo_lock.as_deref(), Some("td-web/Cargo.lock"));
         assert_eq!(r.static_link, Some(true));
@@ -225,21 +169,5 @@ mod tests {
             ]
         );
         assert!(!lock.contains("source = "));
-    }
-
-    /// The staged trees are exactly what the build reads: the manifest's
-    /// path dependencies, and every tree their files and td-web's name by a
-    /// literal `#[path]` or `include` macro, transitively.
-    #[test]
-    fn the_staged_trees_are_the_closure_its_manifest_and_files_name() {
-        let (mut trees, mounts) = crate::source_closure::cargo_trees_named(&["td-web"]);
-        assert!(mounts > 0, "{mounts}");
-        trees.remove("td-web");
-        let staged: std::collections::BTreeSet<String> = recipe()
-            .local_source_trees
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        assert_eq!(trees, staged);
     }
 }

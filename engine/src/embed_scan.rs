@@ -118,6 +118,12 @@ fn is_top_level(bare: &str, at: usize) -> bool {
 /// attribute this scanner can resolve. Attributes between the path and its
 /// module do not change that path. Inline-module path bases stay uncertain.
 pub fn has_unresolved_modules(code: &str) -> bool {
+    declares_out_of_line_module(&without_path_modules(code))
+}
+
+/// Blank declarations already resolved by a top-level literal path.
+/// Callers walking default module names must not follow their shadows.
+pub fn without_path_modules(code: &str) -> String {
     let mut resolved = Vec::new();
     let bare = blank_literals(code);
     for (at, _) in code_embed_literals(code) {
@@ -146,7 +152,7 @@ pub fn has_unresolved_modules(code: &str) -> bool {
             }
         }
     }
-    declares_out_of_line_module(&blank(code, &resolved))
+    blank(code, &resolved)
 }
 
 /// The byte spans of `code` (comments cut) that an exact `#[cfg(test)]`
@@ -627,10 +633,14 @@ pub fn td_files_embedded(dir: &str, text: &str) -> Vec<String> {
 /// Whether `code` (comments cut) declares a module whose body is another
 /// file — `mod name;` — and so reads more than its own bytes.
 pub fn declares_out_of_line_module(code: &str) -> bool {
-    let mut from = 0usize;
-    while let Some(at) = code.get(from..).and_then(|rest| rest.find("mod")) {
-        let start = from.saturating_add(at);
-        from = start.saturating_add(3);
+    module_declarations(code).any(|(_, _, inline)| !inline)
+}
+
+/// The delimiter byte, name and whether the module opens an inline body.
+/// Cut comments and blank literals before resolving the module tree.
+pub fn module_declarations(code: &str) -> impl Iterator<Item = (usize, &str, bool)> {
+    code.match_indices("mod").filter_map(|(start, _)| {
+        let from = start.saturating_add(3);
         let bounded = !code
             .get(..start)
             .and_then(|s| s.chars().next_back())
@@ -644,11 +654,18 @@ pub fn declares_out_of_line_module(code: &str) -> bool {
             .find(|c: char| !(c.is_alphanumeric() || c == '_'))
             .unwrap_or(rest.len());
         let after = rest.get(name_len..).unwrap_or("").trim_start();
-        if bounded && name_len > 0 && after.starts_with(';') {
-            return true;
+        if bounded && name_len > 0 && after.starts_with([';', '{']) {
+            rest.get(..name_len).map(|name| {
+                (
+                    code.len().saturating_sub(after.len()),
+                    name,
+                    after.starts_with('{'),
+                )
+            })
+        } else {
+            None
         }
-    }
-    false
+    })
 }
 
 /// `rel` joined onto repository-relative directory `dir` with `.` and `..`
@@ -867,6 +884,15 @@ mod tests {
 
     #[test]
     fn code_embeds_exclude_source_fixtures_and_modules_keep_their_bases() {
+        assert!(!super::declares_out_of_line_module(
+            &super::without_path_modules("#[path = \"other.rs\"] mod shadow;")
+        ));
+        assert_eq!(
+            super::module_declarations("mod a; pub mod r#type; mod b {mod c;}")
+                .map(|(_, name, inline)| (name, inline))
+                .collect::<Vec<_>>(),
+            [("a", false), ("type", false), ("b", true), ("c", false)]
+        );
         let code = r##"const EXAMPLE: &str = r#"include!("fake.inc")"#;
 #[path = "real.inc"]
 #[allow(dead_code)]

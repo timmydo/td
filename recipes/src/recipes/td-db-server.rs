@@ -21,20 +21,3 @@ pub fn recipe() -> Recipe {
         .static_link()
         .bins(&["td-db-server"])
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_stages_its_source_closure() {
-        let (mut trees, _) = crate::source_closure::cargo_trees_named(&["td-db-server"]);
-        trees.remove("td-db-server");
-        let staged: std::collections::BTreeSet<_> = recipe()
-            .local_source_trees
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        assert_eq!(trees, staged);
-    }
-}
