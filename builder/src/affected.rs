@@ -3783,6 +3783,13 @@ pub(crate) fn no_std_cli(admission: &allocation::Alloc, args: &[String]) -> Exit
     }
 }
 
+/// The unit tests a crate's fixture build runs when not all of them. The
+/// feature changes one function of td-agent's `key.rs`, as a test there
+/// holds, so its ordinary run has the others already.
+fn fixture_units(krate: &str) -> Option<&'static str> {
+    (krate == "td-agent").then_some("key::")
+}
+
 fn native_compositor(
     admission: &allocation::Alloc,
     root: &Path,
@@ -3806,7 +3813,10 @@ fn native_compositor(
         root,
         manifest,
         krate.trusted_test_root,
-        krate.native_fixture_feature.as_deref(),
+        krate
+            .native_fixture_feature
+            .as_deref()
+            .map(|feature| (feature, fixture_units(&krate.name))),
         capture,
     )
 }

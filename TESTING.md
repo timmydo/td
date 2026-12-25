@@ -149,11 +149,13 @@ native gate first tests the default binary, then uses a fresh separate
 target directory for that feature's library tests (a crate without a
 library: its binary's unit tests), ignored
 `native_compositor::fixture::` process cases, and strict all-target Clippy.
-Both process legs require positive passing summaries. This is a test-build
-declaration, not a shipping feature or a broader affected-path mapping.
-The runner removes ambient `TD_EDITOR_TEST_FILE_BARRIER` and
-`TD_EDITOR_TEST_QUEUE_BARRIER`; only the owned process fixture may give
-those scheduling endpoints to its child editor.
+Every leg requires a positive passing summary. For td-agent, whose feature
+changes one function of `key.rs`, the unit leg runs that module's tests
+alone (`fixture_units`, `builder/src/affected.rs`), as the ordinary run has
+the rest. This is a test-build declaration, not a shipping feature or a
+broader affected-path mapping. The runner removes ambient
+`TD_EDITOR_TEST_FILE_BARRIER` and `TD_EDITOR_TEST_QUEUE_BARRIER`; only the
+owned process fixture may give those scheduling endpoints to its child editor.
 
 Each crate reserves `target/td-native-fixture` for test-only builds.
 The runner creates and owns a fresh `out` target there for each invocation.

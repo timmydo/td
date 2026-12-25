@@ -190,6 +190,9 @@ const THREADS: &str = "--test-threads=8";
 #[derive(Clone, Copy)]
 struct Fixture<'a> {
     feature: &'a str,
+    /// Only the unit tests this names, for a crate whose feature changes no
+    /// others: its ordinary run has those.
+    units: Option<&'a str>,
     target: &'a Path,
     build: &'a Path,
 }
@@ -239,7 +242,7 @@ fn test_command(
     if let Some((fixture, unit)) = fixture {
         fixture.configure(&mut cmd);
         if let Some(unit) = unit {
-            cmd.arg(unit);
+            cmd.arg(unit).args(fixture.units);
         } else {
             cmd.args(["--test", "control_process", "native_compositor::fixture::"])
                 .args(["--", "--ignored", THREADS]);
@@ -500,7 +503,7 @@ impl Compositor {
         root: &Path,
         manifest: &str,
         trusted: Option<&str>,
-        fixture_feature: Option<&str>,
+        fixture: Option<(&str, Option<&str>)>,
         capture: Option<Preflight<'_>>,
     ) -> Result<()> {
         let root = root
@@ -524,15 +527,7 @@ impl Compositor {
                 .as_ref()
                 .map_err(|reason| allocation::string_in(admission, reason).unwrap_or_default())?;
             let start = Instant::now();
-            let result = run_consumer(
-                admission,
-                &root,
-                manifest,
-                binary,
-                trusted,
-                fixture_feature,
-                log,
-            );
+            let result = run_consumer(admission, &root, manifest, binary, trusted, fixture, log);
             times.consumer = start.elapsed();
             result
         };
@@ -650,14 +645,14 @@ fn run_consumer(
     manifest: &str,
     binary: &Path,
     trusted: Option<&str>,
-    fixture_feature: Option<&str>,
+    fixture: Option<(&str, Option<&str>)>,
     capture: Option<Capture<'_>>,
 ) -> Result<()> {
     run_cases_with(
         test_command(root, manifest, binary, trusted, None)?,
         capture,
     )?;
-    if let Some(feature) = fixture_feature {
+    if let Some((feature, units)) = fixture {
         // A caller's custom output directory could itself be the fixture path.
         let cached = if [
             "CARGO_TARGET_DIR",
@@ -680,6 +675,7 @@ fn run_consumer(
         };
         let fixture = Fixture {
             feature,
+            units,
             target,
             build,
         };
@@ -862,6 +858,7 @@ mod tests {
                 Some((
                     Fixture {
                         feature: "test-file-barrier",
+                        units: Some("key::"),
                         target: Path::new("/repo/private"),
                         build: Path::new("/repo/objects"),
                     },
@@ -886,6 +883,7 @@ mod tests {
                 .any(|(key, value)| key == "CARGO_BUILD_BUILD_DIR"
                     && value == Some("/repo/objects".as_ref())));
             assert_eq!(args.contains(&"--bins"), unit == Some("--bins"));
+            assert_eq!(args.last() == Some(&"key::"), unit.is_some());
             assert_eq!(
                 args.contains(&"native_compositor::fixture::"),
                 unit.is_none()

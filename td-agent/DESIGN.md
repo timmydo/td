@@ -8861,8 +8861,9 @@ of its own: the gate metadata names
 is that the walk checks from the directory `TD_AGENT_TEST_KEY_ROOT`
 names, which the case makes canonical, rather than `/`; nothing ships
 with it. That build costs every td-agent native run a second build of
-the crate, in a target directory of its own, its library tests and its
-strict Clippy.
+the crate, in a target directory of its own, the unit tests of `key.rs`,
+the one module the feature reaches (`TESTING.md`, "Native compositor
+fixture builds"), and its strict Clippy.
 
 **Tests the ordinary run leaves out.** The git units run where a `git`
 is on PATH, as in the host preflight. Desktop source lookup also
