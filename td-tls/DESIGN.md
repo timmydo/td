@@ -419,5 +419,45 @@ TLS 1.3 and 1.2, both roles, and the root table are there, and:
 - **A review of its own** for the server, for TLS 1.2, and for what the time
   of a server's private-key operations shows, beside one of both crates
   whole.
-- **A first period** in which only low-risk connections between td's own
-  programs use td-tls, with refusals logged, before mail and the browser.
+- **A first period**, which has ended as below.
+
+### The first period
+
+td-tls and Rustls are both in use for a short time, the one exception to
+atomic migrations. It starts when every other condition holds. Three
+connections use td-tls, all made on the forge machine by a unit `tls-trial`,
+once a minute each:
+
+| Client | Server | Certificate |
+| --- | --- | --- |
+| `td-curl` on td-tls | the review gateway, `td-https` on Rustls, at `code.tdlinux.org:443` | its public one, under the root table |
+| `td-curl` on td-tls | a second `td-https` on td-tls, on a loopback port | one made for the trial, its own only anchor |
+| `td-curl` on Rustls | the same second `td-https` | the same |
+
+Each asks for `/` with no cookie or other credential, and drops the answer.
+The second gateway has no application behind it: its empty 502 is the answer
+expected. Each connection is made alternately with TLS 1.3 and with TLS 1.2,
+but for a server on Rustls, which chooses. Nothing else uses td-tls: not the
+review gateway's own answers, not td-net's downloads, not mail, not the
+browser, not ACME.
+
+- **Logged.** One line for each refusal, on either side: the time, the row,
+  the side, the version if settled, and the `Error`, with td-x509's reason. No
+  address, content or key. A client that gets no answer at all is a refusal
+  too. Every hour, one line with the count made and refused for each row. The
+  unit's log is `/var/log/svc/tls-trial.log`, and the hourly lines also go to
+  a file of the trial's own that rotation does not reach.
+- **Switched back.** td-tls is chosen by one argument in the unit's command,
+  and no program's default is it. `td-svc stop tls-trial` ends all three
+  connections at once; nothing else depends on them.
+- **The end.** 14 days after the start. The landing that starts the period
+  writes the last day here and into the unit's program, which makes no
+  connection after it. The day is not moved. By then either the cutover is
+  submitted, or a landing deletes the trial and its use of td-tls. Another
+  period is a new decision of the owner's.
+- **For the cutover to follow.** Every row made at least nine in ten of its
+  20,160 connections. Every refusal has a cause that is written down, and none
+  is a fault of td-tls or td-x509. A fault found there ends the period as
+  failed. The code of both crates is still that which the period ran.
+
+The cutover is then one landing, for every consumer, as above.
