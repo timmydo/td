@@ -3150,6 +3150,15 @@ impl Conversation {
         &mut self,
         grants: Vec<crate::workspace::Shared>,
     ) -> Result<(), String> {
+        let meta = self.with_directory_grants(grants)?;
+        self.keep(meta)
+    }
+
+    /// `meta` with `grants`, or why it has no room for them.
+    pub fn with_directory_grants(
+        &self,
+        grants: Vec<crate::workspace::Shared>,
+    ) -> Result<Meta, String> {
         let mut meta = self.meta.clone();
         for grant in meta.directory_grants.iter().chain(&grants) {
             if !meta.directory_exposures.contains(&grant.path) {
@@ -3161,7 +3170,7 @@ impl Conversation {
         if grown && trimmed(&mut meta).len() as u64 > MAX_META - META_ROOM {
             return Err("the conversation's record has no room for another grant".into());
         }
-        self.keep(meta)
+        Ok(meta)
     }
 
     /// Records repository `repository` checked out in `meta`, once.
@@ -4892,6 +4901,48 @@ pub mod tests {
         drop(conversation);
         let (conversation, _) = Conversation::open(&state, &id, None, LOCK_WAIT).unwrap();
         assert_eq!(conversation.meta().title, "Still here");
+        // The refs its worktrees are based on are never forgotten.
+        let based = |n: usize| Tracked {
+            remote: "https://example.com/td.git".into(),
+            base: format!("base/{n}"),
+            id: commit.clone(),
+        };
+        let entry = |tracked: &Tracked| crate::workspace::Entry {
+            remote: tracked.remote.clone(),
+            base: tracked.base.clone(),
+            branch: "b".into(),
+            sparse: None,
+            store: "/s".into(),
+            repository: "/r".into(),
+            id: "i".into(),
+            checkout: "/c".into(),
+        };
+        let mut meta = conversation.meta().clone();
+        meta.directory_grants.clear();
+        meta.directory_exposures.clear();
+        for (bases, others) in [(3, 1000), (1000, 3)] {
+            let bases: Vec<_> = (0..bases).map(based).collect();
+            meta.workspace = Some(Workspace::Repositories(crate::workspace::Repositories {
+                template: "t".into(),
+                name: "t".into(),
+                entries: bases.iter().take(100).map(entry).collect(),
+            }));
+            let kept: Vec<_> = bases.iter().take(100).cloned().collect();
+            meta.tracked = bases;
+            meta.tracked.extend((0..others).map(|n| Tracked {
+                base: format!("other/{n}"),
+                ..based(0)
+            }));
+            let before = meta.tracked.len();
+            let text = trimmed(&mut meta);
+            assert!(text.len() as u64 <= MAX_META - META_ROOM, "{}", text.len());
+            assert!(meta.tracked.starts_with(&kept));
+            assert!(meta.tracked.len() < before);
+            assert_eq!(
+                meta.tracked.last().unwrap().base,
+                format!("other/{}", others - 1)
+            );
+        }
     }
 
     #[test]

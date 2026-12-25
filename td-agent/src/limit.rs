@@ -113,7 +113,8 @@ pub fn summary(bound: u64, model: Option<&Model>) -> u64 {
         visible: bound.saturating_mul(4) / 5,
         least: bound,
     };
-    room.limit(model, light(model).map(|_| "low")).most
+    let reasons = model.is_some_and(|m| m.supports("reasoning"));
+    room.limit(model, reasons.then_some("low")).most
 }
 
 /// The effort a request that needs little thought is sent with: low, or
@@ -188,6 +189,11 @@ mod tests {
             assert_eq!(summary(bound, None), bound);
         }
         assert_eq!(summary(CEILING, Some(&thinks)), CEILING);
+        // Nor does one whose list names no effort td-agent sends.
+        let mut other = thinks.clone();
+        other.efforts = vec!["none".into()];
+        assert_eq!(light(Some(&other)), None);
+        assert_eq!(summary(20_000, Some(&other)), 20_000);
         // Never past the model's largest completion.
         let small = model(r#""reasoning""#, "1000");
         for limit in [

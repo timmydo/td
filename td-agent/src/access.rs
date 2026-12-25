@@ -46,14 +46,29 @@ pub fn admitted(state: &StateDir, requested: &[Shared]) -> Result<Vec<Shared>, S
     Ok(grants)
 }
 
-/// What a grant's card says beneath its title.
+/// What a grant's card says beneath its title; or why there is none,
+/// since the person must see the whole path.
 pub fn card(
     admission: &td_alloc::Alloc,
     path: &Path,
     write: bool,
-) -> Result<Vec<String>, td_alloc::Error> {
+) -> Result<Vec<String>, &'static str> {
     let shown = format_args!("{}", crate::tools::Visible(path.display()));
-    let shown = td_alloc::format_in(admission, shown).map_err(|_| td_alloc::Error)?;
+    let shown = td_alloc::format_in(admission, shown).map_err(|_| NO_MEMORY)?;
+    if shown.len() > td_ui::confirmations::DETAIL_BYTES {
+        return Err("the directory's path is longer than a card can show whole, so nobody was asked; request one with a shorter path");
+    }
+    details(admission, shown, path, write).map_err(|_| NO_MEMORY)
+}
+
+const NO_MEMORY: &str = "there is no memory for the grant's card";
+
+fn details(
+    admission: &td_alloc::Alloc,
+    shown: String,
+    path: &Path,
+    write: bool,
+) -> Result<Vec<String>, td_alloc::Error> {
     let kept = "This conversation's commands and tools will retain this directory grant until revoked or deleted. Programs in it can run with the workspace's authority.";
     let mut details = td_alloc::with_capacity_in(admission, 3)?;
     td_alloc::push_in(admission, &mut details, shown)?;
@@ -150,6 +165,13 @@ mod tests {
             }
         }
         assert!(super::card(&td_alloc::Alloc::new(3), &root, true).is_err());
+        // Nor a path the card could not show whole.
+        let long = |bytes: usize| std::path::PathBuf::from(format!("/{}", "d".repeat(bytes - 1)));
+        let shown = card(&long(4096), false);
+        let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
+        td_ui::confirmations::Model::new("t", "Allow", &shown, (), 0u64).unwrap();
+        let refused = super::card(&unlimited, &long(4097), false);
+        assert!(refused.unwrap_err().contains("shorter path"));
         std::fs::remove_dir(root.join("td/.git")).unwrap();
         assert_eq!(card(&root, true).len(), 2);
     }

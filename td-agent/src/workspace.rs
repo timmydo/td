@@ -1274,7 +1274,10 @@ fn repositories_below(
                 }
                 let dir = entry.path();
                 if !is_repository(&dir) {
-                    td_alloc::push_in(admission, &mut below, dir)?;
+                    // The last level's are not looked into.
+                    if depth + 1 < LOOK_DEPTH {
+                        td_alloc::push_in(admission, &mut below, dir)?;
+                    }
                     continue;
                 }
                 found += 1;
@@ -2529,6 +2532,9 @@ mod tests {
             "{below}"
         );
         assert_eq!(said("plain"), None);
+        // One allocation for each level looked into below the first.
+        let two = td_alloc::Alloc::new(2);
+        assert_eq!(repositories_warning(&two, &base.join("plain")), Ok(None));
         std::os::unix::fs::symlink(base.join("src/td"), base.join("plain/link")).unwrap();
         assert_eq!(said("plain"), None);
         for n in 0..=LOOK_ENTRIES {

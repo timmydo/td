@@ -112,10 +112,10 @@ fn broker_keeper() {
     };
     let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
     // Twice, as an `attach` cut short may just have started one.
-    for _ in 0..2 {
-        let _ = program(&home).args(["serve", "--stop"]).output();
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let stop = || program(&home).args(["serve", "--stop"]).output();
+    let _ = stop();
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = stop();
 }
 
 /// The program with its home, state and configuration in `home`.

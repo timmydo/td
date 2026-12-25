@@ -3782,7 +3782,8 @@ fn directory_warning(
     let Some(warning) = workspace::repositories_warning(admission, path)? else {
         return Ok(None);
     };
-    td_alloc::format_in(admission, format_args!("{}: {warning}", path.display()))
+    let path = crate::tools::Visible(path.display());
+    td_alloc::format_in(admission, format_args!("{path}: {warning}"))
         .map(Some)
         .map_err(|_| td_alloc::Error)
 }
@@ -4437,6 +4438,17 @@ mod tests {
         );
         given.iter_mut().for_each(|shared| shared.write = false);
         assert!(look(&given).is_empty());
+        let hidden = home.join("a\u{202e}b");
+        std::fs::create_dir_all(hidden.join(".git")).unwrap();
+        let warnings = look(&[crate::workspace::Shared {
+            path: hidden,
+            write: true,
+        }]);
+        assert!(
+            warnings.iter().all(|w| w.contains("/a<U+202E>b: ")),
+            "{warnings:?}"
+        );
+        assert_eq!(warnings.len(), 1);
         let (admitted, refused) = own_shared(
             &template(Some(vec![shared("~/gone", false)])),
             Some(&places),

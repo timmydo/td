@@ -6002,15 +6002,20 @@ impl Session {
                 return Ok(Err(why));
             }
             let mut combined = client.shared_for(workspace).to_vec();
-            combined.extend(grants.clone());
+            combined.extend_from_slice(&grants);
             if let Err(why) =
                 crate::workspace::policy(workspace, &state, &meta.id, &combined, &meta.prepared)
             {
                 return Ok(Err(why));
             }
+            // Before anybody is asked for what could not be recorded.
+            if let Err(why) = self.conversation.with_directory_grants(grants.clone()) {
+                return Ok(Err(why));
+            }
             let admission = td_alloc::Alloc::UNLIMITED;
-            let Ok(details) = crate::access::card(&admission, &path, access == "write") else {
-                return Ok(Err("there is no memory for the grant's card".into()));
+            let details = match crate::access::card(&admission, &path, access == "write") {
+                Ok(details) => details,
+                Err(why) => return Ok(Err(why.into())),
             };
             if let Err(why) = self.explicit_access(
                 started,
