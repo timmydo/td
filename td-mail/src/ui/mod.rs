@@ -3105,12 +3105,7 @@ mod frame_tests {
     use super::*;
     use crate::config::PasswordSource;
     use crate::jmap::types::Mailbox;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use td_ui::window::{NoClipboard, PointerPhase};
-
-    /// How many `setup`s this process has made: parallel tests can read
-    /// one clock tick, so the time alone does not keep their state apart.
-    static SETUPS: AtomicU64 = AtomicU64::new(0);
 
     fn account() -> AccountConfig {
         AccountConfig {
@@ -3124,9 +3119,12 @@ mod frame_tests {
         }
     }
 
-    fn setup() -> Setup {
+    /// A setup and the state directory its drafts are kept in, which goes
+    /// with the guard.
+    fn setup() -> (td_fs::TempDir, Setup) {
+        let state = td_fs::TempDir::new("mail-window").unwrap();
         let regex = |pattern: &str| Arc::new(UserRegex::compile(pattern).unwrap());
-        Setup {
+        let setup = Setup {
             accounts: vec![account()],
             account_names: vec!["test".to_string()],
             page_size: 50,
@@ -3144,23 +3142,12 @@ mod frame_tests {
                 min_training: 20,
             },
             offline: true,
-            draft_dir: Some(
-                std::env::temp_dir()
-                    .join(format!(
-                        "td-mail-state-{}-{}-{}",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_nanos(),
-                        SETUPS.fetch_add(1, Ordering::Relaxed)
-                    ))
-                    .join("drafts"),
-            ),
+            draft_dir: Some(state.path().join("drafts")),
             connector: None,
             spam_model: Arc::new(std::sync::Mutex::new(crate::spam::SpamModel::default())),
             config_path: None,
-        }
+        };
+        (state, setup)
     }
 
     /// The text of the pane's shown document.
@@ -3190,8 +3177,15 @@ mod frame_tests {
     /// A session on the mailbox list, with the backend's channel ends in
     /// the test's hands, holding three mailboxes, which the list orders
     /// by role: the inbox, the trash, the archive.
-    fn session(mouse: bool) -> (Session, Receiver<BackendCommand>, Sender<BackendResponse>) {
-        let setup = setup();
+    fn session(
+        mouse: bool,
+    ) -> (
+        td_fs::TempDir,
+        Session,
+        Receiver<BackendCommand>,
+        Sender<BackendResponse>,
+    ) {
+        let (state, setup) = setup();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
         let mut session = Session::new(
@@ -3210,7 +3204,7 @@ mod frame_tests {
             ])))
             .unwrap();
         assert_eq!(session.poll(0), Flow::Continue);
-        (session, cmd_rx, resp_tx)
+        (state, session, cmd_rx, resp_tx)
     }
 
     /// A setup the configuration refuses leaves the account and the view
@@ -3218,7 +3212,7 @@ mod frame_tests {
     /// replaced.
     #[test]
     fn a_refused_setup_is_a_note_and_changes_nothing() {
-        let (mut session, cmd_rx, _resp_tx) = session(true);
+        let (_state, mut session, cmd_rx, _resp_tx) = session(true);
         session.set_up_account("test", "mx.td.dev", "me@td.dev");
         assert_eq!(
             session.note.as_deref(),
@@ -3249,7 +3243,7 @@ mod frame_tests {
     /// asks the same way, before its list's fetch.
     #[test]
     fn accounts_keep_their_backends_and_r_reconnects_the_shown_one() {
-        let mut setup = setup();
+        let (_state, mut setup) = setup();
         let mut work = account();
         work.name = "work".to_string();
         work.well_known_url = "https://mail.example.com/.well-known/jmap".to_string();
@@ -3353,7 +3347,7 @@ mod frame_tests {
     #[test]
     fn the_account_tree_opens_an_accounts_folder_and_spares_a_draft() {
         let state = crate::testing::tempdir().unwrap();
-        let mut setup = setup();
+        let (_state, mut setup) = setup();
         setup.draft_dir = Some(state.path().join("drafts"));
         let mut work = account();
         work.name = "work".to_string();
@@ -3444,7 +3438,7 @@ mod frame_tests {
         [Sender<BackendResponse>; 2],
     ) {
         let state = crate::testing::tempdir().unwrap();
-        let mut setup = setup();
+        let (_state, mut setup) = setup();
         setup.draft_dir = Some(state.path().join("drafts"));
         let mut work = account();
         work.name = "work".to_string();
@@ -3739,7 +3733,7 @@ mod frame_tests {
 
     #[test]
     fn scrolling_a_single_accounts_folder_page_checks_its_counts() {
-        let (mut session, commands, _) = session(false);
+        let (_state, mut session, commands, _) = session(false);
         session.setup.offline = false;
         session.sync_interval = Some(Duration::from_secs(60));
         session.last_sync = Instant::now() - Duration::from_secs(61);
@@ -3755,7 +3749,7 @@ mod frame_tests {
     #[test]
     fn typing_in_a_draft_refreshes_the_single_inbox_count_without_a_stream() {
         let state = td_fs::TempDir::new("td-mail-idle-draft").unwrap();
-        let (mut session, commands, responses) = session(false);
+        let (_state, mut session, commands, responses) = session(false);
         session.setup.draft_dir = Some(state.path().join("drafts"));
         session.setup.offline = false;
         session.sync_interval = Some(Duration::from_secs(60));
@@ -3782,7 +3776,7 @@ mod frame_tests {
     #[test]
     fn push_updates_the_open_accounts_counts_without_interrupting_a_draft() {
         let state = td_fs::TempDir::new("td-mail-push-draft").unwrap();
-        let (mut session, commands, responses) = session(false);
+        let (_state, mut session, commands, responses) = session(false);
         session.setup.draft_dir = Some(state.path().join("drafts"));
         session.setup.offline = false;
         responses
@@ -4284,7 +4278,7 @@ mod frame_tests {
     /// is told, so it holds nothing for a decision nothing would send.
     #[test]
     fn a_missing_connector_fails_the_connection() {
-        let mut setup = setup();
+        let (_state, mut setup) = setup();
         setup.offline = false;
         let (cmd_tx, cmd_rx) = mpsc::channel();
         setup.ask_connection(&account(), &cmd_tx, true);
@@ -4306,7 +4300,7 @@ mod frame_tests {
     /// is answered from the cache.
     #[test]
     fn r_offline_says_so_and_fetches_from_the_cache() {
-        let (mut session, cmd_rx, _resp_tx) = session(false);
+        let (_state, mut session, cmd_rx, _resp_tx) = session(false);
         key(&mut session, "R");
         assert_eq!(
             session.note.as_deref(),
@@ -4607,7 +4601,7 @@ mod frame_tests {
     fn the_window_draws_a_messages_pictures_at_their_multiple() {
         const LOGO: [u8; 3] = [210, 40, 30];
         const PHOTO: [u8; 3] = [30, 160, 60];
-        let (mut session, cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, cmd_rx, resp_tx) = session(true);
         let part = |id: &str, name: &str, cid: Option<&str>| crate::jmap::types::BodyPart {
             part_id: id.to_string(),
             blob_id: Some(format!("blob-{id}")),
@@ -4722,7 +4716,7 @@ mod frame_tests {
     /// text, and a view without a page lets its pages go.
     #[test]
     fn an_html_message_is_its_styled_page_and_the_keys_scroll_it() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         let mut html = String::from("<style>.gone{display:none}</style><p>first words");
         html.push_str("<span class=gone>hidden words</span>");
         for n in 0..200 {
@@ -4776,7 +4770,7 @@ mod frame_tests {
     /// window's poll, which asks for the next part once it is answered.
     #[test]
     fn a_picture_answered_reaches_its_view_and_the_next_is_asked() {
-        let (mut session, cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, cmd_rx, resp_tx) = session(true);
         let picture = |blob: &str, cid: &str| crate::jmap::types::BodyPart {
             part_id: blob.to_string(),
             blob_id: Some(blob.to_string()),
@@ -4818,7 +4812,7 @@ mod frame_tests {
     /// The window's poll takes the pages the page thread made, and redraws.
     #[test]
     fn the_poll_takes_the_pages_made_and_redraws() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         show_html(&mut session, &resp_tx, "<p>first words");
         session.prepare_frame();
         assert!(session.shown_page().is_none());
@@ -4835,7 +4829,7 @@ mod frame_tests {
     /// made whole.
     #[test]
     fn a_page_is_made_again_for_its_body_and_its_note_leads_the_status() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         let mut html = String::from("<p>");
         html.push_str(&"word ".repeat(crate::compose::HTML_LIMITS.input / 5));
         html.push_str("past the limit");
@@ -4861,7 +4855,7 @@ mod frame_tests {
 
     #[test]
     fn page_keyboard_selection_copies_only_while_the_message_is_shown() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         show_html(&mut session, &resp_tx, "<p>abc</p>");
         session.settle_work();
         let mut board = Board::new();
@@ -4880,7 +4874,7 @@ mod frame_tests {
 
     #[test]
     fn page_keyboard_selection_cannot_copy_the_previous_message_while_loading() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         show_html(&mut session, &resp_tx, "<p>old message</p>");
         session.settle_work();
         key(&mut session, "h");
@@ -4899,7 +4893,7 @@ mod frame_tests {
 
     #[test]
     fn page_keyboard_selection_keeps_visible_headers_in_place() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         show_html(&mut session, &resp_tx, &"<p>words</p>".repeat(100));
         session.settle_work();
         key(&mut session, "S-Right");
@@ -4908,7 +4902,7 @@ mod frame_tests {
 
     #[test]
     fn page_keyboard_selection_stays_on_one_tall_line() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         show_html(
             &mut session,
             &resp_tx,
@@ -4925,7 +4919,7 @@ mod frame_tests {
     #[test]
     fn html_drag_copies_visible_text_without_opening_the_link() {
         let state = td_fs::TempDir::new("td-mail-html-copy").unwrap();
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         session.setup.draft_dir = Some(state.path().join("drafts"));
         session.setup.browser = Some("/nonexistent/td-mail-browser".into());
         show_html(&mut session, &resp_tx,
@@ -4959,7 +4953,7 @@ mod frame_tests {
     /// saying what the opener answered.
     #[test]
     fn a_pages_link_is_named_under_the_pointer_and_a_press_opens_it() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         session.setup.browser = Some("/nonexistent/td-mail-browser".to_string());
         show_html(
             &mut session,
@@ -5011,7 +5005,7 @@ mod frame_tests {
     /// default browser instead.
     #[test]
     fn shift_opens_a_pages_link_in_the_other_browser() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         session.setup.browser = Some("/nonexistent/td-mail-browser".to_string());
         show_html(
             &mut session,
@@ -5144,7 +5138,7 @@ mod frame_tests {
     /// the next press opens it.
     #[test]
     fn a_step_names_the_focused_link_over_the_pointers() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         session.setup.browser = Some("/nonexistent/td-mail-browser".to_string());
         show_html(
             &mut session,
@@ -5183,7 +5177,7 @@ mod frame_tests {
     /// plain press, as a press without Control on the link is.
     #[test]
     fn a_control_press_on_a_link_opens_it_and_elsewhere_is_a_plain_press() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         // A browser that cannot start: the test opens nothing.
         let browser = "/nonexistent/td-mail-browser";
         // Past the pane's columns: the wrap must not break it.
@@ -5290,7 +5284,7 @@ mod frame_tests {
     /// with the mouse off or once Control is up, nothing is.
     #[test]
     fn control_held_over_a_link_underlines_it_in_the_pane() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         show_message(&mut session, &resp_tx, "see https://e.example/x now".into());
         assert!(session.shown().contains("https://e.example/x"));
         let rect = session.shape().unwrap().layout.pane.expect("a pane");
@@ -5346,7 +5340,7 @@ mod frame_tests {
     /// frame finds a gate lifted without another input.
     #[test]
     fn a_draft_underlines_a_link_only_where_a_press_would_follow() {
-        let (mut session, _cmd_rx, _resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
         let folder = session.setup.draft_dir.clone().unwrap();
         session.attach_folder = Some(folder);
         key(&mut session, "c");
@@ -5394,7 +5388,7 @@ mod frame_tests {
     fn desktop_mail_navigates_searches_and_edits_only_a_live_draft() {
         use td_ui::window::NativeAction::*;
         let state = td_fs::TempDir::new("td-mail-desktop").unwrap();
-        let (mut session, commands, _responses) = session(true);
+        let (_state, mut session, commands, _responses) = session(true);
         session.setup.draft_dir = Some(state.path().join("drafts"));
         assert!(session.desktop_actions().contains(&Open));
         assert!(!session.desktop_actions().contains(&Send));
@@ -5445,7 +5439,7 @@ mod frame_tests {
     /// not claim edits nothing, and back.
     #[test]
     fn the_frame_shows_the_mailboxes_and_opens_one_and_a_text_in_the_pane() {
-        let (mut session, cmd_rx, _resp_tx) = session(true);
+        let (_state, mut session, cmd_rx, _resp_tx) = session(true);
         let text = session.shown();
         for expected in ["INBOX", "3/12", "Archive", "40", "Trash"] {
             assert!(text.contains(expected), "{expected}: {text}");
@@ -5529,7 +5523,7 @@ mod frame_tests {
     /// A subject of any length is a bounded title.
     #[test]
     fn the_title_is_bounded() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         let long = "s".repeat(70_000);
         resp_tx
             .send(BackendResponse::Mailboxes(Ok(vec![mailbox(
@@ -5560,7 +5554,7 @@ mod frame_tests {
     /// by its rows, and with the mouse off the pointer is nothing.
     #[test]
     fn a_press_opens_the_row_under_it_a_bar_label_is_its_key_and_the_wheel_moves() {
-        let (mut session, cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, cmd_rx, resp_tx) = session(true);
         let layout = session.shape().unwrap().layout;
         let list = layout.list.expect("a list");
         let row = |index: usize| list.row(index).expect("row");
@@ -5658,7 +5652,7 @@ mod frame_tests {
     /// the pane and Escape closes it.
     #[test]
     fn an_entry_shows_what_is_typed_and_a_text_scrolls_in_the_pane() {
-        let (mut session, _cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, resp_tx) = session(true);
         key(&mut session, "+");
         // A `q` is a letter here, where the terminal's entry read it as
         // its cancel; Escape alone leaves.
@@ -5742,7 +5736,7 @@ mod frame_tests {
     /// cannot be retired stays open, sent and held, saying so.
     #[test]
     fn sending_a_draft_hands_it_to_the_backend_and_retires_it_when_sent() {
-        let (mut session, cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, cmd_rx, resp_tx) = session(true);
         let draft_dir = session.setup.draft_dir.clone().unwrap();
         let sent_dir = draft_dir.parent().unwrap().join("sent");
         let path_of =
@@ -5955,7 +5949,7 @@ mod frame_tests {
     /// awaited nothing can be attached.
     #[test]
     fn attach_copies_the_file_chosen_into_the_drafts_sidecar_and_tags_it() {
-        let (mut session, cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, cmd_rx, resp_tx) = session(true);
         let draft_dir = session.setup.draft_dir.clone().unwrap();
         let state = draft_dir.parent().unwrap().to_path_buf();
         let status =
@@ -6207,7 +6201,7 @@ mod frame_tests {
     /// the copy is made, the caret staying where it was typing.
     #[test]
     fn an_attachment_goes_at_the_carets_line_in_the_body() {
-        let (mut session, cmd_rx, resp_tx) = session(true);
+        let (_state, mut session, cmd_rx, resp_tx) = session(true);
         let state = session
             .setup
             .draft_dir
@@ -6252,7 +6246,7 @@ mod frame_tests {
     /// last was left.
     #[test]
     fn ctrl_h_in_the_finder_shows_and_hides_hidden_files() {
-        let (mut session, _cmd_rx, _resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
         let state = session
             .setup
             .draft_dir
@@ -6359,7 +6353,7 @@ mod frame_tests {
     #[test]
     fn an_accounts_own_reply_from_is_the_drafts_from() {
         let state = crate::testing::tempdir().unwrap();
-        let mut setup = setup();
+        let (_state, mut setup) = setup();
         setup.draft_dir = Some(state.path().join("drafts"));
         let mut work = account();
         work.mail.reply_from = Some("Work <me@work.test>".to_string());
@@ -6394,7 +6388,7 @@ mod frame_tests {
     /// closes on the answer.
     #[test]
     fn composing_edits_the_retained_draft_in_the_pane() {
-        let (mut session, _cmd_rx, _resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
         let draft_dir = session.setup.draft_dir.clone().unwrap();
         let path_of =
             |session: &Session| draft_dir.join(session.title.trim_start_matches("Draft "));
@@ -6572,7 +6566,7 @@ mod frame_tests {
         assert!(std::fs::read_to_string(&fifth).unwrap().contains("old 2"));
         // A window too small for the pane: the draft is still loaded,
         // the view's own, and a save writes it, not the text under it.
-        let (mut small, _cmd_rx, _resp_tx) = self::session(true);
+        let (_small_state, mut small, _cmd_rx, _resp_tx) = self::session(true);
         small.act(preview(3));
         small.input(
             Input::Resize(Surface::new(800, 40, Default::default()).unwrap()),
@@ -6592,8 +6586,6 @@ mod frame_tests {
         );
         // A clean draft lets the window close at once.
         assert_eq!(small.input(Input::Close, &mut NoClipboard), Flow::Quit);
-        let _ = std::fs::remove_dir_all(&draft_dir);
-        let _ = std::fs::remove_dir_all(&small_dir);
     }
 
     /// A selection copied in a read-only text or in the draft reaches
@@ -6607,8 +6599,7 @@ mod frame_tests {
     /// nowhere.
     #[test]
     fn a_copy_reaches_the_clipboard_and_a_paste_comes_from_it_or_the_kill_ring() {
-        let (mut session, _cmd_rx, _resp_tx) = session(true);
-        let draft_dir = session.setup.draft_dir.clone().unwrap();
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
         let mut board = Board::new();
         // A preview, read-only: its whole text is copied out.
         session.act(preview(3));
@@ -6768,12 +6759,11 @@ mod frame_tests {
         key(&mut session, "C-w");
         key(&mut session, "n");
         assert_eq!(session.stack.depth(), 1);
-        let _ = std::fs::remove_dir_all(&draft_dir);
     }
 
     #[test]
     fn repeated_cut_does_not_delete_successive_draft_lines() {
-        let (mut session, _cmd_rx, _resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
         let mut board = Board::new();
         key(&mut session, "c");
         let original = text(&session);
@@ -6803,7 +6793,7 @@ mod frame_tests {
     /// focus loss or a resize closes it; the frame shows its rows.
     #[test]
     fn the_folder_label_opens_a_dropdown_of_the_folder_actions() {
-        let (mut session, _cmd_rx, _resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
         fn labels(session: &Session) -> &'static [&'static str] {
             session.stack.current().unwrap().scene().labels
         }
@@ -6927,7 +6917,7 @@ mod frame_tests {
     /// one row short, the wheel scrolls it.
     #[test]
     fn a_dropdown_closes_under_a_pushed_view_and_disables_delete_without_folders() {
-        let (mut session, _cmd_rx, _resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
         let folder_index = |session: &Session| {
             session
                 .stack
@@ -6996,7 +6986,7 @@ mod frame_tests {
         key(&mut session, "Escape");
         // Without mailboxes, Delete folder is disabled: Down stays on
         // New folder, and Return is its key.
-        let setup = setup();
+        let (_state, setup) = setup();
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (resp_tx, resp_rx) = mpsc::channel();
         let mut empty = Session::new(
@@ -7035,7 +7025,7 @@ mod frame_tests {
     /// a view over it closes.
     #[test]
     fn the_drafts_view_lists_retained_and_sent_drafts_and_reopens_one() {
-        let (mut session, _cmd_rx, _resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
         let draft_dir = session.setup.draft_dir.clone().unwrap();
         let sent_dir = draft_dir.parent().unwrap().join("sent");
         let status =
@@ -7164,7 +7154,7 @@ mod frame_tests {
             let rect = session.shape().unwrap().layout.bar.header(index).unwrap();
             press(session, rect.x + 2, rect.y + 2);
         }
-        let (mut session, _cmd_rx, _resp_tx) = session(true);
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
         let (cmd_tx, _thread_rx) = mpsc::channel();
         session.act(ViewAction::Push(Box::new(
             views::thread_view::ThreadView::new(
