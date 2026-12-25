@@ -373,13 +373,32 @@ fn operations_in(source: &str, budget_only: bool) -> BTreeMap<String, usize> {
     counts
 }
 
+fn named(path: &Path, error: std::io::Error) -> String {
+    format!("{}: {error}", path.display())
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| named(path, e))
+}
+
+/// A source a built-in list names, none if the tree has no such file. The
+/// tree may be a branch that removes one, checked by main's builder; that
+/// lists and tree agree is a test of their own commit's builder.
+fn listed(root: &Path, path: &str) -> Result<Option<String>, String> {
+    let file = root.join(path);
+    match fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => read(&file).map(Some),
+    }
+}
+
 fn walk(
     root: &Path,
     path: &Path,
     budget_only: bool,
     inventory: &mut Inventory,
 ) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| named(path, e))?;
     if meta.file_type().is_symlink() {
         return Err(format!(
             "allocation scan refuses symlink {}",
@@ -387,7 +406,7 @@ fn walk(
         ));
     }
     if meta.is_dir() {
-        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+        for entry in fs::read_dir(path).map_err(|e| named(path, e))? {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name();
             if matches!(
@@ -674,7 +693,7 @@ fn budget_only_source(source: &str) -> Result<(), String> {
 
 fn inventory(root: &Path) -> Result<Inventory, String> {
     let mut out = Inventory::new();
-    for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+    for entry in fs::read_dir(root).map_err(|e| named(root, e))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -734,45 +753,37 @@ fn parse(text: &str) -> Result<Inventory, String> {
 
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     check_owned_boundary(root)?;
-    for path in [
-        "td-mta/src/https_api_storage.rs",
-        "td-mta/src/http_date.rs",
-        "td-web/src/memory.rs",
-        "td-web/src/worker.rs",
-    ] {
-        let source = fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?;
-        if path == "td-web/src/worker.rs" {
-            worker_source(&source)?;
-        } else {
-            budgeted_source(&source)?;
+    for (paths, checked) in STORAGE_SOURCES {
+        for path in *paths {
+            if let Some(source) = listed(root, path)? {
+                checked(&source).map_err(|error| format!("{path}: {error}"))?;
+            }
         }
-    }
-    for path in TREE_STORAGE_SOURCES
-        .iter()
-        .chain(LAYOUT_STORAGE_SOURCES)
-        .chain(UI_STORAGE_SOURCES)
-    {
-        budgeted_source(&fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?)
-            .map_err(|error| format!("{path}: {error}"))?;
-    }
-    let css = CSS_STORAGE_SOURCES.iter().map(|path| (path, false));
-    for (path, svg) in css.chain(SVG_STORAGE_SOURCES.iter().map(|path| (path, true))) {
-        let source = fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?;
-        let checked = if svg {
-            svg_source(&source)
-        } else {
-            css_source(&source)
-        };
-        checked.map_err(|error| format!("{path}: {error}"))?;
-    }
-    for path in METHOD_STORAGE_SOURCES {
-        method_source(&fs::read_to_string(root.join(path)).map_err(|e| e.to_string())?)
-            .map_err(|error| format!("{path}: {error}"))?;
     }
     let recorded =
         fs::read_to_string(root.join(INVENTORY)).map_err(|e| format!("{INVENTORY}: {e}"))?;
     compare(&parse(&recorded)?, &inventory(root)?)
 }
+
+type Checked = fn(&str) -> Result<(), String>;
+
+/// Every built-in list of sources, and what holds in each.
+const STORAGE_SOURCES: &[(&[&str], Checked)] = &[
+    (BUDGETED_SOURCES, budgeted_source),
+    (&["td-web/src/worker.rs"], worker_source),
+    (TREE_STORAGE_SOURCES, budgeted_source),
+    (LAYOUT_STORAGE_SOURCES, budgeted_source),
+    (UI_STORAGE_SOURCES, budgeted_source),
+    (CSS_STORAGE_SOURCES, css_source),
+    (SVG_STORAGE_SOURCES, svg_source),
+    (METHOD_STORAGE_SOURCES, method_source),
+];
+
+const BUDGETED_SOURCES: &[&str] = &[
+    "td-mta/src/https_api_storage.rs",
+    "td-mta/src/http_date.rs",
+    "td-web/src/memory.rs",
+];
 
 const UI_STORAGE_SOURCES: &[&str] = &[
     "td-font/src/prose/cache.rs",
@@ -1008,7 +1019,7 @@ fn check_owned_boundary(root: &Path) -> Result<(), String> {
     let source = root.join("td-alloc/src");
     let expected = ["budget.rs", "lib.rs", "owned.rs", "raw.rs", "storage.rs"];
     let mut seen = Vec::new();
-    for entry in fs::read_dir(&source).map_err(|e| e.to_string())? {
+    for entry in fs::read_dir(&source).map_err(|e| named(&source, e))? {
         let entry = entry.map_err(|e| e.to_string())?;
         if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
             return Err("td-alloc: unexpected directory or symlink in allocation boundary".into());
@@ -1020,15 +1031,14 @@ fn check_owned_boundary(root: &Path) -> Result<(), String> {
         if !expected.contains(&name.as_str()) {
             return Err(format!("td-alloc: unreviewed source {name}"));
         }
-        let text = fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
+        let text = read(&entry.path())?;
         owned_source(&name, &text)?;
         seen.push(name);
     }
     if seen.len() != expected.len() {
         return Err("td-alloc: missing allocation source".into());
     }
-    let manifest =
-        fs::read_to_string(root.join("td-alloc/Cargo.toml")).map_err(|e| e.to_string())?;
+    let manifest = read(&root.join("td-alloc/Cargo.toml"))?;
     if !manifest.contains("path = \"src/owned.rs\"") || root.join("td-alloc/build.rs").exists() {
         return Err("td-alloc: allocation root or build-script boundary changed".into());
     }
@@ -1282,6 +1292,18 @@ mod tests {
         }
     }
 
+    /// `check` cannot say this: its tree may be of another commit.
+    #[test]
+    fn every_listed_source_is_in_this_commit() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for path in STORAGE_SOURCES.iter().flat_map(|(paths, _)| *paths) {
+            assert!(
+                root.join(path).is_file(),
+                "{path} is gone; take it off its list"
+            );
+        }
+    }
+
     #[test]
     fn discovery_checks_untracked_sources_and_refuses_missing_inventory() {
         let temp = crate::test_temp::TempDir::new("allocation-guard").unwrap();
@@ -1346,6 +1368,19 @@ mod tests {
             .unwrap_err()
             .contains("td-html/src/html5/tokenizer.rs"));
         fs::write(html, "fn storage() {}").unwrap();
+
+        // A branch may remove any source a list names.
+        for (paths, _) in STORAGE_SOURCES {
+            let file = root.join(paths.first().unwrap());
+            let text = fs::read_to_string(&file).unwrap();
+            fs::remove_file(&file).unwrap();
+            check(root).unwrap();
+            // What is there and cannot be read is still refused, by name.
+            fs::create_dir(&file).unwrap();
+            assert!(check(root).unwrap_err().contains(paths.first().unwrap()));
+            fs::remove_dir(&file).unwrap();
+            fs::write(&file, text).unwrap();
+        }
 
         fs::write(
             root.join("td-example/src/new.rs"),

@@ -9,8 +9,8 @@ builder/src/affected.rs	unchecked-growth-or-clone	99
 builder/src/affected/source_reads.rs	allocating-conversion	12
 builder/src/affected/source_reads.rs	allocation-macro	5
 builder/src/affected/source_reads.rs	unchecked-growth-or-clone	19
-builder/src/allocation_guard.rs	allocating-conversion	44
-builder/src/allocation_guard.rs	allocation-macro	24
+builder/src/allocation_guard.rs	allocating-conversion	32
+builder/src/allocation_guard.rs	allocation-macro	22
 builder/src/allocation_guard.rs	heap-owner	1
 builder/src/allocation_guard.rs	unchecked-growth-or-clone	12
 builder/src/build.rs	allocating-constructor	7
