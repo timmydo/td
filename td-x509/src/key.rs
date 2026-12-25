@@ -128,15 +128,16 @@ impl<'a> PublicKey<'a> {
     }
 
     /// Whether td takes signatures from this key at all: a point on its
-    /// curve, or an RSA modulus and exponent of a size it takes.
+    /// curve, for Ed25519 not one of small order, or an RSA modulus and
+    /// exponent of a size it takes.
     pub fn check(&self) -> Result<(), Error> {
         match self {
             Self::P256(point) => p256::uncompressed(point).map(|_| ()),
             Self::P384(point) => p384::uncompressed(point).map(|_| ()),
             Self::P521(point) => p521::uncompressed(point).map(|_| ()),
             Self::Rsa(key) => rsa::PublicKey::from_der(key).map(|_| ()),
-            // Judged with each signature.
-            Self::Ed25519(_) => Ok(()),
+            // No signature is this short, so only the key can be refused.
+            Self::Ed25519(key) => ed25519::verify_untrusted(key, &[], &[]).map(|_| ()),
         }
         .map_err(|Refused| Error::Unsupported)
     }
@@ -242,6 +243,15 @@ mod tests {
         let mut signature = [0; 64];
         *signature.first_mut().unwrap() = 1;
         assert!(ed25519::verify(&identity, b"any", &signature).is_ok());
+        let check = |key: &[u8; 32]| PublicKey::Ed25519(key).check();
+        assert_eq!(check(&identity), Err(Error::Unsupported));
+        // Nor does one that is no point: no x goes with this y.
+        let mut nowhere = [0; 32];
+        *nowhere.first_mut().unwrap() = 2;
+        assert_eq!(check(&nowhere), Err(Error::Unsupported));
+        let mut base = [0x66; 32];
+        *base.first_mut().unwrap() = 0x58;
+        assert_eq!(check(&base), Ok(()));
         assert_eq!(
             PublicKey::Ed25519(&identity).verify(Algorithm::Ed25519, b"any", &signature),
             Err(Error::Signature)

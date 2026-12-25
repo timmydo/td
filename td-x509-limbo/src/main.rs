@@ -137,7 +137,8 @@ fn judge(case: Value<'_>) -> Option<Verdict> {
         case.get("validation_kind")?.as_str()?,
         case.get("expected_peer_name")?,
     ) {
-        ("CLIENT", _) => None,
+        // td-x509 holds a client to no name.
+        ("CLIENT", name) if name.is_null() => None,
         // A case that names nobody is of its path alone, and a name is held
         // to the leaf only once there is a path.
         ("SERVER", name) if name.is_null() => {
@@ -264,6 +265,19 @@ mod tests {
         assert_eq!(judge("SUCCESS", named), Ok(1));
         assert_eq!(judge("SUCCESS", "null"), Ok(1));
         assert!(judge("FAILURE", "null").is_err());
+    }
+
+    #[test]
+    fn a_client_is_held_to_no_name() {
+        let judge = |name: &str| {
+            let case = String::from_utf8_lossy(&corpus("FAILURE"))
+                .replace("SERVER", "CLIENT")
+                .replace(r#"{"kind":"DNS","value":"a.b"}"#, name);
+            run(&mut case.into_bytes(), "")
+        };
+        assert_eq!(judge("null"), Ok(1));
+        let refused = judge(r#"{"kind":"DNS","value":"a.b"}"#);
+        assert_eq!(refused, Err("a::b: not a case".into()));
     }
 
     #[test]
