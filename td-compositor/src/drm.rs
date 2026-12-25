@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use crate::buffer::{DamageRect, DamageRegion};
 use crate::output::{
     CursorFault, CursorImage, CursorPlaneSize, CursorUpdate, Damage, Fourcc, FrameId, FrameTarget,
-    FrameView, Output, OutputBackend, OutputDimensions, OutputId, OutputScale, OutputTransform,
-    ResetState, StagedCursor, Submission, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
+    FrameView, OutputBackend, OutputDimensions, ResetState, StagedCursor, Submission,
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888,
 };
 use crate::sys;
 use td_gpu::frames::{Job as ComputeJob, Slot as ComputeSlot};
@@ -111,14 +111,9 @@ impl Scanout {
         format!("{kind}-{}", self.connector_type_id)
     }
 
-    /// This scanout as an `Output`.
-    ///
-    /// Scale one and no transform, and both are ASSERTED rather than read:
-    /// a DRM connector carries a rotation property and a physical size this
-    /// could compute a scale from, and consuming either needs the renderer
-    /// applications/hardware-rendering.md's output-identity row says does not exist yet. Reporting
-    /// a transform td does not apply would tell clients the picture is turned when it is not.
-    pub fn output(&self) -> Result<Output, String> {
+    /// The mode's size. The connector's rotation property and physical size
+    /// are not read: td draws every output upright at scale 1.
+    pub fn dimensions(&self) -> Result<OutputDimensions, String> {
         let width = usize::from(self.mode.hdisplay);
         let height = usize::from(self.mode.vdisplay);
         if width == 0 || height == 0 {
@@ -129,12 +124,7 @@ impl Scanout {
                 if width == 0 { "width" } else { "height" }
             ));
         }
-        Ok(Output {
-            id: OutputId::FIRST,
-            dimensions: OutputDimensions { width, height },
-            scale: OutputScale::ONE,
-            transform: OutputTransform::Normal,
-        })
+        Ok(OutputDimensions { width, height })
     }
 }
 
@@ -2138,7 +2128,7 @@ pub struct SwapChain<C, M> {
     idle: Option<Duration>,
     /// The mode's refresh period, for the runtime's frame clock.
     period: Option<Duration>,
-    output: Output,
+    output: OutputDimensions,
     stride: usize,
 }
 
@@ -2669,12 +2659,13 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
     /// The modeset is issued on the ASSEMBLED chain rather than before it, so
     /// a modeset that fails unwinds in field order: the CRTC's restore before
     /// any buffer is unregistered.
-    fn new(crtc: C, memory: [M; 2], output: Output, stride: usize) -> Result<Self, String> {
-        let size = crate::framebuffer::validate_geometry(
-            output.dimensions.width,
-            output.dimensions.height,
-            stride,
-        )?;
+    fn new(
+        crtc: C,
+        memory: [M; 2],
+        output: OutputDimensions,
+        stride: usize,
+    ) -> Result<Self, String> {
+        let size = crate::framebuffer::validate_geometry(output.width, output.height, stride)?;
         let [mut first, mut second] = memory;
         for (index, buffer) in [&mut first, &mut second].into_iter().enumerate() {
             let length = buffer.bytes_mut().len();
@@ -2990,7 +2981,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         state.map_err(|failure| refused("check for a GPU reset", failure))
     }
 
-    fn output(&self) -> Output {
+    fn dimensions(&self) -> OutputDimensions {
         self.output
     }
 
@@ -3019,8 +3010,8 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         };
         Some(FrameView {
             pixels,
-            width: self.output.dimensions.width,
-            height: self.output.dimensions.height,
+            width: self.output.width,
+            height: self.output.height,
             stride: self.stride,
         })
     }
@@ -3054,15 +3045,15 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
             }
         }
         self.unfolded = true;
-        let OutputDimensions { width, height } = self.output.dimensions;
+        let OutputDimensions { width, height } = self.output;
         self.damage = match damage {
             Damage::Region(region) => Some(region.clipped(width, height)),
             Damage::StatusBar | Damage::Unknown | Damage::Whole => None,
         };
         Ok(FrameTarget {
             pixels: &mut self.frame,
-            width: self.output.dimensions.width,
-            height: self.output.dimensions.height,
+            width: self.output.width,
+            height: self.output.height,
             stride: self.stride,
         })
     }
@@ -3280,7 +3271,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
         image: CursorImage<'_>,
         corner: (i64, i64),
     ) -> Result<CursorUpdate, CursorFault> {
-        let output = self.output.dimensions;
+        let output = self.output;
         let in_flight = self.queued.map(|queued| queued.cursor);
         let images = self
             .cursor
@@ -3315,7 +3306,7 @@ impl<C: ScanoutCrtc + 'static, M: ScanoutMemory + 'static> OutputBackend for Swa
     }
 
     fn move_cursor(&mut self, corner: (i64, i64)) -> Result<CursorUpdate, CursorFault> {
-        let output = self.output.dimensions;
+        let output = self.output;
         let images = self
             .cursor
             .as_mut()
@@ -3437,7 +3428,7 @@ impl<C: ScanoutCrtc, M: ScanoutMemory> SwapChain<C, M> {
         if let Some((frame, cursor)) = uncertain {
             // Only a public scene could have submitted. Reserve its CPU
             // replacement for immediate recovery, including a late event.
-            let OutputDimensions { width, height } = self.output.dimensions;
+            let OutputDimensions { width, height } = self.output;
             scene.render(&mut self.frame, width, height, self.stride);
             for buffer in &mut self.buffers {
                 buffer.stale = true;
@@ -3736,15 +3727,15 @@ pub fn open_kms(path: &Path) -> Result<(Kms, FlipEvents, String), String> {
     let reset_context = reset_context(&discovery.driver, |op| sys::drm_amdgpu_ctx(&card, op))
         .map_err(|failure| refused("start the GPU reset monitor", failure))?;
     let scanout = discovery.scanout;
-    let output = scanout.output()?;
+    let output = scanout.dimensions()?;
     let width = u32::from(scanout.mode.hdisplay);
     let height = u32::from(scanout.mode.vdisplay);
     // The frame limits at the tightest pitch the mode allows, before a byte
     // is allocated for it. The kernel's pitch is checked again once known.
     crate::framebuffer::validate_geometry(
-        output.dimensions.width,
-        output.dimensions.height,
-        output.dimensions.width.saturating_mul(4),
+        output.width,
+        output.height,
+        output.width.saturating_mul(4),
     )?;
     // Read under mastership and before anything changes: this is the state
     // the restore puts back. `GETCRTC` reports no connector routing
@@ -4006,9 +3997,7 @@ pub(crate) mod testing {
     }
 
     use super::{CursorState, Registered, ScanoutCrtc, ScanoutMemory, SwapChain};
-    use crate::output::{
-        CursorPlaneSize, Output, OutputDimensions, OutputId, OutputScale, OutputTransform,
-    };
+    use crate::output::{CursorPlaneSize, OutputDimensions};
     use crate::sys;
     use std::sync::{Arc, Mutex};
 
@@ -4227,12 +4216,7 @@ pub(crate) mod testing {
             fb_id,
             view: vec![0xee; stride * height + tail],
         };
-        let output = Output {
-            id: OutputId::FIRST,
-            dimensions: OutputDimensions { width, height },
-            scale: OutputScale::ONE,
-            transform: OutputTransform::Normal,
-        };
+        let output = OutputDimensions { width, height };
         let chain = SwapChain::new(
             RecordingCrtc(Arc::clone(&log)),
             [memory(41), memory(42)],
@@ -7370,9 +7354,9 @@ mod tests {
             mm_height: 0,
         };
         assert_eq!(scanout.connector_name(), "Virtual-1");
-        let output = scanout.output().expect("a sized mode is an output");
-        assert_eq!(output.dimensions.width, 1280);
-        assert_eq!(output.dimensions.height, 800);
+        let output = scanout.dimensions().expect("a sized mode is an output");
+        assert_eq!(output.width, 1280);
+        assert_eq!(output.height, 800);
     }
 
     /// A zero-sized mode is refused where it is read rather than dividing by
@@ -7390,7 +7374,9 @@ mod tests {
             mm_width: 0,
             mm_height: 0,
         };
-        let error = scanout.output().expect_err("a zero width is not an output");
+        let error = scanout
+            .dimensions()
+            .expect_err("a zero width is not an output");
         assert!(error.contains("zero width"), "{error}");
     }
 

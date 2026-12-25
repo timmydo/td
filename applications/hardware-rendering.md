@@ -141,7 +141,6 @@ What to change now, while it is cheap — and nothing more:
 | the renderer writes around `/dev/fb0` assumptions | put scanout behind an `OutputBackend` with `dimensions`/`supported_formats`/`begin_frame(damage)`/`present`/`poll_events`; define `paint` as *submit* (fbdev completes synchronously, KMS completes at flip) so no caller assumes pixels are on glass when it returns |
 | resource caps counted in CPU bytes | account per buffer type and per outstanding lifetime |
 | dmabuf "refused" | say "not advertised in the software phase" — refused until KMS, not refused as identity |
-| one implicit output | give output an id, dimensions, scale and transform even with one at scale 1 |
 | `/dev/dri` simply absent | a conditional `devices=dri` grant for Flathub Firefox (`applications/jail.md`) |
 | software env vars | keep them strictly per runtime-major and removable (the table is compiled per runtime; see "Client drivers") |
 
@@ -183,11 +182,10 @@ count of holdings: what an outstanding lease costs is memory.
 
 The output-backend row: `td-compositor/src/output.rs` holds
 `OutputBackend`, implemented by fbdev's `Framebuffer` and by the KMS
-swap chain in `drm.rs`. Its required methods are `output`,
+swap chain in `drm.rs`. Its required methods are `dimensions`,
 `supported_formats`, `begin_frame(damage)`, `present`, `frame_presented`
-and `recover_stalled_frame`, and it provides two more: `dimensions`, a
-view of `output`, and `paint`, which is defined as submit. It returns a
-`Submission`, so no caller can read a return as pixels on glass; fbdev
+and `recover_stalled_frame`, and it provides `paint`, which is defined as
+submit. It returns a `Submission`, so no caller can read a return as pixels on glass; fbdev
 answers `Presented` and the KMS backend answers `Queued`. The
 whole-output repair a tiling command reaches for is `Damage::Whole`
 passed in rather than a reach into fbdev's shadow copy, which is the
@@ -207,13 +205,9 @@ to be on glass, and frame callbacks are answered when their commit's
 paint lands, so a client that changes the screen is paced by it rather
 than by its own commits. `td-compositor/DESIGN.md` carries the design.
 
-The output-identity row: `Output` names the screen — an `OutputId`, the scanout
-dimensions, an `OutputScale` and an `OutputTransform` — and a backend
-answers it rather than inheriting a default. The wire carries the
-SCANOUT size, and so does everything else in td: nothing consumes a
-logical size yet, because doing so needs a renderer that scales and
-rotates. Naming the two apart is what this row buys.
-`td-compositor/DESIGN.md` carries why each caller reads what it reads.
+There is one output, upright and at scale 1. A rotation, a scale or a
+second output is described when the renderer can draw it
+(`td-compositor/DESIGN.md`, "One output, upright, at scale 1").
 
 The DRM/KMS output backend's DISCOVERY half: `td-compositor/src/drm.rs`
 opens a card node, asks which driver is behind it, enumerates

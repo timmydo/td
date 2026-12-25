@@ -1674,10 +1674,6 @@ reasons the poll was wrong are the constraints the delivery path meets:
   identity, and marking the just-queued frame as on glass was wrong. MET:
   both carry a `FrameId`, the `u64` a frame's commit round-trips through
   the kernel rather than a correlation kept beside it.
-- `Changed` invalidates everything computed from a previous `output()`, not
-  only the damage: the shadow copy, the frame storage, and the layout the
-  views were configured against. The scale and the transform change with it
-  too, and neither is a size.
 - presentation-dependent evidence must move with it. Application readiness and
   cursor evidence are published today after a successful submit, which is
   correct while submit means presented; under a backend that answers `Queued`
@@ -1712,56 +1708,20 @@ only what CPU composition reads (`dmabuf::FORMATS`, "A dmabuf is
 imported"). What a backend can put on glass and what td will accept from
 a client are separate questions, and this answers only the first.
 
-**The output is named** — `applications/hardware-rendering.md`'s
-output-identity row. `Output` carries an `OutputId`, the scanout
-`dimensions`, an `OutputScale` and an `OutputTransform`, and a backend
-answers it from `output()` rather than inheriting a default: a backend
-that reported `Normal` at scale 1 by default would be claiming something
-about its connector that it never checked.
-
-Two sizes now exist and they are different questions. `dimensions` is what the
-backend scans out and what a frame is allocated at. `logical_dimensions` is
-what a layout places windows in — the scanout size with its axes exchanged if
-the transform turns the output, divided by the scale, clamped to a pixel
-because a zero-width layout would divide by zero somewhere further from the
-cause. They are equal at `Normal` and scale 1, so nothing moves today; the
-reason to separate them first is that every caller currently reads one number
-and means whichever of the two it happens to need.
-
-Everything in td is on the SCANOUT pair today, and that is correct rather than
-pending. `Runtime::width` and `height` answer it because both their callers
-are `require_surface_dimensions`, which bounds the pixels a client may attach
-and so counts in the same pixels the screen does. Giving that check a logical
-size would collapse its allowance: the bound is twice the output, so at scale
-2 twice a half-width is the width itself — exactly the exact-output bound
-rejected below as too tight for client-side shadows. The layout, input and
-rendering paths read the scanout size too, and they agree with the logical one
-only because the single backend reports `Normal` at scale 1. Nothing consumes
-`logical_dimensions` yet, because consuming it needs a renderer that scales
-and rotates: td composites into a target of scanout dimensions with no
-transform, so a logical layout would be painted small into a corner and a
-reported rotation would tell clients td turns a picture it does not turn.
-Moving them is the KMS landing's work; naming the two sizes apart first is
-this row's. `wl_output.mode` carries the SCANOUT pair, because a client
-divides by the scale itself and would otherwise divide twice.
-
-`OutputId` is a type rather than a `u32` because the number a client sees is a
-different one: `wl_output` is bound per client and carries that client's
-object id, so a server-side identity and a protocol object id would otherwise
-share a type. The id is what the reported output name is built from, so `TD-1`
-names the first output instead of being a string that happens to end in a 1.
-
-`OutputTransform` carries all eight `wl_output` values though td drives only
-`Normal`, because `to_wl` has to be total and the alternative is an unchecked
-`u32` at the wire. `exchanges_axes` is the whole of what a transform means to
-a layout: a quarter turn makes a landscape output portrait and a half turn
-does not.
+**One output, upright, at scale 1.** A backend answers `dimensions()`, the
+size it scans out and a frame is allocated at, and layout, input, rendering
+and the bound on a client's buffer all count in those pixels. `wl_output`
+tells a client the same size with a normal transform, scale 1 and the name
+`TD-1`. td does not read a connector's rotation property or physical size:
+the renderer neither turns nor scales, so reporting either would tell a
+client of something td does not do. A rotation or a scale arrives with the
+renderer that applies it.
 
 `Runtime` holds its backend as a `Box<dyn OutputBackend + Send>`. Its
 constructor takes any backend. No production code outside `main.rs` and
 `headless.rs`, which open the device and the headless file, constructs or
-holds a `Framebuffer`. Every OUTPUT-GEOMETRY read goes
-through `output()`, directly or through its `dimensions()` view. The three
+holds a `Framebuffer`. Every read of the output's
+size goes through `dimensions()`. The three
 things that used to be inherent to fbdev are now the trait's, or no
 backend's:
 

@@ -1,6 +1,6 @@
 use crate::output::{
-    Damage, Fourcc, FrameId, FrameTarget, FrameView, Output, OutputBackend, OutputDimensions,
-    OutputId, OutputScale, OutputTransform, Submission, DRM_FORMAT_XRGB8888,
+    Damage, Fourcc, FrameId, FrameTarget, FrameView, OutputBackend, OutputDimensions, Submission,
+    DRM_FORMAT_XRGB8888,
 };
 #[cfg(test)]
 use crate::scene::Scene;
@@ -278,19 +278,10 @@ impl Framebuffer {
 }
 
 impl OutputBackend for Framebuffer {
-    /// fbdev has one device, no mode list and no connector to ask, so its
-    /// answer is fixed — and fixed is the point: it is reported from one
-    /// place instead of being spelled as literals wherever the wire needs it.
-    /// `dimensions` is the trait's view of this, not a second answer.
-    fn output(&self) -> Output {
-        Output {
-            id: OutputId::FIRST,
-            dimensions: OutputDimensions {
-                width: self.width,
-                height: self.height,
-            },
-            scale: OutputScale::ONE,
-            transform: OutputTransform::Normal,
+    fn dimensions(&self) -> OutputDimensions {
+        OutputDimensions {
+            width: self.width,
+            height: self.height,
         }
     }
 

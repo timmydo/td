@@ -19,8 +19,8 @@ use crate::keyboard::{
 use crate::launcher::{LaunchRequest, LauncherAction};
 use crate::layout::{Command, Direction, ViewLayout};
 use crate::output::{
-    CursorFault, CursorUpdate, Damage, FrameId, Output, OutputBackend, OutputEvent, ResetState,
-    StagedCursor, Submission,
+    CursorFault, CursorUpdate, Damage, FrameId, OutputBackend, OutputDimensions, OutputEvent,
+    ResetState, StagedCursor, Submission,
 };
 use crate::pointer::{
     PointerButtonInput, PointerButtonState, PointerScroll, PointerSnapshot, PointerState,
@@ -1289,7 +1289,7 @@ impl Runtime {
         };
         let mut scene = Scene::new();
         scene.set_cursor_plane(backend.cursor_plane());
-        scene.bound_to_output(backend.output().dimensions);
+        scene.bound_to_output(backend.dimensions());
         Runtime {
             admission: crate::allocation::Alloc::UNLIMITED,
             scene,
@@ -2836,25 +2836,19 @@ impl Runtime {
         self.scene.set_text(text);
     }
 
-    /// The output's width in SCANOUT pixels.
-    ///
-    /// Scanout and not logical: both callers are `require_surface_dimensions`,
-    /// which bounds the pixels a client may attach, and a client's buffer is
-    /// counted in the same pixels the screen is. Nothing in td consumes a
-    /// logical size yet — see `Output::logical_dimensions` for why that is a
-    /// renderer's decision rather than an accessor's.
+    /// The output's width in pixels.
     pub fn width(&self) -> usize {
-        self.output().dimensions.width
+        self.dimensions().width
     }
 
-    /// The output's height in scanout pixels. See `width`.
+    /// The output's height in pixels.
     pub fn height(&self) -> usize {
-        self.output().dimensions.height
+        self.dimensions().height
     }
 
-    /// This runtime's output, named — id, scanout size, scale and transform.
-    pub fn output(&self) -> Output {
-        self.backend.output()
+    /// This runtime's output size in pixels.
+    pub fn dimensions(&self) -> OutputDimensions {
+        self.backend.dimensions()
     }
 
     pub(crate) fn headless(backend: impl OutputBackend + Send + 'static, session: u128) -> Self {
@@ -3552,9 +3546,6 @@ impl Runtime {
     ) -> Result<bool, String> {
         match event {
             OutputEvent::Presented(frame) => self.frame_presented(frame, timing),
-            OutputEvent::Changed => Err(
-                "the output changed, and td does not yet follow a mode or connection change".into(),
-            ),
         }
     }
 
@@ -4691,8 +4682,7 @@ impl Runtime {
         }
         match (contents, self.owed_clip.as_mut()) {
             (Some((key, damage)), Some(owed)) => {
-                let crate::output::OutputDimensions { width, height } =
-                    self.backend.output().dimensions;
+                let crate::output::OutputDimensions { width, height } = self.backend.dimensions();
                 self.scene
                     .damage_on_output(key, damage, width, height, owed);
             }
@@ -27374,15 +27364,10 @@ mod tests {
     }
 
     impl OutputBackend for Recorded {
-        fn output(&self) -> Output {
-            Output {
-                id: crate::output::OutputId::FIRST,
-                dimensions: crate::output::OutputDimensions {
-                    width: 800,
-                    height: 600,
-                },
-                scale: crate::output::OutputScale::ONE,
-                transform: crate::output::OutputTransform::Normal,
+        fn dimensions(&self) -> OutputDimensions {
+            OutputDimensions {
+                width: 800,
+                height: 600,
             }
         }
         fn supported_formats(&self) -> &[crate::output::Fourcc] {
