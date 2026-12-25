@@ -331,9 +331,19 @@ impl<'s, T: Transport> Client<'s, T> {
     /// A client over the connected `transport`, its frame buffer from
     /// `budget`.
     pub fn new(transport: T, schema: &'s Schema<'s>, budget: &Budget) -> Result<Self, Error> {
+        let attach = Self::prepare(schema, budget)?;
+        Ok(attach(transport))
+    }
+
+    /// Reserve the single frame before opening a connection. Attach the
+    /// transport once, or drop the reservation if the dial fails.
+    pub fn prepare(
+        schema: &'s Schema<'s>,
+        budget: &Budget,
+    ) -> Result<impl FnOnce(T) -> Self, Error> {
         let buf =
             BudgetVec::filled(budget, BUF, 0).map_err(|_| Error::Request(WireError::Space))?;
-        Ok(Self {
+        Ok(move |transport| Self {
             t: transport,
             s: schema,
             buf,
