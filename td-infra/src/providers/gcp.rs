@@ -9,7 +9,7 @@ pub(crate) mod operator;
 mod resource;
 
 use super::Storage;
-use crate::profile::{exact, field, label, name, Profile, Provider, Result};
+use crate::profile::{exact, field, label, name, Profile, Result};
 use resource::{PROVISION, PUBLISH, SCHEDULE};
 use std::io::Write;
 use td_json::arena::Value;
@@ -62,8 +62,7 @@ impl<'a> Settings<'a> {
 
 impl<'a> Profile<'a> {
     pub fn gcp(&self) -> &Settings<'a> {
-        let Provider::Gcp(settings) = &self.provider;
-        settings
+        &self.gcp
     }
     pub fn project(&self) -> &str {
         self.gcp().project

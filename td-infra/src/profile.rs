@@ -1,16 +1,37 @@
 //! Strict, offline selection of a hosting provider, optional DNS and deployment.
-use crate::providers::{cloudflare, gcp};
+use crate::providers::{azure, cloudflare, gcp};
 use core::net::Ipv4Addr;
 use td_json::arena::Value;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
-pub enum Provider<'a> {
-    Gcp(gcp::Settings<'a>),
+/// The provider fixes what is deployed: a forge on Google Cloud or a mail
+/// server on Azure.
+pub enum Deployment<'a> {
+    Forge(Profile<'a>),
+    Mail(azure::Profile<'a>),
 }
 
+impl<'a> Deployment<'a> {
+    pub fn parse(value: Value<'a>) -> Result<Self> {
+        match field(value, "provider")? {
+            "gcp" => Profile::parse(value).map(Self::Forge),
+            "azure" => azure::Profile::parse(value).map(Self::Mail),
+            _ => Err("unsupported hosting provider"),
+        }
+    }
+
+    pub fn forge(self) -> Result<Profile<'a>> {
+        match self {
+            Self::Forge(p) => Ok(p),
+            Self::Mail(_) => Err("this command needs a forge context"),
+        }
+    }
+}
+
+/// A forge.
 pub struct Profile<'a> {
-    pub provider: Provider<'a>,
+    pub gcp: gcp::Settings<'a>,
     pub namespace: &'a str,
     pub environment: &'a str,
     pub dns: Option<cloudflare::Zone<'a>>,
@@ -62,7 +83,7 @@ pub(crate) fn dns(s: &str) -> bool {
         && s.rsplit('.').next().is_some_and(|s| name(s, 63))
 }
 
-fn network(cidr: &str) -> Option<()> {
+pub(crate) fn network(cidr: &str) -> Option<()> {
     let (ip, size) = cidr.split_once('/')?;
     let ip = ip.parse::<Ipv4Addr>().ok()?;
     let bits = size.parse::<u32>().ok()?;
@@ -84,19 +105,14 @@ impl<'a> Profile<'a> {
             return Err("invalid namespace or environment");
         }
         let forge = Forge::parse(value.get("forge").ok_or("missing deployment")?, namespace)?;
-        let provider = match field(value, "provider")? {
-            "gcp" => Provider::Gcp(gcp::Settings::parse(
-                value.get("gcp").ok_or("missing gcp settings")?,
-            )?),
-            _ => return Err("unsupported hosting provider"),
-        };
+        let gcp = gcp::Settings::parse(value.get("gcp").ok_or("missing gcp settings")?)?;
         let dns = value.get("dns").map(cloudflare::Zone::parse).transpose()?;
         exact(value, 5 + usize::from(dns.is_some()))?;
         if environment == "rehearsal" && (dns.is_some() || !forge.domain.ends_with(".invalid")) {
             return Err("rehearsal requires a .invalid domain and no DNS provider");
         }
         Ok(Self {
-            provider,
+            gcp,
             namespace,
             environment,
             dns,

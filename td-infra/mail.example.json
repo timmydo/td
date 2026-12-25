@@ -1,0 +1,19 @@
+{
+  "provider": "azure",
+  "environment": "production",
+  "namespace": "mail",
+  "azure": {
+    "subscription": "00000000-0000-0000-0000-000000000000",
+    "tenant": "00000000-0000-0000-0000-000000000000",
+    "client": "00000000-0000-0000-0000-000000000000",
+    "location": "eastus2"
+  },
+  "mail": {
+    "machine": "Standard_B2als_v2",
+    "image": "mail-001",
+    "disk_gib": 128,
+    "host": "mx.example.org",
+    "ssh_sources": ["192.0.2.42/32", "198.51.100.7/32"],
+    "login_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  }
+}

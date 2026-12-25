@@ -1,7 +1,8 @@
 //! A trusted operator owns this private registry. A named context is
 //! installed once. The current pointer is a convenience for local use.
 use crate::google::Browser;
-use crate::profile::{name, Profile, Provider, Result, RETIRED_PUBLIC};
+use crate::profile::{name, Deployment, Result, RETIRED_PUBLIC};
+use crate::providers::gcp::operator::{self, Task};
 use core::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -16,6 +17,7 @@ const IO: &str = "cannot access private context storage";
 const OUT: &str = "output failed";
 const BUSY: &str = "context busy or lock unavailable";
 const MAX: usize = 4096;
+const REVIEW: (&str, &str) = ("forge", "review");
 
 fn check_name(id: &str) -> Result<&str> {
     if name(id, 48) {
@@ -106,15 +108,15 @@ pub(crate) fn load<'a>(
     dir: &str,
     buf: &'a mut [u8],
     tokens: &'a mut [Token],
-) -> Result<(Profile<'a>, [u8; 32])> {
+) -> Result<(Deployment<'a>, [u8; 32])> {
     td_fs::check_private_dir(Path::new(dir)).map_err(|_| IO)?;
     let mut tmp = [0; MAX];
     let bytes = read(path(dir, "context.json", &mut tmp)?, buf, true)?;
     let digest = Sha256::digest(bytes);
-    Ok((Profile::parse(crate::parse(bytes, tokens)?)?, digest))
+    Ok((Deployment::parse(crate::parse(bytes, tokens)?)?, digest))
 }
 
-fn each(root: &str, visit: impl FnMut(&str, &Profile<'_>) -> Result<()>) -> Result<()> {
+fn each(root: &str, visit: impl FnMut(&str, &Deployment<'_>) -> Result<()>) -> Result<()> {
     each_profile(root, false, visit)
 }
 
@@ -124,7 +126,7 @@ fn each(root: &str, visit: impl FnMut(&str, &Profile<'_>) -> Result<()>) -> Resu
 fn each_profile(
     root: &str,
     retired_as_set: bool,
-    mut visit: impl FnMut(&str, &Profile<'_>) -> Result<()>,
+    mut visit: impl FnMut(&str, &Deployment<'_>) -> Result<()>,
 ) -> Result<()> {
     for entry in fs::read_dir(root).map_err(|_| IO)? {
         let leaf = entry.map_err(|_| IO)?.file_name();
@@ -140,7 +142,7 @@ fn each_profile(
             Ok((profile, _)) => visit(id, &profile)?,
             Err(RETIRED_PUBLIC) if retired_as_set => {
                 let mut next = [0; MAX];
-                let (text, _) = rewritten(dir, None, &mut next)?;
+                let (text, _) = rewritten(dir, REVIEW, None, &mut next)?;
                 let mut check = [0; MAX];
                 let mut checked = [Token::EMPTY; 64];
                 visit(id, &inspect(text.as_bytes(), &mut check, &mut checked)?)?;
@@ -151,9 +153,10 @@ fn each_profile(
     Ok(())
 }
 
-fn describe(out: &mut impl Write, id: &str, p: &Profile<'_>) -> Result<()> {
-    match &p.provider {
-        Provider::Gcp(_) => writeln!(out,r#"{{"context":"{id}","provider":"gcp","project":"{}","zone":"{}","namespace":"{}","environment":"{}","dns":{}}}"#,p.project(),p.zone(),p.namespace,p.environment,p.dns.is_some()).map_err(|_|OUT)
+fn describe(out: &mut impl Write, id: &str, deployment: &Deployment<'_>) -> Result<()> {
+    match deployment {
+        Deployment::Forge(p) => writeln!(out,r#"{{"context":"{id}","provider":"gcp","project":"{}","zone":"{}","namespace":"{}","environment":"{}","dns":{}}}"#,p.project(),p.zone(),p.namespace,p.environment,p.dns.is_some()).map_err(|_|OUT),
+        Deployment::Mail(p) => crate::providers::azure::describe(out, id, p),
     }
 }
 
@@ -162,10 +165,10 @@ fn inspect<'a>(
     data: &[u8],
     copy: &'a mut [u8; MAX],
     tokens: &'a mut [Token],
-) -> Result<Profile<'a>> {
+) -> Result<Deployment<'a>> {
     let bytes = copy.get_mut(..data.len()).ok_or(IO)?;
     bytes.copy_from_slice(data);
-    Profile::parse(crate::parse(bytes, tokens)?)
+    Deployment::parse(crate::parse(bytes, tokens)?)
 }
 
 fn create(root: &str, id: &str, source: &str, out: &mut impl Write) -> Result<()> {
@@ -205,7 +208,7 @@ fn attach_dns(root: &str, id: &str, zone: &str, out: &mut impl Write) -> Result<
     let data = read(dest, &mut raw, true)?;
     let mut next = [0; MAX];
     let mut tokens = [Token::EMPTY; 64];
-    let old = inspect(data, &mut next, &mut tokens)?;
+    let old = inspect(data, &mut next, &mut tokens)?.forge()?;
     if old.environment != "production" || old.dns.is_some() {
         return Err("expected a production context without DNS");
     }
@@ -227,12 +230,14 @@ fn attach_dns(root: &str, id: &str, zone: &str, out: &mut impl Write) -> Result<
     describe(out, id, &profile)
 }
 
-/// The registered profile with `review` set to a new host and any retired
-/// `public` member dropped. Members keep their values and come out in the
-/// parser's key order.
+/// The registered profile with one field of its deployment `section` set
+/// and any retired `public` member of a forge dropped. Members keep their
+/// values and come out in the parser's key order.
 struct Rewrite<'a> {
     root: Value<'a>,
-    host: &'a str,
+    section: &'a str,
+    field: &'a str,
+    value: &'a str,
 }
 
 impl fmt::Display for Rewrite<'_> {
@@ -244,14 +249,14 @@ impl fmt::Display for Rewrite<'_> {
             }
             td_json::write_escaped(key, f)?;
             f.write_char(':')?;
-            if key != "forge" {
+            if key != self.section {
                 value.write_json(f)?;
                 continue;
             }
             f.write_char('{')?;
             let mut first = true;
             for (name, field) in value.as_object().ok_or(fmt::Error)? {
-                if name == "public" {
+                if (key, name) == ("forge", "public") {
                     continue;
                 }
                 if !first {
@@ -260,8 +265,8 @@ impl fmt::Display for Rewrite<'_> {
                 first = false;
                 td_json::write_escaped(name, f)?;
                 f.write_char(':')?;
-                if name == "review" {
-                    td_json::write_escaped(self.host, f)?;
+                if name == self.field {
+                    td_json::write_escaped(self.value, f)?;
                 } else {
                     field.write_json(f)?;
                 }
@@ -272,11 +277,13 @@ impl fmt::Display for Rewrite<'_> {
     }
 }
 
-/// The stored profile with `review` set to `host`, or kept without one,
-/// and any retired `public` dropped, and whether that changes nothing.
+/// The stored profile with `field` of `section` set to `value`, or kept
+/// without one, and any retired `public` dropped, and whether that changes
+/// nothing.
 fn rewritten<'a>(
     dir: &str,
-    host: Option<&str>,
+    (section, field): (&str, &str),
+    value: Option<&str>,
     next: &'a mut [u8; MAX],
 ) -> Result<(&'a str, bool)> {
     let mut file = [0; MAX];
@@ -287,25 +294,31 @@ fn rewritten<'a>(
     let bytes = copy.get_mut(..data.len()).ok_or(IO)?;
     bytes.copy_from_slice(data);
     let mut tokens = [Token::EMPTY; 64];
-    let value = crate::parse(bytes, &mut tokens)?;
-    let forge = value.get("forge").ok_or("missing deployment")?;
-    let review = forge
-        .get("review")
-        .and_then(|v| v.as_str())
-        .ok_or("missing review")?;
-    let host = host.unwrap_or(review);
-    let unchanged = forge.get("public").is_none() && review == host;
-    let text = format_into(next, format_args!("{}\n", Rewrite { root: value, host }))
-        .map_err(|_| "profile too long to change the review host")?;
+    let root = crate::parse(bytes, &mut tokens)?;
+    let deployment = root
+        .get(section)
+        .ok_or("this context holds another kind of deployment")?;
+    let old = crate::profile::field(deployment, field)?;
+    let value = value.unwrap_or(old);
+    let unchanged = deployment.get("public").is_none() && old == value;
+    let rewrite = Rewrite {
+        root,
+        section,
+        field,
+        value,
+    };
+    let text = format_into(next, format_args!("{rewrite}\n"))
+        .map_err(|_| "profile too long to change that field")?;
     Ok((text, unchanged))
 }
 
-fn set_review(root: &str, id: &str, host: &str, out: &mut impl Write) -> Result<()> {
+/// Set one field of a registered deployment.
+fn set(root: &str, id: &str, at: (&str, &str), value: &str, out: &mut impl Write) -> Result<()> {
     let mut tmp = [0; MAX];
     let dir = path(root, check_name(id)?, &mut tmp)?;
     let _lock = directory(dir, true)?;
     let mut next = [0; MAX];
-    let (text, unchanged) = rewritten(dir, Some(host), &mut next)?;
+    let (text, unchanged) = rewritten(dir, at, Some(value), &mut next)?;
     let mut check = [0; MAX];
     let mut checked = [Token::EMPTY; 64];
     let profile = inspect(text.as_bytes(), &mut check, &mut checked)?;
@@ -330,13 +343,18 @@ fn manage(root: &str, args: &[&str], out: &mut impl Write) -> Result<()> {
     }
     let _lock = directory(
         root,
-        create_new || matches!(args, ["use", _] | ["attach-dns", ..] | ["set-review", ..]),
+        create_new
+            || matches!(
+                args,
+                ["use", _] | ["attach-dns" | "set-review" | "set-image", ..]
+            ),
     )?;
     let mut buf = [0; 48];
     let id = match args {
         ["create", id, file] => return create(root, id, file, out),
         ["attach-dns", id, "cloudflare", zone] => return attach_dns(root, id, zone, out),
-        ["set-review", id, host] => return set_review(root, id, host, out),
+        ["set-review", id, host] => return set(root, id, REVIEW, host, out),
+        ["set-image", id, image] => return set(root, id, ("mail", "image"), image, out),
         ["list"] => return each(root, |id, p| describe(out, id, p)),
         ["use" | "show", id] => check_name(id)?,
         ["show"] => current(root, &mut buf)?,
@@ -356,8 +374,11 @@ fn manage(root: &str, args: &[&str], out: &mut impl Write) -> Result<()> {
 pub fn offline(file: &str, op: &str, rest: &[&str], out: &mut impl Write) -> Result<()> {
     let mut raw = [0; MAX];
     let mut tokens = [Token::EMPTY; 64];
-    let p = Profile::parse(crate::parse(read(file, &mut raw, false)?, &mut tokens)?)?;
-    crate::operation(&p, op, rest, out)
+    let deployment = Deployment::parse(crate::parse(read(file, &mut raw, false)?, &mut tokens)?)?;
+    match &deployment {
+        Deployment::Forge(p) => crate::operation(p, op, rest, out),
+        Deployment::Mail(p) => crate::providers::azure::offline(p, op, rest, out),
+    }
 }
 
 pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
@@ -399,7 +420,11 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     drop(registry);
     let mut bytes = [0; MAX];
     let mut tokens = [Token::EMPTY; 64];
-    let (p, digest) = load(dir, &mut bytes, &mut tokens)?;
+    let (deployment, digest) = load(dir, &mut bytes, &mut tokens)?;
+    let p = match deployment {
+        Deployment::Forge(p) => p,
+        Deployment::Mail(p) => return crate::providers::azure::run(&p, words, explicit, out),
+    };
     if write && p.environment == "production" && !explicit {
         return Err("production changes require --context NAME");
     }
@@ -416,13 +441,9 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
         if !explicit {
             return Err("operator session requires --context NAME");
         }
-        match &p.provider {
-            Provider::Gcp(_) => {
-                return crate::providers::gcp::operator::session::run(
-                    dir, _lock, &p, digest, words, browser, out,
-                );
-            }
-        }
+        return crate::providers::gcp::operator::session::run(
+            dir, _lock, &p, digest, words, browser, out,
+        );
     }
     if let ["agent", policy @ ..] = words {
         if !explicit {
@@ -434,39 +455,25 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
         if !explicit {
             return Err("session changes require --context NAME");
         }
-        return match &p.provider {
-            Provider::Gcp(_) => {
-                crate::google::session(dir, id, &p, words.get(1).copied(), browser, out)
-            }
-        };
+        return crate::google::session(dir, id, &p, words.get(1).copied(), browser, out);
     }
     if let ["plan", "bootstrap", user] | ["apply", "bootstrap", _, user] = words {
         if !explicit {
             return Err("bootstrap requires --context NAME");
         }
-        return match &p.provider {
-            Provider::Gcp(_) => {
-                use crate::providers::gcp::operator::{self, Task};
-                match words {
-                    ["apply", _, client, _] => {
-                        operator::run(&p, Some((client, browser)), Task::Bootstrap(user), out)
-                    }
-                    _ => operator::plan(&p, user, out),
-                }
+        return match words {
+            ["apply", _, client, _] => {
+                operator::run(&p, Some((client, browser)), Task::Bootstrap(user), out)
             }
+            _ => operator::plan(&p, user, out),
         };
     }
     if let ["inventory", "forge", client] | ["apply", "forge", "teardown", client, _] = words {
         if !explicit {
             return Err("cleanup requires --context NAME");
         }
-        return match &p.provider {
-            Provider::Gcp(_) => {
-                use crate::providers::gcp::operator::{self, Task};
-                let confirm = Task::Cleanup(words.get(4).copied());
-                operator::run(&p, Some((client, browser)), confirm, out)
-            }
-        };
+        let confirm = Task::Cleanup(words.get(4).copied());
+        return operator::run(&p, Some((client, browser)), confirm, out);
     }
     let ops: &[&str] = match words {
         [op @ ("plan" | "package" | "exchange" | "preflight" | "certificates"), "forge", rest @ ..]
@@ -490,9 +497,7 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
         ["verify-upload", "forge", arg] => &["verify-upload", *arg],
         _ => return Err("invalid operation, see --help"),
     };
-    match &p.provider {
-        Provider::Gcp(_) => crate::providers::gcp::cloud::run(&p, dir, ops, out),
-    }
+    crate::providers::gcp::cloud::run(&p, dir, ops, out)
 }
 
 /// Whether `words` asks Google for consent: a login, a session's start,

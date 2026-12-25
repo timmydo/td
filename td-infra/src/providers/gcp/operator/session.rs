@@ -157,7 +157,8 @@ impl Session<'_> {
         let _guard = context::directory(self.dir, !matches!(command, "inventory" | "status"))?;
         let mut raw = [0; 4096];
         let mut tokens = [Token::EMPTY; 64];
-        let (p, current) = context::load(self.dir, &mut raw, &mut tokens)?;
+        let (deployment, current) = context::load(self.dir, &mut raw, &mut tokens)?;
+        let p = deployment.forge()?;
         if current != self.digest {
             return Err(CHANGED);
         }

@@ -437,7 +437,7 @@ fn public_blob(text: &[u8]) -> Option<&str> {
 }
 
 // The point of a canonical base64 Ed25519 wire blob.
-fn decode(blob: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode(blob: &str) -> Option<[u8; 32]> {
     let mut wire = [0; 52];
     let n = td_encoding::from_base64_into(blob.as_bytes(), &mut wire)?;
     let wire = wire.get(..n)?;

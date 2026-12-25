@@ -1,6 +1,6 @@
 //! One forced SSH command per process. Only the operator's argv selects
 //! a context, grants authority or names local files.
-use crate::profile::{Profile, Provider, Result};
+use crate::profile::{Profile, Result};
 use std::io::Write;
 use std::path::Path;
 
@@ -34,7 +34,5 @@ pub(super) fn serve(
         }
         _ => return Err(DENIED),
     };
-    match &p.provider {
-        Provider::Gcp(_) => crate::providers::gcp::cloud::run(p, dir, ops, out),
-    }
+    crate::providers::gcp::cloud::run(p, dir, ops, out)
 }

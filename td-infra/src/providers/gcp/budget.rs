@@ -1,14 +1,7 @@
 //! Local planning only. Quotes and usage assumptions belong to the operator.
 use super::*;
+use crate::providers::{positive, quantity};
 use td_json::arena::Token;
-
-fn quantity(data: Value<'_>, key: &str) -> Result<u128> {
-    data.get(key)
-        .and_then(|n| n.as_number())
-        .and_then(|n| n.parse::<u32>().ok())
-        .map(u128::from)
-        .ok_or("expected an unsigned 32-bit budget number")
-}
 
 pub(super) fn estimate(p: &Profile<'_>, file: &str, out: &mut impl Write) -> Result<()> {
     let mut bytes = [0; 4096];
@@ -21,15 +14,7 @@ pub(super) fn estimate(p: &Profile<'_>, file: &str, out: &mut impl Write) -> Res
     {
         return Err("budget does not match provider, machine or region");
     }
-    let positive = |name| {
-        quantity(data, name).and_then(|n| {
-            if n > 0 {
-                Ok(n)
-            } else {
-                Err("expected positive budget rate or limit")
-            }
-        })
-    };
+    let positive = |name| positive(data, name);
     // A pair of u32 quantities times 31 days fits u128, including the sum.
     const HOURS: u128 = 31 * 24;
     let monthly =

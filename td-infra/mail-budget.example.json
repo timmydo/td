@@ -1,0 +1,14 @@
+{
+  "provider": "azure",
+  "machine": "Standard_B2als_v2",
+  "location": "eastus2",
+  "machine_micros_hour": 37600,
+  "ipv4_micros_hour": 5000,
+  "system_disk_cents": 480,
+  "data_disk_cents": 960,
+  "image_cents": 160,
+  "egress_cents_gib": 9,
+  "egress_gib": 50,
+  "reserve_cents": 500,
+  "limit_cents": 6000
+}

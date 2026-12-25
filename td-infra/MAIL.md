@@ -64,8 +64,8 @@ refusal of unknown keys are those of the [forge profile](DESIGN.md#plan).
   the operator's, and the address of the machine that pulls backups.
 * `mail.login_key` is the operator's Ed25519 public key.
 
-Two contexts may not share a resource group in one subscription, an image
-name in one group, or a `host`. An all-zero identifier marks a placeholder.
+Two contexts may not share a resource group in one subscription, or a
+`host`. An all-zero identifier marks a placeholder.
 Offline plans accept it; every command that contacts Azure refuses it.
 
 ## Resources

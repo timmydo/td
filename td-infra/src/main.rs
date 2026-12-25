@@ -1,4 +1,3 @@
-use crate::profile::Provider;
 use crate::profile::{Profile, Result};
 use std::io::{self, Write};
 use std::path::Path;
@@ -94,6 +93,7 @@ mod wire;
 const USAGE: &str =
     "td-infra context create NAME PROFILE | context list | context show [NAME] | context use NAME
 td-infra context attach-dns NAME cloudflare ZONE_ID | context set-review NAME HOST
+td-infra context set-image NAME IMAGE
 td-infra --context NAME agent [--allow-provision ABS_ARCHIVE GENERATION]
 td-infra --context NAME operator-session ABS_DESKTOP_CLIENT_JSON [--bootstrap USER_EMAIL]
 td-infra --context NAME operator-status | operator-logout
@@ -128,6 +128,9 @@ td-infra certificates PROFILE --apply ABS_TD_NET DAYS
 td-infra monitor [--apply] OPERATOR_ALIAS OBSERVER_ALIAS MIN_FREE_MIB MIN_ONLINE_SLOTS
 td-infra [--context NAME] enroll forge [--apply] SANDBOX AGENT OPERATOR_ALIAS|--pin FILE
 td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
+Mail server on Azure (td-infra/MAIL.md):
+td-infra [--context NAME] plan mail [budget ASSUMPTIONS.json] | --context NAME plan bootstrap OBJECT_ID
+td-infra plan MAIL_PROFILE [budget ASSUMPTIONS.json]
 Plan and exchange use JSON lines locally. Use a registered context for cloud access.
 Admin, monitor and enroll use SSH with --apply. Enroll gives the td-sandbox SANDBOX its
 own key and td-forge alias and delegates the key to agent AGENT through OPERATOR_ALIAS.
@@ -188,7 +191,7 @@ fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
         }),
         ["monitor", words @ ..] => monitor::run(words, out),
         ["rehearse-vm", root] => rehearse(Path::new(root), out),
-        ["context" | "--context", ..] | [_, "forge", ..] => context::run(args, out),
+        ["context" | "--context", ..] | [_, "forge" | "mail", ..] => context::run(args, out),
         [op @ ("plan" | "exchange" | "package" | "certificates" | "preflight"), file, rest @ ..] => {
             context::offline(file, op, rest, out)
         }
@@ -225,9 +228,7 @@ fn operation(p: &Profile<'_>, op: &str, rest: &[&str], out: &mut impl Write) -> 
             )
             .map_err(|_| "output failed")
         }
-        _ => match &p.provider {
-            Provider::Gcp(_) => providers::gcp::run(p, op, rest, out),
-        },
+        _ => providers::gcp::run(p, op, rest, out),
     }
 }
 
