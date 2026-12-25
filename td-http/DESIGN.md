@@ -38,8 +38,10 @@ request head into caller storage. A short buffer fails before transmission.
 The caller supplies the trusted origin, trust store, absolute deadline,
 resolver helper executable and response sink. The helper must implement
 [the transport resolver protocol](../td-transport/DESIGN.md).
-The model classifies response fields and framing and rules out reuse for
-implicit or absent bodies. Streamed output remains provisional until success. The success-only API
+The model uses td-h1 for HTTP/1.x status lines and final body framing.
+It rejects informational responses, non-UTF-8 status lines, repeated
+lengths, conflicting length and transfer coding, and transfer coding
+on HTTP/1.0. It rules out reuse for implicit or absent bodies. Streamed output remains provisional until success. The success-only API
 rejects non-200 status before invoking the sink. Connection reuse is
 explicit and sequential with a single retained connection, at most
 32 requests, four seconds idle and 60 seconds total per connection.

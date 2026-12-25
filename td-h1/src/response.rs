@@ -81,7 +81,8 @@ fn head_end(input: &[u8]) -> Option<usize> {
     None
 }
 
-fn parse_status_line(line: &[u8]) -> Result<(u8, u16), Error> {
+/// Return the minor version and status of an HTTP/1.x status line without CRLF.
+pub fn parse_status_line(line: &[u8]) -> Result<(u8, u16), Error> {
     let malformed = Error::Malformed("status line");
     let (version, rest) = line.split_at_checked(8).ok_or(malformed)?;
     let minor = match version {
@@ -215,6 +216,39 @@ fn parse_length(value: &[u8], found: &mut Option<u64>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Determine the body of a final response after parsing its status line
+/// and validating its framing fields. The only supported transfer coding
+/// is chunked. A caller may reject a conflicting length before this step.
+pub fn framing(
+    minor: u8,
+    status: u16,
+    asked: Asked,
+    length: Option<u64>,
+    chunked: bool,
+) -> Result<Framing, Error> {
+    if minor > 1 || !(200..600).contains(&status) {
+        return Err(Error::Malformed("not a final HTTP/1.x response"));
+    }
+    // RFC 9112, "Transfer-Encoding": framing an HTTP/1.0 message this way
+    // is faulty, since an HTTP/1.0 recipient would read it to the close.
+    if chunked && minor == 0 {
+        return Err(Error::Malformed(
+            "transfer-encoding in an HTTP/1.0 response",
+        ));
+    }
+    Ok(if asked == Asked::Connect && (200..300).contains(&status) {
+        Framing::Tunnel
+    } else if asked == Asked::Head || status == 204 || status == 304 {
+        Framing::Empty
+    } else if chunked {
+        Framing::Chunked
+    } else if let Some(length) = length {
+        Framing::Length(length)
+    } else {
+        Framing::UntilClose
+    })
+}
+
 /// Parse the head at the front of `input`. A final head's fields go to
 /// `emit` in order, names as sent; when it returns an error, fields it
 /// already emitted are void. `asked` is the request the response answers.
@@ -286,24 +320,7 @@ pub fn parse(
     if encoded && !chunked {
         return Err(Error::Malformed("an empty transfer-encoding"));
     }
-    // RFC 9112, "Transfer-Encoding": framing an HTTP/1.0 message this way
-    // is faulty, since an HTTP/1.0 recipient would read it to the close.
-    if encoded && minor == 0 {
-        return Err(Error::Malformed(
-            "transfer-encoding in an HTTP/1.0 response",
-        ));
-    }
-    let framing = if asked == Asked::Connect && (200..300).contains(&status) {
-        Framing::Tunnel
-    } else if asked == Asked::Head || status == 204 || status == 304 {
-        Framing::Empty
-    } else if chunked {
-        Framing::Chunked
-    } else if let Some(length) = length {
-        Framing::Length(length)
-    } else {
-        Framing::UntilClose
-    };
+    let framing = framing(minor, status, asked, length, chunked)?;
     let reusable = minor == 1
         && !close
         && !matches!(framing, Framing::UntilClose | Framing::Tunnel)
@@ -328,6 +345,16 @@ mod tests {
         max_head: 1024,
         max_fields: 8,
     };
+
+    #[test]
+    fn standalone_framing_requires_a_supported_final_status() {
+        assert_eq!(parse_status_line(b"HTTP/1.0 200 OK"), Ok((0, 200)));
+        assert_eq!(parse_status_line(b"HTTP/1.1 100 Continue"), Ok((1, 100)));
+        for (minor, status) in [(2, 200), (1, 99), (1, 100), (1, 199), (1, 600)] {
+            assert!(framing(minor, status, Asked::Other, Some(2), false).is_err());
+        }
+        assert!(framing(0, 200, Asked::Other, None, true).is_err());
+    }
 
     #[test]
     fn only_a_solicited_matching_upgrade_passes() {

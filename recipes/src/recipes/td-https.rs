@@ -11,6 +11,7 @@ pub fn recipe() -> Recipe {
             "td-civil",
             "td-crypto",
             "td-fs",
+            "td-h1",
             "td-http",
             "td-json",
             "td-primitives",

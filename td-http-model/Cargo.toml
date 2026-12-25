@@ -11,6 +11,7 @@ description = "Bounded HTTP protocol decisions over caller storage"
 clippy-all-targets = true
 
 [dependencies]
+td-h1 = { path = "../td-h1" }
 td-alloc = { path = "../td-alloc" }
 
 [lints.clippy]

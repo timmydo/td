@@ -151,11 +151,16 @@ name = "td-fs"
 version = "0.1.0"
 
 [[package]]
+name = "td-h1"
+version = "0.1.0"
+
+[[package]]
 name = "td-http"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-crypto",
+ "td-h1",
  "td-transport",
 ]
 

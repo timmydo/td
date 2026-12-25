@@ -10,10 +10,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-h1"
+version = "0.1.0"
+
+[[package]]
 name = "td-http-model"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
+ "td-h1",
 ]
 
 [[package]]

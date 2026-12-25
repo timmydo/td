@@ -39,6 +39,11 @@ would end the body.
 
 ## Response heads
 
+The line-oriented td-http client and the whole-head parser share
+`response::parse_status_line` and `response::framing`. The latter takes
+the parsed version and final status, request kind and validated length
+and chunked fields. Each client enforces its own field and reuse policy.
+
 `response::parse` takes the bytes received so far and the kind of
 request it answers (`Asked`: HEAD, CONNECT or another). A head is
 complete at its first blank line; lines end in LF with or without CR.

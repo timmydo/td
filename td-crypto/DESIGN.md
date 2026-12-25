@@ -34,7 +34,7 @@ the facade directly. No network library depends on either service.
 ```text
 td-mta and td-https -> td-acme, td-http, td-transport, td-crypto
 td-acme             -> td-http, td-transport, td-crypto
-td-http             -> td-transport, td-crypto
+td-http             -> td-h1, td-transport, td-crypto
 td-transport        -> td-crypto
 td-crypto           -> rustls (no built-in backend), reviewed root data,
                        td-tls-provider and td-primitives
@@ -76,7 +76,7 @@ compiled pin, allowing nested worktrees to use their own runner. Legacy
 files are refused for all pinned local source packages in
 `crypto_policy::LOCAL_SOURCES`. Besides the seven admitted roots,
 td-alloc, td-calendar, td-civil,
-td-encoding, td-fs, td-header, td-html, td-json, td-mime, td-nfc,
+td-encoding, td-fs, td-h1, td-header, td-html, td-json, td-mime, td-nfc,
 td-postgres, td-primitives, td-source-scan, td-std and td-unicode are
 pinned and use only td and toolchain crates.
 td-source-scan is td-primitives' dev-dependency. It is pinned

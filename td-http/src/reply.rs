@@ -1,5 +1,6 @@
 //! Response profile for the bounded single-origin client.
 use crate::outgoing::Error;
+use td_h1::response::{self, Asked, Framing};
 fn number(value: &str) -> Result<usize, Error> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Error::Protocol);
@@ -8,6 +9,7 @@ fn number(value: &str) -> Result<usize, Error> {
 }
 
 pub struct Head {
+    minor: u8,
     status: u16,
     reusable: bool,
     length: Option<usize>,
@@ -33,24 +35,17 @@ pub enum Body {
 
 impl Head {
     pub fn parse(status_line: &[u8]) -> Result<Self, Error> {
-        let status_line = core::str::from_utf8(status_line).map_err(|_| Error::Protocol)?;
-        let mut parts = status_line.splitn(3, ' ');
-        let version = parts.next();
-        if !matches!(version, Some("HTTP/1.0" | "HTTP/1.1")) {
-            return Err(Error::Protocol);
-        }
-        let code = parts.next().ok_or(Error::Protocol)?;
-        if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::Protocol);
-        }
-        let status: u16 = code.parse().map_err(|_| Error::Protocol)?;
-        if !(200..600).contains(&status) {
+        core::str::from_utf8(status_line).map_err(|_| Error::Protocol)?;
+        let (minor, status) =
+            response::parse_status_line(status_line).map_err(|_| Error::Protocol)?;
+        if status < 200 {
             return Err(Error::Protocol);
         }
 
         Ok(Self {
+            minor,
             status,
-            reusable: version == Some("HTTP/1.1"),
+            reusable: minor == 1,
             length: None,
             chunked: false,
         })
@@ -111,19 +106,32 @@ impl Head {
         if self.length.is_some() && self.chunked {
             return Err(Error::Protocol);
         }
+        let framing = response::framing(
+            self.minor,
+            self.status,
+            if head { Asked::Head } else { Asked::Other },
+            self.length
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|_| Error::Capacity)?,
+            self.chunked,
+        )
+        .map_err(|_| Error::Protocol)?;
         if expected.is_some_and(|s| self.status != s) {
             return Err(Error::Status(self.status));
         }
-        if head || matches!(self.status, 204 | 304) {
-            return Ok((Body::Empty, false));
-        }
-        if self.chunked {
-            return Ok((Body::Chunked, self.reusable));
-        }
-        match self.length {
-            Some(n) if n > maximum => Err(Error::Capacity),
-            Some(n) => Ok((Body::Length(n), self.reusable)),
-            None => Ok((Body::UntilEof, false)),
+        match framing {
+            Framing::Empty => Ok((Body::Empty, false)),
+            Framing::Chunked => Ok((Body::Chunked, self.reusable)),
+            Framing::Length(n) => {
+                let length = usize::try_from(n).map_err(|_| Error::Capacity)?;
+                if length > maximum {
+                    return Err(Error::Capacity);
+                }
+                Ok((Body::Length(length), self.reusable))
+            }
+            Framing::UntilClose => Ok((Body::UntilEof, false)),
+            Framing::Tunnel => Err(Error::Protocol),
         }
     }
 }
@@ -171,9 +179,103 @@ pub fn eligible(requests: u8, before_deadline: bool, idle: core::time::Duration)
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    #[test]
+    fn both_clients_agree_on_version_and_final_body_framing() {
+        use td_h1::response::{Limits, Parsed};
+        for (line, field, head, expected) in [
+            ("HTTP/1.0 200 OK", "Transfer-Encoding: chunked", false, None),
+            (
+                "HTTP/1.0 204 No Content",
+                "Transfer-Encoding: chunked",
+                true,
+                None,
+            ),
+            (
+                "HTTP/1.1 200 OK",
+                "Transfer-Encoding: chunked",
+                false,
+                Some(Framing::Chunked),
+            ),
+            (
+                "HTTP/1.1 200 OK",
+                "Content-Length: 5",
+                true,
+                Some(Framing::Empty),
+            ),
+            (
+                "HTTP/1.1 304 Not Modified",
+                "Content-Length: 5",
+                false,
+                Some(Framing::Empty),
+            ),
+            (
+                "HTTP/1.1 204 No Content",
+                "X: x",
+                false,
+                Some(Framing::Empty),
+            ),
+            (
+                "HTTP/1.0 200 OK",
+                "Content-Length: 5",
+                false,
+                Some(Framing::Length(5)),
+            ),
+            ("HTTP/1.1 200 OK", "X: x", false, Some(Framing::UntilClose)),
+        ] {
+            let wire = format!("{line}\r\n{field}\r\n\r\n");
+            let parsed = response::parse(
+                wire.as_bytes(),
+                if head { Asked::Head } else { Asked::Other },
+                Limits {
+                    max_head: wire.len(),
+                    max_fields: 1,
+                },
+                |_, _| Ok(()),
+            );
+            match parsed {
+                Ok(Parsed::Final { response, .. }) => assert_eq!(Some(response.framing), expected),
+                Err(_) => assert_eq!(expected, None),
+                other => panic!("expected a final response, got {other:?}"),
+            }
+            let mut h = Head::parse(line.as_bytes()).unwrap();
+            h.field(field.as_bytes()).unwrap();
+            let body = match expected {
+                None => Err(Error::Protocol),
+                Some(Framing::Chunked) => Ok((Body::Chunked, true)),
+                Some(Framing::Length(n)) => Ok((Body::Length(n as usize), false)),
+                Some(Framing::Empty) => Ok((Body::Empty, false)),
+                Some(Framing::UntilClose) => Ok((Body::UntilEof, false)),
+                Some(Framing::Tunnel) => panic!("unexpected tunnel"),
+            };
+            assert_eq!(h.finish(head, None, 5), body, "{wire:?}");
+        }
+    }
+
+    #[test]
+    fn single_origin_profile_keeps_its_stricter_response_rules() {
+        for line in [
+            b"HTTP/1.1 200 Bad\x01Reason".as_slice(),
+            b"HTTP/1.1 200 \xff",
+            b"HTTP/1.1 100 Continue",
+            b"HTTP/1.2 200 OK",
+        ] {
+            assert!(matches!(Head::parse(line), Err(Error::Protocol)));
+        }
+        let mut h = Head::parse(b"HTTP/1.1 200 OK").unwrap();
+        h.field(b"Content-Length: 5").unwrap();
+        assert_eq!(h.field(b"Content-Length: 5"), Err(Error::Protocol));
+        let mut h = Head::parse(b"HTTP/1.1 200 OK").unwrap();
+        h.field(b"Content-Length: 5").unwrap();
+        assert_eq!(h.finish(false, None, 4), Err(Error::Capacity));
+        let mut h = Head::parse(b"HTTP/1.1 200 OK").unwrap();
+        h.field(b"Content-Length: 5").unwrap();
+        h.field(b"Transfer-Encoding: chunked").unwrap();
+        assert_eq!(h.finish(false, None, 5), Err(Error::Protocol));
+    }
+
     #[test]
     fn bounded_lines_leave_the_pipeline_tail() {
         let mut buf = [0; 4];

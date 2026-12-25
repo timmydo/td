@@ -11,7 +11,7 @@ musl artifact's pins.
 The td-transport, td-http, td-acme, td-https and td-mta locks have exactly
 the same registry packages as td-crypto. Their local sources differ.
 Both services use td-transport, td-http and td-acme alongside td-alloc,
-td-calendar, td-civil, td-fs, td-json and td-std. The mail lock also
+td-calendar, td-civil, td-fs, td-h1, td-json and td-std. The mail lock also
 includes td-encoding, td-header, td-html, td-mime, td-nfc, td-postgres
 and td-unicode.
 

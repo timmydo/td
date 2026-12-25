@@ -13,6 +13,7 @@ clippy-all-targets = true
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-crypto = { path = "../td-crypto" }
+td-h1 = { path = "../td-h1" }
 td-transport = { path = "../td-transport" }
 
 [lints.rust]

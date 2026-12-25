@@ -15850,6 +15850,7 @@ mod tests {
         assert!(!gzip.iter().any(|reader| reader == "td-mta"));
         for path in [
             "td-transport/src/lib.rs",
+            "td-h1/src/response.rs",
             "td-http/src/lib.rs",
             "td-acme/src/lib.rs",
             "td-https/src/main.rs",

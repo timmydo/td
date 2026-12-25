@@ -22,6 +22,7 @@ pub(crate) const LOCAL_SOURCES: &[&str] = &[
     "td-crypto",
     "td-encoding",
     "td-fs",
+    "td-h1",
     "td-header",
     "td-html",
     "td-http",
@@ -59,9 +60,10 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
         "td-crypto" => "01b37aefb57370515abaa10ac5626ab02b14833f37b78451a985e604e536a54a",
         "td-encoding" => "0f387a589f5bfb80f165f5a86b4f1045777b4a614e2c6012b472ef5e57b981a8",
         "td-fs" => "cabc6f5579b582907e83c200991f733a561363594f703aa3cb0a2e03f6694f42",
+        "td-h1" => "59b1b81ebfbe33a8514906a849a0ba8da4291a0c3d3182b97833fb327a7b48f6",
         "td-header" => "4e8dd9a6be096e9ffa65cbb26e71a8f3ec8a9c32c9d83211a1c490a43508aac9",
         "td-html" => "d892e3371345b68f8a95602c76bc80098b3933648bdf0c17e82619be6ace9063",
-        "td-http" => "52ae97344642f92c66d3b49e763d2bb1dcb3bbd061b3e21a5d1416b29facc7bb",
+        "td-http" => "76268f4fa92e112b6cab9c655afbba53561d36145daea77e23c7f828a5e924b5",
         "td-https" => "05cf497c6ca462c6962e50d89114d4abab9f03e84f88d2457a94d9243a5318fe",
         "td-json" => "fe4375787cdad48840095c4ca776fc3d761170e5115a339d4dc6379129f0e120",
         "td-mime" => "fbd6ada3d4a91a6ca8a9958a404f055a9254bd0020a3b3f72abcd24cfb409762",
@@ -85,20 +87,21 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
 
 pub(crate) fn lock_pin(name: &str, text: &str) -> Result<(), String> {
     let expected = match name {
-        "td-acme" => "82607aa50fafc0c7eeddeed3159004958f547af0e15a082b45c1c7e8d6991a70",
+        "td-acme" => "128971672175cff9c51cf1b2e8f612cf3f6b6ab87d5be5829e261ad6bae64eba",
         "td-alloc" => "57ca82966628b4967d2feda6313331020e1e33a3ec0726ba7d5f16277bf2320d",
         "td-calendar" => "2ff3499968dbcd6f344b770b95966f79ed4e049ec312fe3285bcc72365f85293",
         "td-civil" => "ec02ec2070400317abe5992803e9497f5cefe3e8337ccd566b04ad4fb6a6fae4",
         "td-crypto" => "6be57fd720ca49ac5b19c82f4cc919b62484499f72c4ffe3f5b71a3f71292654",
         "td-encoding" => "ff47e0242e7ae8412bec4945e512f34af71dae371b5e2a75925f9aaa6f05e9cb",
         "td-fs" => "d907e7d97198344c058b8403d2a07c08174081bcd8af0f4d9e276c0131766fe2",
+        "td-h1" => "9be647d645d38a4637d7243832409656b420bd7308e365e24461d905249d4473",
         "td-header" => "2862fd9186d5cdef3d645af0b43dee9f77ba51beee5d98219e5aae30db11eabc",
         "td-html" => "6b7524012354ff41ee5c6df66a33f0ac359dc93ec87b29cfe75c3658cc36a081",
-        "td-http" => "84e8525dadea3e9183ce6ba9e750a6931b72b2a38185aa7966be8ade4fc0248d",
-        "td-https" => "67ea6bd3a9a885b857244c6b77dd628141b837f57e0707320583f6cb21944c2d",
+        "td-http" => "e74038d37094eb76f5ca2a8bd00dba8b1b527ebaab0aff23ae077e633f8638bd",
+        "td-https" => "c2b3d599ea6dc86f5bbaa946ca1ab00329e4ec8e1963ee22f07efebf775be7aa",
         "td-json" => "6ac5a50e09d493979e6b7c43a4553489537e428e001be5b44e99942425a0a9d2",
         "td-mime" => "959581604be8f7342e98c1356b80e32bc43527173c5f0fd3e5b9365f6421c614",
-        "td-mta" => "f22892234d31b81c7c540e9b24e126b73f04feae4dd12b770836d3f62291921f",
+        "td-mta" => "3dcf269905c1aafbca59dd5fab75558c967c024d3cb2a078a0773fc9c7a36eb1",
         "td-nfc" => "6b447fb42d5b4e2aa2a02da0817647db6f178d445f8dc3861c7c9a011cce4695",
         "td-postgres" => "855684a250346447ed532fb41d929cafccb26d191ba43d11c11aab9bcab68a0b",
         "td-primitives" => "388616b0ea8bc440730c90424f57a66dd8921b6c6b08ab2518d51d6da561fd13",
@@ -228,7 +231,7 @@ fn active_local(name: &str) -> impl Iterator<Item = &'static str> + '_ {
     const TLS: &[&str] = &["td-primitives", "td-tls-provider"];
     const CRYPTO: &[&str] = &["td-crypto"];
     const TRANSPORT: &[&str] = &["td-calendar", "td-transport"];
-    const HTTP: &[&str] = &["td-alloc", "td-http", "td-std"];
+    const HTTP: &[&str] = &["td-alloc", "td-h1", "td-http", "td-std"];
     const ACME: &[&str] = &["td-acme", "td-civil", "td-json"];
     const HTTPS: &[&str] = &["td-fs", "td-https"];
     const MAIL: &[&str] = &[
@@ -412,23 +415,7 @@ mod tests {
     #[test]
     fn std_source_pins_refuse_dependency_changes() {
         let root = root();
-        for name in [
-            "td-alloc",
-            "td-calendar",
-            "td-civil",
-            "td-encoding",
-            "td-fs",
-            "td-header",
-            "td-html",
-            "td-json",
-            "td-mime",
-            "td-nfc",
-            "td-unicode",
-            "td-postgres",
-            "td-primitives",
-            "td-source-scan",
-            "td-std",
-        ] {
+        for &name in LOCAL_SOURCES.iter().filter(|name| !admitted(name)) {
             if !root.join(name).join("Cargo.toml").exists() {
                 continue;
             }
