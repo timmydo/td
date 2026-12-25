@@ -14,7 +14,7 @@
 //! The backing fd in the interpreter's /proc entry can have a different number.
 //! Process substitution names its pipe by PID (see `dev_fd_path`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -2781,7 +2781,7 @@ fn run_external(
 
     if replacing {
         // A failed launch still runs the shell's EXIT trap.
-        sh.traps.clear();
+        sh.change_traps(BTreeMap::clear);
     }
 
     // A script stops listening to Ctrl-C for exactly as long as the child is

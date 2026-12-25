@@ -1949,11 +1949,11 @@ fn trap(sh: &mut Shell, argv: &[String]) -> R<()> {
         };
         let want = match action {
             None | Some("-") => {
-                sh.traps.remove(&signo);
+                sh.change_traps(|traps| traps.remove(&signo));
                 crate::sys::Disposition::Default
             }
             Some(a) => {
-                sh.traps.insert(signo, a.to_string());
+                sh.change_traps(|traps| traps.insert(signo, a.to_string()));
                 if a.is_empty() {
                     crate::sys::Disposition::Ignore
                 } else {

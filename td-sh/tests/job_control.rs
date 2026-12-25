@@ -678,6 +678,26 @@ fn an_ignored_interrupt_is_ignored() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// An interrupt that ended a subshell while the shell ignored it is not left for
+/// the shell to answer once it listens again.
+#[test]
+fn an_ignored_interrupt_is_not_answered_later() -> Result<(), Box<dyn std::error::Error>> {
+    for start in SHELLS {
+        let mut shell = started(":", start)?;
+        for later in ["trap - INT", "trap : INT", "( trap - INT; : )"] {
+            shell.say(&format!(
+                "trap '' INT; ( trap - INT; echo REA''DY; while :; do :; done ); {later}; \
+                 echo af''ter=$?; trap - INT"
+            ))?;
+            shell.transcript.until(b"READY\r\n");
+            shell.terminal.master().write_all(INTERRUPT)?;
+            shell.transcript.until(b"after=0\r\n");
+            shell.transcript.until(b"PROMPT ");
+        }
+    }
+    Ok(())
+}
+
 /// The interrupt is the innermost interactive shell's. The one outside it goes
 /// on with the list that started it, as it does after any command that answered
 /// an interrupt itself.

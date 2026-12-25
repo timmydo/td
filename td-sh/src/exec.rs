@@ -574,6 +574,15 @@ impl Shell {
         }
     }
 
+    /// Change the trap table. An interrupt that a clone counted while this shell
+    /// ignored SIGINT was never for it, so it listens afresh once it no longer does.
+    pub fn change_traps<T>(&mut self, change: impl FnOnce(&mut BTreeMap<u8, String>) -> T) -> T {
+        if self.listening() == Interrupts::Deaf {
+            self.interrupts.settle();
+        }
+        change(&mut self.traps)
+    }
+
     /// What this clone, having run its commands, leaves its parent to answer.
     pub fn answered(&self) -> Interrupts {
         let mut answered = self.interrupts;
