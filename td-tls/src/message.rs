@@ -265,7 +265,7 @@ pub(crate) struct Greeting<'a> {
     /// The names of application protocols, each behind its length.
     protocols: Option<&'a [u8]>,
     /// What only a TLS 1.2 server looks at.
-    bound: Option<&'a [u8]>,
+    bound: bool,
     renegotiation: Option<&'a [u8]>,
     points: Option<&'a [u8]>,
 }
@@ -287,8 +287,8 @@ impl<'a> Greeting<'a> {
         body.end()?;
         let (mut name, mut groups, mut schemes) = (None, None, None);
         let (mut protocols, mut versions, mut shares) = (None, None, None);
-        let (mut early, mut resumes) = (false, false);
-        let (mut bound, mut renegotiation, mut points) = (None, None, None);
+        let (mut early, mut resumes, mut bound) = (false, false, false);
+        let (mut renegotiation, mut points) = (None, None);
         extensions(list, |kind, value| {
             // It is ignored, but nothing may follow it: its binder is over what is
             // before it (4.2.11).
@@ -302,9 +302,13 @@ impl<'a> Greeting<'a> {
                 ALPN => protocols = Some(value),
                 SUPPORTED_VERSIONS => versions = Some(value),
                 KEY_SHARE => shares = Some(value),
+                // Neither has more to say (4.2.10, RFC 7627).
+                EARLY_DATA | message_tls12::EXTENDED_MASTER_SECRET if !value.is_empty() => {
+                    return Err(Error::Decode);
+                }
                 EARLY_DATA => early = true,
                 PRE_SHARED_KEY => resumes = true,
-                message_tls12::EXTENDED_MASTER_SECRET => bound = Some(value),
+                message_tls12::EXTENDED_MASTER_SECRET => bound = true,
                 message_tls12::RENEGOTIATION => renegotiation = Some(value),
                 message_tls12::POINT_FORMATS => points = Some(value),
                 _ => {}
@@ -346,8 +350,8 @@ impl<'a> Greeting<'a> {
     /// Whether a TLS 1.2 handshake may follow: its master secret would be
     /// bound to it (RFC 7627), and it is a connection's first (RFC 5746).
     pub(crate) fn is_sound(&self) -> Result<(), Error> {
-        if !self.bound.ok_or(Error::Negotiation)?.is_empty() {
-            return Err(Error::Decode);
+        if !self.bound {
+            return Err(Error::Negotiation);
         }
         if self.renegotiation.is_some_and(|value| *value != [0]) {
             return Err(Error::Negotiation);

@@ -641,6 +641,7 @@ fn hellos() {
         &|h| h.suites = [&[0x0a, 0x0a, 0xc0, 0x2f], &h.suites[..], &[0, 0xff]].concat(),
         &|h| h.extensions.insert(0, (0x2a2a, vec![])),
         &|h| h.extensions.push((PRE_SHARED_KEY, vec![7; 90])),
+        &|h| h.extensions.extend([(23, vec![]), (42, vec![])]),
         &|h| h.set(VERSIONS, run(1, &[0x7a, 0x7a, 3, 3, 3, 4])),
         &|h| h.set(GROUPS, run(2, &[0x3a, 0x3a, 0x11, 0xec, 0, 29])),
         &|h| h.set(SCHEMES, run(2, &[8, 4, 4, 3, 2, 1])),
@@ -708,6 +709,9 @@ fn hellos() {
         (&|h| h.set(SHARES, run(2, &[0, 29, 0, 0])), Error::Decode),
         (&|h| h.set(SHARES, run(2, &[0, 29, 0])), Error::Decode),
         (&|h| h.set(NAME, named(b"other.example")), Error::Host),
+        // An extended master secret and early data that say more than that.
+        (&|h| h.extensions.push((23, vec![0])), Error::Decode),
+        (&|h| h.extensions.push((42, vec![0; 4])), Error::Decode),
     ];
     for (at, (tweak, error)) in refused.iter().enumerate() {
         assert_eq!(judge(tweak), Err(*error), "case {at}");
