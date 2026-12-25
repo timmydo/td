@@ -1,17 +1,19 @@
 //! Holds td-x509 to x509-limbo, C2SP's certificate path cases. The corpus is
 //! a source pin only the td-x509-test recipe reads; `exceptions.txt` names
-//! every case td judges otherwise, and why. By hand, from a verified copy:
+//! every case td judges otherwise, and why, and `refusals.txt` the error of
+//! every other refusal. By hand, from a verified copy:
 //!
 //! ```text
 //! cargo run --release --manifest-path td-x509-limbo/Cargo.toml -- limbo.json
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 use td_json::arena::{self, Document, ParseLimits, Token, Value};
 use td_x509::{Anchor, Anchors, Chain, ServerName};
 
 const EXCEPTIONS: &str = include_str!("exceptions.txt");
+const REFUSALS: &str = include_str!("refusals.txt");
 /// How many cases the pinned corpus holds, so that a cut one does not pass.
 const CASES: usize = 9810;
 /// 2026-12-22, the corpus's date: "now" for a case that states no time.
@@ -27,7 +29,7 @@ fn main() -> ExitCode {
     };
     let judged = std::fs::read(path)
         .map_err(|error| error.to_string())
-        .and_then(|mut text| run(&mut text, EXCEPTIONS));
+        .and_then(|mut text| run(&mut text, EXCEPTIONS, REFUSALS));
     match judged {
         Ok(CASES) => {
             println!("PASS: td-x509 judges {CASES} x509-limbo cases as expected");
@@ -45,7 +47,7 @@ fn main() -> ExitCode {
 }
 
 /// How many cases there are, or every one judged otherwise than listed.
-fn run(text: &mut [u8], listed: &str) -> Result<usize, String> {
+fn run(text: &mut [u8], listed: &str, refusals: &str) -> Result<usize, String> {
     let mut tokens = vec![Token::EMPTY; 1 << 20];
     let limits = ParseLimits {
         max_bytes: 1 << 26,
@@ -54,6 +56,8 @@ fn run(text: &mut [u8], listed: &str) -> Result<usize, String> {
     };
     let corpus = arena::parse(text, &mut tokens, limits).map_err(|error| format!("{error:?}"))?;
     let mut exceptions = exceptions(listed)?;
+    let (mut unseen, groups) = self::refusals(refusals)?;
+    let mut refused = BTreeMap::new();
     let mut wrong = String::new();
     let mut cases = 0;
     for case in list(&corpus)? {
@@ -65,10 +69,15 @@ fn run(text: &mut [u8], listed: &str) -> Result<usize, String> {
             "FAILURE" => judged.is_err(),
             other => return Err(format!("{id}: {other}")),
         };
-        let verdict = match judged {
+        let verdict = match &judged {
             Ok(()) => "taken".to_owned(),
             Err(error) => format!("refused {error:?}"),
         };
+        if let (true, Err(error)) = (agreed, &judged) {
+            let group = id.rsplit_once("::").map_or(id, |(group, _)| group);
+            let name = if groups.contains(group) { group } else { id };
+            *refused.entry((name, format!("{error:?}"))).or_insert(0) += 1;
+        }
         let listed = exceptions.remove(id);
         if listed != (!agreed).then_some(verdict.as_str()) {
             wrong.push_str(&format!("\n  {id}: {verdict}, listed as {listed:?}"));
@@ -76,6 +85,17 @@ fn run(text: &mut [u8], listed: &str) -> Result<usize, String> {
     }
     for id in exceptions.keys() {
         wrong.push_str(&format!("\n  {id}: listed, and not in the corpus"));
+    }
+    for ((name, error), count) in &refused {
+        let listed = unseen.remove(&(*name, error.as_str()));
+        if listed != Some(*count) {
+            wrong.push_str(&format!(
+                "\n  {name}: {count} refused {error}, listed as {listed:?}"
+            ));
+        }
+    }
+    for (name, error) in unseen.keys() {
+        wrong.push_str(&format!("\n  {name}: listed, and not refused {error}"));
     }
     if wrong.is_empty() {
         Ok(cases)
@@ -116,6 +136,33 @@ fn exceptions(listed: &str) -> Result<BTreeMap<&str, &str>, String> {
         }
     }
     Ok(exceptions)
+}
+
+/// How many refusals by an error are listed, by a case's name or its group's.
+type Refusals<'a> = BTreeMap<(&'a str, &'a str), usize>;
+
+/// The list, and the groups in it.
+fn refusals(listed: &str) -> Result<(Refusals<'_>, BTreeSet<&str>), String> {
+    let (mut error, mut refusals, mut groups) = (None, BTreeMap::new(), BTreeSet::new());
+    for line in listed.lines() {
+        if let Some(name) = line.strip_prefix("  ") {
+            let error = error.ok_or_else(|| format!("{name} has no error"))?;
+            let (count, name) = match name.split_once(' ') {
+                Some((count, group)) => {
+                    groups.insert(group);
+                    let count = count.parse().map_err(|_| format!("{line}: no number"))?;
+                    (count, group)
+                }
+                None => (1, name),
+            };
+            if refusals.insert((name, error), count).is_some() {
+                return Err(format!("{name} is listed twice"));
+            }
+        } else if !line.is_empty() && !line.starts_with('#') {
+            error = Some(line);
+        }
+    }
+    Ok((refusals, groups))
 }
 
 /// What td-x509 says, or `None` for a case of another shape.
@@ -165,18 +212,26 @@ fn judge(case: Value<'_>) -> Option<Verdict> {
 
 fn verify(presented: &[Vec<u8>], trusted: &[Vec<u8>], name: Option<&str>, now: u64) -> Verdict {
     // As a program loads its roots: one td refuses is not trusted.
-    let anchors: Vec<_> = trusted
-        .iter()
-        .filter_map(|root| Anchor::from_certificate(root).ok())
-        .collect();
-    let chain = Chain::parse(presented.iter().map(Vec::as_slice))?;
-    match name {
-        Some(name) => {
-            chain.verify_server(Anchors::Listed(&anchors), &ServerName::parse(name)?, now)?
+    let (mut anchors, mut refused) = (Vec::new(), None);
+    for root in trusted {
+        match Anchor::from_certificate(root) {
+            Ok(anchor) => anchors.push(anchor),
+            Err(error) => refused = refused.or(Some(error)),
         }
-        None => chain.verify_client(Anchors::Listed(&anchors), now)?,
+    }
+    let chain = Chain::parse(presented.iter().map(Vec::as_slice))?;
+    let judged = match name {
+        Some(name) => {
+            chain.verify_server(Anchors::Listed(&anchors), &ServerName::parse(name)?, now)
+        }
+        None => chain.verify_client(Anchors::Listed(&anchors), now),
     };
-    Ok(())
+    match (judged, refused) {
+        (Ok(_), _) => Ok(()),
+        // Then the root's own fault is why there is no path.
+        (Err(td_x509::X509Error::Untrusted), Some(error)) => Err(error),
+        (Err(error), _) => Err(error),
+    }
 }
 
 fn der(pem: Value<'_>) -> Option<Vec<u8>> {
@@ -208,9 +263,33 @@ mod tests {
         .into_bytes()
     }
 
+    const REFUSED: &str = "Encoding\n  a::b\n";
+
+    /// By its name, or as one of its group.
+    #[test]
+    fn a_refusal_must_be_listed_by_its_error() {
+        let judge = |listed: &str| run(&mut corpus("FAILURE"), "", listed);
+        assert_eq!(judge(REFUSED), Ok(1));
+        assert_eq!(judge("Encoding\n  1 a\n"), Ok(1));
+        for wrong in [
+            "",
+            "Untrusted\n  a::b\n",
+            "Encoding\n  2 a\n",
+            "Encoding\n  a::b\n  a::c\n",
+            "Encoding\n  a::b\n  a::b\n",
+            "Encoding\n  a::b\nLimit\n  a::b\n",
+            "Encoding\n  one a\n",
+            "  a::b\n",
+        ] {
+            assert!(judge(wrong).is_err(), "{wrong}");
+        }
+        let excepted = "refused Encoding: why\n  a::b\n";
+        assert!(run(&mut corpus("SUCCESS"), excepted, REFUSED).is_err());
+    }
+
     #[test]
     fn a_disagreement_must_be_listed_as_it_is() {
-        assert_eq!(run(&mut corpus("FAILURE"), "").as_ref(), Ok(&1));
+        let run = |corpus: &mut [u8], listed: &str| run(corpus, listed, "");
         assert!(run(&mut corpus("SUCCESS"), "").is_err());
         let listed = "refused Encoding: why\n  a::b\n";
         assert_eq!(run(&mut corpus("SUCCESS"), listed).as_ref(), Ok(&1));
@@ -261,12 +340,28 @@ mod tests {
                 .replace("[],\"untrusted", &format!("[\"{root}\"],\"untrusted"))
                 .replace("MAA=", &leaf)
                 .replace(r#"{"kind":"DNS","value":"a.b"}"#, name);
-            run(&mut case.into_bytes(), "")
+            run(&mut case.into_bytes(), "", "")
         };
         let named = r#"{"kind":"DNS","value":"localhost"}"#;
         assert_eq!(judge("SUCCESS", named), Ok(1));
         assert_eq!(judge("SUCCESS", "null"), Ok(1));
         assert!(judge("FAILURE", "null").is_err());
+    }
+
+    /// A root td refuses is why there is no path, unless another one has it.
+    #[test]
+    fn a_refused_root_is_the_reason_for_no_path() {
+        let [root, leaf] = [ROOT, LEAF].map(|hex| td_encoding::from_hex(hex).unwrap_or_default());
+        let (good, bad) = (root.clone(), vec![0x30, 0]);
+        let judge = |trusted: &[Vec<u8>]| {
+            verify(std::slice::from_ref(&leaf), trusted, Some("localhost"), NOW)
+        };
+        let refused = Anchor::from_certificate(&bad).map(|_| ());
+        assert!(refused.is_err());
+        assert_ne!(refused, Err(td_x509::X509Error::Untrusted));
+        assert_eq!(judge(std::slice::from_ref(&bad)), refused);
+        assert_eq!(judge(&[bad, good]), Ok(()));
+        assert_eq!(judge(&[]), Err(td_x509::X509Error::Untrusted));
     }
 
     #[test]
@@ -275,7 +370,7 @@ mod tests {
             let case = String::from_utf8_lossy(&corpus("FAILURE"))
                 .replace("SERVER", "CLIENT")
                 .replace(r#"{"kind":"DNS","value":"a.b"}"#, name);
-            run(&mut case.into_bytes(), "")
+            run(&mut case.into_bytes(), "", REFUSED)
         };
         assert_eq!(judge("null"), Ok(1));
         let refused = judge(r#"{"kind":"DNS","value":"a.b"}"#);
@@ -284,7 +379,7 @@ mod tests {
 
     #[test]
     fn a_name_is_of_the_kind_the_case_says() {
-        let judge = |kind, name| run(&mut corpus_for("FAILURE", kind, name), "").is_ok();
+        let judge = |kind, name| run(&mut corpus_for("FAILURE", kind, name), "", REFUSED).is_ok();
         for (kind, name) in [("DNS", "a.b"), ("IP", "192.0.2.7"), ("IP", "2001:db8::7")] {
             assert!(judge(kind, name), "{kind} {name}");
         }
@@ -296,6 +391,12 @@ mod tests {
         ] {
             assert!(!judge(kind, name), "{kind} {name}");
         }
+    }
+
+    #[test]
+    fn every_refusal_has_its_error() {
+        assert!(refusals(REFUSALS)
+            .is_ok_and(|(listed, groups)| { listed.len() > groups.len() && !groups.is_empty() }));
     }
 
     #[test]

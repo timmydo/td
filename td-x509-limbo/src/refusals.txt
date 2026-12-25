@@ -1,0 +1,172 @@
+# The error by which td-x509 refuses each case of x509-limbo that is to be
+# refused, so that a rule that is lost shows even where another refuses the
+# same case. A name after a number is a group with that many such cases: those
+# of BetterTLS have only numbers for names. main.rs fails for any difference.
+
+Untrusted
+  bettertls::pathbuilding::tc70
+  bettertls::pathbuilding::tc71
+  bettertls::pathbuilding::tc72
+  bettertls::pathbuilding::tc73
+  bettertls::pathbuilding::tc74
+  bettertls::pathbuilding::tc76
+  bettertls::pathbuilding::tc77
+  bettertls::pathbuilding::tc78
+  bettertls::pathbuilding::tc79
+  bettertls::pathbuilding::tc80
+  invalid::invalid-issuer-key
+  pathological::intermediate-cycle-distinct-cas
+  pathological::intermediate-cycle-distinct-cas-max-depth
+  pathological::intermediate-cycle-same-logical-ca
+  pathological::pathological-chain-distinct-subject-distinct-key
+  pathological::pathological-chain-distinct-subject-same-key
+  rfc5280::chain-untrusted-root
+  rfc5280::ee-empty-issuer
+  rfc5280::ica-ku-keycertsign
+  rfc5280::intermediate-ca-missing-basic-constraints
+  rfc5280::nc::permitted-empty-sequence-excluded-nonempty
+  rfc5280::nc::permitted-nonempty-excluded-empty-sequence
+  rfc5280::unknown-critical-extension-intermediate
+  webpki::cryptographydotio-chain-missing-intermediate
+  webpki::nc::intermediate-permitted-excluded-subtrees-both-empty-sequences
+  webpki::nc::intermediate-permitted-excluded-subtrees-both-null
+
+Encoding
+  rfc5280::ca-empty-subject
+  rfc5280::duplicate-extensions
+  rfc5280::eku::ee-eku-empty
+  rfc5280::mismatching-signature-algorithm
+  rfc5280::nc::invalid-dnsname-wildcard
+  rfc5280::nc::invalid-ipv4-address
+  rfc5280::nc::invalid-ipv6-address
+  rfc5280::nc::nc-permits-invalid-ip-san
+  rfc5280::nc::not-allowed-in-ee-critical
+  rfc5280::nc::not-allowed-in-ee-noncritical
+  rfc5280::root-inconsistent-ca-extensions
+  rfc5280::san::malformed
+  rfc5280::serial::negative
+  rfc5280::serial::too-long
+  webpki::san::unicode-emoji-san
+  550 bettertls::nameconstraints
+
+Unsupported
+  bettertls::pathbuilding::tc15
+  bettertls::pathbuilding::tc41
+  bettertls::pathbuilding::tc47
+  bettertls::pathbuilding::tc8
+  rfc5280::aki::critical-aki
+  rfc5280::ee-critical-aia-invalid
+  rfc5280::ski::critical-ski
+  rfc5280::unknown-critical-extension-ee
+  rfc5280::unknown-critical-extension-root
+  rfc9881::ml-dsa-44-bad-signature
+  rfc9881::ml-dsa-44-key-agreement
+  rfc9881::ml-dsa-44-key-encipherment
+  webpki::explicit-curve
+  webpki::forbidden-dsa-leaf
+  webpki::forbidden-dsa-root
+  webpki::forbidden-p192-leaf
+  webpki::forbidden-p192-root
+  webpki::forbidden-weak-rsa-in-leaf
+  webpki::forbidden-weak-rsa-key-in-root
+  webpki::v1-cert
+
+Usage
+  bettertls::pathbuilding::tc12
+  bettertls::pathbuilding::tc13
+  bettertls::pathbuilding::tc14
+  bettertls::pathbuilding::tc38
+  bettertls::pathbuilding::tc39
+  bettertls::pathbuilding::tc40
+  bettertls::pathbuilding::tc44
+  bettertls::pathbuilding::tc45
+  bettertls::pathbuilding::tc46
+  bettertls::pathbuilding::tc5
+  bettertls::pathbuilding::tc6
+  bettertls::pathbuilding::tc7
+  pathlen::intermediate-pathlen-too-long
+  pathlen::intermediate-violates-pathlen-0
+  rfc5280::ca-as-leaf-wrong-san
+  rfc5280::eku::ee-wrong-eku
+  rfc5280::intermediate-ca-without-ca-bit
+  rfc5280::root-missing-basic-constraints
+  webpki::ca-as-leaf
+  webpki::ee-basicconstraints-ca
+
+Constraint
+  bettertls::pathbuilding::tc11
+  bettertls::pathbuilding::tc37
+  bettertls::pathbuilding::tc4
+  bettertls::pathbuilding::tc43
+  cve::cve-2025-61727
+  cve::cve-2025-61727-nc-permits-variant
+  rfc5280::nc::excluded-dn-match
+  rfc5280::nc::excluded-dn-match-sub-mismatch
+  rfc5280::nc::excluded-dns-match
+  rfc5280::nc::excluded-dns-match-second
+  rfc5280::nc::excluded-ipv4-match
+  rfc5280::nc::excluded-ipv6-match
+  rfc5280::nc::excluded-match-permitted-and-excluded
+  rfc5280::nc::excluded-self-issued-leaf
+  rfc5280::nc::intermediate-with-own-nc-rejected-by-issuer-nc
+  rfc5280::nc::intermediate-with-san-rejected-by-intermediate-nc
+  rfc5280::nc::intermediate-with-san-rejected-by-root-nc
+  rfc5280::nc::invalid-email-address
+  rfc5280::nc::nc-forbids-dnsname-wildcard-san
+  rfc5280::nc::nc-forbids-othername
+  rfc5280::nc::nc-permits-email-domain-rejects-subdomain
+  rfc5280::nc::nc-permits-email-literal-asterisk-rejects-subdomain
+  rfc5280::nc::nc-permits-email-literal-asterisk-rejects-user
+  rfc5280::nc::nc-permits-email-literal-double-asterisk-rejects-single
+  rfc5280::nc::nc-permits-email-subdomains-rejects-apex
+  rfc5280::nc::nc-permits-invalid-dns-san
+  rfc5280::nc::nc-permits-invalid-email-san
+  rfc5280::nc::nc-permits-uri-host-rejects-subdomain
+  rfc5280::nc::nc-permits-uri-subdomains-rejects-apex
+  rfc5280::nc::permitted-dn-match-subject-san-mismatch
+  rfc5280::nc::permitted-dn-mismatch
+  rfc5280::nc::permitted-dns-mismatch
+  rfc5280::nc::permitted-ip-mismatch
+  rfc5280::nc::restrictive-permits-in-intermediates-narrows
+  rfc5280::nc::restrictive-permits-in-intermediates-widens
+  5324 bettertls::nameconstraints
+
+NotYetValid
+  rfc5280::validity::not-yet-valid-1-second
+  rfc5280::validity::not-yet-valid-5-seconds
+  rfc5280::validity::notbefore-fractional
+
+Expired
+  bettertls::pathbuilding::tc10
+  bettertls::pathbuilding::tc3
+  bettertls::pathbuilding::tc36
+  bettertls::pathbuilding::tc42
+  bettertls::pathbuilding::tc69
+  bettertls::pathbuilding::tc75
+  rfc5280::validity::expired-1-second
+  rfc5280::validity::expired-5-seconds
+  rfc5280::validity::expired-intermediate
+  rfc5280::validity::expired-leaf
+
+Name
+  rfc5280::san::ip-in-dns
+  webpki::san::mismatch-apex-subdomain-san
+  webpki::san::mismatch-domain-san
+  webpki::san::mismatch-subdomain-apex-san
+  webpki::san::mismatch-subdomain-san
+  webpki::san::no-san
+  webpki::san::public-suffix-wildcard-san
+  webpki::san::san-wildcard-only
+  webpki::san::san-wildcard-only-tld
+  webpki::san::wildcard-embedded-leftmost-san
+  webpki::san::wildcard-embedded-ulabel-san
+  webpki::san::wildcard-match-across-labels-san
+  webpki::san::wildcard-not-in-leftmost-san
+  2797 bettertls::nameconstraints
+
+Limit
+  pathological::nc-dos-1
+  pathological::nc-dos-2
+  pathological::nc-dos-3
+  pathological::pathological-chain-same-subject-distinct-key
+  pathological::pathological-chain-same-subject-same-key

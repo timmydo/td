@@ -524,7 +524,10 @@ that adds one says which were seen to fail.
   a source pin (`TRUST.md`, "Pinned upstream data"). The `td-x509-test`
   recipe runs `td-x509-limbo` over them: td judges each as the corpus asks,
   or `td-x509-limbo/src/exceptions.txt` names it, td's verdict and the reason.
-  An exception that stops being one fails the test too.
+  An exception that stops being one fails the test too. `refusals.txt` beside
+  it has the error of every case refused as asked, so that one refused for
+  another reason than before fails: by name, but for BetterTLS's 8,671 name
+  constraints, which are counted by error.
 - **Signatures.** A whole handshake, with td as the client and as the server,
   for every kind of key and signature a peer may prove itself with, and one
   refused for each misuse: PKCS#1 v1.5, a curve with another's hash, a salt
