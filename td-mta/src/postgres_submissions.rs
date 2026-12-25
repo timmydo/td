@@ -68,7 +68,7 @@ pub struct Submission {
     request_digest: [u8; 32],
 }
 impl Submission {
-    pub fn route(&self) -> &crate::postgres_routes::Route {
+    pub fn route(&self) -> &crate::route::Route {
         self.input.binding().submission_route()
     }
     pub fn operation(&self) -> SubmissionOperationId {

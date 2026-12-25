@@ -40,8 +40,8 @@ pub struct Binding {
     account: AccountId,
     profile: String,
     roles: Roles,
-    route: crate::postgres_routes::Route,
-    submission_route: crate::postgres_routes::Route,
+    route: crate::route::Route,
+    submission_route: crate::route::Route,
     relay_policy: Option<crate::ports::TlsPolicyId>,
     quotas: configuration::SharedQuotas,
     upload_maximum: usize,
@@ -124,15 +124,15 @@ impl Binding {
     pub fn identity_catalog(&self) -> Option<Arc<crate::identity_catalog::Catalog>> {
         self.identity_catalog.clone()
     }
-    pub fn route(&self) -> &crate::postgres_routes::Route {
+    pub fn route(&self) -> &crate::route::Route {
         &self.route
     }
     /// Route for new authenticated submissions, independent of this worker's relay.
-    pub fn submission_route(&self) -> &crate::postgres_routes::Route {
+    pub fn submission_route(&self) -> &crate::route::Route {
         &self.submission_route
     }
     /// Passive eligibility only; dispatch must recheck policy and ownership.
-    pub fn serves_route(&self, route: &crate::postgres_routes::Route) -> bool {
+    pub fn serves_route(&self, route: &crate::route::Route) -> bool {
         self.roles.relay()
             && self.route.name() == route.name()
             && self.route.destination() == route.destination()

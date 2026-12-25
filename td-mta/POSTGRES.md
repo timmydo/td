@@ -5010,7 +5010,7 @@ custody](#16-relay-attempt-execution-and-custody).
 
 ### Named-route evidence
 
-`postgres_routes` builds bounded, redacted route evidence from a validated
+`route` builds bounded, redacted route evidence from a validated
 profile: a route name and a destination fingerprint over canonical host,
 port, transport and authentication identity (section 4). Whole-generation
 preparation rejects conflicting definitions of a shared name; profile

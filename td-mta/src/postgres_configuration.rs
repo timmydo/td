@@ -22,7 +22,7 @@ pub enum Error {
     SharedQuotas,
     RouteConflict,
     OutboundProfile,
-    Route(crate::postgres_routes::Error),
+    Route(crate::route::Error),
     Composition(composition::Error),
     Profile,
     Text,
@@ -63,7 +63,7 @@ impl SharedQuotas {
 }
 
 struct OwnedProfile {
-    route: crate::postgres_routes::Route,
+    route: crate::route::Route,
     name: String,
     roles: Roles,
     source: Vec<u8>,
@@ -114,7 +114,7 @@ impl ProfileInventory {
     pub fn shared(&self) -> &[u8] {
         &self.shared
     }
-    pub fn route(&self, profile: &str) -> Option<&crate::postgres_routes::Route> {
+    pub fn route(&self, profile: &str) -> Option<&crate::route::Route> {
         self.profiles
             .iter()
             .find(|entry| entry.name == profile)
@@ -124,7 +124,7 @@ impl ProfileInventory {
         &self,
         account: AccountId,
         profile: &str,
-    ) -> Option<&crate::postgres_routes::Route> {
+    ) -> Option<&crate::route::Route> {
         self.submission_routes
             .iter()
             .find(|(id, _)| *id == account)
@@ -266,10 +266,12 @@ fn build(
             .map_err(|_| Error::Profile)?
             .relay()
             .map_err(|_| Error::Profile)?;
-        let route = crate::postgres_routes::Route::from_relay(admission, profile.name, relay)
-            .map_err(|error| match error {
-                crate::postgres_routes::Error::Capacity => Error::Capacity,
-                error => Error::Route(error),
+        let route =
+            crate::route::Route::from_relay(admission, profile.name, relay).map_err(|error| {
+                match error {
+                    crate::route::Error::Capacity => Error::Capacity,
+                    error => Error::Route(error),
+                }
             })?;
         if profiles.iter().any(|old| !route.compatible(&old.route)) {
             return Err(Error::RouteConflict);
