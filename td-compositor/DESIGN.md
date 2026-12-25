@@ -1961,7 +1961,9 @@ caller filled toward the ink, as td-ui's raster blends, never from a read of
 the frame. Characters are not case-folded: a title shows as its client
 wrote it.
 
-The compositor mounts td-font's `sfnt` and `style`, td-coverage's
+The compositor mounts the shared keyboard profile from `td-keyboard/keymap.rs`,
+the process status reader from td-ui and the filter, report predicate, wire
+codec and bitmap font from td-widgets. It also mounts td-font's `sfnt` and `style`, td-coverage's
 `coverage`, `atlas`, `face` and `std_math` (as `math`), td-ui's
 `face_file` and td-widgets' `font_search` by path. The target recipe stages
 them flat like any module. They use only `std`, td-alloc, `core` and td-std's `vec`,
@@ -1972,7 +1974,7 @@ A change to these modules selects the compositor's checks. The recipe's session-
 text.rs's tests, so it stages td-font's test font encoder,
 `tests/fonts/mod.rs`, at `tests/fonts.rs`.
 
-td-recipe-eval mounts the same modules, with this crate's `font` and
+td-recipe-eval mounts the same modules, with td-widgets' `font` and
 `font_data`, so `native-boot-live` draws the status bar's expected clock as
 `text.rs` draws it, from the image's own face, and matches the installed
 session's display pixel for pixel. Its tests pin the cell, text row,

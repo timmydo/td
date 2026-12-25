@@ -2,10 +2,7 @@ use crate::types::Recipe;
 
 /// td-editor, the Wayland text editor (applications/updates.md#the-mail-and-text-editor), built as
 /// a TARGET recipe from the checkout's own trees. The crate depends on the shared UI toolkit
-/// `td-ui` by path. Its dependency td-widgets mounts the compositor's font reader, pinned
-/// Unifont face and Wayland wire codec. The toolkit embeds the licence notices under
-/// `td-compositor/assets` by `include_str!`, so both sibling trees are staged beside td-editor and
-/// cargo compiles exactly what the crate names: the td-taskmgr shape. Its lock lists only itself,
+/// `td-ui` by path. Its lock lists only itself,
 /// td-alloc, td-calendar, td-civil, td-editor-model, td-remote, td-ui (with its td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and
 /// td-std), td-fs (td-remote's, and the PATH lookup its tests use) and td-test-compositor, the
 /// native harness its tests use (each staged too: cargo reads a dev-dependency to resolve the
@@ -32,7 +29,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-math",
             "td-std",
-            "td-compositor",
             "td-fs",
             "td-test-compositor",
         ])
@@ -62,16 +58,8 @@ mod tests {
         assert!(crate::source_pins::by_key("td-editor-source").is_none());
     }
 
-    /// The staged siblings are exactly the trees the crate reaches: td-civil,
-    /// td-remote, td-ui, td-fs and td-test-compositor by the manifest's path
-    /// dependencies, and td-compositor through td-ui's `#[path]` mounts and
-    /// embedded notices.
-    /// A crate that grew another reach, or td-ui a mount elsewhere, would
-    /// build on the host from the whole checkout and fail only in the
-    /// sandbox, so the reaches are pinned here against the sources
-    /// themselves.
     #[test]
-    fn the_staged_trees_are_the_ones_the_sources_reach() {
+    fn editor_declares_only_its_direct_dependencies() {
         // Every `path =` line in the manifest, whichever table it sits in:
         // cargo resolves dev- and build-dependencies for `cargo build` too,
         // so a sibling added there would also fail only in the sandbox.
@@ -92,25 +80,5 @@ mod tests {
                 "td-test-compositor = { path = \"../td-test-compositor\" }"
             ]
         );
-        let toolkit = include_str!("../../../td-ui/src/lib.rs");
-        let mounts: Vec<&str> = toolkit
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("#[path = \"../../"))
-            .filter_map(|rest| rest.split('/').next())
-            .collect();
-        assert!(!mounts.is_empty(), "td-ui mounts nothing by path");
-        assert!(
-            mounts.iter().all(|dir| *dir == "td-compositor"),
-            "{mounts:?}"
-        );
-        let notices = include_str!("../../../td-ui/src/notices.rs");
-        for asset in ["PROVENANCE", "unifont-COPYING", "unifont-OFL-1.1.txt"] {
-            assert!(
-                notices.contains(&format!(
-                    "include_str!(\"../../td-compositor/assets/{asset}\")"
-                )),
-                "{asset} is not embedded from the staged compositor tree"
-            );
-        }
     }
 }

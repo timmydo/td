@@ -36,12 +36,9 @@ pub mod editor_search;
 pub mod editor_text;
 pub mod endpoint;
 pub mod entry_model;
-#[path = "../../td-compositor/src/filter.rs"]
 pub mod filter;
 pub mod finder;
-#[path = "../../td-compositor/src/font.rs"]
 pub mod font;
-#[path = "../../td-compositor/src/font_data.rs"]
 mod font_data;
 pub mod font_search;
 pub mod frames;
@@ -57,7 +54,6 @@ pub mod pointer;
 pub mod present;
 pub mod prose;
 pub mod raster;
-#[path = "../../td-compositor/src/reportable.rs"]
 pub mod reportable;
 pub mod rich;
 pub mod selection;
@@ -77,7 +73,6 @@ pub mod vt_keys;
 pub mod vt_render;
 pub mod vt_terminfo;
 pub mod window;
-#[path = "../../td-compositor/src/wire.rs"]
 pub mod wire;
 pub mod xdg;
 

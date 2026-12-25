@@ -4,8 +4,7 @@ use crate::types::Recipe;
 /// `pdf` application packages. Built as the other toolkit consumers are: a
 /// static Cargo build of its own tree with its path dependencies staged
 /// beside it (td-pdf, which reads and interprets the document, and
-/// td-pdf-paint, which paints its tiles), td-compositor for the font and
-/// wire sources td-widgets mounts, engine for the SHA-256 td-widgets' vt_spec mounts,
+/// td-pdf-paint, which paints its tiles), engine for td-inflate,
 /// td-busd for the portal intake it mounts, the
 /// dev-only td-fs its tests' scratch comes from and td-test-compositor its
 /// native case drives the compositor with, the `td-pdf-view-source` seed
@@ -17,7 +16,6 @@ pub fn recipe() -> Recipe {
         .local_source_trees(&[
             "td-alloc",
             "td-busd",
-            "td-compositor",
             "td-coverage",
             "td-draw",
             "td-widgets",

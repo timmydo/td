@@ -212,7 +212,7 @@ its own commit.
 `td-ui`, the shared UI toolkit that td-editor depends on by path, is on
 the roster (`unsafe/td-ui.md`). It denies `unsafe` at its crate root; the keymap
 compiler, repeat policy, pointer decoder, raster, the chrome bands and
-the font sources and wire codec td-widgets mounts need none. A consumer inherits that
+the font sources and wire codec td-widgets owns need none. A consumer inherits that
 surface through the toolkit's connection and its `clipboard::Outgoing`,
 which owns the send right's status flags for a transfer, and nothing
 else; reusing a module does not transfer its authorization to a raw

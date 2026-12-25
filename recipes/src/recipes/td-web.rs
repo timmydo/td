@@ -9,8 +9,7 @@ use crate::types::Recipe;
 /// td-picture, the picture path it decodes through, and td-js-web
 /// with td-js and td-h1 for script, td-web-content for process
 /// confinement, td-primitives and
-/// td-encoding for inline source hashes), td-fido for website keys, td-compositor for
-/// the font and wire sources td-widgets mounts, engine for td-png's
+/// td-encoding for inline source hashes), td-fido for website keys, engine for td-png's
 /// checksums, td-inflate for its decoder and DEFLATE
 /// encoder, td-woff for a page's own fonts' containers, td-civil for
 /// cookies' expiry dates, td-kv for its profile, td-adblock for the
@@ -69,7 +68,6 @@ pub fn recipe() -> Recipe {
             "td-url",
             "td-web-content",
             "td-webp",
-            "td-compositor",
             "engine",
             "td-inflate",
             "td-woff",

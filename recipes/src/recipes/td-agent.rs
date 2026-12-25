@@ -3,8 +3,7 @@ use crate::types::Recipe;
 /// td-agent, the coding agent's window (td-agent/DESIGN.md), built for the
 /// image as the other toolkit consumers are: a static Cargo build of its own
 /// tree with its path dependencies staged beside it, including the editor
-/// file publisher used by its workspace tools. It stages td-compositor for the
-/// font and wire sources td-widgets mounts, engine for the SHA-256 td-agent
+/// file publisher used by its workspace tools. It stages engine for the SHA-256 td-agent
 /// mounts and td-png's checksums, td-inflate for its decoder and DEFLATE
 /// encoder, and td-test-compositor, the native harness its tests use, which
 /// cargo reads to resolve the lock. No feature is enabled: `test-key-root`,
@@ -47,7 +46,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-math",
             "td-url",
-            "td-compositor",
             "engine",
             "td-inflate",
             "td-test-compositor",

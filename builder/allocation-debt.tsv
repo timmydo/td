@@ -1489,8 +1489,6 @@ td-compositor/src/pointer.rs	allocating-constructor	1
 td-compositor/src/pointer.rs	allocating-conversion	2
 td-compositor/src/pointer.rs	allocation-macro	2
 td-compositor/src/pointer.rs	unchecked-growth-or-clone	16
-td-compositor/src/proc_status.rs	allocating-conversion	3
-td-compositor/src/proc_status.rs	allocation-macro	1
 td-compositor/src/runtime.rs	allocating-conversion	38
 td-compositor/src/runtime.rs	allocation-macro	23
 td-compositor/src/runtime.rs	heap-owner	17
@@ -3982,6 +3980,8 @@ td-txt/src/util.rs	allocation-macro	2
 td-txt/src/util.rs	unchecked-growth-or-clone	37
 td-ui/src/client.rs	allocating-conversion	1
 td-ui/src/control_worker.rs	allocating-conversion	1
+td-ui/src/proc_status.rs	allocating-conversion	3
+td-ui/src/proc_status.rs	allocation-macro	1
 td-ui/src/sys.rs	unchecked-growth-or-clone	1
 td-ui/src/wayland.rs	heap-owner	1
 td-ui/src/wayland.rs	unchecked-growth-or-clone	3

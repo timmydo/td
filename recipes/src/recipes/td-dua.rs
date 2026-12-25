@@ -2,8 +2,7 @@ use crate::types::Recipe;
 
 /// td-dua, the disk usage analyzer (td-dua/DESIGN.md), built as a TARGET
 /// recipe from the checkout's own trees. The model uses td-alloc, td-pixels, td-math
-/// and td-std. Stage it with the application's sibling crates and the
-/// compositor sources and assets mounted by the toolkit. The binary is
+/// and td-std. Stage it with the application's sibling crates. The binary is
 /// linked fully static. The image copies the complete output, debug companion included,
 /// and links `/bin/td-dua` to it; `td-dua-test` is its realized-output
 /// check.
@@ -26,7 +25,6 @@ pub fn recipe() -> Recipe {
             "td-coverage",
             "td-pixels",
             "td-math",
-            "td-compositor",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])

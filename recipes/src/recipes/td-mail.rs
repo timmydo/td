@@ -9,7 +9,7 @@ use crate::types::Recipe;
 /// td-svg and td-url, which it does that with, td-picture and its
 /// decoders for a message's own pictures (with engine and td-inflate,
 /// whose sources td-png names), td's other shared crates it
-/// names, and the compositor's shared font and wire sources staged beside
+/// names staged beside
 /// it, the `td-mail-source` seed pinned by the compiled seed-digest
 /// table, and the crate's committed lock naming itself and those crates.
 pub fn recipe() -> Recipe {
@@ -56,7 +56,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-unicode",
             "td-url",
-            "td-compositor",
             "td-test-compositor",
         ])
         .build_root()

@@ -23,7 +23,13 @@ fn compact(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-const PURE: &[&str] = &["driven.rs", "hint.rs", "messages.rs", "theme.rs"];
+const PURE: &[&str] = &[
+    "driven.rs",
+    "hint.rs",
+    "messages.rs",
+    "proc_status.rs",
+    "theme.rs",
+];
 
 #[test]
 fn source_inventory_and_shared_mounts_are_closed() {
@@ -111,7 +117,6 @@ fn source_inventory_and_shared_mounts_are_closed() {
         assert_eq!(
             compact.matches("#[path=").count(),
             match name.as_str() {
-                "lib.rs" => 1,
                 "control_worker.rs" => 1,
                 _ => 0,
             },
@@ -294,22 +299,13 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 ("reportable.rs", "pubmodreportable;"),
                 ("wire.rs", "pubmodwire;"),
             ] {
-                assert!(
-                    (if matches!(
-                        file,
-                        "filter.rs" | "reportable.rs" | "font.rs" | "font_data.rs" | "wire.rs"
-                    ) {
-                        &widgets
-                    } else {
-                        &compact
-                    })
-                    .contains(&format!(
-                        "#[path=\"../../td-compositor/src/{file}\"]{declaration}"
-                    )),
-                    "shared mount of {file}"
-                );
-                let shared =
-                    std::fs::read_to_string(root.join("../td-compositor/src").join(file)).unwrap();
+                let (owner, src) = if file == "proc_status.rs" {
+                    (&compact, root.join("src"))
+                } else {
+                    (&widgets, root.join("../td-widgets/src"))
+                };
+                assert!(owner.contains(declaration), "shared module {file}");
+                let shared = std::fs::read_to_string(src.join(file)).unwrap();
                 assert!(
                     !shared.contains("unsafe"),
                     "unsafe through shared source: {file}"
@@ -355,7 +351,7 @@ fn source_inventory_and_shared_mounts_are_closed() {
                 .lines()
                 .filter(|line| !line.is_empty() && !line.starts_with("//"))
                 .collect();
-            let assets = "include_str!(\"../../td-compositor/assets/";
+            let assets = "include_str!(\"../../td-widgets/assets/";
             assert_eq!(
                 items,
                 [

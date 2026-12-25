@@ -63,12 +63,12 @@ td-setup, td-mixer and td-term are built that way. Each stages `td-ui`, `td-widg
 `td-keyboard` (XKB, translation and repeat), `td-draw` (drawing
 commands, fixed-cell and hint runs, and palette roles),
 `td-encoding` (the control protocol’s hex and framing codecs), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
-reader, rasterizer, stroker, glyph cache, their arithmetic and its heap facade),
-and `td-compositor` because td-widgets mounts the font and wire codec from
-it, beside its own tree. td-portal, td-setup and td-agent stage further
+reader, rasterizer, stroker, glyph cache, their arithmetic and its heap facade)
+beside its own tree. td-portal, td-setup and td-agent stage further
 siblings of their own. In the other direction the compositor's flat
-recipe stages td-ui's `face_file.rs`, td-widgets' `font_search.rs`,
-td-coverage's `atlas.rs`, `face.rs`,
+recipe stages td-ui's `face_file.rs` and `proc_status.rs`, td-widgets'
+`font_search.rs`, font modules, wire codec, filter and report predicate,
+td-keyboard's `keymap.rs`, td-coverage's `atlas.rs`, `face.rs`,
 `coverage.rs` and `std_math.rs` and td-font's `sfnt.rs` and `style.rs` beside its own,
 since its chrome mounts them, and td-font's `tests/fonts/mod.rs` as
 `tests/fonts.rs` for its session-tests build, so an edit to that test
@@ -94,12 +94,12 @@ to `PathBuf`, handles file I/O and owns the display connection.
 
 - `CELL_WIDTH`, `CELL_HEIGHT`: the 8x16 bitmap cell. `font::pinned` is held
   to them by a test.
-- `font`: the compositor's pinned Unifont face and index over td-font's validated PSF2 face.
+- `font`: the shared pinned Unifont face and index over td-font's validated PSF2 face.
   `pinned_in` takes one reservation policy for hex decoding, indexing
   and bitmap storage. `pinned` allows unlimited attempts. On storage
   refusal the error string is empty. Provenance and licences stay in
-  `td-compositor/assets`.
-- `wire` is the compositor's Wayland framing codec. `take_in` admits
+  `td-widgets/assets`.
+- `wire` is the shared Wayland framing codec. `take_in` admits
   a complete payload before draining the input. On refusal the stream
   remains unchanged and the error string is empty. `Cursor::string_ref`
   and `optional_string_ref` lend validated fields from the message.
@@ -109,16 +109,16 @@ to `PathBuf`, handles file I/O and owns the display connection.
   the header on first growth. It fills the header in the same buffer.
   A failed write prevents sending the message, including when a word
   setter has no immediate error return.
-- `reportable`: the compositor's report-text predicate, mounted by `td-widgets` from
-  `td-compositor/src/reportable.rs` unchanged, which says whether a
+- `reportable`: the shared report-text predicate in
+  `td-widgets/src/reportable.rs` unchanged, which says whether a
   character may appear in a line a reader parses as a record; td-term
   blanks what it refuses in a program name and a last-screen report.
 - `proc_status`: `effective_uid`, the second field of a
-  `/proc/<pid>/status` `Uid:` line, mounted from
-  `td-compositor/src/proc_status.rs` unchanged; td-term's account lookup
+  `/proc/<pid>/status` `Uid:` line, read by
+  `td-ui/src/proc_status.rs`; td-term's account lookup
   and the compositor's terminal-authority probe read it through one parser.
 - `filter` supplies `Query`, `insert`, `matches` and `MAX_QUERY_BYTES`
-  from `td-compositor/src/filter.rs` through `td-widgets`. Each controller
+  from `td-widgets/src/filter.rs` through `td-widgets`. Each controller
   holds its folded
   ASCII query inline. `insert` appends an accepted character, `backspace`
   removes the last one, `clear` empties the query and `as_str` borrows
@@ -612,7 +612,7 @@ to `PathBuf`, handles file I/O and owns the display connection.
   painter draws into), `Error`, `MAX_PICTURE_AXIS` and
   `MAX_PICTURE_PIXELS`, under "Pictures" below.
 - `notices`: `FONT_PROVENANCE`, `FONT_COPYING` and `FONT_LICENSE`, the
-  texts beside the face in `td-compositor/assets`, embedded at compile
+  texts beside the face in `td-widgets/assets`, embedded at compile
   time for a program's `--font-license` output, and `OUTLINE_FACE`, one
   literal naming the outline face and where its notices ship.
 - `open`: `link`, which starts the browser on one whole link,
@@ -2047,12 +2047,9 @@ and the packed RGB body from the original XRGB storage.
   teardown path (§4 there) are td-pty's. That
   document is the terminal's behavioural specification; this one does not
   restate it.
-- The toolkit mounts the process status reader by exact repository path.
-  `td-widgets` mounts the compositor's wire codec, font, font data, filter and
-  report-text predicate
-  for the toolkit and its consumers. A future
-  move of their canonical home updates staging, check mappings and every
-  consumer atomically, as td-editor/DESIGN.md already requires.
+- The compositor mounts the toolkit's process status reader, along
+  with the wire codec, font, font data, filter and report-text predicate
+  owned by `td-widgets`. Toolkit consumers stage no compositor tree.
 - The text entry's masked mode is a plain rendering option, not a trust
   boundary. It draws a fixed mask glyph for each of the field's
   characters instead of the characters, so a consumer can collect a PIN
@@ -2565,7 +2562,7 @@ supplied archive tree.
 The confinement tests in td-ui and td-widgets pin their source inventories
 (including each pure
 module under `td-widgets/src/prose/`, the only nested source directory), the shared
-crate-root source mount and the five compositor mounts in `td-widgets`, the
+modules the compositor reads from both crates, the
 worker's test-only `td-fs` temporary
 directory guard, the absence of ambient I/O in pure modules, that `notices` is
 three embedded texts and the outline face's literal and nothing else, the
@@ -3719,7 +3716,7 @@ cells at least, the list taking the whole rows between, else `NoRoom`. It
 owns the filter query, the shown indices, the selection and the scroll
 window; construction, like `set_listing`, selects the entry it is given
 by name when listed, else the first. The filter is the launcher's rule,
-`filter` mounted from the compositor: `insert` takes ASCII folded to lower
+shared `filter`: `insert` takes ASCII folded to lower
 case under `MAX_QUERY_BYTES`, and every whitespace-separated term is found
 in the name, `matches`' rule with the name folded at the comparison so no
 folded copy of each name is held; a change resets the selection to the
@@ -4724,7 +4721,7 @@ has none that matters on a grid.
 ### Delivery and trust position
 
 The Unifont face is committed as generated Rust source (see
-`td-compositor/assets/PROVENANCE`). That route does not scale to this
+`td-widgets/assets/PROVENANCE`). That route does not scale to this
 face. Each style is 2.5 MiB, about 5 MiB of hex per style as source. Target
 recipes stage sources as strings, so `include_bytes!` of a binary is not an
 option either. The face is therefore data. A recipe fetches the release

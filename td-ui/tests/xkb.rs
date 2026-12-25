@@ -118,13 +118,13 @@ fn all_us_type_results_match_the_libxkbcommon_oracle() {
 
 #[test]
 fn td_map_is_parsed_by_meaning_not_serialized_equality() {
-    let source = include_str!("../../td-compositor/src/keyboard.rs");
+    let source = include_str!("../../td-keyboard/keymap.rs");
     let td = source
         .split_once("pub const XKB_KEYMAP: &str = r#\"")
-        .expect("td-compositor keyboard.rs changed the XKB_KEYMAP raw-string declaration")
+        .expect("td-keyboard/keymap.rs changed the XKB_KEYMAP raw-string declaration")
         .1
         .split_once("\"#;")
-        .expect("td-compositor XKB_KEYMAP raw-string closing delimiter is missing")
+        .expect("td-keyboard XKB_KEYMAP raw-string closing delimiter is missing")
         .0;
     let catalog = TypeCatalog::parse(td).unwrap();
     assert_eq!(catalog.names().count(), 3);

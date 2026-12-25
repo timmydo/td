@@ -4,8 +4,7 @@ use crate::types::Recipe;
 /// application packages (applications/updates.md#td-mail-and-td-news). Built as td-taskmgr is: a
 /// static Cargo build from the checkout's own `td-news/` tree with the
 /// toolkit, whose editor core is the document view that reads an article,
-/// td's other shared crates it names, and the compositor's shared font
-/// and wire sources staged beside it, the `td-news-source` seed pinned by
+/// td's other shared crates staged beside it, the `td-news-source` seed pinned by
 /// the compiled seed-digest table, and the crate's committed lock naming
 /// itself and those crates.
 pub fn recipe() -> Recipe {
@@ -33,7 +32,6 @@ pub fn recipe() -> Recipe {
             "td-coverage",
             "td-pixels",
             "td-math",
-            "td-compositor",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])

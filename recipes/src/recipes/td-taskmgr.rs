@@ -16,7 +16,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-math",
             "td-std",
-            "td-compositor",
             "td-fs",
             "td-test-compositor",
         ])

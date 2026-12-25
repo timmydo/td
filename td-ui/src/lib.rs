@@ -95,7 +95,6 @@ pub mod open;
 pub use td_pixels as picture;
 pub mod pinned_face;
 pub use td_widgets::pointer;
-#[path = "../../td-compositor/src/proc_status.rs"]
 pub mod proc_status;
 pub use td_widgets::prose;
 pub use td_widgets::raster;

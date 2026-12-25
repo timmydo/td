@@ -709,7 +709,6 @@ mod tests {
                 "td-charset",
                 "td-civil",
                 "td-civil-std",
-                "td-compositor",
                 "td-coverage",
                 "td-crypto",
                 "td-css",

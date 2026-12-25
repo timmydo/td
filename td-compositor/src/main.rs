@@ -7,7 +7,7 @@
 )]
 mod app_policy;
 
-// The shared outline face, mounted as td-widgets mounts this crate's font:
+// The shared outline face, mounted alongside td-widgets’ bitmap font:
 // the chrome's text draws through it (text.rs).
 #[allow(dead_code, reason = "shared outline font modules")]
 #[cfg_attr(
@@ -128,8 +128,17 @@ mod copy_wire;
 mod dmabuf;
 mod drm;
 mod fence;
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-widgets/src/filter.rs"
+)]
 mod filter;
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-widgets/src/font.rs")]
 mod font;
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-widgets/src/font_data.rs"
+)]
 mod font_data;
 mod frame_clock;
 mod framebuffer;
@@ -138,6 +147,8 @@ mod headless;
 mod help;
 mod input;
 mod keyboard;
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-keyboard/keymap.rs")]
+mod keymap;
 mod launcher;
 mod launcher_table;
 mod layout;
@@ -145,8 +156,16 @@ mod open_with;
 mod output;
 mod pointer;
 mod positioner;
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-ui/src/proc_status.rs"
+)]
 mod proc_status;
 mod quit_target;
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-widgets/src/reportable.rs"
+)]
 mod reportable;
 mod runtime;
 mod scene;
@@ -170,6 +189,7 @@ mod timezone;
 mod ui;
 mod vm_bridge;
 mod vm_wire;
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-widgets/src/wire.rs")]
 mod wire;
 // The workload account ledger the application policy resolves uids from.
 #[allow(
@@ -1479,6 +1499,13 @@ mod confinement {
         "face.rs",
         "face_file.rs",
         "font_search.rs",
+        "filter.rs",
+        "font.rs",
+        "font_data.rs",
+        "reportable.rs",
+        "wire.rs",
+        "proc_status.rs",
+        "keymap.rs",
         "gregorian.rs",
         "gzip.rs",
         "math.rs",
@@ -1542,9 +1569,12 @@ mod confinement {
             "font_search.rs",
             include_str!("../../td-widgets/src/font_search.rs"),
         ),
-        ("filter.rs", include_str!("filter.rs")),
-        ("font.rs", include_str!("font.rs")),
-        ("font_data.rs", include_str!("font_data.rs")),
+        ("filter.rs", include_str!("../../td-widgets/src/filter.rs")),
+        ("font.rs", include_str!("../../td-widgets/src/font.rs")),
+        (
+            "font_data.rs",
+            include_str!("../../td-widgets/src/font_data.rs"),
+        ),
         ("frame_clock.rs", include_str!("frame_clock.rs")),
         ("framebuffer.rs", include_str!("framebuffer.rs")),
         ("gpu.rs", include_str!("gpu.rs")),
@@ -1558,6 +1588,7 @@ mod confinement {
         ("help.rs", include_str!("help.rs")),
         ("input.rs", include_str!("input.rs")),
         ("keyboard.rs", include_str!("keyboard.rs")),
+        ("keymap.rs", include_str!("../../td-keyboard/keymap.rs")),
         ("launcher.rs", include_str!("launcher.rs")),
         ("launcher_table.rs", include_str!("launcher_table.rs")),
         ("layout.rs", include_str!("layout.rs")),
@@ -1566,8 +1597,14 @@ mod confinement {
         ("png_encode.rs", include_str!("../../td-png/src/encode.rs")),
         ("pointer.rs", include_str!("pointer.rs")),
         ("positioner.rs", include_str!("positioner.rs")),
-        ("proc_status.rs", include_str!("proc_status.rs")),
-        ("reportable.rs", include_str!("reportable.rs")),
+        (
+            "proc_status.rs",
+            include_str!("../../td-ui/src/proc_status.rs"),
+        ),
+        (
+            "reportable.rs",
+            include_str!("../../td-widgets/src/reportable.rs"),
+        ),
         ("quit_target.rs", include_str!("quit_target.rs")),
         ("runtime.rs", include_str!("runtime.rs")),
         ("desktop_prompt.rs", include_str!("desktop_prompt.rs")),
@@ -1592,7 +1629,7 @@ mod confinement {
         ("ui.rs", include_str!("ui.rs")),
         ("vm_bridge.rs", include_str!("vm_bridge.rs")),
         ("vm_wire.rs", include_str!("vm_wire.rs")),
-        ("wire.rs", include_str!("wire.rs")),
+        ("wire.rs", include_str!("../../td-widgets/src/wire.rs")),
         (
             "workload_accounts.rs",
             include_str!("../../engine/src/workload_accounts.rs"),

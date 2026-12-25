@@ -2,11 +2,8 @@ use crate::types::Recipe;
 
 /// td-mixer, the sound panel and recorder (applications/audio.md), built as a TARGET
 /// recipe from the checkout's own trees. The crate depends by path on
-/// td-mixer-model, td-alloc, the Pulse client td-pulse and the shared UI toolkit td-ui;
-/// the toolkit mounts the compositor's font reader, its pinned Unifont face and
-/// its Wayland wire codec by relative `#[path]` and embeds the licence
-/// notices under `td-compositor/assets`, so that tree is staged beside
-/// them. The closure uses only sibling crates and the binary is linked fully static. The
+/// td-mixer-model, td-alloc, the Pulse client td-pulse and the shared UI toolkit td-ui.
+/// The closure uses only sibling crates and the binary is linked fully static. The
 /// image copies the complete output, debug companion included, and links
 /// `/bin/td-mixer` to it; the launcher's SOUND entry starts it through
 /// td-authd's request `30` and SOUND RECORDER uses `35`. The recorder
@@ -31,7 +28,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-math",
             "td-std",
-            "td-compositor",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])

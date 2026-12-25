@@ -2,11 +2,7 @@ use crate::types::Recipe;
 
 /// td-photo, the photo tool (td-photo/DESIGN.md), built as a TARGET recipe from
 /// the checkout's own trees. The crate depends on the shared UI toolkit `td-ui`
-/// by path, and the toolkit mounts the compositor's font reader, its pinned Unifont
-/// face and its Wayland wire codec by relative `#[path]` and embeds the licence
-/// notices under `td-compositor/assets`, so those trees are staged beside
-/// td-photo and cargo compiles exactly what the crate names: the td-editor and
-/// td-taskmgr shape. Its lock lists only itself, td-photo-core, td-alloc, td-av1, td-calendar, td-civil,
+/// by path. Its lock lists only itself, td-photo-core, td-alloc, td-av1, td-calendar, td-civil,
 /// td-jpeg, td-std, td-ui, td-font, td-pixels, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage and td-math (td-ui's) and
 /// the dev-only td-fs and
 /// td-test-compositor, each
@@ -35,7 +31,6 @@ pub fn recipe() -> Recipe {
             "td-coverage",
             "td-pixels",
             "td-math",
-            "td-compositor",
             "td-test-compositor",
         ])
         .build_root()

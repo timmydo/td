@@ -10,7 +10,7 @@ const MAIN_RS: &str = include_str!("../../../td-portal/src/main.rs");
 /// td-portal, the supervised desktop portal service, built as a TARGET recipe
 /// from the checkout's own trees. Its `main.rs` reaches the broker codec
 /// and token-protected secret store by relative `#[path]`, and the engine's
-/// sha256 through td-secret. The file chooser uses the compositor's font
+/// sha256 through td-secret. The file chooser uses the shared font
 /// and Wayland codec through td-ui and td-widgets. The sealed-store
 /// module runs over the TPM client crate `td-tpm`, also by path; its FIDO2
 /// codecs and HMAC-SHA256 are td-fido's files, by path. Those sibling
@@ -40,7 +40,6 @@ pub fn recipe() -> Recipe {
         .local_source_trees(&[
             "td-secret",
             "td-busd",
-            "td-compositor",
             "engine",
             "td-alloc",
             "td-draw",

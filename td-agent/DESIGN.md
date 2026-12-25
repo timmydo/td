@@ -8819,9 +8819,8 @@ kind. td-agent's position on its features:
 **Gate cost.** td-agent is routed as td-review is:
 
 - `recipes/src/recipes/td-agent.rs` builds it as a static target recipe
-  over its own tree with its path dependencies staged beside it (the
-  six it reads, td-compositor, whose font and wire sources td-widgets
-  mounts, engine, whose SHA-256 td-agent mounts, and
+  over its own tree with its path dependencies staged beside it (including
+  td-widgets, engine, whose SHA-256 td-agent mounts, and
   td-test-compositor, which cargo reads to resolve the lock), with no
   feature enabled, so `test-key-root` never ships; a test holds the
   staged trees to exactly the manifest's path dependencies and every

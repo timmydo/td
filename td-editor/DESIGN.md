@@ -1214,7 +1214,7 @@ to show in and is dropped. Whether a geometry is a pane is
 
 The backend accepts only 8x16 fonts and integer scales 1–4. The
 font is decoded once by the caller and borrowed; the production face and
-parser are the compositor's existing source modules, reached through td-ui.
+parser are td-widgets' shared modules, reached through td-ui.
 `--font-license` prints the provenance, COPYING and OFL notices
 `td_ui::notices` embeds from the same assets directory, then where the
 outline face and its notices ship. The live window's one runtime font
@@ -1223,20 +1223,20 @@ from the image's directory or, run on another host, from the first of the
 user's or the host's font directories that holds it (td-ui/DESIGN.md,
 "Delivery and trust position"). The source recipe must stage these five
 repository-relative inputs, keeping their paths exactly as in the checkout —
-the two sources relative to `td-widgets/src`, the three assets relative to
-`td-ui/src`, where td-ui embeds the notices:
+the two sources in `td-widgets/src` and the three assets embedded by
+`td-ui/src/notices.rs`.
 
 ```text
-td-compositor/src/font.rs
-td-compositor/src/font_data.rs
-td-compositor/assets/PROVENANCE
-td-compositor/assets/unifont-COPYING
-td-compositor/assets/unifont-OFL-1.1.txt
+td-widgets/src/font.rs
+td-widgets/src/font_data.rs
+td-widgets/assets/PROVENANCE
+td-widgets/assets/unifont-COPYING
+td-widgets/assets/unifont-OFL-1.1.txt
 ```
 
 The target recipe `td-editor` (`recipes/src/recipes/td-editor.rs`) builds
 the crate with cargo on td's Rust toolchain, staging the
-`td-editor-model`, `td-calendar`, `td-civil`, `td-ui` and `td-compositor` trees beside it so the calendar
+`td-editor-model`, `td-calendar`, `td-civil`, `td-ui` and `td-widgets` trees beside it so the calendar
 resolves and those five files arrive as the sources above name them,
 links the binary fully static and splits its debug companion. The system
 image (`recipes/src/recipes/system-x86-64.rs`)
@@ -1249,7 +1249,7 @@ no authority, socket or credential of its own. Its realized-output check,
 `td-editor-test`, requires and asserts the static binary and runs
 `--help`, an empty `--replay` and `--font-license` on the target; that
 check is the target-artifact coverage
-an editor, toolkit or compositor edit selects, in place of the former
+an editor or toolkit edit selects, in place of the former
 editor-only host gate exemption.
 
 Chrome dimensions below are logical pixels multiplied by the frame scale

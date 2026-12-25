@@ -436,8 +436,8 @@ const HOST_CHECK_SOURCES: &[&str] = &[
     "td-font/src/psf2.rs",
     "td-font/src/sfnt.rs",
     "td-font/src/style.rs",
-    "td-compositor/src/font.rs",
-    "td-compositor/src/font_data.rs",
+    "td-widgets/src/font.rs",
+    "td-widgets/src/font_data.rs",
 ];
 
 fn is_host_check_source(rel: &str) -> bool {
@@ -820,8 +820,8 @@ fn evaluator_source_fingerprint(
         "td-font/src/psf2.rs",
         "td-font/src/sfnt.rs",
         "td-font/src/style.rs",
-        "td-compositor/src/font.rs",
-        "td-compositor/src/font_data.rs",
+        "td-widgets/src/font.rs",
+        "td-widgets/src/font_data.rs",
     ]
     .iter()
     .map(|rel| root.join(rel))

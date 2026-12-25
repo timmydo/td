@@ -1,7 +1,7 @@
 use crate::types::Recipe;
 
 /// The viewer and the fixed SSH session helper are entry points in one
-/// static binary. td-ui shares wire and font sources with the compositor.
+/// static binary. td-widgets supplies the shared wire and font sources.
 pub fn recipe() -> Recipe {
     Recipe::rust("td-desktop", "0.1.0")
         .local_source("td-desktop")
@@ -20,7 +20,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-math",
             "td-std",
-            "td-compositor",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])

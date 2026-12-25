@@ -2,9 +2,7 @@ use crate::types::Recipe;
 
 /// Build the native installer front end with the target Rust toolchain. The
 /// pure installer plan, the disk protector, whose recovery-key codec checks
-/// the completion page's key, the reservation helpers and the toolkit are Cargo siblings. The
-/// toolkit's font, notices and Wayland codec reach the compositor tree by
-/// relative source paths. The protector's own dependencies, the TPM client,
+/// the completion page's key, the reservation helpers and the toolkit are Cargo siblings. The protector's own dependencies, the TPM client,
 /// td-luks and td-json, are in its lock with their td-fido. td-luks mounts
 /// td-encoding by relative path, and the TPM client and td-fido include the
 /// engine's SHA-256 by relative path, as the protector does with td-fido's
@@ -29,7 +27,6 @@ pub fn recipe() -> Recipe {
             "td-coverage",
             "td-pixels",
             "td-math",
-            "td-compositor",
             "td-protector",
             "td-luks",
             "td-encoding",
@@ -81,13 +78,5 @@ mod tests {
                 "td-test-compositor = { path = \"../td-test-compositor\" }",
             ]
         );
-        let toolkit = include_str!("../../../td-ui/src/lib.rs");
-        let mounts: Vec<_> = toolkit
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("#[path = \"../../"))
-            .filter_map(|line| line.split('/').next())
-            .collect();
-        assert!(!mounts.is_empty());
-        assert!(mounts.iter().all(|tree| *tree == "td-compositor"));
     }
 }

@@ -4,9 +4,7 @@ use crate::types::Recipe;
 /// the checkout's own trees. The crate depends on the shared UI toolkit
 /// `td-ui` by path for the renderer and the terminal model, keyboard
 /// encoder and terminfo compiler it reexports from td-widgets, and on
-/// `td-pty` for the PTY. td-widgets mounts the compositor's font reader,
-/// pinned Unifont face and Wayland wire codec. The toolkit embeds licence notices
-/// under `td-compositor/assets`. The widgets mount its record filter.
+/// `td-pty` for the PTY.
 /// td-fs, whose atomic replace installs the
 /// runtime terminfo entry and whose bounded read takes the status and
 /// passwd files, is staged too. Its lock lists only itself, td-alloc,
@@ -37,7 +35,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-math",
             "td-std",
-            "td-compositor",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])

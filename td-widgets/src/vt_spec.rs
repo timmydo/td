@@ -162,7 +162,7 @@ const MOD_LOGO: u32 = 1 << 6;
 fn td_keymap() -> &'static Keymap {
     static MAP: OnceLock<Keymap> = OnceLock::new();
     MAP.get_or_init(|| {
-        let source = include_str!("../../td-compositor/src/keyboard.rs")
+        let source = include_str!("../../td-keyboard/keymap.rs")
             .split_once("pub const XKB_KEYMAP: &str = r#\"")
             .and_then(|(_, rest)| rest.split_once("\"#;"))
             .map(|(map, _)| map)

@@ -114,7 +114,7 @@ mod publish;
 mod seed_digests;
 #[path = "td_recipe_eval/warm.rs"]
 mod warm;
-// td-coverage's outline face and td-compositor's Unifont, so a screen check draws
+// td-coverage's outline face and td-widgets' Unifont, so a screen check draws
 // the compositor's chrome text as td-compositor/src/text.rs draws it
 // (native_boot/update.rs, `BarText`). Each sits at the root, where its
 // `crate::` paths look: `face` and `font` get stand-ins from `style`,
@@ -132,11 +132,11 @@ mod face;
 #[allow(dead_code, reason = "shared outline font modules")]
 #[path = "../../../td-ui/src/face_file.rs"]
 mod face_file;
-#[allow(dead_code, reason = "shared td-compositor Unifont")]
-#[path = "../../../td-compositor/src/font.rs"]
+#[allow(dead_code, reason = "shared td-widgets Unifont")]
+#[path = "../../../td-widgets/src/font.rs"]
 mod font;
-#[allow(dead_code, reason = "shared td-compositor Unifont")]
-#[path = "../../../td-compositor/src/font_data.rs"]
+#[allow(dead_code, reason = "shared td-widgets Unifont")]
+#[path = "../../../td-widgets/src/font_data.rs"]
 mod font_data;
 #[allow(dead_code, reason = "shared outline font modules")]
 #[path = "../../../td-widgets/src/font_search.rs"]

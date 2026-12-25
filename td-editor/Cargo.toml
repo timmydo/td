@@ -10,7 +10,7 @@ license = "MIT"
 # The calendar, prompt model, UI toolkit and transport a window
 # editing another machine's files uses, by the one sibling-dependency
 # spelling the lock guard admits (AGENTS.md 'Rust code'): the toolkit's input
-# layer, and the font and wire codecs it mounts, reach this crate only
+# layer, and the font and wire codecs it exposes, reach this crate only
 # through `td_ui::`.
 [dependencies]
 td-alloc = { path = "../td-alloc" }

@@ -1,6 +1,6 @@
 use crate::types::Recipe;
 
-/// The desktop control panel. td-ui and td-widgets share assets with the compositor.
+/// The desktop control panel. td-widgets owns the shared font assets.
 pub fn recipe() -> Recipe {
     Recipe::rust("td-settings", "0.1.0")
         .local_source("td-settings")
@@ -16,7 +16,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-math",
             "td-std",
-            "td-compositor",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])

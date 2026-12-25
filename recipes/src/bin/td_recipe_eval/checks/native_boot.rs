@@ -10819,7 +10819,7 @@ mod tests {
         assert!(firefox.contains("focus.style.height = \"100%\";"));
         assert!(!firefox.contains("input.showPicker()"));
         assert!(!firefox.contains("input.style.width = \"200px\";"));
-        let font = include_str!("../../../../../td-compositor/src/font_data.rs");
+        let font = include_str!("../../../../../td-widgets/src/font_data.rs");
         assert!(font.contains(
             "UNIFONT_HEX: &str = \"72b54a86000000002000000001000000c1500000100000001000000008000000"
         ));

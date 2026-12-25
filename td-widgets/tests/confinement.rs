@@ -75,13 +75,10 @@ fn widgets_take_no_host_or_embedded_inputs() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     assert!(!root.join("build.rs").exists());
     let mut files = Vec::new();
-    let shared = ["filter", "font", "font_data", "reportable", "wire"]
-        .map(|name| root.join(format!("../td-compositor/src/{name}.rs")));
     let src = root.join("src");
     let mut paths: Vec<_> = std::fs::read_dir(&src)
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .chain(shared.iter().cloned())
         .collect();
     while let Some(path) = paths.pop() {
         if path == src.join("prose") {
@@ -124,11 +121,7 @@ mod test_fonts;"#;
             source = source.replacen(FONTS, "", 1);
             for module in ["filter", "font", "font_data", "reportable", "wire"] {
                 let visibility = if module == "font_data" { "" } else { "pub " };
-                let mount = format!(
-                    "#[path = \"../../td-compositor/src/{module}.rs\"]\n{visibility}mod {module};"
-                );
-                assert!(source.contains(&mount));
-                source = source.replacen(&mount, "", 1);
+                assert!(source.contains(&format!("{visibility}mod {module};")));
             }
         }
         if matches!(
@@ -271,9 +264,7 @@ mod test_fonts;"#;
                 );
             }
         }
-        if !shared.contains(&path) {
-            files.push(name);
-        }
+        files.push(name);
     }
     files.sort();
     assert_eq!(
@@ -305,7 +296,10 @@ mod test_fonts;"#;
             "editor_text.rs",
             "endpoint.rs",
             "entry_model.rs",
+            "filter.rs",
             "finder.rs",
+            "font.rs",
+            "font_data.rs",
             "font_search.rs",
             "frames.rs",
             "inbox.rs",
@@ -322,6 +316,7 @@ mod test_fonts;"#;
             "prose.rs",
             "prose/pages.rs",
             "raster.rs",
+            "reportable.rs",
             "rich.rs",
             "selection.rs",
             "session.rs",
@@ -342,6 +337,7 @@ mod test_fonts;"#;
             "vt_spec.rs",
             "vt_terminfo.rs",
             "window.rs",
+            "wire.rs",
             "xdg.rs"
         ]
     );

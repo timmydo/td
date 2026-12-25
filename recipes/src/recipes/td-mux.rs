@@ -10,7 +10,6 @@ pub fn recipe() -> Recipe {
             "td-pty",
             "td-fs",
             "td-widgets",
-            "td-compositor",
             "td-alloc",
             "td-coverage",
             "td-draw",

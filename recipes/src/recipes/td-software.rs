@@ -4,10 +4,7 @@ use crate::types::Recipe;
 /// a TARGET recipe from the checkout's own trees. The crate depends by
 /// path on td-software-model, td-alloc, td-civil, td-fs and td-ui. The model reads
 /// td-app's status record from `engine/src/flathub_app.rs` by `include!`.
-/// The toolkit mounts the compositor's font reader, its pinned Unifont face and
-/// its Wayland wire codec by relative `#[path]` and embeds the licence
-/// notices under `td-compositor/assets`, so those trees and `engine` are
-/// staged beside it. Its closure uses only sibling crates.
+/// The toolkit and engine are staged beside it. Its closure uses only sibling crates.
 /// The binary is linked fully static. The image copies the complete output, debug
 /// companion included, and links `/bin/td-software` to it; the card starts
 /// it through td-authd's request `22`. `td-software-test` is its
@@ -31,7 +28,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-math",
             "td-std",
-            "td-compositor",
             "engine",
         ])
         .build_root()

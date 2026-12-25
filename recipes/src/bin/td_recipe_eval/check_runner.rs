@@ -10743,9 +10743,10 @@ chmod 755 '{}'
     #[test]
     fn checks_reaching_follows_the_embeds_through_the_closure() {
         let reached = checks_reaching(&["td-compositor/src/main.rs"]).expect("reach");
-        assert!(reached.contains_key("td-taskmgr-test"));
+        assert!(!reached.contains_key("td-taskmgr-test"));
+        // Portal still reads the system recipe's module.
         assert!(reached.contains_key("td-portal-test"));
-        assert!(reached.contains_key("td-photo-test"));
+        assert!(!reached.contains_key("td-photo-test"));
         let toolkit = checks_reaching(&["td-ui"]).expect("sibling reach");
         assert!(toolkit.contains_key("td-taskmgr-test"));
         assert!(toolkit.contains_key("td-portal-test"));
@@ -10760,7 +10761,7 @@ chmod 755 '{}'
         let mux = checks_reaching(&["td-mux-core"]).expect("terminal model sibling");
         assert!(mux.contains_key("td-mux-test"));
         assert!(pty.contains_key("td-sandbox-test"));
-        assert!(reached.contains_key("td-term-test"));
+        assert!(!reached.contains_key("td-term-test"));
         // Both directions: every selected owner reads the crate somewhere in
         // its closure, and every check owner that does is selected — the
         // second is the one a dropped owner would fail.

@@ -2,8 +2,7 @@ use crate::types::Recipe;
 
 /// td-review, the integrator's branch review and landing window, built for
 /// the image as the other toolkit consumers are: a static Cargo build of its
-/// own tree with td-ui and td-compositor, whose font and wire sources
-/// td-widgets mounts, staged beside it. It runs the image's `/bin/git`.
+/// own tree with td-ui and td-widgets staged beside it. It runs the image's `/bin/git`.
 pub fn recipe() -> Recipe {
     Recipe::rust("td-review", "0.1.0")
         .local_source("td-review")
@@ -21,7 +20,6 @@ pub fn recipe() -> Recipe {
             "td-pixels",
             "td-math",
             "td-std",
-            "td-compositor",
         ])
         .build_root()
         .native_inputs(&["rust-toolchain", "td-link", "glibc-x86-64"])

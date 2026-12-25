@@ -3297,7 +3297,7 @@ mod tests {
 
     /// td's own keymap, the one its compositor publishes.
     fn td_keymap() -> &'static str {
-        include_str!("../../td-compositor/src/keyboard.rs")
+        include_str!("../../td-keyboard/keymap.rs")
             .split_once("pub const XKB_KEYMAP: &str = r#\"")
             .unwrap()
             .1

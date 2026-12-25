@@ -48,3 +48,26 @@ fn production_sources_have_no_host_or_embedded_keymap() {
         ]
     );
 }
+
+#[path = "../keymap.rs"]
+mod profile;
+
+#[test]
+fn shared_profile_is_self_contained_and_compiles() {
+    let source = include_str!("../keymap.rs");
+    for forbidden in ["unsafe", "std::", "include", "#[path", "cfg_attr"] {
+        assert!(!source.contains(forbidden), "{forbidden}");
+    }
+    td_keyboard::keyboard::Keymap::parse(profile::XKB_KEYMAP).unwrap();
+    assert_eq!(
+        [
+            profile::MOD_SHIFT,
+            profile::MOD_CAPS,
+            profile::MOD_CONTROL,
+            profile::MOD_ALT,
+            profile::MOD_NUM,
+            profile::MOD_LOGO
+        ],
+        [1, 2, 4, 8, 16, 64]
+    );
+}

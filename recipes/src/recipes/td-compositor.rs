@@ -103,14 +103,11 @@ const MODULES: &[(&str, &str)] = &[
         "font_search",
         include_str!("../../../td-widgets/src/font_search.rs"),
     ),
-    (
-        "filter",
-        include_str!("../../../td-compositor/src/filter.rs"),
-    ),
-    ("font", include_str!("../../../td-compositor/src/font.rs")),
+    ("filter", include_str!("../../../td-widgets/src/filter.rs")),
+    ("font", include_str!("../../../td-widgets/src/font.rs")),
     (
         "font_data",
-        include_str!("../../../td-compositor/src/font_data.rs"),
+        include_str!("../../../td-widgets/src/font_data.rs"),
     ),
     ("gpu", include_str!("../../../td-compositor/src/gpu.rs")),
     (
@@ -165,7 +162,7 @@ const MODULES: &[(&str, &str)] = &[
     ),
     (
         "proc_status",
-        include_str!("../../../td-compositor/src/proc_status.rs"),
+        include_str!("../../../td-ui/src/proc_status.rs"),
     ),
     (
         "quit_target",
@@ -173,7 +170,7 @@ const MODULES: &[(&str, &str)] = &[
     ),
     (
         "reportable",
-        include_str!("../../../td-compositor/src/reportable.rs"),
+        include_str!("../../../td-widgets/src/reportable.rs"),
     ),
     ("runtime", RUNTIME_RS),
     (
@@ -221,7 +218,8 @@ const MODULES: &[(&str, &str)] = &[
         "vm_wire",
         include_str!("../../../td-compositor/src/vm_wire.rs"),
     ),
-    ("wire", include_str!("../../../td-compositor/src/wire.rs")),
+    ("keymap", include_str!("../../../td-keyboard/keymap.rs")),
+    ("wire", include_str!("../../../td-widgets/src/wire.rs")),
     (
         "workload_accounts",
         include_str!("../../../engine/src/workload_accounts.rs"),

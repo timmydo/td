@@ -37,10 +37,8 @@ clipboard's transfer owners are the toolkit's, shared with every td-owned
 graphical program rather than copied. td-term was
 once an argv[0] personality of the compositor multicall; it left so that the
 compositor carries no terminal and so that the terminal can run under a
-Wayland compositor other than td's (§7). The two share the encoder and the sources
-td-ui and td-widgets mount from the compositor tree -- the Unifont face, the wire codec and
-the report-text predicate among them -- and the compositor treats td-term as
-it treats
+Wayland compositor other than td's (§7). The two share the encoder and td-widgets' Unifont face,
+wire codec and report-text predicate. The compositor treats td-term as it treats
 any client: its launcher runs `/bin/td-term run` for a terminal window, and
 its terminal authority learns that a terminal it launched is up by running
 `/bin/td-term probe SOCKET` as a subprocess (§4).
@@ -400,9 +398,9 @@ visible in the prompt or title. See td-ui/DESIGN.md, "Widget window".
 The first implementation pins one licensed PSF2 bitmap font with a Unicode
 table: GNU Unifont 16.0.04, single-width, 8x16, 20673 glyphs. It is the one
 bitmap face every td-owned program draws with: it is committed as generated
-Rust source in `td-compositor/src/font_data.rs`, read by
-`td-compositor/src/font.rs` with td-font's validated PSF2 face, mounted by td-widgets and re-exported as `td_ui::font`; its
-license texts and upstream provenance are under `td-compositor/assets`, the
+Rust source in `td-widgets/src/font_data.rs`, read by
+`td-widgets/src/font.rs` with td-font's validated PSF2 face, re-exported as `td_ui::font`; its
+license texts and upstream provenance are under `td-widgets/assets`, the
 archive hash in `PROVENANCE`.
 
 That face is derived rather than downloaded, which the provenance record and

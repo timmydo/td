@@ -3109,7 +3109,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-portal/Cargo.lock", "check");
     assert_target!("td-portal/Cargo.lock", "recipe-checks");
     // td-portal builds from `local_source_trees(&["td-secret", "td-busd",
-    // "td-compositor", "engine", "td-ui"])`. That identity is re-derived LIVE
+    // "td-widgets", "engine", "td-ui"])`. That identity is re-derived LIVE
     // from the checkout by both td-recipe-eval and td-builder on every run
     // (re #469 local-source-roster split), so retained inputs in the portal
     // tree or a sibling seed tree select no local-source preflight — only a
@@ -3117,7 +3117,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_no_preflight!("td-portal/src/main.rs", "local-source-roster");
     assert_no_preflight!("td-portal/Cargo.lock", "local-source-roster");
     assert_no_preflight!("td-busd/src/wire.rs", "local-source-roster");
-    assert_no_preflight!("td-compositor/src/font.rs", "local-source-roster");
+    assert_no_preflight!("td-widgets/src/font.rs", "local-source-roster");
     assert_no_preflight!("td-compositor/DESIGN.md", "local-source-roster");
     assert_no_preflight!("td-secret/src/sys.rs", "local-source-roster");
     // td-ui joined the portal seed trees in 7(c); it is a portal sibling AND
@@ -3128,7 +3128,7 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_no_preflight!("td-ui/Cargo.toml", "local-source-roster");
     assert_no_preflight!("td-ui/DESIGN.md", "local-source-roster");
     assert_no_preflight!("td-seatd/src/main.rs", "local-source-roster");
-    // td-editor stages td-ui and td-compositor beside itself; its own retained
+    // td-editor stages td-ui and td-widgets beside itself. Its own retained
     // inputs select no local-source preflight either, and the static link plus
     // the headless modes are proven by td-editor-test on recipe-checks.
     assert_no_preflight!("td-editor/src/main.rs", "local-source-roster");
@@ -3416,13 +3416,13 @@ fn run_self_test(admission: &allocation::Alloc, root: &Path) -> Vec<String> {
     assert_target!("td-compositor/src/server.rs", "recipe-checks");
     assert_target!("td-compositor/src/sys.rs", "recipe-checks");
     assert_preflight!("td-compositor/src/sys.rs", "cargo-test");
-    // The compositor's record filter is shared source td-widgets mounts.
-    assert_target!("td-compositor/src/reportable.rs", "recipe-checks");
-    assert_preflight!("td-compositor/src/reportable.rs", "cargo-test");
-    assert_target!("td-compositor/src/font.rs", "recipe-checks");
-    assert_preflight!("td-compositor/src/font.rs", "cargo-test");
-    assert_target!("td-compositor/src/font_data.rs", "recipe-checks");
-    assert_preflight!("td-compositor/src/font_data.rs", "cargo-test");
+    // The compositor mounts the record filter and font from td-widgets.
+    assert_target!("td-widgets/src/reportable.rs", "recipe-checks");
+    assert_preflight!("td-widgets/src/reportable.rs", "cargo-test");
+    assert_target!("td-widgets/src/font.rs", "recipe-checks");
+    assert_preflight!("td-widgets/src/font.rs", "cargo-test");
+    assert_target!("td-widgets/src/font_data.rs", "recipe-checks");
+    assert_preflight!("td-widgets/src/font_data.rs", "cargo-test");
     assert_target!("td-compositor/tools/import-unifont.rs", "recipe-checks");
     assert_preflight!("td-compositor/tools/import-unifont.rs", "cargo-test");
     // td-term's model and key encoder live in td-widgets, its renderer in td-ui
@@ -7383,7 +7383,7 @@ fn may_read_recipe_definitions(text: &str) -> bool {
 /// rule that wanted the reading form and the path on one line missed a
 /// wrapped argument (review's finding). A name in an error message counts
 /// too, and only widens the run, which is the cheap direction. A crate is
-/// never its own reader. Today: td-portal builds modules out of td-compositor
+/// never its own reader. td-portal imports the profile from td-keyboard
 /// and td-busd through `#[path]`, td-install out of td-boot, td-setup through
 /// its td-install path dependency, td-jail's tests
 /// `include_str!` td-busd's spec and transport source, and td-login names
@@ -7834,7 +7834,7 @@ fn builder_workspace_only(p: &str) -> bool {
     (p.starts_with("builder/src/") || p == "builder/Cargo.toml") && !CRATE_LEG_SOURCES.contains(&p)
 }
 
-/// Implementation modules, never the shared keyboard, UI or VM sources.
+/// Private implementation modules, excluding the shared VM wire codec.
 const PRIVATE_COMPOSITOR_SOURCES: &[&str] = &[
     "td-compositor/src/bar.rs",
     "td-compositor/src/desktop_prompt.rs",
@@ -7861,19 +7861,10 @@ fn compositor_source_reader(
             source_reads::Scope::Workspace(roster, "td-compositor"),
         )?;
         // Metadata for sparse reviews stages the entire directory.
-        let dependency = manifest.lines().map(manifest_line).any(|line| {
-            line.contains("td-compositor")
-                && !matches!(
-                    (reader.name.as_str(), line.trim()),
-                    (
-                        "td-ui",
-                        r#"source-inputs = ["../td-compositor", "../td-fs"]"#
-                    ) | (
-                        "td-widgets",
-                        r#"source-inputs = ["../engine", "../td-compositor"]"#
-                    )
-                )
-        });
+        let dependency = manifest
+            .lines()
+            .map(manifest_line)
+            .any(|line| line.contains("td-compositor"));
         if !complete || dependency || may_read_compositor(&reader.name, &text, changed) {
             return Ok(true);
         }
@@ -7897,42 +7888,6 @@ fn may_read_compositor(reader: &str, text: &str, changed: &[String]) -> bool {
                 .is_some_and(|file| text.contains(file) || quoted.contains(file))
     }) {
         return true;
-    }
-    // Pin the two lists of modules read by computed paths in confinement
-    // tests. Another directory walk or computed source keeps the broad run.
-    if reader == "td-widgets" && text.contains("td-compositor/src/{") {
-        if text.matches("td-compositor/src/{").count() != 2
-            || !text.contains(
-                r#"let shared = ["filter", "font", "font_data", "reportable", "wire"]
-        .map(|name| root.join(format!("../td-compositor/src/{name}.rs")))"#,
-            )
-            || !text.contains(
-                r#"#[path = \"../../td-compositor/src/{module}.rs\"]\n{visibility}mod {module};"#,
-            )
-        {
-            return true;
-        }
-    }
-    if reader == "td-ui"
-        && (text.contains("td-compositor/src\"") || text.contains("td-compositor/src/{"))
-    {
-        if text.matches("td-compositor/src\"").count() != 1
-            || text.matches("td-compositor/src/{").count() != 1
-            || !text.contains(r#"#[path=\"../../td-compositor/src/{file}\"]{declaration}"#)
-            || !text.contains(r#"root.join("../td-compositor/src").join(file)"#)
-            || !text.contains(
-                r#"for (file, declaration) in [
-                ("filter.rs", "pubmodfilter;"),
-                ("font.rs", "pubmodfont;"),
-                ("font_data.rs", "modfont_data;"),
-                ("proc_status.rs", "pubmodproc_status;"),
-                ("reportable.rs", "pubmodreportable;"),
-                ("wire.rs", "pubmodwire;"),
-            ]"#,
-            )
-        {
-            return true;
-        }
     }
     // A bare component can be joined to a filename. The existing literals
     // are the service name, process checks and temporary runtime directories.
@@ -7990,22 +7945,7 @@ fn uncertain_compositor_path(reader: &str, before: &str, after: &str) -> bool {
             reader != "td-secret"
                 || !prefix.ends_with("reconcile td-authd/tests/confinement.rs and ")
         }
-        "/assets/" => {
-            reader != "td-ui" || !before.ends_with(r#"let assets = "include_str!(\"../../"#)
-        }
-        "/src" | "/src/{file}\\" => reader != "td-ui",
-        "/src/{name}.rs" | "/src/{module}.rs\\" => reader != "td-widgets",
-        "/src/filter.rs"
-        | "/src/font.rs"
-        | "/src/font_data.rs"
-        | "/src/keyboard.rs"
-        | "/src/proc_status.rs"
-        | "/src/reportable.rs"
-        | "/src/vm_wire.rs"
-        | "/src/wire.rs"
-        | "/assets/PROVENANCE"
-        | "/assets/unifont-COPYING"
-        | "/assets/unifont-OFL-1.1.txt" => {
+        "/src/vm_wire.rs" => {
             // A runtime Path can ascend from a shared file to its
             // siblings. Only accept the known literal import forms.
             // Escape the quotes so the builder fingerprint scan sees
@@ -9943,14 +9883,8 @@ mod tests {
 
     /// The reader graph the cargo-test narrowing rests on, checked against
     /// the tree rather than trusted. The `#[path]` and `include_str!` readers
-    /// the tree carries — td-portal and td-editor both build modules out of
-    /// td-compositor — are the positive controls, so the scan cannot go
-    /// vacuous; td-review is read by no other crate,
-    /// so its change runs its own suite and the workspace's and no other; no
-    /// crate reads itself, and nothing off the roster appears. Textual, and
-    /// so bounded: a path assembled by `concat!` from pieces that never spell
-    /// the directory would escape it, which is not how any crate is read
-    /// today.
+    /// cover both mounted files and native fixtures. Check direct readers,
+    /// a leaf crate and the absence of self-edges or off-roster names.
     #[test]
     fn the_reader_graph_carries_every_include_the_tree_has() {
         let root = repo_root();
@@ -9998,12 +9932,10 @@ mod tests {
                 "td-setup",
                 "td-taskmgr",
                 "td-term",
-                "td-ui",
                 "td-vm",
                 "td-vm-guest",
                 "td-vmm-viewer",
                 "td-web",
-                "td-widgets"
             ]
         );
         // Jail, login, update and the VM helper share the primary-account reader;
@@ -13921,11 +13853,8 @@ mod tests {
         let web = one("td-web/src/app.rs");
         assert_eq!(workspace(&web), 3);
         assert_eq!(names(&web), ["td-web"]);
-        // A crate others read brings its readers: td-portal and td-editor build
-        // modules out of td-compositor sources, so a change there is a change
-        // to what they compile, and td-photo reads td-ui, which reads
-        // td-compositor's sources too; td-busd is read by six.
-        let comp = one("td-compositor/src/reportable.rs");
+        // The widgets and compositor share the report-text predicate.
+        let comp = one("td-widgets/src/reportable.rs");
         assert_eq!(
             names(&comp),
             [
@@ -13985,7 +13914,7 @@ mod tests {
         // The format check rides with the workspace.
         // td-mixer reads the toolkit for its panel, td-desktop for its viewer and
         // td-pdf-view for its window, with its native window case.
-        // td-widgets mounts Unifont and the launcher and report filters and contributes test and clippy.
+        // td-widgets owns Unifont and the launcher and report filters and contributes test and clippy.
         // td-gpu-linux tests the client encoder against td-widgets, adding test and clippy.
         // td-dmabuf-copy uses td-gpu-linux for snapshots, adding two more.
         let declared = names(&comp)
@@ -14010,12 +13939,9 @@ mod tests {
                 "td-compositor",
                 "td-desktop",
                 "td-desktop-peer",
-                "td-dmabuf-copy",
                 "td-dua",
                 "td-editor",
-                "td-editor-model",
                 "td-firstboot",
-                "td-gpu-linux",
                 "td-infra",
                 "td-install",
                 "td-jail",
@@ -14025,8 +13951,6 @@ mod tests {
                 "td-mta",
                 "td-mta-pg2db",
                 "td-mta-schema",
-                "td-mux",
-                "td-mux-core",
                 "td-news",
                 "td-open",
                 "td-pass",
@@ -14039,7 +13963,6 @@ mod tests {
                 "td-secret",
                 "td-settings",
                 "td-setup",
-                "td-setup-model",
                 "td-software",
                 "td-ssh",
                 "td-ssh-interop",
@@ -14050,8 +13973,7 @@ mod tests {
                 "td-vm",
                 "td-vm-guest",
                 "td-vmm-viewer",
-                "td-web",
-                "td-widgets"
+                "td-web"
             ]
         );
         // td-authd reads the private consent codec independently of the
@@ -14373,12 +14295,12 @@ mod tests {
             r#"Path::new("td-compositor").join("src").join(name);"#,
             r#"concat!("../td-compo", "sitor/src/", "bar.rs");"#,
             r#"include!(concat!("checks", ".inc"));"#,
-            r#"#[path = "../../td-compositor/src/keyboard.rs"] mod keys;"#,
+            r#"#[path = "../../td-compositor/src/vm_wire.rs"] mod vm_wire;"#,
         ] {
             std::fs::write(&lib, read).unwrap();
             assert_eq!(select(), all, "{read}");
         }
-        let shared = root.join("td-compositor/src/keyboard.rs");
+        let shared = root.join("td-compositor/src/vm_wire.rs");
         std::fs::write(&shared, "").unwrap();
         assert!(select().len() < all.len());
         std::fs::write(&shared, r#"include_str!("bar.rs");"#).unwrap();
@@ -14971,11 +14893,11 @@ mod tests {
         // The toolkit brings its consumers and their native fixtures. The
         // compositor and its other readers embed named toolkit files, so an
         // edit of another one leaves them out; its manifest does not.
-        let source = "td-compositor/src/reportable.rs";
+        let source = "td-widgets/src/reportable.rs";
         for (path, like, narrower) in [
             ("td-ui/src/window.rs", source, true),
             ("td-ui/tests/xkb.rs", source, true),
-            ("td-ui/Cargo.toml", "td-compositor/Cargo.toml", false),
+            ("td-ui/Cargo.toml", "td-widgets/Cargo.toml", false),
         ] {
             let comp = cargo_test_cmds(&root, &[like.to_string()]).unwrap();
             let toolkit = [path.to_string()];
@@ -14992,9 +14914,7 @@ mod tests {
             let (toolkit, comp) = (crates(&commands), crates(&comp));
             assert!(toolkit.is_subset(&comp), "{path}: {toolkit:?}");
             assert_eq!(!toolkit.contains("td-compositor"), narrower, "{path}");
-            if !narrower {
-                assert_eq!(toolkit, comp, "{path}");
-            }
+            assert!(comp.contains("td-compositor"), "{like}");
             for consumer in [
                 "td-ui",
                 "td-editor",
@@ -16229,7 +16149,7 @@ mod tests {
                 "{name} runs or reads the builder"
             );
         }
-        for name in ["td-authd", "td-widgets", "td-ui"] {
+        for name in ["td-authd", "td-ui"] {
             assert!(
                 coupled.iter().any(|c| c == name),
                 "{name} reads a coupled crate"
@@ -16239,6 +16159,7 @@ mod tests {
             "td-std",
             "td-primitives",
             "td-js",
+            "td-widgets",
             "td-boot",
             "td-db-server",
         ] {

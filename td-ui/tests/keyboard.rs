@@ -42,7 +42,7 @@ fn ordinary_us_key_selection_matches_independent_libxkbcommon_oracle() {
 }
 
 fn td() -> &'static str {
-    include_str!("../../td-compositor/src/keyboard.rs")
+    include_str!("../../td-keyboard/keymap.rs")
         .split_once("pub const XKB_KEYMAP: &str = r#\"")
         .expect("td map declaration changed")
         .1

@@ -36,7 +36,7 @@ indexing_slicing = "deny"
 
 # Tracked build inputs not represented by Cargo dependency edges.
 [package.metadata.review]
-source-inputs = ["../td-compositor", "../td-fs"]
+source-inputs = ["../td-fs"]
 
 [dependencies]
 td-alloc = { path = "../td-alloc" }

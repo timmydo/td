@@ -17,24 +17,10 @@
 //! loop; `file_chooser` renders over the raster and chrome bands and never
 //! touches the transport. The confinement tests in `main.rs` pin that split.
 
-// The shared compositor keyboard module names `crate::scene::SurfaceKey`;
-// supply the one type it needs so the mount compiles here.
-mod scene {
-    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-    pub struct SurfaceKey {
-        pub client: u64,
-        pub object: u32,
-    }
-}
-
 pub mod chooser;
 pub mod dialog;
 pub mod file_chooser;
-#[path = "../../td-compositor/src/keyboard.rs"]
-#[allow(
-    dead_code,
-    reason = "the shared keyboard profile is broader than one chooser"
-)]
+#[path = "../../td-keyboard/keymap.rs"]
 pub mod keyboard;
 // td-fs's fixture guard, for tests that own a directory.
 #[cfg(test)]

@@ -3,7 +3,7 @@
 td-web uses GNU Unifont 16.0.04, licensed under OFL 1.1, with public
 domain glyphs from jiskan16 as noted in the upstream COPYING file.
 The source is the same [GNU release](https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/unifont_all-16.0.04.hex.gz)
-pinned in td-compositor/assets/PROVENANCE.
+pinned in td-widgets/assets/PROVENANCE.
 
 The gzip SHA-256 is
 `20e8b505f602488697979eefc69857f7f6106bceab702f5ac559f4f84e0e7494`.
