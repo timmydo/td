@@ -191,7 +191,7 @@ alone.
 
 The shared reader is compiled beneath `forbid(unsafe_code)` and is included
 in the source-level confinement scan alongside the local modules. Exactly
-three reviewed external paths are admitted: that reader, the shared
+four reviewed external paths are admitted. The second is the shared
 std-only login-state predicate `td-secret/src/login_state.rs` (below),
 which forbids `unsafe_code` on itself and is compiled under a reasoned
 `dead_code` allowance, since td-login calls only its predicate; the
@@ -201,12 +201,14 @@ reader `engine/src/workload_accounts.rs`
 (`td-login/threat-model/account-database.md`), compiled beneath
 `forbid(unsafe_code)` with a reasoned `dead_code` allowance, since
 td-login reads the ledger and never seeds it; its two owner checks are
-its only zero-argument UID and GID reads. Other path attributes and code
-inclusion remain forbidden.
+its only zero-argument UID and GID reads. The fourth is the borrowed
+stat record parser `td-svc-model/src/stat_fields.rs` under `forbid(unsafe_code)`.
+It locates the terminal field. The device check remains in td-login.
+Other path attributes and code inclusion remain forbidden.
 Metadata's zero-argument UID and GID reads are distinct from credential
 setters and are pinned per file; the shared sources' and the terminal
 tests' test-only mode fixtures are pinned separately from the two
-production terminal mode writes, and neither shared source writes a mode
+production terminal mode writes, and no shared source writes a mode
 outside its tests. The predicate adds no credential syscall or policy
 decision; the console refusal below adds a hand-back to root that reuses
 the terminal's identification and mode write

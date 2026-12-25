@@ -7,6 +7,8 @@ use td_alloc as allocation;
 pub mod model_memory;
 
 pub mod model_process;
+#[path = "../../td-svc-model/src/stat_fields.rs"]
+mod stat_fields;
 
 pub mod model_diff;
 

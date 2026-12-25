@@ -15,6 +15,7 @@ pub fn recipe() -> Recipe {
             "td-coverage",
             "td-pixels",
             "td-math",
+            "td-svc-model",
             "td-std",
             "td-fs",
             "td-test-compositor",

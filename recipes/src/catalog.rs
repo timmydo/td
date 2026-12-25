@@ -802,6 +802,7 @@ mod tests {
                 "td-ssh-interop",
                 "td-std",
                 "td-svc",
+                "td-svc-model",
                 "td-svg",
                 "td-svg-paint",
                 "td-taskmgr",

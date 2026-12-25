@@ -340,15 +340,11 @@ fn stat_of(path: &std::path::Path) -> Reading {
 /// After the last `)` the first field is `state`, which is field 3 — so field
 /// N is at offset N-3 in what remains.
 fn parse_stat(raw: &[u8]) -> Option<Stat> {
-    let close = raw.iter().rposition(|byte| *byte == b')')?;
-    let rest = std::str::from_utf8(raw.get(close + 1..)?).ok()?;
-    let mut fields = rest.split_ascii_whitespace();
-    // state, then ppid.
-    let _state = fields.next()?;
-    let ppid = fields.next()?.parse::<i32>().ok()?;
-    // starttime is field 22 and ppid was field 4, so seventeen fields stand
-    // between the two.
-    let starttime = fields.nth(17)?.parse::<u64>().ok()?;
+    let row = crate::stat_fields::split(raw)?;
+    let fields =
+        crate::stat_fields::fields(std::str::from_utf8(row.tail).ok()?.split_ascii_whitespace());
+    let ppid = fields.parent?.parse().ok()?;
+    let starttime = fields.start_ticks?.parse().ok()?;
     Some(Stat { ppid, starttime })
 }
 

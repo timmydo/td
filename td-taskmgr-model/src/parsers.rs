@@ -50,17 +50,8 @@ pub fn process(bytes: &[u8]) -> Result<Process<'_>, Error> {
     if bytes.len() > PROCESS_BYTES {
         return Err(Error::Limit);
     }
-    let open = bytes
-        .iter()
-        .position(|b| *b == b'(')
-        .ok_or(Error::Malformed)?;
-    let close = bytes
-        .iter()
-        .rposition(|b| *b == b')')
-        .filter(|close| *close > open)
-        .ok_or(Error::Malformed)?;
-    let prefix = bytes.get(..open).ok_or(Error::Malformed)?;
-    let mut prefix = words(prefix);
+    let row = crate::stat_fields::split(bytes).ok_or(Error::Malformed)?;
+    let mut prefix = words(row.prefix.ok_or(Error::Malformed)?);
     let pid = prefix
         .next()
         .and_then(unsigned)
@@ -70,24 +61,26 @@ pub fn process(bytes: &[u8]) -> Result<Process<'_>, Error> {
     if prefix.next().is_some() {
         return Err(Error::Malformed);
     }
-    let name = bytes.get(open + 1..close).ok_or(Error::Malformed)?;
-    let mut fields = words(bytes.get(close + 1..).ok_or(Error::Malformed)?);
+    let name = row.name.ok_or(Error::Malformed)?;
+    let fields = crate::stat_fields::fields(words(row.tail));
     let state = fields
-        .next()
+        .state
         .filter(|field| field.len() == 1)
         .and_then(|field| field.first())
         .copied()
         .filter(|state| state.is_ascii_alphabetic())
         .ok_or(Error::Malformed)?;
     let parent = fields
-        .next()
+        .parent
         .and_then(unsigned)
         .and_then(|n| u32::try_from(n).ok());
-    // The iterator now starts at field 5; utime is field 14.
-    let user_ticks = fields.nth(9).and_then(unsigned);
-    let system_ticks = fields.next().and_then(unsigned);
-    let start_ticks = fields.nth(6).and_then(unsigned).ok_or(Error::Malformed)?;
-    let rss_pages = fields.nth(1).and_then(unsigned);
+    let user_ticks = fields.user_ticks.and_then(unsigned);
+    let system_ticks = fields.system_ticks.and_then(unsigned);
+    let start_ticks = fields
+        .start_ticks
+        .and_then(unsigned)
+        .ok_or(Error::Malformed)?;
+    let rss_pages = fields.rss_pages.and_then(unsigned);
     Ok(Process {
         pid,
         name,

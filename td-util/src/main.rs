@@ -113,6 +113,8 @@ mod ps;
 mod reset;
 mod shasum;
 mod sleep;
+#[path = "../../td-svc-model/src/stat_fields.rs"]
+mod stat_fields;
 mod sys;
 mod tar;
 #[path = "../../engine/src/tar_extract.rs"]
@@ -448,6 +450,10 @@ mod confinement {
             concat!("#[", "path=\"../../td-util-model/src/model_diff.rs\"]"),
         ),
         (
+            "stat_fields.rs",
+            concat!("#[", "path=\"../../td-svc-model/src/stat_fields.rs\"]"),
+        ),
+        (
             "model_process.rs",
             concat!("#[", "path=\"../../td-util-model/src/model_process.rs\"]"),
         ),
@@ -517,6 +523,7 @@ mod confinement {
         for (file, attr) in ENGINE {
             assert_eq!(main.matches(attr).count(), 1, "{file}'s #[path] attribute");
             let (tree, source_file) = match *file {
+                "stat_fields.rs" => ("td-svc-model", *file),
                 "allocation.rs" => ("td-alloc", "lib.rs"),
                 "gzip.rs" | "deflate.rs" => ("td-inflate", *file),
                 name if name.starts_with("model_") => ("td-util-model", *file),

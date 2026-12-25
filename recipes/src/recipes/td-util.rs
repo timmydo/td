@@ -143,6 +143,11 @@ const ENGINE: &[(&str, &str, &str)] = &[
         include_str!("../../../td-util-model/src/model_diff.rs"),
     ),
     (
+        "stat_fields",
+        "{src}/td-svc-model/src/stat_fields.rs",
+        include_str!("../../../td-svc-model/src/stat_fields.rs"),
+    ),
+    (
         "model_process",
         "{src}/td-util-model/src/model_process.rs",
         include_str!("../../../td-util-model/src/model_process.rs"),
@@ -631,6 +636,8 @@ mod tests {
         for (name, path, source) in ENGINE {
             let tree = if name.starts_with("model_") {
                 "td-util-model"
+            } else if *name == "stat_fields" {
+                "td-svc-model"
             } else if *name == "gzip" || *name == "deflate" {
                 "td-inflate"
             } else {

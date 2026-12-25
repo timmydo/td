@@ -199,12 +199,11 @@ fn controlling_device() -> Result<u64, String> {
 /// splitting the whole line. That is what `procps` does and the only parse that
 /// survives a program called `sh) 0 0 0 99999`.
 fn tty_nr(stat: &str) -> Option<u64> {
-    let close = stat.rfind(')')?;
-    let after = stat.get(close + 1..)?;
-    // After the comm field the next tokens are state(3), ppid(4), pgrp(5),
-    // session(6), tty_nr(7) — so tty_nr is the 5th token here.
-    let value = after.split_whitespace().nth(4)?;
-    value.parse::<u64>().ok()
+    let row = crate::stat_fields::split(stat.as_bytes())?;
+    crate::stat_fields::fields(core::str::from_utf8(row.tail).ok()?.split_whitespace())
+        .tty?
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]

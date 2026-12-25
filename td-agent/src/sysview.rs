@@ -159,24 +159,6 @@ fn pids(proc: &Path) -> Vec<u32> {
     pids
 }
 
-/// `/proc/<pid>/stat`'s fields after the name, and the name: the name
-/// is in parentheses and may hold either, so it ends at the last `)`.
-fn stat_fields(stat: &str) -> Option<(&str, Vec<&str>)> {
-    let open = stat.find('(')?;
-    let close = stat.rfind(')')?;
-    let name = stat.get(open + 1..close)?;
-    let rest = stat.get(close + 1..)?;
-    Some((name, rest.split_whitespace().collect()))
-}
-
-/// utime and stime, the 14th and 15th fields, the 12th and 13th after
-/// the name.
-fn ticks(fields: &[&str]) -> Option<u64> {
-    let user: u64 = fields.get(11)?.parse().ok()?;
-    let system: u64 = fields.get(12)?.parse().ok()?;
-    Some(user.saturating_add(system))
-}
-
 /// `/proc/stat`'s first line: every CPU's time together, idle and
 /// waiting for I/O counted idle.
 fn cpu(proc: &Path) -> Option<Cpu> {
@@ -210,16 +192,19 @@ pub fn sample(roots: &Roots) -> Sample {
         .into_iter()
         .filter_map(|pid| {
             let stat = read(&roots.proc.join(pid.to_string()).join("stat"))?;
-            let (name, fields) = stat_fields(&stat)?;
+            let row = crate::stat_fields::split(stat.as_bytes())?;
+            let name = std::str::from_utf8(row.name?).ok()?;
+            let fields =
+                crate::stat_fields::fields(std::str::from_utf8(row.tail).ok()?.split_whitespace());
+            let user: u64 = fields.user_ticks?.parse().ok()?;
+            let system: u64 = fields.system_ticks?.parse().ok()?;
             Some(Ticks {
                 pid,
-                // The 22nd field, the 20th after the name; threads the
-                // 20th.
-                start: fields.get(19)?.parse().ok()?,
-                ticks: ticks(&fields)?,
+                start: fields.start_ticks?.parse().ok()?,
+                ticks: user.saturating_add(system),
                 name: name.to_string(),
-                state: fields.first().and_then(|s| s.chars().next()).unwrap_or('?'),
-                threads: fields.get(17).and_then(|t| t.parse().ok()).unwrap_or(0),
+                state: fields.state.and_then(|s| s.chars().next()).unwrap_or('?'),
+                threads: fields.threads.and_then(|t| t.parse().ok()).unwrap_or(0),
             })
         })
         .collect();

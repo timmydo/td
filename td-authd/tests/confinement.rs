@@ -88,7 +88,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         ("application_cache.rs", 0),
         ("grant_requests.rs", 0),
         ("grant_views.rs", 0),
-        ("main.rs", 1),
+        ("main.rs", 2),
         ("notebook.rs", 0),
         ("notebook_mail.rs", 0),
         ("notebook_token.rs", 0),
@@ -1591,6 +1591,21 @@ fn the_production_source_and_raw_boundary_are_closed() {
     assert_eq!(fingerprint(launch), LAUNCH_FINGERPRINT);
     let main = include_str!("../src/main.rs");
     assert!(main.starts_with("#![deny(unsafe_code)]"));
+    assert!(main.contains("#[forbid(unsafe_code)]\n#[path = \"../../td-svc-model/src/stat_fields.rs\"]\nmod stat_fields;"));
+    let stat = include_str!("../../td-svc-model/src/stat_fields.rs");
+    for forbidden in [
+        "unsafe",
+        "std::",
+        "include!",
+        "include_str!",
+        "include_bytes!",
+        "#[path",
+        "extern ",
+        "print!",
+        "println!",
+    ] {
+        assert!(!stat.contains(forbidden), "stat_fields.rs: {forbidden}");
+    }
     assert_eq!(main.matches("mod channel;").count(), 1);
     assert_eq!(main.matches("mod sys;").count(), 1);
     let raw = include_str!("../src/sys.rs");
@@ -2035,8 +2050,8 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 
 const CACHE_FINGERPRINT: u64 = 0x9088d4cbbbc3ec2d;
 const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
-const LAUNCH_FINGERPRINT: u64 = 0xf1b6e53d4d61c587;
-const MAIN_FINGERPRINT: u64 = 0xcdf9ae6d2174985e;
+const LAUNCH_FINGERPRINT: u64 = 0x0b4c273170a276de;
+const MAIN_FINGERPRINT: u64 = 0x08d0bef724b4de92;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0x8f74dabd5278612c;
 

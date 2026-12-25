@@ -21,3 +21,6 @@ unreachable = "deny"
 todo = "deny"
 unimplemented = "deny"
 indexing_slicing = "deny"
+
+[package.metadata.review]
+source-inputs = ["../td-svc-model"]

@@ -109,6 +109,9 @@ mod set_hostname;
 #[path = "../../engine/src/sha256.rs"]
 mod sha256;
 mod software;
+#[forbid(unsafe_code)]
+#[path = "../../td-svc-model/src/stat_fields.rs"]
+mod stat_fields;
 mod stderr_tail;
 mod storage;
 mod suspend;

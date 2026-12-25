@@ -17,6 +17,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-busd/src/bus_client.rs"),
     ),
     ("corpus", include_str!("../../../td-busd/src/corpus.rs")),
+    (
+        "stat_fields",
+        include_str!("../../../td-svc-model/src/stat_fields.rs"),
+    ),
     ("lineage", include_str!("../../../td-busd/src/lineage.rs")),
     (
         "match_rule",

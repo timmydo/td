@@ -28,6 +28,7 @@ pub fn recipe() -> Recipe {
             "td-jpeg",
             "td-json",
             "td-markdown",
+            "td-svc-model",
             "td-std",
             "td-png",
             "td-pty",

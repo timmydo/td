@@ -89,6 +89,10 @@ const MODULES: &[(&str, &str)] = &[
     ("session", include_str!("../../../td-login/src/session.rs")),
     ("status", include_str!("../../../td-login/src/status.rs")),
     ("sys", include_str!("../../../td-login/src/sys.rs")),
+    (
+        "stat_fields",
+        include_str!("../../../td-svc-model/src/stat_fields.rs"),
+    ),
     ("tty", include_str!("../../../td-login/src/tty.rs")),
     (
         "workload_accounts",
@@ -99,6 +103,7 @@ const MODULES: &[(&str, &str)] = &[
 /// The modules `main.rs` reaches by `#[path]`, each staged where that path
 /// resolves from `{src}/td-login/src`.
 const SHARED: &[(&str, &str)] = &[
+    ("stat_fields", "{src}/td-svc-model/src/stat_fields.rs"),
     ("primary_account", "{src}/td-authd/src/primary_account.rs"),
     ("login_state", "{src}/td-secret/src/login_state.rs"),
     ("workload_accounts", "{src}/engine/src/workload_accounts.rs"),
@@ -151,6 +156,7 @@ pub fn recipe() -> Recipe {
 
     let mut steps = Vec::new();
     for directory in [
+        "{src}/td-svc-model/src",
         "{src}/td-login/src",
         "{src}/td-authd/src",
         "{src}/td-secret/src",
@@ -252,7 +258,7 @@ mod tests {
 
     /// Each shared source is staged where `main.rs`'s `#[path]` resolves from
     /// `{src}/td-login/src`, under the `mod` line that attribute governs, and
-    /// those three are the crate root's only path attributes. The login-state
+    /// these are the crate root's only path attributes. The login-state
     /// predicate is the one the console refusal reads
     /// (td-login/THREAT-MODEL.md#authentication-policy); the ledger reader
     /// resolves application accounts (td-login/threat-model/account-database.md).
@@ -262,7 +268,12 @@ mod tests {
         names.sort_unstable();
         assert_eq!(
             names,
-            ["login_state", "primary_account", "workload_accounts"]
+            [
+                "login_state",
+                "primary_account",
+                "stat_fields",
+                "workload_accounts"
+            ]
         );
         for (name, path) in SHARED {
             let relative = path.strip_prefix("{src}/").unwrap();

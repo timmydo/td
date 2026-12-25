@@ -10,7 +10,7 @@
 # local-source-roster > seed/local-source-roster.txt` when a recipe adds,
 # removes, or renames a `local_source'/`local_source_trees' declaration —
 # an ordinary edit inside a staged tree does not move a row.
-td-agent-source td-agent td-agent-prompt,td-calendar,td-civil,td-civil-std,td-editor,td-editor-model,td-encoding,td-fetch-client,td-fetch-protocol,td-fs,td-html,td-jpeg,td-json,td-markdown,td-std,td-png,td-pty,td-pulse,td-pulse-protocol,td-remote,td-sandbox,td-toml,td-alloc,td-alloc-std,td-draw,td-widgets,td-keyboard,td-ui,td-font,td-coverage,td-pixels,td-math,td-url,engine,td-inflate,td-test-compositor
+td-agent-source td-agent td-agent-prompt,td-calendar,td-civil,td-civil-std,td-editor,td-editor-model,td-encoding,td-fetch-client,td-fetch-protocol,td-fs,td-html,td-jpeg,td-json,td-markdown,td-svc-model,td-std,td-png,td-pty,td-pulse,td-pulse-protocol,td-remote,td-sandbox,td-toml,td-alloc,td-alloc-std,td-draw,td-widgets,td-keyboard,td-ui,td-font,td-coverage,td-pixels,td-math,td-url,engine,td-inflate,td-test-compositor
 td-awk-source td-awk td-alloc,td-regex,td-std
 td-cloud-fixture-source td-cloud-fixture
 td-db-server-source td-db-server td-alloc,td-db,td-db-client,td-db-plan,td-db-types,td-fs,td-primitives,td-std
@@ -40,7 +40,7 @@ td-setup-source td-setup td-setup-model,td-install,td-install-plan,td-fs,td-allo
 td-software-source td-software td-calendar,td-civil,td-fs,td-alloc,td-software-model,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,engine
 td-ssh-interop-source td-ssh-interop td-firstboot
 td-ssh-source td-ssh td-alloc,td-primitives,td-encoding,td-std,td-login,td-fs,td-source-scan,engine
-td-taskmgr-source td-taskmgr td-alloc,td-taskmgr-model,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std,td-fs,td-test-compositor
+td-taskmgr-source td-taskmgr td-alloc,td-taskmgr-model,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-svc-model,td-std,td-fs,td-test-compositor
 td-term-source td-term td-fs,td-alloc,td-gpu,td-gpu-linux,td-pty,td-draw,td-widgets,td-keyboard,td-encoding,td-ui,td-font,td-coverage,td-pixels,td-math,td-std
 td-time-source td-time td-calendar,td-civil,td-fs,td-std,engine
 td-web-source td-web td-adblock,td-av1,td-avif,td-busd,td-charset,td-calendar,td-civil,td-css,td-dom,td-ecma-regex,td-fetch-client,td-fetch-protocol,td-fs,td-gif,td-gpu,td-gpu-linux,td-h1,td-html,td-jpeg,td-js,td-js-web,td-kv,td-kv-format,td-layout,td-math,td-nfc,td-page,td-picture,td-png,td-primitives,td-std,td-svg,td-svg-paint,td-alloc,td-draw,td-widgets,td-keyboard,td-encoding,td-fido,td-ui,td-font,td-coverage,td-pixels,td-unicode,td-url,td-web-content,td-webp,engine,td-inflate,td-woff,td-test-compositor

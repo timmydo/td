@@ -1053,7 +1053,7 @@ td-agent/src/system.rs	allocating-conversion	11
 td-agent/src/system.rs	allocation-macro	3
 td-agent/src/system.rs	heap-owner	1
 td-agent/src/system.rs	unchecked-growth-or-clone	1
-td-agent/src/sysview.rs	allocating-conversion	51
+td-agent/src/sysview.rs	allocating-conversion	50
 td-agent/src/sysview.rs	allocation-macro	30
 td-agent/src/sysview.rs	unchecked-growth-or-clone	18
 td-agent/src/templatedialog.rs	allocating-constructor	1

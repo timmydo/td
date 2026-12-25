@@ -156,28 +156,22 @@ pub struct Stat {
 /// an all-or-nothing parse means one odd field silently removes a process from
 /// the table, which is the opposite of what a diagnostics tool should do.
 pub fn parse_stat(stat: &str) -> Option<Stat> {
-    let close = stat.bytes().rposition(|b| b == b')')?;
-    let rest = stat.get(close + 1..)?;
-    // Fields 3, 7, 14, 15 and 22. Consume each slot even on parse failure.
-    let mut fields = rest.split_whitespace();
-    let state = fields.next().and_then(|s| s.chars().next()).unwrap_or('?');
-    let mut number = |skip| fields.nth(skip).and_then(|s| s.parse::<u64>().ok());
-    let tty_nr = number(3).unwrap_or(0);
-    let ticks = number(6)
-        .unwrap_or(0)
-        .saturating_add(number(0).unwrap_or(0));
+    let row = crate::stat_fields::split(stat.as_bytes())?;
+    let fields =
+        crate::stat_fields::fields(core::str::from_utf8(row.tail).ok()?.split_whitespace());
+    let number = |value: Option<&str>| value.and_then(|s| s.parse::<u64>().ok());
     Some(Stat {
-        state,
-        tty_nr,
-        ticks,
-        start_ticks: number(6),
+        state: fields.state.and_then(|s| s.chars().next()).unwrap_or('?'),
+        tty_nr: number(fields.tty).unwrap_or(0),
+        ticks: number(fields.user_ticks)
+            .unwrap_or(0)
+            .saturating_add(number(fields.system_ticks).unwrap_or(0)),
+        start_ticks: number(fields.start_ticks),
     })
 }
 
 pub fn comm(stat: &str) -> Option<&str> {
-    let open = stat.bytes().position(|b| b == b'(')?;
-    let close = stat.bytes().rposition(|b| b == b')')?;
-    stat.get(open + 1..close)
+    core::str::from_utf8(crate::stat_fields::split(stat.as_bytes())?.name?).ok()
 }
 
 /// A kernel thread has an empty cmdline and displays its comm in brackets.

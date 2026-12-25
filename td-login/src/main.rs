@@ -47,6 +47,9 @@ mod login_state;
 #[path = "../../td-authd/src/primary_account.rs"]
 mod primary_account;
 mod session;
+#[forbid(unsafe_code)]
+#[path = "../../td-svc-model/src/stat_fields.rs"]
+mod stat_fields;
 mod status;
 mod sys;
 mod tty;
@@ -690,7 +693,7 @@ mod confinement {
     use std::path::Path;
     use td_source_scan::{self as scan, squeeze, unsafe_allows, unsafe_blocks, unsafe_items};
 
-    /// The three reviewed shared sources, as `main.rs` names them by `#[path]`
+    /// The reviewed shared sources, as `main.rs` names them by `#[path]`
     /// (td-login/THREAT-MODEL.md#authentication-policy and
     /// td-login/threat-model/account-database.md), and the file name each is
     /// scanned under.
@@ -699,6 +702,7 @@ mod confinement {
             "../../td-authd/src/primary_account.rs",
             "primary_account.rs",
         ),
+        ("../../td-svc-model/src/stat_fields.rs", "stat_fields.rs"),
         ("../../td-secret/src/login_state.rs", "login_state.rs"),
         (
             "../../engine/src/workload_accounts.rs",
@@ -777,8 +781,8 @@ mod confinement {
         }
         assert_eq!(
             declared.len(),
-            12,
-            "expected nine local modules and the three audited shared modules"
+            13,
+            "expected nine local modules and the four audited shared modules"
         );
         // ...and nothing scanned is orphaned: a file present but declared by no
         // `mod` line is either dead or reached a way this scan does not model.
@@ -790,7 +794,7 @@ mod confinement {
         }
     }
 
-    /// The ten local files plus the three shared sources are the complete
+    /// The ten local files plus the four shared sources are the complete
     /// input.
     ///
     /// The scan above proves every `mod` line has a file and every file has a
@@ -802,7 +806,7 @@ mod confinement {
     /// skipping them: `src/sys.inc` is invisible to a `.rs`-only scan and
     /// compiles perfectly well through the constructs refused below.
     #[test]
-    fn the_scan_holds_exactly_the_thirteen_audited_modules() {
+    fn the_scan_holds_exactly_the_fourteen_audited_modules() {
         let scan::Tree { rs, other } = walk();
         let paths: Vec<&str> = rs.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(
@@ -817,6 +821,7 @@ mod confinement {
                 "main.rs",
                 "primary_account.rs",
                 "session.rs",
+                "stat_fields.rs",
                 "status.rs",
                 "sys.rs",
                 "tty.rs",
@@ -1001,7 +1006,7 @@ mod confinement {
         // These constructs would make the scanned text stop describing the
         // compiled crate, and every assertion here reads text. A `path`
         // attribute and `include!` can pull in unscanned code. Admit only the
-        // two shared sources that walk() explicitly scans, each named once by
+        // four shared sources that walk() explicitly scans, each named once by
         // `main.rs`. `macro_rules!` builds tokens that no longer appear in the
         // source, so `hidden!(unsafe)` is an unsafe block the block count
         // cannot see and a macro can expand one audited call into two.
@@ -1037,17 +1042,17 @@ mod confinement {
     /// build then accepts a second asm entry point with every other assertion
     /// in this module intact.
     ///
-    /// The lint is denied at root, forbidden on the shared account readers
+    /// The lint is denied at root, forbidden on shared account and stat readers
     /// (the login-state predicate forbids it on itself) and allowed only on
     /// the one asm body.
     #[test]
-    fn the_unsafe_lint_has_only_the_five_reviewed_mentions() {
+    fn the_unsafe_lint_has_only_the_six_reviewed_mentions() {
         const LINT: &str = concat!("un", "safe_code");
         let mut total = 0;
         for (path, text) in sources() {
             let count = text.matches(LINT).count();
             let expected = match path.as_str() {
-                "main.rs" => 3,
+                "main.rs" => 4,
                 "sys.rs" | "login_state.rs" => 1,
                 _ => 0,
             };
@@ -1058,7 +1063,7 @@ mod confinement {
             total += count;
         }
         assert_eq!(
-            total, 5,
+            total, 6,
             "denied at root, forbidden on each shared module, allowed on the syscall body"
         );
         assert!(source("main.rs").contains(concat!(
@@ -1075,6 +1080,11 @@ mod confinement {
             "#[",
             "path = \"../../td-secret/src/login_state.rs\"]\n",
             "#[allow(\n    dead_code,\n"
+        )));
+        assert!(source("main.rs").contains(concat!(
+            "#[forbid(un",
+            "safe_code)]\n#[",
+            "path = \"../../td-svc-model/src/stat_fields.rs\"]\nmod stat_fields;"
         )));
         // The predicate's own inner attribute, the first thing it compiles.
         assert!(source("login_state.rs")

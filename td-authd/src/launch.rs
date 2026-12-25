@@ -214,11 +214,11 @@ fn inherited_descriptors() -> Result<Vec<u32>, String> {
 }
 
 fn require_no_terminal(stat: &str) -> Result<(), String> {
-    if stat
-        .rsplit_once(") ")
-        .and_then(|(_, fields)| fields.split_whitespace().nth(4))
-        != Some("0")
-    {
+    let tty = crate::stat_fields::split(stat.as_bytes())
+        .and_then(|row| row.tail.strip_prefix(b" "))
+        .and_then(|tail| std::str::from_utf8(tail).ok())
+        .and_then(|tail| crate::stat_fields::fields(tail.split_whitespace()).tty);
+    if tty != Some("0") {
         return Err("root operation must have no controlling terminal".into());
     }
     Ok(())

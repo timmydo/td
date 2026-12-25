@@ -129,6 +129,8 @@ pub mod shell;
 pub mod skills;
 pub mod span;
 pub mod sse;
+#[path = "../../td-svc-model/src/stat_fields.rs"]
+mod stat_fields;
 pub mod store;
 pub mod supervisor;
 pub mod system;

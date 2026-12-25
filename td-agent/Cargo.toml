@@ -78,4 +78,4 @@ td-test-compositor = { path = "../td-test-compositor" }
 
 # Tracked build inputs not represented by Cargo dependency edges.
 [package.metadata.review]
-source-inputs = ["../engine"]
+source-inputs = ["../engine", "../td-svc-model"]

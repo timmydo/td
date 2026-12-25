@@ -86,15 +86,14 @@ pub struct Stat {
 /// here. Everything after the LAST `)` is the fixed-width tail, whose first
 /// entry is field 3, so field N lives at tail index N-3.
 pub fn parse_stat(text: &str) -> Option<Stat> {
-    let close = text.rfind(')')?;
-    let tail = text.get(close + 1..)?;
-    let mut fields = tail.split_whitespace();
-    let zombie = fields.next()? == "Z";
-    let pgrp = fields.nth(1)?.parse().ok()?;
-    let session = fields.next()?.parse().ok()?;
-    let tty_nr = fields.next()?.parse().ok()?;
-    // Fields 8 through 21 precede the start time.
-    let starttime = fields.nth(14)?.parse().ok()?;
+    let row = crate::stat_fields::split(text.as_bytes())?;
+    let fields =
+        crate::stat_fields::fields(core::str::from_utf8(row.tail).ok()?.split_whitespace());
+    let zombie = fields.state? == "Z";
+    let pgrp = fields.group?.parse().ok()?;
+    let session = fields.session?.parse().ok()?;
+    let tty_nr = fields.tty?.parse().ok()?;
+    let starttime = fields.start_ticks?.parse().ok()?;
     Some(Stat {
         pgrp,
         session,
@@ -106,13 +105,15 @@ pub fn parse_stat(text: &str) -> Option<Stat> {
 
 /// Read the parent from a pinned status record. The command may be non-UTF-8.
 pub fn parent_pid(stat: &[u8]) -> Option<i32> {
-    let end = stat.iter().rposition(|b| *b == b')')?;
-    core::str::from_utf8(stat.get(end + 1..)?)
-        .ok()?
-        .split_ascii_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
+    let row = crate::stat_fields::split(stat)?;
+    crate::stat_fields::fields(
+        core::str::from_utf8(row.tail)
+            .ok()?
+            .split_ascii_whitespace(),
+    )
+    .parent?
+    .parse()
+    .ok()
 }
 
 pub fn classify(pid: i32, stat: &Stat) -> Containment {

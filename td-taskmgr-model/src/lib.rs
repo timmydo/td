@@ -15,6 +15,8 @@ pub mod projection;
 pub mod ranking;
 pub mod search;
 pub mod snapshot;
+#[path = "../../td-svc-model/src/stat_fields.rs"]
+mod stat_fields;
 
 pub mod device_data;
 pub mod device_selection;

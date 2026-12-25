@@ -304,6 +304,7 @@ pub fn recipe() -> Recipe {
         });
     }
     for directory in [
+        "{src}/td-svc-model/src",
         "{src}/td-firstboot/src",
         "{src}/engine/src",
         "{src}/td-install-consent/src",
@@ -320,6 +321,10 @@ pub fn recipe() -> Recipe {
         });
     }
     for (path, source) in [
+        (
+            "{src}/td-svc-model/src/stat_fields.rs",
+            include_str!("../../../td-svc-model/src/stat_fields.rs"),
+        ),
         (
             "{src}/td-fs/src/held_lock.rs",
             include_str!("../../../td-fs/src/held_lock.rs"),

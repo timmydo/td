@@ -12,6 +12,8 @@ pub mod pressure;
 
 pub mod process;
 
+pub mod stat_fields;
+
 pub mod values;
 
 pub mod ordering;

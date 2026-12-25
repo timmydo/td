@@ -51,6 +51,11 @@ mod policy;
 mod recorded;
 mod registry;
 mod session;
+#[cfg_attr(
+    not(feature = "target-recipe"),
+    path = "../../td-svc-model/src/stat_fields.rs"
+)]
+mod stat_fields;
 mod sys;
 mod tabs;
 #[cfg(test)]
@@ -357,6 +362,10 @@ const SOURCES: &[(&str, &str)] = &[
     ("authscript", include_str!("authscript.rs")),
     ("bus_client", include_str!("bus_client.rs")),
     ("corpus", include_str!("corpus.rs")),
+    (
+        "stat_fields",
+        include_str!("../../td-svc-model/src/stat_fields.rs"),
+    ),
     ("lineage", include_str!("lineage.rs")),
     ("match_rule", include_str!("match_rule.rs")),
     ("message", include_str!("message.rs")),
