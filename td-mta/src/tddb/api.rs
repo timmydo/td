@@ -116,9 +116,14 @@ impl Api<'_, '_, '_> {
         let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
         let batch = plan.request().map_err(|_| Error::Invalid)?;
         let complete = if let Some(Mutation::Email | Mutation::Mailbox) = batch.mutation() {
-            let changes = self
-                .service
-                .changes(self.account, &device, self.clock, end, entropy)?;
+            let changes = self.service.changes(
+                self.account,
+                &device,
+                self.clock,
+                self.resources.limits(),
+                end,
+                entropy,
+            )?;
             dispatch::store_read::run_set(plan, retention, execution, &changes)
         } else {
             self.service

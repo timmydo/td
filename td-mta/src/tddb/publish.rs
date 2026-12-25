@@ -159,6 +159,7 @@ mod tests {
         use client::Error as E;
         for (reason, expected) in [
             (AbortReason::Constraint(abort::QUOTA), Error::Quota),
+            (AbortReason::Constraint(abort::MISSING), Error::NotFound),
             (AbortReason::Constraint(abort::POLICY), Error::Forbidden),
             (
                 AbortReason::Constraint(abort::UNAUTHENTICATED),

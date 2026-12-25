@@ -30,7 +30,7 @@ pub enum DraftError {
 /// composition and publication must spend this original request meter. A
 /// prepublication Store(Quota) means the composed message exceeds its size
 /// ceiling; account quota admission uses UploadError::Ledger instead.
-pub trait DraftCreator: Sync {
+pub trait DraftCreator {
     fn create_draft(
         &self,
         input: DraftInput<'_>,

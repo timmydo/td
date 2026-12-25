@@ -55,6 +55,7 @@ use td_mta_schema::write::{Failure, Role, Writer};
 
 mod blobs;
 mod changes;
+mod drafts;
 mod relay;
 mod search;
 mod store_server;

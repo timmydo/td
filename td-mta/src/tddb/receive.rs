@@ -2,7 +2,7 @@
 //! its accounts, before the sender is told so.
 use super::{
     publish::{refusal, until, upload, Stop},
-    service::{id, role_mailbox, sequence, sequence_within, uint, Service},
+    service::{role_mailbox, sequence, sequence_within, thread, uint, Service},
     RoleSocket,
 };
 use crate::{
@@ -500,7 +500,7 @@ impl Delivery<'_> {
                 old,
                 mailbox,
                 junk,
-                thread: self.thread(db, *account, old)?,
+                thread: thread(db, *account, old, &self.content.anchors)?,
                 full: false,
             });
         }
@@ -541,28 +541,6 @@ impl Delivery<'_> {
             Some(name) => (self.folder, Some(name)),
             None => (inbox, None),
         })
-    }
-
-    /// The thread of the nearest message this one refers to.
-    fn thread<T: Transport>(
-        &self,
-        db: &mut Writer<'_, T>,
-        account: AccountId,
-        old: u64,
-    ) -> Result<Option<ThreadId>, snapshot::Error> {
-        for anchor in &self.content.anchors {
-            let args = [Value::Bytes(account.as_bytes()), Value::Text(anchor)].map(Arg::Value);
-            let found = singleton(db, "thread_anchor", &args, |row| {
-                for column in 2..=4 {
-                    sequence_within(row, column, old)?;
-                }
-                id(row, 1).map(ThreadId::from_bytes)
-            })?;
-            if found.is_some() {
-                return Ok(found);
-            }
-        }
-        Ok(None)
     }
 
     fn write<T: Transport>(

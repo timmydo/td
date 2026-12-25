@@ -2,7 +2,7 @@
 //! configuration says to every service.
 use super::{ConnectError, MailSchema, RoleSocket};
 use crate::{
-    ids::{AccountId, MailboxId, StoreEpoch},
+    ids::{AccountId, MailboxId, StoreEpoch, ThreadId},
     ports::Error,
 };
 use std::{
@@ -167,6 +167,7 @@ pub(super) fn transient(error: Error) -> bool {
 pub(super) fn aborted(reason: AbortReason) -> Error {
     match reason {
         AbortReason::Constraint(abort::QUOTA) => Error::Quota,
+        AbortReason::Constraint(abort::MISSING) => Error::NotFound,
         AbortReason::Constraint(abort::POLICY | abort::UNAUTHENTICATED) => Error::Forbidden,
         AbortReason::Constraint(abort::CONFLICT | abort::EPOCH) | AbortReason::EpochChanged => {
             Error::Conflict
@@ -228,6 +229,28 @@ pub(super) fn role_mailbox<T: Transport>(
         sequence_within(row, 1, sequence)?;
         id(row, 0).map(MailboxId::from_bytes)
     })
+}
+
+/// The thread of the nearest message that one with these anchors refers to.
+pub(super) fn thread<T: Transport>(
+    db: &mut Writer<'_, T>,
+    account: AccountId,
+    old: u64,
+    anchors: &[String],
+) -> Result<Option<ThreadId>, snapshot::Error> {
+    for anchor in anchors {
+        let args = [Value::Bytes(account.as_bytes()), Value::Text(anchor)].map(Arg::Value);
+        let found = singleton(db, "thread_anchor", &args, |row| {
+            for column in 2..=4 {
+                sequence_within(row, column, old)?;
+            }
+            id(row, 1).map(ThreadId::from_bytes)
+        })?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn id(row: Row<'_>, column: usize) -> Result<[u8; 16], snapshot::Error> {

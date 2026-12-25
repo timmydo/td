@@ -123,12 +123,13 @@ fn folders_whose_names_are_too_long_together_are_refused() {
     let site = Site::new();
     let device = Presented::parse(site.password.expose()).unwrap();
     let clock = RuntimeClock::new();
+    let limits = crate::limits::Limits::default();
     let end = Instant::now() + Duration::from_secs(300);
     let deadline = clock.deadline_before(end).unwrap();
     let entropy = SystemEntropy::try_new().unwrap();
     let service = site.service();
     let changes = service
-        .changes(ALICE, &device, &clock, end, entropy)
+        .changes(ALICE, &device, &clock, &limits, end, entropy)
         .unwrap();
     let make = |count: usize| {
         let name = |number| format!("{number:04}{}", "n".repeat(1020));
@@ -321,11 +322,12 @@ fn a_device_revoked_before_a_change_is_not_told_that_there_is_none() {
     let site = Site::new();
     let device = Presented::parse(site.password.expose()).unwrap();
     let clock = RuntimeClock::new();
+    let limits = crate::limits::Limits::default();
     let end = Instant::now() + Duration::from_secs(300);
     let entropy = SystemEntropy::try_new().unwrap();
     let service = site.service();
     let changes = service
-        .changes(ALICE, &device, &clock, end, entropy)
+        .changes(ALICE, &device, &clock, &limits, end, entropy)
         .unwrap();
     let nothing = |expected| {
         changes

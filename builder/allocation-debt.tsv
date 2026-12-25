@@ -2977,6 +2977,8 @@ td-mta/src/tddb/blobs.rs	allocating-constructor	1
 td-mta/src/tddb/blobs.rs	unchecked-growth-or-clone	1
 td-mta/src/tddb/change.rs	unchecked-growth-or-clone	2
 td-mta/src/tddb/destroy.rs	unchecked-growth-or-clone	3
+td-mta/src/tddb/drafts.rs	allocating-constructor	1
+td-mta/src/tddb/drafts.rs	unchecked-growth-or-clone	3
 td-mta/src/tddb/emails.rs	unchecked-growth-or-clone	1
 td-mta/src/tddb/folders.rs	unchecked-growth-or-clone	2
 td-mta/src/tddb/receive.rs	unchecked-growth-or-clone	9

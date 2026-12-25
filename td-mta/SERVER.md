@@ -26,11 +26,12 @@ to. Until `td-mta serve` runs on td-db:
   or from the revision the server runs;
 - the code for td-db is not called by `td-mta serve`. It receives messages
   and answers JMAP requests that read folders, messages and conversations,
-  report what changed, search, mark, move and delete messages, and make and
-  remove folders, and it takes uploads and serves downloads. It does not yet
-  keep drafts, send, report submissions, renew certificates or offer operator
-  commands. No process fills the search index yet, so a search reads messages
-  themselves, and those that it has no allowance left for it cannot search;
+  report what changed, search, mark, move and delete messages, make and
+  remove folders, and keep drafts, and it takes uploads and serves downloads.
+  It does not yet send, report submissions, renew certificates or offer
+  operator commands. No process fills the search index yet, so a search reads
+  messages themselves, and those that it has no allowance left for it cannot
+  search;
 - where another document of this crate describes PostgreSQL, it describes
   that service, and this document wins for anything new.
 

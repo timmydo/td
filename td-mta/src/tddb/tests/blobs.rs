@@ -37,7 +37,11 @@ pub(super) fn upload(
 }
 
 /// The bytes of `blob`, downloaded with `password`.
-fn download(site: &Site, password: &DevicePassword, blob: &str) -> Result<Vec<u8>, Error> {
+pub(super) fn download(
+    site: &Site,
+    password: &DevicePassword,
+    blob: &str,
+) -> Result<Vec<u8>, Error> {
     let target = format!(
         "/jmap/download/{}/{blob}/a.txt?type=text%2Fplain",
         local(ALICE)
@@ -65,7 +69,7 @@ fn download(site: &Site, password: &DevicePassword, blob: &str) -> Result<Vec<u8
 }
 
 /// What Alice's account uses: body bytes, bodies and bytes of uploads.
-fn usage(site: &Site) -> [u64; 3] {
+pub(super) fn usage(site: &Site) -> [u64; 3] {
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let args = [Arg::Value(Value::Bytes(ALICE.as_bytes()))];
     let mut used = [0; 3];
@@ -115,13 +119,14 @@ fn uploads_have_their_own_limit_and_expire() {
     let more = |bytes: &[u8]| upload(site.service(), &site.password, bytes);
     assert_eq!(more(b"x"), Err(Error::Quota));
     let clock = RuntimeClock::new();
+    let limits = crate::limits::Limits::default();
     let expire = |keep_ms| {
         let mut service = site.service();
         service.quotas.upload_bytes *= 2;
         let device = Presented::parse(site.password.expose()).unwrap();
         let end = Instant::now() + Duration::from_secs(300);
         let entropy = SystemEntropy::try_new().unwrap();
-        let changes = service.changes(ALICE, &device, &clock, end, entropy);
+        let changes = service.changes(ALICE, &device, &clock, &limits, end, entropy);
         let blob = changes.unwrap().upload(&fill, keep_ms).unwrap().unwrap();
         std::thread::sleep(Duration::from_millis(20));
         local(blob)

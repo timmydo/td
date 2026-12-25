@@ -23,6 +23,8 @@ pub mod abort {
     /// The store already holds something else there.
     pub const CONFLICT: u16 = 7;
     pub const QUOTA: u16 = 9;
+    /// What the call names is not there, or not for it.
+    pub const MISSING: u16 = 11;
     /// The store was replaced by another since the caller read it.
     pub const EPOCH: u16 = 14;
 }

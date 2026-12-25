@@ -9,6 +9,7 @@ mod api;
 mod blobs;
 pub(crate) mod change;
 mod destroy;
+mod drafts;
 mod emails;
 mod folders;
 mod index;

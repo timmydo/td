@@ -13,7 +13,9 @@ use crate::{
     device_credentials::Presented,
     format::Sequence,
     ids::{AccountId, DeviceId, StoreEpoch},
+    limits::Limits,
     ports::{CommitFailure, Error},
+    sync::{DataState, DataType},
 };
 use std::{cell::RefCell, ops::Range, time::Instant};
 use td_alloc::{Budget, BudgetVec};
@@ -37,6 +39,9 @@ pub(crate) struct Changes<'s> {
     pub(crate) device: DeviceId,
     job: Instant,
     pub(super) clock: &'s RuntimeClock,
+    pub(super) limits: &'s Limits,
+    /// The account's last change when the request began.
+    state: u64,
     link: RefCell<Link<'s>>,
 }
 
@@ -65,11 +70,15 @@ impl<'s> Service<'s> {
         account: AccountId,
         device: &Presented,
         clock: &'s RuntimeClock,
+        limits: &'s Limits,
         job: Instant,
         mut entropy: SystemEntropy,
     ) -> Result<Changes<'s>, Error> {
         let mut db = self.connect(Role::Frontend, job, &mut entropy)?;
-        if !self.read(&mut db, |db| admitted(db, account, device))? {
+        let (admitted, state) = self.read(&mut db, |db| {
+            Ok((admitted(db, account, device)?, sequence(db, account)?))
+        })?;
+        if !admitted {
             return Err(Error::Forbidden);
         }
         Ok(Changes {
@@ -78,6 +87,8 @@ impl<'s> Service<'s> {
             device: device.id(),
             job,
             clock,
+            limits,
+            state,
             link: RefCell::new(Link {
                 db: Some(db),
                 entropy,
@@ -95,12 +106,42 @@ impl Changes<'_> {
         Err(Error::Forbidden)
     }
 
+    /// The state of `kind` when the request began.
+    pub(crate) fn state(&self, kind: DataType) -> DataState {
+        DataState {
+            epoch: self.service.epoch,
+            account: self.account,
+            kind,
+            sequence: Sequence::from_u64(self.state),
+        }
+    }
+
     /// The id of something new.
     pub(super) fn random(&self) -> Result<Id, Error> {
         let mut id = [0; 16];
         let mut link = self.link.try_borrow_mut().map_err(|_| Error::Busy)?;
         link.entropy.fill(&mut id)?;
         Ok(id)
+    }
+
+    /// Read the account in one snapshot. `read` gets its last change.
+    pub(super) fn read<V>(
+        &self,
+        read: impl FnOnce(&mut Writer<'_, RoleSocket>, u64) -> Result<V, snapshot::Error>,
+    ) -> Result<V, Error> {
+        let service = &self.service;
+        let mut link = self.link.try_borrow_mut().map_err(|_| Error::Busy)?;
+        let Link { db, entropy } = &mut *link;
+        let mut writer = match db.take() {
+            Some(writer) => writer,
+            None => service.connect(Role::Frontend, self.job, entropy)?,
+        };
+        let value = service.read(&mut writer, |db| {
+            let last = sequence(db, self.account)?;
+            read(db, last)
+        })?;
+        *db = Some(writer);
+        Ok(value)
     }
 
     /// Make the change `plan` finds in the account, whose last change it is

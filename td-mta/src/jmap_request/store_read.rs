@@ -1,7 +1,7 @@
 //! JMAP methods over the td-db store. Submissions are not served from it yet.
 use super::{
     admit_body, email_get, email_search, mailbox_get::storage, object_changes, response, run_inner,
-    Completed, EmailOutput, Error, MailRead, Profile, ResponseRetention,
+    Completed, DraftAccess, EmailOutput, Error, MailRead, Profile, ResponseRetention,
 };
 use crate::{
     email_response::{EmailMetadata, EmailValues, Source, Stored},
@@ -63,6 +63,11 @@ pub(crate) fn run_set<'state, 'c, 's, 'sr, 'a>(
         Profile {
             flags: Some((changes, changes.device)),
             mailboxes: Some((changes, changes.device)),
+            drafts: Some(DraftAccess {
+                creator: changes,
+                device: changes.device,
+                state: Some(changes.state(DataType::Email)),
+            }),
             ..Profile::default()
         },
     )
