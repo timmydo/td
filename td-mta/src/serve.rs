@@ -140,7 +140,7 @@ fn run_once(
     let policies = generations
         .current()
         .ok_or_else(|| config_failure("tls", "invariant"))?;
-    let slots = td_mta::storage::read::ReadSlots::new(limits.storage_views)
+    let slots = td_mta::read_slots::ReadSlots::new(limits.storage_views)
         .map_err(|_| config_failure("postgres", "read-capacity"))?;
     // The process's only HTTP write owner: receipt sweeps rely on one owner
     // fencing each family's publications (POSTGRES.md section 217).

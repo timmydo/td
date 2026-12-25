@@ -83,16 +83,16 @@ fn idle_query(
 /// One foreground worker's finite idle connection, shared across account turns.
 /// Its slot remains reserved until close; no observation authorizes delivery.
 pub struct IdleReader<'a, 'r> {
-    slots: &'a crate::postgres_read::ReadSlots,
+    slots: &'a crate::read_slots::ReadSlots,
     request: &'a Request<'r>,
     subscription: u64,
     session: Option<(
         postgres_probe::ReadSession,
-        crate::postgres_read::ReadPermit<'a>,
+        crate::read_slots::ReadPermit<'a>,
     )>,
 }
 impl<'a, 'r> IdleReader<'a, 'r> {
-    pub fn new(slots: &'a crate::postgres_read::ReadSlots, request: &'a Request<'r>) -> Self {
+    pub fn new(slots: &'a crate::read_slots::ReadSlots, request: &'a Request<'r>) -> Self {
         Self {
             slots,
             request,

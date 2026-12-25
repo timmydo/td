@@ -10,9 +10,9 @@ use crate::{
     postgres_input::Loaded,
     postgres_mailbox_set::{self as changes, Change},
     postgres_probe,
-    postgres_read::ReadSlots,
     postgres_runtime_profile::Binding,
     postgres_settlement::{self as settlement, Retained},
+    read_slots::ReadSlots,
     store_fs::{
         MailboxCreateCompletion, MailboxCreateRequest, MailboxDeleteCompletion,
         MailboxDeleteRequest, MailboxDeleteResult, MailboxResults, UploadError,

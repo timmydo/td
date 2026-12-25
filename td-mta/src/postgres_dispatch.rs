@@ -8,11 +8,10 @@ use crate::{
     postgres_attempt_recovery as recovery,
     postgres_attempts::{self as attempts, Dispatch},
     postgres_probe::{Mode, Request, ValidationBudget},
-    postgres_queue_expiry as expiry,
-    postgres_read::{ReadPermit, ReadSlots},
-    postgres_route_health as health,
+    postgres_queue_expiry as expiry, postgres_route_health as health,
     postgres_route_owners::{self as owners, Claim},
     queue_clock::Guard,
+    read_slots::{ReadPermit, ReadSlots},
 };
 use std::{
     sync::{Arc, Mutex},

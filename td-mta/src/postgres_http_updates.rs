@@ -10,9 +10,9 @@ use crate::{
     postgres_email_set::{self as changes, deletion, filing, Change},
     postgres_input::Loaded,
     postgres_probe,
-    postgres_read::ReadSlots,
     postgres_runtime_profile::Binding,
     postgres_settlement::{self as settlement, Retained},
+    read_slots::ReadSlots,
     store_fs::{
         EmailDestroyCompletion, EmailDestroyRequest, EmailResults, EmailUpdate,
         EmailUpdateCompletion, EmailUpdateRequest, FilingRequest, UploadError,

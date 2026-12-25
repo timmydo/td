@@ -11,9 +11,9 @@ use crate::{
     postgres_drafts::{self as changes, Draft},
     postgres_input::Loaded,
     postgres_probe::{self, Mode},
-    postgres_read::ReadSlots,
     postgres_runtime_profile::Binding,
     postgres_settlement::{self as settlement, Retained},
+    read_slots::ReadSlots,
     store_fs::DraftCompletion,
 };
 use std::{

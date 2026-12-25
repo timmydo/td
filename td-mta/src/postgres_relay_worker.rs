@@ -9,12 +9,12 @@ use crate::{
     postgres_dispatch::{self as dispatch, Connection, Dispatches, Pending},
     postgres_probe::Request,
     postgres_queue_candidates::Kind,
-    postgres_read::ReadSlots,
     postgres_relay_attempt as attempt, postgres_relay_connect as connect,
     postgres_relay_data::Retained,
     postgres_route_owners as owners,
     postgres_runtime_profile::PublishedProfile,
     queue_clock::{evidence::Journal, RetentionTime},
+    read_slots::ReadSlots,
     relay_schedule::{
         log_capacity, meter, pause, RetentionCycle, RetentionStep, CAPACITY_PAUSE, RETENTION_PAUSE,
         RETENTION_STEP_MINIMUM,

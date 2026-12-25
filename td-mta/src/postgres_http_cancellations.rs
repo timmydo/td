@@ -6,11 +6,11 @@ use crate::{
     ids::{AccountId, DeviceId, StoreEpoch, SubmissionCancelId, SubmissionId},
     ports::{self, Clock, Deadline},
     postgres_input::Loaded,
-    postgres_read::ReadSlots,
     postgres_route_owners::Claim,
     postgres_runtime_profile::Binding,
     postgres_settlement::{self as settlement, Retained},
     postgres_submission_cancel::{self as changes, Cancellation},
+    read_slots::ReadSlots,
 };
 use std::{
     sync::Mutex,

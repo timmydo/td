@@ -13,8 +13,9 @@ use crate::{
     limits::ResourcePlan,
     ports::{Error, Transport},
     postgres_input::Loaded,
-    postgres_read::{self, ReadSlots, Snapshot},
+    postgres_read::{self, Snapshot},
     postgres_runtime_profile::Binding,
+    read_slots::ReadSlots,
     smtp_receiving::Control,
     store_fs::ResponseCoordinator,
 };
@@ -23,7 +24,7 @@ use std::time::Instant;
 
 struct CachedRead<'a> {
     session: Option<crate::postgres_probe::ReadSession>,
-    _permit: crate::postgres_read::ReadPermit<'a>,
+    _permit: crate::read_slots::ReadPermit<'a>,
 }
 impl Drop for CachedRead<'_> {
     fn drop(&mut self) {
@@ -609,8 +610,8 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
         https_api::send_response(complete, sender)
     }
 }
-fn read_error(error: postgres_read::Error) -> Error {
-    match error {
+fn read_error(error: impl Into<postgres_read::Error>) -> Error {
+    match error.into() {
         postgres_read::Error::Connection(crate::postgres_probe::Error::Deadline) => Error::Deadline,
         postgres_read::Error::Busy => Error::Busy,
         postgres_read::Error::Unauthenticated | postgres_read::Error::Policy => Error::Forbidden,

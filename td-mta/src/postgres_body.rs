@@ -76,7 +76,7 @@ struct SessionCache<'a>(RefCell<Option<CachedSlot<'a>>>);
 struct CachedSlot<'a> {
     reused: bool,
     session: Option<postgres_probe::ReadSession>,
-    _permit: crate::postgres_read::ReadPermit<'a>,
+    _permit: crate::read_slots::ReadPermit<'a>,
 }
 impl Drop for CachedSlot<'_> {
     fn drop(&mut self) {
@@ -108,7 +108,7 @@ impl<'a> SessionCache<'a> {
     }
     pub(crate) fn reserve(
         &self,
-        slots: &'a crate::postgres_read::ReadSlots,
+        slots: &'a crate::read_slots::ReadSlots,
         through: Instant,
     ) -> Result<(), crate::postgres_read::Error> {
         let mut slot = self
@@ -215,7 +215,7 @@ impl<'a> DownloadCache<'a> {
         self.body.clear();
         self.authorization.clear();
     }
-    pub(crate) fn release_checker_if_full(&self, slots: &crate::postgres_read::ReadSlots) {
+    pub(crate) fn release_checker_if_full(&self, slots: &crate::read_slots::ReadSlots) {
         // Keep the body reader warm. At the shared limit, give the checker's
         // place back to the next SMTP, API or settlement operation.
         if slots.at_capacity() {
@@ -228,7 +228,7 @@ impl<'a> DownloadCache<'a> {
     }
     pub(crate) fn reserve(
         &self,
-        slots: &'a crate::postgres_read::ReadSlots,
+        slots: &'a crate::read_slots::ReadSlots,
         through: Instant,
     ) -> Result<(), crate::postgres_read::Error> {
         self.body.reserve(slots, through)?;
@@ -1032,7 +1032,7 @@ impl crate::store_fs::VerifiedChunkSource for Body<'_, '_> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::DownloadCache;
-    use crate::postgres_read::ReadSlots;
+    use crate::read_slots::ReadSlots;
     use std::time::Instant;
 
     #[test]

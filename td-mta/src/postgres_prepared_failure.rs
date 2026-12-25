@@ -8,8 +8,8 @@ use crate::{
     ports::{self, Deadline},
     postgres_attempt_recovery as recovery,
     postgres_attempts::Dispatch,
-    postgres_read::ReadSlots,
     postgres_route_health as health,
+    read_slots::ReadSlots,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

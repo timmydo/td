@@ -209,6 +209,7 @@ mod postgres_summaries;
 pub mod postgres_summary_backfill;
 pub mod preview_json;
 pub mod property_selection;
+pub mod read_slots;
 pub mod recipient_sweep;
 pub mod reference_sweep;
 pub mod root_headers;

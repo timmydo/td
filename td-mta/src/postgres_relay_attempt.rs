@@ -3,11 +3,11 @@ use crate::{
     admission::work::Meter,
     ports,
     postgres_attempt_phases::Outcome,
-    postgres_read::ReadSlots,
     postgres_relay_body as body,
     postgres_relay_connect::{ClosedInterruption, ConnectedPrepared},
     postgres_relay_data as data, postgres_relay_finish as finish, postgres_relay_mail as mail,
     postgres_relay_rcpt as rcpt,
+    read_slots::ReadSlots,
     smtp_data_encode::Body,
     tls_io::TlsWireStorage,
 };

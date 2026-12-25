@@ -31,7 +31,7 @@ struct SessionState<'a> {
     owner: Option<ThreadId>,
     connection: Option<(
         crate::postgres_probe::MutationSession,
-        crate::postgres_read::ReadPermit<'a>,
+        crate::read_slots::ReadPermit<'a>,
     )>,
 }
 impl SessionState<'_> {

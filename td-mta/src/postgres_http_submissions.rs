@@ -7,11 +7,11 @@ use crate::{
     ports::{self, Clock, Deadline},
     postgres_input::Loaded,
     postgres_probe::Mode,
-    postgres_read::ReadSlots,
     postgres_runtime_profile::Binding,
     postgres_settlement::{self as settlement, Retained},
     postgres_submission_input as inputs,
     postgres_submissions::{self as changes, Submission},
+    read_slots::ReadSlots,
 };
 use std::{
     sync::Mutex,

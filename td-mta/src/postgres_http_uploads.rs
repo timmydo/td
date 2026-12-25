@@ -6,10 +6,10 @@ use crate::{
     ids::{AccountId, DeviceId, UploadOperationId},
     ports::{self, Clock, Deadline},
     postgres_input::Loaded,
-    postgres_read::ReadSlots,
     postgres_runtime_profile::Binding,
     postgres_settlement::{self as settlement, Retained},
     postgres_uploads::{self as changes, Upload},
+    read_slots::ReadSlots,
 };
 use std::{
     sync::{Mutex, MutexGuard},

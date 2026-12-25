@@ -2261,7 +2261,7 @@ in [Read snapshots before mutations](#read-snapshots-before-mutations).
 
 ### Read connection slots
 
-`postgres_read::ReadSlots` reserves 1..256 process-local read connections.
+`read_slots::ReadSlots` reserves 1..256 process-local read connections.
 Acquisition uses at most eight atomic compare/exchange attempts and returns
 Busy on exhaustion or contention, without a queue, connection attempt or
 retry. `serve` sizes one pool from the configured `storage_views` limit.

@@ -5,10 +5,10 @@ use crate::{
     ports::{self, Clock, Deadline},
     postgres_input::Loaded,
     postgres_probe,
-    postgres_read::ReadSlots,
     postgres_receiving::{self as changes, Message, Target},
     postgres_runtime_profile::Binding,
     postgres_settlement as settlement,
+    read_slots::ReadSlots,
 };
 use std::time::{Duration, Instant};
 
