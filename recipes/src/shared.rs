@@ -1193,7 +1193,7 @@ pub const VM_GUEST_WAIT_MARGIN_SECS: u64 = 30;
 pub const SYSTEM_DEPLOY_INSTALL_MARKER: &str = "TD-DEPLOY-INSTALL-OK";
 
 /// Printed after the deployment that update installed is ROLLED BACK to the one that
-/// is running, and then reinstalled — `td-install/DESIGN.md` §11's third oracle. The
+/// is running, and then reinstalled — the rollback pass of `td-install/DESIGN.md`, "Validation". The
 /// `previous` slot is already exercised by the automatic-rollback and corrupt-current
 /// boots; what is new here is the `rollback` VERB, driven on a running machine.
 ///

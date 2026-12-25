@@ -10,30 +10,13 @@ disk is laid out, how a deployment bundle is published onto it and verified,
 and how a machine moves from one deployment to the next. Where the code and
 this document disagree, one of them is a bug.
 
-It is deliberately wider than one crate. The path runs through `td-install`
-(the installer), the on-disk protocol and transactional publish in
-`td-boot`, and the update path in `td-update`. Those were three workstreams
-and are now one, with one owner and one branch, because every coordination
-point between them was a place where two agents could each write half of a
-mechanism. Several invariants below are not checkable by any compiler or
-lint; they are recorded here because the failure modes they prevent are
-silent.
+## 1. Scope
 
-## 1. Why this file exists
-
-Two landed commits — `1dd502f6` (the GPT writer) and `44a8ce74` (the FAT32
-ESP writer) — cite `plan.txt` as their normative roadmap. **`plan.txt` is not
-in git.** It is untracked in one working copy, which means it is invisible in
-the integrator's clone and in every fresh worktree: a reader following those
-citations finds nothing, and the specification the work was built against
-cannot be read by the person reviewing it. That is the whole reason this file
-is the first increment of the workstream rather than a later tidy-up.
-
-The roadmap now lives here. `plan.txt` steps 1–6 are built and are recorded
-as §2. Step 7 — "add partitioning, UEFI/bootloader, firmware, and broader
-hardware config" — is this workstream, and §10 is what replaces it. Future
-commits on this path cite this file. The two already-landed ones cannot be
-amended; they are on `main`.
+This specification is wider than one crate. The path runs through
+`td-install` (the installer), the on-disk protocol and transactional publish
+in `td-boot`, and the update path in `td-update`. Several invariants below
+are not checkable by any compiler or lint; they are recorded here because
+the failures they prevent are silent.
 
 ## 2. What already holds
 
@@ -83,7 +66,7 @@ the installed boot path, EFI partition and update mechanism.
 
 The target installer uses `engine/src/gpt.rs`, `engine/src/fat.rs`
 and `engine/src/crc32.rs` to build the partition table and EFI system
-partition (§10).
+partition (§10, "Writing the layout").
 
 Manifest hashes prove integrity and transaction completeness, not who
 produced a bundle; §6 is why td adds nothing to them.
@@ -101,7 +84,7 @@ operation on the path and the one nobody watches.
 
 That writer has TWO ways in and one body, which is the distinction the rule
 is about: `td-boot install <device> <mountpoint> <source>` mounts and
-then publishes, and the verb 7c adds publishes into a volume root that is
+then publishes, and `td-boot publish` publishes into a volume root that is
 already writable. The second exists because staging needs no mount at all and a
 regular-file destination has no partition device to mount anyway (D9); the
 first is what a running machine and the update path use, and what `format
@@ -2397,640 +2380,294 @@ stronger claim than it is:
   not a lost one, and the lost-laptop tier, authentication policy and
   activation gates, which remain targets.
 
-## 10. Sequence
+## 10. Writing and updating the volume
 
-Ordered by dependency, not by size. Each is one landing with its own tests.
+`td-install` is a standalone crate outside the workspace (D9). It shares the
+GPT, FAT, CPIO, checksum, boot protocol, real-file and hostname
+implementations through `#[path]` includes (§7), and delegates publication
+to td-boot (D1).
 
-1. **This file.** Docs-only.
-2. **The `affected.rs` routing table** (§7). Mechanism only; no behaviour
-   change, and the entries land with it.
-3. **Host-side signing** — withdrawn (§6).
-4. **Publishing a signature** — withdrawn (§6).
-5. **The verifier in td-boot** — withdrawn (§6).
-6. **Fail-closed signature verification** — withdrawn (§6). What remains
-   of it is the engine's newc cpio writer (`engine/src/cpio.rs`), which
-   the selector appendix uses, and `run_boot` re-verifying the chosen
-   deployment under the mount whose handles go to kexec.
-7. **`td-install`**, a standalone crate outside the workspace (D9): GPT +
-   FAT32 ESP + Btrfs volume onto a device or a regular file, sharing the
-   GPT, FAT, CPIO, checksum, boot protocol, real-file and hostname
-   implementations through `#[path]` includes, and delegating publication to
-   td-boot (D1). Carries the `mkfs.btrfs` build-time binding (D7).
-   Registering a new crate no longer has touch points:
-   `builder/src/affected.rs` discovers every `td-*/Cargo.toml` at the repo
-   root and derives the lock roster, the routes and the cargo commands, and
-   the cargo-test gate (`builder/src/gate_defs/325-cargo-test.rs`) asks it
-   for the same list. Commit the crate's `Cargo.lock` and declare any
-   non-default gating in its own `[package.metadata.td-gate]`; the workspace
-   `exclude` list is gone.
+### Writing the layout
 
-   Split in three, because the volume and the publish each bring a
-   dependency the layout does not. **7a, the LAYOUT**, is landed: the crate,
-   its three registration points, and a `layout` verb that writes the
-   protective-MBR GPT and formats the ESP. That is what finally gives
-   `gpt.rs` and `fat.rs` a consumer — §2 listed them as landed toward this
-   and used by nothing.
+The disk layout constants live in `td-boot/src/protocol.rs` with the rest of
+the on-disk shape, for D1's reason: `td-install` writes the partitions and
+td-boot reads what is inside them, and a layout stated twice can disagree
+with itself at the first boot after an install.
 
-   Two things in it are worth finding here rather than in the code. The
-   disk LAYOUT constants live in `td-boot/src/protocol.rs` with the rest of
-   the on-disk shape, for D1's reason: `td-install` writes the partitions
-   and td-boot reads what is inside them, and a layout stated twice can
-   disagree with itself at the first boot after an install. And the ESP's
-   metadata region is ZEROED before it is formatted, because `fat.rs` states
-   that precondition and cannot check it — it emits only what must be
-   non-zero, so over a disk that already held a filesystem the bytes past
-   the live FAT prefix read as ALLOCATED clusters. Zeroing the whole ESP
-   would also satisfy it, at half a gigabyte of writes per install; the
-   reserved sectors, both FATs and the root cluster are enough, and past
-   them every cluster reads free.
+The ESP's metadata region is zeroed before it is formatted, because `fat.rs`
+emits only what must be non-zero and cannot check that precondition: over a
+disk that already held a filesystem, the bytes past the live FAT prefix
+would read as allocated clusters. The reserved sectors, both FATs and the
+root cluster are enough; past them every cluster reads free.
 
-   Neither the size nor the sector size is assumed from which destination it
-   is. Both are asked: the size by seeking to the end, which answers for a
-   device as well as a file and keeps D8 intact where `BLKGETSIZE64` would
-   not, and the sector size from sysfs by the opened file's device NUMBER —
-   `losetup`'s argument, since a path can name a different device than the
-   descriptor is open on. A 4Kn disk laid out in 512-byte sectors has every
-   LBA off by eight, which firmware reads as no table at all.
+Neither the size nor the sector size is assumed from the kind of
+destination. The size comes from seeking to the end, which answers for a
+device as well as a file and needs no `BLKGETSIZE64` (D8). The sector size
+comes from sysfs by the opened file's device number, since a path can name a
+different device than the descriptor is open on. A 4Kn disk laid out in
+512-byte sectors has every LBA off by eight, which firmware reads as no
+table at all.
 
-   **7b, the VOLUME**, is landed: `td-install volume` formats the volume
-   partition and leaves it holding the read-write `@var` subvolume, with the
-   `mkfs.btrfs` binding D7 requires beside the exec that needs it. **7c**
-   delegates the publish to `td-boot`, into the staging tree rather than
-   through a mount; its own paragraphs are below the 7b ones.
+### Formatting the volume
 
-   7b is itself two commits, and the RECIPE is the first of them. D7's binding
-   is a build-time complaint about a missing program, so something has to
-   build td-install with its formatter (now `td-btrfs`) declared beside it —
-   and today nothing builds td-install at all. There is also no install image
-   to pack it into, so the roster check `td-boot/src/protocol.rs` already
-   models for td-init applets has no image to read; what it reads instead is
-   td-install's own declared inputs. The recipe is worth landing on its own
-   for the reason item 5 was split off: a `#[path]`-including crate that
-   only ever compiles on the host has not been shown to compile for the
-   target, and the recipe is also
-   the only place a test can EXEC `mkfs.btrfs`, since no host is required to
-   have one. `recipe-checks` joins td-install's route with that recipe.
+`td-install volume` formats the volume partition and leaves it holding the
+read-write `@var` subvolume. It uses no partition device. `mkfs.btrfs`
+writes a scratch image sized to the partition, and td-install copies that
+image into the partition through the whole-disk descriptor it already holds,
+as it writes the ESP. A regular file has no partition device, so this path
+must exist, and a second one for block devices would be the one the tests
+cannot reach (D9).
 
-   **The formatter itself uses no partition device.** `mkfs.btrfs` writes a scratch image sized to the volume
-   partition, and td-install copies that image into the partition through the
-   whole-disk descriptor it already holds — which is exactly how it writes the
-   ESP today. A kernel reread is not needed for formatting, because it does
-   not answer the question for BOTH destinations:
-   a regular file has no partition device to rescan, so the scratch-image path
-   has to exist regardless, and once it exists the ioctl buys a second code
-   path for the one destination the tests cannot reach. D9 settles it — an
-   installer whose tested path and shipped path differ is an installer tested
-   somewhere other than where it runs — and D8 survived intact, until the
-   loop publication below gave it one recorded surface.
-   A live coordinator can separately refresh partitions through td-init, as
-   specified in §5, before direct publication; the formatter remains one path.
+Writing a partition table does not make Linux reread one: the kernel keeps
+serving the layout it has, so a partition's device may be missing after a
+layout on a blank disk, or keep its old bounds after a reinstall. Closing
+the last writable descriptor on the disk does not cause a rescan either.
+`BLKRRPART` fails with EBUSY while any partition is open, and a loop device
+over the byte range is another ioctl surface, so the formatter uses neither.
+A live coordinator can refresh partitions through td-init (§5, "Refreshing
+partitions after formatting"), and publication on a held disk binds its own
+loop (§5, "Publishing through a loop over the claim").
 
-   Three properties of that copy belong here rather than only in the code. It
-   writes only the chunks of the image that are not entirely zero, because a
-   freshly made Btrfs is nearly all hole and copying the holes would be a
-   write of the whole volume. That skip has a consequence: bytes the image
-   leaves as holes are bytes the destination KEEPS, so a reinstall over
-   another filesystem would keep that filesystem's superblock — mkfs erases
-   those signatures by writing zeros, which in a sparse image are
-   indistinguishable from the holes around them. So `PARTITION_ALIGN_BYTES` at
-   EACH END of the volume are zeroed before the copy, the same bounded-prefix
-   argument the ESP's metadata region already makes, doubled.
+The copy has three properties:
 
-   Both ends, because one is not enough and a bounded prefix alone would be a
-   claim this file made and the disk did not keep. The front holds XFS at 0,
-   ext* at 1 KiB and Btrfs at 64 KiB; the TAIL holds MD RAID 0.90 metadata in
-   the last 64 KiB, MD RAID 1.0 eight kilobytes from the end, and ZFS's L2/L3
-   labels. mkfs.btrfs zeroes both ends of its device, so on a fresh image both
-   wipes are holes — and it is exactly those holes the copy discards. Installing
-   over a former mdadm member with 1.0 metadata therefore left `blkid` reporting
-   both `btrfs` and `linux_raid_member`, which is a disk mdadm may assemble and
-   a `LABEL=` that resolves ambiguously. Btrfs's own superblock MIRRORS need no
-   such care: they sit at fixed offsets and the new mkfs writes each one the
-   volume is large enough to hold, so a stale mirror is always overwritten by
-   its replacement.
+- **It writes only the chunks that are not entirely zero.** A fresh Btrfs is
+  nearly all hole, and copying the holes would write the whole volume. The
+  cost is a read of the sparse image.
+- **It zeroes `PARTITION_ALIGN_BYTES` at each end of the volume first.** A
+  chunk the image leaves as a hole is a chunk the destination keeps, so the
+  signatures mkfs erases with zeros would survive a reinstall. The front
+  holds XFS at 0, ext* at 1 KiB and Btrfs at 64 KiB; the tail holds MD RAID
+  0.90 and 1.0 metadata and ZFS's L2 and L3 labels. A stale member signature
+  there is a disk mdadm may assemble and a `LABEL=` that resolves
+  ambiguously. Btrfs's own superblock mirrors need no such care: mkfs writes
+  each one the volume is large enough to hold.
+- **It writes the first chunk last.** Btrfs's commit point is the superblock
+  64 KiB in, inside the first chunk. Every other chunk is written and
+  synced before it, and the zeroing is synced before the copy begins, so an
+  interrupted `volume` leaves a partition that holds no filesystem rather
+  than a valid superblock over the previous install's chunks.
 
-   The copy is also ORDERED, for the same reason the primary table is written
-   last: a filesystem has a commit point too, and Btrfs's is the superblock
-   64 KiB in — inside the FIRST chunk. So every other chunk is written and
-   synced, and that one goes last. An interrupted `volume` then leaves nothing
-   at the offset a mount reads: a partition that holds no filesystem, which is
-   what it is. Written first, the same interruption leaves a superblock every
-   prober calls valid over chunks that are still the previous install's, which
-   mounts as `open_ctree failed` and reads as corruption rather than as an
-   install that did not finish. This is also what makes zeroing the FRONT
-   load-bearing rather than merely tidy — without the deferral the copy
-   rewrites that whole chunk immediately, and with it those zeros are what
-   stands in the superblock's place meanwhile. The zeroing is synced before
-   the copy begins, or the barrier orders nothing: a loss could persist new
-   blocks while the zero over the old superblock was still page cache.
+The accepted residual is the mirror 64 MiB in. It is written in the first
+pass, and before that the previous install's mirror stands there, so `btrfs
+rescue super-recover`, asked to try, can promote a mirror of an interrupted
+install. Every path that mounts reads the primary, which is absent.
 
-   The deferral covers the PRIMARY superblock and deliberately not the
-   mirrors. A mirror 64 MiB in is written in the first pass, and holding it
-   back would not buy the same property — the bounded zeroing does not reach
-   that far, so what stands there in the meantime is the previous install's
-   mirror rather than nothing. The residual is therefore that `btrfs rescue
-   super-recover`, asked to try, can promote a mirror of an interrupted
-   install; every path that MOUNTS reads the primary, which is absent. Making
-   that residual go away means zeroing the whole region, which is the write of
-   the whole volume the sparse copy exists to avoid.
+### What the verbs report
 
-   The cost is a read of the whole image per install — memory bandwidth over a
-   sparse file, no I/O — which is the price of not adding a syscall. If that
-   ever matters, `SEEK_DATA` is the fix and is an amendment then.
+`layout` and `volume` each print one line of whitespace-separated byte
+offsets on stdout and nothing else: `layout` the ESP and the volume,
+`volume` the volume's offset, its length and the bytes actually written.
+Both use bytes, never LBAs, so a caller cannot misread one verb's line by
+the other's unit. The destination is not echoed: a path can carry a space,
+which shifts fields read by position, or a newline. Everything a person
+reads goes to stderr, including the stdout of every child this path runs,
+`mkfs.btrfs` and `td-boot publish` among them.
 
-   **Both verbs report one line of whitespace-separated BYTE OFFSETS on stdout
-   and nothing else** — `layout` the ESP and the volume, `volume` the volume's
-   offset, length and the bytes actually written. Bytes rather than the LBAs
-   the layout works in, and the same unit for both, because two verbs of one
-   program reporting the same-shaped line in different units is a caller
-   reading 2048 where the ESP is at 1048576, with nothing on either line to say
-   which it got. The destination is NOT echoed back: a caller knows what it
-   passed, and a path is the one value here that can carry a space — which
-   shifts every field read by position — or a newline, which would break the
-   one-line promise outright. Everything a person reads goes to stderr,
-   including the stdout of EVERY child this path runs — `mkfs.btrfs`, whose
-   report names the new filesystem, and since 7c `td-boot publish`, whose is
-   the deployment id. Both are things a caller might want and neither is a byte
-   offset, so the rule is about the CHANNEL rather than about how interesting
-   the bytes are.
+### Publishing into the staging tree
 
-   **The problem it answers: writing a partition table does not make Linux
-   reread one.** On a block device the kernel keeps serving the partition
-   layout it already has, so `/dev/sda1` may not exist after a layout on a
-   blank disk, and may still have the OLD bounds after a reinstall. Nothing in
-   7a needs it — the layout writes offsets on the whole-disk descriptor it
-   opened — but formatting the volume and publishing into it both want the
-   kernel to agree about where that partition is. Neither is visible in the
-   regular-file tests and neither will be: a file has no partition devices at
-   all, which is the one place D9's single code path genuinely stops, and the
-   decision above is what stops it stopping.
+`td-boot publish` runs D1's one writer on a volume root that is a plain
+path; `td-boot install` calls the same function once it has mounted.
+`td-install volume` has it publish into the `--rootdir` tree that already
+carries `@var`, and mkfs bakes the result into the image the copy writes. So
+nothing mounts, and the oracle exercises the shipped path (D9). The later
+loop publication is a separate route.
 
-   The two rejected candidates, so a later reader does not re-derive them. The
-   conventional mechanism is the `BLKRRPART` ioctl (`_IO(0x12, 95)`,
-   `block/ioctl.c`), which needs `CAP_SYS_ADMIN`, must be issued on the whole
-   disk rather than a partition, and returns EBUSY from
-   `disk_scan_partitions` if ANY partition is currently open — so a reinstall
-   onto a disk with something mounted cannot rescan at all. The owner
-   AUTHORISED that amendment; it is declined rather than unavailable, because
-   it would make `td-install` a new entry on `UNSAFE.md`'s roster to serve
-   the one destination the tests cannot reach. A loop device over the
-   partition's byte range is the other, and it needs `LOOP_SET_STATUS64` for
-   the offset — another ioctl, so it trades the surface rather than avoiding
-   it. That loop was later adopted for PUBLICATION, not formatting: a
-   process holding the disk's exclusive claim cannot mount a partition of
-   it, so §5 "Publishing through a loop over the claim" binds one over the
-   held descriptor with `LOOP_CONFIGURE`, and `td-install` joined the roster
-   for that step alone (`unsafe/td-install.md`). The formatter still writes no
-   partition device.
+The publish happens before the filesystem exists, so the deployment source
+is an operand of that verb rather than a later step. It takes two operands,
+a writer and a bundle, or none. The deployment is inside the image, so it
+lands before the superblock does, and an interrupted install leaves no
+filesystem rather than one with a half-written deployment.
 
-   One tempting way out does not exist, and is written down because it reads
-   like it should: the kernel does NOT rescan when the last writable
-   descriptor on a whole-disk device is closed. `GD_NEED_PART_SCAN` is set in
-   four places — a disk appearing (`add_disk_final`), removable media
-   actually changing (`disk_check_media_change`), `disk_scan_partitions`
-   itself, and nbd — and `bdev_release` is not among them. It syncs and
-   flushes media-change events and nothing else. The rescan on open fires
-   only if that flag is already set.
+The recipe check (`td-install-test`) runs the shipped td-boot and
+td-install on a bundle whose payloads match its manifest; it computes that
+manifest from the payloads shared in `td-boot/src/fixture.rs`. Its negative
+pass publishes a tampered kernel and requires td-boot's `bzImage hash
+mismatch` with no selector left on the volume. The exact check of the
+selector is made on the staging tree: it is a symlink, and its target reads
+back as this deployment. The image, listed offline with `td-btrfs list`, is
+asked only that the entries reached it, since a glob for a symlink named
+`current` can be satisfied by `previous`'s entry. The restored image must
+also hold an empty channel directory.
 
-   **7c, the PUBLISH: into the staging tree, before the filesystem exists.**
-   D1 gives the whole transactional publish to `td-boot`, and D8 leaves
-   `td-install` unable to mount anything — so the question 7c answers is not
-   who writes a deployment but WHERE `td-boot` writes it, given a destination
-   whose volume partition has no name a mount could take.
+### The real-file rule
 
-   The answer follows 7b's rather than fighting it. `td-boot install <device>
-   <mountpoint> <source>` is two things in a trench coat: mount this device,
-   then publish into the result. Only the second half is D1's one bundle
-   writer, and it is already a function of a plain PATH —
-   `install_deployment(root, source)` requires `root/td`, `root/<BOOT_DIR>`
-   and `root/<DEPLOYMENTS_DIR>` to be real directories and after that does
-   ordinary file operations and renames, with nothing in it that knows it is
-   on Btrfs. So the inner half is exposed as its own verb, `install` is
-   refactored to call it once it has mounted, and there remains exactly ONE
-   implementation of the publish — strictly less duplication than today, not
-   more.
+Every reader of a manifest, payload or channel entry takes it through one
+rule: a regular file, not a symlink, of at most its bound, typed by `lstat`
+before the open, its `st_dev`/`st_ino` pair compared across the open, and
+the bound applied to what is read, one byte past the limit refusing, not
+only to what `stat` claimed.
 
-   `td-install` then stages the deployment into the SAME `--rootdir` tree that
-   already carries `@var`, and mkfs bakes the published result into the image
-   the sparse copy is about to write. Nothing mounts, nothing loops (the
-   later loop publication is a separate route), no partition device is
-   needed, `UNSAFE.md` is untouched, and the oracle
-   exercises the shipped code path rather than a cousin of it — which is D9,
-   and the same argument that settled the `BLKRRPART` question above. It is
-   also verifiable offline, which is what makes it a check rather than a
-   hope: `td-btrfs list` lists the directory entries of an unmounted image,
-   so the recipe can assert `td/deployments/<id>` and the selector are really
-   in the filesystem on the destination. Measured on a real image before this
-   was written down — including that `--rootdir` preserves a SYMLINK as one
-   (listed `l … -> TARGET`), which the selector is and without which the
-   assertion would be about a file of the same name.
+The rule has one implementation, `td-fs/src/real_file.rs`, so that two
+programs cannot come to disagree about it. td-boot, td-install and td-net
+include it by `#[path]`, which makes staging the file in each target recipe
+a checked property: `affected.rs`'s staging guard reads `#[path]` attributes
+and is blind to a plain `mod`. No gate builds td-net from source outside the
+recipe-graph warm, so the `td-fs/` tree has a routing rule of its own there.
 
-   That recipe check is 7c's THIRD commit, and it is what makes the first two
-   more than a claim: they substitute a shell script for `td-boot` on both
-   sides, so a renamed verb or a reordered argument would leave every cargo
-   test green and break every install. Here both programs are the ones that
-   ship, out of `/td/store`, and the bundle's payloads are verified, so one
-   that does not match its manifest is a failed build. Its negative pass
-   publishes a tampered kernel and requires td-boot's `bzImage hash
-   mismatch` with no selector left on the volume.
+The open carries `O_NOFOLLOW | O_NONBLOCK`, for the two swaps after the
+`lstat` that the identity comparison cannot catch in time: a symlink would
+be followed, and a FIFO would block the open, which on the boot path is a
+machine that hangs with nothing printed. Neither flag changes anything for a
+regular file.
 
-   The FIXTURE is the payload-matched set td-boot's own tests carry, shared
-   from `td-boot/src/fixture.rs` by `#[path]`, the way `protocol.rs` already
-   is. The recipe COMPUTES the manifest from those payloads rather than
-   copying one, so a drifted payload changes the deployment id instead of
-   leaving a fixture nobody rechecked.
+The accepted residual is a device node swapped in after the `lstat`: it is
+still opened, and the comparison only notices afterwards. The `lstat` keeps
+this off device nodes in the ordinary case alone. Closing the race needs
+`O_PATH | O_NOFOLLOW`, an `fstat` and a reopen through `/proc/self/fd/N`.
+That is refused because it would put a `/proc` dependency on the boot path,
+where td-boot reads a manifest from an initramfs that need not have mounted
+one, against an attacker who already has write access to the directory.
 
-   Two things about the check are worth writing down because they were
-   measured rather than assumed. `--rootdir` preserves a SYMLINK as one, which
-   the selector has to be — a regular file of the same name boots nothing.
-   And the volume holds TWO symlinks, `current` and `previous`, each listed
-   twice as a DIR_ITEM and a DIR_INDEX, so a `case` glob asking for `type
-   SYMLINK` before `name: current` can be satisfied by `previous`'s entry. The
-   exact test is therefore done on the STAGING TREE, which is an ordinary
-   directory while the check runs: `-L`, plus the link TARGET read back, which
-   is the only assertion that ties the selector to this deployment rather than
-   to any deployment. The image is then asked only that the entries reached
-   it, the deployment id being conclusive on its own since a 64-character hex
-   name appears nowhere else in a filesystem tree.
+Both constants are spelled by value, since these crates have no libc, and
+the source compiles only for x86_64-linux and aarch64-linux, whose values
+differ. A wrong number would be silent: the kernel masks flag bits it does
+not recognise. The tests check what each flag does through the production
+open; they check that each flag suffices, not that no other is set.
 
-   The deployment source has to exist when `volume` runs, since the publish
-   happens before the filesystem does — so it is an argument to that verb
-   rather than a later step, and an install with no bundle to publish is
-   the same command without it. Two arguments or none, never one: the
-   publish needs a writer and a bundle. And a bundle published this way is
-   subject to the copy's ordering above: it is inside the image, so it
-   lands before the superblock does, and an interrupted install leaves no
-   filesystem rather than a filesystem with a half-written deployment in it.
-8. **The EFI-stub kernel** (§5): the EFI/EFI_STUB configuration and realized
-   PE format checks are present. The pinned tree requires ACPI, already
-   enabled for TPM discovery. Signed selector packaging belongs to Secure
-   Boot (§9).
-9. **The OVMF oracle** (§8), beside the `-kernel` one, not replacing it.
-10. **The local update channel**: take a bundle, verify it, delegate the
-   publish (D1 again), and roll back on a failed boot.
+### The local update channel
 
-   `install_deployment` IS the update
-   transaction: it opens the bundle, verifies it, publishes it, and
-   activates it against a known-good fallback.
-   It is idempotent — republishing the id that is `current` retains
-   it and repairs `previous` rather than activating anything — and it
-   refuses the cases that would leave a machine with nowhere to go: activation
-   while `current` is pending without a verified fallback, retaining a pending
-   deployment as the fallback, replacing an invalid fallback with a pending
-   one. Rollback is a verb (`td-boot rollback`), acknowledgement is a verb
-   (`td-boot success`), the three durable attempts and the automatic demotion
-   of an exhausted candidate are in `select_boot_deployment`, and the
-   image's boot-success unit runs `td-boot on-volume success /run/td-update
-   "$deployment"` after a good boot.
+`td-boot update` takes a bundle from a channel, and publishes it through
+`install_deployment` (D1). That transaction opens and verifies the bundle,
+publishes it and activates it against a known-good fallback. It is
+idempotent: republishing the id that is `current` retains it and repairs
+`previous`. It refuses activation while `current` is pending without a
+verified fallback, retaining a pending deployment as the fallback, and
+replacing an invalid fallback with a pending one. `td-boot rollback` and
+`td-boot success` are verbs; the three durable attempts and the demotion of
+an exhausted candidate are in `select_boot_deployment`; and the image's
+boot-success unit runs `td-boot on-volume success /run/td-update
+"$deployment"` after a good boot.
 
-   So the update path is a CHANNEL front end, not a second publisher. What it
-   adds over `td-boot install` is where a bundle comes from and which one to
-   take.
+`update` is a verb of td-boot rather than a program beside it, so the
+channel and the publish are one process. The selector initramfs therefore
+carries channel code that `run_boot` has no path to.
 
-   **It is a VERB, `td-boot update`, not a separate program.** D1 is served
-   by a call. td-boot carries `install`, `publish`, `success` and `rollback`,
-   the verbs of the update transaction, and a separate program would have to
-   exec it, putting the channel logic and the publish logic in two processes
-   with argv between them.
+The channel is a directory on the volume (`VOLUME_CHANNEL_DIR`) that holds
+at most one bundle, under the fixed name `protocol::CHANNEL_CANDIDATE`. It
+is local: no network and no fetch. A fetching update is a separate decision
+with its own trust argument. The name is fixed because td cannot order two
+bundles: a manifest carries no version and no timestamp, and picking the
+newest would mean guessing from mtimes or names nobody validates. Which
+bundle is offered is the producer's decision. A version field would change
+the deployment contract.
 
-   What that costs is real and worth naming: the SELECTOR initramfs packs
-   td-boot, so it carries channel code it never reaches. That is dead
-   weight on the boot path rather than live surface — `run_boot` has no path
-   to it — and the same is already true of the other four verbs. If the
-   selector ever needs to shrink, splitting the update verbs out is the move,
-   and this paragraph is what to re-read.
+**The channel is the volume's and root's.** With no key, what keeps an
+unattended updater from installing whatever anyone offers is where the
+channel may be:
 
-   **The real-file rule.** Every reader of a manifest, payload or channel
-   entry takes it through one rule: a regular file, not a symlink, of at
-   most its bound, typed by `lstat` BEFORE the open (opening a FIFO
-   read-only blocks until a writer appears, so a check after it never
-   runs), its `st_dev`/`st_ino` pair compared across the open, and the
-   bound applied to what is READ, one byte past the limit refusing, not
-   only to what `stat` claimed. `/proc/self/status` is that disagreement
-   without a race to arrange — a regular file whose reported length is
-   zero and whose contents are not — and is what the test uses.
+- `update` takes the volume's read-only view as an argument and requires it
+  to be a mount point, through `is_mount_point`: a device number that
+  differs from its parent's, with no `/proc`. `/init` creates that directory
+  before moving the volume onto it, so a move that never happened leaves an
+  ordinary directory on the `/run` tmpfs. The volume is named rather than
+  derived, since nothing else distinguishes the two. A bind mount of a
+  directory on the same filesystem shares its parent's device number, which
+  is `is_mount_point`'s documented gap; a btrfs subvolume boundary reads as
+  a mount point, unreachable here because `/run` is a tmpfs.
+- The channel must be absolute and a real directory. It is resolved first,
+  because `Path::starts_with` is lexical, and the resolved path must lie on
+  that volume ("update channel … is not on the volume …").
+- Every directory from the volume root down to the channel must be a
+  root-owned real directory that no group or other may write, except that
+  one above the channel may be group- or other-writable if sticky ("update
+  channel …: … must be root-owned and writable by no one else"). The
+  installer pins the volume root it stages to 0755, so no umask leaves it
+  writable to others.
+- A candidate must be a root-owned real directory no one else may write
+  ("update candidate … must be root-owned and writable by no one else"),
+  holding a manifest, kernel, initramfs and root that are each a root-owned
+  regular file no one else may write ("update candidate file … must be a
+  root-owned regular file writable by no one else"). Otherwise its owner
+  could rewrite it between the decision and the publish.
 
-   **10b: that rule is ONE implementation**, `td-fs/src/real_file.rs`, so
-   that two programs cannot come to disagree about it. td-boot and td-install
-   `#[path]`-include it as they do `protocol.rs`. Spelling it that way is what
-   makes staging the file in BOTH target recipes a checked property:
-   `affected.rs`'s staging guard reads `#[path]` attributes and is blind to a
-   plain `mod`, so removing either stage reds `self_test_passes_against_repo`
-   naming the file and the recipe.
+Every tick checks the channel before looking for a candidate, idle ticks
+included, so an unsafe channel is reported with nothing to install. The
+candidate is looked up once: one removed before that lookup is nothing
+offered, one removed after it fails the tick at its files.
 
-   td-net also `#[path]`-includes the `td-fs/` tree, and no gate builds
-   td-net from source — the recipe-graph warm does, which is a chain target
-   — so that tree has a ROUTING rule of its own in
-   `builder/src/affected.rs` that selects those targets and td-net's own
-   suite; td-boot's sources, `protocol.rs` included, fall to the td-boot
-   rule.
+**Publishing into the channel.** `rename(2)` refuses a destination
+directory that is not empty, so it can place a first candidate atomically
+and cannot replace one. A producer stages the bundle under another name
+inside the channel, removes the old candidate if there is one, then renames
+the staged one over it. A tick that lands between the two finds nothing
+offered and the next one installs. No reader sees a half-written bundle, and
+a tick that catches the removal mid-read fails, because every payload must
+match the manifest it is read with. Closing the window needs `renameat2`'s
+`RENAME_EXCHANGE`, an `UNSAFE.md` amendment, or a `candidate` symlink, which
+the real-directory rule refuses.
 
-   **10c closed the residual race, once, for all three.** The type is settled
-   by `lstat` and the open follows it, so the entry can be replaced in between
-   — and the identity pin catches that only for a swap the open SURVIVES.
-   Two do not. A symlink is followed and the target read, which the pin then
-   notices after the fact rather than preventing; and a FIFO BLOCKS the open,
-   where no check on the far side of a blocking call ever runs. The second is
-   the one that matters: td-boot reads a manifest on the boot path, so it is a
-   machine that hangs with nothing printed rather than one that refuses.
+**What a timer's verb does differently from `install`.** An updater nobody
+is watching must not decide that something missing is fine:
 
-   So the open carries `O_NOFOLLOW | O_NONBLOCK`. Neither flag changes anything
-   for a regular file — reads ignore `O_NONBLOCK` — which is why the identity
-   pin still does the work for a regular-for-regular swap; the flags handle
-   only the two cases it cannot.
+- The channel must be absolute, since nothing sets a timer's working
+  directory.
+- A missing channel is an error, so a typo does not answer "nothing to do"
+  forever. A missing candidate is the ordinary state of an up-to-date
+  machine: exit 0 with stdout empty.
+- A printed id means the channel offered something, not that anything
+  changed. Nothing removes the candidate after an install, so an up-to-date
+  machine prints its id on every tick. That costs reading and hashing the
+  bundle and a directory sync: `publish_bundle` copies nothing for an id
+  already published. The updater does not consume the candidate, because it
+  holds the volume read-only.
 
-   The `lstat` stays in front of the open rather than being replaced by it,
-   and what it buys is narrower than it looks: it keeps this off device nodes
-   in the ORDINARY case, some of them acting merely on being opened, but a
-   node swapped in after it is still opened and the pin only notices
-   afterwards. So that race is NOT closed, and saying otherwise would be the
-   claim this file exists to avoid. Closing it needs `O_PATH | O_NOFOLLOW` —
-   which opens without acting on the file — an `fstat` to type it, and a
-   reopen through `/proc/self/fd/N`. That is refused here for one reason: it
-   would put a `/proc` dependency on the BOOT path, where td-boot reads a
-   manifest from an initramfs that need not have mounted one, and a reader
-   that cannot read is worse than a residual race an attacker must already
-   have write access to the directory to reach.
-
-   Both constants are spelled by value, since these crates have no libc, and
-   pinned in two directions. By what they DO: a symlink opened with
-   `O_NOFOLLOW` must fail AND a regular file must not, which is what separates
-   it from the `O_DIRECTORY` one bit away, and a writerless FIFO opened with
-   `O_NONBLOCK` must return at once. And by WHERE: the target is pinned whole
-   at compile time to x86_64-linux, in the shape `td-svc` and `td-init`
-   already use, because a wrong number here is SILENT rather than loud —
-   `build_open_how` masks flag bits it does not recognise instead of refusing
-   them, so a wrong `O_NOFOLLOW` is an open that quietly follows symlinks
-   again. arm64 is the trap that makes the whole-target form the right one: it
-   overrides the generic header, where `0o400000` is `O_LARGEFILE`.
-
-   The post-`lstat` open is its own function so those flags are tested THROUGH
-   the production path rather than through an `OpenOptions` a test built
-   itself — handed metadata deliberately made stale, which is the race
-   arranged rather than won. The symlink case points back at the file that was
-   typed, same device and inode, so the pin would accept it and `O_NOFOLLOW`
-   is the only thing that refuses. What those tests still do not pin is
-   EXACTNESS: each flag is checked as sufficient, so a superset would pass.
-
-   **10e — the boot oracle's update runs three times.** The
-   `td.deploy=install` pass first updates over an EMPTY channel, which must
-   succeed and name nothing, then over the real one, which must install
-   and echo the marker; the rollback pass (§11) then reinstalls from that
-   same channel. Both channels, `td/incoming` and `td/incoming-idle`, are
-   seeded 0755, and the fixture volume is built root-owned through
-   `builder userns-private`, since 10f refuses a channel that is not
-   uid 0 with no group or other write.
-
-   **10g — the oracle drives the VERB.** Those passes went through `install`
-   with a bundle path until `td-boot update` existed; they take a CHANNEL now,
-   which is what an actual machine's timer runs. The gate refuses a script
-   whose update chain names the candidate at all: `update` would look for
-   `<candidate>/candidate` one level too deep, find nothing, and read every
-   tick as nothing to do — a silent no-op leaving every other marker green.
-   That tripwire is scoped to the chain rather than asked of the whole script,
-   because it is a substring test for a common English word over 10 KB that
-   also carries five probe farms and the configured hostname: unscoped, any
-   innocent later use of the word false-REDS it, and the message points here.
-
-   The IDLE pass is the one this verb needed and `install` could not have. An
-   up-to-date machine is in that state on almost every tick, so a verb that
-   errored there would fail a machine continuously and no gate could see it.
-   Both halves are asserted, and only the second separates idle from an update
-   that quietly installed something: exit 0 AND stdout empty. The harness
-   stages `DEPLOY_IDLE_CHANNEL` as a second, empty directory rather than
-   emptying the real channel, which has to keep its candidate for the pass that
-   follows.
-
-   Empty directories DO survive `mkfs.btrfs --rootdir` and `td-btrfs restore` —
-   checked rather than assumed, since both this fixture and the installer's own
-   `VOLUME_CHANNEL_DIR` depend on it. `td-install-test` asserts it on the real
-   restored image now, rather than leaving it to a check somebody once ran by
-   hand: `td-install`'s own tests read the STAGING tree, before a filesystem
-   exists, so nothing else looks at the channel after both have had it. It is
-   asserted with `[ -d ]` plus `ls -A`, whose exit status is CHECKED, because
-   `$(…)` captures stdout alone — a busybox whose `ls` did not take `-A` would
-   print its usage to stderr and hand back the empty string, and an emptiness
-   test that reads that as "empty" passes whatever is in the directory. `rmdir`
-   would say all three things in one call and is not in that recipe's declared
-   applet set, which is the trap `cmp` is already noted for one line above it.
-
-   EACH PASS IS HELD TO BOTH HALVES OF ITS CONTRACT, which the first version of
-   this item got right for the idle pass and wrong for the real one. That pass
-   asserted only that `update` exited 0 and never looked at what it had
-   redirected — and `update` exits 0 printing nothing whenever a channel holds
-   no candidate, so ANY wrong channel there printed the install marker and the
-   boot-success marker with every gate assertion green. It is the exact failure
-   the paragraph above says this item keeps circling, reintroduced by the commit
-   that added the idle pass to catch it. The real pass now requires a non-empty
-   id as the idle pass requires an empty one.
-
-   The gate pins the real pass's channel as a whole argument, not by
-   substring: `VOLUME_CHANNEL_DIR` is a strict PREFIX of `DEPLOY_IDLE_CHANNEL`
-   (`td/incoming` of `td/incoming-idle`), so a substring test for the channel
-   is satisfied by the idle pass and says nothing about the real one.
-
-   **10f — the channel is the volume's and root's.** With no key, what
-   keeps an unattended updater from installing whatever anyone offers is
-   where the channel may be. `update` takes the volume's read-only view as
-   an argument and requires it to BE a mount point, through
-   `is_mount_point` — `mountpoint(1)`'s test, a device number that differs
-   from its parent's, and no `/proc` at all: `/init` creates that
-   directory before moving the volume onto it, so a move that never
-   happened leaves an ordinary directory on the `/run` tmpfs. The channel
-   must be absolute and a real directory; it is resolved, and the resolved
-   path must lie on that volume ("update channel … is not on the volume
-   …"). Every directory from the volume root down to the channel must be
-   a root-owned real directory that no group or other may write, except
-   that any directory above the channel may be group- or other-writable if
-   sticky; the channel itself may not ("update channel …: … must be
-   root-owned and writable by no one else"). The installer pins the
-   volume root it stages to 0755, so no umask leaves it writable to
-   others. Every tick checks this before looking
-   for a candidate, idle ticks included, so a channel that has become
-   unsafe is reported on a tick with nothing to install. A candidate that
-   is there must be a root-owned real directory no one else may write
-   ("update candidate … must be root-owned and writable by no one
-   else"), holding a manifest, kernel, initramfs and root that are each a
-   root-owned regular file no one else may write ("update candidate file
-   … must be a root-owned regular file writable by no one else");
-   otherwise its owner could rewrite it between the decision and the
-   publish. The candidate is looked up once, so one removed before
-   that lookup is nothing offered, not an error; one removed after it
-   fails the tick at its files.
-   Resolving first matters because `Path::starts_with` is lexical:
-   `<volume>/../x` is inside the volume to it and outside to the kernel.
-   The volume is NAMED rather than derived: nothing distinguishes a
-   mounted volume from an ordinary directory of the same name except being
-   told which to expect. A bind mount of a directory on the same
-   filesystem shares its parent's device number, `is_mount_point`'s
-   documented gap; a btrfs subvolume boundary reads as a mount point,
-   unreachable here because `/run` is a tmpfs.
-
-   **The LOCAL channel** is a directory holding AT MOST ONE bundle, under the
-   fixed name `protocol::CHANNEL_CANDIDATE`. Local is the whole of it for now:
-   no network, no fetch, no protocol. A fetching update is a separate
-   decision with its own trust argument, not an increment of this one. The
-   channel lies on the volume and only root writes it (10f), so a bundle
-   arrives there by root copying it in; `VOLUME_CHANNEL_DIR` is the
-   volume's own.
-
-   **One fixed name rather than a search, because td cannot order two
-   bundles.** A manifest is a header and a list of payload digests; it carries
-   no version, no timestamp and nothing else that says which of two is later,
-   and the deployment id is a hash, which sorts meaninglessly. Anything that
-   picked the "newest" would be guessing from mtimes an attacker supplies or
-   from names nobody validates. So WHICH bundle is the producer's decision,
-   expressed by what it leaves at that name. Giving td a real notion of newer
-   means a version field inside the manifest, which is a change to the
-   deployment contract and its own landing.
-
-   **How a producer publishes into the channel**, stated because an earlier
-   draft of this paragraph said "replacement is `rename` — atomic" and that is
-   not implementable. `rename(2)` refuses a destination directory that is not
-   EMPTY, so it can put a FIRST candidate in place atomically and cannot
-   replace an existing one. The protocol is therefore: stage the bundle under
-   any other name INSIDE the channel, remove the old candidate if there is
-   one, then rename the staged one over it.
-
-   That leaves a window in which the candidate is absent, and the window is
-   affordable for exactly the reason the verb exists — a timer. A tick landing
-   in it reads "nothing offered", exits 0, and the next tick installs. What
-   stage-then-rename does still buy is the atomicity that matters: no reader
-   ever sees a HALF-WRITTEN bundle, only a whole one or none. A tick that
-   catches the removal mid-read fails loudly rather than installing something
-   partial, because every payload must match the manifest it is read
-   with.
-
-   Closing the window properly needs an atomic exchange — `renameat2`'s
-   `RENAME_EXCHANGE`, a syscall, so an `UNSAFE.md` amendment — or a `candidate`
-   SYMLINK swung between generation directories, which rename does replace
-   atomically. The second is cheap and is refused for now only because it
-   contradicts the real-directory rule below; if the window ever matters, that
-   is the trade to revisit.
-
-   **What `update` does that `install` does not** is all about being run by a
-   TIMER rather than a person, and each difference is the same judgement: an
-   updater nobody is watching must not decide for itself that something
-   missing is fine.
-
-   Its channel is required ABSOLUTE: nothing sets a timer's working
-   directory, so a relative path is a different directory depending on who
-   started it. And it is held to 10f's rule on every tick.
-
-   A missing CHANNEL is an error and a missing CANDIDATE is not. That is the
-   one distinction the verb exists to draw: pointing a timer at a typo would
-   otherwise answer "nothing to do" forever, and the report arrives only when
-   an update is finally urgent. An absent candidate, by contrast, is the
-   ordinary state of a machine that is up to date, so it exits 0 with stdout
-   EMPTY.
-
-   What that empty stdout distinguishes is narrower than an earlier draft
-   claimed, and the difference is worth being exact about: it separates "the
-   channel offered nothing" from "the channel offered something", NOT
-   "installed" from "already installed". NOTHING REMOVES THE CANDIDATE after a
-   successful install — no code does it and no document assigned it — so a
-   machine that is up to date keeps re-deciding on the same bundle and printing
-   its id every tick. That is harmless because the publish is idempotent and
-   because a repeat costs almost nothing (below), but a caller that read a
-   printed id as "something changed" would be wrong every tick after the first.
-
-   Consuming the candidate is the obvious refinement and is deliberately not
-   taken here, because it decides something this item has not: whether the
-   channel is the updater's to mutate, and the updater holds the volume
-   read-only.
-
-   The candidate must be a real DIRECTORY, `require_real_directory`'s rule
-   everywhere else in td-boot. A symlink would make the channel's contents
-   depend on something outside it whose path nothing checks.
-
-   That rule holds against a producer that got it wrong and NOT against one
-   RACING the call, which is a residual worth stating rather than leaving to be
-   discovered. The candidate is typed before the volume is locked and mounted
-   and is opened by pathname afterwards, so a writer who has the channel —
-   root, by 10f — can swap a directory in between; `O_NOFOLLOW` binds only
-   the final component of each file it then opens, not the directory
-   above them. What bounds the
-   damage is that whatever is read must still match its manifest, so the
-   most a racing writer achieves is installing a DIFFERENT whole bundle —
-   which is also what it achieves by simply writing that bundle to the
-   candidate, which it is entitled to do.
-   Closing it needs the directory-handle route (`O_PATH` plus `openat`), which
-   `std` does not expose and which item 10c already declined on the boot path.
-
-   A REPEAT tick copies nothing: `publish_bundle` short-circuits an id
-   already published, so a tick that finds the candidate it installed last
-   time costs reading and hashing it and a directory sync rather than a copy
-   of the image.
+The accepted residual is a producer racing the call. The candidate is typed
+before the volume is locked and mounted and is opened by pathname
+afterwards, and `O_NOFOLLOW` binds only the final component of each file, so
+root, the channel's only writer, can swap a directory in between. What is
+read must still match its manifest, so the most that achieves is installing
+a different whole bundle, which root may simply offer. Closing it needs
+`O_PATH` with `openat`, which `std` does not expose.
 
 ## 11. Validation
 
-The single pass/fail command is unchanged:
+The single pass/fail command is `AGENTS.md`'s ("Tests"). Beyond the
+deployment, persistence and rollback oracles, `native-install` and
+`native-install-system` install onto a disk that then boots under OVMF
+(`INTEGRATION.md`), and `native-boot-system`'s install boot updates to a
+second deployment and rolls back to the first.
 
-```text
-cargo run --release --manifest-path builder/Cargo.toml -- check
-```
+The system oracle's `td.deploy=install` boot runs `td-boot update` three
+times over two channels, `td/incoming` and `td/incoming-idle`. Both are
+seeded 0755 on a fixture volume built root-owned through `builder
+userns-private`:
 
-Beyond the deployment, persistence and rollback oracles, `native-install`
-and `native-install-system` install onto a disk that then boots under OVMF
-(`INTEGRATION.md`), and `native-boot-system`'s install boot installs a
-second deployment and rolls back to the first. The rollback pass runs after
-the install one and ends
-where it began — it rolls back to the deployment that is RUNNING, requires the
-id it lands on to be exactly that one, then reinstalls from the same channel
-and requires that to name what the first install named. Restoring is not
-tidiness: the boots after this one expect the candidate to be current, so a
-pass that left the volume rolled back would fail them and blame selection.
-What the restore buys beyond that is the thing worth having — a rolled-back
-volume is one an update can still proceed from, which is the real sequence an
-operator meets, an update that boots badly followed by another attempt.
-`SYSTEM_DEPLOY_ROLLBACK_MARKER` is the only report that any of it happened,
-precisely because the pass is a round trip.
+- **The idle pass** takes the empty channel, and must exit 0 with stdout
+  empty. Only the second half separates an idle tick from an update that
+  installed something.
+- **The install pass** takes the real channel and must print a non-empty
+  id, since a wrong channel would otherwise exit 0 having done nothing. The
+  gate pins its channel as a whole argument, because `td/incoming` is a
+  prefix of `td/incoming-idle`, and refuses an update chain that names the
+  candidate, which `update` would look for one level too deep and never
+  find.
+- **The rollback pass** runs after the install pass and ends where it
+  began. It rolls back to the deployment that is running and requires the
+  printed id to be exactly that one, runs `td-boot success` on it, then
+  reinstalls from the same channel and requires that to name what the first
+  install named. `td-boot success` refuses unless its id is current, so it is
+  the branch that observes the rollback's effect rather than its report. The
+  restore is required: the later boots expect the candidate to be current.
+  `SYSTEM_DEPLOY_ROLLBACK_MARKER` reports the pass.
 
-Between those two halves is the branch that makes the pass mean anything, and
-it was missing from the first version of it. Every other branch reads a
-PRINTED id, and a rollback that printed the right id without rewriting
-`current` satisfies all of them: the reinstall then finds its own id already
-current, takes `install_deployment`'s idempotent branch, prints that id, and
-the comparison after it agrees too — a round trip that went green having
-rolled nothing back, which is exactly the silent no-op this item keeps
-producing. So the pass also runs `td-boot success` on the deployment it
-claims to have rolled back to, which refuses unless that id IS current. It is
-the one branch observing an EFFECT rather than a report, and on a deployment
-already marked successful it returns before doing anything else, so it stays
-an observation.
+`svc_timeouts::BOOTSUCCESS` is td-svc's backstop on that unit, and
+`shared::DEFAULT_BOOT_TIMEOUT_SECS` is the host's ceiling on the whole boot.
+The ceiling must outlast the clamped iteration count times what an iteration
+may cost, which a test holds, so that an unhealthy boot reports its reason
+rather than a bare timeout.
 
-Two clocks run over that loop and both had to move. `svc_timeouts::BOOTSUCCESS`
-is td-svc's backstop on the unit; `shared::DEFAULT_BOOT_TIMEOUT_SECS` is the
-host's ceiling on the whole boot, and it is declared in `ladder` rather than
-beside the oracle so the guest side can assert the relation between them. A
-host that gives up first turns a diagnosable unhealthy boot into a bare
-timeout carrying no guest-side reason, so the ceiling must outlast the
-clamped iteration count times what an iteration may cost — which is a test
-now, because the first version of this pass raised the guest's per-iteration
-budget past the host's entire ceiling and nothing noticed.
+The rollback pass's reinstall copies nothing, so
+`create_persistent_volume_layout` sizes the volume for three
+deployment-sized copies; the pass adds deployment-sized reads.
 
-What the pass costs is worth stating precisely, because the fixture's size
-budget turns on it and a wrong version of this sentence was written first.
-The REINSTALL copies nothing: the deployment is already published, so
-`publish_bundle` finds its destination and takes the existing-bundle path.
-`create_persistent_volume_layout` sizes the volume for three deployment-sized
-copies and that is still right. What the pass adds is deployment-sized READS.
+Two limits are accepted:
 
-Two limits, both found in review of it and neither closed:
-
-- The RETRY loop no longer covers this pass. Reaching `current = candidate`
-  used to imply the boot was healthy and about to exit; now a rollback branch
-  can fail with the candidate current and the running deployment not, and
-  every later iteration then fails at the `td-boot success` that guards the
-  chain — nine iterations reporting that the running deployment is not
-  current rather than what actually broke. A transient failure in this pass
-  is therefore a hard boot failure, where the loop exists to absorb one.
-- The REINSTALL's effect is not observed in the pass, where the rollback's
-  now is. A reinstall that printed the right id without activating it would
-  pass here and surface three boots later, as the healthy-candidate boot
-  selecting the initial deployment instead of the candidate — caught, but
-  attributed to selection. The rollback half could be closed with `td-boot
-  success` because that verb refuses unless the id it is given is current and
-  does nothing else to a deployment already marked successful; the reinstall
-  half has no such observer, since `success` on the CANDIDATE would clear the
-  attempt state the boots after this one are written around.
+- The retry loop does not cover the rollback pass. A rollback branch can
+  fail with the candidate current, and every later iteration then fails at
+  the `td-boot success` that guards the chain, so a transient failure there
+  is a hard boot failure whose report names the wrong step.
+- The reinstall's effect is not observed in the pass. One that printed the
+  right id without activating it surfaces three boots later, as the
+  healthy-candidate boot selecting the initial deployment. `success` on the
+  candidate cannot observe it, since that would clear the attempt state the
+  later boots depend on.

@@ -17418,7 +17418,7 @@ from the channel holding a bundle'; healthy=0; else echo {marker};",
              require that it INSTALLED something rather than only that it exited 0; \
              wanted\n{real_branch}\nin\n{bootsuccess}"
         );
-        // The ROLLBACK pass, §11's third oracle, pinned whole for the reason the
+        // The ROLLBACK pass, td-install/DESIGN.md, "Validation", pinned whole for the reason the
         // other two are: its five branches are only a contract joined, and
         // separating them lets one pass while another does nothing — a rollback
         // whose id is never compared could land anywhere, and a reinstall never

@@ -58,7 +58,7 @@ const LABEL_IN_SUPERBLOCK: u64 = 299;
 /// Offline throughout. `td-btrfs list` walks an unmounted filesystem's
 /// directory entries, which is the only kind this check has: nothing mounts,
 /// nothing loops, and no partition device is needed, which is the whole of why
-/// the publish goes through the staging tree (DESIGN §10 item 7c).
+/// the publish goes through the staging tree (td-install/DESIGN.md, "Publishing into the staging tree").
 fn publish_steps(
     bin: &str,
     disk: &str,

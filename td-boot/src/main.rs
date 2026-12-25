@@ -218,7 +218,7 @@ enum Mode {
         device: PathBuf,
         mountpoint: PathBuf,
         /// The volume's READ-ONLY view, which `update` requires to be a real
-        /// mount point (DESIGN §10 item 10f). It is named rather than derived
+        /// mount point (td-install/DESIGN.md, "The local update channel"). It is named rather than derived
         /// because only the caller knows which directory ought to carry a
         /// filesystem: nothing distinguishes a mounted volume from an ordinary
         /// directory of the same name except being told which to expect.
@@ -2934,7 +2934,7 @@ fn update_decision(volume: &Path, channel: &Path) -> io::Result<Option<PathBuf>>
             format!("update volume {}: {error}", volume.display()),
         )
     })?;
-    // DESIGN §10 item 10f. `/init` creates this directory before moving the
+    // td-install/DESIGN.md, "The local update channel": `/init` creates this directory before moving the
     // volume onto it, so a move that never happened leaves an ordinary
     // directory on the `/run` tmpfs — and anything that can write `/run` can
     // then offer a candidate to an unattended updater. A mount point is what
@@ -5418,7 +5418,7 @@ mod tests {
         );
     }
 
-    /// A volume that is not a MOUNT POINT is refused — DESIGN §10 item 10f.
+    /// A volume that is not a MOUNT POINT is refused — td-install/DESIGN.md, "The local update channel".
     ///
     /// The failure this closes: `/init` creates `/run/td-volume` before moving
     /// the volume onto it, so a move that never happened leaves an ordinary

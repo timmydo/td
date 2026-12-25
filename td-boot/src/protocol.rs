@@ -22,7 +22,7 @@ pub const SELECTOR_PREFIX: &str = "../deployments/";
 // a manifest carries a header and payload digests and nothing that orders two
 // of them, so td has no notion of "newer" to sort by and would be guessing.
 // A producer stages elsewhere in the channel and renames onto this name, so no
-// reader ever sees a half-written bundle; DESIGN §10 has why replacing an
+// reader ever sees a half-written bundle; td-install/DESIGN.md, "The local update channel", has why replacing an
 // EXISTING one is not atomic and why a timer can afford that.
 #[allow(dead_code)]
 pub const CHANNEL_CANDIDATE: &str = "candidate";
@@ -123,7 +123,7 @@ pub const PROVISIONED_KEYS_PATH: &str = "@var/lib/td/authorized-keys";
 // build time.
 //
 // The ESP is sized for several kernel + initramfs pairs rather than for one,
-// because item 8's EFI stub puts them there and a full ESP is discovered by an
+// because the EFI-stub kernel is there and a full ESP is discovered by an
 // update that cannot finish. Its FAT label is at most 11 characters, which the
 // FAT32 boot sector pads rather than checks.
 // Scoped `dead_code` because none of the following has a reader in td-boot:

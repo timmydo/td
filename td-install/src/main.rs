@@ -18,7 +18,7 @@ mod protocol;
 #[path = "server_access.rs"]
 mod server_access;
 // The real-regular-bounded file rule, td-fs's and shared rather than
-// reimplemented here — DESIGN §10 item 10b. A rule spelled in both crates is
+// reimplemented here — DESIGN.md, "The real-file rule". A rule spelled in both crates is
 // one they can come to disagree about, and this one did, three ways, on the
 // day the second copy was written.
 #[path = "../../td-fs/src/device.rs"]
@@ -3511,7 +3511,7 @@ const COPY_CHUNK: u64 = 1024 * 1024;
 /// write of the whole volume — on a 100 GB partition, minutes of writes to say
 /// nothing. Reading them costs no I/O: a hole reads from the zero page.
 ///
-/// What that skip gives up is stated in DESIGN §10 item 7 and is why the
+/// What that skip gives up is stated in DESIGN.md, "Formatting the volume", and is why the
 /// caller zeroes the region's first bytes: a chunk the image leaves as a hole
 /// is a chunk the destination KEEPS, so a signature mkfs erased by writing
 /// zeros would survive here, being indistinguishable from the holes around it.
