@@ -27,6 +27,7 @@ const ALPN: u16 = 16;
 const SUPPORTED_VERSIONS: u16 = 43;
 const COOKIE: u16 = 44;
 const KEY_SHARE: u16 = 51;
+const PRE_SHARED_KEY: u16 = 41;
 const EARLY_DATA: u16 = 42;
 /// What a client's second hello may have otherwise: its share, early data,
 /// tickets and padding (4.1.2), and a hello encrypted for another server.
@@ -256,8 +257,13 @@ impl<'a> Greeting<'a> {
         body.end()?;
         let (mut name, mut groups, mut schemes) = (None, None, None);
         let (mut protocols, mut versions, mut shares) = (None, None, None);
-        let mut early = false;
+        let (mut early, mut resumes) = (false, false);
         extensions(list, |kind, value| {
+            // It is ignored, but nothing may follow it: its binder is over what is
+            // before it (4.2.11).
+            if resumes {
+                return Err(Error::Illegal);
+            }
             match kind {
                 SERVER_NAME => name = Some(value),
                 SUPPORTED_GROUPS => groups = Some(value),
@@ -266,6 +272,7 @@ impl<'a> Greeting<'a> {
                 SUPPORTED_VERSIONS => versions = Some(value),
                 KEY_SHARE => shares = Some(value),
                 EARLY_DATA => early = true,
+                PRE_SHARED_KEY => resumes = true,
                 _ => {}
             }
             Ok(())

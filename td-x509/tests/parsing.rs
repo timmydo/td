@@ -36,8 +36,12 @@ fn versions_and_fields() {
         serial: tlv(2, &[bytes]),
         ..leaf()
     };
-    assert_eq!(parse(&serial(&[0x7f; 21])), Ok(()));
-    for refused in [&[1u8; 22][..], &[], &[0, 1], &[0x80]] {
+    let longest = [&[0][..], &[0x80; 20]].concat();
+    for taken in [&[0x7f; 20][..], &longest, &[0]] {
+        assert_eq!(parse(&serial(taken)), Ok(()));
+    }
+    let longer = [&[0][..], &[0x80; 21]].concat();
+    for refused in [&[1u8; 21][..], &longer, &[], &[0, 1], &[0x80]] {
         assert_eq!(parse(&serial(refused)), encoding);
     }
     let nameless = Cert {

@@ -25,6 +25,7 @@ const NAME: u16 = 0;
 const GROUPS: u16 = 10;
 const SCHEMES: u16 = 13;
 const ALPN: u16 = 16;
+const PRE_SHARED_KEY: u16 = 41;
 const VERSIONS: u16 = 43;
 const SHARES: u16 = 51;
 const CCS: &[u8] = &[20, 3, 3, 0, 1, 1];
@@ -640,7 +641,7 @@ fn hellos() {
         &|h| h.session.clear(),
         &|h| h.suites = [&[0x0a, 0x0a, 0xc0, 0x2f], &h.suites[..], &[0, 0xff]].concat(),
         &|h| h.extensions.insert(0, (0x2a2a, vec![])),
-        &|h| h.extensions.push((41, vec![7; 90])),
+        &|h| h.extensions.push((PRE_SHARED_KEY, vec![7; 90])),
         &|h| h.set(VERSIONS, run(1, &[0x7a, 0x7a, 3, 3, 3, 4])),
         &|h| h.set(GROUPS, run(2, &[0x3a, 0x3a, 0x11, 0xec, 0, 29])),
         &|h| h.set(SCHEMES, run(2, &[8, 4, 4, 3, 2, 1])),
@@ -678,6 +679,10 @@ fn hellos() {
         (&|h| h.set(SCHEMES, run(2, &[4])), Error::Decode),
         (
             &|h| h.extensions.push((NAME, named(b"host.example"))),
+            Error::Illegal,
+        ),
+        (
+            &|h| h.extensions.insert(4, (PRE_SHARED_KEY, vec![7; 90])),
             Error::Illegal,
         ),
         // Twice, though it is not one td knows.

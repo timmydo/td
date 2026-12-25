@@ -140,11 +140,11 @@ time but RFC 5280's two forms in whole seconds. It never recurses on input.
 ### A certificate
 
 Version 3 only, at most 32 KiB and 64 extensions, none repeated. The two
-signature algorithm fields must be equal, a serial number is not negative, a
-CA has a name, and only a CA has name constraints. Basic constraints, key
-usage, extended key usage, subject alternative name and name constraints are
-read; any other critical extension refuses the certificate, and policies are
-among those: none is evaluated.
+signature algorithm fields must be equal, a serial number has 20 octets at
+most and is not negative, a CA has a name, and only a CA has name constraints.
+Basic constraints, key usage, extended key usage, subject alternative name and
+name constraints are read; any other critical extension refuses the
+certificate, and policies are among those: none is evaluated.
 
 ### A path
 
@@ -262,9 +262,9 @@ other is an unexpected message and ends it.
 - The server speaks once. It sends no application data before the client's
   Finished: until then nothing shows who the client is, or that it is there.
 - A client may offer a ticket from the server that was there before. It is
-  ignored, and the handshake is a full one. Early data sent with it is not
-  skipped but refused; no server of td's has ever taken any, so no client
-  has reason to send it.
+  ignored, and the handshake is a full one, but its extension must be the last
+  (RFC 8446 4.2.11). Early data sent with it is not skipped but refused; no
+  server of td's has ever taken any, so no client has reason to send it.
 
 ### Records
 

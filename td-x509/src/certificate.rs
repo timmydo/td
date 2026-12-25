@@ -89,10 +89,12 @@ impl<'a> Certificate<'a> {
         if der::integer(der::whole(version, der::INTEGER)?)? != VERSION_3 {
             return Err(Error::Unsupported);
         }
-        // Read by nothing here, so only its form is held: 20 octets and a sign.
+        // Read by nothing here, so only its form is held: 20 octets, and a zero
+        // before them if the first would make it negative.
         let serial = der::integer(body.take(der::INTEGER)?)?;
         let negative = serial.first().is_some_and(|first| first & 0x80 != 0);
-        if serial.len() > 21 || negative || body.take(der::SEQUENCE)? != signature_algorithm {
+        let octets = serial.strip_prefix(&[0]).unwrap_or(serial);
+        if octets.len() > 20 || negative || body.take(der::SEQUENCE)? != signature_algorithm {
             return Err(Error::Encoding);
         }
         let issuer = body.take(der::SEQUENCE)?;
