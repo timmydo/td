@@ -12,7 +12,7 @@ use td_ui::raster::{Composition, Draw, Primitive, Raster, Rect, Surface, CHROME}
 use td_ui::window::{Clipboard, Flow, Handler, Input};
 
 use crate::intake::Handed;
-use crate::render::{Done, Renderer};
+use crate::render::{Done, Refused, Renderer};
 use crate::text::{PageText, Search, Span, MAX_HITS, MAX_QUERY};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -21,6 +21,18 @@ const VISIBLE: usize = 8;
 const BAR: usize = 28;
 const READING: &str = "Reading page text...";
 const NO_TEXT: &str = "No text available on this page";
+const UNDRAWN: &str = "Part of a page cannot be drawn";
+/// Why a handed document did not open, as the bar says it: fixed text, so
+/// nothing of the document's is shown as the window's own words. Each says
+/// it is of the document not opened, since another may be shown.
+const ENCRYPTED: &str = "Not opened: encrypted PDFs are not supported yet";
+const NOT_PDF: &str = "Not opened: the file is not a PDF";
+const DAMAGED: &str = "Not opened: the PDF is damaged";
+const TOO_MUCH: &str = "Not opened: the PDF is too large or complex";
+const UNREADABLE: &str = "Not opened: the file could not be read, or is over 256 MiB";
+const NO_MEMORY: &str = "Not opened: not enough memory";
+const NO_WORKER: &str = "Not opened: td-pdf-view could not start its work";
+
 /// Tiles kept painted at most: a 512-pixel tile is a mebibyte.
 pub const MAX_CACHED: usize = 64;
 /// The bytes those tiles are charged to.
@@ -90,7 +102,7 @@ pub struct Viewer {
     /// which the program ends with a failure for.
     abandoned: bool,
     /// The worker opening a handed document, while one is.
-    opening: Option<Receiver<Opened>>,
+    opening: Option<Receiver<Answer>>,
     cache: BudgetVec<Cached>,
     asked: Option<Key>,
     clock: u64,
@@ -208,7 +220,7 @@ impl Viewer {
     }
 
     /// One turn of the intake: a document a worker has opened is shown,
-    /// one that did not open is let go (the worker said why), and with no
+    /// one that did not open is let go and the bar says why, and with no
     /// worker busy one document the portal handed is given to a new one,
     /// so neither reading nor opening it holds the window. An intake gone
     /// with nothing shown or opening leaves the window nothing to wait
@@ -216,12 +228,14 @@ impl Viewer {
     fn take_handed(&mut self) {
         if let Some(opening) = self.opening.as_ref() {
             match opening.try_recv() {
-                Ok(opened) => {
+                Ok(Ok(opened)) => {
                     self.opening = None;
                     self.show(opened);
                 }
+                Ok(Err(why)) => self.not_opened(why),
                 Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => self.opening = None,
+                // The worker ended without a word: it was a fault in it.
+                Err(TryRecvError::Disconnected) => self.not_opened(DAMAGED),
             }
         }
         let Some(documents) = self.intake.documents.as_ref() else {
@@ -233,11 +247,22 @@ impl Viewer {
             return;
         };
         match documents.try_recv() {
-            Ok(handed) => self.opening = open(handed, self.intake.read, &self.admission),
+            Ok(handed) => match open(handed, self.intake.read, &self.admission) {
+                Ok(opening) => self.opening = Some(opening),
+                Err(why) => self.not_opened(why),
+            },
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => self.intake.documents = None,
         }
     }
+
+    /// Says why the handed document did not open; one shown stays.
+    fn not_opened(&mut self, why: &'static str) {
+        self.opening = None;
+        self.message = why;
+        self.redraw = true;
+    }
+
     /// Whether the window quit because its intake went with nothing shown.
     pub fn abandoned(&self) -> bool {
         self.abandoned
@@ -659,6 +684,10 @@ impl Viewer {
                     "td-pdf-view: page {} could not be drawn: {error}",
                     done.key.page + 1
                 );
+                // Whatever else the bar says is newer to the person.
+                if self.message.is_empty() {
+                    self.message = UNDRAWN;
+                }
                 (None, None)
             }
         };
@@ -764,57 +793,72 @@ struct Opened {
     title: BudgetString,
 }
 
+/// What a handed document's worker sends: the document opened, or what the
+/// bar says of it.
+type Answer = Result<Opened, &'static str>;
+
 /// Reads and opens a document the portal handed the window on a worker of
-/// its own, which sends it back opened or, saying why on stderr, sends
-/// nothing; none when no worker could be had.
+/// its own, which sends its `Answer`, the reason in full said on stderr;
+/// what the bar says when no worker could be had.
 fn open(
     handed: Handed,
     read: fn(&Handed, &Budget) -> Result<BudgetVec<u8>, String>,
     admission: &Budget,
-) -> Option<Receiver<Opened>> {
+) -> Result<Receiver<Answer>, &'static str> {
     let Ok(admission) = admission.try_clone() else {
         eprintln!("td-pdf-view: {}: no room to open it", handed.name);
-        return None;
+        return Err(NO_MEMORY);
     };
     let (sender, opening) = std::sync::mpsc::sync_channel(1);
     let spawned = std::thread::Builder::new().spawn(move || {
-        let said = |why: &dyn core::fmt::Display| {
+        let said = |why: &dyn core::fmt::Display, bar: &'static str| {
             eprintln!("td-pdf-view: {}: {why}", handed.name);
+            bar
         };
-        match opened(&handed, read, &admission) {
-            Ok(opened) => {
-                let _ = sender.send(opened);
-            }
-            Err(why) => said(&why),
-        }
+        let _ = sender.send(opened(&handed, read, &admission, &said));
     });
     match spawned {
-        Ok(_) => Some(opening),
+        Ok(_) => Ok(opening),
         Err(why) => {
             eprintln!("td-pdf-view: no worker to open a document: {why}");
-            None
+            Err(NO_WORKER)
+        }
+    }
+}
+
+impl Refused {
+    /// What the bar says of a handed document refused so.
+    fn bar(&self) -> &'static str {
+        use td_pdf::Error as Pdf;
+        match self {
+            Self::Pdf(Pdf::Encrypted) => ENCRYPTED,
+            Self::Pdf(Pdf::NotPdf) => NOT_PDF,
+            Self::Pdf(Pdf::Work | Pdf::Bound(_)) => TOO_MUCH,
+            Self::Pdf(Pdf::Resources) | Self::Resources => NO_MEMORY,
+            Self::Pdf(Pdf::Structure | Pdf::Syntax | Pdf::Filter(_)) => DAMAGED,
+            Self::Pdf(Pdf::Cancelled) | Self::Thread => NO_WORKER,
         }
     }
 }
 
 /// What a handed document's worker does: everything that can fail, under
-/// budgets of the document's own and the window's.
+/// budgets of the document's own and the window's, each failure `said`
+/// with its reason and the bar's words for it, which it answers.
 fn opened(
     handed: &Handed,
     read: fn(&Handed, &Budget) -> Result<BudgetVec<u8>, String>,
     admission: &Budget,
-) -> Result<Opened, String> {
-    let text = |why: &dyn core::fmt::Display| {
-        td_alloc::format_in(admission, format_args!("{why}")).unwrap_or_default()
-    };
-    let document = Budget::new(crate::render::DOCUMENT_BYTES).map_err(|e| text(&e))?;
-    let bytes = read(handed, &document)?;
-    let cache = Budget::new(CACHE_BYTES).map_err(|e| text(&e))?;
+    said: &dyn Fn(&dyn core::fmt::Display, &'static str) -> &'static str,
+) -> Answer {
+    let document = Budget::new(crate::render::DOCUMENT_BYTES).map_err(|e| said(&e, NO_MEMORY))?;
+    let bytes = read(handed, &document).map_err(|e| said(&e, UNREADABLE))?;
+    let cache = Budget::new(CACHE_BYTES).map_err(|e| said(&e, NO_MEMORY))?;
     let (renderer, layout) =
-        crate::render::start(bytes, document, admission, cache).map_err(|e| text(&e))?;
-    let name = BudgetString::copy(admission, &handed.name).map_err(|e| text(&e))?;
+        crate::render::start(bytes, document, admission, cache).map_err(|e| said(&e, e.bar()))?;
+    let name = BudgetString::copy(admission, &handed.name).map_err(|e| said(&e, NO_MEMORY))?;
     let room = name.len().saturating_add(TITLE_ROOM);
-    let title = td_alloc::BudgetString::with_capacity(admission, room).map_err(|e| text(&e))?;
+    let title =
+        td_alloc::BudgetString::with_capacity(admission, room).map_err(|e| said(&e, NO_MEMORY))?;
     Ok(Opened {
         renderer,
         layout,
@@ -1454,12 +1498,20 @@ mod tests {
         out
     }
 
-    /// The test reader offers a single page and a book larger than the text cache.
+    /// The test reader offers a single page and a book larger than the
+    /// text cache, and documents that do not open.
     fn read(handed: &Handed, budget: &Budget) -> Result<BudgetVec<u8>, String> {
-        if handed.name != "good.pdf" && handed.name != "book.pdf" {
-            return Err("no such copy".into());
-        }
-        let bytes = document(if handed.name == "book.pdf" { 12 } else { 1 });
+        let bytes = match handed.name.as_str() {
+            "good.pdf" => document(1),
+            "book.pdf" => document(12),
+            "encrypted.pdf" => String::from_utf8(document(1))
+                .unwrap()
+                .replace("/Root 1 0 R", "/Root 1 0 R /Encrypt 1 0 R")
+                .into_bytes(),
+            "damaged.pdf" => b"%PDF-1.7\n1 0 obj".to_vec(),
+            "letter.pdf" => b"Dear reader".to_vec(),
+            _ => return Err("no such copy".into()),
+        };
         let mut held = BudgetVec::with_capacity(budget, bytes.len()).unwrap();
         held.try_extend_from_slice(&bytes).unwrap();
         Ok(held)
@@ -1521,6 +1573,70 @@ mod tests {
         drop(documents);
         assert_eq!(viewer.poll(0), Flow::Continue);
         assert!(viewer.intake.documents.is_none());
+    }
+
+    /// A handed document that does not open is said in the bar, on a frame
+    /// drawn for it, in a window with nothing shown and over a document,
+    /// which stays; the next key takes it away, and so does a document
+    /// that opens.
+    #[test]
+    fn a_handed_document_that_does_not_open_is_said_in_the_bar() {
+        let budget = Budget::new(64 << 20).unwrap();
+        for shown in [false, true] {
+            let (mut viewer, documents) = waiting(&budget);
+            if shown {
+                documents.send(handed("good.pdf")).unwrap();
+                viewer.poll(0);
+                settle(&mut viewer);
+                finish(&mut viewer);
+            }
+            let title = viewer.title().to_string();
+            for (name, said) in [
+                ("encrypted.pdf", ENCRYPTED),
+                ("damaged.pdf", DAMAGED),
+                ("letter.pdf", NOT_PDF),
+                ("missing.pdf", UNREADABLE),
+            ] {
+                viewer.redraw = false;
+                documents.send(handed(name)).unwrap();
+                viewer.poll(0);
+                settle(&mut viewer);
+                assert_eq!(viewer.message, said, "{name}");
+                assert!(viewer.needs_redraw(), "{name}");
+                assert_eq!(viewer.title(), title, "{name}");
+                assert_eq!(viewer.renderer.is_some(), shown, "{name}");
+                viewer.command("Home", &mut Offered::default());
+                assert_eq!(viewer.message, "", "{name}");
+            }
+            // No worker to be had.
+            viewer.redraw = false;
+            viewer.not_opened(NO_WORKER);
+            assert!(viewer.needs_redraw() && viewer.message == NO_WORKER);
+            documents.send(handed("good.pdf")).unwrap();
+            viewer.poll(0);
+            settle(&mut viewer);
+            assert_eq!(viewer.message, "");
+        }
+    }
+
+    /// A tile the painter refuses is said in the bar, unless it says
+    /// something else.
+    #[test]
+    fn a_page_that_cannot_be_drawn_is_said_in_the_bar() {
+        let budget = Budget::new(64 << 20).unwrap();
+        let (mut viewer, documents) = waiting(&budget);
+        documents.send(handed("good.pdf")).unwrap();
+        viewer.poll(0);
+        settle(&mut viewer);
+        finish(&mut viewer);
+        let key = viewer.cache.first().unwrap().key;
+        for (before, after) in [("", UNDRAWN), ("Copied", "Copied")] {
+            viewer.cache.clear();
+            viewer.message = before;
+            let result = Err(td_pdf_paint::Error::Tile);
+            viewer.keep(Done { key, result });
+            assert_eq!(viewer.message, after);
+        }
     }
 
     /// An intake gone while nothing is shown leaves the window nothing to

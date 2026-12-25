@@ -123,7 +123,13 @@ followed; the copy must be a regular file, and is read as a named file
 is. A document that opens replaces the one shown, whose render thread
 is let go (joined on the window's thread, stopping at its next
 primitive) and whose tiles go with it, and its name titles the window;
-one that does not leaves the shown one and is said on standard error.
+one that does not leaves the shown one, and why is said in full on
+standard error and in the bar at the window's foot until the next key or
+press: encrypted, no PDF, damaged, too large or complex, unreadable, no
+memory, or no worker to open it. The bar's words are the window's own,
+never the document's or its name, and each says it is of a document not
+opened, since another may be shown. A page whose tile the painter
+refuses is said there too, unless the bar already says something.
 A window with no document and no intake has nothing to wait for: none
 is made when the intake does not start, and one whose intake goes with
 nothing shown quits, ending with a failure. Without the setting, a
