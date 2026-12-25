@@ -634,6 +634,37 @@ way is meant:
   keeps no state of it, so a signature that fails, or unwinds, ends only its
   own session.
 
+What it asks of td-mta was measured in a rehearsal, not by a check that runs:
+a copy of the tree at the commit "td-crypto: write the TLS facade over td-tls,
+in tests alone", with `td-crypto` switched to that facade, and the same tree
+unchanged beside it. Both were built for release, for x86-64 with glibc, not
+musl as shipped. Peaks are of a whole probe process, from td-mta's allocation
+probe (requested bytes) and its RSS probe (KiB):
+
+| Probe | Rustls, bytes | td-tls, bytes | Rustls, KiB | td-tls, KiB |
+| --- | --- | --- | --- | --- |
+| `--tls-clients` | 888,012 | 1,002,796 | 4,808 | 4,164 |
+| `--tls-handshake` | 922,999 | 925,186 | 5,064 | 4,012 |
+| `--tls-large-chain` | 1,163,242 | 1,195,161 | 5,176 | 4,304 |
+| `--tls-generations` | 2,537,509 | 2,559,265 | 6,632 | 5,796 |
+| `--tls-generation-routing` | 4,022,445 | 4,021,750 | 7,780 | 7,080 |
+| `--tls-generation-trust` | 3,629,503 | 5,371,409 | 7,892 | 8,616 |
+| `remote12` | 959,312 | 954,197 | 5,020 | 4,188 |
+| `remote13` | 1,036,592 | 954,193 | 5,160 | 4,276 |
+
+- A client's session takes 84 KiB when made, where one on Rustls takes 3 and
+  grows. The rehearsal's took 68, without room for a request behind the chain.
+- A generation with private roots takes 2.0 MiB, not 1.2, under td-mta's bound
+  of 8.
+- The TLS policy test passes on its stack of 240 KiB. How much less would do
+  was not measured.
+- The Rustls peer of `remote13` had to be told to expect no ticket: td-tls's
+  client offers no resumption, so Rustls sends none.
+- `--tls-fragments`, `--tls-certificate-list` and `remote13large` gave no
+  number. They wait for what Rustls does: to gather 64 KiB of a first message
+  before refusing it, and to send a large ticket. td-tls refuses that message
+  at its first record.
+
 Still missing before the cutover:
 
 - **A peer for TLS 1.2 and for client certificates** that is not Rustls, for
@@ -671,6 +702,9 @@ TLS 1.3 and 1.2, both roles, and the root table are there, and:
 - **A review of its own** for the server, for TLS 1.2, and for what the time
   of a server's private-key operations shows, beside one of both crates
   whole.
+- **td-mta's own probes** of allocation, RSS and stack, run again in the
+  cutover's landing, on the target it ships for and within its limits. The
+  rehearsal above does not stand for them.
 - **A first period**, which has ended as below.
 
 ### The first period
