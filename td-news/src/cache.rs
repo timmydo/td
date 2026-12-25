@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::feed::{datetime_sort_key, Article, FeedMeta};
+use crate::feed::{datetime_sort_key, Article, ArticleHead, FeedMeta};
 use td_json::{Json, ToJson};
 use td_kv::{Key, ReadTxn, Store, WriteTxn};
 
@@ -144,6 +144,11 @@ impl Cache {
         Article::from_json(&td_json::parse_slice(value).ok()?)
     }
 
+    /// The article without its text, for a list that holds many.
+    pub fn get_head(&self, hash: &str) -> Option<ArticleHead> {
+        self.get_article(hash).map(ArticleHead::from)
+    }
+
     #[cfg(test)]
     #[allow(clippy::expect_used)]
     pub fn put_articles(&self, articles: &[Article]) {
@@ -152,6 +157,14 @@ impl Cache {
             insert_json(&mut txn, ARTICLES, &article.hash, &article.to_json());
         }
         txn.commit().expect("seed cache");
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::expect_used)]
+    pub fn forget_article(&self, hash: &str) {
+        let mut txn = self.store.write();
+        txn.remove(ARTICLES, &Key::from_str(hash));
+        txn.commit().expect("forget article");
     }
 
     pub fn get_feed_meta(&self, url: &str) -> Option<FeedMeta> {

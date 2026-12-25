@@ -133,6 +133,7 @@ impl Handler for Session<'_> {
                     return "Insufficient storage for News search.";
                 };
                 self.app.search = query;
+                self.app.refilter(self.cache);
                 self.app.selected_article = 0;
                 self.app.pending_redraw = true;
                 return "Feed filter applied. Read the updated article list.";

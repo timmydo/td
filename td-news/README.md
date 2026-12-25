@@ -148,12 +148,17 @@ the articles held. A test holds `HTML_LIMITS` to td-html's rule (100
 bytes a byte of input, 1.25 a byte of budget) beside the larger baseline
 and the pane's last text; those figures and the jail's are copied by
 hand, and reviewed when `news.rs` or the limits change. A feed is fetched
-whole, to the fetch service's 64 MiB ceiling, and its articles are held
-whole; these limits bound what rendering one costs, not what fetching or
-holding them does, nor what a search does: it lowercases a copy of each
-article's title, description and content in turn
-(`filtered_article_indices`), so it costs some three times the largest
-article beside the articles held.
+whole, to the fetch service's 64 MiB ceiling; these limits bound what
+rendering an article costs, not what fetching does, nor what a search
+does: it reads each listed article from the store in turn and lowercases a
+copy of its title, description and content (`App::refilter`), so it costs
+some three times the largest article.
+
+The window's lists hold an article's title, link, feed, date and read
+mark, and no text. Over a store of 10 KiB articles, a release build held
+5.3 MB more for each 5 MiB of them once it was open, and 1.0 to 1.5 MB
+beside it, for 500 to 2,000 articles, with all of them listed, a search
+made and one opened.
 
 The articles stored are held in memory too, as td-kv holds its whole
 store, so they are kept to 8 MiB of hashes and JSON

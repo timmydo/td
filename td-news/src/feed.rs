@@ -18,6 +18,31 @@ pub struct Article {
     pub read: bool,
 }
 
+/// An article without its text: what a list of articles holds of each.
+#[derive(Debug)]
+pub struct ArticleHead {
+    pub hash: String,
+    pub title: String,
+    pub link: String,
+    pub published: Option<String>,
+    pub feed_name: String,
+    pub read: bool,
+}
+
+impl From<Article> for ArticleHead {
+    /// Moves the head out; the texts go with the rest.
+    fn from(article: Article) -> ArticleHead {
+        ArticleHead {
+            hash: article.hash,
+            title: article.title,
+            link: article.link,
+            published: article.published,
+            feed_name: article.feed_name,
+            read: article.read,
+        }
+    }
+}
+
 /// Metadata about a feed after fetching.
 #[derive(Debug, Clone)]
 pub struct FeedMeta {

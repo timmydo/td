@@ -28,9 +28,9 @@ use td_ui::raster::{Composition, Draw, Primitive, Raster, Rect, Surface, PAPER};
 use td_ui::window::{Clipboard, Input, PointerPhase};
 
 use crate::backend::{BackendCommand, BackendResponse, FeedRefreshReport};
-use crate::cache::Cache;
+use crate::cache::{Cache, NOT_KEPT};
 use crate::config::Config;
-use crate::feed::{datetime_sort_key, normalize_datetime_to_local, Article};
+use crate::feed::{datetime_sort_key, normalize_datetime_to_local, Article, ArticleHead};
 use crate::keybindings;
 
 use input::Key;
@@ -204,6 +204,14 @@ struct Layout {
     status: Status,
 }
 
+/// What the reader acts on: the open article, or the list's selected one.
+struct Current<'a> {
+    hash: &'a String,
+    link: &'a String,
+    published: Option<&'a str>,
+    read: bool,
+}
+
 struct App {
     view: View,
     /// Whether `?` asked the window to show its key list.
@@ -214,7 +222,13 @@ struct App {
     selected_article: usize,
     article_first: usize,
     selected_feed_scope: Option<FeedScope>,
-    articles: Vec<Article>,
+    /// The scope's articles without their texts, which stay in the store.
+    articles: Vec<ArticleHead>,
+    /// The places in `articles` the search shows, all of them without one;
+    /// `refilter` keeps it.
+    visible: Vec<usize>,
+    /// The article shown, whole, read from the store as it was opened;
+    /// none when the store no longer had it.
     open_article: Option<Article>,
     search: String,
     search_mode: bool,
@@ -309,6 +323,7 @@ impl App {
             article_first: 0,
             selected_feed_scope: None,
             articles: Vec::new(),
+            visible: Vec::new(),
             open_article: None,
             search: String::new(),
             search_mode: false,
@@ -667,11 +682,13 @@ impl App {
                 }
                 Key::Backspace => {
                     self.search.pop();
+                    self.refilter(cache);
                     self.selected_article = 0;
                     self.pending_redraw = true;
                 }
                 Key::Char(c) if !c.is_control() => {
                     self.search.push(c);
+                    self.refilter(cache);
                     self.selected_article = 0;
                     self.pending_redraw = true;
                 }
@@ -804,8 +821,8 @@ impl App {
             Key::Home => self.move_article(isize::MIN),
             Key::End => self.move_article(isize::MAX),
             Key::Enter => {
-                if !self.filtered_article_indices().is_empty() {
-                    self.enter_article_view(cmd_tx);
+                if !self.visible.is_empty() {
+                    self.enter_article_view(cache, cmd_tx);
                     self.pending_redraw = true;
                 }
             }
@@ -840,21 +857,16 @@ impl App {
             }
             Key::Char('u') => {
                 // Mark as read and advance to the next unread; toggle a read one.
-                let was_unread = self.current_article().map(|a| !a.read).unwrap_or(false);
-                let visible_before = self.filtered_article_indices();
-                let selected_before = self.selected_article;
+                let was_unread = self.current_article().is_some_and(|a| !a.read);
                 self.toggle_current_read(cache, cmd_tx);
                 if was_unread {
-                    if let Some(target_article_idx) =
-                        self.find_next_unread_article_idx(&visible_before, selected_before)
-                    {
-                        let visible_after = self.filtered_article_indices();
-                        if let Some(target_selected_idx) = visible_after
-                            .iter()
-                            .position(|&article_idx| article_idx == target_article_idx)
-                        {
-                            self.selected_article = target_selected_idx;
-                        }
+                    let articles = &self.articles;
+                    if let Some(next) = find_next_unread_visible_index(
+                        &self.visible,
+                        self.selected_article,
+                        |index| articles.get(index).is_some_and(|article| !article.read),
+                    ) {
+                        self.selected_article = next;
                     }
                     self.pending_redraw = true;
                 }
@@ -866,7 +878,7 @@ impl App {
     }
 
     fn move_article(&mut self, by: isize) {
-        let count = self.filtered_article_indices().len();
+        let count = self.visible.len();
         let target = step(self.selected_article, by, count);
         if target != self.selected_article {
             self.selected_article = target;
@@ -914,10 +926,9 @@ impl App {
             | Key::Home
             | Key::End => self.pane_key(key, chord),
             Key::Char('n') => {
-                let visible = self.filtered_article_indices();
-                if self.selected_article + 1 < visible.len() {
+                if self.selected_article + 1 < self.visible.len() {
                     self.selected_article += 1;
-                    self.sync_open_article_to_selection();
+                    self.sync_open_article_to_selection(cache);
                     self.mark_current_article_read(cmd_tx);
                     self.extract_current_article_urls();
                     self.pending_redraw = true;
@@ -926,7 +937,7 @@ impl App {
             Key::Char('p') => {
                 if self.selected_article > 0 {
                     self.selected_article -= 1;
-                    self.sync_open_article_to_selection();
+                    self.sync_open_article_to_selection(cache);
                     self.mark_current_article_read(cmd_tx);
                     self.extract_current_article_urls();
                     self.pending_redraw = true;
@@ -1094,10 +1105,10 @@ impl App {
             }
             View::ArticleList => {
                 let index = self.article_first + row;
-                if index < self.filtered_article_indices().len() {
+                if index < self.visible.len() {
                     self.selected_article = index;
                     self.search_mode = false;
-                    self.enter_article_view(cmd_tx);
+                    self.enter_article_view(cache, cmd_tx);
                     self.pending_redraw = true;
                 }
             }
@@ -1425,7 +1436,7 @@ impl App {
                     );
                 }
                 View::ArticleList => {
-                    let total = self.filtered_article_indices().len();
+                    let total = self.visible.len();
                     self.article_first = list.reveal_within(
                         total,
                         self.selected_article,
@@ -1454,16 +1465,20 @@ impl App {
         let (rows, columns) = self.pane_grid(&layout);
         match self.view {
             View::Article => {
-                let Some(article) = self.current_article().cloned() else {
-                    self.set_pane_text(PaneText::NoArticle, "No article selected");
+                let Some(article) = self.open_article.as_ref() else {
+                    self.set_pane_text(PaneText::NoArticle, NOT_KEPT);
                     return;
                 };
-                let key = PaneText::Article {
-                    hash: article.hash.clone(),
-                    columns,
-                };
-                if self.pane_text != key {
-                    let text = article_text(&article, &self.article_urls, columns);
+                let shown = matches!(
+                    &self.pane_text,
+                    PaneText::Article { hash, columns: at } if *hash == article.hash && *at == columns
+                );
+                if !shown {
+                    let text = article_text(article, &self.article_urls, columns);
+                    let key = PaneText::Article {
+                        hash: article.hash.clone(),
+                        columns,
+                    };
                     self.set_pane_text(key, &text);
                 }
             }
@@ -1542,7 +1557,7 @@ impl App {
             View::Article => match self.current_article() {
                 Some(article) => {
                     let state = if article.read { "read" } else { "unread" };
-                    match article.published.as_ref() {
+                    match article.published {
                         Some(published) => format!(
                             "{} | {} | {}",
                             state,
@@ -1565,7 +1580,7 @@ impl App {
             .into(),
             // M3: the scope the list is in, which the old header named.
             View::ArticleList => {
-                let shown = self.filtered_article_indices().len();
+                let shown = self.visible.len();
                 let scope = self.scope_label();
                 if shown == 0 {
                     format!("{scope}: no matching articles").into()
@@ -1604,12 +1619,12 @@ impl App {
                 }
             }
             View::ArticleList => {
-                let visible = self.filtered_article_indices();
                 let show_feed = matches!(
                     self.selected_feed_scope.as_ref(),
                     Some(FeedScope::All | FeedScope::Unread)
                 );
-                for article in visible
+                for article in self
+                    .visible
                     .iter()
                     .skip(self.article_first)
                     .take(rows)
@@ -1702,7 +1717,7 @@ impl App {
             View::ArticleList => (
                 self.article_first,
                 self.selected_article,
-                self.filtered_article_indices().len(),
+                self.visible.len(),
             ),
             View::Article => (self.url_first, self.url_cursor, self.article_urls.len()),
             View::Log => (0, 0, 0),
@@ -1740,8 +1755,8 @@ impl App {
         Ok(())
     }
 
-    fn enter_article_view(&mut self, cmd_tx: &mpsc::Sender<BackendCommand>) {
-        self.sync_open_article_to_selection();
+    fn enter_article_view(&mut self, cache: &Cache, cmd_tx: &mpsc::Sender<BackendCommand>) {
+        self.sync_open_article_to_selection(cache);
         self.view = View::Article;
         self.mark_current_article_read(cmd_tx);
         self.extract_current_article_urls();
@@ -1757,7 +1772,7 @@ impl App {
 
     fn extract_current_article_urls(&mut self) {
         self.article_urls.clear();
-        if let Some(article) = self.current_article() {
+        if let Some(article) = self.open_article.as_ref() {
             self.article_urls = article_links(article);
         }
     }
@@ -1809,8 +1824,7 @@ impl App {
     }
 
     fn open_html_digest(&mut self) {
-        let visible = self.filtered_article_indices();
-        if visible.is_empty() {
+        if self.visible.is_empty() {
             self.status = "No articles to export".into();
             self.pending_redraw = true;
             return;
@@ -1858,7 +1872,11 @@ impl App {
             Some(FeedScope::All | FeedScope::Unread)
         );
 
-        for article in visible.iter().filter_map(|&idx| self.articles.get(idx)) {
+        for article in self
+            .visible
+            .iter()
+            .filter_map(|&idx| self.articles.get(idx))
+        {
             let date = article
                 .published
                 .as_deref()
@@ -1903,7 +1921,7 @@ impl App {
                     .map_err(|e| format!("{}: {e}", path.display()))
                     .and_then(|path| td_ui::open::file(&path, self.browser.as_deref()));
                 self.status = match opened {
-                    Ok(_) => format!("Opened digest ({} articles)", visible.len()),
+                    Ok(_) => format!("Opened digest ({} articles)", self.visible.len()),
                     Err(e) => format!("Failed to open browser: {}", e),
                 }
                 .into();
@@ -1919,20 +1937,6 @@ impl App {
         if let Some(article) = self.current_article().filter(|article| !article.read) {
             self.queue_read(article.hash.clone(), true, cmd_tx);
         }
-    }
-
-    fn find_next_unread_article_idx(
-        &self,
-        visible_indices: &[usize],
-        selected_visible_idx: usize,
-    ) -> Option<usize> {
-        find_next_unread_visible_index(visible_indices, selected_visible_idx, |article_idx| {
-            self.articles
-                .get(article_idx)
-                .map(|article| !article.read)
-                .unwrap_or(false)
-        })
-        .and_then(|visible_idx| visible_indices.get(visible_idx).copied())
     }
 
     fn reload_feeds_from_cache(&mut self, cache: &Cache) {
@@ -1970,33 +1974,32 @@ impl App {
                         .find(|row| &row.url == url)
                         .into_iter()
                         .flat_map(|row| &row.hashes)
-                        .filter_map(|hash| cache.get_article(hash))
+                        .filter_map(|hash| cache.get_head(hash))
                         .collect();
                 }
                 FeedScope::All | FeedScope::Unread => {
                     let unread_only = matches!(scope, FeedScope::Unread);
                     let pending_read_mutations = &self.pending_read_mutations;
-                    let per_feed_articles: Vec<Vec<Article>> = self
+                    let mut per_feed: Vec<std::vec::IntoIter<ArticleHead>> = self
                         .feeds
                         .iter()
                         .map(|feed| {
                             feed.hashes
                                 .iter()
-                                .filter_map(|hash| cache.get_article(hash))
+                                .filter_map(|hash| cache.get_head(hash))
                                 .filter(|a| {
                                     !unread_only
                                         || Self::is_unread_with_pending(a, pending_read_mutations)
                                 })
                                 .collect::<Vec<_>>()
+                                .into_iter()
                         })
                         .collect();
-                    let mut positions = vec![0usize; per_feed_articles.len()];
                     loop {
                         let mut progressed = false;
-                        for (feed_articles, pos) in per_feed_articles.iter().zip(&mut positions) {
-                            if let Some(article) = feed_articles.get(*pos).cloned() {
+                        for heads in &mut per_feed {
+                            if let Some(article) = heads.next() {
                                 self.articles.push(article);
-                                *pos += 1;
                                 progressed = true;
                             }
                         }
@@ -2020,10 +2023,11 @@ impl App {
                 b_ts.cmp(&a_ts).then_with(|| a.title.cmp(&b.title))
             }
         });
+        self.refilter(cache);
         if let Some(hash) = selected_hash {
             self.select_visible_article_by_hash(&hash);
         }
-        let visible_len = self.filtered_article_indices().len();
+        let visible_len = self.visible.len();
         if self.selected_article >= visible_len {
             self.selected_article = visible_len.saturating_sub(1);
         }
@@ -2036,7 +2040,7 @@ impl App {
     ) -> usize {
         hashes
             .iter()
-            .filter_map(|hash| cache.get_article(hash))
+            .filter_map(|hash| cache.get_head(hash))
             .filter(|article| Self::is_unread_with_pending(article, pending))
             .count()
     }
@@ -2048,7 +2052,7 @@ impl App {
     }
 
     fn is_unread_with_pending(
-        article: &Article,
+        article: &ArticleHead,
         pending_read_mutations: &HashMap<String, (u64, bool)>,
     ) -> bool {
         !pending_read_mutations
@@ -2058,7 +2062,7 @@ impl App {
     }
 
     fn apply_pending_read_mutations(
-        articles: &mut [Article],
+        articles: &mut [ArticleHead],
         pending_read_mutations: &HashMap<String, (u64, bool)>,
     ) {
         for article in articles {
@@ -2068,35 +2072,27 @@ impl App {
         }
     }
 
+    /// The open article's read state as it is now; its text never changes.
     fn refresh_open_article(&mut self, cache: &Cache) {
-        let Some(hash) = self
-            .open_article
-            .as_ref()
-            .map(|article| article.hash.clone())
-        else {
+        let Some(open) = self.open_article.as_mut() else {
             return;
         };
-        let mut article = self
-            .articles
-            .iter()
-            .find(|article| article.hash == hash)
-            .cloned()
-            .or_else(|| cache.get_article(&hash));
-        if let Some(article) = article.as_mut() {
-            if let Some((_, read)) = self.pending_read_mutations.get(&hash).copied() {
-                article.read = read;
-            }
-        }
-        if article.is_some() {
-            self.open_article = article;
+        let pending = self.pending_read_mutations.get(&open.hash);
+        let listed = self.articles.iter().find(|head| head.hash == open.hash);
+        if let Some(read) = pending
+            .map(|&(_, read)| read)
+            .or_else(|| listed.map(|head| head.read))
+            .or_else(|| cache.get_head(&open.hash).map(|head| head.read))
+        {
+            open.read = read;
         }
     }
 
     fn select_visible_article_by_hash(&mut self, hash: &str) -> bool {
-        let visible = self.filtered_article_indices();
-        if let Some(selected) = visible
+        if let Some(selected) = self
+            .visible
             .iter()
-            .position(|&idx| self.articles.get(idx).map(|a| a.hash.as_str()) == Some(hash))
+            .position(|&idx| self.articles.get(idx).is_some_and(|a| a.hash == hash))
         {
             self.selected_article = selected;
             true
@@ -2105,43 +2101,53 @@ impl App {
         }
     }
 
-    fn filtered_article_indices(&self) -> Vec<usize> {
-        if self.search.is_empty() {
-            return (0..self.articles.len()).collect();
-        }
+    /// Works `visible` out again, for articles or a search that changed:
+    /// the texts searched are read from the store, one at a time. One the
+    /// store dropped since is searched by its title.
+    fn refilter(&mut self, cache: &Cache) {
         let query = self.search.to_lowercase();
-        self.articles
+        let shows = |head: &ArticleHead| {
+            let text = cache.get_article(&head.hash);
+            let (description, content) = text.as_ref().map_or(("", ""), |article| {
+                (article.description.as_str(), article.content.as_str())
+            });
+            format!(
+                "{} {} {}",
+                head.title.to_lowercase(),
+                description.to_lowercase(),
+                content.to_lowercase()
+            )
+            .contains(&query)
+        };
+        self.visible = self
+            .articles
             .iter()
             .enumerate()
-            .filter_map(|(idx, article)| {
-                let hay = format!(
-                    "{} {} {}",
-                    article.title.to_lowercase(),
-                    article.description.to_lowercase(),
-                    article.content.to_lowercase()
-                );
-                if hay.contains(&query) {
-                    Some(idx)
-                } else {
-                    None
-                }
-            })
-            .collect()
+            .filter(|(_, head)| query.is_empty() || shows(head))
+            .map(|(index, _)| index)
+            .collect();
     }
 
-    fn current_article(&self) -> Option<&Article> {
-        if matches!(self.view, View::Article) {
-            if let Some(article) = self.open_article.as_ref() {
-                return Some(article);
-            }
+    fn current_article(&self) -> Option<Current<'_>> {
+        let open = self.open_article.as_ref();
+        if let Some(article) = open.filter(|_| self.view == View::Article) {
+            return Some(Current {
+                hash: &article.hash,
+                link: &article.link,
+                published: article.published.as_deref(),
+                read: article.read,
+            });
         }
-        self.selected_list_article()
+        self.selected_list_article().map(|head| Current {
+            hash: &head.hash,
+            link: &head.link,
+            published: head.published.as_deref(),
+            read: head.read,
+        })
     }
 
-    fn selected_list_article(&self) -> Option<&Article> {
-        let visible = self.filtered_article_indices();
-        let idx = *visible.get(self.selected_article)?;
-        self.articles.get(idx)
+    fn selected_list_article(&self) -> Option<&ArticleHead> {
+        self.articles.get(*self.visible.get(self.selected_article)?)
     }
 
     fn selected_list_article_hash(&self) -> Option<String> {
@@ -2149,8 +2155,15 @@ impl App {
             .map(|article| article.hash.clone())
     }
 
-    fn sync_open_article_to_selection(&mut self) {
-        self.open_article = self.selected_list_article().cloned();
+    /// Opens the selected article whole from the store, read as the list
+    /// shows it: a mark may still be on its way there.
+    fn sync_open_article_to_selection(&mut self, cache: &Cache) {
+        self.open_article = self.selected_list_article().and_then(|head| {
+            cache.get_article(&head.hash).map(|article| Article {
+                read: head.read,
+                ..article
+            })
+        });
     }
 
     fn apply_article_read(&mut self, hash: &str, read: bool) {
@@ -3632,7 +3645,7 @@ pub(super) mod tests {
         assert_eq!(document.text(), "x\u{fffd}y");
         app.selected_feed_scope = Some(FeedScope::Feed(FEED_URL.to_string()));
         app.reload_articles(&cache);
-        app.enter_article_view(&cmd_tx);
+        app.enter_article_view(&cache, &cmd_tx);
         let shown = |app: &mut App| {
             app.prepare_frame();
             td_ui::driven::text(&Frame { app }).expect("text").2
@@ -3851,7 +3864,7 @@ pub(super) mod tests {
         let mut app = App::new(&test_config(), &cache, true).unwrap();
         app.selected_feed_scope = Some(FeedScope::Feed(FEED_URL.into()));
         app.reload_articles(&cache);
-        app.sync_open_article_to_selection();
+        app.sync_open_article_to_selection(&cache);
         let (tx, _rx) = mpsc::channel();
         for _ in 0..3 {
             app.toggle_current_read(&cache, &tx);
@@ -3884,6 +3897,61 @@ pub(super) mod tests {
         assert!(app.status.contains("No space"));
     }
 
+    /// The list holds no texts: a search reads them from the store, and
+    /// opening an article takes it from there whole, or says so when a
+    /// refresh dropped it since it was listed.
+    #[test]
+    fn the_list_leaves_the_texts_in_the_store() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.join("news.tdkv")).unwrap();
+        seed_two_unread_articles(&cache);
+        let mut app = App::new(&test_config(), &cache, true).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let press = |app: &mut App, chord: &str| {
+            let input = Input::Key {
+                chord,
+                repeat: false,
+            };
+            app.input(input, &cache, &tx);
+        };
+        let shown = |app: &mut App| {
+            app.prepare_frame();
+            td_ui::driven::text(&Frame { app }).unwrap().2
+        };
+        for chord in ["Down", "Down", "Return"] {
+            press(&mut app, chord);
+        }
+        assert_eq!((app.view, app.visible.len()), (View::ArticleList, 2));
+        // Only one of the two has this in its text, and neither title.
+        let first = cache.get_article(ARTICLE_HASH).unwrap();
+        cache.put_articles(&[Article {
+            content: "<p>A Heron</p>".into(),
+            ..first
+        }]);
+        for chord in ["/", "h", "e", "r", "o", "n"] {
+            press(&mut app, chord);
+        }
+        assert_eq!(app.visible.len(), 1);
+        for chord in ["Return", "Return"] {
+            press(&mut app, chord);
+        }
+        assert!(shown(&mut app).contains("A Heron"));
+        assert_eq!(
+            app.open_article.as_ref().map(|a| a.hash.as_str()),
+            Some(ARTICLE_HASH)
+        );
+        // Dropped between its listing and its opening.
+        press(&mut app, "q");
+        cache.forget_article(ARTICLE_HASH);
+        press(&mut app, "Return");
+        assert_eq!(app.view, View::Article);
+        let text = shown(&mut app);
+        assert!(text.contains(NOT_KEPT), "{text}");
+        assert!(text.contains("https://example.com/1"), "{text}");
+        press(&mut app, "b");
+        assert_eq!(app.status, "No URLs in article");
+    }
+
     #[test]
     fn article_view_keeps_open_article_when_unread_reload_drops_it() {
         let dir = tempdir().expect("tempdir");
@@ -3896,7 +3964,7 @@ pub(super) mod tests {
         app.reload_articles(&cache);
         assert!(app.select_visible_article_by_hash(ARTICLE_HASH));
 
-        app.sync_open_article_to_selection();
+        app.sync_open_article_to_selection(&cache);
         app.view = View::Article;
         app.mark_current_article_read(&cmd_tx);
         app.reload_articles(&cache);
