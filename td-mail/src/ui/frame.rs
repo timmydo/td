@@ -766,6 +766,11 @@ impl<'a> Draft<'a> {
             .is_ok_and(|document| document.dirty())
     }
 
+    /// The document's revision, which every change of its text moves.
+    pub fn revision(&self) -> Option<u64> {
+        self.pane.target_of(self.tab?).map(|(_, revision)| revision)
+    }
+
     /// The document's text as bytes to write, with the token that marks
     /// the document saved at that state once they are written.
     pub fn snapshot(&self) -> Option<(SavePoint, Vec<u8>)> {

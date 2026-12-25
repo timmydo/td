@@ -271,6 +271,13 @@ pub trait View {
     fn request(&mut self, _name: &str, _draft: &mut super::frame::Draft<'_>) -> ViewAction {
         ViewAction::Continue
     }
+    /// Writes the view's `draft` where it survives the window ending
+    /// without a close, once typing has paused at `now`, or at once
+    /// without a `now`, as the window ends: whether what the view shows
+    /// changed.
+    fn keep(&mut self, _now: Option<u64>, _draft: &mut super::frame::Draft<'_>) -> bool {
+        false
+    }
     /// The file the finder a `ChooseAttachment` opened was closed on,
     /// to attach to the draft the pane holds for the view; none when it
     /// was closed without one.
@@ -497,6 +504,19 @@ impl ViewStack {
         for slot in &self.slots {
             slot.view.wait_work();
         }
+    }
+
+    /// `View::keep` for every view that holds a document in `pane`:
+    /// whether what the top one shows changed.
+    pub fn keep_drafts(&mut self, now: Option<u64>, pane: &mut super::frame::Pane) -> bool {
+        let top = self.slots.len().saturating_sub(1);
+        let mut changed = false;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let tab = slot.text.as_ref().map(super::frame::Shown::tab);
+            let mut draft = super::frame::Draft::new(pane, tab);
+            changed |= slot.view.keep(now, &mut draft) && idx == top;
+        }
+        changed
     }
 
     /// Whether any view awaits the page thread.

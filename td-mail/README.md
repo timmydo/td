@@ -310,8 +310,16 @@ has unsaved changes (y saves, n keeps the file as it was last saved,
 Escape returns to it); the Save and Close labels do the same. Closing
 the window with an unsaved draft asks the same question: a save or a
 discard closes the window, and Escape keeps it, so nothing typed is lost
-to the close and a save that fails is shown, not skipped. While the
-window holds a draft the file is its own: an edit made to it elsewhere
+to the close and a save that fails is shown, not skipped. What is typed
+is also written to the file five seconds after typing pauses, at least
+every thirty seconds while it does not, and when the window ends without
+a close, so a crash, a killed program or a power cut loses the last
+seconds at most. This is not a save: the draft still counts as unsaved,
+and n puts back the text last saved with C-s, or the draft as it was
+opened. When that cannot be written, the draft stays open and the status
+row says why; a draft that cannot be kept while typing is said there
+once. While the window holds a draft the file is its own: an edit made to
+it elsewhere
 is overwritten by the next save. A draft larger than the document view's
 ceiling (16 MiB) is retained but not opened, and the log says so. Cut,
 copy and paste are C-x, C-c and C-v (C-a selects all): a

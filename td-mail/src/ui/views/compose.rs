@@ -3,9 +3,13 @@
 //! The draft is the file `compose::write_compose_draft` retained, read
 //! back into the pane; Save writes the pane's text over it, whole or
 //! not at all, and Close pops the view when nothing is unsaved, else
-//! asks. Discarding keeps the file as it was last saved: a draft is
-//! never deleted here. While the view holds a draft the file is its
-//! own; an edit made to it elsewhere is overwritten by the next save.
+//! asks. What is typed is also written to the file once typing pauses
+//! (`View::keep`), so a window that ends without a close loses its last
+//! seconds at most. That is no save: the document stays unsaved, Close
+//! still asks, and Discard writes the text last saved back, so it keeps
+//! the file as it was last saved: a draft is never deleted here. While
+//! the view holds a draft the file is its own; an edit made to it
+//! elsewhere is overwritten by the next save.
 //! Send saves the draft and hands its path to the backend, which
 //! submits it through the account's server; while the answer is
 //! awaited the draft is the backend's, shown but not edited, saved or
@@ -41,14 +45,37 @@ const EDIT_KEYS: &[Key] = &[
     Key::ShowKeys,
     Key::Request("close-tab"),
 ];
+const ASK_TITLE: &str = "Save this message before closing?";
 const ASK_LABELS: &[&str] = &["Save", "Discard", "Cancel"];
 const ASK_KEYS: &[Key] = &[Key::Char('y'), Key::Char('n'), Key::Escape];
+
+/// How long typing pauses before the draft is written unasked.
+pub(crate) const PAUSE_MS: u64 = 5_000;
+/// The longest that typing without a pause puts that off.
+pub(crate) const LONGEST_MS: u64 = 30_000;
+
+/// What the draft's file holds of the document without a save asked.
+#[derive(Default)]
+struct Kept {
+    /// The document's revision last met, and when it was first met.
+    met: Option<(u64, u64)>,
+    /// When the first change since the last write was met.
+    first: Option<u64>,
+    /// The revision last written, or last tried.
+    tried: Option<u64>,
+    /// The file holds text the person has not saved.
+    ahead: bool,
+    /// The last write failed, which the status has said.
+    failed: bool,
+}
 
 pub struct ComposeView {
     path: PathBuf,
     attachment_dir: Option<PathBuf>,
-    /// The text as read from the file, which the pane loads once.
+    /// The text last saved, at first as read from the file: the pane
+    /// loads it once, and Discard puts it back.
     text: String,
+    kept: Kept,
     key: String,
     /// Close was asked with the draft unsaved: the answer is the next key.
     asking: bool,
@@ -100,6 +127,7 @@ impl ComposeView {
             path,
             attachment_dir,
             text,
+            kept: Kept::default(),
             asking: false,
             closing: false,
             sending: false,
@@ -135,6 +163,11 @@ impl ComposeView {
         match crate::compose::replace_draft(&self.path, &bytes) {
             Ok(()) => {
                 draft.saved(point);
+                // The editor's text is always UTF-8.
+                if let Ok(text) = String::from_utf8(bytes) {
+                    self.text = text;
+                }
+                self.kept = Kept::default();
                 self.status = format!("Saved {}", self.path.display());
                 true
             }
@@ -143,6 +176,41 @@ impl ComposeView {
                 self.status = format!("Could not save {}: {}", self.path.display(), e);
                 false
             }
+        }
+    }
+
+    /// Whether the file is to be written before the draft goes: it has
+    /// unsaved changes, or the file holds some since undone.
+    fn unsaved(&self, draft: &Draft<'_>) -> bool {
+        draft.dirty() || self.kept.ahead
+    }
+
+    /// The text last saved into the file again, when what was typed since
+    /// went there; false when it could not be written, said in the status.
+    fn put_back(&mut self) -> bool {
+        if !self.kept.ahead {
+            return true;
+        }
+        if let Err(e) = crate::compose::replace_draft(&self.path, self.text.as_bytes()) {
+            crate::log_error!(
+                "Failed to put back the draft {}: {}",
+                self.path.display(),
+                e
+            );
+            self.say(format_args!(
+                "Not closed: the text last saved could not be put back: {e}"
+            ));
+            return false;
+        }
+        self.kept = Kept::default();
+        true
+    }
+
+    /// The status, as it was when there is no memory for `args`.
+    fn say(&mut self, args: std::fmt::Arguments<'_>) {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        if let Ok(status) = td_alloc::format_in(&admission, args) {
+            self.status = status;
         }
     }
 
@@ -165,7 +233,7 @@ impl ComposeView {
         if let Some(sent) = self.sent.clone() {
             return self.sent(&sent);
         }
-        if draft.dirty() && !self.save(draft) {
+        if self.unsaved(draft) && !self.save(draft) {
             return ViewAction::Continue;
         }
         match self.cmd_tx.send(BackendCommand::SendDraft {
@@ -330,7 +398,7 @@ impl View for ComposeView {
 
     fn scene(&self) -> Scene<'_> {
         let (title, labels, keys) = if self.asking {
-            (format!("Save {}?", self.file_name()), ASK_LABELS, ASK_KEYS)
+            (ASK_TITLE.to_string(), ASK_LABELS, ASK_KEYS)
         } else {
             (
                 format!("Draft {}", self.file_name()),
@@ -423,15 +491,79 @@ impl View for ComposeView {
                 } else if draft.dirty() {
                     self.asking = true;
                     ViewAction::Continue
-                } else {
+                } else if self.put_back() {
                     ViewAction::Pop
+                } else {
+                    ViewAction::Continue
                 }
             }
             "discard" => {
+                if !self.put_back() {
+                    return ViewAction::Continue;
+                }
                 draft.discard();
                 ViewAction::Pop
             }
             _ => ViewAction::Continue,
+        }
+    }
+
+    /// Not while the backend has the draft, nor once it was sent: the file
+    /// is then what went. A write that fails is said once and tried again
+    /// at the next change, and when the window ends.
+    fn keep(&mut self, now: Option<u64>, draft: &mut Draft<'_>) -> bool {
+        if self.held() {
+            return false;
+        }
+        let Some(revision) = draft.revision() else {
+            return false;
+        };
+        let kept = &mut self.kept;
+        if !draft.dirty() && !kept.ahead {
+            kept.first = None;
+            return false;
+        }
+        if kept.tried == Some(revision) && (now.is_some() || !kept.failed) {
+            return false;
+        }
+        if let Some(now) = now {
+            let first = *kept.first.get_or_insert(now);
+            let since = match kept.met {
+                Some((met, since)) if met == revision => since,
+                _ => {
+                    kept.met = Some((revision, now));
+                    now
+                }
+            };
+            if now.saturating_sub(since) < PAUSE_MS && now.saturating_sub(first) < LONGEST_MS {
+                return false;
+            }
+        }
+        let Some((_, bytes)) = draft.snapshot() else {
+            return false;
+        };
+        kept.first = None;
+        kept.tried = Some(revision);
+        let failed = kept.failed;
+        match crate::compose::replace_draft(&self.path, &bytes) {
+            Ok(()) => {
+                kept.ahead = draft.dirty();
+                kept.failed = false;
+                if failed {
+                    self.say(format_args!("What you type is kept in the draft again"));
+                }
+                failed
+            }
+            Err(e) => {
+                kept.failed = true;
+                if !failed {
+                    crate::log_error!("Failed to keep the draft {}: {}", self.path.display(), e);
+                    self.say(format_args!(
+                        "What you type is not kept: the draft cannot be written: {e}"
+                    ));
+                }
+                !failed
+            }
         }
     }
 
@@ -474,7 +606,7 @@ impl View for ComposeView {
     fn attach(&mut self, chosen: Option<&Path>, _draft: &mut Draft<'_>) -> ViewAction {
         self.choosing = false;
         match chosen {
-            None => self.status = "Nothing attached".to_string(),
+            None => self.say(format_args!("Nothing attached")),
             Some(chosen) => {
                 if !self.copying() && self.changeable() {
                     self.attach_file(chosen);
@@ -495,7 +627,7 @@ impl View for ComposeView {
             return false;
         }
         self.choosing = false;
-        self.status = "Nothing attached".to_string();
+        self.say(format_args!("Nothing attached"));
         true
     }
 

@@ -2268,8 +2268,8 @@ td-mail/src/ui/mod.rs	unchecked-growth-or-clone	47
 td-mail/src/ui/sidebar.rs	allocating-conversion	7
 td-mail/src/ui/sidebar.rs	allocation-macro	1
 td-mail/src/ui/sidebar.rs	unchecked-growth-or-clone	5
-td-mail/src/ui/views/compose.rs	allocating-conversion	10
-td-mail/src/ui/views/compose.rs	allocation-macro	24
+td-mail/src/ui/views/compose.rs	allocating-conversion	9
+td-mail/src/ui/views/compose.rs	allocation-macro	23
 td-mail/src/ui/views/compose.rs	heap-owner	1
 td-mail/src/ui/views/compose.rs	unchecked-growth-or-clone	11
 td-mail/src/ui/views/drafts.rs	allocating-conversion	8

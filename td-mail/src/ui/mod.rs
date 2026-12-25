@@ -2799,6 +2799,9 @@ impl Handler for Session {
             self.redraw();
         }
         self.take_pending();
+        if self.stack.keep_drafts(Some(now), &mut self.pane) {
+            self.redraw();
+        }
         self.settle_close();
         self.drop_stale_menu();
         self.drop_stale_chooser();
@@ -3063,6 +3066,8 @@ pub fn run(
     session.prose = prose.clone();
     let outcome =
         td_ui::window::run_with_prose(&mut session, stream, std::env::temp_dir(), typeface, prose);
+    // A compositor that went, or an error, asked no draft's question.
+    session.stack.keep_drafts(None, &mut session.pane);
     for live in &session.live {
         let _ = live.cmd_tx.send(BackendCommand::Shutdown);
     }
@@ -6424,7 +6429,7 @@ mod frame_tests {
         // Close asks; Escape is back to the draft, whose keys are the pane's again.
         key(&mut session, "C-w");
         assert!(
-            session.title.starts_with("Save td-mail-draft-"),
+            session.title.starts_with("Save this message"),
             "{}",
             session.title
         );
@@ -6586,6 +6591,153 @@ mod frame_tests {
         );
         // A clean draft lets the window close at once.
         assert_eq!(small.input(Input::Close, &mut NoClipboard), Flow::Quit);
+    }
+
+    /// Text typed into a new draft of `session`: its file, and what the
+    /// file held.
+    fn typed_draft(session: &mut Session, typed: &[&str]) -> (PathBuf, String) {
+        key(session, "c");
+        let dir = session.setup.draft_dir.clone().unwrap();
+        let path = dir.join(session.title.trim_start_matches("Draft "));
+        let template = std::fs::read_to_string(&path).unwrap();
+        // The document as loaded has nothing to keep.
+        session.poll(1_000);
+        for chord in ["C-End"].iter().chain(typed) {
+            key(session, chord);
+        }
+        (path, template)
+    }
+
+    fn status(session: &Session) -> String {
+        session.stack.current().unwrap().scene().status.into_owned()
+    }
+
+    /// What is typed reaches the draft's file once typing pauses, without
+    /// counting as saved: Close still asks, and Discard puts back the text
+    /// the person last saved.
+    #[test]
+    fn typing_is_kept_in_the_draft_and_discard_puts_the_saved_text_back() {
+        use views::compose::{LONGEST_MS, PAUSE_MS};
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
+        let (path, template) = typed_draft(&mut session, &["a", "b"]);
+        let file = || std::fs::read_to_string(&path).unwrap();
+        session.poll(2_000);
+        session.poll(2_000 + PAUSE_MS - 1);
+        assert_eq!(file(), template, "typing may go on");
+        session.poll(2_000 + PAUSE_MS);
+        assert_eq!(file(), format!("{template}ab"));
+        key(&mut session, "C-w");
+        assert_eq!(session.title, "Save this message before closing?");
+        key(&mut session, "Escape");
+        // A save moves what Discard goes back to.
+        key(&mut session, "C-s");
+        key(&mut session, "c");
+        session.poll(20_000);
+        session.poll(20_000 + PAUSE_MS);
+        assert_eq!(file(), format!("{template}abc"));
+        // Text typed without a pause is not put off for ever.
+        let mut now = 30_000;
+        key(&mut session, "d");
+        session.poll(now);
+        while now < 30_000 + LONGEST_MS {
+            assert_eq!(file(), format!("{template}abc"));
+            now += PAUSE_MS / 2;
+            key(&mut session, "d");
+            session.poll(now);
+        }
+        assert!(file().starts_with(&format!("{template}abcdd")));
+        key(&mut session, "C-w");
+        key(&mut session, "n");
+        assert_eq!(session.stack.depth(), 1);
+        assert_eq!(file(), format!("{template}ab"));
+        // A change kept and then undone leaves nothing to ask about, and
+        // the file as it was.
+        let (path, template) = typed_draft(&mut session, &["x"]);
+        session.poll(100_000);
+        session.poll(100_000 + PAUSE_MS);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{template}x")
+        );
+        key(&mut session, "C-z");
+        key(&mut session, "C-w");
+        assert_eq!(session.stack.depth(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), template);
+    }
+
+    /// The window ending without a close, as `run` ends it, keeps an open
+    /// draft; one the backend has, or that was discarded, is left alone.
+    #[test]
+    fn a_window_that_ends_keeps_an_open_draft() {
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
+        let (path, template) = typed_draft(&mut session, &["a"]);
+        session.stack.keep_drafts(None, &mut session.pane);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{template}a")
+        );
+        key(&mut session, "b");
+        key(&mut session, "C-w");
+        key(&mut session, "n");
+        session.stack.keep_drafts(None, &mut session.pane);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), template);
+        let (path, template) = typed_draft(&mut session, &["c"]);
+        session.request("send");
+        std::fs::write(&path, "with the server").unwrap();
+        session.poll(100_000);
+        session.poll(200_000);
+        session.stack.keep_drafts(None, &mut session.pane);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "with the server",
+            "{template}"
+        );
+    }
+
+    /// A draft that cannot be written is said once, not at every try, and
+    /// Discard stays open rather than leave the file with what was
+    /// discarded.
+    #[test]
+    fn a_draft_that_cannot_be_kept_is_said_once_and_discard_waits() {
+        use views::compose::PAUSE_MS;
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
+        let (path, template) = typed_draft(&mut session, &["a"]);
+        session.poll(10_000);
+        session.poll(10_000 + PAUSE_MS);
+        // A directory in the file's place refuses the rename over it.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        key(&mut session, "b");
+        session.poll(20_000);
+        session.poll(20_000 + PAUSE_MS);
+        assert!(
+            status(&session).starts_with("What you type is not kept"),
+            "{}",
+            status(&session)
+        );
+        session.dirty = false;
+        key(&mut session, "c");
+        session.dirty = false;
+        session.poll(30_000);
+        session.poll(30_000 + PAUSE_MS);
+        assert!(!session.dirty, "said once");
+        key(&mut session, "C-w");
+        key(&mut session, "n");
+        assert_eq!(session.stack.depth(), 2);
+        assert!(
+            status(&session).starts_with("Not closed"),
+            "{}",
+            status(&session)
+        );
+        std::fs::remove_dir(&path).unwrap();
+        key(&mut session, "d");
+        session.poll(40_000);
+        session.poll(40_000 + PAUSE_MS);
+        assert_eq!(status(&session), "What you type is kept in the draft again");
+        key(&mut session, "C-w");
+        key(&mut session, "n");
+        assert_eq!(session.stack.depth(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), template);
     }
 
     /// A selection copied in a read-only text or in the draft reaches
