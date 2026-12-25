@@ -694,6 +694,11 @@ impl View for UnifiedInboxView {
         std::mem::take(&mut self.pending_click).then(|| self.open())
     }
 
+    fn write_failed(&mut self, text: String) -> Option<String> {
+        self.status_message = Some(text);
+        None
+    }
+
     fn on_response(&mut self, _response: &BackendResponse) -> bool {
         false
     }

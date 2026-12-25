@@ -1000,6 +1000,11 @@ impl View for MailboxListView {
         None
     }
 
+    fn write_failed(&mut self, text: String) -> Option<String> {
+        self.status_message = Some(text);
+        None
+    }
+
     fn on_response(&mut self, response: &BackendResponse) -> bool {
         match response {
             BackendResponse::MailboxStateChanged => {

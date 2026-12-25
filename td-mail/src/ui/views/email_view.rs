@@ -1623,6 +1623,11 @@ impl View for EmailView {
         self.page.get_mut()
     }
 
+    fn write_failed(&mut self, text: String) -> Option<String> {
+        self.status_message = Some(text.into());
+        None
+    }
+
     fn on_response(&mut self, response: &BackendResponse) -> bool {
         if let BackendResponse::AccountReadOnly(value) = response {
             let changed = self.read_only != *value;

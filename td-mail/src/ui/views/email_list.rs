@@ -1153,6 +1153,11 @@ impl View for EmailListView {
         None
     }
 
+    fn write_failed(&mut self, text: String) -> Option<String> {
+        self.status_message = Some(text);
+        None
+    }
+
     fn on_response(&mut self, response: &BackendResponse) -> bool {
         if let BackendResponse::AccountReadOnly(value) = response {
             let changed = self.read_only != *value;
@@ -1887,6 +1892,61 @@ mod tests {
         assert!(!cmd_rx
             .try_iter()
             .any(|cmd| matches!(cmd, BackendCommand::MoveEmail { .. })));
+    }
+
+    /// A move made from a message closed since fails: the list left says
+    /// so, under a view with no place for it too, and its own change with
+    /// an answer still to come is left alone.
+    #[test]
+    fn a_failed_move_from_a_closed_message_is_said_and_undoes_nothing() {
+        let (mut view, cmd_rx) = make_view();
+        view.cursor = 0;
+        view.handle_key(Key::Char('f'), 24);
+        let flagged = view.emails.first().unwrap().id.clone();
+        let own = cmd_rx
+            .try_iter()
+            .find_map(|cmd| match cmd {
+                BackendCommand::SetEmailFlagged { op_id, .. } => Some(op_id),
+                _ => None,
+            })
+            .unwrap();
+        let shown = |stack: &super::super::ViewStack| {
+            let scene = stack.top().unwrap().view.scene();
+            let Body::List { row, .. } = scene.body else {
+                panic!("the list");
+            };
+            (row(0).label.contains("F "), scene.status.into_owned())
+        };
+        let mut stack = super::super::ViewStack::new(Box::new(view), Some(0));
+        let (before, _) = shown(&stack);
+        let failed =
+            |action: EmailMutationAction, op_id: u64, id: &str| BackendResponse::EmailMutation {
+                op_id,
+                id: id.to_string(),
+                action,
+                result: Err("refused".to_string()),
+            };
+        let moved = failed(EmailMutationAction::Move, u64::MAX, &flagged);
+        assert!(!stack.handle_response(1, &moved), "another account's");
+        assert!(stack.handle_response(0, &moved));
+        let (after, status) = shown(&stack);
+        assert!(status.starts_with("Move failed: refused"), "{status}");
+        assert_eq!(after, before, "the flag stays");
+        stack.push(Box::new(
+            crate::ui::views::retention_preview::RetentionPreviewView::new(Vec::new()),
+        ));
+        let gone = failed(EmailMutationAction::Destroy, u64::MAX, &flagged);
+        assert!(!stack.handle_response(0, &gone), "nothing on top changed");
+        stack.pop();
+        let (_, status) = shown(&stack);
+        assert!(
+            status.starts_with("Delete for good failed: refused"),
+            "{status}"
+        );
+        // The list's own is still undone by its answer.
+        let mine = failed(EmailMutationAction::SetFlagged(true), own, &flagged);
+        assert!(stack.handle_response(0, &mine));
+        assert_ne!(shown(&stack).0, before);
     }
 
     /// `D` in the deleted folder asks, and only `y` deletes, the message

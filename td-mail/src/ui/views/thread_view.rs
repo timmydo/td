@@ -585,6 +585,11 @@ impl View for ThreadView {
         None
     }
 
+    fn write_failed(&mut self, text: String) -> Option<String> {
+        self.status_message = Some(text);
+        None
+    }
+
     fn on_response(&mut self, response: &BackendResponse) -> bool {
         if let BackendResponse::AccountReadOnly(value) = response {
             let changed = self.read_only != *value;

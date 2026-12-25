@@ -406,6 +406,11 @@ pub trait View {
     fn on_account_response(&mut self, _account: usize, response: &BackendResponse) -> bool {
         self.on_response(response)
     }
+    /// Says that a change made elsewhere failed; the text given back when
+    /// the view has no place for it.
+    fn write_failed(&mut self, text: String) -> Option<String> {
+        Some(text)
+    }
     /// Check for a pending action triggered by an async response.
     fn take_pending_action(&mut self) -> Option<ViewAction> {
         None
@@ -489,17 +494,46 @@ impl ViewStack {
             .map(|slot| slot.view.handle_key_in(admission, key, page))
     }
 
-    /// Route the account at `account`'s response to every view bound to
-    /// it or over every account (top-most can trigger re-render).
+    /// `response` to every view of its account: whether what the top one
+    /// shows changed. A change that failed and is no view's of the stack,
+    /// as one made from a message closed since, is said by the topmost
+    /// view with a status row for it; nothing is undone on its account.
     pub fn handle_response(&mut self, account: usize, response: &BackendResponse) -> bool {
         let top = self.slots.len().saturating_sub(1);
         let mut needs_render = false;
+        let mut taken = false;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             if slot.account.is_some_and(|bound| bound != account) {
                 continue;
             }
-            if slot.view.on_account_response(account, response) && idx == top {
-                needs_render = true;
+            if slot.view.on_account_response(account, response) {
+                taken = true;
+                needs_render |= idx == top;
+            }
+        }
+        if let (
+            false,
+            BackendResponse::EmailMutation {
+                action,
+                result: Err(e),
+                ..
+            },
+        ) = (taken, response)
+        {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let label = mutation_label(action);
+            let mut said =
+                td_alloc::format_in(&admission, format_args!("{label} failed: {e}")).ok();
+            for (idx, slot) in self.slots.iter_mut().enumerate().rev() {
+                let Some(text) = said.take() else {
+                    break;
+                };
+                if slot.account.is_some_and(|bound| bound != account) {
+                    said = Some(text);
+                    continue;
+                }
+                said = slot.view.write_failed(text);
+                needs_render |= said.is_none() && idx == top;
             }
         }
         needs_render
