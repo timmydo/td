@@ -504,14 +504,21 @@ failure. The compositor owns the indicator, destination and cancellation
 
 **Sound Recorder.** The launcher starts `td-mixer --recorder` as the
 human. Record (R) requests one local memo. The compositor shows the
-input meter and lets the person discard a mic test with Escape. Enter
-hands the clip to the recorder for saving as a new mono 16 kHz, 16-bit
-PCM WAVE file in `~/Recordings`. Create the directory with mode 0700
-and the numbered files with mode 0600. Open the latest on startup,
-browse with Left and Right, and play or stop with Space. Playback
-repeats each sample in both channels across three 48 kHz frames and
-drains through td-pulse. Test speakers (T) runs `td-audio play 1000`
-independently of capture. Both use the current output and volume.
+input meter and a rolling two-second waveform. Escape discards a
+mic test. Enter hands the clip to the recorder for saving as a new
+mono 16 kHz, 16-bit PCM WAVE file in `~/Recordings`. Create the
+directory with mode 0700 and the numbered files with mode 0600.
+Open the latest on startup, browse with Left and Right, and play
+or stop with Space. Show the selected memo's duration to tenths
+of a second, peak in dBFS or silence, and a waveform covering the
+entire file. Both waveforms use the square root of peak magnitude
+relative to full scale so faint input remains visible and different
+takes stay comparable.
+
+Playback repeats each sample in both channels across three 48 kHz
+frames and drains through td-pulse. Test speakers (T) runs
+`td-audio play 1000` independently of capture. Both use the current
+output and volume.
 
 **Device discovery reads `/proc/asound/pcm`, not `/proc/asound/cards`.**
 The difference is exactly what discovery needs: `cards` lists *cards* —

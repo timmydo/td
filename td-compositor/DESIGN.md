@@ -1235,7 +1235,9 @@ while the card is open.
 
 The local seat has 30 seconds to press Super+R on the card. Only then
 start a five-minute recording through td-audio. Display elapsed time
-and peak level every 200 ms, including quiet and clipping indications.
+and peak level every 200 ms, distinguishing silence, quiet input and
+clipping. With room below the meter show the last two seconds as
+eight peak bars per block. Keep this waveform on the local card.
 Enter requests the final audio and gives the requester the clip.
 Allow five seconds for the worker to finish after a stop request. At the time limit
 hold it for Enter for one minute. Escape discards it, as do a lock,

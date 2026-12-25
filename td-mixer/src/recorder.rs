@@ -19,7 +19,136 @@ const RATE: u32 = 16000;
 const MAX_BYTES: usize = 302 * RATE as usize * 2;
 const LABELS: &[&str] = &["Record", "Play", "Stop", "Test speakers", "Older", "Newer"];
 const FAILED: &str = "Check microphone, mute and Sound settings";
-type Outcome = Result<u32, &'static str>;
+const BINS: usize = 512;
+const BAD_MEMO: &str = "Cannot read this memo";
+
+#[derive(Default)]
+struct Memo {
+    id: u32,
+    wave: Option<Waveform>,
+}
+
+struct Waveform {
+    tenths: usize,
+    peaks: [u16; BINS],
+}
+
+impl Waveform {
+    // Equal time intervals, including the final sample. The worker reads
+    // at most one interval at a time, even for a five-minute memo.
+    fn read(mut pcm: impl Read, bytes: usize) -> Result<Self, &'static str> {
+        if !valid(bytes) {
+            return Err(BAD_MEMO);
+        }
+        let samples = bytes / 2;
+        let mut peaks = [0; BINS];
+        let mut buf = [0; 2 * (MAX_BYTES / 2).div_ceil(BINS)];
+        let mut start = 0;
+        for (i, peak) in peaks.iter_mut().enumerate() {
+            let end = (i + 1) * samples / BINS;
+            let part = buf.get_mut(..2 * (end - start)).ok_or(BAD_MEMO)?;
+            pcm.read_exact(part).map_err(|_| BAD_MEMO)?;
+            *peak = part
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|sample| i16::from_le_bytes(*sample).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            start = end;
+        }
+        let tenths = (samples * 10 + RATE as usize / 2) / RATE as usize;
+        Ok(Self { tenths, peaks })
+    }
+
+    fn summary<'a>(&self, buf: &'a mut [u8]) -> &'a str {
+        let peak = self.peaks.iter().copied().max().unwrap_or(0);
+        let seconds = self.tenths / 10;
+        let mut level = [0; 40];
+        let detail = match peak {
+            0 => "Silence",
+            32767.. => "Peak 0.0 dBFS   CLIPPING",
+            _ => {
+                let db = 20.0 * (f32::from(peak) / 32768.0).log10();
+                let label = if peak < 128 { "   Quiet" } else { "" };
+                if db > -0.05 {
+                    "Peak > -0.1 dBFS"
+                } else {
+                    td_alloc::format_into(&mut level, format_args!("Peak {db:.1} dBFS{label}"))
+                        .unwrap_or("")
+                }
+            }
+        };
+        td_alloc::format_into(
+            buf,
+            format_args!(
+                "Length {:02}:{:02}.{}    {detail}",
+                seconds / 60,
+                seconds % 60,
+                self.tenths % 10
+            ),
+        )
+        .unwrap_or("")
+    }
+
+    fn emit(&self, rect: Rect, damage: Rect, sink: &mut dyn FnMut(Draw)) {
+        let width = rect.width as usize;
+        let bars = width.min(BINS);
+        let middle = rect.y + i64::from(rect.height / 2);
+        raster::fill(rect, raster::CHROME, damage, sink);
+        raster::fill(
+            Rect {
+                y: middle,
+                height: 1,
+                ..rect
+            },
+            raster::BORDER,
+            damage,
+            sink,
+        );
+        for i in 0..bars {
+            // Merge bins on narrow windows so a brief peak never disappears.
+            let Some(group) = self.peaks.get(i * BINS / bars..(i + 1) * BINS / bars) else {
+                continue;
+            };
+            let peak = group.iter().copied().max().unwrap_or(0);
+            if peak == 0 {
+                continue;
+            }
+            let amplitude = (f32::from(peak) / 32768.0).sqrt();
+            let half = (amplitude * (rect.height.saturating_sub(1) / 2) as f32).ceil() as u32;
+            let left = i * width / bars;
+            let bar = Rect {
+                x: rect.x + left as i64,
+                y: middle - i64::from(half),
+                width: ((i + 1) * width / bars - left) as u32,
+                height: half * 2 + 1,
+            };
+            let ink = if peak >= 32767 {
+                raster::MISSPELLED
+            } else {
+                raster::SELECTED
+            };
+            raster::fill(bar, ink, damage, sink);
+        }
+    }
+}
+
+impl Memo {
+    fn load(directory: &str, id: u32) -> Self {
+        // Keep an unreadable entry selected so browsing can move past it.
+        let wave = if id == 0 {
+            None
+        } else {
+            open_memo(directory, id)
+                .and_then(|(file, bytes)| Waveform::read(file, bytes))
+                .ok()
+        };
+        Self { id, wave }
+    }
+}
+
+type Outcome = Result<Option<Memo>, &'static str>;
 
 fn header(n: u32) -> [u8; 44] {
     let mut wav = [0; 44];
@@ -163,14 +292,13 @@ fn stereo(mono: &[u8], output: &mut [u8]) {
     }
 }
 
-fn play(directory: &str, id: u32, stop: Receiver<()>) -> Outcome {
-    let bad = "Cannot read this memo";
-    let audio = "Check audio output in Sound";
+fn open_memo(directory: &str, id: u32) -> Result<(fs::File, usize), &'static str> {
+    let bad = BAD_MEMO;
     let mut buf = [0; 4096];
     let path = name(directory, id, &mut buf).map_err(|_| bad)?;
     // Linux open flags below are the image target's UAPI.
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err("Playback requires td on x86-64");
+        return Err("Reading memos requires td on x86-64");
     }
     let mut file = OpenOptions::new()
         .read(true)
@@ -183,7 +311,7 @@ fn play(directory: &str, id: u32, stop: Receiver<()>) -> Outcome {
     }
     let mut wav = [0; 44];
     file.read_exact(&mut wav).map_err(|_| bad)?;
-    let mut left = usize::try_from(metadata.len())
+    let left = usize::try_from(metadata.len())
         .ok()
         .and_then(|len| len.checked_sub(44))
         .filter(|&len| valid(len))
@@ -191,6 +319,14 @@ fn play(directory: &str, id: u32, stop: Receiver<()>) -> Outcome {
     if wav != header(left as u32) {
         return Err(bad);
     }
+    Ok((file, left))
+}
+
+fn play(directory: &str, id: u32, stop: Receiver<()>) -> Result<(), &'static str> {
+    let bad = BAD_MEMO;
+    let audio = "Check audio output in Sound";
+    let (mut file, mut left) = open_memo(directory, id)?;
+    let mut buf = [0; 2048];
     let mut socket = UnixSocket::connect(Path::new(td_mixer::SOCKET)).map_err(|_| audio)?;
     let limit = Duration::from_secs(4);
     socket.deadline_in(limit);
@@ -209,9 +345,9 @@ fn play(directory: &str, id: u32, stop: Receiver<()>) -> Outcome {
     let mut pcm = [0; 12288];
     while left != 0 {
         if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-            return Ok(id);
+            return Ok(());
         }
-        let n = left.min(2048);
+        let n = left.min(buf.len());
         let mono = buf.get_mut(..n).ok_or(bad)?;
         file.read_exact(mono).map_err(|_| bad)?;
         let output = pcm.get_mut(..n * 6).ok_or(bad)?;
@@ -223,7 +359,7 @@ fn play(directory: &str, id: u32, stop: Receiver<()>) -> Outcome {
     client.transport_mut().deadline_in(limit);
     client.drain(&playback).map_err(|_| audio)?;
     client.delete_playback(playback).map_err(|_| audio)?;
-    Ok(id)
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,7 +383,7 @@ impl Job {
                 .status()
                 .is_ok_and(|s| s.success())
             {
-                Ok(id)
+                Ok(None)
             } else {
                 Err("Speaker test failed. Check Sound settings")
             };
@@ -272,13 +408,20 @@ impl Job {
                 let socket =
                     UnixStream::connect(DESKTOP).map_err(|_| "Local desktop unavailable")?;
                 let pcm = receive(socket, admission)?;
-                save(directory, &pcm).map_err(|_| "Could not save memo. Check disk space")
+                let wave = Waveform::read(pcm.as_slice(), pcm.len())?;
+                let id =
+                    save(directory, &pcm).map_err(|_| "Could not save memo. Check disk space")?;
+                Ok(Some(Memo {
+                    id,
+                    wave: Some(wave),
+                }))
             }
-            Job::Play => play(directory, id, stop),
+            Job::Play => play(directory, id, stop).map(|()| None),
             Job::Older | Job::Newer | Job::Load => {
-                find(directory, id, self == Job::Newer).map_err(|_| fail)
+                let id = find(directory, id, self == Job::Newer).map_err(|_| fail)?;
+                Ok(Some(Memo::load(directory, id)))
             }
-            Job::Speakers => Ok(id),
+            Job::Speakers => Ok(None),
         }
     }
 }
@@ -290,7 +433,7 @@ struct Work {
 }
 struct Recorder {
     surface: Surface,
-    id: u32,
+    memo: Memo,
     work: Option<Work>,
     status: &'static str,
     redraw: bool,
@@ -300,12 +443,12 @@ struct Recorder {
 impl Recorder {
     fn start(&mut self, job: Job) {
         if self.work.is_some()
-            || (self.id == 0 && matches!(job, Job::Play | Job::Older | Job::Newer))
+            || (self.memo.id == 0 && matches!(job, Job::Play | Job::Older | Job::Newer))
         {
             return;
         }
         self.redraw = true;
-        let id = self.id;
+        let id = self.memo.id;
         let (stop, commands) = mpsc::sync_channel(1);
         let (reply, done) = mpsc::sync_channel(1);
         self.status = "Cannot start audio worker";
@@ -397,9 +540,10 @@ impl Handler for Recorder {
                 Err(_) => Err("Audio worker stopped"),
             };
             self.status = match result {
-                Ok(id) => {
-                    let same = id == self.id;
-                    self.id = id;
+                Ok(None) => "Ready",
+                Ok(Some(memo)) => {
+                    let same = memo.id == self.memo.id;
+                    self.memo = memo;
                     match work.job {
                         Job::Record => "Saved. Press Space to listen",
                         Job::Newer if same => "Newest memo",
@@ -448,7 +592,7 @@ impl Composition for Recorder {
         });
         let idle = self.work.is_none();
         let play = self.work.as_ref().is_some_and(|w| w.job == Job::Play);
-        let has = idle && self.id != 0;
+        let has = idle && self.memo.id != 0;
         let buttons = self.buttons();
         buttons.emit(
             [
@@ -464,23 +608,53 @@ impl Composition for Recorder {
         );
         let s = self.surface.scale;
         let mut scratch = [0; 64];
-        let name = if self.id == 0 {
+        let name = if self.memo.id == 0 {
             "No saved memos"
         } else {
             td_alloc::format_into(
                 &mut scratch,
-                format_args!("~/Recordings/Memo-{:04}.wav", self.id),
+                format_args!("~/Recordings/Memo-{:04}.wav", self.memo.id),
             )
             .unwrap_or("")
         };
         let step = s.value() as i64;
         let top = i64::from(buttons.rect().height);
-        for (dy, line) in [
-            (20, name),
-            (60, "R  Record a voice memo or check the mic"),
-            (86, "Space  Play / stop     T  Test speakers"),
-            (112, "Left / Right  Browse saved memos"),
-        ] {
+        let room = (Status::new(self.surface).rect().y - top) / step;
+        let mut summary = [0; 80];
+        let detail = match &self.memo.wave {
+            Some(wave) => wave.summary(&mut summary),
+            None if self.memo.id == 0 => "Press R to record or test your microphone",
+            None => BAD_MEMO,
+        };
+        let help = [
+            "R  Record     Space  Play / stop",
+            "Left / Right  Browse     T  Test speakers",
+        ];
+        let show_help = room >= 156 || self.memo.wave.is_none();
+        let bottom = if show_help { room - 58 } else { room - 10 };
+        if let Some(wave) = &self.memo.wave {
+            if bottom >= 78 {
+                wave.emit(
+                    Rect {
+                        x: 16 * step,
+                        y: top + 60 * step,
+                        width: bounds.width.saturating_sub(32 * step as u32),
+                        height: ((bottom - 60) * step) as u32,
+                    },
+                    damage,
+                    sink,
+                );
+            }
+        }
+        for (dy, line) in [(10, name), (34, detail)].into_iter().chain(
+            help.into_iter()
+                .enumerate()
+                .filter(|_| show_help)
+                .map(|(i, line)| (bottom.max(60) + 8 + i as i64 * 22, line)),
+        ) {
+            if dy + 16 > room {
+                continue;
+            }
             raster::text_run(
                 s,
                 line.chars(),
@@ -500,7 +674,7 @@ pub fn run() -> Result<(), String> {
     let surface = super::window::surface(&budget, 560, 260)?;
     let mut recorder = Recorder {
         surface,
-        id: 0,
+        memo: Memo::default(),
         work: None,
         status: "",
         redraw: true,
@@ -550,6 +724,69 @@ mod tests {
     }
 
     #[test]
+    fn waveform_distinguishes_silence_quiet_and_full_scale() {
+        let mut buf = [0; 80];
+        let mut pcm = [0; 3202];
+        let silent = Waveform::read(pcm.as_slice(), pcm.len()).unwrap();
+        assert_eq!(silent.summary(&mut buf), "Length 00:00.1    Silence");
+        assert!(Waveform::read(&pcm[..3200], pcm.len()).is_err());
+        pcm[..2].copy_from_slice(&(-32i16).to_le_bytes());
+        let quiet = Waveform::read(pcm.as_slice(), pcm.len()).unwrap();
+        assert!(quiet.summary(&mut buf).contains("-60.2 dBFS   Quiet"));
+        pcm[3200..].copy_from_slice(&32766i16.to_le_bytes());
+        let near = Waveform::read(pcm.as_slice(), pcm.len()).unwrap();
+        assert!(near.summary(&mut buf).ends_with("Peak > -0.1 dBFS"));
+        pcm[3200..].copy_from_slice(&i16::MIN.to_le_bytes());
+        let loud = Waveform::read(pcm.as_slice(), pcm.len()).unwrap();
+        assert_eq!(loud.peaks[0], 32);
+        assert_eq!(loud.peaks[BINS - 1], 32768);
+        assert!(loud.summary(&mut buf).contains("0.0 dBFS   CLIPPING"));
+
+        // Even a two-pixel window keeps the first and last peaks distinct.
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 41,
+        };
+        let mut bars = Vec::new();
+        loud.emit(rect, rect, &mut |draw| {
+            if let Primitive::Fill {
+                rect,
+                color: raster::SELECTED | raster::MISSPELLED,
+            } = draw.primitive
+            {
+                bars.push((rect.x, rect.height));
+            }
+        });
+        assert_eq!(bars, [(0, 3), (1, 41)]);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn saved_memos_show_their_own_length_and_peak_or_no_preview() {
+        let root = temp_dir::TempDir::new("memo-preview").unwrap();
+        let dir = root.path().to_str().unwrap();
+        save(dir, &[0; 3200]).unwrap();
+        let mut pcm = vec![0; 32000 * 61 + 16000];
+        pcm[32000..32002].copy_from_slice(&16384i16.to_le_bytes());
+        save(dir, &pcm).unwrap();
+        let latest = Memo::load(dir, find(dir, 0, false).unwrap());
+        let mut buf = [0; 80];
+        assert_eq!(
+            latest.wave.unwrap().summary(&mut buf),
+            "Length 01:01.5    Peak -6.0 dBFS"
+        );
+        let older = Memo::load(dir, find(dir, latest.id, false).unwrap());
+        assert_eq!(older.wave.unwrap().tenths, 1);
+        fs::write(root.path().join("Memo-0002.wav"), [0; 3244]).unwrap();
+        let bad = Memo::load(dir, find(dir, older.id, true).unwrap());
+        assert_eq!(bad.id, 2);
+        assert!(bad.wave.is_none());
+        assert_eq!(find(dir, bad.id, false).unwrap(), 1);
+    }
+
+    #[test]
     fn only_complete_bounded_memos_are_accepted() {
         for (size, attempts, ok) in [
             (3200u32, 1, true),
@@ -589,7 +826,10 @@ mod tests {
         let recorder = Recorder {
             budget,
             surface,
-            id: 3,
+            memo: Memo {
+                id: 3,
+                wave: Some(Waveform::read(&[0, 64].repeat(1600)[..], 3200).unwrap()),
+            },
             work: None,
             status: "Ready",
             redraw: true,
@@ -598,6 +838,18 @@ mod tests {
             let button = recorder.buttons().button(index).unwrap().rect();
             assert_eq!(recorder.buttons().hit(button.x, button.y), Some(index));
         }
+        let mut text = String::new();
+        let mut bars = 0;
+        recorder.emit(surface.bounds(), &mut |draw| match draw.primitive {
+            Primitive::Glyph { scalar, .. } => text.push(scalar),
+            Primitive::Fill {
+                color: raster::SELECTED,
+                rect,
+            } if rect.y > 60 => bars += 1,
+            _ => {}
+        });
+        assert!(text.contains("Length 00:00.1    Peak -6.0 dBFS"));
+        assert_eq!(bars, BINS);
         td_ui::driven::paint_in(&recorder.budget, &recorder).unwrap();
     }
 }

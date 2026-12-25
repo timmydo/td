@@ -570,6 +570,24 @@ pub(crate) struct Caption {
 
 const WAVE_POINTS: usize = 8;
 
+fn block_peaks(block: &[u8]) -> [u16; WAVE_POINTS] {
+    let mut peaks = [0; WAVE_POINTS];
+    for (value, pcm) in peaks
+        .iter_mut()
+        .zip(block.as_chunks::<{ BLOCK_BYTES / WAVE_POINTS }>().0)
+    {
+        *value = peak(pcm);
+    }
+    peaks
+}
+
+fn scroll_wave(wave: &mut [u16; WAVE_LENGTH], block: [u16; WAVE_POINTS]) {
+    wave.rotate_left(WAVE_POINTS);
+    if let Some(tail) = wave.last_chunk_mut::<WAVE_POINTS>() {
+        *tail = block;
+    }
+}
+
 pub(crate) struct ViewerAnswer {
     pub socket: UnixStream,
     pub bytes: [u8; 512],
@@ -708,14 +726,7 @@ impl Recording {
         Self::read_clip(stream, commands, until, clip, 3, |pcm| {
             let mut block = blocks.next()?;
             block.copy_from_slice(pcm);
-            let mut peaks = [0; WAVE_POINTS];
-            for (value, pcm) in peaks
-                .iter_mut()
-                .zip(block.chunks_exact(BLOCK_BYTES / WAVE_POINTS))
-            {
-                *value = peak(pcm);
-            }
-            let _ = levels.try_send(peaks);
+            let _ = levels.try_send(block_peaks(&block));
             samples.try_send(block).ok()?;
 
             Some(())
@@ -815,10 +826,7 @@ impl Recording {
                     self.used += 2;
                 }
             }
-            self.wave.rotate_left(WAVE_POINTS);
-            if let Some(tail) = self.wave.last_chunk_mut::<WAVE_POINTS>() {
-                *tail = block;
-            }
+            scroll_wave(&mut self.wave, block);
             self.received = true;
             changed = true;
         }
@@ -1171,11 +1179,11 @@ pub(crate) struct Memo {
 
 struct MemoSession {
     stop: SyncSender<()>,
-    levels: Receiver<u16>,
+    levels: Receiver<[u16; WAVE_POINTS]>,
     result: Receiver<Vec<u8>>,
     held: Option<Vec<u8>>,
     blocks: usize,
-    level: u16,
+    wave: [u16; WAVE_LENGTH],
     sending: bool,
     deadline: Instant,
 }
@@ -1222,7 +1230,7 @@ impl Memo {
         if thread::Builder::new()
             .spawn(move || {
                 let pcm = Recording::read_clip(connect()?, commands, until, clip, 4, |block| {
-                    meter.try_send(peak(block)).ok()
+                    meter.try_send(block_peaks(block)).ok()
                 })?;
                 send.send(pcm).ok()
             })
@@ -1237,7 +1245,7 @@ impl Memo {
             result,
             held: None,
             blocks: 0,
-            level: 0,
+            wave: [0; WAVE_LENGTH],
             sending: false,
             deadline: until + Duration::from_secs(5),
         });
@@ -1274,8 +1282,8 @@ impl Memo {
             return (Instant::now() < self.waiting_until).then_some(false);
         };
         let mut changed = false;
-        while let Ok(level) = session.levels.try_recv() {
-            session.level = level;
+        while let Ok(block) = session.levels.try_recv() {
+            scroll_wave(&mut session.wave, block);
             session.blocks += 1;
             changed = true;
         }
@@ -1321,7 +1329,9 @@ impl Memo {
 
     fn paint(&self, frame: &mut [u8], width: usize, height: usize, stride: usize, text: &Text) {
         let w = width.min(520);
-        let h = height.min(194);
+        let live = self.session.as_ref().is_some_and(|s| s.held.is_none());
+        let h = height.min(if live { 250 } else { 194 });
+        let extra = h.saturating_sub(194);
         let x = (width - w) / 2;
         let y = (height - h) / 2;
         let card = (x, y, w, h);
@@ -1340,9 +1350,15 @@ impl Memo {
                     .held
                     .as_ref()
                     .map_or(s.blocks / 5, |pcm| (pcm.len() + 16000) / 32000);
-                let level = u32::from(s.level);
+                let level = s
+                    .wave
+                    .last_chunk::<WAVE_POINTS>()
+                    .and_then(|block| block.iter().copied().max())
+                    .map_or(0, u32::from);
                 let label = if level >= 32767 {
                     "CLIPPING"
+                } else if level == 0 {
+                    "Silence"
                 } else if level < 128 {
                     "Quiet"
                 } else {
@@ -1359,10 +1375,10 @@ impl Memo {
                     crate::allocation::format_into(
                         &mut scratch,
                         format_args!(
-                            "{:02}:{:02} / 05:00    Peak {}%  {label}",
+                            "{:02}:{:02} / 05:00    Peak {:.2}%  {label}",
                             elapsed / 60,
                             elapsed % 60,
-                            (level * 100 + 16384) / 32768
+                            level as f32 * 100.0 / 32768.0
                         ),
                     )
                 }
@@ -1390,12 +1406,38 @@ impl Memo {
                         height,
                         stride,
                         (x + 20, y + 84, track * level as usize / 32768, 12),
-                        if level >= 30000 {
+                        if level >= 32767 {
                             accent
                         } else {
                             [0xb0, 0xe0, 0x70, 0]
                         },
                     );
+                    if extra >= 12 && track >= WAVE_LENGTH {
+                        let middle = y + 104 + extra / 2;
+                        for (i, &value) in s.wave.iter().enumerate() {
+                            // Lift faint signals without normalizing to the loudest bar.
+                            let amplitude = (f32::from(value) / 32768.0).sqrt();
+                            let half = (amplitude * (extra / 2 - 1) as f32).ceil() as usize;
+                            let color = match value {
+                                0 => [0x74, 0x70, 0x6c, 0],
+                                32767.. => accent,
+                                _ => [0xb0, 0xe0, 0x70, 0],
+                            };
+                            ui::fill(
+                                frame,
+                                width,
+                                height,
+                                stride,
+                                (
+                                    x + 20 + i * track / WAVE_LENGTH,
+                                    middle - half,
+                                    (track / WAVE_LENGTH).saturating_sub(1).max(1),
+                                    2 * half + 1,
+                                ),
+                                color,
+                            );
+                        }
+                    }
                 }
                 let keys = if s.sending {
                     "Esc  Discard"
@@ -1420,8 +1462,8 @@ impl Memo {
         for (dy, label, color) in [
             (16, title, accent),
             (48, detail, [255, 255, 255, 0]),
-            (112, destination, [255, 255, 255, 0]),
-            (150, keys, [0xff, 0xdc, 0xc0, 0]),
+            (112 + extra, destination, [255, 255, 255, 0]),
+            (150 + extra, keys, [0xff, 0xdc, 0xc0, 0]),
         ] {
             text.draw(
                 frame,
@@ -1978,7 +2020,7 @@ mod tests {
                     result,
                     held: None,
                     blocks: 0,
-                    level: 0,
+                    wave: [0; WAVE_LENGTH],
                     sending: false,
                     deadline: Instant::now() + Duration::from_secs(301),
                 });
@@ -2034,16 +2076,29 @@ mod tests {
             result,
             held: None,
             blocks: 0,
-            level: 0,
+            wave: [0; WAVE_LENGTH],
             sending: false,
             deadline: Instant::now() + Duration::from_secs(2),
         });
-        tx.send(32768).unwrap();
+        let mut block = [0; BLOCK_BYTES];
+        block[..2].copy_from_slice(&i16::MIN.to_le_bytes());
+        block[BLOCK_BYTES - 2..].copy_from_slice(&8192i16.to_le_bytes());
+        tx.send(block_peaks(&block)).unwrap();
         assert_eq!(live.poll(), Some(true));
         let mut frame = vec![0; 520 * 194 * 4];
         live.paint(&mut frame, 520, 194, 520 * 4, &Text::default());
         let meter = (90 * 520 + 490) * 4;
         assert_eq!(&frame[meter..meter + 4], &[0x88, 0x92, 0xff, 0]);
+        let mut full = vec![0; 520 * 250 * 4];
+        live.paint(&mut full, 520, 250, 520 * 4, &Text::default());
+        let column = (110 * 520 + 452) * 4;
+        assert_eq!(&full[column..column + 4], &[0x88, 0x92, 0xff, 0]);
+        tx.send([0; WAVE_POINTS]).unwrap();
+        assert_eq!(live.poll(), Some(true));
+        let wave = &live.session.as_ref().unwrap().wave;
+        assert_eq!(wave[WAVE_LENGTH - 2 * WAVE_POINTS], 32768);
+        assert_eq!(wave[WAVE_LENGTH - WAVE_POINTS - 1], 8192);
+        assert_eq!(&wave[WAVE_LENGTH - WAVE_POINTS..], &[0; WAVE_POINTS]);
         done.send(vec![0; 3200]).unwrap();
         assert_eq!(live.poll(), Some(true));
         live.paint(&mut frame, 520, 194, 520 * 4, &Text::default());
