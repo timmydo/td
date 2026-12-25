@@ -333,10 +333,10 @@ run standalone. No refusal falls back to another mode.
   minutes the status row begins with the time left, asking to save while
   there are unsaved edits. Five seconds before the service's deadline the
   window locks as for a host lock, asking nothing, stays open on the
-  locked view, saying why, and the next unlock reports unsaved edits
-  given up. The edits themselves are kept nowhere. An operation under way
-  is not cut off: the lock follows its answer, while the service refuses
-  what begins after its own deadline. Standalone mode has no such limit.
+  locked view, saying why and naming a copy just exported, and the next
+  unlock reports unsaved edits given up. The edits themselves are kept
+  nowhere. An operation under way is not cut off: the lock follows its
+  answer, while the service refuses what begins after its own deadline.
 - **Uncertain change.** td's vault service locks itself when it cannot
   tell whether a change reached the store. The window then locks too,
   says so on the locked view, and the next unlock asks to check the last

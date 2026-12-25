@@ -424,8 +424,8 @@ pub struct App {
     next_chooser: u64,
     /// A password store read and being asked about.
     store: Option<StoreImport>,
-    /// What an export that finished during a lock wrote, shown with the
-    /// locked view that follows.
+    /// What a finished export wrote, until a turn ends open and says it,
+    /// or the notebook is locked and the locked view does.
     exported: Option<String>,
     /// Why the host locked the notebook, shown with the locked view
     /// until the next unlock.
@@ -588,6 +588,11 @@ impl App {
     pub fn tick(&mut self, now: u64) {
         self.clock = now;
         self.watch_limit(now);
+        if matches!(self.phase, Phase::Unlocked(_)) {
+            if let Some(note) = self.exported.take() {
+                self.say(note);
+            }
+        }
         if let Ok(Outcome::Changed) = self.pane.dispatch(Event::Tick(now)) {
             self.redraw = true;
         }
@@ -796,13 +801,15 @@ impl App {
                 if matches!(self.busy, Some(Busy::Export(o)) if o == op) {
                     self.busy = None;
                 }
+                self.reask();
                 let note = format!("Exported an encrypted copy to {path}");
-                if matches!(self.phase, Phase::Locking) {
+                // While open, the turn's tick says it, unless the turn
+                // locks: then the locked view does.
+                if matches!(self.phase, Phase::Locking | Phase::Unlocked(_)) {
                     self.exported = Some(note);
                 } else {
                     self.say(note);
                 }
-                self.reask();
             }
             Reply::Copy { op, keys } => {
                 if !matches!(self.busy, Some(Busy::ReadCopy(o)) if o == op) {

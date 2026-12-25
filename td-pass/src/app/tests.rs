@@ -1750,6 +1750,7 @@ fn export_writes_into_the_folder_the_finder_accepts() {
         path: "/home/u/docs/td-pass-notebook-r3.tdpass".to_owned(),
     });
     assert!(app.busy.is_none());
+    app.tick(1);
     assert_eq!(
         app.status,
         "Exported an encrypted copy to /home/u/docs/td-pass-notebook-r3.tdpass"
@@ -2004,22 +2005,10 @@ fn the_strips_lock_is_not_held_back_by_the_finder() {
 fn an_export_that_finishes_during_a_lock_is_reported_with_the_locked_view() {
     let mut board = Board::default();
     let mut app = keys_view(&mut board);
-    key(&mut app, &mut board, "C-e");
-    app.take_out();
-    app.listed(
-        chooser_id(&app),
-        PathBuf::from("/home/u"),
-        Ok(listing("/home/u", &[], &[])),
-        None,
-    );
-    key(&mut app, &mut board, "C-Return");
-    let op = op_of(&app.take_out());
+    let op = exporting(&mut app, &mut board);
     key(&mut app, &mut board, "C-l");
     // The thread serves the export before the lock.
-    app.reply(Reply::Exported {
-        op,
-        path: "/home/u/td-pass-notebook-r1.tdpass".to_owned(),
-    });
+    app.reply(exported(op));
     app.reply(Reply::Locked {
         keys: Some(two_keys().labels),
     });
@@ -2028,6 +2017,27 @@ fn an_export_that_finishes_during_a_lock_is_reported_with_the_locked_view() {
         "Exported an encrypted copy to /home/u/td-pass-notebook-r1.tdpass. \
          Locked: choose a key and press Unlock"
     );
+}
+
+/// Starts an export into the home folder.
+fn exporting(app: &mut App, board: &mut Board) -> Op {
+    key(app, board, "C-e");
+    app.take_out();
+    app.listed(
+        chooser_id(app),
+        PathBuf::from("/home/u"),
+        Ok(listing("/home/u", &[], &[])),
+        None,
+    );
+    key(app, board, "C-Return");
+    op_of(&app.take_out())
+}
+
+fn exported(op: Op) -> Reply {
+    Reply::Exported {
+        op,
+        path: "/home/u/td-pass-notebook-r1.tdpass".to_owned(),
+    }
 }
 
 fn primary_only() -> Option<Vec<KeyLabel>> {
@@ -2190,6 +2200,29 @@ fn an_operation_under_way_at_the_time_limit_is_answered_before_the_lock() {
         app.status,
         "Unlocked: 1 entry. The time limit gave up unsaved edits"
     );
+}
+
+#[test]
+fn an_export_answered_as_the_time_limit_passes_is_reported() {
+    // The last turn before the answer was before the limit, or past it.
+    for before in [1_000, 0] {
+        let mut board = Board::default();
+        let (mut app, limit) = unlocked_on_td(&mut board);
+        key(&mut app, &mut board, "C-k");
+        let op = exporting(&mut app, &mut board);
+        app.tick(limit - before);
+        app.reply(exported(op));
+        app.tick(limit + 1);
+        assert!(matches!(app.take_out()[..], [Out::Send(Command::Lock)]));
+        app.reply(Reply::Locked {
+            keys: primary_only(),
+        });
+        assert_eq!(
+            app.status,
+            "Exported an encrypted copy to /home/u/td-pass-notebook-r1.tdpass. \
+             Locked at the time limit: choose a key and press Unlock"
+        );
+    }
 }
 
 #[test]
