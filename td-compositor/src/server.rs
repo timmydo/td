@@ -12248,7 +12248,8 @@ mod tests {
                 }
             }
         }
-        assert!(motions < LAST, "nothing waited, so this proves nothing");
+        const SENT: u32 = LAST - 1;
+        assert!(motions < SENT, "nothing merged, so this proves nothing");
         stop.stop();
         worker.join().unwrap().unwrap();
         assert!(!outbound.lock().unwrap().disconnected);

@@ -11165,7 +11165,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_open_repaint_never_enables_launcher_capture() {
+    fn a_refused_open_paint_leaves_the_launcher_up_and_capturing() {
         let path = std::env::temp_dir().join(format!(
             "td-input-launcher-open-failure-{}-{}",
             std::process::id(),
@@ -17148,9 +17148,9 @@ mod tests {
     }
 
     /// A lock never depends on the drain's paint: when the paint that
-    /// drains the open lifetime fails, the menu's `L` still locks, and the
-    /// reader's cleanup, which closes attention, returns to the lock
-    /// surface with no client focused, never to the desktop.
+    /// drains the open lifetime is refused, the menu's `L` still locks and
+    /// leaves the attention screen for the lock surface, with no client
+    /// focused, never for the desktop.
     #[test]
     fn a_failed_drain_paint_still_locks_for_the_menus_l() {
         let seat = LockedSeat::open(&[]);
