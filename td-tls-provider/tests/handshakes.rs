@@ -380,7 +380,7 @@ fn a_client_that_takes_both_versions() {
     };
     let refused = connect_from(Version::Tls12, server, "other.example", Alpn::None);
     let (failure, theirs) = refused.err().unwrap();
-    assert_eq!(failure.error, TlsError::Certificate(Error::Name));
+    assert_eq!(failure.error, TlsError::Certificate(X509Error::Name));
     assert_eq!(
         theirs,
         rustls::Error::AlertReceived(AlertDescription::BadCertificate)
@@ -425,7 +425,7 @@ fn each_side_says_why_it_refuses() {
     };
     // Ours of the server, which hears it under the handshake's keys.
     let (ours, theirs) = refused(Server::ANY, "other.example");
-    assert_eq!(ours, TlsError::Certificate(Error::Name));
+    assert_eq!(ours, TlsError::Certificate(X509Error::Name));
     assert_eq!(
         theirs,
         rustls::Error::AlertReceived(AlertDescription::BadCertificate)

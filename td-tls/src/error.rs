@@ -36,7 +36,7 @@ pub enum Error {
     /// A Finished that is not the handshake's.
     Finished,
     /// The peer's certificates.
-    Certificate(td_x509::Error),
+    Certificate(td_x509::X509Error),
     /// More than the caller's storage or this crate's limits take.
     Limit,
     /// This side's own certificates cannot be sent, or its key does not sign.
@@ -54,7 +54,7 @@ pub(crate) const CLOSE_NOTIFY: u8 = 0;
 impl Error {
     /// The alert to send for it; none answers the peer's own end.
     pub(crate) fn alert(self) -> Option<u8> {
-        use td_x509::Error as X;
+        use td_x509::X509Error as X;
         Some(match self {
             Self::Alert(_) | Self::Closed => return None,
             Self::Unexpected => 10,
@@ -110,8 +110,8 @@ impl core::fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-impl From<td_x509::Error> for Error {
-    fn from(error: td_x509::Error) -> Self {
+impl From<td_x509::X509Error> for Error {
+    fn from(error: td_x509::X509Error) -> Self {
         Self::Certificate(error)
     }
 }

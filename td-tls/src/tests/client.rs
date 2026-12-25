@@ -478,7 +478,7 @@ fn the_server_is_authenticated() {
     for scheme in [0x0503, 0x0804, 0x0401, 0x0203, 0xfefe] {
         assert_eq!(verify(1, scheme, "server"), Error::Illegal);
     }
-    use td_x509::Error as X;
+    use td_x509::X509Error as X;
     let leaf = |leaf: Cert| with(1, Step::Certificate(vec![leaf.der(), chain().remove(1)]));
     let named = |name| Cert {
         extensions: vec![mint::alternative_names(&[mint::dns(name)])],
@@ -556,9 +556,12 @@ fn a_server_of_another_name_is_refused() {
         ("HOST.example.", Ok(())),
         (
             "other.example",
-            Err(Error::Certificate(td_x509::Error::Name)),
+            Err(Error::Certificate(td_x509::X509Error::Name)),
         ),
-        ("192.0.2.7", Err(Error::Certificate(td_x509::Error::Name))),
+        (
+            "192.0.2.7",
+            Err(Error::Certificate(td_x509::X509Error::Name)),
+        ),
     ] {
         let mut out = vec![0; MAX_FLIGHT];
         let name = ServerName::parse(host).unwrap();
@@ -1419,7 +1422,10 @@ fn the_rfcs_messages() {
     let leaf = td_x509::Certificate::parse(certificates.next().unwrap()).unwrap();
     assert!(certificates.next().is_none());
     let key = leaf.public_key().unwrap();
-    assert_eq!(leaf.check_signature(&key), Err(td_x509::Error::Signature));
+    assert_eq!(
+        leaf.check_signature(&key),
+        Err(td_x509::X509Error::Signature)
+    );
     let (scheme, signature) = certificate_verify(&rest[4..136]).unwrap();
     assert_eq!((scheme, signature.len()), (0x0804, 128));
 }

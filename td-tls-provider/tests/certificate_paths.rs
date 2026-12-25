@@ -46,7 +46,7 @@ fn webpki(case: &Case) -> Result<(), rustls::Error> {
     verify_server_name(&parsed, &case.server.try_into().unwrap())
 }
 
-fn td(case: &Case) -> Result<(), Error> {
+fn td(case: &Case) -> Result<(), X509Error> {
     let anchors: Vec<_> = case
         .anchors
         .iter()

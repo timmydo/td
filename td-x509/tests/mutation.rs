@@ -8,7 +8,9 @@ mod mint;
 mod mutate;
 
 use mutate::Mutator;
-use td_x509::{Anchor, Anchors, Certificate, Chain, Element, Error, Purpose, Reader, ServerName};
+use td_x509::{
+    Anchor, Anchors, Certificate, Chain, Element, Purpose, Reader, ServerName, X509Error as Error,
+};
 
 /// Each some seconds with overflow checks on.
 const CERTIFICATES: usize = 400_000;

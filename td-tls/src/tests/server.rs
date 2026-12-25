@@ -554,7 +554,7 @@ fn a_client_is_authenticated() {
     for scheme in [0x0503, 0x0804, 0x0401, 0x0203, 0xfefe] {
         assert_eq!(verify(1, scheme, "client"), Error::Illegal);
     }
-    use td_x509::Error as X;
+    use td_x509::X509Error as X;
     let leaf = |leaf: Cert| {
         let chain = vec![leaf.der(), chain().remove(1)];
         with(0, Step::Certificate(chain))
@@ -1248,13 +1248,13 @@ fn an_identity_belongs_together() {
     };
     let whole = chain().concat();
     assert_eq!(check(&whole, 1), Ok(()));
-    let unsupported = Error::Certificate(td_x509::Error::Unsupported);
+    let unsupported = Error::Certificate(td_x509::X509Error::Unsupported);
     assert_eq!(check(&whole, 2), Err(unsupported));
     // Its issuer first.
     let turned = [chain().remove(1), chain().remove(0)].concat();
     assert_eq!(check(&turned, 1), Err(unsupported));
     assert_eq!(check(&[], 1), Err(Error::Uncertified));
-    let encoding = Err(Error::Certificate(td_x509::Error::Encoding));
+    let encoding = Err(Error::Certificate(td_x509::X509Error::Encoding));
     assert_eq!(check(&whole[..whole.len() - 1], 1), encoding);
     // Its key may be written compressed.
     let point = mint::key(1).public_key().unwrap();

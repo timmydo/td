@@ -17,7 +17,7 @@ const CASES: usize = 9810;
 /// 2026-12-22, the corpus's date: "now" for a case that states no time.
 const NOW: u64 = 1_797_959_776;
 
-type Verdict = Result<(), td_x509::Error>;
+type Verdict = Result<(), td_x509::X509Error>;
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
@@ -144,7 +144,7 @@ fn judge(case: Value<'_>) -> Option<Verdict> {
         ("SERVER", name) if name.is_null() => {
             let judged = verify(&presented, &trusted, Some("none.invalid"), now);
             return Some(match judged {
-                Err(td_x509::Error::Name) => Ok(()),
+                Err(td_x509::X509Error::Name) => Ok(()),
                 judged => judged,
             });
         }

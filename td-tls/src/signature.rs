@@ -131,7 +131,7 @@ pub(crate) fn verify_exchange(
     key.verify(scheme.algorithm, signed.as_bytes(), exchange.signature)
         .map_err(|error| match error {
             // Not a scheme for this key.
-            td_x509::Error::Unsupported => Error::Illegal,
+            td_x509::X509Error::Unsupported => Error::Illegal,
             _ => Error::Signature,
         })
 }

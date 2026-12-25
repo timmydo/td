@@ -2,7 +2,7 @@
 //! table to rustls-webpki, but for the cases marked `strict`: td refuses
 //! those and rustls-webpki takes them.
 use super::mint::*;
-use td_x509::Error;
+use td_x509::X509Error as Error;
 
 /// 2030-01-01, inside every default validity.
 pub const NOW: u64 = 1_893_456_000;

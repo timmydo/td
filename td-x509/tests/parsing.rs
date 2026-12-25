@@ -5,7 +5,7 @@
 mod mint;
 
 use mint::*;
-use td_x509::{Certificate, Error, MAX_CERTIFICATE};
+use td_x509::{Certificate, X509Error as Error, MAX_CERTIFICATE};
 
 fn parse(cert: &Cert) -> Result<(), Error> {
     Certificate::parse(&cert.der()).map(|_| ())

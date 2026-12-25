@@ -69,7 +69,7 @@ impl Identity<'_> {
             _ => None,
         };
         if certified != Some(own) {
-            return Err(td_x509::Error::Unsupported.into());
+            return Err(td_x509::X509Error::Unsupported.into());
         }
         Ok(())
     }

@@ -167,11 +167,11 @@ fn root(
     der: &[u8],
     constraints: Option<&[u8]>,
     distrusted: Option<u64>,
-) -> Result<String, td_x509::Error> {
+) -> Result<String, td_x509::X509Error> {
     let anchor = Anchor::from_certificate(der)?;
     // The table has no words for a root's own limits, and none has any.
     if anchor.is_limited() {
-        return Err(td_x509::Error::Unsupported);
+        return Err(td_x509::X509Error::Unsupported);
     }
     let constraints = match constraints {
         Some(constraints) => format!("Some({})", literal(constraints)),

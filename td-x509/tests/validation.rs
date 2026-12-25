@@ -9,7 +9,7 @@ use cases::NOW;
 use mint::*;
 use std::collections::BTreeSet;
 use td_x509::{
-    public_roots, Anchor, Anchors, Chain, Error, PublicKey, ServerName, VerifiedLeaf,
+    public_roots, Anchor, Anchors, Chain, PublicKey, ServerName, VerifiedLeaf, X509Error as Error,
     MAX_CERTIFICATES,
 };
 

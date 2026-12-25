@@ -963,7 +963,7 @@ fn a_finished_is_exact() {
 fn a_certificate_is_for_the_host_and_from_the_root() {
     let judged = |change: fn(&mut Script)| hello(change).unwrap_err();
     let error = judged(|s| s.host = "other.example");
-    assert_eq!(error, Error::Certificate(td_x509::Error::Name));
+    assert_eq!(error, Error::Certificate(td_x509::X509Error::Name));
     let error = judged(|s| s.chain.truncate(1));
     assert!(matches!(error, Error::Certificate(_)), "{error:?}");
 }
