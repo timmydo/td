@@ -2,7 +2,7 @@
 use crate::{
     config::values::certificate_name,
     ports::{Clock, Deadline, Error, FlushProgress, IoProgress, Transport},
-    smtp_wire::{EhloReader, ReplyReader, LINE_BYTES},
+    smtp_wire::{EhloReader, ReplyReader, LINE_BYTES, PEER_CLOSED, PEER_UNAVAILABLE},
 };
 use std::sync::Arc;
 
@@ -155,7 +155,7 @@ impl<'a, T: Transport> Exchange<'a, T> {
                     self.used = count;
                     self.consumed = 0;
                 }
-                IoProgress::Closed => return Err(Error::Tls),
+                IoProgress::Closed => return Err(PEER_CLOSED),
                 _ => return Err(Error::Invalid),
             }
         }
@@ -176,8 +176,12 @@ impl<'a, T: Transport> Exchange<'a, T> {
         if !progress.complete {
             return Ok(false);
         }
-        if greeting && self.greeting.line().is_none_or(|line| line.code != 220) {
-            return Err(Error::Tls);
+        if greeting {
+            match self.greeting.line().map(|line| line.code) {
+                Some(220) => {}
+                Some(400..=599) => return Err(PEER_UNAVAILABLE),
+                _ => return Err(Error::Tls),
+            }
         }
         let complete = if greeting {
             self.greeting.complete()

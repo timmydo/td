@@ -5617,9 +5617,10 @@ from undoing a later success; the single active attempt per account/route
 keeps that ordering across new dispatch.
 
 The relay publishes a route pause for authentication and TLS failures and
-route backoff for network failures, including a DNS idle timeout while
-the original cap remains live. A local exhausted cap does not diagnose the
-route.
+route backoff for network failures, including a peer that closed or refused
+for now and a DNS idle timeout while the original cap remains live
+([Connection setup failures](#connection-setup-failures)). A local exhausted
+cap does not diagnose the route.
 
 ### Route-health receipt retention and the lease window
 
@@ -6889,9 +6890,17 @@ error. The connector classifies only remote failures, and the worker records
 
 - an isolated complete actual 535 AUTH reply selects the ordered
   FailedPrepared continuation for an authentication failure;
-- a TLS error selects it for a TLS failure;
-- a DNS or socket I/O error, or a resolution deadline while the attempt's
-  cap remains live (a DNS idle timeout), selects it for a network failure.
+- a TLS error selects it for a TLS failure: a refused certificate or
+  handshake, a malformed record, a complete offer without STARTTLS, or a
+  permanent refusal of STARTTLS itself;
+- a DNS or socket I/O error, a peer that closed at any stage, with or
+  without TLS close_notify, a 4xx or 5xx greeting or EHLO reply, a 4xx reply
+  to STARTTLS or AUTH, or a resolution deadline while the attempt's cap
+  remains live (a DNS idle timeout), selects it for a network failure.
+
+A peer that leaves or refuses for now supplies no evidence about its TLS or
+the credentials, so it backs the route off and never holds it for an
+operator.
 
 Local budget, deadline, invalid configuration, policy mismatch, unsupported
 capabilities, failed authority checks and other refusals do not infer a

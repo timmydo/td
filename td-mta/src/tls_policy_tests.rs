@@ -17,6 +17,8 @@ mod relay_auth_tests;
 pub(crate) mod relay_body_tests;
 #[path = "smtp_relay_command_tests.rs"]
 mod relay_command_tests;
+#[path = "smtp_relay_connect_tests.rs"]
+mod relay_connect_tests;
 #[path = "smtp_relay_ehlo_tests.rs"]
 mod relay_ehlo_tests;
 #[path = "smtp_starttls_tests.rs"]

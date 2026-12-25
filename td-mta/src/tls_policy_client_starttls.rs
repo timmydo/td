@@ -3,7 +3,7 @@ use super::{Binding, SessionRefusal, SessionReservation, TlsConnection, TlsPolic
 use crate::{
     config::outbound,
     ports::{Clock, Deadline, Error, FlushProgress, IoProgress, Transport},
-    smtp_wire::{ReplyReader, StartTlsOffer, LINE_BYTES},
+    smtp_wire::{ReplyReader, StartTlsOffer, LINE_BYTES, PEER_CLOSED, PEER_UNAVAILABLE},
     tls_io::TlsWireStorage,
     transport::TcpTransport,
 };
@@ -156,7 +156,7 @@ impl<'a, B: TlsWireStorage> ClientStartTls<'a, B> {
                     self.used = count;
                     self.consumed = 0;
                 }
-                IoProgress::Closed => return Err(Error::Tls),
+                IoProgress::Closed => return Err(PEER_CLOSED),
                 _ => return Err(Error::Invalid),
             }
         }
@@ -172,8 +172,10 @@ impl<'a, B: TlsWireStorage> ClientStartTls<'a, B> {
         if !progress.complete {
             return Ok(false);
         }
-        if self.reply.line().is_none_or(|line| line.code != 220) {
-            return Err(Error::Tls);
+        match self.reply.line().map(|line| line.code) {
+            Some(220) => {}
+            Some(400..=499) => return Err(PEER_UNAVAILABLE),
+            _ => return Err(Error::Tls),
         }
         if self.reply.complete() {
             if self.consumed != self.used {

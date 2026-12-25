@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     ports::{Deadline, Handshake, IoProgress, PeerVerification, TlsTransport, Transport},
-    smtp_wire::{EhloReader, LineReader, StartTlsOffer, LINE_BYTES},
+    smtp_wire::{EhloReader, LineReader, StartTlsOffer, LINE_BYTES, PEER_CLOSED, PEER_UNAVAILABLE},
     transport::TcpTransport,
 };
 use std::net::{TcpListener, TcpStream};
@@ -197,7 +197,8 @@ pub(super) fn client_starttls_refuses_bad_replies_and_accepts_fragmented_220() {
     let pool = HandshakePool::new(1).unwrap();
     let oversized = [b"220 ".as_slice(), &[b'x'; LINE_BYTES], b"\r\n"].concat();
     for (response, expected) in [
-        (b"454 unavailable\r\n".as_slice(), Error::Tls),
+        (b"454 unavailable\r\n".as_slice(), PEER_UNAVAILABLE),
+        (b"554 refused\r\n", Error::Tls),
         (b"250 OK\r\n", Error::Tls),
         (b"354 continue\r\n", Error::Tls),
         (b"220-first\r\n250 last\r\n", Error::Invalid),
@@ -273,7 +274,7 @@ pub(super) fn client_starttls_refuses_bad_replies_and_accepts_fragmented_220() {
             Ok(ClientUpgradeProgress::Pending(next)) => owner = Some(next),
             Ok(ClientUpgradeProgress::Tls(_)) => panic!("TLS after truncated 220"),
             Err(refusal) => {
-                assert_eq!(refusal.error(), Error::Tls);
+                assert_eq!(refusal.error(), PEER_CLOSED);
                 drop(refusal.into_buffers());
                 ended = true;
                 break;

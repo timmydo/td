@@ -3,7 +3,7 @@ use crate::{
     config::{material::MAX_PASSWORD_BYTES, outbound::MAX_USERNAME_BYTES},
     ports::{Clock, Deadline, Error, FlushProgress, IoProgress, Tick, TlsPolicyId, Transport},
     smtp_relay_ehlo,
-    smtp_wire::{RelayCapabilities, ReplyReader, LINE_BYTES},
+    smtp_wire::{RelayCapabilities, ReplyReader, LINE_BYTES, PEER_CLOSED, PEER_UNAVAILABLE},
     tls_io::TlsWireStorage,
     tls_policy::TlsConnection,
 };
@@ -320,7 +320,7 @@ impl<'a, B: TlsWireStorage> Exchange<'a, B> {
                     self.used = n;
                     self.consumed = 0;
                 }
-                IoProgress::Closed => return Err(Error::Tls),
+                IoProgress::Closed => return Err(PEER_CLOSED),
                 _ => return Err(Error::Invalid),
             }
         }
@@ -344,6 +344,9 @@ impl<'a, B: TlsWireStorage> Exchange<'a, B> {
             && self.consumed == self.used
         {
             self.peer_rejection = Some(line.code);
+        }
+        if matches!(line.code, 400..=499) {
+            return Err(PEER_UNAVAILABLE);
         }
         let final_reply =
             self.round == 2 || (self.mechanism == Mechanism::Plain && self.round == 1);

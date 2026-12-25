@@ -1,8 +1,20 @@
 //! Bounded SMTP control lines. DATA framing and protocol state live elsewhere.
 use crate::ports::Error;
+use std::io::ErrorKind;
 
 /// RFC 5321 control-line limit, including CRLF. Extensions may need other limits.
 pub const LINE_BYTES: usize = 512;
+/// The peer ended the connection. Like a refusal for now, this says nothing
+/// about its TLS or identity: a relay backs the route off by itself.
+pub(crate) const PEER_CLOSED: Error = Error::Io {
+    kind: ErrorKind::UnexpectedEof,
+    os_code: None,
+};
+/// The peer answered, but offers no service now (RFC 5321, 421 above all).
+pub(crate) const PEER_UNAVAILABLE: Error = Error::Io {
+    kind: ErrorKind::ConnectionRefused,
+    os_code: None,
+};
 /// Maximum aggregate wire bytes consumed for one reply, independent of storage.
 pub const REPLY_BYTES: usize = 16 * 1024;
 
@@ -368,8 +380,10 @@ impl<'a> EhloReader<'a> {
         if !self.reply.complete() {
             return Err(Error::Conflict);
         }
-        if self.reply.line().is_none_or(|line| line.code != 250) {
-            return Err(Error::Invalid);
+        match self.reply.line().map(|line| line.code) {
+            Some(250) => {}
+            Some(400..=599) => return Err(PEER_UNAVAILABLE),
+            _ => return Err(Error::Invalid),
         }
         Ok(RelayCapabilities {
             auth: self.auth,
@@ -389,8 +403,10 @@ impl<'a> EhloReader<'a> {
         if !self.reply.complete() {
             return Err(Error::Conflict);
         }
-        if !self.offered || self.reply.line().is_none_or(|line| line.code != 250) {
-            return Err(Error::Tls);
+        match self.reply.line().map(|line| line.code) {
+            Some(250) if self.offered => {}
+            Some(400..=599) => return Err(PEER_UNAVAILABLE),
+            _ => return Err(Error::Tls),
         }
         Ok(StartTlsOffer { _private: () })
     }

@@ -26,9 +26,14 @@ fn ehlo_offer_requires_a_complete_advertisement_and_no_tail() {
         b"250 STARTTLS\r\n".as_slice(),
         b"250-localhost\r\n250 STARTTLS ARG\r\n",
         b"250-localhost\r\n250 AUTH PLAIN\r\n",
-        b"550 not available\r\n",
     ] {
         assert_eq!(offer(bytes).err(), Some(Error::Tls));
+    }
+    for bytes in [
+        b"421 closing\r\n".as_slice(),
+        b"550-not\r\n550 available\r\n",
+    ] {
+        assert_eq!(offer(bytes).err(), Some(PEER_UNAVAILABLE));
     }
     assert_eq!(
         offer(b"250-localhost\r\n250-STARTTLS\r\n").err(),
@@ -413,7 +418,7 @@ fn auth_capabilities_refuse_partial_failed_and_tailed_replies() {
         (b"".as_slice(), Error::Conflict),
         (b"250-host\r\n250-AUTH PLAIN\r\n", Error::Conflict),
         (b"250-host\r\n250 AUTH PLAIN\r", Error::Conflict),
-        (b"550-host\r\n550 AUTH PLAIN\r\n", Error::Invalid),
+        (b"550-host\r\n550 AUTH PLAIN\r\n", PEER_UNAVAILABLE),
         (
             b"250-host\r\n250-AUTH PLAIN\r\n550 denied\r\n",
             Error::Invalid,
