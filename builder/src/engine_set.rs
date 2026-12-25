@@ -82,6 +82,20 @@ pub const HOST_ONLY: &[&str] = &[
     "verdict_journal.rs",
 ];
 
+/// What the engine sources, the builder's and the engine crate's, compile
+/// in from outside those two trees, relative to the repo root. The
+/// fingerprint holds each; `every_builder_embed_is_fingerprinted` holds
+/// this list to the sources.
+pub const INCLUDED: &[&str] = &[
+    "recipes/src/debian-root.lock",
+    "seed/local-source-roster.txt",
+    "seed/seed-digests.txt",
+    "td-alloc/src/lib.rs",
+    "td-calendar/src/gregorian.rs",
+    "td-encoding/src/invisible.rs",
+    "td-inflate/src/gzip.rs",
+];
+
 /// The verbs whose dispatch arms may name a host-only module: the ones no
 /// check invokes. The test holds the dispatch to exactly this set in both
 /// directions, so an engine verb routed into a host-only module — code a

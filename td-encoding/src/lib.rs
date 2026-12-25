@@ -7,6 +7,10 @@
 //! dependency on this crate mount just the byte codecs in `encoding.rs`
 //! by `#[path]`. Cargo consumers also get bounded messages, field grammar,
 //! driven request routing and reply storage in `frame` and `control`.
+//!
+//! It also says which characters of a text a reader cannot see:
+//! `is_invisible` names them, in `invisible.rs`, mounted alone the same
+//! way, and `visible::parts` splits a text at those that need a mark.
 //! Decoders that must tolerate whitespace, either case, or a streaming
 //! MIME body keep their own rules where those rules are the protocol's.
 
@@ -16,10 +20,13 @@
 pub mod control;
 mod encoding;
 pub mod frame;
+mod invisible;
+pub mod visible;
 
 pub use encoding::{
     base64, base64_into, from_base64, from_base64_into, from_hex, from_hex_into, hex, hex_into,
 };
+pub use invisible::is_invisible;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]

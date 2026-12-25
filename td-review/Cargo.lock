@@ -83,6 +83,7 @@ version = "0.1.0"
 dependencies = [
  "td-alloc",
  "td-alloc-std",
+ "td-encoding",
  "td-fs",
  "td-ui",
 ]

@@ -9,6 +9,7 @@
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
+use td_encoding::visible::{parts, Part};
 
 pub const RED: u8 = 31;
 pub const GREEN: u8 = 32;
@@ -114,24 +115,50 @@ impl Line {
     }
 }
 
-/// Placeholder for a character that must never be shown as itself.
+/// Placeholder for a control character, which must never be shown as itself.
 const REPLACEMENT: char = '\u{b7}';
 
-/// True for anything that could steer a terminal or misrepresent the text:
-/// C0 and C1 controls (U+009B is CSI on xterm) plus the bidi overrides that
-/// make a diff read in an order the bytes do not have. The window draws a
-/// control as the replacement glyph anyway; the headless modes print to a
-/// terminal, and one rule for both keeps a refname shown the same in each.
-fn is_hostile(ch: char) -> bool {
-    ch.is_control() || matches!(ch as u32, 0x202a..=0x202e | 0x2066..=0x2069 | 0x200e | 0x200f)
+/// `text` as its reader may see it, tabs left for the caller to lay out.
+/// Two things are never passed on: a C0 or C1 control (U+009B is CSI on
+/// xterm), which could steer a terminal, is the replacement glyph the
+/// window draws anyway, and a character that shows nothing or turns the
+/// text around it is its number, `<U+202E>`. One rule for the window and
+/// the headless modes keeps a refname shown the same in each.
+fn shown(text: &str) -> impl Iterator<Item = char> + '_ {
+    parts(text).flat_map(|part| {
+        let (text, hidden) = match part {
+            Part::Text(text) => (text, None),
+            Part::Hidden(c) => ("", Some(c)),
+        };
+        text.chars()
+            .map(|c| match c {
+                '\t' => c,
+                c if c.is_control() => REPLACEMENT,
+                c => c,
+            })
+            .chain(hidden.into_iter().flat_map(number))
+    })
 }
 
-/// Replace anything hostile, leaving the text otherwise intact. For output
+/// `<U+202E>`, in the four digits or more that Unicode writes.
+fn number(c: char) -> impl Iterator<Item = char> {
+    let code = u32::from(c);
+    let digits = (0..6u32).rev().filter_map(move |at| {
+        let rest = code >> (4 * at);
+        if at >= 4 && rest == 0 {
+            return None;
+        }
+        char::from_digit(rest & 15, 16).map(|c| c.to_ascii_uppercase())
+    });
+    "<U+".chars().chain(digits).chain(['>'])
+}
+
+/// `text` as shown, a tab as the control it is. For output
 /// that does not go through a [`Frame`] — `--list` and the headless `--land`
 /// log still print refnames, subjects and raw git output to a terminal.
 pub fn scrub(text: &str) -> String {
-    text.chars()
-        .map(|c| if is_hostile(c) { REPLACEMENT } else { c })
+    shown(text)
+        .map(|c| if c == '\t' { REPLACEMENT } else { c })
         .collect()
 }
 
@@ -141,8 +168,9 @@ pub fn scrub_lines(text: &str) -> String {
     text.lines().map(scrub).collect::<Vec<_>>().join("\n")
 }
 
-/// Expand tabs to 8-column stops, replace hostile characters and clip to
-/// `cols` cells. Returns the clipped text and the cells it occupies.
+/// Expand tabs to 8-column stops, replace what must not be shown as itself
+/// and clip to `cols` cells. Returns the clipped text and the cells it
+/// occupies.
 ///
 /// A cell is one scalar: td-ui's text run gives every scalar its own cell,
 /// wide or combining alike, so a column padded here lines up in the window
@@ -150,7 +178,7 @@ pub fn scrub_lines(text: &str) -> String {
 pub fn sanitize(text: &str, cols: usize) -> (String, usize) {
     let mut out = String::with_capacity(text.len().min(cols.saturating_mul(4)));
     let mut width = 0usize;
-    for ch in text.chars() {
+    for ch in shown(text) {
         if width >= cols {
             break;
         }
@@ -162,7 +190,7 @@ pub fn sanitize(text: &str, cols: usize) -> (String, usize) {
             }
             continue;
         }
-        out.push(if is_hostile(ch) { REPLACEMENT } else { ch });
+        out.push(ch);
         width += 1;
     }
     (out, width)
@@ -223,9 +251,9 @@ pub fn wrapped_len<'a>(lines: impl IntoIterator<Item = &'a Line>, cols: usize) -
     })
 }
 
-/// The cells `text` takes once its tabs are expanded, as `sanitize` lays it.
+/// The cells `text` takes, as `sanitize` lays it.
 fn cells(text: &str) -> usize {
-    text.chars().fold(0usize, |width, ch| {
+    shown(text).fold(0usize, |width, ch| {
         if ch == '\t' {
             (width / 8 + 1) * 8
         } else {
@@ -301,9 +329,8 @@ pub struct Document {
 }
 
 impl Document {
-    /// `lines` as one text, a line each, every hostile scalar but the tab
-    /// replaced as `sanitize` replaces it. Tabs stay for the pane to lay out
-    /// and for a copy to carry.
+    /// `lines` as one text, a line each, with what `sanitize` replaces
+    /// replaced. Tabs stay for the pane to lay out and for a copy to carry.
     pub fn new(id: u64, lines: &[Line]) -> Document {
         let mut text = String::new();
         let mut styles = Vec::new();
@@ -312,15 +339,9 @@ impl Document {
                 text.push('\n');
             }
             let start = text.len();
-            text.extend(line.text.chars().map(|c| {
-                // td-ui's decoder drops a leading byte-order mark, which
-                // would shift every range after it.
-                if (c != '\t' && is_hostile(c)) || c == '\u{feff}' {
-                    REPLACEMENT
-                } else {
-                    c
-                }
-            }));
+            // A byte-order mark is replaced too: td-ui's decoder drops a
+            // leading one, which would shift every range after it.
+            text.extend(shown(&line.text));
             if line.style != Style::PLAIN && text.len() > start {
                 styles.push((start..text.len(), line.style));
             }
@@ -624,8 +645,33 @@ mod tests {
     fn sanitize_replaces_c1_and_bidi() {
         // U+009B is CSI on xterm; the bidi overrides reorder rendered text.
         assert_eq!(sanitize("a\u{9b}2Jb", 40).0, "a\u{b7}2Jb");
-        assert_eq!(sanitize("a\u{202e}b", 40).0, "a\u{b7}b");
-        assert_eq!(sanitize("a\u{2066}b", 40).0, "a\u{b7}b");
+        assert_eq!(sanitize("a\u{202e}b", 40).0, "a<U+202E>b");
+        assert_eq!(sanitize("a\u{2066}b", 40).0, "a<U+2066>b");
+    }
+
+    #[test]
+    fn what_shows_nothing_is_shown_by_its_number() {
+        for (text, want) in [
+            ("a\u{200b}b", "a<U+200B>b"),
+            ("\u{ad}\u{61c}\u{feff}", "<U+00AD><U+061C><U+FEFF>"),
+            ("x\u{e0041}\u{fe0f}", "x<U+E0041><U+FE0F>"),
+            (
+                "👩\u{200d}💻 ❤\u{fe0f} می\u{200c}خواهم",
+                "👩\u{200d}💻 ❤\u{fe0f} می\u{200c}خواهم",
+            ),
+        ] {
+            assert_eq!(scrub(text), want, "{text:?}");
+            let cells = want.chars().count();
+            assert_eq!(sanitize(text, 40), (want.to_string(), cells));
+            let line = Line::plain(text);
+            assert_eq!(
+                wrapped_len([&line], 4),
+                wrap(std::slice::from_ref(&line), 4).len()
+            );
+            assert_eq!(Document::new(1, &[line]).text, want);
+        }
+        // A mark is clipped and wrapped like any other text.
+        assert_eq!(sanitize("a\u{200b}", 4), ("a<U+".to_string(), 4));
     }
 
     /// The window draws one scalar a cell, wide and combining alike, so that
@@ -653,7 +699,7 @@ mod tests {
     #[test]
     fn scrub_neutralises_without_clipping() {
         assert_eq!(scrub("a\x1b[2Jb"), "a\u{b7}[2Jb");
-        assert_eq!(scrub("a\u{202e}b"), "a\u{b7}b");
+        assert_eq!(scrub("a\u{202e}\tb"), "a<U+202E>\u{b7}b");
         assert_eq!(scrub("plain text stays"), "plain text stays");
         assert_eq!(scrub_lines("a\x1bb\nc"), "a\u{b7}b\nc");
     }

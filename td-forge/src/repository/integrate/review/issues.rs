@@ -188,7 +188,7 @@ impl<A: Reservations> Rows<'_, '_, A> {
             r#"<article><div><a href="/?issue={}">"#,
             entry.number
         ))?;
-        page.escape(entry.title.as_bytes(), true)?;
+        page.plain_text(entry.title.as_bytes(), true)?;
         page.markup(format_args!("</a><br><small>#{} &middot; ", entry.number))
     }
 
@@ -462,7 +462,7 @@ fn one(
             let (version, open, rank) = (number(&r, 0)?, store::flag(&r, 1)?, number(&r, 2)?);
             let (area, title, description) = (text(&r, 3)?, text(&r, 4)?, text(&r, 5)?);
             page.markup(format_args!(r#"<div class="row"><h1>#{id} "#))?;
-            page.escape(title.as_bytes(), true)?;
+            page.plain_text(title.as_bytes(), true)?;
             page.text(r#"</h1><nav class="tools"><a href="/?issues=open">Issues</a><a href="/?issues=new">New issue</a></nav></div>"#)?;
             notice(page, again)?;
             let state = if open { heading(rank)? } else { "Closed" };
@@ -473,7 +473,7 @@ fn one(
                 ("", "") => {}
                 (reason, "") => {
                     page.text("<p>Closed: ")?;
-                    page.escape(reason.as_bytes(), true)?;
+                    page.plain_text(reason.as_bytes(), true)?;
                     page.text("</p>")?;
                 }
                 (_, commit) => page.markup(format_args!("<p>Landed in <code>{commit}</code></p>"))?,
@@ -483,7 +483,7 @@ fn one(
                 page.text(r#"<form method="post" action="/issue"><p>Claimed by "#)?;
                 branch(page, claim)?;
                 page.text(", ")?;
-                page.escape(text(&r, 13)?.as_bytes(), true)?;
+                page.plain_text(text(&r, 13)?.as_bytes(), true)?;
                 page.markup(format_args!(
                     r#", until {} unless renewed. <button name="release" value="{id}">Release</button></p></form>"#,
                     overrides::Utc(u64::try_from(store::until(&r, 14)?).map_err(|_| invalid())?)
@@ -492,13 +492,13 @@ fn one(
             page.add(&prs.body)?;
             if !description.is_empty() {
                 page.text(r#"<pre class="commit">"#)?;
-                page.escape(description.as_bytes(), true)?;
+                page.plain_text(description.as_bytes(), true)?;
                 page.text("</pre>")?;
             }
             page.text(r#"<p class="total">Filed by "#)?;
-            page.escape(text(&r, 8)?.as_bytes(), true)?;
+            page.plain_text(text(&r, 8)?.as_bytes(), true)?;
             page.markup(format_args!(", {}. Last changed by ", utc(&r, 9)?))?;
-            page.escape(text(&r, 10)?.as_bytes(), true)?;
+            page.plain_text(text(&r, 10)?.as_bytes(), true)?;
             page.markup(format_args!(", {}.</p>", utc(&r, 11)?))?;
             let typed = again.map_or(Typed::Nothing, |again| again.typed);
             if open {
@@ -510,9 +510,9 @@ fn one(
                 // There is no form left to show it in.
                 if let Typed::Text { title, text, .. } = typed {
                     page.text(r#"<h2>What you wrote</h2><pre class="commit">"#)?;
-                    page.escape(title.as_bytes(), true)?;
+                    page.plain_text(title.as_bytes(), true)?;
                     page.text("\n\n")?;
-                    page.escape(text.as_bytes(), true)?;
+                    page.plain_text(text.as_bytes(), true)?;
                     page.text("</pre>")?;
                 }
                 Ok(())
@@ -590,7 +590,7 @@ pub(super) fn named(
         lead = "<br>";
         let number = number(&r, 0)?;
         page.markup(format_args!(r#"<a href="/?issue={number}">#{number} "#))?;
-        page.escape(text(&r, 1)?.as_bytes(), true)?;
+        page.plain_text(text(&r, 1)?.as_bytes(), true)?;
         Ok(page.text("</a>")?)
     })?;
     if lead == "<br>" {

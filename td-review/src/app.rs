@@ -5449,9 +5449,9 @@ mod tests {
                 Line::plain("\u{202e}x"),
             ],
         );
-        assert_eq!(doc.text, "+a\tb\u{b7}[31m\n\n\u{b7}x");
+        assert_eq!(doc.text, "+a\tb\u{b7}[31m\n\n<U+202E>x");
         let marked = Document::new(2, &[Line::new("\u{feff}+x", Style::fg(GREEN))]);
-        assert_eq!(marked.text, "\u{b7}+x");
+        assert_eq!(marked.text, "<U+FEFF>+x");
         assert_eq!(doc.styles, vec![(0..10, Style::fg(GREEN))]);
     }
 

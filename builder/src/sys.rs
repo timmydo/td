@@ -668,24 +668,13 @@ fn kill_audit_line(
     .collect()
 }
 
+#[path = "../../td-encoding/src/invisible.rs"]
+mod invisible;
+
 /// A character a record may not carry: a control (every newline is one) or
-/// a Unicode format or separator character (bidi overrides and isolates,
-/// zero-width joiners and spaces, the line and paragraph separators, the
-/// interlinear annotations, the invisible tag block) that a viewer honours
-/// without it being a control.
+/// one that a viewer honours without showing it, joiners included.
 fn hides_or_breaks_a_line(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{E0000}'..='\u{E007F}'
-        )
+    c.is_control() || invisible::is_invisible(c)
 }
 
 /// The target's command line as `/proc` shows it now, NULs read as spaces and
@@ -1803,7 +1792,7 @@ mod tests {
     #[test]
     fn a_target_cannot_forge_a_record_through_its_command_line() {
         let forged = "sleep 300\n0s td-builder[1 x] SIGKILL pid 1 because forged; sent; \
-                      cmdline: \u{202E}sh\x1b[2K\t\u{2028}";
+                      cmdline: \u{202E}sh\x1b[2K\t\u{2028}\u{3164}\u{E0101}.";
         let line = kill_audit_line(KillTarget::Pid(7), SIGKILL, forged, "why", &Ok(()));
         assert_eq!(line.lines().count(), 1, "{line:?}");
         assert!(!line.chars().any(hides_or_breaks_a_line), "{line:?}");
@@ -1811,7 +1800,7 @@ mod tests {
         assert!(head.ends_with(" SIGKILL pid 7 because why; sent"), "{head}");
         assert_eq!(
             tail,
-            "sleep 300 0s td-builder[1 x] SIGKILL pid 1 because forged; sent; cmdline:  sh [2K  "
+            "sleep 300 0s td-builder[1 x] SIGKILL pid 1 because forged; sent; cmdline:  sh [2K    ."
         );
     }
 

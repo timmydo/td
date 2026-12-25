@@ -1884,6 +1884,10 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         ) {
             sel.add_preflight("net-test");
         }
+        // The build engine compiles this one file in by path (`sys.rs`).
+        if p == "td-encoding/src/invisible.rs" {
+            sel.add_target("check-engine");
+        }
         sel.add_target("check");
         sel.add_target("recipe-checks");
         return;
@@ -19539,6 +19543,25 @@ mod tests {
                     .any(|cmd| cmd_manifest_crate(cmd) == Some(name)),
                 "{name}"
             );
+        }
+    }
+
+    /// `every_builder_embed_is_fingerprinted` holds the list to the code.
+    #[test]
+    fn a_source_the_engine_includes_selects_the_engine_check() {
+        let root = repo_root();
+        if discover_gate_crates(&root).is_err() {
+            eprintln!("SKIP: no roster crates (builder-only sandbox)");
+            return;
+        }
+        for path in crate::engine_set::INCLUDED {
+            if path.ends_with(".rs") {
+                let targets = compute_selection(&root, &[path.to_string()]).targets;
+                assert!(
+                    targets.iter().any(|target| target == "check-engine"),
+                    "{path}: {targets:?}"
+                );
+            }
         }
     }
 

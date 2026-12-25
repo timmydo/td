@@ -3764,7 +3764,7 @@ executable, including additions. These counts use the combined replay
 diff without reading blobs. It lists the first 200 commit subjects,
 each linking its commit page, and links the 201st commit's page for
 the rest. Limit each UTF-8 excerpt to 96 bytes and its escaped form,
-where a CR or directional control becomes a 15-byte marker, to 256
+where a [mark](#characters-that-do-not-show) takes up to 16 bytes, to 256
 bytes, ending it in an ellipsis where either bound cuts it. The list's
 subjects then take at most 80 KiB of the page. Below each subject, in
 details that are open where the PR has one commit, is the rest of its
@@ -3839,7 +3839,8 @@ no line comments. Renames with changed content remain a deletion and
 an addition.
 
 Compare lines of UTF-8 without NUL up to 128 KiB and 4,096 lines on
-each side. Show CR, missing final LF and directional controls
+each side. Show CR, missing final LF and
+[characters that do not show](#characters-that-do-not-show)
 explicitly. Keep common ends and align the middle by longest common
 subsequence up to 1,048,576 cells and 32 MiB of line comparison work.
 Otherwise a file page shows the entire middle as a replacement and a
@@ -3877,6 +3878,37 @@ Blob reads and their delta reconstruction are bounded only by each
 reader's own work budget and the clock. A page can hold a pair of
 blobs of up to 64 MiB each while it counts or compares. Size the
 front end's memory limit for that.
+
+#### Characters that do not show
+
+A reader approves what the page shows them, so every page that shows a
+change, a path, a commit message, an issue, a comment, a report or a
+review puts a mark with the number, `U+200B`, in place of each character
+that shows nothing or turns the text around it. td-encoding's
+`is_invisible` names them once for these pages, td-review's window and
+td-builder's records: Unicode's default-ignorable characters, among them
+the zero-width, directional, tag and variation characters, with the line
+and paragraph separators, annotation controls and the blank fillers. A
+CR is marked too. Combining marks show and are never marked. Neither is a
+space of another width: it shows as a space.
+
+`visible::parts` leaves a joiner or selector unmarked only where writing
+needs it, directly after the character it works on:
+
+- a variation selector 15 or 16 after an emoji or symbol, or 16 between
+  a digit, `#` or `*` and the keycap;
+- a zero-width joiner between two emoji, and the tag characters that
+  spell the flags of England, Scotland and Wales;
+- a zero-width joiner or non-joiner after the virama of an Indian or
+  Sinhala script, and a non-joiner between two Arabic letters, as Persian
+  writes it.
+
+Every other one is marked, a second in a row included, also where a rarer
+script or an ideograph variant would use it: the text stays readable
+beside the mark, and hidden data does not pass as writing.
+
+A form's fields hold the text itself, unmarked, since saving them must
+not change it; the page above the form shows the marks.
 
 ### Review feedback
 

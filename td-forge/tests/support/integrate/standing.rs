@@ -1654,6 +1654,31 @@ fn the_since_page_says_when_main_moved() {
     assert!(outcome(&f));
 }
 
+/// The names, commits and lines an approver did not see yet come with a
+/// mark in place of each character that does not show.
+#[test]
+#[ignore = "requires host Git"]
+fn the_since_page_marks_what_does_not_show() {
+    let (f, ..) = approved("branch");
+    let file = "b/n\u{200b}.rs";
+    fs::write(f.scratch.join(file), "one\u{e0041}\n").unwrap();
+    f.git(&["add", file]);
+    let author = "--author=Al\u{2066}ex <alex@example.org>";
+    f.git(&["commit", author, "-m", "Add\u{3164} it"]);
+    push(&f);
+    let html = view(&f, &format!("since={}", ready(&f).ticket));
+    for part in [
+        "<bdi>b/n<em>U+200B</em>.rs</bdi>",
+        "<bdi>Add<em>U+3164</em> it</bdi>",
+        "<bdi>Al<em>U+2066</em>ex",
+        "+one<em>U+E0041</em>",
+    ] {
+        assert!(html.contains(part), "{part} {html}");
+    }
+    let hidden = ['\u{200b}', '\u{e0041}', '\u{2066}', '\u{3164}'];
+    assert!(!html.contains(hidden), "{html}");
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn a_cut_since_page_still_lists_every_file() {

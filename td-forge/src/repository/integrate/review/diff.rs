@@ -2,6 +2,7 @@
 use super::*;
 use crate::html::MAX_PAGE;
 use stat::Stat;
+use td_encoding::visible::{parts, Part};
 use td_git::object::{Commit, Committer};
 
 #[derive(Clone, Copy)]
@@ -39,27 +40,31 @@ impl<A: Reservations> Page<'_, A> {
     pub(super) fn review_text(&mut self, bytes: &[u8], source: bool) -> Render {
         for (i, part) in bytes.split(|&b| b == b'\r').enumerate() {
             if i != 0 {
-                self.text("<em>U+000D</em>")?;
+                self.mark('\r')?;
             }
-            self.review_part(part, source)?;
+            self.plain_text(part, source)?;
         }
         Ok(())
     }
 
-    fn review_part(&mut self, bytes: &[u8], source: bool) -> Render {
+    /// `escape` for text a person wrote, with a mark for each character
+    /// its reader would not see. For element content only: an attribute
+    /// and a text area hold no markup.
+    pub(super) fn plain_text(&mut self, bytes: &[u8], source: bool) -> Render {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return self.escape(bytes, source);
         };
-        let mut start = 0;
-        for (i, c) in text.char_indices() {
-            if matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-            {
-                self.escape(bytes.get(start..i).ok_or(Error::Limit)?, source)?;
-                self.markup(format_args!("<em>U+{:04X}</em>", c as u32))?;
-                start = i + c.len_utf8();
+        for part in parts(text) {
+            match part {
+                Part::Text(text) => self.escape(text.as_bytes(), source)?,
+                Part::Hidden(c) => self.mark(c)?,
             }
         }
-        self.escape(bytes.get(start..).ok_or(Error::Limit)?, source)
+        Ok(())
+    }
+
+    fn mark(&mut self, c: char) -> Render {
+        self.markup(format_args!("<em>U+{:04X}</em>", u32::from(c)))
     }
 }
 
@@ -573,9 +578,9 @@ pub(super) fn subject(line: Option<&str>) -> &str {
 }
 
 /// Escape text up to a raw and an escaped bound, ending it with an
-/// ellipsis and answering true where either cuts it. Markers for CR and
-/// directional controls take 15 bytes each, so the escaped bound is what
-/// keeps the output small.
+/// ellipsis and answering true where either cuts it. A mark for a CR or
+/// an invisible character takes up to 16 bytes, so the escaped bound is
+/// what keeps the output small.
 fn clip(
     page: &mut Page<'_, impl Reservations>,
     text: &str,
@@ -584,21 +589,32 @@ fn clip(
     source: bool,
 ) -> Result<bool, Error> {
     let start = page.body.len();
-    let n = text.floor_char_boundary(raw);
-    let mut buf = [0; 4];
-    for c in text.get(..n).ok_or(Error::Limit)?.chars() {
-        let mark = page.body.len();
-        page.review_text(c.encode_utf8(&mut buf).as_bytes(), source)?;
-        if page.body.len() - start > escaped {
-            page.body.truncate(mark);
-            page.text("…")?;
-            return Ok(true);
+    let mut left = raw;
+    let mut one = [0; 4];
+    // The whole text decides what is marked, so a cut changes no mark.
+    for part in parts(text) {
+        let (piece, hidden) = match part {
+            Part::Text(piece) => (piece, false),
+            Part::Hidden(c) => (&*c.encode_utf8(&mut one), true),
+        };
+        let mut buf = [0; 4];
+        for c in piece.chars() {
+            let before = page.body.len();
+            let fits = c.len_utf8() <= left;
+            if fits && (hidden || c == '\r') {
+                page.mark(c)?;
+            } else if fits {
+                page.escape(c.encode_utf8(&mut buf).as_bytes(), source)?;
+            }
+            if !fits || page.body.len() - start > escaped {
+                page.body.truncate(before);
+                page.text("…")?;
+                return Ok(true);
+            }
+            left -= c.len_utf8();
         }
     }
-    if n < text.len() {
-        page.text("…")?;
-    }
-    Ok(n < text.len())
+    Ok(false)
 }
 
 /// A subject excerpt, small enough for a row, and whether it was cut.
@@ -1339,6 +1355,25 @@ mod tests {
         assert_eq!(marked.matches("<em>").count(), 17);
         assert_eq!(marked.matches("</em>").count(), 17);
         assert!(marked.len() <= SUBJECT_ESCAPED + "…".len());
+        assert_eq!(show("a\u{200b}b"), "a<em>U+200B</em>b");
+        // Cut inside an emoji, whose joiner is still the emoji's.
+        let emoji = format!("{}👩\u{200d}💻", "a".repeat(90));
+        assert_eq!(show(&emoji), format!("{}👩…", "a".repeat(90)));
+        let emoji = format!("{}👩\u{200d}💻", "a".repeat(89));
+        assert_eq!(show(&emoji), format!("{}👩\u{200d}…", "a".repeat(89)));
+    }
+
+    #[test]
+    fn invisible_characters_are_marked_and_joined_writing_is_not() {
+        let show = |s: &str| rendered(|page| Ok(page.review_text(s.as_bytes(), true)?));
+        assert_eq!(
+            show("fn\u{200b} x\u{fe0f}(\"\u{e0068}\u{e0069}\u{ad}\u{202e}\")\r"),
+            "fn<em>U+200B</em> x<em>U+FE0F</em>(&quot;<em>U+E0068</em><em>U+E0069</em>\
+             <em>U+00AD</em><em>U+202E</em>&quot;)<em>U+000D</em>"
+        );
+        for kept in ["👩🏽\u{200d}💻 ❤\u{fe0f}", "می\u{200c}خواهم", "e\u{301}"] {
+            assert_eq!(show(kept), kept);
+        }
     }
 
     #[test]
@@ -1347,12 +1382,13 @@ mod tests {
             format!("x{}", "\r".repeat(95)),
             "\u{061c}".repeat(48),
             "\u{202e}".repeat(32),
+            "\u{e0041}".repeat(24),
             "\"".repeat(96),
         ];
         let series: Vec<Revision> = (0..201)
             .map(|i| Revision {
                 id: Id::Sha1([0; 20]),
-                body: format!("tree 0\n\n{}\n\nbody", worst.get(i % 4).unwrap()).into_bytes(),
+                body: format!("tree 0\n\n{}\n\nbody", worst.get(i % 5).unwrap()).into_bytes(),
             })
             .collect();
         let html = rendered(|page| {

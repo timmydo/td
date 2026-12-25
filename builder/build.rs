@@ -115,11 +115,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// the host-only ones `engine_set` names, this script, this crate's manifest,
 /// the engine crate's `src/` and manifest, the workspace manifest and lock,
 /// the repo's cargo config where present, since it shapes the binary as the
-/// manifests do, `seed/seed-digests.txt` and `seed/local-source-roster.txt`,
-/// which `main.rs` compiles in, and
-/// `recipes/src/debian-root.lock`, which `build_root.rs` compiles in — as
-/// (path, file digest) pairs in path order. `td-builder
-/// engine-fingerprint` prints it, and the evaluator keys a recipe check's
+/// manifests do, and the files those sources include from elsewhere
+/// (`engine_set::INCLUDED`) — as (path, file digest) pairs in path order.
+/// `td-builder engine-fingerprint` prints it, and the evaluator keys a recipe check's
 /// verdict memo and plan memo on it in place of the binary's bytes: an edit
 /// to the routing, the check loop or a gate re-keys nothing, an edit to any
 /// source a build can execute re-keys everything, and a binary reports the
@@ -139,14 +137,11 @@ fn engine_source_fingerprint(manifest_dir: &Path) -> Result<String, Box<dyn Erro
         "builder/build.rs",
         "builder/Cargo.toml",
         "engine/Cargo.toml",
-        "td-calendar/src/gregorian.rs",
         "Cargo.toml",
         "Cargo.lock",
-        "seed/seed-digests.txt",
-        "seed/local-source-roster.txt",
-        "recipes/src/debian-root.lock",
     ]
     .iter()
+    .chain(engine_set::INCLUDED)
     .map(|rel| root.join(rel))
     .collect();
     // The repo's cargo config, when present. Its directory is what cargo
@@ -170,8 +165,6 @@ fn engine_source_fingerprint(manifest_dir: &Path) -> Result<String, Box<dyn Erro
     walk_sources(&src, &src, &host_only, &mut files)?;
     let engine_src = root.join("engine/src");
     walk_sources(&engine_src, &engine_src, &|_, _| false, &mut files)?;
-    files.push(root.join("td-inflate/src/gzip.rs"));
-    files.push(root.join("td-alloc/src/lib.rs"));
     files.sort();
     let mut h = sha256::Sha256::new();
     for file in &files {

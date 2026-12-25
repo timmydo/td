@@ -260,3 +260,23 @@ fn lists_are_paged_filtered_and_searched() {
         .contains("<option selected>td-web</option>"));
     assert!(!site.get("issues=new", 200).contains("td-web"));
 }
+
+/// The text shows a mark in place of what its reader would not see; the
+/// form that edits it holds the text as it is.
+#[test]
+#[ignore = "requires host Git"]
+fn invisible_characters_in_an_issue_are_marked_outside_its_form() {
+    let (f, _) = start("sha1", "branch");
+    let (_service, site) = site(&f);
+    site.saved(
+        "new=issue&area=other&title=A%E2%80%8Bb&text=c%F3%A0%81%81d",
+        1001,
+    );
+    assert!(site
+        .get("issues=open", 200)
+        .contains(">A<em>U+200B</em>b</a>"));
+    let page = site.get("issue=1001", 200);
+    assert!(page.contains("<h1>#1001 A<em>U+200B</em>b</h1>"), "{page}");
+    assert!(page.contains("<pre class=\"commit\">c<em>U+E0041</em>d</pre>"));
+    assert!(page.contains("value=\"A\u{200b}b\"") && page.contains("\nc\u{e0041}d</textarea>"));
+}

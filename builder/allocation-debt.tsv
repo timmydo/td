@@ -1,7 +1,7 @@
 # Production allocation debt: path, operation, count. See td-alloc/DESIGN.md.
-builder/build.rs	allocating-conversion	13
+builder/build.rs	allocating-conversion	11
 builder/build.rs	allocation-macro	8
-builder/build.rs	unchecked-growth-or-clone	7
+builder/build.rs	unchecked-growth-or-clone	5
 builder/src/affected.rs	allocating-constructor	1
 builder/src/affected.rs	allocating-conversion	119
 builder/src/affected.rs	allocation-macro	146

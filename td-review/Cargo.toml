@@ -24,10 +24,12 @@ gate-test-args = "--bins"
 name = "td-review"
 path = "src/main.rs"
 
-# The window toolkit, fallible branch snapshots, and atomic repository-list writes.
+# The window toolkit, fallible branch snapshots, atomic repository-list writes,
+# and which characters a reader cannot see.
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-alloc-std = { path = "../td-alloc-std" }
+td-encoding = { path = "../td-encoding" }
 td-fs = { path = "../td-fs" }
 td-ui = { path = "../td-ui" }
 
