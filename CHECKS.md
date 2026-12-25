@@ -25,9 +25,11 @@ the oracles after the host preflight.
   commands and reader closure. The preflight enforces allocation and lock
   policy, formatting, frozen tests and Clippy, native fixtures, offline
   crypto wrappers and declared no_std checks. The workspace tests must
-  report a positive passing count. Only individual commands get preflight
-  verdicts. No aggregate gate pass can turn a narrowed run into full
-  roster coverage.
+  report a positive passing count. The roster supplies the crate and
+  action for each command. Selection, grouping and scheduling use those
+  fields. The rendered command remains the execution and journal format.
+  Only individual commands get preflight verdicts. No aggregate gate
+  pass can turn a narrowed run into full roster coverage.
 * `stage0-cold-start` makes a fresh placement in a private user and mount
   namespace, hiding any existing `/var/guix` behind an empty directory.
   Its canonical path must match the warm placement. Both host stage0

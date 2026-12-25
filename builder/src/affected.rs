@@ -2086,11 +2086,6 @@ fn render_gate_command(
     Ok(cmd)
 }
 
-/// Whether a cargo-test command is the format check.
-fn is_format_check(command: &str) -> bool {
-    command.ends_with(" gate-crates fmt --all")
-}
-
 pub(crate) fn net_test_cargo(
     admission: &allocation::Alloc,
     root: &Path,
@@ -2145,102 +2140,94 @@ fn preflight_cmd(
     root: &Path,
     name: &str,
     changed: &[String],
-) -> Option<String> {
+) -> Option<std::borrow::Cow<'static, str>> {
+    use std::borrow::Cow;
     match name {
-        "shell-syntax" => Some(format!("  {}", SHELL_SYNTAX)),
-        "start-bootstrap" => Some("  sh tests/start.sh".to_string()),
-        "host-run-entry" => Some("  sh tests/host-run.sh".to_string()),
-        "heal-revert" => Some("  sh tests/heal-revert.sh".to_string()),
+        "shell-syntax" => Some(Cow::Owned(format!("  {}", SHELL_SYNTAX))),
+        "start-bootstrap" => Some(Cow::Borrowed("  sh tests/start.sh")),
+        "host-run-entry" => Some(Cow::Borrowed("  sh tests/host-run.sh")),
+        "heal-revert" => Some(Cow::Borrowed("  sh tests/heal-revert.sh")),
         // Rendered from the SAME list that runs, so a scoped run cannot print a
         // command it will not issue — the dry run is what a reader trusts.
-        "cargo-test" => match cargo_test_cmds(admission, memo, root, changed) {
-            Ok(cmds) => Some(render_cargo_test(&cmds)),
-            // A dry run must not print a command set it could not compute. The
-            // render is what a reader trusts, so an unreadable roster says so
-            // here rather than quietly advertising a narrower run.
-            Err(e) => Some(format!("  cargo-test: UNAVAILABLE — {e}")),
-        },
+        "cargo-test" => {
+            let line = match cargo_test_cmds(admission, memo, root, changed) {
+                Ok(cmds) => render_cargo_test(admission, &cmds),
+                Err(e) if e.is_empty() => None,
+                Err(e) => allocation::format_in(
+                    admission,
+                    format_args!("  cargo-test: UNAVAILABLE — {e}"),
+                )
+                .ok(),
+            };
+            Some(line.map(Cow::Owned).unwrap_or(Cow::Borrowed(
+                "  cargo-test: UNAVAILABLE — buffer allocation refused",
+            )))
+        }
         // Named as the other lines name it; the run spells out this binary.
-        "format" => Some("  td-builder gate-crates fmt --all".into()),
-        "net-test" => Some("  td-builder gate-crates net-test".into()),
-        "affected-self-test" => Some("  td-builder affected-checks --self-test".to_string()),
-        "local-source-roster" => Some("  td-recipe-eval local-source-roster --check".to_string()),
+        "format" => Some(Cow::Borrowed("  td-builder gate-crates fmt --all")),
+        "net-test" => Some(Cow::Borrowed("  td-builder gate-crates net-test")),
+        "affected-self-test" => Some(Cow::Borrowed("  td-builder affected-checks --self-test")),
+        "local-source-roster" => Some(Cow::Borrowed(
+            "  td-recipe-eval local-source-roster --check",
+        )),
         _ => None,
     }
 }
 
 /// The one-line summary of a cargo-test command set: the historical wording,
 /// with the manifests it will actually visit.
-fn render_cargo_test(cmds: &[String]) -> String {
-    let workspace = cmds.iter().any(|c| c.contains("--workspace"));
-    let mut o = String::from("  rustfmt --check (every Rust file) + cargo test + clippy --frozen");
+fn render_cargo_test(admission: &allocation::Alloc, cmds: &[CargoLeg]) -> Option<String> {
+    let workspace = cmds
+        .iter()
+        .any(|leg| leg.name.is_none() && (leg.is_test() || leg.action == CargoAction::Clippy));
+    let mut output = String::new();
+    let mut append = |s: &str| allocation::push_str_in(admission, &mut output, s).ok();
+    append("  rustfmt --check (every Rust file) + cargo test + clippy --frozen")?;
     if workspace {
-        o.push_str(" --workspace (builder/recipes/engine)");
+        append(" --workspace (builder/recipes/engine)")?;
     }
-    let mut seen: Vec<&str> = Vec::new();
-    for c in cmds {
-        if let Some(krate) = cmd_manifest_crate(c) {
-            if !seen.contains(&krate) {
-                seen.push(krate);
-                if workspace || seen.len() > 1 {
-                    o.push_str(" +");
-                }
-                o.push_str(" --manifest-path ");
-                o.push_str(krate);
-                o.push_str("/Cargo.toml");
-                // Beside the crate that DECLARED them. The old wording appended
-                // the args once at the end of the whole line, which read
-                // correctly only while the one crate that has them sorted last;
-                // over a derived roster that spelling names whichever crate
-                // happens to be final instead. `--all-targets` stays
-                // unrendered, as it always was: this line summarises which
-                // manifests are visited, and clippy flags do not change that.
-                if let Some(args) = declared_test_args(cmds, krate) {
-                    o.push_str(" -- ");
-                    o.push_str(args);
-                }
-                let mut tests = crate_tests(cmds, krate);
-                if let (Some(extra), Some(_)) = (tests.next(), tests.next()) {
-                    if let Some((_, suffix)) = extra
-                        .rsplit_once("force=true' ")
-                        .or_else(|| extra.rsplit_once("/Cargo.toml "))
-                    {
-                        use std::fmt::Write;
-                        let _ = write!(o, " [also {suffix}]");
-                    }
-                }
-                if cmds
-                    .iter()
-                    .any(|cmd| native_command(cmd) && cmd_manifest_crate(cmd) == Some(krate))
-                {
-                    o.push_str(if crate_tests(cmds, krate).next().is_some() {
-                        " [native compositor tool + tests]"
-                    } else {
-                        " [native compositor tool + tests only]"
-                    });
-                }
-            }
+    let mut separator = workspace;
+    for (i, cmd) in cmds.iter().enumerate() {
+        let Some(name) = cmd.member_name() else {
+            continue;
+        };
+        if cmds
+            .iter()
+            .take(i)
+            .any(|leg| leg.member_name() == Some(name))
+        {
+            continue;
+        }
+        if separator {
+            append(" +")?;
+        }
+        separator = true;
+        append(" --manifest-path ")?;
+        append(name)?;
+        append("/Cargo.toml")?;
+        let member = || cmds.iter().filter(|leg| leg.member_name() == Some(name));
+        let primary = member().find(|leg| matches!(leg.action, CargoAction::Test { .. }));
+        if let Some(args) = primary.and_then(CargoLeg::test_suffix) {
+            append(" -- ")?;
+            append(args)?;
+        }
+        if let Some(extra) = member()
+            .find(|leg| matches!(leg.action, CargoAction::ExtraTest { .. }))
+            .and_then(CargoLeg::test_suffix)
+        {
+            append(" [also ")?;
+            append(extra)?;
+            append("]")?;
+        }
+        if member().any(|leg| leg.action == CargoAction::Native) {
+            append(if member().any(CargoLeg::is_test) {
+                " [native compositor tool + tests]"
+            } else {
+                " [native compositor tool + tests only]"
+            })?;
         }
     }
-    o
-}
-
-fn crate_tests<'a>(
-    cmds: &'a [String],
-    krate: &'a str,
-) -> impl DoubleEndedIterator<Item = &'a String> {
-    cmds.iter().filter(move |c| {
-        (c.starts_with("cargo test ") || c.contains(" gate-crates crypto-cargo test "))
-            && cmd_manifest_crate(c) == Some(krate)
-    })
-}
-
-/// The `--` suffix of `krate`'s own `cargo test` command, if it declared one.
-fn declared_test_args<'a>(cmds: &'a [String], krate: &'a str) -> Option<&'a str> {
-    crate_tests(cmds, krate)
-        .next_back()?
-        .split_once(" -- ")
-        .map(|(_, args)| args)
+    Some(output)
 }
 
 struct Header<'a> {
@@ -3911,7 +3898,7 @@ pub(crate) fn gate_crates_cli(
         [op] if op == "cargo-cmds" => match cargo_test_cmds_all(admission, &root) {
             Ok(cmds) if !cmds.is_empty() => {
                 for cmd in cmds {
-                    println!("{cmd}");
+                    println!("{}", cmd.line);
                 }
                 ExitCode::SUCCESS
             }
@@ -4156,16 +4143,6 @@ fn run_shell(root: &Path, script: &str) -> i32 {
         .unwrap_or(1)
 }
 
-/// The group a cargo-test command runs in: its crate's, the workspace's
-/// (None), or the format check's own, so that a drift anywhere fails the
-/// preflight without stopping the workspace suites queued behind it.
-fn cargo_group_key(cmd: &str) -> Option<String> {
-    if is_format_check(cmd) {
-        return Some("(format check)".to_string());
-    }
-    cmd_manifest_crate(cmd).map(str::to_string)
-}
-
 /// Run the cargo commands as one group per manifest — the workspace's and
 /// each crate's — several groups at a time. The commands were one serial
 /// list, and each cargo run left most of the machine idle: a crate's suite
@@ -4201,7 +4178,7 @@ fn cargo_group_key(cmd: &str) -> Option<String> {
 fn run_cargo_groups(
     admission: &allocation::Alloc,
     root: &Path,
-    cmds: &[String],
+    cmds: &[CargoLeg],
     beside: Beside<'_>,
 ) -> i32 {
     let borrow = match lanes_alone(crate::stage0::forge_mode(), beside.jobs) {
@@ -4346,22 +4323,20 @@ fn recorded_duration(lines: &[String], cmd: &str) -> Option<u64> {
 /// first, a group holding a command with no recorded time before every
 /// other, ties in table order. A group is expected to take the sum of its
 /// commands' times.
-fn start_order(
-    groups: &[(Option<String>, Vec<String>)],
-    took: &dyn Fn(&str) -> Option<u64>,
-) -> Vec<(u64, usize)> {
-    let mut order: Vec<(u64, usize)> = groups
-        .iter()
-        .enumerate()
-        .map(|(i, (_, list))| {
-            let total = list
-                .iter()
-                .try_fold(0u64, |sum, cmd| Some(sum.saturating_add(took(cmd)?)));
-            (total.unwrap_or(u64::MAX), i)
-        })
-        .collect();
+fn start_order<K, T>(
+    admission: &allocation::Alloc,
+    groups: &[(K, Vec<T>)],
+    took: &dyn Fn(&T) -> Option<u64>,
+) -> Option<Vec<(u64, usize)>> {
+    let mut order = allocation::with_capacity_in(admission, groups.len()).ok()?;
+    for (i, (_, list)) in groups.iter().enumerate() {
+        let total = list
+            .iter()
+            .try_fold(0u64, |sum, cmd| Some(sum.saturating_add(took(cmd)?)));
+        allocation::push_in(admission, &mut order, (total.unwrap_or(u64::MAX), i)).ok()?;
+    }
     order.sort_unstable_by_key(|&(total, i)| (std::cmp::Reverse(total), i));
-    order
+    Some(order)
 }
 
 /// Whether nothing but the lanes can want the pool's tokens: a check guest
@@ -4397,16 +4372,12 @@ fn run_cargo_groups_with(root: &Path, cmds: &[String], reuse: bool, shared: Opti
     run_cargo_groups_on(
         &allocation::Alloc::UNLIMITED,
         root,
-        cmds,
+        &tests::fixture_legs(cmds),
         reuse,
         shared,
         Some(7),
         None,
     )
-}
-
-fn db_preflight(cmd: &str) -> bool {
-    cmd.starts_with("cargo test ") && cmd_manifest_crate(cmd) == Some("td-db-server")
 }
 
 /// One Cargo command's answer for the forge manifest, with what part of
@@ -4438,14 +4409,15 @@ fn record_cargo(
 
 // The scheduling estimate covers execution alone, even on a contended lane.
 fn time_preflight<T>(
-    cmd: &str,
+    leg: &CargoLeg,
     journal: Option<&crate::verdict_journal::Journal>,
     db: &std::sync::Mutex<crate::check_timing::DbTimes>,
     report: impl Fn(std::fmt::Arguments<'_>),
     run: impl FnOnce() -> T,
 ) -> (T, std::time::Duration) {
     use std::time::Instant;
-    let is_db = db_preflight(cmd);
+    let is_db = leg.db_test();
+    let cmd = &leg.line;
     let mut waiting = None;
     let slot = journal.filter(|_| is_db).and_then(|journal| {
         let slot = journal.hold_db_tests(|| {
@@ -4518,7 +4490,7 @@ struct CargoHost<'a> {
 fn run_cargo_groups_on(
     admission: &allocation::Alloc,
     root: &Path,
-    cmds: &[String],
+    cmds: &[CargoLeg],
     reuse: bool,
     shared: Option<&Path>,
     run_id: Option<u128>,
@@ -4563,20 +4535,20 @@ fn run_cargo_groups_on(
     };
     // Engine-keyed: a plain Cargo run of an uncoupled crate. A canonical
     // line naming no builder is the line that runs.
-    let engine_keyed = |line: &str| {
-        engine_keyed_line(line)
-            && cmd_manifest_crate(line).is_some_and(|name| {
+    let engine_keyed = |cmd: &CargoLeg| {
+        engine_keyed_line(cmd)
+            && cmd.member_name().is_some_and(|name| {
                 coupled
                     .as_ref()
                     .is_some_and(|set| !set.iter().any(|c| c == name))
             })
     };
-    let key_for = |line: &str| match engine_keyed(line) {
+    let key_for = |cmd: &CargoLeg| match engine_keyed(cmd) {
         true => engine_key.as_deref(),
         false => key.as_deref(),
     };
     // The manifest names each command's key by these two entries.
-    let key_name = |line: &str| match (engine_keyed(line), &engine_key, &key) {
+    let key_name = |cmd: &CargoLeg| match (engine_keyed(cmd), &engine_key, &key) {
         (true, Some(_), _) => "cargo-engine",
         (false, _, Some(_)) => "cargo-binary",
         _ => "-",
@@ -4602,10 +4574,18 @@ fn run_cargo_groups_on(
     let mut vouchers = Vouchers::default();
     match (&journal, &key, &engine_key, &tree) {
         (Some(journal), Some(key), Some(engine_key), Some(tree)) => {
-            let (engine_wanted, wanted): (Vec<String>, Vec<String>) = cmds
-                .iter()
-                .map(|c| canon(c))
-                .partition(|line| engine_keyed(line));
+            let (mut engine_wanted, mut wanted) = (Vec::new(), Vec::new());
+            for cmd in cmds {
+                let target = if engine_keyed(cmd) {
+                    &mut engine_wanted
+                } else {
+                    &mut wanted
+                };
+                if allocation::push_in(admission, target, canon(&cmd.line)).is_err() {
+                    eprintln!("affected-checks: cargo preflight storage refused");
+                    return 1;
+                }
+            }
             // A tree's paths, measured once; the engine-keyed weighing
             // ranks by those outside `builder/`, which it sets aside.
             let measure = |from: &str, engine: bool| {
@@ -4638,10 +4618,14 @@ fn run_cargo_groups_on(
                         // read a changed builder file.
                         if changed.iter().any(|p| p.starts_with("builder/")) {
                             let coupled = coupled.as_ref()?;
-                            cleared.retain(|cmd| {
-                                cmd_manifest_crate(cmd)
-                                    .is_none_or(|name| !coupled.iter().any(|c| c == name))
-                            });
+                            for cmd in cmds {
+                                if cmd
+                                    .member_name()
+                                    .is_some_and(|name| coupled.iter().any(|c| c == name))
+                                {
+                                    cleared.remove(&canon(&cmd.line));
+                                }
+                            }
                         }
                         Some(cleared)
                     },
@@ -4672,13 +4656,9 @@ fn run_cargo_groups_on(
     }
     // Appends verdicts for this run's tree, each under its command's key;
     // nothing without a journal.
-    let mark = |lines: &[String]| {
-        let Some(journal) = &journal else {
-            return;
-        };
-        for line in lines {
-            let key = line.splitn(3, '\t').nth(2).and_then(key_for);
-            if let Some(key) = key {
+    let mark = |cmd: &CargoLeg, lines: &[String]| {
+        if let (Some(journal), Some(key)) = (&journal, key_for(cmd)) {
+            for line in lines {
                 journal.record_bounded(
                     key,
                     std::slice::from_ref(line),
@@ -4688,17 +4668,45 @@ fn run_cargo_groups_on(
         }
     };
     let reused = AtomicUsize::new(0);
-    let mut groups: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    let mut groups: Vec<(Option<&str>, Vec<&CargoLeg>)> = Vec::new();
     for cmd in cmds {
-        let key = cargo_group_key(cmd);
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, list)) => list.push(cmd.clone()),
-            None => groups.push((key, vec![cmd.clone()])),
+        let key = cmd.group_key();
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            if allocation::push_in(admission, list, cmd).is_err() {
+                eprintln!("affected-checks: cargo preflight storage refused");
+                return 1;
+            }
+        } else {
+            let mut list = Vec::new();
+            if allocation::push_in(admission, &mut list, cmd).is_err()
+                || allocation::push_in(admission, &mut groups, (key, list)).is_err()
+            {
+                eprintln!("affected-checks: cargo preflight storage refused");
+                return 1;
+            }
         }
     }
     if groups.is_empty() {
         return 0;
     }
+    // Longest first, by what each took when it last ran here, so the run
+    // does not end on a long group started late.
+    // Read and kept only under the run hold, as the passes are.
+    let timings = held.as_ref().and(journal.as_ref());
+    let took = timings
+        .map(|j| j.read_lines(DURATIONS_KEY))
+        .unwrap_or_default();
+    let Some(order) = start_order(admission, &groups, &|cmd| {
+        let line = canon(&cmd.line);
+        if reuse && vouchers.contains_key(&line) {
+            Some(0)
+        } else {
+            recorded_duration(&took, &line)
+        }
+    }) else {
+        eprintln!("affected-checks: cargo scheduling storage refused");
+        return 1;
+    };
     let caller = std::env::var("CARGO_BUILD_JOBS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -4708,7 +4716,7 @@ fn run_cargo_groups_on(
         .iter()
         .filter(|(_, list)| {
             list.iter()
-                .any(|cmd| !(reuse && vouchers.contains_key(&canon(cmd))))
+                .any(|cmd| !(reuse && vouchers.contains_key(&canon(&cmd.line))))
         })
         .count();
     // Hosted, the base grant pays for the first lane and each further one
@@ -4798,21 +4806,6 @@ fn run_cargo_groups_on(
         count: &jobs,
         makeflags: shared_jobs.map(shared_jobs::SharedJobs::makeflags),
     };
-    // Longest first, by what each took when it last ran here, so the run
-    // does not end on a long group started late.
-    // Read and kept only under the run hold, as the passes are.
-    let timings = held.as_ref().and(journal.as_ref());
-    let took = timings
-        .map(|j| j.read_lines(DURATIONS_KEY))
-        .unwrap_or_default();
-    let order = start_order(&groups, &|cmd: &str| {
-        let line = canon(cmd);
-        if reuse && vouchers.contains_key(&line) {
-            Some(0)
-        } else {
-            recorded_duration(&took, &line)
-        }
-    });
     let next = AtomicUsize::new(0);
     let codes: Vec<Mutex<Option<i32>>> = groups.iter().map(|_| Mutex::new(None)).collect();
     // Serializes the REPORTING, not the work.
@@ -4841,8 +4834,9 @@ fn run_cargo_groups_on(
                     };
                     let mut code = 0;
                     let mut ran = false;
-                    let mut passed: Vec<String> = Vec::new();
-                    for cmd in list {
+                    let mut passed: Vec<(&CargoLeg, String)> = Vec::new();
+                    for &leg in list {
+                        let cmd = &leg.line;
                         let line = canon(cmd);
                         if reuse {
                             if let Some(from) = vouchers.get(&line).and_then(|v| v.first()) {
@@ -4856,7 +4850,7 @@ fn run_cargo_groups_on(
                                     root,
                                     &line,
                                     crate::forge_manifest::Answer::Reused,
-                                    key_name(&line),
+                                    key_name(leg),
                                     std::time::Duration::ZERO,
                                     None,
                                 );
@@ -4870,10 +4864,10 @@ fn run_cargo_groups_on(
                             .as_deref()
                             .map(|t| vec![preflight_line(t, PREFLIGHT_FAIL, &line)])
                             .unwrap_or_default();
-                        mark(&failed);
+                        mark(leg, &failed);
                         let mut native = crate::native_tests::NativeTimes::default();
                         let ((offset, (status, output)), elapsed) = time_preflight(
-                            cmd,
+                            leg,
                             journal,
                             db,
                             |message| {
@@ -4885,8 +4879,7 @@ fn run_cargo_groups_on(
                                 let result = run_cargo_captured(
                                     admission,
                                     root,
-                                    cmd,
-                                    &line,
+                                    leg,
                                     jobs,
                                     compositor,
                                     &mut native,
@@ -4902,7 +4895,7 @@ fn run_cargo_groups_on(
                                 0 => crate::forge_manifest::Answer::Pass,
                                 _ => crate::forge_manifest::Answer::Fail,
                             },
-                            key_name(&line),
+                            key_name(leg),
                             elapsed,
                             crate::forge_manifest::cargo_compile_millis(&output),
                         );
@@ -4956,11 +4949,10 @@ fn run_cargo_groups_on(
                             // the key misses): those passes are in doubt too,
                             // and a later edit here could reach them again.
                             let vouching = vouchers.get(&line).map(Vec::as_slice);
-                            mark(&red_lines(
-                                tree.as_deref(),
-                                vouching.unwrap_or_default(),
-                                &line,
-                            ));
+                            mark(
+                                leg,
+                                &red_lines(tree.as_deref(), vouching.unwrap_or_default(), &line),
+                            );
                             code = got;
                             break;
                         }
@@ -4971,8 +4963,19 @@ fn run_cargo_groups_on(
                         // Only if the content is still what the run started on:
                         // a pass over an edit made meanwhile proves neither.
                         if let Some(t) = tree {
-                            if content_tree(root).as_ref() == Some(t) {
-                                passed.push(preflight_line(t, PREFLIGHT_PASS, &line));
+                            if content_tree(root).as_ref() == Some(t)
+                                && allocation::push_in(
+                                    admission,
+                                    &mut passed,
+                                    (leg, preflight_line(t, PREFLIGHT_PASS, &line)),
+                                )
+                                .is_err()
+                            {
+                                eprintln!(
+                                    "affected-checks: cargo preflight result storage refused"
+                                );
+                                code = 1;
+                                break;
                             }
                         }
                     }
@@ -4985,7 +4988,9 @@ fn run_cargo_groups_on(
                             })
                         });
                     if stable {
-                        mark(&passed);
+                        for (leg, record) in &passed {
+                            mark(leg, std::slice::from_ref(record));
+                        }
                     }
                     if let Some(cell) = codes.get(i) {
                         *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(code);
@@ -5225,14 +5230,14 @@ fn cleared_preflights(
             narrow_cargo_commands(admission, memo, root, &roster, changed)
                 .ok()?
                 .iter()
-                .map(|c| canon(c))
+                .map(|c| canon(&c.line))
                 .collect(),
         ),
     };
     Some(
         known
             .iter()
-            .map(|c| canon(c))
+            .map(|c| canon(&c.line))
             .filter(|c| owed.as_ref().is_none_or(|owed| !owed.contains(c)))
             .collect(),
     )
@@ -5491,7 +5496,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "4a1be12896793fb4b765a1e88bcad050e2fe7cf0531493f47fc23494e65c28e4";
+    "4085dc773404a0460c0a443dfb32046161ff8d82afffe2f052d45cef68c0e1c7";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -5524,14 +5529,28 @@ fn reported_engine_fingerprint(path: &Path) -> Option<[u8; 64]> {
 /// of one roster crate: nothing of td-builder's but the cargo runner and
 /// the engine-side executor (`host_bin::run_preflight_line`) takes part
 /// in it. The crate must also not be builder-coupled (`builder_coupled`).
-fn engine_keyed_line(line: &str) -> bool {
-    (line.starts_with("cargo test --frozen --manifest-path td-")
-        || line.starts_with("cargo clippy --frozen --manifest-path td-"))
+fn engine_keyed_line(cmd: &CargoLeg) -> bool {
+    let line = &cmd.line;
+    let Some(name) = cmd.member_name().filter(|name| name.starts_with("td-")) else {
+        return false;
+    };
+    let prefix = match cmd.action {
+        CargoAction::Test { .. } | CargoAction::ExtraTest { .. } => {
+            "cargo test --frozen --manifest-path "
+        }
+        CargoAction::Clippy => "cargo clippy --frozen --manifest-path ",
+        _ => return false,
+    };
+    !cmd.crypto()
+        && line
+            .strip_prefix(prefix)
+            .and_then(|path| path.strip_prefix(name))
+            .and_then(|path| path.strip_prefix("/Cargo.toml"))
+            .is_some_and(|args| args.is_empty() || args.starts_with(' '))
         && !line
             .as_bytes()
             .windows(b"builder".len())
             .any(|w| w.eq_ignore_ascii_case(b"builder"))
-        && cmd_manifest_crate(line).is_some()
 }
 
 /// The roster crates whose tests or build may run a td-builder or read the
@@ -5875,28 +5894,33 @@ fn cargo_group_plan(groups: usize, cpus: usize, caller_jobs: Option<usize>) -> (
 fn run_cargo_captured(
     admission: &allocation::Alloc,
     root: &Path,
-    cmd: &str,
-    canonical: &str,
+    leg: &CargoLeg,
     jobs: crate::host_bin::BuildJobs<'_>,
     compositor: &crate::native_tests::Compositor,
     times: &mut crate::native_tests::NativeTimes,
 ) -> (i32, Vec<u8>) {
-    let Some(manifest) =
-        canonical.strip_prefix("td-builder gate-crates native-compositor --manifest-path ")
-    else {
+    if leg.action != CargoAction::Native {
         return crate::host_bin::run_preflight_line(
             admission,
             root,
-            cmd,
+            &leg.line,
             jobs,
             crate::host_bin::forge_live_log(),
         );
+    }
+    let Some(name) = leg.member_name() else {
+        eprintln!("affected-checks: native leg requires a crate");
+        return (1, Vec::new());
+    };
+    let Ok(manifest) = allocation::format_in(admission, format_args!("{name}/Cargo.toml")) else {
+        eprintln!("affected-checks: cargo preflight storage refused");
+        return (1, Vec::new());
     };
     let mut output = Vec::new();
     match native_compositor(
         admission,
         root,
-        manifest,
+        &manifest,
         compositor,
         Some(crate::native_tests::Preflight {
             jobs,
@@ -7474,7 +7498,7 @@ fn cargo_test_cmds(
     memo: Option<&mut ReaderGraphMemo>,
     root: &Path,
     changed: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<CargoLeg>, String> {
     let roster = discover_gate_crates(root);
     match roster {
         Ok(ref crates) => {
@@ -7512,7 +7536,7 @@ fn narrow_cargo_commands(
     root: &Path,
     roster: &[GateCrate],
     changed: &[String],
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<CargoLeg>, String> {
     let mut all = cargo_test_cmds_all(admission, root)?;
     let Some(mut selected) = changed_roster_crates(roster, changed) else {
         return Ok(all);
@@ -7546,8 +7570,8 @@ fn narrow_cargo_commands(
         if selected.is_empty() {
             // Only the native commands launch this checkout's compositor.
             all.retain(|cmd| {
-                matches!(cmd_manifest_crate(cmd), None | Some("td-compositor"))
-                    || native_command(cmd)
+                matches!(cmd.member_name(), None | Some("td-compositor"))
+                    || cmd.action == CargoAction::Native
             });
             return Ok(all);
         }
@@ -7594,42 +7618,32 @@ fn narrow_cargo_commands(
                     .evaluator_readers
                     .iter()
                     .any(|c| matches!(c.as_str(), "td-forge" | "td-git"))
-                || !all
-                    .iter()
-                    .any(|cmd| cmd.ends_with(" no-std --manifest-path td-git/Cargo.toml"))
-                || all
-                    .iter()
-                    .any(|cmd| cmd.ends_with(" no-std --manifest-path td-forge/Cargo.toml"))
+                || !all.iter().any(|cmd| {
+                    cmd.action == CargoAction::NoStd && cmd.member_name() == Some("td-git")
+                })
+                || all.iter().any(|cmd| {
+                    cmd.action == CargoAction::NoStd && cmd.member_name() == Some("td-forge")
+                })
                 || !FORGE_EDGES
                     .iter()
                     .all(|(name, pins)| pinned_edges(readers, name, pins))))
     {
         return Ok(all);
     }
-    let narrowed: Vec<String> = all
+    // If selection names an unknown crate keep all legs.
+    if selected
         .iter()
-        .filter(|cmd| match cmd_manifest_crate(cmd) {
+        .all(|s| all.iter().any(|c| c.member_name() == Some(s.as_str())))
+    {
+        all.retain(|cmd| match cmd.member_name() {
             Some(c) => {
-                selected.iter().any(|s| s == c) || (private_compositor && native_command(cmd))
+                selected.iter().any(|s| s == c)
+                    || (private_compositor && cmd.action == CargoAction::Native)
             }
-            None => !forge || is_format_check(cmd),
-        })
-        .cloned()
-        .collect();
-    // A selected crate without a command of its own would make this a list
-    // that omits the very crate that changed, and a preflight over it would
-    // exit 0 having tested that crate not at all.
-    // `every_roster_crate_narrows_to_its_own_commands` keeps this unreachable;
-    // this is what happens if it ever is not.
-    let each_has_commands = selected.iter().all(|s| {
-        narrowed
-            .iter()
-            .any(|c| cmd_manifest_crate(c) == Some(s.as_str()))
-    });
-    match each_has_commands {
-        true => Ok(narrowed),
-        false => Ok(all),
+            None => !forge || cmd.action == CargoAction::Format,
+        });
     }
+    Ok(all)
 }
 
 /// The builder files that decide how a roster crate's legs are built or
@@ -8397,23 +8411,86 @@ const RECIPE_SOURCES: &str = "recipes/";
 /// travels as both.
 const SCOPE_PATHS_MAX: usize = 32 * 1024;
 
-/// The crate a `--manifest-path <crate>/Cargo.toml` command names; None for the
-/// workspace and format checks, which belong to no single crate.
-fn cmd_manifest_crate(cmd: &str) -> Option<&str> {
-    // The quoted gate executable path may itself contain this flag's text.
-    let args = match cmd.strip_prefix('\'') {
-        Some(quoted) => quoted.split_once('\'')?.1,
-        None => cmd,
-    };
-    Some(args.rsplit_once("--manifest-path ")?.1.split_once('/')?.0)
+/// Command text is the execution and journal format. Policy follows the
+/// roster entry that produced it, regardless of quoting or flag spelling.
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+enum CargoAction {
+    Format,
+    Test { suffix: Option<usize> },
+    ExtraTest { suffix: usize },
+    Clippy,
+    Native,
+    NoStd,
 }
 
-fn native_command(cmd: &str) -> bool {
-    cmd.strip_prefix('\'')
-        .and_then(|quoted| quoted.split_once('\''))
-        .is_some_and(|(_, args)| {
-            args.starts_with(" gate-crates native-compositor --manifest-path ")
+#[derive(Debug, PartialEq, Eq)]
+struct CargoLeg {
+    name: Option<String>,
+    action: CargoAction,
+    line: String,
+}
+
+impl CargoLeg {
+    fn workspace(action: CargoAction, line: String) -> Self {
+        Self {
+            name: None,
+            action,
+            line,
+        }
+    }
+
+    fn member(
+        admission: &allocation::Alloc,
+        name: &str,
+        action: CargoAction,
+        line: String,
+    ) -> Result<Self, String> {
+        let name = allocation::string_in(admission, name).map_err(|_| String::new())?;
+        Ok(Self {
+            name: Some(name),
+            action,
+            line,
         })
+    }
+
+    fn member_name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    fn is_test(&self) -> bool {
+        matches!(
+            self.action,
+            CargoAction::Test { .. } | CargoAction::ExtraTest { .. }
+        )
+    }
+
+    fn crypto(&self) -> bool {
+        (self.is_test() || self.action == CargoAction::Clippy)
+            && self
+                .member_name()
+                .is_some_and(crate::crypto_policy::admitted)
+    }
+
+    fn test_suffix(&self) -> Option<&str> {
+        match self.action {
+            CargoAction::Test { suffix: Some(at) } | CargoAction::ExtraTest { suffix: at } => {
+                self.line.get(at..)
+            }
+            _ => None,
+        }
+    }
+
+    fn group_key(&self) -> Option<&str> {
+        if self.action == CargoAction::Format {
+            Some("(format check)")
+        } else {
+            self.member_name()
+        }
+    }
+
+    fn db_test(&self) -> bool {
+        self.is_test() && self.member_name() == Some("td-db-server") && !self.crypto()
+    }
 }
 
 /// What the `cargo-test` preflight runs, in order: the format check, then
@@ -8428,33 +8505,65 @@ fn native_command(cmd: &str) -> bool {
 /// be two hand-written copies of one crate set that drift apart — which is what
 /// `every_crate_the_preflight_tests_has_its_lock_guarded` and its reverse were
 /// written to catch after `td-install` landed guarded but uncompiled.
-fn cargo_test_cmds_all(admission: &allocation::Alloc, root: &Path) -> Result<Vec<String>, String> {
+fn cargo_test_cmds_all(
+    admission: &allocation::Alloc,
+    root: &Path,
+) -> Result<Vec<CargoLeg>, String> {
     let crates = discover_gate_crates(root)?;
-    let mut out = vec![
-        gate_command(admission, false)?,
-        crate::host_bin::WORKSPACE_TESTS.to_string(),
-    ];
+    let mut out = Vec::new();
+    let fmt = CargoLeg::workspace(CargoAction::Format, gate_command(admission, false)?);
+    allocation::push_in(admission, &mut out, fmt).map_err(|_| String::new())?;
+    let tests = allocation::string_in(admission, crate::host_bin::WORKSPACE_TESTS)
+        .map_err(|_| String::new())?;
+    let workspace = CargoLeg::workspace(CargoAction::Test { suffix: None }, tests);
+    allocation::push_in(admission, &mut out, workspace).map_err(|_| String::new())?;
     for k in &crates {
         let mut cmd = crate_test_command(k)?;
-        if let Some(args) = &k.test_args {
-            cmd.push_str(" -- ");
-            cmd.push_str(args);
-        }
+        let suffix = if let Some(args) = &k.test_args {
+            allocation::push_str_in(admission, &mut cmd, " -- ").map_err(|_| String::new())?;
+            let at = cmd.len();
+            allocation::push_str_in(admission, &mut cmd, args).map_err(|_| String::new())?;
+            Some(at)
+        } else {
+            None
+        };
         if let Some(args) = &k.gate_test_args {
             let mut extra = crate_test_command(k)?;
-            extra.push(' ');
-            extra.push_str(args);
+            allocation::push_str_in(admission, &mut extra, " ").map_err(|_| String::new())?;
+            let at = extra.len();
+            allocation::push_str_in(admission, &mut extra, args).map_err(|_| String::new())?;
             if extra != cmd {
-                allocation::push_in(admission, &mut out, extra).map_err(|_| String::new())?;
+                let leg = CargoLeg::member(
+                    admission,
+                    &k.name,
+                    CargoAction::ExtraTest { suffix: at },
+                    extra,
+                )?;
+                allocation::push_in(admission, &mut out, leg).map_err(|_| String::new())?;
             }
         }
-        out.push(cmd);
+        allocation::push_in(
+            admission,
+            &mut out,
+            CargoLeg::member(admission, &k.name, CargoAction::Test { suffix }, cmd)?,
+        )
+        .map_err(|_| String::new())?;
         if k.native_compositor_tests {
-            out.push(native_compositor_command(k)?);
+            allocation::push_in(
+                admission,
+                &mut out,
+                CargoLeg::member(
+                    admission,
+                    &k.name,
+                    CargoAction::Native,
+                    native_compositor_command(k)?,
+                )?,
+            )
+            .map_err(|_| String::new())?;
         }
         add_no_std_command(admission, root, &k.name, &mut out)?;
     }
-    out.extend(clippy_cmds(&crates)?);
+    add_clippy_cmds(admission, &crates, &mut out)?;
     Ok(out)
 }
 
@@ -8467,22 +8576,41 @@ const CLIPPY_LINT_ARGS: &str = "-- -D unused";
 
 /// The clippy legs, workspace first. The admitted crypto
 /// crates go through `crypto-cargo`, which denies every warning itself.
-fn clippy_cmds(crates: &[GateCrate]) -> Result<Vec<String>, String> {
-    let mut out = vec![format!(
-        "cargo clippy --frozen --workspace {CLIPPY_LINT_ARGS}"
-    )];
+fn add_clippy_cmds(
+    admission: &allocation::Alloc,
+    crates: &[GateCrate],
+    out: &mut Vec<CargoLeg>,
+) -> Result<(), String> {
+    let line = allocation::format_in(
+        admission,
+        format_args!("cargo clippy --frozen --workspace {CLIPPY_LINT_ARGS}"),
+    )
+    .map_err(|_| String::new())?;
+    allocation::push_in(
+        admission,
+        out,
+        CargoLeg::workspace(CargoAction::Clippy, line),
+    )
+    .map_err(|_| String::new())?;
     for k in crates {
         let mut cmd = crate_cargo_command(k, "clippy")?;
         if !crate::crypto_policy::admitted(&k.name) {
             if k.clippy_all_targets {
-                cmd.push_str(" --all-targets");
+                allocation::push_str_in(admission, &mut cmd, " --all-targets")
+                    .map_err(|_| String::new())?;
             }
-            cmd.push(' ');
-            cmd.push_str(CLIPPY_LINT_ARGS);
+            allocation::push_str_in(admission, &mut cmd, " ").map_err(|_| String::new())?;
+            allocation::push_str_in(admission, &mut cmd, CLIPPY_LINT_ARGS)
+                .map_err(|_| String::new())?;
         }
-        out.push(cmd);
+        allocation::push_in(
+            admission,
+            out,
+            CargoLeg::member(admission, &k.name, CargoAction::Clippy, cmd)?,
+        )
+        .map_err(|_| String::new())?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Every tree whose Rust the format check covers, relative to the repository,
@@ -8758,7 +8886,7 @@ fn add_no_std_command(
     admission: &allocation::Alloc,
     root: &Path,
     name: &str,
-    commands: &mut Vec<String>,
+    commands: &mut Vec<CargoLeg>,
 ) -> Result<(), String> {
     if no_std::declares(admission, root, name)? {
         let binary = gate_executable(admission)?;
@@ -8768,7 +8896,8 @@ fn add_no_std_command(
             format_args!("'{path}' no-std --manifest-path {name}/Cargo.toml"),
         )
         .map_err(|_| String::new())?;
-        allocation::push_in(admission, commands, cmd).map_err(|_| String::new())?;
+        let leg = CargoLeg::member(admission, name, CargoAction::NoStd, cmd)?;
+        allocation::push_in(admission, commands, leg).map_err(|_| String::new())?;
     }
     Ok(())
 }
@@ -8825,14 +8954,11 @@ pub(crate) fn run_preflight(
             let cmds = match commands {
                 Ok(cmds) => cmds,
                 Err(e) => {
-                    eprintln!("affected-checks: {e}");
+                    eprintln!("affected-checks: {}", crate::install_mta::error_text(&e));
                     return 1;
                 }
             };
-            if cmds
-                .iter()
-                .any(|cmd| cmd.contains(" gate-crates crypto-cargo "))
-            {
+            if cmds.iter().any(CargoLeg::crypto) {
                 if let Err(e) = crate::check_loop::warm_crypto_sources(root) {
                     eprintln!("affected-checks: {e}");
                     return 1;
@@ -9258,16 +9384,86 @@ mod tests {
     }
 
     use super::*;
+    // Parse printed commands independently of the planner for assertions.
+    /// Whether a cargo-test command is the format check.
+    fn is_format_check(command: &str) -> bool {
+        command.ends_with(" gate-crates fmt --all")
+    }
+    /// The crate a `--manifest-path <crate>/Cargo.toml` command names; None for the
+    /// workspace and format checks, which belong to no single crate.
+    fn cmd_manifest_crate(cmd: &str) -> Option<&str> {
+        // The quoted gate executable path may itself contain this flag's text.
+        let args = match cmd.strip_prefix('\'') {
+            Some(quoted) => quoted.split_once('\'')?.1,
+            None => cmd,
+        };
+        Some(args.rsplit_once("--manifest-path ")?.1.split_once('/')?.0)
+    }
+
+    fn native_command(cmd: &str) -> bool {
+        cmd.strip_prefix('\'')
+            .and_then(|quoted| quoted.split_once('\''))
+            .is_some_and(|(_, args)| {
+                args.starts_with(" gate-crates native-compositor --manifest-path ")
+            })
+    }
+    fn crate_tests<'a>(
+        cmds: &'a [String],
+        krate: &'a str,
+    ) -> impl DoubleEndedIterator<Item = &'a String> {
+        cmds.iter().filter(move |c| {
+            (c.starts_with("cargo test ") || c.contains(" gate-crates crypto-cargo test "))
+                && cmd_manifest_crate(c) == Some(krate)
+        })
+    }
+
+    /// The `--` suffix of `krate`'s own `cargo test` command, if it declared one.
+    fn declared_test_args<'a>(cmds: &'a [String], krate: &'a str) -> Option<&'a str> {
+        crate_tests(cmds, krate)
+            .next_back()?
+            .split_once(" -- ")
+            .map(|(_, args)| args)
+    }
+    fn lines(legs: Vec<CargoLeg>) -> Vec<String> {
+        legs.into_iter().map(|leg| leg.line).collect()
+    }
+
+    pub(super) fn fixture_legs(lines: &[String]) -> Vec<CargoLeg> {
+        lines
+            .iter()
+            .map(|line| CargoLeg {
+                name: cmd_manifest_crate(line).map(str::to_string),
+                action: if is_format_check(line) {
+                    CargoAction::Format
+                } else if line.contains("' no-std --manifest-path ") {
+                    CargoAction::NoStd
+                } else if native_command(line) {
+                    CargoAction::Native
+                } else if cargo_driver(line, "cargo clippy ") {
+                    CargoAction::Clippy
+                } else {
+                    CargoAction::Test { suffix: None }
+                },
+                line: line.clone(),
+            })
+            .collect()
+    }
+
+    fn render_cargo_test(cmds: &[CargoLeg]) -> String {
+        super::render_cargo_test(&allocation::Alloc::UNLIMITED, cmds).unwrap()
+    }
+
     fn preflight_cmd(root: &Path, name: &str, changed: &[String]) -> Option<String> {
         super::preflight_cmd(&allocation::Alloc::UNLIMITED, None, root, name, changed)
+            .map(|s| s.into_owned())
     }
 
     fn cargo_test_cmds_all(root: &Path) -> Result<Vec<String>, String> {
-        super::cargo_test_cmds_all(&allocation::Alloc::UNLIMITED, root)
+        super::cargo_test_cmds_all(&allocation::Alloc::UNLIMITED, root).map(lines)
     }
 
     fn cargo_test_cmds(root: &Path, changed: &[String]) -> Result<Vec<String>, String> {
-        super::cargo_test_cmds(&allocation::Alloc::UNLIMITED, None, root, changed)
+        super::cargo_test_cmds(&allocation::Alloc::UNLIMITED, None, root, changed).map(lines)
     }
 
     fn path_output(root: &Path, path: &str) -> String {
@@ -12783,22 +12979,24 @@ mod tests {
     #[test]
     fn the_format_check_is_a_cargo_group_of_its_own() {
         let root = repo_root();
-        let Ok(cmds) = cargo_test_cmds_all(&root) else {
+        let Ok(cmds) = super::cargo_test_cmds_all(&allocation::Alloc::UNLIMITED, &root) else {
             eprintln!("SKIP: no roster crates (builder-only sandbox)");
             return;
         };
-        let fmt = cmds.iter().find(|c| is_format_check(c)).unwrap();
-        let key = cargo_group_key(fmt);
+        let fmt = cmds
+            .iter()
+            .find(|c| c.action == CargoAction::Format)
+            .unwrap();
+        let key = fmt.group_key();
         assert!(key.is_some());
         assert!(cmds
             .iter()
             .filter(|c| *c != fmt)
-            .all(|c| cargo_group_key(c) != key));
-        assert_eq!(cargo_group_key("cargo test --frozen --workspace"), None);
-        assert_eq!(
-            cargo_group_key("cargo test --frozen --manifest-path td-sh/Cargo.toml").as_deref(),
-            Some("td-sh")
-        );
+            .all(|c| c.group_key() != key));
+        assert!(cmds
+            .iter()
+            .any(|c| c.group_key().is_none() && c.line == crate::host_bin::WORKSPACE_TESTS));
+        assert!(cmds.iter().any(|c| c.group_key() == Some("td-sh")));
     }
 
     #[test]
@@ -13045,7 +13243,9 @@ mod tests {
         let mut memo = ReaderGraphMemo::default();
         let mut commands = |path: &str| {
             let alloc = &allocation::Alloc::UNLIMITED;
-            super::cargo_test_cmds(alloc, Some(&mut memo), &root, &[path.to_string()]).unwrap()
+            lines(
+                super::cargo_test_cmds(alloc, Some(&mut memo), &root, &[path.to_string()]).unwrap(),
+            )
         };
         let private = commands("td-secret/src/fido_uhid.rs");
         let shared = commands("td-secret/src/memory.rs");
@@ -13195,8 +13395,8 @@ mod tests {
             .expect("narrowing");
             for want in ["cargo test ", "cargo clippy "] {
                 assert!(
-                    mine.iter().any(|c| cargo_driver(c, want)
-                        && cmd_manifest_crate(c) == Some(krate.name.as_str())),
+                    mine.iter().any(|c| cargo_driver(&c.line, want)
+                        && c.member_name() == Some(krate.name.as_str())),
                     "{} has no `{want}` command: {mine:?}",
                     krate.name
                 );
@@ -13204,16 +13404,225 @@ mod tests {
         }
     }
 
-    /// `cmd_manifest_crate` is the whole of what decides which suites a
-    /// narrowed run keeps, and it reads ONE spelling. `--manifest-path=<p>`
-    /// (which cargo accepts) parses as None, i.e. as a workspace command, and
-    /// so would be dropped from every narrowed set silently; a nested manifest
-    /// would name the wrong crate. Neither is reachable with today's table —
-    /// this is what keeps it that way.
     #[test]
-    fn every_cargo_command_has_the_shape_the_parser_assumes() {
-        for cmd in gate_cmds() {
-            let cmd = cmd.as_str();
+    fn metadata_does_not_depend_on_manifest_flag_spelling() {
+        let alloc = allocation::Alloc::UNLIMITED;
+        let line = "cargo test --manifest-path=td-db-server/Cargo.toml";
+        assert_eq!(cmd_manifest_crate(line), None);
+        let leg = CargoLeg::member(
+            &alloc,
+            "td-db-server",
+            CargoAction::Test { suffix: None },
+            line.into(),
+        )
+        .unwrap();
+        assert!(leg.db_test());
+        assert_eq!(leg.group_key(), Some("td-db-server"));
+        assert!(!engine_keyed_line(&leg));
+        assert!(render_cargo_test(std::slice::from_ref(&leg)).contains("td-db-server/Cargo.toml"));
+        let crypto = CargoLeg::member(
+            &alloc,
+            "td-crypto",
+            CargoAction::Clippy,
+            "cargo clippy --manifest-path=td-crypto/Cargo.toml".into(),
+        )
+        .unwrap();
+        assert!(crypto.crypto());
+        assert!(CargoLeg::member(
+            &allocation::Alloc::new(0),
+            "td-db-server",
+            CargoAction::Test { suffix: None },
+            line.into()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn engine_key_requires_the_planned_manifest_and_action() {
+        let alloc = allocation::Alloc::UNLIMITED;
+        for (text, expected) in [
+            (
+                "cargo test --frozen --manifest-path td-demo/Cargo.toml",
+                true,
+            ),
+            (
+                "cargo test --frozen --manifest-path td-demo/Cargo.toml --bins",
+                true,
+            ),
+            ("cargo test --frozen --manifest-path td-demo", false),
+            (
+                "cargo test --frozen --manifest-path td-other/Cargo.toml",
+                false,
+            ),
+            (
+                "cargo test --frozen --manifest-path td-demo/Cargo.toml.other",
+                false,
+            ),
+            (
+                "cargo clippy --frozen --manifest-path td-demo/Cargo.toml",
+                false,
+            ),
+        ] {
+            let leg = CargoLeg::member(
+                &alloc,
+                "td-demo",
+                CargoAction::Test { suffix: None },
+                text.into(),
+            )
+            .unwrap();
+            assert_eq!(engine_keyed_line(&leg), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn cargo_legs_propagate_storage_refusals() {
+        let tmp = crate::test_temp::TempDir::new("refused-plan").unwrap();
+        let root = tmp.to_path_buf();
+        let member = root.join("td-demo");
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            concat!(
+                "[package]\nname = \"td-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                "[package.metadata.td-gate]\nclippy-all-targets = true\n",
+                "test-args = \"--include-ignored\"\ngate-test-args = \"--bins\"\n",
+                "native-compositor-tests = true\n[workspace]\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(member.join("src/lib.rs"), "#![no_std]\n").unwrap();
+        let unlimited = allocation::Alloc::UNLIMITED;
+        let expected = super::cargo_test_cmds_all(&unlimited, &root).unwrap();
+        let report = super::preflight_cmd(&unlimited, None, &root, "cargo-test", &[]).unwrap();
+        assert!(report.contains("rustfmt --check"));
+        let mut rendered = false;
+        for allowance in 0..256 {
+            let result = super::preflight_cmd(
+                &allocation::Alloc::new(allowance),
+                None,
+                &root,
+                "cargo-test",
+                &[],
+            )
+            .unwrap();
+            if result == report {
+                rendered = true;
+                break;
+            }
+            assert!(matches!(
+                result,
+                std::borrow::Cow::Borrowed("  cargo-test: UNAVAILABLE — buffer allocation refused")
+            ));
+        }
+        assert!(rendered);
+        assert!(expected.iter().any(|leg| leg.action == CargoAction::Native));
+        assert!(expected.iter().any(|leg| leg.action == CargoAction::NoStd));
+        let mut success = false;
+        for allowance in 0..256 {
+            match super::cargo_test_cmds_all(&allocation::Alloc::new(allowance), &root) {
+                Ok(plan) => {
+                    assert_eq!(plan, expected);
+                    success = true;
+                    break;
+                }
+                Err(msg) => assert!(msg.is_empty(), "{allowance}: {msg}"),
+            }
+        }
+        assert!(success);
+        assert_eq!(
+            super::cargo_test_cmds_all(&unlimited, &root).unwrap(),
+            expected
+        );
+        let legs = fixture_legs(&["true".into()]);
+        for allowance in 0..=2 {
+            assert_eq!(
+                run_cargo_groups_on(
+                    &allocation::Alloc::new(allowance),
+                    &tmp,
+                    &legs,
+                    false,
+                    None,
+                    None,
+                    None
+                ),
+                1
+            );
+        }
+        assert_eq!(
+            run_cargo_groups_on(&unlimited, &tmp, &legs, false, None, None, None),
+            0
+        );
+        let jobs = crate::host_bin::BuildJobs {
+            count: "1",
+            makeflags: None,
+        };
+        let native =
+            CargoLeg::member(&unlimited, "td-demo", CargoAction::Native, "true".into()).unwrap();
+        let (code, _) = run_cargo_captured(
+            &allocation::Alloc::new(0),
+            &tmp,
+            &native,
+            jobs,
+            &crate::native_tests::Compositor::default(),
+            &mut crate::native_tests::NativeTimes::default(),
+        );
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn every_planned_leg_matches_its_rendered_command() {
+        let legs = super::cargo_test_cmds_all(&allocation::Alloc::UNLIMITED, &repo_root()).unwrap();
+        let roster = discover_gate_crates(&repo_root()).unwrap();
+        for member in roster {
+            let mut tests = legs
+                .iter()
+                .filter(|leg| leg.member_name() == Some(member.name.as_str()) && leg.is_test());
+            let primary = tests.next_back().unwrap();
+            assert_eq!(
+                primary.test_suffix(),
+                member.test_args.as_deref(),
+                "{}",
+                member.name
+            );
+            if let Some(extra) = tests.next() {
+                assert_eq!(
+                    extra.test_suffix(),
+                    member.gate_test_args.as_deref(),
+                    "{}",
+                    member.name
+                );
+                assert!(tests.next().is_none());
+            }
+        }
+        for leg in legs {
+            let cmd = leg.line.as_str();
+            assert_eq!(leg.member_name(), cmd_manifest_crate(cmd), "{cmd}");
+            assert_eq!(
+                leg.action == CargoAction::Format,
+                is_format_check(cmd),
+                "{cmd}"
+            );
+            assert_eq!(
+                leg.action == CargoAction::Native,
+                native_command(cmd),
+                "{cmd}"
+            );
+            assert_eq!(
+                leg.crypto(),
+                cmd.contains(" gate-crates crypto-cargo "),
+                "{cmd}"
+            );
+            assert_eq!(leg.is_test(), cargo_driver(cmd, "cargo test "), "{cmd}");
+            assert_eq!(
+                leg.action == CargoAction::Clippy,
+                cargo_driver(cmd, "cargo clippy "),
+                "{cmd}"
+            );
+            assert_eq!(
+                leg.action == CargoAction::NoStd,
+                cmd.contains("' no-std --manifest-path "),
+                "{cmd}"
+            );
             if is_workspace_cmd(cmd) {
                 assert_eq!(cmd_manifest_crate(cmd), None, "{cmd:?}");
                 continue;
@@ -13697,12 +14106,14 @@ mod tests {
             native
         );
         let paths = ["td-compositor/src/bar.rs".to_string()];
-        let selected = cargo_test_cmds(&root, &paths).unwrap();
+        let plan =
+            super::cargo_test_cmds(&allocation::Alloc::UNLIMITED, None, &root, &paths).unwrap();
+        let selected = plan.iter().map(|c| c.line.clone()).collect::<Vec<_>>();
         eprintln!("private compositor change selects {} commands including {native} native consumers, expected {}", selected.len(), expected.len());
         assert_eq!(selected.len(), expected.len());
         assert_eq!(selected, expected);
         assert_eq!(
-            render_cargo_test(&selected)
+            render_cargo_test(&plan)
                 .matches("[native compositor tool + tests only]")
                 .count(),
             native
@@ -15276,6 +15687,7 @@ mod tests {
                 &root,
                 std::slice::from_ref(&git),
             )
+            .map(lines)
             .unwrap()
         };
         memo.graph.recipe_definitions = true;
@@ -15711,6 +16123,14 @@ mod tests {
         "const SHARED_PREFLIGHT_BYTES",
         "const PREFLIGHT_PASS",
         "const PREFLIGHT_FAIL",
+        "enum CargoAction",
+        "struct CargoLeg",
+        "impl CargoLeg",
+        "fn cargo_test_cmds_all",
+        "fn add_clippy_cmds",
+        "const CLIPPY_LINT_ARGS",
+        "fn crate_cargo_command",
+        "fn crate_test_command",
         "fn preflight_line",
         "fn run_cargo_groups_on",
         "fn red_lines",
@@ -15873,7 +16293,7 @@ mod tests {
             let code = run_cargo_groups_on(
                 &allocation::Alloc::UNLIMITED,
                 &root,
-                &cmds,
+                &fixture_legs(&cmds),
                 reuse,
                 Some(&shared),
                 None,
@@ -15920,11 +16340,14 @@ mod tests {
         assert_eq!(run().0, 6);
         fs::write(root.join("td-dep/src/lib.rs"), "// edited\n").unwrap();
         assert_eq!(run().0, 7, "an edit the crate reads runs it");
-        assert!(engine_keyed_line(&cmds[0]));
-        assert!(!engine_keyed_line("cargo test --frozen --workspace"));
-        assert!(!engine_keyed_line(
-            "td-builder gate-crates crypto-cargo test --manifest-path td-js/Cargo.toml"
-        ));
+        let legs = fixture_legs(&[
+            cmds[0].clone(),
+            "cargo test --frozen --workspace".into(),
+            "td-builder gate-crates crypto-cargo test --manifest-path td-js/Cargo.toml".into(),
+        ]);
+        assert!(engine_keyed_line(&legs[0]));
+        assert!(!engine_keyed_line(&legs[1]));
+        assert!(!engine_keyed_line(&legs[2]));
     }
 
     /// A cargo command that passed on this content is not run again, across
@@ -16705,8 +17128,12 @@ mod tests {
 
     #[test]
     fn db_preflight_only_serializes_the_server_tests() {
-        let cmds = cargo_test_cmds_all(&repo_root()).unwrap();
-        let selected: Vec<_> = cmds.iter().filter(|cmd| db_preflight(cmd)).collect();
+        let cmds = super::cargo_test_cmds_all(&allocation::Alloc::UNLIMITED, &repo_root()).unwrap();
+        let selected: Vec<_> = cmds
+            .iter()
+            .filter(|cmd| cmd.db_test())
+            .map(|cmd| &cmd.line)
+            .collect();
         assert_eq!(selected.len(), 1);
         assert!(
             selected[0].starts_with("cargo test --frozen --manifest-path td-db-server/Cargo.toml ")
@@ -16721,7 +17148,7 @@ mod tests {
         let journal = crate::verdict_journal::Journal::new(tmp.to_path_buf());
         let first = journal.hold_db_tests(|| panic!("uncontended")).unwrap();
         let db = Mutex::new(crate::check_timing::DbTimes::default());
-        let cmd = "cargo test --manifest-path td-db-server/Cargo.toml";
+        let cmd = &fixture_legs(&["cargo test --manifest-path td-db-server/Cargo.toml".into()])[0];
         let path = tmp.join(".td-db-server.lock");
         let probe = std::fs::File::open(&path).unwrap();
         std::fs::write(&path, "probe\n").unwrap();
@@ -16940,7 +17367,7 @@ mod tests {
         let code = run_cargo_groups_on(
             &allocation::Alloc::UNLIMITED,
             &dir,
-            &cmds,
+            &fixture_legs(&cmds),
             false,
             None,
             None,
@@ -17009,7 +17436,7 @@ mod tests {
                 run_cargo_groups_on(
                     &allocation::Alloc::UNLIMITED,
                     &dir,
-                    &cmds,
+                    &fixture_legs(&cmds),
                     false,
                     None,
                     None,
@@ -17066,7 +17493,7 @@ mod tests {
                 run_cargo_groups_on(
                     &allocation::Alloc::UNLIMITED,
                     &dir,
-                    &cmds,
+                    &fixture_legs(&cmds),
                     false,
                     None,
                     None,
@@ -17141,12 +17568,19 @@ mod tests {
             "an unreadable newest line is skipped"
         );
         assert_eq!(took("new-test"), None);
-        let order: Vec<usize> = start_order(&groups, &took)
-            .into_iter()
-            .map(|(_, i)| i)
-            .collect();
+        assert!(start_order(&allocation::Alloc::new(0), &groups, &|cmd| took(cmd)).is_none());
+        let order: Vec<usize> =
+            start_order(&allocation::Alloc::UNLIMITED, &groups, &|cmd| took(cmd))
+                .unwrap()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect();
         assert_eq!(order, vec![4, 2, 0, 1, 3, 5]);
-        assert!(start_order(&[], &|_| None).is_empty());
+        assert!(
+            start_order::<(), String>(&allocation::Alloc::new(0), &[], &|_| None)
+                .unwrap()
+                .is_empty()
+        );
         // Never a digest, so never a toolchain key's file.
         assert!(!git_object_name(DURATIONS_KEY));
     }
@@ -17276,11 +17710,29 @@ mod tests {
 
     #[test]
     fn rendered_preflight_shows_distinct_libtest_suffixes() {
+        let base = "cargo test --frozen --manifest-path td-demo/Cargo.toml";
         let cmds = [
-            "cargo test --frozen --manifest-path td-demo/Cargo.toml -- --ignored".into(),
-            "cargo test --frozen --manifest-path td-demo/Cargo.toml".into(),
+            CargoLeg::member(
+                &allocation::Alloc::UNLIMITED,
+                "td-demo",
+                CargoAction::ExtraTest {
+                    suffix: base.len() + 1,
+                },
+                format!("{base} -- --ignored"),
+            )
+            .unwrap(),
+            CargoLeg::member(
+                &allocation::Alloc::UNLIMITED,
+                "td-demo",
+                CargoAction::Test { suffix: None },
+                base.into(),
+            )
+            .unwrap(),
         ];
         assert!(render_cargo_test(&cmds).contains("[also -- --ignored]"));
+        let [extra, primary] = cmds;
+        assert!(render_cargo_test(std::slice::from_ref(&extra)).contains("[also -- --ignored]"));
+        assert!(render_cargo_test(&[primary, extra]).contains("[also -- --ignored]"));
     }
 
     #[test]
@@ -17442,7 +17894,14 @@ mod tests {
         // td-photo, which no crate reads, shows the declaration widening
         // nothing; the editor's readers (td-news) bring other consumers.
         assert!(declared.contains(&"td-photo"));
-        let photo = cargo_test_cmds(&root, &["td-photo/src/main.rs".into()]).unwrap();
+        let plan = super::cargo_test_cmds(
+            &allocation::Alloc::UNLIMITED,
+            None,
+            &root,
+            &["td-photo/src/main.rs".into()],
+        )
+        .unwrap();
+        let photo = plan.iter().map(|leg| leg.line.clone()).collect::<Vec<_>>();
         assert_eq!(
             native(photo.clone()),
             host.iter()
@@ -17453,7 +17912,7 @@ mod tests {
         assert!(!photo
             .iter()
             .any(|c| cmd_manifest_crate(c) == Some("td-compositor")));
-        assert!(render_cargo_test(&photo).contains("[native compositor tool + tests]"));
+        assert!(render_cargo_test(&plan).contains("[native compositor tool + tests]"));
         let compositor = cargo_test_cmds(&root, &["td-compositor/src/main.rs".into()]).unwrap();
         assert_eq!(native(compositor), host);
         assert!(
@@ -18840,7 +19299,7 @@ mod tests {
         // The unnarrowed cargo line, derived for the same reason as above: the
         // rest of each expectation below stays pinned byte-for-byte, which is
         // what these tests are for.
-        let Ok(cmds) = cargo_test_cmds_all(&root) else {
+        let Ok(cmds) = super::cargo_test_cmds_all(&allocation::Alloc::UNLIMITED, &root) else {
             eprintln!("SKIP: no sibling td-* crates (builder-only sandbox)");
             return;
         };
