@@ -551,7 +551,10 @@ fn a_relay_that_lost_the_route_does_not_end_the_message() {
     });
     let (first, second) = (Process::new(1), Process::new(2));
     let service = Service {
-        run: &slow.run(),
+        store: Store {
+            run: &slow.run(),
+            ..site.service().store
+        },
         ..site.service()
     };
     std::thread::scope(|scope| {
@@ -954,7 +957,10 @@ fn a_store_that_is_slow_once_does_not_keep_a_message_from_being_given_up() {
     });
     std::thread::sleep(Duration::from_secs(4));
     let service = Service {
-        run: &slow.run(),
+        store: Store {
+            run: &slow.run(),
+            ..site.service().store
+        },
         ..site.service()
     };
     let mut relay = process.relay(service);
@@ -1017,9 +1023,11 @@ fn a_smart_host_that_somebody_else_opened_is_used_at_once() {
         }
         None
     });
-    let run = slow.run();
     let service = Service {
-        run: &run,
+        store: Store {
+            run: &slow.run(),
+            ..site.service().store
+        },
         ..site.service()
     };
     let mut relay = process.relay(service);
@@ -1131,7 +1139,7 @@ fn a_report_is_stored_however_often_the_account_changes_meanwhile() {
         std::thread::scope(|scope| {
             let mut host = SmartHost::new(scope, &answer);
             let mut service = site.service();
-            service.run = &through;
+            service.store.run = &through;
             if let Some(room) = room {
                 service.quotas.blob_count = room;
             }
@@ -1352,7 +1360,10 @@ fn a_relay_that_has_to_end_goes_through_no_more_accounts_to_clean_up() {
         let counted = Relay::new(&site.run, Role::Relay, Cut::Before, 0);
         let run = counted.run();
         let service = Service {
-            run: &run,
+            store: Store {
+                run: &run,
+                ..site.service().store
+            },
             ..site.service()
         };
         let alices = process.relay(service);

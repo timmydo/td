@@ -347,10 +347,8 @@ fn look_at_all(site: &Site, count: usize) {
     });
     let found = |text: &str, position: usize| {
         let args = json!({"filter": {"text": text}, "position": position, "calculateTotal": true});
-        let service = Service {
-            run: &run,
-            ..site.service()
-        };
+        let mut service = site.service();
+        service.store.run = &run;
         let answer = ask(service, &site.phone, "Email/query", args);
         let ids = answer["ids"].as_array();
         let ids = ids.unwrap_or_else(|| panic!("{text}: {answer}")).len();
@@ -748,10 +746,8 @@ fn what_a_search_holds_counts_against_the_memory() {
     let until = clock.deadline_before(end).unwrap();
     let read = |budget: usize| {
         let budget = Budget::new(budget).unwrap();
-        let service = Service {
-            budget: &budget,
-            ..site.service()
-        };
+        let mut service = site.service();
+        service.store.budget = &budget;
         let mut entropy = SystemEntropy::try_new().unwrap();
         service.view(ALICE, &device, end, &mut entropy, |view| {
             let much = Charge {

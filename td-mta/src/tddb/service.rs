@@ -53,6 +53,39 @@ pub struct Quotas {
     pub queue_submissions: u64,
 }
 
+/// Where the store is, and what talking to it may use.
+#[derive(Clone, Copy)]
+pub struct Store<'a> {
+    pub schema: &'a MailSchema,
+    /// The store server's run directory.
+    pub run: &'a Path,
+    pub budget: &'a Budget,
+}
+
+impl<'a> Store<'a> {
+    /// A connection for one job, which ends at `job`.
+    pub(super) fn connect(
+        &self,
+        role: Role,
+        job: Instant,
+        entropy: &mut SystemEntropy,
+    ) -> Result<Writer<'a, RoleSocket>, Error> {
+        self.schema
+            .connect(self.run, role, job, self.budget, entropy)
+            .map(|(db, _)| db)
+            .map_err(connect_error)
+    }
+}
+
+/// Read in one snapshot of the store with `epoch`.
+pub(super) fn at_epoch<T: Transport, V>(
+    db: &mut Writer<'_, T>,
+    epoch: StoreEpoch,
+    read: impl FnOnce(&mut Writer<'_, T>) -> Result<V, snapshot::Error>,
+) -> Result<V, Error> {
+    snapshot::service(db, SNAPSHOT_MS, epoch.as_bytes(), read).map_err(read_error)
+}
+
 /// The configuration selected by now, none if there never was one.
 pub(super) fn selection<T: Transport>(
     db: &mut Writer<'_, T>,
@@ -71,36 +104,28 @@ pub(super) fn selection<T: Transport>(
 
 #[derive(Clone, Copy)]
 pub struct Service<'a> {
-    pub schema: &'a MailSchema,
-    /// The store server's run directory.
-    pub run: &'a Path,
-    pub budget: &'a Budget,
+    pub store: Store<'a>,
     pub epoch: StoreEpoch,
     pub selection: Selection,
     pub quotas: Quotas,
 }
 
-impl<'a> Service<'a> {
-    /// A connection for one job, which ends at `job`.
-    pub(super) fn connect(
-        &self,
-        role: Role,
-        job: Instant,
-        entropy: &mut SystemEntropy,
-    ) -> Result<Writer<'a, RoleSocket>, Error> {
-        self.schema
-            .connect(self.run, role, job, self.budget, entropy)
-            .map(|(db, _)| db)
-            .map_err(connect_error)
+impl<'a> std::ops::Deref for Service<'a> {
+    type Target = Store<'a>;
+    fn deref(&self) -> &Store<'a> {
+        &self.store
     }
+}
 
+impl Service<'_> {
     /// The configuration selected by now.
     pub(super) fn selected<T: Transport>(
         &self,
         db: &mut Writer<'_, T>,
     ) -> Result<Selection, Error> {
-        let selected = snapshot::service(db, SNAPSHOT_MS, self.epoch.as_bytes(), selection);
-        selected.map_err(read_error)?.ok_or(Error::Corrupt)
+        at_epoch(db, self.epoch, |db| {
+            selection(db)?.ok_or(snapshot::Error::Integrity)
+        })
     }
 
     /// Read in one snapshot of the store, under the selected configuration.
@@ -109,13 +134,13 @@ impl<'a> Service<'a> {
         db: &mut Writer<'_, T>,
         read: impl FnOnce(&mut Writer<'_, T>) -> Result<V, snapshot::Error>,
     ) -> Result<V, Error> {
-        snapshot::service(db, SNAPSHOT_MS, self.epoch.as_bytes(), |db| {
-            if selection(db)? != Some(self.selection) {
-                return Ok(None);
+        at_epoch(db, self.epoch, |db| {
+            if selection(db)? == Some(self.selection) {
+                read(db).map(Some)
+            } else {
+                Ok(None)
             }
-            read(db).map(Some)
-        })
-        .map_err(read_error)?
+        })?
         .ok_or(Error::Forbidden)
     }
 

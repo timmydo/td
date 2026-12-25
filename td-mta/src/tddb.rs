@@ -29,7 +29,7 @@ pub use index::Pass;
 pub use receive::{Backend, Limits};
 pub use relay::{Failed, Host, Patience, Relay, Turn};
 pub use sending::Sending;
-pub use service::{Quotas, Selection, Service};
+pub use service::{Quotas, Selection, Service, Store};
 pub use signin::SignIn;
 pub use socket::{endpoint, ConnectError, RoleSocket, STEP};
 

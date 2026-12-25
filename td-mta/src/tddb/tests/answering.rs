@@ -113,7 +113,10 @@ fn copies(schema: &'static str, what: Meanwhile) -> usize {
             let end = Instant::now() + Duration::from_secs(90);
             loop {
                 let service = Service {
-                    run: &run,
+                    store: Store {
+                        run: &run,
+                        ..site.service().store
+                    },
                     ..site.service()
                 };
                 let mut relay = short(process.relay(service));
@@ -183,7 +186,10 @@ fn a_connection_that_broke_is_not_used_again() {
     let cut = Relay::new(&site.run, Role::Relay, Cut::Before, 0);
     let run = cut.run();
     let service = Service {
-        run: &run,
+        store: Store {
+            run: &run,
+            ..site.service().store
+        },
         ..site.service()
     };
     let relay = process.relay(service);

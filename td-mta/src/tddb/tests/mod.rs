@@ -8,7 +8,7 @@
 use super::{
     publish::{Content, Stop},
     view::View,
-    Api, Backend, Limits, MailSchema, Quotas, RoleSocket, Selection, Sending, Service,
+    Api, Backend, Limits, MailSchema, Quotas, RoleSocket, Selection, Sending, Service, Store,
 };
 use crate::{
     admission::{logical, timers::NetworkLimits, DiskLimits, ViewMode, WorkLimits},
@@ -74,7 +74,7 @@ mod sending;
 mod signin;
 mod store_server;
 use relay::{Cut, Relay};
-use store_server::Store;
+use store_server::Store as Server;
 
 const EPOCH: [u8; 16] = [7; 16];
 const CONFIGURATION: &[u8] = b"configuration";
@@ -139,7 +139,7 @@ fn call(db: &mut Writer<'_, RoleSocket>, name: &str, args: &[Value<'_>]) -> Resu
 struct Site {
     mail: MailSchema,
     budget: Budget,
-    store: Store,
+    store: Server,
     run: PathBuf,
     password: DevicePassword,
     phone: DevicePassword,
@@ -157,7 +157,7 @@ impl Site {
         use Value::{Blob, Bool, Bytes, Null, Text, Time, Uint};
         let budget = budget();
         let mail = MailSchema::parse(schema, &budget).unwrap();
-        let mut store = Store::create(schema);
+        let mut store = Server::create(schema);
         store.start();
         let mut entropy = SystemEntropy::try_new().unwrap();
         let (device, password) = device_credentials::generate(ALICE, &mut entropy).unwrap();
@@ -230,9 +230,11 @@ impl Site {
 
     fn service(&self) -> Service<'_> {
         Service {
-            schema: &self.mail,
-            run: &self.run,
-            budget: &self.budget,
+            store: Store {
+                schema: &self.mail,
+                run: &self.run,
+                budget: &self.budget,
+            },
             epoch: StoreEpoch::from_bytes(EPOCH),
             selection: Selection {
                 generation: self.selected.load(Ordering::SeqCst),
@@ -619,7 +621,7 @@ fn the_schema_and_its_digest_cover_the_same_bytes() {
 fn only_the_owner_installs_the_store_and_a_restart_keeps_it() {
     let budget = budget();
     let mail = MailSchema::load(&budget).unwrap();
-    let mut store = Store::create(td_mta_schema::SCHEMA);
+    let mut store = Server::create(td_mta_schema::SCHEMA);
     store.start();
     let install = |role| {
         let mut db = connect(&mail, &store.run(), role, &budget);
@@ -864,7 +866,7 @@ fn a_message_for_a_full_account_is_not_uploaded() {
     let uploads = || relay.uploads.load(Ordering::SeqCst);
     let to = ["alice@example.test"];
     let mut service = site.service();
-    service.run = &through;
+    service.store.run = &through;
     deliver(service, &to, MESSAGE);
     let before = uploads();
     assert!(before > 0);

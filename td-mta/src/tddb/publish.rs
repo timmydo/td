@@ -1,7 +1,7 @@
 //! The end of a service's transaction: how long it may be tried, why it
 //! was refused, and what became of one whose answer was lost.
 use super::{
-    service::{aborted, client_error, transient, Service},
+    service::{aborted, client_error, transient, Store},
     socket::STEP,
 };
 use crate::ports::Error;
@@ -100,7 +100,7 @@ pub(super) fn until(job: Instant) -> impl FnMut(Attempt) -> u32 {
     }
 }
 
-impl Service<'_> {
+impl Store<'_> {
     /// Ask the store what became of a transaction whose answer was lost.
     /// It was committed if this succeeds.
     pub(super) fn settle(
