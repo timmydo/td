@@ -476,8 +476,14 @@ fn direct(f: &Fixture, args: &[String], line: &str, bundle: &[u8]) -> std::proce
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
-    input.write_all(line.as_bytes()).unwrap();
-    input.write_all(bundle).unwrap();
+    // A runner that refuses the line ends without reading the bundle, maybe
+    // before this thread writes it; its exit and output are the verdict.
+    let sent = input
+        .write_all(line.as_bytes())
+        .and_then(|()| input.write_all(bundle));
+    if let Err(e) = sent {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+    }
     drop(input);
     child.wait_with_output().unwrap()
 }
