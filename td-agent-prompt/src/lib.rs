@@ -4,7 +4,14 @@
 #![forbid(unsafe_code)]
 
 mod apps;
+mod caption;
+mod desktop;
 pub use apps::{App, AppLayout, AppRequest, AppStep};
+pub use caption::{add_caption, peak, quiet_clip, Segments, BLOCK_BYTES};
+pub use desktop::{
+    action_text, native_offer, terminal_keys, terminal_view, Aim, Choices, DesktopAction, Step,
+    Tile,
+};
 mod paint;
 mod watch;
 pub use paint::{Draw, Microphone, Progress, View, WAVE_LENGTH};

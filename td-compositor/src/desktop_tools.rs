@@ -643,7 +643,7 @@ impl Runtime {
             }
             return Ok(());
         }
-        let Some(mut action) = DesktopAction::parse(choices, command) else {
+        let Some(action) = DesktopAction::parse(choices, command) else {
             if more.is_some() {
                 return self.inspect_window(choices, command);
             }
@@ -660,10 +660,9 @@ impl Runtime {
             }
             return Ok(());
         }
+        let mut until = Instant::now() + AppPlan::LIMIT;
         if let Some(mut task) = self.prompt_mut().and_then(|p| p.task.take()) {
-            if let DesktopAction::Apps(plan) = &mut action {
-                plan.until = plan.until.min(task.until);
-            }
+            until = until.min(task.until);
             if !task.guard_input(&self.admission, &choices, &action) {
                 if let Some(p) = self.prompt_mut() {
                     p.finish(b"Stopped before repeated or unobserved input. Ask again.");
@@ -677,9 +676,9 @@ impl Runtime {
             }
         }
         let (target, step) = match action {
-            DesktopAction::Apps(plan) => {
+            DesktopAction::Apps(layout) => {
                 if let Some(p) = self.prompt_mut() {
-                    p.apps = Some(plan);
+                    p.apps = Some(AppPlan { layout, until });
                 }
                 self.advance_app_starts()?;
                 return Ok(());
@@ -1637,7 +1636,7 @@ impl Runtime {
             let query = if native {
                 let call = self
                     .native_text(tile)
-                    .and_then(|live| crate::screenshot::native_request(op, &choices, live))
+                    .and_then(|live| choices.native_request(op, live))
                     .filter(|_| self.desktop_action_idle())
                     .filter(|(_, payload)| {
                         self.desktop

@@ -127,7 +127,7 @@ mod link {
 }
 pub(crate) use link::{HandsFree, Link};
 
-use td_agent_prompt::{Card, Draw, Key, Microphone, Progress, View, WAVE_LENGTH};
+use td_agent_prompt::{peak, Card, Draw, Key, Microphone, Progress, Segments, View, WAVE_LENGTH};
 const _: () = assert!(crate::text::CELL_WIDTH == td_agent_prompt::CELL_WIDTH);
 use crate::clock::Clock;
 use crate::help::Row;
@@ -259,18 +259,27 @@ pub(crate) struct PromptTile {
     pub app: &'static str,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Choices {
-    pub tiles: [Option<PromptTile>; 8],
-    pub layout_key: [u8; 32],
-    pub terminals: usize,
-    pub revisions: [u64; 8],
-    pub digests: [Option<[u8; 32]>; 8],
-    pub samples: [Option<u64>; 8],
-    pub workspace: u8,
+impl td_agent_prompt::Tile for PromptTile {
+    fn app(&self) -> &str {
+        self.app
+    }
+
+    fn registry(&self) -> Option<App> {
+        self.registry
+    }
+
+    fn contains(&self, x: usize, y: usize) -> bool {
+        let r = self.rect;
+        x.checked_sub(r.x).is_some_and(|x| x < r.width)
+            && y.checked_sub(r.y).is_some_and(|y| y < r.height)
+    }
 }
 
-pub(crate) use td_agent_prompt::App;
+pub(crate) use td_agent_prompt::{
+    action_text, native_offer, quiet_clip, terminal_keys, Aim, App, Step, BLOCK_BYTES,
+};
+pub(crate) type Choices = td_agent_prompt::Choices<PromptTile>;
+pub(crate) type DesktopAction<'a> = td_agent_prompt::DesktopAction<'a, PromptTile>;
 
 pub(crate) struct AppPlan {
     pub layout: td_agent_prompt::AppLayout<PromptTile>,
@@ -278,64 +287,8 @@ pub(crate) struct AppPlan {
 }
 
 impl AppPlan {
-    fn parse(choices: Choices, answer: &[u8]) -> Option<Self> {
-        let request = td_agent_prompt::AppRequest::parse(std::str::from_utf8(answer).ok()?)?;
-        let layout = request.bind(choices.workspace, |app| {
-            choices
-                .tiles
-                .iter()
-                .flatten()
-                .copied()
-                .find(|t| app.matches(t.app) || t.registry == Some(app))
-        });
-        Some(Self {
-            layout,
-            until: Instant::now() + Duration::from_secs(90),
-        })
-    }
-}
-
-pub(crate) fn action_text(answer: &[u8]) -> Option<&[u8]> {
-    let end = answer.iter().position(|b| *b == 0).unwrap_or(answer.len());
-    if answer.get(end..)?.iter().any(|b| *b != 0) {
-        return None;
-    }
-    Some(answer.get(..end)?.trim_ascii())
-}
-
-pub(crate) fn native_offer(text: &str) -> Option<(u64, &str)> {
-    let header = text.lines().next()?.strip_prefix("Actions ")?;
-    let (revision, names) = header.split_once(' ')?;
-    let revision = revision.parse::<u64>().ok()?;
-    (revision != 0
-        && (1..=160).contains(&names.len())
-        && names.split(' ').all(|name| {
-            !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-        }))
-    .then_some((revision, names))
-}
-
-pub(crate) fn native_request<'a>(
-    op: &'a [u8],
-    choices: &Choices,
-    live: &str,
-) -> Option<(u64, &'a str)> {
-    let [digit @ b'1'..=b'8', b' ', arg @ ..] = op.strip_prefix(b"APP ")? else {
-        return None;
-    };
-    let slot = usize::from(digit.checked_sub(b'1')?);
-    let payload = std::str::from_utf8(arg).ok()?.strip_suffix('|')?;
-    let (rev, rest) = payload.split_once(' ')?;
-    let (name, value) = rest.split_once(' ')?;
-    let (current, actions) = native_offer(live)?;
-    (matches!(rev.as_bytes().first(), Some(b'1'..=b'9'))
-        && rev.parse::<u64>().ok()? == current
-        && *choices.revisions.get(slot)? == current
-        && actions.split(' ').any(|a| a == name)
-        && payload.len() <= 288
-        && value.len() <= 240
-        && value.bytes().all(|b| (32..=126).contains(&b)))
-    .then_some((current, payload))
+    /// How long the applications of one request have to open.
+    pub const LIMIT: Duration = Duration::from_secs(90);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -347,18 +300,10 @@ pub(crate) struct TerminalRead {
 
 impl TerminalRead {
     pub fn new(tile: PromptTile, text: &str) -> Option<Self> {
-        let (header, text) = text.split_once('\n')?;
-        let view = header.strip_prefix("Terminal view ")?.parse().ok()?;
-        // Snapshot::describe also emits a header and optional selection.
-        if tile.app != "td-term"
-            || !text.lines().any(|line| {
-                line.split_once(' ').is_some_and(|(row, content)| {
-                    row.parse::<u32>().is_ok_and(|n| n > 0) && !content.trim().is_empty()
-                })
-            })
-        {
+        if tile.app != "td-term" {
             return None;
         }
+        let (view, text) = td_agent_prompt::terminal_view(text)?;
         let mut hash = crate::sha256::Sha256::new();
         hash.update(text.as_bytes());
         Some(Self {
@@ -367,23 +312,6 @@ impl TerminalRead {
             digest: hash.finalize(),
         })
     }
-}
-
-// The suffix preserves trailing spaces through action_text's trimming.
-pub(crate) fn terminal_keys(op: &[u8]) -> Option<(&str, &'static str)> {
-    let [b'1'..=b'8', b' ', arg @ ..] = op.strip_prefix(b"KEYS ")? else {
-        return None;
-    };
-    let (text, mode) = std::str::from_utf8(arg).ok()?.rsplit_once('|')?;
-    let enter = match mode {
-        "enter" => "\r",
-        "type" if !text.is_empty() => "",
-        _ => return None,
-    };
-    if text.len() > 240 || !text.bytes().all(|b| (32..=126).contains(&b)) {
-        return None;
-    }
-    Some((text, enter))
 }
 
 /// Reserve the last round for a final answer or action.
@@ -570,100 +498,6 @@ impl Task {
     }
 }
 
-pub(crate) enum DesktopAction<'a> {
-    Apps(AppPlan),
-    Window(PromptTile, Step<'a>),
-}
-
-pub(crate) enum Step<'a> {
-    Focus,
-    Wait,
-    Keys {
-        typing: bool,
-        command: &'a [u8],
-        digest: [u8; 32],
-    },
-    Page {
-        down: bool,
-        baseline: u64,
-    },
-    Pointer(Aim),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Aim {
-    pub x: usize,
-    pub y: usize,
-    pub click: bool,
-    pub digest: [u8; 32],
-}
-
-impl<'a> DesktopAction<'a> {
-    pub fn parse(choices: Choices, answer: &'a [u8]) -> Option<Self> {
-        let answer = action_text(answer)?;
-        if let Some(plan) = AppPlan::parse(choices, answer) {
-            return Some(Self::Apps(plan));
-        }
-        let mut words = answer.split(|b| *b == b' ');
-        let action = words.next()?;
-        let [index] = words.next()? else { return None };
-        let slot = usize::from(index.checked_sub(b'1')?);
-        let target = (*choices.tiles.get(slot)?)?;
-        if matches!(target.app, "td-term" | "installed") {
-            return None;
-        }
-        if matches!(action, b"CHORD" | b"TYPE") {
-            let command = answer.get(action.len() + 3..)?;
-            if !(1..=240).contains(&command.len())
-                || !command.iter().all(|b| (32..=126).contains(b))
-            {
-                return None;
-            }
-            return Some(Self::Window(
-                target,
-                Step::Keys {
-                    typing: action == b"TYPE",
-                    command,
-                    digest: (*choices.digests.get(slot)?)?,
-                },
-            ));
-        }
-        let step = match action {
-            b"FOCUS" => Step::Focus,
-            b"WAIT" => Step::Wait,
-            b"UP" | b"DOWN" => Step::Page {
-                down: action == b"DOWN",
-                baseline: (*choices.samples.get(slot)?)?,
-            },
-            b"POINT" | b"CLICK" => {
-                let coordinate = |s: &[u8]| {
-                    if s.len() > 5 || !s.iter().all(u8::is_ascii_digit) {
-                        return None;
-                    }
-                    std::str::from_utf8(s).ok()?.parse::<usize>().ok()
-                };
-                let x = coordinate(words.next()?)?;
-                let y = coordinate(words.next()?)?;
-                let r = target.rect;
-                if x.checked_sub(r.x)? >= r.width || y.checked_sub(r.y)? >= r.height {
-                    return None;
-                }
-                Step::Pointer(Aim {
-                    x,
-                    y,
-                    click: action == b"CLICK",
-                    digest: (*choices.digests.get(slot)?)?,
-                })
-            }
-            _ => return None,
-        };
-        if words.next().is_some() {
-            return None;
-        }
-        Some(Self::Window(target, step))
-    }
-}
-
 impl PromptTile {
     fn surface_key(self) -> [u8; 32] {
         let mut key = crate::sha256::Sha256::new();
@@ -726,7 +560,6 @@ impl ScreenshotAction {
     }
 }
 
-pub(crate) const BLOCK_BYTES: usize = 6400;
 const BLOCKS: usize = crate::desktop_wire::MAX_VOICE / BLOCK_BYTES;
 
 pub(crate) struct Caption {
@@ -736,19 +569,6 @@ pub(crate) struct Caption {
 }
 
 const WAVE_POINTS: usize = 8;
-
-fn peak(pcm: &[u8]) -> u16 {
-    pcm.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|sample| i16::from_le_bytes(*sample).unsigned_abs())
-        .max()
-        .unwrap_or(0)
-}
-
-pub(crate) fn quiet_clip(pcm: &[u8]) -> bool {
-    peak(pcm) < 64
-}
 
 pub(crate) struct ViewerAnswer {
     pub socket: UnixStream,
@@ -794,9 +614,7 @@ pub(crate) struct Recording {
     pub held: Option<Vec<u8>>,
     snapshots: Receiver<Vec<u8>>,
     prefix: Vec<u8>,
-    audible: bool,
-    quiet: usize,
-    segments: u8,
+    segments: Segments,
     confirmed: usize,
     pub failed: bool,
     pub caption: Option<Caption>,
@@ -864,9 +682,7 @@ impl Recording {
             held: None,
             snapshots,
             prefix,
-            audible: false,
-            quiet: 0,
-            segments: 0,
+            segments: Segments::default(),
             confirmed: 0,
             failed: false,
             caption: None,
@@ -1014,22 +830,17 @@ impl Recording {
         admission: &impl crate::allocation::Reservations,
         now: Instant,
     ) -> Option<Vec<u8>> {
-        if self.submitting || self.failed || self.segments >= 8 {
+        if self.submitting || self.failed || self.segments.exhausted() {
             return None;
         }
         if self.caption.as_ref().is_some_and(|c| now >= c.until) {
             self.caption = None;
         }
-        while !self.segment_ready() {
+        while !self.segments.ready(self.prefix.len()) {
             let Ok(block) = self.snapshots.try_recv() else {
                 break;
             };
-            let speech = block
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .any(|s| i16::from_le_bytes(*s).unsigned_abs() > 128);
-            if !self.audible && !speech {
+            if !self.segments.hear(&block) {
                 continue;
             }
             if crate::allocation::extend_from_slice_in(admission, &mut self.prefix, &block).is_err()
@@ -1037,49 +848,23 @@ impl Recording {
                 self.failed = true;
                 return None;
             }
-            self.audible = true;
-            self.quiet = if speech { 0 } else { self.quiet + 1 };
         }
-        if self.caption.is_some() || !self.audible || (!self.segment_ready() && self.held.is_none())
+        if self.caption.is_some()
+            || !self.segments.audible()
+            || (!self.segments.ready(self.prefix.len()) && self.held.is_none())
         {
             return None;
         }
         crate::allocation::copy_vec(admission, &self.prefix).ok()
     }
 
-    fn segment_ready(&self) -> bool {
-        let due = if self.segments == 0 { 5 } else { 9 };
-        self.prefix.len() >= due * BLOCK_BYTES
-            || (self.quiet >= 2 && self.prefix.len() >= 4 * BLOCK_BYTES)
-    }
-
     pub fn sent(&mut self) {
         self.prefix.clear();
-        self.segments += 1;
-        self.audible = false;
-        self.quiet = 0;
+        self.segments.sent();
     }
 
     pub fn transcript(&mut self, text: &[u8], done: bool) {
-        if let Some(out) = self.words.get_mut(self.confirmed..) {
-            let text = text
-                .split(|&b| b == 0)
-                .next()
-                .unwrap_or_default()
-                .trim_ascii();
-            out.fill(0);
-            let gap = usize::from(self.confirmed != 0 && !text.is_empty());
-            if out.len() <= gap {
-                return;
-            }
-            if let Some((prefix, tail)) = out.split_at_mut_checked(gap) {
-                prefix.fill(b' ');
-                td_agent_prompt::display(tail, text);
-                if done {
-                    self.confirmed += gap + tail.iter().take_while(|&&b| b != 0).count();
-                }
-            }
-        }
+        self.confirmed = td_agent_prompt::add_caption(&mut self.words, self.confirmed, text, done);
     }
 
     pub fn stop(&mut self) {
@@ -2281,28 +2066,6 @@ mod tests {
     }
 
     #[test]
-    fn desktop_wave_measures_signed_pcm_and_quiet_clips() {
-        assert_eq!(peak(&i16::MIN.to_le_bytes()), 32768);
-        assert!(quiet_clip(&[0; 3200]));
-        assert!(!quiet_clip(&[0, 2, 0, 0]));
-    }
-
-    #[test]
-    fn desktop_terminal_input_preserves_spaces_and_enter() {
-        assert_eq!(terminal_keys(b"KEYS 1 pwd |type"), Some(("pwd ", "")));
-        assert_eq!(terminal_keys(b"KEYS 2 |enter"), Some(("", "\r")));
-        assert_eq!(terminal_keys(b"KEYS 2 a|enter|type"), Some(("a|enter", "")));
-        for bad in [
-            "KEYS 2 |type",
-            "KEYS 1 exit\n|type",
-            "KEYS 0 exit|enter",
-            "KEYS 2 x|run",
-            "KEYS 1 exit",
-        ] {
-            assert!(terminal_keys(bad.as_bytes()).is_none());
-        }
-    }
-    #[test]
     fn desktop_prompt_identifies_the_remote_destination_even_without_a_microphone() {
         let mut p = Prompt::new();
         p.finish(b"Microphone unavailable.");
@@ -2421,9 +2184,11 @@ mod tests {
             assert_eq!(clip[0], 1);
         }
         r.sent();
+        for _ in 1..7 {
+            r.segments.sent();
+        }
         assert!(r.latest(&admission, now).is_none());
         r.held = Some(Vec::new());
-        r.segments = 7;
         assert_eq!(r.latest(&admission, now).unwrap(), [3; BLOCK_BYTES]);
         r.sent();
         tx.send(vec![4; BLOCK_BYTES]).unwrap();

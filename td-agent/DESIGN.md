@@ -1038,8 +1038,10 @@ input transitions, text and draft editing, turn completion, history
 format and layout. Both the broker's log replay and the compositor's
 live prompt use its three-turn history. The library runs synchronously
 in the seat process for input and painting so the first key works
-before the broker wakes. The broker supplies the instruction for a
-voice request only when it receives the marker with an audio clip.
+before the broker wakes. The library also parses the desktop actions a
+model answers with, which the compositor checks and executes. The broker
+supplies the instruction for a voice request only when it receives the
+marker with an audio clip.
 
 A desktop text answer needs a nonblank reply with a stop finish.
 The prompt's wire field holds 512 characters. It shows the start of a
