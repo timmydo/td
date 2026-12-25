@@ -106,7 +106,11 @@ shows and draw in the toolkit's palette.
   bar's `Help`, the link picker's too, shows it as well; `q` quits, or
   goes back; `g` refreshes
 - Feed list: `j/k/Up/Down`, `n/p`, `PageUp/PageDown`, `Home/End`, `Return`, `u`
-- Article list: `j/k/Up/Down`, `n/p`, `PageUp/PageDown`, `Home/End`, `Return`, `u`, `o`, `/`
+- Article list: `j/k/Up/Down`, `n/p`, `PageUp/PageDown`, `Home/End`, `Return`, `u`, `o`, `/` or `C-f`
+- Search: a text field with a caret, a selection, `C-v`, `C-c` and `C-x`;
+  the list follows the text as it changes. `Return` goes to the articles
+  found and keeps the search; `Escape` clears it and shows every article.
+  Every other key is the field's, `q` and `?` included
 - Article view: `j/k`, `Space/PageDown`, `PageUp` scroll; arrows and `Home/End` move the caret; `n/p`, `u`, `o`, `b`, `1..9`
 - Any text (an article, the log): `C-a` selects all, `C-c` copies the selection to the system clipboard; the status row says whether it was taken
 - Mouse:

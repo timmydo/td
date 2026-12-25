@@ -3131,7 +3131,7 @@ td-news/src/main.rs	unchecked-growth-or-clone	5
 td-news/src/ui/mod.rs	allocating-constructor	4
 td-news/src/ui/mod.rs	allocating-conversion	43
 td-news/src/ui/mod.rs	allocation-macro	51
-td-news/src/ui/mod.rs	unchecked-growth-or-clone	54
+td-news/src/ui/mod.rs	unchecked-growth-or-clone	53
 td-news/src/ui/views/mod.rs	allocating-conversion	1
 td-news/src/ui/views/mod.rs	unchecked-growth-or-clone	1
 td-news/src/ui/window.rs	allocation-macro	1

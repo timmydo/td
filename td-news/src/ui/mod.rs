@@ -19,10 +19,11 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
 
-use td_ui::chrome::{Bar, Field, Item, List, Status, Strip, TabHit, TextEntry, ROW};
+use td_ui::chrome::{Bar, Item, List, Status, Strip, TabHit, TextEntry, ROW};
 use td_ui::editor::{Controller, Event, Outcome, PointerPhase as PanePhase};
 use td_ui::editor_clipboard::Snapshot;
 use td_ui::editor_model::TabId;
+use td_ui::entry_model::{Action as Edit, EntryModel, Outcome as Edited, Refusal as Unfit};
 use td_ui::keys::{self, Section};
 use td_ui::raster::{Composition, Draw, Primitive, Raster, Rect, Surface, PAPER};
 use td_ui::window::{Clipboard, Input, PointerPhase};
@@ -45,6 +46,9 @@ const WORKER_GONE: &str = "td-news can no longer save or refresh. Close it and o
 
 /// The status row for a refresh asked for under `--offline`.
 const OFFLINE: &str = "Offline: nothing is fetched. Start td-news without --offline to refresh.";
+
+/// The most a search holds.
+const SEARCH_BYTES: usize = 1 << 10;
 
 /// What one rendering of an article's HTML, and the scan for its links,
 /// may read and build: at their worst, with the pane's copy, some 33 MB
@@ -238,9 +242,14 @@ struct App {
     /// The article shown, whole, read from the store as it was opened;
     /// none when the store no longer had it.
     open_article: Option<Article>,
-    search: String,
+    search: EntryModel,
+    /// Whether the search field has the keys.
     search_mode: bool,
-    search_first: usize,
+    /// Whether a press in the search field began a drag it still receives.
+    search_drag: bool,
+    /// Whether the search asked for the clipboard's text, asked once the
+    /// chord is handled, as `copy` is offered.
+    paste: bool,
     admission: td_alloc::Alloc,
     status: std::borrow::Cow<'static, str>,
     last_updated: Option<String>,
@@ -338,9 +347,11 @@ impl App {
             articles: Vec::new(),
             visible: Vec::new(),
             open_article: None,
-            search: String::new(),
+            search: EntryModel::new(SEARCH_BYTES)
+                .map_err(|_| "not enough memory for the search field")?,
             search_mode: false,
-            search_first: 0,
+            search_drag: false,
+            paste: false,
             admission: td_alloc::Alloc::UNLIMITED,
             status: if let Some(bytes) = cache.over_limit() {
                 td_alloc::format_in(
@@ -587,6 +598,7 @@ impl App {
                 self.chord(chord, cache, cmd_tx);
                 if repeat {
                     self.copy = None;
+                    self.paste = false;
                 }
             }
             Input::Pointer {
@@ -604,6 +616,7 @@ impl App {
                 }
             }
             Input::CancelPointer => {
+                self.search_drag = false;
                 if self.pane_drag {
                     self.pane_drag = false;
                     if self.pane_event(Event::CancelPointer) == Outcome::Changed {
@@ -613,8 +626,12 @@ impl App {
             }
             Input::Wheel { rows, .. } if self.mouse_config => self.wheel(rows),
             Input::Hover(at) => self.hover = at,
-            // Nothing here is editable: a paste has nowhere to go, and
-            // the reader asks for none.
+            // The search alone asks for a paste; one that arrives once it
+            // has lost the keys goes nowhere. Its line's end is no text.
+            Input::Paste(text) if self.search_mode => {
+                let edited = self.search.paste(text.trim_end_matches(['\r', '\n']));
+                self.searched(edited, cache);
+            }
             Input::Pointer { .. }
             | Input::Wheel { .. }
             | Input::Paste(_)
@@ -625,11 +642,16 @@ impl App {
         self.quitting
     }
 
-    /// The copy the input asked for, offered to the window's clipboard
-    /// while the input is still being delivered, so it is made at the
-    /// press's serial; what the clipboard answered is the status row's
-    /// note.
+    /// The copy or the paste the input asked for, asked of the window's
+    /// clipboard while the input is still being delivered, so it is made
+    /// at the press's serial; what the clipboard answered to a copy, or a
+    /// refused paste, is the status row's note.
     fn serve_clipboard(&mut self, clipboard: &mut dyn Clipboard) {
+        if std::mem::take(&mut self.paste) {
+            if let Err(refusal) = clipboard.paste() {
+                self.say(format_args!("Paste refused: {refusal}"));
+            }
+        }
         let Some(text) = self.copy.take() else {
             return;
         };
@@ -637,6 +659,12 @@ impl App {
             Ok(()) => "Copied to the clipboard".to_string(),
             Err(refusal) => format!("Copy refused: {refusal}"),
         });
+        self.pending_redraw = true;
+    }
+
+    /// A note for the status row.
+    fn say(&mut self, note: std::fmt::Arguments<'_>) {
+        self.note = td_alloc::format_in(&self.admission, note).ok();
         self.pending_redraw = true;
     }
 
@@ -692,10 +720,81 @@ impl App {
     }
 
     /// A chord: one of the reader's keys, or the pane's when one is shown.
+    /// The search field, with the keys, takes every one.
     fn chord(&mut self, chord: &str, cache: &Cache, cmd_tx: &mpsc::Sender<BackendCommand>) {
+        if self.search_mode {
+            self.search_chord(chord, cache);
+            return;
+        }
+        if chord == "C-f" && self.view == View::ArticleList {
+            self.enter_search();
+            return;
+        }
         match input::key(chord) {
             Some(key) => self.handle_key(key, chord, cache, cmd_tx),
             None => self.pane_chord(chord),
+        }
+    }
+
+    fn enter_search(&mut self) {
+        self.search_mode = true;
+        self.pending_redraw = true;
+    }
+
+    /// A chord in the search field: Return gives the keys to the list the
+    /// search left, Escape to the whole list, and the rest edit it.
+    fn search_chord(&mut self, chord: &str, cache: &Cache) {
+        match chord {
+            "Return" => {
+                self.search_mode = false;
+                self.selected_article = 0;
+                self.pending_redraw = true;
+            }
+            "Escape" => {
+                let selected = self.selected_list_article_hash();
+                self.search_mode = false;
+                self.search.clear();
+                self.refilter(cache);
+                if let Some(hash) = selected {
+                    self.select_visible_article_by_hash(&hash);
+                }
+                self.pending_redraw = true;
+            }
+            "C-v" => self.paste = true,
+            "C-c" | "C-x" => {
+                let taken = if chord == "C-x" {
+                    self.search.cut()
+                } else {
+                    self.search.copy()
+                };
+                self.copy = taken.ok().flatten();
+                if self.copy.is_none() {
+                    self.say(format_args!("Nothing selected to copy"));
+                } else if chord == "C-x" {
+                    self.searched(Ok(Edited::Changed), cache);
+                }
+            }
+            _ => {
+                let chord = if chord == "Space" { " " } else { chord };
+                if let Some(edit) = Edit::from_chord(chord) {
+                    let edited = self.search.act(edit);
+                    self.searched(edited, cache);
+                }
+            }
+        }
+    }
+
+    /// What an edit of the search did: a changed one filters the list anew.
+    fn searched(&mut self, edited: Result<Edited, Unfit>, cache: &Cache) {
+        match edited {
+            Ok(Edited::Changed) => {
+                self.refilter(cache);
+                self.selected_article = 0;
+                self.pending_redraw = true;
+            }
+            Ok(Edited::Moved) => self.pending_redraw = true,
+            Ok(Edited::Ignored) => {}
+            Err(refusal) => self.say(format_args!("Search: {refusal}")),
         }
     }
 
@@ -709,31 +808,8 @@ impl App {
         cmd_tx: &mpsc::Sender<BackendCommand>,
     ) {
         // The window shows the key list over whatever view is up.
-        if key == Key::Char('?') && !self.search_mode {
+        if key == Key::Char('?') {
             self.show_keys = true;
-            return;
-        }
-        if self.search_mode {
-            match key {
-                Key::Enter => {
-                    self.search_mode = false;
-                    self.selected_article = 0;
-                    self.pending_redraw = true;
-                }
-                Key::Backspace => {
-                    self.search.pop();
-                    self.refilter(cache);
-                    self.selected_article = 0;
-                    self.pending_redraw = true;
-                }
-                Key::Char(c) if !c.is_control() => {
-                    self.search.push(c);
-                    self.refilter(cache);
-                    self.selected_article = 0;
-                    self.pending_redraw = true;
-                }
-                _ => {}
-            }
             return;
         }
         match self.view {
@@ -899,10 +975,7 @@ impl App {
                     self.pending_redraw = true;
                 }
             }
-            Key::Char('/') => {
-                self.search_mode = true;
-                self.pending_redraw = true;
-            }
+            Key::Char('/') => self.enter_search(),
             Key::Char('g') => {
                 self.reload_feeds_from_cache(cache);
                 self.reload_articles(cache);
@@ -1126,6 +1199,14 @@ impl App {
             }
             return;
         }
+        if self.search_drag {
+            self.search_drag = phase != PointerPhase::Release;
+            if let Some(field) = layout.search.filter(|_| phase == PointerPhase::Move) {
+                let edited = self.search.drag(field, x, y);
+                self.searched(Ok(edited), cache);
+            }
+            return;
+        }
         if phase != PointerPhase::Press {
             return;
         }
@@ -1136,12 +1217,11 @@ impl App {
             }
             return;
         }
-        if layout
-            .search
-            .is_some_and(|field| field.rect().contains(x, y))
-        {
-            self.search_mode = true;
-            self.pending_redraw = true;
+        if let Some(field) = layout.search.filter(|field| field.rect().contains(x, y)) {
+            self.enter_search();
+            self.search_drag = true;
+            let edited = self.search.place(field, x, y, extend);
+            self.searched(Ok(edited), cache);
             return;
         }
         if let Some(strip) = layout.strip {
@@ -1392,6 +1472,7 @@ impl App {
     fn key_sections(&self) -> Vec<Section> {
         keybindings::sections(match self.view {
             View::FeedList => keybindings::FEEDS,
+            View::ArticleList if self.search_mode => keybindings::SEARCH,
             View::ArticleList => keybindings::ARTICLES,
             View::Article => keybindings::ARTICLE,
             View::Log => keybindings::LOG,
@@ -1518,8 +1599,7 @@ impl App {
             }
         }
         if let Some(field) = layout.search {
-            let len = self.search.chars().count();
-            self.search_first = field.reveal(len, len, self.search_first);
+            self.search.reveal(field);
         }
         if layout.pane.is_none() {
             return;
@@ -1646,7 +1726,7 @@ impl App {
                 let scope = self.scope_label();
                 if shown == 0 {
                     format!("{scope}: no matching articles").into()
-                } else if self.search.is_empty() {
+                } else if self.search.text().is_empty() {
                     format!("{scope}: {shown} articles · {}", self.status).into()
                 } else {
                     format!("{scope}: {shown} matching · {}", self.status).into()
@@ -2167,7 +2247,7 @@ impl App {
     /// the texts searched are read from the store, one at a time. One the
     /// store dropped since is searched by its title.
     fn refilter(&mut self, cache: &Cache) {
-        let query = self.search.to_lowercase();
+        let query = self.search.text().to_lowercase();
         let shows = |head: &ArticleHead| {
             let text = cache.get_article(&head.hash);
             let (description, content) = text.as_ref().map_or(("", ""), |article| {
@@ -2361,18 +2441,8 @@ impl Composition for Frame<'_> {
         }
         layout.bar.emit(damage, sink);
         if let Some(field) = layout.search {
-            let caret = app.search.chars().count();
             field.emit(
-                Field {
-                    text: &app.search,
-                    placeholder: "Search",
-                    caret,
-                    anchor: None,
-                    first: app.search_first,
-                    masked: false,
-                    focused: app.search_mode,
-                    caret_visible: app.search_mode,
-                },
+                app.search.field("Search", app.search_mode, app.search_mode),
                 damage,
                 sink,
             );
@@ -2756,6 +2826,7 @@ pub(super) mod tests {
     pub(super) struct Board {
         pub(super) refuse: bool,
         pub(super) copies: Vec<Arc<str>>,
+        pub(super) pastes: usize,
     }
 
     impl Clipboard for Board {
@@ -2763,7 +2834,7 @@ pub(super) mod tests {
             true
         }
         fn has_text(&self) -> bool {
-            false
+            !self.refuse
         }
         fn pasting(&self) -> bool {
             false
@@ -2776,7 +2847,11 @@ pub(super) mod tests {
             Ok(())
         }
         fn paste(&mut self) -> Result<(), Refusal> {
-            Err(Refusal::NoSelection)
+            if self.refuse {
+                return Err(Refusal::NoSelection);
+            }
+            self.pastes += 1;
+            Ok(())
         }
     }
 
@@ -4051,6 +4126,130 @@ pub(super) mod tests {
         assert_eq!(app.feeds[0].unread, 1);
         assert!(app.pending_read_mutations.is_empty());
         assert!(app.status.contains("No space"));
+    }
+
+    /// The search is a text field: the caret moves in it, a press places
+    /// it, a paste goes in at it, a selection is copied or cut, Escape
+    /// gives the whole list back with the article selected, and Return
+    /// keeps what was found.
+    #[test]
+    fn the_search_is_edited_at_its_caret_and_left_with_escape_or_return() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.join("news.tdkv")).unwrap();
+        seed_two_unread_articles(&cache);
+        let mut app = App::new(&test_config(), &cache, true).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut board = Board::default();
+        let take = |app: &mut App, board: &mut Board, input: Input<'_>| {
+            app.input(input, &cache, &tx);
+            app.serve_clipboard(board);
+            app.prepare_frame();
+        };
+        let press = |app: &mut App, board: &mut Board, chords: &[&str]| {
+            for chord in chords {
+                let repeat = false;
+                take(app, board, Input::Key { chord, repeat });
+            }
+        };
+        press(
+            &mut app,
+            &mut board,
+            &["Down", "Down", "Return", "Down", "C-f"],
+        );
+        assert!(app.search_mode);
+        let selected = app.selected_list_article_hash().unwrap();
+        press(
+            &mut app,
+            &mut board,
+            &["i", "s", "t", "Home", "f", "End", "Space", "Backspace"],
+        );
+        assert_eq!((app.search.text(), app.search.caret()), ("fist", 4));
+        assert!(app.visible.is_empty());
+        press(&mut app, &mut board, &["Left", "Backspace", "r", "s"]);
+        assert_eq!((app.search.text(), app.visible.len()), ("first", 1));
+        // Its keys are its own: what would quit or open is typed.
+        press(&mut app, &mut board, &["C-a", "q", "?"]);
+        assert_eq!(app.search.text(), "q?");
+        assert!(!app.show_keys && app.view == View::ArticleList);
+
+        press(&mut app, &mut board, &["C-c"]);
+        assert_eq!(app.note.as_deref(), Some("Nothing selected to copy"));
+        press(&mut app, &mut board, &["C-a", "C-c", "C-x"]);
+        assert_eq!(app.search.text(), "");
+        assert_eq!(app.visible.len(), 2);
+        assert!(board.copies.iter().all(|copy| &**copy == "q?"));
+        assert_eq!(board.copies.len(), 2);
+
+        press(&mut app, &mut board, &["C-v"]);
+        assert_eq!(board.pastes, 1);
+        app.input(Input::Paste("Second\n"), &cache, &tx);
+        assert_eq!((app.search.text(), app.visible.len()), ("Second", 1));
+        app.input(Input::Paste("two\nlines"), &cache, &tx);
+        assert_eq!(app.search.text(), "Second");
+        assert!(app
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("line break")));
+        // Only the line's own end is left out; the rest is taken as it is.
+        for text in ["\nfoo", "\tfoo", "foo\t\n"] {
+            app.note = None;
+            app.input(Input::Paste(text), &cache, &tx);
+            assert_eq!(app.search.text(), "Second", "{text:?}");
+            assert!(app.note.is_some(), "{text:?}");
+        }
+        app.input(Input::Paste(" art \r\n"), &cache, &tx);
+        assert_eq!(app.search.text(), "Second art ");
+        press(
+            &mut app,
+            &mut board,
+            &[
+                "Backspace",
+                "Backspace",
+                "Backspace",
+                "Backspace",
+                "Backspace",
+            ],
+        );
+        assert_eq!(app.search.text(), "Second");
+        board.refuse = true;
+        press(&mut app, &mut board, &["C-v"]);
+        assert!(app
+            .note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Paste refused: ")));
+
+        // A press puts the caret under the pointer, and a drag selects.
+        let field = app.layout().search.unwrap().rect();
+        let y = field.y + i64::from(field.height) / 2;
+        for (phase, x) in [
+            (PointerPhase::Press, field.x + 1),
+            (PointerPhase::Move, field.x + i64::from(field.width) - 1),
+            (PointerPhase::Release, 0),
+        ] {
+            let input = Input::Pointer {
+                phase,
+                x,
+                y,
+                extend: false,
+                follow: false,
+            };
+            app.input(input, &cache, &tx);
+        }
+        assert_eq!(app.search.selection(), Some((0, 6)));
+        assert!(!app.search_drag);
+
+        press(&mut app, &mut board, &["Escape"]);
+        assert!(!app.search_mode);
+        assert_eq!((app.search.text(), app.visible.len()), ("", 2));
+        assert!(app.selected_list_article_hash().is_some());
+        press(&mut app, &mut board, &["Home", "Down"]);
+        assert_eq!(app.selected_list_article_hash(), Some(selected));
+        press(&mut app, &mut board, &["/", "f", "i", "r", "Return"]);
+        assert!(!app.search_mode);
+        assert_eq!((app.search.text(), app.visible.len()), ("fir", 1));
+        // Out of the search a paste has nowhere to go.
+        app.input(Input::Paste("more"), &cache, &tx);
+        assert_eq!(app.search.text(), "fir");
     }
 
     /// The list holds no texts: a search reads them from the store, and

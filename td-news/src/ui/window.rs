@@ -129,10 +129,9 @@ impl Handler for Session<'_> {
             Back => Key::Char('q'),
             OpenLink => Key::Char('o'),
             Search => {
-                let Ok(query) = td_alloc::string_in(&self.app.admission, text) else {
-                    return "Insufficient storage for News search.";
-                };
-                self.app.search = query;
+                if self.app.search.set_text(text).is_err() {
+                    return "The News search takes one line of at most 1 KiB.";
+                }
                 self.app.refilter(self.cache);
                 self.app.selected_article = 0;
                 self.app.pending_redraw = true;
@@ -254,7 +253,7 @@ mod tests {
         assert_eq!(session.app.view, View::ArticleList);
         session.desktop_action(Search, "first");
         session.desktop_action(Search, "second");
-        assert_eq!(session.app.search, "second");
+        assert_eq!(session.app.search.text(), "second");
         session.desktop_action(Back, "");
         assert_eq!(session.app.view, View::FeedList);
         assert!(!session.desktop_actions().contains(&Search));
@@ -376,7 +375,9 @@ mod tests {
             key(&mut session, chord);
         }
         assert!(!session.take_show_keys(), "the search's character");
-        assert_eq!(session.app.search, "?");
+        assert_eq!(session.app.search.text(), "?");
+        // F1 is the window's key, which opens the list over the search.
+        assert_eq!(lead(&session), Some(keybindings::SEARCH));
         for chord in ["Backspace", "Return", "?"] {
             key(&mut session, chord);
         }

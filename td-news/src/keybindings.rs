@@ -6,6 +6,7 @@ use td_ui::keys::Section;
 const EVERYWHERE: &str = "Everywhere";
 pub const FEEDS: &str = "Feeds";
 pub const ARTICLES: &str = "Articles";
+pub const SEARCH: &str = "Search";
 pub const ARTICLE: &str = "Article";
 pub const LOG: &str = "Log";
 const MOUSE_TITLE: &str = "Mouse";
@@ -34,7 +35,7 @@ const ARTICLE_LIST: &[(&str, &str)] = &[
     ("PageUp/PageDown", "move by a page"),
     ("Home/End", "jump to the top or the bottom"),
     ("Return", "open the article"),
-    ("/", "search titles and text"),
+    ("C-f", "search titles and text; / does too"),
     ("g", "refresh the current feed"),
     ("G", "refresh all feeds"),
     (
@@ -43,6 +44,13 @@ const ARTICLE_LIST: &[(&str, &str)] = &[
     ),
     ("H", "open the HTML digest in the browser"),
     ("o", "open the article's link"),
+];
+
+const SEARCH_FIELD: &[(&str, &str)] = &[
+    ("Return", "go to the articles found"),
+    ("Escape", "leave the search and show every article"),
+    ("C-v", "paste"),
+    ("C-c/C-x", "copy or cut the selected text"),
 ];
 
 const ARTICLE_VIEW: &[(&str, &str)] = &[
@@ -87,6 +95,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
     (EVERYWHERE, GLOBAL),
     (FEEDS, FEED_LIST),
     (ARTICLES, ARTICLE_LIST),
+    (SEARCH, SEARCH_FIELD),
     (ARTICLE, ARTICLE_VIEW),
     (LOG, LOG_VIEW),
     (MOUSE_TITLE, MOUSE),
@@ -115,11 +124,27 @@ mod tests {
         };
         assert_eq!(
             titles(ARTICLE),
-            [ARTICLE, EVERYWHERE, FEEDS, ARTICLES, LOG, MOUSE_TITLE]
+            [
+                ARTICLE,
+                EVERYWHERE,
+                FEEDS,
+                ARTICLES,
+                SEARCH,
+                LOG,
+                MOUSE_TITLE
+            ]
         );
         assert_eq!(
             titles(""),
-            [EVERYWHERE, FEEDS, ARTICLES, ARTICLE, LOG, MOUSE_TITLE]
+            [
+                EVERYWHERE,
+                FEEDS,
+                ARTICLES,
+                SEARCH,
+                ARTICLE,
+                LOG,
+                MOUSE_TITLE
+            ]
         );
         let all = sections(FEEDS);
         let feeds = all.first().expect("the feeds lead");
