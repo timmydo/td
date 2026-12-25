@@ -2203,6 +2203,22 @@ fn an_operation_under_way_at_the_time_limit_is_answered_before_the_lock() {
 }
 
 #[test]
+fn no_entry_is_read_past_the_time_limit() {
+    let mut board = Board::default();
+    let (mut app, limit) = unlocked_on_td(&mut board);
+    let op = saving(&mut app, &mut board);
+    app.deferred = Some(Then::Select(0));
+    app.tick(limit + 1);
+    app.reply(Reply::Committed {
+        op,
+        id: [1; 16],
+        revision: Some(2),
+    });
+    app.tick(limit + 2);
+    assert!(matches!(app.take_out()[..], [Out::Send(Command::Lock)]));
+}
+
+#[test]
 fn an_export_answered_as_the_time_limit_passes_is_reported() {
     // The last turn before the answer was before the limit, or past it.
     for before in [1_000, 0] {

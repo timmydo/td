@@ -1692,6 +1692,11 @@ impl App {
 
     /// Reads the entry at `index` in `entries` into the pane.
     fn read(&mut self, index: usize) {
+        // Past the limit the window locks at this turn's end, and the
+        // service may already have.
+        if self.countdown == Some(0) {
+            return;
+        }
         let Some(notebook) = self.notebook() else {
             return;
         };
