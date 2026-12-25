@@ -305,7 +305,18 @@ fn a_branch_is_out_of_the_line_while_its_review_runs() {
         }
         assert_eq!(stands(&f), if failed { "failed" } else { "offline" });
         assert_eq!(place(&f), "-");
+        // The queue says so once, whatever else the branch waits for.
+        let stands = match failed {
+            true => "Review failed",
+            false => "Review wanted: no reviewer online",
+        };
+        let told = |f: &Fixture| visible(&view(f, "")).contains(stands);
+        assert!(told(&f));
         p.pass(&f, &pin(&f), 0);
+        assert!(!told(&f));
+        f.run(&["pause-landing", "repo"]);
+        assert!(told(&f));
+        f.run(&["resume-landing", "repo"]);
         assert!(!lands(&f));
         let says = if failed {
             "Waiting for an agent's review: it failed twice, ask for another"

@@ -876,6 +876,59 @@ fn an_approval_rechecks_what_no_ref_tells() {
     }
 }
 
+/// The approval is given on what the owner saw, though the first commits
+/// of the same push were selected since.
+#[test]
+#[ignore = "requires host Git"]
+fn an_approval_names_the_selection_the_owner_saw() {
+    let (f, base) = world("candidate", RULES);
+    change(&f);
+    let first = f.git(&["rev-parse", "HEAD"]);
+    edit(&f, "a/y.rs", lines("a/y.rs", 9));
+    let whole = ready(&f);
+    let click = form(&pr(&f, &whole), "stand");
+    let part = plan_on(&f, TOPIC, &pin(&f), &base, &first, "1");
+    done(&f, &click);
+    assert_eq!(standing(&f).get(2), Some(&whole.ticket));
+    assert_ne!(whole.ticket, part.ticket);
+}
+
+/// The same last commit is not the same selection: a part that landed since,
+/// or that a rewound main lost again, changes which commits it ends.
+#[test]
+#[ignore = "requires host Git"]
+fn an_approval_compares_both_ends_of_the_selection() {
+    for rewound in [false, true] {
+        let (f, base) = world("candidate", RULES);
+        change(&f);
+        let first = f.git(&["rev-parse", "HEAD"]);
+        edit(&f, "a/y.rs", lines("a/y.rs", 9));
+        let whole = ready(&f);
+        let part = plan_on(&f, TOPIC, &pin(&f), &base, &first, "1");
+        part.pass(&f, &pin(&f), 0);
+        part.approve(&f, "1");
+        f.run(&part.land());
+        let rest = ready(&f);
+        assert_ne!(rest.ticket, whole.ticket);
+        let (saw, now) = if rewound {
+            f.git(&["branch", "rewind", &base]);
+            f.git(&["bundle", "create", "rewind.bundle", "refs/heads/rewind"]);
+            let rewind = "refs/heads/rewind";
+            f.run(&["update-refs", "repo", rewind, "-", "rewind.bundle"]);
+            f.run(&["set-main", "repo", rewind, &main_id(&f), "rewind"]);
+            let again = ready(&f);
+            assert_ne!(again.ticket, rest.ticket);
+            (rest, again)
+        } else {
+            (whole, rest)
+        };
+        stand(&f, &saw);
+        let approval = standing(&f);
+        assert_eq!(approval.get(2), Some(&saw.ticket), "{rewound}");
+        assert_ne!(approval.get(2), Some(&now.ticket));
+    }
+}
+
 /// Of clicks that race each is taken and the first approval stands.
 #[test]
 #[ignore = "requires host Git"]
@@ -949,6 +1002,12 @@ fn a_moved_main_needs_the_full_check_on_the_exact_candidate() {
         // The old pass still lets the owner land, but nothing by itself.
         assert!(p.status(&f).starts_with("pass "));
         assert_eq!(state(&f), "await-main");
+        assert_ne!(standing(&f).get(7).unwrap(), "-");
+        // While it waits for a fix, the line names no check.
+        opinion::review(&f, "wait", "No.");
+        assert_eq!(state(&f), "await-fix");
+        assert_eq!(standing(&f).get(7..9).unwrap(), ["-", "-"]);
+        opinion::review(&f, "approve", "");
         assert_eq!(f.run(LAND), "");
         assert_eq!(main_id(&f), onto);
         // The transaction refuses what the pass would not ask for.
@@ -1847,12 +1906,21 @@ fn an_approval_from_an_older_page_is_the_branch_s() {
     }
 
     let refused: &[(&str, Since)] = &[
-        ("This PR has landed", |f, _, p| {
+        ("branch has landed", |f, _, p| {
             p.pass(f, &pin(f), 0);
             p.approve(f, "1");
             f.run(&p.land());
         }),
-        ("This PR has landed", |f, _, _| {
+        // What an operator put in its place has.
+        ("branch has landed", |f, base, _| {
+            replace(f, base);
+            edit(f, "a/x.rs", lines("a/x.rs", 11));
+            let p = ready(f);
+            p.pass(f, &pin(f), 0);
+            p.approve(f, "1");
+            f.run(&p.land());
+        }),
+        ("branch has landed", |f, _, _| {
             edit(f, "a/x.rs", lines("a/x.rs", 11));
             let p = ready(f);
             p.pass(f, &pin(f), 0);
@@ -2039,7 +2107,7 @@ fn an_older_queue_approves_the_branch_or_says_why_not() {
         "{queue}"
     );
 
-    for (landed, says) in [(true, "This PR has landed"), (false, "was deleted")] {
+    for (landed, says) in [(true, "branch has landed"), (false, "was deleted")] {
         let (f, _) = world("candidate", RULES);
         change(&f);
         let p = ready(&f);

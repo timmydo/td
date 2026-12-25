@@ -266,14 +266,19 @@ fn claim(
         let last = turn == Turn::Last;
         // Only once no result check is due.
         if let Some(line) = line.take_if(|_| turn != Turn::Result) {
-            if retry.is_none() {
+            // Where main's policy lets nothing land by itself, each branch
+            // gets the checks of its own, whatever group is still open.
+            let allowed = !line.is_empty() && standing::allowed(admission, path)?;
+            if allowed && retry.is_none() {
                 let next = group::next(admission, path, &queue, &line, grouping)?;
                 (formed, packed) = next.group.unzip();
                 // If it is not claimed, another caller was first or the
                 // line changed: a check of one's own is no substitute.
                 wait = next.wait || formed.is_some();
             }
-            wanted = standing::wanted(admission, line)?;
+            if allowed {
+                wanted = standing::wanted(admission, line)?;
+            }
         }
         if wait && i < lined && matches!(turn, Turn::Full | Turn::Last) {
             continue;

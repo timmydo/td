@@ -2281,7 +2281,11 @@ starting with `#` and an empty line say nothing. There is exactly one
 other line, `auto-land 1`. A missing file, a symlink or executable in its
 place, or any other line leaves the repository without a policy. Then
 nothing lands by itself, the pages say why, and every standing approval
-stays as it is until main's file is valid again.
+stays as it is until main's file is valid again. Nor is anything checked
+for that: no [group](#a-group) is put together, an open one ends, and no
+full check runs on an exact candidate. Every branch still gets the checks
+of its own that a landing by hand needs, as does one that repairs the
+file.
 
 `landing-policy REPO` prints `valid`, `malformed LINE`, with line 0 when
 the file as a whole is wrong, or `missing`.
@@ -2303,13 +2307,15 @@ hand.
 `land-when-ready REPO TICKET RESULT` records one for the branch of a
 prepared candidate of a protected repository, whether or not its checks
 have run. The candidate says which branch the owner meant and what they
-saw. It need not be current any more: a push, or another landing, may have
-come while they read, and the approval is the branch's all the same. It is
-refused, in words that say why, when that branch has landed whole, was
-deleted or was replaced by an operator since, also if one of the same name
-was pushed anew; when its current candidate has a landing approval
-("Approval") or a check override, which leave the landing to the owner;
-and when the owner has closed its newest push. A draft takes none.
+saw; the approval names it, or the same commits prepared since on a newer
+main. The candidate need not be current any more: a push, or another
+landing, may have come while they read, and the approval is the branch's
+all the same. It is refused, in words that say why, when that branch has
+landed whole, was deleted or was replaced by an operator since, also if
+one of the same name was pushed anew; when its current candidate has a
+landing approval ("Approval") or a check override, which leave the landing
+to the owner; and when the owner has closed its newest push. A draft takes
+none.
 
 The record holds the approved ticket, the actor, the time and the store
 epoch. It changes no ref and no check state. A branch has at most one that
@@ -2397,11 +2403,11 @@ endpoints also hand out a `full` job for the candidate under a key of its
 own: the SHA-256 of `td-forge exact candidate v1` and a zero byte, the
 raw CONTEXT, and the hexadecimal main and tree, each ending with a zero
 byte. The claim requires the standing approval, not on hold, and that
-automatic landing is not paused, and one is handed out only when no
-branch has another `full` or `record` check due. Its result changes
-neither the candidate's state nor what the owner may land; `job-log`
-lists it under its key, and a failed one waits for `retry-check` or a
-push.
+automatic landing is not paused, and one is handed out only while main has
+a valid [landing policy](#landing-policy) and no branch has another
+`full` or `record` check due. Its result changes neither the candidate's
+state nor what the owner may land; `job-log` lists it under its key, and a
+failed one waits for `retry-check` or a push.
 
 Each landing pass first ends, as `canceled`, every running check of this
 kind whose candidate is not on the current main, whose branch has no
@@ -2475,8 +2481,9 @@ keeps its own checks ("Standing approval").
 
 A group is put together when an endpoint, or `run-check`, asks for a full
 check, no result check is due, no group is open, automatic landing is not
-paused, and no branch of the line is being checked or about to land, which
-would move main. `claim-check` hands out no group, since its caller
+paused, main has a valid [landing policy](#landing-policy), and no branch
+of the line is being checked or about to land, which would move main.
+`claim-check` hands out no group, since its caller
 fetches the commits by ticket. The forge goes down the line and replays
 each branch onto the result of the one before, as "Local landing preview"
 does onto main. One that does not go there cleanly is left for later. The
@@ -2499,11 +2506,11 @@ the group and each branch's place, ticket, push, standing approval and
 the tree main has once it landed, and requires that all of them are still
 current, approved and not on hold.
 
-At most one group is open. While it is, no branch of the line gets a full
-check of its own or lands by itself, and newer ones wait for the next
-group. Of several callers that put one together at once, one gets it and
-the others leave the line alone. Branches outside the line are checked as
-ever.
+At most one group is open. While it is and main has a landing policy, no
+branch of the line gets a full check of its own or lands by itself, and
+newer ones wait for the next group. Of several callers that put one
+together at once, one gets it and the others leave the line alone.
+Branches outside the line are checked as ever.
 
 What a branch's review allowed was the branch on main. Where a group's
 branch lands on another one and that merged a file by lines, the result
@@ -2512,12 +2519,12 @@ a reviewer is connected, and ends otherwise.
 
 Each landing pass first looks at the open group. It stays open while main
 is where the group started, or has since taken the group's next branches
-alone, each with its recorded tree; while the policy is the same; and
-while each branch that has not landed has the same push and standing
-approval, is not on hold, sent back, approved or overridden by the owner,
-and no review keeps it from landing. New
-approvals, other pushes, a new order and a pause leave it open, as does
-landing the next branch by hand. Otherwise it could land nothing any
+alone, each with its recorded tree; while the check policy is the same and
+main has a valid landing policy; and while each branch that has not landed
+has the same push and standing approval, is not on hold, sent back,
+approved or overridden by the owner, and no review keeps it from landing.
+New approvals, other pushes, a new order and a pause leave it open, as
+does landing the next branch by hand. Otherwise it could land nothing any
 more: the pass closes it and cancels its running check, which is no lost
 attempt. A group is not cut down to the branches that are left, since no
 check saw them without the others; they form a new one.
@@ -3638,7 +3645,8 @@ is left of it after its first commits landed, has no candidate yet; then
 the row says that it can be approved once prepared. While main has no
 valid landing policy no row has a button or says so, and the queue says
 why once, at the top. An approved PR's row says
-what it waits for in the same words as its page and has "Cancel" instead.
+what it waits for in the same words as its page, and how the review it
+wants stands where those do not, and has "Cancel" instead.
 Its other buttons are under "Change its place", away from that one. The
 queue has no button that lands without checks. On a narrow page a row's
 button is on a line of its own. It costs the queue one read of main's

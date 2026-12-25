@@ -157,8 +157,8 @@ well be the cause. So a flaky failure costs runs, but returns no PR unless
 it also strikes the check of that PR alone.
 
 A PR that went back leaves the line with those on top of it, keeping its
-approval. A push puts it back, as does the owner approving it again,
-which also repeats a check that failed by chance. Main moving does not.
+approval. A push puts it back, as does a retry that passes of a check that
+failed by chance. Main moving does not.
 
 If two PRs in a row fail alone on the same main, main itself may be
 broken. The forge then pauses automatic landing and says so, rather than
@@ -169,8 +169,9 @@ return the whole line. The owner resumes.
 A check runs the td-builder of its AGAINST ("The check tool"), so main's
 tip judges a whole group, and a PR after one that changes a rule would
 escape the new rule. So a PR that changes the tool is the last of its
-group. A new directive of `auto-land.policy`, `tool P`, names the paths; a
-test in the builder holds them to what td-builder is compiled from.
+group. `auto-land.policy`, whose one line is the switch today, gets lines
+`tool P` that name the paths; a test in the builder holds them to what
+td-builder is compiled from.
 
 Such a PR may be unable to pass at all, when main's tool pins what it
 changes (issue 1062). It then goes to the owner, not to its author: "This
@@ -206,10 +207,10 @@ increment, the next one takes the next version.
 Each lands with its tests and amends the sections named.
 
 - **Narrowing by halves**, the pause on a broken main and the `tool`
-  directive. An unknown directive turns automatic landing off, so main's
-  file uses it only once the forge that knows it is deployed. Tests: the
-  table, for each position of the bad PR; a failure that does not repeat.
-  Amends "A group", "Landing policy" and "The check tool".
+  lines. A line the forge does not know turns automatic landing off, so
+  main's file has them only once the forge that reads them is deployed.
+  Tests: the table, for each position of the bad PR; a failure that does
+  not repeat. Amends "A group", "Landing policy" and "The check tool".
 - **Stacks.** The boundary, the candidate on the one below and its page.
   Until the next two increments a stacked PR is reviewed and approved once
   it is on main. Tests: each row of both tables; reused names, circles and

@@ -59,23 +59,51 @@ pub(in crate::repository::integrate) fn state<A: Reservations>(
     })
 }
 
+/// Protected main as one snapshot of the store has it.
+pub(in crate::repository::integrate) struct Tip {
+    objects: Objects,
+    format: Format,
+    head: Head,
+}
+
+impl Tip {
+    pub(in crate::repository::integrate) fn read(
+        admission: &impl Reservations,
+        db: &mut Db<'_>,
+        objects: Objects,
+    ) -> Result<Self, Failure> {
+        let (format, _) = current(db)?;
+        let head = branch(admission, db, format, MAIN)?.ok_or(Failure::MissingBranch)?;
+        Ok(Self {
+            objects,
+            format,
+            head,
+        })
+    }
+
+    /// What its policy says. No snapshot need be open for it.
+    pub(in crate::repository::integrate) fn policy(
+        &self,
+        admission: &impl Reservations,
+    ) -> Result<State, Failure> {
+        let mut buf = [0; 64];
+        let spelling = schedule::hex(&mut buf, self.head.id)?;
+        let tip = td_git::Tip::from_ref(self.format, spelling, MAIN).ok_or_else(invalid)?;
+        self.objects
+            .inspect(admission, &self.head, tip, |reader| state(reader))
+    }
+}
+
 /// What protected main's policy says now.
 pub(in crate::repository::integrate) fn of_main(
     admission: &impl Reservations,
     path: &Path,
 ) -> Result<State, Failure> {
-    let (objects, format, head) = connect(|db| {
+    let main = connect(|db| {
         let objects = Objects::open(path, &db.ready.store_id, false)?;
-        db.snapshot(|db| {
-            let (format, _) = current(db)?;
-            let head = branch(admission, db, format, MAIN)?.ok_or(Failure::MissingBranch)?;
-            Ok((objects, format, head))
-        })
+        db.snapshot(|db| Tip::read(admission, db, objects))
     })?;
-    let mut buf = [0; 64];
-    let spelling = schedule::hex(&mut buf, head.id)?;
-    let tip = td_git::Tip::from_ref(format, spelling, MAIN).ok_or_else(invalid)?;
-    objects.inspect(admission, &head, tip, |reader| state(reader))
+    main.policy(admission)
 }
 
 /// `landing-policy REPO`.

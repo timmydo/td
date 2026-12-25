@@ -8,7 +8,9 @@ mod policy;
 pub(super) use compare::{Contents, Delta, Fresh};
 pub(super) use line::{front, hold, line, Place};
 use opinion::wanted::Progress;
-pub(super) use policy::{of_main as policy, state as policy_at, State as Policy, NAME as POLICY};
+pub(super) use policy::{
+    of_main as policy, state as policy_at, State as Policy, Tip as MainTip, NAME as POLICY,
+};
 use std::time::{Duration, Instant};
 use td_alloc::SmallText;
 use td_git::pack::{Error, Revision};
@@ -483,7 +485,7 @@ pub(super) enum Refused {
 impl Refused {
     pub(super) fn why(self) -> &'static str {
         match self {
-            Self::Landed => "This PR has landed, so there is nothing left to approve.",
+            Self::Landed => "This PR's branch has landed, so there is nothing left to approve.",
             Self::Deleted => "This PR's branch was deleted or replaced, so there is nothing left to approve.",
             Self::Decided => "This PR or its exception is already approved. Land it from its page.",
             Self::Closed => "This PR is closed until its next push: changes were requested, or it was deferred or rejected.",
@@ -512,6 +514,22 @@ pub(super) struct Approved {
     prepared: u64,
     /// It has an approval that stands.
     stands: bool,
+}
+
+/// Which commits a candidate selects: after the first, up to the second.
+fn selection(db: &mut Db<'_>, ticket: &[u8; 32]) -> Result<(Id, Id), Failure> {
+    let id = |hex: &str| Id::from_hex(Format::Sha1, hex).or(Id::from_hex(Format::Sha256, hex));
+    let (mut base, mut through) = (None, None);
+    let args = [Arg::Value(Bytes(ticket))];
+    db.query("source_base", &args, |r| {
+        base = id(text(&r, 0)?);
+        Ok(())
+    })?;
+    db.query("ticket", &args, |r| {
+        through = id(text(&r, 2)?);
+        Ok(())
+    })?;
+    Ok((base.ok_or_else(invalid)?, through.ok_or_else(invalid)?))
 }
 
 /// The branch of a candidate the owner saw, whatever was pushed since. One
@@ -562,18 +580,18 @@ fn target(
     if !open {
         return Ok(Err(Refused::Closed));
     }
-    let (mut ticket, mut page, mut sequence) = (*seen, None, 0);
+    let (mut ticket, mut page, mut sequence, mut same) = (*seen, None, 0, false);
     db.query("prepared_ticket", &[Arg::Value(Text(&topic))], |r| {
-        let prepared = bytes::<32>(&r, 0)?;
-        // The same push, perhaps on a newer main.
-        if number(&r, 1)? == revision {
-            ticket = prepared;
-        }
-        page = Some(prepared);
+        page = Some(bytes::<32>(&r, 0)?);
+        same = number(&r, 1)? == revision;
         sequence = number(&r, 2)?;
         Ok(())
     })?;
     if let Some(current) = page {
+        // The same commits, perhaps on a newer main.
+        if same && selection(db, &current)? == selection(db, seen)? {
+            ticket = current;
+        }
         match read_status(db, &current)?.1 {
             "approved" | "overridden" => return Ok(Err(Refused::Decided)),
             "stale" | "landed" => page = None,
@@ -624,6 +642,29 @@ fn kept(admission: &impl Reservations, path: &Path, token: &[u8; 32]) -> Result<
     }
 }
 
+/// Give an approval on what `read` found, with the generation it was read
+/// at. Where `write` finds that a change of a ref or another decision came
+/// first, what stands now says whether it is still to be given.
+fn settle<D>(
+    db: &mut D,
+    mut read: impl FnMut(&mut D) -> Result<(Result<Approved, Refused>, u64), Failure>,
+    mut write: impl FnMut(&mut D, &Approved, u64) -> Result<bool, Failure>,
+) -> Result<Result<Approved, Refused>, Failure> {
+    for _ in 0..32 {
+        let (target, previous) = read(db)?;
+        let target = match target {
+            Ok(target) if !target.stands => target,
+            settled => return Ok(settled),
+        };
+        match write(db, &target, previous) {
+            Ok(true) => return Ok(Ok(target)),
+            Ok(false) | Err(Failure::Refs(refs::Error::Stale)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::WouldBlock).into())
+}
+
 /// Approve the branch of a candidate the owner saw, once and for all. An
 /// approval that stands is left as it is, with its place in the line.
 pub(super) fn create(
@@ -652,17 +693,14 @@ pub(super) fn create(
         let epoch = db.ready.store_epoch;
         let guard = db.statement("guard_generation")?;
         let stand = db.statement("stand")?;
-        for _ in 0..32 {
-            let (target, previous) = db.snapshot(|db| {
+        let read = |db: &mut Db<'_>| {
+            db.snapshot(|db| {
                 let target = target(admission, db, seen, result)?;
                 Ok((target, current(db)?.1))
-            })?;
-            let target = match target {
-                Err(refused) => return Ok(Err(refused)),
-                Ok(target) if target.stands => return Ok(Ok(target)),
-                Ok(target) => target,
-            };
-            let committed = match db.txn(&[
+            })
+        };
+        settle(db, read, |db, target, previous| {
+            db.txn(&[
                 CallIn {
                     statement: guard,
                     args: &[Arg::Value(Uint(previous))],
@@ -682,16 +720,8 @@ pub(super) fn create(
                         Arg::Value(Bytes(&target.page.unwrap_or_default())),
                     ],
                 },
-            ]) {
-                // Another decision came first: see what stands now.
-                Err(Failure::Refs(refs::Error::Stale)) => false,
-                result => result?,
-            };
-            if committed {
-                return Ok(Ok(target));
-            }
-        }
-        Err(io::Error::from(io::ErrorKind::WouldBlock).into())
+            ])
+        })
     })
 }
 
@@ -940,6 +970,11 @@ pub(super) struct Wanted {
     pub(super) check: Check,
 }
 
+/// Whether main's policy lets anything land by itself.
+pub(super) fn allowed(admission: &impl Reservations, path: &Path) -> Result<bool, Failure> {
+    Ok(policy(admission, path)? == Policy::Valid)
+}
+
 /// The checks automatic landing waits for: of approved branches whose
 /// required checks passed, but not on this main.
 pub(super) fn wanted(
@@ -1044,6 +1079,10 @@ pub(super) fn pass(
         Ok(consents)
     })?;
     let turn = group::turn(admission, path)?;
+    if consents.is_empty() || !allowed(admission, path)? {
+        out.flush()?;
+        return Ok(false);
+    }
     for consent in &consents {
         match one(admission, path, consent, &turn, retries, &mut out) {
             Ok(false) => {}
@@ -1170,7 +1209,7 @@ fn attempt(
         proof,
         vouched: vouched_by,
     } = ready;
-    if policy(admission, path)? != Policy::Valid {
+    if !allowed(admission, path)? {
         return Ok(false);
     }
     let mut result = None;
@@ -1265,9 +1304,10 @@ fn list(admission: &impl Reservations, path: &Path, mut out: impl Write) -> Resu
                         };
                         write!(out, " {state} {}", Id::Sha256(ticket))?;
                         // What `job-log` and `retry-check` take.
+                        let main = waits.filter(|_| matches!(state, "await-main" | "fail-main"));
                         let ids = match group {
                             Some(g) => [Some(g.key), g.check.job],
-                            None => [waits.map(|w| w.key), waits.and_then(|w| w.check.job)],
+                            None => [main.map(|w| w.key), main.and_then(|w| w.check.job)],
                         };
                         for id in ids {
                             match id {
@@ -1350,6 +1390,58 @@ mod tests {
         }
         assert!(!own(&refs::Error::Stale.into()));
         assert!(!own(&Failure::Unreached(io::ErrorKind::NotFound.into())));
+    }
+
+    #[test]
+    fn a_click_that_lost_a_race_says_what_stands() {
+        let found = |stands| {
+            Ok(Approved {
+                topic: String::new(),
+                ticket: [0; 32],
+                page: None,
+                prepared: 0,
+                stands,
+            })
+        };
+        // How each write ends, what each read finds and what is said.
+        type Try = fn() -> Result<bool, Failure>;
+        let (taken, moved): (Try, Try) = (|| Ok(true), || Ok(false));
+        let lost: Try = || Err(refs::Error::Stale.into());
+        type Said = Result<bool, Refused>;
+        type Case<'a> = (&'a [Try], &'a [Said], Said);
+        let cases: &[Case<'_>] = &[
+            (&[taken], &[Ok(false)], Ok(false)),
+            (&[], &[Ok(true)], Ok(true)),
+            (&[moved, taken], &[Ok(false); 2], Ok(false)),
+            (&[lost, taken], &[Ok(false); 2], Ok(false)),
+            // Another click, and the owner's approval of the candidate.
+            (&[lost], &[Ok(false), Ok(true)], Ok(true)),
+            (
+                &[lost],
+                &[Ok(false), Err(Refused::Decided)],
+                Err(Refused::Decided),
+            ),
+        ];
+        for &(writes, reads, says) in cases {
+            let mut left = (reads.iter(), writes.iter());
+            let mut generation = 0;
+            let said = settle(
+                &mut left,
+                |left| {
+                    generation += 1;
+                    let next = *left.0.next().unwrap();
+                    Ok((next.and_then(found), generation))
+                },
+                |left, _, _| left.1.next().unwrap()(),
+            );
+            assert_eq!(said.ok().unwrap().map(|t| t.stands), says);
+            assert!(left.0.next().is_none() && left.1.next().is_none());
+        }
+        // Any other failure is the caller's, and it does not try for ever.
+        let read = |_: &mut ()| Ok((found(false), 1));
+        let failed = settle(&mut (), read, |_, _, _| Err(Failure::MergeCommit));
+        assert!(matches!(failed, Err(Failure::MergeCommit)));
+        assert!(settle(&mut (), read, |_, _, _| Ok(false)).is_err());
     }
 
     #[test]

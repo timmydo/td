@@ -1669,8 +1669,9 @@ does not end the hold ([the line](DESIGN.md#the-line)).
 The [review site](#make-a-decision) does all of this too. A pause keeps
 every standing approval and ends the checks that only a single branch's
 automatic landing waits for. A group's check goes on, and it lands once
-you resume. `landing-policy` shows whether
-main has a valid policy; without one nothing lands automatically.
+you resume. `landing-policy` shows whether main has a valid policy; without
+one nothing lands automatically, and each branch is checked by itself for
+you to land by hand.
 `review-audit` says whose standing approval landed a candidate.
 
 ### Land without checks

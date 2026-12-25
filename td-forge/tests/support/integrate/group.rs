@@ -320,6 +320,157 @@ fn a_check_ends_with_the_group_s_last_landing() {
     line.late(&job);
 }
 
+/// Approve a candidate whose check passed, and land it by hand.
+fn land_passed(f: &Fixture, p: &Plan) {
+    p.approve(f, "1");
+    f.run(&p.land());
+    f.run(PREPARE);
+}
+
+/// Without a valid policy on main nothing is checked in order to land by
+/// itself, and every branch still gets what a landing by hand needs.
+#[test]
+#[ignore = "requires host Git"]
+fn without_a_policy_each_branch_gets_its_own_check() {
+    let policy = |f: &Fixture| f.run(&["landing-policy", "repo"]);
+    let line = Line::new("branch", &[ONE, TWO]);
+    let f = &line.f;
+    line.push(THIRD, POLICY, "auto-land 2\n");
+    f.run(PREPARE);
+    by_hand(f, &line.plan(THIRD));
+    f.run(PREPARE);
+    assert_eq!(policy(f), "malformed 1\n");
+    for topic in [TOPIC, OTHER] {
+        assert_eq!(line.check("pass").get(BRANCH).unwrap(), topic);
+        assert_eq!(line.land(), Vec::<String>::new());
+    }
+    // A pass on an older main is all a landing by hand needs.
+    land_passed(f, &line.plan(TOPIC));
+    f.run(LAND);
+    let list = f.run(&["standing-approvals", "repo"]);
+    assert!(list.contains(" await-main "), "{list}");
+    assert!(line.check("pass").is_empty());
+    // So the branch that repairs the file is checked and landed.
+    ssh::git_ssh(f, &["fetch", "host:td.git", MAIN], true);
+    let repair = "refs/heads/work/repair";
+    push_on(f, &main_id(f), repair, POLICY, "# Repaired.\nauto-land 1\n");
+    f.run(PREPARE);
+    line.approve(repair);
+    f.run(LAND);
+    assert_eq!(line.check("pass").get(BRANCH).unwrap(), repair);
+    land_passed(f, &line.plan(repair));
+    assert_eq!(policy(f), "valid\n");
+    f.run(LAND);
+    assert_eq!(line.check("pass").get(BRANCH).unwrap(), OTHER);
+    assert_eq!(line.land(), [OTHER]);
+}
+
+/// A group whose own branch switches automatic landing off ends there.
+#[test]
+#[ignore = "requires host Git"]
+fn a_group_ends_once_main_has_no_policy() {
+    for running in [true, false] {
+        // The first branch writes something else into the file.
+        let line = Line::new("branch", &[POLICY, TWO]);
+        let f = &line.f;
+        let job = line.start();
+        assert_eq!(job.get(BRANCH).unwrap(), OTHER);
+        if running {
+            by_hand(f, &line.plan(TOPIC));
+            assert_eq!(line.land(), Vec::<String>::new());
+            line.late(&job);
+        } else {
+            line.end(&job, "pass");
+            assert_eq!(line.land(), [TOPIC]);
+        }
+        assert_eq!(f.run(&["landing-policy", "repo"]), "malformed 1\n");
+        let list = f.run(&["standing-approvals", "repo"]);
+        assert!(!list.contains("await-group"), "{list}");
+        assert_eq!(line.check("pass").get(BRANCH).unwrap(), OTHER);
+        assert_eq!(line.land(), Vec::<String>::new());
+        land_passed(f, &line.plan(OTHER));
+        assert!(f.run(&["landing-log", "repo"]).lines().count() == 2);
+    }
+}
+
+/// Stand between a landing pass and the store: do something once the pass
+/// has read the approvals, before it asks again.
+fn pass_during(f: &Fixture, meanwhile: impl FnOnce()) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let run = td_fs::TempDir::new("forge-between").unwrap();
+    let private = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    fs::create_dir(run.path().join("forge")).unwrap();
+    private(&run.path().join("forge"), 0o700);
+    let socket = run.path().join("forge/socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    private(&socket, 0o600);
+    let relay = |mut from: UnixStream, mut to: UnixStream| {
+        let _ = std::io::copy(&mut from, &mut to);
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    };
+    let mut meanwhile = Some(meanwhile);
+    let over = AtomicBool::new(false);
+    let child = f
+        .command(LAND)
+        .env("TD_FORGE_RUN", run.path())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::scope(|s| {
+        let done = s.spawn(|| {
+            let output = child.wait_with_output().unwrap();
+            over.store(true, Ordering::SeqCst);
+            // Wake the loop below.
+            UnixStream::connect(&socket).unwrap();
+            output
+        });
+        for at in 0.. {
+            let (client, _) = listener.accept().unwrap();
+            if over.load(Ordering::SeqCst) {
+                break;
+            }
+            if at == 1 {
+                meanwhile.take().unwrap()();
+            }
+            let server = UnixStream::connect(f.db.run().join("forge/socket")).unwrap();
+            let (up, down) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+            s.spawn(move || relay(client, server));
+            s.spawn(move || relay(down, up));
+        }
+        assert!(meanwhile.is_none());
+        let output = done.join().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    })
+}
+
+/// A pass that found no approval leaves the group alone that two approvals
+/// brought about since.
+#[test]
+#[ignore = "requires host Git"]
+fn a_pass_judges_a_group_by_what_it_finds_with_it() {
+    let line = Line::new("branch", &[]);
+    line.push(TOPIC, ONE, "one\n");
+    line.push(OTHER, TWO, "two\n");
+    line.f.run(PREPARE);
+    let mut job = Vec::new();
+    let said = pass_during(&line.f, || {
+        line.approve(TOPIC);
+        line.approve(OTHER);
+        job = line.start();
+    });
+    assert_eq!(said, "");
+    assert_eq!(job.get(BRANCH).unwrap(), OTHER);
+    let list = line.f.run(&["standing-approvals", "repo"]);
+    assert_eq!(list.matches("await-group").count(), 2, "{list}");
+    line.end(&job, "pass");
+    assert_eq!(line.land(), [TOPIC, OTHER]);
+}
+
 #[test]
 #[ignore = "requires host Git"]
 fn branches_that_failed_together_are_not_checked_together_again() {

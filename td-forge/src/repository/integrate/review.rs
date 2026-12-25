@@ -815,15 +815,15 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
                     Id::Sha256(p.ticket)
                 ))?;
             }
+            // An approved branch's own line may say how its review stands.
+            let mut told = false;
             if let Some(mark) = mark(item) {
-                automatic::note(page, mark, &switch, state)?;
+                told = automatic::note(page, mark, &switch, state)?;
             } else if let Some(wants) = opinions::wants(item.gate).filter(|_| link.is_some()) {
                 page.markup(format_args!("<br>{wants}"))?;
             } else if switch.policy == standing::Policy::Valid && automatic::early(item) {
                 page.text("<br>You can approve it once it is prepared.")?;
             }
-            // An approved branch's own line says how the review it lacks stands.
-            let told = mark(item).is_some() && item.gate.missing() && !item.gate.wait;
             let stands = opinions::stands(item.review);
             if let Some(stands) = stands.filter(|_| link.is_some() && !told) {
                 page.markup(format_args!("<br>{stands}"))?;

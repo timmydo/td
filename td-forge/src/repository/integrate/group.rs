@@ -604,17 +604,14 @@ fn blocked(db: &mut Db<'_>, revision: u64, main: Id) -> Result<bool, Failure> {
 }
 
 /// Look at the open group: end it if its check gave no pass or nothing
-/// could land on one any more, and say what may land.
+/// could land on one any more, as where main's policy does not allow it,
+/// and say what may land. The group and main are of one moment.
 pub(super) fn turn(admission: &impl Reservations, path: &Path) -> Result<Turn, Failure> {
-    enum Found {
-        Turn(Turn),
-        End([u8; 32], bool),
-    }
-    connect(|db| {
-        Objects::open(path, &db.ready.store_id, false)?;
-        let found = db.snapshot(|db| {
+    let found = connect(|db| {
+        let objects = Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
             let Some(open) = open(db)? else {
-                return Ok(Found::Turn(Turn::None));
+                return Ok(None);
             };
             let check = open.check(db)?;
             let (lost, failed) = (check.state == "canceled", check.failed());
@@ -622,43 +619,46 @@ pub(super) fn turn(admission: &impl Reservations, path: &Path) -> Result<Turn, F
             let all = members(admission, db, &open.key)?;
             let left = all.get(landed..).unwrap_or_default();
             if failed || lost || !holds(admission, db, &open, left)? {
-                return Ok(Found::End(open.key, failed));
+                return Ok(Some((open.key, failed, None)));
             }
-            let Some(evidence) = check.evidence else {
-                return Ok(Found::Turn(Turn::Checking));
+            let turn = match check.evidence {
+                None => Turn::Checking,
+                Some(evidence) => {
+                    let next = left.first().ok_or_else(invalid)?;
+                    Turn::Land(Vouched {
+                        key: open.key,
+                        evidence,
+                        consent: next.consent,
+                        revision: next.revision,
+                        tree: name(next.tree.as_str())?,
+                    })
+                }
             };
-            let next = left.first().ok_or_else(invalid)?;
-            Ok(Found::Turn(Turn::Land(Vouched {
-                key: open.key,
-                evidence,
-                consent: next.consent,
-                revision: next.revision,
-                tree: name(next.tree.as_str())?,
-            })))
-        })?;
-        match found {
-            Found::Turn(turn) => Ok(turn),
-            Found::End(key, failed) => {
-                close_in(db, &key, failed)?;
-                Ok(Turn::None)
-            }
+            let main = standing::MainTip::read(admission, db, objects)?;
+            Ok(Some((open.key, false, Some((main, turn)))))
+        })
+    })?;
+    let Some((key, failed, held)) = found else {
+        return Ok(Turn::None);
+    };
+    if let Some((main, turn)) = held {
+        if main.policy(admission)? == standing::Policy::Valid {
+            return Ok(turn);
         }
-    })
+    }
+    close(path, &key, failed)?;
+    Ok(Turn::None)
 }
 
 /// End a group. After a failure its branches are checked by themselves.
 pub(super) fn close(path: &Path, key: &[u8; 32], failed: bool) -> Result<(), Failure> {
     connect(|db| {
         Objects::open(path, &db.ready.store_id, false)?;
-        close_in(db, key, failed)
+        let args = [Arg::Value(Bytes(key)), Arg::Value(Value::Bool(failed))];
+        match apply(db, "close_group", &args) {
+            // It landed whole meanwhile.
+            Ok(()) | Err(Failure::Refs(refs::Error::Stale)) => Ok(()),
+            Err(e) => Err(e),
+        }
     })
-}
-
-fn close_in(db: &mut Db<'_>, key: &[u8; 32], failed: bool) -> Result<(), Failure> {
-    let args = [Arg::Value(Bytes(key)), Arg::Value(Value::Bool(failed))];
-    match apply(db, "close_group", &args) {
-        // It landed whole meanwhile.
-        Ok(()) | Err(Failure::Refs(refs::Error::Stale)) => Ok(()),
-        Err(e) => Err(e),
-    }
 }

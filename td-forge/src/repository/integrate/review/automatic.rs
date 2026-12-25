@@ -87,40 +87,45 @@ fn words(
     mark: &Mark,
     switch: &Switch<'_>,
     state: &str,
-) -> Render {
+) -> Result<bool, Error> {
     place(page, mark)?;
     if decided(state) {
-        return page.text(if switch.pause.paused {
+        page.text(if switch.pause.paused {
             "Yours to land; automatic landing is paused"
         } else {
             "Yours to land; later pushes still land when ready"
-        });
-    }
-    if mark.consent.held {
-        return page.text("On hold: not checked and not landed");
-    }
-    if switch.pause.paused {
-        return page.text("Automatic landing is paused");
-    }
-    if switch.policy != standing::Policy::Valid {
+        })?;
+    } else if mark.consent.held {
+        page.text("On hold: not checked and not landed")?;
+    } else if switch.pause.paused {
+        page.text("Automatic landing is paused")?;
+    } else if switch.policy != standing::Policy::Valid {
         page.text("Automatic landing is off: ")?;
-        return off(page, switch.policy);
+        off(page, switch.policy)?;
+    } else if let (true, Some(group)) = (mark.gate.allowed && !mark.gate.wait, &mark.group) {
+        together(page, group)?;
+    } else {
+        let review = review(mark);
+        let says = alone(mark, state, review);
+        page.text(says)?;
+        return Ok(review == Some(says));
     }
-    if let (true, Some(group)) = (mark.gate.allowed && !mark.gate.wait, &mark.group) {
-        return together(page, group);
-    }
-    page.text(alone(mark, state))
+    Ok(false)
 }
 
-fn alone(mark: &Mark, state: &str) -> &'static str {
-    let failed = "Check failed: lands once a new push or a retry passes";
-    let review = match mark.review {
+/// How the review stands that the candidate lacks.
+fn review(mark: &Mark) -> Option<&'static str> {
+    match mark.review {
         _ if !mark.gate.missing() => None,
         Progress::Reviewing => Some("Waiting for its review: an agent reads it now"),
         Progress::Offline => Some("Waiting for an agent's review: no reviewer is connected"),
         Progress::Failed => Some("Waiting for an agent's review: it failed twice, ask for another"),
         Progress::None | Progress::Wanted => Some("Waiting for an agent's review"),
-    };
+    }
+}
+
+fn alone(mark: &Mark, state: &str, review: Option<&'static str>) -> &'static str {
+    let failed = "Check failed: lands once a new push or a retry passes";
     match (state, mark.waits.as_ref().map(|w| &w.check)) {
         ("conflict", _) => "Conflicts with main: lands once a push resolves that",
         ("nonlinear" | "headers" | "empty", _) => {
@@ -181,13 +186,13 @@ fn moves(page: &mut Page<'_, impl Reservations>, mark: &Mark) -> Render {
     button(page, consent, "hold", "Hold")
 }
 
-/// The queue row's line.
+/// The queue row's line. Whether it says how the branch's review stands.
 pub(super) fn note(
     page: &mut Page<'_, impl Reservations>,
     mark: &Mark,
     switch: &Switch<'_>,
     state: &str,
-) -> Render {
+) -> Result<bool, Error> {
     page.text("<br>")?;
     words(page, mark, switch, state)
 }
