@@ -798,15 +798,15 @@ fn the_window_develops_the_cursor_photo_over_the_native_compositor() {
     // An export over the socket runs on the pool: `wait-idle` waits for it,
     // the JPEG is in the roll's `exported/` when idle, and the status row
     // says so. The look the sidecar still names is not there, so the
-    // export fails as the develop did, and the row says that too.
+    // export fails as the develop did, and the row leads with why.
     assert_eq!(client.request(20, &["action", "export"]), ["ok", "changed"]);
     client.settle(21);
     let text = client.request(22, &["text"]);
     let row = String::from_utf8(td_ui::control::unhex(&text[3]).unwrap()).unwrap();
-    shows(
-        &row,
-        "roll | 1 photos, 1 shown | all | 1/1 DSC_0001.NEF unflagged | develop | export of DSC_0001.NEF failed",
-        "| export of DSC_0001.",
+    let line = row.lines().last().unwrap_or("").trim_start();
+    assert!(
+        line.starts_with("export of DSC_0001.NEF failed: look no-such-look: not built in"),
+        "status row {line:?} does not lead with why the export failed"
     );
     assert!(!roll.join("exported").exists());
     assert_eq!(
