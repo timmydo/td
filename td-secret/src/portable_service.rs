@@ -6,12 +6,10 @@ use super::lifecycle::{self, Directory, Session, Tokens};
 use super::notebook::{Change, Text};
 use super::{Kind, MAX_BODY, MAX_CREDENTIAL, MAX_ENVELOPE, MAX_PASSWORD, MAX_TITLE};
 use crate::notebook_wire::{
-    field, put_binding, read_binding as binding, Bytes, Reader, Wire, IDLE,
+    field, put_binding, read_binding as binding, Bytes, Reader, Wire, IDLE, SESSION_TIME,
 };
 use std::io::{self, Read};
-use std::time::{Duration, Instant};
-
-const SESSION_TIME: Duration = Duration::from_secs(15 * 60);
+use std::time::Instant;
 
 struct Random(Entropy);
 impl Read for Random {
@@ -374,6 +372,7 @@ pub(crate) fn run(owner: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::super::MailBinding;
+    use std::time::Duration;
     #[test]
     fn service_replies_use_clearing_growth() {
         for source in [

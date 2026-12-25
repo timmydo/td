@@ -327,6 +327,16 @@ run standalone. No refusal falls back to another mode.
   it, with the reason in the status, where a narrow row may cut it.
   Sleep that does not wait, at the start or at a later sleep, is warned
   of in the status. A warning waits behind a prompt's instruction.
+- **Time limit.** On td the vault service keeps a notebook unlocked for
+  fifteen minutes and nothing extends that: not typing, not a save. The
+  locked view says so before the first editing session. For the last two
+  minutes the status row begins with the time left, asking to save while
+  there are unsaved edits. Five seconds before the service's deadline the
+  window locks as for a host lock, asking nothing, stays open on the
+  locked view, saying why, and the next unlock reports unsaved edits
+  given up. The edits themselves are kept nowhere. An operation under way
+  is not cut off: the lock follows its answer, while the service refuses
+  what begins after its own deadline. Standalone mode has no such limit.
 - **Frames.** td-ui keeps each frame in a file in the directory it is
   given. The window gives it `$XDG_RUNTIME_DIR` or `/dev/shm`, whichever
   `/proc/self/mountinfo` shows on tmpfs or ramfs first, and refuses to
@@ -375,7 +385,9 @@ edit made after it was sent, a host lock during an unlock or a key
 change, no second lock while locking, nothing locked while nothing is
 held, unlocking waiting for the watch, a warning waiting behind a prompt
 and keeping why it locked, and the warnings for a host not watched, not
-delaying sleep, or lost. The vault thread's tests pin that a prompt
+delaying sleep, or lost; td's time limit counted down, locking and reported
+at the next unlock, waiting for an operation under way, and absent in
+standalone mode. The vault thread's tests pin that a prompt
 takes only its operation's answer, that cancel declines once and that a
 key command without an open notebook is refused, as are a copy that
 cannot be read, an export or restore and a store's read or import
@@ -631,8 +643,9 @@ start, or ends on an error, says why on stderr and exits 1; root keeps
 that line in its log (td-authd/DESIGN.md, "Notebook token
 descriptions"). Closing the window exits 0, which root takes as the
 person's choice.
-The service has a fifteen-minute absolute unlock ceiling; root closes the
-window when its heartbeat observes expiry. No host logind watcher or
+The service has a fifteen-minute absolute unlock ceiling, before which the
+window locks itself ("Time limit"); a window that has not is closed by root
+when its heartbeat observes expiry. No host logind watcher or
 standalone token worker is started by this backend. Ordinary human-account
 software remains inside the desktop trust boundary; this does not claim to
 protect plaintext from an already compromised kernel or trusted compositor.

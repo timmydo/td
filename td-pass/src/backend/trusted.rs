@@ -8,6 +8,7 @@ use crate::protocol::KeyKind;
     reason = "shared field codec; transport is the admitted pass API"
 )]
 mod wire;
+pub(super) use wire::SESSION_TIME;
 use wire::{field, Bytes as Frame, Reader};
 
 /// How long root may take to answer: an operation's ceiling, ten

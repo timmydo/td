@@ -28,7 +28,7 @@ use td_ui::window::{Clipboard, Input, PointerPhase};
 use crate::plain::{self, Bytes, Text};
 use crate::protocol::{
     Answer, Ask, Change, Command, EntryId, Failure, HostEvent, Item, KeyKind, KeyLabel, Keys, Op,
-    PinUse, Reply, Role, PIN_BYTES,
+    PinUse, Reply, Role, PIN_BYTES, SESSION_MINUTES,
 };
 
 /// The largest title, search or find text a field holds; td-secret
@@ -209,12 +209,14 @@ struct Notebook {
     reading: Option<EntryId>,
 }
 
-/// Why the host locked the notebook.
+/// Why the notebook locked without the person asking.
 #[derive(Clone, Copy, Debug)]
 enum HostCause {
     Screen,
     Sleep,
     Lost,
+    /// The vault service's session limit on td is about to pass.
+    Limit,
 }
 
 impl HostCause {
@@ -223,6 +225,7 @@ impl HostCause {
             Self::Screen => "Locking with the screen",
             Self::Sleep => "Locking for sleep",
             Self::Lost => "Locking: the host's events stopped",
+            Self::Limit => "Locking at the time limit",
         }
     }
 
@@ -231,18 +234,41 @@ impl HostCause {
             Self::Screen => "Locked with the screen",
             Self::Sleep => "Locked for sleep",
             Self::Lost => "Locked as the host's events stopped",
+            Self::Limit => "Locked at the time limit",
         }
     }
 }
 
-/// What a host lock interrupted.
+/// What a lock the person did not ask for interrupted.
 #[derive(Clone, Copy, Debug, Default)]
 struct Interrupted {
     /// The open entry had unsaved edits.
     edits: bool,
     /// A change was being published.
     write: bool,
+    /// The lock that interrupted it.
+    by: Option<HostCause>,
 }
+
+impl Interrupted {
+    /// What the next unlock appends to its status.
+    fn report(self) -> &'static str {
+        match (self.by, self.edits, self.write) {
+            (_, false, false) => "",
+            // The limit waits for a change under way, so it stops none.
+            (Some(HostCause::Limit), ..) => ". The time limit gave up unsaved edits",
+            (_, true, true) => ". The host's lock gave up edits and may have stopped a change",
+            (_, true, false) => ". The host's lock gave up unsaved edits",
+            (_, false, true) => ". The host's lock may have stopped a change",
+        }
+    }
+}
+
+/// How long before the vault service's limit the window locks: root ends
+/// a window it finds past the limit, and with it any report.
+const LIMIT_MARGIN_MS: u64 = 5_000;
+/// The status row counts down from here.
+const LIMIT_WARNING_MS: u64 = 120_000;
 
 enum Busy {
     BindMail(Op),
@@ -397,6 +423,13 @@ pub struct App {
     host_ready: bool,
     /// What a host lock interrupted, reported at the next unlock.
     interrupted: Interrupted,
+    /// The last turn's time.
+    clock: u64,
+    /// When the window locks for the vault service's limit, on td while
+    /// unlocked.
+    limit: Option<u64>,
+    /// The seconds until then, once the status row counts them.
+    countdown: Option<u64>,
     /// Why the host's lock and sleep are not, or not fully, watched.
     host_warning: Option<String>,
     /// The host's lock is known not to be watched.
@@ -447,6 +480,9 @@ impl App {
             host_locked: None,
             host_ready: false,
             interrupted: Interrupted::default(),
+            clock: 0,
+            limit: None,
+            countdown: None,
             host_warning: None,
             unwatched: false,
             next_op: 0,
@@ -539,6 +575,8 @@ impl App {
     // The clock.
 
     pub fn tick(&mut self, now: u64) {
+        self.clock = now;
+        self.watch_limit(now);
         if let Ok(Outcome::Changed) = self.pane.dispatch(Event::Tick(now)) {
             self.redraw = true;
         }
@@ -549,6 +587,51 @@ impl App {
                 self.redraw = true;
             }
         }
+    }
+
+    /// Counts the session's last minutes down and locks just before the
+    /// vault service does. Activity moves nothing: the limit is the
+    /// service's. An operation under way, a key replacement above all, is
+    /// not cut off half way; the lock follows its answer.
+    fn watch_limit(&mut self, now: u64) {
+        let Some(limit) = self.limit else {
+            return;
+        };
+        let left = limit.saturating_sub(now);
+        if left == 0 && self.busy.is_none() {
+            return self.host_lock(HostCause::Limit);
+        }
+        let countdown = (left <= LIMIT_WARNING_MS).then(|| left.div_ceil(1000));
+        if countdown != self.countdown {
+            self.countdown = countdown;
+            self.redraw = true;
+        }
+    }
+
+    /// The countdown, before the status it leaves in place.
+    fn limit_note(&self) -> impl Iterator<Item = char> {
+        let digit = |n: u64| char::from(b'0' + (n % 10) as u8);
+        let (lead, time, rest) = match self.countdown {
+            None => ("", None, ""),
+            Some(0) => ("Locks when this finishes. ", None, ""),
+            Some(left) => (
+                "Locks in ",
+                Some([
+                    digit(left / 60),
+                    ':',
+                    digit(left % 60 / 10),
+                    digit(left % 10),
+                ]),
+                if self.edited_unsaved() {
+                    ": save your changes. "
+                } else {
+                    ". "
+                },
+            ),
+        };
+        lead.chars()
+            .chain(time.into_iter().flatten())
+            .chain(rest.chars())
     }
 
     // Answers from the vault's thread.
@@ -607,6 +690,10 @@ impl App {
                 self.busy = None;
                 self.end_prompt();
                 self.host_locked = None;
+                // From the turn before the answer, so never late.
+                self.limit = self.on_td.then(|| {
+                    (self.clock + SESSION_MINUTES * 60_000).saturating_sub(LIMIT_MARGIN_MS)
+                });
                 let count = entries.len();
                 match notebook(entries) {
                     Ok(notebook) => {
@@ -620,14 +707,7 @@ impl App {
                             count => format!("Unlocked: {count} entries"),
                         };
                         let interrupted = std::mem::take(&mut self.interrupted);
-                        status.push_str(match (interrupted.edits, interrupted.write) {
-                            (true, true) => {
-                                ". The host's lock gave up edits and may have stopped a change"
-                            }
-                            (true, false) => ". The host's lock gave up unsaved edits",
-                            (false, true) => ". The host's lock may have stopped a change",
-                            (false, false) => "",
-                        });
+                        status.push_str(interrupted.report());
                         // A host lock's note takes the row before this one.
                         if self.one_key() && !interrupted.edits && !interrupted.write {
                             status.push_str(ONE_KEY_NOTE);
@@ -914,8 +994,8 @@ impl App {
             }
             _ => {}
         }
-        self.interrupted.edits |= self.edited_unsaved();
-        self.interrupted.write |= matches!(
+        let edits = self.edited_unsaved();
+        let write = matches!(
             self.busy,
             Some(
                 Busy::BindMail(_)
@@ -927,6 +1007,11 @@ impl App {
                     | Busy::ImportStore(_)
             )
         );
+        if edits || write {
+            self.interrupted.edits |= edits;
+            self.interrupted.write |= write;
+            self.interrupted.by = Some(cause);
+        }
         if self.busy.is_some() {
             self.out.push(Out::Cancel);
         }
@@ -2680,6 +2765,8 @@ impl App {
         self.paste = None;
         self.drag = None;
         self.deferred = None;
+        self.limit = None;
+        self.countdown = None;
         self.withdraw = true;
         self.scrub = true;
         self.phase = Phase::Locking;

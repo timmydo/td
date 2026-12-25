@@ -69,6 +69,11 @@ pub(crate) const MAIL_LIMIT: usize = 8192;
 #[allow(dead_code, reason = "shared portal and root notebook intake contract")]
 pub(crate) const MAIL_PENDING: usize = 16;
 
+/// How long the vault service keeps a notebook unlocked, whatever the
+/// window does meanwhile.
+#[allow(dead_code, reason = "the service's and the window's halves")]
+pub(crate) const SESSION_TIME: Duration = Duration::from_secs(15 * 60);
+
 /// The words of the two refusals the window acts on, which the service's
 /// replies carry as text and the window compares whole.
 #[allow(dead_code, reason = "the service's and the window's halves")]

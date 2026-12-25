@@ -32,6 +32,8 @@ const _: () = assert!(crate::protocol::MAX_COPY == pass::MAX_COPY);
 const _: () = assert!(crate::protocol::MAX_ENTRIES == pass::MAX_ENTRIES);
 const _: () = assert!(crate::protocol::MAX_TITLE == pass::MAX_TITLE);
 const _: () = assert!(crate::protocol::MAX_BODY == pass::MAX_BODY);
+// The window counts down to the limit the vault service enforces.
+const _: () = assert!(crate::protocol::SESSION_MINUTES * 60 == trusted::SESSION_TIME.as_secs());
 
 struct Job {
     command: Command,

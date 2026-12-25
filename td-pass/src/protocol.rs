@@ -22,6 +22,8 @@ pub const MAX_TITLE: usize = 512;
 pub const MAX_BODY: usize = 64 * 1024;
 /// Longest PIN the window can submit to a notebook key.
 pub const PIN_BYTES: usize = 63;
+/// How long td's vault service keeps the notebook unlocked, in minutes.
+pub const SESSION_MINUTES: u64 = 15;
 
 /// One operation the window may abandon: its prompts and its answer carry
 /// the same number, so a late answer is told from the current one.

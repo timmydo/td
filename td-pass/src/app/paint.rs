@@ -12,6 +12,10 @@ use td_ui::raster::{
 use super::layout;
 use super::{App, Focus, Phase};
 
+/// What locks the notebook on td, `SESSION_MINUTES` among it.
+pub(super) const LOCKS_ON_TD: &str =
+    "Locks after 15 minutes, a screen lock or sleep, giving up unsaved edits.";
+
 pub struct Frame<'a> {
     pub app: &'a App,
 }
@@ -165,6 +169,8 @@ impl Composition for Frame<'_> {
                 // Said before the first editing session, as the design asks.
                 let host = if app.unwatched {
                     "The screen lock is not watched here: lock the notebook before leaving it."
+                } else if app.on_td {
+                    LOCKS_ON_TD
                 } else if !app.host_ready {
                     "Starting to watch the screen lock; unlocking waits for it."
                 } else {
@@ -277,7 +283,7 @@ impl Composition for Frame<'_> {
         if let Some(finder) = app.chooser.as_ref().and_then(|c| c.finder.as_ref()) {
             finder.emit(damage, sink);
         }
-        Status::new(surface).emit(app.status.chars(), damage, sink);
+        Status::new(surface).emit(app.limit_note().chain(app.status.chars()), damage, sink);
         if let Some(prompt) = &app.prompt {
             let (view, title, instruction) = super::prompt_view(surface, &prompt.ask);
             fill(view.rect, BORDER, damage, sink);

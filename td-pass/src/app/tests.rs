@@ -2077,6 +2077,122 @@ fn a_host_lock_asks_nothing_and_the_next_unlock_reports_the_edits() {
     assert_eq!(app.status, "Unlocked: 1 entry");
 }
 
+/// An app on td, unlocked at its first second, and when it locks.
+fn unlocked_on_td(board: &mut Board) -> (App, u64) {
+    let mut app = watched();
+    app.on_td = true;
+    app.take_out();
+    app.reply(Reply::Opened {
+        keys: primary_only(),
+    });
+    app.tick(1_000);
+    unlock_again(&mut app, board);
+    (app, 1_000 + SESSION_MINUTES * 60_000 - LIMIT_MARGIN_MS)
+}
+
+/// Whether the status row leads with `text`, the time left.
+fn notes(app: &App, text: &str) -> bool {
+    app.limit_note().eq(text.chars())
+}
+
+#[test]
+fn the_time_limit_is_counted_down_locks_and_is_reported() {
+    let mut board = Board::default();
+    let (mut app, limit) = unlocked_on_td(&mut board);
+    key(&mut app, &mut board, "Return");
+    open(&mut app, &mut board, "Down", "body");
+    app.tick(limit - LIMIT_WARNING_MS - 1);
+    assert!(notes(&app, ""));
+    app.redraw = false;
+    app.tick(limit - LIMIT_WARNING_MS);
+    assert!(app.needs_redraw());
+    assert!(notes(&app, "Locks in 2:00. "));
+    // Typing asks for a save and moves nothing.
+    key(&mut app, &mut board, "Return");
+    typed(&mut app, &mut board, "x");
+    app.tick(limit - 65_000);
+    assert!(notes(&app, "Locks in 1:05: save your changes. "));
+    app.tick(limit - 1);
+    assert!(notes(&app, "Locks in 0:01: save your changes. "));
+    assert!(app.take_out().is_empty());
+    app.tick(limit);
+    assert!(matches!(app.take_out()[..], [Out::Send(Command::Lock)]));
+    assert!(matches!(app.phase, Phase::Locking));
+    assert_eq!(app.pane.editor().tabs().count(), 0);
+    assert!(app.take_withdrawal() && app.take_scrub());
+    assert!(notes(&app, ""));
+    app.reply(Reply::Locked {
+        keys: primary_only(),
+    });
+    assert_eq!(
+        app.status,
+        "Locked at the time limit: choose a key and press Unlock"
+    );
+    // Locked, time passes without another lock; an unlock has the whole
+    // time again.
+    let later = limit + 3_600_000;
+    app.tick(later);
+    assert!(app.take_out().is_empty());
+    unlock_again(&mut app, &mut board);
+    assert_eq!(
+        app.status,
+        "Unlocked: 1 entry. The time limit gave up unsaved edits"
+    );
+    app.tick(later + SESSION_MINUTES * 60_000 - LIMIT_MARGIN_MS - 1);
+    assert!(matches!(app.phase, Phase::Unlocked(_)));
+    app.tick(later + SESSION_MINUTES * 60_000 - LIMIT_MARGIN_MS);
+    assert!(matches!(app.phase, Phase::Locking));
+    app.reply(Reply::Locked {
+        keys: primary_only(),
+    });
+    // Nothing was unsaved this time.
+    unlock_again(&mut app, &mut board);
+    assert_eq!(app.status, "Unlocked: 1 entry");
+}
+
+#[test]
+fn an_operation_under_way_at_the_time_limit_is_answered_before_the_lock() {
+    let mut board = Board::default();
+    let (mut app, limit) = unlocked_on_td(&mut board);
+    let op = saving(&mut app, &mut board);
+    app.tick(limit + 1);
+    assert!(app.take_out().is_empty(), "nothing is cancelled");
+    assert!(notes(&app, "Locks when this finishes. "));
+    typed(&mut app, &mut board, "y");
+    app.reply(Reply::Committed {
+        op,
+        id: [1; 16],
+        revision: Some(2),
+    });
+    app.tick(limit + 2);
+    assert!(matches!(app.take_out()[..], [Out::Send(Command::Lock)]));
+    app.reply(Reply::Locked {
+        keys: primary_only(),
+    });
+    // The save held; what was typed after it was sent did not.
+    unlock_again(&mut app, &mut board);
+    assert_eq!(
+        app.status,
+        "Unlocked: 1 entry. The time limit gave up unsaved edits"
+    );
+}
+
+#[test]
+fn only_td_has_a_time_limit_and_its_locked_view_names_it() {
+    let mut board = Board::default();
+    let mut app = unlocked(&mut board, Vec::new());
+    app.tick(10 * SESSION_MINUTES * 60_000);
+    assert!(app.take_out().is_empty());
+    assert!(notes(&app, ""));
+    assert!(matches!(app.phase, Phase::Unlocked(_)));
+    let mut words = paint::LOCKS_ON_TD
+        .split(' ')
+        .skip_while(|word| *word != "after");
+    assert_eq!(words.nth(1).unwrap().parse(), Ok(SESSION_MINUTES));
+    // What an 80-column window shows of the row.
+    assert!(paint::LOCKS_ON_TD.len() <= 78);
+}
+
 #[test]
 fn sleep_during_a_save_cancels_it_and_the_unlock_says_it_may_not_be_saved() {
     let mut board = Board::default();

@@ -1474,7 +1474,8 @@ closes the worker; each frame body and each complete write has a five-second
 monotonic deadline. The authority must keep the connection alive and close
 or terminate the worker on session lock, suspend, generation loss or client
 loss. A vault session also expires after fifteen minutes, without heartbeat
-renewal. This ceiling is checked before each request; the authority owns
+renewal; the window locks itself just before (`td-pass/DESIGN.md`, "Time
+limit"). This ceiling is checked before each request; the authority owns
 cancellation of an operation in flight.
 
 Keys replies include the current session credential as a bounded field,
