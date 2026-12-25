@@ -512,7 +512,7 @@ fn entries(value: &[u8]) -> Result<&[u8], Error> {
     Ok(list)
 }
 
-/// One entry of a client's `key_share`.
+/// One entry of a `key_share`, and all of a server's.
 fn share<'a>(entries: &mut Reader<'a>) -> Result<(u16, &'a [u8]), Error> {
     let group = entries.u16()?;
     let key = entries.run16()?;
@@ -532,6 +532,9 @@ fn host(value: &[u8]) -> Result<Option<&str>, Error> {
     let name = list.run16()?;
     if kind != 0 || !list.is_empty() {
         return Err(Error::Illegal);
+    }
+    if name.is_empty() {
+        return Err(Error::Decode);
     }
     let name = core::str::from_utf8(name).map_err(|_| Error::Illegal)?;
     match ServerName::parse(name) {
@@ -764,10 +767,10 @@ impl<'a> ServerHello<'a> {
                 cookie,
             });
         }
-        let mut share = Reader::new(share.ok_or(Error::Illegal)?);
-        let group = Group::from_code(share.u16()?)?;
-        let key = share.run16()?;
-        share.end()?;
+        let mut entry = Reader::new(share.ok_or(Error::Missing)?);
+        let (group, key) = self::share(&mut entry)?;
+        entry.end()?;
+        let group = Group::from_code(group)?;
         Ok(Self::Hello {
             suite,
             group,
@@ -825,8 +828,11 @@ pub(crate) fn certificate_request(body: &[u8]) -> Result<(), Error> {
         }
         Ok(())
     })?;
-    if !context.is_empty() || !algorithms {
+    if !context.is_empty() {
         return Err(Error::Illegal);
+    }
+    if !algorithms {
+        return Err(Error::Missing);
     }
     Ok(())
 }

@@ -569,8 +569,8 @@ fn a_certificate_request_names_its_algorithms_and_no_context() {
         (&b""[..], vec![algorithms.clone()], None),
         // One it does not know is let by, as RFC 8446 4.3.2 has it.
         (b"", vec![algorithms.clone(), extension(99, &[])], None),
-        (b"", vec![], Some(Error::Illegal)),
-        (b"", vec![extension(99, &[])], Some(Error::Illegal)),
+        (b"", vec![], Some(Error::Missing)),
+        (b"", vec![extension(99, &[])], Some(Error::Missing)),
         (b"x", vec![algorithms.clone()], Some(Error::Illegal)),
         // No list, an empty one, half a code, and something after it.
         (b"", vec![extension(13, &[])], Some(Error::Decode)),
@@ -754,13 +754,14 @@ fn server_hellos() {
         (&|h| h.extensions.push(extension(42, &[])), Error::Extension),
         (&|h| h.extensions.push(extension(44, &[])), Error::Extension),
         (&|h| h.extensions.push(VERSION.to_vec()), Error::Illegal),
-        (&|h| h.extensions.truncate(1), Error::Illegal),
+        (&|h| h.extensions.truncate(1), Error::Missing),
         // Groups offered and not, without a share having been sent.
         (&|h| h.extensions[1] = share(23, &[4; 65]), Error::Illegal),
         (&|h| h.extensions[1] = share(23, &[9; 32]), Error::Illegal),
         (&|h| h.extensions[1] = share(25, &[4; 133]), Error::Illegal),
         (&|h| h.extensions[1] = share(29, &[1; 31]), Error::Illegal),
         (&|h| h.extensions[1] = share(29, &[0; 32]), Error::Illegal),
+        (&|h| h.extensions[1] = share(29, &[]), Error::Decode),
         (&|h| h.extensions[1].push(0), Error::Decode),
     ];
     for (at, (tweak, refused)) in cases.iter().enumerate() {

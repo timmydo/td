@@ -741,8 +741,8 @@ fn server_names() {
     for address in ["192.0.2.7", "2001:db8::7"] {
         assert_eq!(read(named(address.as_bytes())), Ok(None));
     }
+    assert_eq!(read(named(b"")), Err(Error::Decode));
     for bad in [
-        "",
         "a b",
         "a\0.example",
         "*.example",
