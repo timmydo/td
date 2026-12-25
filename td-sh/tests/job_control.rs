@@ -645,8 +645,8 @@ impl Fixture {
         Ok(())
     }
 
-    /// Wait until every thread on the terminal sleeps, so that no shell is still
-    /// busy with the start of the one now prompting.
+    /// Wait until every thread on the terminal sleeps or is stopped, so that no
+    /// shell is still busy with the start of the one now prompting.
     fn at_rest(&self) -> std::io::Result<()> {
         let session = self.session.0.id().to_string();
         let mut quiet = 0;
@@ -664,7 +664,7 @@ impl Fixture {
                     // After the name: the state, the parent, the group, the session.
                     let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
                     let state = fields.next();
-                    if fields.nth(2) == Some(&session) && state != Some("S") {
+                    if fields.nth(2) == Some(&session) && !matches!(state, Some("S" | "T")) {
                         quiet = 0;
                     }
                 }
@@ -1587,4 +1587,97 @@ fn a_job_that_cannot_start_leaves_nothing() -> Result<(), Box<dyn std::error::Er
     }
     assert_eq!(shell.shown("wait; jobs")?.trim(), "");
     shell.leaves()
+}
+
+/// A prompt that ignores the interrupt goes on with the line after the job that
+/// it ended, whichever of the two reset or set the trap.
+#[test]
+fn an_ignored_interrupt_ends_the_job_and_not_the_line() -> Result<(), Box<dyn std::error::Error>> {
+    let read = "echo REA''DY >&2; read x; echo mis''sed;";
+    for line in [
+        format!("trap '' INT; {{ trap - INT; {read} }} & fg; echo aft''er=$?"),
+        format!("{{ {read} }} & trap '' INT; fg; echo aft''er=$?"),
+    ] {
+        let mut shell = interactive(":")?;
+        shell.say(&line)?;
+        // `fg` says what it brings forward.
+        shell.transcript.until(b"mis''sed; }\r\n");
+        shell.at_rest()?;
+        let shown = shell.key(INTERRUPT)?;
+        assert!(shown.contains("after=130\r\n"), "{line}: {shown:?}");
+        assert!(!shown.contains("missed\r\n"), "{line}: {shown:?}");
+    }
+    Ok(())
+}
+
+/// A job killed by another signal ends as a program does: the line goes on.
+#[test]
+fn a_killed_job_does_not_end_the_line() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let spin = "./child -c 'echo REA\"\"DY >&2; while :; do :; done'";
+    for job in [format!("( {spin} )"), format!("{spin} | {spin}")] {
+        for (signal, status) in [("-TERM", 143), ("-KILL", 137)] {
+            shell.ready(&format!("{job}; echo aft''er=$?"))?;
+            let group = shell.job_group()?;
+            let sent = std::process::Command::new("kill")
+                .args([signal, "--", &format!("-{group}")])
+                .status()?;
+            assert!(sent.success());
+            let shown = shell.prompt();
+            assert!(
+                shown.contains(&format!("after={status}\r\n")),
+                "{job}: {shown:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `fg` that Ctrl-C ends before the handover has the status of one, drops the
+/// rest of the line, and has not changed what the operator was told.
+#[test]
+fn an_interrupted_fg_ends_the_line() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    for line in [
+        "{ read a; echo got=$a; }",
+        "./child -c 'read a; echo got=$a; read a < hold'",
+    ] {
+        let shown = shell.shown(&format!("{line} &"))?;
+        shell.told(shown, "[1]+  Stopped ")?;
+        for rest in ["", "; echo mis''sed"] {
+            let shown = shell.interrupted_fg(rest)?;
+            assert!(!shown.contains("missed\r\n"), "{shown:?}");
+            assert!(!shown.contains("Stopped"), "{shown:?}");
+            let shown = shell.shown("echo status=$?")?;
+            assert!(shown.contains("status=130\r\n"), "{shown:?}");
+            assert!(!shown.contains("Stopped"), "{shown:?}");
+        }
+        shell.brought_forward(line)?;
+        if line.contains("hold") {
+            let_on(&hold)?;
+        }
+        shell.prompt();
+    }
+    Ok(())
+}
+
+impl Fixture {
+    /// The group of the job in front, once it has the terminal.
+    fn job_group(&self) -> Result<String, Box<dyn std::error::Error>> {
+        let shell = self.session.0.id().to_string();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{shell}/stat"))?;
+            // After the name: the state, the parent, the group, the session, the
+            // terminal and its foreground group.
+            let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
+            let front = fields.nth(5).ok_or("no group")?;
+            if front != shell {
+                return Ok(front.to_owned());
+            }
+            assert!(Instant::now() < deadline, "no job in front");
+            std::thread::yield_now();
+        }
+    }
 }

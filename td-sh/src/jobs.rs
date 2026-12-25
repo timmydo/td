@@ -100,8 +100,7 @@ pub(super) fn status_code(status: std::process::ExitStatus) -> i32 {
 }
 
 pub(super) enum Resumed {
-    /// Ctrl-C came before the job had the terminal. The list that brought it
-    /// forward answers that.
+    /// Ctrl-C came before the job had the terminal, and left it as it was.
     Interrupted,
     Background(u32),
     /// In the background, where it was running all along.
@@ -809,7 +808,6 @@ impl Jobs {
         who: Interrupts,
     ) -> Result<Resumed, &'static str> {
         let job = self.jobs.get_mut(at).ok_or("no such job")?;
-        job.heard = Heard::Running;
         let task = match &mut job.task {
             Task::Terminal(task) => task,
             Task::Group(group) => {
@@ -818,6 +816,7 @@ impl Jobs {
                         return Ok(Resumed::Already);
                     }
                     group.go_on().map_err(|_| "cannot continue job")?;
+                    job.heard = Heard::Running;
                     return Ok(Resumed::Background(group.id()));
                 }
                 let step = match group.foreground(true, who) {
@@ -826,6 +825,7 @@ impl Jobs {
                     }
                     step => step.map_err(|_| "cannot foreground job")?,
                 };
+                job.heard = Heard::Running;
                 self.left(at, matches!(step, Step::Done(_)));
                 return Ok(Resumed::Group(step));
             }
@@ -836,12 +836,14 @@ impl Jobs {
                 return Ok(Resumed::Already);
             }
             task.resume().map_err(|_| "cannot continue job")?;
+            job.heard = Heard::Running;
             return Ok(Resumed::Background(task.child.id()));
         }
         let status = match task.foreground(true, who) {
             Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(Resumed::Interrupted),
             status => status.map_err(|_| "cannot foreground job")?,
         };
+        job.heard = Heard::Running;
         let over = task.exited.is_some();
         self.left(at, over);
         Ok(Resumed::Foreground(status))

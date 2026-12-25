@@ -1022,7 +1022,8 @@ fn refused(sh: &mut Shell, e: &io::Error) -> Sig {
     crate::exec::fatal_args(sh, format_args!("cannot run job: {why}"), 1)
 }
 
-/// Leave in `sh` what a foreground job left it.
+/// Leave in `sh` what a foreground job left it. As with a program, one that was
+/// killed ends the list only by the interrupt that `sh` would have died of too.
 pub fn finish(sh: &mut Shell, step: Step) -> R<()> {
     match step {
         Step::Stopped(signal) => process::job_stopped(sh, signal),
@@ -1032,8 +1033,16 @@ pub fn finish(sh: &mut Shell, step: Step) -> R<()> {
                 let codes = var.value.iter().chain(rest);
                 sh.set_pipestatus(codes.filter_map(|code| code.parse().ok()))?;
             }
-            sh.set_status(outcome.code());
-            outcome.result
+            let code = outcome.code();
+            sh.set_status(code);
+            match outcome.result {
+                Err(Sig::Interrupt(_))
+                    if code != 128 + i32::from(SIGINT) || !process::dies_of_interrupt(sh) =>
+                {
+                    Ok(())
+                }
+                result => result,
+            }
         }
     }
 }

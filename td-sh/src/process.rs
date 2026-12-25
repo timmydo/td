@@ -924,7 +924,7 @@ enum StageError {
 /// Asked of the shell and never of the kernel, whose disposition is one for every
 /// thread: a stage or a job changes its traps without moving it, and a standing
 /// guard has it say `Ignore` of a shell that is only busy.
-fn dies_of_interrupt(sh: &mut Shell) -> bool {
+pub(super) fn dies_of_interrupt(sh: &mut Shell) -> bool {
     sh.listening() != Interrupts::Deaf && crate::builtin::may_set_signal(sh, SIGINT)
 }
 

@@ -9,7 +9,7 @@
 use crate::allocation::{format_in, push_str_in};
 use crate::ast::TimeFormat;
 use crate::exec::{Local, Shell, Sig, R};
-use crate::interrupt::{Interrupts, KEYS};
+use crate::interrupt::{Interrupted, Interrupts, KEYS};
 use crate::jobs::{Listing, Resumed};
 use crate::process::{self, write_fd};
 use crate::{ast, exec};
@@ -101,7 +101,8 @@ fn fg(sh: &mut Shell, argv: &[String]) -> R<()> {
     match sh.jobs.resume(at, true, who) {
         Ok(Resumed::Foreground(result)) => process::job_status(sh, result),
         Ok(Resumed::Group(step)) => crate::group::finish(sh, step),
-        Ok(_) => ok(sh),
+        Ok(Resumed::Interrupted) => Err(Interrupted.into()),
+        Ok(Resumed::Background(_) | Resumed::Already) => ok(sh),
         Err(why) => no_job(sh, argv.get(1), why),
     }
 }
@@ -335,9 +336,7 @@ fn out_with(sh: &mut Shell, bytes: &[u8], code: i32) -> R<()> {
         Ok(()) => sh.set_status(code),
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Err(sigpipe()),
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-            return Err(crate::interrupt::Interrupted.into())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(Interrupted.into()),
         Err(e) => {
             err_line(sh, &format!("write error: {}", exec::strerror(&e)));
             sh.set_status(1);
@@ -1590,9 +1589,7 @@ fn read(sh: &mut Shell, argv: &[String]) -> R<()> {
                 code = 1;
                 break;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                return Err(crate::interrupt::Interrupted.into())
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(Interrupted.into()),
             // A read error is SILENT, as in ash: the descriptor being unreadable
             // (`-u` naming a closed one) reports only through the status.
             Err(_) => {
@@ -3007,9 +3004,7 @@ fn dot(sh: &mut Shell, argv: &[String]) -> R<()> {
     // that cannot be opened, before any of it runs.
     let text = match process::read_source(sh, &path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-            return Err(crate::interrupt::Interrupted.into())
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(Interrupted.into()),
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         // ash quotes the name here and nowhere else (`can't open '%s'`,
         // ash.c:11257), and reports through `perror` as `cd` does.
