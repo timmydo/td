@@ -183,7 +183,7 @@ impl View<'_, '_> {
             EmailScope::Mailbox(mailbox) => Some(mailbox),
             EmailScope::Empty => return Ok(Some(Vec::new())),
         };
-        let Some(range) = Range::of(query) else {
+        let Some(range) = Range::of(query.after, query.before) else {
             return Ok(Some(Vec::new()));
         };
         let account = self.identity.account;

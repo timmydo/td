@@ -280,7 +280,7 @@ impl View<'_, '_> {
         let mut page = EmailPage {
             state: QueryState::current(self.identity, QueryType::Email),
             position: query.position,
-            ids: td_alloc::with_capacity_in(self.budget, query.limit).map_err(capacity)?,
+            ids: Vec::new(),
             total: query.calculate_total.then_some(0),
             has_more: false,
         };
@@ -289,53 +289,68 @@ impl View<'_, '_> {
             EmailScope::Mailbox(mailbox) => Some(mailbox),
             EmailScope::Empty => return Ok(page),
         };
-        let Some(mut range) = Range::of(&query) else {
+        let Some(range) = Range::of(query.after, query.before) else {
             return Ok(page);
         };
         if query.calculate_total {
             page.total = Some(self.count(mailbox, range)?);
         }
-        let mut position = 0u64;
-        let take = |email| {
-            if position >= query.position {
-                if page.ids.len() == query.limit {
-                    page.has_more = true;
-                    return false;
-                }
-                page.ids.push(email);
-            }
-            position += 1;
-            true
-        };
-        if query.ascending {
-            self.ascending(mailbox, &mut range, take)?;
-        } else {
-            self.descending(mailbox, &mut range, take)?;
-        }
+        let order = (query.ascending, query.position, query.limit);
+        let list = List::emails(mailbox);
+        (page.ids, page.has_more) = self.window(&list, range, order, EmailId::from_bytes)?;
         Ok(page)
     }
 
-    /// Give `take` the emails of one page until it wants no more, and
-    /// return the last row if there may be more emails.
+    /// At most `limit` of what `list` has in `range`, from `position` on, and
+    /// whether there is more. The earliest come first if `ascending`.
+    fn window<I>(
+        &mut self,
+        list: &List,
+        range: Range,
+        (ascending, position, limit): (bool, u64, usize),
+        id: impl Fn([u8; 16]) -> I,
+    ) -> Result<(Vec<I>, bool), snapshot::Error> {
+        let mut ids = td_alloc::with_capacity_in(self.budget, limit).map_err(capacity)?;
+        let (mut at, mut more) = (0u64, false);
+        let take = |next| {
+            if at >= position {
+                if ids.len() == limit {
+                    more = true;
+                    return false;
+                }
+                ids.push(id(next));
+            }
+            at += 1;
+            true
+        };
+        if ascending {
+            self.ascending(list, range, take)?;
+        } else {
+            self.descending(list, range, take)?;
+        }
+        Ok((ids, more))
+    }
+
+    /// Give `take` the ids of one page until it wants no more, and return
+    /// the last row if there may be more.
     fn page(
         &mut self,
-        names: (&str, &str),
-        mailbox: Option<MailboxId>,
+        list: &List,
+        name: &str,
         rest: &[Value<'_>],
-        take: &mut impl FnMut(EmailId) -> bool,
+        take: &mut impl FnMut([u8; 16]) -> bool,
     ) -> Result<Option<(i64, [u8; 16])>, snapshot::Error> {
         let account = self.identity.account;
         let last = self.last();
         let mut args = [Arg::Value(Value::Null); 5];
         let values = std::iter::once(Value::Bytes(account.as_bytes()))
-            .chain(mailbox.iter().map(|id| Value::Bytes(id.as_bytes())))
+            .chain(list.within.iter().map(|id| Value::Bytes(id)))
             .chain(rest.iter().copied());
         let mut used = 0;
         for (arg, value) in args.iter_mut().zip(values) {
             *arg = Arg::Value(value);
             used += 1;
         }
-        let name = if mailbox.is_some() { names.1 } else { names.0 };
         let (mut seen, mut end, mut more) = (0, None, true);
         rows(
             self.db,
@@ -343,21 +358,21 @@ impl View<'_, '_> {
             args.get(..used).ok_or(snapshot::Error::Integrity)?,
             |row| {
                 sequence_within(row, 2, last)?;
-                let email = id(row, 0)?;
-                end = Some((time(row, 1)?, email));
+                let next = id(row, 0)?;
+                end = Some((time(row, 1)?, next));
                 seen += 1;
-                more = more && take(EmailId::from_bytes(email));
+                more = more && take(next);
                 Ok(())
             },
         )?;
-        Ok(end.filter(|_| more && seen == PAGE))
+        Ok(end.filter(|_| more && seen == list.page))
     }
 
     fn ascending(
         &mut self,
-        mailbox: Option<MailboxId>,
-        range: &mut Range,
-        mut take: impl FnMut(EmailId) -> bool,
+        list: &List,
+        mut range: Range,
+        mut take: impl FnMut([u8; 16]) -> bool,
     ) -> Result<(), snapshot::Error> {
         let mut after = [0; 16];
         loop {
@@ -366,8 +381,7 @@ impl View<'_, '_> {
                 Value::Bytes(&after),
                 Value::Time(range.upper),
             ];
-            let names = ("email_page_asc", "email_page_asc_in");
-            let Some(last) = self.page(names, mailbox, &rest, &mut take)? else {
+            let Some(last) = self.page(list, list.ascending, &rest, &mut take)? else {
                 return Ok(());
             };
             let Some(next) = range.resume(last) else {
@@ -379,27 +393,26 @@ impl View<'_, '_> {
 
     fn descending(
         &mut self,
-        mailbox: Option<MailboxId>,
-        range: &mut Range,
-        mut take: impl FnMut(EmailId) -> bool,
+        list: &List,
+        mut range: Range,
+        mut take: impl FnMut([u8; 16]) -> bool,
     ) -> Result<(), snapshot::Error> {
         while !range.is_empty() {
             let rest = [Value::Time(range.upper), Value::Time(range.lower)];
-            let names = ("email_page_desc", "email_page_desc_in");
-            let Some((at, mut after)) = self.page(names, mailbox, &rest, &mut take)? else {
+            let last = self.page(list, list.descending, &rest, &mut take)?;
+            let Some((at, mut after)) = last else {
                 return Ok(());
             };
-            // The rest of the emails received at the last one's time.
+            // The rest of what has the last one's time.
             loop {
                 let mut stopped = false;
-                let mut take = |email| {
-                    let more = take(email);
+                let mut take = |next| {
+                    let more = take(next);
                     stopped |= !more;
                     more
                 };
                 let rest = [Value::Time(at), Value::Bytes(&after)];
-                let names = ("email_page_desc_tie", "email_page_desc_tie_in");
-                let last = self.page(names, mailbox, &rest, &mut take)?;
+                let last = self.page(list, list.tie, &rest, &mut take)?;
                 if stopped {
                     return Ok(());
                 }
@@ -730,20 +743,52 @@ pub(super) fn read_body(
     Ok(())
 }
 
-/// The received times a query asks for, both ends included.
+/// The statements that list something by its time and, at one time, by id.
+struct List {
+    /// A page from a time and id on.
+    ascending: &'static str,
+    /// A page from a time back.
+    descending: &'static str,
+    /// The rest of one time, after an id.
+    tie: &'static str,
+    /// The folder or identity all of the list belongs to.
+    within: Option<[u8; 16]>,
+    /// The rows after which a page ends.
+    page: u64,
+}
+impl List {
+    fn emails(mailbox: Option<MailboxId>) -> Self {
+        let (ascending, descending, tie) = if mailbox.is_some() {
+            (
+                "email_page_asc_in",
+                "email_page_desc_in",
+                "email_page_desc_tie_in",
+            )
+        } else {
+            ("email_page_asc", "email_page_desc", "email_page_desc_tie")
+        };
+        Self {
+            ascending,
+            descending,
+            tie,
+            within: mailbox.map(|mailbox| *mailbox.as_bytes()),
+            page: PAGE,
+        }
+    }
+}
+
+/// The times a query asks for, both ends included.
 #[derive(Clone, Copy)]
 struct Range {
     lower: i64,
     upper: i64,
 }
 impl Range {
-    /// None if the query's bounds leave no time.
-    fn of(query: &EmailQuery) -> Option<Self> {
+    /// From `after` on and before `before`. None if that leaves no time.
+    fn of(after: Option<i64>, before: Option<i64>) -> Option<Self> {
         let range = Self {
-            lower: query.after.unwrap_or(i64::MIN),
-            upper: query
-                .before
-                .map_or(Some(i64::MAX), |before| before.checked_sub(1))?,
+            lower: after.unwrap_or(i64::MIN),
+            upper: before.map_or(Some(i64::MAX), |before| before.checked_sub(1))?,
         };
         (!range.is_empty()).then_some(range)
     }
