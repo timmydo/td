@@ -83,7 +83,8 @@ keeps these invariants:
 
 - Nothing undeclared enters a build. Recipe steps execute only unmarked
   outputs of earlier recipes, executables the current build created, and,
-  in a recipe that declares it, the Debian build root's tools. Host `/bin`,
+  in a recipe that declares it, the Debian build root's tools or, in a test
+  recipe, its test peer (`TRUST.md`). Host `/bin`,
   `/usr`, ambient `PATH` and arbitrary host store paths are never target
   inputs.
 - The trust roots are the pinned Debian build root, with the glibc and

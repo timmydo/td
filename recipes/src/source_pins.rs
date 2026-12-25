@@ -1193,6 +1193,16 @@ const PINS: &[PinDef] = &[
         version: "2026-12-22",
     },
     PinDef {
+        // Debian's own build, a peer for td-tls-test alone (TRUST.md, "Debian
+        // test peers"): a row of test-peers.lock.
+        key: "test-peer-openssl",
+        aliases: &[],
+        url: "https://snapshot.debian.org/archive/debian-security/20261223T000000Z/pool/updates/main/o/openssl/openssl_3.5.10-1~deb13u1_amd64.deb",
+        sha256: "e525d011b6f9911b831260b9204e421c0fc1c3bf007b0070d4928ee7f7f4b890",
+        file: "openssl_3.5.10-1~deb13u1_amd64.deb",
+        version: "3.5.10-1~deb13u1",
+    },
+    PinDef {
         key: "ovmf-code-source",
         aliases: &[],
         url: "https://raw.githubusercontent.com/qemu/qemu/v11.2.0/pc-bios/edk2-x86_64-code.fd.bz2",
@@ -1514,6 +1524,50 @@ pub fn build_root_pins() -> Result<Vec<SourcePin>, String> {
 mod tests {
     use super::*;
 
+    /// Test peers' pins (TRUST.md, "Debian test peers") are ordinary ones, which
+    /// the test that runs a peer can name, unlike the build root's. The lock is
+    /// what `td-feed debian-root resolve` found, over the layer that root has.
+    #[test]
+    fn the_test_peers_lock_is_the_table_and_over_the_build_root() {
+        let lock = include_str!("test-peers.lock");
+        let rows: Vec<Vec<&str>> = lock
+            .lines()
+            .filter_map(|line| line.strip_prefix("deb "))
+            .map(|row| row.split_whitespace().collect())
+            .collect();
+        let resolved: Vec<[&str; 4]> = rows
+            .iter()
+            .map(|row| [row[0], row[1], row[2], row[4]])
+            .collect();
+        let pins = all();
+        let pinned: Vec<[&str; 4]> = pins
+            .iter()
+            .filter(|pin| pin.key.starts_with("test-peer-"))
+            .map(|pin| [&pin.key[..], &pin.file, &pin.sha256, &pin.url])
+            .collect();
+        assert!(!resolved.is_empty());
+        assert_eq!(pinned, resolved);
+        // As a watch spells it: without Debian's epoch.
+        let resolved = rows
+            .iter()
+            .map(|row| (row[0], row[5].split(':').next_back()));
+        let pinned = versions().into_iter();
+        let pinned = pinned.filter(|(key, _)| key.starts_with("test-peer-"));
+        assert!(pinned
+            .map(|(key, version)| (key, Some(version)))
+            .eq(resolved));
+        let layer = &build_root_pins().unwrap()[0];
+        let over = format!("\nover debian-root.lock {}\n", layer.sha256);
+        assert!(lock.contains(&over), "resolve the peers again");
+        // OpenSSL's command loads the root's libssl, so it is never older.
+        let snapshot = |lock: &'static str| {
+            let mut named = lock.lines().filter_map(|l| l.strip_prefix("snapshot "));
+            named.next().filter(|when| when.len() == 16)
+        };
+        let root = snapshot(include_str!("debian-root.lock"));
+        assert!(root.is_some() && snapshot(lock) >= root);
+    }
+
     #[test]
     fn the_build_root_lock_pins_a_layer_and_its_debs() {
         let pins = build_root_pins().unwrap();
@@ -1548,7 +1602,7 @@ mod tests {
 
     #[test]
     fn catalog_carries_all_legacy_source_locks() {
-        assert_eq!(all().len(), 147);
+        assert_eq!(all().len(), 148);
     }
 
     /// A roster keyed by NAME can name nothing, and this workstream has twice

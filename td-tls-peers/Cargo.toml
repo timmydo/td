@@ -1,0 +1,29 @@
+[package]
+name = "td-tls-peers"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Runs td-tls against stock OpenSSL, each as client and as server, for td-tls-test"
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[workspace]
+
+[dependencies]
+td-encoding = { path = "../td-encoding" }
+td-primitives = { path = "../td-primitives" }
+td-tls = { path = "../td-tls" }
+td-x509 = { path = "../td-x509" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

@@ -23,6 +23,7 @@ will separate a bump's red from one already there.
 | The Rust toolchain (rustc, rust-std, Cargo, Clippy, rustfmt) | the five `rust-*-dist` source pins | [Rust toolchain](#rust-toolchain) |
 | fd, ripgrep and uutils' crate closures | `recipes/locks/*/Cargo.lock` | with their crate pin ([Crate pins](#crate-pins)) |
 | The Debian build root: every C build tool, and the glibc and gcc-runtime td imports from it | `recipes/src/debian-root.lock` | [Debian build root](#debian-build-root) |
+| Test peers: Debian's OpenSSL, which td-tls is tested against | `recipes/src/test-peers.lock` | [Debian build root](#debian-build-root) |
 | td-net's crates | `net/Cargo.lock` | [Rust dependency closures](#rust-dependency-closures) |
 | td-crypto, its provider and consumers | their manifests and locks, pinned by `builder/src/crypto_policy.rs` | [Rust dependency closures](#rust-dependency-closures) |
 | EasyList and EasyPrivacy, the filter lists td-adblock pins | committed in `td-adblock/data`, pinned by its README and `td-adblock/tests/pinned.rs` | [Filter lists](#filter-lists) |
@@ -358,6 +359,19 @@ The lock's header comment is the authoritative procedure. In short:
 3. Review the package diff against what `outdated` listed. `libc6` and
    `gcc-14` carry the glibc and gcc-runtime td ships, so their changelogs
    say which security fixes the bump takes.
+
+4. The test peers (`TRUST.md`, "Debian test peers") are resolved over the same
+   layer, so give `recipes/src/test-peers.lock` the same `snapshot` and
+   resolve it too, then carry its `deb` rows to their pins in
+   `source_pins.rs` and regenerate the seed digests:
+
+   ```text
+   td-feed debian-root resolve recipes/src/test-peers.lock
+   ```
+
+   `td-tls-test` is the check. OpenSSL is updated with the root, its `snapshot`
+   no older: the pin here is of its command, and `libssl` is the layer's. For a
+   new row of td's own, set the count in `td-tls-peers/src/main.rs`.
 
 A new root rebuilds glibc and everything that links it, so this is the most
 expensive bump and lands as its own commit. Changing the `archive` lines to a

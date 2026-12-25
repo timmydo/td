@@ -153,6 +153,7 @@ rust-clippy-dist cdkjw29w4flbms2y57vgphah0ixyix4g-rust-clippy-dist
 rust-rustc-dist ga6fmjgjlm6d7cqkqjj4rin5gbqmydyn-rust-rustc-dist
 rust-rustfmt-dist 47bv383py88v6dsl8x992sdx1icjiyi2-rust-rustfmt-dist
 rust-std-dist g8i3al5bbrh8w95sal26gxgq3hrrzviq-rust-std-dist
+test-peer-openssl y8r0f8ay7hn28vihsrldpawplfq4cvay-test-peer-openssl
 tzdata-source bq34q4np6if18wz4q1ma437fli4zg20p-tzdata-source
 uutils-source q96zrgyb2anlgd049ghj4aiiifh6pjaa-uutils-source
 x509-limbo-source q43ff56xm09rwjf1dg6ghc455kikyglg-x509-limbo-source

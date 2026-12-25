@@ -1,0 +1,22 @@
+# recipes/src/test-peers.lock: programs td's own are tested against, as Debian
+# built them (TRUST.md, "Debian test peers").
+#
+# They run in the Debian build root and nowhere else, so they are resolved over
+# the image layer that `base` pins: a package it already has is not pinned here,
+# libssl among them. After a change here or to that layer, run
+#   td-feed debian-root resolve recipes/src/test-peers.lock
+# review the diff, and carry each `deb` row to its pin in source_pins.rs. Tests
+# there hold the two equal, and the `over` row to the build root's layer.
+base debian-root.lock
+snapshot 20261223T000000Z
+archive debian trixie
+archive debian trixie-updates
+archive debian-security trixie-security
+want openssl
+
+# resolved by `td-feed debian-root resolve`; review the diff
+over debian-root.lock 95e67d9a68c49a4851abf3fb57c4ce47e2062edebb16dd0a4bd711b40f37a13b
+inrelease debian trixie bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870
+inrelease debian trixie-updates 175483d128b776a8e7f9ca489311b632947d33ab3da506e323833562d05ad200
+inrelease debian-security trixie-security a0ed9376fa4d5797d2a1dc3ef34c02eb42221edad65fbc6f9879abebaa2bfcbc
+deb test-peer-openssl openssl_3.5.10-1~deb13u1_amd64.deb e525d011b6f9911b831260b9204e421c0fc1c3bf007b0070d4928ee7f7f4b890 1524276 https://snapshot.debian.org/archive/debian-security/20261223T000000Z/pool/updates/main/o/openssl/openssl_3.5.10-1~deb13u1_amd64.deb 3.5.10-1~deb13u1

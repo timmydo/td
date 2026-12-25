@@ -85,7 +85,8 @@ claim (`applications/packages.md#the-sandboxed-application-marker`)
 names them as trust roots wherever they reach. What td establishes is
 that nothing undeclared enters a build. Recipe steps may execute only
 unmarked outputs of earlier recipes, executables created by the current
-build, and, in a recipe that declares it, the Debian build root's tools.
+build, and, in a recipe that declares it, the Debian build root's tools;
+a test recipe also runs its own test peer ("Debian test peers").
 Host `/bin`, `/usr`, ambient `PATH`, and arbitrary host store paths are
 never target inputs.
 
@@ -98,8 +99,9 @@ dependency.
 
 td's target graph contains no foreign binary other than the Debian build
 root's tools and reviewed runtime exports, the upstream Rust toolchain,
-the non-executable pinned upstream data below and the device firmware
-and CPU microcode after it. A third-party application is a marked foreign prebuilt
+the non-executable pinned upstream data below, the device firmware
+and CPU microcode after it, and the Debian test peers, which are inputs of
+their tests alone. A third-party application is a marked foreign prebuilt
 payload in `/td/store`, not a build-tool trust root. The mark is load-bearing:
 
 - ordinary input channels refuse it; only `payload_inputs` may carry it as
@@ -335,6 +337,35 @@ files and libgcc in place of GCC's is listed in `BUILD_ROOT_LINKED`
 links' inputs came from.
 
 Changing the root's packages is a reviewed lock change.
+
+## Debian test peers
+
+A protocol td writes for itself is tested against a program of somebody
+else's. Such a peer is Debian's own binary package, run by one test recipe
+as the other end of a connection. OpenSSL's command, `td-tls-test`'s peer,
+is the only one. A peer is neither a tool nor data: what it says decides
+whether a test passes, and nothing else.
+
+`recipes/src/test-peers.lock` pins the packages by SHA-256 from
+snapshot.debian.org, resolved over the build root's own image layer as the
+root's are; what the layer has, OpenSSL's libraries among them, is used from
+there. They are not in the build root, which no change to a peer re-keys. The
+recipe unpacks the package into its scratch, runs no maintainer script, and
+runs the program there, in the build sandbox without a network. What holds
+this:
+
+- a test in `source_pins.rs` keeps the lock, the source pins that a build
+  fetches and the build root's layer in agreement;
+- a test in `td-tls-test.rs` refuses any other recipe that names the peer's
+  pin, the program that drives it or the test itself. So no output is made
+  with a peer, no image can hold one, and the closure of what td ships
+  has none;
+- the test recipe's output is a line of text.
+
+The pins are unmarked: the foreign mark is for what td ships and confines.
+Another peer is an amendment here, signed off by the owner as an external
+dependency is. A peer that needs a compiler, or code fetched by a language's
+own package manager, is not of this class.
 
 ## Rust toolchain and dependencies
 

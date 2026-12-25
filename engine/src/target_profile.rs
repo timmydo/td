@@ -153,6 +153,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-taskmgr",
     "td-term",
     "td-time",
+    "td-tls-peers",
     "td-txt",
     "td-update",
     "td-util",

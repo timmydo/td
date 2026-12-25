@@ -544,10 +544,19 @@ that adds one says which were seen to fail.
   mount these sources and hold the two to the same answers: handshakes both
   ways in every suite and group, and paths and names against
   `rustls-webpki`. Where td is stricter on purpose the test names the case.
-- **Against others.** Before the cutover, a run against other libraries
-  ("Conditions"), and a host-only one against public servers and against the
-  browsers and mail programs td serves. The second is not part of a build,
-  which is offline.
+- **Against OpenSSL.** The `td-tls-test` recipe runs `td-tls-peers`: Debian's
+  `openssl` (`TRUST.md`, "Debian test peers") as the server of td's client
+  and the client of td's server, a connection for each row. Every version,
+  suite and group; every kind of key OpenSSL can show, a client's in TLS 1.3
+  among them, and every scheme it may sign a handshake with; ALPN; a retry;
+  another server's ticket, and early data with it;
+  chains up to 64 KB; small and padded records; key updates; both ways a
+  connection ends; and each refusal, by its reason here and the alert at the
+  other end. `s_server` cannot send a cookie over a Unix socket, all a build
+  has, nor be made to sign wrongly in TLS 1.3.
+- **Against others.** Before the cutover, a host-only run against public
+  servers and against the browsers and mail programs td serves. It is not
+  part of a build, which is offline.
 
 ## Adoption
 
@@ -680,10 +689,11 @@ TLS 1.3 and 1.2, both roles, and the root table are there, and:
   with a test that fails without the fix, or its refusal is a decision stated
   in this document.
 - **Other peers.** Whole handshakes, td as the client and as the server, with
-  OpenSSL and with one of BoringSSL, NSS and Go: every version, suite, group
-  and kind of signature. Each peer brings its own cryptography. The Rustls of
-  td's tests does not: it runs on `td-primitives`, through `td-tls-provider`,
-  so a fault there could be on both sides and cancel out.
+  OpenSSL, which `td-tls-test` holds, and with one of BoringSSL, NSS and Go:
+  every version, suite, group and kind of signature. Each peer brings its own
+  cryptography. The Rustls of td's tests does not: it runs on
+  `td-primitives`, through `td-tls-provider`, so a fault there could be on
+  both sides and cancel out.
 - **A public conformance suite.** BoringSSL's BoGo or tlsfuzzer, against both
   roles, with a reason beside every case skipped.
 - **Outside answers.** x509-limbo and BetterTLS for paths and names, which
