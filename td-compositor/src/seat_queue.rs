@@ -38,6 +38,7 @@ enum Channel {
 struct State {
     waiting: VecDeque<KeyboardDelivery>,
     channel: Channel,
+    senders: usize,
 }
 
 impl State {
@@ -77,16 +78,26 @@ impl Shared {
 }
 
 /// Dropping every sender closes the queue, as `close` does.
-struct Sending(Arc<Shared>);
+pub(crate) struct SeatSender(Arc<Shared>);
 
-impl Drop for Sending {
-    fn drop(&mut self) {
-        self.0.close();
+impl Clone for SeatSender {
+    fn clone(&self) -> SeatSender {
+        self.0.state().senders += 1;
+        SeatSender(Arc::clone(&self.0))
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct SeatSender(Arc<Sending>);
+impl Drop for SeatSender {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.senders -= 1;
+        let last = state.senders == 0;
+        drop(state);
+        if last {
+            self.0.close();
+        }
+    }
+}
 
 pub struct SeatReceiver(Arc<Shared>);
 
@@ -95,36 +106,34 @@ pub(crate) fn seat_queue() -> (SeatSender, SeatReceiver) {
         state: Mutex::new(State {
             waiting: VecDeque::new(),
             channel: Channel::Open,
+            senders: 1,
         }),
         arrived: Condvar::new(),
     });
-    (
-        SeatSender(Arc::new(Sending(Arc::clone(&shared)))),
-        SeatReceiver(shared),
-    )
+    (SeatSender(Arc::clone(&shared)), SeatReceiver(shared))
 }
 
 impl SeatSender {
     pub(crate) fn is_open(&self) -> bool {
-        self.0 .0.state().channel == Channel::Open
+        self.0.state().channel == Channel::Open
     }
 
     pub(crate) fn close(&self) {
-        self.0 .0.close();
+        self.0.close();
     }
 
     /// Queue what the client must not miss. Finding the queue full ends it.
     pub(crate) fn send(&self, delivery: KeyboardDelivery) -> KeyboardQueueResult {
-        self.push(delivery, true)
+        self.enqueue(delivery, true)
     }
 
     /// Queue what may be refused without ending the client.
     pub(crate) fn send_transient(&self, delivery: KeyboardDelivery) -> KeyboardQueueResult {
-        self.push(delivery, false)
+        self.enqueue(delivery, false)
     }
 
-    fn push(&self, delivery: KeyboardDelivery, required: bool) -> KeyboardQueueResult {
-        let mut state = self.0 .0.state();
+    fn enqueue(&self, delivery: KeyboardDelivery, required: bool) -> KeyboardQueueResult {
+        let mut state = self.0.state();
         match state.channel {
             Channel::Open => {}
             Channel::Overflowed => return KeyboardQueueResult::Overflowed,
@@ -153,11 +162,11 @@ impl SeatSender {
         {
             if required {
                 state.channel = Channel::Overflowed;
-                self.0 .0.arrived.notify_all();
+                self.0.arrived.notify_all();
             }
             return KeyboardQueueResult::Overflowed;
         }
-        self.0 .0.arrived.notify_all();
+        self.0.arrived.notify_all();
         KeyboardQueueResult::Sent
     }
 }
@@ -481,6 +490,9 @@ mod tests {
     fn either_end_leaving_is_seen_by_the_other() {
         let (sender, receiver) = seat_queue();
         let waiter = std::thread::spawn(move || receiver.recv().is_err());
+        let kept = sender.clone();
+        drop(kept);
+        assert!(sender.is_open(), "one of two senders left");
         drop(sender);
         assert!(waiter.join().unwrap());
 
