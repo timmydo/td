@@ -45,12 +45,7 @@ pub enum Error {
     Indeterminate,
 }
 
-#[derive(Clone, Copy)]
-pub struct AttachmentSource {
-    pub blob: BlobId,
-    pub length: u64,
-    pub digest: [u8; 32],
-}
+pub use crate::draft_mutation::AttachmentSource;
 pub struct Attachment<'a> {
     pub source: AttachmentSource,
     pub part: compose_text::Attachment<'a>,
@@ -309,37 +304,21 @@ pub fn prepare_with_attachments(
         entropy.fill(id).map_err(|_| Error::Crypto)?;
     }
     let [operation, email, blob, new_thread] = ids;
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    let selected = binding.selection();
-    for part in [
-        b"td-mta PostgreSQL draft v1\0".as_slice(),
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        &selected.generation.to_be_bytes(),
-        selected.version.as_bytes().as_slice(),
-        request.device.as_bytes().as_slice(),
-        request.mailbox.as_bytes().as_slice(),
-        &email,
-        &blob,
-        &new_thread,
-        &length.to_be_bytes(),
-        &body_digest,
-        &[u8::from(request.expected.is_some())],
-        &request.expected.unwrap_or(0).to_be_bytes(),
-        binding.profile().as_bytes(),
-    ] {
-        charge(&clock, meter, part.len())?;
-        hash.update(part).map_err(|_| Error::Crypto)?;
-    }
-    for source in &sources {
-        charge(&clock, meter, 56)?;
-        hash.update(source.blob.as_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(&source.length.to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(&source.digest).map_err(|_| Error::Crypto)?;
-    }
-    let request_digest = hash.finish().map_err(|_| Error::Crypto)?;
+    let identity = crate::draft_mutation::Identity {
+        mailbox: request.mailbox,
+        email: EmailId::from_bytes(email),
+        blob: BlobId::from_bytes(blob),
+        new_thread: ThreadId::from_bytes(new_thread),
+        length,
+        body_digest,
+        expected: request.expected,
+    };
+    let request_digest = identity.digest(
+        &binding.mutation_context(request.device),
+        &sources,
+        |n| charge(&clock, meter, n),
+        Error::Crypto,
+    )?;
     if Instant::now() >= deadline {
         return Err(Error::Connection(postgres_probe::Error::Deadline));
     }

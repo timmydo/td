@@ -187,24 +187,16 @@ pub fn prepare_with_meter(
     let mut blob = [0; 16];
     rng.fill(&mut operation).map_err(|_| Error::Crypto)?;
     rng.fill(&mut blob).map_err(|_| Error::Crypto)?;
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    let selected = binding.selection();
-    for part in [
-        b"td-mta PostgreSQL upload v1\0".as_slice(),
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        &selected.generation.to_be_bytes(),
-        selected.version.as_bytes().as_slice(),
-        device.as_bytes().as_slice(),
-        &blob,
-        &(bytes.len() as u64).to_be_bytes(),
+    let blob = BlobId::from_bytes(blob);
+    let request_digest = crate::upload_mutation::digest(
+        &binding.mutation_context(device),
+        blob,
+        bytes.len() as u64,
         &body_digest,
-        &ttl_ms.to_be_bytes(),
-        binding.profile().as_bytes(),
-    ] {
-        charge(meter, clock, deadline, part.len(), 0)?;
-        hash.update(part).map_err(|_| Error::Crypto)?;
-    }
+        ttl_ms,
+        |n| charge(meter, clock, deadline, n, 0),
+        Error::Crypto,
+    )?;
     charge(meter, clock, deadline, 0, 0)?;
     let interpretation =
         crate::postgres_mime_evidence::prepare_metered(bytes, &body_digest, deadline, meter, clock)
@@ -216,11 +208,11 @@ pub fn prepare_with_meter(
         binding: binding.clone(),
         device,
         operation: UploadOperationId::from_bytes(operation),
-        blob: BlobId::from_bytes(blob),
+        blob,
         bytes: Arc::new(owned),
         body_digest,
         interpretation,
-        request_digest: hash.finish().map_err(|_| Error::Crypto)?,
+        request_digest,
         ttl_ms,
     })
 }
