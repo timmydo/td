@@ -1399,10 +1399,10 @@ impl View for EmailListView {
                 true
             }
             BackendResponse::MessageTrained { spam, result, .. } => {
-                let label = if *spam { "spam" } else { "not-spam" };
+                let label = if *spam { "spam" } else { "not spam" };
                 self.status_message = Some(match result {
-                    Ok(()) => format!("Trained classifier: marked as {}", label),
-                    Err(e) => format!("Training as {} failed: {}", label, e),
+                    Ok(()) => format!("Marked as {}", label),
+                    Err(e) => format!("Marking as {} failed: {}", label, e),
                 });
                 true
             }
@@ -2016,6 +2016,25 @@ mod tests {
             .scene()
             .status
             .starts_with("Only messages in the deleted folder"));
+    }
+
+    /// Marking a message is told in the words of its key, as in an open
+    /// message, not as the classifier's training.
+    #[test]
+    fn a_marked_message_is_said_marked() {
+        let (mut view, _cmd_rx) = make_view();
+        for (spam, result, said) in [
+            (true, Ok(()), "Marked as spam"),
+            (false, Ok(()), "Marked as not spam"),
+            (
+                true,
+                Err("offline".to_string()),
+                "Marking as spam failed: offline",
+            ),
+        ] {
+            view.on_response(&BackendResponse::MessageTrained { spam, result });
+            assert_eq!(view.status_message.as_deref(), Some(said));
+        }
     }
 
     #[test]
