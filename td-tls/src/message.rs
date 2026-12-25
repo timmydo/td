@@ -6,6 +6,7 @@ use super::message_tls12;
 use super::signature::SCHEMES;
 use super::suite::{Signer, Suite, Version};
 use super::Error;
+use core::net::IpAddr;
 use td_primitives::sha::{Digest, Sha256};
 use td_x509::ServerName;
 
@@ -92,6 +93,18 @@ impl Alpn {
             Self::Http2OrHttp1 => &[Protocol::Http2, Protocol::Http1],
         }
     }
+}
+
+/// Whom a client's hello asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked<'a> {
+    /// It does not say.
+    Nobody,
+    /// A DNS name as it was sent: in any case, and with a trailing dot, which
+    /// RFC 6066 3 forbids, if it had one. `td_x509::DnsName` drops that.
+    Name(&'a str),
+    /// An address, which RFC 6066 3 has no client send.
+    Address(IpAddr),
 }
 
 pub(crate) struct ClientHello<'a> {
@@ -292,9 +305,7 @@ pub(crate) struct Greeting<'a> {
     pub(crate) version: Version,
     pub(crate) random: &'a [u8; 32],
     pub(crate) session: &'a [u8],
-    /// The DNS name asked for. An address is no name (RFC 6066 3), so a client
-    /// that sends one has asked for none.
-    pub(crate) host: Option<&'a str>,
+    pub(crate) asked: Asked<'a>,
     /// Whether it means to send early data.
     pub(crate) early: bool,
     suites: Codes<'a>,
@@ -395,7 +406,7 @@ impl<'a> Greeting<'a> {
             version,
             random,
             session,
-            host: name.map(host).transpose()?.flatten(),
+            asked: name.map_or(Ok(Asked::Nobody), asked)?,
             early,
             suites,
             groups: Codes::whole(groups.ok_or(missing)?)?,
@@ -426,11 +437,16 @@ impl<'a> Greeting<'a> {
         }
     }
 
+    /// Whether it asks for a name, which its server then says it has heard.
+    pub(crate) fn is_named(&self) -> bool {
+        matches!(self.asked, Asked::Name(_))
+    }
+
     /// What a TLS 1.2 server's hello answers of this one.
     pub(crate) fn answered(&self) -> message_tls12::Answered {
         let suite = message_tls12::RENEGOTIATION_SUITE;
         message_tls12::Answered {
-            named: self.host.is_some(),
+            named: self.is_named(),
             renegotiation: self.renegotiation.is_some() || self.suites.has(suite),
             points: self.points.is_some(),
         }
@@ -637,7 +653,7 @@ fn share<'a>(entries: &mut Reader<'a>) -> Result<(u16, &'a [u8]), Error> {
 
 /// The one name of a client's `server_name`. Only host names were ever
 /// defined, and only one may be sent.
-fn host(value: &[u8]) -> Result<Option<&str>, Error> {
+fn asked(value: &[u8]) -> Result<Asked<'_>, Error> {
     let mut value = Reader::new(value);
     let mut list = Reader::new(value.run16()?);
     value.end()?;
@@ -651,8 +667,8 @@ fn host(value: &[u8]) -> Result<Option<&str>, Error> {
     }
     let name = core::str::from_utf8(name).map_err(|_| Error::Illegal)?;
     match ServerName::parse(name) {
-        Ok(ServerName::Dns(name)) => Ok(Some(name.as_str())),
-        Ok(ServerName::Ip(_)) => Ok(None),
+        Ok(ServerName::Dns(_)) => Ok(Asked::Name(name)),
+        Ok(ServerName::Ip(address)) => Ok(Asked::Address(address)),
         Err(_) => Err(Error::Illegal),
     }
 }

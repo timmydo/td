@@ -27,7 +27,7 @@ use rustls::{ServerConfig, ServerConnection};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use td_tls::{
-    frame, Alpn, ClientHandshake, Connection, Entropy, Error as TlsError, Established, Failure,
+    frame, Alpn, Asked, ClientHandshake, Connection, Entropy, Error as TlsError, Established, Failure,
     Identity, Progress, Protocol, Received, ServerHandshake, Service, Suite, Trust, Version,
     MAX_CONTENT, MAX_FLIGHT, MAX_RECORD, MAX_SERVER_FLIGHT,
 };
@@ -556,7 +556,7 @@ fn accept_from(
     };
     mine.check().unwrap();
     let service = Service {
-        identity: &|name| (name == Some("host.example")).then_some(mine),
+        identity: &|asked| (asked == Asked::Name("host.example")).then_some(mine),
         oldest,
         alpn,
         clients: asks.then_some(Trust {

@@ -73,7 +73,9 @@ fn read(which: usize, body: &[u8]) -> bool {
                 let _ = hello.answered().named;
             }
             assert!(hello.session.len() <= 32);
-            assert!(hello.host.is_none_or(|host| DnsName::parse(host).is_ok()));
+            if let Asked::Name(name) = hello.asked {
+                assert!(DnsName::parse(name).is_ok());
+            }
             let (_, _) = (hello.suite(), hello.takes(0x0403));
             let _ = hello.protocol(both);
             if let Ok((_, Some(share))) = hello.group() {

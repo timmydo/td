@@ -32,7 +32,7 @@ pub use client::{ClientHandshake, MAX_FLIGHT};
 pub use connection::{Connection, Failure, Received};
 pub use entropy::Entropy;
 pub use error::Error;
-pub use message::{Alpn, Certificates, Protocol};
+pub use message::{Alpn, Asked, Certificates, Protocol};
 pub use peer::{Established, Peer, Progress};
 pub use proof::Trust;
 pub use record::{frame, MAX_CONTENT, MAX_RECORD};

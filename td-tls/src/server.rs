@@ -7,7 +7,7 @@ use super::connection::{Connection, Failure};
 use super::entropy::Entropy;
 use super::exchange::{Group, KeyShare};
 use super::message::{
-    self, Alpn, Greeting, Protocol, CERTIFICATE, CERTIFICATE_VERIFY, CLIENT_HELLO, FINISHED,
+    self, Alpn, Asked, Greeting, Protocol, CERTIFICATE, CERTIFICATE_VERIFY, CLIENT_HELLO, FINISHED,
     MAX_CERTIFICATES, MAX_MESSAGE, MAX_VERIFY,
 };
 use super::peer::{Established, Next, Peer, Progress};
@@ -66,9 +66,8 @@ impl Identity<'_> {
 /// holds from its next handshake on.
 #[derive(Clone, Copy)]
 pub struct Service<'a> {
-    /// The identity for the DNS name the client asks for, if it names one.
-    /// None ends the handshake.
-    pub identity: &'a dyn Fn(Option<&str>) -> Option<Identity<'a>>,
+    /// The identity for whom the client asks for. None ends the handshake.
+    pub identity: &'a dyn Fn(Asked<'_>) -> Option<Identity<'a>>,
     /// The oldest version taken, from a client that has nothing newer.
     pub oldest: Version,
     /// The application protocols taken, the preferred first. A client that
@@ -324,8 +323,8 @@ fn greeted<S: AsRef<[u8]> + AsMut<[u8]>>(
         None => hello.group()?,
     };
     // Before it is asked for more: no other share would mend these.
-    let identity = (service.identity)(hello.host).ok_or(Error::Host)?;
-    let named = hello.host.is_some();
+    let identity = (service.identity)(hello.asked).ok_or(Error::Host)?;
+    let named = hello.is_named();
     let protocol = hello.protocol(service.alpn)?;
     if !hello.takes(signature::SERVER_SCHEME) {
         return Err(Error::Negotiation);

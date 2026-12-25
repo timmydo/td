@@ -287,10 +287,12 @@ other is an unexpected message and ends it.
 
 ### The server
 
-- The caller chooses the identity by the DNS name in the client's hello, or
-  by the absence of one, and may answer with none, which ends the handshake
-  with `unrecognized_name`. A client that names an address has named nothing
-  (RFC 6066 3); any other text that is no DNS name is refused.
+- The caller chooses the identity by what the client's hello asks for: a DNS
+  name, an address, or nobody. It may answer with none, which ends the
+  handshake with `unrecognized_name`. RFC 6066 3 has no client send an
+  address, or a name with a trailing dot. The caller is told of either as it
+  was sent, and decides; only a name is acknowledged. Any other text is
+  refused.
 - A client that offers application protocols, but none the server takes, is
   refused. One that offers none is served without.
 - A client asked for a certificate must have one, valid for a client and
@@ -531,6 +533,7 @@ td-mta and td-transport name nothing of Rustls, so mail moves with
 | partial reads and writes, output drained before more input | the session's own buffers: td-tls takes and gives whole records |
 | 1 to 16 identities, 512 exact names, a name required (HTTPS) or not (SMTP) | the routing the facade has, inside `Service::identity` |
 | a changed name after a retry refused | td-tls |
+| an address asked for, or a name with a trailing dot, refused | `Asked`, the name as it was sent, which `Service::identity` refuses |
 | a live change of certificate | a session keeps its `ServerConfig` and makes a `Service` of it for each record |
 | STARTTLS | a new handshake on the same stream; what was buffered before it is the caller's to refuse |
 | a clean close told from a cut | `Connection::is_peer_closed`, which `transport_eof` asks |
@@ -540,10 +543,6 @@ td-mta and td-transport name nothing of Rustls, so mail moves with
 
 Still missing, each before the cutover:
 
-- **The name as it was sent.** td-tls tells `identity` nothing of a client
-  that names an address, and drops a trailing dot. The facade refuses both
-  today, on SMTP as well, where no name at all is served. td-tls must tell
-  them apart, or refuse them itself.
 - **Long chains.** The facade admits an identity's chain of up to 64 KiB;
   `MAX_CHAIN` is 16 KiB. Either the facade's limit comes down, so that a
   longer one is refused when it is loaded, or td-tls's goes up, and with it

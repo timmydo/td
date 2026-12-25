@@ -4,7 +4,7 @@ use super::super::client::{ClientHandshake, MAX_FLIGHT};
 use super::super::connection::{Connection, Failure};
 use super::super::entropy::Entropy;
 use super::super::exchange::{Group, KeyShare};
-use super::super::message::{Alpn, Certificates, Greeting, Protocol};
+use super::super::message::{Alpn, Asked, Certificates, Greeting, Protocol};
 use super::super::peer;
 use super::super::proof::Trust;
 use super::super::record::{self, Kind, Opener, Sealer};
@@ -150,12 +150,15 @@ pub(super) fn serve_from(
     let root = root();
     let anchors = [Anchor::from_certificate(root).unwrap()];
     let (chain, key) = (chain().concat(), mint::key(1));
-    let identity = |name: Option<&str>| {
-        name.is_none_or(|name| name.eq_ignore_ascii_case("host.example"))
-            .then_some(Identity {
-                chain: &chain,
-                key: &key,
-            })
+    let identity = |asked: Asked<'_>| {
+        let own = match asked {
+            Asked::Name(name) => name.eq_ignore_ascii_case("host.example"),
+            Asked::Nobody | Asked::Address(_) => true,
+        };
+        own.then_some(Identity {
+            chain: &chain,
+            key: &key,
+        })
     };
     let service = Service {
         identity: &identity,
@@ -799,13 +802,19 @@ fn server_names() {
     let read = |value: Vec<u8>| {
         let body = Hello::new().with(NAME, value).body();
         let greeting = Greeting::parse(&body, Version::Tls13)?;
-        Ok(greeting.host.map(String::from))
+        Ok(match greeting.asked {
+            Asked::Nobody => "nobody".into(),
+            Asked::Name(name) => format!("name {name}"),
+            Asked::Address(address) => format!("address {address}"),
+        })
     };
-    let taken = |name: &str| Ok(Some(name.to_string()));
-    assert_eq!(read(named(b"host.example")), taken("host.example"));
-    assert_eq!(read(named(b"HOST.example.")), taken("HOST.example"));
+    // As it was sent, so that a program can refuse what no client should send.
+    for name in ["host.example", "HOST.example", "host.example."] {
+        assert_eq!(read(named(name.as_bytes())), Ok(format!("name {name}")));
+    }
     for address in ["192.0.2.7", "2001:db8::7"] {
-        assert_eq!(read(named(address.as_bytes())), Ok(None));
+        let expected = Ok(format!("address {address}"));
+        assert_eq!(read(named(address.as_bytes())), expected);
     }
     assert_eq!(read(named(b"")), Err(Error::Decode));
     for bad in [
@@ -828,11 +837,16 @@ fn server_names() {
     assert_eq!(read(vec![]), Err(Error::Decode));
     assert_eq!(read(run(2, &[])), Err(Error::Decode));
     assert_eq!(read([named(b"a.b"), vec![0]].concat()), Err(Error::Decode));
-    // No name, and none acknowledged.
     let mut hello = Hello::new();
     hello.remove(NAME);
-    let (client, _) = greet(&hello, false);
-    assert_eq!(client.said[0], message(8, &[0, 0]));
+    let greeting = hello.body();
+    let greeting = Greeting::parse(&greeting, Version::Tls13).unwrap();
+    assert_eq!(greeting.asked, Asked::Nobody);
+    // No name, and none acknowledged; nor is an address.
+    for hello in [hello, Hello::new().with(NAME, named(b"192.0.2.7"))] {
+        let (client, _) = greet(&hello, false);
+        assert_eq!(client.said[0], message(8, &[0, 0]));
+    }
 }
 
 #[test]
@@ -1236,7 +1250,7 @@ fn the_longest_flight_fits() {
         long.extend(&next);
     }
     assert!(long.len() > MAX_CHAIN - next.len());
-    let identity = |_: Option<&str>| {
+    let identity = |_: Asked<'_>| {
         Some(Identity {
             chain: &long,
             key: &key,
