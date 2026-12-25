@@ -3396,7 +3396,7 @@ stands in for the completion reply. td-vtpm oracle tests in
 
 The same command then runs eleven fresh, diskless, TPM-free guests of
 td-secret's login-key worker over UHID virtual keys, every non-power-cut
-worker case TOKEN-LOGIN.md's increment 2 lists, with the same bound,
+worker case TOKEN-LOGIN.md's "Evidence" lists, with the same bound,
 selection and passing summary (`td-secret/DESIGN.md`, "Login-key worker
 guests"), and one more booted twelve times on a disposable disk, ten of
 them killed by the host inside or just after a record write
@@ -3605,9 +3605,8 @@ request `1d` through its commit and td-boot's checked pair;
 `set-hostname`, from its intake and backoff through request `1e`'s
 commit and the canonical write; and `deploy-publish`, tag 5, the
 table's row for request 19 and the update queue's backoff ("Consent for
-a locally built system"). Since TOKEN-LOGIN.md increment 5's A4 the
-login tags' disclosure steps await the same approval, live since its A5
-admits a write. `applications/privilege-separation.md#the-v1-operations`
+a locally built system"). The login tags' disclosure steps await the same
+approval. `applications/privilege-separation.md#the-v1-operations`
 says what `deploy-rollback`, `set-hostname` and `deploy-publish` are
 and why; `td-compositor/DESIGN.md`, "Elevation consent", says which
 presses confirm. At `10` and above the private channel routes requests
@@ -3945,45 +3944,30 @@ the kernel keeps the old one and the count cleared, and reboots to
 
 ## Login keys and session lock
 
-Implemented and live since TOKEN-LOGIN.md increment 5's A5: the
-consent operations and step admission (amendments 3 and 4), and the
-worker supervision, requests and deadlines of amendments 2, 5 and 6
-("Login-key operation supervision" below). The paired compositor sends
-`1b` for a first enrollment, an addition and a removal from its `K`
-screen, each of which a production build starts, and an unlock's `1b`
-only from its lock surface while the state is enrolled
-(`td-compositor/DESIGN.md`, "The lock surface"). Its PIN field sends
-`1c` only after this supervisor's `91 0c` for a presented PIN step
-(`td-compositor/DESIGN.md`, "The PIN field"). Login state (1) is
-implemented and live: request `1a`, its cache and the `9a` answer, which
-the compositor asks at connect, uses for `D`'s key list and, since
-TOKEN-LOGIN.md increment 4's C7, locks on at every generation's start
-where it is enrolled or unavailable, drawing its names on the lock
-surface, and since C9 reads to decide whether `Super+l` and the
-attention menu's `L` lock (enrolled or unavailable) or do nothing
-(unenrolled, where `L` shows `NO LOGIN KEYS ENROLLED`). No td-authd
-change was needed for either: the connect-time `1a` already preceded the
-compositor's first paint, and the later answers already reached it.
-Update consent (8) is implemented (C4) and live: on an enrolled or
-unavailable machine request 19 refuses a queued deployment that cannot
-read the record. Every deployment built from TOKEN-LOGIN.md increment
-4's C10b onward carries the tier marker, so on such a machine it admits
-a marked deployment that reads the record's version (any marked one
-while the record cannot be read) and refuses one built before C10b,
-which carries none; nothing enrolled before increment 5. Revocation (7)
-is implemented and live (TOKEN-LOGIN.md increment 5's A3,
-`revocation.rs`): every generation's first `1a` and every login
-operation's end check the record. On a stock boot firstboot's record
-names the unenrolled state, so the check changes nothing until the owner
-enrolls a key or removes the last one, which cuts over.
 [`td-login/TOKEN-LOGIN.md`](../td-login/TOKEN-LOGIN.md) owns the
 login-key tier. "Session lock" there is the compositor's display and
 input lock; it is unrelated to this document's secret-session statuses
 (idle, a released key, relocking), and unlocking the session neither
-releases nor clears an application-store key. td-authd's part amends the
-contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
+releases nor clears an application-store key.
 
-1. **Login state (4).** Once Prepare has completed, and before the
+The paired compositor sends `1b` for a first enrollment, an addition and a
+removal from its `K` screen, and an unlock's `1b` only from its lock
+surface while the state is enrolled (`td-compositor/DESIGN.md`, "The lock
+surface"). Its PIN field sends `1c` only after this supervisor's `91 0c`
+for a presented PIN step (`td-compositor/DESIGN.md`, "The PIN field"). It
+asks for the login state at connect, and uses the answer for `D`'s key
+list, to lock at every generation's start where the state is enrolled or
+unavailable, for the lock surface's names, and to decide whether `Super+l`
+and the attention menu's `L` lock or, unenrolled, do nothing (`L` shows
+`NO LOGIN KEYS ENROLLED`). Every generation's first `1a` and every login
+operation's end check the cutover record (`revocation.rs`). On a stock
+boot firstboot's record names the unenrolled state, so the check changes
+nothing until the owner enrolls a key or removes the last one, which cuts
+over.
+
+td-authd's part amends the contracts above as follows.
+
+1. **Login state.** Once Prepare has completed, and before the
    compositor admits any client or input, the compositor sends request
    `1a` and the authority answers with the human's login state:
    unenrolled, enrolled, or unavailable with its typed cause, as
@@ -4004,9 +3988,8 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    answer, cached or not, through a 65-byte bound, drops one trailing
    newline and sends the name only when it passes td-firstboot's
    `Hostname::parse` rules; an unreadable, longer or invalid one is sent
-   empty. Increment 4's C3 implements all of this (`login_status.rs`);
-   before it the compositor had no key list ("Login-key operations" in
-   `td-compositor/DESIGN.md`).
+   empty. `login_status.rs` implements all of this ("Login-key operations" in
+   `td-compositor/DESIGN.md` shows the key list).
 
    On a live boot (Prepare's `td.live=1`, "Whole-disk installation
    intake") root answers every `1a` unenrolled without the predicate or
@@ -4065,12 +4048,12 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    kills and waits for it before cleanup, as "Paired read-only store
    inspection" states. The predicate is not
    paused, so a name that disappears resolves at the next `1a`. Request
-   19's fresh read (amendment 8, C4) also updates the cache. The compositor sends `1a` again
+   19's fresh read (amendment 8) also updates the cache. The compositor sends `1a` again
    after every completed, failed or uncertain login operation, and every
    250 ms while a revocation is pending or the state could not be read,
    so a first enrollment, the removal of the last key or a transient
    helper failure resolves without a reboot.
-2. **Worker (2).** One fixed root `td-secret login-operation --uid 1000`
+2. **Worker.** One fixed root `td-secret login-operation --uid 1000`
    child per login operation, with the unlock worker's launch, framing,
    presentation and commit rounds, cancellation, reaping and generation
    teardown. It shares the single operation slot. Its baseline (`18`),
@@ -4091,13 +4074,13 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    non-success after `13` is a failure. The re-read is amendment 1's: root
    reports the uncertain end (`91 0e`), and the compositor's `1a` after
    every login operation refreshes root's cached state.
-3. **Consent operations (2).** Implemented: `consent.rs` has tags
+3. **Consent operations.** Implemented: `consent.rs` has tags
    7 to 10, login unlock, first enrollment, key addition and key removal.
    Each carries its step, the key count before and after and the
    fingerprints involved, and every PIN step of every one of them carries
    the key's reported PIN retries. "Immutable consent description
    prerequisite" above gives the bytes, which literal tests pin.
-4. **Step admission with device data (2).** `following_enrollment_step`
+4. **Step admission with device data.** `following_enrollment_step`
    derives the whole successor and requires the worker's invitation to equal
    it. A login step instead names data only the token supplies. Root still
    derives nonce, owner, operation, counts, removal slots and the next
@@ -4112,28 +4095,27 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    step. `begin_login` and `admit_login_step` are those checks, and
    `login.rs` applies them; `login_start` and `login_successor` are the
    parts that need neither the record nor the worker's report.
-5. **Requests and version (2).** The paired protocol becomes `TDLA003`,
+5. **Requests and version.** The paired protocol becomes `TDLA003`,
    because TDLA002 states that no record contains a credential. Request
    `1b` selects a login operation (unlock, one-key or two-key first
    enrollment, addition, or removal with its slots), and `1c` carries the
    exact current description followed by one PIN. Root forwards that PIN to
    the worker as one bounded frame in a clearing owner and keeps no copy.
    Both peers ship atomically, without negotiation, as earlier additions
-   did; the compositor's private client sends `1b` from increment 3,
-   and its PIN field `1c`. Since activation (TOKEN-LOGIN.md increment
-   5's A5) every `1b` starts its worker, and an unlock ends as NO
-   RECORD while no record exists. Host
+   did: the compositor's private client sends `1b` and its PIN field `1c`.
+   Every `1b` starts its worker, and an unlock ends as NO RECORD while no
+   record exists. Host
    child fixtures and the ignored root session fixture drive both requests
    through the real paired Session, as they do for secret operations.
-   Request `1a` landed with login state in increment 4's C3, still
+   Request `1a` too is
    `TDLA003` and without negotiation. The worker's baseline, not root, tells
    it that no record exists: an unlock against an unenrolled baseline ends
    as NO RECORD before any description.
-6. **Deadlines (2).** The fixed 120-second ceiling becomes 120 seconds per
+6. **Deadlines.** The fixed 120-second ceiling becomes 120 seconds per
    key ceremony, fixed when the operation starts and never renewed: unlock,
    removal and one-key enrollment 120 seconds, addition and two-key
-   enrollment 240. An operation that shows a disclosure (TOKEN-LOGIN.md
-   increment 5's A4), every first enrollment and a removal leaving at
+   enrollment 240. An operation that shows a disclosure (TOKEN-LOGIN.md,
+   "Enrollment, addition and removal"), every first enrollment and a removal leaving at
    most one key, adds a 120-second reading allowance, so reading it and
    approving it take nothing from the ceremonies: a one-key enrollment
    and such a removal 240 seconds, a two-key enrollment 360. The
@@ -4152,7 +4134,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    the worker's startup. The worker's commit margin makes it likely, not
    certain, that a write and its success frame land within it; a success
    root has not seen by its deadline is uncertain (below).
-7. **Revocation (5).** Root performs TOKEN-LOGIN.md's "Cutover" whenever
+7. **Revocation.** Root performs TOKEN-LOGIN.md's "Cutover" whenever
    the reduced login state is not the one the volatile record
    `/run/td-login-cutover` names for this boot. That record names the
    state the console was last brought to.
@@ -4341,7 +4323,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    a directory that fails it is unwritable. At
    most one automatic reboot therefore separates two successful checks.
 
-   **As implemented (A3).** `revocation.rs` holds the state machine;
+   **As implemented.** `revocation.rs` holds the state machine;
    `session.rs` begins checks and ticks it from every request's `tick`,
    `1a`'s included, and refuses a request that takes the slot (`17`,
    `18`, `19`, `12`, `16`, `1b`, `1d`, `1e`, `20`, `21`, `25`, `2e 00`)
@@ -4379,7 +4361,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
      check removes a guard whose contents are not exactly this boot's ID
      and a newline, and keeps every guard while the boot ID cannot be
      read.
-8. **Update consent (4).** On an enrolled or unavailable machine, request
+8. **Update consent.** On an enrolled or unavailable machine, request
    19 refuses, before any presentation, a queued deployment that does not
    carry the login-key tier marker or, when the record on disk is
    readable, whose marker does not list that record's version. The marker
@@ -4399,7 +4381,7 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    unchanged. TOKEN-LOGIN.md cites this as the update-consent rule. No
    key is required; consent is otherwise unchanged.
 
-   Implemented in increment 4's C4. td-authd compiles td-secret's
+   td-authd compiles td-secret's
    `login_tier.rs` through one reviewed `#[path]` in `main.rs`, which
    request `1d`'s selector reader shares, and `Ready::reads`
    reads the marker afresh at selection, through the held directory, as
@@ -4415,19 +4397,13 @@ contracts above as follows; increment numbers are TOKEN-LOGIN.md's.
    receive rather than ending the paired generation (TOKEN-LOGIN.md,
    "Deployments"). The worker's own reads keep ten seconds each.
 
-   The system recipe writes the marker into every deployment from
-   TOKEN-LOGIN.md increment 4's C10b, which landed after C10, since the
-   marker claims that a deployment honours the record at every entry
-   local entry point (console, locked start and session lock), which no build
-   before C10 does. Between C4 and C10b, request 19 on an enrolled or
-   unavailable machine refused every td-built queued deployment with
-   `99 01`.
-   From C10b it admits a queued deployment whose marker lists the
-   enrolled record's version, or any marked one while the record cannot
-   be read, and still refuses one built before C10b, which carries no
-   marker; no machine enrolled before increment 5, and an unenrolled
-   machine reads no marker. The full-system refusal, in
-   `native-login-system` (C11), depends on C10b's marked deployments.
+   The system recipe writes the marker into every deployment (TOKEN-LOGIN.md,
+   "Deployments"). On an enrolled or unavailable machine, request 19 admits a
+   queued deployment whose marker lists the enrolled record's version, or any
+   marked one while the record cannot be read, and refuses every other with
+   `99 01`. An unenrolled machine reads no marker. The full-system refusal
+   is `native-login-system`'s, which depends on the recipe's marked
+   deployments.
 9. **Session admission.** `td-install/ENCRYPTION.md`'s
    "Verified account handoff" owns the admission record and the rules
    td-authd applies to it. At an installed boot's Prepare, before the
@@ -5078,8 +5054,8 @@ a successful exit root waits up to one second (`GRACE`) for the end. A
 channel still open then ends the operation as INTERNAL. Root answers
 the compositor's `13` and `14` with `11` and `13` as for secret
 operations, within three seconds of the invitation against the
-worker's five. A disclosure step (TOKEN-LOGIN.md increment
-5's A4) is the exception: root waits for the compositor's `13`, and the
+worker's five. A disclosure step (TOKEN-LOGIN.md, "Enrollment, addition
+and removal") is the exception: root waits for the compositor's `13`, and the
 worker for root's `11`, until the operation's deadline, since no token
 I/O is open while the person reads and approves. A disclosure
 step's `13` that arrives at or after root's deadline ends the operation
@@ -5120,8 +5096,7 @@ The worker starts a commit round only with five seconds of its own
 deadline left and refuses a late acknowledgement, which makes a late
 `14` unlikely but cannot exclude one.
 
-Since activation (TOKEN-LOGIN.md increment 5's A5) every production
-build starts the worker for each `1b`: an enrollment, addition or
+Every production build starts the worker for each `1b`: an enrollment, addition or
 removal as the `K` screen selects it, and an unlock, which ends as NO
 RECORD while no record exists and which the production compositor sends
 only from its lock surface while the state is enrolled. `9b 00`, the
@@ -5173,7 +5148,7 @@ operation's end or request 19.
 Request 19's host tests (`tests/session.rs`, `tests/deployment.rs`) drive
 a real admitted intake over a deployment directory whose archive the
 test builds with `login_tier.rs`'s fixtures, not the system recipe's
-(whose marker, written since C10b, a recipe test pins): a marker-less
+(whose marker a recipe test pins): a marker-less
 deployment, one whose marker lists another version, and one listing the
 record's, each under an unenrolled machine (always selectable), an
 enrolled record of version 1 or 2, and a damaged record, a damaged

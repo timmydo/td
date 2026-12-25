@@ -16681,8 +16681,8 @@ mod tests {
         assert_eq!(target.notices, [crate::attention::Notice::StateUnknown]);
     }
 
-    // `Super+l` and the attention menu's `L` (TOKEN-LOGIN.md increment 4's
-    // C9).
+    // `Super+l` and the attention menu's `L` (TOKEN-LOGIN.md, "Session
+    // lock").
 
     /// Root's `1a` states, each with whether it locks: enrolled and every
     /// unavailable cause do, unenrolled does not.
@@ -17164,7 +17164,7 @@ mod tests {
         assert!(seat.queued.attempt().is_none());
     }
 
-    /// The same through the entry with an operation open, as C10's lid and
+    /// The same through the entry with an operation open, as the lid and
     /// resume will reach it: the drain's paint fails, the session locks all
     /// the same, and closing attention shows the lock surface.
     #[test]
@@ -17228,7 +17228,7 @@ mod tests {
         assert_eq!(seat.runtime.lock().unwrap().keyboard_snapshot().focus, None);
     }
 
-    // A lid close and a resume (TOKEN-LOGIN.md increment 4's C10).
+    // A lid close and a resume (TOKEN-LOGIN.md, "Session lock").
 
     fn switch(code: u16, value: i32) -> Event {
         Event {
@@ -18470,7 +18470,7 @@ mod tests {
         }
     }
 
-    /// TOKEN-LOGIN.md increment 5's A4, through the whole device
+    /// TOKEN-LOGIN.md, "Enrollment, addition and removal", through the whole device
     /// dispatcher: a login disclosure step's receipt goes to root only
     /// once Enter approves it under "Elevation consent"'s rules. A security
     /// key's own keyboard, its OTP's modhex and Enter among them, Shift

@@ -1364,7 +1364,7 @@ fn a_late_disclosure_receipt_is_answered_and_the_generation_lives_on() {
     assert_eq!(session.answer(Request::Poll).unwrap(), [0x91, 2]);
 }
 
-/// Activation (TOKEN-LOGIN.md increment 5's A5): every login selection,
+/// Every login selection, an unlock,
 /// enrollment, addition and removal among them, starts the one fixed
 /// worker, whose baseline then decides; none is refused before it.
 #[test]

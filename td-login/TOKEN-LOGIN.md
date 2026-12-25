@@ -1427,20 +1427,17 @@ token's PIN.
 
 ## Increment names
 
-Source comments and other documents still cite the tier's parts by the
-increments that built them:
+`td-compositor/DESIGN.md`, and comments in td-authd's `consent.rs` and
+`session.rs`, whose bytes its confinement test pins, still cite the tier's
+parts by the increments that built them:
 
 | Name | What it is now |
 | --- | --- |
-| increment 2 | the login-key worker (`td-secret/DESIGN.md`, "Login-key worker") and its supervision (`td-authd/DESIGN.md`) |
 | increment 3 | the compositor's login-key operations, PIN field and lock surface (`td-compositor/DESIGN.md`) |
-| 4's C1, C2 | the login directory ("The login record"); `inspect-login` (`td-secret/DESIGN.md`) |
-| 4's C3 | request `1a` and the login state (`td-authd/DESIGN.md`, amendment 1) |
-| 4's C4, C10b | the tier marker's readers and request 19's refusal; the marker's writing ("Deployments") |
-| 4's C5 | td-login's console refusal (`td-login/THREAT-MODEL.md#authentication-policy`) |
-| 4's C7, C9, C10 | the locked start; `Super+l` and `L`; a lid close and a resume ("Session lock") |
-| 4's C8, C11 | the guests `login-desktop` and `native-login-system` ("Evidence") |
-| 5's A1 | `sshd`'s `stop=leaf` (`td-svc/DESIGN.md`) |
-| 5's A2, A3 | firstboot's cutover record; the revocation and reboot guard (`td-authd/DESIGN.md`, amendment 7) |
-| 5's A4 | a disclosure's approval ("Enrollment, addition and removal"; `td-authd/DESIGN.md`, amendment 6) |
-| 5's A5 | production admits enrollment, addition and removal |
+| increment 4 | the login state, the session lock and the guests `login-desktop` and `native-login-system` ("Evidence"); its parts follow |
+| increment 4's C3 | request `1a` and the login state (`td-authd/DESIGN.md`, amendment 1) |
+| increment 4's C4 | the tier marker's readers and request 19's refusal ("Deployments") |
+| increment 4's C7, C9, C10 | the locked start; `Super+l` and `L`; a lid close and a resume ("Session lock") |
+| increment 5's A3 | the revocation and reboot guard (`td-authd/DESIGN.md`, amendment 7) |
+| increment 5's A4 | a disclosure's approval ("Enrollment, addition and removal"; `td-authd/DESIGN.md`, amendment 6) |
+| increment 5's A5 | production admits enrollment, addition and removal |

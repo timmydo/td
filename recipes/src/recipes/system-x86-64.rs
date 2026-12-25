@@ -10750,7 +10750,7 @@ td_login() {
 
     /// sshd stops its whole service leaf, so a stop, restart or shutdown ends
     /// td-sshd's sessions that left its process group
-    /// (td-login/TOKEN-LOGIN.md, increment 5's A1). The key needs the leaf
+    /// (td-svc/DESIGN.md, "Stopping"). The key needs the leaf
     /// sshd already owns: the default `cgroup=service` and no terminal.
     #[test]
     fn the_sshd_unit_stops_its_whole_leaf() {
@@ -15130,7 +15130,7 @@ td_login() {
             .any(|(path, _, _)| *path == "ssh/sshd_config"));
         let init = build_deployment_init(&SYSTEM);
         // td-firstboot publishes the policy and the cutover record itself
-        // (TOKEN-LOGIN.md increment 5's A2): no shell redirect truncates
+        // (TOKEN-LOGIN.md, "SSH" and "Cutover"): no shell redirect truncates
         // the file in place, and a failure stops the boot.
         let render = "/bin/td-firstboot render-primary-sshd /sysroot || exit 1";
         assert_eq!(init.lines().filter(|line| line.trim() == render).count(), 1);

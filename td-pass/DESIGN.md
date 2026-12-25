@@ -464,7 +464,7 @@ frame; td-ui's own tests remain the scrub's oracle.
 Not yet: a native case that a missing frame scrub would fail, which
 needs a compositor that holds the window's buffers across frames; the
 host lock and sleep evidence on the supported host, td mode, the
-foreign-host acceptance of the same executable, and increment 5's
+foreign-host acceptance of the same executable, and
 independent recovery, migration and hardware evidence.
 
 The search, title and find fields and the title list each carry td-ui's

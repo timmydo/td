@@ -4270,7 +4270,7 @@ mod tests {
         }
     }
 
-    /// The A1 case: a restart of a `stop=leaf` unit whose descendants left
+    /// A restart of a `stop=leaf` unit whose descendants left
     /// the process group, as `setsid()` sessions do. The group TERM misses
     /// them, so the stop TERMs what the leaf lists: one that honours TERM
     /// ends inside the grace, and one that ignores it holds the restart until

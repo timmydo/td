@@ -3982,9 +3982,9 @@ pub struct MappedRegion {
 
     /// Production locks the session in two places, both in the paired
     /// profile: the generation's first paint, where root's `1a` answer is
-    /// enrolled or unavailable (td-login/TOKEN-LOGIN.md increment 4's C7),
-    /// and the live entry for `Super+l` and the attention menu's `L` (C9),
-    /// and for a lid close and a resume (C10).
+    /// enrolled or unavailable (td-login/TOKEN-LOGIN.md, "Session lock"),
+    /// and the live entry for `Super+l` and the attention menu's `L`,
+    /// and for a lid close and a resume.
     /// The compiler holds the field: the scene's `locked` is private and
     /// `Scene::unlock` only clears it. This pins what the compiler cannot:
     /// `Scene::lock` is the one write of `true`, a new scene starts
@@ -4156,7 +4156,7 @@ pub struct MappedRegion {
         assert_eq!(occurrences(first_paint, "latest"), 2);
         assert_eq!(occurrences(first_paint, "::current"), 1);
         assert_eq!(occurrences(first_paint, "if self.paints != 0 {"), 1);
-        // The runtime's live entry, compiled in since C9: the paired
+        // The runtime's live entry: the paired
         // profile, with any attention lifetime already draining.
         let live = "\n    pub(crate) fn lock_session(\n        &mut self,\n        \
                     _origin: &crate::input::EvdevOrigin,\n    ) -> Result<NoticePresentation, String> {\n        \
@@ -4222,7 +4222,7 @@ pub struct MappedRegion {
             ),
             1
         );
-        // The suspend entry, its other caller (C10): the paired profile
+        // The suspend entry, its other caller: the paired profile
         // and a locking last answer, else nothing, then the adapter's
         // entry, reached from exactly two triggers.
         let suspend = input

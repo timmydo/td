@@ -1659,9 +1659,9 @@ impl Client {
             return shown;
         }
         let response = wire.exchange(&selection.request()?)?;
-        // Root starts every login selection (TOKEN-LOGIN.md increment 5's
-        // A5): any other answer, the old refusal `9b 00` included, is a
-        // violation. A storage selection's `a0 00` is root's refusal as
+        // Root starts every login selection (td-authd/DESIGN.md, "Login-key
+        // operation supervision"): any other
+        // answer, `9b 00` included, is a violation. A storage selection's `a0 00` is root's refusal as
         // this build's (td-authd/DESIGN.md amendment 10).
         let answer = selection.answer();
         let nonce = match response.as_slice() {
@@ -6322,7 +6322,7 @@ mod tests {
     }
 
     /// A login disclosure step's receipt follows only an approving Enter
-    /// (TOKEN-LOGIN.md increment 5's A4): root's `04` polls draw nothing
+    /// (TOKEN-LOGIN.md, "Enrollment, addition and removal"): root's `04` polls draw nothing
     /// until then, the whole-disk installation's Enter confirms nothing,
     /// and a press stamped at the prompt's own sample counts for nothing.
     /// The receipt then carries the exact description, and the next

@@ -1151,7 +1151,7 @@ mod tests {
         }
     }
 
-    /// The login disclosure prompts (TOKEN-LOGIN.md increment 5's A4),
+    /// The login disclosure prompts (TOKEN-LOGIN.md, "Enrollment, addition and removal"),
     /// each with its whole time line: the tallest, a one-key enrollment's
     /// and a removal of seven of eight keys, are shown whole from 1024x768
     /// and at 640x480, a two-key enrollment's from 800x600; the one-key

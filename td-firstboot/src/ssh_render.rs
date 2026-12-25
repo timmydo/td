@@ -1,5 +1,5 @@
 //! The SSH policy's publication and the boot's cutover record
-//! (td-login/TOKEN-LOGIN.md, "SSH" and increment 5's A2). The record's
+//! (td-login/TOKEN-LOGIN.md, "SSH" and "Cutover"). The record's
 //! bytes, writers and reader are td-authd/DESIGN.md amendment 7's.
 //!
 //! Stage 1 publishes through `cutover::publish`, which td-authd shares

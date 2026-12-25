@@ -262,7 +262,7 @@ and news share the human UID, so human-account software remains trusted.
 An unconfined connection has no broker application identity. TPM possession is not user identity. PCR
 changes after release do not revoke already released bytes. Memory
 zeroing remains best effort. The kernel, root, DMA and physical TPM-bus
-interception are outside this increment's boundary; its TPM sessions are
+interception are outside this design's boundary; its TPM sessions are
 not salted or parameter-encrypted. PCR policy cannot compensate for a
 boot path that fails to measure attacker-controlled code. These limits
 are not FIDO2, secure attention or elevation claims.
@@ -531,7 +531,7 @@ direct hidraw access.
 The trusted consumer must negotiate getInfo message limits before
 constructing requests, bind fresh challenges to presented operations,
 and verify enrollment/assertions through the metadata API. Keepalives
-are transport progress only. This increment provides no enrollment UI,
+are transport progress only. It provides no enrollment UI,
 session release, persistent store change or one-operation elevation.
 Ordinary tests cover descriptor/profile refusals, real child/socket
 ownership, successful repeated exchanges, stalled and malformed workers,
@@ -654,7 +654,7 @@ policy, nor persist unsigned AAGUID hints as identity. Exclusion detects
 reuse of an ordinary authenticator; neither AAGUID nor an
 unsigned capability claim proves that two credentials reside on distinct
 physical hardware. Malicious/cloned authenticators remain outside that claim.
-This increment enables no device I/O, console enrollment, boot release or
+This API enables no device I/O, console enrollment, boot release or
 credential write; those consumers must perform the atomic policy cutover.
 
 The profile follows [CTAP 2.3 sections 6.1, 6.2 and 6.4](https://fidoalliance.org/specs/fido-v2.3-ps-20260226/fido-client-to-authenticator-protocol-v2.3-ps-20260226.html).
@@ -699,7 +699,7 @@ caller must hash a domain-separated canonical representation of the complete
 UID, relying-party, enrolled-key and recovery policy; require the matching
 FIDO assertion on the trusted operation; and only then invoke unseal.
 The current oracle is td-vtpm, td's own software TPM; no particular hardware vendor
-is certified by this increment. A device refusing this published primary
+is certified by it. A device refusing this published primary
 template fails closed, without selecting another parent. The persistent token protector below consumes this API; no console
 command or automatic boot release consumes it.
 The unbound unseal remains only to read a TPM-only store being enrolled.
@@ -1627,11 +1627,11 @@ write timeout. There is no buffered stdout result. The parent deadline
 also bounds filesystem work and observed completion. Both production and
 ordinary child fixtures use the same factory and descriptor assignment.
 
-**Login state.** TOKEN-LOGIN.md's increment 4 adds a second hidden
+**Login state.** A second hidden
 root helper, `td-secret inspect-login --uid UID`, which td-authd runs
 with UID 1000 only, and only when the login record's name exists
-(`td-authd/DESIGN.md`, login-state amendment 1), for request `1a` from
-increment 4's C3. Both helpers are one function in `lib.rs`: the private
+(`td-authd/DESIGN.md`, login-state amendment 1), answers request
+`1a`. Both helpers are one function in `lib.rs`: the private
 operation startup admission above, then the UID, then the read, then
 the whole result written to the stdin socket under the two-second write
 timeout, so a refused admission reads nothing and a failure writes
@@ -1935,11 +1935,8 @@ the volume held as a directory, and the ID one selector names through
 it, exactly `../deployments/` and 64 lowercase hex digits; td-authd's
 `deploy-rollback` reads both selectors with them, and reads them again
 through the same descriptor before it acts. The
-system recipe writes the marker into every deployment from
-TOKEN-LOGIN.md increment 4's C10b, which follows the enforcement the
-marker claims, so these readers find it in a td-built deployment from
-C10b onward and none in one built before; the tests below build their
-own archives.
+system recipe writes the marker into every deployment (TOKEN-LOGIN.md,
+"Deployments"); the tests below build their own archives.
 
 Each of `manifest` and `initramfs.cpio` is opened through the
 directory's `/proc/self/fd` path with `O_NOFOLLOW | O_NONBLOCK` and
@@ -2001,8 +1998,8 @@ The walk, the directory check, the name lookup and the temporary
 cleanup are the shared login-state predicate's, `login_state.rs`
 (TOKEN-LOGIN.md, "The login record"): one std-only file, with
 `#![forbid(unsafe_code)]`, that td-firstboot and td-authd compile
-through a reviewed `#[path]` (td-authd from TOKEN-LOGIN.md increment 4's
-C3) and td-login (C5). It takes the root it reads
+through a reviewed `#[path]` (TOKEN-LOGIN.md, "Shared
+sources"), as td-login does. It takes the root it reads
 under, answers unenrolled, protected, enrolled (the record name exists,
 whatever it holds) or unavailable with a cause, and reads no record bytes; each
 refusal also carries one line saying what was refused, for firstboot's
@@ -2301,11 +2298,11 @@ itself after 170 seconds, inside the guest's bound.
 `login_operation.rs`: session unlock, first enrollment, key addition
 and key removal. td-authd supervises it on the paired `TDLA003`
 requests `1b` and `1c` (`td-authd/DESIGN.md`, "Login-key operation
-supervision"), and since TOKEN-LOGIN.md increment 5's A5 production
+supervision"), and production
 starts it for every operation: the compositor sends `1b` for a first
 enrollment, an addition or a removal from its `K` screen, and an
 unlock's `1b` only from its lock surface while the login state is
-enrolled (TOKEN-LOGIN.md increment 4's C7); the compositor's PIN field
+enrolled (TOKEN-LOGIN.md, "Session lock"); the compositor's PIN field
 sends `1c` only at a presented PIN step.
 It reaches the command line only
 through `run`, keeps the unlock worker's root startup, unnamed
@@ -2317,7 +2314,7 @@ Its frames, in hex: the worker sends `18` the baseline, `10` and `12`
 invitations, `14` success and `15` a failure; root sends the
 description, `11` and `13` acknowledgements and `16` a PIN after each
 PIN step's acknowledgement. `17` stays store inspection's. A disclosure
-step's `11` (TOKEN-LOGIN.md increment 5's A4) is waited for until the
+step's `11` is waited for until the
 operation's deadline rather than the five seconds above, since the
 person reads the disclosure and approves it with Enter before root
 acknowledges and no token I/O is open meanwhile. That step is the
@@ -2355,8 +2352,8 @@ later awaits approval.
    from `write_version` over the record versions the current and
    previous deployments read, and fails as VERSION when there is none,
    before any presentation; removing every key writes none. `run`'s
-   read sets are the `current` and `previous` deployments' tier markers
-   (increment 4's C4), read only when such a write asks for its version,
+   read sets are the `current` and `previous` deployments' tier markers,
+   read only when such a write asks for its version,
    so an unlock reads no deployment. Each is read through a held
    `/run/td-volume/td` descriptor as TOKEN-LOGIN.md, "Deployments",
    specifies: the `boot/` selector read once and required to be exactly
@@ -2368,14 +2365,9 @@ later awaits approval.
    `login_tier.rs`, which td-authd compiles for request 19 and request
    `1d`'s selectors. A
    deployment whose marker does not verify, or a machine with no volume,
-   reads no version. Every deployment built from TOKEN-LOGIN.md
-   increment 4's C10b onward carries the marker, C10b following the
-   enforcement it claims ("Deployments"), so `run` reads the record
-   versions of each retained deployment that carries it and none from
-   one built before C10b; a write still fails as VERSION while either
-   retained deployment predates C10b. Since TOKEN-LOGIN.md increment
-   5's A5 production admits every write to the worker, so this read
-   decides each production write.
+   reads no version, and a write fails as VERSION while either retained
+   deployment has none. Every deployment td builds carries the marker
+   (TOKEN-LOGIN.md, "Deployments").
 3. It presents root's own first step (identify, or an enrollment's
    first connect), then reads the record again: if it no longer reads as
    the baseline, an unavailable state included, it fails as RECORD
@@ -2739,8 +2731,8 @@ unlock under the production td-authd.
 
 ### Login desktop guest
 
-`login-desktop`, the twelfth login case, is TOKEN-LOGIN.md increment
-4's C8 desktop guest: the paired production compositor and td-authd over
+`login-desktop`, the twelfth login case, is TOKEN-LOGIN.md's desktop
+guest ("Evidence"): the paired production compositor and td-authd over
 a record this worker enrolled, through a UHID keyboard and a UHID key,
 with no TPM, no persistent disk and no portal.
 `td-recipe-eval native-secret /absolute/path/to/td-vmm --case
@@ -2998,8 +2990,7 @@ temporary cleanup, which td-firstboot's host tests cover.
 
 ### Login system guest
 
-`native-login-system` is TOKEN-LOGIN.md increment 4's C11, extended by
-increment 5's A5: the login tier on the full system, with no TPM.
+`native-login-system` runs the login tier on the full system, with no TPM.
 `td-recipe-eval native-login-system TD-VMM` builds `system-secret-vm-test`, the
 production system image with the secret fixture's unit and test
 binaries, and boots it twenty-one times in order on one disposable
@@ -3071,7 +3062,7 @@ asks for a screen, since its getty flushes the line's input first.
 
 | Phase | The boot |
 | --- | --- |
-| `seed` | unenrolled, with `inspect-login` failing and the boot's cutover record naming the unenrolled state: once the serial greeter has logged in it is stopped, so no shell reads ttyS0, then `blank-unlocked`, holding no lock pixel, and `desktop`; the desktop SSH policy, root's loopback key refused; the production retained read; with a fixture volume bound over `/run/td-volume/td` whose `previous` names a deployment without the tier marker, `2` is refused with `version-refused` and no key request; then the serial greeter started and logged in again, its login held by a `sleep` that ignores TERM, and an SSH session opened as the primary account; two persistent keys enrolled through the attention screen, `2`, the disclosure's key read by the host, each key's create, prove and repeat, each a PIN step and its touch, and its probe, whose `step` prompt asks a touch and no PIN, the second across a swap, with the cutover's `console-login-state` held by a wrapper bind-mounted over `/bin/td-firstboot`; once the render begins the record is published, the boot's cutover record removed and both sessions still alive; the render released, the cutover (TOKEN-LOGIN.md increment 5's A3): every process with ttyS0 as its controlling terminal has exited and the open SSH session survives, the record names the enforced form for this boot, no reboot guard exists, ttyS0 is root's and the greeter parks refusing; `enrolled`, the record copied aside, and the desktop SSH policy |
+| `seed` | unenrolled, with `inspect-login` failing and the boot's cutover record naming the unenrolled state: once the serial greeter has logged in it is stopped, so no shell reads ttyS0, then `blank-unlocked`, holding no lock pixel, and `desktop`; the desktop SSH policy, root's loopback key refused; the production retained read; with a fixture volume bound over `/run/td-volume/td` whose `previous` names a deployment without the tier marker, `2` is refused with `version-refused` and no key request; then the serial greeter started and logged in again, its login held by a `sleep` that ignores TERM, and an SSH session opened as the primary account; two persistent keys enrolled through the attention screen, `2`, the disclosure's key read by the host, each key's create, prove and repeat, each a PIN step and its touch, and its probe, whose `step` prompt asks a touch and no PIN, the second across a swap, with the cutover's `console-login-state` held by a wrapper bind-mounted over `/bin/td-firstboot`; once the render begins the record is published, the boot's cutover record removed and both sessions still alive; the render released, the cutover (TOKEN-LOGIN.md, "Cutover"): every process with ttyS0 as its controlling terminal has exited and the open SSH session survives, the record names the enforced form for this boot, no reboot guard exists, ttyS0 is root's and the greeter parks refusing; `enrolled`, the record copied aside, and the desktop SSH policy |
 | `locked` | locked from the first frame and still locked once the terminal is ready; boot health completes and the desktop SSH policy refuses root and admits the primary; unlocks with each key, relocks by `Super+l` and by the menu's `L`; three queued updates; a killed compositor; the pair restarted with the helper failing; an unlock; last, suspend to RAM |
 | `damaged-CAUSE` | locked with the cause's rows; the chord shows them and no login worker lives for a second after it or after Escape, nor is one started at all; desktop SSH; then the documented recovery |
 | `repaired-CAUSE` | locked as enrolled, the record the copy; desktop SSH; then the next cause's damage, if any |
@@ -3102,7 +3093,7 @@ queued as the primary account with `td-authd request-update` over a
 source directory it owns: a deployment whose initramfs carries no
 marker and one whose marker lists another version are refused at the
 menu's `I` with `UPDATE CANNOT READ LOGIN KEYS`, and a copy of the
-booted deployment, whose C10b marker the guest reads first, reaches
+booted deployment, whose marker the guest reads first, reaches
 its prompt, which Escape cancels. Each request counts in td-authd's
 update backoff: after it ends, the backoff file holds the `update` row
 and the account's next request is refused as backing off, and root's

@@ -222,8 +222,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
         .split("#[cfg(test)]")
         .next()
         .unwrap();
-    // Since activation (TOKEN-LOGIN.md increment 5's A5) every login
-    // selection, a write included, starts the one fixed worker, whose
+    // Every login selection, a write included, starts the one fixed worker, whose
     // baseline decides; no build switch refuses one first. A login cancel
     // kills and reaps that worker and never relocks the secret session.
     assert!(!login.contains("WRITES"));
@@ -235,8 +234,8 @@ fn the_production_source_and_raw_boundary_are_closed() {
     for forbidden in ["lock-session", "Command::new(", "unlock-operation", "/bin/"] {
         assert!(!login.contains(forbidden), "login.rs: {forbidden}");
     }
-    // A disclosure step (TOKEN-LOGIN.md increment 5's A4), which consent
-    // alone decides, awaits the person's Enter: its receipt waits for
+    // A disclosure step (TOKEN-LOGIN.md, "Enrollment, addition and
+    // removal"), which consent alone decides, awaits the person's Enter: its receipt waits for
     // root's deadline. Only the nonce is drawn; no approval key exists.
     assert_eq!(login.matches("File::open(\"/dev/urandom\")").count(), 1);
     for gone in ["ApprovalKey", "approval_key", ".disclosed(", "% 8"] {
