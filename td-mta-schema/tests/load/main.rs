@@ -775,8 +775,11 @@ fn soak(
         let in_flight = std::mem::take(&mut *log.in_flight.lock().unwrap());
         let mut commits = std::mem::take(&mut *log.committed.lock().unwrap());
         let mut resolved = 0u64;
-        for role in Role::ALL {
-            let mine: Vec<_> = in_flight.iter().filter(|f| f.txn.role == *role).collect();
+        for role in conn::ROLES {
+            let mine: Vec<_> = in_flight
+                .iter()
+                .filter(|f| f.pending.role() == *role)
+                .collect();
             if mine.is_empty() {
                 continue;
             }

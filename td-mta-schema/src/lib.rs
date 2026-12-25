@@ -8,6 +8,7 @@
 //! the statements in td-db's executor.
 
 pub mod fit;
+pub mod write;
 
 /// Lifetime of a new mail transaction in milliseconds.
 pub const OPERATION_EXPIRY_MS: u64 = 180_000;

@@ -13,11 +13,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use td_alloc::Budget;
 use td_db_client::client::{
-    Client, Continuation, Error, Outcome, Refusal, Resolved, Transport, TransportError,
+    Client, Continuation, Error, Refusal, Resolved, Transport, TransportError,
 };
 use td_db_client::schema::Schema;
-use td_db_client::wire::{self, AbortReason, Arg, CallIn, Resolve, TxnHead, BLOB_DATA_MAX};
+use td_db_client::wire::{self, AbortReason, Arg, CallIn, BLOB_DATA_MAX};
 use td_db_types::Value;
+pub use td_mta_schema::write::READ_RETRIES as BUDGET_RETRIES;
+use td_mta_schema::write::{Attempt, Failure, Pending, Writer};
 
 /// A value, owned: an argument or a decoded result item.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -142,27 +144,10 @@ pub fn encode_args<'a>(
         .collect()
 }
 
-/// The roles the workload connects as: td-mta's service logins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Frontend,
-    Receive,
-    Relay,
-    Owner,
-}
+pub use td_mta_schema::write::Role;
 
-impl Role {
-    pub const ALL: &'static [Role] = &[Role::Frontend, Role::Receive, Role::Relay, Role::Owner];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Role::Frontend => "frontend",
-            Role::Receive => "receive",
-            Role::Relay => "relay",
-            Role::Owner => "owner",
-        }
-    }
-}
+/// The roles used by the mixed workload.
+pub const ROLES: &[Role] = &[Role::Frontend, Role::Receive, Role::Relay, Role::Owner];
 
 /// One write transaction: its calls, and the blobs its `V::Up`
 /// arguments name, which it uploads first.
@@ -209,9 +194,7 @@ pub struct Committed {
 /// A transaction whose fate the server's death left unknown.
 #[derive(Clone, Debug)]
 pub struct InFlight {
-    pub op_id: [u8; 16],
-    pub epoch: [u8; 16],
-    pub expires_ms: u64,
+    pub pending: Pending,
     pub txn: Txn,
 }
 
@@ -233,6 +216,14 @@ pub struct Log {
 }
 
 impl Log {
+    /// A request answered after `Busy`: the longest such wait.
+    fn busy_over(&self, since: Option<Instant>) {
+        if let Some(b) = since {
+            let ms = u64::try_from(b.elapsed().as_millis()).unwrap_or(0);
+            self.longest_busy_ms.fetch_max(ms, Ordering::Relaxed);
+        }
+    }
+
     pub fn new(keep: bool) -> Arc<Log> {
         Arc::new(Log {
             keep,
@@ -280,16 +271,6 @@ fn gone_or_wrong(what: &str, e: &Error) -> Fail {
 /// finding: a Busy storm.
 pub const BUSY_LIMIT: Duration = Duration::from_secs(120);
 
-/// How often a transaction is resent after a `ReadBudget` abort before
-/// that is a finding. td-db's writer aborts a transaction's 257th
-/// cache miss before it reads, keeping the pages it loaded, so that
-/// a resend proceeds (td-db DESIGN.md §12): each resend may load
-/// 256 more, and past half the cache's frames, 4,096 pages at the
-/// default, it ends `Footprint`, a finding, so 16 sends, 15 resends,
-/// reach one end or the other on a quiet store. Other bounds
-/// terminate the request immediately.
-pub const BUDGET_RETRIES: u32 = 16;
-
 pub struct Sock(pub UnixStream);
 
 impl Transport for Sock {
@@ -328,12 +309,7 @@ pub struct Conn<'s> {
     schema: &'s Schema<'s>,
     digest: [u8; 32],
     budget: &'s Budget,
-    c: Client<'s, Sock>,
-    pub epoch: [u8; 16],
-    now_ms: u64,
-    at: Instant,
-    tag: [u8; 8],
-    next: u64,
+    c: Writer<'s, Sock>,
     log: Arc<Log>,
     buf: Vec<u8>,
     /// Tickets uploaded for a transaction that did not commit, which a
@@ -359,14 +335,12 @@ pub fn connect<'s>(
     let st = UnixStream::connect(&path).map_err(|e| Fail::Gone(format!("connect: {e}")))?;
     st.set_read_timeout(Some(Duration::from_secs(60)))
         .map_err(|e| Fail::Wrong(format!("socket: {e}")))?;
-    let mut c =
+    let c =
         Client::new(Sock(st), schema, budget).map_err(|e| Fail::Wrong(format!("client: {e}")))?;
-    let ready = c
-        .hello(digest, "td-mta-load")
+    let mut seed = [0u8; 16];
+    td_primitives::random::fill(&mut seed).map_err(|_| Fail::Wrong("no random source".into()))?;
+    let (c, _) = Writer::hello(c, role, digest, "td-mta-load", seed)
         .map_err(|e| gone_or_wrong("Hello", &e))?;
-    let now_ms = c.now().map_err(|e| gone_or_wrong("Now", &e))?;
-    let mut tag = [0u8; 8];
-    td_primitives::random::fill(&mut tag).map_err(|_| Fail::Wrong("no random source".into()))?;
     Ok(Conn {
         role,
         run: run.to_path_buf(),
@@ -374,11 +348,6 @@ pub fn connect<'s>(
         digest: *digest,
         budget,
         c,
-        epoch: ready.store_epoch,
-        now_ms,
-        at: Instant::now(),
-        tag,
-        next: 0,
         log: log.clone(),
         buf: Vec::new(),
         unspent: Vec::new(),
@@ -406,24 +375,10 @@ impl<'s> Conn<'s> {
         Ok(())
     }
 
-    /// A request answered after `Busy`: the longest such wait.
-    fn busy_over(&self, since: Option<Instant>) {
-        if let Some(b) = since {
-            let ms = u64::try_from(b.elapsed().as_millis()).unwrap_or(0);
-            self.log.longest_busy_ms.fetch_max(ms, Ordering::Relaxed);
-        }
-    }
-
     fn st(&self, name: &str) -> Result<u16, Fail> {
         self.c
             .statement(name)
             .ok_or_else(|| Fail::Wrong(format!("no statement {name}")))
-    }
-
-    /// The store clock as this connection last learned it, moved on by
-    /// the time since.
-    pub fn clock_ms(&self) -> u64 {
-        self.now_ms + u64::try_from(self.at.elapsed().as_millis()).unwrap_or(0)
     }
 
     /// A snapshot for the reads that follow; its clock.
@@ -473,11 +428,14 @@ impl<'s> Conn<'s> {
             });
             match r {
                 Ok(d) => {
-                    self.busy_over(busy_since);
+                    self.log.busy_over(busy_since);
                     return Ok(d.partial);
                 }
                 Err(Error::Refused(Refusal::Busy)) => {
                     rows.truncate(start);
+                    if self.c.message() == "snapshot expired" {
+                        return Err(Fail::Wrong(format!("{name}: snapshot expired")));
+                    }
                     self.log.busy.fetch_add(1, Ordering::Relaxed);
                     let since = *busy_since.get_or_insert_with(Instant::now);
                     if since.elapsed() > BUSY_LIMIT {
@@ -535,7 +493,7 @@ impl<'s> Conn<'s> {
                     continue;
                 }
                 Err(x) => break Err(e(x)),
-                Ok(()) => self.busy_over(busy_since),
+                Ok(()) => self.log.busy_over(busy_since),
             }
             let sent = data
                 .chunks(BLOB_DATA_MAX)
@@ -611,111 +569,70 @@ impl<'s> Conn<'s> {
                 args: a,
             })
             .collect();
-        self.next += 1;
-        let mut op_id = [0u8; 16];
-        op_id[..8].copy_from_slice(&self.tag);
-        op_id[8..].copy_from_slice(&self.next.to_be_bytes());
-        let expiry = |now| {
-            td_mta_schema::receipt_expiry_ms(now)
-                .ok_or_else(|| Fail::Wrong("transaction expiry overflow".into()))
-        };
-        let mut head = TxnHead {
-            op_id,
-            epoch: self.epoch,
-            expires_ms: expiry(self.clock_ms())?,
-            deadline_ms: 10_000,
-        };
         let mut busy_since: Option<Instant> = None;
-        let mut budget_retries = 0;
-        let schema = self.c.schema();
-        loop {
-            let outcome = self.c.txn(&head, &calls);
-            match outcome {
-                Outcome::Committed { commit_seq, result } => {
-                    let mut rows = Vec::new();
-                    wire::results(schema, &sts, result, &mut |call, r| {
-                        rows.push((
-                            call,
-                            (0..r.len()).filter_map(|i| r.get(i)).map(V::of).collect(),
-                        ));
-                    })
-                    .map_err(|_| Fail::Wrong("a result that does not decode".into()))?;
-                    self.unspent.retain(|(b, _, _)| !txn.blobs.contains(b));
-                    self.committed(commit_seq, &mut rows, txn, busy_since)?;
-                    return Ok(End::Committed(rows));
-                }
-                Outcome::Aborted {
-                    reason: AbortReason::Constraint(code),
-                    call,
-                } => {
-                    self.busy_over(busy_since);
-                    return Ok(End::Refused(call, code));
-                }
-                Outcome::Aborted {
-                    reason: AbortReason::ReadBudget,
-                    ..
-                } if budget_retries < BUDGET_RETRIES => {
-                    // A new operation: nothing of the aborted one
-                    // applied. A Busy wait before it ended when it ran.
-                    self.busy_over(busy_since.take());
-                    budget_retries += 1;
-                    self.log.budget_retries.fetch_add(1, Ordering::Relaxed);
-                    self.next += 1;
-                    head.op_id[8..].copy_from_slice(&self.next.to_be_bytes());
-                    head.expires_ms = expiry(self.clock_ms())?;
-                }
-                Outcome::Aborted { reason, call } => {
-                    return Err(Fail::Wrong(format!(
-                        "{} aborted {reason:?} at call {call}",
-                        txn.calls.first().map_or("", |c| c.0)
-                    )))
-                }
-                Outcome::Refused(Refusal::Busy) => {
-                    self.log.busy.fetch_add(1, Ordering::Relaxed);
-                    let since = *busy_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() > BUSY_LIMIT {
-                        return Err(Fail::Wrong(format!(
-                            "a Busy storm: {} answered Busy for {} s",
-                            txn.calls.first().map_or("", |c| c.0),
-                            since.elapsed().as_secs()
-                        )));
+        let schema = self.schema;
+        let log = &self.log;
+        let start = Instant::now();
+        let result = self.c.publish(
+            &calls,
+            |turn| {
+                match turn {
+                    Attempt::Busy => {
+                        log.busy.fetch_add(1, Ordering::Relaxed);
+                        busy_since.get_or_insert_with(Instant::now);
+                        std::thread::sleep(Duration::from_millis(3));
                     }
-                    std::thread::sleep(Duration::from_millis(3));
-                }
-                Outcome::Refused(r) => return Err(Fail::Wrong(format!("Txn refused {r:?}"))),
-                Outcome::NotSent(Error::Request(e)) => {
-                    return Err(Fail::Wrong(format!(
-                        "{} not sent: {e:?}",
-                        txn.calls.first().map_or("", |c| c.0)
-                    )))
-                }
-                Outcome::NotSent(e) | Outcome::Unknown(e) => {
-                    let gone = lost(&e);
-                    if let Ok(mut v) = self.log.in_flight.lock() {
-                        v.push(InFlight {
-                            op_id: head.op_id,
-                            epoch: self.epoch,
-                            expires_ms: head.expires_ms,
-                            txn: txn.clone(),
-                        });
+                    Attempt::Cold => {
+                        log.budget_retries.fetch_add(1, Ordering::Relaxed);
+                        log.busy_over(busy_since.take());
                     }
-                    return Err(if gone {
-                        Fail::Gone(format!("Txn: {e}"))
-                    } else {
-                        Fail::Wrong(format!("Txn unknown: {e}"))
-                    });
+                    _ => {}
                 }
+                BUSY_LIMIT.saturating_sub(start.elapsed()).as_millis() as u32
+            },
+            |seq, result| {
+                let mut rows = Vec::new();
+                wire::results(schema, &sts, result, &mut |call, r| {
+                    rows.push((
+                        call,
+                        (0..r.len()).filter_map(|i| r.get(i)).map(V::of).collect(),
+                    ));
+                })
+                .map_err(|_| Fail::Wrong("a result that does not decode".into()))?;
+                Ok((seq, rows))
+            },
+        );
+        match result {
+            Ok(committed) => {
+                self.log.busy_over(busy_since);
+                let (seq, mut rows) = committed?;
+                self.unspent.retain(|(b, _, _)| !txn.blobs.contains(b));
+                self.committed(seq, &mut rows, txn)?;
+                Ok(End::Committed(rows))
             }
+            Err(Failure::Aborted {
+                reason: AbortReason::Constraint(code),
+                call,
+            }) => {
+                self.log.busy_over(busy_since);
+                Ok(End::Refused(call, code))
+            }
+            Err(Failure::Client(e)) => Err(gone_or_wrong("Txn not sent or refused", &e)),
+            Err(Failure::Unknown { pending, cause }) => {
+                log.in_flight.lock().unwrap().push(InFlight {
+                    pending,
+                    txn: txn.clone(),
+                });
+                Err(gone_or_wrong("Txn unknown", &cause))
+            }
+            Err(e) => Err(Fail::Wrong(format!(
+                "{}: {e:?}",
+                txn.calls.first().map_or("", |c| c.0)
+            ))),
         }
     }
 
-    fn committed(
-        &mut self,
-        seq: u64,
-        rows: &mut Rows,
-        txn: &Txn,
-        busy_since: Option<Instant>,
-    ) -> Result<(), Fail> {
+    fn committed(&mut self, seq: u64, rows: &mut Rows, txn: &Txn) -> Result<(), Fail> {
         let clock = txn.calls.len() as u16;
         let now_ms = match rows.last() {
             Some((c, r)) if *c == clock => r.first().map_or(0, V::t),
@@ -723,7 +640,6 @@ impl<'s> Conn<'s> {
         };
         rows.pop();
         self.log.commits.fetch_add(1, Ordering::Relaxed);
-        self.busy_over(busy_since);
         if self.log.keep {
             if let Ok(mut v) = self.log.committed.lock() {
                 v.push(Committed {
@@ -739,20 +655,19 @@ impl<'s> Conn<'s> {
     /// Resolve an operation the last server's death left unknown: the
     /// commit, if it committed, or none if fenced.
     pub fn resolve(&mut self, f: &InFlight) -> Result<Option<Committed>, Fail> {
-        let r = Resolve {
-            op_id: f.op_id,
-            epoch: f.epoch,
-            expires_ms: f.expires_ms,
-        };
         let mut sts = Vec::new();
         for (name, _) in &f.txn.calls {
             sts.push(self.st(name)?);
         }
         sts.push(self.st(CLOCK)?);
-        let schema = self.c.schema();
+        let schema = self.schema;
         let mut busy_since: Option<Instant> = None;
         loop {
-            let out = match self.c.resolve(&r) {
+            let out = match self
+                .c
+                .resolve(&f.pending)
+                .ok_or_else(|| Fail::Wrong("Resolve on another role or store".into()))?
+            {
                 // A refusal is transient: the resolve is sent again.
                 Resolved::Refused(Refusal::Busy) => None,
                 Resolved::Committed {
@@ -785,7 +700,7 @@ impl<'s> Conn<'s> {
                 )))),
             };
             if let Some(out) = out {
-                self.busy_over(busy_since);
+                self.log.busy_over(busy_since);
                 return out;
             }
             self.log.busy.fetch_add(1, Ordering::Relaxed);

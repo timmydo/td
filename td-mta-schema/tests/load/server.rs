@@ -116,7 +116,7 @@ pub fn create(dir: &Path, run_root: &Path, schema: &str, size: u64, max: u64) ->
     }
     let gid = std::fs::metadata("/proc/self").map_or(0, |m| m.gid());
     let mut text = format!("connections 32\nuploads-per-connection 8\nmax-size {max}\n");
-    for r in crate::conn::Role::ALL {
+    for r in crate::conn::ROLES {
         text.push_str(&format!(
             "role {} group {gid} uploads 16 idle-ms 3600000\n",
             r.name()

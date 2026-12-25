@@ -30,10 +30,12 @@ opt-level = 1
 [profile.test.package.td-mta-schema]
 opt-level = 0
 
+[dependencies]
+td-db-client = { path = "../td-db-client" }
+
 [dev-dependencies]
 td-alloc = { path = "../td-alloc" }
 td-db = { path = "../td-db" }
-td-db-client = { path = "../td-db-client" }
 td-db-plan = { path = "../td-db-plan" }
 td-db-server = { path = "../td-db-server" }
 td-db-types = { path = "../td-db-types" }
