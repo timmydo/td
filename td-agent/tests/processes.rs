@@ -40,15 +40,137 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_td-agent");
 // a passing run nothing; it is wide for a host loaded by parallel checks.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-struct Scratch(td_fs::TempDir);
+/// A home for one test, and the keeper of the broker started in it.
+struct Scratch(td_fs::TempDir, Keeper);
 impl Scratch {
     fn new(tag: &str) -> Self {
-        Self(td_fs::TempDir::new(tag).unwrap())
+        let home = td_fs::TempDir::new(tag).unwrap();
+        let keeper = Keeper::new(home.path());
+        Self(home, keeper)
     }
     fn state(&self) -> StateDir {
         let state = StateDir::at(self.0.join("td-agent"));
         state.ensure().unwrap();
         state
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // Before the directory goes, by which the broker is found.
+        self.1.finish();
+    }
+}
+
+/// Stops a home's broker when the test ends, however it does. A broker is
+/// no child of the test's and outlives the `attach` that started it; one
+/// holding a message no window took, or whose home is removed first, never
+/// ends by itself. This binary run again (`broker_keeper`), in a process
+/// group of its own, stops it once its standard input closes, as it does
+/// too when the test's process is killed.
+struct Keeper(std::process::Child);
+impl Keeper {
+    fn new(home: &Path) -> Self {
+        use std::os::unix::process::CommandExt;
+        Self(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "broker_keeper"])
+                .env(KEPT_HOME, home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        )
+    }
+    fn finish(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+const KEPT_HOME: &str = "TD_TEST_KEPT_HOME";
+
+/// The home a helper process is given; none when it is run as a test.
+fn kept_home() -> Option<PathBuf> {
+    std::env::var_os(KEPT_HOME)
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+}
+
+#[test]
+#[ignore = "helper process of `Keeper`"]
+fn broker_keeper() {
+    let Some(home) = kept_home() else {
+        return;
+    };
+    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    // Twice, as an `attach` cut short may just have started one.
+    for _ in 0..2 {
+        let _ = program(&home).args(["serve", "--stop"]).output();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The program with its home, state and configuration in `home`.
+fn program(home: &Path) -> Command {
+    let mut command = Command::new(PROGRAM);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"));
+    command
+}
+
+#[test]
+#[ignore = "helper process killed by `a_broker_ends_with_a_killed_test`"]
+fn broker_starter() {
+    let Some(home) = kept_home() else {
+        return;
+    };
+    let _keeper = Keeper::new(&home);
+    let (_child, window) = attach_in(&home);
+    told_until(&window, |view| matches!(view, View::SetShare(_)));
+    // Given back and never taken, it keeps the broker.
+    ask(&window, &Request::Send("waits".into(), Vec::new()));
+    told_until(&window, |view| matches!(view, View::GiveBack(..)));
+    std::fs::write(home.join("ready"), "").unwrap();
+    std::thread::sleep(TIMEOUT * 2);
+}
+
+/// A broker that would stay for good goes with the test process that started
+/// it, though that is killed and drops nothing.
+#[test]
+fn a_broker_ends_with_a_killed_test() {
+    let scratch = Scratch::new("killed");
+    let mut test = Child(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "broker_starter"])
+            .env(KEPT_HOME, scratch.0.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + TIMEOUT;
+    while !scratch.0.join("ready").exists() {
+        assert!(Instant::now() < deadline && test.0.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let socket = scratch.state().root().join(td_agent::window::WINDOW_SOCKET);
+    assert!(socket.exists());
+    drop(test);
+    let deadline = Instant::now() + TIMEOUT;
+    while socket.exists() {
+        assert!(Instant::now() < deadline, "the broker outlived its test");
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -797,13 +919,13 @@ fn a_relative_control_socket_and_an_unknown_key_are_refused() {
 
 /// `td-agent attach`, as a far window would run it, and the connection through it.
 fn attach(scratch: &Scratch) -> (std::process::Child, td_agent::peer::Peer) {
+    attach_in(&scratch.0)
+}
+
+fn attach_in(home: &Path) -> (std::process::Child, td_agent::peer::Peer) {
     let (ours, theirs) = UnixStream::pair().unwrap();
-    let child = Command::new(PROGRAM)
+    let child = program(home)
         .arg("attach")
-        .env_clear()
-        .env("HOME", &scratch.0)
-        .env("XDG_STATE_HOME", &scratch.0)
-        .env("XDG_CONFIG_HOME", scratch.0.join("config"))
         .stdin(Stdio::from(OwnedFd::from(theirs.try_clone().unwrap())))
         .stdout(Stdio::from(OwnedFd::from(theirs)))
         .stderr(Stdio::null())
@@ -1492,6 +1614,7 @@ fn a_broker_listens_in_a_state_directory_by_a_link_and_shuts_one_left_open() {
     )
     .unwrap();
     std::os::unix::fs::symlink(&real, scratch.0.join("by-link")).unwrap();
+    let _keeper = Keeper::new(&scratch.0.join("by-link"));
     let (ours, theirs) = UnixStream::pair().unwrap();
     let mut child = Command::new(PROGRAM)
         .arg("attach")
