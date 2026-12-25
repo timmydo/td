@@ -139,7 +139,7 @@ pub fn run<'state, 'c, 's, 'sr, 'a>(
 
 /// Prepared singleton Mailbox/set. Refuse mixed requests before any effect;
 /// this path has no native read adapter or draft implementation.
-pub fn run_with_postgres_mailboxes<'state, 'c, 's, 'sr, 'a>(
+pub fn run_single_mailbox_set<'state, 'c, 's, 'sr, 'a>(
     plan: response::Plan<'state>,
     retention: ResponseRetention<'c, 's, 'sr, 'a>,
     execution: ports::Deadline,
@@ -148,12 +148,7 @@ pub fn run_with_postgres_mailboxes<'state, 'c, 's, 'sr, 'a>(
     mailboxes: &dyn MailboxMutator,
 ) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
     let request = plan.request().map_err(|_| Error::State)?;
-    if request.call_count() != 1
-        || request
-            .calls()
-            .next()
-            .is_none_or(|call| call.name != b"Mailbox/set")
-    {
+    if request.mutation() != Some(super::Mutation::Mailbox) {
         return Err(Error::InvalidArguments);
     }
     run_inner(
@@ -170,7 +165,7 @@ pub fn run_with_postgres_mailboxes<'state, 'c, 's, 'sr, 'a>(
 /// Prepared singleton submission creation or cancellation, with creation filing.
 /// The caller supplies freshly authenticated Submission state and the same
 /// clock used by response retention. Mixed draft/send batches remain refused.
-pub fn run_with_postgres_submissions<'state, 'c, 's, 'sr, 'a>(
+pub fn run_single_submission_set<'state, 'c, 's, 'sr, 'a>(
     plan: response::Plan<'state>,
     retention: ResponseRetention<'c, 's, 'sr, 'a>,
     execution: ports::Deadline,
@@ -178,11 +173,7 @@ pub fn run_with_postgres_submissions<'state, 'c, 's, 'sr, 'a>(
 ) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
     let request = plan.request().map_err(|_| Error::State)?;
     if access.state.kind != crate::sync::DataType::Submission
-        || request.call_count() != 1
-        || request
-            .calls()
-            .next()
-            .is_none_or(|call| call.name != b"EmailSubmission/set")
+        || request.mutation() != Some(super::Mutation::Submission)
     {
         return Err(Error::InvalidArguments);
     }
@@ -199,7 +190,7 @@ pub fn run_with_postgres_submissions<'state, 'c, 's, 'sr, 'a>(
 }
 /// td-mail's ordered draft creation followed by submission and optional filing.
 /// Both operations spend one original request budget; they are not atomic.
-pub fn run_with_postgres_send<'state, 'c, 's, 'sr, 'a>(
+pub fn run_draft_send<'state, 'c, 's, 'sr, 'a>(
     plan: response::Plan<'state>,
     retention: ResponseRetention<'c, 's, 'sr, 'a>,
     execution: ports::Deadline,
@@ -210,19 +201,15 @@ pub fn run_with_postgres_send<'state, 'c, 's, 'sr, 'a>(
     let request = plan.request().map_err(|_| Error::State)?;
     let mut calls = request.calls();
     if access.state.kind != crate::sync::DataType::Submission
-        || request.call_count() != 2
+        || request.mutation() != Some(super::Mutation::Send)
         || calls.next().is_none_or(|call| {
-            call.name != b"Email/set"
-                || call
-                    .arguments
-                    .get("create")
-                    .and_then(|value| value.as_object())
-                    .is_none_or(|objects| objects.len() != 1)
+            call.arguments
+                .get("create")
+                .and_then(|value| value.as_object())
+                .is_none_or(|objects| objects.len() != 1)
         })
         || calls.next().is_none_or(|call| {
-            call.name != b"EmailSubmission/set"
-                || call.arguments.get("update").is_some()
-                || call.arguments.get("#update").is_some()
+            call.arguments.get("update").is_some() || call.arguments.get("#update").is_some()
         })
     {
         return Err(Error::InvalidArguments);
@@ -255,7 +242,7 @@ pub struct DraftAccess<'a> {
     pub state: Option<crate::sync::DataState>,
 }
 /// Prepared singleton Email/set with freshly authenticated state for drafts.
-pub fn run_with_postgres_mail_access<'state, 'c, 's, 'sr, 'a>(
+pub fn run_single_email_set<'state, 'c, 's, 'sr, 'a>(
     plan: response::Plan<'state>,
     retention: ResponseRetention<'c, 's, 'sr, 'a>,
     execution: ports::Deadline,
@@ -266,11 +253,7 @@ pub fn run_with_postgres_mail_access<'state, 'c, 's, 'sr, 'a>(
 ) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
     let request = plan.request().map_err(|_| Error::State)?;
     if state.kind != crate::sync::DataType::Email
-        || request.call_count() != 1
-        || request
-            .calls()
-            .next()
-            .is_none_or(|call| call.name != b"Email/set")
+        || request.mutation() != Some(super::Mutation::Email)
     {
         return Err(Error::InvalidArguments);
     }

@@ -92,6 +92,15 @@ impl<'a> Invocation<'a> {
         self.arguments.get(name)
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What a request changes, when it is one of the write requests td serves.
+pub(crate) enum Mutation {
+    Email,
+    Mailbox,
+    Submission,
+    Send,
+}
+
 impl<'a> Request<'a> {
     /// Also required before advertising Core limits: admit the envelope with
     /// one Core capability and the configured number of empty-argument calls.
@@ -138,6 +147,21 @@ impl<'a> Request<'a> {
         self.using
             .into_iter()
             .any(|value| value.as_string_bytes() == Some(capability.as_bytes()))
+    }
+    /// Any other batch is a read: it keeps one snapshot and answers
+    /// unknownMethod to each write call in it.
+    pub(crate) fn mutation(&self) -> Option<Mutation> {
+        let mut calls = self.calls();
+        let first = calls.next()?.name;
+        match (self.call_count(), first) {
+            (1, b"Email/set") => Some(Mutation::Email),
+            (1, b"Mailbox/set") => Some(Mutation::Mailbox),
+            (1, b"EmailSubmission/set") => Some(Mutation::Submission),
+            (2, b"Email/set") if calls.next()?.name == b"EmailSubmission/set" => {
+                Some(Mutation::Send)
+            }
+            _ => None,
+        }
     }
     pub fn call_count(&self) -> usize {
         self.calls.len()

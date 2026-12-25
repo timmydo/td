@@ -3,12 +3,12 @@ use crate::{
     admission::timers::TimeoutPlan,
     clock::RuntimeClock,
     device_credentials::Presented,
-    https_api::{self, ApiError, Exchange, Request},
+    https_api::{self, dispatch_error, ApiError, Exchange, Request},
     https_download::Failure,
     https_exchange::Sender,
     https_upload,
     ids::AccountId,
-    jmap_request::dispatch,
+    jmap_request::{dispatch, Mutation},
     jmap_session::Session,
     limits::ResourcePlan,
     ports::{Error, Transport},
@@ -468,28 +468,12 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
             exchange.receive(request, sender, start, &mut retention, |_| Ok(()))?;
         retention.admit_work_turn()?;
         let execution = execution.min(crate::ports::Deadline::after(sender.last, 10_000)?);
-        let (mutation, send_batch) = {
-            let request = plan.request().map_err(|_| ApiError::Io(Error::Invalid))?;
-            let mut calls = request.calls();
-            let first = calls.next();
-            if request.call_count() == 1 {
-                (first.map(|call| call.name), false)
-            } else if request.call_count() == 2
-                && first.is_some_and(|call| call.name == b"Email/set")
-                && calls
-                    .next()
-                    .is_some_and(|call| call.name == b"EmailSubmission/set")
-            {
-                (Some(b"EmailSubmission/set".as_slice()), true)
-            } else {
-                (None, false)
-            }
-        };
+        let mutation = plan
+            .request()
+            .map_err(|_| ApiError::Io(Error::Invalid))?
+            .mutation();
         if let Some(cache) = cache {
-            if !matches!(
-                mutation,
-                Some(b"Email/set" | b"Mailbox/set" | b"EmailSubmission/set")
-            ) {
+            if mutation.is_none() {
                 let complete = self.read_cached(
                     cache,
                     self.clock.deadline_instant(execution)?,
@@ -515,16 +499,13 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
         )
         .map_err(|error| ApiError::Io(read_error(error)))?;
         let identity = snapshot.identity();
-        let complete = if matches!(
-            mutation,
-            Some(b"Email/set" | b"Mailbox/set" | b"EmailSubmission/set")
-        ) {
+        let complete = if mutation.is_some() {
             drop(
                 snapshot
                     .finish_method()
                     .map_err(|error| ApiError::Io(read_error(error)))?,
             );
-            if mutation == Some(b"Mailbox/set".as_slice()) {
+            if mutation == Some(Mutation::Mailbox) {
                 let mailboxes = crate::postgres_http_mailboxes::Mailboxes {
                     loaded: self.loaded,
                     binding: self.binding,
@@ -533,7 +514,7 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
                     pending: &self.pending.mailboxes,
                     password: request.credentials.password(),
                 };
-                dispatch::run_with_postgres_mailboxes(
+                dispatch::run_single_mailbox_set(
                     plan,
                     retention,
                     execution,
@@ -559,7 +540,7 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
                     password: request.credentials.password(),
                     maximum_text: self.resources.limits().json_bytes,
                 };
-                if mutation == Some(b"EmailSubmission/set".as_slice()) {
+                if matches!(mutation, Some(Mutation::Submission | Mutation::Send)) {
                     let submissions = crate::postgres_http_submissions::Submissions {
                         loaded: self.loaded,
                         binding: self.binding,
@@ -589,15 +570,15 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
                             sequence: identity.committed_sequence,
                         },
                     };
-                    if send_batch {
-                        dispatch::run_with_postgres_send(
+                    if mutation == Some(Mutation::Send) {
+                        dispatch::run_draft_send(
                             plan, retention, execution, access, &drafts, &updates,
                         )
                     } else {
-                        dispatch::run_with_postgres_submissions(plan, retention, execution, access)
+                        dispatch::run_single_submission_set(plan, retention, execution, access)
                     }
                 } else {
-                    dispatch::run_with_postgres_mail_access(
+                    dispatch::run_single_email_set(
                         plan,
                         retention,
                         execution,
@@ -627,15 +608,6 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
         .map_err(dispatch_error)?;
         https_api::send_response(complete, sender)
     }
-}
-fn dispatch_error(error: dispatch::Error) -> ApiError {
-    ApiError::Io(match error {
-        dispatch::Error::Storage(error) => error,
-        dispatch::Error::ExecutionDeadline => Error::Deadline,
-        dispatch::Error::StorageBusy => Error::Busy,
-        dispatch::Error::Forbidden => Error::Forbidden,
-        _ => Error::Capacity,
-    })
 }
 fn read_error(error: postgres_read::Error) -> Error {
     match error {

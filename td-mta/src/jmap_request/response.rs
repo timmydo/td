@@ -558,6 +558,29 @@ mod tests {
         while !preflight.step(&mut scratch).unwrap() {}
         preflight.finish().unwrap()
     }
+    #[test]
+    fn only_the_supported_write_shapes_count_as_a_change() {
+        use crate::jmap_request::Mutation::*;
+        for (names, expected) in [
+            (&["Email/set"][..], Some(Email)),
+            (&["Mailbox/set"], Some(Mailbox)),
+            (&["EmailSubmission/set"], Some(Submission)),
+            (&["Email/set", "EmailSubmission/set"], Some(Send)),
+            (&["EmailSubmission/set", "Email/set"], None),
+            (&["Core/echo", "Mailbox/set"], None),
+            (&["Email/set", "EmailSubmission/set", "Core/echo"], None),
+            (&["Core/echo"], None),
+        ] {
+            let calls = names
+                .iter()
+                .map(|name| format!(r#"["{name}",{{}},"c"]"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let input = format!(r#"{{"using":["{CORE}"],"methodCalls":[{calls}]}}"#);
+            let plan = plan(&input, "session", 1 << 20, 4096);
+            assert_eq!(plan.request().unwrap().mutation(), expected);
+        }
+    }
     fn render(plan: Plan<'_>, chunk: usize) -> (Vec<u8>, OwnedRequest) {
         let mut writer = plan.fallback().unwrap();
         let mut scratch = vec![0; chunk];

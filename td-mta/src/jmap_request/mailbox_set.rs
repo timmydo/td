@@ -499,7 +499,7 @@ mod tests {
         let mut preflight =
             response::Preflight::new(request, "session", retention.maximum()).unwrap();
         while !preflight.step(&mut [0; 4096]).unwrap() {}
-        let mut completed = dispatch::run_with_postgres_mailboxes(
+        let mut completed = dispatch::run_single_mailbox_set(
             preflight.finish().unwrap(),
             retention,
             deadline(90),

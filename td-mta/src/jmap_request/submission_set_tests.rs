@@ -273,9 +273,9 @@ fn run_limited(
     };
     let plan = preflight.finish().unwrap();
     let result = if input["methodCalls"].as_array().unwrap().len() == 2 {
-        dispatch::run_with_postgres_send(plan, retention, deadline(90), access, service, service)
+        dispatch::run_draft_send(plan, retention, deadline(90), access, service, service)
     } else {
-        dispatch::run_with_postgres_submissions(plan, retention, deadline(90), access)
+        dispatch::run_single_submission_set(plan, retention, deadline(90), access)
     };
     let mut completed = match result {
         Ok(completed) => completed,

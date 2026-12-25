@@ -68,6 +68,15 @@ fn parser(error: arena::Error) -> ApiError {
         arena::ErrorKind::Storage => jmap_request::Error::Storage,
     })
 }
+pub(crate) fn dispatch_error(error: dispatch::Error) -> ApiError {
+    ApiError::Io(match error {
+        dispatch::Error::Storage(error) => error,
+        dispatch::Error::ExecutionDeadline => Error::Deadline,
+        dispatch::Error::StorageBusy => Error::Busy,
+        dispatch::Error::Forbidden => Error::Forbidden,
+        _ => Error::Capacity,
+    })
+}
 pub(crate) fn response_error(error: ResponseError) -> ApiError {
     ApiError::Io(match error {
         ResponseError::Store(error) => error,
