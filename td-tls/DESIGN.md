@@ -60,7 +60,8 @@ Sent or read: server name (never for an address), supported versions,
 groups, signature algorithms, key share, cookie, ALPN, and in TLS 1.2 the
 extended master secret, point formats and renegotiation information. A
 client refuses an extension it did not offer. A server ignores one it does
-not know. A repeated extension is refused.
+not know. A repeated extension is refused, known or not, and a message has
+at most 64.
 
 ### Left out
 

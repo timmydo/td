@@ -35,6 +35,11 @@ fn the_sources_use_core_alone_and_show_no_secret() {
         "enum Cipher",
         "struct Sealer",
         "struct Opener",
+        "enum Private",
+        "struct KeyShare",
+        "struct Shared",
+        "struct Entropy",
+        "struct Connection",
     ] {
         // Whatever follows the name: a body, a tuple's or a parameter list.
         let goes_on = |rest: &str| rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');

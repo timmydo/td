@@ -1,0 +1,1248 @@
+//! The client against a server that does as it is told, right or wrong.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+#![allow(clippy::type_complexity)] // Tables of closures.
+use super::super::client::{ClientHandshake, Entropy, Established, Progress, MAX_FLIGHT};
+use super::super::connection::{Connection, Failure, Received};
+use super::super::exchange::{Group, KeyShare};
+use super::super::message::{Alpn, Protocol};
+use super::super::proof::Trust;
+use super::super::record::{self, Kind, Opener, Sealer, MAX_CONTENT, OVERHEAD};
+use super::super::schedule::{HandshakeSecrets, Transcript};
+use super::super::suite::Suite;
+use super::super::Error;
+use super::mint::{self, Cert};
+use td_x509::{Anchor, ServerName};
+
+const NOW: u64 = 1_893_456_000;
+const SUITE: Suite = Suite::ChaCha20Poly1305Sha256;
+/// Where a hello's session is: record and message headers, version, random,
+/// and its length.
+const SESSION: usize = 5 + 4 + 2 + 32 + 1;
+
+fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+    let length = (body.len() as u32).to_be_bytes();
+    [&[kind], &length[1..], body].concat()
+}
+
+/// A run behind a length of `width` bytes.
+fn run(width: usize, bytes: &[u8]) -> Vec<u8> {
+    let length = (bytes.len() as u32).to_be_bytes();
+    [&length[4 - width..], bytes].concat()
+}
+
+fn extension(kind: u16, value: &[u8]) -> Vec<u8> {
+    [&kind.to_be_bytes()[..], &run(2, value)].concat()
+}
+
+const VERSION: &[u8] = b"\0\x2b\0\x02\x03\x04";
+
+/// A ServerHello's parts, each free to be wrong.
+#[derive(Clone)]
+struct Hello {
+    legacy: [u8; 2],
+    random: [u8; 32],
+    session: Vec<u8>,
+    suite: u16,
+    compression: u8,
+    extensions: Vec<Vec<u8>>,
+}
+
+impl Hello {
+    fn message(&self) -> Vec<u8> {
+        let body = [
+            &self.legacy[..],
+            &self.random,
+            &run(1, &self.session),
+            &self.suite.to_be_bytes(),
+            &[self.compression],
+            &run(2, &self.extensions.concat()),
+        ]
+        .concat();
+        message(2, &body)
+    }
+
+    fn retry(mut self, extensions: &[Vec<u8>]) -> Self {
+        self.random = [
+            0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65,
+            0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
+            0xc8, 0xa8, 0x33, 0x9c,
+        ];
+        self.extensions = [&[VERSION.to_vec()], extensions].concat();
+        self
+    }
+}
+
+struct Server {
+    suite: Suite,
+    group: Group,
+    transcript: Transcript,
+    session: Vec<u8>,
+    share: Vec<u8>,
+    sealer: Option<Sealer>,
+    opener: Option<Opener>,
+    application: Option<(Sealer, Opener)>,
+    master: Option<super::super::schedule::Master>,
+}
+
+impl Server {
+    fn new(suite: Suite, hello: &[u8]) -> Self {
+        let mut server = Self {
+            suite,
+            group: Group::X25519,
+            transcript: Transcript::new(),
+            session: hello[SESSION..SESSION + 32].to_vec(),
+            share: vec![],
+            sealer: None,
+            opener: None,
+            application: None,
+            master: None,
+        };
+        server.hear(hello);
+        server
+    }
+
+    /// A client's hello, whose key share is its last extension.
+    fn hear(&mut self, hello: &[u8]) {
+        assert_eq!(hello[0], 22);
+        self.transcript.update(&hello[5..]);
+        let length = match self.group {
+            Group::X25519 => 32,
+            Group::P256 => 65,
+            Group::P384 => 97,
+        };
+        self.share = hello[hello.len() - length..].to_vec();
+    }
+
+    fn hello(&self) -> Hello {
+        let key = KeyShare::new(self.group, &[0x42; 48]).unwrap();
+        let share = [&self.group.code().to_be_bytes()[..], &run(2, key.public())].concat();
+        Hello {
+            legacy: [3, 3],
+            random: [7; 32],
+            session: self.session.clone(),
+            suite: self.suite.code(),
+            compression: 0,
+            extensions: vec![VERSION.to_vec(), extension(51, &share)],
+        }
+    }
+
+    fn plain(&mut self, message: &[u8]) -> Vec<u8> {
+        self.transcript.update(message);
+        let mut out = vec![0; message.len() + 5];
+        record::plain(Kind::Handshake, 3, message, &mut out).unwrap();
+        out
+    }
+
+    fn retry(&mut self, group: Option<Group>, cookie: &[u8]) -> Vec<u8> {
+        let mut extensions = vec![];
+        if let Some(group) = group {
+            self.group = group;
+            extensions.push(extension(51, &group.code().to_be_bytes()));
+        }
+        if !cookie.is_empty() {
+            extensions.push(extension(44, &run(2, cookie)));
+        }
+        let message = self.hello().retry(&extensions).message();
+        let transcript = std::mem::replace(&mut self.transcript, Transcript::new());
+        self.transcript = transcript.retry(self.suite.hash()).unwrap();
+        self.plain(&message)
+    }
+
+    fn greet(&mut self) -> Vec<u8> {
+        let record = self.plain(&self.hello().message());
+        let transcript = std::mem::replace(&mut self.transcript, Transcript::new());
+        self.transcript = transcript.choose(self.suite.hash()).unwrap();
+        let key = KeyShare::new(self.group, &[0x42; 48]).unwrap();
+        let shared = key.agree(&self.share).unwrap();
+        let hash = self.transcript.digest().unwrap();
+        let secrets = HandshakeSecrets::new(self.suite, shared.as_bytes(), &hash).unwrap();
+        self.sealer = Some(Sealer::new(self.suite, secrets.server).unwrap());
+        self.opener = Some(Opener::new(self.suite, secrets.client).unwrap());
+        self.master = Some(secrets.master);
+        record
+    }
+
+    fn seal(&mut self, kind: Kind, content: &[u8]) -> Vec<u8> {
+        seal(self.sealer.as_mut().unwrap(), kind, content)
+    }
+
+    /// The step's message, in the transcript.
+    fn message(&mut self, step: &Step) -> Vec<u8> {
+        let transcript = self.transcript.digest().unwrap();
+        let message = match step {
+            Step::Extensions(extensions) => message(8, &run(2, &extensions.concat())),
+            Step::Request(body) => message(13, body),
+            Step::Certificate(chain) => {
+                let list: Vec<u8> = chain
+                    .iter()
+                    .flat_map(|der| [run(3, der), vec![0, 0]].concat())
+                    .collect();
+                message(11, &[run(1, &[]), run(3, &list)].concat())
+            }
+            Step::Verify { key, scheme, side } => {
+                let signed = [
+                    &[b' '; 64][..],
+                    format!("TLS 1.3, {side} CertificateVerify\0").as_bytes(),
+                    transcript.as_bytes(),
+                ]
+                .concat();
+                let signature = mint::key(*key).sign_sha256(&signed).unwrap();
+                let body = [&scheme.to_be_bytes()[..], &run(2, &signature)].concat();
+                message(15, &body)
+            }
+            Step::Finished(tweak) => {
+                let verify = self.sealer.as_ref().unwrap().finished(&transcript).unwrap();
+                let mut body = verify.as_bytes().to_vec();
+                tweak(&mut body);
+                message(20, &body)
+            }
+            Step::Raw(message) => message.clone(),
+        };
+        self.transcript.update(&message);
+        if matches!(step, Step::Finished(_)) {
+            let hash = self.transcript.digest().unwrap();
+            let secrets = self.master.as_ref().unwrap().application(&hash).unwrap();
+            self.application = Some((
+                Sealer::new(self.suite, secrets.server).unwrap(),
+                Opener::new(self.suite, secrets.client).unwrap(),
+            ));
+        }
+        message
+    }
+}
+
+fn seal(sealer: &mut Sealer, kind: Kind, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![0; content.len() + OVERHEAD];
+    sealer.seal(kind, content, &mut out).unwrap();
+    out
+}
+
+#[derive(Clone)]
+enum Step {
+    Extensions(Vec<Vec<u8>>),
+    Request(Vec<u8>),
+    Certificate(Vec<Vec<u8>>),
+    Verify {
+        key: u8,
+        scheme: u16,
+        side: &'static str,
+    },
+    Finished(fn(&mut Vec<u8>)),
+    Raw(Vec<u8>),
+}
+
+const VERIFY: Step = Step::Verify {
+    key: 1,
+    scheme: 0x0403,
+    side: "server",
+};
+const FINISHED: Step = Step::Finished(|_| {});
+
+fn chain() -> Vec<Vec<u8>> {
+    vec![
+        Cert::leaf("middle", 8).der(),
+        Cert::authority("middle", 8, "root", 9).der(),
+    ]
+}
+
+fn flight() -> Vec<Step> {
+    vec![
+        Step::Extensions(vec![]),
+        Step::Certificate(chain()),
+        VERIFY,
+        FINISHED,
+    ]
+}
+
+type Handshake = ClientHandshake<Vec<u8>>;
+type Outcome = Result<(Established<Vec<u8>>, Vec<u8>), Error>;
+
+fn start(alpn: Alpn) -> (Handshake, Vec<u8>) {
+    let mut out = vec![0; MAX_FLIGHT];
+    let name = ServerName::parse("host.example").unwrap();
+    let (handshake, length) =
+        ClientHandshake::start(&name, alpn, Entropy::fixed(3), vec![0; 1 << 16], &mut out).unwrap();
+    out.truncate(length);
+    (handshake, out)
+}
+
+/// Lend the handshake one record, as a caller with one trusted root.
+fn receive(handshake: Handshake, record: &[u8]) -> Result<(Progress<Vec<u8>>, Vec<u8>), Failure> {
+    let root = Cert::authority("root", 9, "root", 9).der();
+    let anchors = [Anchor::from_certificate(&root).unwrap()];
+    let trust = Trust {
+        anchors: &anchors,
+        now: NOW,
+    };
+    let mut out = vec![0; MAX_FLIGHT];
+    let mut record = record.to_vec();
+    let progress = handshake.receive(&mut record, &trust, &mut out)?;
+    let (Progress::More(_, written) | Progress::Done(_, written)) = &progress;
+    out.truncate(*written);
+    Ok((progress, out))
+}
+
+fn more(handshake: Handshake, record: &[u8]) -> Result<(Handshake, Vec<u8>), Error> {
+    match receive(handshake, record).map_err(|failure| failure.error)? {
+        (Progress::More(handshake, _), out) => Ok((handshake, out)),
+        (Progress::Done(..), _) => panic!("the handshake is over early"),
+    }
+}
+
+/// Feed records until one ends it, for better or worse.
+fn feed(mut handshake: Handshake, records: &[Vec<u8>]) -> Outcome {
+    for (at, record) in records.iter().enumerate() {
+        match receive(handshake, record).map_err(|failure| failure.error)? {
+            (Progress::More(next, _), out) => {
+                assert!(out.is_empty());
+                handshake = next;
+            }
+            (Progress::Done(established, _), out) => {
+                assert_eq!(at + 1, records.len(), "it ended early");
+                return Ok((established, out));
+            }
+        }
+    }
+    // The server has said all it will.
+    Err(Error::Closed)
+}
+
+/// A whole handshake in which the server takes these steps, a record each.
+fn play(steps: &[Step]) -> (Server, Outcome) {
+    play_offering(Alpn::None, steps)
+}
+
+fn play_offering(alpn: Alpn, steps: &[Step]) -> (Server, Outcome) {
+    let (handshake, hello) = start(alpn);
+    let mut server = Server::new(SUITE, &hello);
+    let mut records = vec![server.greet()];
+    for step in steps {
+        let message = server.message(step);
+        records.push(server.seal(Kind::Handshake, &message));
+    }
+    let outcome = feed(handshake, &records);
+    (server, outcome)
+}
+
+fn error(steps: &[Step]) -> Error {
+    match play(steps).1 {
+        Ok(_) => panic!("the handshake was completed"),
+        Err(error) => error,
+    }
+}
+
+/// The records in what a client sent.
+fn records(mut bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut all = vec![];
+    while !bytes.is_empty() {
+        let length = record::frame(bytes).unwrap().unwrap();
+        all.push(bytes[..length].to_vec());
+        bytes = &bytes[length..];
+    }
+    all
+}
+
+fn open(opener: &mut Opener, record: &[u8]) -> (Kind, Vec<u8>) {
+    let mut record = record.to_vec();
+    let (_, header, body) = record::split(&mut record).unwrap();
+    let (kind, content) = opener.open(&header, body).unwrap();
+    (kind, content.to_vec())
+}
+
+/// The server's half of the end: the client's flight is what it should be.
+fn check_flight(server: &mut Server, flight: &[u8], compatible: bool, asked: bool) {
+    let mut flight = records(flight).into_iter();
+    if !compatible {
+        assert_eq!(flight.next().unwrap(), [20, 3, 3, 0, 1, 1]);
+    }
+    let opener = server.opener.as_mut().unwrap();
+    if asked {
+        let (kind, message) = open(opener, &flight.next().unwrap());
+        assert_eq!(
+            (kind, &message[..]),
+            (Kind::Handshake, &b"\x0b\0\0\x04\0\0\0\0"[..])
+        );
+        server.transcript.update(&message);
+    }
+    let (kind, message) = open(opener, &flight.next().unwrap());
+    let expected = opener
+        .finished(&server.transcript.digest().unwrap())
+        .unwrap();
+    assert_eq!(kind, Kind::Handshake);
+    assert_eq!(message[..4], [20, 0, 0, expected.as_bytes().len() as u8]);
+    assert_eq!(&message[4..], expected.as_bytes());
+    assert!(flight.next().is_none());
+}
+
+#[test]
+fn every_suite_and_group_completes() {
+    for suite in Suite::ALL {
+        for (group, cookie) in [
+            (None, &b""[..]),
+            (None, b"cookie"),
+            (Some(Group::P256), b""),
+            (Some(Group::P384), &[9; 1024]),
+        ] {
+            let (mut handshake, hello) = start(Alpn::Http2OrHttp1);
+            let mut server = Server::new(*suite, &hello);
+            let retried = group.is_some() || !cookie.is_empty();
+            if retried {
+                let retry = server.retry(group, cookie);
+                let (next, out) = more(handshake, &retry).unwrap();
+                handshake = next;
+                let [compatible, hello] = &records(&out)[..] else {
+                    panic!("not two records");
+                };
+                assert_eq!(compatible, &[20, 3, 3, 0, 1, 1]);
+                assert_eq!(hello[..3], [22, 3, 3]);
+                let sent = |bytes: &[u8]| hello.windows(bytes.len()).any(|w| w == bytes);
+                assert!(cookie.is_empty() || sent(&extension(44, &run(2, cookie))));
+                server.hear(hello);
+            }
+            let greeting = server.greet();
+            // Everything but the hello in one record.
+            let alpn = extension(16, &run(2, &run(1, b"h2")));
+            let mut steps = flight();
+            steps[0] = Step::Extensions(vec![alpn, extension(0, &[])]);
+            let request = [run(1, &[]), run(2, &extension(13, &run(2, &[4, 3])))].concat();
+            steps.insert(1, Step::Request(request));
+            let messages: Vec<u8> = steps.iter().flat_map(|step| server.message(step)).collect();
+            let sealed = server.seal(Kind::Handshake, &messages);
+            let (established, out) = feed(handshake, &[greeting, sealed]).ok().unwrap();
+            assert_eq!(established.suite, *suite);
+            assert_eq!(established.protocol, Some(Protocol::Http2));
+            let certificates = established.peer.certificates().unwrap();
+            assert!(certificates.eq(chain().iter().map(Vec::as_slice)));
+            check_flight(&mut server, &out, retried, true);
+        }
+    }
+}
+
+#[test]
+fn messages_come_in_one_order() {
+    let (mut server, outcome) = play(&flight());
+    let (_, out) = outcome.ok().unwrap();
+    check_flight(&mut server, &out, false, false);
+    let whole = flight();
+    for at in 0..whole.len() {
+        let mut skipped = whole.clone();
+        skipped.remove(at);
+        let expected = match at {
+            // Nothing follows for the client to refuse.
+            3 => Error::Closed,
+            _ => Error::Unexpected,
+        };
+        assert_eq!(error(&skipped), expected, "without {at}");
+        for other in at + 1..whole.len() {
+            let mut swapped = whole.clone();
+            swapped.swap(at, other);
+            assert_eq!(error(&swapped), Error::Unexpected, "{at} {other}");
+        }
+        if at < 3 {
+            let mut twice = whole.clone();
+            twice.insert(at, whole[at].clone());
+            assert_eq!(error(&twice), Error::Unexpected, "{at} twice");
+        }
+    }
+    // Every other type of message, at every place.
+    for at in 0..=3 {
+        for kind in [0, 1, 2, 3, 4, 5, 12, 14, 16, 21, 22, 24, 254, 255] {
+            let mut steps = whole.clone();
+            steps.insert(at, Step::Raw(message(kind, &[0])));
+            assert_eq!(error(&steps), Error::Unexpected, "{kind} at {at}");
+        }
+    }
+    let algorithms = extension(13, &run(2, &[4, 3]));
+    let request = Step::Request([run(1, &[]), run(2, &algorithms)].concat());
+    let mut twice = whole;
+    twice.splice(1..1, [request.clone(), request]);
+    assert_eq!(error(&twice), Error::Unexpected);
+}
+
+#[test]
+fn the_server_is_authenticated() {
+    let with = |at: usize, step: Step| {
+        let mut steps = flight();
+        steps[at] = step;
+        error(&steps)
+    };
+    let verify = |key, scheme, side| with(2, Step::Verify { key, scheme, side });
+    assert_eq!(verify(8, 0x0403, "server"), Error::Signature);
+    assert_eq!(verify(1, 0x0403, "client"), Error::Signature);
+    // Another curve's, RSA's, PKCS#1's, SHA-1's and an unknown scheme.
+    for scheme in [0x0503, 0x0804, 0x0401, 0x0203, 0xfefe] {
+        assert_eq!(verify(1, scheme, "server"), Error::Illegal);
+    }
+    use td_x509::Error as X;
+    let leaf = |leaf: Cert| with(1, Step::Certificate(vec![leaf.der(), chain().remove(1)]));
+    let named = |name| Cert {
+        extensions: vec![mint::alternative_names(&[mint::dns(name)])],
+        ..Cert::leaf("middle", 8)
+    };
+    assert_eq!(leaf(named("other.example")), Error::Certificate(X::Name));
+    let forged = Cert {
+        signer: 7,
+        ..Cert::leaf("middle", 8)
+    };
+    assert_eq!(leaf(forged), Error::Certificate(X::Signature));
+    let client = Cert::leaf("middle", 8).with(mint::extended_usage(&[2]));
+    assert_eq!(leaf(client), Error::Certificate(X::Usage));
+    let lone = vec![chain().remove(0)];
+    assert_eq!(
+        with(1, Step::Certificate(lone)),
+        Error::Certificate(X::Untrusted)
+    );
+    assert_eq!(with(1, Step::Certificate(vec![])), Error::Decode);
+    assert_eq!(with(1, Step::Certificate(vec![vec![]])), Error::Decode);
+    // A stapled response nobody asked for.
+    let entry = [run(3, &chain()[0]), run(2, &extension(5, &[1]))].concat();
+    let stapled = message(11, &[run(1, &[]), run(3, &entry)].concat());
+    assert_eq!(with(1, Step::Raw(stapled)), Error::Extension);
+}
+
+/// The name the client was started with is the one the leaf must have.
+#[test]
+fn a_server_of_another_name_is_refused() {
+    for (host, expected) in [
+        ("HOST.example.", Ok(())),
+        (
+            "other.example",
+            Err(Error::Certificate(td_x509::Error::Name)),
+        ),
+        ("192.0.2.7", Err(Error::Certificate(td_x509::Error::Name))),
+    ] {
+        let mut out = vec![0; MAX_FLIGHT];
+        let name = ServerName::parse(host).unwrap();
+        let (handshake, length) = ClientHandshake::start(
+            &name,
+            Alpn::None,
+            Entropy::fixed(3),
+            vec![0; 1 << 16],
+            &mut out,
+        )
+        .unwrap();
+        let mut server = Server::new(SUITE, &out[..length]);
+        let mut all = vec![server.greet()];
+        for step in flight() {
+            let message = server.message(&step);
+            all.push(server.seal(Kind::Handshake, &message));
+        }
+        assert_eq!(feed(handshake, &all).map(|_| ()), expected, "{host}");
+    }
+}
+
+#[test]
+fn a_certificate_request_names_its_algorithms_and_no_context() {
+    let algorithms = extension(13, &run(2, &[4, 3]));
+    for (context, extensions, refused) in [
+        (&b""[..], vec![algorithms.clone()], None),
+        // One it does not know is let by, as RFC 8446 4.3.2 has it.
+        (b"", vec![algorithms.clone(), extension(99, &[])], None),
+        (b"", vec![], Some(Error::Illegal)),
+        (b"", vec![extension(99, &[])], Some(Error::Illegal)),
+        (b"x", vec![algorithms.clone()], Some(Error::Illegal)),
+        // No list, an empty one, half a code, and something after it.
+        (b"", vec![extension(13, &[])], Some(Error::Decode)),
+        (b"", vec![extension(13, &[0, 0])], Some(Error::Decode)),
+        (b"", vec![extension(13, &[0, 1, 4])], Some(Error::Decode)),
+        (
+            b"",
+            vec![extension(13, &[0, 2, 4, 3, 0])],
+            Some(Error::Decode),
+        ),
+    ] {
+        let mut steps = flight();
+        let body = [run(1, context), run(2, &extensions.concat())].concat();
+        steps.insert(1, Step::Request(body));
+        assert_eq!(play(&steps).1.err(), refused);
+    }
+}
+
+/// In every message that has extensions, the known and the unknown alike; and
+/// none has more than any peer would send.
+#[test]
+fn no_message_repeats_an_extension() {
+    use super::super::message::*;
+    let (_, hello) = start(Alpn::None);
+    let server = Server::new(SUITE, &hello);
+    let session: [u8; 32] = server.session.clone().try_into().unwrap();
+    type Parser<'p> = &'p dyn Fn(&[Vec<u8>]) -> Result<(), Error>;
+    let greeting = server.hello();
+    let hello = |extensions: &[Vec<u8>]| {
+        let mut hello = greeting.clone();
+        hello.extensions = extensions.to_vec();
+        ServerHello::parse(&hello.message()[4..], &session).map(|_| ())
+    };
+    let retry = |extensions: &[Vec<u8>]| {
+        let mut hello = greeting.clone().retry(&[]);
+        hello.extensions = extensions.to_vec();
+        ServerHello::parse(&hello.message()[4..], &session).map(|_| ())
+    };
+    let encrypted = |extensions: &[Vec<u8>]| {
+        let body = run(2, &extensions.concat());
+        encrypted_extensions(&body, true, Alpn::Http1).map(|_| ())
+    };
+    let request = |extensions: &[Vec<u8>]| {
+        let body = [run(1, &[]), run(2, &extensions.concat())].concat();
+        certificate_request(&body)
+    };
+    let share = extension(51, &[0, 23]);
+    let cookie = extension(44, &run(2, b"a cookie"));
+    let http1 = extension(16, &run(2, &run(1, b"http/1.1")));
+    let algorithms = extension(13, &run(2, &[4, 3]));
+    let messages: [(Parser<'_>, Vec<Vec<u8>>); 4] = [
+        (&hello, greeting.extensions.clone()),
+        (&retry, vec![VERSION.to_vec(), share, cookie]),
+        (
+            &encrypted,
+            vec![extension(0, &[]), extension(10, &[0, 2, 0, 29]), http1],
+        ),
+        (
+            &request,
+            vec![algorithms, extension(47, &[0, 0]), extension(99, &[])],
+        ),
+    ];
+    for (at, (parse, whole)) in messages.iter().enumerate() {
+        assert_eq!(parse(whole), Ok(()), "{at}");
+        for one in whole {
+            let twice = [&whole[..], std::slice::from_ref(one)].concat();
+            assert_eq!(parse(&twice), Err(Error::Illegal), "{at} {one:x?}");
+        }
+    }
+    let foreign =
+        |count: u16| -> Vec<_> { (100..100 + count).map(|n| extension(n, &[])).collect() };
+    let algorithms = extension(13, &run(2, &[4, 3]));
+    let with = |count| request(&[&[algorithms.clone()][..], &foreign(count)].concat());
+    assert_eq!((with(63), with(64)), (Ok(()), Err(Error::Limit)));
+}
+
+#[test]
+fn a_finished_is_exact() {
+    let with = |tweak| {
+        let mut steps = flight();
+        steps[3] = Step::Finished(tweak);
+        error(&steps)
+    };
+    assert_eq!(with(|body| body[0] ^= 1), Error::Finished);
+    assert_eq!(with(|body| body[31] ^= 0x80), Error::Finished);
+    assert_eq!(with(|body| body.truncate(31)), Error::Finished);
+    assert_eq!(with(|body| body.clear()), Error::Finished);
+    assert_eq!(with(|body| body.push(0)), Error::Limit);
+}
+
+#[test]
+fn nothing_shares_a_record_with_a_change_of_keys() {
+    let (handshake, hello) = start(Alpn::None);
+    let mut server = Server::new(SUITE, &hello);
+    let mut greeting = server.hello().message();
+    greeting.extend(message(8, &[0, 0]));
+    let record = server.plain(&greeting);
+    assert_eq!(more(handshake, &record).map(|_| ()), Err(Error::Unexpected));
+
+    let (handshake, hello) = start(Alpn::None);
+    let mut server = Server::new(SUITE, &hello);
+    let greeting = server.greet();
+    let mut messages: Vec<u8> = flight().iter().flat_map(|s| server.message(s)).collect();
+    messages.extend(message(4, &[0; 9]));
+    let sealed = server.seal(Kind::Handshake, &messages);
+    let outcome = feed(handshake, &[greeting, sealed]);
+    assert_eq!(outcome.map(|_| ()), Err(Error::Unexpected));
+}
+
+#[test]
+fn encrypted_extensions_answer_only_the_offer() {
+    let judge = |alpn, extensions: &[Vec<u8>]| {
+        let mut steps = flight();
+        steps[0] = Step::Extensions(extensions.to_vec());
+        let (_, outcome) = play_offering(alpn, &steps);
+        outcome.map(|(established, _)| established.protocol)
+    };
+    let alpn = |names: &[&[u8]]| {
+        let names: Vec<u8> = names.iter().flat_map(|name| run(1, name)).collect();
+        extension(16, &run(2, &names))
+    };
+    let both = Alpn::Http2OrHttp1;
+    assert_eq!(judge(both, &[]), Ok(None));
+    assert_eq!(judge(both, &[alpn(&[b"h2"])]), Ok(Some(Protocol::Http2)));
+    let http1 = || alpn(&[b"http/1.1"]);
+    assert_eq!(judge(both, &[http1()]), Ok(Some(Protocol::Http1)));
+    // A list of groups is let by.
+    assert_eq!(judge(both, &[extension(10, &[0, 2, 0, 29])]), Ok(None));
+    for (offer, extensions, refused) in [
+        (Alpn::None, vec![http1()], Error::Extension),
+        (Alpn::Http1, vec![alpn(&[b"h2"])], Error::Illegal),
+        (both, vec![alpn(&[b"h3"])], Error::Illegal),
+        (both, vec![alpn(&[b"h2", b"http/1.1"])], Error::Decode),
+        (both, vec![alpn(&[])], Error::Decode),
+        (both, vec![http1(), http1()], Error::Illegal),
+        (both, vec![extension(0, b"\0")], Error::Decode),
+        (both, vec![VERSION.to_vec()], Error::Extension),
+        (both, vec![extension(42, &[])], Error::Extension),
+        (both, vec![vec![0, 16, 0]], Error::Decode),
+    ] {
+        assert_eq!(judge(offer, &extensions), Err(refused), "{extensions:x?}");
+    }
+}
+
+#[test]
+fn server_hellos() {
+    let answer = |tweak: &dyn Fn(&mut Hello)| {
+        let (handshake, hello) = start(Alpn::None);
+        let mut server = Server::new(SUITE, &hello);
+        let mut hello = server.hello();
+        tweak(&mut hello);
+        let record = server.plain(&hello.message());
+        more(handshake, &record).map(|_| ())
+    };
+    let share =
+        |group: u16, key: &[u8]| extension(51, &[&group.to_be_bytes()[..], &run(2, key)].concat());
+    assert_eq!(answer(&|_| {}), Ok(()));
+    let cases: &[(&dyn Fn(&mut Hello), Error)] = &[
+        // TLS 1.2 or older, with and without extensions.
+        (&|h| h.extensions.clear(), Error::Version),
+        (&|h| h.extensions = vec![extension(23, &[])], Error::Version),
+        (&|h| h.extensions[0][5] = 3, Error::Illegal),
+        (&|h| h.legacy = [3, 1], Error::Illegal),
+        (&|h| h.session[31] ^= 1, Error::Illegal),
+        (&|h| h.session.clear(), Error::Illegal),
+        (&|h| h.compression = 1, Error::Illegal),
+        // A TLS 1.2 suite, and one of 1.3 that was not offered.
+        (&|h| h.suite = 0xc02f, Error::Illegal),
+        (&|h| h.suite = 0x1304, Error::Illegal),
+        (&|h| h.extensions.push(extension(42, &[])), Error::Extension),
+        (&|h| h.extensions.push(extension(44, &[])), Error::Extension),
+        (&|h| h.extensions.push(VERSION.to_vec()), Error::Illegal),
+        (&|h| h.extensions.truncate(1), Error::Illegal),
+        // Groups offered and not, without a share having been sent.
+        (&|h| h.extensions[1] = share(23, &[4; 65]), Error::Illegal),
+        (&|h| h.extensions[1] = share(23, &[9; 32]), Error::Illegal),
+        (&|h| h.extensions[1] = share(25, &[4; 133]), Error::Illegal),
+        (&|h| h.extensions[1] = share(29, &[1; 31]), Error::Illegal),
+        (&|h| h.extensions[1] = share(29, &[0; 32]), Error::Illegal),
+        (&|h| h.extensions[1].push(0), Error::Decode),
+    ];
+    for (at, (tweak, refused)) in cases.iter().enumerate() {
+        assert_eq!(answer(tweak), Err(*refused), "case {at}");
+    }
+}
+
+#[test]
+fn one_retry_that_changes_something() {
+    let group = |group: Group| extension(51, &group.code().to_be_bytes());
+    let cookie = |bytes: &[u8]| extension(44, &run(2, bytes));
+    let retry = |extensions: &[Vec<u8>]| {
+        let (handshake, hello) = start(Alpn::None);
+        let mut server = Server::new(SUITE, &hello);
+        let message = server.hello().retry(extensions).message();
+        let record = server.plain(&message);
+        more(handshake, &record).map(|_| ())
+    };
+    assert_eq!(retry(&[group(Group::P256)]), Ok(()));
+    for (extensions, refused) in [
+        (vec![], Error::Illegal),
+        (vec![group(Group::X25519)], Error::Illegal),
+        (vec![extension(51, &[0, 25])], Error::Illegal),
+        (vec![extension(51, &[0, 23, 0])], Error::Decode),
+        (vec![cookie(b"")], Error::Decode),
+        (vec![cookie(&[1; 1025])], Error::Limit),
+        (vec![cookie(b"a"), cookie(b"b")], Error::Illegal),
+        (vec![cookie(b"a"), extension(10, &[])], Error::Extension),
+    ] {
+        assert_eq!(retry(&extensions), Err(refused), "{extensions:x?}");
+    }
+
+    let retried = || {
+        let (handshake, hello) = start(Alpn::None);
+        let mut server = Server::new(SUITE, &hello);
+        let record = server.retry(Some(Group::P256), b"");
+        let (handshake, out) = more(handshake, &record).unwrap();
+        server.hear(&records(&out)[1]);
+        (handshake, server)
+    };
+    let (handshake, mut server) = retried();
+    let again = server.hello().retry(&[group(Group::P384)]).message();
+    let record = server.plain(&again);
+    assert_eq!(more(handshake, &record).map(|_| ()), Err(Error::Unexpected));
+    // A hello of another suite, of the same hash, and for the first share.
+    for tweak in [
+        (|hello| hello.suite = Suite::Aes128GcmSha256.code()) as fn(&mut Hello),
+        |hello| {
+            let share = [&[0, 29, 0, 32], &[9; 32][..]].concat();
+            hello.extensions[1] = extension(51, &share);
+        },
+    ] {
+        let (handshake, mut server) = retried();
+        let mut hello = server.hello();
+        tweak(&mut hello);
+        let record = server.plain(&hello.message());
+        assert_eq!(more(handshake, &record).map(|_| ()), Err(Error::Illegal));
+    }
+}
+
+/// Nothing changed in the clear goes unnoticed, though only the Finished
+/// sees some of it.
+#[test]
+fn a_changed_server_hello_never_completes() {
+    let (_, hello) = start(Alpn::None);
+    let mut server = Server::new(SUITE, &hello);
+    let greeting = server.greet();
+    let mut rest = vec![];
+    for step in flight() {
+        let message = server.message(&step);
+        rest.push(server.seal(Kind::Handshake, &message));
+    }
+    for at in 0..greeting.len() {
+        for change in [1, 0x80, 0xff] {
+            let mut records = vec![greeting.clone()];
+            records[0][at] ^= change;
+            records.extend(rest.iter().cloned());
+            let outcome = feed(start(Alpn::None).0, &records);
+            // The record's minor version is no part of the protocol.
+            assert_eq!(outcome.is_ok(), at == 2, "{at}");
+        }
+    }
+}
+
+#[test]
+fn other_records_during_the_handshake() {
+    let ccs = vec![20, 3, 3, 0, 1, 1];
+    let after = |sealed: bool, records_sent: &dyn Fn(&mut Server) -> Vec<Vec<u8>>| {
+        let (handshake, hello) = start(Alpn::None);
+        let mut server = Server::new(SUITE, &hello);
+        let mut all = if sealed { vec![server.greet()] } else { vec![] };
+        all.extend(records_sent(&mut server));
+        feed(handshake, &all).map(|_| ())
+    };
+    let plain = |record: &[u8]| after(false, &|_| vec![record.to_vec()]);
+    let sealed = |kind, content: &[u8]| after(true, &|server| vec![server.seal(kind, content)]);
+    // The peer's own end is reported, and nothing else is let through.
+    assert_eq!(plain(&[21, 3, 3, 0, 2, 2, 40]), Err(Error::Alert(40)));
+    assert_eq!(sealed(Kind::Alert, &[2, 80]), Err(Error::Alert(80)));
+    assert_eq!(sealed(Kind::Alert, &[1, 0]), Err(Error::Closed));
+    assert_eq!(sealed(Kind::Alert, &[1]), Err(Error::Decode));
+    assert_eq!(plain(&[23, 3, 3, 0, 1, 0]), Err(Error::Unexpected));
+    assert_eq!(plain(&[20, 3, 3, 0, 1, 2]), Err(Error::Unexpected));
+    assert_eq!(plain(&[22, 3, 3, 0, 0]), Err(Error::Unexpected));
+    assert_eq!(sealed(Kind::Application, b"early"), Err(Error::Unexpected));
+    assert_eq!(sealed(Kind::Handshake, b""), Err(Error::Unexpected));
+    let clear = [22, 3, 3, 0, 6, 8, 0, 0, 2, 0, 0];
+    let unprotected = after(true, &|_| vec![clear.to_vec()]);
+    assert_eq!(unprotected, Err(Error::Unexpected));
+    let alert = after(true, &|_| vec![vec![21, 3, 3, 0, 2, 2, 40]]);
+    assert_eq!(alert, Err(Error::Unexpected));
+
+    // The compatibility record may come, but not without end nor inside a
+    // message, whose parts are otherwise as the server cuts them.
+    let several = |count, inside: bool| {
+        let (handshake, hello) = start(Alpn::None);
+        let mut server = Server::new(SUITE, &hello);
+        let mut all = vec![server.greet()];
+        for step in flight() {
+            let message = server.message(&step);
+            for (at, part) in message.chunks(3).enumerate() {
+                if inside && at == 1 {
+                    all.push(ccs.clone());
+                }
+                all.push(server.seal(Kind::Handshake, part));
+            }
+        }
+        all.splice(1..1, std::iter::repeat_n(ccs.clone(), count));
+        feed(handshake, &all).map(|_| ())
+    };
+    assert_eq!(several(0, false), Ok(()));
+    assert_eq!(several(32, false), Ok(()));
+    assert_eq!(several(33, false), Err(Error::Limit));
+    assert_eq!(several(0, true), Err(Error::Unexpected));
+}
+
+#[test]
+fn an_error_is_told_under_the_keys_in_force() {
+    let (handshake, hello) = start(Alpn::None);
+    let mut server = Server::new(SUITE, &hello);
+    let root = [];
+    let trust = Trust {
+        anchors: &root,
+        now: NOW,
+    };
+    let mut out = vec![0; MAX_FLIGHT];
+    let mut bad = [22, 3, 3, 0, 4, 11, 0, 0, 0];
+    let failure = handshake.receive(&mut bad, &trust, &mut out).err().unwrap();
+    assert_eq!(failure.error, Error::Unexpected);
+    assert_eq!(out[..failure.written], [21, 3, 3, 0, 2, 2, 10]);
+
+    let (handshake, _) = start(Alpn::None);
+    let (handshake, _) = more(handshake, &server.greet()).unwrap();
+    let message = server.message(&FINISHED);
+    let mut record = server.seal(Kind::Handshake, &message);
+    let failure = handshake
+        .receive(&mut record, &trust, &mut out)
+        .err()
+        .unwrap();
+    let opener = server.opener.as_mut().unwrap();
+    let told = open(opener, &out[..failure.written]);
+    assert_eq!(told, (Kind::Alert, vec![2, 10]));
+
+    let (handshake, _) = start(Alpn::None);
+    let failure = receive(handshake, &[21, 3, 3, 0, 2, 2, 40]).err().unwrap();
+    assert_eq!(failure.written, 0);
+}
+
+#[test]
+fn storage_bounds_the_certificates() {
+    let judge = |storage: usize| {
+        let mut out = vec![0; MAX_FLIGHT];
+        let name = ServerName::parse("host.example").unwrap();
+        let start = ClientHandshake::start(
+            &name,
+            Alpn::None,
+            Entropy::fixed(3),
+            vec![0; storage],
+            &mut out,
+        );
+        let (handshake, length) = start.unwrap();
+        let mut server = Server::new(SUITE, &out[..length]);
+        let mut all = vec![server.greet()];
+        for step in flight() {
+            let message = server.message(&step);
+            all.push(server.seal(Kind::Handshake, &message));
+        }
+        feed(handshake, &all).map(|_| ())
+    };
+    // The certificates and, behind them, the longest CertificateVerify of a
+    // P-256 key.
+    let certificates: usize = chain().iter().map(|der| der.len() + 5).sum::<usize>() + 8;
+    assert_eq!(judge(certificates + 4 + 4 + 72), Ok(()));
+    assert_eq!(judge(certificates + 40), Err(Error::Limit));
+    assert_eq!(judge(certificates - 1), Err(Error::Limit));
+}
+
+/// The established connection and the server's keys for it.
+fn connected() -> (Connection, Sealer, Opener) {
+    let (server, outcome) = play(&flight());
+    let (sealer, opener) = server.application.unwrap();
+    (outcome.ok().unwrap().0.connection, sealer, opener)
+}
+
+fn deliver(connection: &mut Connection, record: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let mut record = record.to_vec();
+    match connection.receive(&mut record, &mut [0; 64]) {
+        Ok(Received::Data(data)) => Ok(Some(data.to_vec())),
+        Ok(Received::Nothing) => Ok(None),
+        Ok(Received::Closed) => Err(Error::Closed),
+        Err(failure) => Err(failure.error),
+    }
+}
+
+fn sent(connection: &mut Connection, data: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = vec![0; data.len() + Connection::ROOM];
+    let length = connection.send(data, &mut out).unwrap();
+    records(&out[..length])
+}
+
+const TICKET: u8 = 4;
+const KEY_UPDATE: u8 = 24;
+
+#[test]
+fn data_goes_both_ways_and_keys_change() {
+    let (mut connection, mut sealer, mut opener) = connected();
+    let long = vec![5; MAX_CONTENT];
+    for data in [&b"one"[..], &long] {
+        let record = seal(&mut sealer, Kind::Application, data);
+        assert_eq!(deliver(&mut connection, &record), Ok(Some(data.to_vec())));
+        let [record] = &sent(&mut connection, data)[..] else {
+            panic!("not one record");
+        };
+        let whole = (Kind::Application, data.to_vec());
+        assert_eq!(open(&mut opener, record), whole);
+    }
+    // Two updates are asked for, and one made in answer.
+    for _ in 0..2 {
+        let record = seal(&mut sealer, Kind::Handshake, &message(KEY_UPDATE, &[1]));
+        sealer.update().unwrap();
+        assert_eq!(deliver(&mut connection, &record), Ok(None));
+    }
+    let record = seal(&mut sealer, Kind::Application, b"next");
+    assert_eq!(
+        deliver(&mut connection, &record),
+        Ok(Some(b"next".to_vec()))
+    );
+    let [update, record] = &sent(&mut connection, b"after")[..] else {
+        panic!("not two records");
+    };
+    let answer = (Kind::Handshake, message(KEY_UPDATE, &[0]));
+    assert_eq!(open(&mut opener, update), answer);
+    opener.update().unwrap();
+    let whole = (Kind::Application, b"after".to_vec());
+    assert_eq!(open(&mut opener, record), whole);
+    // One that asks for none is not answered.
+    let record = seal(&mut sealer, Kind::Handshake, &message(KEY_UPDATE, &[0]));
+    assert_eq!(deliver(&mut connection, &record), Ok(None));
+    assert_eq!(sent(&mut connection, b"").len(), 1);
+}
+
+#[test]
+fn a_worn_key_is_replaced() {
+    let (mut connection, _, mut opener) = connected();
+    connection.wear();
+    let [update, record] = &sent(&mut connection, b"after")[..] else {
+        panic!("not two records");
+    };
+    opener.wear();
+    let answer = (Kind::Handshake, message(KEY_UPDATE, &[0]));
+    assert_eq!(open(&mut opener, update), answer);
+    opener.update().unwrap();
+    let whole = (Kind::Application, b"after".to_vec());
+    assert_eq!(open(&mut opener, record), whole);
+}
+
+#[test]
+fn tickets_are_dropped_however_they_are_cut() {
+    let ticket = message(TICKET, &[7; 300]);
+    let three = [&ticket[..], &ticket, &ticket].concat();
+    for cut in [1, 2, 3, 4, 5, 100, 304, 912] {
+        let (mut connection, mut sealer, _) = connected();
+        let parts = three.chunks(cut.max(30));
+        for part in parts {
+            let record = seal(&mut sealer, Kind::Handshake, part);
+            assert_eq!(deliver(&mut connection, &record), Ok(None));
+        }
+        let record = seal(&mut sealer, Kind::Application, b"data");
+        assert!(deliver(&mut connection, &record).is_ok());
+    }
+    // A ticket's header a byte at a time.
+    let (mut connection, mut sealer, _) = connected();
+    for part in message(TICKET, &[7; 9]).chunks(1) {
+        let record = seal(&mut sealer, Kind::Handshake, part);
+        assert_eq!(deliver(&mut connection, &record), Ok(None));
+    }
+}
+
+#[test]
+fn what_an_established_connection_refuses() {
+    let refused = |records_sent: &[(Kind, Vec<u8>)]| {
+        let (mut connection, mut sealer, _) = connected();
+        for (kind, content) in records_sent {
+            let record = seal(&mut sealer, *kind, content);
+            if let Err(error) = deliver(&mut connection, &record) {
+                // It stays refused, and sends nothing.
+                assert_eq!(deliver(&mut connection, &record), Err(Error::Closed));
+                assert_eq!(connection.send(b"", &mut [0; 99]), Err(Error::Closed));
+                assert!(!connection.is_peer_closed());
+                return error;
+            }
+        }
+        panic!("nothing was refused")
+    };
+    let hand = |content: Vec<u8>| (Kind::Handshake, content);
+    let update = |body: &[u8]| message(KEY_UPDATE, body);
+    for (content, error) in [
+        (update(&[2]), Error::Illegal),
+        (update(&[]), Error::Decode),
+        (update(&[0, 0]), Error::Decode),
+        ([update(&[0]), update(&[0])].concat(), Error::Unexpected),
+        (vec![], Error::Unexpected),
+        (vec![TICKET, 0xff, 0xff, 0xff], Error::Limit),
+        (message(20, &[0; 32]), Error::Unexpected),
+        // A certificate asked for after the handshake.
+        (message(13, &[0; 9]), Error::Unexpected),
+        (message(1, &[0; 9]), Error::Unexpected),
+    ] {
+        assert_eq!(refused(&[hand(content.clone())]), error, "{content:x?}");
+    }
+    let half = hand(message(TICKET, &[0; 9])[..7].to_vec());
+    let data = (Kind::Application, b"data".to_vec());
+    assert_eq!(refused(&[half.clone(), data]), Error::Unexpected);
+    let close = (Kind::Alert, vec![1, 0]);
+    assert_eq!(refused(&[half, close]), Error::Unexpected);
+    assert_eq!(refused(&[(Kind::Alert, vec![2, 80])]), Error::Alert(80));
+    let empty = (Kind::Application, vec![]);
+    assert_eq!(refused(&vec![empty.clone(); 33]), Error::Limit);
+
+    let (mut connection, mut sealer, _) = connected();
+    for _ in 0..3 {
+        for _ in 0..32 {
+            let record = seal(&mut sealer, empty.0, &empty.1);
+            assert_eq!(deliver(&mut connection, &record), Ok(None));
+        }
+        let record = seal(&mut sealer, Kind::Application, b"data");
+        assert!(deliver(&mut connection, &record).is_ok());
+    }
+    // The compatibility record has no place after the handshake.
+    let ccs = [20, 3, 3, 0, 1, 1];
+    assert_eq!(deliver(&mut connection, &ccs), Err(Error::Unexpected));
+}
+
+#[test]
+fn a_failure_is_told_to_the_peer() {
+    let (mut connection, mut sealer, mut opener) = connected();
+    let mut record = seal(&mut sealer, Kind::Application, b"data");
+    record[9] ^= 1;
+    let mut out = [0; 64];
+    let failure = connection.receive(&mut record, &mut out).unwrap_err();
+    assert_eq!(failure.error, Error::Record);
+    let told = open(&mut opener, &out[..failure.written]);
+    assert_eq!(told, (Kind::Alert, vec![2, 20]));
+}
+
+#[test]
+fn each_side_closes_for_itself() {
+    let (mut connection, mut sealer, mut opener) = connected();
+    assert!(!connection.is_peer_closed());
+    let record = seal(&mut sealer, Kind::Alert, &[1, 0]);
+    assert_eq!(deliver(&mut connection, &record), Err(Error::Closed));
+    assert!(connection.is_peer_closed());
+    // Nothing after it is read, and this side may still write.
+    let record = seal(&mut sealer, Kind::Application, b"data");
+    assert_eq!(deliver(&mut connection, &record), Err(Error::Closed));
+    let record = sent(&mut connection, b"last").remove(0);
+    assert_eq!(open(&mut opener, &record).1, b"last");
+    let mut out = [0; 2 + Connection::ROOM];
+    let length = connection.close(&mut out).unwrap();
+    assert_eq!(open(&mut opener, &out[..length]), (Kind::Alert, vec![1, 0]));
+    assert_eq!(connection.send(b"", &mut [0; 99]), Err(Error::Closed));
+    assert_eq!(connection.close(&mut out), Err(Error::Closed));
+}
+
+#[test]
+fn a_callers_mistake_changes_nothing() {
+    let (mut connection, _, mut opener) = connected();
+    let mut out = vec![0; MAX_CONTENT + 1 + Connection::ROOM];
+    let short = connection.send(b"data", &mut out[..3 + Connection::ROOM]);
+    assert_eq!(short, Err(Error::Buffer));
+    let long = connection.send(&[0; MAX_CONTENT + 1], &mut out);
+    assert_eq!(long, Err(Error::Overflow));
+    let record = sent(&mut connection, b"data").remove(0);
+    assert_eq!(open(&mut opener, &record).1, b"data");
+}
+
+/// The parsers of what a server sends: cut anywhere, a message is refused;
+/// changed anywhere, it is read or refused, and never more than that.
+#[test]
+fn damaged_messages_are_survived() {
+    use super::super::message::*;
+    let (_, hello) = start(Alpn::None);
+    let mut server = Server::new(SUITE, &hello);
+    let session: [u8; 32] = server.session.clone().try_into().unwrap();
+    let greeting = server.hello().message();
+    let retry = server
+        .hello()
+        .retry(&[extension(51, &[0, 23]), extension(44, &run(2, b"a cookie"))])
+        .message();
+    server.greet();
+    let alpn = extension(16, &run(2, &run(1, b"h2")));
+    let extensions = server.message(&Step::Extensions(vec![alpn, extension(0, &[])]));
+    let certificate = server.message(&Step::Certificate(chain()));
+    let verify = server.message(&VERIFY);
+    let request = [run(1, &[]), run(2, &extension(13, &run(2, &[4, 3])))].concat();
+    type Parser<'p> = &'p dyn Fn(&[u8]) -> bool;
+    let both = Alpn::Http2OrHttp1;
+    let parsers: &[(&[u8], Parser<'_>)] = &[
+        (&greeting[4..], &|b| ServerHello::parse(b, &session).is_ok()),
+        (&retry[4..], &|b| ServerHello::parse(b, &session).is_ok()),
+        (&extensions[4..], &|b| {
+            encrypted_extensions(b, true, both).is_ok()
+        }),
+        (&request, &|b| certificate_request(b).is_ok()),
+        (&certificate[4..], &|b| {
+            Certificates::parse(b).is_ok_and(|all| all.count() > 0)
+        }),
+        (&verify[4..], &|b| certificate_verify(b).is_ok()),
+    ];
+    for (at, (whole, parse)) in parsers.iter().enumerate() {
+        assert!(parse(whole), "{at}");
+        for cut in 0..whole.len() {
+            assert!(!parse(&whole[..cut]), "{at} cut to {cut}");
+        }
+        let longer = [whole, &[0][..]].concat();
+        assert!(!parse(&longer), "{at} with a byte more");
+        let mut bytes = whole.to_vec();
+        for place in 0..whole.len() {
+            for change in 1..=255 {
+                bytes[place] = whole[place] ^ change;
+                parse(&bytes);
+            }
+            bytes[place] = whole[place];
+        }
+    }
+}
+
+/// RFC 8448's own messages: what td offers is read, and what it does not is
+/// refused. Its server's key is RSA of 1024 bits, which td does not take.
+#[test]
+fn the_rfcs_messages() {
+    use super::super::message::*;
+    use super::trace::{value, values};
+    let hello = &values("simple", "server payload")[0];
+    // This client sent no session, and td always does.
+    let refused = ServerHello::parse(&hello[4..], &[0; 32]);
+    assert_eq!(refused, Err(Error::Illegal));
+    let share = value("simple", "server public");
+    assert!(hello.windows(32).any(|part| part == share));
+
+    let flight = &values("simple", "server payload")[1];
+    let (extensions, rest) = flight.split_at(40);
+    // Its record size limit was not offered.
+    let parsed = encrypted_extensions(&extensions[4..], true, Alpn::None);
+    assert_eq!(parsed, Err(Error::Extension));
+    let (certificate, rest) = rest.split_at(445);
+    let mut certificates = Certificates::parse(&certificate[4..]).unwrap();
+    let leaf = td_x509::Certificate::parse(certificates.next().unwrap()).unwrap();
+    assert!(certificates.next().is_none());
+    let key = leaf.public_key().unwrap();
+    assert_eq!(leaf.check_signature(&key), Err(td_x509::Error::Signature));
+    let (scheme, signature) = certificate_verify(&rest[4..136]).unwrap();
+    assert_eq!((scheme, signature.len()), (0x0804, 128));
+}
+
+#[test]
+fn a_hello_says_what_the_design_says() {
+    let (_, hello) = start(Alpn::Http1);
+    assert_eq!(hello[..3], [22, 3, 1]);
+    let has = |bytes: &[u8]| hello.windows(bytes.len()).any(|part| part == bytes);
+    let name = [&[0][..], &run(2, b"host.example")].concat();
+    assert!(has(&extension(0, &run(2, &name))));
+    assert!(has(&run(2, &[0x13, 2, 0x13, 1, 0x13, 3])));
+    assert!(has(&extension(43, &[2, 3, 4])));
+    assert!(has(&extension(10, &run(2, &[0, 29, 0, 23, 0, 24]))));
+    assert!(has(&extension(16, &run(2, &run(1, b"http/1.1")))));
+    // No tickets are wanted, and none can be used.
+    assert!(!has(&extension(45, &[1, 1])));
+
+    let mut out = vec![0; MAX_FLIGHT];
+    let long = format!("{}.example", ["a"; 122].join("."));
+    for (host, named) in [("192.0.2.7", false), ("2001:db8::7", false), (&long, true)] {
+        let name = ServerName::parse(host).unwrap();
+        let entropy = Entropy::fixed(1);
+        let (_, length) =
+            ClientHandshake::start(&name, Alpn::None, entropy, [0; 9], &mut out).unwrap();
+        let sent = out[..length]
+            .windows(host.len())
+            .any(|part| part == host.as_bytes());
+        assert_eq!(sent, named, "{host}");
+    }
+    let name = ServerName::parse("a.b").unwrap();
+    let short = &mut out[1..];
+    let refused = ClientHandshake::start(&name, Alpn::None, Entropy::fixed(1), [0; 9], short);
+    assert_eq!(refused.map(|_| ()).unwrap_err(), Error::Buffer);
+}
+
+#[test]
+fn fixed_and_kernel_entropy() {
+    let hello = |entropy| {
+        let mut out = vec![0; MAX_FLIGHT];
+        let name = ServerName::parse("a.b").unwrap();
+        let (_, length) =
+            ClientHandshake::start(&name, Alpn::None, entropy, [0; 9], &mut out).unwrap();
+        out.truncate(length);
+        out
+    };
+    assert_eq!(hello(Entropy::fixed(1)), hello(Entropy::fixed(1)));
+    let (one, other) = (
+        hello(Entropy::system().unwrap()),
+        hello(Entropy::system().unwrap()),
+    );
+    // Random, session and share each differ.
+    assert_ne!(one[11..43], other[11..43]);
+    assert_ne!(one[SESSION..SESSION + 32], other[SESSION..SESSION + 32]);
+    assert_ne!(one[one.len() - 32..], other[other.len() - 32..]);
+}

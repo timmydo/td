@@ -1,0 +1,264 @@
+//! An established connection's records.
+use super::codec::Reader;
+use super::error::CLOSE_NOTIFY;
+use super::message::{HEADER, KEY_UPDATE, NEW_SESSION_TICKET};
+use super::proof::Confirmed;
+use super::record::{self, Kind, Opener, Sealer, MAX_CONTENT, OVERHEAD};
+use super::Error;
+
+const USER_CANCELED: u8 = 90;
+/// How many records in a row may carry no data.
+pub(crate) const MAX_QUIET: u8 = 32;
+/// A server's ticket: two runs of 16-bit length and some integers.
+const MAX_TICKET: usize = 1 << 17;
+const FATAL: u8 = 2;
+const WARNING: u8 = 1;
+
+/// An error that ended a connection, and how many bytes at the start of the
+/// caller's output are the alert to send for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub error: Error,
+    pub written: usize,
+}
+
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl core::error::Error for Failure {}
+
+impl Failure {
+    /// Write the alert under the keys in force, or in the clear before any.
+    pub(crate) fn new(error: Error, sealer: Option<&mut Sealer>, out: &mut [u8]) -> Self {
+        let written = match (error.alert(), sealer) {
+            (Some(code), Some(sealer)) => sealer.seal(Kind::Alert, &[FATAL, code], out),
+            (Some(code), None) => record::plain(Kind::Alert, 3, &[FATAL, code], out),
+            (None, _) => Ok(0),
+        };
+        Self {
+            error,
+            // An output too small for an alert carries none.
+            written: written.unwrap_or(0),
+        }
+    }
+}
+
+/// What a peer's alert means: nothing, an orderly close, or its error.
+pub(crate) fn alert(content: &[u8]) -> Result<bool, Error> {
+    match content {
+        // The level says nothing in TLS 1.3 (RFC 8446 6).
+        [_, CLOSE_NOTIFY] => Ok(true),
+        [_, USER_CANCELED] => Ok(false),
+        [_, code] => Err(Error::Alert(*code)),
+        _ => Err(Error::Decode),
+    }
+}
+
+/// What a record held.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Received<'r> {
+    Data(&'r [u8]),
+    /// Something for the connection alone.
+    Nothing,
+    /// The peer will send no more. This side may.
+    Closed,
+}
+
+/// A connection whose peer is authenticated and whose handshake is confirmed:
+/// the only type that carries application data.
+pub struct Connection {
+    opener: Opener,
+    sealer: Sealer,
+    ticket: Skip,
+    /// The peer asked for a KeyUpdate that it has not been sent.
+    owed: bool,
+    quiet: u8,
+    /// The peer's close_notify has come.
+    closed: bool,
+    reading: bool,
+    writing: bool,
+}
+
+/// A message after the handshake, read a byte at a time: the only one of any
+/// length is a ticket, which is dropped.
+#[derive(Default)]
+struct Skip {
+    header: [u8; HEADER],
+    have: usize,
+    left: usize,
+}
+
+impl Connection {
+    /// What `send` needs beside the data: a KeyUpdate may go before it.
+    pub const ROOM: usize = OVERHEAD + UPDATE.len() + OVERHEAD;
+
+    pub(crate) fn new(_handshake: Confirmed, opener: Opener, sealer: Sealer) -> Self {
+        Self {
+            opener,
+            sealer,
+            ticket: Skip::default(),
+            owed: false,
+            quiet: 0,
+            closed: false,
+            reading: true,
+            writing: true,
+        }
+    }
+
+    /// Whether the peer has closed its side. A stream that ends before this is
+    /// true was cut short, and so was one that failed.
+    pub fn is_peer_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Open one whole record where it lies. `out` takes the alert of a failure,
+    /// after which nothing is received or sent.
+    pub fn receive<'r>(
+        &mut self,
+        record: &'r mut [u8],
+        out: &mut [u8],
+    ) -> Result<Received<'r>, Failure> {
+        if !self.reading {
+            return Err(Failure {
+                error: Error::Closed,
+                written: 0,
+            });
+        }
+        self.open(record).map_err(|error| {
+            let sealer = self.writing.then_some(&mut self.sealer);
+            (self.reading, self.writing) = (false, false);
+            match sealer {
+                Some(sealer) => Failure::new(error, Some(sealer), out),
+                None => Failure { error, written: 0 },
+            }
+        })
+    }
+
+    fn open<'r>(&mut self, record: &'r mut [u8]) -> Result<Received<'r>, Error> {
+        let (Kind::Application, header, body) = record::split(record)? else {
+            return Err(Error::Unexpected);
+        };
+        let (kind, content) = self.opener.open(&header, body)?;
+        if kind != Kind::Handshake && self.ticket.have != 0 {
+            return Err(Error::Unexpected);
+        }
+        match kind {
+            Kind::Application if !content.is_empty() => {
+                self.quiet = 0;
+                return Ok(Received::Data(content));
+            }
+            Kind::Application => {}
+            Kind::Handshake => self.handshake(content)?,
+            Kind::Alert => {
+                if alert(content)? {
+                    (self.closed, self.reading) = (true, false);
+                    return Ok(Received::Closed);
+                }
+            }
+            Kind::ChangeCipherSpec => return Err(Error::Unexpected),
+        }
+        self.quiet += 1;
+        if self.quiet > MAX_QUIET {
+            return Err(Error::Limit);
+        }
+        Ok(Received::Nothing)
+    }
+
+    fn handshake(&mut self, content: &[u8]) -> Result<(), Error> {
+        let mut content = Reader::new(content);
+        if content.is_empty() {
+            return Err(Error::Unexpected);
+        }
+        while !content.is_empty() {
+            if let Some(slot) = self.ticket.header.get_mut(self.ticket.have) {
+                *slot = content.u8()?;
+                self.ticket.have += 1;
+                if self.ticket.have < HEADER {
+                    continue;
+                }
+                let [kind, length @ ..] = self.ticket.header;
+                self.ticket.left = Reader::new(&length).u24()?;
+                match kind {
+                    NEW_SESSION_TICKET if self.ticket.left <= MAX_TICKET => {}
+                    NEW_SESSION_TICKET => return Err(Error::Limit),
+                    KEY_UPDATE if self.ticket.left == 1 => {}
+                    KEY_UPDATE => return Err(Error::Decode),
+                    _ => return Err(Error::Unexpected),
+                }
+            } else {
+                let taken = content.take(self.ticket.left.min(content.rest().len()))?;
+                self.ticket.left -= taken.len();
+                if self.ticket.header.first() == Some(&KEY_UPDATE) {
+                    self.owed |= match taken {
+                        [0] => false,
+                        [1] => true,
+                        _ => return Err(Error::Illegal),
+                    };
+                    // What follows is under the next key, so not in this record.
+                    content.end().map_err(|_| Error::Unexpected)?;
+                    self.opener.update()?;
+                }
+            }
+            if self.ticket.have == HEADER && self.ticket.left == 0 {
+                self.ticket = Skip::default();
+            }
+        }
+        Ok(())
+    }
+
+    /// Seal `data`, at most `MAX_CONTENT`, into `out`, which must have `ROOM`
+    /// more, and return how much of `out` to send. A `Buffer` or `Overflow`
+    /// error is the caller's, and changes nothing.
+    pub fn send(&mut self, data: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        if !self.writing {
+            return Err(Error::Closed);
+        }
+        if data.len() > MAX_CONTENT {
+            return Err(Error::Overflow);
+        }
+        if out.len() < data.len() + Self::ROOM {
+            return Err(Error::Buffer);
+        }
+        let sealed = self.seal(Kind::Application, data, out);
+        // A key half changed is not one to go on with.
+        self.writing = sealed.is_ok();
+        sealed
+    }
+
+    /// Seal the close_notify that ends this side; nothing is sent after it.
+    pub fn close(&mut self, out: &mut [u8]) -> Result<usize, Error> {
+        if !self.writing {
+            return Err(Error::Closed);
+        }
+        if out.len() < 2 + Self::ROOM {
+            return Err(Error::Buffer);
+        }
+        self.writing = false;
+        self.seal(Kind::Alert, &[WARNING, CLOSE_NOTIFY], out)
+    }
+
+    fn seal(&mut self, kind: Kind, content: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        let mut at = 0;
+        if self.owed || self.sealer.is_spent() {
+            at = self.sealer.seal(Kind::Handshake, UPDATE, out)?;
+            self.sealer.update()?;
+            self.owed = false;
+        }
+        let rest = out.get_mut(at..).ok_or(Error::Buffer)?;
+        Ok(at + self.sealer.seal(kind, content, rest)?)
+    }
+}
+
+/// A KeyUpdate that asks for none back.
+const UPDATE: &[u8] = &[KEY_UPDATE, 0, 0, 1, 0];
+
+#[cfg(test)]
+impl Connection {
+    /// As if the key had sealed all it may but one.
+    pub(crate) fn wear(&mut self) {
+        self.sealer.wear();
+    }
+}

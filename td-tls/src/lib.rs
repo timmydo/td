@@ -5,18 +5,25 @@
 //! The modules name each other through `super`, as td-tls-provider's tests
 //! mount this file as a module of their own.
 
-// Until the handshake that uses them.
-#[allow(dead_code)]
+mod client;
+mod codec;
+mod connection;
 mod error;
-#[allow(dead_code)]
+mod exchange;
+mod joiner;
+mod message;
+mod proof;
 mod record;
-#[allow(dead_code)]
 mod schedule;
-#[allow(dead_code)]
+mod signature;
 mod suite;
 #[cfg(test)]
 mod tests;
 
+pub use client::{ClientHandshake, Entropy, Established, Peer, Progress, MAX_FLIGHT};
+pub use connection::{Connection, Failure, Received};
 pub use error::Error;
+pub use message::{Alpn, Certificates, Protocol};
+pub use proof::Trust;
 pub use record::{frame, MAX_CONTENT, MAX_RECORD};
 pub use suite::Suite;
