@@ -7434,23 +7434,34 @@ mod tests {
         // runtime) the duration bound must NOT trip: 50k identical lines — vastly
         // more than any count bound would tolerate — exit 0 and stay GREEN,
         // because it is the DURATION (not the count) the phase bound keys on.
-        // Verified red: dropping the `now - run_start >= repeat_ms` gate (trip on
+        // The window is an hour so that no host is too slow for the burst; the
+        // next test holds the window's edge, on given times.
+        // Verified red: dropping `duration_reason`'s window comparison (trip on
         // volume alone) reds this while the spin test above still passes.
         let (sh, envs) = sh_and_env();
-        // A POSIX `while` counter emits the burst and then EXITS, completing
-        // before the window — no bash `{1..N}` brace expansion (not POSIX) and
-        // no `yes`/`seq` (not every shell host has them). 50000
-        // builtin-`echo` iterations finish in well under the 5s window, so it is
-        // the DURATION, not the count, that a phase bound could key on.
+        // A POSIX `while` counter emits the burst and then EXITS — no bash
+        // `{1..N}` brace expansion (not POSIX) and no `yes`/`seq` (not every
+        // shell host has them).
         let tar_like = "i=0; while [ \"$i\" -lt 50000 ]; do \
             echo 'tar: Ignoring unknown extended header keyword'; i=$((i+1)); done; echo done-ok";
-        let t0 = Instant::now();
-        run_cmd(&sh, &["-c", tar_like], ".", &envs, &w(0, 0, 5000))
+        run_cmd(&sh, &["-c", tar_like], ".", &envs, &w(0, 0, 3_600_000))
             .expect("a healthy high-volume identical burst that COMPLETES must stay green");
-        assert!(
-            t0.elapsed() < Duration::from_secs(30),
-            "the burst must finish well within the window, not wedge"
-        );
+    }
+
+    #[test]
+    fn duration_window_counts_time_and_not_volume() {
+        // 50k repeats inside the window never trip; the one that arrives a
+        // full window after the first does.
+        let why = Mutex::new(None);
+        let mut err = StreamWatch::new();
+        for i in 0..50_000 {
+            account_line(&mut err, b"warning", 0, i / 10, true, "stderr", &why);
+            assert!(duration_reason(&mut err, 0, 5000, "stderr").is_none());
+        }
+        assert_eq!((err.repeats, err.last_line_ms), (50_000, 4999));
+        account_line(&mut err, b"warning", 0, 5000, true, "stderr", &why);
+        assert!(duration_reason(&mut err, 0, 5000, "stderr").is_some());
+        assert!(why.lock().unwrap().is_none());
     }
 
     #[test]
