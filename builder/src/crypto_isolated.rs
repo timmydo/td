@@ -1998,10 +1998,25 @@ fn stage_sources(root: &Path, destination: &Path) -> Result<()> {
     fs::create_dir(destination).map_err(|e| format!("create portable source root: {e}"))?;
     for package in crate::crypto_policy::sources(engine, "td-mta") {
         let source = root.join(package);
+        if !fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir()) {
+            return Err("portable crate roots must be directories, not links".into());
+        }
         let staged = destination.join(package);
         fs::create_dir(&staged).map_err(|e| format!("create portable crate directory: {e}"))?;
-        for name in ["Cargo.toml", "Cargo.lock", "src"] {
-            source_tree(&source.join(name), &staged.join(name), 0)?;
+        let schema: &[&str] = if package == "td-mta-schema" {
+            &["mail.tdb", "statements.tdb"]
+        } else {
+            &[]
+        };
+        for name in ["Cargo.toml", "Cargo.lock", "src"]
+            .into_iter()
+            .chain(schema.iter().copied())
+        {
+            let input = source.join(name);
+            if schema.contains(&name) && !fs::symlink_metadata(&input).is_ok_and(|m| m.is_file()) {
+                return Err("mail schema inputs must be regular files".into());
+            }
+            source_tree(&input, &staged.join(name), 0)?;
         }
         match fs::symlink_metadata(source.join("tests")) {
             Ok(_) => source_tree(&source.join("tests"), &staged.join("tests"), 0)?,
@@ -3882,8 +3897,8 @@ Disassembly of section .text:\n\n\
 
     #[test]
     fn source_staging_excludes_configuration_and_refuses_links_and_missing_inputs() {
-        let scratch = Scratch::create(&std::env::temp_dir(), "td-crypto-test").unwrap();
-        let root = scratch.0.join("checkout");
+        let scratch = crate::test_temp::TempDir::new("td-crypto-test").unwrap();
+        let root = scratch.join("checkout");
         for package in crate::crypto_policy::LOCAL_SOURCES {
             let path = root.join(package);
             fs::create_dir_all(path.join("src")).unwrap();
@@ -3907,6 +3922,7 @@ Disassembly of section .text:\n\n\
                     .iter()
                     .map(move |name| format!("{package}/{directory}/{name}"))
             })
+            .chain(["mail.tdb", "statements.tdb"].map(|name| format!("td-mta-schema/{name}")))
             .collect();
         for relative in &mounted {
             let input = root.join(relative);
@@ -3914,7 +3930,7 @@ Disassembly of section .text:\n\n\
             fs::write(input, relative).unwrap();
         }
         fs::write(root.join("engine/src/not-an-oracle.rs"), "excluded").unwrap();
-        let destination = scratch.0.join("staged");
+        let destination = scratch.join("staged");
         stage_sources(&root, &destination).unwrap();
         for relative in &mounted {
             assert_eq!(
@@ -3923,8 +3939,31 @@ Disassembly of section .text:\n\n\
             );
         }
         assert!(!destination.join("engine/src/not-an-oracle.rs").exists());
+        let schema = root.join("td-mta-schema/mail.tdb");
+        fs::remove_file(&schema).unwrap();
+        assert_eq!(
+            stage_sources(&root, &scratch.join("missing-schema")).unwrap_err(),
+            "mail schema inputs must be regular files"
+        );
+        symlink("statements.tdb", &schema).unwrap();
+        assert_eq!(
+            stage_sources(&root, &scratch.join("linked-schema")).unwrap_err(),
+            "mail schema inputs must be regular files"
+        );
+        fs::remove_file(&schema).unwrap();
+        fs::write(&schema, "restored").unwrap();
+        let package = root.join("td-mta-schema");
+        let retained = scratch.join("retained-schema");
+        fs::rename(&package, &retained).unwrap();
+        symlink(&retained, &package).unwrap();
+        assert_eq!(
+            stage_sources(&root, &scratch.join("linked-package")).unwrap_err(),
+            "portable crate roots must be directories, not links"
+        );
+        fs::remove_file(&package).unwrap();
+        fs::rename(&retained, &package).unwrap();
         fs::remove_file(root.join("td-fido/tests/p256_vectors.txt")).unwrap();
-        assert!(stage_sources(&root, &scratch.0.join("missing-oracle"))
+        assert!(stage_sources(&root, &scratch.join("missing-oracle"))
             .unwrap_err()
             .starts_with("inspect oracle source:"));
         symlink(
@@ -3933,7 +3972,7 @@ Disassembly of section .text:\n\n\
         )
         .unwrap();
         assert_eq!(
-            stage_sources(&root, &scratch.0.join("linked-oracle")).unwrap_err(),
+            stage_sources(&root, &scratch.join("linked-oracle")).unwrap_err(),
             "oracle sources must be regular files, not links"
         );
         fs::remove_file(root.join("td-fido/tests/p256_vectors.txt")).unwrap();
@@ -3953,13 +3992,13 @@ Disassembly of section .text:\n\n\
         .enumerate()
         {
             let source = root.join(relative);
-            let retained = scratch.0.join("retained-oracle-directory");
+            let retained = scratch.join("retained-oracle-directory");
             fs::rename(&source, &retained).unwrap();
             symlink(&retained, &source).unwrap();
             assert_eq!(
                 stage_sources(
                     &root,
-                    &scratch.0.join(format!("linked-oracle-parent-{index}"))
+                    &scratch.join(format!("linked-oracle-parent-{index}"))
                 )
                 .unwrap_err(),
                 "oracle source ancestors must be directories, not links"
@@ -3984,12 +4023,12 @@ Disassembly of section .text:\n\n\
             b"source"
         );
         symlink("lib.rs", root.join("td-mta/src/link.rs")).unwrap();
-        assert!(stage_sources(&root, &scratch.0.join("linked"))
+        assert!(stage_sources(&root, &scratch.join("linked"))
             .unwrap_err()
             .contains("regular files"));
         fs::remove_file(root.join("td-mta/src/link.rs")).unwrap();
         fs::remove_file(root.join("td-mta/Cargo.lock")).unwrap();
-        assert!(stage_sources(&root, &scratch.0.join("missing")).is_err());
+        assert!(stage_sources(&root, &scratch.join("missing")).is_err());
     }
 
     /// Over td-tls what is mounted before is a dependency, staged once.
@@ -4006,6 +4045,9 @@ Disassembly of section .text:\n\n\
             for name in ["Cargo.toml", "Cargo.lock", "src/lib.rs"] {
                 fs::write(root.join(package).join(name), "source").unwrap();
             }
+        }
+        for name in ["mail.tdb", "statements.tdb"] {
+            fs::write(root.join("td-mta-schema").join(name), "source").unwrap();
         }
         let manifest = include_str!("../../td-crypto/Cargo.toml");
         let manifest = crate::crypto_policy::tests::moved(manifest);

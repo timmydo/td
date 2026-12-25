@@ -81,10 +81,11 @@ compiled pin, allowing nested worktrees to use their own runner. Legacy
 `.cargo/config` files remain refused at every level. Automatic build.rs
 files are refused for all pinned local source packages in
 `crypto_policy::LOCAL_SOURCES`. Besides the seven admitted roots,
-td-alloc, td-calendar, td-civil,
-td-encoding, td-fs, td-h1, td-header, td-html, td-json, td-mime, td-nfc,
-td-postgres, td-primitives, td-source-scan, td-std, td-tls, td-unicode and
-td-x509 are pinned and use only td and toolchain crates.
+td-alloc, td-calendar, td-civil, td-db-client, td-db-types,
+td-encoding, td-fs, td-h1, td-header, td-html, td-json, td-mime,
+td-mta-schema, td-nfc, td-postgres, td-primitives, td-source-scan,
+td-std, td-tls, td-unicode and td-x509 are pinned and use only td and
+toolchain crates.
 td-source-scan is td-primitives' dev-dependency. It is pinned
 because the portable builds compile td-primitives' test executables
 (PORTABLE.md), for which Cargo compiles it, and it is in no admitted
@@ -116,6 +117,12 @@ The wrapper verifies private archive copies, reconstructs
 and rehashes extracted sources before cache reuse, uses a fresh Cargo home,
 forces offline/frozen source replacement, and checks Cargo's selected graph.
 A missing, stale or tampered vendor fails; Cargo never fetches a substitute.
+The native td-mta test leg builds td-db-server from the same checkout, for
+the tests that run a real store. This host-only helper follows its
+existing roster policy, not the private crypto active-graph allowlist;
+portable crypto/mail builds and crypto-only qualification do not require it.
+TESTING.md owns helper selection and test-runner bounds; td-mta's
+CONFORMANCE.md owns the fixture's evidence and limits.
 The wrapper qualifies the provisioned host Rust toolchain, with the
 provisioned `cc` (td-link on a td host) as its linker driver only: no
 admitted crate compiles C, and the wrapper sets no C compiler or archiver

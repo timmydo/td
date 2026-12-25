@@ -232,6 +232,7 @@ pub mod storage;
 pub mod store_fs;
 pub mod store_paths;
 pub mod sync;
+pub mod tddb;
 pub mod tls_admission;
 pub mod tls_policy;
 pub mod transmitted_copy;

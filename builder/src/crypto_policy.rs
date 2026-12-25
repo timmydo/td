@@ -20,6 +20,8 @@ pub(crate) const LOCAL_SOURCES: &[&str] = &[
     "td-calendar",
     "td-civil",
     "td-crypto",
+    "td-db-client",
+    "td-db-types",
     "td-encoding",
     "td-fs",
     "td-h1",
@@ -30,6 +32,7 @@ pub(crate) const LOCAL_SOURCES: &[&str] = &[
     "td-json",
     "td-mime",
     "td-mta",
+    "td-mta-schema",
     "td-nfc",
     "td-postgres",
     "td-primitives",
@@ -128,6 +131,8 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
         "td-alloc" => "c648e55769cba00f7ca1fb07dad9151bdbedb442c926c5746005b8303aef0655",
         "td-calendar" => "8cf37d19085214d0c2d1203ed037db144b301fed5aa81a5d474613db9036736b",
         "td-civil" => "61ca8f5e5908a5d51e2f909d3047891c569955bcb376cff900f8d24f649f5581",
+        "td-db-client" => "6cae472bb8ec52e221cf4ef45331fd087e9d236e5581680230baa64f4b91a81e",
+        "td-db-types" => "a0a1e6fcc3012a5e4fd220e808313efd0fe99f9d765a6db082252c0f1f291990",
         "td-encoding" => "0f387a589f5bfb80f165f5a86b4f1045777b4a614e2c6012b472ef5e57b981a8",
         "td-fs" => "cabc6f5579b582907e83c200991f733a561363594f703aa3cb0a2e03f6694f42",
         "td-h1" => "59b1b81ebfbe33a8514906a849a0ba8da4291a0c3d3182b97833fb327a7b48f6",
@@ -137,7 +142,8 @@ pub(crate) fn manifest_pin(name: &str, text: &str) -> Result<(), String> {
         "td-https" => "05cf497c6ca462c6962e50d89114d4abab9f03e84f88d2457a94d9243a5318fe",
         "td-json" => "fe4375787cdad48840095c4ca776fc3d761170e5115a339d4dc6379129f0e120",
         "td-mime" => "fbd6ada3d4a91a6ca8a9958a404f055a9254bd0020a3b3f72abcd24cfb409762",
-        "td-mta" => "71ef9d6bf132207dd1116e67bbd65c08f2c81b59f47999d2d6ac36afe4bc9322",
+        "td-mta" => "f766c4f22a134de8a793a9f8a63823bac94812d9217ac7da8abc53fb12a16ef8",
+        "td-mta-schema" => "ff5a962cc8961193980d856d0b01406226d4dcb885509fae3091980387aa28c5",
         "td-nfc" => "39d752d381e239345e4ba213ea2ce2fb4efb723a4ea9f16f1d8aa1f1173359cf",
         "td-postgres" => "8a328fc8505ddebeda0abca7654013cf3e40228117d91c2abd919333a0a5d0dd",
         "td-primitives" => "0f4961da97adcf372ebebfd6e57e6411d6d5fe4d69cbb62d0b213aad8e4c16d0",
@@ -170,6 +176,8 @@ pub(crate) fn lock_pin(engine: Engine, name: &str, text: &str) -> Result<(), Str
         "td-calendar" => "2ff3499968dbcd6f344b770b95966f79ed4e049ec312fe3285bcc72365f85293",
         "td-civil" => "ec02ec2070400317abe5992803e9497f5cefe3e8337ccd566b04ad4fb6a6fae4",
         "td-crypto" => "6be57fd720ca49ac5b19c82f4cc919b62484499f72c4ffe3f5b71a3f71292654",
+        "td-db-client" => "b5a4890eca6daf61c72bc7844e8f8b4853ddc0213a366faaf789f4d713f2398e",
+        "td-db-types" => "c1ca2ca0842862124825fe233c47c99370f9fd383bb3684b79030d96ef7f729b",
         "td-encoding" => "ff47e0242e7ae8412bec4945e512f34af71dae371b5e2a75925f9aaa6f05e9cb",
         "td-fs" => "d907e7d97198344c058b8403d2a07c08174081bcd8af0f4d9e276c0131766fe2",
         "td-h1" => "9be647d645d38a4637d7243832409656b420bd7308e365e24461d905249d4473",
@@ -179,7 +187,8 @@ pub(crate) fn lock_pin(engine: Engine, name: &str, text: &str) -> Result<(), Str
         "td-https" => "c2b3d599ea6dc86f5bbaa946ca1ab00329e4ec8e1963ee22f07efebf775be7aa",
         "td-json" => "6ac5a50e09d493979e6b7c43a4553489537e428e001be5b44e99942425a0a9d2",
         "td-mime" => "959581604be8f7342e98c1356b80e32bc43527173c5f0fd3e5b9365f6421c614",
-        "td-mta" => "3dcf269905c1aafbca59dd5fab75558c967c024d3cb2a078a0773fc9c7a36eb1",
+        "td-mta" => "d69e1470570209be0752ac5080de30000ca26e76acd38f3aab69615de30d50ae",
+        "td-mta-schema" => "46926dac0b8db67b1c92ae58206bae933023f9ea696b6dd1301138fef8e534a5",
         "td-nfc" => "6b447fb42d5b4e2aa2a02da0817647db6f178d445f8dc3861c7c9a011cce4695",
         "td-postgres" => "855684a250346447ed532fb41d929cafccb26d191ba43d11c11aab9bcab68a0b",
         "td-primitives" => "388616b0ea8bc440730c90424f57a66dd8921b6c6b08ab2518d51d6da561fd13",
@@ -331,12 +340,15 @@ fn active_local(engine: Engine, name: &str) -> impl Iterator<Item = &'static str
     const ACME: &[&str] = &["td-acme", "td-civil", "td-json"];
     const HTTPS: &[&str] = &["td-fs", "td-https"];
     const MAIL: &[&str] = &[
+        "td-db-client",
+        "td-db-types",
         "td-encoding",
         "td-fs",
         "td-header",
         "td-html",
         "td-mime",
         "td-mta",
+        "td-mta-schema",
         "td-nfc",
         "td-postgres",
         "td-unicode",
@@ -978,6 +990,12 @@ pub(crate) mod tests {
             assert!(active_graph(&root, name, &graph).is_err());
         }
         assert_eq!(staged, LOCAL_SOURCES.iter().copied().collect());
+        for engine in [Engine::Rustls, Engine::Td] {
+            for name in ["td-db-client", "td-db-types", "td-mta-schema"] {
+                assert!(sources(engine, "td-mta").any(|source| source == name));
+                assert!(!sources(engine, "td-https").any(|source| source == name));
+            }
+        }
         assert!(active_graph(&root, "td-tls-provider", &tls).is_ok());
         assert!(active_graph(&root, "td-crypto", &tls).is_err());
         assert!(active_graph(&root, "td-tls-provider", &graph).is_err());

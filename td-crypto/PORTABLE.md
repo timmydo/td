@@ -245,7 +245,9 @@ silently claim to have run this separately provisioned portable command.
 
 The driver stages manifests, locks, `src/` and optional `tests/` for
 the pinned mail closure, including td-transport, td-http, td-acme
-and td-source-scan, plus the three test-only oracle files listed
+and td-source-scan. It also stages the regular files
+`td-mta-schema/mail.tdb` and `td-mta-schema/statements.tdb` included by
+the mail schema library and the three test-only oracle files listed
 below. The gateway crate stays outside this build. The driver
 refuses symlinks and special files. It
 rechecks staged manifest/lock pins, reconstructs the verified vendor tree,

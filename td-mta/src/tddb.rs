@@ -1,0 +1,42 @@
+//! The mail store on td-db: its schema and the connections to it.
+use crate::ports::Error;
+use td_alloc::Budget;
+use td_crypto::{Crypto, Digest, Provider};
+use td_db_client::schema::{ErrorKind, Schema};
+use td_mta_schema::SCHEMA;
+
+mod socket;
+pub use socket::{endpoint, ConnectError, RoleSocket, STEP};
+
+/// The schema every connection names in its hello, with the digest of the
+/// same bytes.
+pub struct MailSchema {
+    schema: Schema<'static>,
+    digest: [u8; 32],
+}
+
+impl MailSchema {
+    pub fn load(budget: &Budget) -> Result<Self, Error> {
+        let schema = Schema::parse(SCHEMA.as_bytes(), budget).map_err(|e| match e.kind {
+            ErrorKind::Alloc => Error::Capacity,
+            _ => Error::Corrupt,
+        })?;
+        let mut hash = Provider.sha256()?;
+        hash.update(schema.source())?;
+        Ok(Self {
+            schema,
+            digest: hash.finish()?,
+        })
+    }
+
+    pub fn schema(&self) -> &Schema<'static> {
+        &self.schema
+    }
+
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+}
+
+#[cfg(test)]
+mod tests;

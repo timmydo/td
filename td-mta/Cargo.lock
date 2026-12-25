@@ -147,6 +147,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-db-client"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-db-types",
+]
+
+[[package]]
+name = "td-db-types"
+version = "0.1.0"
+
+[[package]]
 name = "td-encoding"
 version = "0.1.0"
 dependencies = [
@@ -212,15 +224,26 @@ dependencies = [
  "td-calendar",
  "td-civil",
  "td-crypto",
+ "td-db-client",
+ "td-db-types",
  "td-fs",
  "td-header",
  "td-html",
  "td-http",
  "td-json",
  "td-mime",
+ "td-mta-schema",
  "td-nfc",
  "td-postgres",
  "td-transport",
+]
+
+[[package]]
+name = "td-mta-schema"
+version = "0.1.0"
+dependencies = [
+ "td-db-client",
+ "td-db-types",
 ]
 
 [[package]]

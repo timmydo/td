@@ -107,9 +107,10 @@ helper executable.
 
 The allocation probe also links td-calendar to compile the shared mail
 date parser in its measured process. The direct production dependencies
-are the local `td-acme`, `td-alloc`, `td-civil`, `td-crypto`, `td-fs`,
+are the local `td-acme`, `td-alloc`, `td-civil`, `td-crypto`,
+`td-db-client`, `td-db-types`, `td-fs`,
 `td-header`, `td-html`, `td-http`, `td-json`, `td-mime`, `td-nfc`,
-`td-postgres` and `td-transport` crates. `td-postgres` is
+`td-mta-schema`, `td-postgres` and `td-transport` crates. `td-postgres` is
 the synchronous PostgreSQL client (td-postgres/DESIGN.md). Std-only `td-fs` owns
 bounded private Unix socket dialing and checks, real-file opening, bounded
 reads, file replacement and disposable fixture directories. POSTGRES.md, [8. Connection, bootstrap and serving startup](POSTGRES.md#8-connection-bootstrap-and-serving-startup), owns the Unix socket transport, SCRAM

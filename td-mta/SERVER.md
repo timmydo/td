@@ -46,6 +46,16 @@ is refused because something else changed the account first, nothing was
 written: the process reads again and retries within its deadline, unless the
 client named the state it expected.
 
+A job, such as one received message or one JMAP request, has its own deadline.
+Each request to the store and its answer have ten seconds of that, or what is
+left of the job if that is less, so a slow job is not cut off while the store
+keeps answering. The store closes a connection that is idle for 60 seconds, or
+for 10 seconds inside a snapshot. A job that has to wait for another server
+therefore holds no snapshot while it waits, and connects again afterwards. The
+relay holds a message under a lease of 30 seconds that it renews while the
+smart host is still answering, so a long send neither ends at a fixed time nor
+lets a second process take the message.
+
 ## Not supported
 
 - Replicas and a second live copy. Backups are the protection against loss.

@@ -12,8 +12,8 @@ The td-transport, td-http, td-acme, td-https and td-mta locks have exactly
 the same registry packages as td-crypto. Their local sources differ.
 Both services use td-transport, td-http and td-acme alongside td-alloc,
 td-calendar, td-civil, td-fs, td-h1, td-json and td-std. The mail lock also
-includes td-encoding, td-header, td-html, td-mime, td-nfc, td-postgres
-and td-unicode.
+includes td-db-client, td-db-types, td-encoding, td-header, td-html,
+td-mime, td-mta-schema, td-nfc, td-postgres and td-unicode.
 
 td-tls-provider's lock holds Rustls 0.23.49 with no backend feature (custom
 provider, std, TLS 1.2) and local std-only td-primitives. Its selected graph

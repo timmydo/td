@@ -7529,6 +7529,12 @@ fn joined_quoted(text: &str) -> String {
         .collect()
 }
 
+// td-mta's tests run the td-db-server that its test wrapper builds, which
+// no manifest of td-mta names.
+fn mail_fixture(reader: &str, input: &str) -> bool {
+    reader == "td-mta" && input == "td-db-server"
+}
+
 fn crate_reader_graph(root: &Path, roster: &[GateCrate]) -> Result<CrateReaderGraph, String> {
     let mut out: Vec<(String, Vec<String>)> = roster
         .iter()
@@ -7562,6 +7568,7 @@ fn crate_reader_graph(root: &Path, roster: &[GateCrate]) -> Result<CrateReaderGr
             if manifest_names(&manifest, &read.name)
                 || (reads_boot_dates && read.name == "td-calendar")
                 || (reader.native_compositor_tests && read.name == "td-compositor")
+                || mail_fixture(&reader.name, &read.name)
             {
                 if let Some((_, readers)) = out.iter_mut().find(|(n, _)| *n == read.name) {
                     push_unique(readers, &reader.name);
@@ -7684,12 +7691,16 @@ const MAIL_EDGES: &[&str] = &[
     "td-calendar",
     "td-civil",
     "td-crypto",
+    "td-db-client",
+    "td-db-server",
+    "td-db-types",
     "td-fs",
     "td-header",
     "td-html",
     "td-http",
     "td-json",
     "td-mime",
+    "td-mta-schema",
     "td-nfc",
     "td-postgres",
     "td-transport",
@@ -8476,7 +8487,8 @@ fn close_over_changed_readers(
                     continue;
                 }
                 let whole = reader.path_dependencies.contains(&donor)
-                    || (reader.native_compositor_tests && donor == "td-compositor");
+                    || (reader.native_compositor_tests && donor == "td-compositor")
+                    || mail_fixture(consumer, &donor);
                 if let Some((files, beyond)) = scope.filter(|_| !whole) {
                     if !inputs.contains_key(consumer) {
                         let (text, manifest, complete) =
@@ -15477,6 +15489,7 @@ mod tests {
                 "td-db-server",
                 "td-db-types",
                 "td-forge",
+                "td-mta",
                 "td-mta-schema",
             ]
         );
@@ -15889,6 +15902,15 @@ mod tests {
         let narrow = cargo_test_cmds(&root, &changed).unwrap();
         assert!(narrow.iter().any(|cmd| is_workspace_cmd(cmd)));
         assert_ne!(narrow, all);
+        // These fixture sources have no computed includes. The server
+        // edge must survive first-hop narrowing without any path hint.
+        let commands = cargo_test_cmds(&root, &["td-db-server/src/lib.rs".into()]).unwrap();
+        assert!(
+            commands
+                .iter()
+                .any(|c| cmd_manifest_crate(c) == Some("td-mta")),
+            "{commands:?}"
+        );
         // A diagnostic string also counts as an edge in the conservative graph.
         std::fs::write(
             root.join("td-mta/src/lib.rs"),
@@ -19287,7 +19309,14 @@ mod tests {
         let (paths, dev_paths) = manifest_path_dependencies("td-mta", admitted).unwrap();
         assert!(paths.iter().all(|name| name.starts_with("td-")));
         assert_eq!(dev_paths, ["td-calendar"]);
-        assert!(paths.iter().any(|name| name == "td-postgres"));
+        for expected in [
+            "td-db-client",
+            "td-db-types",
+            "td-mta-schema",
+            "td-postgres",
+        ] {
+            assert!(paths.iter().any(|name| name == expected));
+        }
         for line in [
             "tokio-postgres = { version = \"=0.7.18\", default-features = false }",
             crate::crypto_policy::DEPENDENCIES[0],

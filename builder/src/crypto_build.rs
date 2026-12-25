@@ -138,6 +138,7 @@ pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
             .env("RUSTC_WORKSPACE_WRAPPER", "")
             .env("CARGO_ENCODED_RUSTFLAGS", "")
             .env_remove("TD_MTA_TEST_TLS_PEER")
+            .env_remove("TD_MTA_TEST_DB_SERVER")
             .env_remove("TD_MTA_PORTABLE_CLI")
             .env(crate::stage0::target_linker_var(&host), &cc)
             .stdin(Stdio::null());
@@ -194,6 +195,19 @@ pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
                 peer,
                 "td_crypto",
                 crate::crypto_isolated::ArtifactKind::LibraryTest,
+                &target,
+            )?,
+        );
+        let mut server = command("build", "td-db-server/Cargo.toml");
+        // Unoptimised, its largest transactions can take longer than a store allows.
+        server.args(["--config", "profile.dev.opt-level=1"]);
+        server.args(["--bin", "td-db-server"]);
+        cmd.env(
+            "TD_MTA_TEST_DB_SERVER",
+            fixture_executable(
+                server,
+                "td-db-server",
+                crate::crypto_isolated::ArtifactKind::Installed,
                 &target,
             )?,
         );
