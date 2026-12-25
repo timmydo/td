@@ -7,7 +7,6 @@
 //! changed or removed after it was attached does not change the message.
 
 use crate::compose;
-use std::collections::BinaryHeap;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -28,17 +27,13 @@ pub fn start_folder() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// The most directory entries one listing examines, hidden and odd
-/// ones included, so a folder of very many is read to a bound, not whole.
-pub const EXAMINED: usize = 16 * finder::ENTRIES;
-
 /// A folder for the finder: its subfolders and regular files as a
 /// listing, folders first, each sorted with case aside. What is shown is
 /// the first `finder::ENTRIES` in that order of those among the first
-/// `EXAMINED` entries read, and the first `finder::LISTING_BYTES` of
+/// `finder::EXAMINED` entries read, and the first `finder::LISTING_BYTES` of
 /// their text, so it does not hang on the order the folder is read in;
 /// the listing says it was cut short when an entry that would be listed
-/// was left out or the read stopped at `EXAMINED`. A link is followed to learn
+/// was left out or the read stopped at `finder::EXAMINED`. A link is followed to learn
 /// what it is, a folder shown marked `link`; a file shows its size and
 /// is disabled past `ceiling`. A name beginning `.` unless `hidden`, an
 /// entry that is neither a folder nor a regular file (a pipe, a socket,
@@ -46,83 +41,50 @@ pub const EXAMINED: usize = 16 * finder::ENTRIES;
 /// a name that is not text or that the finder cannot show, are left out.
 pub fn list_folder(path: &Path, ceiling: u64, hidden: bool) -> Result<finder::Listing, String> {
     let named = |e: io::Error| format!("{}: {e}", path.display());
-    // (folders before files, the name with case aside, the name, the
-    // size, a link): a max-heap keeps the first ENTRIES in that order.
-    let mut kept: BinaryHeap<(bool, String, String, u64, bool)> = BinaryHeap::new();
-    let mut truncated = false;
-    for (seen, entry) in fs::read_dir(path).map_err(named)?.enumerate() {
-        if seen >= EXAMINED {
-            truncated = true;
-            break;
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        // A hidden name unless asked for, and one the finder would
-        // refuse, take no place.
-        if (!hidden && name.starts_with('.'))
-            || name.len() > finder::NAME_BYTES
-            || name.chars().any(char::is_control)
-        {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let metadata = if kind.is_symlink() {
-            fs::metadata(entry.path())
-        } else {
-            entry.metadata()
-        };
-        let Ok(metadata) = metadata else {
-            continue;
-        };
-        if !metadata.is_dir() && !metadata.is_file() {
-            continue;
-        }
-        kept.push((
-            metadata.is_file(),
-            name.to_lowercase(),
-            name,
-            metadata.len(),
-            kind.is_symlink(),
-        ));
-        if kept.len() > finder::ENTRIES {
-            kept.pop();
-            truncated = true;
-        }
-    }
-    let mut entries = Vec::with_capacity(kept.len());
-    let mut bytes = 0usize;
-    let candidates = kept
-        .into_sorted_vec()
-        .into_iter()
-        .map(|(file, _, name, size, link)| {
-            if file {
-                finder::Entry::new(&name, &size_text(size), finder::Kind::File, size <= ceiling)
-            } else {
-                finder::Entry::new(
-                    &name,
-                    if link { "link" } else { "" },
-                    finder::Kind::Folder,
-                    true,
-                )
+    let admission = td_alloc::Alloc::UNLIMITED;
+    finder::scan_in(
+        fs::read_dir(path).map_err(named)?,
+        |entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_str().map(str::to_string)?;
+            if !finder::listed_name(&name, hidden) {
+                return None;
             }
-        });
-    for entry in candidates.flatten() {
-        let next = bytes.saturating_add(entry.name().len() + entry.meta().len());
-        if next > finder::LISTING_BYTES {
-            truncated = true;
-            break;
-        }
-        bytes = next;
-        entries.push(entry);
-    }
-    finder::Listing::new(&path.to_string_lossy(), entries, truncated)
-        .map_err(|e| format!("{}: {e}", path.display()))
+            let kind = entry.file_type().ok()?;
+            let metadata = if kind.is_symlink() {
+                fs::metadata(entry.path())
+            } else {
+                entry.metadata()
+            }
+            .ok()?;
+            let listed = if metadata.is_dir() {
+                finder::Kind::Folder
+            } else if metadata.is_file() {
+                finder::Kind::File
+            } else {
+                return None;
+            };
+            Some(finder::Candidate {
+                kind: listed,
+                folded: name.to_lowercase(),
+                name,
+                details: (metadata.len(), kind.is_symlink()),
+            })
+        },
+        |name, kind, (size, link)| {
+            if kind == finder::Kind::File {
+                let enabled = size <= ceiling;
+                finder::Entry::new_in(name, &size_text(size), kind, enabled, &admission)
+            } else {
+                finder::Entry::new_in(name, if link { "link" } else { "" }, kind, true, &admission)
+            }
+        },
+        &admission,
+    )
+    .and_then(|(entries, truncated)| {
+        finder::Listing::new_in(&path.to_string_lossy(), entries, truncated, &admission)
+    })
+    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A size as a row's meta: bytes, or the largest binary unit it reaches,

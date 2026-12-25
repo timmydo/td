@@ -3703,6 +3703,16 @@ through one caller policy. The consumer supplies the entry vector.
 `set_listing_in` reserves before changing the listing, so a refusal keeps
 the previous folder, query, note and selection.
 
+Mail, Pass and Agent classify local directory entries for
+`finder::scan_in`. It examines at most 16 times the listing count
+limit, including skipped items, and retains the first 4096 in folder,
+folded-name and exact-name order, breaking ties by the supplied details.
+Labels are made in that order up to the listing byte limit. A further
+input or an entry omitted at either listing limit marks the result
+truncated. The caller supplies the allocation policy, folding, metadata,
+link handling, visibility and file eligibility. Agent validates the
+broker's reply independently on receipt.
+
 `finder::Controller` lays a path row, a filter `TextEntry`, the entries as
 a `List` and a status row inside one rectangle: four `ROW`s and twenty
 cells at least, the list taking the whole rows between, else `NoRoom`. It

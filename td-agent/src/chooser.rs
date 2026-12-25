@@ -13,7 +13,6 @@
 //! `Folders` it is told, which may have come from far away, so `listing` holds
 //! them to the finder's bounds and takes nothing on trust.
 
-use std::collections::BinaryHeap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -27,8 +26,6 @@ use td_ui::window::{Input, PointerPhase};
 pub const NOTE: &str = "Return enters, Backspace goes up, Ctrl+Return works here, Escape cancels";
 /// How soon a second press on a row enters it, as the picker's does.
 const DOUBLE_PRESS: Duration = Duration::from_millis(400);
-/// The most directory entries one listing reads, as td-mail's finder.
-const EXAMINED: usize = 16 * finder::ENTRIES;
 /// The most folders one request may have the broker try.
 const CANDIDATES: usize = 16;
 
@@ -202,73 +199,61 @@ pub(crate) fn first_readable(
 }
 
 /// The folders in `path`, sorted by name with case aside: at most
-/// `finder::ENTRIES` of the first `EXAMINED` entries read, cut short, and
+/// `finder::ENTRIES` of the first `finder::EXAMINED` entries read, cut short, and
 /// said to be, past either or past `finder::LISTING_BYTES`. A link is
 /// followed to learn whether it is a folder.
 pub fn list_folders(path: &Path) -> Result<Folders, String> {
     let named = |e: std::io::Error| format!("{}: {e}", path.display());
-    // (the name with case aside, the name, a link, a repository): a
-    // max-heap keeps the first ENTRIES in that order.
-    let mut kept: BinaryHeap<(String, String, bool, bool)> = BinaryHeap::new();
-    let mut truncated = false;
-    for (seen, entry) in fs::read_dir(path).map_err(named)?.enumerate() {
-        if seen >= EXAMINED {
-            truncated = true;
-            break;
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name.starts_with('.')
-            || name.len() > finder::NAME_BYTES
-            || name.chars().any(char::is_control)
-        {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let folder = if kind.is_symlink() {
-            fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir())
-        } else {
-            kind.is_dir()
-        };
-        if !folder {
-            continue;
-        }
-        let repository = crate::workspace::is_repository(&entry.path());
-        kept.push((name.to_lowercase(), name, kind.is_symlink(), repository));
-        if kept.len() > finder::ENTRIES {
-            kept.pop();
-            truncated = true;
-        }
-    }
-    let mut entries = Vec::with_capacity(kept.len());
-    let mut bytes = 0usize;
-    for (_, name, link, repository) in kept.into_sorted_vec() {
-        let meta = match (link, repository) {
-            (true, true) => "git, link",
-            (true, false) => "link",
-            (false, true) => "git",
-            (false, false) => "",
-        };
-        if Entry::new(&name, meta, Kind::Folder, true).is_err() {
-            continue;
-        }
-        let next = bytes.saturating_add(name.len() + meta.len());
-        if next > finder::LISTING_BYTES {
-            truncated = true;
-            break;
-        }
-        bytes = next;
-        entries.push((name, meta.to_string()));
+    let admission = td_alloc::Alloc::UNLIMITED;
+    let failed = |e: finder::Error| {
+        td_alloc::format_in(&admission, format_args!("{}: {e}", path.display())).unwrap_or_default()
+    };
+    let (entries, truncated) = finder::scan_in(
+        fs::read_dir(path).map_err(named)?,
+        |entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_str().map(str::to_string)?;
+            if !finder::listed_name(&name, false) {
+                return None;
+            }
+            let kind = entry.file_type().ok()?;
+            let folder = if kind.is_symlink() {
+                fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir())
+            } else {
+                kind.is_dir()
+            };
+            if !folder {
+                return None;
+            }
+            let repository = crate::workspace::is_repository(&entry.path());
+            Some(finder::Candidate {
+                kind: Kind::Folder,
+                folded: name.to_lowercase(),
+                name,
+                details: (kind.is_symlink(), repository),
+            })
+        },
+        |name, kind, (link, repository)| {
+            let meta = match (link, repository) {
+                (true, true) => "git, link",
+                (true, false) => "link",
+                (false, true) => "git",
+                (false, false) => "",
+            };
+            Entry::new_in(name, meta, kind, true, &admission)
+        },
+        &admission,
+    )
+    .map_err(failed)?;
+    let mut labels = td_alloc::with_capacity_in(&admission, entries.len())
+        .map_err(|_| failed(finder::Error::Allocation))?;
+    for entry in entries {
+        td_alloc::push_in(&admission, &mut labels, entry.into_labels())
+            .map_err(|_| failed(finder::Error::Allocation))?;
     }
     let folders = Folders {
         folder: path.to_path_buf(),
-        entries,
+        entries: labels,
         truncated,
     };
     // Said now rather than by the window that could not list it.
@@ -359,6 +344,9 @@ impl Chooser {
             Ok(folder) => {
                 self.folder = folder;
                 let _ = self.finder.set_note(NOTE);
+            }
+            Err(e) if e.is_empty() => {
+                let _ = self.finder.set_note("folder listing failed");
             }
             Err(e) => self.say(&e),
         }
@@ -586,6 +574,8 @@ mod tests {
         assert_eq!(chooser.folder(), Path::new("/far/away"));
         assert_eq!(names(chooser.listing()).len(), 2);
 
+        chooser.answered(Err(String::new()), None);
+        assert_eq!(chooser.finder.note(), "folder listing failed");
         chooser.answered(Err("/far/away/two: no\nway".into()), None);
         assert_eq!(chooser.folder(), Path::new("/far/away"));
         assert_eq!(names(chooser.listing()).len(), 2);

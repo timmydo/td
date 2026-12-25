@@ -3,7 +3,6 @@
 //! copy read for import. Only the vault's ciphertext crosses here; no
 //! notebook text does.
 
-use std::collections::BinaryHeap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -35,10 +34,6 @@ pub fn store_folder() -> PathBuf {
         .unwrap_or_else(start_folder)
 }
 
-/// The most directory entries one listing examines, so a folder of very
-/// many is read to a bound, not whole.
-const EXAMINED: usize = 16 * finder::ENTRIES;
-
 /// A folder for the finder: its subfolders, then its regular files, each
 /// sorted with case aside, to the finder's bounds; the listing says when
 /// it was cut short. A file is enabled only when `files` names the
@@ -48,76 +43,50 @@ const EXAMINED: usize = 16 * finder::ENTRIES;
 /// cannot show are left out.
 pub fn list_folder(path: &Path, files: Option<u64>) -> Result<finder::Listing, String> {
     let named = |error: io::Error| format!("{}: {error}", path.display());
-    // (a file, the name with case aside, the name, the size, a link): a
-    // max-heap keeps the first ENTRIES in that order.
-    let mut kept: BinaryHeap<(bool, String, String, u64, bool)> = BinaryHeap::new();
-    let mut truncated = false;
-    for (seen, entry) in fs::read_dir(path).map_err(named)?.enumerate() {
-        if seen >= EXAMINED {
-            truncated = true;
-            break;
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if name.starts_with('.')
-            || name.len() > finder::NAME_BYTES
-            || name.chars().any(char::is_control)
-        {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let metadata = if kind.is_symlink() {
-            fs::metadata(entry.path())
-        } else {
-            entry.metadata()
-        };
-        let Ok(metadata) = metadata else {
-            continue;
-        };
-        if !metadata.is_dir() && !metadata.is_file() {
-            continue;
-        }
-        kept.push((
-            metadata.is_file(),
-            name.to_lowercase(),
-            name,
-            metadata.len(),
-            kind.is_symlink(),
-        ));
-        if kept.len() > finder::ENTRIES {
-            kept.pop();
-            truncated = true;
-        }
-    }
-    let mut entries = Vec::with_capacity(kept.len());
-    let mut bytes = 0usize;
-    for (file, _, name, size, link) in kept.into_sorted_vec() {
-        let entry = if file {
-            let enabled = files.is_some_and(|ceiling| size <= ceiling);
-            finder::Entry::new(&name, &size_text(size), finder::Kind::File, enabled)
-        } else {
-            let meta = if link { "link" } else { "" };
-            finder::Entry::new(&name, meta, finder::Kind::Folder, true)
-        };
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let next = bytes.saturating_add(entry.name().len() + entry.meta().len());
-        if next > finder::LISTING_BYTES {
-            truncated = true;
-            break;
-        }
-        bytes = next;
-        entries.push(entry);
-    }
-    finder::Listing::new(&path.to_string_lossy(), entries, truncated)
-        .map_err(|error| format!("{}: {error}", path.display()))
+    let admission = td_alloc::Alloc::UNLIMITED;
+    finder::scan_in(
+        fs::read_dir(path).map_err(named)?,
+        |entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_str().map(str::to_owned)?;
+            if !finder::listed_name(&name, false) {
+                return None;
+            }
+            let kind = entry.file_type().ok()?;
+            let metadata = if kind.is_symlink() {
+                fs::metadata(entry.path())
+            } else {
+                entry.metadata()
+            }
+            .ok()?;
+            let listed = if metadata.is_dir() {
+                finder::Kind::Folder
+            } else if metadata.is_file() {
+                finder::Kind::File
+            } else {
+                return None;
+            };
+            Some(finder::Candidate {
+                kind: listed,
+                folded: name.to_lowercase(),
+                name,
+                details: (metadata.len(), kind.is_symlink()),
+            })
+        },
+        |name, kind, (size, link)| {
+            if kind == finder::Kind::File {
+                let enabled = files.is_some_and(|ceiling| size <= ceiling);
+                finder::Entry::new_in(name, &size_text(size), kind, enabled, &admission)
+            } else {
+                finder::Entry::new_in(name, if link { "link" } else { "" }, kind, true, &admission)
+            }
+        },
+        &admission,
+    )
+    .and_then(|(entries, truncated)| {
+        finder::Listing::new_in(&path.to_string_lossy(), entries, truncated, &admission)
+    })
+    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A size as a row's meta: bytes, or KiB, MiB and GiB to a whole unit;

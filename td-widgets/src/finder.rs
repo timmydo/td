@@ -76,7 +76,7 @@ fn copy_text(
 }
 
 /// What an entry is: a folder the finder can descend into, or a file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Kind {
     Folder,
     File,
@@ -131,6 +131,10 @@ impl Entry {
     pub fn meta(&self) -> &str {
         &self.meta
     }
+    /// Transfer the two labels to a broker's reply.
+    pub fn into_labels(self) -> (String, String) {
+        (self.name, self.meta)
+    }
     pub fn kind(&self) -> Kind {
         self.kind
     }
@@ -148,6 +152,81 @@ impl Entry {
     fn bytes(&self) -> usize {
         self.name.capacity() + self.meta.capacity()
     }
+}
+
+/// The maximum number of inputs classified by a bounded directory scan.
+pub const EXAMINED: usize = 16 * ENTRIES;
+
+/// Apply the name policy before reading metadata.
+pub fn listed_name(name: &str, hidden: bool) -> bool {
+    !name.is_empty()
+        && (hidden || !name.starts_with('.'))
+        && name.len() <= NAME_BYTES
+        && !name.chars().any(char::is_control)
+}
+
+/// A candidate in folders-first order. The caller supplies the folded
+/// name and the facts needed to label a retained entry.
+#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Candidate<T> {
+    pub kind: Kind,
+    pub folded: String,
+    pub name: String,
+    pub details: T,
+}
+
+/// Classify raw directory items, skipped and unreadable ones included in
+/// the scan bound. Only label candidates retained after sorting.
+pub fn scan_in<I, T: Ord>(
+    items: impl IntoIterator<Item = I>,
+    mut classify: impl FnMut(I) -> Option<Candidate<T>>,
+    mut label: impl FnMut(&str, Kind, T) -> Result<Entry, Error>,
+    admission: &dyn td_alloc::Reservations,
+) -> Result<(Vec<Entry>, bool), Error> {
+    let discard_tail = |kept: &mut Vec<Candidate<T>>| {
+        kept.select_nth_unstable(ENTRIES);
+        kept.truncate(ENTRIES);
+    };
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    for (seen, item) in items.into_iter().enumerate() {
+        if seen >= EXAMINED {
+            truncated = true;
+            break;
+        }
+        let Some(candidate) = classify(item) else {
+            continue;
+        };
+        td_alloc::push_in(admission, &mut kept, candidate).map_err(|_| Error::Allocation)?;
+        // Discard a batch at once. No later input can promote it into
+        // the first ENTRIES, even when directory order is arbitrary.
+        if kept.len() == 2 * ENTRIES {
+            discard_tail(&mut kept);
+            truncated = true;
+        }
+    }
+    if kept.len() > ENTRIES {
+        discard_tail(&mut kept);
+        truncated = true;
+    }
+    kept.sort_unstable();
+    let mut entries =
+        td_alloc::with_capacity_in(admission, kept.len()).map_err(|_| Error::Allocation)?;
+    let mut bytes = 0;
+    for candidate in kept {
+        if bytes == LISTING_BYTES {
+            truncated = true;
+            break;
+        }
+        let entry = label(&candidate.name, candidate.kind, candidate.details)?;
+        bytes += entry.text_bytes();
+        if bytes > LISTING_BYTES {
+            truncated = true;
+            break;
+        }
+        td_alloc::push_in(admission, &mut entries, entry).map_err(|_| Error::Allocation)?;
+    }
+    Ok((entries, truncated))
 }
 
 /// One folder as the consumer read it: its path as shown, its entries in

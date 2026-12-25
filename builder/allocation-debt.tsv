@@ -836,10 +836,9 @@ td-agent/src/card.rs	allocating-conversion	7
 td-agent/src/card.rs	allocation-macro	21
 td-agent/src/card.rs	heap-owner	1
 td-agent/src/card.rs	unchecked-growth-or-clone	17
-td-agent/src/chooser.rs	allocating-constructor	1
-td-agent/src/chooser.rs	allocating-conversion	13
+td-agent/src/chooser.rs	allocating-conversion	12
 td-agent/src/chooser.rs	allocation-macro	11
-td-agent/src/chooser.rs	unchecked-growth-or-clone	6
+td-agent/src/chooser.rs	unchecked-growth-or-clone	4
 td-agent/src/classifier.rs	allocating-conversion	20
 td-agent/src/classifier.rs	allocation-macro	40
 td-agent/src/classifier.rs	unchecked-growth-or-clone	39
@@ -2199,10 +2198,9 @@ td-luks/src/write.rs	allocating-constructor	3
 td-luks/src/write.rs	allocating-conversion	22
 td-luks/src/write.rs	allocation-macro	61
 td-luks/src/write.rs	unchecked-growth-or-clone	23
-td-mail/src/attach.rs	allocating-constructor	1
 td-mail/src/attach.rs	allocating-conversion	10
 td-mail/src/attach.rs	allocation-macro	12
-td-mail/src/attach.rs	unchecked-growth-or-clone	5
+td-mail/src/attach.rs	unchecked-growth-or-clone	3
 td-mail/src/backend.rs	allocating-constructor	4
 td-mail/src/backend.rs	allocating-conversion	136
 td-mail/src/backend.rs	allocation-macro	39
@@ -3169,10 +3167,8 @@ td-pass/src/backend/trusted.rs	allocating-constructor	1
 td-pass/src/backend/trusted.rs	allocating-conversion	10
 td-pass/src/backend/trusted.rs	allocation-macro	14
 td-pass/src/backend/trusted.rs	unchecked-growth-or-clone	23
-td-pass/src/files.rs	allocating-constructor	1
 td-pass/src/files.rs	allocating-conversion	3
 td-pass/src/files.rs	allocation-macro	12
-td-pass/src/files.rs	unchecked-growth-or-clone	2
 td-pass/src/frames.rs	allocating-constructor	1
 td-pass/src/frames.rs	allocating-conversion	1
 td-pass/src/frames.rs	unchecked-growth-or-clone	3
