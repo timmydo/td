@@ -15,6 +15,7 @@ mod folders;
 mod index;
 mod publish;
 mod receive;
+mod sending;
 mod service;
 mod socket;
 mod update;
@@ -22,6 +23,7 @@ pub(crate) mod view;
 pub use api::Api;
 pub use index::Pass;
 pub use receive::{Backend, Limits};
+pub use sending::Sending;
 pub use service::{Quotas, Selection, Service};
 pub use socket::{endpoint, ConnectError, RoleSocket, STEP};
 

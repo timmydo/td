@@ -6,7 +6,7 @@ use super::{
 };
 
 /// A draft in the Inbox as td-mail describes it, with more properties.
-fn draft(more: Json) -> Json {
+pub(super) fn draft(more: Json) -> Json {
     let mut draft = json!({
         "mailboxIds": {inbox(): true},
         "keywords": {"$draft": true, "$seen": true},

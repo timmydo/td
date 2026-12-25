@@ -7,7 +7,7 @@
 )]
 use super::{
     publish::Stop, view::View, Api, Backend, Limits, MailSchema, Quotas, RoleSocket, Selection,
-    Service,
+    Sending, Service,
 };
 use crate::{
     admission::{logical, timers::NetworkLimits, DiskLimits, ViewMode, WorkLimits},
@@ -15,6 +15,7 @@ use crate::{
     config::{
         endpoint::Origin,
         identities::AccountView,
+        preimage,
         routing::{AliasSlot, Builder, DomainSlot, Routing},
         syntax::Location,
     },
@@ -26,7 +27,8 @@ use crate::{
     https_api_storage::RequestMemory,
     https_download::Failure as Unserved,
     https_upload::Backend as _,
-    ids::{AccountId, DeviceId, EmailId, MailboxId, StoreEpoch},
+    identity_catalog::Catalog,
+    ids::{AccountId, DeviceId, EmailId, IdentityId, MailboxId, StoreEpoch},
     jmap_session::{Concurrency, Session as JmapSession},
     ownership::SlotState,
     ports::{Clock, CommitFailure, Deadline, Error, FlushProgress, IoProgress, Transport},
@@ -43,7 +45,7 @@ use crate::{
 use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, OnceLock},
     time::{Duration, Instant},
 };
 use td_alloc::{Alloc, Budget};
@@ -58,6 +60,7 @@ mod changes;
 mod drafts;
 mod relay;
 mod search;
+mod sending;
 mod store_server;
 use relay::{Cut, Relay};
 use store_server::Store;
@@ -67,11 +70,32 @@ const VERSION: [u8; 16] = [9; 16];
 const ALICE: AccountId = AccountId::from_bytes([1; 16]);
 const BOB: AccountId = AccountId::from_bytes([2; 16]);
 const HOST: &str = "mx.example.test";
+const IDENTITY: IdentityId = IdentityId::from_bytes([10; 16]);
 const MESSAGE: &str = "From: Carol <carol@sender.test>\r\n\
 To: alice@example.test\r\n\
 Subject: Lunch\r\n\
 Message-ID: <first@sender.test>\r\n\r\n\
 At noon?\r\n";
+
+/// How Alice sends: as herself, over one smart host.
+fn sending() -> Sending<'static> {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
+    let catalog = CATALOG.get_or_init(|| {
+        let _lock = preimage::tests::lock();
+        let configuration = preimage::tests::BASE
+            .replace(&"a".repeat(32), &"01".repeat(16))
+            .replace(&"b".repeat(32), &"0a".repeat(16))
+            .replace("main@example.test", "alice@example.test");
+        Catalog::prepare(&preimage::tests::resolved(&configuration), &Provider).unwrap()
+    });
+    Sending {
+        catalog,
+        identities: &[(IDENTITY, "alice@example.test")],
+        profile: "web",
+        route: "smarthost",
+        destination: [11; 32],
+    }
+}
 
 fn budget() -> Budget {
     Budget::new(512 << 20).unwrap()
@@ -204,6 +228,8 @@ impl Site {
                 body_bytes: 1 << 30,
                 blob_count: 100_000,
                 upload_bytes: 1 << 20,
+                queue_bytes: 1 << 28,
+                queue_submissions: 1000,
             },
         }
     }
@@ -394,7 +420,11 @@ fn web<V>(
     let now = clock.sample().unwrap().monotonic;
     let deadline = Deadline::after(now, 60_000).unwrap();
     let spool = RequestSpool::open(&mut root, clock.clone(), deadline).unwrap();
-    let resources = crate::limits::Limits::default().plan().unwrap();
+    let resources = crate::limits::Limits {
+        smtp_recipients: 1000,
+        ..Default::default()
+    };
+    let resources = resources.plan().unwrap();
     let plan = DiskLimits::default()
         .plan(
             &resources,
@@ -406,7 +436,7 @@ fn web<V>(
     let mut cells = [const { logical::Cell::EMPTY }; 4];
     let responses =
         ResponseCoordinator::new(spool, &plan, &mut states, &mut cells, clock.clone()).unwrap();
-    let session = JmapSession::mail_access(
+    let session = JmapSession::mail_submission(
         Origin::parse_jmap("https://mail.example.test").unwrap(),
         AccountView {
             id: ALICE,
@@ -427,6 +457,7 @@ fn web<V>(
         resources: &resources,
         memory: &RequestMemory::new(&resources).unwrap(),
         session: &session,
+        sending: Some(&sending()),
         response_maximum: plan.disk().response_bytes,
         admission: &plan,
         clock: &clock,
@@ -441,7 +472,8 @@ fn web<V>(
 /// The body of the answer to `calls` on Alice's account.
 fn request(service: Service<'_>, password: &[u8], calls: Json) -> Result<Json, Error> {
     let body = json!({
-        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission"],
         "methodCalls": calls,
     });
     post(service, password, body)
@@ -526,21 +558,27 @@ fn total(site: &Site, account: AccountId) -> u64 {
         .sum()
 }
 
-/// The bytes and messages Alice's account holds.
-fn usage(site: &Site) -> [u64; 2] {
+/// What Alice's account holds: bytes, messages, bytes of uploads, bytes and
+/// messages handed in to be sent.
+fn holdings(site: &Site) -> [u64; 5] {
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
         let args = [Arg::Value(Value::Bytes(ALICE.as_bytes()))];
         td_mta_schema::snapshot::singleton(db, "account_usage", &args, |row| {
-            let number = |column| match row.get(column) {
+            Ok(std::array::from_fn(|column| match row.get(column) {
                 Some(Value::Uint(value)) => value,
                 other => panic!("{other:?}"),
-            };
-            Ok([number(0), number(1)])
+            }))
         })
     })
     .unwrap()
     .unwrap()
+}
+
+/// The bytes and messages Alice's account holds.
+fn usage(site: &Site) -> [u64; 2] {
+    let [bytes, messages, ..] = holdings(site);
+    [bytes, messages]
 }
 
 #[test]

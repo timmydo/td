@@ -192,6 +192,18 @@ pub fn run_single_submission_set<'state, 'c, 's, 'sr, 'a>(
         },
     )
 }
+/// Whether a batch that drafts and sends makes one draft and cancels nothing.
+fn sends_one_draft(request: &super::Request<'_>) -> bool {
+    let mut calls = request.calls();
+    let one = |call: super::Invocation<'_>| {
+        let created = call.argument("create").and_then(|value| value.as_object());
+        created.is_some_and(|objects| objects.len() == 1)
+    };
+    let cancels = |call: super::Invocation<'_>| {
+        call.argument("update").is_some() || call.argument("#update").is_some()
+    };
+    calls.next().is_some_and(one) && calls.next().is_some_and(|call| !cancels(call))
+}
 /// td-mail's ordered draft creation followed by submission and optional filing.
 /// Both operations spend one original request budget; they are not atomic.
 pub fn run_draft_send<'state, 'c, 's, 'sr, 'a>(
@@ -203,22 +215,12 @@ pub fn run_draft_send<'state, 'c, 's, 'sr, 'a>(
     flags: &dyn EmailMutator,
 ) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
     let request = plan.request().map_err(|_| Error::State)?;
-    let mut calls = request.calls();
     if access.state.kind != crate::sync::DataType::Submission
         || request.mutation() != Some(super::Mutation::Send)
-        || calls.next().is_none_or(|call| {
-            call.arguments
-                .get("create")
-                .and_then(|value| value.as_object())
-                .is_none_or(|objects| objects.len() != 1)
-        })
-        || calls.next().is_none_or(|call| {
-            call.arguments.get("update").is_some() || call.arguments.get("#update").is_some()
-        })
+        || !sends_one_draft(&request)
     {
         return Err(Error::InvalidArguments);
     }
-    drop(calls);
     run_inner(
         plan,
         retention,

@@ -1,10 +1,12 @@
-//! JMAP methods over the td-db store. Submissions are not served from it yet.
+//! JMAP methods over the td-db store.
 use super::{
     admit_body, email_get, email_search, mailbox_get::storage, object_changes, response, run_inner,
     Completed, DraftAccess, EmailOutput, Error, MailRead, Profile, ResponseRetention,
+    SubmissionAccess,
 };
 use crate::{
     email_response::{EmailMetadata, EmailValues, Source, Stored},
+    identity_catalog::Catalog,
     ids::{EmailId, MailboxId, SubmissionId, ThreadId},
     jmap_request::Mutation,
     ports,
@@ -25,6 +27,7 @@ pub(crate) fn run<'state, 'c, 's, 'sr, 'a>(
     retention: ResponseRetention<'c, 's, 'sr, 'a>,
     execution: ports::Deadline,
     view: &mut View<'_, '_>,
+    identities: Option<&Catalog>,
 ) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
     let account = view.identity().account;
     run_inner(
@@ -34,6 +37,7 @@ pub(crate) fn run<'state, 'c, 's, 'sr, 'a>(
         account,
         Profile {
             read: Some(view),
+            identities,
             email_updates: true,
             ..Profile::default()
         },
@@ -49,12 +53,22 @@ pub(crate) fn run_set<'state, 'c, 's, 'sr, 'a>(
     changes: &Changes<'_>,
 ) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
     let request = plan.request().map_err(|_| Error::State)?;
-    if !matches!(
-        request.mutation(),
-        Some(Mutation::Email | Mutation::Mailbox)
-    ) {
+    let allowed = match request.mutation() {
+        None => false,
+        Some(Mutation::Send) => super::sends_one_draft(&request),
+        Some(_) => true,
+    };
+    if !allowed {
         return Err(Error::InvalidArguments);
     }
+    let submissions = changes.sending.map(|_| SubmissionAccess {
+        creator: changes,
+        canceler: None,
+        filer: changes,
+        clock: changes.clock,
+        device: changes.device,
+        state: changes.state(DataType::Submission),
+    });
     run_inner(
         plan,
         retention,
@@ -68,6 +82,7 @@ pub(crate) fn run_set<'state, 'c, 's, 'sr, 'a>(
                 device: changes.device,
                 state: Some(changes.state(DataType::Email)),
             }),
+            submissions,
             ..Profile::default()
         },
     )
@@ -206,12 +221,12 @@ impl MailRead for View<'_, '_> {
     }
     fn query_submissions(
         &mut self,
-        _: read::SubmissionQuery,
+        query: read::SubmissionQuery,
     ) -> Result<read::SubmissionPage, Error> {
-        Err(Error::UnknownMethod)
+        View::query_submissions(self, query).map_err(storage)
     }
-    fn submission(&mut self, _: SubmissionId) -> Result<Option<read::SubmissionMetadata>, Error> {
-        Err(Error::UnknownMethod)
+    fn submission(&mut self, id: SubmissionId) -> Result<Option<read::SubmissionMetadata>, Error> {
+        View::submission(self, id).map_err(storage)
     }
     fn changes(
         &mut self,

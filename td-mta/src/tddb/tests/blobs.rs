@@ -70,22 +70,8 @@ pub(super) fn download(
 
 /// What Alice's account uses: body bytes, bodies and bytes of uploads.
 pub(super) fn usage(site: &Site) -> [u64; 3] {
-    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
-    let args = [Arg::Value(Value::Bytes(ALICE.as_bytes()))];
-    let mut used = [0; 3];
-    td_mta_schema::snapshot::service(&mut db, 60_000, &EPOCH, |db| {
-        td_mta_schema::snapshot::rows(db, "account_usage", &args, |row| {
-            for (column, used) in used.iter_mut().enumerate() {
-                match row.get(column) {
-                    Some(Value::Uint(value)) => *used = value,
-                    other => panic!("{other:?}"),
-                }
-            }
-            Ok(())
-        })
-    })
-    .unwrap();
-    used
+    let [bytes, bodies, uploads, ..] = holdings(site);
+    [bytes, bodies, uploads]
 }
 
 #[test]

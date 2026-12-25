@@ -1,7 +1,7 @@
 //! One account over HTTPS: its uploads, its downloads and its JMAP requests. A
-//! batch that only changes its emails or its
-//! folders makes that change; every other one is answered from one snapshot.
-use super::service::Service;
+//! batch that only changes emails or folders, or sends, makes that change;
+//! every other one is answered from one snapshot.
+use super::{sending::Sending, service::Service};
 use crate::{
     admission::{timers::TimeoutPlan, Plan},
     clock::RuntimeClock,
@@ -13,7 +13,7 @@ use crate::{
     https_exchange::Sender,
     https_upload::{self, Backend, Response},
     ids::{AccountId, DeviceId},
-    jmap_request::{dispatch, Mutation},
+    jmap_request::dispatch,
     jmap_session::Session,
     limits::ResourcePlan,
     ports::{Deadline, Error, Transport},
@@ -33,6 +33,8 @@ pub struct Api<'s, 'sr, 'a> {
     pub resources: &'s ResourcePlan,
     pub memory: &'s RequestMemory,
     pub session: &'s Session,
+    /// None if the account may not send.
+    pub sending: Option<&'s Sending<'s>>,
     pub response_maximum: u64,
     pub admission: &'s Plan,
     pub clock: &'s RuntimeClock,
@@ -115,8 +117,9 @@ impl Api<'_, '_, '_> {
         let end = self.clock.deadline_instant(execution)?;
         let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
         let batch = plan.request().map_err(|_| Error::Invalid)?;
-        let complete = if let Some(Mutation::Email | Mutation::Mailbox) = batch.mutation() {
-            let changes = self.service.changes(
+        let identities = self.sending.map(|sending| sending.catalog);
+        let complete = if batch.mutation().is_some() {
+            let mut changes = self.service.changes(
                 self.account,
                 &device,
                 self.clock,
@@ -124,11 +127,12 @@ impl Api<'_, '_, '_> {
                 end,
                 entropy,
             )?;
+            changes.sending = self.sending;
             dispatch::store_read::run_set(plan, retention, execution, &changes)
         } else {
             self.service
                 .view(self.account, &device, end, &mut entropy, |view| {
-                    dispatch::store_read::run(plan, retention, execution, view)
+                    dispatch::store_read::run(plan, retention, execution, view, identities)
                 })?
         }
         .map_err(dispatch_error)?;

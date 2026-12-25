@@ -4,6 +4,7 @@
 //! the change is then decided again from what the account holds by now.
 use super::{
     publish::{refusal, until, upload, Content, Stop},
+    sending::Sending,
     service::{sequence, Service},
     view::{admitted, credential},
     RoleSocket,
@@ -37,9 +38,11 @@ pub(crate) struct Changes<'s> {
     pub(super) service: Service<'s>,
     pub(crate) account: AccountId,
     pub(crate) device: DeviceId,
-    job: Instant,
-    pub(super) clock: &'s RuntimeClock,
+    pub(super) job: Instant,
+    pub(crate) clock: &'s RuntimeClock,
     pub(super) limits: &'s Limits,
+    /// None if the account may not send.
+    pub(crate) sending: Option<&'s Sending<'s>>,
     /// The account's last change when the request began.
     state: u64,
     link: RefCell<Link<'s>>,
@@ -88,6 +91,7 @@ impl<'s> Service<'s> {
             job,
             clock,
             limits,
+            sending: None,
             state,
             link: RefCell::new(Link {
                 db: Some(db),
@@ -308,11 +312,13 @@ impl<'a> Calls<'a> {
         self.content.map(Value::Blob).ok_or(Error::Corrupt)
     }
 
-    /// Put this id in the list of the next call to be added.
+    /// Put this in the list of the next call to be added.
+    pub(super) fn item(&mut self, value: Value<'a>) -> Result<(), Error> {
+        self.items.try_push(value).map_err(|_| Error::Capacity)
+    }
+
     pub(super) fn id(&mut self, id: &'a Id) -> Result<(), Error> {
-        self.items
-            .try_push(Value::Bytes(id))
-            .map_err(|_| Error::Capacity)
+        self.item(Value::Bytes(id))
     }
 
     pub(super) fn add(&mut self, name: &'static str, values: &[Value<'a>]) -> Result<(), Error> {

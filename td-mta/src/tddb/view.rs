@@ -31,6 +31,7 @@ use td_mta_schema::{
 
 mod history;
 mod search;
+mod submissions;
 
 /// The most emails one query for their stored values takes.
 const EMAILS: usize = 16;
