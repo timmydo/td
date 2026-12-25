@@ -434,15 +434,17 @@ Use a disposable copy while this is experimental. With no path, it starts an
 Untitled tab; a missing path starts a dirty new-file tab without creating the
 file until Save. Windows: Ctrl+O opens, Ctrl+S saves, Ctrl+Shift+S saves as.
 Emacs: C-x C-f opens, C-x C-s saves, C-x C-w saves as. Paths are literal:
-Return submits, Escape/Ctrl+G cancels, Backspace deletes, Ctrl+U clears. Save
+Return submits, Escape/Ctrl+G cancels, Backspace deletes, Ctrl+U clears. The
+arrows, Home and End move in the path, Shift selects, and Ctrl+V (Emacs: C-y)
+pastes at the caret. Save
 As requires a new pathname. Use `--` before dash-prefixed command-line paths.
 The older leading `--window` flag remains an optional alias.
 
 In a path entry, Tab completes the literal filename and lists matches.
 Tab/Shift+Tab or Down/Up cycles them; Enter submits the selected path.
 Directory matches end in `/`; once a directory is the sole match, Tab
-again lists its contents. Typing or Backspace clears the old completion;
-press Tab again to scan the changed entry.
+again lists its contents. Editing the path or moving in it clears the old
+completion; press Tab again to scan the changed entry.
 The list shows up to twelve names per page, depending on window height,
 and follows the selected match. PageDown/PageUp moves by a page; the range
 and total count show how many more choices are available.

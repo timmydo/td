@@ -17,6 +17,7 @@ pub mod files;
 use td_editor_model::{command, menu, number, replace, search};
 pub use td_ui::font;
 mod path_completion;
+mod path_entry;
 pub mod preview;
 pub mod remote;
 pub mod replay;

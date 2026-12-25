@@ -45,6 +45,7 @@ fn source_inventory_and_allowances_are_closed() {
         "lib.rs",
         "main.rs",
         "path_completion.rs",
+        "path_entry.rs",
         "preview.rs",
         "remote.rs",
         "replay.rs",
@@ -143,7 +144,8 @@ fn check_inventory(root: &Path, expected: BTreeSet<String>, model: bool) {
         // specialise its worker; `replay`, on the toolkit's frame runner;
         // `main`, which prints `td_ui::notices`; `preview`, which paints
         // through `td_ui::raster`; and `transfer`, which re-exports the
-        // toolkit's clipboard writer beside its own receiver. A grouped
+        // toolkit's clipboard writer beside its own receiver.
+        // `path_entry` reaches the field's model alone. A grouped
         // `td_ui::{` counts as the rest of the toolkit, as does an alias.
         let toolkit = identifier_count(&text, "td_ui") - text.matches("td_ui::editor").count()
             + identifier_count(&text, "td_widgets")
@@ -161,6 +163,9 @@ fn check_inventory(root: &Path, expected: BTreeSet<String>, model: bool) {
                 || (model
                     && name == "control_frame.rs"
                     && toolkit == text.matches("td_widgets::control::").count())
+                || (!model
+                    && name == "path_entry.rs"
+                    && toolkit == text.matches("td_ui::entry_model::").count())
                 || matches!(
                     name.as_str(),
                     "wayland.rs"

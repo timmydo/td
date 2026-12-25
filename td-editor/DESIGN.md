@@ -1497,13 +1497,24 @@ not reconstructed from lossy labels. The original two-tab scratch fixture
 remains available only through `--window-preview` with no document access.
 
 Windows Ctrl+O/S/Shift+S and Emacs C-x C-f/C-s/C-w request Open/Save/Save As.
-Save on an untitled tab opens Save As. A modal path entry accepts individual
-printable scalars, Space, Backspace, Ctrl+U to clear, Return to submit and
-Escape/C-g to cancel. The current native input profile restricts what can be
-typed; arbitrary byte paths can still be opened through argv. Entry is bounded
-to 4096 UTF-8 bytes, refuses excess input, displays its final 160 scalars and
-passes the full literal path to the worker. Other commands are consumed, not
-sent to the document. Prompt input and confirmation do not auto-repeat.
+Save on an untitled tab opens Save As. The modal path entry, which the
+directory tab's name questions share, is td-ui's `EntryModel`: printable
+scalars and Space go in at the caret, over a selection; the arrows, Home and
+End move, `C-` by words and `S-` selecting; Backspace, Delete and `C-` for
+words delete, and Ctrl+A selects all. In the Emacs profile C-a, C-e, C-b,
+C-f, M-b and M-f move as in a document. Ctrl+U clears, Return submits and
+Escape/C-g cancels. Ctrl+V, C-y in the Emacs profile, pastes the clipboard's
+text at the caret without the line end it may close with; text holding a
+control character or passing the limit is refused whole and said over the
+entry until the next key. The paste belongs to the question that asked:
+Return waits for it, and with that question gone it goes nowhere. The
+deletion question takes its word typed at the end alone, with no paste. The
+current native input profile restricts what can be typed; arbitrary byte
+paths can still be opened through argv. Entry is bounded to 4096 UTF-8
+bytes, refuses excess input, displays the 160 scalars about its caret, dots
+standing for the rest, and passes the full literal path to the worker. Other
+commands are consumed, not sent to the document. Prompt input and
+confirmation do not auto-repeat.
 Cancelling preserves document selection, undo and text. Opening a prompt
 clears the previous notice so cancellation does not resurrect stale feedback.
 Submission closes the
@@ -1920,8 +1931,11 @@ support the same completion keys in both profiles. Tab scans the literal
 directory prefix, extends to the common UTF-8 prefix and shows matching
 names. Tab/Shift+Tab and Down/Up then cycle the sorted results, wrapping at
 either end. With a single completed directory ending in slash, another
-Tab scans inside it. Typing, Backspace or Ctrl+U clears the old list; Enter
-submits the full literal entry through the ordinary file worker. Completion
+Tab scans inside it. A completion is of the whole entry and leaves the caret
+at its end; a name holding a control character is refused, as the entry holds
+none, and opens from its directory's listing. Every key that edits the entry
+or moves in it clears the old list; Enter submits the full literal entry
+through the ordinary file worker. Completion
 never opens, saves, creates or deletes anything by itself. No shell, tilde
 or environment expansion is performed; relative paths use the editor's
 startup working directory. Dotfiles participate and comparison is literal

@@ -285,6 +285,29 @@ fn a_text_block_wraps_at_its_columns_and_honours_newlines() {
 }
 
 #[test]
+fn a_text_block_marks_the_selected_places_across_a_wrap() {
+    let surface = surface(11 * 8, 200, 1); // nine content columns.
+    let block = Block::new(surface, 24, 3).unwrap();
+    let draws = run(surface, |damage, sink| {
+        block.emit_selected("ab\ncdefghijkl", 9..13, damage, sink);
+    });
+    let cell = |column: i64, row: i64| Rect {
+        x: 8 + column * 8,
+        y: 24 + row * 16,
+        width: 8,
+        height: 16,
+    };
+    let marked: Vec<Rect> = fills(&draws)
+        .into_iter()
+        .filter(|(_, colour)| *colour == SELECTED)
+        .map(|(rect, _)| rect)
+        .collect();
+    // "ijkl": the first row after the newline holds nine, "cdefghijk".
+    assert_eq!(marked, [cell(6, 1), cell(7, 1), cell(8, 1), cell(0, 2)]);
+    assert_eq!(glyphs(&draws).len(), 12);
+}
+
+#[test]
 fn the_status_row_shows_whole_cells_blanks_controls_and_marks_truncation() {
     let shown = |width: usize, line: &str| -> String {
         let surface = surface(width, 160, 1);

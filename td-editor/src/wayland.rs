@@ -48,6 +48,9 @@ struct Clipboard {
         u64,
         td_ui::editor_model::Selection,
     )>,
+    /// Whether the paste arriving is the path question's, not the
+    /// document's.
+    incoming_prompt: bool,
     outgoing: Option<crate::transfer::Outgoing>,
 }
 
@@ -141,9 +144,11 @@ enum PathAction {
 }
 struct PathPrompt {
     action: PathAction,
-    text: String,
+    text: td_ui::entry_model::EntryModel,
     identity: Option<PathIdentity>,
     completion: crate::path_completion::State,
+    /// Whether the paste arriving is this question's.
+    pasting: bool,
 }
 struct PathIdentity {
     id: u64,
@@ -190,6 +195,16 @@ impl DeletePrompt {
     }
 }
 impl PathPrompt {
+    fn new(action: PathAction, identity: Option<PathIdentity>) -> Option<Self> {
+        Some(Self {
+            action,
+            text: crate::path_entry::field().ok()?,
+            identity,
+            completion: crate::path_completion::State::Idle,
+            pasting: false,
+        })
+    }
+
     fn completion_notice(
         &self,
         columns: usize,
@@ -214,7 +229,12 @@ impl PathPrompt {
         } else {
             format!("{action}: Enter submits; Esc cancels; Tab/Up/Down chooses")
         };
-        let escaped: String = self.text.chars().flat_map(char::escape_debug).collect();
+        let escaped: String = self
+            .text
+            .text()
+            .chars()
+            .flat_map(char::escape_debug)
+            .collect();
         let start = escaped
             .char_indices()
             .rev()
@@ -233,22 +253,16 @@ impl PathPrompt {
             .join("\n")
     }
 
+    /// The question and, last, its text about the caret. The full literal
+    /// value, never this presentation, is passed to the worker.
     fn notice(&self) -> String {
-        // Keep the insertion end visible even for a long path. The full literal
-        // value, never this presentation, is passed to the worker.
-        let start = self
-            .text
-            .char_indices()
-            .rev()
-            .nth(159)
-            .map_or(0, |(i, _)| i);
-        let tail = self.text.get(start..).unwrap_or_default();
+        let shown = crate::path_entry::Shown::of(&self.text);
         let action = match &self.action {
             PathAction::Open => "Open",
             PathAction::Dictionary => "Dictionary (read only)",
-            PathAction::Delete(review) => return review.notice(&self.text, 64),
+            PathAction::Delete(review) => return review.notice(self.text.text(), 64),
             PathAction::Mkdir(_) => return format!(
-                "New directory in this tab\nNew basename only; existing names refused\nReturn: submit; Escape/Ctrl+G: cancel; Ctrl+U: clear\n{tail}|"
+                "New directory in this tab\nNew basename only; existing names refused\nReturn: submit; Escape/Ctrl+G: cancel; Ctrl+U: clear\n{shown}"
             ),
             PathAction::Save { .. } => "Save As (new path only)",
             PathAction::Copy(source) | PathAction::Rename(source) => {
@@ -268,18 +282,12 @@ impl PathPrompt {
                     "Rename / Move"
                 };
                 return format!(
-                    "{action} {label}\nAbsolute or directory-relative filename; never overwrites\nTab: complete; Return: submit; Esc/C-g: cancel\n{tail}|"
+                    "{action} {label}\nAbsolute or directory-relative filename; never overwrites\nTab: complete; Return: submit; Esc/C-g: cancel\n{shown}"
                 );
             }
         };
         format!(
-            "{action}: literal path; Tab completes; no shell expansion\nReturn: submit; Escape/Ctrl+G: cancel; Ctrl+U: clear\n{}{}|",
-            if tail.len() < self.text.len() {
-                "..."
-            } else {
-                ""
-            },
-            tail
+            "{action}: literal path; Tab completes; no shell expansion\nReturn: submit; Escape/Ctrl+G: cancel; Ctrl+U: clear\n{shown}"
         )
     }
 }
@@ -2685,7 +2693,7 @@ impl Window {
                 PathAction::Copy(_) => "path-copy",
             };
             snapshot.field = "text";
-            snapshot.text = &prompt.text;
+            snapshot.text = prompt.text.text();
             snapshot.target = Some(if let Some(identity) = &prompt.identity {
                 self.ui
                     .editor()
@@ -2934,6 +2942,7 @@ impl Window {
             .collect();
         let close_notice = self.close_notice();
         let path_notice = self.path_notice();
+        let selected = self.path_selection(path_notice.as_deref());
         // Find shows up to 160 four-byte scalars plus instructions.
         let mut entry_storage = [0; 1024];
         let closing_notice = self.closing_notice();
@@ -2981,7 +2990,7 @@ impl Window {
                 )
                 .map_err(error)?;
             if let Some(prompt) = prompt {
-                paint_prompt(&mut raster, geometry, prompt);
+                paint_prompt(&mut raster, geometry, prompt, selected.start..selected.end);
             }
             if let Some(menu) = menu {
                 menu.paint(&mut raster, geometry);
@@ -3794,6 +3803,7 @@ impl Window {
         }
     }
 
+    /// The path question's text, its entry last where a selection may show.
     fn path_notice(&self) -> Option<String> {
         let prompt = self.prompt.as_ref()?;
         if let PathAction::Delete(review) = &prompt.action {
@@ -3802,7 +3812,7 @@ impl Window {
                     "Deletion paused: enlarge window.\nEscape cancels; files unchanged.".into(),
                 );
             }
-            return Some(review.notice(&prompt.text, self.path_columns()));
+            return Some(review.notice(prompt.text.text(), self.path_columns()));
         }
         if !matches!(prompt.completion, crate::path_completion::State::Idle) {
             let paused = if self.client.keyboard().is_none() || self.client.input().map.is_none() {
@@ -3838,7 +3848,33 @@ impl Window {
         } else {
             ""
         };
+        if let (Some(said), "") = (&self.notice, readiness) {
+            // What the last key was answered, over the text it was about.
+            let shown = crate::path_entry::Shown::of(&prompt.text);
+            return td_alloc::format_in(
+                &td_alloc::Alloc::UNLIMITED,
+                format_args!("{closing}{said}\n{shown}"),
+            )
+            .ok();
+        }
         Some(format!("{readiness}{closing}{}", prompt.notice()))
+    }
+
+    /// Where the path question's selection stands in its `notice`: a
+    /// completion and a deletion have none.
+    fn path_selection(&self, notice: Option<&str>) -> std::ops::Range<usize> {
+        let (Some(notice), Some(prompt)) = (notice, &self.prompt) else {
+            return 0..0;
+        };
+        if prompt.text.selection().is_none()
+            || matches!(prompt.action, PathAction::Delete(_))
+            || !matches!(prompt.completion, crate::path_completion::State::Idle)
+        {
+            return 0..0;
+        }
+        let shown = crate::path_entry::Shown::of(&prompt.text);
+        let lead = notice.chars().count().saturating_sub(shown.len());
+        lead + shown.selected.start..lead + shown.selected.end
     }
 
     fn spelling_request(
@@ -3974,13 +4010,10 @@ impl Window {
                 self.notice = None;
                 self.stop_pointer();
                 self.client.cancel_repeat();
-                self.prompt = Some(PathPrompt {
-                    action: PathAction::Delete(DeletePrompt { plan, page: 0 }),
-                    text: String::new(),
-                    identity: Some(identity),
-                    completion: crate::path_completion::State::Idle,
-                });
-                self.frames.invalidate(true);
+                self.ask_path(
+                    PathAction::Delete(DeletePrompt { plan, page: 0 }),
+                    Some(identity),
+                );
             }
             Err(detail) => self.notify(format!("Deletion refused: {detail}")),
         }
@@ -4022,13 +4055,7 @@ impl Window {
                 self.notice = None;
                 self.stop_pointer();
                 self.client.cancel_repeat();
-                self.prompt = Some(PathPrompt {
-                    action: PathAction::Copy(source),
-                    text: String::new(),
-                    identity: Some(identity),
-                    completion: crate::path_completion::State::Idle,
-                });
-                self.frames.invalidate(true);
+                self.ask_path(PathAction::Copy(source), Some(identity));
             }
             Err(detail) => self.notify(format!("Copy refused: {detail}")),
         }
@@ -4062,13 +4089,7 @@ impl Window {
                 self.notice = None;
                 self.stop_pointer();
                 self.client.cancel_repeat();
-                self.prompt = Some(PathPrompt {
-                    action: PathAction::Mkdir(source),
-                    text: String::new(),
-                    identity: Some(identity),
-                    completion: crate::path_completion::State::Idle,
-                });
-                self.frames.invalidate(true);
+                self.ask_path(PathAction::Mkdir(source), Some(identity));
             }
             Err(detail) => self.notify(format!("Directory creation refused: {detail}")),
         }
@@ -4110,13 +4131,7 @@ impl Window {
                 self.notice = None;
                 self.stop_pointer();
                 self.client.cancel_repeat();
-                self.prompt = Some(PathPrompt {
-                    action: PathAction::Rename(source),
-                    text: String::new(),
-                    identity: Some(identity),
-                    completion: crate::path_completion::State::Idle,
-                });
-                self.frames.invalidate(true);
+                self.ask_path(PathAction::Rename(source), Some(identity));
             }
             Err(detail) => self.notify(format!("Rename refused: {detail}")),
         }
@@ -4222,21 +4237,25 @@ impl Window {
                 }
             };
             self.notice = None;
-            self.prompt = Some(PathPrompt {
-                action: if name == "open" {
-                    PathAction::Open
-                } else if name == "dictionary" {
-                    PathAction::Dictionary
-                } else {
-                    PathAction::Save { tab, revision }
-                },
-                text: String::new(),
-                identity,
-                completion: crate::path_completion::State::Idle,
-            });
-            self.frames.invalidate(true);
-            true
+            let action = if name == "open" {
+                PathAction::Open
+            } else if name == "dictionary" {
+                PathAction::Dictionary
+            } else {
+                PathAction::Save { tab, revision }
+            };
+            self.ask_path(action, identity)
         }
+    }
+
+    /// Shows the question for `action`; whether it is shown.
+    fn ask_path(&mut self, action: PathAction, identity: Option<PathIdentity>) -> bool {
+        match PathPrompt::new(action, identity) {
+            Some(prompt) => self.prompt = Some(prompt),
+            None => self.notify("Path question refused: not enough memory; text retained"),
+        }
+        self.frames.invalidate(true);
+        self.prompt.is_some()
     }
 
     fn deletion_question_visible(&self) -> bool {
@@ -4253,6 +4272,9 @@ impl Window {
         if repeated {
             return;
         }
+        if self.clipboard.incoming.is_none() {
+            self.notice = None;
+        }
         let Some(mut prompt) = self.prompt.take() else {
             return;
         };
@@ -4267,13 +4289,15 @@ impl Window {
                 self.closing_save = false;
                 return;
             }
+            // The text is not whole until the paste asked for is in it.
+            "Return" if prompt.pasting && self.clipboard.incoming.is_some() => {}
             "Return" => {
-                if prompt.text.is_empty() {
+                if prompt.text.text().is_empty() {
                     self.prompt = Some(prompt);
                     return;
                 }
                 if let PathAction::Delete(review) = &prompt.action {
-                    if prompt.text != "DELETE" || !self.deletion_question_visible() {
+                    if prompt.text.text() != "DELETE" || !self.deletion_question_visible() {
                         self.prompt = Some(prompt);
                         return;
                     }
@@ -4297,7 +4321,8 @@ impl Window {
                     return;
                 }
                 if let PathAction::Copy(source) = &prompt.action {
-                    if let Err(detail) = source.copy_destination(std::ffi::OsStr::new(&prompt.text))
+                    if let Err(detail) =
+                        source.copy_destination(std::ffi::OsStr::new(prompt.text.text()))
                     {
                         self.prompt = Some(prompt);
                         self.notify(format!("Copy refused: {detail}; name retained"));
@@ -4324,7 +4349,7 @@ impl Window {
                                     revision: identity.point.revision(),
                                 },
                                 source.clone(),
-                                std::ffi::OsString::from(&prompt.text),
+                                std::ffi::OsString::from(prompt.text.text()),
                             )
                         });
                     if let Err(detail) = result {
@@ -4345,7 +4370,7 @@ impl Window {
                                     revision: identity.point.revision(),
                                 },
                                 source.clone(),
-                                std::ffi::OsString::from(&prompt.text),
+                                std::ffi::OsString::from(prompt.text.text()),
                             )
                         });
                     if let Err(detail) = result {
@@ -4354,7 +4379,8 @@ impl Window {
                     return;
                 }
                 if let PathAction::Rename(source) = &prompt.action {
-                    if let Err(detail) = source.copy_destination(std::ffi::OsStr::new(&prompt.text))
+                    if let Err(detail) =
+                        source.copy_destination(std::ffi::OsStr::new(prompt.text.text()))
                     {
                         self.prompt = Some(prompt);
                         self.notify(format!("Rename refused: {detail}; name retained"));
@@ -4381,7 +4407,7 @@ impl Window {
                                     revision: identity.point.revision(),
                                 },
                                 source.clone(),
-                                std::ffi::OsString::from(&prompt.text),
+                                std::ffi::OsString::from(prompt.text.text()),
                             )
                         });
                     if let Err(detail) = result {
@@ -4392,7 +4418,7 @@ impl Window {
                 let Some(files) = &mut self.files else {
                     return;
                 };
-                let path = PathBuf::from(&prompt.text);
+                let path = PathBuf::from(prompt.text.text());
                 let result = match prompt.action {
                     PathAction::Open => files.open(path),
                     PathAction::Dictionary => files.dictionary(path),
@@ -4418,14 +4444,6 @@ impl Window {
                 }
                 return;
             }
-            "Backspace" => {
-                prompt.text.pop();
-                prompt.completion = crate::path_completion::State::Idle;
-            }
-            "C-u" => {
-                prompt.text.clear();
-                prompt.completion = crate::path_completion::State::Idle;
-            }
             "Tab" | "S-Tab" | "Up" | "Down" | "PageUp" | "PageDown" => {
                 if let PathAction::Delete(review) = &mut prompt.action {
                     review.page(
@@ -4443,7 +4461,7 @@ impl Window {
                 match &mut prompt.completion {
                     crate::path_completion::State::Pending(_) => {}
                     crate::path_completion::State::Ready(matches)
-                        if chord != "Tab" || !matches.descend(&prompt.text) =>
+                        if chord != "Tab" || !matches.descend(prompt.text.text()) =>
                     {
                         let path = if matches!(chord, "PageUp" | "PageDown") {
                             matches.page_by(chord == "PageUp", self.completion_rows())
@@ -4451,10 +4469,16 @@ impl Window {
                             matches.cycle(backward)
                         };
                         if let Some(path) = path {
-                            prompt.text = path.to_string();
+                            if prompt.text.set_text(path).is_err() {
+                                prompt.completion =
+                                    crate::path_completion::State::Failed(UNTYPED.into());
+                            }
                         }
                     }
                     _ if matches!(chord, "Tab" | "S-Tab") => {
+                        // The whole path is completed, so the caret goes to
+                        // its end.
+                        prompt.text.put(usize::MAX, false);
                         if let Err(detail) = self.request_path_completion(&mut prompt) {
                             prompt.completion = crate::path_completion::State::Failed(detail);
                         }
@@ -4463,17 +4487,75 @@ impl Window {
                 }
             }
             _ => {
-                let text = if chord == "Space" { " " } else { chord };
-                let mut chars = text.chars();
-                if let (Some(c), None) = (chars.next(), chars.next()) {
-                    if !c.is_control() && prompt.text.len() + c.len_utf8() <= 4096 {
-                        prompt.text.push(c);
-                        prompt.completion = crate::path_completion::State::Idle;
+                use crate::path_entry::Key;
+                let confirming = matches!(prompt.action, PathAction::Delete(_));
+                let key = crate::path_entry::key(self.ui.keys().profile(), chord, confirming);
+                if key.is_some() {
+                    prompt.completion = crate::path_completion::State::Idle;
+                }
+                let edited = match key {
+                    None => Ok(()),
+                    Some(Key::Edit(action)) => prompt.text.act(action).map(drop),
+                    Some(Key::Clear) => {
+                        prompt.text.clear();
+                        Ok(())
                     }
+                    Some(Key::Paste) => {
+                        prompt.pasting = self.prompt_paste();
+                        Ok(())
+                    }
+                };
+                if edited.is_err() {
+                    self.notify("Not entered: a path has at most 4096 bytes.");
                 }
             }
         }
         self.prompt = Some(prompt);
+    }
+
+    /// Asks for the clipboard's text for the path question; whether it is
+    /// on its way.
+    fn prompt_paste(&mut self) -> bool {
+        let target = self.ui.editor().active().and_then(|tab| {
+            let document = self.ui.editor().document(tab).ok()?;
+            Some((tab, document.revision()))
+        });
+        let Some((tab, revision)) =
+            target.filter(|_| self.client.input().focused && self.client.clipboard())
+        else {
+            self.notify("Clipboard unavailable: focus the window and require data-device v3.");
+            return false;
+        };
+        if self.receive_paste(tab, revision, true).is_err() {
+            self.notify("Paste refused: the display connection failed.");
+        }
+        self.clipboard.incoming.is_some()
+    }
+
+    /// The clipboard's text, for the path question that asked for it. The
+    /// line end a copied path often has is no part of the path.
+    fn prompt_pasted(&mut self, paste: Result<td_ui::editor_clipboard::Paste>) {
+        let inserted = paste.and_then(|paste| paste.finish(self.ui.editor()).map_err(error));
+        self.notice = None;
+        self.frames.invalidate(true);
+        let Some(prompt) = &mut self.prompt else {
+            return;
+        };
+        prompt.pasting = false;
+        let refused = match inserted {
+            Ok(Some((_, _, td_ui::editor_model::Command::Insert(text)))) => {
+                prompt.completion = crate::path_completion::State::Idle;
+                match prompt.text.paste(text.trim_end_matches(['\r', '\n'])) {
+                    Ok(_) => return,
+                    Err(refusal) => refusal.to_string(),
+                }
+            }
+            Ok(_) => "the clipboard is empty".into(),
+            Err(detail) => detail,
+        };
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let said = td_alloc::format_in(&admission, format_args!("Paste refused: {refused}"));
+        self.notify(said.unwrap_or_default());
     }
 
     fn request_path_completion(&mut self, prompt: &mut PathPrompt) -> Result<()> {
@@ -4482,11 +4564,11 @@ impl Window {
                 .path()
                 .parent()
                 .ok_or("Source has no parent")?
-                .join(&prompt.text)
+                .join(prompt.text.text())
                 .into_os_string()
                 .into_string()
                 .map_err(|_| "Completion needs a UTF-8 parent; literal names still work")?,
-            _ => prompt.text.clone(),
+            _ => prompt.text.text().to_string(),
         };
         let id = self
             .last_completion
@@ -4522,8 +4604,11 @@ impl Window {
         };
         prompt.completion = match result {
             Ok(matches) if current => {
-                prompt.text = matches.prefix().to_string();
-                crate::path_completion::State::Ready(matches)
+                if prompt.text.set_text(matches.prefix()).is_ok() {
+                    crate::path_completion::State::Ready(matches)
+                } else {
+                    crate::path_completion::State::Failed(UNTYPED.into())
+                }
             }
             Ok(_) => crate::path_completion::State::Failed(
                 "document changed; reopen the path prompt".into(),
@@ -4922,37 +5007,7 @@ impl Window {
             return Ok(());
         }
         if name == "paste" {
-            if self.clipboard.incoming.is_some() {
-                self.notify("Paste already in progress; Escape cancels.");
-                return Ok(());
-            }
-            if self.client.selection_mime().is_none() {
-                self.notify("Clipboard has no supported UTF-8 text offer.");
-                return Ok(());
-            }
-            let (transfer, peer) =
-                match crate::transfer::Incoming::begin(self.ui.editor(), tab, revision, self.clock)
-                {
-                    Ok(pair) => pair,
-                    Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                        self.notify_limit("Paste refused: limit");
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        self.notify(format!("Paste refused: {e}"));
-                        return Ok(());
-                    }
-                };
-            self.client.receive(&peer)?;
-            drop(peer);
-            self.clipboard.incoming = Some(transfer);
-            self.clipboard.incoming_target = Some((
-                tab,
-                revision,
-                self.ui.editor().document(tab).map_err(error)?.selection(),
-            ));
-            self.notify("Pasting UTF-8 text; Escape cancels.");
-            return Ok(());
+            return self.receive_paste(tab, revision, false);
         }
         let Some(serial) = self.activation_serial else {
             self.notify("Clipboard action requires a current physical key or pointer press.");
@@ -5044,6 +5099,47 @@ impl Window {
         Ok(())
     }
 
+    /// Asks for the clipboard's text, for the document or, for a `prompt`,
+    /// the path question over it. A refusal is a notice.
+    fn receive_paste(
+        &mut self,
+        tab: td_ui::editor_model::TabId,
+        revision: u64,
+        prompt: bool,
+    ) -> Result<()> {
+        if self.clipboard.incoming.is_some() {
+            self.notify("Paste already in progress; Escape cancels.");
+            return Ok(());
+        }
+        if self.client.selection_mime().is_none() {
+            self.notify("Clipboard has no supported UTF-8 text offer.");
+            return Ok(());
+        }
+        let (transfer, peer) =
+            match crate::transfer::Incoming::begin(self.ui.editor(), tab, revision, self.clock) {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                    self.notify_limit("Paste refused: limit");
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.notify(format!("Paste refused: {e}"));
+                    return Ok(());
+                }
+            };
+        self.client.receive(&peer)?;
+        drop(peer);
+        self.clipboard.incoming = Some(transfer);
+        self.clipboard.incoming_prompt = prompt;
+        self.clipboard.incoming_target = Some((
+            tab,
+            revision,
+            self.ui.editor().document(tab).map_err(error)?.selection(),
+        ));
+        self.notify("Pasting UTF-8 text; Escape cancels.");
+        Ok(())
+    }
+
     /// A fresh source becomes the selection at `serial`; the text behind
     /// it is retained for the sends, and a paste in flight is dropped.
     fn offer_clipboard(&mut self, text: std::sync::Arc<str>, serial: u32) -> Result<()> {
@@ -5068,6 +5164,9 @@ impl Window {
         if let Some(mut transfer) = incoming {
             match transfer.step(self.ui.editor(), now) {
                 Ok(false) => self.clipboard.incoming = Some(transfer),
+                Ok(true) if self.clipboard.incoming_prompt => {
+                    self.prompt_pasted(transfer.finish().map_err(error));
+                }
                 Ok(true) => {
                     self.menu = None;
                     match transfer
@@ -5106,8 +5205,14 @@ impl Window {
     }
 
     fn cancel_stale_paste(&mut self) {
+        // The question a paste is for is still the one asked, or none is.
+        let misplaced = if self.clipboard.incoming_prompt {
+            !self.prompt.as_ref().is_some_and(|prompt| prompt.pasting)
+        } else {
+            self.pointer_modal()
+        };
         if self.clipboard.incoming.is_some()
-            && (self.pointer_modal()
+            && (misplaced
                 || !self.client.input().focused
                 || !self
                     .clipboard
@@ -5128,12 +5233,22 @@ impl Window {
     }
 }
 
-fn paint_prompt(raster: &mut Raster<'_, '_>, geometry: Geometry, text: &str) {
+/// A completed path the entry does not take.
+const UNTYPED: &str = "a name with control characters; open it from its directory";
+
+fn paint_prompt(
+    raster: &mut Raster<'_, '_>,
+    geometry: Geometry,
+    text: &str,
+    selected: std::ops::Range<usize>,
+) {
     let prompt = geometry.prompt();
     let rows =
         prompt.height as usize / (td_ui::editor_layout::CELL_HEIGHT * geometry.scale().value());
     if let Some(block) = td_ui::chrome::Block::new(geometry.surface(), prompt.y, rows) {
-        block.emit(text, geometry.bounds(), &mut |draw| raster.draw(draw));
+        block.emit_selected(text, selected, geometry.bounds(), &mut |draw| {
+            raster.draw(draw)
+        });
     }
 }
 
@@ -9699,7 +9814,7 @@ mod tests {
         }
         w.chord("d", false).unwrap();
         w.chord("x", false).unwrap();
-        w.prompt.as_mut().unwrap().text = "DELETE".into();
+        w.prompt.as_mut().unwrap().text.set_text("DELETE").unwrap();
         w.path_chord("Return", false);
         assert!(!w.files.as_ref().unwrap().busy());
         assert!(w.control_file_job.is_none());
@@ -9790,15 +9905,14 @@ mod tests {
         configure(&mut w, 272, 168);
         let tab = w.ui.editor().active().unwrap();
         let revision = w.ui.editor().document(tab).unwrap().revision();
-        w.prompt = Some(PathPrompt {
-            action: PathAction::Delete(review),
-            text: "DELETE".into(),
-            identity: Some(PathIdentity {
-                id: 1,
-                point: w.ui.editor().revision_point(tab, revision).unwrap(),
-            }),
-            completion: crate::path_completion::State::Idle,
-        });
+        let identity = PathIdentity {
+            id: 1,
+            point: w.ui.editor().revision_point(tab, revision).unwrap(),
+        };
+        assert!(w.ask_path(PathAction::Delete(review), Some(identity)));
+        for chord in ["D", "E", "L", "E", "T", "E"] {
+            w.path_chord(chord, false);
+        }
         w.sync_prompt_layout().unwrap();
         assert!(w.deletion_question_visible());
         assert_eq!(w.ui.geometry().prompt_rows(), 6);
@@ -10010,17 +10124,17 @@ mod tests {
             w.path_chord("Return", true);
             assert!(w.prompt.is_some());
             for invalid in [".", "..", "a/"] {
-                w.prompt.as_mut().unwrap().text = invalid.into();
+                w.prompt.as_mut().unwrap().text.set_text(invalid).unwrap();
                 w.path_chord("Return", false);
-                assert_eq!(w.prompt.as_ref().unwrap().text, invalid);
+                assert_eq!(w.prompt.as_ref().unwrap().text.text(), invalid);
                 assert!(!w.files.as_ref().unwrap().busy());
                 assert!(w.control_file_job.is_none());
                 assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
             }
-            w.prompt.as_mut().unwrap().text = "n".into();
+            w.prompt.as_mut().unwrap().text.set_text("n").unwrap();
             w.control_file_job = Some(ControlFile::Copy(99));
             w.path_chord("Return", false);
-            assert_eq!(w.prompt.as_ref().unwrap().text, "n");
+            assert_eq!(w.prompt.as_ref().unwrap().text.text(), "n");
             assert_eq!(
                 w.prompt.as_ref().unwrap().identity.as_ref().unwrap().id,
                 w.last_dialog_id
@@ -10036,7 +10150,7 @@ mod tests {
             assert_eq!(std::fs::read(dir.path("n")).unwrap(), b"disk");
             assert_eq!(std::fs::read(dir.path("source")).unwrap(), b"disk");
             w.chord("C", false).unwrap();
-            w.prompt.as_mut().unwrap().text = "n".into();
+            w.prompt.as_mut().unwrap().text.set_text("n").unwrap();
             w.path_chord("Return", false);
             finish_file(&mut w);
             assert!(control_jobs_fields(&w.control_jobs)
@@ -10099,7 +10213,7 @@ mod tests {
             w.path_chord("n", false);
             w.path_chord("Tab", false);
             assert!(w.path_completion.is_none());
-            assert_eq!(w.prompt.as_ref().unwrap().text, "n");
+            assert_eq!(w.prompt.as_ref().unwrap().text.text(), "n");
             let answer = crate::control::DialogAnswer::Path("child".into());
             assert_eq!(
                 w.control_path_answer(
@@ -10205,7 +10319,7 @@ mod tests {
             finish_file(&mut w);
         }
         w.chord("+", false).unwrap();
-        w.prompt.as_mut().unwrap().text = "child".into();
+        w.prompt.as_mut().unwrap().text.set_text("child").unwrap();
         w.path_chord("Return", false);
         assert!(!w.files.as_ref().unwrap().busy());
         assert!(w.control_file_job.is_none());
@@ -10226,11 +10340,16 @@ mod tests {
             finish_file(&mut w);
         }
         w.chord("R", false).unwrap();
-        w.prompt.as_mut().unwrap().text = "x".repeat(4096);
+        w.prompt
+            .as_mut()
+            .unwrap()
+            .text
+            .set_text(&"x".repeat(4096))
+            .unwrap();
         w.path_chord("Return", false);
         assert!(!w.files.as_ref().unwrap().busy());
         assert!(w.control_file_job.is_none());
-        assert_eq!(w.prompt.as_ref().unwrap().text, "x".repeat(4096));
+        assert_eq!(w.prompt.as_ref().unwrap().text.text(), "x".repeat(4096));
         assert!(w.notice.as_ref().unwrap().starts_with("Rename refused:"));
         assert!(!w.notice.as_ref().unwrap().contains("pending"));
         assert!(!control_jobs_fields(&w.control_jobs)
@@ -10296,18 +10415,18 @@ mod tests {
             w.path_chord("Return", true);
             assert!(w.prompt.is_some());
             for invalid in ["", ".", "..", "a/"] {
-                w.prompt.as_mut().unwrap().text = invalid.into();
+                w.prompt.as_mut().unwrap().text.set_text(invalid).unwrap();
                 w.path_chord("Return", false);
-                assert_eq!(w.prompt.as_ref().unwrap().text, invalid);
+                assert_eq!(w.prompt.as_ref().unwrap().text.text(), invalid);
                 assert!(!w.files.as_ref().unwrap().busy());
                 assert!(!control_jobs_fields(&w.control_jobs)
                     .unwrap()
                     .contains("job="));
             }
-            w.prompt.as_mut().unwrap().text = "n".into();
+            w.prompt.as_mut().unwrap().text.set_text("n").unwrap();
             w.control_file_job = Some(ControlFile::Rename(99));
             w.path_chord("Return", false);
-            assert_eq!(w.prompt.as_ref().unwrap().text, "n");
+            assert_eq!(w.prompt.as_ref().unwrap().text.text(), "n");
             assert_eq!(
                 w.prompt.as_ref().unwrap().identity.as_ref().unwrap().id,
                 w.last_dialog_id
@@ -10870,7 +10989,7 @@ mod tests {
             )
             .contains(&format!("\terror\t{code}\t")));
             assert_eq!(job_request(&mut w, &peer, &socket, "1\t0\tstate"), before);
-            assert_eq!(w.prompt.as_ref().unwrap().text, "s");
+            assert_eq!(w.prompt.as_ref().unwrap().text.text(), "s");
         }
         let request = format!(
             "1\t3\tdialog-answer\t2\t1\t0\tpath\t{}",
@@ -11081,7 +11200,7 @@ mod tests {
                     .control_response(&request)
                     .contains("\terror\texhausted\t"));
                 assert_eq!(w.control_response(&state), before);
-                assert_eq!(w.prompt.as_ref().unwrap().text, "s");
+                assert_eq!(w.prompt.as_ref().unwrap().text.text(), "s");
                 assert!(!w.files.as_ref().unwrap().busy());
             }
             let (mut w, _peer) = file_dialog_fixture();
@@ -11563,7 +11682,12 @@ mod tests {
             assert!(w
                 .control_dialog_fields()
                 .contains(&format!("1,close-window,path,{tab},1,cancel+path")));
-            w.prompt.as_mut().unwrap().text = "partial native entry".into();
+            w.prompt
+                .as_mut()
+                .unwrap()
+                .text
+                .set_text("partial native entry")
+                .unwrap();
             let before = job_request(&mut w, &peer, &socket, "1\t0\tstate");
             for (args, code) in [
                 (format!("1\t{tab}\t1\tsave"), "unavailable"),
@@ -11579,7 +11703,10 @@ mod tests {
                 )
                 .contains(&format!("\terror\t{code}\t")));
                 assert_eq!(job_request(&mut w, &peer, &socket, "1\t0\tstate"), before);
-                assert_eq!(w.prompt.as_ref().unwrap().text, "partial native entry");
+                assert_eq!(
+                    w.prompt.as_ref().unwrap().text.text(),
+                    "partial native entry"
+                );
             }
             let command = format!(
                 "1\t3\tdialog-answer\t1\t{tab}\t1\tpath\t{}",
@@ -11673,7 +11800,12 @@ mod tests {
                 .unwrap()
             };
             assert_eq!(w.control_response(&request("save")), "1\t1\tok\tdialog\t1");
-            w.prompt.as_mut().unwrap().text = "keep entry".into();
+            w.prompt
+                .as_mut()
+                .unwrap()
+                .text
+                .set_text("keep entry")
+                .unwrap();
             if guard == "generation" {
                 w.ui.generation_for_test(u64::MAX);
             } else {
@@ -11687,7 +11819,7 @@ mod tests {
                 .contains("\terror\texhausted\t"));
             assert_eq!(w.control_response(&state), before);
             assert_eq!(w.notice, notice);
-            assert_eq!(w.prompt.as_ref().unwrap().text, "keep entry");
+            assert_eq!(w.prompt.as_ref().unwrap().text.text(), "keep entry");
             assert!(!w.files.as_ref().unwrap().busy());
             assert!(w.closing.is_some());
         }
@@ -13850,10 +13982,16 @@ mod tests {
                 finish_file(&mut w);
                 w.chord(key, false).unwrap();
                 let id = w.last_dialog_id;
-                w.prompt.as_mut().unwrap().text = "../dest".into();
+                w.prompt.as_mut().unwrap().text.set_text("../dest").unwrap();
                 w.path_chord("Tab", false);
                 finish_completion(&mut w);
-                assert!(w.prompt.as_ref().unwrap().text.ends_with("/destination/"));
+                assert!(w
+                    .prompt
+                    .as_ref()
+                    .unwrap()
+                    .text
+                    .text()
+                    .ends_with("/destination/"));
                 assert_eq!(w.prompt.as_ref().unwrap().identity.as_ref().unwrap().id, id);
                 assert_eq!(w.ui.editor().document(2).unwrap().revision(), 0);
                 for c in "new".chars() {
@@ -13882,7 +14020,12 @@ mod tests {
             w.ui.dispatch(Event::Profile(profile)).unwrap();
             configure(&mut w, 800, 600);
             assert!(w.file_request("open", 1, 0));
-            w.prompt.as_mut().unwrap().text = directory.path("fo").to_str().unwrap().into();
+            w.prompt
+                .as_mut()
+                .unwrap()
+                .text
+                .set_text(directory.path("fo").to_str().unwrap())
+                .unwrap();
             let before = format!("{:?}", w.ui.editor());
             w.chord("Tab", true).unwrap();
             w.chord("Down", false).unwrap();
@@ -13890,10 +14033,16 @@ mod tests {
             assert!(w.path_completion.is_none());
             w.chord("Tab", false).unwrap();
             finish_completion(&mut w);
-            assert!(w.prompt.as_ref().unwrap().text.ends_with("folder/"));
+            assert!(w.prompt.as_ref().unwrap().text.text().ends_with("folder/"));
             w.chord("Tab", false).unwrap();
             finish_completion(&mut w);
-            assert!(w.prompt.as_ref().unwrap().text.ends_with("folder/ap"));
+            assert!(w
+                .prompt
+                .as_ref()
+                .unwrap()
+                .text
+                .text()
+                .ends_with("folder/ap"));
             let snapshot = prompt_snapshot(&mut w);
             assert!(snapshot.contains("completion=ready\tcompletion-count=2\t"));
             assert_eq!(snapshot.matches("completion-item=").count(), 2);
@@ -13902,11 +14051,11 @@ mod tests {
             assert!(notice.lines().count() <= 6);
             assert!(notice.lines().all(|line| line.chars().count() <= 72));
             w.chord("S-Tab", false).unwrap();
-            assert!(w.prompt.as_ref().unwrap().text.ends_with("apricot"));
+            assert!(w.prompt.as_ref().unwrap().text.text().ends_with("apricot"));
             w.chord("Down", false).unwrap();
-            assert!(w.prompt.as_ref().unwrap().text.ends_with("apple"));
+            assert!(w.prompt.as_ref().unwrap().text.text().ends_with("apple"));
             w.chord("Up", false).unwrap();
-            assert!(w.prompt.as_ref().unwrap().text.ends_with("apricot"));
+            assert!(w.prompt.as_ref().unwrap().text.text().ends_with("apricot"));
             assert_eq!(format!("{:?}", w.ui.editor()), before);
             w.chord("Return", false).unwrap();
             finish_file(&mut w);
@@ -13929,7 +14078,12 @@ mod tests {
         for change in ["edit-away-back", "cancel", "replace", "stale"] {
             let (mut w, _peer) = file_dialog_fixture();
             assert!(w.file_request("open", 1, 0));
-            w.prompt.as_mut().unwrap().text = prefix.clone();
+            w.prompt
+                .as_mut()
+                .unwrap()
+                .text
+                .set_text(&prefix.clone())
+                .unwrap();
             w.prompt.as_mut().unwrap().completion = State::Pending(11);
             match change {
                 "edit-away-back" => {
@@ -13940,7 +14094,12 @@ mod tests {
                 "replace" => {
                     w.path_chord("Escape", false);
                     assert!(w.file_request("open", 1, 0));
-                    w.prompt.as_mut().unwrap().text = prefix.clone();
+                    w.prompt
+                        .as_mut()
+                        .unwrap()
+                        .text
+                        .set_text(&prefix.clone())
+                        .unwrap();
                     w.prompt.as_mut().unwrap().completion = State::Pending(12);
                 }
                 _ => {
@@ -13954,7 +14113,7 @@ mod tests {
             }
             w.completed_path(11, scan(&prefix));
             if let Some(prompt) = &w.prompt {
-                assert_eq!(prompt.text, prefix);
+                assert_eq!(prompt.text.text(), prefix);
                 assert!(!matches!(prompt.completion, State::Ready(_)));
                 if change == "stale" {
                     assert!(matches!(prompt.completion, State::Failed(_)));
@@ -13979,7 +14138,7 @@ mod tests {
             let mut pixels = vec![0; 320 * 200 * 4 * s * s];
             let mut raster =
                 Raster::new(&mut pixels, &font, geometry.surface(), 320 * 4 * s).unwrap();
-            paint_prompt(&mut raster, geometry, "A\nB\nC\nD\nE\nF");
+            paint_prompt(&mut raster, geometry, "A\nB\nC\nD\nE\nF", 0..0);
             pixels
         };
         let base = draw(1);
@@ -14004,11 +14163,11 @@ mod tests {
     fn completion_errors_counter_exhaustion_and_narrow_notice_preserve_entry() {
         let (mut w, _peer) = file_dialog_fixture();
         assert!(w.file_request("save-as", 1, 0));
-        w.prompt.as_mut().unwrap().text = "literal".into();
+        w.prompt.as_mut().unwrap().text.set_text("literal").unwrap();
         w.last_completion = u64::MAX;
         w.path_chord("Tab", false);
         let prompt = w.prompt.as_ref().unwrap();
-        assert_eq!(prompt.text, "literal");
+        assert_eq!(prompt.text.text(), "literal");
         assert!(prompt.completion.fields(3).contains("completion=error"));
         for columns in 1..=100 {
             let notice = prompt.completion_notice(columns, 3, "Paused: restore keyboard", false);
@@ -14023,7 +14182,7 @@ mod tests {
             w.prompt.as_ref().unwrap().completion,
             crate::path_completion::State::Idle
         ));
-        assert!(w.prompt.as_ref().unwrap().text.is_empty());
+        assert!(w.prompt.as_ref().unwrap().text.text().is_empty());
         w.path_chord("Escape", false);
         assert!(!w.files.as_ref().unwrap().busy());
     }
@@ -14990,18 +15149,23 @@ mod tests {
         for chord in ["~", "/", "$", "(", ";", "Space", "λ"] {
             w.chord(chord, false).unwrap();
         }
-        assert_eq!(w.prompt.as_ref().unwrap().text, "~/$(; λ");
+        assert_eq!(w.prompt.as_ref().unwrap().text.text(), "~/$(; λ");
         w.chord("Backspace", false).unwrap();
         w.chord("C-u", false).unwrap();
-        assert!(w.prompt.as_ref().unwrap().text.is_empty());
+        assert!(w.prompt.as_ref().unwrap().text.text().is_empty());
         w.chord("Return", false).unwrap();
         assert!(w.prompt.is_some());
-        w.prompt.as_mut().unwrap().text = "a".repeat(4095);
+        w.prompt
+            .as_mut()
+            .unwrap()
+            .text
+            .set_text(&"a".repeat(4095))
+            .unwrap();
         w.chord("λ", false).unwrap();
-        assert_eq!(w.prompt.as_ref().unwrap().text.len(), 4095);
+        assert_eq!(w.prompt.as_ref().unwrap().text.text().len(), 4095);
         w.chord("x", false).unwrap();
         w.chord("y", false).unwrap();
-        assert_eq!(w.prompt.as_ref().unwrap().text.len(), 4096);
+        assert_eq!(w.prompt.as_ref().unwrap().text.text().len(), 4096);
         assert!(w.prompt.as_ref().unwrap().notice().ends_with("x|"));
         w.chord("C-n", false).unwrap();
         assert_eq!(w.ui.editor().active(), Some(tab));
@@ -15009,6 +15173,136 @@ mod tests {
         assert!(w.notice.is_none());
         assert_eq!(w.ui.editor().document(tab).unwrap().text(), before);
         assert!(!w.files.as_ref().unwrap().busy());
+    }
+
+    #[test]
+    fn the_path_question_is_edited_at_its_caret_with_the_profiles_keys() {
+        for (profile, start, back) in [
+            (Profile::Windows, "Home", "Left"),
+            (Profile::Emacs, "C-a", "C-b"),
+        ] {
+            let (mut w, _peer) = file_dialog_fixture();
+            configure(&mut w, 800, 600);
+            w.ui.dispatch(Event::Profile(profile)).unwrap();
+            assert!(w.file_request("open", 1, 0));
+            let text = |w: &Window| w.prompt.as_ref().unwrap().text.text().to_owned();
+            for chord in ["b", "c", start, "/", "a", "/"] {
+                w.chord(chord, false).unwrap();
+            }
+            assert_eq!(text(&w), "/a/bc");
+            assert!(w.path_notice().unwrap().ends_with("\n/a/|bc"));
+            for chord in ["Delete", "End", back, "Backspace", "x"] {
+                w.chord(chord, false).unwrap();
+            }
+            assert_eq!(text(&w), "/axc");
+            // What is selected shows as such, and what is typed replaces it.
+            w.chord("S-Left", false).unwrap();
+            w.chord("S-Left", false).unwrap();
+            let notice = w.path_notice().unwrap();
+            let selected = w.path_selection(Some(&notice));
+            let shown: String = notice.chars().skip(selected.start).collect();
+            assert_eq!((&*shown, selected.len()), ("axc", 2));
+            w.chord("b", false).unwrap();
+            assert_eq!(text(&w), "/bc");
+            assert!(w.path_selection(w.path_notice().as_deref()).is_empty());
+            // A held key types once.
+            w.chord("z", true).unwrap();
+            w.chord(back, true).unwrap();
+            assert!(w.path_notice().unwrap().ends_with("\n/b|c"));
+            w.chord("C-u", false).unwrap();
+            assert_eq!(text(&w), "");
+        }
+    }
+
+    #[test]
+    fn completing_a_path_takes_the_whole_of_it_and_leaves_the_caret_at_its_end() {
+        let directory = DialogDirectory::new();
+        std::fs::write(directory.path("report"), b"x").unwrap();
+        std::fs::write(directory.path("line\nbreak"), b"x").unwrap();
+        let (mut w, _peer) = file_dialog_fixture();
+        configure(&mut w, 800, 600);
+        assert!(w.file_request("open", 1, 0));
+        let prompt = |w: &Window| {
+            let field = &w.prompt.as_ref().unwrap().text;
+            (field.text().to_owned(), field.caret(), field.selection())
+        };
+        let typed = directory.path("re").to_str().unwrap().to_owned();
+        let field = &mut w.prompt.as_mut().unwrap().text;
+        field.set_text(&typed).unwrap();
+        for chord in ["Home", "S-Right", "Tab"] {
+            w.chord(chord, false).unwrap();
+        }
+        finish_completion(&mut w);
+        let whole = directory.path("report").to_str().unwrap().to_owned();
+        let end = whole.chars().count();
+        assert_eq!(prompt(&w), (whole, end, None));
+        // A name the entry cannot hold is refused, the text left as it was.
+        let typed = directory.path("li").to_str().unwrap().to_owned();
+        let field = &mut w.prompt.as_mut().unwrap().text;
+        field.set_text(&typed).unwrap();
+        w.prompt.as_mut().unwrap().completion = crate::path_completion::State::Idle;
+        w.chord("Tab", false).unwrap();
+        finish_completion(&mut w);
+        assert_eq!(prompt(&w).0, typed);
+        assert!(w.path_notice().unwrap().contains("control characters"));
+    }
+
+    #[test]
+    fn a_paste_goes_into_the_path_question_that_asked_for_it_and_nowhere_else() {
+        let (mut w, peer, _keyboard, device) = clipboard_fixture();
+        configure(&mut w, 800, 600);
+        w.labels.clear();
+        w.files = Some(crate::session::Session::start().unwrap());
+        w.ui.dispatch(Event::Load(b"document")).unwrap();
+        let tab = w.ui.editor().active().unwrap();
+        selection_offer(&mut w, device, 0xff00_0010, &[UTF8]);
+        drain(&peer);
+        let ask = |w: &mut Window| {
+            assert!(w.file_request("open", tab, 0));
+            for chord in ["/", "x", "Left"] {
+                w.chord(chord, false).unwrap();
+            }
+            w.chord("C-v", false).unwrap();
+            assert!(w.clipboard.incoming.is_some());
+            drain(&peer).1.pop().unwrap()
+        };
+        let send = |w: &mut Window, mut writer: std::fs::File, text: &[u8]| {
+            writer.write_all(text).unwrap();
+            drop(writer);
+            w.tick(1, true).unwrap();
+        };
+        let shown = |w: &Window| w.prompt.as_ref().unwrap().text.text().to_owned();
+
+        let writer = ask(&mut w);
+        // Return waits for the text that was asked for.
+        w.chord("Return", false).unwrap();
+        assert!(!w.files.as_ref().unwrap().busy());
+        send(&mut w, writer, b"tmp/a b\r\n");
+        assert_eq!(shown(&w), "/tmp/a bx");
+        assert!(w.notice.is_none());
+        w.chord("Escape", false).unwrap();
+
+        let writer = ask(&mut w);
+        send(&mut w, writer, b"one\ntwo");
+        assert_eq!(shown(&w), "/x");
+        assert!(w.path_notice().unwrap().starts_with("Paste refused: "));
+        assert!(w.path_notice().unwrap().ends_with("\n/|x"));
+        w.chord("End", false).unwrap();
+        assert!(w.path_notice().unwrap().starts_with("Open"));
+        w.chord("Escape", false).unwrap();
+
+        // The question gone, or another asked, its paste goes nowhere.
+        let writer = ask(&mut w);
+        w.prompt = None;
+        send(&mut w, writer, b"lost");
+        assert!(w.clipboard.incoming.is_none());
+        let writer = ask(&mut w);
+        w.prompt = None;
+        assert!(w.file_request("open", tab, 0));
+        send(&mut w, writer, b"lost");
+        assert!(w.clipboard.incoming.is_none());
+        assert_eq!(shown(&w), "");
+        assert_eq!(w.ui.editor().document(tab).unwrap().text(), "document");
     }
 
     #[test]
@@ -15067,7 +15361,7 @@ mod tests {
         assert!(w.path_notice().unwrap().contains("tap and release Shift"));
         w.client.input_mut().map = None;
         assert!(w.path_notice().unwrap().contains("keyboard unavailable"));
-        assert_eq!(w.prompt.as_ref().unwrap().text, "x");
+        assert_eq!(w.prompt.as_ref().unwrap().text.text(), "x");
         w.chord("Escape", false).unwrap();
         assert!(w.path_notice().is_none());
     }

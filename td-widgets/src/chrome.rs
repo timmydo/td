@@ -1783,6 +1783,18 @@ impl Block {
     /// wrapping at the columns, a newline starting the next row, at most
     /// `BLOCK_SCALARS` scalars visited and the rows that fit painted.
     pub fn emit(&self, text: &str, damage: Rect, sink: &mut dyn FnMut(Draw)) {
+        self.emit_selected(text, 0..0, damage, sink);
+    }
+
+    /// `emit`, the scalars at the places `selected` painted as a focused
+    /// `TextEntry`'s selection.
+    pub fn emit_selected(
+        &self,
+        text: &str,
+        selected: core::ops::Range<usize>,
+        damage: Rect,
+        sink: &mut dyn FnMut(Draw),
+    ) {
         let Some(damage) = damage.intersection(self.surface.bounds()) else {
             return;
         };
@@ -1794,8 +1806,9 @@ impl Block {
         };
         let columns = self.columns();
         let style = GlyphStyle::medium(INK, CHROME);
+        let marked = GlyphStyle::medium(PAPER, SELECTED);
         let (mut column, mut row) = (0, 0);
-        for scalar in text.chars().take(BLOCK_SCALARS) {
+        for (place, scalar) in text.chars().take(BLOCK_SCALARS).enumerate() {
             if scalar == '\n' || column == columns {
                 row += 1;
                 column = 0;
@@ -1806,13 +1819,25 @@ impl Block {
             if scalar == '\n' {
                 continue;
             }
+            let x = ((INSET.0 as usize + column * CELL_WIDTH) * s) as i64;
+            let y = rect.y + (row * CELL_HEIGHT * s) as i64;
+            let is_selected = selected.contains(&place);
+            if is_selected {
+                let cell = Rect {
+                    x,
+                    y,
+                    width: (CELL_WIDTH * s) as u32,
+                    height: (CELL_HEIGHT * s) as u32,
+                };
+                fill(cell, SELECTED, clip, sink);
+            }
             sink(Draw {
                 clip,
                 primitive: Primitive::Glyph {
-                    x: ((INSET.0 as usize + column * CELL_WIDTH) * s) as i64,
-                    y: rect.y + (row * CELL_HEIGHT * s) as i64,
+                    x,
+                    y,
                     scalar,
-                    style,
+                    style: if is_selected { marked } else { style },
                 },
             });
             column += 1;

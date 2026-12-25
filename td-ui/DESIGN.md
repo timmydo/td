@@ -469,7 +469,8 @@ to `PathBuf`, handles file I/O and owns the display connection.
   point to a row. `Block` wraps a caption at its columns, the
   width less a cell each side, over up to `BLOCK_ROWS` (15) rows, a
   newline starting the next, at most `BLOCK_SCALARS` (`BLOCK_ROWS` * 73)
-  scalars visited. `Strip` lays `TAB_WIDTH` (160)-pixel tabs from the left
+  scalars visited; `emit_selected` paints a range of them as a focused
+  field's selection. `Strip` lays `TAB_WIDTH` (160)-pixel tabs from the left
   keeping the active one in view and clipping a tab that a narrower
   surface cannot hold, painting the active one paper and the rest chrome
   under a top and right border, a dirty tab starred and a `CLOSE_WIDTH`
