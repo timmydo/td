@@ -1,5 +1,6 @@
-//! Compiled td libraries shared by a host's worktrees, for the Cargo
-//! preflights (`BUILD-CACHE.md`, "Compiled libraries").
+//! Compiled td libraries for the Cargo preflights (`BUILD-CACHE.md`,
+//! "Compiled libraries"), shared by a host's worktrees, or in forge mode by
+//! the crates of one run.
 //!
 //! Cargo runs this binary as its `RUSTC_WRAPPER`. Cargo names a path crate
 //! by its absolute path, so its own artifacts never move between worktrees;
@@ -9,6 +10,7 @@
 //! crate leg's pass rests on it.
 
 use crate::sha256::{hex_digest, reader_digest, to_base16};
+use std::borrow::Cow;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -93,10 +95,9 @@ fn private_dir(path: &Path) -> bool {
 
 /// Whether libraries may come from the cache at all. A wrapper the caller
 /// chose stays theirs, and so does a compiler that is not a rustc; td's own
-/// cargo names one that is. TD_CHECK_FULL and forge mode compile everything.
+/// cargo names one that is. TD_CHECK_FULL compiles everything.
 fn enabled() -> bool {
     std::env::var_os("TD_CHECK_FULL").is_none()
-        && !crate::stage0::forge_mode()
         && ["RUSTC", "CARGO_BUILD_RUSTC"].iter().all(|key| {
             std::env::var_os(key).is_none_or(|rustc| {
                 Path::new(&rustc)
@@ -130,28 +131,34 @@ fn replaces_compiler(dirs: &std::ffi::OsStr) -> bool {
 }
 
 /// Have a preflight line that is itself a Cargo command take unchanged
-/// libraries of `root` from the host's cache. A td-builder verb runs Cargo
-/// its own way, under a sysroot or tools of its own.
-pub(crate) fn configure(command: &mut Command, root: &Path, script: &str) {
+/// libraries of `root` from the cache: the host's, or in forge mode only
+/// the one this run made. A td-builder verb runs Cargo its own way, under a
+/// sysroot or tools of its own.
+pub(crate) fn configure(command: &mut Command, root: &Path, script: &str, own: Option<&Path>) {
     detach(command);
     if !script.starts_with("cargo ") || !enabled() {
         return;
     }
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
     // A unit test's own binary, or one replaced since it started, cannot
     // answer as td-builder.
     let Ok(wrapper) = std::env::current_exe() else {
         return;
     };
     if wrapper.file_name().is_some_and(|name| name == "td-builder") && wrapper.exists() {
-        let _ = configure_in(command, root, Path::new(&home), &wrapper);
+        let _ = cache_dir(own).and_then(|dir| configure_in(command, root, &dir, &wrapper));
     }
 }
 
-fn configure_in(command: &mut Command, root: &Path, home: &Path, wrapper: &Path) -> Option<()> {
-    let root = fs::canonicalize(root).ok()?;
+/// Never the host's in forge mode, nor a run's `own` outside it.
+fn cache_dir(own: Option<&Path>) -> Option<Cow<'_, Path>> {
+    if crate::stage0::forge_mode() {
+        return own.map(Cow::Borrowed);
+    }
+    host_dir(Path::new(&std::env::var_os("HOME")?)).map(Cow::Owned)
+}
+
+/// The cache every worktree of the host shares.
+fn host_dir(home: &Path) -> Option<PathBuf> {
     if !home.is_absolute() || !private_dir(home) {
         return None;
     }
@@ -162,11 +169,52 @@ fn configure_in(command: &mut Command, root: &Path, home: &Path, wrapper: &Path)
         private_dir(dir).then_some(())?;
     }
     sweep_when_due(&dir);
+    Some(dir)
+}
+
+fn configure_in(command: &mut Command, root: &Path, dir: &Path, wrapper: &Path) -> Option<()> {
+    let root = fs::canonicalize(root).ok()?;
+    let dir = fs::canonicalize(dir).ok()?;
+    private_dir(&dir).then_some(())?;
     command
         .env("RUSTC_WRAPPER", wrapper)
         .env(DIR_ENV, dir)
         .env(ROOT_ENV, root);
     Some(())
+}
+
+/// The cache of one forge-mode run, which no other run writes or reads: it
+/// is made empty when the run's Cargo commands start and goes with them.
+pub(crate) struct RunCache(PathBuf);
+
+/// A `RunCache`'s place in the checkout.
+const RUN_DIR: &str = ".td-build-cache/forge-rustc-libs";
+
+impl RunCache {
+    /// None outside forge mode, where everything must compile, and where
+    /// the directory is there already: it may hold another run's work.
+    pub(crate) fn create(root: &Path) -> Option<Self> {
+        (crate::stage0::forge_mode() && enabled()).then_some(())?;
+        let dir = child(root, RUN_DIR)?;
+        let _ = fs::create_dir_all(dir.parent()?);
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => Some(Self(dir)),
+            Err(error) => {
+                eprintln!("td-builder: compiling every library: {RUN_DIR}: {error}");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RunCache {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Keep the cache from a test binary Cargo runs: a test that runs Cargo
@@ -1367,34 +1415,69 @@ exit 0
         let home = crate::test_temp::TempDir::new("rustc-cache-home").unwrap();
         let mut command = Command::new("cargo");
         let wrapper = Path::new("/builder/td-builder");
-        configure_in(&mut command, &home, &home, wrapper).unwrap();
+        let dir = host_dir(&home).unwrap();
+        configure_in(&mut command, &home, &dir, wrapper).unwrap();
         let set = |key: &str| {
             command
                 .get_envs()
                 .find_map(|(k, v)| (k == key).then(|| PathBuf::from(v.unwrap())))
         };
-        assert_eq!(set(DIR_ENV), Some(home.join(".td/rustc-libs-v1")));
+        assert_eq!(
+            set(DIR_ENV),
+            fs::canonicalize(home.join(".td/rustc-libs-v1")).ok()
+        );
         assert_eq!(set(ROOT_ENV), fs::canonicalize(&*home).ok());
         assert_eq!(set("RUSTC_WRAPPER").as_deref(), Some(wrapper));
 
         // Anyone else able to write there could choose what the tests link.
-        fs::set_permissions(
-            home.join(".td/rustc-libs-v1"),
-            fs::Permissions::from_mode(0o770),
-        )
-        .unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
         let mut command = Command::new("cargo");
-        assert!(configure_in(&mut command, &home, &home, wrapper).is_none());
+        assert!(host_dir(&home).is_none());
+        assert!(configure_in(&mut command, &home, &dir, wrapper).is_none());
         assert_eq!(command.get_envs().count(), 0);
     }
 
+    /// A forge-mode run's libraries come from a directory it made, never
+    /// one it found, and go when it ends; a run that must compile
+    /// everything, or is not the forge's, makes none.
     #[test]
-    fn forge_mode_compiles_every_library() {
+    fn forge_mode_takes_libraries_only_from_its_own_run() {
         crate::forge_manifest::in_both_modes(
-            "rustc_cache::tests::forge_mode_compiles_every_library",
+            "rustc_cache::tests::forge_mode_takes_libraries_only_from_its_own_run",
             |forge| {
-                let full = std::env::var_os("TD_CHECK_FULL").is_some();
-                assert_eq!(enabled(), !forge && !full);
+                let root = crate::test_temp::TempDir::new("rustc-cache-run").unwrap();
+                let dir = root.join(RUN_DIR);
+                assert!(enabled());
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+                assert_eq!(
+                    cache_dir(None).as_deref(),
+                    (!forge).then_some(&*home.join(".td/rustc-libs-v1"))
+                );
+                let run = RunCache::create(&root);
+                assert_eq!(run.is_some(), forge);
+                assert_eq!(dir.exists(), forge);
+                let Some(run) = run else { return };
+                assert_eq!(run.dir(), dir);
+                assert_eq!(cache_dir(Some(run.dir())).as_deref(), Some(&*dir));
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+                assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+                assert!(RunCache::create(&root).is_none(), "one run's, twice");
+                assert!(dir.exists());
+                drop(run);
+                assert!(!dir.exists());
+                // Left by another run, or a link to somewhere else.
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("planted"), "").unwrap();
+                assert!(RunCache::create(&root).is_none());
+                assert!(dir.join("planted").exists());
+                fs::remove_dir_all(&dir).unwrap();
+                fs::create_dir(root.join("elsewhere")).unwrap();
+                std::os::unix::fs::symlink(root.join("elsewhere"), &dir).unwrap();
+                assert!(RunCache::create(&root).is_none());
+                fs::remove_file(&dir).unwrap();
+                std::env::set_var("TD_CHECK_FULL", "1");
+                assert!(RunCache::create(&root).is_none());
+                assert!(!dir.exists());
             },
         );
     }
@@ -1413,7 +1496,7 @@ exit 0
     fn only_a_cargo_line_takes_the_cache() {
         let mut command = Command::new("sh");
         for line in ["td-builder cargo test", "sh -n x"] {
-            configure(&mut command, Path::new("."), line);
+            configure(&mut command, Path::new("."), line, None);
         }
         assert_eq!(command.get_envs().count(), 0);
     }

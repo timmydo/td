@@ -93,12 +93,14 @@ pub(crate) fn preflight_profiles(command: &mut Command) {
 }
 
 /// What a preflight's cargo compiles with: its job count and, when the
-/// run's lanes share their jobs, where it takes them from instead. An
+/// run's lanes share their jobs, where it takes them from instead, and the
+/// forge-mode run's own compiled libraries (`rustc_cache::RunCache`). An
 /// inherited jobserver would override both.
 #[derive(Clone, Copy)]
 pub(crate) struct BuildJobs<'a> {
     pub count: &'a str,
     pub makeflags: Option<&'a str>,
+    pub libraries: Option<&'a Path>,
 }
 
 pub(crate) fn preflight_environment(cmd: &mut Command, jobs: BuildJobs<'_>) {
@@ -158,7 +160,7 @@ pub(crate) fn run_preflight_line(
         };
     let mut cmd = Command::new("sh");
     preflight_environment(&mut cmd, jobs);
-    crate::rustc_cache::configure(&mut cmd, root, script);
+    crate::rustc_cache::configure(&mut cmd, root, script, jobs.libraries);
     cmd.arg("-c")
         .arg(script_line)
         .current_dir(root)

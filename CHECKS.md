@@ -275,7 +275,8 @@ CARGO_PROFILE_DEV_DEBUG=2 CARGO_PROFILE_DEV_INCREMENTAL=true td-builder ready
 ```
 
 The Cargo groups also take unchanged td libraries another crate or worktree
-compiled (`BUILD-CACHE.md`, "Compiled libraries").
+compiled, in forge mode only another crate of the same run
+(`BUILD-CACHE.md`, "Compiled libraries").
 
 These defaults override Cargo config files. Explicit environment values
 take precedence and enter the Cargo groups' host key. The network tests
@@ -677,8 +678,15 @@ before the lookup that would read it:
   build-run memo, and the shell proof cache lives in the run's scratch;
 - the stage0 and evaluator placements a check uses take nothing from
   the checkout's placement memos or the shared tool slots;
-- the Cargo groups compile every library themselves (`BUILD-CACHE.md`,
-  "Compiled libraries").
+- the Cargo groups take no library compiled before the run
+  (`BUILD-CACHE.md`, "Compiled libraries"): the run keeps those it
+  compiles in a directory it makes, empty, as the groups start, and
+  compiles every library if that directory is there already.
+
+Such a library is used to build, by content, and answers no check. Code
+under check can write that directory, as it can write another crate's
+target directory; it is in the diff under review
+(`td-forge/WARM-CHECKS.md`, "The provenance rule").
 
 The run stops before any check when the branch is refused without them:
 a commit whose record is refused, `AGENTS.md` over its budget, or a tree

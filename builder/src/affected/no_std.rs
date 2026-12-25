@@ -957,6 +957,7 @@ mod tests {
         let jobs = BuildJobs {
             count: "1",
             makeflags: None,
+            libraries: None,
         };
         for (name, code, answer) in [
             ("td-bad", 1, "td-bad\tno_std\tFAIL requires std (dev): "),

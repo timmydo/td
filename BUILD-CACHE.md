@@ -191,17 +191,26 @@ began, or lies outside the checkout. The wrapper knows the arguments Cargo
 gives such a compile; with any other it runs the compiler untouched.
 
 Only the preflight lines that are themselves a `cargo` command use the
-cache, and the test binaries they run do not inherit it. `TD_CHECK_FULL=1` and forge
-mode turn it off, as does a compiler wrapper set in the environment; one in
-a Cargo config file is replaced for these commands. A Cargo command
-run by hand, stage0, the evaluator, the `no-std` checks, the crypto builds,
-recipes and images never use it: it can only change what a preflight tests
-on this host. Like the verdict journal, which can already say a crate
-passed, it is the user's own, and code a branch's tests run could write it.
+cache, and the test binaries they run do not inherit it.
+`TD_CHECK_FULL=1` turns it off, as does a compiler wrapper set in the
+environment; one in a Cargo config file is replaced for these commands. A
+Cargo command run by hand, stage0, the evaluator, the `no-std` checks, the
+crypto builds, recipes and images never use it: it can only change what a
+preflight tests on this host. Like the verdict journal, which can already
+say a crate passed, it is the user's own, and code a branch's tests run
+could write it.
 
-A run sweeps it at most every six hours, dropping entries unused for three
-days and then the least recently used past 8 GiB. Deleting it costs only
-compile time.
+Forge mode (`CHECKS.md`, "Forge mode") therefore never reads the host's
+cache. Its run keeps one of its own, `.td-build-cache/forge-rustc-libs` in
+the checkout, which it creates as its Cargo groups start and removes when
+they end. If anything is there already the run says so and compiles every
+library. No other run, branch or push can reach it, and each distinct
+library is still compiled once in every check. An error in the key could
+hide a failure there as on any host; `TD_CHECK_FULL=1` compiles without it.
+
+A run sweeps the host's cache at most every six hours, dropping entries
+unused for three days and then the least recently used past 8 GiB.
+Deleting it costs only compile time.
 
 # Composed release state
 

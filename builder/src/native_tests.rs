@@ -742,6 +742,7 @@ mod tests {
             let jobs = crate::host_bin::BuildJobs {
                 count: "3",
                 makeflags: Some("-j shared"),
+                libraries: None,
             };
             Capture { jobs, log }.configure(&mut cmd, cases).unwrap();
             let value = |key: &str| {
@@ -759,6 +760,7 @@ mod tests {
             let jobs = crate::host_bin::BuildJobs {
                 count: "3",
                 makeflags: None,
+                libraries: None,
             };
             crate::host_bin::preflight_environment(&mut alone, jobs);
             assert!(removed(&alone, "CARGO_MAKEFLAGS"));

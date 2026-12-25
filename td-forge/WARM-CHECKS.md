@@ -73,7 +73,9 @@ Every reuse decision below follows from this rule:
   another crate's test binary. The rule allows this because that code is
   in the diff under review, exactly as it is today. What the rule
   forbids is code the reviewer never sees reaching the verdict: an
-  earlier push, a different prefix, or another PR.
+  earlier push, a different prefix, or another PR. A run's own compiled
+  libraries (`BUILD-CACHE.md`, "Compiled libraries") rest on this: the
+  run makes their directory empty and no later run reads it.
 
 ## What a check may reuse
 
@@ -284,7 +286,8 @@ or time limits, leaves KEY alone.
 
 Cargo target reuse is a later, optional increment. Until it lands, the
 artifact half holds no Cargo targets, and each rerun Cargo group
-compiles cold. When it lands, it works as follows.
+starts cold, sharing only the libraries its own run compiles. When it
+lands, it works as follows.
 
 Cargo decides freshness from file modification times. A fresh checkout
 is newer than every reused artifact, so without help Cargo rebuilds

@@ -4851,9 +4851,11 @@ fn run_cargo_groups_on(
     // A lane's jobs leave with its loan: false while others use them.
     let withdraw = || shared_jobs.is_none_or(|shared| shared.take(lane_jobs));
     let jobs = jobs.to_string();
+    let libraries = crate::rustc_cache::RunCache::create(root);
     let jobs = crate::host_bin::BuildJobs {
         count: &jobs,
         makeflags: shared_jobs.map(shared_jobs::SharedJobs::makeflags),
+        libraries: libraries.as_ref().map(crate::rustc_cache::RunCache::dir),
     };
     let next = AtomicUsize::new(0);
     let codes: Vec<Mutex<Option<i32>>> = groups.iter().map(|_| Mutex::new(None)).collect();
@@ -5555,7 +5557,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "35d08dc8a6c9963c995461b2924a82e4028c8dec29b92be67760abbe66b933ea";
+    "47c160414d5018d3ff028a2429e1f3c0bf8c3e2e77a1560285c08ee69f901b2c";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -13678,6 +13680,7 @@ mod tests {
         let jobs = crate::host_bin::BuildJobs {
             count: "1",
             makeflags: None,
+            libraries: None,
         };
         let native =
             CargoLeg::member(&unlimited, "td-demo", CargoAction::Native, "true".into()).unwrap();
@@ -17212,6 +17215,7 @@ mod tests {
     const ONE_JOB: crate::host_bin::BuildJobs<'static> = crate::host_bin::BuildJobs {
         count: "1",
         makeflags: None,
+        libraries: None,
     };
 
     #[test]
