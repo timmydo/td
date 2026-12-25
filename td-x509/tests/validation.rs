@@ -127,20 +127,39 @@ fn constraint_work_ends() {
 fn an_anchor_from_parts_is_the_same_anchor() {
     let der = cases::root().der();
     let whole = Anchor::from_certificate(&der).unwrap();
-    let parts = |constraints| Anchor::from_parts(whole.subject(), whole.key(), constraints);
-    let chain = [Cert::leaf("root", 9).der()];
-    let parsed = Chain::parse(chain.iter().map(Vec::as_slice)).unwrap();
+    let limited =
+        |constraints, length| Anchor::from_parts(whole.subject(), whole.key(), constraints, length);
+    let parts = |constraints| limited(constraints, None);
     let name = ServerName::parse("host.example").unwrap();
-    let judge = |anchor| parsed.verify_server(&[anchor], &name, NOW).map(|_| ());
+    let judge_chain = |chain: &[Vec<u8>], anchor| {
+        let parsed = Chain::parse(chain.iter().map(Vec::as_slice)).unwrap();
+        parsed.verify_server(&[anchor], &name, NOW).map(|_| ())
+    };
+    let judge = |anchor| judge_chain(&[Cert::leaf("root", 9).der()], anchor);
     assert_eq!(judge(parts(None).unwrap()), Ok(()));
+    assert_eq!(judge(limited(None, Some(0)).unwrap()), Ok(()));
+    let longer = [
+        Cert::leaf("middle", 8).der(),
+        Cert::authority("middle", 8, "root", 9).der(),
+    ];
+    for (length, expected) in [
+        (None, Ok(())),
+        (Some(1), Ok(())),
+        (Some(0), Err(Error::Usage)),
+    ] {
+        assert_eq!(
+            judge_chain(&longer, limited(None, length).unwrap()),
+            expected
+        );
+    }
     // webpki-roots' form: [0] { { "test" } }
     let test = tlv(0xa0, &[&tlv(0x30, &[&dns(".test")])]);
     assert_eq!(judge(parts(Some(&test)).unwrap()), Err(Error::Constraint));
     let example = tlv(0xa0, &[&tlv(0x30, &[&dns(".example")])]);
     assert_eq!(judge(parts(Some(&example)).unwrap()), Ok(()));
     assert!(parts(Some(&[])).is_err());
-    assert!(Anchor::from_parts(&[], whole.key(), None).is_err());
-    assert!(Anchor::from_parts(whole.subject(), &[], None).is_err());
+    assert!(Anchor::from_parts(&[], whole.key(), None, None).is_err());
+    assert!(Anchor::from_parts(whole.subject(), &[], None, None).is_err());
 }
 
 /// A leaf is not an anchor, nor is a CA that may not issue, nor one for mail

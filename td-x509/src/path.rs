@@ -46,11 +46,13 @@ impl<'a> Anchor<'a> {
     }
 
     /// From the contents, without their outer tags, of a subject Name, a
-    /// SubjectPublicKeyInfo and a NameConstraints: a compiled-in root's form.
+    /// SubjectPublicKeyInfo and a NameConstraints, and how many CAs may come
+    /// below: a compiled-in root's form.
     pub fn from_parts(
         subject: &'a [u8],
         key: &'a [u8],
         constraints: Option<&'a [u8]>,
+        path_length: Option<u8>,
     ) -> Result<Self, Error> {
         let (identifier, bits) = split_key(key)?;
         PublicKey::from_parts(identifier, bits)?;
@@ -61,7 +63,7 @@ impl<'a> Anchor<'a> {
             subject,
             key,
             constraints: constraints.map(Constraints::parse).transpose()?,
-            path_length: None,
+            path_length,
             extended_usage: None,
         })
     }

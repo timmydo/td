@@ -119,9 +119,11 @@ dependency, `unsafe`, a socket, a file, a clock or a thread.
 Their sources name only `core`, which a test in each holds, and they declare
 it when `td-primitives` can.
 
-Neither crate allocates; `td-primitives` does so once for a server's
-signature, of some 70 bytes. A caller lends every buffer: the record, which
-is opened in place, the output, and the handshake storage in which a peer's
+Neither crate allocates. `td-primitives` does, within bounds no peer moves:
+an AES key's schedule, under 2 KiB; a server's signature, some 70 bytes; and
+to check an RSA signature, several numbers as long as the key's modulus,
+which is 1 KiB at most. A caller lends every buffer: the record, which is
+opened in place, the output, and the handshake storage in which a peer's
 messages are joined and this side's made. A length the peer states is
 compared with what is left before a byte is copied, so it can fill a buffer
 but not size one.
@@ -184,7 +186,10 @@ DNS and address subtrees are held in full, and an address's mask is ones and
 then zeros. A wildcard name is permitted only if everything it stands for is,
 and excluded if anything it stands for is. A constraint on any other kind of
 name refuses every certificate below that holds a name of that kind: for
-directory names, every certificate.
+directory names, every certificate. Only alternative names are looked at for
+the other kinds, so an e-mail address in a subject is held to no constraint.
+No authority is ever taken to vouch for one: td-x509 reads nothing out of a
+subject, and a program that asks whose certificate it is must not either.
 
 ### Names
 
