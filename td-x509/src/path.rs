@@ -16,6 +16,9 @@ const MAX_ISSUERS: u32 = 128;
 const MAX_SIGNATURES: u32 = 24;
 const MAX_COMPARISONS: u32 = 100_000;
 
+/// The longest a public server certificate has been let live since 2020-09.
+const LONGEST_LEAF: u64 = 398 * 86_400;
+
 /// A name and key the caller trusts to issue, with any limits on it. Its own
 /// certificate's dates and signature are not looked at.
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +28,7 @@ pub struct Anchor<'a> {
     constraints: Option<Constraints<'a>>,
     path_length: Option<u8>,
     extended_usage: Option<ExtendedUsage>,
+    distrust_after: Option<u64>,
 }
 
 impl<'a> Anchor<'a> {
@@ -43,6 +47,7 @@ impl<'a> Anchor<'a> {
             constraints: certificate.constraints,
             path_length: certificate.path_length,
             extended_usage: certificate.extended_usage,
+            distrust_after: None,
         })
     }
 
@@ -66,7 +71,18 @@ impl<'a> Anchor<'a> {
             constraints: constraints.map(Constraints::parse).transpose()?,
             path_length,
             extended_usage: None,
+            distrust_after: None,
         })
+    }
+
+    /// The same, but not for a leaf issued after this second, nor for any once
+    /// every leaf issued by then has ended: a date it gave a later leaf falsely
+    /// serves it no longer than that.
+    pub fn distrusted_after(self, last: u64) -> Self {
+        Self {
+            distrust_after: Some(last),
+            ..self
+        }
     }
 
     /// The contents of the subject Name this anchor issues under.
@@ -82,6 +98,20 @@ impl<'a> Anchor<'a> {
     /// How many CAs may come below it.
     pub fn path_length(&self) -> Option<u8> {
         self.path_length
+    }
+
+    /// The last second a leaf it is trusted for may be issued in.
+    pub fn distrust_after(&self) -> Option<u64> {
+        self.distrust_after
+    }
+
+    fn check_issue(&self, leaf: &Certificate<'_>, now: u64) -> Result<(), Error> {
+        match self.distrust_after {
+            Some(last) if leaf.not_before() > last || now > last.saturating_add(LONGEST_LEAF) => {
+                Err(Error::Untrusted)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether the names it issues for, or their uses, are limited.
@@ -101,14 +131,20 @@ pub(super) struct Root {
     pub(super) key: &'static [u8],
     pub(super) constraints: Option<&'static [u8]>,
     pub(super) path_length: Option<u8>,
+    pub(super) distrust_after: Option<u64>,
 }
 
 /// The roots Mozilla trusts for servers, as of `BUNDLE`. Checked again at each
 /// call, so for a program to keep; a test holds that none is refused.
 pub fn public_roots() -> impl Iterator<Item = Result<Anchor<'static>, Error>> {
-    ROOTS
-        .iter()
-        .map(|root| Anchor::from_parts(root.subject, root.key, root.constraints, root.path_length))
+    ROOTS.iter().map(|root| {
+        let anchor =
+            Anchor::from_parts(root.subject, root.key, root.constraints, root.path_length)?;
+        Ok(match root.distrust_after {
+            Some(last) => anchor.distrusted_after(last),
+            None => anchor,
+        })
+    })
 }
 
 /// The certificates a peer presented, leaf first and the rest in any order:
@@ -234,6 +270,7 @@ impl<'a> Search<'_, 'a> {
         for anchor in anchors.iter().filter(|anchor| anchor.subject == top.issuer) {
             self.issuer()?;
             let taken = ExtendedUsage::check(anchor.extended_usage, self.purpose)
+                .and_then(|()| anchor.check_issue(&self.chain.leaf, self.now))
                 .and_then(|()| self.check_above(path, anchor.path_length, anchor.constraints))
                 .and_then(|()| self.check_signatures(path, anchor));
             if self.took(taken)? {

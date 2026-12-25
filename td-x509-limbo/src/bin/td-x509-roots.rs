@@ -53,12 +53,20 @@ fn main() -> ExitCode {
 /// What the list says of one root.
 enum Said {
     Constrained(Vec<u8>),
+    /// After the last second of a day.
+    Distrusted(u64),
     Omitted,
+}
+
+/// The last second of a day written 2026-12-25.
+fn day_end(date: &str) -> Option<u64> {
+    let end = td_civil::parse_rfc3339(&format!("{date}T23:59:59Z"))?;
+    u64::try_from(end).ok()
 }
 
 /// The list: the bundle it was read for, and what it says by fingerprint.
 fn listed(text: &str) -> Result<(&str, BTreeMap<&str, Said>), String> {
-    let (mut bundle, mut roots) = (None, BTreeMap::new());
+    let (mut bundle, mut report, mut roots) = (None, None, BTreeMap::new());
     for line in text.lines() {
         let words: Vec<_> = line.split(' ').collect();
         let (root, said) = match words.as_slice() {
@@ -67,10 +75,20 @@ fn listed(text: &str) -> Result<(&str, BTreeMap<&str, Said>), String> {
                 bundle = Some(*digest);
                 continue;
             }
+            ["report", date, digest]
+                if report.is_none() && day_end(date).is_some() && digest.len() == 64 =>
+            {
+                report = Some(*digest);
+                continue;
+            }
             ["constrain", root, constraints] => {
                 let constraints = td_encoding::from_hex(constraints);
                 let constraints = constraints.ok_or_else(|| format!("{line}: not hexadecimal"))?;
                 (root, Said::Constrained(constraints))
+            }
+            ["distrust-after", root, date] => {
+                let last = day_end(date).ok_or_else(|| format!("{line}: not a day"))?;
+                (root, Said::Distrusted(last))
             }
             ["omit", root] => (root, Said::Omitted),
             _ => return Err(format!("{line}: not of the list")),
@@ -79,6 +97,7 @@ fn listed(text: &str) -> Result<(&str, BTreeMap<&str, Said>), String> {
             return Err(format!("{root} is listed twice"));
         }
     }
+    report.ok_or("the list names no report")?;
     Ok((bundle.ok_or("the list names no bundle")?, roots))
 }
 
@@ -102,12 +121,13 @@ fn table(bundle: &[u8], list: &str) -> Result<String, String> {
     );
     for (name, der) in certificates(text)? {
         let fingerprint = td_encoding::hex(&Sha256::digest(&der)).to_uppercase();
-        let constraints = match said.remove(fingerprint.as_str()) {
+        let (constraints, distrusted) = match said.remove(fingerprint.as_str()) {
             Some(Said::Omitted) => continue,
-            Some(Said::Constrained(constraints)) => Some(constraints),
-            None => None,
+            Some(Said::Constrained(constraints)) => (Some(constraints), None),
+            Some(Said::Distrusted(last)) => (None, Some(last)),
+            None => (None, None),
         };
-        let entry = root(&der, constraints.as_deref());
+        let entry = root(&der, constraints.as_deref(), distrusted);
         let entry = entry.map_err(|error| format!("{name}: {error:?}"))?;
         table.push_str(&format!("    // {name}\n{entry}"));
     }
@@ -141,8 +161,13 @@ fn certificates(text: &str) -> Result<Vec<(&str, Vec<u8>)>, String> {
     }
 }
 
-/// A root's entry: what `Anchor::from_certificate` would take from it.
-fn root(der: &[u8], constraints: Option<&[u8]>) -> Result<String, td_x509::Error> {
+/// A root's entry: what `Anchor::from_certificate` would take from it, and
+/// what the list says.
+fn root(
+    der: &[u8],
+    constraints: Option<&[u8]>,
+    distrusted: Option<u64>,
+) -> Result<String, td_x509::Error> {
     let anchor = Anchor::from_certificate(der)?;
     // The table has no words for a root's own limits, and none has any.
     if anchor.is_limited() {
@@ -154,7 +179,8 @@ fn root(der: &[u8], constraints: Option<&[u8]>) -> Result<String, td_x509::Error
     };
     Ok(format!(
         "    Root {{\n        subject: {},\n        key: {},\n        \
-         constraints: {constraints},\n        path_length: {:?},\n    }},\n",
+         constraints: {constraints},\n        path_length: {:?},\n        \
+         distrust_after: {distrusted:?},\n    }},\n",
         literal(anchor.subject()),
         literal(anchor.key()),
         anchor.path_length(),
@@ -171,7 +197,7 @@ mod tests {
 
     fn read_for(bundle: &str, said: &str) -> String {
         let digest = td_encoding::hex(&Sha256::digest(bundle.as_bytes()));
-        format!("# why\n\nbundle {digest}\n{said}")
+        format!("# why\n\nbundle {digest}\nreport 2026-12-25 {digest}\n{said}")
     }
 
     fn bundle() -> String {
@@ -198,7 +224,11 @@ mod tests {
         // Which is as far as these two get: they are no certificates.
         assert_eq!(refused(&read_for(&bundle, "")), "One: Encoding");
         assert!(refused(&read_for("another", "")).starts_with("roots.txt was read for"));
-        assert_eq!(refused(""), "the list names no bundle");
+        assert_eq!(refused(""), "the list names no report");
+        let unread = read_for(&bundle, "").replace("report ", "# ");
+        assert_eq!(refused(&unread), "the list names no report");
+        let reported = read_for(&bundle, "").replace("bundle ", "# ");
+        assert_eq!(refused(&reported), "the list names no bundle");
         let empty = table(b"", &read_for("", "")).unwrap_or_default();
         assert!(empty.ends_with("&[Root] = &[\n];\n"));
         let gone = table(b"", &read_for("", "omit AA\n")).err();
@@ -206,11 +236,26 @@ mod tests {
         for wrong in [
             "omit AA\nomit AA\n",
             "constrain AA zz\n",
+            "distrust-after AA\n",
+            "distrust-after AA 2026-02-29\n",
+            "distrust-after AA 2026-12-25T00:00:00Z\n",
+            "report 2026-12-25 AA\n",
             "trust AA\n",
             "omit\n",
         ] {
             assert!(listed(&read_for("", wrong)).is_err(), "{wrong}");
         }
+    }
+
+    /// A day is trusted to its last second, 2027-01-01 being 1_798_761_600.
+    #[test]
+    fn a_date_is_the_end_of_its_day() {
+        let list = read_for("", "distrust-after AA 2026-12-31\n");
+        let said = listed(&list).map(|(_, mut said)| said.remove("AA"));
+        assert!(matches!(
+            said,
+            Ok(Some(Said::Distrusted(last))) if last == 1_798_761_600 - 1
+        ));
     }
 
     #[test]

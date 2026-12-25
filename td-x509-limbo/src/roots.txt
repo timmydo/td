@@ -1,18 +1,27 @@
 # What Mozilla says of a root and its PEM bundle leaves out (td-tls/DESIGN.md,
 # "Roots"), for td-x509-roots. Names a root by its certificate's SHA-256.
 #
-# Both entries are webpki-roots 1.0.12's. Mozilla's own data has not been read
-# for this bundle, so a root with a date still to come may be missing here. A
-# new "bundle" is written in only after that: in CCADB's report of the CAs
-# Mozilla includes, look for constraints Mozilla applies and for a date after
-# which it distrusts a root for TLS.
+# "bundle" is the one this list was last read for, and "report" the day and
+# the SHA-256 of what it was read against, CCADB's report of the CAs Mozilla
+# includes (UPDATING.md). It has every root of the bundle, each trusted for
+# websites and without a constraint or a date of distrust, but for these.
 
 bundle e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12
+report 2026-12-25 bb95a274873655f07ce1ade8e1bbb2238ec8b92fd2557903418c2c90ea3ae393
 
-# TUBITAK Kamu SM SSL Kok Sertifikasi - Surum 1: only below .tr. The contents
-# of a NameConstraints.
-constrain 46EDC3689046D53A453FB3104AB80DCAEC658B2660EA1629DD7E867990648716 a007300582032e7472
+# TUBITAK Kamu SM SSL Kok Sertifikasi - Surum 1: only "*.tr". The contents of
+# a NameConstraints, which also excludes every address: a constraint on names
+# of one kind says nothing of another.
+constrain 46EDC3689046D53A453FB3104AB80DCAEC658B2660EA1629DD7E867990648716 a007300582032e7472a130300a87080000000000000000302287200000000000000000000000000000000000000000000000000000000000000000
 
-# DigiCert Trusted Root G4: webpki-roots 1.0.12, made from that report, leaves
-# it out alone of the bundle's.
+# Izenpe.com
+distrust-after 2530CC8E98321502BAD96F9B1FBA1B099E2D299E0F4548BB914F363BC0D4531F 2026-04-15
+
+# Autoridad de Certificacion Firmaprofesional CIF A62634068
+distrust-after 57DE0583EFD2B26E0361DA99DA9DF4648DEF7EE8441C3B728AFA9BCDE0F9B26A 2026-08-06
+
+# emSign Root CA - G1
+distrust-after 40F6AF0346A99AA1CD1D555A4E9CCE62C7F9634603EE406615833DC8C8D00367 2026-11-16
+
+# DigiCert Trusted Root G4: trusted for mail alone.
 omit 552F7BDCF1A7AF9E6CE672017F4F12ABF77240C78E761AC203D1D9D20AC89988

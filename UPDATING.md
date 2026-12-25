@@ -174,11 +174,18 @@ and its licences, Noto's eight faces and their licence), per commit.
    decides; a catalog test (`td-jail-seccomp-probe.rs`) reds until a reviewer
    states the new series there.
 
-   A new CA bundle needs the list beside td's public roots read again.
-   `td-x509-limbo/src/roots.txt` says where to look; once it is right,
-   put the new digest in it and make the table anew, as the head of
-   `td-x509-limbo/src/bin/td-x509-roots.rs` gives it. `td-x509-test` is
-   the check.
+   A new CA bundle needs the list beside td's public roots,
+   `td-x509-limbo/src/roots.txt`, read again against CCADB's report of
+   Mozilla's roots,
+   `https://ccadb.my.salesforce-sites.com/mozilla/IncludedCACertificateReportPEMCSV`.
+   Look up every root of the bundle there by its certificate's SHA-256.
+   One without `Websites` in "Trust Bits", or not in the report, is
+   `omit`; "Distrust for TLS After Date" is `distrust-after`; "Mozilla
+   Applied Constraints" is `constrain`. Then put in the bundle's digest
+   and the report's day and digest, and make the table anew, as the head
+   of `td-x509-limbo/src/bin/td-x509-roots.rs` gives it. `td-x509-test`
+   compares the table with the bundle and the list; nothing compares the
+   list with the report but this reading.
 
 5. Rebuild the evaluator and run the check of the recipe whose pin moved,
    or `build-run` in place of `check-run` where the recipe has none:

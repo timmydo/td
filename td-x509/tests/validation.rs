@@ -182,6 +182,64 @@ fn an_anchor_from_parts_is_the_same_anchor() {
     assert!(Anchor::from_parts(whole.subject(), &[], None, None).is_err());
 }
 
+/// Trusted for what it issued until a day, and for that no longer than a leaf
+/// may live.
+#[test]
+fn an_anchor_distrusted_after_a_day() {
+    let root = cases::root().der();
+    let root = Anchor::from_certificate(&root).unwrap();
+    let dated = |issued| Cert {
+        not_before: (0x17, issued),
+        ..Cert::leaf("root", 9)
+    };
+    // 2026-04-15's last second, and 2027-05-18's.
+    let (last, end) = (1_776_297_599, 1_810_684_799);
+    let judge = |leaf: Cert, now| {
+        let leaf = leaf.der();
+        let name = ServerName::parse("host.example").unwrap();
+        Chain::parse([&leaf[..]])
+            .unwrap()
+            .verify_server(&[root.distrusted_after(last)], &name, now)
+            .map(|_| ())
+    };
+    let untrusted = Err(Error::Untrusted);
+    assert_eq!(judge(dated("260415235959Z"), last + 9), Ok(()));
+    assert_eq!(judge(dated("260416000000Z"), last + 9), untrusted);
+    assert_eq!(judge(dated("260415235959Z"), end), Ok(()));
+    assert_eq!(judge(dated("260415235959Z"), end + 1), untrusted);
+}
+
+/// The public roots' list holds one to .tr, and to no address.
+#[test]
+fn a_constrained_public_root() {
+    let list = include_str!("../../td-x509-limbo/src/roots.txt");
+    let mut said = list
+        .lines()
+        .filter_map(|line| line.strip_prefix("constrain "));
+    let constraints = unhex(said.next().unwrap().split_once(' ').unwrap().1);
+    assert_eq!(said.next(), None);
+    let root = cases::root().der();
+    let root = Anchor::from_certificate(&root).unwrap();
+    let root = Anchor::from_parts(root.subject(), root.key(), Some(&constraints), None).unwrap();
+    let judge = |name: &str, entry| {
+        let leaf = Cert {
+            extensions: vec![alternative_names(&[entry])],
+            ..Cert::leaf("root", 9)
+        };
+        let leaf = leaf.der();
+        let chain = Chain::parse([&leaf[..]]).unwrap();
+        let name = ServerName::parse(name).unwrap();
+        chain.verify_server(&[root], &name, NOW).map(|_| ())
+    };
+    let refused = Err(Error::Constraint);
+    assert_eq!(judge("a.example.tr", dns("a.example.tr")), Ok(()));
+    assert_eq!(judge("host.example", dns("host.example")), refused);
+    assert_eq!(judge("192.0.2.7", ip(&[192, 0, 2, 7])), refused);
+    let mut long = [0; 16];
+    long[15] = 1;
+    assert_eq!(judge("::1", ip(&long)), refused);
+}
+
 /// A leaf is not an anchor, nor is a CA that may not issue, nor one for mail
 /// alone, nor one without a name.
 #[test]
@@ -248,4 +306,6 @@ fn the_public_roots_are_anchors() {
     assert_eq!(limited.len(), 1);
     let name = limited[0].subject();
     assert!(name.windows(7).any(|part| part == b"TUBITAK"));
+    let dated = roots.iter().filter_map(Anchor::distrust_after).count();
+    assert_eq!(dated, 3);
 }

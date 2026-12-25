@@ -206,7 +206,8 @@ trailing dot on the name asked for is dropped.
 ### Roots
 
 The public roots are a table in this repository, `td-x509/src/roots.rs`:
-subject, key, constraints and path length for each. The program
+subject, key, constraints, path length and date of distrust for each. The
+program
 `td-x509-roots` makes it from the Mozilla bundle `TRUST.md` already pins as
 CA roots, and it records that bundle's digest; `td-x509-test` makes it again
 from the pinned file. One pin then gives the roots td ships as a file and
@@ -215,16 +216,28 @@ those compiled into its programs, and one update moves both.
 bundle root that limits its own names or uses stops the program: the table
 has no words for it.
 
-The bundle is PEM and cannot say two things Mozilla's programs add: a name
-constraint on a root, and a date after which a root's new certificates are
-not trusted. Both live in a short list, `td-x509-limbo/src/roots.txt`,
-reviewed by hand at every update. A root with such a date is left out of the
-table, as a leaf's issue date is its issuer's own claim. The list cannot be
-derived from the pinned bytes, so an update reads Mozilla's own list for it.
-For the bundle pinned now that has not been done: the list has what
-webpki-roots 1.0.12 has. It names its bundle: the program refuses another,
-and a test beside the pin is red until the table and the list both name the
-new one (`UPDATING.md`).
+The bundle is PEM and cannot say three things Mozilla's programs add: a name
+constraint on a root, a date after which a root's new certificates are not
+trusted, and that a root is not for servers at all. They live in a short
+list, `td-x509-limbo/src/roots.txt`, reviewed by hand at every update. It
+cannot be derived from the pinned bytes, so an update reads CCADB's report of
+Mozilla's roots for it. The list names the bundle it was read for, and the
+report by day and digest. The program refuses another bundle, and a test
+beside the pin is red until the table and the list both name the new one
+(`UPDATING.md`).
+
+A root with a date is an anchor for a leaf issued by the end of that day, and
+for none once 398 days more have gone, the longest life a public server's
+certificate has been allowed since 2020-09. The first rule rests on the
+leaf's own word, which is
+its issuer's; the second does not, so a false date gains 398 days at most.
+Any anchor can have a date, `Anchor::distrusted_after`. A path it ends for
+its date is `Untrusted`. A constraint on a root's DNS names says nothing of
+addresses, so the list excludes those too where Mozilla states only names.
+
+The table lasts as long as the image it is in. No program asks how old it is,
+nor when a root's own certificate ends, as for any anchor: a root Mozilla
+drops goes with the next image.
 
 ## Protocol
 
