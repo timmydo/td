@@ -224,8 +224,20 @@ td-login's pinned three-syscall surface.
 either is wrong (the unit's readiness and thus boot health see that). Binds, and
 on each accept spawns a connection and closes its own copy of the socket; one that
 cannot be spawned costs only that connection. Holds at most 64 unauthenticated
-connections in total and 8 per source, where a source is one IPv4 address, a mapped
-one counting as IPv4, or one IPv6 /64; excess are closed before any byte is written.
+connections from remote peers in total and 8 per source, where a source is one IPv4
+address, a mapped one counting as IPv4, or one IPv6 /64; excess are closed before any
+byte is written. A connection over loopback counts against neither: its source is the
+account that opened it, whichever loopback address it used, read from the
+`/proc/net/tcp` row of the client's own established socket, with 8 for each account.
+Loopback has no shared total, which one account could use up; the accounts on the
+machine bound it. Connections that table names no owner for, those from an IPv6 socket
+and those already closing, share one allowance of 8. The accept loop reads the table for
+each loopback connection, so a local process that connects in a tight loop delays
+others, as it can by using the processor, but takes no slot of theirs. So boot health,
+which logs in over loopback as the primary account, is refused no slot because of what
+remote peers, an application or a sandbox hold, as each of those runs as an account of
+its own. A process of the primary account can use up the probe's allowance, and could
+as well end the probe.
 A connection counts until its monitor writes to a status pipe on authenticating or
 exits, which its worker's exit causes at once. It raises the umask it inherited to
 at least `022`, as OpenSSH does, since `td-svc` passes on PID 1's and nothing sets

@@ -1803,7 +1803,10 @@ it does not.
 `healthy` gates `td-boot success`, which is what clears the attempt
 budget, so a leg with a vote is a lever that rolls the machine back to
 `previous` — and unlike sshd's, an application can pull this one, since
-the farm's probe is one more client asking for a slot. An unprivileged
+the farm's probe is one more client asking for a slot. (td-sshd counts
+loopback clients by account, so an application that shares the host's
+network, as Firefox does, cannot take the probe's slots;
+`td-ssh/DESIGN.md`, "Listener".) An unprivileged
 confined process reaching the deployment's rollback decision is a worse
 outcome than a bus that is down.
 
