@@ -2,7 +2,8 @@
 use crate::{
     session_clock::SessionClock,
     tls_record::{Protection, Record, PLAINTEXT_LIMIT},
-    ClientConfig, ServerConfig, TlsError, TlsProtocol,
+    BlockedOn, ClientConfig, HandshakeInfo, PeerEvidence, ServerConfig, TlsError, TlsPhase,
+    TlsProgress, TlsProtocol, TlsStatus, TlsVersion,
 };
 use std::{
     io::{Cursor, Read, Write},
@@ -12,54 +13,6 @@ use std::{
 const PROTOCOL_OUTPUT_LIMIT: usize = 65_536;
 const HANDSHAKE_OUTPUT_LIMIT: usize = PROTOCOL_OUTPUT_LIMIT + 18_437;
 const ESTABLISHED_OUTPUT_LIMIT: usize = 2 * 18_437;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TlsVersion {
-    V12,
-    V13,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TlsPhase {
-    Handshaking,
-    Open,
-    Closing,
-    Closed,
-    Failed,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PeerEvidence {
-    VerifiedServerName,
-    Unauthenticated,
-    VerifiedClientLeaf([u8; 32]),
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HandshakeInfo {
-    pub version: TlsVersion,
-    pub peer: PeerEvidence,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TlsStatus {
-    pub phase: TlsPhase,
-    pub plaintext_pending: usize,
-    pub ciphertext_pending: usize,
-    pub wants_input: bool,
-    pub write_ready: bool,
-    pub read_closed: bool,
-    pub write_closed: bool,
-    pub handshake: Option<HandshakeInfo>,
-    pub error: Option<TlsError>,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BlockedOn {
-    PeerInput,
-    DrainPlaintext,
-    DrainCiphertext,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TlsProgress {
-    Bytes(usize),
-    Blocked(BlockedOn),
-    Eof,
-}
 /// A single exclusive connection. On an error, discard any caller output and
 /// all previously obtained handshake evidence; status/abort/drop remain usable.
 pub struct TlsSession {

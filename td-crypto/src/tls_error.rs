@@ -39,6 +39,15 @@ impl std::fmt::Display for TlsError {
 
 impl std::error::Error for TlsError {}
 
+/// What a reader of PEM or of a key says, as the facade says it.
+pub(super) fn material_error(error: crate::Error) -> TlsError {
+    match error {
+        crate::Error::Capacity => TlsError::Capacity,
+        crate::Error::Invalid => TlsError::Invalid,
+        crate::Error::Entropy | crate::Error::Crypto => TlsError::Crypto,
+    }
+}
+
 pub(super) fn certificate_error(error: rustls::Error) -> TlsError {
     use rustls::CertificateError as C;
     use VerificationFailure as V;

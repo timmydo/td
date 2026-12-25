@@ -44,16 +44,24 @@ pub use trust::TrustStore;
 mod tls_clock;
 pub use tls_clock::{ClockHandle, UtcClock};
 mod tls_client;
-pub use tls_client::{ClientConfig, TlsProtocol};
+pub use tls_client::ClientConfig;
 mod tls_server;
-pub use tls_server::{IdentitySelection, ServerConfig};
+pub use tls_server::ServerConfig;
 mod session_clock;
 mod tls_record;
 mod tls_session;
-pub use tls_session::{
-    BlockedOn, HandshakeInfo, PeerEvidence, TlsPhase, TlsProgress, TlsSession, TlsStatus,
-    TlsVersion,
+pub use tls_session::TlsSession;
+mod tls_types;
+pub use tls_types::{
+    BlockedOn, HandshakeInfo, IdentitySelection, PeerEvidence, TlsPhase, TlsProgress, TlsProtocol,
+    TlsStatus, TlsVersion,
 };
+#[cfg(test)]
+mod over_td_tls;
+#[cfg(test)]
+extern crate self as td_x509;
+#[cfg(test)]
+pub use over_td_tls::x509::*;
 
 /// Fixed failures carry neither backend diagnostics nor secret input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

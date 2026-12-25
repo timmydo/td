@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 use super::*;
 use crate::certificate_fixtures::TestKey;
 use crate::certificate_fixtures::{self as fixture, der, extension, oid, seq, Parameters};
@@ -116,11 +115,14 @@ fn narrowed_identity_shares_material_and_cannot_expand_or_revive_bindings() {
     let identity = fixture
         .admit(&chain, &["localhost", "mail.example.test"], Some(NOW))
         .unwrap();
+    assert_eq!(identity.check_exact_dns_names(), Err(TlsError::Invalid));
+    let every = ["unused.example.test", "localhost", "mail.example.test"];
+    let every = fixture.admit(&chain, &every, Some(NOW)).unwrap();
+    assert_eq!(every.check_exact_dns_names(), Ok(()));
     let narrowed = identity.restrict_names(&["LOCALHOST"]).unwrap();
     assert_eq!(narrowed.name_count(), 1);
     assert_eq!(narrowed.name(0), Some("localhost"));
-    assert!(Arc::ptr_eq(&identity.certified, &narrowed.certified));
-    assert!(Arc::ptr_eq(&identity.key, &narrowed.key));
+    assert!(identity.shares_material(&narrowed));
     assert_eq!(identity.validity(), narrowed.validity());
     assert_eq!(
         narrowed.check_validity(Some(END + 1)),
@@ -139,12 +141,6 @@ fn narrowed_identity_shares_material_and_cannot_expand_or_revive_bindings() {
     assert_eq!(
         narrowed.restrict_names(&["mail.example.test"]).err(),
         Some(TlsError::Invalid)
-    );
-    assert!(identity.retire_for_test().is_err());
-    assert_eq!(narrowed.check_validity(Some(NOW)), Err(TlsError::Crypto));
-    assert_eq!(
-        identity.restrict_names(&["localhost"]).err(),
-        Some(TlsError::Crypto)
     );
 }
 
@@ -167,6 +163,13 @@ fn identity_refuses_wrong_key_name_time_and_order() {
         fixture.admit(&chain, &["other.example"], Some(NOW)).err(),
         Some(TlsError::Verification(VerificationFailure::Name))
     );
+    for chain in [&chain[..], &chain[..1]] {
+        let names = ["localhost", "other.example"];
+        assert_eq!(
+            fixture.admit(chain, &names, Some(NOW)).err(),
+            Some(TlsError::Verification(VerificationFailure::Name))
+        );
+    }
     assert_eq!(
         fixture.admit(&chain, &["localhost"], None).err(),
         Some(TlsError::Clock)
@@ -638,21 +641,28 @@ fn local_identity_accepts_rsa_issuer_and_refuses_unsupported_algorithms() {
         Some(NOW)
     )
     .is_ok());
-    let unsupported = seq(&[oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 1])]);
-    let leaf = fixture::build(
-        fixture::p256_spki(&fixture.leaf),
-        unsupported,
-        &Parameters::new(false),
-        |body| fixture.root.sign(body),
-    )
-    .unwrap();
-    let root = fixture::certificate(&fixture.root, &fixture.root, true).unwrap();
-    assert_eq!(
-        fixture
-            .admit(&[leaf, root], &["localhost"], Some(NOW))
-            .err(),
-        Some(TlsError::Invalid)
-    );
+    // ECDSA with SHA-1, which no key here is taken with, and Ed25519 under an
+    // issuer whose key is of P-256.
+    for algorithm in [
+        &[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 1][..],
+        &[0x2b, 0x65, 0x70],
+    ] {
+        let leaf = fixture::build(
+            fixture::p256_spki(&fixture.leaf),
+            seq(&[oid(algorithm)]),
+            &Parameters::new(false),
+            |body| fixture.root.sign(body),
+        )
+        .unwrap();
+        let root = fixture::certificate(&fixture.root, &fixture.root, true).unwrap();
+        assert_eq!(
+            fixture
+                .admit(&[leaf, root], &["localhost"], Some(NOW))
+                .err(),
+            Some(TlsError::Invalid),
+            "{algorithm:?}"
+        );
+    }
 }
 
 #[test]
@@ -809,152 +819,5 @@ fn local_identity_metadata_bounds_and_malformed_values() {
             Certificate::parse(&certificate).unwrap().rsa_size().is_ok(),
             accepted
         );
-    }
-}
-#[test]
-fn retained_tls_identity_shares_key_lifecycle() {
-    let fixture = Fixture::new();
-    let chain = fixture.chain(&Parameters::new(false), &Parameters::new(true));
-    let identity = fixture.admit(&chain, &["localhost"], Some(NOW)).unwrap();
-    identity.certified.keys_match().unwrap();
-    let signer = identity
-        .certified
-        .key
-        .choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP256_SHA256])
-        .unwrap();
-    signer.sign(b"identity retained signer").unwrap();
-    assert_eq!(
-        identity
-            .key
-            .sign_es256_with::<()>(b"retire", |_| Err(Error::Crypto)),
-        Err(Error::Crypto)
-    );
-    assert_eq!(identity.check_validity(Some(NOW)), Err(TlsError::Crypto));
-    assert!(signer.sign(b"after retirement").is_err());
-    assert_eq!(identity.certificate_der(0), Some(chain[0].as_slice()));
-}
-
-#[test]
-fn retained_tls_identity_completes_handshakes_and_survives_remote_refusal() {
-    use rustls::{pki_types::UnixTime, SignatureScheme};
-    use std::sync::Arc;
-    #[derive(Debug)]
-    struct Clock;
-    impl rustls::time_provider::TimeProvider for Clock {
-        fn current_time(&self) -> Option<UnixTime> {
-            Some(UnixTime::since_unix_epoch(std::time::Duration::from_secs(
-                NOW,
-            )))
-        }
-    }
-    let fixture = Fixture::new();
-    let chain = fixture.chain(&Parameters::new(false), &Parameters::new(true));
-    let root = chain.last().unwrap().clone();
-    let identity = fixture.admit(&chain, &["localhost"], Some(NOW)).unwrap();
-    let key = identity.key.clone();
-    let certified = identity.certified.clone();
-    let provider = Arc::new(crate::tls_policy::provider().unwrap());
-    let mut configurations = Vec::new();
-    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
-        let mut server =
-            rustls::ServerConfig::builder_with_details(provider.clone(), Arc::new(Clock))
-                .with_protocol_versions(&[version])
-                .unwrap()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
-                    certified.clone(),
-                )));
-        server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-        server.send_tls13_tickets = 0;
-        let server = Arc::new(server);
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(root.clone().into()).unwrap();
-        let mut client =
-            rustls::ClientConfig::builder_with_details(provider.clone(), Arc::new(Clock))
-                .with_protocol_versions(&[version])
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-        client.resumption = rustls::client::Resumption::disabled();
-        let client = Arc::new(client);
-        configurations.push((client.clone(), server.clone()));
-        for wrong in [true, false] {
-            let name = if wrong { "wrong.example" } else { "localhost" };
-            let mut client = rustls::Connection::Client(
-                rustls::ClientConnection::new(client.clone(), name.try_into().unwrap()).unwrap(),
-            );
-            let mut server =
-                rustls::Connection::Server(rustls::ServerConnection::new(server.clone()).unwrap());
-            client.set_buffer_limit(Some(32 * 1024));
-            server.set_buffer_limit(Some(32 * 1024));
-            let result = crate::tls_smoke::drive(&mut client, &mut server);
-            if wrong {
-                assert!(matches!(
-                    result.unwrap_err().downcast_ref::<rustls::Error>(),
-                    Some(rustls::Error::InvalidCertificate(
-                        rustls::CertificateError::NotValidForNameContext { .. }
-                    ))
-                ));
-                let mut alert = [0; 32 * 1024];
-                let length = client
-                    .write_tls(&mut std::io::Cursor::new(alert.as_mut_slice()))
-                    .unwrap();
-                assert!(length > 0 && !client.wants_write());
-                assert_eq!(
-                    server
-                        .read_tls(&mut std::io::Cursor::new(&alert[..length]))
-                        .unwrap(),
-                    length
-                );
-                assert!(matches!(
-                    server.process_new_packets(),
-                    Err(rustls::Error::AlertReceived(
-                        rustls::AlertDescription::BadCertificate
-                    ))
-                ));
-                identity.check_validity(Some(NOW)).unwrap();
-            } else {
-                result.unwrap();
-                assert!(!client.is_handshaking() && !server.is_handshaking());
-                assert_eq!(client.protocol_version(), Some(version.version));
-            }
-        }
-        let mut refused = rustls::ServerConnection::new(server).unwrap();
-        assert_eq!(
-            refused
-                .read_tls(&mut std::io::Cursor::new([0xff, 3, 3, 0, 1, 0]))
-                .unwrap(),
-            6
-        );
-        assert!(matches!(
-            refused.process_new_packets(),
-            Err(rustls::Error::InvalidMessage(
-                rustls::InvalidMessage::InvalidContentType
-            ))
-        ));
-        let signer = certified
-            .key
-            .choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
-            .unwrap();
-        signer.sign(b"after remote refusal").unwrap();
-    }
-    assert_eq!(
-        key.sign_es256_with::<()>(b"retire shared signing key", |_| Err(Error::Crypto)),
-        Err(Error::Crypto)
-    );
-    for (client, server) in configurations {
-        let mut client = rustls::Connection::Client(
-            rustls::ClientConnection::new(client, "localhost".try_into().unwrap()).unwrap(),
-        );
-        let mut server = rustls::Connection::Server(rustls::ServerConnection::new(server).unwrap());
-        client.set_buffer_limit(Some(32 * 1024));
-        server.set_buffer_limit(Some(32 * 1024));
-        let error = crate::tls_smoke::drive(&mut client, &mut server).unwrap_err();
-        match error.downcast_ref::<rustls::Error>().unwrap() {
-            rustls::Error::Other(rustls::OtherError(error)) => {
-                assert_eq!(error.downcast_ref::<TlsError>(), Some(&TlsError::Crypto))
-            }
-            _ => panic!("unexpected retired key handshake error"),
-        }
     }
 }

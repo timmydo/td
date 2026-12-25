@@ -19,12 +19,12 @@
     clippy::indexing_slicing,
     clippy::needless_range_loop
 )]
+use super::{ClientConfig, ServerConfig, ServerIdentity, TlsSession, TrustStore};
 use crate::certificate_fixtures::{self as f, unhex, TestKey};
 use crate::pem::tests::pem;
 use crate::{
-    ClientConfig, ClockHandle, IdentitySelection, PeerEvidence, ServerConfig, ServerIdentity,
-    TlsError, TlsProgress, TlsProtocol, TlsSession, TlsVersion, TrustStore, UtcClock,
-    VerificationFailure as V,
+    ClockHandle, IdentitySelection, PeerEvidence, TlsError, TlsProgress, TlsProtocol, TlsVersion,
+    UtcClock, VerificationFailure as V,
 };
 use rustls::{CipherSuite as C, SignatureAlgorithm, SignatureScheme as S};
 use std::io::{Cursor, Read, Write};
@@ -1182,12 +1182,25 @@ impl rustls::client::ResolvesClientCert for ClientResolves {
     }
 }
 
+/// Whether this copy tests the facade over td-tls, which mounts this file too.
+fn over_td_tls() -> bool {
+    module_path!().contains("over_td_tls")
+}
+
 /// A P-256 root (td-primitives signs the certificates; only the handshake
 /// signatures are under test) and its trust store.
 struct Authority {
     key: TestKey,
     root: Vec<u8>,
     trust: TrustStore,
+}
+
+impl Authority {
+    fn native(&self) -> rustls::RootCertStore {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.root.clone().into()).unwrap();
+        roots
+    }
 }
 
 fn authority() -> Authority {
@@ -1433,7 +1446,7 @@ fn as_server(
     let client = rustls::ClientConfig::builder_with_details(peer_provider(None), Arc::new(Time))
         .with_protocol_versions(&[version])
         .unwrap()
-        .with_root_certificates(authority.trust.roots.clone())
+        .with_root_certificates(authority.native())
         .with_client_cert_resolver(Arc::new(ClientResolves(key)));
     let mut peer = rustls::Connection::Client(
         rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap()).unwrap(),
@@ -1465,7 +1478,7 @@ fn native_refusal(
     let authority = authority();
     let log = Arc::new(Mutex::new(Log::default()));
     let policy = Arc::new(crate::tls_policy::provider().unwrap());
-    let roots = Arc::new(authority.trust.roots.clone());
+    let roots = Arc::new(authority.native());
     let (client, server) = match verifier {
         Side::Client => {
             let key = certified(leaf(&authority, certificate_key, false), plan, &log);
@@ -1692,6 +1705,8 @@ impl Reason {
     fn local(self) -> TlsError {
         match self {
             Reason::BadSignature => TlsError::Verification(V::Signature),
+            // To td-tls such a scheme is an illegal one.
+            Reason::KeyAlgorithm if over_td_tls() => TlsError::Protocol,
             Reason::KeyAlgorithm => TlsError::Verification(V::Other),
             Reason::Unadvertised | Reason::SuiteAlgorithm => TlsError::Protocol,
         }
@@ -1736,7 +1751,11 @@ fn assert_refused(
         Side::Client => as_client(version, suite, plan, certificate_key).map(|_| ()),
         Side::Server => as_server(version, plan, certificate_key).map(|_| ()),
     };
-    assert_eq!(local, Err(Failure::Local(reason.local())), "{plan:?}");
+    let error = match (over_td_tls(), verifier) {
+        (true, Side::Server) if version == TLS12 => TlsError::Protocol,
+        _ => reason.local(),
+    };
+    assert_eq!(local, Err(Failure::Local(error)), "{plan:?}");
     let native = native_refusal(verifier, version, suite, plan, certificate_key);
     assert!(reason.native(&native), "{plan:?}: {native:?}");
 }
@@ -2026,8 +2045,13 @@ fn td_server_verifies_independent_client_proofs() {
         Plan::claiming(Key::P384, S::ECDSA_NISTP256_SHA256, ecdsa(Hash::Sha256)),
     ));
     for (version, plan) in cases {
-        let (outcome, leaf) = as_server(version, plan, plan.key)
-            .unwrap_or_else(|failure| panic!("{plan:?}: {failure:?}"));
+        let result = as_server(version, plan, plan.key);
+        if over_td_tls() && version == TLS12 {
+            // It asks for no certificate that would pass in the clear.
+            assert_eq!(result.err(), Some(Failure::Local(TlsError::Protocol)));
+            continue;
+        }
+        let (outcome, leaf) = result.unwrap_or_else(|failure| panic!("{plan:?}: {failure:?}"));
         assert_eq!(outcome.version, version_of(version), "{plan:?}");
         // The server's own preference picks, for its P-256 identity.
         let suite = if version == TLS12 {
@@ -2036,7 +2060,12 @@ fn td_server_verifies_independent_client_proofs() {
             C::TLS13_AES_256_GCM_SHA384
         };
         assert_eq!(outcome.suite, suite, "{plan:?}");
-        assert_eq!(outcome.group, rustls::NamedGroup::secp384r1, "{plan:?}");
+        // td-tls takes the client's share as it is, and Rustls retries for more.
+        let group = match over_td_tls() {
+            true => rustls::NamedGroup::X25519,
+            false => rustls::NamedGroup::secp384r1,
+        };
+        assert_eq!(outcome.group, group, "{plan:?}");
         assert_eq!(outcome.signatures, 1, "{plan:?}");
         assert!(outcome.offered.contains(&plan.claim), "{plan:?}");
         assert_eq!(

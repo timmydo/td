@@ -1,7 +1,7 @@
 //! Cold local identity admission, separate from remote trust and authorization.
 use crate::{
-    certificate::Certificate, certificate_algorithms, Crypto, Error, P256Key, PemCertificates,
-    Provider, TlsError, VerificationFailure, CERTIFICATE_DER_CAPACITY,
+    certificate::Certificate, certificate_algorithms, tls_error::material_error, Crypto, P256Key,
+    PemCertificates, Provider, TlsError, VerificationFailure, CERTIFICATE_DER_CAPACITY,
 };
 use rustls::pki_types::{CertificateDer, ServerName, SignatureVerificationAlgorithm, UnixTime};
 use std::{panic::catch_unwind, sync::Arc, time::Duration};
@@ -94,13 +94,18 @@ impl ServerIdentity {
     }
 
     #[cfg(test)]
-    pub(super) fn retire_for_test(&self) -> Result<(), Error> {
+    fn shares_material(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.certified, &other.certified) && Arc::ptr_eq(&self.key, &other.key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn retire_for_test(&self) -> Result<(), crate::Error> {
         self.key
-            .sign_es256_with(b"retirement fixture", |_| Err(Error::Crypto))
+            .sign_es256_with(b"retirement fixture", |_| Err(crate::Error::Crypto))
     }
 
     pub(super) fn check_health(&self) -> Result<(), TlsError> {
-        self.key.healthy().map_err(crypto_error)
+        self.key.healthy().map_err(material_error)
     }
 }
 
@@ -128,14 +133,6 @@ fn check_time(now: Option<u64>, start: u64, end: u64) -> Result<(), TlsError> {
         return Err(TlsError::Verification(VerificationFailure::Expired));
     }
     Ok(())
-}
-
-fn crypto_error(error: Error) -> TlsError {
-    match error {
-        Error::Capacity => TlsError::Capacity,
-        Error::Invalid => TlsError::Invalid,
-        Error::Entropy | Error::Crypto => TlsError::Crypto,
-    }
 }
 
 pub(super) fn validate_name(name: &str) -> Result<(), TlsError> {
@@ -180,7 +177,7 @@ fn names(input: &[&str]) -> Result<Vec<String>, TlsError> {
 }
 
 fn decoded_chain(input: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
-    let mut pem = PemCertificates::chain(input).map_err(crypto_error)?;
+    let mut pem = PemCertificates::chain(input).map_err(material_error)?;
     let mut chain = Vec::new();
     chain
         .try_reserve_exact(pem.remaining())
@@ -190,7 +187,7 @@ fn decoded_chain(input: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
         .try_reserve_exact(CERTIFICATE_DER_CAPACITY)
         .map_err(|_| TlsError::Capacity)?;
     scratch.resize(CERTIFICATE_DER_CAPACITY, 0);
-    while let Some(length) = pem.decode_next(&mut scratch).map_err(crypto_error)? {
+    while let Some(length) = pem.decode_next(&mut scratch).map_err(material_error)? {
         let der = scratch.get(..length).ok_or(TlsError::Crypto)?;
         if chain
             .iter()
@@ -360,11 +357,11 @@ fn admit(
     let now = now.ok_or(TlsError::Clock)?;
     let names = names(bindings)?;
     let chain = decoded_chain(chain)?;
-    let key = Provider.load_p256_pem(key).map_err(crypto_error)?;
+    let key = Provider.load_p256_pem(key).map_err(material_error)?;
     let mut public = [0; 65];
     Provider
         .p256_public(&key, &mut public)
-        .map_err(crypto_error)?;
+        .map_err(material_error)?;
     let (not_before, not_after) = admission(&chain, &names, &public, now)?;
     let key = Arc::new(key);
     let certified = Arc::new(crate::tls_signer::certified_key(chain, key.clone())?);
@@ -378,5 +375,8 @@ fn admit(
 }
 
 #[cfg(test)]
-#[path = "identity_tests.rs"]
-mod tests;
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+mod tests {
+    include!("identity_tests.rs");
+    include!("tests/identity_rustls.rs");
+}

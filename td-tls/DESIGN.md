@@ -559,8 +559,9 @@ deletes Rustls, `rustls-webpki`, `rustls-pki-types`, `webpki-roots`, their
 closure, `td-tls-provider`, their pins and vendoring, and the documents
 about them.
 
-`td-crypto` keeps its facade, so its consumers keep their code: its sessions
-wrap these instead of Rustls's. td-net's transport moves onto td-tls itself.
+`td-crypto` keeps its facade, so its consumers keep their code: the sessions,
+identities and trust stores over td-tls, in `td-crypto/src/over_td_tls`, take
+the place of those over Rustls. td-net's transport moves onto td-tls itself.
 
 `builder/src/crypto_policy.rs` admits `td-crypto` and its fellows by the
 digest of their manifests and locks. The `td-builder` that checks a landing
@@ -595,13 +596,50 @@ td-mta and td-transport name nothing of Rustls, so mail moves with
 | version and peer, for a Received header | `Connection::version`, `Peer::certificates` |
 | no failed session used again | handshakes are taken by value; a `Connection` refuses |
 
-Still missing, each before the cutover:
+That facade is written: `td-crypto/src/over_td_tls`, with the names and
+signatures of the one in use. No program has it. It mounts the sources of
+both crates by path, under `cfg(test)`, since a dependency would change the
+manifest and lock that `crypto_policy.rs` pins. What belongs to no backend is
+shared by the two: the PEM and PKCS#8 readers, the certificates admitted, the
+clock, the errors, and `tls_types.rs`. One set of tests runs over both for
+identities, for trust, and for handshakes signed by arithmetic that is not
+td-primitives' (`handshake_peer_tests.rs`). The new one's sessions also go
+over pipes of seven bytes with each other, with the old facade and with
+Rustls. The cutover switches the names `td-crypto` exports, and deletes the
+old files and every test that needs Rustls.
 
-- **td-mta's own probes.** They count what the mail server allocates and how
-  deep its stack goes with Rustls behind the facade, and have to be run again
-  with these numbers ("What a session takes").
-- **The facade itself**, and its tests, the interoperability peer of td-mta
-  among them, run over td-tls. None of that is written.
+Neither facade sends an alert but `close_notify`: a session that fails is
+dropped with what td-tls sealed for it, and the peer sees a closed socket. So
+the alerts of "Shape" reach a peer only from a program on td-tls itself, and
+why a peer of td-mta's was refused is in td's own log alone.
+
+`td-crypto/TLS.md` is the contract of both. Where they still differ, td-tls's
+way is meant:
+
+- A peer's KeyUpdate is answered with the next data sent, not by itself, so a
+  side that only reads never answers.
+- A TLS 1.2 session whose key is worn out by a write closes with that write's
+  record: `write_closed`, and the next write fails.
+- A server takes the suite its client put first, and the share it sent.
+- A signature scheme that does not fit the certificate's key is `Protocol`,
+  not `Verification(Other)`.
+- A server that asks for certificates speaks TLS 1.3 alone. Rustls does it
+  over TLS 1.2 too, with the client's certificate in the clear.
+- From a peer, a certificate may have 32 KiB, not 16, and those after the
+  eighth are not read, where Rustls's facade refuses the chain as `Capacity`.
+  From a server all may have what the client's storage holds, 82 KiB, not 64.
+- A private anchor whose Ed25519 key is on no point is refused, where Rustls's
+  facade takes it and it verifies nothing.
+- A signing key has no retirement. It never changes once made and td-primitives
+  keeps no state of it, so a signature that fails, or unwinds, ends only its
+  own session.
+
+Still missing before the cutover:
+
+- **A peer for TLS 1.2 and for client certificates** that is not Rustls, for
+  the facade's own tests. td-tls's client offers both versions always and no
+  certificate, so those tests are with Rustls now and go with it. td-tls's own
+  tests keep a scripted peer for TLS 1.2.
 
 ### Conditions
 

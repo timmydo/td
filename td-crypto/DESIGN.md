@@ -27,6 +27,12 @@ not cryptographic conformance evidence. In this document "native" names the
 backend's own objects and calls (Rustls, td-tls-provider and td-primitives),
 as distinct from the facade's.
 
+`src/over_td_tls` is the same facade over td's own TLS, td-tls, which is to
+take the place of the one over Rustls (td-tls/DESIGN.md, "Behind
+td-crypto's facade"). It exists in tests alone, which mount td-tls's and
+td-x509's sources by path: no program contains it and no manifest names
+those crates. TLS.md is the contract of both.
+
 The two services share the crypto boundary and the network libraries.
 Their network dependency graph is shown below. Each consumer may call
 the facade directly. No network library depends on either service.

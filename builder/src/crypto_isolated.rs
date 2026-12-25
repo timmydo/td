@@ -1922,6 +1922,77 @@ fn source_tree(source: &Path, destination: &Path, depth: usize) -> Result<()> {
     Ok(())
 }
 
+/// Sources that only tests compile, mounted by path: the oracles, and td-tls and
+/// td-x509, over which td-crypto has its next TLS facade.
+const MOUNTED_SOURCES: &[(&str, &str, &[&str])] = &[
+    ("engine", "src", &["sha256.rs"]),
+    ("td-fido", "src", &["fido_p256.rs"]),
+    ("td-fido", "tests", &["p256_vectors.txt"]),
+    (
+        "td-tls",
+        "src",
+        &[
+            "client.rs",
+            "client_tls12.rs",
+            "codec.rs",
+            "connection.rs",
+            "entropy.rs",
+            "error.rs",
+            "exchange.rs",
+            "joiner.rs",
+            "lib.rs",
+            "message.rs",
+            "message_tls12.rs",
+            "peer.rs",
+            "prf.rs",
+            "proof.rs",
+            "record.rs",
+            "schedule.rs",
+            "server.rs",
+            "server_tls12.rs",
+            "signature.rs",
+            "suite.rs",
+            "wire.rs",
+        ],
+    ),
+    (
+        "td-tls",
+        "src/tests",
+        &[
+            "client.rs",
+            "client_tls12.rs",
+            "forms.rs",
+            "mod.rs",
+            "mutation.rs",
+            "room.rs",
+            "server.rs",
+            "server_tls12.rs",
+            "trace.rs",
+        ],
+    ),
+    ("td-tls", "tests", &["rfc8448.txt"]),
+    (
+        "td-x509",
+        "src",
+        &[
+            "certificate.rs",
+            "constraints.rs",
+            "der.rs",
+            "error.rs",
+            "key.rs",
+            "lib.rs",
+            "name.rs",
+            "path.rs",
+            "roots.rs",
+        ],
+    ),
+    (
+        "td-x509",
+        "tests/mint",
+        &["cases.rs", "mod.rs", "mutate.rs", "sign.rs"],
+    ),
+];
+
 fn stage_sources(root: &Path, destination: &Path) -> Result<()> {
     fs::create_dir(destination).map_err(|e| format!("create portable source root: {e}"))?;
     for package in crate::crypto_policy::sources("td-mta") {
@@ -1937,13 +2008,11 @@ fn stage_sources(root: &Path, destination: &Path) -> Result<()> {
             Err(e) => return Err(format!("inspect crate tests: {e}")),
         }
     }
-    for (package, directory, names) in [
-        ("engine", "src", &["sha256.rs"][..]),
-        ("td-fido", "src", &["fido_p256.rs"][..]),
-        ("td-fido", "tests", &["p256_vectors.txt"][..]),
-    ] {
-        for ancestor in [root.join(package), root.join(package).join(directory)] {
-            if !fs::symlink_metadata(&ancestor)
+    for (package, directory, names) in MOUNTED_SOURCES {
+        // Every directory from the crate's own down.
+        let depth = directory.split('/').count() + 1;
+        for ancestor in root.join(package).join(directory).ancestors().take(depth) {
+            if !fs::symlink_metadata(ancestor)
                 .map_err(|e| format!("inspect oracle source directory: {e}"))?
                 .is_dir()
             {
@@ -1952,7 +2021,7 @@ fn stage_sources(root: &Path, destination: &Path) -> Result<()> {
         }
         let target = destination.join(package).join(directory);
         fs::create_dir_all(&target).map_err(|e| format!("create oracle source directory: {e}"))?;
-        for name in names {
+        for name in *names {
             let input = root.join(package).join(directory).join(name);
             if !fs::symlink_metadata(&input)
                 .map_err(|e| format!("inspect oracle source: {e}"))?
@@ -3820,11 +3889,15 @@ Disassembly of section .text:\n\n\
             fs::create_dir(path.join(".cargo")).unwrap();
             fs::write(path.join(".cargo/config.toml"), "do not copy").unwrap();
         }
-        for relative in [
-            "engine/src/sha256.rs",
-            "td-fido/src/fido_p256.rs",
-            "td-fido/tests/p256_vectors.txt",
-        ] {
+        let mounted: Vec<_> = MOUNTED_SOURCES
+            .iter()
+            .flat_map(|(package, directory, names)| {
+                names
+                    .iter()
+                    .map(move |name| format!("{package}/{directory}/{name}"))
+            })
+            .collect();
+        for relative in &mounted {
             let input = root.join(relative);
             fs::create_dir_all(input.parent().unwrap()).unwrap();
             fs::write(input, relative).unwrap();
@@ -3832,11 +3905,7 @@ Disassembly of section .text:\n\n\
         fs::write(root.join("engine/src/not-an-oracle.rs"), "excluded").unwrap();
         let destination = scratch.0.join("staged");
         stage_sources(&root, &destination).unwrap();
-        for relative in [
-            "engine/src/sha256.rs",
-            "td-fido/src/fido_p256.rs",
-            "td-fido/tests/p256_vectors.txt",
-        ] {
+        for relative in &mounted {
             assert_eq!(
                 fs::read(destination.join(relative)).unwrap(),
                 relative.as_bytes()
@@ -3864,6 +3933,10 @@ Disassembly of section .text:\n\n\
             "td-fido",
             "td-fido/src",
             "td-fido/tests",
+            "td-tls/src",
+            "td-tls/src/tests",
+            "td-x509/tests",
+            "td-x509/tests/mint",
         ]
         .iter()
         .enumerate()
@@ -3905,6 +3978,26 @@ Disassembly of section .text:\n\n\
         fs::remove_file(root.join("td-mta/src/link.rs")).unwrap();
         fs::remove_file(root.join("td-mta/Cargo.lock")).unwrap();
         assert!(stage_sources(&root, &scratch.0.join("missing")).is_err());
+    }
+
+    #[test]
+    fn the_crates_mounted_whole_are_staged_whole() {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        for (package, directory, names) in MOUNTED_SOURCES {
+            if !matches!((*package, *directory), ("td-tls", "src" | "src/tests"))
+                && !matches!((*package, *directory), ("td-x509", _))
+            {
+                continue;
+            }
+            let mut present: Vec<_> = fs::read_dir(checkout.join(package).join(directory))
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.file_type().unwrap().is_file())
+                .map(|entry| entry.file_name().into_string().unwrap())
+                .collect();
+            present.sort();
+            assert_eq!(present, *names, "{package}/{directory}");
+        }
     }
 
     #[test]

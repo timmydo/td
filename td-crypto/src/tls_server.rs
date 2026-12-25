@@ -1,6 +1,7 @@
 //! Cold server policy and immutable name routing retained by server sessions.
 use crate::{
-    tls_clock::BackendClock, ClockHandle, ServerIdentity, TlsError, TlsProtocol, TrustStore,
+    tls_clock::BackendClock, ClockHandle, IdentitySelection, ServerIdentity, TlsError, TlsProtocol,
+    TrustStore,
 };
 use rustls::{
     client::danger::HandshakeSignatureValid,
@@ -12,15 +13,6 @@ use rustls::{
     DigitallySignedStruct, DistinguishedName, SignatureScheme,
 };
 use std::sync::Arc;
-
-/// Exact-name selection policy. HTTP/1.1 requires RequiredName; SMTP uses one
-/// identity with DefaultIdentity or MatchPresentName. SNI is not authentication.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IdentitySelection {
-    RequiredName,
-    DefaultIdentity,
-    MatchPresentName,
-}
 
 /// Opaque immutable inbound policy; construction supplies no peer evidence.
 pub struct ServerConfig {

@@ -1,7 +1,7 @@
 //! Cold trust-anchor construction; no peer identity or authorization evidence.
 use crate::{
-    certificate::Certificate, certificate_algorithms, Error, PemCertificates, TlsError,
-    CERTIFICATE_DER_CAPACITY,
+    certificate::Certificate, certificate_algorithms, tls_error::material_error, PemCertificates,
+    TlsError, CERTIFICATE_DER_CAPACITY,
 };
 use rustls::pki_types::CertificateDer;
 use std::panic::catch_unwind;
@@ -65,16 +65,8 @@ fn boundary(
     catch_unwind(operation).map_err(|_| TlsError::Crypto)?
 }
 
-fn syntax_error(error: Error) -> TlsError {
-    match error {
-        Error::Capacity => TlsError::Capacity,
-        Error::Invalid => TlsError::Invalid,
-        Error::Crypto | Error::Entropy => TlsError::Crypto,
-    }
-}
-
 fn explicit(input: &[u8]) -> Result<TrustStore, TlsError> {
-    let mut pem = PemCertificates::trust_bundle(input).map_err(syntax_error)?;
+    let mut pem = PemCertificates::trust_bundle(input).map_err(material_error)?;
     let mut roots = rustls::RootCertStore::empty();
     roots
         .roots
@@ -89,7 +81,7 @@ fn explicit(input: &[u8]) -> Result<TrustStore, TlsError> {
         .try_reserve_exact(CERTIFICATE_DER_CAPACITY)
         .map_err(|_| TlsError::Capacity)?;
     scratch.resize(CERTIFICATE_DER_CAPACITY, 0);
-    while let Some(length) = pem.decode_next(&mut scratch).map_err(syntax_error)? {
+    while let Some(length) = pem.decode_next(&mut scratch).map_err(material_error)? {
         let bytes = scratch.get(..length).ok_or(TlsError::Crypto)?;
         let certificate = Certificate::parse(bytes)?;
         if !certificate.ca || certificate.key_usage.is_some_and(|bits| bits & 0x0400 == 0) {
@@ -126,5 +118,48 @@ fn explicit(input: &[u8]) -> Result<TrustStore, TlsError> {
 }
 
 #[cfg(test)]
-#[path = "trust_tests.rs"]
-mod tests;
+#[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
+mod tests {
+    include!("trust_tests.rs");
+
+    impl TrustStore {
+        /// Whether a peer that presents this one certificate would be believed: a
+        /// server under `name`, or a client.
+        fn judge(&self, leaf: &[u8], name: Option<&str>, now: u64) -> Result<(), TlsError> {
+            use rustls::pki_types::{ServerName, UnixTime};
+            let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(now));
+            let der = CertificateDer::from(leaf);
+            let Some(name) = name else {
+                return rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    std::sync::Arc::new(self.roots.clone()),
+                    std::sync::Arc::new(crate::tls_policy::provider()?),
+                )
+                .build()
+                .map_err(|_| TlsError::Crypto)?
+                .verify_client_cert(&der, &[], now)
+                .map(|_| ())
+                .map_err(crate::tls_error::certificate_error);
+            };
+            let leaf =
+                rustls::server::ParsedCertificate::try_from(&der).map_err(|_| TlsError::Invalid)?;
+            rustls::client::verify_server_cert_signed_by_trust_anchor(
+                &leaf,
+                &self.roots,
+                &[],
+                now,
+                certificate_algorithms::certificate_algorithms()?,
+            )
+            .map_err(crate::tls_error::certificate_error)?;
+            let name = ServerName::try_from(name).map_err(|_| TlsError::Invalid)?;
+            rustls::client::verify_server_name(&leaf, &name)
+                .map_err(crate::tls_error::certificate_error)
+        }
+    }
+
+    #[test]
+    fn public_roots_are_the_pinned_crates() {
+        let store = TrustStore::public_roots().unwrap();
+        assert_eq!(store.roots.roots, webpki_roots::TLS_SERVER_ROOTS);
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    }
+}

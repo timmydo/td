@@ -1,11 +1,8 @@
-#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 use super::*;
 use crate::certificate_fixtures::TestKey;
 use crate::certificate_fixtures::{self as fixture, der, extension, oid, seq, Parameters};
 use crate::pem::tests::pem;
 use crate::VerificationFailure;
-use rustls::pki_types::{ServerName, UnixTime};
-use std::time::Duration;
 
 const NOW: u64 = 1_800_000_000;
 
@@ -15,18 +12,7 @@ fn key() -> TestKey {
 }
 
 fn verify(store: &TrustStore, leaf: &[u8]) -> Result<(), TlsError> {
-    let der = CertificateDer::from(leaf);
-    let leaf = rustls::server::ParsedCertificate::try_from(&der).map_err(|_| TlsError::Invalid)?;
-    rustls::client::verify_server_cert_signed_by_trust_anchor(
-        &leaf,
-        &store.roots,
-        &[],
-        UnixTime::since_unix_epoch(Duration::from_secs(NOW)),
-        certificate_algorithms::certificate_algorithms()?,
-    )
-    .map_err(crate::tls_error::certificate_error)?;
-    rustls::client::verify_server_name(&leaf, &ServerName::try_from("localhost").unwrap())
-        .map_err(crate::tls_error::certificate_error)
+    store.judge(leaf, Some("localhost"), NOW)
 }
 
 #[test]
@@ -71,27 +57,11 @@ fn private_trust_replaces_public_and_other_private_roots() {
     let mut client = Parameters::new(false);
     client.extensions[3] = extension(0x25, false, seq(&[oid(&[0x2b, 6, 1, 5, 5, 7, 3, 2])]));
     let client = fixture::make(&leaf_key, &a, &client).unwrap();
-    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-        std::sync::Arc::new(a_store.roots.clone()),
-        std::sync::Arc::new(crate::tls_policy::provider().unwrap()),
-    )
-    .build()
-    .unwrap();
-    assert!(verifier
-        .verify_client_cert(
-            &CertificateDer::from(client),
-            &[],
-            UnixTime::since_unix_epoch(Duration::from_secs(NOW))
-        )
-        .is_ok());
-    assert!(verifier
-        .verify_client_cert(
-            &CertificateDer::from(leaf_a),
-            &[],
-            UnixTime::since_unix_epoch(Duration::from_secs(NOW))
-        )
-        .is_err());
-    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    assert_eq!(a_store.judge(&client, None, NOW), Ok(()));
+    assert_eq!(
+        a_store.judge(&leaf_a, None, NOW),
+        Err(TlsError::Verification(VerificationFailure::Usage))
+    );
 }
 
 #[test]
@@ -290,8 +260,6 @@ fn public_trust_inventory_and_source_are_fixed() {
     let store = TrustStore::public_roots().unwrap();
     assert!(store.uses_public_roots());
     assert_eq!(store.anchor_count(), 112);
-    assert_eq!(store.roots.roots, webpki_roots::TLS_SERVER_ROOTS);
-    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
 }
 
 #[test]

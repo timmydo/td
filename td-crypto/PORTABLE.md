@@ -635,6 +635,11 @@ source digest. Missing files, symlinks and non-directory ancestors refuse the
 build. No other engine/td-fido file is staged and no Cargo dependency is
 added. Neither oracle is compiled into the installed td-mta executable.
 
+td-tls and td-x509, which the crate's tests mount for the facade that is to
+replace Rustls (DESIGN.md), are staged the same way: their sources, the
+certificates td-x509's tests mint and td-tls's RFC 8448 traces. The smoke
+executable compiles them, and its named cases run none of them.
+
 The runtime separately runs the oracle's four SHA-256 known-answer cases and
 all seven P-256 arithmetic, point, range and signature-vector cases, requiring
 one exact passing result for each. Functional comparison results do not prove

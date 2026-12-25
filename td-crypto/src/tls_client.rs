@@ -1,5 +1,5 @@
 //! Immutable outbound configuration retained by socket-free sessions.
-use crate::{tls_clock::BackendClock, ClockHandle, TlsError, TrustStore};
+use crate::{tls_clock::BackendClock, ClockHandle, TlsError, TlsProtocol, TrustStore};
 use rustls::{
     client::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -9,13 +9,6 @@ use rustls::{
     DigitallySignedStruct, SignatureScheme,
 };
 use std::sync::Arc;
-
-/// Fixed application-protocol choice; no arbitrary ALPN list is accepted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TlsProtocol {
-    Http1,
-    Smtp,
-}
 
 /// Opaque immutable outbound TLS policy. Construction performs no I/O and does
 /// not authenticate a peer. Share the handle with Arc across sessions.
