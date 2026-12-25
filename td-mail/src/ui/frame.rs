@@ -41,6 +41,29 @@ fn describe(error: td_ui::editor_error::Error, what: &str) -> String {
     }
 }
 
+/// Why a paste was refused; empty without the memory to say.
+fn why(args: std::fmt::Arguments<'_>) -> String {
+    let admission = td_alloc::Alloc::UNLIMITED;
+    td_alloc::format_in(&admission, args).unwrap_or_default()
+}
+
+/// `text` as the editor takes one into `paste`: whether any of it is left.
+fn push_plain(paste: &mut Paste, text: &str) -> td_ui::editor_error::Result<bool> {
+    let mut kept = false;
+    let mut rest = Some(text);
+    while let Some(text) = rest {
+        let at = text.find(|c: char| c.is_ascii_control() && !matches!(c, '\n' | '\t'));
+        let (plain, tail) = text.split_at(at.unwrap_or(text.len()));
+        rest = tail.get(1..);
+        let alone = tail.starts_with('\r') && !tail.starts_with("\r\n");
+        for part in [plain, if alone { "\n" } else { "" }] {
+            paste.push(part.as_bytes())?;
+            kept |= !part.is_empty();
+        }
+    }
+    Ok(kept)
+}
+
 /// Where the account tree goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -659,9 +682,11 @@ impl Pane {
     }
 
     /// `text` into the document, over its selection, as a paste is: the
-    /// kill ring's or the system clipboard's. Whether the document
-    /// changed (a read-only document, no document, or an empty text
-    /// changes nothing), or why the paste was refused.
+    /// kill ring's or the system clipboard's. A carriage return is a line
+    /// end, and any other control character but a tab, which the editor
+    /// has no place for, is left out. Whether the document changed (a
+    /// read-only document, no document, or an empty text changes
+    /// nothing), or why the paste was refused.
     pub fn insert(&mut self, text: &str) -> Result<bool, String> {
         if !self.editable() {
             return Ok(false);
@@ -671,11 +696,19 @@ impl Pane {
         };
         let paste = Paste::begin(self.controller.editor(), tab, revision)
             .and_then(|mut paste| {
-                paste.push(text.as_bytes())?;
-                Ok(paste)
+                let kept = push_plain(&mut paste, text)?;
+                Ok((paste, kept))
             })
             .map_err(|error| describe(error, "the text"))?;
-        Ok(self.event(Event::Paste(paste)) == Outcome::Changed)
+        let paste = match paste {
+            (paste, true) => paste,
+            (_, false) if text.is_empty() => return Ok(false),
+            (_, false) => return Err(why(format_args!("it holds control characters only"))),
+        };
+        match self.controller.dispatch(Event::Paste(paste)) {
+            Ok(outcome) => Ok(outcome == Outcome::Changed),
+            Err(error) => Err(why(format_args!("the draft cannot take it: {error}"))),
+        }
     }
 
     /// The shown document's selection or caret line, bounded as the editor's
@@ -1288,6 +1321,38 @@ mod tests {
             "first\nsecond\n"
         );
         assert_eq!(pane.editor().document(tab).unwrap().selection(), before);
+    }
+
+    /// A paste keeps its text: Windows and old Mac line ends are line
+    /// ends, stray control characters are left out, and one of nothing
+    /// else is refused with the reason.
+    #[test]
+    fn a_paste_leaves_out_what_the_editor_has_no_place_for() {
+        let mut pane = Pane::new().unwrap();
+        let mut draft = None;
+        pane.edit(&mut draft, "d", String::new);
+        let tab = pane.tab().unwrap();
+        let pasted = |pane: &mut Pane, text: &str| {
+            pane.chord("C-a");
+            let result = pane.insert(text);
+            let document = pane.editor().document(tab).unwrap();
+            (result, document.text().to_string())
+        };
+        for (text, kept) in [
+            ("a\r\nb\rc\td\r", "a\nb\nc\td\n"),
+            ("\u{1b}[31mred\u{0}\u{7f}\u{c}é", "[31mredé"),
+            ("plain", "plain"),
+        ] {
+            assert_eq!(pasted(&mut pane, text), (Ok(true), kept.to_string()));
+        }
+        assert_eq!(
+            pasted(&mut pane, "\u{0}\u{1b}"),
+            (
+                Err("it holds control characters only".to_string()),
+                "plain".to_string()
+            )
+        );
+        assert_eq!(pasted(&mut pane, ""), (Ok(false), "plain".to_string()));
     }
 
     /// A long Subject or To stays one line, which `parse_draft` reads,

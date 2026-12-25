@@ -335,8 +335,10 @@ draft takes the system clipboard's text when it has any, and the kill ring's
 otherwise. The clipboard's text arrives a moment later, into the draft it
 was asked for while that draft is still the one
 being edited; closed, under its save question or replaced by another
-draft, it goes nowhere. A refused copy or paste (a selection past the
-clipboard's 1 MiB ceiling, a paste still arriving, a paste that failed
+draft, it goes nowhere. A pasted carriage return is a line end, and any
+other control character but a tab is left out. A refused copy or paste (a
+selection past the clipboard's 1 MiB ceiling, a paste still arriving, a
+paste that failed
 or was cancelled) is said in the status row until the next key; a held
 key repeats the kill ring's copy or paste only, never a cut; and a compositor
 without a clipboard leaves the kill ring as the whole of it, silently. Nothing
