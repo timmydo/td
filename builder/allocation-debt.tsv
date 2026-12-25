@@ -4157,6 +4157,9 @@ td-widgets/src/vt_render_spec.rs	allocating-constructor	1
 td-widgets/src/vt_render_spec.rs	allocating-conversion	32
 td-widgets/src/vt_render_spec.rs	allocation-macro	42
 td-widgets/src/vt_render_spec.rs	unchecked-growth-or-clone	51
+td-x509-limbo/src/bin/td-x509-roots.rs	allocating-conversion	6
+td-x509-limbo/src/bin/td-x509-roots.rs	allocation-macro	13
+td-x509-limbo/src/bin/td-x509-roots.rs	unchecked-growth-or-clone	5
 td-x509-limbo/src/main.rs	allocating-conversion	6
 td-x509-limbo/src/main.rs	allocation-macro	12
 td-x509-limbo/src/main.rs	unchecked-growth-or-clone	4

@@ -13,10 +13,12 @@ mod error;
 mod key;
 mod name;
 mod path;
+mod roots;
 
 pub use certificate::{Certificate, Purpose, MAX_CERTIFICATE};
 pub use der::{Element, Reader};
 pub use error::Error;
 pub use key::{Algorithm, PublicKey};
 pub use name::{DnsName, ServerName};
-pub use path::{Anchor, Chain, VerifiedLeaf, MAX_CERTIFICATES};
+pub use path::{public_roots, Anchor, Chain, VerifiedLeaf, MAX_CERTIFICATES};
+pub use roots::BUNDLE;

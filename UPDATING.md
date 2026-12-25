@@ -174,6 +174,12 @@ and its licences, Noto's eight faces and their licence), per commit.
    decides; a catalog test (`td-jail-seccomp-probe.rs`) reds until a reviewer
    states the new series there.
 
+   A new CA bundle needs the list beside td's public roots read again.
+   `td-x509-limbo/src/roots.txt` says where to look; once it is right,
+   put the new digest in it and make the table anew, as the head of
+   `td-x509-limbo/src/bin/td-x509-roots.rs` gives it. `td-x509-test` is
+   the check.
+
 5. Rebuild the evaluator and run the check of the recipe whose pin moved,
    or `build-run` in place of `check-run` where the recipe has none:
 

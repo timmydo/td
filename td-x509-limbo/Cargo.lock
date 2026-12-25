@@ -59,5 +59,6 @@ dependencies = [
  "td-civil",
  "td-encoding",
  "td-json",
+ "td-primitives",
  "td-x509",
 ]

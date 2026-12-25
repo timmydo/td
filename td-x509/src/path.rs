@@ -3,6 +3,7 @@
 //! order, to a trust anchor the caller already holds.
 use super::certificate::{split_key, Certificate, ExtendedUsage, Purpose};
 use super::constraints::{Constraints, Work};
+use super::roots::ROOTS;
 use super::{Error, PublicKey, ServerName};
 
 /// How many of the certificates a peer presents are looked at, its leaf
@@ -78,10 +79,36 @@ impl<'a> Anchor<'a> {
         self.key
     }
 
+    /// How many CAs may come below it.
+    pub fn path_length(&self) -> Option<u8> {
+        self.path_length
+    }
+
+    /// Whether the names it issues for, or their uses, are limited.
+    pub fn is_limited(&self) -> bool {
+        self.constraints.is_some() || self.extended_usage.is_some()
+    }
+
     fn public_key(&self) -> Result<PublicKey<'a>, Error> {
         let (identifier, bits) = split_key(self.key)?;
         PublicKey::from_parts(identifier, bits)
     }
+}
+
+/// What `Anchor::from_parts` takes, in the table of public roots.
+pub(super) struct Root {
+    pub(super) subject: &'static [u8],
+    pub(super) key: &'static [u8],
+    pub(super) constraints: Option<&'static [u8]>,
+    pub(super) path_length: Option<u8>,
+}
+
+/// The roots Mozilla trusts for servers, as of `BUNDLE`. Checked again at each
+/// call, so for a program to keep; a test holds that none is refused.
+pub fn public_roots() -> impl Iterator<Item = Result<Anchor<'static>, Error>> {
+    ROOTS
+        .iter()
+        .map(|root| Anchor::from_parts(root.subject, root.key, root.constraints, root.path_length))
 }
 
 /// The certificates a peer presented, leaf first and the rest in any order:

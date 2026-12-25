@@ -1,7 +1,7 @@
 use crate::types::Recipe;
 
-/// td-x509-test's program (td-x509-limbo/src/main.rs). Nothing else runs it,
-/// and no image holds it.
+/// td-x509-test's two programs (td-x509-limbo/src). Nothing else runs them,
+/// and no image holds them.
 pub fn recipe() -> Recipe {
     Recipe::rust("td-x509-limbo", "0.1.0")
         .local_source("td-x509-limbo")
@@ -20,5 +20,5 @@ pub fn recipe() -> Recipe {
         .cargo_subdir("td-x509-limbo")
         .cargo_lock("td-x509-limbo/Cargo.lock")
         .static_link()
-        .bins(&["td-x509-limbo"])
+        .bins(&["td-x509-limbo", "td-x509-roots"])
 }

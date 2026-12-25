@@ -30,6 +30,7 @@ Permissive terms, which ask that the notice travel with the code.
 |---|---|---|---|
 | `td-widgets/src/font_data.rs` | font data, converted by td's importer | GNU Unifont 16.0.04 | OFL-1.1 (`td-widgets/assets/unifont-OFL-1.1.txt`, `unifont-COPYING`) |
 | `td-unicode/unicode/17.0.0/`, `td-unicode/src/unicode_tables.rs` | Unicode Character Database, and tables generated from it | Unicode, Inc. | Unicode-3.0 (`td-unicode/unicode/17.0.0/license.txt`) |
+| `td-x509/src/roots.rs` | names and keys of the CAs in the pinned `cacert.pem` | Mozilla, as curl renders its trust store | MPL-2.0 (https://mozilla.org/MPL/2.0/), as the bundle says |
 | `td-web/data/wide.bin` | double-width bitmap glyphs (`td-web/data/README.md`) | GNU Unifont 16.0.04 | OFL-1.1 (`td-widgets/assets/unifont-OFL-1.1.txt`, `unifont-COPYING`), jiskan16 glyphs in the public domain |
 | `td-charset/data/*.bin`, `td-charset/src/labels.rs` | encoding indexes and labels, generated from `encodings.json` and `indexes.json` (`td-charset/data/README.md`) | WHATWG Encoding Standard | BSD-3-Clause, as source incorporations of the CC-BY-4.0 standard (`td-charset/data/LICENSE-WHATWG`), which the `web` package carries at `files/share/licenses/td-charset/LICENSE-WHATWG` |
 | `td-mime/leap-seconds/leap-seconds.list` | leap-second table | IERS, as distributed with tzdata | public domain |

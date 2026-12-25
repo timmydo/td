@@ -195,7 +195,9 @@ by, are of this class but committed rather than fetched: byte for byte in
 `td-adblock/data`, whose README names their URL and SHA-256 and whose
 test holds the committed bytes to them, and compiled into the programs
 that read them as rules under td-adblock's bounds, so they are part of
-those programs' local source, not a seed. Adding a pin of
+those programs' local source, not a seed. So is td's table of public
+roots, made from the pinned trust store (`td-tls/DESIGN.md`, "Roots").
+Adding a pin of
 this class is a reviewed pin; data a td program would execute or load as
 code belongs to no class here and needs an amendment to this file.
 One such amendment is test corpora a td-built interpreter executes

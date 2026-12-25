@@ -7,7 +7,10 @@ mod mint;
 
 use cases::NOW;
 use mint::*;
-use td_x509::{Anchor, Chain, Error, PublicKey, ServerName, VerifiedLeaf, MAX_CERTIFICATES};
+use std::collections::BTreeSet;
+use td_x509::{
+    public_roots, Anchor, Chain, Error, PublicKey, ServerName, VerifiedLeaf, MAX_CERTIFICATES,
+};
 
 /// AWS-LC's paths, valid from 2025 to 2035.
 const CORPUS: &str = include_str!("../../td-crypto/src/fixtures/certificate_paths.txt");
@@ -232,4 +235,17 @@ fn every_algorithm_verifies_and_a_changed_signature_does_not() {
         paths += 1;
     }
     assert_eq!(paths, 20);
+}
+
+/// Each of them has a key td can use, and none is there twice.
+#[test]
+fn the_public_roots_are_anchors() {
+    let roots: Vec<_> = public_roots().collect::<Result<_, _>>().unwrap();
+    assert!(roots.len() > 100);
+    let keys: BTreeSet<_> = roots.iter().map(Anchor::key).collect();
+    assert_eq!(keys.len(), roots.len());
+    let limited: Vec<_> = roots.iter().filter(|root| root.is_limited()).collect();
+    assert_eq!(limited.len(), 1);
+    let name = limited[0].subject();
+    assert!(name.windows(7).any(|part| part == b"TUBITAK"));
 }

@@ -1,0 +1,18 @@
+# What Mozilla says of a root and its PEM bundle leaves out (td-tls/DESIGN.md,
+# "Roots"), for td-x509-roots. Names a root by its certificate's SHA-256.
+#
+# Both entries are webpki-roots 1.0.12's. Mozilla's own data has not been read
+# for this bundle, so a root with a date still to come may be missing here. A
+# new "bundle" is written in only after that: in CCADB's report of the CAs
+# Mozilla includes, look for constraints Mozilla applies and for a date after
+# which it distrusts a root for TLS.
+
+bundle e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12
+
+# TUBITAK Kamu SM SSL Kok Sertifikasi - Surum 1: only below .tr. The contents
+# of a NameConstraints.
+constrain 46EDC3689046D53A453FB3104AB80DCAEC658B2660EA1629DD7E867990648716 a007300582032e7472
+
+# DigiCert Trusted Root G4: webpki-roots 1.0.12, made from that report, leaves
+# it out alone of the bundle's.
+omit 552F7BDCF1A7AF9E6CE672017F4F12ABF77240C78E761AC203D1D9D20AC89988

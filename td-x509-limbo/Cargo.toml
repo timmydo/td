@@ -3,7 +3,7 @@ name = "td-x509-limbo"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Holds td-x509 to the x509-limbo certificate path cases, for td-x509-test"
+description = "Holds td-x509 to the x509-limbo path cases and to the pinned CA bundle, for td-x509-test"
 
 [package.metadata.td-gate]
 clippy-all-targets = true
@@ -14,6 +14,7 @@ clippy-all-targets = true
 td-civil = { path = "../td-civil" }
 td-encoding = { path = "../td-encoding" }
 td-json = { path = "../td-json" }
+td-primitives = { path = "../td-primitives" }
 td-x509 = { path = "../td-x509" }
 
 [lints.rust]

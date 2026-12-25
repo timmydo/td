@@ -205,18 +205,26 @@ trailing dot on the name asked for is dropped.
 
 ### Roots
 
-The public roots are a table in this repository: subject, key, constraints
-and path length for each. It is made from the Mozilla bundle `TRUST.md`
-already pins as CA roots, and records that bundle's digest; a test re-derives
-the table from the pinned file. One pin then gives the roots td ships as a
-file and those compiled into its programs, and one update moves both.
+The public roots are a table in this repository, `td-x509/src/roots.rs`:
+subject, key, constraints and path length for each. The program
+`td-x509-roots` makes it from the Mozilla bundle `TRUST.md` already pins as
+CA roots, and it records that bundle's digest; `td-x509-test` makes it again
+from the pinned file. One pin then gives the roots td ships as a file and
+those compiled into its programs, and one update moves both.
+`public_roots` gives them as anchors, to a client that asks for them. A
+bundle root that limits its own names or uses stops the program: the table
+has no words for it.
 
 The bundle is PEM and cannot say two things Mozilla's programs add: a name
 constraint on a root, and a date after which a root's new certificates are
-not trusted. Both live in a short list beside the table, reviewed by hand at
-every update. A root with such a date is left out of the table, as a leaf's
-issue date is its issuer's own claim. The list cannot be derived from the
-pinned bytes, so an update reads Mozilla's own list for it.
+not trusted. Both live in a short list, `td-x509-limbo/src/roots.txt`,
+reviewed by hand at every update. A root with such a date is left out of the
+table, as a leaf's issue date is its issuer's own claim. The list cannot be
+derived from the pinned bytes, so an update reads Mozilla's own list for it.
+For the bundle pinned now that has not been done: the list has what
+webpki-roots 1.0.12 has. It names its bundle: the program refuses another,
+and a test beside the pin is red until the table and the list both name the
+new one (`UPDATING.md`).
 
 ## Protocol
 
