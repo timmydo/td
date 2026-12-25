@@ -713,12 +713,8 @@ fn inventory(
             Some(Library::NoStd) => match probe.check(admission, root, name, jobs) {
                 Ok(()) => writeln!(report, "{name}\tno_std\tPASS").map_err(io)?,
                 Err(e) => {
-                    writeln!(
-                        report,
-                        "{name}\tno_std\tFAIL {}",
-                        crate::install_mta::error_text(&e)
-                    )
-                    .map_err(io)?;
+                    writeln!(report, "{name}\tno_std\tFAIL {}", super::error_text(&e))
+                        .map_err(io)?;
                     failed = true;
                 }
             },

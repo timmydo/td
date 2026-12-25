@@ -1,4 +1,4 @@
-//! Post-landing PostgreSQL and hardware-accelerated system checks.
+//! Post-landing hardware-accelerated system checks.
 
 use crate::native_tests::{
     NATIVE_ADMIN, NATIVE_AUDIO, NATIVE_BOOTS, NATIVE_BOOT_ENCRYPTED, NATIVE_DEVBOX, NATIVE_DMABUF,
@@ -13,9 +13,6 @@ use std::time::{Duration, Instant};
 /// The goal word `td-builder check` takes for this tier.
 pub(crate) const GOAL: &str = "integration";
 
-pub(crate) const POSTGRES: &str = "postgres-integration";
-pub(crate) const POSTGRES_PACKAGE: &str = "postgresql-x86-64-test";
-pub(crate) const PG2DB: &str = "pg2db-integration";
 const VM_WORKSPACE: &str = "vm-workspace";
 const VM_LIFECYCLE: &str = "vm-lifecycle";
 
@@ -26,24 +23,9 @@ struct Step {
     proves: &'static str,
 }
 
-/// Run PostgreSQL independently of image warming, then fetch the inputs so a missing input fails
+/// Fetch the inputs before the image boots so a missing input fails
 /// fast and named rather than inside a boot; then the cheapest boot first.
 const STEPS: &[Step] = &[
-    Step {
-        name: POSTGRES,
-        argv: &["gate-crates", "crypto-cargo", POSTGRES, "--manifest-path", "td-mta/Cargo.toml"],
-        proves: "the client, mail service, deployment, the deployment's td-db rehearsal and restore drill work against disposable PostgreSQL 17 clusters",
-    },
-    Step {
-        name: PG2DB,
-        argv: &["gate-crates", PG2DB],
-        proves: "td-mta-pg2db converts a td-mta store made by td-mta's migrations on PostgreSQL 17 to the same export bytes twice, td-db-server imports it, compare finds every value and counter the same and names a counter difference, and a corrupted body chunk stops the conversion",
-    },
-    Step {
-        name: POSTGRES_PACKAGE,
-        argv: &["check-run", POSTGRES_PACKAGE, "1"],
-        proves: "the recipe-built PostgreSQL package starts a SCRAM cluster, uses pg_trgm and restores its dump",
-    },
     Step {
         name: VM_WORKSPACE,
         argv: &[],
@@ -171,7 +153,7 @@ pub(crate) fn deferred_note() -> String {
         .map(|s| s.name)
         .collect();
     format!(
-        "deferred to main: the PostgreSQL and system-level KVM oracles ({}), which main \
+        "deferred to main: the system-level KVM oracles ({}), which main \
          runs after a landing; `td-builder check {GOAL}` runs them by hand",
         names.join(", ")
     )
@@ -247,15 +229,7 @@ fn run_step(
     eval: &str,
     step: &Step,
 ) -> Outcome {
-    let mut cmd = if step.name == POSTGRES || step.name == PG2DB {
-        match std::env::current_exe() {
-            Ok(builder) => Command::new(builder),
-            Err(error) => {
-                eprintln!("{GOAL}: cannot locate td-builder: {error}");
-                return Outcome::Fail;
-            }
-        }
-    } else if NATIVE_BOOTS.contains(&step.name) {
+    let mut cmd = if NATIVE_BOOTS.contains(&step.name) {
         return Outcome::of(Some(crate::native_tests::run_boot(
             admission, root, eval, step.name,
         )));
@@ -269,90 +243,8 @@ fn run_step(
     } else {
         Command::new(eval)
     };
-    if step.name == POSTGRES_PACKAGE {
-        let mut warm = Command::new(eval);
-        warm.args(["warm", POSTGRES_PACKAGE]);
-        let warmed = run_command(root, POSTGRES_PACKAGE, warm);
-        if warmed != Outcome::Pass {
-            return warmed;
-        }
-        // This host stage records its own observed result, never a recipe memo.
-        cmd.env("TD_CHECK_FULL", "1")
-            .env_remove(td_engine::exit::CHECK_DEFER_ENV);
-    }
     cmd.args(step.argv);
     run_command(root, step.name, cmd)
-}
-
-/// td-mta-pg2db's real-PostgreSQL case, with the provisioned Rust
-/// toolchain and the PostgreSQL 17 the first `initdb` on PATH names, as
-/// postgres-integration finds it.
-pub(crate) fn pg2db(admission: &td_engine::allocation::Alloc, root: &Path) -> Result<(), String> {
-    let text = |args: std::fmt::Arguments<'_>| {
-        td_engine::allocation::format_in(admission, args).unwrap_or_default()
-    };
-    let penv = crate::stage0::ProvisionEnv::from_env(root);
-    let rustpath = crate::stage0::provision_rust(&penv).map_err(|e| text(format_args!("{e}")))?;
-    let ccpath = crate::stage0::provision_cc(&penv).map_err(|e| text(format_args!("{e}")))?;
-    let find = |binary: &str| {
-        crate::stage0::find_in_path(&rustpath, binary).ok_or_else(|| {
-            text(format_args!(
-                "{PG2DB} requires {binary} in the provisioned toolchain"
-            ))
-        })
-    };
-    let (cargo, rustc) = (find("cargo")?, find("rustc")?);
-    let cc = crate::stage0::host_cc(&ccpath)
-        .ok_or_else(|| text(format_args!("{PG2DB} requires a cc or gcc linker driver")))?;
-    let host = crate::stage0::rustc_host_triple(&rustc)?;
-    // A refused reservation is the run's error, not an empty PATH.
-    let path = td_engine::allocation::format_in(
-        admission,
-        format_args!(
-            "{rustpath}:{ccpath}:{}",
-            std::env::var("PATH").unwrap_or_default()
-        ),
-    )
-    .map_err(|_| String::new())?;
-    crate::crypto_build::postgres_tools(
-        &path,
-        "pg2db-integration requires the PostgreSQL 17 server (initdb, postgres, pg_ctl)",
-        &["postgres", "pg_ctl"],
-        &[],
-    )?;
-    let mut cmd = Command::new(cargo);
-    cmd.current_dir(root)
-        .args([
-            "test",
-            "--frozen",
-            "--release",
-            "--manifest-path",
-            "td-mta-pg2db/Cargo.toml",
-            "--target",
-            &host,
-            "--test",
-            "postgres",
-            "--",
-            "--ignored",
-            "--exact",
-            "real_postgres_converts_imports_and_compares",
-            "--nocapture",
-        ])
-        .env("PATH", &path)
-        .env("RUSTC", &rustc)
-        .env("RUSTC_WRAPPER", "")
-        .env("RUSTC_WORKSPACE_WRAPPER", "")
-        .env("CARGO_ENCODED_RUSTFLAGS", "")
-        .env(crate::stage0::target_linker_var(&host), &cc)
-        .env(crate::test_root::ENV, "private")
-        // The test reads td-mta's migrations and MAILBOXES from here,
-        // relative to its crate; the crate's sources do not name td-mta's
-        // directory.
-        .env("TD_MTA_PG2DB_SOURCES", "../td-mta/src")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped());
-    crate::host_bin::arm_check_child(&mut cmd);
-    crate::native_tests::run_cases(cmd)
 }
 
 fn run_vm_cases(root: &Path, vmm: Option<&Path>) -> Outcome {
@@ -497,9 +389,6 @@ mod tests {
     fn the_deferred_note_names_the_oracles_and_the_command() {
         let note = deferred_note();
         for name in [
-            POSTGRES,
-            PG2DB,
-            POSTGRES_PACKAGE,
             VM_LIFECYCLE,
             VM_WORKSPACE,
             NATIVE_SYSTEM,

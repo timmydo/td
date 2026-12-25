@@ -26,13 +26,13 @@ evidence and its limits.
 | M16 | Durable JMAP submission | QUEUE.md |
 | M17 | Smart-host SMTP client and queue worker | QUEUE.md, POSTGRES.md |
 | M18 | ACME issuance and renewal, MTA-STS | ACME.md |
-| M19 | Administration, logs, health and reload | DEPLOYMENT.md, OBSERVABILITY.md |
-| M20 | PostgreSQL operations | POSTGRES.md, DEPLOYMENT.md |
+| M19 | Administration, logs, health and reload | OBSERVABILITY.md |
+| M20 | PostgreSQL operations | POSTGRES.md |
 | M21 | Stalwart export, import and cutover | MIGRATION.md |
 | M22 | td-mail end-to-end acceptance | CONFORMANCE.md |
 | M23 | Memory, allocation, fairness and disk pressure | RESOURCES.md |
 | M24 | Crash matrix and protocol robustness | CONFORMANCE.md |
-| M25 | Portable artifact and operator documentation | td-crypto/PORTABLE.md, DEPLOYMENT.md |
+| M25 | Portable artifact and operator documentation | td-crypto/PORTABLE.md |
 | F01 | SPF | DESIGN.md |
 | F02 | DKIM and DMARC verification | DESIGN.md |
 | F03 | Catch-all addresses, not built | CONFIG.md |

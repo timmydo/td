@@ -128,8 +128,7 @@ services. The VM disk library forbids unsafe code.
 
 The test-only allocation probe in `td-mta` has the separately recorded
 surface `unsafe/td-mta-allocation-probe.md`;
-`unsafe/td-mta-termination-sender.md` sends termination signals to
-retained test children; `unsafe/td-secret-pty-fixture.md` is
+`unsafe/td-secret-pty-fixture.md` is
 td-secret's PTY fixture for its PIN-terminal tests;
 `unsafe/td-cloud-fixture.md` configures the two metadata addresses
 inside a disposable integration guest; `unsafe/td-dmabuf-probe.md` is
@@ -277,7 +276,6 @@ its crate. The host-only records are `unsafe/td-vm-registrar.md` and
 `unsafe/td-vmm.md` (including KVM vCPU IDs zero through 63).
 The test-only records are
 `unsafe/td-mta-allocation-probe.md`,
-`unsafe/td-mta-termination-sender.md`,
 `unsafe/td-secret-pty-fixture.md`, `unsafe/td-cloud-fixture.md` and
 `unsafe/td-dmabuf-probe.md`.
 
@@ -337,15 +335,6 @@ facilities or after a failed IPC unshare. An inherited or
 caller-supplied proc tree cannot supply these witnesses. Confinement
 tests pin both callers immediately after their fresh proc mount and the
 one IPC unshare site.
-
-The builder's td-mta service-login case runs in a new session through
-`setsid(112)`, which takes no arguments, from one safe wrapper in `sys.rs`:
-it needs no controlling terminal, as the deployed service has none. Its
-only caller is `sandbox::new_session`, a pre-exec hook that first arms the
-forked `Command` child to die with its parent (that child only, not its
-descendants). A test pins each one's definition and single use across the
-builder's shipped source, and proves the child leads its own session
-without a terminal.
 
 The builder's read-only bind restrictions use `mount_setattr(442)` through
 one safe wrapper in `sys.rs`. Its directory descriptor is `AT_FDCWD`, path

@@ -4,7 +4,7 @@
 
 The source inventory/metadata API and bounded local copy commands are
 implemented, together with a low-level loopback read service for an already
-provisioned replica. Fresh local provisioning is available through `install-td-mta --setup-replica`.
+provisioned replica. Nothing on main provisions one.
 Supervised synchronization is implemented; completeness and recovery qualification
 remain subsequent work. The client honors read-only discovery; full local service
 qualification remains required. PostgreSQL remains the
@@ -662,7 +662,7 @@ Each operation connects once over the local socket; a connection failure
 ends the command, and no copy or post-publication error is replayed. The
 bounded command has no background loop, automatic
 history reset or binding replacement; supervised copying is described below. The runtime login must have the restricted
-replica grants; the ordinary primary login remains ineligible. The fresh local installer provisions separate publisher and reader roles.
+replica grants; the ordinary primary login remains ineligible. Publisher and reader are separate roles.
 `postgres replica-grants` sets both roles' grants from the qualifier's
 table matrix and qualifies each login
 ([REPLICA-OPERATIONS.md](REPLICA-OPERATIONS.md#replica-grants)).
@@ -740,8 +740,8 @@ rights. HTTPS refuses authenticated uploads before reserving a body slot, and
 the PostgreSQL upload adapter independently refuses them before ingress.
 These guards alone do not qualify a database or activate a listener. Ordinary
 runtime qualification still refuses a replica-bound store; the explicit local
-read service below uses separate qualification. Fresh installer provisioning
-is described below. Existing primary Sessions retain
+read service below uses separate qualification.
+Existing primary Sessions retain
 their writable behavior. Client policy remains advisory; server refusal owns
 the authorization boundary.
 
@@ -791,55 +791,8 @@ and reading leaves flags unchanged. Database application logging retains its
 normal bounded retention and suppression under the restricted reader role.
 
 This low-level service entry does not provision PostgreSQL, certificates,
-configuration, local credentials or a synchronization schedule. The fresh
-installer below provisions these resources and a separate copy service.
+configuration, local credentials or a synchronization schedule.
 It reports no full-copy or disaster-recovery qualification.
-
-## Fresh local provisioning
-
-`./install-td-mta --setup-replica --help` describes preparation of a fresh,
-private local PostgreSQL installation. Provision the dedicated replica volume
-and verify its size before setup (REPLICA-OPERATIONS.md). It uses the installed td-mta executable,
-and PostgreSQL 17, requires no OpenSSL, and never adopts existing data.
-An explicit source origin, protected source password, local account address,
-resolver and positive body/blob/Email/receipt quotas are required. Source login
-defaults to the account address; `--source-username` overrides it. Optional
-`--ca-file` supplies source trust. The source binding comes from authenticated
-`replica-discover`, not SQL or a manually invented account ID.
-
-Preparation initializes a distinct local epoch, preserves the discovered
-account ID and seeds the first inventory page. It creates separate owner,
-publisher and reader PostgreSQL logins and an independent local device
-password. Source credentials and optional CA are copied into protected files.
-The shared config grammar still requires a relay record: the replica gets an
-unused localhost route with a random password, never the source credential.
-Only a private `local_jmap` profile is selected; no SMTP, relay or ACME service exists.
-
-PostgreSQL uses `ROOT/socket/.s.PGSQL.PORT` (default PORT 35433), with no TCP
-listener or TLS. Final local HBA rules require SCRAM for the three mail roles
-and reject everything else. A separate bootstrap HBA grants only the temporary
-setup administrator local trust during provisioning. JMAP uses `ROOT/jmap/socket`
-with the fixed logical origin `http://localhost`. Both sockets are owned mode
-0600 in mode-0700 directories. No local CA, leaf, key or renewal job is created.
-Generated service names
-`td-mta-replica-postgres`, `td-mta-replica` and `td-mta-replica-sync` differ from the ordinary local
-setup's names, allowing one of each per user manager. Both systemd and Shepherd
-files are emitted, with reader ordering behind PostgreSQL. Services are left
-stopped. `START.txt` gives supervisor and bounded copy commands, and `mail.toml`
-uses the separate local password and explicit `unix_socket`. The installed
-`td-mail` launcher grants that path after `./install-apps`; no shell wrapper is
-needed. The optional source CA still applies only to remote synchronization. Quotas are mail publication
-bounds, not filesystem free-space reservations.
-
-The generated td-mail account name is `replica`, separate from an ordinary
-local setup's `local` account. These names also select td-mail's cache files;
-keep a distinct name when combining this configuration with existing accounts.
-
-This prepares an initial, incomplete account. Starting the generated sync
-service continues copying. It does not enable history reset, promotion or
-recovery. Local sockets have no certificates to renew. Interrupted setup retains its directory and private receipts;
-there is no automatic resume or overwrite. Full-copy qualification and offline
-attachment acceptance remain separate from successful provisioning.
 
 ## Supervised synchronization
 

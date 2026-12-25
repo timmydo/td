@@ -20,23 +20,9 @@ Session discovery, bounded Core and Mail read batches, upload/download, the
 single-account Blob/copy outcome and PushSubscription policy are active.
 Email/set read/unread, star patches and single-destination mailbox replacement
 and permanent deletion are active. Structured text/attachment creation and
-Submission are active for the supported sending flow described below. The native td-mail fixture sets and clears
-both flags over HTTPS and checks persisted keyword rows after each result.
-It creates archive/trash folders through td-mail, refuses a duplicate name,
-then archives, trashes and restores messages using those returned folders,
-and checks native membership after each operation. Revoked credentials
-leave queued moves unapplied; restarting td-mail with replacement credentials
-replays its durable flag and archive intentions. The creation profile is
+Submission are active for the supported sending flow. The creation profile is
 name-only root folders. Singleton deletion removes empty roleless leaves;
 hierarchy creation and rename remain absent.
-The native read fixture also exercises td-mail search and pagination with
-five received messages, including equal timestamps across page boundaries.
-It checks case-insensitive text, decoded UTF-8 body text and phrases, tokens
-spread across headers and body, inclusive after/exclusive before dates,
-HTML text with suppressed style content, attachment filenames, combined
-filters, empty pages and invalid-date/oversized-text refusals. Moving a match
-between folders and deleting the corpus verifies fresh mailbox-scoped results.
-This is bounded functional coverage, not a large-mailbox performance claim.
 The active text-search profile covers root From/To/Cc/Bcc/Subject headers,
 filenames and text MIME parts, using the shared HTML extraction policy.
 Identity-encoded message/rfc822 attachments, as produced by td-mail's
@@ -45,17 +31,6 @@ contexts. Their headers and text participate in matching. Encoded embedded
 messages and other message/* types still cause an explicit interpretation
 error; unsupported content is not silently omitted from search. Query work or deadline exhaustion
 also refuses the method rather than returning a partial match page.
-The native read fixture also builds reply, reply-all and forward drafts
-through td-mail: Reply-To, recipient filtering, Message-ID/References,
-sent date and quoted/forwarded body context come from the server. Automatic
-rules request a decoded custom header and distinguish matching from
-nonmatching values using fresh caches; the matching rule persists a flag.
-The same native fixture submits the exact body-free Email/get projection
-used by rule preview/replay directly to the PostgreSQL HTTP backend. It checks
-address/message headers, decoded custom headers, explicit null for an absent
-header, missing email IDs, and omission of unrequested body properties.
-This validates that projection at the backend boundary; preview interaction
-and queued rule replay are not driven through the real td-mail UI here.
 EventSource reports changes to the authenticated account. Activation follows
 the supported td-mail workflow tests, not every reference-table row.
 M22/M24 still own real-client and complete release coverage. API.md and
@@ -326,15 +301,11 @@ is integrated into the live Core runtime described below.
 
 ## Core runtime evidence
 
-The HTTPS fixture exercises discovery metadata against the prepared Session,
+Unit tests exercise discovery metadata against the prepared Session,
 origin-form and absolute-form authority, fixed/chunked Core requests, ordered
 responses/references/problems, upload publication and raw downloads. Event
 coverage includes frame coalescing, type selection, pings and reconnect IDs
-in the encoder tests. The PostgreSQL foreground fixture follows the HTTPS
-Session's event URL. It reads an initial Email state, resumes with that ID,
-commits a draft and receives a new state on the open connection. A reconnect
-with the old ID receives current state. It also checks that device revocation
-ends an open stream.
+in the encoder tests.
 
 td-mail consumes Email and Mailbox events from same-origin HTTPS using
 the public trust roots. Its broker fixture covers fragmented frames,
@@ -347,398 +318,45 @@ The PostgreSQL dispatcher currently returns unknownMethod for Mailbox/query
 and Mailbox/queryChanges. The removed local-store query tests do not qualify
 this backend. Mailbox/get supplies the mailbox discovery used by td-mail.
 
-## Native real-client gate
+## Flows proved against a store
 
-The native crypto-cargo wrapper builds this checkout's td-mail and td-net
-fetch test executables. It requires the PostgreSQL read/download, plain-text
-send and actual foreground-service fixtures to pass.
-The three fixtures compile the MTA test harness and executable with the host
-release profile, retaining debug information, as the installed native build
-does. Ordinary unit and documentation tests still run in the test profile.
-Operation deadlines remain production's, including the maximum-size
-import's body-scaled thirty seconds (MIGRATION.md).
+No test in the tree runs the service against a database: the PostgreSQL
+service is not a supported deployment ([SERVER.md](SERVER.md), "Status")
+and has none. Its commands' argument refusals, the protocol sessions, the
+encoders and the statements' text are tested without one. The service on
+td-db is qualified by its own process, a private smart host, a private
+resolver and the checkout's td-mail and fetch executables proving at least:
 
-PostgreSQL 17's `initdb`, `postgres`, `pg_ctl` and `psql` must be on `PATH` in one
-directory, the first `initdb`'s; the wrapper refuses before any test runs
-when they are not, and no variable names them. Each fixture owns its
-disposable cluster and process cleanup; it contacts no public endpoint.
-`initdb --no-sync` creates each cluster without synchronizing it to disk,
-since no test examines one across an operating-system crash; the server
-then runs with fsync and full_page_writes on, which the probe requires,
-so per-commit WAL flushes and crash recovery after an immediate stop are
-still exercised, and the first restart after one also synchronizes the
-data directory. A test that crosses an operating-system crash or power
-loss must create its cluster with a synchronized `initdb`.
+- Reading: discovery, folder list, message list and text, threads, part and
+  raw downloads; an arrival, a flag change and a move seen through the event
+  stream, and a reconnect with an old event ID.
+- Writing: flags, moves, folder creation, rename and deletion with every
+  refusal, permanent deletion, uploads, drafts with text, binary and
+  forwarded attachments whose octets come back exactly.
+- Sending: one submission for a repeated send, a temporary refusal retried
+  after the retry floor, 8BITMIME, partial recipient acceptance, permanent
+  refusal, expiry, cancellation while queued and while active, and exactly
+  one Inbox notice for each failure, not recreated after its deletion.
+- Receiving: plain and STARTTLS sessions with external, forged-local and
+  null senders. External, unconfigured, percent, bang and source-routed
+  recipients refuse before DATA. Forged header fields create no recipient,
+  submission or route, and the local `Authentication-Results` field replaces
+  every one that claims this server's name. The stored SPF, DKIM and DMARC
+  results equal the field's, and a DMARC failure under `p=reject` files the
+  message in Junk.
+- Loss of an answer: a commit whose answer is lost is settled once, for a
+  delivery, each JMAP write and each step of a relay attempt; a process
+  killed during a relay attempt is recovered without a second dispatch.
+- Isolation: 16 accounts share one service. No account reads or changes
+  another's, and a revoked device's connections and event streams end.
+- Search: Unicode, literal wildcard characters, phrases, date and folder
+  scope, missing evidence, and a partial result that names what it skipped.
+- Damage: a missing, changed or corrupt body chunk refuses the read that
+  needs it and no other, and the scrub reports it.
 
-The private CA enters only the existing fetch test process. This establishes
-client/server compatibility for the flows described below, not production
-root-set, managed-provider, maximum-load or full release qualification.
+An assertion checks the outcome, never the elapsed time.
 
-## On-demand performance harness
-
-`td-builder gate-crates crypto-cargo perf --manifest-path td-mta/Cargo.toml`
-runs the ignored `real_postgres_performance_harness` case. It reuses the
-foreground-service fixture's disposable cluster and selected
-configuration, with the cloud SMTP listener raised to four sessions from
-one peer, and starts the real `desktop` and `cloud` serving processes.
-TESTING.md, "Mail performance harness", says how to run and size it. No
-gate or `ready` runs it,
-and nothing in it is a threshold: its assertions check only that the
-measured work happened, so a regression shows in the report, not as a
-failure.
-
-The harness also prints `server_phases` snapshots immediately before and
-after SMTP intake and before, between and after the sequential and concurrent
-JMAP workloads. Each carries the profile, scenario boundary and the complete
-`performance-status` response, including boot identity, cumulative calls,
-time, failures, contention and lost-sample counters. Differences between
-snapshots from the same boot separate DATA receipt, commit queue wait,
-preparation and publication from client-observed acceptance time. Phases
-may nest; their durations are not additive. Snapshots occur outside the
-timed workload and add no timing assertion. The SMTP streams share one
-loopback peer, so the per-peer DATA limit can bind before the global limit;
-this workload does not establish peak memory at full global occupancy.
-
-What it measures is the host-native release test build (glibc on x86-64
-Linux, not the static-musl artifact) inside the test runner's private
-root and network namespace, under the runner's `RLIMIT_DATA` ceiling,
-which the services inherit. Each scenario prints one `td-mta-perf
-{json}` line, in this order:
-
-- `configuration`: the sizing knobs, message mix, HTTPS pace, build
-  profile, target, kernel release and inherited data limit.
-- `startup`: milliseconds to the ready line, and RSS and VmHWM, per
-  profile.
-- `idle_desktop`, then `idle_desktop_cloud` once the cloud profile has
-  started: `pg_stat_database` deltas (sessions, abandoned, fatal and
-  killed sessions, commits, rollbacks, per-minute rates), sampled
-  `td-mta-postgres` connections, and per-process RSS. The two windows
-  separate each profile's idle database use. Each includes the harness's
-  own psql probes, about one session per five seconds, none abandoned.
-  Sessions count at connect, and abandoned, fatal and killed sessions
-  at exit; a backend that keeps committing can report its transactions
-  about ten seconds late, so commit and rollback counts can land in the
-  next window.
-- `smtp_intake`: concurrent plaintext loopback streams deliver
-  deterministic messages, one approximately 256 KiB in ten and the rest
-  2 KiB, each to the fixture's one local account. `TD_MTA_PERF_LARGE_BYTES`
-  changes the large-message target (4096..16777216 bytes); use 1048576 for the
-  one-MiB acceptance goal. Generated headers and complete 76-character lines
-  may exceed the target slightly. Combined message size/count settings must
-  fit the fixture's 4-GiB body quota, including a conservative 4-KiB overhead
-  per message, and the accepted-mail burst of the one peer every stream
-  shares (100 messages and 4,096 64-KiB blocks, DESIGN.md section 9);
-  otherwise the harness refuses before starting its workload. Past that
-  burst the server would admit one message per 30 seconds.
-  Distributions include p50, p90, p95 and p99. It reports throughput, milliseconds
-  from the final dot to 250 for small and large messages apart (a large
-  message's tail may still be in transit when the dot is sent), time to
-  acceptance including deferrals, 4xx deferrals by phase with how long
-  each refusal took, reconnects and refused greetings, the cloud
-  process's sampled peak RSS and VmHWM, and the database deltas. After a
-  deferral the stream sends RSET and retries the message after 50 ms, as
-  a sending MTA would retry later, at most 200 times. A 421 or close,
-  including the server's per-connection transaction limit, counts as a
-  reconnect, not a deferral. Every message must finally be stored; one
-  may be stored twice only after a deferral at its dot, which the server
-  answers when publication is uncertain, or a close following it;
-  `deferrals`, `closed_after_dot` and `duplicates` count those.
-- Set `TD_MTA_PERF_SMTP_TIMINGS_ONLY=1` and `TD_MTA_PERF_SMTP_STREAMS=1`
-  to attribute final-dot latency to individual successful transactions. Use
-  1–100 messages. One sender uses the same small and large bodies as intake.
-  Each `smtp_transaction` row reports the client interval and server phase
-  deltas in microseconds. A NOOP after the timed reply synchronizes the
-  final flush before the control snapshot. The fixture checks one successful
-  sample per phase, zero lost samples and the final stored count.
-  `smtp_database_commit` is part of `smtp_publish`, and both preparation and
-  publication are part of `smtp_commit`. The difference between the client
-  interval and the disjoint server phases also includes dot transit, receiver
-  scheduling, and delivery of the reply. Snapshot collection between messages
-  changes pacing. The configured recursive DNS endpoint is silent.
-- `jmap_fetch`: one client with a fresh device credential reads the
-  delivered mailbox one request at a time: five session discoveries,
-  256-ID `Email/query` pages, 64-ID `Email/get` batches for blob and
-  size, then every message's raw bytes from the session's download
-  template, each checked against its size. It reports per-request
-  latency, download throughput over the download phase, busy refusals,
-  the desktop process's RSS and the database deltas.
-- `jmap_concurrent`: readers each download the whole mailbox from
-  different offsets while one more client repeats an `Email/query`, so
-  downloads and API calls contend for the bounded body-worker pool. It reports
-  download and query latency, throughput, refusals per endpoint, RSS and
-  the database deltas.
-- `method_get_256`, `method_references_16`, `method_draft_128k`: two read clients
-  reuse separate HTTPS connections for unpaced requests, without retries.
-  Draft creation uses one client because the account's mutation lease rejects
-  simultaneous writers.
-  They exercise 256 requested IDs, sixteen echo/result-reference calls, and
-  singleton draft creation with 128 KiB text respectively. Reports include
-  request size, concurrency, requests/second, latency distribution, RSS/HWM
-  and database deltas. Assertions require successful method results. The
-  timer excludes connection setup; per-request latency includes request and
-  response I/O, while throughput also includes client response validation.
-- `idle_after_intake`: the first idle window's measures again, with both
-  profiles, after the JMAP scenarios.
-
-The fetch/concurrent harness cases explicitly close each response, so each
-of those requests uses a new TLS connection from 127.0.0.1, and the server admits at most eight
-authentication attempts per peer per second, counted after each
-handshake. The harness spaces connection starts evenly at six a second
-across all its clients, so that limiter is not expected to refuse; the
-JMAP scenarios therefore measure contention at that rate and no
-higher. Latencies exclude that pacing but
-include the TLS handshake and the fixture TLS client, which polls in
-millisecond steps and builds its configuration per connection. Every
-refusal at the full shared body-worker pool is a 429: one whose body names
-`maxConcurrentRequests` is a refused API call (`429_api_slot`), a plain
-one a refused download. A 503 is a storage or service failure, not
-contention. Each is retried after 50 ms, at most 1000 times; any other
-status fails.
-
-`TD_MTA_PERF_INBOX_ONLY=1` runs the `https_inbox_refresh` scenario alone
-with the same performance command. It builds release td-mail and the td-net
-test fetch broker, delivers one message over SMTP and connects td-mail once
-to the desktop profile. For each of two windows, it measures the Linux
-`https-network` thread's voluntary context switches over ten idle seconds
-(a proxy for blocking and waking). It then times 32 successful td-mail
-`query_emails` commands for the same Inbox. A warm-up command and one-second
-inter-request pauses stay outside the distribution. The reported latency
-includes client, fetch broker, TLS, server and database time. The second
-window holds one authenticated Email push stream open throughout. A second
-SMTP delivery must advance that stream's state after the timings. Use the
-same host, workload and build profile for before/after comparisons.
-
-`TD_MTA_PERF_PROJECTIONS_ONLY=1` seeds four distinct messages over SMTP and
-measures Email/get headers, previews, body values and attachment lists with
-two persistent HTTPS clients and 32 requests each per case. Each source nests
-plain text and HTML alternatives inside multipart/mixed alongside a base64
-binary attachment. Seeding and TLS setup are outside the timed interval.
-Every response must contain all four IDs and the expected projected fields;
-there are no timed retries. The report includes latency, throughput, process
-RSS/high-water memory and server phase counters under the same native release
-profile. Run identical workload code on both source revisions for comparison.
-
-`TD_MTA_PERF_METHODS_ONLY=1` runs just the three method-storage workloads
-against the real desktop profile, omitting SMTP, download and idle phases.
-Their connections follow the handshake pace, but timed requests do not. Each
-connection stays within the server's 32-request cap. They measure sustained
-throughput at the reported concurrency, not maximum supported capacity.
-
-This is a first slice of DESIGN section 15, not
-its qualification: no 1 GiB corpus, search, queue retry or
-certificate rotation, one account, one host, loopback only, and RSS
-sampled every 20 ms, so a shorter peak can be missed; VmHWM bounds it.
-Page cache and cgroup memory are not recorded.
-
-## Structured Email creation evidence
-
-The PostgreSQL real-client send fixture below exercises text and attachment
-draft creation, submission history and success filing through the prepared
-HTTPS backend. The removed local-store draft/device-policy fixtures are not
-qualification for this backend. The foreground service advertises Submission and runs relay scheduling for
-relay profiles.
-Shared creation-ID and response-envelope tests continue to cover bounded
-encoding, seed replacement, partial results and output failures. Attachment
-limits and native sending evidence are described below.
-
-## Prepared PostgreSQL real-client fixture
-
-The ignored `real_postgres_td_mail_reads_and_downloads` fixture requires
-local PostgreSQL 17 tools plus the native-built td-mail and isolated td-fetch
-test executables. It creates an empty database, publishes database profiles
-and TLS materials, delivers a multipart message under the cloud profile and
-serves the same account through the desktop profile's prepared HTTPS backend.
-The fixture drives discovery, mailbox listing, Email/query and Email/get,
-body display, explicit Thread/get, read/unread and star/unstar updates,
-root-folder creation and duplicate refusal, empty-folder deletion and
-protected/nonempty/parent/missing-folder refusals, moves between folders,
-permanent Email deletion,
-decoded attachment download and raw-message download with the real client. Authentication and API/download work run on the fixed HTTPS
-workers. Its private CA enters only the existing test-only fetch process.
-
-A received reply with a distinct Message-ID and References to the original
-joins its thread. Real td-mail retrieves both bodies in received-time order,
-including after the reply moves to another folder; deleting that reply leaves
-the original thread member visible. This exercises Thread/get followed by
-Email/get through the client, not just stored thread IDs.
-
-This PostgreSQL fixture is part of the required post-landing PostgreSQL integration step. It does not qualify
-cloud-provider failover or managed-database deployment.
-It also runs the query adapter fixture in a separate disposable database,
-including replica inventory continuation across deletion and date changes,
-post-base updates recovered through changes, arrivals outside retained bounds,
-foreign or expired checkpoints, corrupt lookahead revisions and empty accounts.
-A creation inside the retained ID window is excluded from inventory; its later
-deletion coalesces with creation when changes start at the inventory base, but
-remains visible when changes start at the creation page's state. This qualifies
-the boundary needed to avoid stale copies of transient post-base objects. This qualifies the source read adapter,
-not replica completeness. The read client fixture also exercises the actual
-HTTP API adapter and JMAP parser for TdReplica inventory/metadata: explicit
-capability opt-in, bounded arguments, source/account scope, cursor continuation,
-stored digest/length agreement, exact timestamps and the closed metadata field
-set. The same replies pass through the passive source-client decoder, checking
-typed inventory, exact metadata coverage and source state. This is source API
-and decoder coverage, not an end-to-end synchronizer test. Discovery unit tests
-consume actual read and submission Session documents and check explicit account
-selection, advertised limits, same-origin endpoints, template variables and
-refusal of ambiguous fields or missing support.
-Local TLS transport tests serve 32 sequential, individually identified length
-and chunked responses over exactly one accepted socket, checking authorization
-on every request and retirement at the request limit. Refusal fixtures cover
-close, extra buffered bytes, failed sinks, busy status and ambiguous framing;
-there is no automatic replay. Separate fixed-Instant policy checks cover idle
-and lifetime boundaries, without elapsed-time performance assertions. Parser
-cases also exclude EOF-framed, HTTP/1.0 and no-body responses from reuse.
-The separate send and executable-service cases cover their named flows. Process and file cleanup belong to
-the fixture; no public endpoint is contacted.
-
-The separate `real_postgres_http_drafts_create_read_and_settle` fixture drives
-the prepared HTTP body adapter with the td-mail structured plain-text shape.
-It checks creation, stale-state refusal, body retrieval, raw download and
-delayed-COMMIT receipt settlement. It does not exercise td-mail sending or
-advertise Submission.
-
-The separate `real_postgres_td_mail_sends_plain_text` fixture uses the prepared
-Submission Session and the real td-mail/fetch processes. It covers text and attachment
-sending, identity discovery, folder creation, draft/submission/filing replies,
-stored message retrieval and retained-send reconciliation after failed local
-draft retirement. The second client attempt must return the original
-submission ID with exactly one queued submission. Binary and forwarded-message
-attachments retain their octets through upload, composition, stored retrieval
-and download, including a UTF-8 filename. Expired and other-device upload
-leases cannot publish a draft. This prepared fixture does not deliver via SMTP;
-the foreground-service fixture below covers executable SMTP delivery.
-
-
-The prepared PostgreSQL HTTP fixture also receives length-delimited and
-chunked uploads, downloads their blobs under current device authorization,
-refuses malformed/oversized input, and settles a delayed COMMIT without a
-second publication. A separate real HTTPS test proves an uncertain upload
-closes only its exchange without a final receipt and releases its body slot
-for another request. The native sending fixture above qualifies td-mail attachment composition.
-
-
-The native PostgreSQL foreground-service fixture uploads a binary attachment
-and submits a structured draft and EmailSubmission through the executable's
-HTTPS endpoint to its separate relay profile. Its local TLS smart host
-refuses the first MAIL with 451; the fixture restarts the relay, delivers
-fresh mail during the retry hold, delivers a verified eight-bit fixture
-source using 8BITMIME and checks route backoff reset, then observes the
-original message delivered after the real startup guard and persisted retry
-deadline, both of the 60-second minimum retry interval its profiles are
-served with (POSTGRES.md, [Minimum retry interval (schema
-42)](POSTGRES.md#minimum-retry-interval-schema-42)). It checks durable
-recipient states and actual DATA receipt, including the binary attachment
-encoding. The fixture establishes the initial clock checkpoint by
-confirmation. After an orderly restart it checks that an early confirmation
-is refused and observes expiry and its Inbox notice without further
-confirmation. It then kills the process during a later MAIL and checks that
-a new owner recovers Prepared after the abandoned lease expires. That
-interrupted message has expired meanwhile; recovery records a
-non-dispatchable expiry-wait marker during the restarted guard’s stable
-interval. This qualifies the bounded plain-text path, not maximum-size
-throughput or every SMTP failure interleaving.
-
-
-## Receive-to-relay authority regression
-
-The native SMTP transport fixtures exercise plain and STARTTLS sessions with
-external, forged-local and null senders. External, unconfigured local,
-percent/bang and source-routed external recipients refuse before DATA;
-SMTP AUTH is not a submission path. Successful local delivery with forged
-sender, destination and authentication headers creates no outbound
-submission or route.
-
-The separate foreground-process fixture also mixes an accepted local RCPT
-with rejected external RCPT commands. Its delivered message carries forged
-From, To, Bcc, Resent-To, X-Original-To, X-Forwarded-To, Received,
-Received-SPF and Authentication-Results headers, two of the latter claiming
-the receiver's own hostname. Its private resolver publishes `v=spf1 -all`
-for the envelope domain. The executable returns 250, and its PostgreSQL body
-begins with the local Return-Path and one Authentication-Results field
-recording SPF fail, both DKIM passes with key sizes and DMARC pass. The
-fields claiming the receiver are gone; the one naming another server and
-the claimed Received-SPF pass stay farther down. The `email_authentication`
-and `email_dkim_signatures` rows state the same results, and the POSTGRES.md
-inspection queries return them. Email/get returns them as
-`senderAuthentication` when the request names td's sender-authentication
-capability, refuses the property as `invalidArguments` when it does not,
-returns `null` for a locally generated failure notice, and fails the
-request after a forged row name or signature-ordinal gap. Header tests
-cover every SPF, DKIM and DMARC result within the trace size bound, the
-effective null sender, names the field cannot state, authserv-id
-parsing through comments and quoted strings, and maximum trace size. A schema-46 upgrade test checks
-that existing Emails gain no rows, PUBLIC has no access, the CHECK and
-foreign-key constraints refuse malformed rows and rows cascade with their
-Email. DNS and policy fixtures exercise aliases, TCP fallback,
-lookup exhaustion and nested policies without public DNS. After local
-acceptance, outbound submission,
-recipient and route tables remain empty, queue usage remains zero, and the
-fixture smart host has accepted no delivery. Authenticated JMAP submission
-then exercises the legitimate outbound path in the same fixture. The
-foreground receiver and HTTPS listener bind IPv6 loopback, and stored SMTP
-provenance is checked as family six with sixteen address octets. An explicit
-IPv4 HTTPS listener on the same port also serves the migration exporter,
-whose localhost lookup in the private test namespace resolves to IPv4. The
-normal native td-mail and receiving-worker fixtures retain IPv4 coverage. Binary
-listener tests additionally bind both wildcard families to one port and
-check that the IPv6 listener does not admit IPv4 connections. Persistent
-HTTP coverage pipelines discovery requests that change account and allowed
-origin, then proves a new wrong password is refused, the 32-request limit
-closes, and idle reuse expires. The native fixture also pipelines a real API
-body (counted or chunked) followed by discovery, a complete JMAP problem
-followed by discovery, and a raw download followed by discovery, checking
-response boundaries and downloaded bytes against PostgreSQL. With fifteen
-IPv6 connections from one address, the default ordinary budget minus one, the next
-connection from that address is refused
-and an IPv4 client completes authenticated session discovery. Four idle
-persistent API connections prove the three body permits are released. Parser backing
-reuse clears the previous Authorization bytes. Ordinary close-request and
-uncertain-publication cases remain covered.
-[CONFIG.md](CONFIG.md#local-recipient-routing) owns alias authority; aliases
-resolve to the local account and do not forward externally. td-mail rules
-currently change flags or mailbox membership and have no sending action.
-This coverage does not authorize a future forwarding feature.
-
-Direct-MX DKIM fixtures include the RSA-SHA256 and Ed25519-SHA256 signed
-message and public keys in RFC 8463 Appendix A. The native IPv6 SMTP and
-PostgreSQL fixture serves the selector TXT records on loopback, delivers
-the original message and verifies the local 1,024-bit RSA and 256-bit
-Ed25519 observations alongside a sender-supplied lookalike field. Under a
-strict DMARC policy, those signatures authenticate the From domain even
-though SPF fails. The documented query counts only the local pass. A
-separate unsigned message claiming the hosted domain fails DMARC under
-`p=reject` and reaches each local account's Junk mailbox with identical observations.
-A silent resolver still permits custody and yields a temporary DMARC result.
-A separate in-process receiver fixture starts a sender whose resolver
-answers each question about its domain after 900 ms, then delivers the
-signed message from an ordinary sender while that observation still holds
-a worker. The ordinary delivery records SPF, both DKIM signatures and DMARC
-as pass; the slow sender's SPF outlives its own budget and records
-`temperror`. The SPF unit fixture queues an ordinary sender behind more
-slow senders than there are workers and still observes its pass.
-
-## Local delivery-failure notices
-
-The foreground PostgreSQL fixture covers terminal expiry and permanent MAIL
-rejection producing unread Inbox notices. Email/get returns their decoded
-plain-text report, including local expiry reasons and actual retained SMTP
-replies. An injected local storage refusal leaves notification Pending and
-creates no partial Email. A deferred COMMIT longer than the notice deadline
-exercises an uncertain response; restart observes one Stored notice. Deleting
-that Email through JMAP and restarting does not regenerate it or replace its
-historical notificationEmail ID. Unit cases cover uncertain outcome wording,
-peer-control sanitization, all 1000 maximum-size recipient details and finite
-database framing allowances. This is local account mail, never an outbound
-bounce or a claim that SMTP relay acceptance proves mailbox delivery.
-
-The live PostgreSQL HTTP adapter supports singleton submission cancellation
-through `EmailSubmission/set` (`undoStatus: "canceled"`). It refuses the whole
-update if any recipient is accepted, uncertain or past the durable
-AcceptancePossible boundary. Native fixtures cover separate frontend/relay
-processes, queued and active cancellation, repeat/restart, lost COMMIT
-settlement and continued service. This is cancellation of eligible remaining
-work, not recall of delivered mail; mixed/multiple updates remain refused.
+## Structured Email creation
 
 Structured attachment creation accepts at most 64 local blob IDs, each with
 an attachment disposition, a nonempty filename of at most 255 UTF-8 bytes,
@@ -751,49 +369,7 @@ message each obey the selected message-size ceiling, capped at 32 MiB.
 MIME-part locators must first be downloaded/uploaded, as td-mail does; they
 are not local upload IDs. HTML draft composition remains outside this flow.
 
-
-### Persistent summary reads
-
-The native HTTPS read fixture verifies that normal draft publication stores
-common-header summaries, deletes those derived rows to model pre-upgrade mail,
-and rebuilds them in one-blob pages using the administrative resume cursor.
-It recreates the API worker before each summary read and inspects private
-PostgreSQL statement logs to prove no body-chunk fetch occurs. The fixture
-compares exact header responses, exercises incompatible versions and malformed
-JSON fallback, and retains the existing fresh-keyword, revocation, missing
-Email and corrupted-body checks. This proves historical header reuse never
-becomes permission to read corrupt body bytes. Unit fixtures exercise shared
-Unicode/header decoding, body-size independence and expired-deadline omission.
-These are correctness checks; no elapsed-time performance threshold is gated.
-
-The same native fixture checks MIME evidence from draft publication, exact
-response equality with unsupported/corrupted evidence fallback, and streaming
-owner rebuild equality with the resident publication digest. Corrupt original
-body bytes still refuse body responses despite valid retained evidence.
-Unit fixtures prove exhausted publication credit cannot obtain fresh MIME
-admission and that a decoded attachment larger than 2 MiB yields identical
-resident and streamed evidence when funded. HTTP comparisons exclude the
-wall-clock Date header; these checks add no latency pass/fail thresholds.
-
-Qualified MIME read coverage corrupts a large attachment outside the requested
-text chunk: Email/get must return the same text, while a raw download refuses.
-An incompatible manifest must fall back to full verification and refuse that
-corruption; a damaged requested chunk must refuse even with valid evidence.
-Counters assert one verified chunk batch and no whole-body verification for
-the valid small-text projection. These are correctness assertions, not latency
-thresholds. Unit coverage checks chunk lengths, final fragments, ordinals,
-digests and metadata binding.
-
-The native foreground-service leg includes scheduled scrub coverage: clean
-pages across accounts, fixed upper keys, missing and changed chunks, corrupt
-body continuation, invalid epochs and bounds, and durable failed completion
-through the CLI, including private locked state, interrupted writes and symlink
-refusal. Unit fixtures cover failure retention and clock observations across
-cycles. These are correctness
-checks without wall-clock performance thresholds.
-
-
-### Replica source reader
+## Replica source reader
 
 Source-reader unit fixtures exercise bounded JSON bytes, node counts, nesting,
 malformed/trailing input and already-expired deadlines before constructing an
@@ -802,98 +378,12 @@ refuse short/oversized/wrong-digest input and cover empty bodies. Request tests
 pin the required capabilities and single invocation. Invalid limits and origins
 refuse before DNS. No elapsed-time performance assertion is added.
 
-The native foreground-service fixture connects the source reader to the real
-HTTPS/PostgreSQL service using a fixture device credential and CA. It discovers
-the account, binds its inventory epoch, fetches metadata and verifies a complete
-SMTP-delivered raw body against its PostgreSQL length/digest. It checks explicit
-notFound, duplicate request refusal, wrong-epoch refusal without rebinding and
-reconnect with the correct binding. Reads leave Email and submission counts
-unchanged. This proves the source transport/decoder path, not local publication,
-checkpoint durability, full-copy completeness or recovery readiness.
-
 Mailbox/change decoder tests cover scoped state kinds, exact old state,
 monotonic new state, empty advancing pages, aggregate ID limits, disjoint sets,
 duplicate/wrong-kind IDs, stored mailbox fields, invalid rows, duplicate roles,
-missing parents and cycles. The native reader also fetches the actual Inbox
-graph and independently exercises both change streams from their beginnings
-and current states. It validates Email membership against the observed graph;
-this remains one observation, not a completed ongoing reconciliation.
+missing parents and cycles.
 
 Discovery rejects missing, false, malformed and duplicate inventoryBaseFence
 capabilities; the source Session fixture advertises the required true value.
 Older source semantics therefore refuse before copying rather than silently
 weakening the inventory/change boundary.
-
-
-### Replica source mode
-
-The foreground-service native fixture separately prepares a disposable replica
-database and checks canonical binding, matching retries, conflicting identities,
-wrong local/source epochs, occupied-account refusal and exclusion by a held
-shared migration lock. Runtime credentials cannot change the binding and ordinary
-runtime qualification refuses a bound replica. Owner inspection remains
-available, while malformed persisted spelling refuses rather than silently
-normalizing. The executable refuses ordinary serve and ACME startup; an occupied
-HTTP-01 port proves that replica refusal precedes listener binding, and no ACME
-profile is created. Owner CLI inspection reports the source without claiming
-copy completeness. CLI parsing requires the explicit source and local scopes. Schema
-upgrade coverage includes versions 34 and 35 and preserves the existing epoch.
-This evidence does not claim a complete local copy or a usable local reader.
-
-The native replica publication fixture also runs the bounded copy worker over
-real HTTPS into a fresh PostgreSQL replica. It checks origin and deadline
-refusal, a too-small body bound, a late transaction failure with no Email or
-completion bit, verified body/identity publication, worker restart, and empty
-catch-up without duplicate rows or local sequence changes. These are functional
-assertions, not throughput or host-load-sensitive timing thresholds.
-
-The native replica operator fixture exercises protected-file credentials,
-initialization and repeated initialization without progress reset, dedicated
-runtime copy versus owner refusal, historical JSON progress, and refusal of a
-world-readable source password. CLI parser cases reject missing binding,
-secret-on-command-line options, duplicate flags and out-of-range copy budgets.
-
-
-## Indexed-search qualification
-
-The native td-mail read fixture checks schema-40 indexed candidates with
-Unicode, literal percent/underscore/backslash operands, phrases and conjunctions.
-It retains missing-evidence fallback and selected-field corruption checks;
-qualified fields may answer a search while a raw-body download refuses damaged
-chunks. A separate PostgreSQL plan fixture seeds 5,000 messages under the
-production schema and checks that date- and mailbox-scoped queries do not
-materialize unrelated candidate rows, with and without indexed evidence and
-in both date orders and both standard-string settings. Its assertions use
-row counts, not elapsed time.
-
-Native schema coverage includes the prior-version upgrade ladder, a whole-DB
-archive restore containing pg_trgm, and initialization by a database owner
-without superuser/role-creation/database-creation privileges. These fixtures
-prove the exercised plans and flows, not universal planner choices or a latency
-guarantee. New messages require explicit or scheduled preparation to acquire
-index rows.
-
-The native read fixture also exercises owner-only missing-search pages across
-accounts: frozen upper bounds, arrivals outside the continuation, unreferenced
-blobs, incompatible versions and identities, NULL versus empty candidate text,
-and compatible evidence that is deliberately not audited. Corruption rolls back
-earlier writes in the page. Two 48 MiB bodies prove the 64 MiB page bound;
-a deferred trigger terminates its own backend at COMMIT to check an unknown
-outcome without timing assertions. Runtime mode and a nonowner login are refused.
-
-Scheduled preparation is exercised through the real command binary: initial
-unhealthy status, successful preparation, the waiting phase, and a deferred
-trigger causing unknown COMMIT. Scheduled retries report a persistent failure
-and recover once the fault clears. Replaying a saved checkpoint after a
-committed page skips its indexed rows. A world-readable state file is refused. Unit cases cover epoch and
-search-version binding, clock rollback and generated systemd/Shepherd schedules.
-
-
-Partial-search native coverage inserts a malformed multipart message beside a
-known match. Ordinary JMAP search refuses; capability opt-in returns known IDs
-with `searchSkipped`, without an exact total, including empty and paginated
-results. td-mail surfaces the warning through its CLI. Corrupting that skipped
-message still fails the query; restoring and deleting it restores normal search.
-Client unit fixtures retain the warning across pages without double-counting,
-clear it on a fresh complete response, reject malformed counts/exact partial
-totals, and keep filtered results out of the complete folder cache.

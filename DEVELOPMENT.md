@@ -14,10 +14,10 @@ its topic.
   parallelism; the kill audit.
 - `TESTING.md`: the host kernel a build needs, test binaries' memory
   ceiling and descriptor hygiene, host compiler preparation for reviews,
-  trusted test roots, the native compositor and mail fixtures, the
+  trusted test roots, the native compositor fixtures, the
   on-demand performance and timing-leakage harnesses, and testing write
   failures.
-- `INTEGRATION.md`: the post-landing PostgreSQL and KVM oracles
+- `INTEGRATION.md`: the post-landing KVM oracles
   (`td-builder check integration`) and main's integration runner.
 - `BUILD-CACHE.md`: reclaiming the shared build cache and landed
   worktrees, the compiled library, shell proof and Cargo archive caches,
@@ -239,7 +239,7 @@ run everything:
 TD_CHECK_FULL=1 td-builder ready
 ```
 
-The PostgreSQL and system-level KVM oracles are the post-landing
+The system-level KVM oracles are the post-landing
 integration tier, which no branch's `ready` runs; the selection notes a
 change that reaches the boot path. A branch that expects to touch the
 boot can run the tier by hand with `td-builder check integration` before
@@ -485,8 +485,6 @@ The repository-root entry scripts are:
 - `./install-apps`, which builds the host programs in release mode and
   installs them for this host's user (`td-builder install-apps`,
   `applications/host-mode.md#an-unjailed-installed-launch`);
-- `./install-td-mta`, which installs the mail service on a host
-  (`td-mta/DEPLOYMENT.md`);
 - `./update`, a link to td's own `/bin/td-update`, which works on an
   installed td machine (`td-update/ADMIN.md`).
 

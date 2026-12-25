@@ -37,6 +37,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use td_engine::allocation;
 
+/// A refusal's text, or what an empty one stands for: its buffer refused.
+fn error_text(message: &str) -> &str {
+    if message.is_empty() {
+        "buffer allocation refused"
+    } else {
+        message
+    }
+}
+
 // ---------------------------------------------------------------------------
 // shell `case` glob matcher: `*` matches any run INCLUDING `/` (case-glob, not
 // filename-glob), `?` one char, `[...]` a class; `|` separates alternatives.
@@ -824,11 +833,6 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
         ] {
             sel.add_target(g);
         }
-        return;
-    }
-
-    if p == MAIL_RESTORE_FIXTURE {
-        sel.add_preflight("cargo-test");
         return;
     }
 
@@ -1641,7 +1645,7 @@ fn map_path(root: &Path, roster: &Result<Vec<GateCrate>, String>, p: &str, sel: 
     }
     // Mail and its private readers have no target recipe.
     if pattern_matches(
-        "td-mta/*|td-mta-schema/*|td-mta-pg2db/*|td-header/*|td-mime/*|td-postgres/*",
+        "td-mta/*|td-mta-schema/*|td-header/*|td-mime/*|td-postgres/*",
         p,
     ) && !p.contains("..")
     {
@@ -3793,7 +3797,7 @@ pub(crate) fn no_std_cli(admission: &allocation::Alloc, args: &[String]) -> Exit
     match no_std::run(admission, &resolve_root(), selected) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("td-builder no-std: {}", crate::install_mta::error_text(&e));
+            eprintln!("td-builder no-std: {}", error_text(&e));
             ExitCode::FAILURE
         }
     }
@@ -3844,7 +3848,7 @@ pub(crate) fn gate_crates_cli(
     args: &[String],
 ) -> ExitCode {
     let fail = |msg: &str| {
-        let msg = crate::install_mta::error_text(msg);
+        let msg = error_text(msg);
         eprintln!("td-builder: gate-crates: {msg}");
         ExitCode::FAILURE
     };
@@ -3864,12 +3868,6 @@ pub(crate) fn gate_crates_cli(
                 .and_then(|()| crate::host_bin::prepare_crypto_vendor(&root))
             {
                 Ok(_) => ExitCode::SUCCESS,
-                Err(e) => fail(&e),
-            }
-        }
-        [op] if op == crate::integration::PG2DB => {
-            match crate::integration::pg2db(admission, &root) {
-                Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(&e),
             }
         }
@@ -3935,17 +3933,6 @@ pub(crate) fn gate_crates_cli(
             // The same manifest/config policy applies to direct wrapper calls.
             if let Err(e) = dependency_free_locks(&root) {
                 return fail(&e);
-            }
-            // The gates warm before calling; the on-demand harness warms itself.
-            if action == crate::integration::POSTGRES && manifest == "td-mta/Cargo.toml" {
-                if let Err(e) = crate::check_loop::warm_mail_client_sources(&root) {
-                    return fail(&e);
-                }
-            }
-            if action == "perf" && manifest == "td-mta/Cargo.toml" {
-                if let Err(e) = crate::check_loop::warm_crypto_sources(&root) {
-                    return fail(&e);
-                }
             }
             match crate::crypto_build::run(&root, action, manifest) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -4050,15 +4037,13 @@ pub(crate) fn gate_crates_cli(
         _ => {
             eprintln!("usage: td-builder gate-crates locks|allocations|allocation-inventory");
             eprintln!("       td-builder gate-crates cargo-cmds");
-            eprintln!("       td-builder gate-crates crypto-cargo postgres-integration --manifest-path td-mta/Cargo.toml");
-            eprintln!("       td-builder gate-crates pg2db-integration");
             eprintln!("       td-builder gate-crates fmt --all [--write]");
             eprintln!("       td-builder gate-crates net-test");
             eprintln!("       td-builder gate-crates warm-native");
             eprintln!("       td-builder gate-crates names");
             eprintln!("       td-builder gate-crates crypto-cargo test|clippy|build --manifest-path CRATE/Cargo.toml");
             eprintln!(
-                "       td-builder gate-crates crypto-cargo perf --manifest-path td-mta/Cargo.toml|td-crypto/Cargo.toml"
+                "       td-builder gate-crates crypto-cargo perf --manifest-path td-crypto/Cargo.toml"
             );
             eprintln!(
                 "       td-builder gate-crates crypto-musl-notice --archive musl-1.2.5.tar.gz"
@@ -5628,7 +5613,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "975216a63d7f0583a880fe1ff51f8eff98caa2cfd96579980a47a08f2db841e8";
+    "206933e4cae32b4052f85a3709fcb8de69c28285064e514d90172a61c8d93106";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -6047,7 +6032,7 @@ fn run_cargo_captured(
         let mut output = Vec::new();
         let result = no_std::preflight(admission, root, name, &shared.no_std, jobs, &mut output);
         if let Err(error) = &result {
-            let reason = crate::install_mta::error_text(error);
+            let reason = error_text(error);
             let _ = writeln!(output, "td-builder no-std: {reason}");
         }
         if crate::host_bin::forge_live_log() {
@@ -6086,7 +6071,7 @@ fn run_cargo_captured(
     ) {
         Ok(()) => (0, output),
         Err(error) => {
-            let reason = crate::install_mta::error_text(&error);
+            let reason = error_text(&error);
             let partial = !output.is_empty() && !output.ends_with(b"\n");
             if crate::host_bin::forge_live_log()
                 || error.is_empty()
@@ -7468,8 +7453,6 @@ fn crate_reader_graph(root: &Path, roster: &[GateCrate]) -> Result<CrateReaderGr
             if manifest_names(&manifest, &read.name)
                 || (reads_boot_dates && read.name == "td-calendar")
                 || (reader.native_compositor_tests && read.name == "td-compositor")
-                // The isolated mail gate builds this client for PostgreSQL fixtures.
-                || (reader.name == "td-mta" && read.name == "td-mail")
             {
                 if let Some((_, readers)) = out.iter_mut().find(|(n, _)| *n == read.name) {
                     push_unique(readers, &reader.name);
@@ -7597,9 +7580,7 @@ const MAIL_EDGES: &[&str] = &[
     "td-html",
     "td-http",
     "td-json",
-    "td-mail",
     "td-mime",
-    "td-mta-schema",
     "td-nfc",
     "td-postgres",
     "td-transport",
@@ -7842,19 +7823,6 @@ const CRATE_LEG_SOURCES: &[&str] = &[
     "builder/src/test_root.rs",
 ];
 
-const MAIL_RESTORE_FIXTURE: &str = "builder/tests/mail_restore_drill.rs";
-
-fn mail_restore_input(p: &str) -> bool {
-    matches!(
-        p,
-        MAIL_RESTORE_FIXTURE
-            | "builder/src/install_mta.rs"
-            | "builder/src/install_mta_setup.rs"
-            | "builder/src/install_mta_backup.rs"
-            | "builder/src/install_mta_restore_engine.rs"
-    ) || p.starts_with("builder/src/install_mta_backup/")
-}
-
 /// A builder path no crate leg can observe: its workspace legs, which run
 /// whenever crate legs are narrowed, are the whole of what it owes.
 fn builder_workspace_only(p: &str) -> bool {
@@ -8077,8 +8045,7 @@ fn ambiguous_engine_path(text: &str) -> bool {
 /// evaluator is a workspace binary too, and owes beyond its workspace legs
 /// only the crates that read its sources.
 fn workspace_only_change(p: &str) -> bool {
-    p == MAIL_RESTORE_FIXTURE
-        || builder_workspace_only(p)
+    builder_workspace_only(p)
         || CONTROL_ENGINE_SOURCES.contains(&p)
         || recipe_definition(p)
         || evaluator_source(p)
@@ -8257,12 +8224,6 @@ fn changed_roster_crates(roster: &[GateCrate], changed: &[String]) -> Option<Vec
             push_unique(&mut selected, "td-infra");
             continue;
         }
-        if mail_restore_input(p) {
-            // The native mail leg runs the host operator against PostgreSQL 17.
-            push_unique(&mut selected, "td-mta");
-            workspace_only = true;
-            continue;
-        }
         // The workspace's tests read the whole tree. The narrowing adds the
         // crates that may read the document.
         if workspace_only_change(p) || outside_document(roster, p) {
@@ -8318,9 +8279,7 @@ fn beyond_first_hop<'a>(
                 return None;
             }
             evaluator = true;
-        } else if mail_restore_input(path)
-            || !(workspace_only_change(path) || path == crate::allocation_guard::INVENTORY)
-        {
+        } else if !(workspace_only_change(path) || path == crate::allocation_guard::INVENTORY) {
             return None;
         }
     }
@@ -8347,10 +8306,7 @@ fn close_over_changed_readers(
         p.split_once('/')
             .is_some_and(|(owner, _)| roster.iter().any(|c| c.name == owner))
             || p == crate::allocation_guard::INVENTORY
-            || (workspace_only_change(p)
-                && !evaluator_source(p)
-                && !mail_restore_input(p)
-                && !outside_document(roster, p))
+            || (workspace_only_change(p) && !evaluator_source(p) && !outside_document(roster, p))
     });
     let mut pending: Vec<(String, bool)> = selected.iter().map(|s| (s.clone(), own)).collect();
     let mut full = Vec::new();
@@ -8389,8 +8345,7 @@ fn close_over_changed_readers(
                     continue;
                 }
                 let whole = reader.path_dependencies.contains(&donor)
-                    || (reader.native_compositor_tests && donor == "td-compositor")
-                    || (consumer == "td-mta" && donor == "td-mail");
+                    || (reader.native_compositor_tests && donor == "td-compositor");
                 if let Some((files, beyond)) = scope.filter(|_| !whole) {
                     if !inputs.contains_key(consumer) {
                         let (text, manifest, complete) =
@@ -9091,7 +9046,7 @@ pub(crate) fn run_preflight(
             let cmds = match commands {
                 Ok(cmds) => cmds,
                 Err(e) => {
-                    eprintln!("affected-checks: {}", crate::install_mta::error_text(&e));
+                    eprintln!("affected-checks: {}", error_text(&e));
                     return 1;
                 }
             };
@@ -13405,7 +13360,6 @@ mod tests {
             "recipes/src/bin/td_recipe_eval/a.rs",
             "recipes/src/bin/td_recipe_eval/gone.rs",
             "net/src/infra/syntax.rs",
-            "builder/src/install_mta.rs",
         ] {
             assert!(closes(&[outside]), "{outside}");
             assert!(closes(&[own, outside]), "{outside}");
@@ -13944,7 +13898,6 @@ mod tests {
                 "td-login",
                 "td-mail",
                 "td-mixer",
-                "td-mta",
                 "td-mux",
                 "td-mux-core",
                 "td-news",
@@ -13975,10 +13928,9 @@ mod tests {
         // td-dua, td-mux, td-mux-core, td-news, td-review, td-settings, td-software and td-term, toolkit
         // consumers with no native case, add two each.
         // td-crypto's test-only P-256 oracle is td-fido's, which reads no
-        // compositor source, so td-crypto is not a reader here. The native mail read
-        // fixture makes td-mta a reader through td-mail.
+        // compositor source, so td-crypto is not a reader here.
         // td-authd, td-install, td-open, td-ssh, td-ssh-interop, td-update,
-        // td-vm, td-vm-guest, td-mta-schema and td-mta-pg2db embed named
+        // td-vm, td-vm-guest and td-mta-schema embed named
         // files of readers, none of which reaches this one, so they are not
         // here. td-sandbox, td-init and td-sh take their PTY from td-pty,
         // not the toolkit, so neither they nor td-boot and td-kexec, which
@@ -13998,7 +13950,7 @@ mod tests {
         for name in binary_suites {
             assert!(crate_tests(&comp, name).any(|cmd| cmd.ends_with(" --bins")));
         }
-        assert_eq!(comp.len(), 89 + binary_suites.len() + declared, "{comp:?}");
+        assert_eq!(comp.len(), 87 + binary_suites.len() + declared, "{comp:?}");
         // The `td-vm/` others spell is a path in a home directory or a ref.
         assert_eq!(names(&vm), ["td-vm", "td-vm-guest"]);
         // td-infra mounts td-busd's bus client, codec and portal request.
@@ -14021,9 +13973,6 @@ mod tests {
                 "td-login",
                 "td-mail",
                 "td-mixer",
-                "td-mta",
-                "td-mta-pg2db",
-                "td-mta-schema",
                 "td-news",
                 "td-open",
                 "td-pass",
@@ -15249,7 +15198,6 @@ mod tests {
                 "td-postgres",
                 "td_postgres",
                 "td_mta_schema",
-                "td_mta_pg2db",
             ] {
                 assert!(
                     !text.contains(spelling),
@@ -15292,10 +15240,8 @@ mod tests {
                 "{path}"
             );
         }
-        for path in [
-            "td-mta-schema/statements.tdb",
-            "td-mta-pg2db/tests/postgres.rs",
-        ] {
+        {
+            let path = "td-mta-schema/statements.tdb";
             let selection = compute_selection(&root, &[path.into()]);
             assert_eq!(selection.preflights, ["cargo-test"], "{path}");
             assert!(
@@ -15320,8 +15266,6 @@ mod tests {
                 "td-db-server",
                 "td-db-types",
                 "td-forge",
-                "td-mta",
-                "td-mta-pg2db",
                 "td-mta-schema",
             ]
         );
@@ -15631,29 +15575,6 @@ mod tests {
     }
 
     #[test]
-    fn restore_drill_and_its_host_sources_select_native_mail() {
-        for file in [
-            MAIL_RESTORE_FIXTURE,
-            "builder/src/install_mta_backup/transfer.rs",
-            "builder/src/install_mta_restore_engine.rs",
-        ] {
-            let selected = changed_roster_crates(&[], &[file.into()]).unwrap();
-            assert_eq!(selected, ["td-mta"]);
-        }
-
-        let root = repo_root();
-        if root.join("td-mta/Cargo.toml").is_file() {
-            let commands = cargo_test_cmds(&root, &[MAIL_RESTORE_FIXTURE.into()]).unwrap();
-            assert!(commands
-                .iter()
-                .any(|c| c == "cargo test --frozen --workspace"));
-            assert!(commands
-                .iter()
-                .any(|c| c.contains("crypto-cargo test --manifest-path td-mta/Cargo.toml")));
-        }
-    }
-
-    #[test]
     fn mail_only_changes_run_host_tests_and_lints() {
         let root = repo_root();
         let Ok(roster) = discover_gate_crates(&root) else {
@@ -15693,18 +15614,7 @@ mod tests {
             assert!(!output.contains("td-builder check"), "{output}");
             assert!(!output.contains("discovered crate"), "{output}");
         }
-        // The deployment test reads both parts of the live schema.
-        for path in ["td-mta-schema/mail.tdb", "td-mta-schema/statements.tdb"] {
-            let commands = cargo_test_cmds(&root, &[path.to_string()]).unwrap();
-            assert!(
-                commands.iter().any(|c| c
-                    .contains(" gate-crates crypto-cargo test --manifest-path td-mta/Cargo.toml")),
-                "{path}: {commands:?}"
-            );
-        }
-        // A change it may read, or one outside td-mta's sources, takes that
-        // reader, td-mta-schema's own reader td-mta-pg2db, and the
-        // workspace legs, as any read crate's does.
+        // Any of these also takes the workspace legs, as any read crate's does.
         for path in [
             "td-mta/src/postgres_schema.rs",
             "td-mta/src/postgres_mail.sql",
@@ -15718,11 +15628,7 @@ mod tests {
                 .collect();
             crates.sort_unstable();
             crates.dedup();
-            assert_eq!(
-                crates,
-                ["td-mta", "td-mta-pg2db", "td-mta-schema"],
-                "{path}"
-            );
+            assert_eq!(crates, ["td-mta"], "{path}");
             assert!(commands.iter().any(|c| is_workspace_cmd(c)), "{path}");
             assert_ne!(commands, gate_cmds(), "{path}");
             let output = path_output(&root, path);
@@ -15886,7 +15792,7 @@ mod tests {
             "td-postgres/Cargo.lock",
         ] {
             let commands = cargo_test_cmds(&root, &[path.into()]).unwrap();
-            for name in ["td-postgres", "td-mta", "td-mta-pg2db"] {
+            for name in ["td-postgres", "td-mta"] {
                 assert!(
                     commands.iter().any(|c| cmd_manifest_crate(c) == Some(name)),
                     "{path} missing {name}"
@@ -15971,7 +15877,7 @@ mod tests {
                     .iter()
                     .find(|(name, _)| name == "td-postgres")
                     .unwrap();
-                assert_eq!(clients.1, ["td-mta", "td-mta-pg2db"]);
+                assert_eq!(clients.1, ["td-mta"]);
                 let consumers = readers
                     .iter()
                     .find(|(name, _)| name == "td-header")

@@ -1,1 +1,0 @@
-#!/usr/bin/env -S cargo run --frozen --quiet --release --manifest-path td-mta/Cargo.toml --bin td-mta-deploy --

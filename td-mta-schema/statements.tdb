@@ -1556,8 +1556,8 @@ command attempt_claim(account bytes(16), old u64, selection u64,
 -- email_destroy (16 a call; email_destroy_wide for an email past its
 -- bounds), mailboxes_touch, threads_settle, blobs_retire and
 -- flag_receipt_add. td-db's cascades are held where mail.tdb declares
--- them; smtp_receipt_recipients' is explicit (map.rs
--- EXPLICIT_CASCADES): the destroy statements delete those rows, and
+-- them; smtp_receipt_recipients' is explicit:
+-- the destroy statements delete those rows, and
 -- the foreign key's check at commit refuses a Txn that left any, as it
 -- does for memberships, keywords and anchors. The frontend deletes
 -- receipt recipients only here, with their email, where PostgreSQL's

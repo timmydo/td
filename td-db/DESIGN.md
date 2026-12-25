@@ -4626,7 +4626,7 @@ trailer an index other than the blobs', each blob's length placing the
 next one's frame and the last one's the blobs' end frame. The cost is
 the reader's: each row decoded and each blob hashed once more. The
 server's executor feeds it from a snapshot; a converter from another
-store (td-mta-pg2db, from td-mta's PostgreSQL schema) feeds it from
+store feeds it from
 that store, so that no second writer of the format exists. A ledger
 row's value is `td_db_server::catalog::LedgerRow::encode`'s, the bytes
 the ledger stores. Two exports of one commit are the same bytes; of two

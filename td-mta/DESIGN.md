@@ -48,8 +48,6 @@ The current contract is organized by responsibility:
 | Local scratch and retained response ownership | [STORAGE.md](STORAGE.md) |
 | Configuration and hard resource limits | [CONFIG.md](CONFIG.md) |
 | Supported flows, test evidence and performance measurement | [CONFORMANCE.md](CONFORMANCE.md) |
-| Installation, schedules and recovery | [DEPLOYMENT.md](DEPLOYMENT.md) |
-| Current Azure host updates and operations | [PRODUCTION.md](PRODUCTION.md) |
 | Native certificate issuance and renewal | [ACME.md](ACME.md) |
 | Local read-only account replicas and recovery boundaries | [REPLICATION.md](REPLICATION.md) |
 | Logs and diagnostic counters | [OBSERVABILITY.md](OBSERVABILITY.md) |
@@ -104,9 +102,8 @@ PostgreSQL administration, ACME, migration, local status, stop and
 queue-control commands its help text lists. CONFIG.md owns foreground
 serving and local status/stop; POSTGRES.md owns database administration.
 PostgreSQL is the only storage backend: there is no local store,
-file-configuration check or file-backed device command. The separate
-`td-mta-deploy` binary is the local launcher and deployment supervisor
-PRODUCTION.md describes. There is no separate runtime package or td-net
+file-configuration check or file-backed device command. There is no
+separate runtime package or td-net
 helper executable.
 
 The allocation probe also links td-calendar to compile the shared mail
@@ -940,20 +937,8 @@ starting workers, then consumes them synchronously with zero-timeout
 mask containing only those two signals. No handler, descriptor, FFI,
 allocation, pointer retention or signal-disposition change is involved.
 The mask remains in force until this one-command process exits. Other
-CLI commands in that binary use their documented signal policy. The
-separate deployment supervisor uses the same two operations while it
-holds the activation lock to run its fenced recovery on termination.
-PRODUCTION.md describes the independently retained controller and its
-recovery commands. Its unprivileged clock-transfer helper pins each path
-component with a metadata-only no-follow descriptor relative to the
-preceding directory. It checks ownership, permissions, regular-file type
-and size on the held inodes. The controller's one scoped `openat`
-boundary is recorded in `unsafe/td-mta.md`. This preserves search-only
-parent permissions on both GNU and musl Linux. Each SMTP or JMAP
-listener probe constructs a runtime clock, TLS clock handle and client
-configuration behind the three `Arc`s required by the transport and TLS
-APIs. The allocation inventory records those three sites. Each sampling
-worker reuses its configuration across handshakes. Source confinement
+CLI commands in that binary use their documented signal policy.
+Source confinement
 pins the full raw module and its callers. Process-directed
 supervisor/terminal signals use the same orderly stop path as the
 private control command; thread-directed signals are not a control
@@ -962,9 +947,7 @@ behavior; blocking begins immediately before control binding and worker
 creation. Once blocked, both signals request stop even with inherited
 SIG_IGN; no disposition is rewritten or signal re-raised. Blocking
 native I/O during serving retains its existing limits. CONFIG.md owns
-shutdown timing and observations. The process test has the separate
-`unsafe/td-mta-termination-sender.md` boundary to signal only its
-retained children on both architectures.
+shutdown timing and observations.
 
 The separate binary-only `listener_sys.rs` boundary creates IPv6 stream
 sockets with close-on-exec, sets SO_REUSEADDR and IPV6_V6ONLY to one, binds
@@ -1112,8 +1095,7 @@ service's gateway support is a receiving role, not a general forwarding MTA.
 ### 4.3 Smart host and local conformance fixtures
 
 The production provider is `smtp.migadu.com`, port 465, implicit TLS, and
-mailbox password authentication, matching Migadu's published settings;
-PRODUCTION.md lists the deployment's other routes. Provider MTA
+mailbox password authentication, matching Migadu's published settings. Provider MTA
 software/version is unverified. Do not infer it from unrelated deployments or
 make compatibility depend on a banner. No live SMTP probing is needed.
 
@@ -1811,8 +1793,8 @@ message bytes and mutable authorization remain authoritative.
 
 Owner-side periodic integrity scrubbing verifies complete bodies in bounded
 read-only pages, separately from interactive reads. POSTGRES.md owns its
-snapshot, progress and failure contract; DEPLOYMENT.md owns explicit schedule
-activation. It never repairs mail or enables itself during serving.
+snapshot, progress and failure contract. It never repairs mail or enables
+itself during serving.
 
 [STORAGE.md](STORAGE.md) owns process-local locks and disposable response
 files. No local mail database, body directory, backup command or migration
@@ -3079,14 +3061,13 @@ Run in the foreground as a dedicated unprivileged service identity. Deployment
 provisions directories and grants only low-port binding through its supervisor
 or a reviewed launcher. Do not run the protocol engine as root or introduce
 setuid behavior. Inherited-listener support, if selected, must validate socket
-types, addresses and counts, and obey the unsafe contract. The installer's
-systemd and Shepherd definitions (DEPLOYMENT.md) are packaging, not
-executable dependencies. SIGTERM and SIGINT request the same orderly drain as
+types, addresses and counts, and obey the unsafe contract.
+SIGTERM and SIGINT request the same orderly drain as
 `stop` through the confined signal surface recorded in UNSAFE.md; drain and
 abrupt-death recovery both need tests. Persistent state is outside the
 executable's directory.
 
-The coordinated production deployment assigns a separate Linux UID and
+A deployment can assign a separate Linux UID and
 PostgreSQL login to the HTTPS frontend, SMTP receiver, each relay and ACME.
 The owner derives access to selected input material and active listener
 certificates when it publishes configuration. A receiving process can insert
@@ -3097,7 +3078,7 @@ database login can read the primary body store used for outbound delivery,
 including bodies outside their queue. The
 frontend retains the mail and device authority required by JMAP. PostgreSQL,
 owner administration and backup remain trusted. POSTGRES.md documents the
-role contract and PRODUCTION.md describes the cutover and rollback. Single-user
+role contract. Single-user
 installations can serve the same profiles with the shared runtime login.
 
 [SERVER.md](SERVER.md) says how a td image carries the service. A host musl

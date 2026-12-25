@@ -366,16 +366,6 @@ const WATCHES: &[(&str, Watch)] = &[
         },
     ),
     (
-        // td's mail server qualifies PostgreSQL 17 (its startup probe
-        // refuses another major), so a new major moves it before this pin.
-        "postgresql-x86-64-source",
-        Watch::Line {
-            index: "https://ftp.postgresql.org/pub/source/",
-            pattern: "v{}/",
-            line: "17",
-        },
-    ),
-    (
         "ripgrep-seed-source",
         Watch::Index {
             index: GIT_RIPGREP,

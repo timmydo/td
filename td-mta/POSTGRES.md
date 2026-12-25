@@ -22,9 +22,7 @@ removed. [STORAGE.md](STORAGE.md) owns local runtime and response scratch;
 
 The database is an independently installed PostgreSQL on the same host,
 reached only over its local Unix socket. Managed network databases and
-database proxies are not deployment targets. See
-[DEPLOYMENT.md](DEPLOYMENT.md) for provisioning and
-[PRODUCTION.md](PRODUCTION.md) for the current host's operations.
+database proxies are not deployment targets.
 
 The client is td's own synchronous `td-postgres`
 ([td-postgres/DESIGN.md](../td-postgres/DESIGN.md)), a std-only sibling
@@ -48,16 +46,9 @@ services more firmly from their data; the database also enforces
 per-service least privilege (commit bdb4414ea; DESIGN.md, "Production
 service authority").
 
-The decision keeps the PostgreSQL server and sets two targets: a small
-synchronous td-owned client crate, `td-postgres`, in place of the
-external client closure td-mta first admitted, which it now is; and
-PostgreSQL 17 built from source as a td recipe, so td-mta can run against
-a td-built server. Until that switch-over lands, an externally provided
-server remains in use. Rejected alternatives: returning
-to SQLite behind a single storage-owner process, which would need the IPC
-and service layer td avoids and would lose database-enforced privileges;
-and leaving things unchanged, since an unbuilt server and an external
-closure conflict with td's dependency and build principles (AGENTS.md).
+td-db replaces it: [SERVER.md](SERVER.md) is the contract. Until serving
+runs on td-db, this one uses a small synchronous td-owned client crate,
+`td-postgres`, and an externally provided PostgreSQL 17.
 
 ### Contract navigation
 
@@ -83,7 +74,6 @@ References give each mechanism's rules; use these entry points:
 | Local replica source binding and publication | [18. Replica source and follower storage](#18-replica-source-and-follower-storage) |
 | Durable list summaries | [Persistent common-header summaries](#persistent-common-header-summaries-schema-33) |
 | MIME evidence and selective body verification | [Persistent MIME interpretation](#persistent-mime-interpretation-schema-34) |
-| Backup, restore and deployment procedures | [Deployment](DEPLOYMENT.md) and [production operations](PRODUCTION.md) |
 
 Comments in td-mta's source still cite some former section numbers:
 
@@ -656,8 +646,7 @@ absent from that login's grant plan. Missing grants, extra privileges,
 PUBLIC grants, delegation and extra column grants refuse admission. The
 catalog check covers system columns as well as user-defined columns. The
 schema owner applies each role's grants and qualifies the corresponding
-service connection. PRODUCTION.md describes the coordinated cutover and
-rollback.
+service connection.
 
 The cold check uses the existing bounded listing transport (512 frames,
 1 MiB input, 64 KiB output), retaining the original ten-second maximum
@@ -956,9 +945,7 @@ The compiled migrations (`postgres_schema::MIGRATIONS`, `VERSION` 45) are:
 | 45 | src/postgres_email_received_order.sql |
 
 Every version's committed SQL and checksum are fixed once landed; a schema
-change is a new version. The backup restore verifier pins the same
-checksums in `builder/src/install_mta_backup/restore_migrations.sha256`,
-and a unit test keeps the two lists identical.
+change is a new version.
 
 ### Schema upgrade and grant preservation
 
@@ -3511,8 +3498,7 @@ database credentials. It reports counts, timestamps, continuation and
 in-flight/failure flags. Health requires a completed cycle within a day
 and no unresolved failure or uncertainty. Status and workers persist clock
 observations and refuse clock rollback. File loss removes freshness
-evidence; it is not interpreted as a completed cycle. DEPLOYMENT.md
-describes optional supervisor generation.
+evidence; it is not interpreted as a completed cycle.
 
 ### Indexed search candidates
 
@@ -4841,8 +4827,8 @@ through DKIM alignment is withdrawn with the DKIM it rests on. The field's
 DMARC comment states the requested disposition as `policy=`. A peer cannot
 add rows. Separate service logins grant INSERT to the receiving login and
 SELECT to the frontend; a single runtime login and a replica's publisher
-need full DML and a replica reader SELECT (PRODUCTION.md,
-REPLICA-OPERATIONS.md). Rows cascade with their Email.
+need full DML and a replica reader SELECT
+(REPLICA-OPERATIONS.md). Rows cascade with their Email.
 
 The receiver accepts DNS A-labels in From. A raw Unicode domain requires
 IDNA conversion and yields a temporary DMARC result on this SMTP profile.
@@ -8383,11 +8369,8 @@ writes or replaces backup/restore drills. These operator reports use the
 supervisor journal and private progress file, not the database
 application-log table.
 
-The installer operations generator can schedule one page per minute and a
-separate status check every fifteen minutes on systemd or Shepherd. Each
-invocation is bounded, the directory lock excludes overlap, and a failed page
-is retried on the next tick. Schedules require explicit generation and
-activation; normal serving does not enable background scrubbing implicitly.
+Nothing schedules a scrub: normal serving does not enable background
+scrubbing implicitly.
 
 ### Application diagnostic retention (schema 29)
 

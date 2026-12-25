@@ -3,7 +3,7 @@ name = "td-mta-schema"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "The mail server's tables as a td-db schema, and their mapping from its PostgreSQL schema"
+description = "The mail server's tables as a td-db schema"
 
 # Own workspace root, so cargo behaves the same from the main checkout as
 # from a worktree nested under it.

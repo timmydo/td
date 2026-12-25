@@ -508,16 +508,6 @@ pub(crate) fn warm_crypto_sources(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Native mail tests alone need the real fetch fixture's locked sources.
-pub(crate) fn warm_mail_client_sources(root: &Path) -> Result<(), String> {
-    warm_crypto_sources(root)?;
-    warm_td_crate_closure(root);
-    if !vendor_is_complete(root, "td-net", Some("net/Cargo.lock")) {
-        return Err("native mail fetch fixture source preparation incomplete".into());
-    }
-    Ok(())
-}
-
 /// Prepare the target td-net recipe's canonical vendor set before the gates
 /// run. Use the same td-feed operation and recipe lock as the later warm
 /// prelude; an already prepared VM cache needs no registry access.

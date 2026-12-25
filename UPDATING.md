@@ -108,12 +108,7 @@ template follows QEMU 11.1 because 11.2 dropped the i386 file. Check
 for a replacement on each code bump. Re-record the td-vmm TPM logs
 `ovmf-a.log` and `ovmf-b.log` as described in `td-boot/tests/eventlog/README`.
 
-td-mta qualifies PostgreSQL 17. For a new major, update td-mta first,
-then the PostgreSQL `Line` watch and finally the pin. A minor bump
-also extends td-mta-deploy's minor-release table
-(`td-mta/src/bin/td-mta-deploy/postgres_minors.rs`) from each new
-release's migration notes; a td-mta test fails until it does. A
-version whose release part contains `alpha`, `beta`, `rc`, `pre` or
+A version whose release part contains `alpha`, `beta`, `rc`, `pre` or
 `dev`, or carries a `-TAG` pre-release, is never taken. `+build`
 metadata is ignored.
 `td-recipe-eval source-watches` prints the joined table.
@@ -146,7 +141,6 @@ and its licences, Noto's eight faces and their licence), per commit.
    | curl's CA extract | `cacert-DATE.pem.sha256` beside the file |
    | OpenSSH (test-only: td-ssh-test's peer, in no image) | the release notes, `txt/release-X.Y`, in base64 |
    | zlib | zlib.net's release line, and the GitHub release asset's digest |
-   | PostgreSQL | `postgresql-X.Y.tar.gz.sha256` beside the tarball in `ftp.postgresql.org/pub/source/vX.Y/` |
    | crates.io | the version's `cksum` in the sparse index |
    | Rust | `xz_hash` in that date's `channel-rust-stable.toml` |
    | GitHub release assets (Nerd Fonts, the ripgrep seed) | the asset's digest |

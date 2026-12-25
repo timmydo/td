@@ -610,6 +610,4 @@ records and retention (schema
 Connection usage includes this inspection and other client backends; its
 ceiling excludes reserved slots. Configured protocol, disk/work and
 concurrency limits have null usage when no live gauge exists. Memory
-reservations are distinct from measured memory. The host notification helper
-renders the report and can alert through external SMTP as specified in
-[DEPLOYMENT.md](DEPLOYMENT.md#capacity-reports-and-direct-external-alerts).
+reservations are distinct from measured memory.

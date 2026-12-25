@@ -1,6 +1,6 @@
 # Post-landing integration tier
 
-The PostgreSQL and system-level KVM oracles run after a change lands,
+The system-level KVM oracles run after a change lands,
 not in any branch's `ready` (`DEVELOPMENT.md`, "Ready"). This document
 says what the tier proves, what a host needs to run it, and how main's
 integration runner drives it. Read it before changing the boot path or
@@ -16,13 +16,9 @@ default. The installer fixtures also read this variable for their own
 boot deadlines. A larger timeout still has to fit the WAV capture
 budget on boots that record audio.
 
-The PostgreSQL and system-level KVM oracles share the post-landing tier, `td-builder check
+The system-level KVM oracles are the post-landing tier, `td-builder check
 integration`, which `check` alone does not include. It runs on the host,
-never in the gate sandbox. Each run checks the native PostgreSQL suite,
-`pg2db-integration` (td-mta-pg2db's conversion, import and comparison of
-a td-mta store on a PostgreSQL 17 cluster, `td-mta-pg2db/DESIGN.md`) and
-`postgresql-x86-64-test#1`, the recipe-built server's cluster. The package
-step warms its declared closure and bypasses its recipe verdict memo. The
+never in the gate sandbox. The
 `vm-workspace` step runs the VM workspace and Git enrollment assertions
 with verified raw templates and disk locking. `vm-lifecycle` builds td-vmm
 and boots two small x86 guests on KVM. Each reports execution on its serial

@@ -2,8 +2,7 @@
 
 [REPLICATION.md](REPLICATION.md) defines the synchronization and recovery
 boundaries. This runbook covers an existing current-user installation made by
-`--setup-replica`; do not run fresh setup over its data directory. The public
-server has its own [production runbook](PRODUCTION.md).
+the retired installer. Nothing on main provisions or updates one.
 
 ## Paths and status
 
@@ -206,41 +205,11 @@ results. New synchronized messages can use the bounded fallback before their
 search evidence is prepared. A healthy search cycle does not establish that
 synchronization is current or that the replica is source-complete.
 
-See [automatic search preparation](DEPLOYMENT.md#automatic-search-preparation)
-for schedule generation, limits and status. Preserve the progress file after
+Preserve the progress file after
 an interruption. The worker resumes on its next scheduled run. Status checks
 record failures; mailbox alert delivery requires separate operator configuration.
 
 ## Update and rollback
-
-A Git merge does not update installed binaries. For a reviewed revision with
-compatible schema, build and install from its checkout:
-
-```sh
-./install-td-mta --prefix "$HOME/.local/share/td-mta-replica"
-./install-apps
-herd stop td-mta-replica-sync
-herd restart td-mta-replica
-herd start td-mta-replica-sync
-```
-
-For systemd, replace the three `herd` commands with the corresponding
-`systemctl --user stop`, `restart`, and `start` commands. Restart td-mail, then
-run the readiness and synchronization checks above. Verify that a successful
-upstream contact occurred after the restart, and open a folder and a message.
-A copy worker may still be finishing its bounded operation when asked to stop.
-
-The installer retains releases and selects `PREFIX/bin/td-mta` with a symlink;
-running processes keep their old executable until restarted. Record the
-previous symlink target before updating. If a binary-only update fails, stop
-the reader and copier, select that retained previous executable, start both,
-and repeat the checks. Preserve runtime libraries and protected configuration.
-Do not reinitialize PostgreSQL or replace the replica's epoch to fix startup.
-
-If search schedules are enabled, pause both schedules and wait for any active
-search job before switching binaries. Restart their schedules after verifying
-the reader and copier. On systemd this means stopping the timers and their
-services; on Shepherd stop the two timed services. Preserve search progress.
 
 Schema changes run in a fenced maintenance window with a retained cold
 backup of the stopped root on a different volume. Stop all users of the
@@ -255,8 +224,7 @@ plans and applies the migrations with the owner connection file, and
 "$replica_bin" postgres schema-upgrade --connection-file "$replica_root/owner-connection" --timeout-seconds 900
 ```
 
-PostgreSQL package updates are a separate operation. Public-server
-deployment and ACME renewal are independent of local replica updates.
+PostgreSQL package updates are a separate operation.
 
 ## Replica grants
 
@@ -296,8 +264,8 @@ the grants were replaced and names the login and why it still refuses
 refuse with `runtime-data-privileges`, which the right ones fix; the
 same code also names a privilege this command does not revoke (one
 granted to PUBLIC or by another grantor, row-level security, an extra
-relation in the schema), which needs the owner's attention. `--setup-replica`
-grants through the same command. Run it after every schema upgrade,
+relation in the schema), which needs the owner's attention.
+Run it after every schema upgrade,
 then start the reader and the copier.
 
 ## Integrity and recovery evidence
@@ -318,8 +286,7 @@ its own snapshot: copying or deletion during the sweep prevents treating it as
 one point-in-time inventory. An integrity audit neither repairs data nor
 certifies source completeness.
 
-For exact restore evidence, follow the
-[isolated logical restore drill](DEPLOYMENT.md#local-logical-backup-and-an-isolated-restore-drill).
+For exact restore evidence, restore a logical dump into an isolated cluster.
 For the Unix setup, libpq uses the private socket directory as `host`, the
 socket filename's port, and `sslmode=disable`; retain SCRAM authentication
 through a protected password file.

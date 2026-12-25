@@ -1,22 +1,27 @@
--- td-mta's tables as td-db holds them, mapped from PostgreSQL schema 46
--- by src/map.rs. Tables follow the PostgreSQL migration order. Names
--- match PostgreSQL's, indexes and unique constraints included, so the
--- converter and the mapping tests can pair them by name. The roles
--- and statements are statements.tdb's, which follows this file in the
--- one schema source.
+-- td-mta's tables as td-db holds them. The roles and statements are
+-- statements.tdb's, which follows this file in the one schema source.
 --
--- Shapes: an 8-byte big-endian sequence is u64; a timestamp is time
--- (milliseconds); each integer takes the narrowest type its PostgreSQL
--- check allows, or a wider type where map.rs's WIDENED says a
--- statement needs it; a length check is a declared bound. A check
--- that only restates a bound the type holds is not repeated. Chunk
--- tables are blob columns, and a value past the 64 KiB row is a blob
--- or a child row. Where a foreign key's columns lead no PostgreSQL
--- index, td-db requires one, named <table>_<columns>_fk.
+-- Shapes: a timestamp is time (milliseconds); an integer takes the
+-- narrowest type its check allows, or a wider one where a statement
+-- writes it from an ordinal, a count or a blob's length, since td-db
+-- converts no integer type to another; a length check is a declared
+-- bound. A check that only restates a bound the type holds is not
+-- repeated. A value past the 64 KiB row is a blob or a child row. An
+-- index td-db requires for a foreign key's columns is named
+-- <table>_<columns>_fk.
+--
+-- td-db has no pattern, modulo or blob length check. td-mta holds these
+-- before it writes and refuses what it reads otherwise: profile and
+-- route names match [a-z][a-z0-9_-]{0,63}; mailbox receipt results are
+-- 17-byte entries, attempt and reserved ordinals 4-byte entries and
+-- pending replica ids 16-byte entries; an active certificate chain is 1
+-- to 65,536 bytes; an interpretation's part table is 56-byte records and
+-- its hashes one of 32 bytes for each 64 KiB of the body; search fields
+-- and candidate text stay within their maxima.
 
 store mail version 1;
 
--- td-mta's store epoch, which every PostgreSQL ledger row repeats: the
+-- td-mta's store epoch: the
 -- stored configuration and device creation digests are bound to it.
 table store_identity {
     singleton bool,
@@ -60,7 +65,7 @@ table blobs {
     account bytes(16),
     id bytes(16),
     -- u64: account_usage's byte counts are u64, and a retired blob's
-    -- length is subtracted from them (map.rs WIDENED).
+    -- length is subtracted from them.
     length u64,
     digest bytes(32),
     created_at time,
@@ -151,7 +156,7 @@ table smtp_receipt_recipients {
     -- email, a cascade would cap a destroy at two emails a call; the
     -- statements that delete an email delete these first, by bounds of
     -- their own, and the foreign key's check refuses one that left any
-    -- (map.rs EXPLICIT_CASCADES).
+    --.
     foreign key (account, email_id) references emails,
     check (ordinal <= 999),
     check (len(address) >= 1),
@@ -986,8 +991,7 @@ table replica_email_receipts {
 table replica_blob_identities {
     account bytes(16),
     id bytes(16),
-    -- u64: replica_blob_add compares it with the blob's length, a u64
-    -- (map.rs WIDENED).
+    -- u64: replica_blob_add compares it with the blob's length, a u64.
     length u64,
     digest bytes(32),
     primary key (account, id),
@@ -1072,8 +1076,7 @@ table certificate_bindings {
 -- `$draft`), count(DISTINCT thread_id) and the threads with an unread
 -- email in the mailbox. td-db has no aggregate, so the statements that
 -- change a membership, either keyword or an email keep these two
--- tables exactly, and the converter computes them from the converted
--- rows (map.rs DERIVED).
+-- tables exactly.
 
 -- One thread's emails in one mailbox and how many are unread. A row
 -- exists while the mailbox holds an email of the thread: its first

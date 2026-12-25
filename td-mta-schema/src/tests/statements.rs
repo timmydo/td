@@ -3090,7 +3090,7 @@ fn value_prefixes_equal_array_agg() {
 
 fn source_ref(account: &[u8], object: &[u8]) -> V {
     let mut buf = [0u8; 2 * (2 + 998)];
-    let n = crate::map::source_ref_preimage(account, object, &mut buf).unwrap();
+    let n = crate::source_ref_preimage(account, object, &mut buf).unwrap();
     V::By(td_db::checksum::sha256(&buf[..n]).to_vec())
 }
 
@@ -3640,7 +3640,7 @@ fn the_statements_and_their_roles_are_pinned() {
     let _p = td_db_plan::Plans::new(&sch, &b).unwrap();
     let used = b.used() - before;
     assert!(used < 4 << 20, "{used}");
-    // A loop ordinal fills these, so they are u32 (map::WIDENED).
+    // A loop ordinal fills these, so they are u32.
     for (table, column) in [
         ("changes", "operation"),
         ("recipients", "ordinal"),
@@ -3659,7 +3659,7 @@ fn the_statements_and_their_roles_are_pinned() {
 
 // ---- the aggregate decision, measured --------------------------------------
 
-/// Mailbox counts at production's scale (PRODUCTION.md: about 33,000
+/// Mailbox counts at a personal mail server's scale (about 33,000
 /// stored messages): 33,000 emails in 20,000 threads, an Inbox of
 /// 24,000, Archive 5,000, Sent 2,000, Trash 1,000, Junk 500, Drafts
 /// 100 and 400 across 20 folders, 988 of them in a second mailbox;

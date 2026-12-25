@@ -79,13 +79,10 @@ mutex waiting, not an interruptible wait or a host-scheduler deadline guarantee.
 
 ## Qualification and operations
 
-Post-landing integration runs real PostgreSQL fixtures with the checkout's td-mail
-and fetch test executables, and a separate real serving-process fixture.
 Protocol-only tests use bounded memory sources or disposable response files.
 No embedded-database dependency or its allocation/backup probes remain.
 [CONFORMANCE.md](CONFORMANCE.md) states the scope of the PostgreSQL evidence.
 
 Backup, restore and server resource management use PostgreSQL facilities;
-there is no td-mta local-store backup or SQLite import command. Deployment
-and startup are documented in [DEPLOYMENT.md](DEPLOYMENT.md) and
-[CONFIG.md](CONFIG.md). Database transactions remain atomic.
+there is no td-mta local-store backup or SQLite import command. Startup is
+documented in [CONFIG.md](CONFIG.md). Database transactions remain atomic.

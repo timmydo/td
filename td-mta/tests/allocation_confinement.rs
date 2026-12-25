@@ -96,15 +96,6 @@ fn scan(root: &Path, path: &Path) {
                 &source,
                 "f7e46e8ad468ae532adc78bb332ddb5d71bc6b1daee69f2392ac39054c0562bc",
             );
-        } else if relative == "td-mta/src/bin/td-mta-deploy/isolation_path_sys.rs" {
-            assert_eq!(words(&source, "unsafe"), 3);
-            assert_eq!(source.matches("#[allow(unsafe_code)]").count(), 1);
-            assert_eq!(source.matches("fn openat(").count(), 1);
-            assert_eq!(source.matches("File::from_raw_fd(fd)").count(), 1);
-            fingerprint(
-                &source,
-                "4882f995efc4ed3f923ac204288b6e1f2c89ec24685e2422b343fce619cf846a",
-            );
         } else if relative == "td-mta/src/listener_sys.rs" {
             assert_eq!(words(&source, "unsafe"), 3);
             assert_eq!(source.matches("#[allow(unsafe_code)]").count(), 2);
@@ -116,14 +107,6 @@ fn scan(root: &Path, path: &Path) {
             fingerprint(
                 &source,
                 "5dea72319cd76c44f9f891886f5590ac2ffb85b983c58fb58e78d444a3031c7f",
-            );
-        } else if relative == "td-mta/tests/support/termination_sender.rs" {
-            assert_eq!(words(&source, "unsafe"), 2);
-            assert_eq!(source.matches("#[allow(unsafe_code)]").count(), 1);
-            assert_eq!(source.matches("std::arch::asm!").count(), 2);
-            fingerprint(
-                &source,
-                "3ca35f2e97d5ad7d7238ba8f18dd09d27a93d2cd0be72d50130e18ecd8d851c7",
             );
         } else if relative == "td-mta/tests/support/allocation_shim.rs" {
             assert_eq!(words(&source, "unsafe"), 9);
@@ -138,34 +121,10 @@ fn scan(root: &Path, path: &Path) {
             assert!(!source.contains("allow(unsafe_code"), "{relative}");
             assert!(!source.contains("global_allocator"), "{relative}");
         }
-        if relative == "td-mta/src/bin/td-mta-deploy/isolation_helper.rs" {
-            assert_eq!(source.matches("mod path_sys;").count(), 1);
-            assert_eq!(
-                source
-                    .matches("path_sys::directory(&current, normal_name(component)?)")
-                    .count(),
-                1
-            );
-            assert_eq!(source.matches("path_sys::journal(&directory)").count(), 1);
-            assert_eq!(words(&source, "path_sys"), 3);
-        } else {
-            assert_eq!(words(&source, "path_sys"), 0, "{relative}");
-        }
         match relative {
             "td-mta/src/main.rs" => {
                 assert_eq!(source.matches("mod signal_sys;").count(), 1);
                 assert_eq!(words(&source, "signal_sys"), 1);
-            }
-            "td-mta/src/bin/td-mta-deploy/main.rs" => {
-                assert!(source.contains("#![deny(unsafe_code)]"));
-                assert!(source.contains(r#"#[path = "../../signal_sys.rs"]"#));
-                assert_eq!(source.matches("mod signal_sys;").count(), 1);
-                assert_eq!(words(&source, "signal_sys"), 2);
-            }
-            "td-mta/src/bin/td-mta-deploy/common.rs" => {
-                assert_eq!(source.matches("crate::signal_sys::block()").count(), 1);
-                assert_eq!(source.matches("crate::signal_sys::requested()").count(), 1);
-                assert_eq!(words(&source, "signal_sys"), 2);
             }
             "td-mta/src/serve.rs" => {
                 assert_eq!(source.matches("super::signal_sys::block()").count(), 1);
@@ -224,34 +183,6 @@ fn scan(root: &Path, path: &Path) {
                 assert!(!source.contains("TcpListener::bind"));
             }
             _ => assert_eq!(words(&source, "listener_sys"), 0, "{relative}"),
-        }
-        if relative == "td-mta/tests/postgres_probe.rs" {
-            assert_eq!(
-                source
-                    .matches("#[path = \"support/termination_sender.rs\"]\nmod termination_sender;")
-                    .count(),
-                1
-            );
-            assert_eq!(source.matches("#![deny(unsafe_code)]").count(), 1);
-        } else if relative == "td-mta/tests/postgres_probe/serving.rs" {
-            assert_eq!(words(&source, "termination_sender"), 1);
-        } else if relative == "td-mta/tests/postgres_probe/replica_operator.rs" {
-            assert_eq!(words(&source, "termination_sender"), 4);
-            assert_eq!(source.matches("termination_sender::send(").count(), 2);
-            assert_eq!(
-                source
-                    .matches("termination_sender::Signal::Terminate")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                source
-                    .matches("termination_sender::Signal::Interrupt")
-                    .count(),
-                1
-            );
-        } else {
-            assert_eq!(words(&source, "termination_sender"), 0, "{relative}");
         }
         if relative == "td-mta/tests/support/allocation_registry.rs" {
             fingerprint(

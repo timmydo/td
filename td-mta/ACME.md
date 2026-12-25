@@ -12,8 +12,6 @@ certificate profile. It can request up to 32 exact DNS names. DNS-01, wildcard
 identifiers, external account binding, private CA directories and distributed
 HTTP-01 routing are not supported by this command.
 
-The host installer can generate systemd and Shepherd definitions for this
-worker; see [DEPLOYMENT.md](DEPLOYMENT.md#native-certificate-service).
 Start the worker before importing a managed mail configuration:
 
 ```text
@@ -146,7 +144,4 @@ HTTP-01 endpoint. Native PostgreSQL tests cover upgrade, ownership conflicts,
 stale revisions, lease takeover, invalid-pair refusal, asynchronous role defaults
 and the sixteen-row cap. Recovery fixtures cover uncertain publication, delayed
 authorization across multiple names and late retrieval of completed orders.
-Native mail process tests publish a new leaf and issuer, verify fresh HTTPS
-and SMTP STARTTLS connections against that issuer, then observe SMTP delivery
-and device revocation on the JMAP stream opened before publication.
 Live staging/public-CA acceptance is deployment validation, not part of the gate.

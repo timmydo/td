@@ -146,7 +146,6 @@ openssh-x86-64-source dcdcvzqqiabk98y8ffbd35yz9drzj304-openssh-x86-64-source
 ovmf-code-source 4j08jga151d2sl5p23vqrv1gx7nzqk6k-ovmf-code-source
 ovmf-notice-source jvvhf1gkpy8il4bjz67k7y4r959l84fa-ovmf-notice-source
 ovmf-vars-source v1fh4v7w86kw02qib0q81rp6k2p2q7w7-ovmf-vars-source
-postgresql-x86-64-source zznrcwjb1y143v0rwb7ym92qvggiiv00-postgresql-x86-64-source
 ripgrep-seed-source awhlm8mm4f6rxwxm5igpznb73s4k8zb9-ripgrep-seed-source
 ripgrep-source kimp5cvpk4l00jf6bwlk72y0qb9i1dnv-ripgrep-source
 rust-cargo-dist 1kjd97jqzp6pw1a6nz5vxchin8d8w4d8-rust-cargo-dist

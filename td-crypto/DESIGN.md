@@ -56,9 +56,7 @@ Crypto and all its consumers select the same eight registry packages,
 td-tls-provider's seven and webpki-roots. They differ only in local
 crates. Exact manifests, locks and active features are pinned in the
 shared policy. Mail's POSTGRES.md owns SQL and database resource semantics;
-STORAGE.md owns local runtime and response scratch. Native mail qualification
-requires independently installed PostgreSQL binaries; these host test tools
-are not inputs to a target artifact.
+STORAGE.md owns local runtime and response scratch.
 
 `td-crypto` does not depend on td-mta, its identifiers, configuration grammar,
 mail protocols, storage, logging, workers or service administration. Its own
@@ -194,7 +192,7 @@ that point, can wait without a deadline; this constructor supplies no timeout
 or cancellation mechanism. A process that may wait therefore draws first,
 before it blocks SIGTERM and SIGINT or opens anything a stop must reach;
 td-mta's `serve`, `acme` and `postgres replica-follow` do, a source test
-pins it, and td-mta/DEPLOYMENT.md says what an operator sees. On Linux 5.6
+pins it. On Linux 5.6
 or newer, once that read returns no later read on the system waits, so
 worker handles, handshakes and per-operation handles cannot block, though
 each can still fail; worker start waits with no stop check, such as

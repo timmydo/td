@@ -227,10 +227,9 @@ aarch64 artifact. Its receipt explicitly records `runtime not-run
 cross-compiled`. It does not run the x86-64 clean-runtime process suite or
 allocation/RSS probes and cannot substitute for that evidence, and it says
 nothing of aarch64 behavior, timing, resources or a minimum kernel version.
-td-mta/DEPLOYMENT.md, "Build and retain a release", requires native
-configuration, STARTTLS, local delivery and restart validation on the
-deployment host before taking production mail. The full td distribution's architecture and
-provenance claims are unchanged.
+It needs native configuration, STARTTLS, local delivery and restart validation
+on the deployment host before taking production mail. The full td
+distribution's architecture and provenance claims are unchanged.
 
 ## X86-64 isolated compilation and artifact
 
@@ -292,8 +291,7 @@ collected copy before running the process suite against the exact stripped
 receiver. Both files ship
 in the same content-addressed artifact. Probe executables retain embedded debug
 data and never become installed service dependencies. This pair does not
-establish frame-pointer coverage for the upstream prebuilt std/libc. [DEPLOYMENT.md](../td-mta/DEPLOYMENT.md) documents the installation
-layout and receiver operations.
+establish frame-pointer coverage for the upstream prebuilt std/libc.
 
 Cargo's selected normal/build graphs must match admission. Its artifact records
 must select exactly one expected binary/test profile. All eleven results must be
@@ -319,10 +317,7 @@ apply the host test runner's data-memory cap.
 The three process tests check the PostgreSQL serving help, refusal of
 removed local-store commands, and required serving/control arguments
 against the exact retained executable. They do not start a database or
-qualify serving. The separate native PostgreSQL executable fixture checks
-SMTP delivery, HTTPS device authentication and revocation, control stop,
-restart and SIGTERM/SIGINT shutdown against a real database. That native
-fixture is not a portable-runtime result. The runtime/debug companion pair
+qualify serving. The runtime/debug companion pair
 is qualified separately as described above.
 
 The component-probe namespace has no compiler, root-data file, loader or
@@ -1197,6 +1192,3 @@ The mail artifact includes td's own synchronous PostgreSQL client,
 `td-postgres`. Removed embedded-database allocation, RSS, worker-stack and backup
 scenarios are not qualification of PostgreSQL. Existing crypto, TLS, MIME,
 configuration and operator-CLI portable checks retain their stated scope.
-Post-landing integration requires real PostgreSQL client and service
-fixtures; see TESTING.md, "Native mail fixtures", and
-td-mta/CONFORMANCE.md.

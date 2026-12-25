@@ -613,8 +613,7 @@ Or use the compiled release binary directly:
 On an ordinary host, `./install-apps` builds and installs the native client
 and its fetch-service launcher. Restart td-mail after updating. This does not
 update a local td-mta replica or any remote mail server. Replica owners use
-[the replica operations runbook](../td-mta/REPLICA-OPERATIONS.md); server
-operators use [the production runbook](../td-mta/PRODUCTION.md).
+[the replica operations runbook](../td-mta/REPLICA-OPERATIONS.md).
 
 On a td system, mail is a packaged application launched from the desktop.
 It updates with the system deployment, not with a host `./install-apps`

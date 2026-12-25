@@ -803,9 +803,8 @@ select host Cargo with workspace checks. If a selection confined
 to the mail crate has drifted from the pinned dependencies, the entire
 Cargo preflight runs. The builder and feed derive their default vendor
 plan from every recipe lock, including those outside the desktop graph.
-Changes confined to `td-mta-schema` and `td-mta-pg2db` select
+Changes confined to `td-mta-schema` select
 host Cargo with workspace checks. Other paths retain their usual gates.
-The PostgreSQL conversion oracle runs on main.
 
 A file under `builder/src/`, or `builder/Cargo.toml`, runs the
 builder/recipes/engine workspace legs, not every crate's, unless

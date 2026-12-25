@@ -199,9 +199,7 @@ may expose those directories. This matches the editor's trusted-owner plus
 sticky ancestor policy; components requiring mode-0755 root or forbidding
 all shared write bits use the explicit `TD_TEST_TRUSTED_ROOT=private` mode.
 That mode makes only the disposable namespace root mode 0755 and its `/tmp`
-mode 0700, after checking both belong to the non-root caller. The native
-PostgreSQL mail fixtures use this mode for protected connection files and
-service directories. Host directory permissions remain unchanged.
+mode 0700, after checking both belong to the non-root caller. Host directory permissions remain unchanged.
 For the explicit forge VM qualification, `private-kvm` combines these
 private directories with the same pinned KVM device as `kvm`. Ordinary
 private-root tests keep no KVM access. An internal
@@ -337,98 +335,13 @@ check host's user namespace. For a separate Cargo target under `/tmp`,
 the fixture retains only its own CLI from the canonical profile
 directory and the TLS peer from the test executable's directory.
 
-Branch `ready` runs the database-independent td-postgres and td-mta
-suites, including the native TLS peer. Main's required `postgres-integration`
-step runs the td-postgres real-server test, the mail fixtures and the restore
-drill. It builds the checkout's td-mail binary and td-net unit-test executable
-offline, and td-db-server and td-mta-pg2db for the deployment's td-db
-rehearsal case, named to it in TD_MTA_TEST_TDDB_SERVER and
-TD_MTA_TEST_PG2DB. Native source preparation
-warms both locked external closures; each build verifies its archived inputs.
-Cargo artifact records identify the helper executables inside the selected
-target directory. Ambient TD_MTA_TEST_MAIL, TD_MTA_TEST_FETCH,
-TD_MTA_TEST_TDDB_SERVER and TD_MTA_TEST_PG2DB cannot replace them.
-The integration wrapper runs the exact ignored PostgreSQL read,
-plain-text send, foreground-service, schema-bounds, uploads,
-email-views, SMTP-owner, deployment WAL replay, service-login
-provisioning, socket writer fence, PostgreSQL minor-release check and
-td-db rehearsal cases, each in its own process.
-The separate `pg2db-integration` step runs td-mta-pg2db's ignored
-real-PostgreSQL case with the same first `initdb` on PATH; it makes its
-store with td-mta's migrations, not the td-mta executable.
-Each requires a positive passing libtest summary and exit success. The
-other ignored `postgres_probe` cases, the performance harness aside,
-run only by hand: one `--exact` case per `cargo test --release` process,
-with `TD_TEST_TRUSTED_ROOT=private` and TD_MTA_TEST_MAIL and
-TD_MTA_TEST_FETCH naming the helpers. Concurrent cases in one process
-contend for td-mta's process-wide configuration and TLS-generation
-tickets, which take one attempt, and fail setup. These native cases
-use the host release profile with debug information retained, matching the
-native MTA build and performance harness. Their real operation deadlines
-include hashing and TLS; an unoptimized full-size body hash can exhaust a
-deadline before database work starts. Ordinary unit and documentation tests
-retain the test profile. This does not change target compiler flags or relax
-an operation deadline.
-The integration host needs System V shared memory and PostgreSQL 17 on
-`PATH`. The td-postgres real-server test starts its cluster from the first
-`initdb`, with `postgres` and `pg_ctl` beside it. The native tests
-resolve the first `initdb` to its package directory, which must also hold `postgres`,
-`pg_ctl`, `psql`, `pg_dump`, `pg_restore`, `pg_receivewal`, `pg_basebackup`
-and `pg_verifybackup`, and `postgres --version` must report release 17.
-The integration step also checks that the first `initdb` resolves
-to a supported restore-drill package and that its companion tools can run.
-Use a Guix PostgreSQL 17 profile or store package, Debian's
-`/usr/lib/postgresql/17`, the extracted deployment's
-`/opt/td-mta/postgresql/usr/lib/postgresql/17`, the RPM layout
-`/usr/pgsql-17` or the standard `/usr/local/pgsql` installation.
-The test host needs unprivileged Linux namespaces and PostgreSQL's catalog,
-shared libraries and extensions. The performance harness launches its
-database directly and accepts other PostgreSQL 17 package layouts.
-The deployment fixtures exercise streaming backup and exact recovery, SCRAM
-and per-role grants over a private Unix socket, the socket writer fence,
-the binary switch's minor-release checks and GIN rebuild, and the td-db
-rehearsal's conversion, import, verification and comparison of a seeded
-store under production's database grants, on disposable clusters.
-The native mail leg also runs the host operator’s scheduled logical
-backup, off-host transfer and isolated restore drill
-against a disposable PostgreSQL cluster. The wrapper starts the
-service-login case in its own session, with no controlling terminal, so it
-exercises detached password prompting as the deployed service does; run
-directly from a terminal, that test refuses. The wrapper checks the
-PostgreSQL tools before any test runs and names what is missing; the fixtures
-find the same directory on `PATH` themselves, so no variable names it. The
-fixtures require no existing database service or public endpoint.
-
-td-mta/CONFORMANCE.md records what this native client fixture proves. Its
-private root certificate enters only the isolated fetch test process behind
-cfg(test); shipped fetch trust is unchanged.
-Ordinary and portable mail tests leave this host fixture ignored. Helper
-processes are killed and reaped by their owning fixture, and all mailbox,
-credential, client-cache and download data live under private temporary roots.
-This host test preparation does not add a target artifact dependency.
-
-# Mail performance harness
-
-td-mta's performance harness runs on demand, never in a gate or `ready`:
-
-```text
-td-builder gate-crates crypto-cargo perf --manifest-path td-mta/Cargo.toml
-```
-
-It warms the td-mta sources itself, needs the same PostgreSQL 17 `PATH`,
-and runs the one ignored `real_postgres_performance_harness` case in
-release, with the release build's profile, under the private trusted
-root, through the same bounded output and passing-summary check.
-`TD_MTA_PERF_IDLE_SECONDS` (default 30), `TD_MTA_PERF_SMTP_STREAMS` (4,
-at most 4), `TD_MTA_PERF_SMTP_MESSAGES` (25 per stream; all streams
-together at most 100, the burst one SMTP peer may deliver) and
-`TD_MTA_PERF_JMAP_READERS` (2, at most 6) size it; the defaults take
-about five minutes. Its `td-mta-perf` lines are the report;
-td-mta/CONFORMANCE.md says what each measures.
+td-postgres and td-mta tests need no database: the client's run against
+in-memory and Unix-socket peers, the mail server's against its native TLS
+peer, protocol transcripts and the statements' text.
 
 # TLS session contention harness
 
-td-crypto's session contention run is on demand too:
+td-crypto's session contention run is on demand, never in a gate or `ready`:
 
 ```text
 td-builder gate-crates crypto-cargo perf --manifest-path td-crypto/Cargo.toml
@@ -456,7 +369,7 @@ taskset -c 7 td-builder gate-crates crypto-portable-leakage --artifact .td-build
 The second command runs the two ignored cases, td-primitives'
 `leakage_tests::timing_leakage` and td-crypto's
 `pem::tests::pem_timing_leakage`, with one test thread, through the same
-bounded output and passing-summary check as the mail performance
+bounded output and passing-summary check as the contention
 harness. `TD_LEAKAGE_SAMPLES` (default 1000000) sets the samples per path;
 a value that is not a count refuses.
 At the default it takes about half an hour on a Ryzen 7 5700G

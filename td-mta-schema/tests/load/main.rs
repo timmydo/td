@@ -1,6 +1,5 @@
-//! td-db at td-mta's production shape and load (the PostgreSQL-to-td-db
-//! plan's landing 5), harness-free: a generated production-shaped
-//! store built through td-mta's statements, a mixed workload over the
+//! td-db at a personal mail server's shape and load, harness-free: a
+//! generated store built through td-mta's statements, a mixed workload over the
 //! server's role sockets, Mailbox/get's counters timed and held to a
 //! recount by paging that ports PostgreSQL's aggregate, commit and sync
 //! latency, and a crash soak that SIGKILLs the serving process under
@@ -393,7 +392,7 @@ fn load_phase(o: &Opts) {
     drop(front);
     // The mixed workload.
     let mix = if o.deployment {
-        // 16 peer keys at 120 messages per hour each (PRODUCTION.md).
+        // 16 peer keys at 120 messages per hour each.
         // Add a frontend writer, polling relay and three active readers.
         work::Mix {
             readers: 3,

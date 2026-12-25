@@ -949,7 +949,7 @@ existing step. Each step checks its own guest or management evidence.
 | Remote desktop | A locked enrolled desktop accepts the stock viewer over SSH from a second KVM guest. The host reads physical scanout and sends attention keys independently of the viewer. |
 
 The integration runner boots the machines for each run and records the
-observed verdict. The PostgreSQL steps retain their existing native runners. The
+observed verdict. The
 `vm-workspace` step runs the workspace and enrollment cases using
 td-vm's own disk operations. The independent `vm-lifecycle` step runs
 two real KVM guests on

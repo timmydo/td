@@ -1,8 +1,6 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
-//! td-mta-schema: td-mta's tables as a td-db schema (`mail.tdb`), and
-//! the mapping of every table of td-mta's PostgreSQL schema onto it
-//! ([`map`]), which the converter from PostgreSQL reads.
+//! td-mta-schema: td-mta's tables as a td-db schema.
 //!
 //! The schema is `mail.tdb`'s tables followed by `statements.tdb`'s
 //! roles and statements, one source. td-db's compiler and planner check
@@ -10,7 +8,6 @@
 //! the statements in td-db's executor.
 
 pub mod fit;
-pub mod map;
 
 /// Lifetime of a new mail transaction in milliseconds.
 pub const OPERATION_EXPIRY_MS: u64 = 180_000;
@@ -29,9 +26,23 @@ pub const SCHEMA: &str = concat!(
     include_str!("../statements.tdb")
 );
 
-/// The PostgreSQL schema version [`map`] maps: td-mta's
-/// `postgres_schema::VERSION`.
-pub const SOURCE_VERSION: u32 = 46;
+/// The bytes whose SHA-256 is `imports.source_ref`, into `out`: each of
+/// `account` and `object` as a big-endian `u16` length and its bytes.
+/// Its length, or `None` if a part is over `u16::MAX` bytes or `out`
+/// is short.
+pub fn source_ref_preimage(account: &[u8], object: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut at = 0usize;
+    for part in [account, object] {
+        let len = u16::try_from(part.len()).ok()?.to_be_bytes();
+        let end = at.checked_add(2)?.checked_add(part.len())?;
+        let dst = out.get_mut(at..end)?;
+        let (head, tail) = dst.split_at_mut(2);
+        head.copy_from_slice(&len);
+        tail.copy_from_slice(part);
+        at = end;
+    }
+    Some(at)
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]

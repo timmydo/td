@@ -1,24 +1,29 @@
 # The td mail server
 
-td-mta runs on a td server image and keeps everything in one td-db store.
+The mail server is a machine of its own on Azure that runs td and nothing
+but mail. It keeps all mail in one database file, sends outgoing mail
+through a smart host, and is backed up once a day by another machine. An
+account moves in by copying its mail from the old server, which keeps
+running, and then changing DNS.
+
 This document owns the server: what it consists of, what it leaves out, how
 the image carries it and how an account moves in from another server. The
-[td-db documentation](../td-db/README.md) owns the engine,
+[td-db documentation](../td-db/README.md) owns the database engine,
 [QUEUE.md](QUEUE.md) the outgoing queue, [ACME.md](ACME.md) certificates and
 [MIGRATION.md](MIGRATION.md) the archive format.
 
 ## Status
 
-This is the contract the code is being brought to. Until `td-mta serve` runs
-on td-db:
+This server does not run yet: this is the contract the code is being brought
+to. Until `td-mta serve` runs on td-db:
 
 - the PostgreSQL service this crate still contains is not a supported
   deployment. It stays only so that the crate has a working server until
   the change that replaces it, and that change deletes it;
-- a fix for a server that already runs the PostgreSQL release is made on a branch
-  from the last main commit that holds that service with its deploy tool, or
-  from the revision the server runs, never on main. Main gives such a server
-  no update, and there is no in-place conversion;
+- main gives a server that already runs the PostgreSQL release no update,
+  and cannot convert it in place. An urgent fix for it is made on a branch
+  from the last main commit that holds that service with its deploy tool,
+  or from the revision the server runs;
 - where another document of this crate describes PostgreSQL, it describes
   that service, and this document wins for anything new.
 
@@ -79,7 +84,8 @@ bad update is repaired by the next one.
 ### The machine
 
 The server runs on Microsoft Azure, in a machine, network and address that
-td-infra creates and that share nothing with any other server. Nothing in the
+[td-infra](../td-infra/MAIL.md) creates and that share nothing with any other
+server. Nothing in the
 image depends on Azure beyond the metadata every td server image reads at
 first boot ([cloud images](../td-svc/DESIGN.md#cloud-images)).
 
