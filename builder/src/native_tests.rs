@@ -849,7 +849,14 @@ mod tests {
 
     #[test]
     fn native_command_pins_the_tool_and_only_runs_ignored_native_cases() {
-        for unit in [Some("--lib"), Some("--bins"), None] {
+        for (unit, units) in [
+            (Some("--lib"), None),
+            (Some("--lib"), Some("key::")),
+            (Some("--bins"), None),
+            (Some("--bins"), Some("key::")),
+            (None, None),
+            (None, Some("key::")),
+        ] {
             let fixture = test_command(
                 Path::new("/repo"),
                 "td-editor/Cargo.toml",
@@ -858,7 +865,7 @@ mod tests {
                 Some((
                     Fixture {
                         feature: "test-file-barrier",
-                        units: Some("key::"),
+                        units,
                         target: Path::new("/repo/private"),
                         build: Path::new("/repo/objects"),
                     },
@@ -883,7 +890,11 @@ mod tests {
                 .any(|(key, value)| key == "CARGO_BUILD_BUILD_DIR"
                     && value == Some("/repo/objects".as_ref())));
             assert_eq!(args.contains(&"--bins"), unit == Some("--bins"));
-            assert_eq!(args.last() == Some(&"key::"), unit.is_some());
+            // The filter, or else the last flag every unit run has.
+            if let Some(unit) = unit {
+                assert_eq!(args.last(), Some(&units.unwrap_or(unit)), "{args:?}");
+            }
+            assert_eq!(args.contains(&"key::"), unit.is_some() && units.is_some());
             assert_eq!(
                 args.contains(&"native_compositor::fixture::"),
                 unit.is_none()

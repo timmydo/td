@@ -18113,6 +18113,24 @@ mod tests {
         );
     }
 
+    /// Only td-agent's fixture build leaves its other unit tests to the
+    /// ordinary run.
+    #[test]
+    fn the_unit_filter_is_td_agents_alone() {
+        assert_eq!(fixture_units("td-agent"), Some("key::"));
+        for krate in ["td-editor", "td-pass"] {
+            assert_eq!(fixture_units(krate), None, "{krate}");
+        }
+        let Ok(roster) = discover_gate_crates(&repo_root()) else {
+            eprintln!("SKIP: no roster crates (builder-only sandbox)");
+            return;
+        };
+        for krate in roster.iter().filter(|k| k.native_fixture_feature.is_some()) {
+            let filtered = fixture_units(&krate.name).is_some();
+            assert_eq!(filtered, krate.name == "td-agent", "{}", krate.name);
+        }
+    }
+
     #[test]
     fn native_compositor_tests_follow_metadata_without_widening_consumers() {
         let prefix = "[package.metadata.td-gate]\nnative-compositor-tests = true\n";
