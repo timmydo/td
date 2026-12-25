@@ -70,6 +70,9 @@ fn source_inventory_and_parser_boundary_are_closed() {
     assert!(std::fs::read_to_string(root.join("src/main.rs"))
         .unwrap()
         .contains("#![forbid(unsafe_code)]"));
+    // The model takes one file by path: the service model's reader of stat
+    // fields, held to the same rule.
+    let shared = "#[path = \"../../td-svc-model/src/stat_fields.rs\"]\nmod stat_fields;\n";
     for name in
         model
             .iter()
@@ -81,7 +84,14 @@ fn source_inventory_and_parser_boundary_are_closed() {
         } else {
             root
         };
-        let source = std::fs::read_to_string(dir.join("src").join(name)).unwrap();
+        let mut source = std::fs::read_to_string(dir.join("src").join(name)).unwrap();
+        if dir == model_root && name == "lib.rs" {
+            assert_eq!(source.matches(shared).count(), 1, "{name}: {shared}");
+            source = source.replacen(shared, "", 1);
+            source.push_str(
+                &std::fs::read_to_string(root.join("../td-svc-model/src/stat_fields.rs")).unwrap(),
+            );
+        }
         for denied in [
             "std::fs",
             "std::process",
