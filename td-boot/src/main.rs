@@ -6303,8 +6303,11 @@ mod tests {
 
         // A record that cannot be read is not a pass either.
         let attempts = fixture.root.join(protocol::ATTEMPTS_DIR);
-        fs::write(attempts.join(&candidate), b"malformed\n").unwrap();
-        assert!(run_acknowledged(&fixture.root, &candidate).is_err());
+        let record = attempts.join(&candidate);
+        fs::write(&record, b"malformed\n").unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        let error = run_acknowledged(&fixture.root, &candidate).unwrap_err();
+        assert!(error.to_string().contains("trailing newline"), "{error}");
 
         // Nor is a volume without its boot directory, or with a link for one.
         let boot = fixture.root.join(protocol::BOOT_DIR);
