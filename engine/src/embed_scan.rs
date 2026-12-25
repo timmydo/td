@@ -51,6 +51,10 @@ pub fn td_dirs_embedded(text: &str) -> Vec<String> {
     out
 }
 
+/// What starts an embed. None holds a space, so blanking a literal never
+/// makes one: code without a marker needs no literal found in it.
+const EMBED_MARKERS: &[&str] = &["#[path", "include_str!", "include_bytes!", "include!"];
+
 /// Each embed in `code`, which has had its comments cut: the byte where its
 /// marker starts and the literal it carries, by the rules `td_dirs_embedded`
 /// states, in marker then file order.
@@ -85,8 +89,12 @@ pub fn embed_literals(code: &str) -> Vec<(usize, String)> {
 /// Literal embeds whose markers are code, rather than text inside a string
 /// or character literal. The caller has already stripped comments.
 pub fn code_embed_literals(code: &str) -> Vec<(usize, String)> {
+    let embeds = embed_literals(code);
+    if embeds.is_empty() {
+        return embeds;
+    }
     let bare = blank_literals(code);
-    embed_literals(code)
+    embeds
         .into_iter()
         .filter(|(at, _)| bare.get(*at..).is_some_and(|rest| !rest.starts_with(' ')))
         .collect()
@@ -95,8 +103,12 @@ pub fn code_embed_literals(code: &str) -> Vec<(usize, String)> {
 /// Whether path or conditional attributes occur in a nested scope whose
 /// module directory cannot be resolved against the containing file alone.
 pub fn has_nested_path_attribute(code: &str) -> bool {
+    let markers = ["#[path", "#[cfg_attr"];
+    if !markers.iter().any(|marker| code.contains(marker)) {
+        return false;
+    }
     let bare = blank_literals(code);
-    ["#[path", "#[cfg_attr"].iter().any(|marker| {
+    markers.iter().any(|marker| {
         bare.match_indices(marker)
             .any(|(at, _)| !is_top_level(&bare, at))
     })
@@ -118,6 +130,9 @@ fn is_top_level(bare: &str, at: usize) -> bool {
 /// attribute this scanner can resolve. Attributes between the path and its
 /// module do not change that path. Inline-module path bases stay uncertain.
 pub fn has_unresolved_modules(code: &str) -> bool {
+    if !code.contains("#[path") {
+        return declares_out_of_line_module(code);
+    }
     declares_out_of_line_module(&without_path_modules(code))
 }
 
@@ -260,6 +275,15 @@ fn module_body_at(code: &str, from: usize) -> Option<usize> {
     matches!(code.get(cur..)?.chars().next()?, ';' | '{').then_some(cur)
 }
 
+/// The bytes `rest` begins with that start no literal and no comment: up to
+/// the first byte `literal_len_at` reads on from, or a `/`. All of those are
+/// ASCII, so the length ends on a character.
+fn plain_len(rest: &str) -> usize {
+    rest.bytes()
+        .position(|b| matches!(b, b'"' | b'\'' | b'r' | b'b' | b'c' | b'/'))
+        .unwrap_or(rest.len())
+}
+
 /// The length of the string or char literal that starts at byte `at` of
 /// `code`, by the rules `strip_comments` steps over them with; None where
 /// none starts there.
@@ -338,21 +362,23 @@ pub fn production_code(text: &str) -> String {
 fn blank(code: &str, spans: &[(usize, usize)]) -> String {
     let mut ordered = spans.to_vec();
     ordered.sort_unstable();
-    let mut remaining = ordered.iter().peekable();
+    // A character belongs to a span when its first byte does.
+    let boundary = |mut at: usize| {
+        while at < code.len() && !code.is_char_boundary(at) {
+            at = at.saturating_add(1);
+        }
+        at.min(code.len())
+    };
     let mut out = String::with_capacity(code.len());
-    for (i, c) in code.char_indices() {
-        while remaining.peek().is_some_and(|(_, end)| *end < i) {
-            remaining.next();
-        }
-        if remaining
-            .peek()
-            .is_some_and(|(start, end)| *start <= i && i <= *end)
-        {
-            (0..c.len_utf8()).for_each(|_| out.push(' '));
-        } else {
-            out.push(c);
-        }
+    let mut at = 0usize;
+    for (start, end) in ordered {
+        let from = boundary(start.max(at));
+        let to = boundary(end.saturating_add(1).max(from));
+        out.push_str(code.get(at..from).unwrap_or(""));
+        (from..to).for_each(|_| out.push(' '));
+        at = to;
     }
+    out.push_str(code.get(at..).unwrap_or(""));
     out
 }
 
@@ -505,11 +531,14 @@ pub fn blank_literals(code: &str) -> String {
     let mut literals = Vec::new();
     let mut at = 0usize;
     while let Some(rest) = code.get(at..).filter(|r| !r.is_empty()) {
-        if let Some(len) = literal_len_at(code, at) {
+        let plain = plain_len(rest);
+        if plain > 0 {
+            at = at.saturating_add(plain);
+        } else if let Some(len) = literal_len_at(code, at) {
             literals.push((at, at.saturating_add(len).saturating_sub(1)));
             at = at.saturating_add(len.max(1));
         } else {
-            at = at.saturating_add(rest.chars().next().map_or(1, char::len_utf8));
+            at = at.saturating_add(1);
         }
     }
     blank(code, &literals)
@@ -558,8 +587,11 @@ pub fn has_computed_embed_beyond_out_dir(code: &str) -> bool {
 /// How many embed markers in `code` (comments cut), outside literals,
 /// carry no literal path.
 fn computed_embeds(code: &str) -> usize {
+    if !has_embed_marker(code) {
+        return 0;
+    }
     let bare = blank_literals(code);
-    let markers = ["#[path", "include_str!", "include_bytes!", "include!"]
+    let markers = EMBED_MARKERS
         .iter()
         .map(|m| bare.matches(m).count())
         .sum::<usize>();
@@ -587,9 +619,7 @@ fn squeeze_paths(code: &str) -> String {
 /// literal after it or not: a file that may read another, which a nested
 /// read through `concat!` or a macro would otherwise hide.
 pub fn has_embed_marker(code: &str) -> bool {
-    ["#[path", "include_str!", "include_bytes!", "include!"]
-        .iter()
-        .any(|marker| code.contains(marker))
+    EMBED_MARKERS.iter().any(|marker| code.contains(marker))
 }
 
 /// The crate files a module of this crate at repository-relative directory
@@ -757,18 +787,18 @@ pub fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut at = 0usize;
     while let Some(rest) = text.get(at..).filter(|r| !r.is_empty()) {
-        let Some(c) = rest.chars().next() else { break };
-        let literal = literal_len_at(text, at);
-        if let Some(len) = literal {
-            out.push_str(rest.get(..len).unwrap_or(""));
-            at = at.saturating_add(len);
-        } else if rest.starts_with("//") {
+        let kept = match plain_len(rest) {
+            0 => literal_len_at(text, at),
+            plain => Some(plain),
+        };
+        if kept.is_none() && rest.starts_with("//") {
             at = at.saturating_add(rest.find('\n').unwrap_or(rest.len()));
-        } else if rest.starts_with("/*") {
+        } else if kept.is_none() && rest.starts_with("/*") {
             at = at.saturating_add(block_comment_len(rest, &mut out));
         } else {
-            out.push(c);
-            at = at.saturating_add(c.len_utf8());
+            let len = kept.unwrap_or(1);
+            out.push_str(rest.get(..len).unwrap_or(""));
+            at = at.saturating_add(len);
         }
     }
     out

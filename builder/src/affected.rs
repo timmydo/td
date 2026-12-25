@@ -4750,6 +4750,8 @@ fn run_cargo_groups_on(
         }
         _ => misses.unavailable = cmds.len(),
     }
+    // The groups run on the memory its sources held.
+    drop(memo);
     if !reuse {
         misses = crate::check_timing::Misses {
             forced: cmds.len(),
@@ -5622,7 +5624,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "1fdd65c0485195a30ee74fac3cce70176761f5f0795878b4cc31b9f180ba2e7c";
+    "975216a63d7f0583a880fe1ff51f8eff98caa2cfd96579980a47a08f2db841e8";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -7483,12 +7485,24 @@ fn crate_readers(root: &Path, roster: &[GateCrate]) -> Result<Vec<(String, Vec<S
     Ok(crate_reader_graph(root, roster)?.readers)
 }
 
+/// What a closure reads of a crate that names another: its source, its
+/// manifest and whether every local import of it was followed.
+struct ConsumerInputs {
+    source: source_reads::Source,
+    manifest: String,
+    complete: bool,
+}
+
+type Consumers = std::collections::BTreeMap<String, ConsumerInputs>;
+
 /// Kept by operations that hold the source tree still while selecting checks.
 #[derive(Default)]
 struct ReaderGraphMemo {
     root: Option<PathBuf>,
     roster: Vec<GateCrate>,
     graph: CrateReaderGraph,
+    /// The consumers a closure has read.
+    consumers: Consumers,
     /// The readers of each outside document asked about.
     documents: Vec<(String, Vec<String>)>,
 }
@@ -7501,10 +7515,21 @@ impl ReaderGraphMemo {
                 root: Some(root.to_path_buf()),
                 roster: roster.to_vec(),
                 graph,
+                consumers: Consumers::new(),
                 documents: Vec::new(),
             };
         }
         Ok(&self.graph)
+    }
+
+    /// `graph`, and the consumers read for it so far.
+    fn closure(
+        &mut self,
+        root: &Path,
+        roster: &[GateCrate],
+    ) -> Result<(&CrateReaderGraph, &mut Consumers), String> {
+        self.graph(root, roster)?;
+        Ok((&self.graph, &mut self.consumers))
     }
 
     fn document_readers(
@@ -7691,17 +7716,10 @@ fn narrow_cargo_commands(
     let Some(mut selected) = changed_roster_crates(roster, changed) else {
         return Ok(all);
     };
-    let mut memo = memo;
+    let mut own = ReaderGraphMemo::default();
+    let memo = memo.unwrap_or(&mut own);
     for document in changed.iter().filter(|p| outside_document(roster, p)) {
-        let found;
-        let readers = match memo.as_deref_mut() {
-            Some(owner) => owner.document_readers(admission, root, roster, document)?,
-            None => {
-                found = document_readers(admission, root, roster, document)?;
-                &found
-            }
-        };
-        for reader in readers {
+        for reader in memo.document_readers(admission, root, roster, document)? {
             push_unique(&mut selected, reader);
         }
     }
@@ -7726,14 +7744,7 @@ fn narrow_cargo_commands(
             return Ok(all);
         }
     }
-    let uncached;
-    let graph = match memo {
-        Some(owner) => owner.graph(root, roster)?,
-        None => {
-            uncached = crate_reader_graph(root, roster)?;
-            &uncached
-        }
-    };
+    let (graph, consumers) = memo.closure(root, roster)?;
     if changed.iter().any(|p| recipe_definition(p)) && graph.recipe_definitions {
         return Ok(all);
     }
@@ -7753,7 +7764,7 @@ fn narrow_cargo_commands(
         }
     }
     let readers = &graph.readers;
-    close_over_changed_readers(root, roster, &mut selected, readers, changed)?;
+    close_over_changed_readers(root, roster, &mut selected, readers, consumers, changed)?;
     if private_compositor {
         // The agent's own readers still close over the entire graph,
         // including the compositor if the agent independently reaches it.
@@ -8323,6 +8334,7 @@ fn close_over_changed_readers(
     roster: &[GateCrate],
     selected: &mut Vec<String>,
     readers: &[(String, Vec<String>)],
+    inputs: &mut Consumers,
     changed: &[String],
 ) -> Result<(), String> {
     // A path outside the crates may have selected any of them, for more
@@ -8338,7 +8350,6 @@ fn close_over_changed_readers(
     });
     let mut pending: Vec<(String, bool)> = selected.iter().map(|s| (s.clone(), own)).collect();
     let mut full = Vec::new();
-    let mut inputs = std::collections::BTreeMap::new();
     let beyond = beyond_first_hop(root, roster, changed);
     while let Some((donor, precise)) = pending.pop() {
         if full.contains(&donor) {
@@ -8365,21 +8376,42 @@ fn close_over_changed_readers(
                 let Some(reader) = roster.iter().find(|c| c.name == *consumer) else {
                     return Err(format!("reader {consumer} is outside the crate roster"));
                 };
-                if let Some((files, beyond)) = scope {
+                // Owed in full already, and so are its own readers.
+                if full.contains(consumer)
+                    || pending
+                        .iter()
+                        .any(|(name, precise)| name == consumer && !precise)
+                {
+                    continue;
+                }
+                let whole = reader.path_dependencies.contains(&donor)
+                    || (reader.native_compositor_tests && donor == "td-compositor")
+                    || (consumer == "td-mta" && donor == "td-mail");
+                if let Some((files, beyond)) = scope.filter(|_| !whole) {
                     if !inputs.contains_key(consumer) {
+                        let (text, manifest, complete) =
+                            crate_reader_scope_inputs(root, reader, source_reads::Scope::Roster)?;
                         inputs.insert(
                             consumer.clone(),
-                            crate_reader_scope_inputs(root, reader, source_reads::Scope::Roster)?,
+                            ConsumerInputs {
+                                source: source_reads::Source::new(text),
+                                manifest,
+                                complete,
+                            },
                         );
                     }
-                    let Some((text, manifest, complete)) = inputs.get(consumer) else {
+                    let Some(read) = inputs.get(consumer) else {
                         return Err(format!("missing reader inputs for {consumer}"));
                     };
-                    let whole = !complete
-                        || manifest_names(manifest, &donor)
-                        || (reader.native_compositor_tests && donor == "td-compositor")
-                        || (consumer == "td-mta" && donor == "td-mail");
-                    if !whole && !source_reads::may_read_changed(root, text, &donor, files, beyond)?
+                    if read.complete
+                        && !manifest_names(&read.manifest, &donor)
+                        && !source_reads::may_read_changed(
+                            root,
+                            &read.source,
+                            &donor,
+                            files,
+                            beyond,
+                        )?
                     {
                         continue;
                     }
@@ -10452,6 +10484,22 @@ mod tests {
             .is_empty());
         assert_eq!(journal.graph(&two, &roster[..1]).unwrap().readers.len(), 1);
         assert_eq!(render.graph(&one, &roster).unwrap().readers[0].1, ["td-bb"]);
+
+        // A closure reads a consumer once, and never for another tree.
+        assert!(render.consumers.is_empty());
+        let mut read = |held: &str| {
+            let output =
+                super::path_output(&admission, Some(&mut render), &one, "td-aa/src/lib.rs");
+            assert!(output.contains("td-bb/Cargo.toml"), "{output}");
+            assert_eq!(render.consumers.len(), 1);
+            let bb = render.consumers.get_mut("td-bb").unwrap();
+            assert!(bb.manifest.ends_with(held), "{}", bb.manifest);
+            bb.manifest.push_str("# held\n");
+        };
+        read("version = \"0.1.0\"\n");
+        read("# held\n");
+        render.graph(&two, &roster).unwrap();
+        assert!(render.consumers.is_empty());
     }
 
     /// The one-pass scan finds exactly the crate directories the one-name
@@ -13336,7 +13384,15 @@ mod tests {
         let closes = |changed: &[&str]| {
             let changed: Vec<String> = changed.iter().map(|p| p.to_string()).collect();
             let mut selected = vec!["td-aa".to_string()];
-            close_over_changed_readers(&root, &roster, &mut selected, &readers, &changed).unwrap();
+            close_over_changed_readers(
+                &root,
+                &roster,
+                &mut selected,
+                &readers,
+                &mut Consumers::new(),
+                &changed,
+            )
+            .unwrap();
             selected.iter().any(|s| s == "td-cc")
         };
         let own = "td-aa/src/other.rs";
@@ -17082,8 +17138,15 @@ mod tests {
                 vec![document.to_string(), "td-aa/src/other.rs".to_string()],
             ] {
                 let mut selected = vec!["td-aa".to_string()];
-                close_over_changed_readers(&root, &roster, &mut selected, &readers, &changed)
-                    .unwrap();
+                close_over_changed_readers(
+                    &root,
+                    &roster,
+                    &mut selected,
+                    &readers,
+                    &mut Consumers::new(),
+                    &changed,
+                )
+                .unwrap();
                 assert_eq!(selected, ["td-aa", "td-bb"], "{changed:?}");
             }
         }

@@ -25,6 +25,7 @@ impl Beyond<'_> {
         {
             return true;
         }
+        let mut literals = None;
         for (slash, _) in code.match_indices('/') {
             let Some((at, name)) = self.crate_before(code, slash) else {
                 continue;
@@ -32,7 +33,8 @@ impl Beyond<'_> {
             if !starts_a_name(code.get(..at).unwrap_or("")) {
                 continue;
             }
-            match named_files(code, name) {
+            let literals = literals.get_or_insert_with(|| Literals::new(code));
+            match named_files(code, literals, name) {
                 Some(files) => follow(files),
                 None => return true,
             }
@@ -65,20 +67,67 @@ impl Beyond<'_> {
     }
 }
 
-/// Whether the files of `donor` that `text` names reach a changed one.
+/// The parts of some source text every scan for a crate's name needs.
+struct Literals {
+    /// `joined_literals` of the text.
+    joined: String,
+    boundaries: Vec<usize>,
+    /// The paths its embeds carry, those of escaped Rust fixtures included.
+    embedded: Vec<String>,
+}
+
+impl Literals {
+    fn new(text: &str) -> Self {
+        let (joined, boundaries) = joined_literals(text);
+        let fixture_code = text.replace("\\\"", "\"");
+        let mut embedded: Vec<String> = embed_literals(&fixture_code)
+            .into_iter()
+            .map(|(_, literal)| literal)
+            .collect();
+        embedded.extend(
+            conditional_paths(&fixture_code)
+                .into_iter()
+                .map(|(path, _)| path),
+        );
+        Self {
+            joined,
+            boundaries,
+            embedded,
+        }
+    }
+}
+
+/// A crate's expanded source, scanned once for all the crates it may read.
+pub(super) struct Source {
+    text: String,
+    literals: Literals,
+    computed: bool,
+}
+
+impl Source {
+    pub(super) fn new(text: String) -> Self {
+        Self {
+            computed: has_computed_embed(&strip_comments(&text)),
+            literals: Literals::new(&text),
+            text,
+        }
+    }
+}
+
+/// Whether the files of `donor` that `source` names reach a changed one.
 /// Unknown or assembled paths retain the whole-crate edge. `beyond` follows
 /// what those files name in every crate, not in `donor` alone.
 pub(super) fn may_read_changed(
     root: &Path,
-    text: &str,
+    source: &Source,
     donor: &str,
     changed: &[String],
     beyond: Option<&Beyond<'_>>,
 ) -> Result<bool, String> {
-    if has_computed_embed(&strip_comments(text)) || (donor == "td-agent" && agent_directory(text)) {
+    if source.computed || (donor == "td-agent" && agent_directory(&source.text)) {
         return Ok(true);
     }
-    let Some(mut pending) = named_files(text, donor) else {
+    let Some(mut pending) = named_files(&source.text, &source.literals, donor) else {
         return Ok(true);
     };
     let mut visited = Vec::new();
@@ -141,7 +190,9 @@ pub(super) fn may_read_changed(
         let mut follow = |files: Vec<String>| pending.extend(files);
         let uncertain = match beyond {
             Some(beyond) => beyond.may_find(&code, follow),
-            None => named_files(&code, donor).map(&mut follow).is_none(),
+            None => named_files(&code, &Literals::new(&code), donor)
+                .map(&mut follow)
+                .is_none(),
         };
         if uncertain {
             return Ok(true);
@@ -206,7 +257,7 @@ fn starts_a_name(prefix: &str) -> bool {
 
 /// All directory mentions must finish as literal file paths. A directory,
 /// placeholder, escape or parent traversal cannot establish a narrow scope.
-fn named_files(text: &str, donor: &str) -> Option<Vec<String>> {
+fn named_files(text: &str, literals: &Literals, donor: &str) -> Option<Vec<String>> {
     let needle = format!("{donor}/");
     let mut files = Vec::new();
     let mut rest = text;
@@ -234,28 +285,16 @@ fn named_files(text: &str, donor: &str) -> Option<Vec<String>> {
         files.push(file.to_string());
     }
     // Concatenated fragments that hide the directory name stay broad.
-    if split_directory(text, &needle) {
+    if splits_directory(text, &literals.joined, &literals.boundaries, &needle) {
         return None;
     }
     // Runtime path manipulation is not an exact import. Count every mention
     // against literal embeds, including escaped Rust source fixtures. A
     // second use of the same path outside an embed still widens the edge.
-    let fixture_code = text.replace("\\\"", "\"");
-    let mut literals: Vec<String> = embed_literals(&fixture_code)
-        .into_iter()
-        .map(|(_, literal)| literal)
-        .collect();
-    literals.extend(
-        conditional_paths(&fixture_code)
-            .into_iter()
-            .map(|(path, _)| path),
-    );
-    let mut embedded: Vec<String> = literals
-        .into_iter()
-        .filter_map(|literal| {
-            let at = literal.find(&needle)?;
-            Some(literal.get(at..)?.to_string())
-        })
+    let mut embedded: Vec<&str> = literals
+        .embedded
+        .iter()
+        .filter_map(|literal| literal.get(literal.find(&needle)?..))
         .collect();
     for file in &files {
         let position = embedded.iter().position(|path| path == file)?;
@@ -335,6 +374,11 @@ fn conditional_paths(code: &str) -> Vec<(String, bool)> {
 /// import. A boundary inside the directory spelling makes its reads uncertain.
 pub(super) fn split_directory(text: &str, needle: &str) -> bool {
     let (joined, boundaries) = joined_literals(text);
+    splits_directory(text, &joined, &boundaries, needle)
+}
+
+/// `split_directory` of `text` with its `joined_literals`.
+fn splits_directory(text: &str, joined: &str, boundaries: &[usize], needle: &str) -> bool {
     // A program name followed by an unrelated absolute argument is not a
     // source-directory spelling. Check slash-only splits within concat!
     // expressions, while splits inside the crate name remain uncertain.
@@ -364,6 +408,11 @@ fn string_literals(text: &str) -> impl Iterator<Item = &str> {
     let mut at = 0usize;
     std::iter::from_fn(move || {
         while let Some(rest) = text.get(at..) {
+            let plain = rest
+                .bytes()
+                .position(|b| matches!(b, b'"' | b'\'' | b'r'))?;
+            at = at.saturating_add(plain);
+            let rest = rest.get(plain..)?;
             let c = rest.chars().next()?;
             let before = text.get(..at).and_then(|t| t.chars().next_back());
             let raw = c == 'r'
@@ -377,10 +426,9 @@ fn string_literals(text: &str) -> impl Iterator<Item = &str> {
                     return Some(body);
                 }
             }
-            at = at.saturating_add(if c == '\'' {
-                char_literal_len(rest).max(1)
-            } else {
-                c.len_utf8()
+            at = at.saturating_add(match c {
+                '\'' => char_literal_len(rest).max(1),
+                _ => 1,
             });
         }
         None
@@ -756,7 +804,8 @@ mod tests {
     }
 
     fn reads(root: &Path, text: &str, changed: &str) -> bool {
-        may_read_changed(root, text, "td-aa", &[changed.to_string()], None).unwrap()
+        let source = Source::new(text.to_string());
+        may_read_changed(root, &source, "td-aa", &[changed.to_string()], None).unwrap()
     }
 
     #[test]
@@ -769,7 +818,7 @@ mod tests {
             let code = format!("{fixture}\n{extra}");
             let mut text = format!("prefix\n{code}");
             omit_agent_fixtures(path, &code, &mut text, "prefix\n".len());
-            may_read_changed(&root, &text, "td-agent", &changes, None).unwrap()
+            may_read_changed(&root, &Source::new(text), "td-agent", &changes, None).unwrap()
         };
         assert!(!reads(reader, ""));
         assert!(reads(Path::new("td-other/src/lib.rs"), ""));
