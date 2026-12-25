@@ -242,15 +242,25 @@ fn status(sh: &mut Shell, code: i32) -> R<()> {
     Ok(())
 }
 
-/// Write to stdout, setting `$?`: 0 on success, 1 on an I/O error (so a write to a
-/// closed descriptor, `echo hi >&-`, fails visibly instead of silently
-/// succeeding). Callers must NOT overwrite the status afterward.
+/// Write to stdout, setting `$?`: 0 on success, 1 on an I/O error, which is
+/// reported. Callers must NOT overwrite the status afterward.
 fn out(sh: &mut Shell, bytes: &[u8]) -> R<()> {
+    out_with(sh, bytes, 0)
+}
+
+/// `out`, with the status a write that succeeds leaves.
+fn out_with(sh: &mut Shell, bytes: &[u8], code: i32) -> R<()> {
     match write_fd(sh, 1, bytes) {
-        Ok(()) => sh.set_status(0),
+        Ok(()) => sh.set_status(code),
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Err(sigpipe()),
-        Err(_) => sh.set_status(1),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            return Err(crate::interrupt::Interrupted.into())
+        }
+        Err(e) => {
+            err_line(sh, &format!("write error: {}", exec::strerror(&e)));
+            sh.set_status(1);
+        }
     }
     Ok(())
 }
@@ -350,13 +360,7 @@ fn printf(sh: &mut Shell, argv: &[String]) -> R<()> {
     for e in &errors {
         err_applet(sh, e);
     }
-    match write_fd(sh, 1, &out_buf) {
-        Ok(()) => sh.set_status(if error { 1 } else { 0 }),
-        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => return Err(Sig::Allocation),
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Err(sigpipe()),
-        Err(_) => sh.set_status(1),
-    }
-    Ok(())
+    out_with(sh, &out_buf, i32::from(error))
 }
 
 fn exit(sh: &mut Shell, argv: &[String]) -> R<()> {
@@ -1998,25 +2002,15 @@ fn single_quote(s: &str) -> String {
 fn alias(sh: &mut Shell, argv: &[String]) -> R<()> {
     let mut ret = 0;
     if argv.len() == 1 {
-        let listing: Vec<String> = sh
+        let listing: String = sh
             .aliases
             .iter()
             .map(|(name, value)| format!("{name}={}\n", single_quote(value)))
             .collect();
-        for line in listing {
-            // A failed write is reported, as it is for every other builtin that
-            // prints (see `out`), rather than silently succeeding -- and a
-            // BROKEN one ends the shell there, for the reason `sigpipe` gives.
-            match write_fd(sh, 1, line.as_bytes()) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                    return Err(Sig::Allocation)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Err(sigpipe()),
-                Err(_) => ret = 1,
-            }
+        if listing.is_empty() {
+            return status(sh, 0);
         }
-        return status(sh, ret);
+        return out(sh, listing.as_bytes());
     }
     for arg in argv.iter().skip(1) {
         // Bytes, not chars: the `=` is looked for from the second BYTE, and a
@@ -2034,19 +2028,8 @@ fn alias(sh: &mut Shell, argv: &[String]) -> R<()> {
             None => match sh.aliases.get(arg) {
                 Some(value) => {
                     let line = format!("{arg}={}\n", single_quote(value));
-                    // Same rule as `out` and the bare listing above: a BROKEN
-                    // pipe ends the writer, or `while :; do alias a; done |
-                    // head -1` spins forever on a reader that is gone.
-                    match write_fd(sh, 1, line.as_bytes()) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                            return Err(Sig::Allocation)
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-                            return Err(sigpipe())
-                        }
-                        Err(_) => ret = 1,
-                    }
+                    out_with(sh, line.as_bytes(), ret)?;
+                    ret = sh.status;
                 }
                 None => {
                     err_raw(sh, &format!("alias: {arg} not found"));
@@ -5455,6 +5438,35 @@ mod tests {
         assert_eq!((status, out.as_str()), (2, ""));
         assert!(err.contains("not found"), "{err:?}");
         std::fs::remove_dir_all(base.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_is_reported() {
+        for (src, name) in [
+            ("echo hi > /dev/full", "echo"),
+            ("printf hi > /dev/full", "printf"),
+            ("pwd > /dev/full", "pwd"),
+            ("alias > /dev/full", "alias"),
+            ("alias b a > /dev/full", "alias"),
+        ] {
+            let (status, out, err) = run_capturing(&format!("alias a=b; {src}; echo $?"));
+            assert_eq!((status, out.as_str()), (0, "1\n"), "{src}");
+            let want = format!("{name}: line 1: write error: No space left on device\n");
+            assert!(err.ends_with(&want), "{src}: {err}");
+        }
+        // Closed, or written to by nobody that reads.
+        let (_, out, err) = run_capturing("echo hi >&-; echo $?");
+        assert_eq!(out, "1\n");
+        assert!(err.contains("write error: "), "{err}");
+        let (_, out, err) = run_capturing("while :; do echo x; done | : ; echo $?");
+        assert_eq!((out.as_str(), err.as_str()), ("0\n", ""));
+        // An interrupt ends the builtin and not only its write.
+        let mut sh = crate::exec::Shell::new_for_test();
+        sh.interrupts = crate::interrupt::Interrupts::Abandon(u32::MAX);
+        sh.aliases.insert("a".into(), "b".into());
+        let ended = super::alias(&mut sh, &["alias", "a", "left=1"].map(String::from));
+        assert!(matches!(ended, Err(crate::exec::Sig::Interrupt(130))));
+        assert!(sh.aliases.get("left").is_none());
     }
 
     /// A file that is not UTF-8 is refused like one that cannot be opened, and

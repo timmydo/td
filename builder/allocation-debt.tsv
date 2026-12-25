@@ -3642,7 +3642,7 @@ td-sh/src/bin/spec_helpers.rs	allocation-macro	26
 td-sh/src/bin/spec_helpers.rs	heap-owner	5
 td-sh/src/bin/spec_helpers.rs	unchecked-growth-or-clone	116
 td-sh/src/builtin.rs	allocating-conversion	41
-td-sh/src/builtin.rs	allocation-macro	59
+td-sh/src/builtin.rs	allocation-macro	60
 td-sh/src/builtin.rs	unchecked-growth-or-clone	57
 td-sh/src/complete.rs	allocating-conversion	5
 td-sh/src/complete.rs	allocation-macro	1
