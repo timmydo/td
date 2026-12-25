@@ -49,7 +49,9 @@ names the file, the URL and why.
 | Job | bundle, Git objects, claim, downloaded files, reply | one check |
 | Cache | recipe outputs, Cargo targets, checkout, fetched sources | clone of the landed disk; kept after a full pass |
 
-The cache is a disk of its own, which needs a third disk option in td-vmm.
+The cache is a disk of its own, td-vmm's `--data-disk-rw`. It holds the
+recipe outputs today; the checkout and the Cargo targets follow if a
+measurement shows the gain.
 The system disk holds PID 1 and is never kept, so nothing a branch wrote
 starts the next guest. The host never mounts a disk a guest has used.
 
@@ -85,8 +87,9 @@ the one used where no other is kept.
 ## The landed disk
 
 After a full pass the worker keeps the cache disk aside as *waiting*, under
-the tree that was checked. Before each check it fetches main. The waiting
-or landed disk whose tree is nearest to main's tip, among the tip's last 64
+the tree that was checked, at most four of them. Before each check it looks
+at the main the check is against. The waiting
+or landed disk whose tree is nearest to it, among its last 64
 first parents, becomes the landed disk, and older ones go. This settles:
 
 - **Two checks race to land.** Both wait, each under its tree. Main names
@@ -116,6 +119,8 @@ group").
 Recipe outputs are keyed by their inputs, so an output that came out wrong
 would be found again by every later check. Therefore:
 
+- Today a disk's outputs live for seven days at most: then the next check
+  starts from an empty disk. The weekly check below takes that off the PRs.
 - Once a week, when no job waits, a machine checks main's tip from an empty
   cache disk and compares each recipe output's digest and each check's
   verdict with those of the landed disk. The clean disk replaces the landed
@@ -129,9 +134,11 @@ A job that arrives stops a clean check.
 
 ## Space
 
-The cache disk is a file system of 24 GiB, which bounds what one can take.
-Above 18 GiB in use, the guest first removes the outputs that no check used
-for longest. Clones share unchanged blocks.
+The cache disk is a sparse file system of 64 GiB, as a build's scratch lies
+on it too and a full one would fail the check. After each check the guest
+removes the outputs that no target's last build needed. One that then
+takes more than 32 GiB of the host is not kept. Clones share unchanged
+blocks.
 
 A check starts only with 32 GiB free. For that the worker removes, in
 this order and only as far as needed:
@@ -141,8 +148,10 @@ this order and only as far as needed:
 3. waiting disks, the oldest first;
 4. the landed disk.
 
-With 130 GB free a machine keeps all of it, with 60 GB the landed
-disk and the waiting disks that fit.
+The kept disks and the guest's image lie beside those 32 GiB. With 130 GB
+free a machine keeps all of it, with 60 GB the landed
+disk and the waiting disks that fit. One with less than 32 GiB beside its
+landed disk gives that disk up before each check and never starts from one.
 
 A machine still below 32 GiB takes no job. It says so with each poll, and
 the queue page shows, for example, "td-devbox2 takes no checks: 9 GB free,
@@ -166,8 +175,9 @@ Each lands with its tests and amends the sections of `DESIGN.md` and
 2. **Space.** Done: the removals, the minimum, and the machine's state on
    the queue page. The images of guests from a branch follow with
    increment 4.
-3. **The landed disk.** td-vmm's third disk, then recipe outputs, then
-   Cargo targets, which stay only if a measurement shows the gain.
+3. **The landed disk.** Done for recipe outputs, on td-vmm's third disk.
+   Cargo targets follow only if a measurement shows the gain. Compiling
+   takes 21–27 minutes of a check's Cargo tests of the workspace.
 4. **The guest from the branch.** `check-guest`, the second boot and the
    `fail` with the console's end. It follows the landed disk: without one,
    each check would build the kernel to learn that it is the same.
@@ -176,7 +186,30 @@ Each lands with its tests and amends the sections of `DESIGN.md` and
 | Case | Without | With | Basis |
 | --- | --- | --- | --- |
 | New pin or lock | a setup of the machine by hand | a download, once for each machine | estimate |
-| All recipe checks | 136 min | 32 min, from the landed disk | measured |
-| The kernel's build, unchanged | 55–79 min | 16 s | measured |
+| All recipe checks | 136 min | 32 min, from the landed disk | measured on a host |
+| A leaf crate's whole check | 164 min | 91 min | measured, below |
+| The kernel's check, unchanged | 96 min | 69 s | measured, below |
 | Cargo tests of everything | 65 min | not known | to be measured |
 | A changed guest | a setup by hand | its build and one more boot | estimate |
+
+One commit that adds a comment to `td-txt`, checked twice in a guest of 8
+CPUs and 16 GiB on a machine that other work loaded, first from an empty
+disk and then from the one that check left. In the second, all 55 build
+steps were found on the disk. The load average is the host's.
+
+| Minutes | Empty disk, load 5–38 | Landed disk, load 5–60 |
+| --- | --- | --- |
+| Whole check | 164 | 91 |
+| Cargo tests, clippy and format | 38 | 40 |
+| Tools: stage0, evaluator, recipe programs | 30 | 27 |
+| Gates and recipe checks | 96 | 24 |
+| – the kernel's check | 96 | 1 |
+| – the Rust toolchain's | 34 | 24 |
+
+Of the toolchain's check, 18 minutes are a test that builds programs of
+its own and stores nothing, so no disk saves them. The kept disk took
+5.7 GB, and the three disks of the first check 10.7 GB at their end.
+
+Not measured: a check that starts from main's disk and changes a leaf
+crate. It also builds that crate's recipes and those that use it. Nor was
+a check of every crate and recipe, whose disks take more.

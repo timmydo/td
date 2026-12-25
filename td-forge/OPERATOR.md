@@ -1185,8 +1185,10 @@ full and record checks boot new guests. The monitor allows four hours
 for a full check and two hours for a record check, as the suite states.
 Allow additional time for downloads, staging and report
 delivery when setting external deadlines. A builder's size is not part
-of the suite, and changing it needs no new suite. This mode uses cold
-builds and cannot take `--build-cache`. Keep the worker under process group
+of the suite, and changing it needs no new suite. This mode keeps the
+outputs of landed checks by itself
+([The landed disk](DESIGN.md#the-landed-disk)) and cannot take
+`--build-cache`. Keep the worker under process group
 supervision with a quota on its scratch disk. Scratch must be private,
 outside all input trees and support copy-on-write clones. The worker
 tests this with `cp --reflink=always` before taking work.
@@ -1205,10 +1207,19 @@ The VM time includes the sandbox. To measure a cold and warm pair,
 run the [KVM qualification command](../INTEGRATION.md#ssh-and-recovery)
 with `reuse_ready_image --nocapture` in place of `qualify_td`.
 
+Full checks start from copies of the disks in `SCRATCH/landed`, one for each
+tree, if the kit's `td-vmm` has `--data-disk-rw`; the worker's stderr says
+`disk=landed`, `disk=empty` or, with an older kit, `disk=none`. To have the
+next check build everything anew, for example because you doubt an output,
+remove `SCRATCH/landed` while the worker is disabled. It does so by itself
+once a week.
+
 The worker takes no check with less than 32 GiB free on the scratch's file
-system. It removes unused system images first. If the queue page then says
-that the machine takes no checks, free space on it; the worker goes on by
-itself within half a minute.
+system. It removes unused system images first, then kept disks. If the
+queue page then says that the machine takes no checks, free space on it;
+the worker goes on by itself within half a minute. Give the scratch 60 GB:
+with less than 32 GiB beside the kept disk, each check removes it first
+and builds everything anew.
 
 On a clean td system with only public runtime inputs in `/td/store`,
 prepare a private directory outside the checkout and worker inputs.

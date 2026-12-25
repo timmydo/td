@@ -2,6 +2,7 @@
 use super::*;
 mod failures;
 mod kvm;
+mod landed;
 mod log;
 mod manifest;
 pub(in crate::repository::integrate) use manifest::{
@@ -412,13 +413,18 @@ fn execute(
     let (file, _) = td_fs::open_real_file(tool.0, "builder")?;
     drain(file, &mut hash, |_| Ok(()))?;
     let builder = hash.finalize();
+    let asked = record::Asked {
+        job,
+        builder,
+        bundle,
+    };
     let report = if let Some((dir, guest)) = &config.kvm {
         kvm::check(
             admission,
             config,
             tool,
             scratch.path(),
-            job,
+            &asked,
             (Path::new(dir), *guest),
             relay,
         )?
@@ -436,13 +442,7 @@ fn execute(
     if let Some(slot) = config.guest_slot {
         managed::guests::retire(slot, Path::new(&config.scratch))?;
     }
-    let report_fields = Record::parse(&report)?;
-    if report_fields.request.line != job.line
-        || report_fields.builder != builder
-        || report_fields.bundle != bundle
-    {
-        return Err(invalid().into());
-    }
+    let report_fields = asked.answer(&report)?;
     manifest::log(report_fields.manifest);
     let evidence = reports::retain(admission, &config.reports, &report)?;
     Ok(bridge::Report {

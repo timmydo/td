@@ -186,6 +186,28 @@ impl<'a> Record<'a> {
     }
 }
 
+/// The job and the bytes a report must name to be an answer.
+pub(super) struct Asked<'a> {
+    pub job: &'a Request<'a>,
+    pub builder: [u8; 32],
+    pub bundle: [u8; 32],
+}
+
+impl Asked<'_> {
+    /// The report in `data`, if it answers this. A guest wrote it, so
+    /// nothing may use a word of it before.
+    pub fn answer<'r>(&self, data: &'r [u8]) -> Result<Record<'r>, Failure> {
+        let report = Record::parse(data)?;
+        if report.request.line != self.job.line
+            || report.builder != self.builder
+            || report.bundle != self.bundle
+        {
+            return Err(invalid().into());
+        }
+        Ok(report)
+    }
+}
+
 /// A manifest names the run that wrote it: the claim's tree and main, and
 /// the trusted builder the report names. A pass always carries one; a run
 /// that failed before writing it may not. Its entries are the builder's

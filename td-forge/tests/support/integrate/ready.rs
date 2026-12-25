@@ -553,8 +553,13 @@ fn reuse_ready_image() {
         (before.ino(), before.modified().unwrap()),
         (after.ino(), after.modified().unwrap())
     );
-    // The images and the store of downloads.
-    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 2);
+    // Nothing of a job stays but the image, its disk and the downloads.
+    let mut left: Vec<_> = fs::read_dir(&scratch)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["guest-image", "landed", "pinned"]);
     fs::set_permissions(image(), fs::Permissions::from_mode(0o600)).unwrap();
     let bad = run(&line);
     assert!(!bad.status.success() && bad.stdout.is_empty());
@@ -709,6 +714,158 @@ fn a_guest_has_the_files_its_commit_pins() {
     );
     assert!(report.contains(&gone), "{report}");
     assert!(report.contains("downloaded 3 pinned files"), "{report}");
+}
+
+/// Each guest counts the outputs it finds and adds one.
+#[test]
+#[ignore = "requires td and a prepared guest kit"]
+fn a_check_starts_from_the_disk_of_the_landed_one() {
+    use std::os::unix::fs::{FileExt, PermissionsExt};
+    let Ok(kit) = std::env::var("TD_FORGE_KVM") else {
+        return;
+    };
+    let f = Fixture::new("sha1");
+    let shell = [
+        "start",
+        "build-vm",
+        "build-iso",
+        "build-server-image",
+        "test-iso",
+        "publish",
+        "host-preflight.sh",
+        "install-fonts",
+        "install-apps",
+        "ci/check.sh",
+        "tests/host-run.sh",
+    ];
+    let write = |name: &str, text: &str| {
+        let path = f.scratch.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let commit = |name: &str| {
+        for path in shell {
+            write(path, "");
+        }
+        write(
+            "tests/start.sh",
+            &format!(
+                "set -eu\n\
+                 cd \"$HOME/.td/build-daemon/ladder-shared-v1\"\n\
+                 mkdir -p build-cache check-memo\n\
+                 n=$(ls build-cache | wc -l)\n\
+                 echo \"found $n outputs and $(ls check-memo | wc -l) verdicts\"\n\
+                 mkdir build-cache/$n\n\
+                 echo pass > check-memo/$n\n\
+                 test {name} != broken\n"
+            ),
+        );
+        f.git(&["add", "-A", "tests", "ci"]);
+        f.git(&[&["add"], &shell[..]].concat());
+        f.git(&["commit", "-q", "-m", &format!("change {name}\n\nReviewed-by: agy/gemini-4-neon-high\nReview-effort: high\nChecks: test fixture")]);
+        f.git(&["rev-parse", "HEAD"])
+    };
+    let (_guard, mut args) = inputs(&f);
+    let scratch = Path::new(&args[4]).canonicalize().unwrap();
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+    args[4] = scratch.to_str().unwrap().to_owned();
+    let reports = Path::new(&args[5]).to_owned();
+    let mut args = Vec::from(args);
+    args.extend(["--kvm".to_owned(), kit]);
+    // One check of `tip` against `main`: its verdict and output, and the log.
+    let check = |main: &str, tip: &str| {
+        let tree = f.git(&["rev-parse", &format!("{tip}^{{tree}}")]);
+        let id = "7".repeat(64);
+        let line = format!(
+            "{id} full {id} {TOPIC} 1:{tip} {main} {tip} {main} {tip} {tree} candidate {SUITE} {id} 1 0 -\n"
+        );
+        f.git(&["update-ref", "refs/td/result", tip]);
+        f.git(&["update-ref", "refs/td/against", main]);
+        f.git(&[
+            "bundle",
+            "create",
+            "job.bundle",
+            "refs/td/result",
+            &format!("^{main}"),
+        ]);
+        let made = fs::read(f.scratch.join("job.bundle")).unwrap();
+        let at = made.windows(2).position(|w| w == b"\n\n").unwrap() + 2;
+        let mut bundle = format!(
+            "# v3 git bundle\n@object-format=sha1\n-{main} target\n{tip} refs/heads/candidate\n\n"
+        )
+        .into_bytes();
+        bundle.extend(made.iter().skip(at));
+        let result = direct(&f, &args, &line, &bundle);
+        let log = String::from_utf8_lossy(&result.stderr).into_owned();
+        let said = String::from_utf8_lossy(&result.stdout).into_owned();
+        let evidence = said.split_whitespace().last().unwrap_or_default();
+        let report = fs::read(reports.join(evidence)).unwrap_or_default();
+        let report = String::from_utf8_lossy(&report).into_owned();
+        assert!(result.status.success(), "{log}\n{report}");
+        (tree, said, report, log)
+    };
+    let kept = || {
+        let mut names = fs::read_dir(scratch.join("landed"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let main = f.git(&["rev-parse", MAIN]);
+    f.git(&["checkout", "-q", "-b", "work"]);
+    let first = commit("one");
+    let (landed, said, report, log) = check(&main, &first);
+    assert!(said.contains(" pass "), "{report}");
+    assert!(
+        report.contains("found 0 outputs and 0 verdicts"),
+        "{report}"
+    );
+    assert!(
+        log.contains("disk=empty") && log.contains("guest disk kept"),
+        "{log}"
+    );
+    assert_eq!(kept(), std::slice::from_ref(&landed));
+    // Main has another tree: the disk waits and nothing starts from it.
+    f.git(&["checkout", "-q", "-b", "other", &main]);
+    let other = commit("two");
+    let (waiting, _, report, log) = check(&main, &other);
+    assert!(report.contains("found 0 outputs"), "{report}");
+    assert!(log.contains("disk=empty"), "{log}");
+    // Main takes the first: later checks start from it, each from a copy.
+    f.git(&["checkout", "-q", "-b", "next", &first]);
+    let next = commit("three");
+    for _ in 0..2 {
+        let (_, said, report, log) = check(&first, &next);
+        assert!(said.contains(" pass "), "{report}");
+        assert!(
+            report.contains("found 1 outputs and 0 verdicts"),
+            "{report}"
+        );
+        assert!(log.contains("disk=landed"), "{log}");
+    }
+    // A check that fails leaves the disks as they are.
+    let before = kept();
+    assert!(before.len() == 3 && before.contains(&waiting));
+    f.git(&["checkout", "-q", "-b", "bad", &first]);
+    let bad = commit("broken");
+    let (_, said, report, _) = check(&first, &bad);
+    assert!(said.contains(" fail "), "{report}");
+    assert_eq!(kept(), before);
+    // A disk no guest can mount is dropped, and the check builds without it.
+    let disk = scratch.join("landed").join(&landed).join("cache.raw");
+    fs::set_permissions(&disk, fs::Permissions::from_mode(0o600)).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&disk).unwrap();
+    // The superblock and its copy.
+    for offset in [64 << 10, 64 << 20] {
+        file.write_all_at(&[0; 4096], offset).unwrap();
+    }
+    drop(file);
+    let (_, said, report, log) = check(&first, &next);
+    assert!(said.contains(" pass "), "{report}");
+    assert!(report.contains("found 0 outputs"), "{report}");
+    assert!(log.contains("could not use its copy"), "{log}");
+    assert!(!kept().contains(&landed));
 }
 
 #[test]

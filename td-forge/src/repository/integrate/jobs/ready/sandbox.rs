@@ -70,17 +70,19 @@ fn copy_seed<'a>(inputs: impl IntoIterator<Item = &'a str>, dest: &str) -> io::R
 }
 
 fn seed_cache() -> io::Result<Option<File>> {
-    if !Path::new("/warm").try_exists()? {
+    let dest = "home/.td/build-daemon/ladder-shared-v1";
+    if Path::new("/warm").try_exists()? {
+        fs::create_dir_all(dest)?;
+        // No hard links back to the trusted snapshot. Prefer copy-on-write.
+        copy_seed(CACHE.iter().map(|&(_, src)| src), dest)?;
+        writeln!(io::stderr().lock(), "td-forge: seeded private build cache")?;
+    } else if !Path::new(dest).try_exists()? {
         return Ok(None);
     }
-    let dest = "home/.td/build-daemon/ladder-shared-v1";
-    fs::create_dir_all(dest)?;
-    // No hard links back to the trusted snapshot. Prefer copy-on-write.
-    copy_seed(CACHE.iter().map(|&(_, src)| src), dest)?;
+    // Seeded, or in a guest the disk with the outputs of earlier checks.
     // Keep unused outputs alive between checks as each adds its own roots.
     let guard = File::create_new("home/.td/build-daemon/ladder-shared-v1.lock")?;
     guard.lock_shared()?;
-    writeln!(io::stderr().lock(), "td-forge: seeded private build cache")?;
     Ok(Some(guard))
 }
 
@@ -104,7 +106,8 @@ pub(super) fn check(
     // Keep their source names linked outside the writable job mount.
     let mut work = [0; 4096];
     let job = child_path(dir, "job", &mut work)?;
-    fs::create_dir(job)?;
+    // A guest has mounted its data disk below it.
+    fs::create_dir_all(job)?;
     fs::rename(
         child_path(dir, "candidate.bundle", &mut [0; 4096])?,
         child_path(job, "candidate.bundle", &mut [0; 4096])?,

@@ -1588,9 +1588,10 @@ tree. Nested files are not hashed on each use.
 Only a private writable reflink of the image is attached. A fresh
 second disk holds the trusted builder and Git objects, exact claim, opaque
 candidate bundle and [pinned files](#pinned-files) in a sparse 64 GiB
-filesystem. There is no writable
-host share, network adapter, SSH key, worker home, prior verdict or
-reusable build output. Use only inputs approved for release to the job.
+filesystem. A full check has a third, for [what it
+builds](#the-landed-disk). There is no writable
+host share, network adapter, SSH key, worker home or prior verdict.
+Use only inputs approved for release to the job.
 Protect scratch like the private repository.
 
 Direct boot via td-vmm sizes the guest from the builder, as
@@ -1687,6 +1688,56 @@ five other downloads got no answer, the rest is not tried. A download may take
 30 minutes and a file 4 GiB. If the forge ends the job meanwhile, the
 worker stops the download as it would the guest.
 
+#### The landed disk
+
+A full check starts from the outputs of the recipe builds of an earlier one
+whose tree main has or had. They lie on a disk of their own, a sparse
+64 GiB Btrfs image that the guest mounts where the evaluator keeps its
+shared cache, `$HOME/.td/build-daemon/ladder-shared-v1`. It needs a monitor
+with `--data-disk-rw`; with an older one, and in a result check, which
+builds nothing, there is no such disk.
+
+After a pass the worker keeps the disk in `SCRATCH/landed/TREE`, under the
+tree that was checked, with the time at which its line of disks began with
+an empty one. Before a full check it asks Git for the trees of the job's
+main and its first parents, 64 commits in all. The disk of the nearest one
+is what the job gets a reflink copy of. Kept disks of trees further back
+go. Those of other trees wait for main to have them, at most four, which
+holds before a disk is stored and before one is copied, and the
+oldest goes first. Without a disk that fits the job starts from an empty
+one. The rules that keep a disk correct:
+
+- A disk is kept only from a full check that passed. A failed, stopped or
+  result check keeps nothing, so nothing starts from what a check that did
+  not pass left behind.
+- The worker reads the guest's report only as the answer to its own job:
+  another job line, builder or bundle in it makes it no report, and no kept
+  disk is stored, replaced or dropped for it. The disk's name is the tree
+  of the job, never a word of the guest.
+- A job writes only to its own copy.
+- The worker keeps a disk only if the guest said, in the sector of its
+  completion mark, that it unmounted it whole. The worker writes the image
+  out, then renames it into the store with one rename. What an
+  interruption leaves lies in the job's directory and goes with it.
+- A kept disk of another size or without its age, and one the guest cannot
+  mount or clear of verdicts, is dropped and never repaired. In the second
+  case the check builds on the system disk, from nothing, and its verdict
+  stands.
+- An output that came out wrong would be found again by every later check.
+  A line of disks therefore ends seven days after its empty one, and the
+  next check starts from nothing.
+- The host never mounts such a disk. It reads the size of the file.
+
+A disk carries outputs, never verdicts. Before a job and after it, PID 1
+removes from the disk all but `build-cache`, `seed-db`, `seed-store` and
+`gc-roots`, and so every verdict memo; forge mode reads none in any case
+(`CHECKS.md`, "Forge mode"). After it the adapter's PID 1 also runs the
+trusted builder's `store-gc-unused` with the outputs that the last build of
+each target recorded in `gc-roots` (`BUILD-CACHE.md`, "Reclaiming the
+shared build cache"), so an output that a newer one replaced goes. A disk
+that takes more than 32 GiB on the host is not kept. Whatever goes wrong
+with keeping one is a line in the worker's log, never the check's verdict.
+
 #### Room on the disk
 
 A check that fills the machine's disk could not tell a broken branch from a
@@ -1695,9 +1746,11 @@ full machine. So a managed worker with guests takes no job with less than
 before each connection and about once a minute while idle. First it removes
 what it can make again, one thing at a time and only until 32 GiB are free:
 system images that the enrollment's guests do not start from, then the
-downloaded files unused for 30 days, which also go after each job. Something
-that cannot be removed is logged and the next kind is tried. A machine that
-cannot tell its free space takes no job either; only its log says so.
+downloaded files unused for 30 days, which also go after each job, then the
+kept disks that wait for main, the oldest first, then the landed one.
+Something that cannot be removed is logged and the next kind is tried. A
+machine that cannot tell its free space takes no job either; only its log
+says so.
 
 If that is not enough, the slot sends the forge `td-forge check 6` and LF
 over its transport, the 32 suite bytes, and the free and needed GiB as two

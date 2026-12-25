@@ -11,6 +11,18 @@ use std::time::{Duration, Instant};
 
 const RESULT: u64 = 512 * 1024;
 const COMMIT: &[u8] = b"td-forge guest 1\n";
+// After it, what became of the data disk, or nothing: it holds what the
+// check built and is whole, or the guest could not mount it.
+const KEEP: &[u8; 5] = b"keep\n";
+const LOST: &[u8; 5] = b"lost\n";
+const DATA: &str = "/dev/vdc";
+/// Where the job's recipe outputs lie, and with them the data disk.
+const OUTPUTS: &str = "/work/job/home/.td/build-daemon/ladder-shared-v1";
+/// What of them a later check may start from: outputs, their registrations
+/// and the builds that needed them. The rest are verdicts and leftovers.
+const KEPT: &[&str] = &["build-cache", "seed-db", "seed-store", "gc-roots"];
+/// The first line of a record of what a build needed.
+const ROOTS: &str = "td-gc-roots 1";
 const MONITOR: &str = "td-vmm";
 const KERNEL: &str = "bzImage";
 const GUEST: &str = "/tools/td-forge";
@@ -318,7 +330,33 @@ fn copy(dir: &Path, source: &Path, root: &Path, name: &str) -> io::Result<()> {
     )
 }
 
-fn format_disk(dir: &Path, root: &Path, disk: &Path, len: u64) -> io::Result<()> {
+/// A writable copy of a disk image that shares its blocks.
+pub(super) fn clone(dir: &Path, image: &Path, disk: &Path) -> io::Result<()> {
+    host(
+        Command::new("/bin/cp")
+            .args(["--reflink=always", "--"])
+            .arg(image)
+            .arg(disk),
+        "cloning a guest disk (requires reflink)",
+        dir,
+    )?;
+    fs::set_permissions(disk, fs::Permissions::from_mode(0o600))
+}
+
+/// Whether the kit's monitor has a third disk for a guest.
+fn data_disk(kit: &Path) -> io::Result<bool> {
+    let status = Command::new(child_path(kit, MONITOR, &mut [0; 4096])?)
+        .args(["--limits", "--data-disk-rw"])
+        .current_dir("/")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    Ok(status.success())
+}
+
+pub(super) fn format_disk(dir: &Path, root: &Path, disk: &Path, len: u64) -> io::Result<()> {
     File::create_new(disk)?.set_len(len)?;
     host(
         Command::new("/bin/mkfs.btrfs")
@@ -485,15 +523,7 @@ fn prepare(config: &Config, dir: &Path, kit: &Path) -> Result<bool, Failure> {
     verify(image)?;
     let mut target = [0; 4096];
     let clone = child_path(dir, "system.raw", &mut target)?;
-    host(
-        Command::new("/bin/cp")
-            .args(["--reflink=always", "--"])
-            .arg(child_path(image, "system.raw", &mut [0; 4096])?)
-            .arg(clone),
-        "cloning guest image (requires reflink)",
-        dir,
-    )?;
-    fs::set_permissions(clone, fs::Permissions::from_mode(0o600))?;
+    self::clone(dir, child_path(image, "system.raw", &mut [0; 4096])?, clone)?;
     Ok(hit)
 }
 
@@ -702,7 +732,15 @@ fn wait(
     Err(io::Error::other("ready VM deadline exceeded"))
 }
 
-fn read_result(admission: &impl Reservations, mut file: File) -> Result<Vec<u8>, Failure> {
+/// What the guest says of the data disk it was given.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Data {
+    Keep,
+    Lost,
+    Unsaid,
+}
+
+fn read_result(admission: &impl Reservations, mut file: File) -> Result<(Vec<u8>, Data), Failure> {
     if file.metadata()?.len() != INPUT + RESULT {
         return Err(invalid().into());
     }
@@ -712,6 +750,13 @@ fn read_result(admission: &impl Reservations, mut file: File) -> Result<Vec<u8>,
     if mark != COMMIT {
         return Err(io::Error::other("missing ready VM completion").into());
     }
+    let mut word = [0; KEEP.len()];
+    file.read_exact(&mut word)?;
+    let data_disk = match &word {
+        KEEP => Data::Keep,
+        LOST => Data::Lost,
+        _ => Data::Unsaid,
+    };
     file.seek(SeekFrom::Start(INPUT))?;
     let data = transfer::receive(admission, &mut file)?;
     let mut digest = [0; 32];
@@ -719,7 +764,38 @@ fn read_result(admission: &impl Reservations, mut file: File) -> Result<Vec<u8>,
     if digest != Sha256::digest(&data) {
         return Err(invalid().into());
     }
-    Ok(data)
+    Ok((data, data_disk))
+}
+
+/// The guest's report, if it answers what was asked. Only then its word on
+/// the job's disk counts, which is kept, dropped or left; the verdict stands
+/// whatever comes of that.
+fn conclude<'r>(
+    asked: &record::Asked<'_>,
+    (reply, data): (&'r [u8], Data),
+    start: Option<&landed::Start>,
+    scratch: &Path,
+    keep: impl FnOnce(&landed::Start) -> io::Result<()>,
+) -> Result<Record<'r>, Failure> {
+    let report = asked.answer(reply)?;
+    let Some(start) = start else {
+        return Ok(report);
+    };
+    let done = match data {
+        Data::Lost => start.forget(scratch),
+        _ if report.verdict != "pass" => return Ok(report),
+        Data::Keep => keep(start),
+        Data::Unsaid => Err(io::Error::other("the guest did not finish it")),
+    };
+    let _ = match (data, done) {
+        (_, Err(e)) => writeln!(io::stderr().lock(), "td-forge: guest disk not kept: {e}"),
+        (Data::Keep, _) => writeln!(io::stderr().lock(), "td-forge: guest disk kept"),
+        _ => writeln!(
+            io::stderr().lock(),
+            "td-forge: the guest could not use its copy of the landed disk, which was dropped"
+        ),
+    };
+    Ok(report)
 }
 
 pub(super) fn check(
@@ -727,11 +803,11 @@ pub(super) fn check(
     config: &Config,
     tool: (&Path, Option<Id>),
     dir: &Path,
-    job: &Request<'_>,
+    asked: &record::Asked<'_>,
     guest: (&Path, Size),
     relay: &mut Relay<'_>,
 ) -> Result<Vec<u8>, Failure> {
-    let result = boot(admission, config, tool, dir, job, guest, relay);
+    let result = boot(admission, config, tool, dir, asked, guest, relay);
     space::settle(Path::new(&config.scratch), result)
 }
 
@@ -740,10 +816,11 @@ fn boot(
     config: &Config,
     tool: (&Path, Option<Id>),
     dir: &Path,
-    job: &Request<'_>,
+    asked: &record::Asked<'_>,
     (kit, size): (&Path, Size),
     relay: &mut Relay<'_>,
 ) -> Result<Vec<u8>, Failure> {
+    let job = asked.job;
     let started = Instant::now();
     let hit = prepare(config, dir, kit)?;
     let image = started.elapsed();
@@ -758,6 +835,20 @@ fn boot(
     };
     pins.run(admission, job, relay)?;
     stage(config, tool, job, dir, path)?;
+    let scratch = Path::new(&config.scratch);
+    // A result check builds nothing.
+    let start = if job.prior.is_none() && data_disk(kit)? {
+        let mut buf = [0; 4096];
+        let repository = child_path(dir, pins::REPOSITORY, &mut buf)?;
+        Some(landed::Start::new(scratch, dir, repository, job)?)
+    } else {
+        None
+    };
+    let from = match &start {
+        Some(start) if start.landed() => "landed",
+        Some(_) => "empty",
+        None => "none",
+    };
     // A zero-padded empty initramfs leaves direct root mounting to Linux.
     File::create_new(child_path(dir, "empty.cpio", &mut [0; 4096])?)?.set_len(512)?;
     const CMDLINE: &str = "console=ttyS0 panic=-1 hostname=td-ready root=/dev/vda rootfstype=btrfs rw rootwait init=/tools/td-forge -- ready-vm-init";
@@ -788,6 +879,7 @@ fn boot(
         .arg(format_into(&mut [0; 32], format_args!("{}", id.dev())).map_err(|_| invalid())?)
         .arg(format_into(&mut [0; 32], format_args!("{}", id.ino())).map_err(|_| invalid())?)
         .args(["--vm-port", PORT])
+        .args(start.iter().flat_map(|_| ["--data-disk-rw", landed::DISK]))
         .stdin(lease(dir)?)
         .stdout(output)
         .spawn()?;
@@ -802,8 +894,10 @@ fn boot(
     )?
     .ok_or(Failure::CheckEnded(job.id))?;
     let elapsed = boot.elapsed();
-    let reply = read_result(admission, File::open(path)?)?;
-    let report = Record::parse(&reply)?;
+    let (reply, data) = read_result(admission, File::open(path)?)?;
+    let report = conclude(asked, (&reply, data), start.as_ref(), scratch, |start| {
+        start.keep(scratch, dir, job, config.mirror().ok())
+    })?;
     finish_log(
         log,
         report.length,
@@ -813,7 +907,7 @@ fn boot(
     );
     let _ = writeln!(
         io::stderr().lock(),
-        "td-forge: guest image={} image_ms={} input_ms={} vm_ms={} sandbox_ms={} cpus={cpus} memory_mib={}",
+        "td-forge: guest image={} disk={from} image_ms={} input_ms={} vm_ms={} sandbox_ms={} cpus={cpus} memory_mib={}",
         if hit { "reuse" } else { "built" },
         image.as_millis(),
         boot.duration_since(started)
@@ -827,9 +921,9 @@ fn boot(
 }
 
 fn open_port() -> Option<File> {
-    // Two virtio disks and one console. Linux numbers the console by
-    // device index, so check port zero on each possible device.
-    for device in 0..3 {
+    // Up to three virtio disks and one console. Linux numbers the console
+    // by device index, so check port zero on each possible device.
+    for device in 0..4 {
         let mut buf = [0; 96];
         let name = format_into(
             &mut buf,
@@ -871,6 +965,105 @@ fn guest_port() -> Option<File> {
     None
 }
 
+/// Remove what a check may not find of an earlier one.
+fn tidy(outputs: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(outputs)? {
+        let entry = entry?;
+        let dir = entry.file_type()?.is_dir();
+        if dir && KEPT.iter().any(|name| entry.file_name() == *name) {
+            continue;
+        }
+        if dir {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Make the mounted disk of outputs ready for a check. One that cannot be
+/// goes the way of one that did not mount: off, and the check starts from
+/// nothing. One that also stays mounted ends the check, as its verdicts
+/// could answer it.
+fn take_disk(outputs: &Path, off: impl FnOnce() -> io::Result<()>) -> io::Result<Data> {
+    if let Err(e) = tidy(outputs) {
+        let _ = writeln!(io::stderr().lock(), "td-forge: cannot tidy the disk: {e}");
+        off()?;
+        return Ok(Data::Lost);
+    }
+    Ok(Data::Keep)
+}
+
+/// The outputs that the last build of each target needed, a line each, from
+/// the evaluator's records. False if one is of a form not known here.
+fn roots(outputs: &Path, out: &mut impl Write) -> io::Result<bool> {
+    use std::io::BufRead;
+    let mut buf = [0; 4096];
+    let dir = match fs::read_dir(child_path(outputs, "gc-roots", &mut buf)?) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    let mut any = false;
+    // What is skipped here `gc_roots::listing` of the evaluator skips too.
+    for worktree in dir {
+        let worktree = worktree?;
+        if !worktree.file_type()?.is_dir() {
+            continue;
+        }
+        for record in fs::read_dir(worktree.path())? {
+            let record = record?;
+            let name = record.file_name();
+            if !record.file_type()?.is_file()
+                || !name
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(".roots") && !name.starts_with('.'))
+            {
+                continue;
+            }
+            let mut lines = io::BufReader::new(File::open(record.path())?).lines();
+            if lines.next().transpose()?.as_deref() != Some(ROOTS) {
+                return Ok(false);
+            }
+            for line in lines {
+                if let Some(name) = line?.strip_prefix("out ") {
+                    writeln!(out, "{name}")?;
+                    any = true;
+                }
+            }
+        }
+    }
+    Ok(any)
+}
+
+fn unmount(outputs: &Path) -> io::Result<()> {
+    success(
+        Command::new("/bin/umount").arg(outputs),
+        "unmounting the data disk",
+    )
+}
+
+/// Leave on the data disk only what the last builds needed, and unmount it.
+fn finish_disk(outputs: &Path, owner: &fs::Metadata) -> io::Result<()> {
+    const LIST: &str = "/tmp/roots";
+    let mut list = File::create_new(LIST)?;
+    if roots(outputs, &mut list)? {
+        let (mut store, mut db) = ([0; 4096], [0; 4096]);
+        success(
+            Command::new("/input/td-builder")
+                .arg("store-gc-unused")
+                .arg(child_path(outputs, "build-cache/store", &mut store)?)
+                .arg(child_path(outputs, "build-cache/db", &mut db)?)
+                .args(["--roots", LIST])
+                .uid(owner.uid())
+                .gid(owner.gid()),
+            "collecting unused outputs failed",
+        )?;
+    }
+    tidy(outputs)?;
+    unmount(outputs)
+}
+
 pub(crate) fn init() -> Result<ExitCode, Failure> {
     if std::process::id() != 1
         || Path::new("/proc/self").try_exists()?
@@ -898,6 +1091,28 @@ pub(crate) fn init() -> Result<ExitCode, Failure> {
         Command::new("/bin/mount").args(["-t", "btrfs", "-o", "ro", "/dev/vdb", "/input"]),
         "mounting guest inputs",
     )?;
+    let outputs = Path::new(OUTPUTS);
+    let mut data = Data::Unsaid;
+    if Path::new(DATA).try_exists()? {
+        success(
+            Command::new("/bin/mkdir")
+                .arg("-p")
+                .arg(outputs)
+                .uid(meta.uid())
+                .gid(meta.gid()),
+            "making the outputs directory",
+        )?;
+        // Without the disk the check builds on the system's, from nothing.
+        let mounted = Command::new("/bin/mount")
+            .env_clear()
+            .args(["-t", "btrfs", "-o", "noatime", DATA, OUTPUTS])
+            .status()?
+            .success();
+        data = Data::Lost;
+        if mounted {
+            data = take_disk(outputs, || unmount(outputs))?;
+        }
+    }
     let mut reply = File::create_new("/reply")?;
     // Keep the port open through unmount and poweroff while the monitor
     // drains pending output. Never fall back to per-byte UART writes.
@@ -929,6 +1144,9 @@ pub(crate) fn init() -> Result<ExitCode, Failure> {
     if !status.success() {
         return Err(invalid().into());
     }
+    if data == Data::Keep && finish_disk(outputs, &meta).is_err() {
+        data = Data::Unsaid;
+    }
     success(
         Command::new("/bin/umount").arg("/input"),
         "unmounting guest inputs",
@@ -945,7 +1163,15 @@ pub(crate) fn init() -> Result<ExitCode, Failure> {
     }
     output.sync_all()?;
     output.seek(SeekFrom::Start(INPUT + RESULT - 512))?;
-    output.write_all(COMMIT)?;
+    let mut end = [0; COMMIT.len() + KEEP.len()];
+    let (mark, word) = end.split_at_mut(COMMIT.len());
+    mark.copy_from_slice(COMMIT);
+    word.copy_from_slice(match data {
+        Data::Keep => KEEP,
+        Data::Lost => LOST,
+        Data::Unsaid => &[0; 5],
+    });
+    output.write_all(&end)?;
     output.sync_all()?;
     success(&mut Command::new("/bin/poweroff"), "guest poweroff failed")?;
     Ok(ExitCode::FAILURE)
@@ -1418,6 +1644,141 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_disk_carries_outputs_and_no_verdict() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("guest-outputs")?;
+        for name in KEPT.iter().copied().chain(["check-memo", "scratch"]) {
+            fs::create_dir_all(dir.join(name))?;
+            fs::write(dir.join(name).join("file"), name)?;
+        }
+        fs::write(dir.join("automatic-gc"), "")?;
+        fs::remove_dir_all(dir.join("seed-db"))?;
+        std::os::unix::fs::symlink("scratch", dir.join("seed-db"))?;
+        tidy(dir.path())?;
+        let mut names = fs::read_dir(dir.path())?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        assert_eq!(names, ["build-cache", "gc-roots", "seed-store"]);
+        assert_eq!(fs::read(dir.join("build-cache/file"))?, b"build-cache");
+        Ok(())
+    }
+
+    #[test]
+    fn a_disk_that_cannot_be_tidied_counts_as_lost() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("guest-outputs")?;
+        fs::create_dir(dir.join("check-memo"))?;
+        let never = || -> io::Result<()> { Err(invalid()) };
+        assert_eq!(take_disk(dir.path(), never)?, Data::Keep);
+        assert!(!dir.join("check-memo").exists());
+        // What reads as an error, as a damaged file system does.
+        let damaged = dir.join("file");
+        fs::write(&damaged, "")?;
+        let mut off = false;
+        let took = take_disk(&damaged, || {
+            off = true;
+            Ok(())
+        });
+        assert_eq!((took?, off), (Data::Lost, true));
+        assert!(take_disk(&damaged, never).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_report_for_another_job_moves_no_disk() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("guest-answer")?;
+        let sha = "a".repeat(64);
+        let [tip, base, other] = ["b", "c", "d"].map(|c| c.repeat(40));
+        let line = |tree: &str| {
+            format!("{sha} full {sha} refs/heads/work/example 1:{tip} {base} {tip} {base} {tip} {tree} split {sha} {sha} 1 0 -")
+        };
+        let (ours, theirs) = (line(&tip), line(&other));
+        let parse = |line| Request::parse(line).map_err(|_| invalid());
+        let (ours, theirs) = (parse(&ours)?, parse(&theirs)?);
+        let asked = record::Asked {
+            job: &ours,
+            builder: [1; 32],
+            bundle: [2; 32],
+        };
+        let start = landed::Start::copied(&base);
+        td_fs::private_dir(&dir.join("landed"))?;
+        let kept = dir.join("landed").join(&base);
+        for (job, builder, bundle, verdict, data, keeps, drops) in [
+            (&theirs, 1, 2, "fail", Data::Lost, false, false),
+            (&theirs, 1, 2, "fail", Data::Keep, false, false),
+            (&ours, 9, 2, "fail", Data::Lost, false, false),
+            (&ours, 1, 9, "fail", Data::Lost, false, false),
+            (&theirs, 1, 2, "pass", Data::Keep, false, false),
+            (&ours, 9, 2, "pass", Data::Keep, false, false),
+            (&ours, 1, 9, "pass", Data::Keep, false, false),
+            (&ours, 1, 2, "fail", Data::Keep, false, false),
+            (&ours, 1, 2, "pass", Data::Unsaid, false, false),
+            (&ours, 1, 2, "pass", Data::Keep, true, false),
+            (&ours, 1, 2, "fail", Data::Lost, false, true),
+        ] {
+            fs::create_dir_all(&kept)?;
+            let id = |byte: u8| Id::Sha256([byte; 32]);
+            let run = sandbox::Run {
+                verdict,
+                output: Sha256::digest(b""),
+                length: 0,
+                millis: 1,
+                log: Vec::new(),
+                manifest: format!(
+                    "{}tree {}\nagainst {base}\nbuilder {}\nrecorder {sha}\nend 0 0\n",
+                    "td-ready-manifest 1\n",
+                    job.tree,
+                    id(builder)
+                )
+                .into_bytes(),
+            };
+            let admission = td_alloc::Alloc::UNLIMITED;
+            let reply = record::encode(&admission, job, [builder; 32], [bundle; 32], &run)
+                .map_err(|_| invalid())?;
+            assert!(Record::parse(&reply).is_ok());
+            let mut stored = false;
+            let done = conclude(&asked, (&reply, data), Some(&start), dir.path(), |_| {
+                stored = true;
+                Ok(())
+            });
+            let answers = std::ptr::eq(job, &ours) && (builder, bundle) == (1, 2);
+            assert_eq!(done.is_ok(), answers);
+            assert_eq!((stored, !kept.exists()), (keeps, drops));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_the_last_builds_needed_is_read_from_their_records() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("guest-roots")?;
+        let read = || -> io::Result<(bool, String)> {
+            let mut out = Vec::new();
+            let any = roots(dir.path(), &mut out)?;
+            Ok((any, String::from_utf8(out).map_err(|_| invalid())?))
+        };
+        assert_eq!(read()?, (false, String::new()));
+        let record = dir.join("gc-roots/0123");
+        fs::create_dir_all(&record)?;
+        fs::write(record.join(".build-x.roots.tmp"), "torn")?;
+        assert!(!read()?.0);
+        fs::write(
+            record.join("build-x.roots"),
+            "td-gc-roots 1\nworktree /job/repo\nout abc-x\nmemo check-memo/y\nout def-y\n",
+        )?;
+        assert_eq!(read()?, (true, "abc-x\ndef-y\n".to_owned()));
+        // As the evaluator does, it passes over what is no record.
+        fs::write(dir.join("gc-roots/stray"), "x")?;
+        fs::write(record.join(".roots"), "x")?;
+        fs::write(record.join(".build-y.roots"), "x")?;
+        fs::create_dir(record.join("dir.roots"))?;
+        std::os::unix::fs::symlink("nowhere", record.join("link.roots"))?;
+        assert_eq!(read()?, (true, "abc-x\ndef-y\n".to_owned()));
+        // Another form may mean something else by the same words.
+        fs::write(record.join("build-z.roots"), "td-gc-roots 2\nout z\n")?;
+        assert!(!read()?.0);
+        Ok(())
+    }
+
+    #[test]
     fn only_a_complete_bounded_guest_reply_survives() -> io::Result<()> {
         let dir = td_fs::TempDir::new("ready-guest")?;
         let path = dir.path().join("report");
@@ -1432,7 +1793,13 @@ mod tests {
         assert!(read().is_err());
         file.seek(SeekFrom::Start(INPUT + RESULT - 512))?;
         file.write_all(COMMIT)?;
-        assert!(read().is_ok_and(|data| data == b"report"));
+        assert!(read().is_ok_and(|(data, disk)| data == b"report" && disk == Data::Unsaid));
+        for (word, said) in [(KEEP, Data::Keep), (LOST, Data::Lost)] {
+            let mut file = File::options().write(true).open(&path)?;
+            file.seek(SeekFrom::Start(INPUT + RESULT - 512 + COMMIT.len() as u64))?;
+            file.write_all(word)?;
+            assert!(read().is_ok_and(|(_, disk)| disk == said));
+        }
         file.seek(SeekFrom::Start(INPUT + 4))?;
         file.write_all(b"x")?;
         assert!(read().is_err());

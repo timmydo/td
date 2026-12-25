@@ -9,6 +9,8 @@ use std::time::Duration;
 /// On the job's disk: files for `/sources`, with [`CRATES`] below them.
 pub(super) const FILES: &str = "pinned";
 pub(super) const CRATES: &str = "crates";
+/// The job's commit and main's, in a bare repository of the job's own.
+pub(super) const REPOSITORY: &str = "pins.git";
 /// Beside them, what the check's output says of them.
 pub(super) const NOTES: &str = "pinned-notes";
 /// The worker's own store of downloads, by SHA-256.
