@@ -14,8 +14,9 @@ use super::super::suite::Suite;
 use super::super::Error;
 use super::mint::{self, Cert};
 use super::mutate::Mutator;
+use super::sign::{Hash, How, Key};
 use super::{chain, extension, message, open, records, root, rounds, run, seal};
-use super::{NOW, SESSION, SUITE};
+use super::{chain_of, MISUSED, NOW, SESSION, SIGNATURES, SUITE};
 use td_x509::{Anchor, ServerName};
 
 const VERSION: &[u8] = b"\0\x2b\0\x02\x03\x04";
@@ -170,14 +171,19 @@ impl Server {
                     .collect();
                 message(11, &[run(1, &[]), run(3, &list)].concat())
             }
-            Step::Verify { key, scheme, side } => {
+            Step::Verify {
+                key,
+                how,
+                scheme,
+                side,
+            } => {
                 let signed = [
                     &[b' '; 64][..],
                     format!("TLS 1.3, {side} CertificateVerify\0").as_bytes(),
                     transcript.as_bytes(),
                 ]
                 .concat();
-                let signature = mint::key(*key).sign_sha256(&signed).unwrap();
+                let signature = key.sign(*how, &signed);
                 let body = [&scheme.to_be_bytes()[..], &run(2, &signature)].concat();
                 message(15, &body)
             }
@@ -209,7 +215,8 @@ enum Step {
     Request(Vec<u8>),
     Certificate(Vec<Vec<u8>>),
     Verify {
-        key: u8,
+        key: Key,
+        how: How,
         scheme: u16,
         side: &'static str,
     },
@@ -218,10 +225,12 @@ enum Step {
 }
 
 const VERIFY: Step = Step::Verify {
-    key: 1,
+    key: Key::Mint(1),
+    how: P256_SHA256,
     scheme: 0x0403,
     side: "server",
 };
+const P256_SHA256: How = How::Ecdsa(Hash::Sha256);
 const FINISHED: Step = Step::Finished(|_| {});
 
 fn flight() -> Vec<Step> {
@@ -429,7 +438,18 @@ fn the_server_is_authenticated() {
         steps[at] = step;
         error(&steps)
     };
-    let verify = |key, scheme, side| with(2, Step::Verify { key, scheme, side });
+    let verify = |key, scheme, side| {
+        let (key, how) = (Key::Mint(key), P256_SHA256);
+        with(
+            2,
+            Step::Verify {
+                key,
+                how,
+                scheme,
+                side,
+            },
+        )
+    };
     assert_eq!(verify(8, 0x0403, "server"), Error::Signature);
     assert_eq!(verify(1, 0x0403, "client"), Error::Signature);
     // Another curve's, RSA's, PKCS#1's, SHA-1's and an unknown scheme.
@@ -461,6 +481,32 @@ fn the_server_is_authenticated() {
     let entry = [run(3, &chain()[0]), run(2, &extension(5, &[1]))].concat();
     let stapled = message(11, &[run(1, &[]), run(3, &entry)].concat());
     assert_eq!(with(1, Step::Raw(stapled)), Error::Extension);
+}
+
+/// Every kind of key and signature, in a whole handshake.
+#[test]
+fn every_signature_kind_authenticates_the_server() {
+    let steps = |key, how, scheme| {
+        let side = "server";
+        let mut steps = flight();
+        steps[1] = Step::Certificate(chain_of(key));
+        steps[2] = Step::Verify {
+            key,
+            how,
+            scheme,
+            side,
+        };
+        steps
+    };
+    for &(key, how, scheme) in SIGNATURES {
+        let (mut server, outcome) = play(&steps(key, how, scheme));
+        let (_, out) = outcome.ok().unwrap();
+        check_flight(&mut server, &out, false, false);
+    }
+    for &(key, how, scheme, expected) in MISUSED {
+        let error = error(&steps(key, how, scheme));
+        assert_eq!(error, expected, "{key:?} {how:?} {scheme:04x}");
+    }
 }
 
 /// The name the client was started with is the one the leaf must have.

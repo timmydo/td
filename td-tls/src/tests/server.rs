@@ -16,8 +16,9 @@ use super::super::suite::Suite;
 use super::super::Error;
 use super::mint::{self, Cert};
 use super::mutate::Mutator;
+use super::sign::{Hash, How, Key};
 use super::{chain, extension, message, open, records, root, rounds, run, seal};
-use super::{NOW, SESSION, SUITE};
+use super::{chain_of, MISUSED, NOW, SESSION, SIGNATURES, SUITE};
 use td_x509::{Anchor, ServerName};
 
 const NAME: u16 = 0;
@@ -249,9 +250,14 @@ impl Client {
                     .collect();
                 message(11, &[run(1, &[]), run(3, &list)].concat())
             }
-            Step::Verify { key, scheme, side } => {
+            Step::Verify {
+                key,
+                how,
+                scheme,
+                side,
+            } => {
                 let signed = signed(side, transcript.as_bytes());
-                let signature = mint::key(*key).sign_sha256(&signed).unwrap();
+                let signature = key.sign(*how, &signed);
                 message(
                     15,
                     &[&scheme.to_be_bytes()[..], &run(2, &signature)].concat(),
@@ -300,7 +306,8 @@ fn plain(message: &[u8]) -> Vec<u8> {
 enum Step {
     Certificate(Vec<Vec<u8>>),
     Verify {
-        key: u8,
+        key: Key,
+        how: How,
         scheme: u16,
         side: &'static str,
     },
@@ -309,10 +316,12 @@ enum Step {
 }
 
 const VERIFY: Step = Step::Verify {
-    key: 1,
+    key: Key::Mint(1),
+    how: P256_SHA256,
     scheme: 0x0403,
     side: "client",
 };
+const P256_SHA256: How = How::Ecdsa(Hash::Sha256);
 const FINISHED: Step = Step::Finished(|_| {});
 
 fn certified() -> Vec<Step> {
@@ -514,7 +523,18 @@ fn a_client_is_authenticated() {
         steps[at] = step;
         error(true, &steps)
     };
-    let verify = |key, scheme, side| with(1, Step::Verify { key, scheme, side });
+    let verify = |key, scheme, side| {
+        let (key, how) = (Key::Mint(key), P256_SHA256);
+        with(
+            1,
+            Step::Verify {
+                key,
+                how,
+                scheme,
+                side,
+            },
+        )
+    };
     assert_eq!(verify(8, 0x0403, "client"), Error::Signature);
     assert_eq!(verify(1, 0x0403, "server"), Error::Signature);
     for scheme in [0x0503, 0x0804, 0x0401, 0x0203, 0xfefe] {
@@ -550,6 +570,31 @@ fn a_client_is_authenticated() {
     let mut steps = certified();
     steps[0] = Step::Certificate(vec![client.der(), chain().remove(1)]);
     assert!(play(true, &steps).1.is_ok());
+}
+
+/// Every kind of key and signature, in a whole handshake.
+#[test]
+fn every_signature_kind_authenticates_a_client() {
+    let steps = |key, how, scheme| {
+        let side = "client";
+        let mut steps = certified();
+        steps[0] = Step::Certificate(chain_of(key));
+        steps[1] = Step::Verify {
+            key,
+            how,
+            scheme,
+            side,
+        };
+        steps
+    };
+    for &(key, how, scheme) in SIGNATURES {
+        let (_, outcome) = play(true, &steps(key, how, scheme));
+        assert!(outcome.is_ok(), "{key:?} {how:?}");
+    }
+    for &(key, how, scheme, expected) in MISUSED {
+        let error = error(true, &steps(key, how, scheme));
+        assert_eq!(error, expected, "{key:?} {how:?} {scheme:04x}");
+    }
 }
 
 /// A server that asked must still be able to judge the answer.

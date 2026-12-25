@@ -9,16 +9,112 @@ mod mint;
 mod mutate;
 mod mutation;
 mod server;
+#[path = "../../../td-x509/tests/mint/sign.rs"]
+mod sign;
 mod trace;
 
 use super::record::{self, Kind, Opener, Sealer, OVERHEAD};
 use super::suite::Suite;
+use super::Error;
 use mint::Cert;
 use mutate::Mutator;
+use sign::{Hash, How, Key};
 use std::sync::OnceLock;
 
 const NOW: u64 = 1_893_456_000;
 const SUITE: Suite = Suite::ChaCha20Poly1305Sha256;
+
+/// Each kind of CertificateVerify a peer may make, and its scheme.
+const SIGNATURES: &[(Key, How, u16)] = &[
+    (Key::P256, How::Ecdsa(Hash::Sha256), 0x0403),
+    (Key::P384, How::Ecdsa(Hash::Sha384), 0x0503),
+    (Key::P521, How::Ecdsa(Hash::Sha512), 0x0603),
+    (Key::Ed25519, How::Ed25519, 0x0807),
+    (Key::Rsa, How::Pss(Hash::Sha256, 32), 0x0804),
+    (Key::Rsa, How::Pss(Hash::Sha384, 48), 0x0805),
+    (Key::Rsa, How::Pss(Hash::Sha512, 64), 0x0806),
+];
+
+/// Sound signatures that are not for TLS 1.3, or not what they are called.
+const MISUSED: &[(Key, How, u16, Error)] = &[
+    // PKCS#1 v1.5.
+    (Key::Rsa, How::Pkcs1(Hash::Sha256), 0x0401, Error::Illegal),
+    (Key::Rsa, How::Pkcs1(Hash::Sha384), 0x0501, Error::Illegal),
+    (Key::Rsa, How::Pkcs1(Hash::Sha512), 0x0601, Error::Illegal),
+    (Key::Rsa, How::Pkcs1(Hash::Sha256), 0x0804, Error::Signature),
+    // A curve with another's hash.
+    (Key::P256, How::Ecdsa(Hash::Sha384), 0x0503, Error::Illegal),
+    (Key::P256, How::Ecdsa(Hash::Sha512), 0x0603, Error::Illegal),
+    (Key::P384, How::Ecdsa(Hash::Sha256), 0x0403, Error::Illegal),
+    (Key::P384, How::Ecdsa(Hash::Sha512), 0x0603, Error::Illegal),
+    (Key::P521, How::Ecdsa(Hash::Sha256), 0x0403, Error::Illegal),
+    (Key::P521, How::Ecdsa(Hash::Sha384), 0x0503, Error::Illegal),
+    (
+        Key::P384,
+        How::Ecdsa(Hash::Sha256),
+        0x0503,
+        Error::Signature,
+    ),
+    // A salt of another length than the hash.
+    (
+        Key::Rsa,
+        How::Pss(Hash::Sha256, 0),
+        0x0804,
+        Error::Signature,
+    ),
+    (
+        Key::Rsa,
+        How::Pss(Hash::Sha256, 20),
+        0x0804,
+        Error::Signature,
+    ),
+    (
+        Key::Rsa,
+        How::Pss(Hash::Sha256, 33),
+        0x0804,
+        Error::Signature,
+    ),
+    (
+        Key::Rsa,
+        How::Pss(Hash::Sha256, 222),
+        0x0804,
+        Error::Signature,
+    ),
+    (
+        Key::Rsa,
+        How::Pss(Hash::Sha512, 32),
+        0x0806,
+        Error::Signature,
+    ),
+    // Another hash than the scheme's.
+    (
+        Key::Rsa,
+        How::Pss(Hash::Sha384, 48),
+        0x0804,
+        Error::Signature,
+    ),
+    (
+        Key::Rsa,
+        How::Pss(Hash::Sha256, 32),
+        0x0805,
+        Error::Signature,
+    ),
+    // Another family's scheme, and one td does not offer.
+    (Key::Rsa, How::Pss(Hash::Sha256, 32), 0x0403, Error::Illegal),
+    (Key::Rsa, How::Pss(Hash::Sha256, 32), 0x0809, Error::Illegal),
+    (Key::Ed25519, How::Ed25519, 0x0403, Error::Illegal),
+    (Key::Ed25519, How::Ed25519, 0x0804, Error::Illegal),
+    (Key::P256, How::Ecdsa(Hash::Sha256), 0x0807, Error::Illegal),
+];
+
+/// The chain of host.example with this key.
+fn chain_of(key: Key) -> Vec<Vec<u8>> {
+    let leaf = Cert {
+        public: Some(key.public()),
+        ..Cert::leaf("middle", 8)
+    };
+    vec![leaf.der(), chain().remove(1)]
+}
 /// Where a hello's session is: record and message headers, version, random,
 /// and its length.
 const SESSION: usize = 5 + 4 + 2 + 32 + 1;

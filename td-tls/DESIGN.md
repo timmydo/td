@@ -326,6 +326,11 @@ that adds one says which were seen to fail.
   recipe runs `td-x509-limbo` over them: td judges each as the corpus asks,
   or `td-x509-limbo/src/exceptions.txt` names it, td's verdict and the reason.
   An exception that stops being one fails the test too.
+- **Signatures.** A whole handshake, with td as the client and as the server,
+  for every kind of key and signature a peer may prove itself with, and one
+  refused for each misuse: PKCS#1 v1.5, a curve with another's hash, a salt
+  of another length, a scheme that is not the signature's. The tests make
+  them with arithmetic of their own.
 - **Rejected input.** Certificates and flights minted by the tests with one
   thing wrong each, after BoGo's cases, but td's own.
 - **Damaged input.** Every parser is run over its valid inputs cut at every
