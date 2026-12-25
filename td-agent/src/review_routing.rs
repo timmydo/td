@@ -32,7 +32,7 @@ impl<'a> Route<'a> {
             max_output: options.max_output_price,
             tools: options.repository.is_some(),
             reasoning: options.effort.is_some(),
-            max_tokens: options.max_tokens.unwrap_or(review::DEFAULT_MAX_TOKENS),
+            max_tokens: review::output(options, None),
         }
     }
 
@@ -487,6 +487,24 @@ mod tests {
         let m = models::Models::from_endpoints("m", selected.to_string().as_bytes()).unwrap();
         assert!(m.supports("tools") && m.supports("reasoning"));
         assert_eq!(m.max_completion_tokens, Some(32768));
+    }
+    #[test]
+    fn a_review_is_routed_by_the_output_its_effort_needs() {
+        let raw = td_json::parse(r#"{"data":{"id":"m","endpoints":[{"tag":"half","context_length":200000,"max_completion_tokens":32768,"supported_parameters":["max_tokens","reasoning"],"pricing":{"prompt":"0.000001","completion":"0.000001"}},{"tag":"whole","context_length":200000,"max_completion_tokens":65536,"supported_parameters":["max_tokens","reasoning"],"pricing":{"prompt":"0.000001","completion":"0.000001"}}]}}"#).unwrap();
+        for (effort, asked, most) in [
+            ("high", None, 32_768),
+            ("xhigh", None, 65_536),
+            ("xhigh", Some(20_000), 20_000),
+        ] {
+            let options = review::Options {
+                effort: Some(effort.into()),
+                max_tokens: asked,
+                routing: Some("cheapest".into()),
+                ..Default::default()
+            };
+            let m = envelope(&raw, "m", &Route::review(&options)).unwrap();
+            assert_eq!(review::output(&options, Some(&m)), most, "{effort}");
+        }
     }
     #[test]
     fn default_diff_head_has_a_price_ceiling_without_changing_router_sort() {

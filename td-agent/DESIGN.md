@@ -1555,8 +1555,18 @@ no window. Each step reserves one turn against the desktop model's
 listed prices and all three spending limits, using the maximum desktop
 pixel count divided by 750 plus 28672 input tokens (including 2048 for
 desktop preferences), a token for each byte of the room for earlier
-exchanges, the latest reply's own output and at most 4096 output tokens, reasoning included,
-capped by the model. Models listing audio input reserve another 4096
+exchanges, the latest reply's own output and the round's output limit
+(§5, "Output limits"): 16,384 tokens at the low effort a round is sent
+with, reasoning included, or 4,096 with the least history where a
+spending limit or the model's context has no room for that. The latest
+reply is counted at the round's own limit, but by a round cut to 4,096
+at the larger limit where that reply was longer than 4,096 or gave no
+usage. The day's ledger holds that amount before the round is prepared,
+and a round that would need more than it holds is refused. An answer cut
+off at the limit is shown, after a note that it was cut; a reply that
+spent the limit before it answered ends the task and says what the person
+can do; a tool call cut there never acts, and the model is told to say
+less at once. Models listing audio input reserve another 4096
 prompt tokens for a possible clip. This is an estimate. Separate
 provider audio charges can differ. For a task both the turn and conversation
 limits must also cover what the task has spent and the current
@@ -3097,8 +3107,48 @@ request and summed per turn, per conversation and across conversations.
 status row. `GET /api/v1/models` is fetched at startup and cached in the
 state directory. It supplies `context_length`,
 `top_provider.max_completion_tokens`, `pricing`, and
-`supported_parameters`; a model lacking `tools` or `max_tokens` is
+`supported_parameters` and `reasoning.supported_efforts`; a model lacking `tools` or `max_tokens` is
 refused for a conversation with that reason.
+
+**Output limits.** `max_tokens` counts reasoning and visible text
+together, and on a model with a reasoning budget an effort is a share of
+it: 10% at `minimal`, 20% at `low`, 50% at `medium`, 80% at `high` and 95%
+at `xhigh`. One function sizes it for every request (`limit.rs`), from the
+text the request needs room for, the effort and the model's largest
+completion:
+
+| Request | Room for text | Never asks below | Effort |
+|---|---|---|---|
+| Turn, sub-agent step | 8,192 | 16,384 | the conversation's or call's |
+| Their last at a limit | 4,096 | 8,192 | the same |
+| Desktop round, caption | 13,107 | 4,096 | light |
+| Compaction | four fifths of its bound (§14) | its bound | light, sized as `low` |
+| Title | 256 | 256 | light |
+| Classifier's second stage | 2,048 | 4,096 | none sent |
+| Review | 6,553 | 32,768, or `--max-tokens` | `high` |
+
+`max_tokens` is the room divided by the share the effort leaves, and at
+least 1,024 tokens more than the room where the model reasons, since a
+provider wants the limit above a reasoning budget that is never smaller;
+with no effort sent to a model that reasons, half is taken as left. It is
+at most 65,536 tokens, which a log line holds, and the model's largest
+completion. So a turn at `medium` asks for 16,384 and at `high` for
+40,960. The light effort is `low`, or the nearest of those the models
+list's `reasoning.supported_efforts` names; it is sent wherever the model
+takes `reasoning`, so that a model's own default does not use up the
+limit. What a turn, sub-agent or desktop round asks for past "never
+below" is given up before anything else is: where a spending limit
+refuses it the smaller limit is tried, compaction (§14) counts the
+smaller, and what the context has left cuts it.
+
+A reply that ends at the limit (`length`) is read one way. With text and
+no calls it stands, and is said to be cut. With neither, it is no reply:
+it is logged incomplete, which no later request sends, the turn says the
+limit was used up before an answer and offers `C-r`, and the next turn
+request asks for the largest limit any may. Of its tool calls, one whose
+arguments are empty or do not parse may have been cut, so it is answered
+as not run, told to send less in one reply, and the others run. A cut
+summary does not stand (§14).
 
 **Spending limits.** Cost is known only after a response, so limits are
 enforced by reservation. Before every request (acting, classifier,
@@ -3117,7 +3167,7 @@ still defined, so the system prompt and tools stay cached, though on
 Anthropic's models a changed `tool_choice` writes the messages' cache
 again, which the reservation's cache-write rate already prices; a model
 the models list does not say takes `tool_choice` is asked by the
-notification alone) and `max_tokens` at most 8,192, reserved and
+notification alone) and `max_tokens` as "Output limits" gives, reserved and
 refused like any other: it is sent only when it fits every limit. The
 notification is logged only once the request fits the turn's and
 conversation's limits and the log's room, the turn is not interrupted,
@@ -3150,7 +3200,7 @@ command's (§2), from one code path: the conversation process fetches the model'
 thread of its own, so an interrupt ends the wait, and keeps what it
 found for 15 minutes for each model, mode and whether the turn would
 send an effort. The turn's limits and capabilities are those of the
-endpoints the mode may reach which take `tools`, a full turn's
+endpoints the mode may reach which take `tools`, a turn's least
 `max_tokens` and, where the turn would send an effort and any does,
 `reasoning`; its price is the dearest of every endpoint the mode may
 reach, whatever it takes, so that a narrower request, a wrap-up without
@@ -3243,8 +3293,8 @@ it fits a log line. `http-referer` is `https://github.com/timmydo/td`.
   stored bytes spliced in.
   `reasoning` is left out for a model whose cached `supported_parameters`
   lacks it, since `require_parameters` would otherwise route it nowhere.
-- **`max_tokens`** is 16,384, or the model's `max_completion_tokens` if
-  that is less, cut to what the context has left after §14's estimate. A
+- **`max_tokens`** is what "Output limits" gives, cut to what the context
+  has left after §14's estimate. A
   conversation whose estimate still fills the context once compacted
   stops the turn and says so (§14).
 - **`reasoning_details`** is found in the 200's bytes by a byte-span
@@ -6520,7 +6570,8 @@ cover; otherwise it is unavailable, and while `jev_required` the action
 goes to the human with nothing asked. The reasoning stage is a chat
 completion of `classifier_model` with `prompt/classifier.txt`, or the person's
 own (§13), as its system message, `prompt/classifier-unconfined.txt` for an
-unconfined workspace's call (§8), and the state as its user message, `max_tokens` 4096,
+unconfined workspace's call (§8), and the state as its user message, `max_tokens` 4,096
+or the model's largest completion (§5, "Output limits"),
 `provider` as any request's. Both requests are reserved together against
 the day, the turn's and the conversation's limits, logged as `Request`
 events of purpose `classify` with their whole bodies, sent at once,
@@ -8093,7 +8144,8 @@ and that copying a reply copies its Markdown; files it writes keep
 their own format. A
 title request is the title prompt and one user message quoting the
 first message and the start of the reply, each cut to 4 KiB, with
-`max_tokens` 256. It is sent once, after a conversation's first reply.
+`max_tokens` 256, or 1,280 where it is sent an effort (§5, "Output
+limits"). It is sent once, after a conversation's first reply.
 Its reply's first line, without
 quotation marks, becomes the title. A title request that is refused
 leaves the first line standing and says why in a notice, and one that
@@ -8277,8 +8329,8 @@ process's, not the context's, so they survive compaction; the model
 re-reads a file it needs to see again. A second compaction summarizes
 the view, earlier summary included, and carries the state again.
 
-**Pruning.** A request whose estimate plus its
-`max_tokens`, cut, where it alone is past the threshold, to what the
+**Pruning.** A request whose estimate plus the
+least `max_tokens` it may ask for (§5, "Output limits"), cut, where it alone is past the threshold, to what the
 threshold leaves of the context, so that a small context is not past it
 at once, is past `compact_at` of the model's context, once in that
 request's asking, logs a `compaction` event naming the tool results it
@@ -8311,8 +8363,12 @@ once a request: of `compact_model`, or the conversation's model when
 that is unset, streamed within a turn's budget and interruptible as a
 turn's request is but not drawn as it comes, its `max_tokens` a tenth of
 the conversation model's context, at most the summary model's largest
-completion and 65,536. Its body is the turn's own head and prefix, with
-the tools, so a provider's cache of the prefix serves it, then the view,
+completion and 65,536, and its effort light (§5, "Output limits"), for
+which a context under 51,200 tokens gets a little more. A model whose
+nearest light effort is above `low` gets no more for it, since the steps
+kept have what the summary's bound leaves. Its body is the turn's own
+head and prefix, with the tools, so a provider's cache of the prefix
+serves it, then the view,
 its oldest steps left out until it fits the summary model's context
 beside that bound, then `prompt/compact.txt` as a user message, told
 from which event the view was left out and, compacting by hand, the
@@ -8324,7 +8380,7 @@ a turn's is. The tail is the latest steps, each beginning at a message
 that answers no call and is not the pictures a reply's tools returned
 (§6, Pictures), within `compact_keep_tokens` and what the context
 leaves after the prefix, the carried state, the summary's bound and the
-turn's `max_tokens`, and at least the last step, all within `compact_at`
+turn's least `max_tokens`, and at least the last step, all within `compact_at`
 as the request after it is checked. A summary asked for while one is in
 force keeps that one's message before what is left when steps are left
 out. The request is not sent when the log could not hold it and its

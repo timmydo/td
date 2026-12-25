@@ -55,6 +55,7 @@ use crate::frame;
 use crate::history;
 use crate::host;
 use crate::key::Secret;
+use crate::limit::{self, Limit};
 use crate::models::{Model, Models};
 use crate::output;
 use crate::protocol::{Down, Fetched as Stored, Resumed, ScheduleOp, Up, MAX_TEXT};
@@ -187,8 +188,9 @@ const ANSWER_WAIT: Duration = Duration::from_secs(30);
 /// guard against a model that never stops; the spending limits are the
 /// budget.
 pub const MAX_STEPS: usize = 500;
-/// The most a turn's last request, asking where the work stands once a
-/// limit is reached, may reply with (DESIGN.md §5).
+/// What a turn's last request, asking where the work stands once a limit
+/// is reached, may reply with where a limit leaves no room for more
+/// (DESIGN.md §5).
 pub const WRAP_TOKENS: u64 = 8192;
 /// How a turn a limit ended says so, first in its outcome, which the
 /// window shows as neither answered nor failed.
@@ -420,6 +422,9 @@ struct Beside {
 /// What a call the log has no room to run is answered with.
 const CALL_NO_ROOM: &str =
     "not run: the conversation's log is full; tell the person to start another conversation";
+/// What a call is answered with whose reply ended at its output limit
+/// before the call did.
+const CALL_CUT: &str = "not run: your reply reached its output limit before this call was complete. Send less in one reply; write a long file in parts, for example";
 /// The log room one call takes when answered without running: its
 /// `tool_call` and `tool_result` records at their longest, an id and a
 /// name at their bounds escaped.
@@ -1900,8 +1905,8 @@ impl Session {
     /// One step's request, or with `wrap` the turn's last (`wrap_up`):
     /// `wrap`, the limit reached, is said to the model in a notification
     /// asking where the work stands, logged once the request is known to
-    /// fit, and the request has no tools and a reply of at most
-    /// `WRAP_TOKENS`. A step a spending limit refuses is `limited`.
+    /// fit, and the request has no tools and a reply sized by
+    /// `limit::WRAP`. A step a spending limit refuses is `limited`.
     fn exchange(&mut self, turn: u64, wrap: Option<&str>) -> Result<Outcome, String> {
         let mut probe = None;
         let outcome = self.exchange_held(turn, wrap, &mut probe);
@@ -1947,7 +1952,19 @@ impl Session {
             format!("{why}, so this turn stops here. Without calling a tool, say briefly what you did, what is left to do, and the state of the files: what you changed that is not finished or not checked. The person can raise the limit or tell you to go on.")
         });
         let mut noticed = false;
-        let mut wrap_tokens = WRAP_TOKENS;
+        // Asked again after a reply that ran out, it gets more room.
+        let effort = model
+            .as_ref()
+            .is_none_or(|m| m.supports("reasoning"))
+            .then_some(reasoning_effort.as_str());
+        let limit = match wrap {
+            Some(_) => limit::WRAP.limit(model.as_ref(), effort),
+            None if ran_out(self.conversation.events()) => limit::TURN.again(model.as_ref()),
+            None => limit::TURN.limit(model.as_ref(), effort),
+        };
+        // The most a request here asks for: `limit.least` once more than
+        // that is past a spending limit.
+        let mut most = limit.most;
         // Where `tool_choice` cannot be sent, `require_parameters` routing
         // to no endpoint of a model that does not list it, or of one not
         // listed, the notice alone asks.
@@ -1973,14 +1990,7 @@ impl Session {
             let prefix_text = prefix_text.to_string();
             let prefix_text = prefix_text.as_str();
             let messages = client::messages(events, client::timed(prefix_text));
-            let mut max_tokens = max_tokens(model.as_ref());
-            if wrap.is_some() {
-                max_tokens = max_tokens.min(wrap_tokens);
-            }
-            let effort = model
-                .as_ref()
-                .is_none_or(|m| m.supports("reasoning"))
-                .then_some(reasoning_effort.as_str());
+            let mut max_tokens = most;
             let build = |max_tokens: u64| -> Result<(String, String), String> {
                 let head = client::head(&Params {
                     model: &name,
@@ -2030,7 +2040,7 @@ impl Session {
                     &name,
                     model.as_ref(),
                     estimate,
-                    max_tokens,
+                    limit,
                     prefix_text,
                 )? {
                     Cold::Warm | Cold::Resend => {}
@@ -2044,7 +2054,7 @@ impl Session {
             if let Some(context) = model.as_ref().and_then(|m| m.context_length) {
                 // Not compacted for the turn's last request, whose reply is
                 // bounded small; past the context, it is not sent (below).
-                if let Some(room) = compact::past(estimate, max_tokens, context, client.compact_at)
+                if let Some(room) = compact::past(estimate, limit.least, context, client.compact_at)
                     .filter(|_| wrap.is_none())
                 {
                     if !client.auto_compact {
@@ -2067,9 +2077,15 @@ impl Session {
                         )));
                     }
                     stage = Stage::Summarized;
-                    if let Err(why) =
-                        self.summarize(turn, &client, &key, &name, Some(context), max_tokens, None)?
-                    {
+                    if let Err(why) = self.summarize(
+                        turn,
+                        &client,
+                        &key,
+                        &name,
+                        Some(context),
+                        limit.least,
+                        None,
+                    )? {
                         return Ok(Outcome::stop(why));
                     }
                     continue;
@@ -2100,6 +2116,10 @@ impl Session {
                     reserved,
                 )
             }) {
+                if max_tokens > limit.least {
+                    most = limit.least;
+                    continue;
+                }
                 return Ok(if wrap.is_some() {
                     Outcome::stop(why)
                 } else {
@@ -2128,6 +2148,10 @@ impl Session {
                 }
                 match self.reserve(reserved) {
                     Ok(id) => *probe = Some(id),
+                    Err(why) if max_tokens > limit.least && over_day(&why) => {
+                        most = limit.least;
+                        continue;
+                    }
                     Err(why) => return Ok(Outcome::stop(why)),
                 }
                 self.log(Kind::Notification {
@@ -2137,7 +2161,7 @@ impl Session {
                 noticed = true;
                 // Its reply no larger than was reserved for, however the
                 // context's clamp moves with the logged notice.
-                wrap_tokens = max_tokens;
+                most = max_tokens;
                 continue;
             }
             let granted = match probe.take() {
@@ -2147,7 +2171,11 @@ impl Session {
             let id = match granted {
                 Ok(id) => id,
                 // The day's limit, which the window holds, as the others.
-                Err(why) if wrap.is_none() && why.starts_with(&format!("{} ", cost::DAY)) => {
+                Err(why) if max_tokens > limit.least && over_day(&why) => {
+                    most = limit.least;
+                    continue;
+                }
+                Err(why) if wrap.is_none() && over_day(&why) => {
                     return Ok(Outcome::limit(why));
                 }
                 // Nothing was sent; a turn the closing window cut short
@@ -2183,7 +2211,11 @@ impl Session {
             let failure = match self.stream(request.seq, &client, &key, body, pictures) {
                 Streamed::Replied(completion) => {
                     let cost = charge(completion.usage, pricing, reserved);
-                    let outcome = self.reply(request.seq, &completion, cost)?;
+                    let advice = match wrap {
+                        None => ". Asked again, it gets as much room as the model and your spending limits allow; or choose a lower reasoning effort or another model in the Conversation menu",
+                        Some(_) => "",
+                    };
+                    let outcome = self.reply(request.seq, &completion, cost, max_tokens, advice)?;
                     self.spent(id, cost.0);
                     return Ok(outcome);
                 }
@@ -2245,7 +2277,7 @@ impl Session {
                         stage = Stage::Summarized;
                         let context = model.as_ref().and_then(|m| m.context_length);
                         if let Err(why) =
-                            self.summarize(turn, &client, &key, &name, context, max_tokens, None)?
+                            self.summarize(turn, &client, &key, &name, context, limit.least, None)?
                         {
                             return Ok(Outcome::stop(format!("{outcome}; {why}")));
                         }
@@ -2308,6 +2340,7 @@ impl Session {
             Ok(summary) => summary,
             Err(why) => return not(why),
         };
+        let effort = limit::light(model.as_ref());
         let events = self.conversation.events();
         let (prefix, prefix_text) = client::current_prefix(events, self.conversation.prefix_file());
         let prefix_text = prefix_text.to_string();
@@ -2371,7 +2404,7 @@ impl Session {
         let head = client::head(&Params {
             model: &name,
             max_tokens: bound,
-            effort: None,
+            effort,
             client,
             cache: true,
             tools: true,
@@ -2474,7 +2507,13 @@ impl Session {
                 // Only a summary finished whole, calling nothing, stands.
                 let unfinished = (completion.finish != "stop" || !completion.calls.is_empty())
                     .then(|| match completion.calls.is_empty() {
-                        true => format!("its summary did not finish (`{}`)", completion.finish),
+                        true => {
+                            let why = match completion.finish.as_str() {
+                                "length" => ": it reached its output limit. Ask again, start another conversation, or set `compact_model` to another model",
+                                _ => "",
+                            };
+                            format!("its summary did not finish (`{}`){why}", completion.finish)
+                        }
                         false => "its summary asked for tools".to_string(),
                     });
                 let empty = text.trim().is_empty();
@@ -2514,8 +2553,9 @@ impl Session {
     }
 
     /// The model a summary is asked of, `compact_model` or the
-    /// conversation's `model_name`, its entry, and its reply's bound: a
-    /// tenth of the conversation model's `context`, at most the summary
+    /// conversation's `model_name`, its entry, and its reply's bound at
+    /// a light effort: a tenth of the conversation model's `context`, or
+    /// what a small one needs to reason and answer, at most the summary
     /// model's largest completion and 65,536.
     fn summary_model(
         &self,
@@ -2533,13 +2573,8 @@ impl Session {
         }
         let bound = context
             .map_or(client::MAX_TOKENS, |c| (c / 10).max(1))
-            .min(
-                model
-                    .as_ref()
-                    .and_then(|m| m.max_completion_tokens)
-                    .unwrap_or(u64::MAX),
-            )
-            .min(client::MAX_REPLY / 8);
+            .min(limit::CEILING);
+        let bound = limit::summary(bound, model.as_ref());
         Ok((name, model, bound))
     }
 
@@ -2559,7 +2594,7 @@ impl Session {
         name: &str,
         model: Option<&Model>,
         estimate: u64,
-        max_tokens: u64,
+        limit: Limit,
         prefix_text: &str,
     ) -> Result<Cold, String> {
         let Some(threshold) = client.cold_resume_tokens else {
@@ -2572,7 +2607,7 @@ impl Session {
         // Past `compact_at`, or the context, it is compacted or stopped
         // whatever the answer: nothing to ask.
         if context.is_some_and(|c| {
-            estimate >= c || compact::past(estimate, max_tokens, c, client.compact_at).is_some()
+            estimate >= c || compact::past(estimate, limit.least, c, client.compact_at).is_some()
         }) {
             return Ok(Cold::Warm);
         }
@@ -2606,7 +2641,7 @@ impl Session {
             return Ok(Cold::Warm);
         }
         let pricing = model.and_then(|m| m.pricing);
-        let resend = pricing.map(|p| p.reserve(estimate, max_tokens));
+        let resend = pricing.map(|p| p.reserve(estimate, limit.most));
         // The summary given the whole view, then the compacted prompt:
         // the prefix, the carried state, the summary and the kept tail.
         let shown = |amount: Option<u64>| {
@@ -2641,7 +2676,7 @@ impl Session {
                 let cost = match (summary.as_ref().and_then(|m| m.pricing), pricing) {
                     (Some(s), Some(p)) => Some(
                         s.reserve(estimate, bound)
-                            .saturating_add(p.reserve(after, max_tokens)),
+                            .saturating_add(p.reserve(after, limit.most)),
                     ),
                     _ => None,
                 };
@@ -2730,7 +2765,7 @@ impl Session {
             Resumed::Compact => {
                 self.prune(0)?;
                 // Asked again, it asks again how to resume.
-                match self.summarize(turn, client, key, name, context, max_tokens, None)? {
+                match self.summarize(turn, client, key, name, context, limit.least, None)? {
                     Ok(()) => Cold::Compacted,
                     Err(why) => Cold::Stop(Outcome::again(why)),
                 }
@@ -2774,7 +2809,7 @@ impl Session {
             Ok(asking) => asking,
             Err(why) => return Ok(format!("the conversation could not be compacted: {why}")),
         };
-        let max_tokens = max_tokens(asking.model.as_ref());
+        let limit = limit::TURN.limit(asking.model.as_ref(), None);
         let context = asking.model.as_ref().and_then(|m| m.context_length);
         let pruned = self.prune(0)?;
         Ok(
@@ -2784,7 +2819,7 @@ impl Session {
                 &asking.key,
                 &asking.name,
                 context,
-                max_tokens,
+                limit.least,
                 focus,
             )? {
                 Ok(()) => "compacted".into(),
@@ -2893,20 +2928,26 @@ impl Session {
 
     /// Logs a completion: the assistant message, its usage and the
     /// request's finish. The outcome is the step's: a reply with tool
-    /// calls names itself for them to run, whatever its finish says.
+    /// calls names itself for them to run, whatever its finish says. One
+    /// that spent its `max_tokens` with nothing to show is no reply: it is
+    /// logged incomplete, which no later request sends, and may be asked
+    /// for again, as `advice` tells the person.
     fn reply(
         &mut self,
         request: u64,
         completion: &Completion,
         cost: (u64, Basis),
+        max_tokens: u64,
+        advice: &str,
     ) -> Result<Outcome, String> {
+        let nothing = limit::ran_out(completion);
         let assistant = Kind::Assistant {
             request,
             content: completion.content.clone(),
             reasoning: completion.reasoning.clone(),
             details: completion.details.clone(),
             finish: completion.finish.clone(),
-            incomplete: false,
+            incomplete: nothing,
             calls: completion.calls.clone(),
         };
         let logged = match self.log(assistant) {
@@ -2921,7 +2962,18 @@ impl Session {
         };
         let text = match completion.finish.as_str() {
             "stop" => "replied".to_string(),
-            "length" => "replied, cut short at max_tokens".to_string(),
+            "length" => {
+                let (what, then, advice) = if nothing {
+                    ("the model used up", " before it answered", advice)
+                } else {
+                    (
+                        "replied, but its answer was cut off at",
+                        "",
+                        "; tell the model to go on for the rest",
+                    )
+                };
+                format!("{what} its output limit of {max_tokens} tokens{then}{advice}")
+            }
             "content_filter" => "stopped by the provider's content filter".to_string(),
             "tool_calls" if completion.calls.is_empty() => {
                 "replied, ending for tool calls it did not make".to_string()
@@ -2931,8 +2983,8 @@ impl Session {
         self.settle(request, completion.usage, cost, completion.finish.clone())?;
         Ok(Outcome {
             text,
-            retry: false,
-            replied: true,
+            retry: nothing,
+            replied: !nothing,
             calls: (!completion.calls.is_empty()).then_some(logged),
             limited: false,
         })
@@ -2955,14 +3007,14 @@ impl Session {
     /// `answer`, each call checked against the tools of `kit`: the
     /// conversation's, or a sub-agent's (DESIGN.md §12, `task`).
     fn answer_in(&mut self, reply: u64, kit: tools::Kit) -> Result<bool, String> {
-        let calls = self
+        let (calls, at_limit) = self
             .conversation
             .events()
             .iter()
             .rev()
             .find(|e| e.seq == reply)
             .and_then(|e| match &e.kind {
-                Kind::Assistant { calls, .. } => Some(calls.clone()),
+                Kind::Assistant { calls, finish, .. } => Some((calls.clone(), finish == "length")),
                 _ => None,
             })
             .unwrap_or_default();
@@ -2983,6 +3035,10 @@ impl Session {
                 .has_room_for(RESULT_ROOM.saturating_add(later.saturating_mul(CALL_RECORDS)))
             {
                 self.result(reply, call, 0, CALL_NO_ROOM.into(), true, Beside::default())?;
+                continue;
+            }
+            if at_limit && limit::cut_call(&call.arguments) {
+                self.result(reply, call, 0, CALL_CUT.into(), true, Beside::default())?;
                 continue;
             }
             let started = self
@@ -7408,9 +7464,11 @@ impl Session {
             return Ok(());
         }
         let pricing = model.as_ref().and_then(|m| m.pricing);
-        let head = client::title_head(&client, &first, &reply);
+        let effort = limit::light(model.as_ref());
+        let max_tokens = limit::TITLE.limit(model.as_ref(), effort).most;
+        let head = client::title_head(&client, max_tokens, effort, &first, &reply);
         let bytes = head.len() as u64 + 2;
-        let reserved = pricing.map_or(0, |p| p.reserve(bytes.div_ceil(4), client::TITLE_TOKENS));
+        let reserved = pricing.map_or(0, |p| p.reserve(bytes.div_ceil(4), max_tokens));
         let events = self.conversation.events();
         let within = cost::within(
             "max_cost_per_turn",
@@ -7467,6 +7525,11 @@ impl Session {
                         self.send(&Up::Title { title });
                         (completion.usage, cost, "titled".to_string())
                     }
+                    None if limit::ran_out(&completion) => (
+                        completion.usage,
+                        cost,
+                        "no title: its output limit came first".to_string(),
+                    ),
                     None => (completion.usage, cost, "no title in the reply".to_string()),
                 }
             }
@@ -7590,12 +7653,11 @@ impl Session {
             return Ok(refused(why));
         }
         let state = self.classifier_state(&pending);
-        let head = classifier::reasoning_head(&client, &state, &prompts);
+        let max_tokens = limit::CLASSIFIER.limit(model.as_ref(), None).most;
+        let head = classifier::reasoning_head(&client, max_tokens, &state, &prompts);
         let bytes = head.len() as u64 + 2;
         let pricing = model.as_ref().and_then(|m| m.pricing);
-        let reserved = pricing.map_or(0, |p| {
-            p.reserve(bytes.div_ceil(4), classifier::REASONING_TOKENS)
-        });
+        let reserved = pricing.map_or(0, |p| p.reserve(bytes.div_ceil(4), max_tokens));
         // Jev's request: its body, without braces, as a head; billed by
         // its input alone.
         let jev = jev.map(|(url, pricing)| {
@@ -8135,13 +8197,30 @@ struct Asking {
     routing: Option<String>,
 }
 
-/// A turn request's `max_tokens`: the model's largest completion, at
-/// most `client::MAX_TOKENS`.
-fn max_tokens(model: Option<&Model>) -> u64 {
-    model
-        .and_then(|m| m.max_completion_tokens)
-        .map_or(client::MAX_TOKENS, |m| m.min(client::MAX_TOKENS))
-        .max(1)
+/// Whether the window refused a reservation for the day's limit.
+fn over_day(why: &str) -> bool {
+    why.strip_prefix(cost::DAY)
+        .is_some_and(|rest| rest.starts_with(' '))
+}
+
+/// Whether the last turn request's reply used up its limit before it
+/// answered (`limit::ran_out`).
+fn ran_out(events: &[Event]) -> bool {
+    let last = events.iter().rev().find(|e| {
+        matches!(
+            e.kind,
+            Kind::Request {
+                purpose: Purpose::Turn,
+                ..
+            }
+        )
+    });
+    last.is_some_and(|last| {
+        events.iter().rev().any(|e| {
+            matches!(&e.kind, Kind::Assistant { request, finish, incomplete: true, .. }
+                if *request == last.seq && finish == "length")
+        })
+    })
 }
 
 /// How far a request's compaction has gone (DESIGN.md §14): pruning

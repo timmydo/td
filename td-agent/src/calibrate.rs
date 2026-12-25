@@ -213,7 +213,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let prompts = &prompts;
     let jev_url = classifier::jev_url(&client.base_url)
         .ok_or("Jev is asked only when base_url ends in /v1")?;
-    let worst = worst_case(client, &cases, prompts)?;
+    let (worst, room) = worst_case(client, &cases, prompts)?;
     if let Some(limit) = client.limits.turn {
         if worst > limit {
             return Err(format!(
@@ -236,7 +236,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut answers = Vec::new();
     let mut stopped = None;
     for case in &cases {
-        let head = classifier::reasoning_head(client, &case.state, prompts);
+        let head = classifier::reasoning_head(client, room, &case.state, prompts);
         let body = classifier::jev_body(&client.classifier_fast_model, &case.state, prompts);
         // Refused as a crossing would be, neither stage asked.
         if let Some(why) = unasked(&case.state, &head, &body) {
@@ -389,14 +389,15 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 /// What every case could cost at most, both stages priced from the
-/// models list: refused, as a conversation refuses it, when a stage's
-/// model is not in the list, or has no price while any cost limit is
-/// set, or the reasoning stage's model takes no `max_tokens`.
+/// models list, and the reasoning stage's `max_tokens`: refused, as a
+/// conversation refuses it, when a stage's model is not in the list, or
+/// has no price while any cost limit is set, or the reasoning stage's
+/// model takes no `max_tokens`.
 fn worst_case(
     client: &Client,
     cases: &[Case],
     prompts: &crate::prompts::Prompts,
-) -> Result<u64, String> {
+) -> Result<(u64, u64), String> {
     let wanted = [
         client.classifier_model.as_str(),
         client.classifier_fast_model.as_str(),
@@ -444,18 +445,19 @@ fn worst_case(
     if let Some(why) = classifier::jev_unbounded(fast) {
         return Err(why);
     }
+    let room = crate::limit::CLASSIFIER
+        .limit(listed.find(&client.classifier_model), None)
+        .most;
     let mut worst = 0u64;
     for case in cases {
-        let head = classifier::reasoning_head(client, &case.state, prompts);
+        let head = classifier::reasoning_head(client, room, &case.state, prompts);
         let jev = classifier::jev_body(&client.classifier_fast_model, &case.state, prompts);
         let tokens = |bytes: usize| (bytes as u64 + 2).div_ceil(4);
         worst = worst
-            .saturating_add(reasoning.map_or(0, |p| {
-                p.reserve(tokens(head.len()), classifier::REASONING_TOKENS)
-            }))
+            .saturating_add(reasoning.map_or(0, |p| p.reserve(tokens(head.len()), room)))
             .saturating_add(fast.map_or(0, |p| p.reserve(tokens(jev.len()), 0)));
     }
-    Ok(worst)
+    Ok((worst, room))
 }
 
 #[cfg(test)]

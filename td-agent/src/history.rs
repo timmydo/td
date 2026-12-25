@@ -269,6 +269,7 @@ pub fn render(event: &Event) -> String {
             reasoning,
             calls,
             incomplete,
+            finish,
             ..
         } => {
             let mut out = Vec::new();
@@ -285,7 +286,11 @@ pub fn render(event: &Event) -> String {
                 ));
             }
             if *incomplete {
-                out.push("(incomplete: its stream broke off, so it was never sent back)".into());
+                let why = match finish.as_str() {
+                    "length" => "(incomplete: it reached its output limit before it answered, so it was never sent back)",
+                    _ => "(incomplete: its stream broke off, so it was never sent back)",
+                };
+                out.push(why.into());
             }
             out.join("\n")
         }

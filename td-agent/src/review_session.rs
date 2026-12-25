@@ -479,15 +479,7 @@ fn loop_review(
         (Some(m), None) => Some(m),
         (None, n) => n,
     };
-    let wanted = options
-        .max_tokens
-        .unwrap_or(review::DEFAULT_MAX_TOKENS)
-        .min(
-            listed
-                .find(model)
-                .and_then(|m| m.max_completion_tokens)
-                .unwrap_or(u64::MAX),
-        );
+    let wanted = review::output(options, listed.find(model));
     let mut force_compact = false;
     let mut context_recovered = false;
     // A final review whose first line misses the commit is asked for

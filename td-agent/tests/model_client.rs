@@ -5053,6 +5053,140 @@ fn malformed_arguments_are_answered_with_an_error_and_the_turn_goes_on() {
     assert_eq!(h.mock.requests().len(), 2);
 }
 
+/// A streamed reply that reached its output limit after `delta`.
+fn ran_out(delta: &str) -> Reply {
+    Reply::Http {
+        status: 200,
+        headers: vec![("content-type".into(), "text/event-stream".into())],
+        body: format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",{delta}}},\"finish_reason\":\"length\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1,\"cost\":0.001}}}}\n\ndata: [DONE]\n\n"
+        )
+        .into_bytes(),
+    }
+}
+
+/// A reply that spent its output limit reasoning is no answer: the turn
+/// says so and may be asked again, which gives it more room and does not
+/// send the cut reasoning back (DESIGN.md §5, Output limits).
+#[test]
+fn a_reply_that_runs_out_of_room_is_asked_again_with_more() {
+    let mut h = Harness::new(
+        "ran-out",
+        Role::Conversation,
+        vec![
+            ran_out(
+                r#""content":"","reasoning":"Hmm","reasoning_details":[{"type":"reasoning.text","text":"Hmm","index":0}]"#,
+            ),
+            Reply::sse("stream-sonnet.sse"),
+            Reply::ok("title.json"),
+        ],
+    );
+    h.setup(Client::default());
+    h.say("What is a sparse checkout?");
+    let (events, outcome, retry) = h.turn();
+    assert!(
+        outcome
+            .starts_with("the model used up its output limit of 16384 tokens before it answered"),
+        "{outcome}"
+    );
+    assert!(retry && outcome.contains("a lower reasoning effort"));
+    assert!(replies(&events)[0].3, "logged incomplete");
+    assert!(!kinds(&events).contains(&"title"));
+    h.down(&Down::Retry);
+    let (_, outcome, _) = h.turn();
+    assert_eq!(outcome, "replied", "{}", h.said());
+    let requests = h.mock.requests();
+    let (first, again) = (flat(&requests[0].text()), flat(&requests[1].text()));
+    assert_eq!(first["max_tokens"], "16384");
+    assert_eq!(again["max_tokens"], "64000", "the model's largest");
+    assert!(!requests[1].text().contains("Hmm"));
+}
+
+/// An answer cut off at the limit is kept, and said to be cut.
+#[test]
+fn an_answer_cut_at_the_output_limit_is_kept_and_said_so() {
+    let mut h = Harness::new(
+        "cut-answer",
+        Role::Conversation,
+        vec![
+            ran_out(r#""content":"Half an answer""#),
+            Reply::ok("title.json"),
+        ],
+    );
+    h.setup(Client::default());
+    h.say("Explain.");
+    let (events, outcome, retry) = h.turn();
+    assert!(
+        outcome
+            .starts_with("replied, but its answer was cut off at its output limit of 16384 tokens"),
+        "{outcome}"
+    );
+    assert!(!retry);
+    let (_, content, _, incomplete) = replies(&events).remove(0);
+    assert_eq!(
+        (content.as_deref(), incomplete),
+        (Some("Half an answer"), false)
+    );
+}
+
+/// A call the output limit cut, before or inside its arguments, does not
+/// run and is said to be cut; a whole one beside it runs.
+#[test]
+fn a_call_cut_at_the_output_limit_never_runs() {
+    let calls = r#""content":"","tool_calls":[{"index":0,"id":"whole","type":"function","function":{"name":"conversations","arguments":"{}"}},{"index":1,"id":"inside","type":"function","function":{"name":"conversations","arguments":"{\"a"}},{"index":2,"id":"before","type":"function","function":{"name":"conversations","arguments":""}}]"#;
+    let mut h = Harness::new(
+        "cut-call",
+        Role::Orchestrator,
+        vec![ran_out(calls), Reply::sse("stream-sonnet.sse")],
+    );
+    h.setup(Client::default());
+    h.say("Look.");
+    let (events, outcome, _) = h.turn();
+    assert_eq!(outcome, "replied", "{}", h.said());
+    let results = results(&events);
+    assert_eq!(results.len(), 3);
+    assert!(!results[0].2, "{results:?}");
+    for (id, content, error) in &results[1..] {
+        assert!(
+            *error && content.contains("reached its output limit"),
+            "{id}: {content}"
+        );
+    }
+    let ran = events
+        .iter()
+        .filter(|e| matches!(e.kind, Kind::ToolCall { .. }));
+    assert_eq!(ran.count(), 1);
+}
+
+/// A higher effort takes a larger share of the limit, so it is asked for
+/// with a larger one, or with today's where a spending limit has no room
+/// for that.
+#[test]
+fn a_higher_effort_gets_more_room_within_the_spending_limits() {
+    for (tag, turn, sent) in [
+        ("effort-room", None, "40960"),
+        ("effort-snug", Some(ONE / 2), "16384"),
+    ] {
+        let mut h = Harness::new(
+            tag,
+            Role::Orchestrator,
+            vec![Reply::sse("stream-sonnet.sse")],
+        );
+        h.setup(Client {
+            reasoning_effort: "high".into(),
+            limits: Limits {
+                turn,
+                ..Limits::default()
+            },
+            ..Client::default()
+        });
+        h.say("hello");
+        let (_, outcome, _) = h.turn();
+        assert_eq!(outcome, "replied", "{}", h.said());
+        assert_eq!(flat(&h.mock.requests()[0].text())["max_tokens"], sent);
+    }
+}
+
 /// A step the turn's spending limit refuses is replaced by one last
 /// request, without tools and with a small reply, asking where the work
 /// stands, sent when it fits the limit.
@@ -8239,7 +8373,9 @@ fn a_summary_cut_short_does_not_stand() {
     h.say("Go on.");
     let (_, outcome, _) = h.turn();
     assert!(
-        outcome.contains("could not be compacted: its summary did not finish (`length`)"),
+        outcome.contains(
+            "could not be compacted: its summary did not finish (`length`): it reached its output limit"
+        ),
         "{outcome}"
     );
     let (conversation, _) = h.close();

@@ -1736,7 +1736,8 @@ pub enum Kind {
     /// exact bytes of the response that carried them (from a stream, the
     /// array as assembled, serialized once), and why it ended.
     /// `incomplete` marks what a stream that broke off, failed or was
-    /// interrupted had brought: kept and shown, never sent back, its tool
+    /// interrupted had brought, or a reply that reached its output limit
+    /// with nothing to show: kept and shown, never sent back, its tool
     /// calls never run.
     Assistant {
         request: u64,

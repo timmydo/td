@@ -387,6 +387,25 @@ pub fn prompt_tokens(text: &str) -> u64 {
     ascii.div_ceil(ASCII_BYTES_PER_TOKEN).saturating_add(other)
 }
 
+/// A review request's `max_tokens`: what the options ask for, else what
+/// its effort needs, within the model's largest completion.
+pub(crate) fn output(options: &Options, listed: Option<&Model>) -> u64 {
+    match options.max_tokens {
+        Some(asked) => asked
+            .min(
+                listed
+                    .and_then(|m| m.max_completion_tokens)
+                    .unwrap_or(u64::MAX),
+            )
+            .max(1),
+        None => {
+            crate::limit::REVIEW
+                .limit(listed, options.effort.as_deref())
+                .most
+        }
+    }
+}
+
 /// Plans a review of a prompt of `prompt` tokens with `options`: the
 /// model must be listed and priced, unless no per-turn limit is set, take
 /// reasoning if an effort is asked for, and its worst case fit the limit.
@@ -400,10 +419,7 @@ pub fn plan(
         .model
         .clone()
         .unwrap_or_else(|| client.model.clone());
-    let mut max_tokens = options.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
-    if let Some(limit) = listed.and_then(|m| m.max_completion_tokens) {
-        max_tokens = max_tokens.min(limit).max(1);
-    }
+    let max_tokens = output(options, listed);
     if options.effort.is_some() && listed.is_some_and(|m| !m.supports("reasoning")) {
         return Err(format!(
             "{model} takes no reasoning effort; code reviews require high"

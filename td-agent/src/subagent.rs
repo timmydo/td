@@ -5,11 +5,10 @@
 
 use std::collections::BTreeMap;
 
-use super::{
-    charge, failed_cost, max_tokens, Asking, Session, Streamed, CALL_RECORDS, WRAP_TOKENS,
-};
+use super::{charge, failed_cost, over_day, Asking, Session, Streamed, CALL_RECORDS};
 use crate::client::{self, Failure, Params};
 use crate::cost;
+use crate::limit;
 use crate::store::{Basis, Effect, Kind, Purpose};
 use crate::tools::{SubAgent, TaskOptions};
 
@@ -262,6 +261,9 @@ impl Session {
         // Why the next request is the last, when a limit says so.
         let mut wrap: Option<String> = None;
         let mut noted = false;
+        // Whether a spending limit refused a request asking for more than
+        // its limit's least.
+        let mut snug = false;
         loop {
             self.hear();
             if self.interrupt {
@@ -289,10 +291,9 @@ impl Session {
             let events = self.conversation.events();
             let (prefix_text, messages) =
                 client::task_view(events, task).ok_or("the sub-agent's start is not in the log")?;
-            let mut max_tokens = max_tokens(model.as_ref());
-            if last {
-                max_tokens = max_tokens.min(WRAP_TOKENS);
-            }
+            let room = if last { limit::WRAP } else { limit::TURN };
+            let limit = room.limit(model.as_ref(), effort);
+            let mut max_tokens = if snug { limit.least } else { limit.most };
             let build = |max_tokens: u64| -> Result<(String, String), String> {
                 let head = client::head(&Params {
                     model: &name,
@@ -344,6 +345,10 @@ impl Session {
                     reserved,
                 )
             });
+            if within.is_err() && max_tokens > limit.least {
+                snug = true;
+                continue;
+            }
             if let Err(why) = within {
                 // One request more, told to call no tool and bounded, for its
                 // report, as a turn's last.
@@ -364,7 +369,11 @@ impl Session {
             }
             let id = match self.reserve(reserved) {
                 Ok(id) => id,
-                Err(why) if !last && why.starts_with(&format!("{} ", cost::DAY)) => {
+                Err(why) if max_tokens > limit.least && over_day(&why) => {
+                    snug = true;
+                    continue;
+                }
+                Err(why) if !last && over_day(&why) => {
                     wrap = Some(why);
                     continue;
                 }
@@ -390,7 +399,13 @@ impl Session {
             let failure = match self.stream(request, &client, &key, body, false) {
                 Streamed::Replied(completion) => {
                     let cost = charge(completion.usage, pricing, reserved);
-                    let outcome = self.reply(request, &completion, cost)?;
+                    let outcome = self.reply(
+                        request,
+                        &completion,
+                        cost,
+                        max_tokens,
+                        "; give a sub-agent less to do at once, or a lower `effort`",
+                    )?;
                     self.spent(id, cost.0);
                     steps += 1;
                     attempt = 0;
@@ -497,7 +512,7 @@ impl Session {
         let mut notes = Vec::new();
         match finish {
             "stop" => {}
-            "length" => notes.push("the report was cut short at max_tokens".to_string()),
+            "length" => notes.push("the report was cut off at its output limit".to_string()),
             "content_filter" => {
                 notes.push("the provider's content filter stopped the report".to_string())
             }

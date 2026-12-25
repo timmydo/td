@@ -64,6 +64,7 @@ pub mod desktop_worker;
 pub mod diagnostics;
 pub mod egress;
 pub mod files;
+pub mod limit;
 pub mod live;
 // The declared Flathub runtimes' td names, which a template's `runtime`
 // names (DESIGN.md §8, Runtime); td-jail is the authority at launch.

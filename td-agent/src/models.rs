@@ -98,6 +98,9 @@ pub struct Model {
     /// What it reads, as its `architecture.input_modalities` says:
     /// `text`, `image` and the like; empty where the list says nothing.
     pub input_modalities: Vec<String>,
+    /// The efforts it takes, as its `reasoning.supported_efforts` says;
+    /// empty where the list names none.
+    pub efforts: Vec<String>,
     /// The highest published price strings, including context tiers.
     prices: Vec<(String, String)>,
 }
@@ -188,6 +191,7 @@ impl Model {
             max_completion_tokens,
             supported_parameters,
             input_modalities,
+            efforts: Vec::new(),
             prices,
         }
     }
@@ -237,7 +241,12 @@ impl Model {
         Some(prices)
     }
 
-    fn with_alias(mut self, entry: &Json) -> Self {
+    fn with_listing(mut self, entry: &Json) -> Self {
+        self.efforts = Self::parameters_of(
+            entry
+                .get("reasoning")
+                .and_then(|r| r.get("supported_efforts")),
+        );
         self.alias_target = entry
             .get("alias_target")
             .and_then(|a| a.get("slug"))
@@ -270,13 +279,16 @@ impl Model {
     }
 
     fn to_json(&self) -> Json {
+        let member = |name: &str, value| Json::Obj(vec![(name.into(), value)]);
+        let names =
+            |list: &[String]| Json::Arr(list.iter().map(|n| Json::Str(n.clone())).collect());
         Json::Obj(vec![
             ("id".into(), Json::Str(self.id.clone())),
             (
                 "alias_target".into(),
-                self.alias_target.as_ref().map_or(Json::Null, |slug| {
-                    Json::Obj(vec![("slug".into(), Json::Str(slug.clone()))])
-                }),
+                self.alias_target
+                    .as_ref()
+                    .map_or(Json::Null, |slug| member("slug", Json::Str(slug.clone()))),
             ),
             (
                 "context_length".into(),
@@ -297,21 +309,12 @@ impl Model {
             ),
             (
                 "supported_parameters".into(),
-                Json::Arr(
-                    self.supported_parameters
-                        .iter()
-                        .map(|p| Json::Str(p.clone()))
-                        .collect(),
-                ),
+                names(&self.supported_parameters),
             ),
+            ("input_modalities".into(), names(&self.input_modalities)),
             (
-                "input_modalities".into(),
-                Json::Arr(
-                    self.input_modalities
-                        .iter()
-                        .map(|m| Json::Str(m.clone()))
-                        .collect(),
-                ),
+                "reasoning".into(),
+                member("supported_efforts", names(&self.efforts)),
             ),
         ])
     }
@@ -341,7 +344,7 @@ impl Models {
                     Model::parameters_of(entry.get("supported_parameters")),
                     Model::modalities_of(entry),
                 )
-                .with_alias(entry),
+                .with_listing(entry),
             );
         }
         Ok(Self { models })
@@ -440,7 +443,7 @@ impl Models {
                     Model::parameters_of(entry.get("supported_parameters")),
                     Model::parameters_of(entry.get("input_modalities")),
                 )
-                .with_alias(entry),
+                .with_listing(entry),
             );
         }
         Ok(Self { models })

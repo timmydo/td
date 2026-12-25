@@ -35,11 +35,10 @@ pub const MAX_REPLY: u64 = 512 * 1024;
 /// limit on the sum of its frames: every delta is a JSON object of its
 /// own, many times the text it carries.
 pub const MAX_STREAM: u64 = 32 * 1024 * 1024;
-/// The completion bound a turn asks for, under the model's own.
+/// The completion bound a turn asks for at least, under the model's own
+/// (`limit`).
 pub const MAX_TOKENS: u64 = 16_384;
-/// A title request's completion bound, and the most of the first
-/// exchange it quotes.
-pub const TITLE_TOKENS: u64 = 256;
+/// The most of the first exchange a title request quotes.
 const TITLE_QUOTE: usize = 4096;
 /// Retries of a rate-limited request (DESIGN.md §5), and the longest wait
 /// before one: a `Retry-After` past it stops the turn instead.
@@ -103,6 +102,16 @@ pub(crate) fn members(object: Json) -> String {
         .to_string()
 }
 
+/// Adds the `reasoning` member asking for `effort`, where there is one.
+fn ask_effort(pairs: &mut Vec<(String, Json)>, effort: Option<&str>) {
+    if let Some(effort) = effort {
+        pairs.push((
+            "reasoning".into(),
+            Json::Obj(vec![("effort".into(), Json::Str(effort.into()))]),
+        ));
+    }
+}
+
 /// A turn request's head.
 pub fn head(params: &Params<'_>) -> String {
     let mut pairs = vec![
@@ -110,12 +119,7 @@ pub fn head(params: &Params<'_>) -> String {
         ("max_tokens".into(), Json::from(params.max_tokens)),
         ("stream".into(), Json::Bool(true)),
     ];
-    if let Some(effort) = params.effort {
-        pairs.push((
-            "reasoning".into(),
-            Json::Obj(vec![("effort".into(), Json::Str(effort.into()))]),
-        ));
-    }
+    ask_effort(&mut pairs, params.effort);
     if !params.tools {
         pairs.push(("tool_choice".into(), Json::Str("none".into())));
     }
@@ -138,7 +142,13 @@ pub fn head(params: &Params<'_>) -> String {
 
 /// A title request's head, which holds its messages too: the title
 /// prompt and a quotation of the first exchange (DESIGN.md §13).
-pub fn title_head(client: &Client, user: &str, reply: &str) -> String {
+pub fn title_head(
+    client: &Client,
+    max_tokens: u64,
+    effort: Option<&str>,
+    user: &str,
+    reply: &str,
+) -> String {
     let quote = |text: &str| -> String {
         let mut cut = text.len().min(TITLE_QUOTE);
         while !text.is_char_boundary(cut) {
@@ -157,9 +167,9 @@ pub fn title_head(client: &Client, user: &str, reply: &str) -> String {
             ("content".into(), Json::Str(content.into())),
         ])
     };
-    members(Json::Obj(vec![
+    let mut pairs = vec![
         ("model".into(), Json::Str(client.title_model.clone())),
-        ("max_tokens".into(), Json::from(TITLE_TOKENS)),
+        ("max_tokens".into(), Json::from(max_tokens)),
         ("provider".into(), provider(client)),
         (
             "messages".into(),
@@ -168,7 +178,9 @@ pub fn title_head(client: &Client, user: &str, reply: &str) -> String {
                 message("user", &exchange),
             ]),
         ),
-    ]))
+    ];
+    ask_effort(&mut pairs, effort);
+    members(Json::Obj(pairs))
 }
 
 /// The longest tool call id and tool name a reply may give; every later
@@ -256,10 +268,10 @@ pub fn timed(prefix: &str) -> bool {
 /// back; and each tool result, as a `tool` message
 /// after the reply that asked for it, and after its last one the
 /// pictures its tools returned, as one user message under
-/// `TOOL_PICTURES`. A reply a broken or interrupted
-/// stream left incomplete is the log's and the window's, never the
-/// model's: its reasoning details may lack the signature that closes
-/// them, and its tool calls never ran.
+/// `TOOL_PICTURES`. A reply a broken or interrupted stream left
+/// incomplete, or that ran out before it answered, is the log's and the
+/// window's, never the model's: its reasoning details may lack the
+/// signature that closes them, and its tool calls never ran.
 pub fn messages(events: &[Event], timed: bool) -> Vec<String> {
     view(events, timed).into_iter().map(|(_, m)| m).collect()
 }
@@ -2366,7 +2378,7 @@ mod tests {
         assert_eq!(title("  # Plans  ").as_deref(), Some("Plans"));
         assert_eq!(title(""), None);
         assert_eq!(title("\"\""), None);
-        let head = title_head(&Client::default(), &"é".repeat(3000), "reply");
+        let head = title_head(&Client::default(), 256, None, &"é".repeat(3000), "reply");
         let value = td_json::parse(&format!("{{{head}}}")).unwrap();
         let quoted = value.get_path(&["messages"]).unwrap().index(1).unwrap();
         let text = quoted.get("content").unwrap().as_str().unwrap();
@@ -2375,5 +2387,8 @@ mod tests {
             value.get("model").unwrap().as_str(),
             Some(crate::config::DEFAULT_TITLE_MODEL)
         );
+        let head = title_head(&Client::default(), 1280, Some("low"), "u", "reply");
+        assert!(head.contains(r#""max_tokens":1280"#), "{head}");
+        assert!(head.contains(r#""reasoning":{"effort":"low"}"#), "{head}");
     }
 }

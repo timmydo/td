@@ -913,9 +913,9 @@ td-agent/src/mcp.rs	allocation-macro	34
 td-agent/src/mcp.rs	unchecked-growth-or-clone	30
 td-agent/src/menu.rs	allocation-macro	1
 td-agent/src/menu.rs	unchecked-growth-or-clone	18
-td-agent/src/models.rs	allocating-conversion	14
+td-agent/src/models.rs	allocating-conversion	13
 td-agent/src/models.rs	allocation-macro	21
-td-agent/src/models.rs	unchecked-growth-or-clone	18
+td-agent/src/models.rs	unchecked-growth-or-clone	17
 td-agent/src/notes.rs	allocating-conversion	2
 td-agent/src/notes.rs	allocation-macro	2
 td-agent/src/notes.rs	unchecked-growth-or-clone	7
@@ -1045,7 +1045,7 @@ td-agent/src/store.rs	allocating-conversion	101
 td-agent/src/store.rs	allocation-macro	98
 td-agent/src/store.rs	unchecked-growth-or-clone	130
 td-agent/src/subagent.rs	allocating-conversion	6
-td-agent/src/subagent.rs	allocation-macro	22
+td-agent/src/subagent.rs	allocation-macro	21
 td-agent/src/subagent.rs	unchecked-growth-or-clone	17
 td-agent/src/supervisor.rs	allocating-conversion	5
 td-agent/src/supervisor.rs	allocation-macro	10

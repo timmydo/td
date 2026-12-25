@@ -166,9 +166,6 @@ pub fn unjudgeable(pending: &Pending) -> Option<String> {
     })
 }
 
-/// The most tokens the reasoning stage may answer with, its reasoning
-/// included.
-pub const REASONING_TOKENS: u64 = 4096;
 /// The most bytes of the person's messages the state carries, the most
 /// recent kept whole first.
 const MAX_HUMAN: usize = 32 * 1024;
@@ -591,7 +588,7 @@ pub fn jev_usage(reply: &Json) -> Option<crate::client::Usage> {
 
 /// The reasoning stage's request head, which holds its messages: the
 /// policy and the state.
-pub fn reasoning_head(client: &Client, state: &Json, prompts: &Prompts) -> String {
+pub fn reasoning_head(client: &Client, max_tokens: u64, state: &Json, prompts: &Prompts) -> String {
     let message = |role: &str, content: String| {
         Json::Obj(vec![
             ("role".into(), Json::Str(role.into())),
@@ -600,7 +597,7 @@ pub fn reasoning_head(client: &Client, state: &Json, prompts: &Prompts) -> Strin
     };
     crate::client::members(Json::Obj(vec![
         ("model".into(), Json::Str(client.classifier_model.clone())),
-        ("max_tokens".into(), Json::from(REASONING_TOKENS)),
+        ("max_tokens".into(), Json::from(max_tokens)),
         ("provider".into(), crate::client::provider(client)),
         (
             "messages".into(),
@@ -742,15 +739,17 @@ mod tests {
         assert!(jev.contains("runs outside any jail with everything the person has"));
         assert!(!jev.contains("action.receiver"));
         let client = crate::config::Client::default();
-        assert!(reasoning_head(&client, &state, &Prompts::default())
+        assert!(reasoning_head(&client, 4096, &state, &Prompts::default())
             .contains("unconfined workspace: the person chose"));
         let (kind, detail, payload) = described("x", crate::tools::Reach::Search("q"));
         let crossing = state_of(kind, detail, payload);
         assert!(
             !jev_body("m", &crossing, &Prompts::default()).contains("everything the person has")
         );
-        assert!(!reasoning_head(&client, &crossing, &Prompts::default())
-            .contains("unconfined workspace"));
+        assert!(
+            !reasoning_head(&client, 4096, &crossing, &Prompts::default())
+                .contains("unconfined workspace")
+        );
         assert_eq!(unjudgeable(&pending), None);
         let other = Call::Serve {
             program: "p".into(),
