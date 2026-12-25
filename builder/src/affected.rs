@@ -4544,7 +4544,32 @@ fn keep_cargo_lane<T>(
     slot.is_some()
 }
 
-/// How often a finished lane looks for the jobs its loan pays for.
+/// Borrow a returned loan again as soon as the pool lends it, on the terms
+/// of the first: false once `done`, when no group is left to run on it.
+fn regain_cargo_lane<T>(
+    grants: &std::sync::Mutex<[Option<T>; MAX_CARGO_GROUPS]>,
+    done: impl Fn() -> bool,
+    borrow: impl Fn() -> Option<T>,
+) -> bool {
+    while !done() {
+        std::thread::sleep(LOAN_POLL);
+        let Some(grant) = borrow() else {
+            continue;
+        };
+        let mut grants = grants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(slot) = grants.iter_mut().skip(1).find(|slot| slot.is_none()) else {
+            return false;
+        };
+        *slot = Some(grant);
+        return true;
+    }
+    false
+}
+
+/// How often a lane looks for a loan it returned, and a finished one for
+/// the jobs its loan pays for.
 const LOAN_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The check targets running beside the preflights, none by default: the
@@ -4895,6 +4920,8 @@ fn run_cargo_groups_on(
     }
     // The lanes still taking groups.
     let running = AtomicUsize::new(width);
+    // Milliseconds lanes spent without a loan while groups remained.
+    let waited = std::sync::atomic::AtomicU64::new(0);
     // A lane's jobs leave with its loan: false while others use them.
     let withdraw = || shared_jobs.is_none_or(|shared| shared.take(lane_jobs));
     let jobs = jobs.to_string();
@@ -4919,7 +4946,7 @@ fn run_cargo_groups_on(
     std::thread::scope(|scope| {
         for lane in 0..width {
             let (next, codes, pen, groups) = (&next, &codes, &pen, &groups);
-            let (withdraw, running) = (&withdraw, &running);
+            let (withdraw, running, waited) = (&withdraw, &running, &waited);
             let (host, tree, vouchers, reused, canon, mark) =
                 (&host, &tree, &vouchers, &reused, &canon, &mark);
             let (order, timings, lane_grants) = (&order, &timings, &lane_grants);
@@ -5113,21 +5140,37 @@ fn run_cargo_groups_on(
                     if grants.iter().flatten().count() < floor || !withdraw() {
                         continue;
                     }
-                    let kept = keep_cargo_lane(&mut *grants, floor, || borrow(tokens));
-                    if kept {
-                        if let Some(shared) = shared_jobs {
-                            shared.add(lane_jobs);
-                        }
-                    } else {
+                    let mut kept = keep_cargo_lane(&mut *grants, floor, || borrow(tokens));
+                    drop(grants);
+                    if !kept {
                         // Our loan is already back in the pool.
-                        drop(grants);
+                        {
+                            let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
+                            println!(
+                                "affected-checks: returned a borrowed cargo lane \
+                                 between groups ({tokens} GiB)"
+                            );
+                        }
+                        // Alone, no peer has it: the refusal was for memory,
+                        // which a sibling's group frees when it ends.
+                        if alone {
+                            let since = std::time::Instant::now();
+                            kept = regain_cargo_lane(
+                                lane_grants,
+                                || next.load(Ordering::Relaxed) >= order.len(),
+                                || borrow(tokens),
+                            );
+                            let millis =
+                                u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            waited.fetch_add(millis, Ordering::Relaxed);
+                        }
+                    }
+                    if !kept {
                         running.fetch_sub(1, Ordering::AcqRel);
-                        let _held = pen.lock().unwrap_or_else(PoisonError::into_inner);
-                        println!(
-                            "affected-checks: returned a borrowed cargo lane \
-                             between groups ({tokens} GiB)"
-                        );
                         return;
+                    }
+                    if let Some(shared) = shared_jobs {
+                        shared.add(lane_jobs);
                     }
                 }
                 running.fetch_sub(1, Ordering::AcqRel);
@@ -5160,6 +5203,13 @@ fn run_cargo_groups_on(
         }
     });
     drop(workers);
+    let waited = waited.load(Ordering::Relaxed);
+    if waited > 0 {
+        println!(
+            "affected-checks: cargo lanes waited {}s in all for memory",
+            waited.div_ceil(1000)
+        );
+    }
     let reused = reused.load(Ordering::Relaxed);
     let db = db.into_inner().unwrap_or_else(PoisonError::into_inner);
     crate::check_timing::cargo(cmds.len(), reused, key.as_deref(), misses, db);
@@ -5604,7 +5654,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "206933e4cae32b4052f85a3709fcb8de69c28285064e514d90172a61c8d93106";
+    "dfed7868224f75e96a5f1f315d6dfc518eb5f479ad258fc4385f81cb901d8913";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -17657,6 +17707,83 @@ mod tests {
             assert_eq!(code, 0);
             let back = pool.acquire(tokens, 0, &late);
             assert!(back.is_ok(), "a loan outlived the run: {back:?}");
+        }
+    }
+
+    /// Alone in a guest, a lane refused its loan between groups takes it
+    /// again once the pool lends, and runs what is left; one never lent it
+    /// again ends with the groups and leaves no job, as nothing pays for it.
+    #[test]
+    fn a_refused_cargo_lane_alone_waits_for_its_loan() {
+        use crate::check_memory::{HostBudget, TokenPool, GIB};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let late = || std::time::Instant::now() > deadline;
+        for lends_again in [true, false] {
+            let dir = crate::test_temp::TempDir::new("td-cargo-regain").unwrap();
+            let budget = HostBudget {
+                work_bytes: 3 * GIB,
+                reserve_bytes: 0,
+                token_count: 3,
+                base_tokens: 1,
+                gate_tokens: 2,
+            };
+            let pool = TokenPool::create(&dir.join("tokens"), &budget).unwrap();
+            // The lane's loan, no spare job, then its renewals.
+            let asked = AtomicUsize::new(0);
+            let borrow = |tokens| {
+                let ask = asked.fetch_add(1, Ordering::Relaxed);
+                if ask == 3 {
+                    std::fs::write(dir.join("refused"), b"").unwrap();
+                }
+                (ask == 0 || (lends_again && ask > 3))
+                    .then(|| pool.acquire(tokens, 0, &late).ok())
+                    .flatten()
+            };
+            let until = if lends_again { "last" } else { "refused" };
+            let cmds = [
+                format!(
+                    "until [ -e {until} ]; do sleep 0.01; done; : --manifest-path a/Cargo.toml"
+                ),
+                ": --manifest-path b/Cargo.toml".to_string(),
+                "touch last; : --manifest-path c/Cargo.toml".to_string(),
+            ];
+            let shared = shared_jobs::SharedJobs::new(&allocation::Alloc::UNLIMITED).unwrap();
+            let (waited_for_it, code) = std::thread::scope(|scope| {
+                let run = scope.spawn(|| {
+                    run_cargo_groups_on(
+                        &allocation::Alloc::UNLIMITED,
+                        &dir,
+                        &fixture_legs(&cmds),
+                        false,
+                        None,
+                        None,
+                        Some(CargoHost {
+                            base: 2 * GIB,
+                            cpus: 4,
+                            beside: 0,
+                            shared: Some(&shared),
+                            alone: true,
+                            borrow: &borrow,
+                        }),
+                    )
+                });
+                while !run.is_finished() && !late() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let ended = run.is_finished();
+                if !ended {
+                    // Let the first group end, so the test fails, not hangs.
+                    std::fs::write(dir.join(until), b"").unwrap();
+                }
+                (ended, run.join().unwrap())
+            });
+            assert!(waited_for_it, "the refused lane retired with a group left");
+            assert_eq!(code, 0);
+            assert!(dir.join("last").exists());
+            let paid = if lends_again { 2 } else { 1 };
+            assert!(shared.take(paid) && !shared.take(1), "{lends_again}");
+            assert!(pool.acquire(3, 0, &late).is_ok(), "a loan outlived the run");
         }
     }
 

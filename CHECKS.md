@@ -486,10 +486,14 @@ current lane count exceeds the width that split could support.
 Groups answered entirely from the journal skip this step. The same
 reserve and pressure checks apply. If the pool cannot renew the loan
 immediately, the worker reports the return and retires for this
-preflight. Other workers finish the remaining groups with their
-existing job counts. Each lane that finds no group left returns one
-borrowed grant, so the lanes still running hold what they need beyond
-the base. Groups a journaled pass answers in full take no lane.
+preflight. In a Forge guest whose lanes run alone the refusal keeps room
+for nobody, so there the worker starts no group but asks again, on the
+same checks, until the pool lends or no group is left; the run then
+reports how long its lanes waited in all. Other workers go on meanwhile
+with their existing job counts. Each lane that finds no group left
+returns one borrowed grant, so the lanes still running hold what they
+need beyond the base. Groups a journaled pass answers in full take no
+lane.
 
 The lanes share their build jobs through one jobserver
 (`builder/src/affected/shared_jobs.rs`), named in `CARGO_MAKEFLAGS`:
