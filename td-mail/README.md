@@ -64,6 +64,13 @@ Number keys do not open attachments. Attachments that are pictures are
 also shown in the message itself, and a click on one opens it the same
 way ("Attachment pictures").
 
+## Dates
+
+A message's day in the lists, and its date and time when it is open, are
+local ones, by `/etc/localtime`; the server keeps them in UTC. A stamp that
+cannot be read as a time is shown as it came. Retention rules count UTC
+days.
+
 ## Attachment pictures
 
 A message's attachments that are pictures are shown below it, each

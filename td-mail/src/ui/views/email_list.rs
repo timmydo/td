@@ -288,15 +288,10 @@ impl EmailListView {
                     .unwrap_or_else(|| a.email.as_deref().unwrap_or("(unknown)"))
             })
             .unwrap_or("(unknown)");
-        // The day of an ISO timestamp, and a shorter one whole.
-        let date = email
-            .received_at
-            .as_deref()
-            .map_or("", |d| d.get(..10).unwrap_or(d));
 
         Row {
             label,
-            meta: format!("{} · {}", strip_newlines(from), date),
+            meta: format!("{} · {}", strip_newlines(from), super::received_day(email)),
             marked: Self::is_unread(email),
         }
     }

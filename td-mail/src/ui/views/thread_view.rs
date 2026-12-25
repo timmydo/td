@@ -139,13 +139,6 @@ impl ThreadView {
         strip_newlines(from)
     }
 
-    /// The day the message arrived: the date's leading `YYYY-MM-DD`, or
-    /// whatever shorter thing the server sent.
-    fn received_day(email: &Email) -> &str {
-        let date = email.received_at.as_deref().unwrap_or_default();
-        date.get(..10).unwrap_or(date)
-    }
-
     /// Message `index`: who it is from, flagged first; the day at the
     /// right, with the folder it is in when the thread spans folders.
     fn email_row(&self, index: usize) -> Row {
@@ -158,11 +151,11 @@ impl ThreadView {
         } else {
             sender
         };
-        let day = Self::received_day(email);
+        let day = super::received_day(email);
         let meta = if self.filter_mailbox_id.is_none() {
             format!("{} · {}", day, self.mailbox_name_for_email(email))
         } else {
-            day.to_string()
+            day.into_owned()
         };
         Row {
             label,

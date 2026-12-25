@@ -27,6 +27,7 @@ const REFRESH_MAX: u32 = 1000;
 
 use super::input::Key;
 use crate::backend::{BackendResponse, PictureUnavailable};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::time::SystemTime;
 use td_civil::Zone;
@@ -115,22 +116,46 @@ impl PendingWriteOp {
 }
 
 /// The system zone, read once. `td_civil_std::local_zone` opens and parses `/etc/localtime`,
-/// and this is called from a render path.
-static ZONE: OnceLock<Zone> = OnceLock::new();
+/// and this is called from a render path. Tests run in UTC on any host.
+fn zone() -> &'static Zone {
+    static ZONE: OnceLock<Zone> = OnceLock::new();
+    ZONE.get_or_init(|| {
+        if cfg!(test) {
+            return Zone::utc();
+        }
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let mut scratch =
+            td_alloc::filled_vec(&admission, td_civil::tzif::MAX_BYTES, 0).unwrap_or_default();
+        td_civil_std::local_zone(&mut scratch)
+    })
+}
 
 fn local_civil(time: SystemTime) -> td_civil::Civil {
     let duration = time
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     let secs = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
-    ZONE.get_or_init(|| {
-        let admission = td_alloc::Alloc::UNLIMITED;
-        let mut scratch =
-            td_alloc::filled_vec(&admission, td_civil::tzif::MAX_BYTES, 0).unwrap_or_default();
-        td_civil_std::local_zone(&mut scratch)
-    })
-    .to_local(secs)
-    .0
+    zone().to_local(secs).0
+}
+
+/// The server's `stamp`, which is in UTC, in `zone` as `form` writes it;
+/// one that is no time is shown as it came.
+fn stamp_in<'a>(zone: &Zone, stamp: &'a str, form: fn(&td_civil::Civil) -> String) -> Cow<'a, str> {
+    match td_civil::parse_rfc3339(stamp) {
+        Some(unix) => Cow::Owned(form(&zone.to_local(unix).0)),
+        None => Cow::Borrowed(stamp),
+    }
+}
+
+/// The local day a message arrived on; empty when the server gave none.
+fn received_day(email: &crate::jmap::types::Email) -> Cow<'_, str> {
+    let stamp = email.received_at.as_deref().unwrap_or_default();
+    stamp_in(zone(), stamp, td_civil::format_ymd)
+}
+
+/// The local date and time of the server's `stamp`.
+fn local_stamp(stamp: &str) -> Cow<'_, str> {
+    stamp_in(zone(), stamp, td_civil::format_ymd_hms)
 }
 
 pub fn format_system_time(time: SystemTime) -> String {
@@ -206,7 +231,7 @@ pub struct Scene<'a> {
     pub keys: &'static [Key],
     pub entry: Option<Entry<'a>>,
     pub body: Body<'a>,
-    pub status: std::borrow::Cow<'a, str>,
+    pub status: Cow<'a, str>,
 }
 
 /// How a view moves the pane its text is shown in.
@@ -751,6 +776,48 @@ pub fn strip_newlines(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A zone file of one fixed offset, as `/etc/localtime` holds one.
+    fn fixed(offset: i32, footer: &str) -> Zone {
+        let mut file = Vec::new();
+        for _ in 0..2 {
+            file.extend_from_slice(b"TZif3");
+            file.extend_from_slice(&[0; 15]);
+            for count in [0u32, 0, 0, 0, 1, 4] {
+                file.extend_from_slice(&count.to_be_bytes());
+            }
+            file.extend_from_slice(&offset.to_be_bytes());
+            file.extend_from_slice(b"\0\0LMT\0");
+        }
+        file.extend_from_slice(format!("\n{footer}\n").as_bytes());
+        Zone::from_tzif(&file).expect("a zone")
+    }
+
+    /// The server's stamps are in UTC: mail either side of midnight is on
+    /// the day it was here, and a stamp that is no time is left as it came.
+    #[test]
+    fn a_message_s_day_and_time_are_the_local_ones() {
+        let west = fixed(-8 * 3600, "PST8");
+        let east = fixed(9 * 3600, "JST-9");
+        let day = |zone: &Zone, stamp: &str| {
+            super::stamp_in(zone, stamp, td_civil::format_ymd).into_owned()
+        };
+        assert_eq!(day(&west, "2026-01-01T07:59:59Z"), "2025-12-31");
+        assert_eq!(day(&west, "2026-01-01T08:00:00Z"), "2026-01-01");
+        assert_eq!(day(&east, "2026-01-01T14:59:59Z"), "2026-01-01");
+        assert_eq!(day(&east, "2026-01-01T15:00:00Z"), "2026-01-02");
+        assert_eq!(
+            super::stamp_in(&west, "2026-01-01T07:30:05Z", td_civil::format_ymd_hms),
+            "2025-12-31 23:30:05"
+        );
+        for odd in ["", "yesterday", "2025-01-01"] {
+            assert_eq!(day(&west, odd), odd);
+        }
+        assert_eq!(
+            super::local_stamp("2025-03-04T05:06:07Z"),
+            "2025-03-04 05:06:07"
+        );
+    }
 
     #[test]
     fn text_wraps_at_a_space_that_fits_or_at_the_column() {

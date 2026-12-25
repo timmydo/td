@@ -341,7 +341,7 @@ impl EmailView {
                 }
             }
             if let Some(ref date) = email.received_at {
-                lines.push(format!("Date: {}", date));
+                lines.push(format!("Date: {}", super::local_stamp(date)));
             }
             lines.push(format!("Subject: {}", email.display_subject()));
         }

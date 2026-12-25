@@ -545,17 +545,13 @@ impl UnifiedInboxView {
                     .unwrap_or_else(|| a.email.as_deref().unwrap_or("(unknown)"))
             })
             .unwrap_or("(unknown)");
-        let date = email
-            .received_at
-            .as_deref()
-            .map_or("", |d| d.get(..10).unwrap_or(d));
         Row {
             label,
             meta: format!(
                 "{} · {} · {}",
                 strip_newlines(name),
                 strip_newlines(from),
-                date
+                super::received_day(email)
             ),
             marked: !email.keywords.contains_key("$seen"),
         }
