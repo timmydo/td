@@ -25,6 +25,17 @@ fn meter() -> Meter {
         },
     )
 }
+fn derive<'a>(
+    headers: &'a [u8],
+    identity: &'a str,
+    maximum: usize,
+    deadline: Deadline,
+    clock: &dyn Clock,
+    meter: &mut Meter,
+) -> Result<Envelope<'a>, Error> {
+    let memory = td_alloc::Budget::new(crate::limits::MIB).unwrap();
+    super::derive(&memory, headers, identity, maximum, deadline, clock, meter)
+}
 fn plan(headers: &[u8]) -> Result<Envelope<'_>, Error> {
     derive(
         headers,
@@ -352,4 +363,42 @@ fn clock_regression_and_final_sample_expiry_withhold_the_envelope() {
             );
         }
     }
+}
+
+#[test]
+fn recipient_keys_outlive_only_the_sorting_scratch() {
+    use td_alloc::Budget;
+    let headers=b"From: user@example.test\r\nTo: z@example.test, a@example.test\r\nBcc: z@EXAMPLE.test\r\n\r\n";
+    let clock = Now(AtomicU64::new(1));
+    let check = |memory: &Budget| {
+        super::derive(
+            memory,
+            headers,
+            "user@example.test",
+            1000,
+            deadline(),
+            &clock,
+            &mut meter(),
+        )
+    };
+    for attempts in 0..=2 {
+        let memory = Budget::with_reservation_limit(crate::limits::MIB, attempts).unwrap();
+        let result = check(&memory);
+        if attempts < 2 {
+            assert_eq!(result.unwrap_err(), Error::Policy(ports::Error::Capacity));
+        } else {
+            let envelope = result.unwrap();
+            assert!(envelope
+                .recipients()
+                .eq(["z@example.test", "a@example.test"]));
+            assert_eq!(
+                memory.used(),
+                Budget::metadata_bytes() + 1000 * std::mem::size_of::<AddressKey<'_>>()
+            );
+        }
+        assert_eq!(memory.used(), Budget::metadata_bytes());
+    }
+    let memory = Budget::new(crate::limits::MIB).unwrap();
+    assert_eq!(check(&memory).unwrap().recipients().len(), 2);
+    assert_eq!(memory.used(), Budget::metadata_bytes());
 }

@@ -47,7 +47,7 @@ impl AddressKey<'_> {
 /// reserves queue capacity and reauthorizes before publishing responsibility.
 pub struct Envelope<'a> {
     sender: &'a str,
-    recipients: Vec<AddressKey<'a>>,
+    recipients: td_alloc::BudgetVec<AddressKey<'a>>,
 }
 impl Envelope<'_> {
     pub fn mail_from(&self) -> &str {
@@ -205,7 +205,9 @@ fn addresses<'a>(
 /// Header input includes exactly its CRLF separator, never body bytes. Shared
 /// address parsing supplies extents; strict SMTP mailbox validation grants no
 /// recovery fallback, groups or international-address expansion.
+/// The recipient list belongs to `memory` for as long as the envelope lives.
 pub fn derive<'a>(
+    memory: &td_alloc::Budget,
     headers: &'a [u8],
     identity: &'a str,
     maximum: usize,
@@ -232,14 +234,10 @@ pub fn derive<'a>(
     if !transmitted_headers::line_endings(headers, |charge| work.check(charge).map(|_| ()))? {
         return Err(Error::Headers);
     }
-    let mut recipients = Vec::<AddressKey<'a>>::new();
-    let mut order = Vec::<usize>::new();
-    recipients
-        .try_reserve_exact(maximum)
-        .map_err(|_| ports::Error::Capacity)?;
-    order
-        .try_reserve_exact(maximum)
-        .map_err(|_| ports::Error::Capacity)?;
+    let mut recipients: td_alloc::BudgetVec<AddressKey<'a>> =
+        td_alloc::BudgetVec::with_capacity(memory, maximum).map_err(|_| ports::Error::Capacity)?;
+    let mut order: td_alloc::BudgetVec<usize> =
+        td_alloc::BudgetVec::with_capacity(memory, maximum).map_err(|_| ports::Error::Capacity)?;
     let mut from = None;
     let mut sender = None;
     let (mut from_seen, mut sender_seen) = (false, false);
@@ -313,12 +311,16 @@ pub fn derive<'a>(
                             return Err(Error::TooManyRecipients);
                         }
                         work.visits((order.len() - low) * std::mem::size_of::<usize>())?;
-                        order.push(recipients.len());
+                        order
+                            .push_within_capacity(recipients.len())
+                            .map_err(|_| ports::Error::Capacity)?;
                         order
                             .get_mut(low..)
                             .ok_or(ports::Error::Invalid)?
                             .rotate_right(1);
-                        recipients.push(address);
+                        recipients
+                            .push_within_capacity(address)
+                            .map_err(|_| ports::Error::Capacity)?;
                         work.check(Charge::default())?;
                         Ok(())
                     })?;

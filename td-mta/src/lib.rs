@@ -295,6 +295,7 @@ mod tests {
 }
 
 pub mod submission_envelope;
+mod submission_freeze;
 pub mod submission_request;
 
 mod device_credentials;

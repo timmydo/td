@@ -2903,9 +2903,8 @@ td-mta/src/postgres_submission_cancel.rs	heap-owner	1
 td-mta/src/postgres_submission_cancel.rs	unchecked-growth-or-clone	8
 td-mta/src/postgres_submission_cancel/snapshot.rs	direct-reservation	1
 td-mta/src/postgres_submission_cancel/snapshot.rs	unchecked-growth-or-clone	1
-td-mta/src/postgres_submission_input.rs	direct-reservation	4
 td-mta/src/postgres_submission_input.rs	heap-owner	1
-td-mta/src/postgres_submission_input.rs	unchecked-growth-or-clone	6
+td-mta/src/postgres_submission_input.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_submission_retention.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_submissions.rs	direct-reservation	1
 td-mta/src/postgres_submissions.rs	heap-owner	2
@@ -2973,8 +2972,6 @@ td-mta/src/store_fs.rs	allocating-conversion	1
 td-mta/src/store_fs/request_spool.rs	allocating-conversion	1
 td-mta/src/store_fs/response_retention.rs	unchecked-growth-or-clone	4
 td-mta/src/submission_envelope.rs	allocating-conversion	1
-td-mta/src/submission_envelope.rs	direct-reservation	2
-td-mta/src/submission_envelope.rs	unchecked-growth-or-clone	2
 td-mta/src/submission_envelope_tests.rs	allocating-conversion	2
 td-mta/src/submission_envelope_tests.rs	allocation-macro	3
 td-mta/src/submission_envelope_tests.rs	heap-owner	1
