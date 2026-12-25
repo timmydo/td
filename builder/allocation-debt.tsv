@@ -2894,7 +2894,7 @@ td-mta/src/postgres_search_prepare.rs	heap-owner	1
 td-mta/src/postgres_search_prepare.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_selection.rs	heap-owner	1
 td-mta/src/postgres_selection.rs	unchecked-growth-or-clone	1
-td-mta/src/postgres_smtp_storage.rs	unchecked-growth-or-clone	6
+td-mta/src/postgres_smtp_storage.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_submission_cancel.rs	heap-owner	1
 td-mta/src/postgres_submission_cancel.rs	unchecked-growth-or-clone	8
 td-mta/src/postgres_submission_cancel/snapshot.rs	direct-reservation	1
@@ -2929,6 +2929,7 @@ td-mta/src/serve.rs	heap-owner	1
 td-mta/src/serve.rs	unchecked-growth-or-clone	19
 td-mta/src/smtp_data_encode_tests.rs	allocation-macro	1
 td-mta/src/smtp_data_encode_tests.rs	unchecked-growth-or-clone	3
+td-mta/src/smtp_ingress.rs	unchecked-growth-or-clone	6
 td-mta/src/smtp_network_tests.rs	unchecked-growth-or-clone	22
 td-mta/src/smtp_receiving.rs	allocating-conversion	4
 td-mta/src/smtp_receiving.rs	unchecked-growth-or-clone	5

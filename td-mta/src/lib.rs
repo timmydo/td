@@ -218,6 +218,7 @@ mod route_lease;
 pub mod row_references;
 pub mod sender_authentication;
 mod smtp_admission;
+mod smtp_ingress;
 pub mod smtp_network;
 pub mod smtp_rate;
 pub mod smtp_receiving;
