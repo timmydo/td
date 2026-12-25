@@ -1759,6 +1759,11 @@ pub struct Controller {
     /// different note bumps the generation, since the row repaints; absent
     /// from `state`, and cleared when a roll opens.
     export: Option<String>,
+    /// Why the last edit was not saved, as the adapter last set it: the
+    /// status row leads with it until the next key, press or action, or a
+    /// roll opens. Like `export`, a fact that bumps the generation and is
+    /// absent from `state`.
+    refusal: Option<String>,
     /// The roll chooser while it is open (`choose`, `o`); see `Chooser`.
     chooser: Option<Chooser>,
     /// The history pane's selected step, an index into the cursor photo's
@@ -1879,6 +1884,7 @@ impl Controller {
             looks: Vec::new(),
             look_list: false,
             export: None,
+            refusal: None,
             chooser: None,
             history_step: None,
             history_first: 0,
@@ -1924,6 +1930,7 @@ impl Controller {
         self.preview_fit = None;
         self.histogram = None;
         self.export = None;
+        self.refusal = None;
         self.chooser = None;
         self.refresh_shown();
         self.cursor = self.shown.first().copied();
@@ -2298,6 +2305,15 @@ impl Controller {
     pub fn set_export(&mut self, note: Option<String>) {
         if self.export != note {
             self.export = note;
+            self.bump();
+        }
+    }
+
+    /// Why an edit was not saved, for the status row; `None` takes it
+    /// away. A new generation when it differs, as `set_export`.
+    pub fn set_refusal(&mut self, why: Option<String>) {
+        if self.refusal != why {
+            self.refusal = why;
             self.bump();
         }
     }
@@ -2995,11 +3011,21 @@ impl Controller {
         arguments: &[&str],
     ) -> Result<(Outcome, Vec<Effect>), Error> {
         let action = Action::parse(name).ok_or(control::Error::Protocol)?;
+        self.set_refusal(None);
         self.dispatch(action, arguments)
     }
 
     /// One input through the key and pointer paths the window uses.
     pub fn input(&mut self, input: Input<'_>) -> Result<(Outcome, Vec<Effect>), Error> {
+        if let Input::Key { .. }
+        | Input::Pointer {
+            phase: PointerPhase::Press,
+            ..
+        } = input
+        {
+            // Read by whoever goes on, bound key or not.
+            self.set_refusal(None);
+        }
         match input {
             // The chooser owns the keyboard while it is open: a chord is the
             // finder's key or a typed filter character, and no binding is
@@ -5460,8 +5486,15 @@ impl Scene<'_> {
             return "No roll open".to_string();
         };
         let shown = model.shown();
+        // First, since the row is cut at its end.
+        let (refusal, bar) = model
+            .refusal
+            .as_deref()
+            .map_or(("", ""), |why| (why, " | "));
         let mut line = format!(
-            "{} | {} photos, {} shown | {}",
+            "{}{}{} | {} photos, {} shown | {}",
+            refusal,
+            bar,
             roll.label,
             model.photos.len(),
             shown.len(),
@@ -5477,7 +5510,7 @@ impl Scene<'_> {
                     photo.name
                 ));
                 if photo.error.is_some() {
-                    line.push_str(" (sidecar refused)");
+                    line.push_str(" (saved edits cannot be used)");
                 }
             }
         }

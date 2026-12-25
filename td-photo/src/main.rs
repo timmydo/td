@@ -4411,7 +4411,8 @@ impl Session {
     /// differed from the model's copy); an edit that would take the roll
     /// past its sidecar budget is refused before anything is written. The
     /// model is settled from what was written, or from the file when the
-    /// write failed, which is `refused`.
+    /// write failed, which is `refused`. The status row says why any of
+    /// these was refused.
     fn edit(
         &mut self,
         index: usize,
@@ -4421,7 +4422,7 @@ impl Session {
         let roll = self.ui.roll().ok_or(ui::Error::NoRoll)?;
         let original = PathBuf::from(OsStr::from_bytes(roll)).join(&name);
         let refuse = |session: &mut Session, why: &str| {
-            note(why);
+            session.not_saved(&original, why);
             session
                 .ui
                 .settle(index, photo(name.clone(), load_sidecar(&original)));
@@ -4448,7 +4449,10 @@ impl Session {
             });
         }
         if !self.ui.fits(index, ui::sidecar_bytes(&sidecar)) {
-            note(&format!("{}: {}", original.display(), ui::OVER_BUDGET));
+            self.not_saved(
+                &original,
+                &format!("{}: {}", original.display(), ui::OVER_BUDGET),
+            );
             return Err(ui::Error::Refused);
         }
         if let Err(why) = write_sidecar(&original, &sidecar) {
@@ -4463,6 +4467,21 @@ impl Session {
             },
         );
         Ok(Outcome::Changed)
+    }
+
+    /// Says why an edit of `original` was refused, on stderr and in the
+    /// status row, which leaves out the roll's folder: the row is short.
+    fn not_saved(&mut self, original: &Path, why: &str) {
+        note(why);
+        let shown = original
+            .parent()
+            .and_then(Path::to_str)
+            .and_then(|roll| why.strip_prefix(roll))
+            .map_or(why, |rest| rest.trim_start_matches('/'));
+        let admission = td_alloc::Alloc::UNLIMITED;
+        // A line there is no memory for has been said on stderr.
+        let line = td_alloc::format_in(&admission, format_args!("Not saved: {shown}")).ok();
+        self.ui.set_refusal(line);
     }
 }
 
@@ -4575,6 +4594,7 @@ fn help_actions() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn cache_key_preserves_non_utf8_paths_and_little_endian_stamp_fields() {
@@ -4712,6 +4732,110 @@ mod tests {
             ..asked.clone()
         };
         assert!(!unmoved(sidecar.steps(), &plain));
+    }
+
+    /// A session over a roll of one photo, in `temp`.
+    #[allow(clippy::unwrap_used)]
+    fn one_photo(temp: &td_fs::TempDir) -> (Session, PathBuf) {
+        let path = temp.path().join("DSC_0001.NEF");
+        fs::write(&path, "nef").unwrap();
+        let mut session = Session::new(Surface::new(800, 600, Scale::default()).unwrap());
+        session.open(temp.path().as_os_str().as_bytes()).unwrap();
+        (session, path)
+    }
+
+    /// Every edit the disk refuses is said first in the status row, with
+    /// the file in the way by name, on a new generation, so the window
+    /// draws it although no photo changed; the next key or press takes it
+    /// away, and the file stays.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_refused_edit_is_said_in_the_status_row_until_the_next_key_or_press() {
+        use driven::Controller;
+        let temp = td_fs::TempDir::new("td-photo-refused").unwrap();
+        let (mut session, path) = one_photo(&temp);
+        session.action("develop", &[]).unwrap();
+        session.action("exposure", &["1.00"]).unwrap();
+        let sidecar = sidecar_path(&path);
+        let held = fs::read_to_string(&sidecar).unwrap();
+        let left = temp.path().join("DSC_0001.NEF.edit.tmp");
+        fs::write(&left, "left over").unwrap();
+        let plain = session.ui.scene().status_line();
+        let edits: &[(&str, &[&str])] = &[
+            ("pick", &[]),
+            ("contrast", &["0.50"]),
+            ("step-toggle", &[]),
+            ("step-delete", &[]),
+            ("undo", &[]),
+            ("reset", &[]),
+        ];
+        for (name, arguments) in edits {
+            let before = session.ui.generation();
+            assert_eq!(
+                session.action(name, arguments),
+                Err(ui::Error::Refused),
+                "{name}"
+            );
+            assert!(session.ui.generation() > before, "{name} is drawn");
+            let line = session.ui.scene().status_line();
+            assert!(
+                line.starts_with("Not saved: DSC_0001.NEF.edit.tmp: File exists"),
+                "{name}: {line}"
+            );
+            assert!(line.ends_with(&plain), "{name}: {line}");
+            let before = session.ui.generation();
+            let next = if *name == "undo" {
+                Input::Pointer {
+                    phase: driven::PointerPhase::Press,
+                    x: 799,
+                    y: 599,
+                }
+            } else {
+                Input::Key { chord: "F12" }
+            };
+            assert_eq!(session.input(next), Ok(Outcome::Ignored), "{name}");
+            assert!(session.ui.generation() > before, "{name} is drawn over");
+            assert_eq!(session.ui.scene().status_line(), plain, "{name}");
+        }
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), held);
+        assert_eq!(fs::read_to_string(&left).unwrap(), "left over");
+
+        // A motion or a release is no one going on.
+        assert!(session.action("pick", &[]).is_err());
+        for phase in [driven::PointerPhase::Move, driven::PointerPhase::Release] {
+            session.input(Input::Pointer { phase, x: 1, y: 1 }).unwrap();
+            let line = session.ui.scene().status_line();
+            assert!(line.starts_with("Not saved: "), "{line}");
+        }
+        // An edit that is saved leaves none.
+        fs::remove_file(&left).unwrap();
+        session.action("pick", &[]).unwrap();
+        let line = session.ui.scene().status_line();
+        assert!(!line.contains("Not saved"), "{line}");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_folder_that_cannot_be_written_is_said_in_the_status_row() {
+        use driven::Controller;
+        let temp = td_fs::TempDir::new("td-photo-read-only").unwrap();
+        let (mut session, _) = one_photo(&temp);
+        let mode = |mode| fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode));
+        mode(0o500).unwrap();
+        let probe = temp.path().join("probe");
+        if fs::write(&probe, "").is_ok() {
+            note("skipped: this account writes to a read-only folder");
+            mode(0o700).unwrap();
+            return;
+        }
+        let picked = session.input(Input::Key { chord: "p" });
+        mode(0o700).unwrap();
+        assert_eq!(picked, Err(ui::Error::Refused));
+        let line = session.ui.scene().status_line();
+        assert!(
+            line.starts_with("Not saved: DSC_0001.NEF.edit.tmp: Permission denied"),
+            "{line}"
+        );
     }
 
     /// The batch's note names the pick being written while any is

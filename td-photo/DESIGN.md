@@ -841,7 +841,10 @@ window, all speaking the toolkit's one vocabulary.
   export note does. A flag the adapter wrote answers `changed` whether or not
   the model moved, since the file did. Error codes are stable (`no-roll`,
   `no-photo`, `bad-argument`, `refused`, and the transport's `protocol` and
-  `limit`); a refusal's reason goes to stderr, since the line carries the code.
+  `limit`); a refusal's reason goes to stderr, since the line carries the code,
+  and that of an edit not saved (a flag, a develop setting, a step turned off,
+  on or taken out, an undo, a reset) to the status row as well (The window),
+  which moves the generation as it comes and goes.
   `action quit` answers `quit` and the runner keeps answering; the window closes
   on it.
 - **`--control-socket PATH`: the same vocabulary on the live window,** served
@@ -2027,8 +2030,14 @@ narrow for its buttons on one, the filter strip under the mode strip's rows
 and the area under both), the grid or the single view (or the roll chooser's
 finder over the area while one is open, see Driving), and the status row
 (`chrome::Status`: the roll's folder, the counts, the filter, the photo under
-the cursor with its flag, `(sidecar refused)` when it was, `single` in that
-view, `develop` in develop mode). A grid cell is `CELL_W` by `CELL_H` (176 by
+the cursor with its flag, `(saved edits cannot be used)` when its sidecar was
+refused, `single` in that view, `develop` in develop mode). An edit that could
+not be saved leads the row, which is cut at its end: `Not saved:` and the
+reason with the file it names in the roll, such as a `NAME.edit.tmp` an
+interrupted write left, which td-photo reports and never removes. It stays
+until the next key, press or `action`, or a roll that opens, and is drawn
+though no photo changed.
+A grid cell is `CELL_W` by `CELL_H` (176 by
 152) reference pixels at the surface's scale: a 160 by 120 thumbnail box under
 `CELL_PAD` (8) of padding, a `P` or `X` badge at its corner
 for a flagged photo, and the name under it, a reject's dimmed; the cursor's cell

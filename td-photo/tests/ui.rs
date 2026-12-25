@@ -2159,7 +2159,7 @@ fn the_scene_reads_back_as_text_and_paints_deterministically() {
     let (_, _, text) = driven::text(&c.scene()).unwrap();
     assert_eq!(
         text.lines().last().unwrap().trim(),
-        "roll | 4 photos, 4 shown | all | 4/4 DSC_0003.NEF unflagged (sidecar refused)"
+        "roll | 4 photos, 4 shown | all | 4/4 DSC_0003.NEF unflagged (saved edits cannot be used)"
     );
     // Scale 2 doubles the cells; the read-back grid halves.
     c.input(Input::Resize {
@@ -2692,8 +2692,8 @@ fn the_binary_replays_the_cull_over_a_roll_and_writes_through_the_sidecar() {
             "ok"
         ]
     );
-    // The refused flag left the generation where the filter put it.
-    assert_eq!(reply(6)[15], "2");
+    // The status row says why the flag was refused: a generation of its own.
+    assert_eq!(reply(6)[15], "3");
     assert_eq!(reply(7), ["ok", "changed"]);
     assert_eq!(reply(8), ["ok", "changed"]);
     assert_eq!(&reply(9)[8..10], [hex(accented.as_bytes()).as_str(), "-"]);
