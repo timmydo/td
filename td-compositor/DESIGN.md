@@ -2024,6 +2024,14 @@ timeouts, so idle or backpressured peers release the two reserved slots. An
 active unconfined uid-1000 peer can keep a slot live; the private path and
 application jail remain the isolation boundary.
 
+Every listener of the compositor, these two, the protected one, control,
+readiness, remote desktop and the agent's picture, accepts through
+`socket::serve_connections`. A failed accept or a connection the system has
+no thread for is logged at most once a minute, and the listener waits 100 ms
+and goes on, without a limit: a full descriptor table or a kernel short of
+memory passes, and a listener that ended would cost the session its windows
+or leave its socket dead until the next start.
+
 The first protocol surface is:
 
 - wl_display and wl_registry
@@ -6855,9 +6863,9 @@ The terminal's proof is [td-term/DESIGN.md](../td-term/DESIGN.md) §6.
 - the conversation's deadline ends a read that a partial line would not, and
   the same read waits when the deadline has time left, so what ended it was
   the bound and not the shape of the request;
-- a run of failed accepts one under the bound is survived and one over it
-  retires the listener, which is reachable at all because `accept` takes the
-  connections rather than the listener;
+- a run of failed accepts does not bury the caller after it, which is
+  reachable at all because `accept` takes the connections rather than the
+  listener;
 - a title cannot forge a record for a reader that is not Rust: the line and
   paragraph separators, the bidirectional overrides and isolates, and the
   zero-width characters are each refused by name, while ordinary text in other

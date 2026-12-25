@@ -1505,7 +1505,7 @@ td-compositor/src/secret_client.rs	heap-owner	1
 td-compositor/src/secret_client.rs	unchecked-growth-or-clone	17
 td-compositor/src/server.rs	allocating-constructor	4
 td-compositor/src/server.rs	allocating-conversion	224
-td-compositor/src/server.rs	allocation-macro	276
+td-compositor/src/server.rs	allocation-macro	275
 td-compositor/src/server.rs	heap-owner	33
 td-compositor/src/server.rs	unchecked-growth-or-clone	113
 td-compositor/src/session.rs	allocating-conversion	7

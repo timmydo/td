@@ -9228,24 +9228,23 @@ fn accept_clients(
     keymap: KeymapFile,
     policy: SocketPolicy,
     protected: bool,
-) -> Result<(), String> {
+) {
     let mut rejections = RejectionBudget::default();
-    for connection in listener.incoming() {
-        let stream = connection.map_err(|e| format!("accept {channel} client: {e}"))?;
+    socket::serve_connections(listener.incoming(), channel, |stream| {
         let stream = match prepare_client_stream(stream, access, PORTAL_CLIENT_IO_TIMEOUT, policy) {
             Ok(stream) => stream,
             Err(error) => {
                 if let Some(count) = rejections.take_report(Instant::now()) {
                     eprintln!("td-compositor: {channel}: {count} rejected connection(s): {error}");
                 }
-                continue;
+                return Ok(());
             }
         };
         let permit = match ClientPermit::acquire(access) {
             Ok(permit) => permit,
             Err(error) => {
                 eprintln!("td-compositor: {channel}: {error}");
-                continue;
+                return Ok(());
             }
         };
         let id = allocate_client_id(&NEXT_CLIENT)?;
@@ -9288,9 +9287,9 @@ fn accept_clients(
                     eprintln!("td-compositor: {channel} client {id}: {error}");
                 }
             })
-            .map_err(|e| format!("spawn {channel} client {id}: {e}"))?;
-    }
-    Ok(())
+            .map(|_| ())
+            .map_err(|e| format!("spawn client {id}: {e}"))
+    });
 }
 
 pub fn serve(
@@ -9311,7 +9310,7 @@ pub fn serve(
         let secure_keymap = keymap.shared();
         thread::Builder::new()
             .spawn(move || {
-                if let Err(error) = accept_clients(
+                accept_clients(
                     protected,
                     "protected Wayland",
                     ClientAccess::Public,
@@ -9319,9 +9318,7 @@ pub fn serve(
                     secure_keymap,
                     SocketPolicy::HumanSession,
                     true,
-                ) {
-                    eprintln!("td-compositor: {error}");
-                }
+                );
             })
             .map_err(|_| "could not start protected display listener")?;
         if std::fs::File::open("/proc/cmdline").is_ok_and(crate::desktop::installed_boot) {
@@ -9343,7 +9340,7 @@ pub fn serve(
             thread::Builder::new()
                 .name("portal-wayland-accept".into())
                 .spawn(move || {
-                    if let Err(error) = accept_clients(
+                    accept_clients(
                         portal_listener,
                         "private portal Wayland",
                         ClientAccess::Portal,
@@ -9351,10 +9348,7 @@ pub fn serve(
                         portal_keymap,
                         policy,
                         false,
-                    ) {
-                        eprintln!("td-compositor: {error}");
-                        std::process::exit(1);
-                    }
+                    );
                 })
                 .map(|_| ())
                 .map_err(|e| format!("spawn private portal Wayland accept loop: {e}"))
@@ -9368,7 +9362,8 @@ pub fn serve(
         keymap,
         policy,
         false,
-    )
+    );
+    Ok(())
 }
 
 /// Hardware-free startup shares ordinary public-client admission, dispatch,
@@ -9384,7 +9379,7 @@ pub(crate) fn serve_headless(
     thread::Builder::new()
         .name("td-wl-accept".into())
         .spawn(move || {
-            let result = accept_clients(
+            accept_clients(
                 listener,
                 "headless Wayland",
                 ClientAccess::Public,
@@ -9392,9 +9387,8 @@ pub(crate) fn serve_headless(
                 keymap,
                 SocketPolicy::Private,
                 false,
-            )
-            .and_then(|()| Err("headless Wayland listener retired".into()));
-            completion.report(result);
+            );
+            completion.report(Err("headless Wayland listener retired".into()));
         })
         .map(|_| ())
         .map_err(|error| format!("start headless Wayland listener: {error}"))

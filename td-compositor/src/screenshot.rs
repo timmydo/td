@@ -1770,23 +1770,12 @@ pub(crate) fn start_sharing(path: &Path, runtime: Arc<Mutex<Runtime>>) -> Result
     let admission = crate::allocation::Alloc::UNLIMITED;
     std::thread::Builder::new()
         .spawn(move || {
-            for accepted in listener.incoming() {
-                let stream = match accepted {
-                    Ok(stream) => stream,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
-                        ) =>
-                    {
-                        continue
-                    }
-                    Err(_) => break,
-                };
+            crate::socket::serve_connections(listener.incoming(), "agent picture", |stream| {
                 if policy.admit(&stream).is_ok() {
                     let _ = deliver(stream, &active);
                 }
-            }
+                Ok(())
+            })
         })
         .map_err(|e| crate::desktop::error_in(&admission, e))?;
     runtime

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn remove_stale(path: &Path, kind: &str) -> Result<(), String> {
     match fs::symlink_metadata(path) {
@@ -35,10 +35,58 @@ pub fn remove_stale(path: &Path, kind: &str) -> Result<(), String> {
     }
 }
 
-/// Consecutive failed accepts before the listener gives up. Generous, because
-/// every retry is cheap and the alternative to retrying is a service that
-/// reports itself down forever.
-const MAX_ACCEPT_FAILURES: u32 = 64;
+/// How long a listener waits after a failed accept or a refused start.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// How often a listener that keeps failing says so.
+const ACCEPT_REPORT: Duration = Duration::from_secs(60);
+
+/// Accept for the life of the process: every listener of this program runs
+/// through here.
+///
+/// A full descriptor table, a kernel short of memory and a refused thread
+/// pass, and returning on one would cost a session its windows or leave a
+/// socket dead until the next. A failed accept leaves its caller queued, so
+/// the wait is what keeps the loop from spinning on it. `start` answers an
+/// error for a connection it could not give a thread; that connection is
+/// closed and the loop waits the same way.
+pub(crate) fn serve_connections(
+    connections: impl Iterator<Item = std::io::Result<UnixStream>>,
+    label: &str,
+    start: impl FnMut(UnixStream) -> Result<(), String>,
+) {
+    serve_connections_with(connections, label, start, thread::sleep);
+}
+
+fn serve_connections_with(
+    connections: impl Iterator<Item = std::io::Result<UnixStream>>,
+    label: &str,
+    mut start: impl FnMut(UnixStream) -> Result<(), String>,
+    mut wait: impl FnMut(Duration),
+) {
+    let mut reported: Option<Instant> = None;
+    for connection in connections {
+        let (refused, unstarted);
+        let error: &dyn std::fmt::Display = match connection {
+            Ok(stream) => match start(stream) {
+                Ok(()) => continue,
+                Err(error) => {
+                    unstarted = error;
+                    &unstarted
+                }
+            },
+            Err(error) => {
+                refused = error;
+                &refused
+            }
+        };
+        if reported.is_none_or(|at| at.elapsed() >= ACCEPT_REPORT) {
+            reported = Some(Instant::now());
+            eprintln!("td-compositor: {label}: {error}; still listening");
+        }
+        wait(ACCEPT_RETRY);
+    }
+}
 
 /// A bound on answering ONE caller, so a caller that never reads cannot stop
 /// the socket answering anyone else.
@@ -115,39 +163,31 @@ fn publish_inner(
         .map_err(|e| format!("chmod readiness socket {}: {e}", path.display()))?;
     thread::Builder::new()
         .name(thread_name.into())
-        .spawn(move || serve(listener.incoming(), &answer, live.as_deref(), policy))
+        .spawn(move || {
+            serve(
+                listener.incoming(),
+                thread_name,
+                &answer,
+                live.as_deref(),
+                policy,
+            )
+        })
         .map_err(|e| format!("start readiness listener {}: {e}", path.display()))?;
     Ok(published)
 }
 
-/// One failed `accept` is not the end of the socket. `ECONNABORTED` is a
-/// caller that hung up between connecting and being accepted, and `EMFILE` is
-/// the process briefly out of descriptors; retiring on either would leave a
-/// healthy service unable to answer for the rest of its life, which is the
-/// failure this whole socket exists to report. A run of them IS terminal
-/// though — a listener that can no longer accept anything would otherwise spin
-/// here forever — so the run is bounded rather than the first one.
 fn serve(
     connections: impl Iterator<Item = std::io::Result<UnixStream>>,
+    label: &str,
     answer: &[u8],
     live: Option<&AtomicBool>,
     policy: SocketPolicy,
-) -> AcceptOutcome {
-    let mut consecutive = 0;
-    for connection in connections {
-        let Ok(mut connection) = connection else {
-            consecutive += 1;
-            if consecutive > MAX_ACCEPT_FAILURES {
-                return AcceptOutcome::GaveUp;
-            }
-            continue;
-        };
-        consecutive = 0;
-        if policy.admit(&connection).is_err() {
-            continue;
-        }
-        if live.is_some_and(|live| !live.load(Ordering::Acquire)) {
-            continue;
+) {
+    serve_connections(connections, label, |mut connection| {
+        if policy.admit(&connection).is_err()
+            || live.is_some_and(|live| !live.load(Ordering::Acquire))
+        {
+            return Ok(());
         }
         // A caller that hung up mid-answer is the caller's business — but a
         // caller that never READS would park this thread in `write` and stop
@@ -155,17 +195,8 @@ fn serve(
         // far too small to fill a socket buffer today.
         let _ = connection.set_write_timeout(Some(ANSWER_TIMEOUT));
         let _ = connection.write_all(answer);
-    }
-    AcceptOutcome::Exhausted
-}
-
-/// How the accept loop ended. The live listener never ends, so this exists to
-/// make the two endings distinguishable to a test — a run of failures long
-/// enough to give up, versus a caller list that simply ran out.
-#[derive(Debug, Eq, PartialEq)]
-enum AcceptOutcome {
-    GaveUp,
-    Exhausted,
+        Ok(())
+    });
 }
 
 #[cfg(test)]
@@ -250,69 +281,62 @@ mod tests {
         fs::remove_dir(&directory).unwrap();
     }
 
-    fn aborted() -> std::io::Result<UnixStream> {
-        Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted))
-    }
-
-    /// The accept loop takes an ITERATOR rather than the listener, because a
-    /// failed accept is what has to be survived and no in-process test can
-    /// make a real listener produce one.
+    /// The loop takes an ITERATOR rather than the listener, because a failed
+    /// accept is what has to be survived and no in-process test can make a
+    /// real listener produce one. A long run is survived, each failure with
+    /// its wait.
     #[test]
-    fn a_run_of_failed_accepts_is_survived_but_not_an_endless_one() {
-        let (caller, mut peer) = UnixStream::pair().unwrap();
-        let refused = (0..MAX_ACCEPT_FAILURES).map(|_| aborted());
-        let outcome = serve(
-            refused.chain(std::iter::once(Ok(caller))),
-            b"answered\n",
-            None,
-            SocketPolicy::Private,
+    fn a_listener_waits_out_failed_accepts_and_refused_starts() {
+        const FAILURES: usize = 1_000;
+        let (first, _first_peer) = UnixStream::pair().unwrap();
+        let (second, mut peer) = UnixStream::pair().unwrap();
+        let aborted = || Err(std::io::Error::from_raw_os_error(24));
+        let connections = std::iter::repeat_with(aborted).take(FAILURES).chain([
+            Ok(first),
+            aborted(),
+            Ok(second),
+        ]);
+        let mut starts = 0;
+        let mut waits = Vec::new();
+        serve_connections_with(
+            connections,
+            "test",
+            |mut stream| {
+                starts += 1;
+                // The first connection finds no thread to serve it.
+                if starts == 1 {
+                    return Err("no thread".into());
+                }
+                stream.write_all(b"answered\n").unwrap();
+                Ok(())
+            },
+            |wait| waits.push(wait),
         );
-        assert_eq!(outcome, AcceptOutcome::Exhausted);
+        assert_eq!(starts, 2);
+        assert_eq!(waits, vec![ACCEPT_RETRY; FAILURES + 2]);
         let mut said = String::new();
         peer.read_to_string(&mut said).unwrap();
-        assert_eq!(said, "answered\n", "a failed accept ate the next caller");
-
-        // One more than the bound, and it gives up rather than spinning on a
-        // listener that will never accept anything again.
-        let (caller, mut peer) = UnixStream::pair().unwrap();
-        let refused = (0..=MAX_ACCEPT_FAILURES).map(|_| aborted());
-        let outcome = serve(
-            refused.chain(std::iter::once(Ok(caller))),
-            b"answered\n",
-            None,
-            SocketPolicy::Private,
-        );
-        assert_eq!(outcome, AcceptOutcome::GaveUp);
-        let mut said = String::new();
-        peer.read_to_string(&mut said).unwrap();
-        assert!(said.is_empty(), "a retired loop answered anyway");
+        assert_eq!(said, "answered\n");
     }
 
-    /// A success resets the run, so a socket that has been up for a long time
-    /// is not retired by scattered failures that never happened together.
+    /// No listener keeps an accept loop of its own, where a failure could
+    /// end it again.
     #[test]
-    fn a_served_caller_resets_the_failure_run() {
-        let mut connections: Vec<std::io::Result<UnixStream>> = Vec::new();
-        let mut peers = Vec::new();
-        for _ in 0..3 {
-            for _ in 0..MAX_ACCEPT_FAILURES {
-                connections.push(aborted());
-            }
-            let (caller, peer) = UnixStream::pair().unwrap();
-            connections.push(Ok(caller));
-            peers.push(peer);
-        }
-        let outcome = serve(
-            connections.into_iter(),
-            b"answered\n",
-            None,
-            SocketPolicy::Private,
-        );
-        assert_eq!(outcome, AcceptOutcome::Exhausted);
-        for mut peer in peers {
-            let mut said = String::new();
-            peer.read_to_string(&mut said).unwrap();
-            assert_eq!(said, "answered\n");
+    fn every_listener_runs_through_serve_connections() {
+        for (name, source) in [
+            ("control.rs", include_str!("control.rs")),
+            ("desktop.rs", include_str!("desktop.rs")),
+            ("screenshot.rs", include_str!("screenshot.rs")),
+            ("server.rs", include_str!("server.rs")),
+        ] {
+            let production = source.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+            assert_eq!(
+                production.matches("serve_connections(").count(),
+                1,
+                "{name}"
+            );
+            assert!(!production.contains("in listener.incoming()"), "{name}");
+            assert!(!production.contains(".accept()"), "{name}");
         }
     }
 
@@ -349,13 +373,13 @@ mod tests {
     fn session_readiness_withholds_evidence_from_other_identities() {
         let (caller, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let outcome = serve(
+        serve(
             std::iter::once(Ok(caller)),
+            "test",
             b"ready\n",
             None,
             SocketPolicy::HumanSession,
         );
-        assert_eq!(outcome, AcceptOutcome::Exhausted);
         let mut answer = String::new();
         peer.read_to_string(&mut answer).unwrap();
         let uid = crate::session::process_uid().unwrap();

@@ -64,13 +64,6 @@ fn request_limit(read: &[u8]) -> usize {
 /// either wait, so a slow caller cannot stop the session either.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Consecutive failed accepts before the listener gives up. The reasoning is
-/// `socket::publish`'s: one failure is a caller that hung up or a moment
-/// without descriptors, and retiring on it would leave a live session unable
-/// to answer for the rest of its life. A RUN of them is terminal, or this
-/// thread spins forever on a listener that can no longer accept.
-const MAX_ACCEPT_FAILURES: u32 = 64;
-
 /// A title is reported to say WHICH window, not to reproduce it, and a client
 /// picks its own. Bounded so one cannot make a report no caller will read.
 const TITLE_LIMIT: usize = 200;
@@ -1713,9 +1706,8 @@ pub(crate) fn serve_headless(
         .map_err(|error| format!("start headless control listener: {error}"))
 }
 
-/// Takes the connections rather than the listener, for `socket::serve`'s
-/// reason: a bound on a run of failed accepts that no test can reach is a
-/// bound nobody can trust.
+/// Takes the connections rather than the listener, so that a test can hand
+/// it failed accepts and a caller it holds the other end of.
 fn accept_with_input(
     connections: impl Iterator<Item = io::Result<UnixStream>>,
     runtime: &Mutex<Runtime>,
@@ -1724,19 +1716,9 @@ fn accept_with_input(
     capture: bool,
     authority: Option<&crate::authority::Launcher>,
 ) {
-    let mut consecutive = 0;
-    for connection in connections {
-        let Ok(stream) = connection else {
-            consecutive += 1;
-            if consecutive > MAX_ACCEPT_FAILURES {
-                eprintln!("td-compositor: control: too many failed accepts, listener retired");
-                return;
-            }
-            continue;
-        };
-        consecutive = 0;
+    socket::serve_connections(connections, "control", |stream| {
         if policy.admit(&stream).is_err() {
-            continue;
+            return Ok(());
         }
         // Serially, one caller at a time. A control request is a line and an
         // answer, every wait it can do is bounded, and the alternative is a
@@ -1753,7 +1735,8 @@ fn accept_with_input(
         ) {
             eprintln!("td-compositor: control: {error}");
         }
-    }
+        Ok(())
+    });
 }
 
 fn converse(
@@ -5880,11 +5863,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_of_failed_accepts_is_survived_but_not_an_endless_one() {
-        // `accept` takes the connections rather than the listener so that this
-        // bound is reachable at all. One failure is a caller that hung up or a
-        // moment without descriptors; retiring on it would leave a live
-        // session unable to answer for the rest of its life.
+    fn a_failed_accept_does_not_bury_the_caller_after_it() {
         let window = SurfaceKey {
             client: 1,
             object: 1,
@@ -5900,12 +5879,12 @@ mod tests {
             answer
         };
 
-        // A run just under the bound, then a real caller: survived.
+        // `socket::serve_connections` waits after each, so a few are enough.
         let (mine, theirs) = UnixStream::pair().expect("pair");
         let mut mine = mine;
         mine.write_all(b"workspace 2\n").expect("write");
         let connections = std::iter::repeat_with(refuse)
-            .take(MAX_ACCEPT_FAILURES as usize)
+            .take(3)
             .chain(std::iter::once(Ok(theirs)));
         accept(connections, &runtime, SocketPolicy::Private);
         assert_eq!(
@@ -5920,30 +5899,6 @@ mod tests {
                 .control_snapshot()
                 .active_workspace,
             2
-        );
-
-        // One more failure than the bound, and the listener retires rather
-        // than spinning on a socket that can no longer accept anything.
-        let (mine, theirs) = UnixStream::pair().expect("pair");
-        let mut mine = mine;
-        mine.write_all(b"workspace 1\n").expect("write");
-        let connections = std::iter::repeat_with(refuse)
-            .take((MAX_ACCEPT_FAILURES as usize).saturating_add(1))
-            .chain(std::iter::once(Ok(theirs)));
-        accept(connections, &runtime, SocketPolicy::Private);
-        assert_eq!(
-            answer_of(&mut mine),
-            "",
-            "the listener answered past its own bound"
-        );
-        assert_eq!(
-            runtime
-                .lock()
-                .expect("runtime")
-                .control_snapshot()
-                .active_workspace,
-            2,
-            "a caller past the bound was served anyway"
         );
     }
 

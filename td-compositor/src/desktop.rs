@@ -133,22 +133,19 @@ pub(crate) fn start(path: &Path, runtime: Arc<Mutex<Runtime>>) -> Result<(), Str
     let listener = crate::server::bind_listener(path, "remote desktop", policy)?;
     std::thread::Builder::new()
         .spawn(move || {
-            for accepted in listener.incoming() {
-                let Ok(stream) = accepted else {
-                    break;
-                };
+            crate::socket::serve_connections(listener.incoming(), "remote desktop", |stream| {
                 if policy.admit(&stream).is_err() {
-                    continue;
+                    return Ok(());
                 }
                 let attach = runtime
                     .lock()
                     .ok()
                     .is_some_and(|mut rt| rt.attach_desktop());
                 if !attach {
-                    continue;
+                    return Ok(());
                 }
                 let active = Arc::clone(&runtime);
-                if std::thread::Builder::new()
+                std::thread::Builder::new()
                     .spawn(move || {
                         let admission = crate::allocation::Alloc::UNLIMITED;
                         if let Ok(mut scratch) =
@@ -160,13 +157,14 @@ pub(crate) fn start(path: &Path, runtime: Arc<Mutex<Runtime>>) -> Result<(), Str
                             let _ = rt.detach_desktop();
                         }
                     })
-                    .is_err()
-                {
-                    if let Ok(mut rt) = runtime.lock() {
-                        let _ = rt.detach_desktop();
-                    }
-                }
-            }
+                    .map(|_| ())
+                    .map_err(|e| {
+                        if let Ok(mut rt) = runtime.lock() {
+                            let _ = rt.detach_desktop();
+                        }
+                        error_in(&crate::allocation::Alloc::UNLIMITED, e)
+                    })
+            })
         })
         .map_err(|e| {
             let admission = crate::allocation::Alloc::UNLIMITED;
