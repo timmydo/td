@@ -6176,7 +6176,7 @@ other properties that would hold one (a cursor, a list-style image);
 a custom property keeps a `url()` among its tokens, and nothing
 fetches it but a background image it is substituted into. While no
 script runs, every subresource request is `public` (§4) and of the
-kinds above alone. A later increment adds `fetch` and
+kinds above alone. A page's scripts add `fetch` and
 `XMLHttpRequest`, whose reach td-js/DESIGN.md, "Fetch", gives. A
 `data:` URL makes none. No executable memory (§2).
 
@@ -6211,9 +6211,6 @@ of the seam's frame, both on the cell face (`TD_UI_FACE=bitmap`); the
 seat's Tab and Return follow a link, and Ctrl+Q closes the window. The
 headless compositor supports only scale one, so scale two is checked
 in-process and has no compositor capture.
-
-Source comments name the parts by the order they were built: increment 7
-is the styled page, 8 stylesheets ("Subresources") and 9 inline pictures.
 
 ## The forge's review site
 

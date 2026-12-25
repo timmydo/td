@@ -1,6 +1,6 @@
 //! The td-web window as a process: its command line before any display,
 //! and, under the real headless td-compositor, the window at the outputs
-//! its pages were measured at (DESIGN.md §10, increment 7), fetching from
+//! its pages were measured at (DESIGN.md, "Measuring and checking"), fetching from
 //! a mock td-fetch service and driven over its control socket and the
 //! seat.
 //!

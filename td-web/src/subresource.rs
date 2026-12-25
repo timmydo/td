@@ -790,7 +790,7 @@ mod tests {
         std::fs::write("/proc/self/clear_refs", "5").unwrap();
     }
 
-    /// Increment 8's host measurement (DESIGN.md §10): each page of a
+    /// The host measurement of sheets (DESIGN.md, "Measuring and checking"): each page of a
     /// captured corpus (`fetch::tests::Corpus`) parsed, its sheets
     /// gathered from the capture and compiled: the sheets linked and
     /// imported, the text held, the least sheets term that compiles them

@@ -17,7 +17,7 @@ use td_ui::control::{frame, hex, Decoder};
 /// loaded host either can run out, so the comparison asks both again
 /// until this deadline.
 const TIMEOUT: Duration = Duration::from_secs(60);
-/// The outputs increment 7 measured td-web's pages at, both at scale one,
+/// The outputs td-web's pages are measured at, both at scale one,
 /// the headless compositor's only scale.
 const OUTPUTS: &[(usize, usize)] = &[(1920, 1200), (3840, 2160)];
 const KEY_Q: u32 = 16;

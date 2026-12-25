@@ -31,8 +31,8 @@ mod tests {
         const CHILD: usize = crate::sites::SITE_BYTES + (32 << 20);
         const CHANNEL: usize = crate::realms::TRANSPORT;
         // The subresource bodies in flight, before the render thread
-        // decodes them: a sheet's at most 1 MiB, a picture's (increment
-        // 9) at most MAX_SUBRESOURCE, held in reserve before it exists.
+        // decodes them: a sheet's at most 1 MiB, a picture's at
+        // most MAX_SUBRESOURCE, held in reserve before it exists.
         const MAX_SUBRESOURCE: usize = 4 << 20;
         assert!(td_page::gather::MAX_SHEET <= MAX_SUBRESOURCE);
         // A font's body too, which shares the subresources' slots.

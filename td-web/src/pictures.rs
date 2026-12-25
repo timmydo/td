@@ -5434,7 +5434,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Increment 9's host measurement (DESIGN.md §10, "Memory"): each
+    /// The host measurement of decoding (DESIGN.md §10, "Memory"): each
     /// picture file in `TD_WEB_CORPUS` decoded as an inline picture is,
     /// under a term with room: its size, the work charged for it and the
     /// resident peak's growth decoding it, the peak reset first. A

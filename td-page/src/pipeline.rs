@@ -2066,7 +2066,7 @@ pub(crate) mod tests {
         assert!(!beside(past, 1.0, false, usize::MAX));
     }
 
-    /// The cutover's host measurement (td-web/DESIGN.md §10, increment 7): each
+    /// The host measurement of styled pages (td-web/DESIGN.md, "Measuring and checking"): each
     /// `.html` file under `$TD_WEB_CORPUS` (fetched into scratch, never
     /// committed) and synthetic shapes made, styled and laid on the cell,
     /// then laid again at another width and painted whole; times and the

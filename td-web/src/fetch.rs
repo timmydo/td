@@ -1534,8 +1534,8 @@ pub mod tests {
         }
     }
 
-    /// A corpus captured to scratch for the host measurements (DESIGN.md
-    /// §10, increment 8), never committed: `pages.tsv` names each page and
+    /// A corpus captured to scratch for the host measurements (DESIGN.md,
+    /// "Measuring and checking"), never committed: `pages.tsv` names each page and
     /// its URL; `sub.tsv` each answer captured, a URL, its status, type,
     /// location, file under `sub/` and the seconds it took.
     pub struct Corpus {
