@@ -31,6 +31,8 @@ pub mod abort {
     pub const NOT_DUE: u16 = 10;
     /// What the call names is not there, or not for it.
     pub const MISSING: u16 = 11;
+    /// The store gave up on some message less than a second ago.
+    pub const RATE_LIMITED: u16 = 13;
     /// The store was replaced by another since the caller read it.
     pub const EPOCH: u16 = 14;
 }

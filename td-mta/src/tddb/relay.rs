@@ -5,7 +5,9 @@
 //! hears of it, so whoever finds an attempt nobody works on any more knows
 //! whether the message can have been taken (QUEUE.md).
 pub(super) mod attempt;
+mod expire;
 pub(super) mod host;
+mod notice;
 mod run;
 mod settle;
 mod turn;

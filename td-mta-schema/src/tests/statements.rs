@@ -3816,6 +3816,7 @@ fn the_abort_codes_callers_act_on_are_the_schemas() {
         ("busy", crate::abort::BUSY),
         ("clock", crate::abort::CLOCK),
         ("not_due", crate::abort::NOT_DUE),
+        ("rate_limited", crate::abort::RATE_LIMITED),
         ("epoch", crate::abort::EPOCH),
     ] {
         let line = format!("abort {name} = {code};");

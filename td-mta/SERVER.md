@@ -29,9 +29,10 @@ to. Until `td-mta serve` runs on td-db:
   report what changed, search, mark, move and delete messages, make and
   remove folders, keep drafts, and hand messages in to be sent and take them
   back, and it takes uploads and serves downloads. It hands the messages in
-  the queue to a smart host. It does not report what was not delivered yet,
-  never gives up on a message and never empties the queue, and it does not
-  renew certificates or offer operator commands.
+  the queue to a smart host and reports to the sender what was not delivered.
+  It gives up on a message after five days only once its clock is confirmed,
+  for which there is no command yet. It never empties the queue, and it does
+  not renew certificates or offer operator commands.
   No process fills the search index yet, so a search reads messages
   themselves, and those that it has no allowance left for it cannot search;
 - where another document of this crate describes PostgreSQL, it describes

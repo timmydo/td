@@ -1,7 +1,8 @@
 //! What a relay does next.
 use super::{
     attempt::{first_due, left, Due, Smarthost},
-    health,
+    expire, health,
+    notice::{owed, Owed},
     settle::{Attempt, Report, Settled},
     Halt, Relay, Step, Turn, Worker,
 };
@@ -21,6 +22,8 @@ enum Work {
     /// Open a route that was closed until the configuration changed.
     Repair(State),
     Send(Due),
+    Expire(Id),
+    Notify(Owed),
 }
 
 struct Repair<'a> {
@@ -61,6 +64,8 @@ impl Relay<'_> {
             Some((Work::Settle(attempt), _)) => worker.recover(&attempt),
             Some((Work::Repair(state), _)) => worker.repair(state),
             Some((Work::Send(due), _)) => worker.send(due, host),
+            Some((Work::Expire(submission), at)) => worker.expire(submission, at),
+            Some((Work::Notify(owed), at)) => worker.notify(&owed, at),
         });
         worker.release();
         done
@@ -87,6 +92,7 @@ impl Worker<'_, '_> {
     fn work(&mut self) -> Result<Option<(Work, i64)>, Error> {
         let relay = self.relay;
         let selected = self.service.selection.generation;
+        let from = self.random()?;
         let at = self.read(|_, now| Ok(now.at))?;
         let status = relay.status(at)?;
         self.read(|db, now| {
@@ -110,7 +116,14 @@ impl Worker<'_, '_> {
                         due = due.into_iter().chain(found).min_by_key(|due: &Due| due.at);
                     }
                 }
-                due.map(Work::Send)
+                let mut work = due.map(Work::Send);
+                if work.is_none() && status.expiry {
+                    work = expire::first(db, relay, now.at)?.map(Work::Expire);
+                }
+                match work {
+                    None => owed(db, relay, &from)?.map(Work::Notify),
+                    work => work,
+                }
             };
             Ok(work.map(|work| (work, now.at)))
         })

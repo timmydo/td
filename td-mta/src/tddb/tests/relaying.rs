@@ -127,6 +127,13 @@ impl Process {
             patience: Patience::default(),
         }
     }
+
+    /// Say that the store's clock is right.
+    fn confirm(&self) {
+        std::thread::sleep(FLOOR);
+        let now = self.clock.sample().unwrap();
+        self.guard.lock().unwrap().confirm(now).unwrap();
+    }
 }
 
 /// Take turns until there is nothing to do right now.
@@ -194,6 +201,21 @@ fn lapse(site: &Site) {
     call(&mut db, "route_release", &release).unwrap();
 }
 
+/// The subjects and texts of the reports in Alice's Inbox.
+fn reports(site: &Site) -> Vec<String> {
+    let args = json!({"ids": emails(site), "fetchTextBodyValues": true,
+        "properties": ["subject", "textBody", "bodyValues"]});
+    let found = ask(site.service(), &site.phone, "Email/get", args);
+    let list = found["list"].as_array().unwrap().iter();
+    list.filter(|email| email["subject"] == json!("Delivery status report"))
+        .map(|email| {
+            let part = email["textBody"][0]["partId"].as_str().unwrap();
+            let text = email["bodyValues"][part]["value"].as_str().unwrap();
+            text.to_owned()
+        })
+        .collect()
+}
+
 fn to(taken: &[Taken]) -> Vec<Vec<&str>> {
     let to = taken.iter().map(|taken| &taken.to);
     to.map(|to| to.iter().map(String::as_str).collect())
@@ -217,10 +239,11 @@ fn a_message_reaches_the_smart_host_once() {
         assert!(taken[0].body.contains("Subject:"), "{}", taken[0].body);
         assert!(!taken[0].body.contains("dave"));
     });
+    assert_eq!(reports(&site), [""; 0]);
 }
 
 #[test]
-fn each_recipient_gets_its_own_answer() {
+fn each_recipient_gets_its_own_answer_and_the_sender_a_report() {
     let site = Site::new();
     let process = Process::new(1);
     let to_three = "From: alice@example.test\r\nTo: carol@sender.test, dave@sender.test,\r\n \
@@ -248,6 +271,7 @@ fn each_recipient_gets_its_own_answer() {
         let relay = process.relay(site.service());
         assert_eq!(relay.step(&mut host), Ok(Turn::Done));
         assert_eq!(states(&site, id), [5, 3, 4]);
+        assert_eq!(reports(&site), [""; 0]);
         until(&site, &relay, &mut host, id, |states| states == [5, 4, 4]);
         drain(&relay, &mut host);
         let taken = host.taken();
@@ -255,6 +279,12 @@ fn each_recipient_gets_its_own_answer() {
         assert_eq!(taken[0].body, taken[1].body);
         assert!(taken[0].body.contains("\r\n.At noon, caf\u{e9}?\r\n"));
     });
+    let reports = reports(&site);
+    let [report] = reports.as_slice() else {
+        panic!("{reports:?}");
+    };
+    assert!(report.contains("550 no such?user"), "{report}");
+    assert!(report.contains("Recipient: dave@sender.test\nAccepted"));
 }
 
 #[test]
@@ -289,6 +319,7 @@ fn a_refused_message_waits_or_fails() {
         assert_eq!(host.taken().len(), 1);
         drain(&relay, &mut host);
     });
+    assert_eq!(reports(&site).len(), 1);
 }
 
 #[test]
@@ -311,6 +342,7 @@ fn a_message_whose_last_answer_is_lost_is_tried_again() {
         drain(&relay, &mut host);
         assert_eq!(lost.load(Ordering::SeqCst), 2);
     });
+    assert_eq!(reports(&site), [""; 0]);
 }
 
 /// The store is gone for a relay after so many of its transactions, as if
@@ -348,6 +380,7 @@ fn a_relay_that_dies_at_any_step_neither_loses_nor_repeats_a_message() {
             let copies = 1 + usize::from(step == 4);
             assert_eq!(host.taken().len(), copies, "{step}");
         });
+        assert_eq!(reports(&site), [""; 0]);
     }
 }
 
@@ -599,6 +632,65 @@ fn another_configuration_lets_the_message_being_sent_finish() {
         assert_eq!(states(&site, &id), [4, 4]);
         assert_eq!(relay.step(&mut host), Err(Error::Forbidden));
     });
+}
+
+/// The schema with `from` in it replaced by `to`.
+fn altered(from: &str, to: &str) -> &'static str {
+    let schema = td_mta_schema::SCHEMA;
+    assert_eq!(schema.matches(from).count(), 1, "{from}");
+    schema.replace(from, to).leak()
+}
+
+#[test]
+fn a_message_nobody_took_in_time_is_given_up_and_reported() {
+    // Three seconds instead of five days.
+    let site = Site::with(altered("now() + 432000000", "now() + 3000"));
+    let process = Process::new(1);
+    let to = (0..150).map(|number| format!("friend{number}@sender.test"));
+    let to = to.collect::<Vec<_>>().join(",\r\n ");
+    let mail = format!("From: alice@example.test\r\nTo: {to}\r\n\r\nHello.\r\n");
+    deliver(site.service(), &["alice@example.test"], &mail);
+    let email = emails(&site).remove(0);
+    let sent = hand_in(site.service(), &site.password, &email, json!({}));
+    let id = sent["created"]["s"]["id"].as_str().unwrap();
+    let relay = process.relay(site.service());
+    let mut nobody = Closed(Failure::Network);
+    drain(&relay, &mut nobody);
+    std::thread::sleep(Duration::from_secs(4));
+    drain(&relay, &mut nobody);
+    // The store's clock may be wrong, for all the relay knows.
+    let waiting = |states: &[u64]| states.iter().filter(|state| [1, 3].contains(state)).count();
+    assert_eq!(waiting(&states(&site, id)), 150);
+    process.confirm();
+    until(&site, &relay, &mut nobody, id, |states| {
+        waiting(states) == 0
+    });
+    assert_eq!(states(&site, id), [5; 150]);
+    drain(&relay, &mut nobody);
+    let reports = reports(&site);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].matches("Delivery deadline expired").count(), 150);
+}
+
+#[test]
+fn a_full_account_gets_a_short_report() {
+    let site = Site::new();
+    let process = Process::new(1);
+    message(&site);
+    let answer = |heard: Heard<'_>| match heard {
+        Heard::Rcpt(_) => Some("550 no such user".to_owned()),
+        heard => polite(heard),
+    };
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &answer);
+        let mut service = site.service();
+        service.quotas.blob_count = 2;
+        drain(&process.relay(service), &mut host);
+    });
+    let reports = reports(&site);
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].contains("Failed: 2\n"), "{}", reports[0]);
+    assert!(!reports[0].contains("550 no"), "{}", reports[0]);
 }
 
 /// Tells `control` to stop at the end, also of a test that fails.
