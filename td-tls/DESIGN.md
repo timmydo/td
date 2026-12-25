@@ -359,17 +359,20 @@ that adds one says which were seen to fail.
   mount these sources and hold the two to the same answers: handshakes both
   ways in every suite and group, and paths and names against
   `rustls-webpki`. Where td is stricter on purpose the test names the case.
-- **Against others.** Before the cutover, a host-only run against public
-  servers and against the browsers and mail programs td serves. It is not
-  part of a build, which is offline.
+- **Against others.** Before the cutover, a run against other libraries
+  ("Conditions"), and a host-only one against public servers and against the
+  browsers and mail programs td serves. The second is not part of a build,
+  which is offline.
 
 ## Adoption
 
 The crates land in parts, each complete and tested, with no consumer moved.
-One landing then moves every consumer and deletes Rustls, `rustls-webpki`,
-`rustls-pki-types`, `webpki-roots`, their closure, `td-tls-provider`, their
-pins and vendoring, and the documents about them. td never has two TLS
-stacks in use.
+Then comes a first period, as below, with td-tls in use on a few connections
+between td's own programs and Rustls on all others: the one exception to
+atomic migrations. One landing ends it. That moves every consumer and
+deletes Rustls, `rustls-webpki`, `rustls-pki-types`, `webpki-roots`, their
+closure, `td-tls-provider`, their pins and vendoring, and the documents
+about them.
 
 `td-crypto` keeps its facade, so its consumers keep their code: its sessions
 wrap these instead of Rustls's. td-net's transport moves onto td-tls itself.
@@ -380,10 +383,41 @@ may be main's, which would refuse the cutover's manifests. So a landing
 before it teaches the policy to admit exactly those two sets of digests, the
 present and the next, and the cutover removes the old set.
 
-The cutover also needs: TLS 1.3 and 1.2, both roles, the root table, and an
-independent review of both crates whole, not only of each part. It comes
-before td-mta moves its mail to td-db, so that the new server starts on
-td-tls. It changes three things a consumer can see: td-net requires the
-extended master secret of a TLS 1.2 server, td-net no longer resumes
+It comes before td-mta moves its mail to td-db, so that the new server
+starts on td-tls. It changes three things a consumer can see: td-net requires
+the extended master secret of a TLS 1.2 server, td-net no longer resumes
 sessions, and the public roots come from the pinned bundle in place of
 `webpki-roots`.
+
+### Conditions
+
+TLS 1.3 and 1.2, both roles, and the root table are there, and:
+
+- **Findings answered.** Every finding of a review of these crates is fixed,
+  with a test that fails without the fix, or its refusal is a decision stated
+  in this document.
+- **Other peers.** Whole handshakes, td as the client and as the server, with
+  OpenSSL and with one of BoringSSL, NSS and Go: every version, suite, group
+  and kind of signature. Each peer brings its own cryptography. The Rustls of
+  td's tests does not: it runs on `td-primitives`, through `td-tls-provider`,
+  so a fault there could be on both sides and cancel out.
+- **A public conformance suite.** BoringSSL's BoGo or tlsfuzzer, against both
+  roles, with a reason beside every case skipped.
+- **Outside answers.** x509-limbo and BetterTLS for paths and names, which
+  `td-x509-test` holds, and Wycheproof for signatures, key exchange and AEAD.
+- **Real chains.** A corpus of chains that servers present, judged by td-x509
+  and by `rustls-webpki`, every difference explained. td refuses encodings
+  that others bear: a default written out, or one malformed alternative name
+  beside the right one. It stays so strict until this corpus says how many
+  servers that costs, and the decision is made with that number.
+- **Fuzzing led by coverage** of every parser and of both state machines, for
+  a stated time without a finding.
+- **The limits of TLS 1.2** as "Versions" has them, each with a test:
+  ECDHE and AEAD only, the extended master secret required, no
+  renegotiation, and the downgrade mark set by the server and refused by the
+  client.
+- **A review of its own** for the server, for TLS 1.2, and for what the time
+  of a server's private-key operations shows, beside one of both crates
+  whole.
+- **A first period** in which only low-risk connections between td's own
+  programs use td-tls, with refusals logged, before mail and the browser.
