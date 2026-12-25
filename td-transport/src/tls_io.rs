@@ -1,7 +1,7 @@
 //! Bounded TLS wire progress over an exclusively owned transport.
 //! Policy authorization and pool leases belong to the admitting factory.
 use crate::ports::{Clock, Deadline, Error, FlushProgress, IoProgress, Transport};
-use std::{ops::DerefMut, sync::Arc};
+use std::{io::ErrorKind, ops::DerefMut, sync::Arc};
 use td_crypto::{HandshakeInfo, TlsPhase, TlsProgress, TlsSession};
 
 pub const TLS_WIRE_BYTES: usize = 18_437;
@@ -328,10 +328,13 @@ impl<T: Transport, B: TlsWireStorage> TlsIo<T, B> {
                     return Ok(());
                 }
                 IoProgress::Closed => {
-                    if self.input_used != 0 {
-                        return Err(Error::Tls);
+                    // Without close_notify the transport ended, not TLS.
+                    if self.input_used != 0 || self.session.transport_eof().is_err() {
+                        return Err(Error::Io {
+                            kind: ErrorKind::UnexpectedEof,
+                            os_code: None,
+                        });
                     }
-                    self.session.transport_eof().map_err(|_| Error::Tls)?;
                     self.network_eof = true;
                     return Ok(());
                 }

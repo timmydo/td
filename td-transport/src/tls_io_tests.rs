@@ -16,6 +16,11 @@ use tls_test::identity_material;
 mod tls_pair;
 use tls_pair::{handshakes, TestClock};
 
+const TRUNCATED: Error = Error::Io {
+    kind: ErrorKind::UnexpectedEof,
+    os_code: None,
+};
+
 fn configs(clock: &Arc<TestClock>) -> (Arc<ClientConfig>, Arc<ServerConfig>) {
     let (identity, ca) = identity_material();
     let roots = TrustStore::from_pem(&ca).unwrap();
@@ -466,7 +471,7 @@ fn a_peer_closing_after_it_holds_everything_does_not_fail_flush() {
     assert_eq!(server.flush(), Ok(FlushProgress::Complete));
     assert_eq!(server.flush(), Ok(FlushProgress::Complete));
     // That close is still a truncation to anyone reading for more.
-    assert_eq!(server.read(&mut [0]), Err(Error::Tls));
+    assert_eq!(server.read(&mut [0]), Err(TRUNCATED));
     assert!(link.lock().unwrap().aborted[1]);
 }
 
@@ -490,7 +495,7 @@ fn a_peer_closing_before_it_holds_everything_fails_flush() {
                 break;
             }
         }
-        assert_eq!(outcome, Err(Error::Tls));
+        assert_eq!(outcome, Err(TRUNCATED));
     });
 }
 
@@ -610,11 +615,11 @@ fn deadlines_and_missing_tls_time_discard_evidence_and_never_revive() {
 fn malformed_records_truncation_and_constructor_refusal_close_the_transport() {
     let clock = TestClock::new();
     let (_, config) = configs(&clock);
-    for wire in [
-        vec![],
-        vec![22, 3, 3],
-        vec![22, 3, 3, 0x48, 0],
-        vec![21, 3, 3, 0, 0],
+    for (wire, expected) in [
+        (vec![], TRUNCATED),
+        (vec![22, 3, 3], TRUNCATED),
+        (vec![22, 3, 3, 0x48, 0], Error::Tls),
+        (vec![21, 3, 3, 0, 0], Error::Tls),
     ] {
         let (left, _, link) = peers();
         {
@@ -641,7 +646,7 @@ fn malformed_records_truncation_and_constructor_refusal_close_the_transport() {
                 break;
             }
         }
-        assert_eq!(failure, Some(Error::Tls));
+        assert_eq!(failure, Some(expected));
         assert_eq!(server.evidence(), None);
         assert_eq!(server.input_used, 0);
         assert_eq!(server.output_end, 0);
@@ -785,7 +790,7 @@ fn established_tcp_eof_without_tls_close_is_terminal_even_at_record_boundary() {
             let mut failed = false;
             for _ in 0..20 {
                 match server.read(&mut [0]) {
-                    Err(Error::Tls) => {
+                    Err(TRUNCATED) => {
                         failed = true;
                         break;
                     }
@@ -795,7 +800,7 @@ fn established_tcp_eof_without_tls_close_is_terminal_even_at_record_boundary() {
             }
             assert!(failed);
             assert_eq!(server.evidence(), None);
-            assert_eq!(server.flush(), Err(Error::Tls));
+            assert_eq!(server.flush(), Err(TRUNCATED));
         });
     }
 }
