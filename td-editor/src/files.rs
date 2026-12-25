@@ -1,6 +1,7 @@
 //! Synchronous, worker-owned file transactions. No document mutation or UI.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -740,6 +741,7 @@ impl Session {
         let result = (|| -> Result<()> {
             require_no_attributes(&temporary.file)?;
             step(Stage::Write)?;
+            keeps_private(&temporary.file, mode)?;
             temporary.file.write_all(&bytes)?;
             temporary
                 .file
@@ -761,13 +763,7 @@ impl Session {
             check_temporary(&temporary)?;
             step(Stage::Publish)?;
             attempted = true;
-            fs::hard_link(&temporary.path, &destination.path).map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    Failure::new(Kind::Exists, "copy destination was created concurrently")
-                } else {
-                    Failure::from(error)
-                }
-            })?;
+            name_new(&mut temporary, &destination, rename_new)?;
             published = true;
             step(Stage::Unlink)?;
             temporary.cleanup()?;
@@ -1422,6 +1418,7 @@ fn publish(
     let mut publication_attempted = false;
     let result = (|| -> Result<Stamp> {
         step(Stage::Write, &temporary.file)?;
+        keeps_private(&temporary.file, expected.map_or(new_mode, |old| old.mode))?;
         temporary.file.write_all(bytes)?;
         step(Stage::Metadata, &temporary.file).map_err(metadata_error)?;
         let mode = if let Some(old) = expected {
@@ -1438,13 +1435,14 @@ fn publish(
             .set_permissions(Permissions::from_mode(mode))
             .map_err(metadata_error)?;
         let meta = temporary.file.metadata()?;
-        if meta.mode() & 0o7777 != mode
-            || expected.is_some_and(|s| s.uid != meta.uid() || s.gid != meta.gid())
-        {
-            return Err(Failure::new(
-                Kind::Metadata,
-                "temporary ownership or permissions did not match",
-            ));
+        let kept = match expected {
+            Some(old) => {
+                meta.mode() & 0o7777 == mode && old.uid == meta.uid() && old.gid == meta.gid()
+            }
+            None => new_mode_holds(mode, meta.mode()),
+        };
+        if !kept {
+            return Err(Failure::new(Kind::Metadata, UNKEPT));
         }
         require_no_attributes(&temporary.file)?;
         let prepared = Stamp::read(&meta);
@@ -1459,13 +1457,7 @@ fn publish(
             fs::rename(&temporary.path, &location.path)?;
             temporary.named = false;
         } else {
-            fs::hard_link(&temporary.path, &location.path).map_err(|e| {
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    Failure::new(Kind::Exists, "destination was created concurrently")
-                } else {
-                    e.into()
-                }
-            })?;
+            name_new(&mut temporary, location, rename_new)?;
         }
         published = true;
         step(Stage::Unlink, &temporary.file)?;
@@ -1502,6 +1494,68 @@ fn publish(
         }
     };
     Ok((stamp, temporary.file))
+}
+
+const UNKEPT: &str = "This disk cannot keep the file's permissions; nothing was saved";
+
+/// FAT and exFAT give every file the mount's one mode and ignore a change.
+/// A new file may gain owner bits that way, and nothing for anyone else.
+fn new_mode_holds(asked: u32, given: u32) -> bool {
+    given & asked == asked && !widens(asked, given)
+}
+
+/// Whether `given` has a bit beyond `asked` that is not the owner's.
+fn widens(asked: u32, given: u32) -> bool {
+    given & 0o7777 & !asked & !0o700 != 0
+}
+
+/// Refuse a still empty file that its mount shows to more than `asked`
+/// does: what is written to it could be read before a later check.
+fn keeps_private(empty: &File, asked: u32) -> Result<()> {
+    if widens(asked, empty.metadata()?.mode()) {
+        Err(Failure::new(Kind::Metadata, UNKEPT))
+    } else {
+        Ok(())
+    }
+}
+
+/// `renameat2` from a file system that has no `RENAME_NOREPLACE`, and from
+/// a kernel or filter that has no `renameat2`.
+const EINVAL: i32 = 22;
+const ENOSYS: i32 = 38;
+
+fn rename_new(location: &Location, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    crate::sys::rename_entry(&location.parent, from, &location.parent, to)
+}
+
+/// Give the complete temporary file its final name, never replacing one.
+/// A hard link does the same where the rename is not known.
+fn name_new(
+    temporary: &mut Temporary,
+    location: &Location,
+    rename: impl FnOnce(&Location, &OsStr, &OsStr) -> io::Result<()>,
+) -> Result<()> {
+    let (Some(from), Some(to)) = (temporary.path.file_name(), location.path.file_name()) else {
+        return Err(Failure::new(Kind::InvalidPath, "missing filename"));
+    };
+    let named = match rename(location, from, to) {
+        Ok(()) => {
+            temporary.named = false;
+            Ok(())
+        }
+        // The temporary name stays for `cleanup`.
+        Err(e) if matches!(e.raw_os_error(), Some(EINVAL | ENOSYS)) => {
+            fs::hard_link(&temporary.path, &location.path)
+        }
+        Err(e) => Err(e),
+    };
+    named.map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            Failure::new(Kind::Exists, "destination was created concurrently")
+        } else {
+            e.into()
+        }
+    })
 }
 
 fn validate(bytes: &[u8]) -> Result<()> {
@@ -1789,6 +1843,7 @@ fn copy_mode_with(
     let result = (|| -> Result<u32> {
         check_temporary(&probe)?;
         inspect(&probe.file)?;
+        keeps_private(&probe.file, requested)?;
         Ok(probe.file.metadata()?.mode() & 0o777)
     })();
     if let Err(cleanup) = probe.cleanup() {
@@ -3405,6 +3460,214 @@ mod tests {
     }
 
     #[test]
+    fn a_new_file_or_copy_is_renamed_into_place_and_never_linked() {
+        let directory = Directory::new();
+        let path = directory.path("file");
+        let mut session = Session::default();
+        let id = session.open(&path).unwrap();
+        let mut links = 0;
+        session
+            .save_impl(id, None, b"new".to_vec(), |stage, file| {
+                if stage == Stage::Unlink {
+                    links = file.metadata()?.nlink();
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(links, 1);
+        links = 0;
+        session
+            .copy_with(
+                RenameSource::inspect(&path).unwrap(),
+                "copy".as_ref(),
+                |stage| {
+                    if stage == Stage::Unlink {
+                        links = fs::metadata(directory.path("copy"))?.nlink();
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(links, 1);
+        assert_eq!(fs::read(directory.path("copy")).unwrap(), b"new");
+        directory.no_temporaries();
+    }
+
+    #[test]
+    fn only_an_unknown_rename_is_replaced_by_a_link_which_never_overwrites() {
+        let directory = Directory::new();
+        let location = Location::resolve(&directory.path("file")).unwrap();
+        for errno in [EINVAL, ENOSYS] {
+            let mut temporary = Temporary::create(&location).unwrap();
+            name_new(&mut temporary, &location, |_, _, _| {
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .unwrap();
+            assert!(temporary.named && temporary.path.exists());
+            assert_eq!(temporary.file.metadata().unwrap().nlink(), 2);
+            // Another process may take the temporary name away first.
+            if errno == ENOSYS {
+                fs::remove_file(&temporary.path).unwrap();
+            }
+            temporary.cleanup().unwrap();
+            assert!(location.path.exists());
+            fs::write(&location.path, b"other").unwrap();
+            let mut temporary = Temporary::create(&location).unwrap();
+            let error = name_new(&mut temporary, &location, |_, _, _| {
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind, Kind::Exists);
+            assert_eq!(fs::read(&location.path).unwrap(), b"other");
+            temporary.cleanup().unwrap();
+            fs::remove_file(&location.path).unwrap();
+        }
+        // EPERM, EACCES, EEXIST, ENOSPC
+        for errno in [1, 13, 17, 28] {
+            let mut temporary = Temporary::create(&location).unwrap();
+            let error = name_new(&mut temporary, &location, |_, _, _| {
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .unwrap_err();
+            assert_eq!(error.kind == Kind::Exists, errno == 17);
+            assert!(!location.path.exists());
+            temporary.cleanup().unwrap();
+        }
+        directory.no_temporaries();
+    }
+
+    #[test]
+    fn a_new_file_may_gain_only_owner_bits_from_its_mount() {
+        assert!(new_mode_holds(0o600, 0o100600));
+        // What td's FAT and exFAT mounts give: umask=077.
+        assert!(new_mode_holds(0o600, 0o100700));
+        assert!(new_mode_holds(0o644, 0o100744));
+        for (asked, given) in [
+            (0o600, 0o100755),
+            (0o600, 0o100777),
+            (0o600, 0o100640),
+            (0o600, 0o100601),
+            (0o600, 0o100500),
+            (0o600, 0o104700),
+            (0o644, 0o100664),
+            (0o644, 0o100600),
+        ] {
+            assert!(!new_mode_holds(asked, given), "{asked:o} {given:o}");
+        }
+    }
+
+    #[test]
+    fn a_mount_that_shows_a_file_to_others_gets_no_byte_of_it() {
+        // The mode is changed under the save, as such a mount would give it.
+        let directory = Directory::new();
+        let old = directory.write("old", b"original");
+        let shared = directory.write("shared", b"original");
+        fs::set_permissions(&old, Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&shared, Permissions::from_mode(0o755)).unwrap();
+        let new = directory.path("new");
+        for (path, given, saved) in [
+            (&new, 0o755, false),
+            (&new, 0o640, false),
+            (&old, 0o755, false),
+            (&new, 0o700, true),
+            // Such a file shows its text to them already.
+            (&shared, 0o755, true),
+        ] {
+            let mut session = Session::default();
+            let id = session.open(path).unwrap();
+            let mut kept = None;
+            let result = session.save_impl(id, None, b"private".to_vec(), |stage, file| {
+                if stage == Stage::Write {
+                    file.set_permissions(Permissions::from_mode(given))?;
+                    kept = Some(file.try_clone()?);
+                }
+                Ok(())
+            });
+            let written = kept.unwrap().metadata().unwrap().len();
+            if saved {
+                result.unwrap();
+                assert_eq!(fs::read(path).unwrap(), b"private");
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    (error.kind, error.detail.as_str()),
+                    (Kind::Metadata, UNKEPT)
+                );
+                assert!(!error.publication_attempted);
+                assert_eq!(written, 0, "{given:o}");
+                assert!(!new.exists());
+                assert_eq!(fs::read(&old).unwrap(), b"original");
+            }
+            directory.no_temporaries();
+        }
+    }
+
+    #[test]
+    fn a_copy_is_refused_where_its_mount_shows_it_to_others() {
+        let directory = Directory::new();
+        let destination = Location::resolve(&directory.path("copy")).unwrap();
+        for (requested, given, kept) in [
+            (0o600, 0o755, false),
+            (0o600, 0o777, false),
+            (0o600, 0o640, false),
+            (0o644, 0o755, false),
+            // td's own mounts of FAT and exFAT.
+            (0o600, 0o700, true),
+            (0o644, 0o700, true),
+            (0o755, 0o755, true),
+        ] {
+            let mode = copy_mode_with(&destination, requested, |file| {
+                if !file.metadata()?.is_dir() {
+                    file.set_permissions(Permissions::from_mode(given))?;
+                }
+                Ok(())
+            });
+            if kept {
+                assert_eq!(mode.unwrap(), given);
+            } else {
+                let error = mode.unwrap_err();
+                assert_eq!(
+                    (error.kind, error.detail.as_str()),
+                    (Kind::Metadata, UNKEPT)
+                );
+            }
+            directory.no_temporaries();
+        }
+
+        // The file that takes the bytes is looked at too, while empty.
+        let source = directory.write("source", b"private");
+        fs::set_permissions(&source, Permissions::from_mode(0o600)).unwrap();
+        let mut staged = None;
+        let error = Session::default()
+            .copy_with(
+                RenameSource::inspect(&source).unwrap(),
+                "copy".as_ref(),
+                |stage| {
+                    if stage == Stage::Write {
+                        for entry in fs::read_dir(directory.path(""))? {
+                            let path = entry?.path();
+                            if path.extension().is_some_and(|end| end == "tmp") {
+                                fs::set_permissions(&path, Permissions::from_mode(0o755))?;
+                                staged = Some(File::open(&path)?);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.kind, error.detail.as_str()),
+            (Kind::Metadata, UNKEPT)
+        );
+        assert_eq!(staged.unwrap().metadata().unwrap().len(), 0);
+        assert!(!directory.path("copy").exists());
+        assert_eq!(fs::read(&source).unwrap(), b"private");
+        directory.no_temporaries();
+    }
+
+    #[test]
     fn create_race_at_publication_never_clobbers_and_post_publish_edit_is_reported() {
         let directory = Directory::new();
         let path = directory.path("file");
@@ -3534,46 +3797,31 @@ mod tests {
 
     #[test]
     fn an_already_removed_temporary_name_is_not_a_cleanup_failure() {
-        for after_publication in [false, true] {
-            let directory = Directory::new();
-            let path = directory.path("file");
-            let mut session = Session::default();
-            let id = session.open(&path).unwrap();
-            let result = session.save_impl(id, None, b"editor".to_vec(), |stage, _| {
-                if stage
-                    == if after_publication {
-                        Stage::Unlink
-                    } else {
-                        Stage::Write
-                    }
-                {
+        let directory = Directory::new();
+        let path = directory.path("file");
+        let mut session = Session::default();
+        let id = session.open(&path).unwrap();
+        let error = session
+            .save_impl(id, None, b"editor".to_vec(), |stage, _| {
+                if stage == Stage::Write {
                     let temp = fs::read_dir(&directory.0)?
                         .filter_map(|e| e.ok())
                         .find(|e| e.file_name().as_bytes().starts_with(b".td-editor-"))
                         .unwrap()
                         .path();
                     fs::remove_file(temp)?;
-                    if !after_publication {
-                        return Err(io::Error::other("write failed"));
-                    }
+                    return Err(io::Error::other("write failed"));
                 }
                 Ok(())
-            });
-            if after_publication {
-                result.unwrap();
-                assert_eq!(session.bytes(id).unwrap(), b"editor");
-                assert_eq!(fs::read(path).unwrap(), b"editor");
-            } else {
-                let error = result.unwrap_err();
-                assert!(!error.publication_attempted);
-                assert!(
-                    error.residual.is_none(),
-                    "already absent name is not a residual: {error}"
-                );
-                assert!(!path.exists());
-            }
-            directory.no_temporaries();
-        }
+            })
+            .unwrap_err();
+        assert!(!error.publication_attempted);
+        assert!(
+            error.residual.is_none(),
+            "already absent name is not a residual: {error}"
+        );
+        assert!(!path.exists());
+        directory.no_temporaries();
     }
 
     #[test]

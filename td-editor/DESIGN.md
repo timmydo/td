@@ -396,11 +396,23 @@ before the window is created. An interactive open failure keeps existing tabs.
 Saving creates a unique same-directory temporary file with exclusive
 creation, writes the complete snapshot, syncs it, atomically renames it over
 the intended destination, and syncs the parent directory. An unsuccessful
-write must not truncate the original. New files start mode 0600. Existing
-destinations must be regular files with one hard link, no setuid/setgid bits,
-and no listable extended attributes (including extended ACLs). Preserve their owner,
-group and permission bits; refuse replacement if the temporary inode cannot
-match them. Refuse symlink destinations and offer Save As; reject symlinks
+write must not truncate the original. New files start mode 0600.
+
+FAT and exFAT give every file the mount's own mode and ignore a change of
+it. A new file or a copy keeps that mode if it adds nothing but owner bits
+to the one asked for. Otherwise it is refused while the temporary inode is
+still empty, so no byte is written where others could read it. td mounts a
+stick for its owner alone with `umask=077` (`td-disks/DESIGN.md`,
+"Removable media"): new files and copies are 0700 there and save. On a
+stick mounted by hand so that others can read it, a new file and a copy of
+a private one are refused.
+
+Existing destinations must be regular files with one hard link, no
+setuid/setgid bits, and no listable extended attributes (including extended
+ACLs). Preserve their owner, group and permission bits; refuse replacement
+if the temporary inode cannot match them, and before a byte is written if
+it already shows group or others more than the destination does. Refuse
+symlink destinations and offer Save As; reject symlinks
 when opening too, so association and later saving use the same rule.
 Extended-attribute inspection uses the audited file adapter's size-only
 `flistxattr` query; safe `std` alone does not expose it. An unsupported query
@@ -436,11 +448,12 @@ the last load/save baseline; atime is excluded because reads may change it. A mi
 opens a conflict prompt with Reload / Save As / Cancel; Reload requires
 explicit discard of dirty text. There is no force-overwrite command in
 version 1. Save As refuses an existing destination. Publishing a previously
-absent path uses a same-filesystem hard link from the complete temporary
-inode and then removes the temporary name, so a concurrently created file
-is never overwritten. Both paths sync the parent after publication.
-Hard-link support is therefore required for missing-file Save and Save As;
-filesystems without it are refused. File/directory synchronization and the
+absent path renames the complete temporary inode with `RENAME_NOREPLACE`,
+so a concurrently created file is never overwritten. Only where the kernel
+answers that it does not know that rename (`EINVAL`, `ENOSYS`) is the inode
+hard-linked to its new name instead and the temporary name removed, which
+replaces nothing either; a file system with neither is refused. Both paths
+sync the parent after publication. File/directory synchronization and the
 attribute query must also succeed. There is no weaker filesystem fallback.
 
 The existing-file check followed by rename is not compare-and-swap and
@@ -597,8 +610,9 @@ Unique same-directory names use create-new, mode 0600, a checked process-local
 serial and at most 64 collision attempts. The temporary inode receives the
 complete bytes, then supported owner/group/mode with readback, then attribute
 inspection and file sync. Existing destinations get a second full baseline
-comparison immediately before rename. New destinations publish by hard link,
-so another creator cannot be overwritten even after the absence check.
+comparison immediately before rename. New destinations publish by a rename
+that never replaces, or the hard link that stands in for it, so another
+creator cannot be overwritten even after the absence check.
 Temporary-name removal and parent sync precede metadata/content/name
 readback and installation of the new baseline. The published inode has one
 link. No truncation fallback or force overwrite exists.
@@ -654,7 +668,7 @@ version when a job or completion's encoding changes.
 beside the file, unchanged, on one connection; a rename whose confirmation failed
 is judged by bytes on the next one. There is no second implementation and no generic
 remote read or write that would split a save's check from its publication. A
-network filesystem would meet this section's own refusals: hard-link
+network filesystem would meet this section's own refusals: no-replace
 publication, attribute listing and parent synchronization are required of the
 filesystem. The host holds no state past its connection and starts no daemon.
 
@@ -1756,7 +1770,9 @@ baselines are unchanged. Unsaved edits are deliberately not copied.
 Preserve ordinary rwx bits with kernel umask applied; strip setuid, setgid
 and sticky bits. Ownership/group follow new-file rules; timestamps and
 xattrs are not copied. A never-written empty temporary probe observes the
-kernel-masked mode and is removed with an identity check. A different
+kernel-masked mode and is removed with an identity check. A mode with more
+than the source's for group or others refuses Copy there, as "Document
+model and file safety" says for FAT and exFAT. A different
 mode-0600 temporary inode stages the payload privately; apply the observed
 final mode after the complete write. This avoids process-global umask
 changes and procfs dependence. The same size-only attribute query now
@@ -1768,9 +1784,8 @@ refuse without removal or unmasked fallback. Failed probe cleanup reports
 its residual path and never proceeds to payload staging.
 
 Publish the complete synced inode through the same no-overwrite
-hard-link operation as new saves, remove its temporary name, sync the
-parent and verify named metadata and complete bytes. Hard-link support
-is required. Source/parent checks are not atomic with publication; the
+operation as new saves, sync the parent and verify named metadata and
+complete bytes. Source/parent checks are not atomic with publication; the
 documented same-authority pathname-race boundary applies.
 Pre-publication errors may leave cleanup warnings; syscall errors on
 remote filesystems remain uncertain. Kernel success is a complete job

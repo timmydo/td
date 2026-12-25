@@ -30,7 +30,8 @@ listable names, and propagates every query error. No name, value, allocation,
 attribute mutation, descriptor adoption or caller-selected pointer crosses
 this boundary. Stable `std` has no extended-attribute query. File ownership
 and mode use safe `fchown`/`File::set_permissions`, with readback; ordinary
-open/read/write, hard-link publication, rename, unlink and sync use `std` too.
+open/read/write, replacing rename, hard-link fallback, unlink and sync use
+`std` too.
 An unsupported query refuses saving, not just replacement. Attributes hidden
 from the calling credentials are not proven absent by Linux's listing API;
 the exact supported-file boundary is recorded in `td-editor/DESIGN.md`.
@@ -57,6 +58,11 @@ store initializer call `rename_entry`, borrowing opened source and
 destination directories and two literal Unix basenames. The forge
 moves the complete `store` directory from private staging to the
 requested name beneath the opened publisher-owned parent.
+The file adapter calls it for a rename and to give a new file or copy its
+name: there both directories are the one opened parent, the source its own
+temporary file, and `EINVAL` or `ENOSYS`, a filesystem or kernel without
+`RENAME_NOREPLACE`, falls back to a `std` hard link, which cannot replace
+either.
 The wrapper rejects empty, dot, dot-dot, slash-containing,
 NUL-containing and over-4096-byte names,
 owns both C strings across the call, pins the first and third arguments

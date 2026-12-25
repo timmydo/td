@@ -253,7 +253,7 @@ fn check_inventory(root: &Path, expected: BTreeSet<String>, model: bool) {
             raw_module_tokens(&text),
             match name.as_str() {
                 "lib.rs" if !model => 1,
-                "files.rs" => 2,
+                "files.rs" => 3,
                 _ => 0,
             },
             "unrostered raw-module access in {name}"
@@ -323,13 +323,22 @@ fn complete_raw_layer_and_production_callers_are_pinned() {
     assert!(files.contains("copy_mode_with(location, requested, require_no_attributes)"));
     assert_eq!(files.matches("inspect(&location.parent)?;").count(), 2);
     assert!(files.contains("inspect(&probe.file)?;"));
-    assert_eq!(files.matches("crate::sys::").count(), 2);
+    assert_eq!(files.matches("crate::sys::").count(), 3);
     assert_eq!(
         files
             .matches("crate::sys::rename_entry(&location.parent, from_name, &destination.parent, to_name)")
             .count(),
         1
     );
+    assert_eq!(
+        files
+            .matches("crate::sys::rename_entry(&location.parent, from, &location.parent, to)")
+            .count(),
+        1
+    );
+    // The link is the only other way a new name appears, after exactly the
+    // answers that mean the rename is not known.
+    assert!(files.contains("Err(e) if matches!(e.raw_os_error(), Some(EINVAL | ENOSYS)) => {"));
     for pin in [
         "const O_NOFOLLOW: i32 = 0o400000;",
         "const O_NONBLOCK: i32 = 0o4000;",

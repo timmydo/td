@@ -995,13 +995,12 @@ impl Session {
                     .map_err(|e| e.to_string())?
                     .dirty();
                 Ok(format!(
-                    "Saved snapshot{}: {:?}",
+                    "Saved{}{path:?}",
                     if dirty {
-                        "; newer edits remain unsaved"
+                        ", but not what you typed since: "
                     } else {
-                        ""
+                        " "
                     },
-                    path,
                 ))
             }
             _ => Err("unexpected file completion".into()),
@@ -2390,7 +2389,10 @@ mod tests {
         assert!(h.session.save(&h.ui, tab, 1, None).is_err());
         h.edit(tab, Command::Insert("second ".into()));
         assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbfold\r\n");
-        assert!(h.complete().unwrap().contains("newer edits"));
+        assert!(h
+            .complete()
+            .unwrap()
+            .contains("but not what you typed since"));
         assert_eq!(fs::read(&path).unwrap(), b"\xef\xbb\xbffirst old\r\n");
         assert!(h.ui.editor().document(tab).unwrap().dirty());
         h.edit(tab, Command::Undo);

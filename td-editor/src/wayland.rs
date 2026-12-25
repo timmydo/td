@@ -7540,7 +7540,7 @@ mod tests {
                 .notice
                 .as_ref()
                 .unwrap()
-                .contains("newer edits remain unsaved"));
+                .contains("but not what you typed since"));
             done(&mut w);
             w.draw().unwrap();
             assert_ne!(w.client.pixels(), prompt_pixels);
