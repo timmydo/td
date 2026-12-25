@@ -3187,7 +3187,7 @@ impl Runtime {
         if self.compound_settle.is_some() {
             return Err("capture cannot interrupt a compound scene update".into());
         }
-        self.repaint()?;
+        self.try_repaint()?;
         if self.pending_paint || self.last_submission != Some(Submission::Presented) {
             return Err("capture requires completed output, not queued submission".into());
         }
@@ -3202,6 +3202,38 @@ impl Runtime {
         )
     }
 
+    /// Paint the scene as it stands. A paint the display refuses is not the
+    /// caller's error: the scene is current and the paint stays owed, so
+    /// ending an input reader, a client or a worker for it would lose
+    /// something the next paint repairs. What must know that its paint was
+    /// taken asks `try_repaint`.
+    pub fn repaint(&mut self) {
+        let painted = self.try_repaint();
+        self.owe_refused(painted);
+    }
+
+    fn repaint_with_damage(&mut self, damage: Damage) {
+        let painted = self.try_repaint_with_damage(damage);
+        self.owe_refused(painted);
+    }
+
+    /// Report a paint the display refuses when that starts and when it
+    /// stops, however many paints are refused between.
+    fn owe_refused(&mut self, painted: Result<(), String>) {
+        match painted {
+            Err(error) if !self.owed_paint_failing => {
+                self.owed_paint_failing = true;
+                eprintln!("td-compositor: owed paint failing: {error}");
+            }
+            Err(_) => {}
+            Ok(()) if self.owed_paint_failing && !self.pending_paint => {
+                self.owed_paint_failing = false;
+                eprintln!("td-compositor: owed paint taken");
+            }
+            Ok(()) => {}
+        }
+    }
+
     /// Pessimistic across the paint, as the framebuffer's shadow copy is across
     /// its write: a paint that failed leaves the screen owed, not settled.
     ///
@@ -3209,12 +3241,12 @@ impl Runtime {
     /// been handed to the backend, which is a claim it can make; whether the
     /// pixels are on glass is `last_submission`'s to answer, and against a
     /// KMS backend the answer would be "not yet".
-    pub fn repaint(&mut self) -> Result<(), String> {
+    pub fn try_repaint(&mut self) -> Result<(), String> {
         self.owed_clip = None;
-        self.repaint_with_damage(self.owed_damage)
+        self.try_repaint_with_damage(self.owed_damage)
     }
 
-    fn repaint_with_damage(&mut self, damage: Damage) -> Result<(), String> {
+    fn try_repaint_with_damage(&mut self, damage: Damage) -> Result<(), String> {
         // A window that maps repaints, and ends the launch waiting for it
         // in the same paint.
         if self.launch.is_some() && self.launch_mapped() {
@@ -3356,7 +3388,7 @@ impl Runtime {
         let handed_back = std::mem::take(&mut self.pointer_handed_back);
         if submission == Submission::Presented {
             if handed_back && self.pending_paint {
-                return self.flush_paint();
+                return self.try_flush_paint();
             }
             self.flush_cursor();
         }
@@ -3601,22 +3633,10 @@ impl Runtime {
         }
         let Some(in_flight) = self.in_flight else {
             if self.pending_paint && self.compound_settle.is_none() {
-                match self.flush_paint() {
-                    Ok(()) if self.owed_paint_failing => {
-                        self.owed_paint_failing = false;
-                        eprintln!("td-compositor: owed paint taken");
-                    }
-                    Ok(()) => {}
-                    Err(error) if !self.owed_paint_failing => {
-                        self.owed_paint_failing = true;
-                        eprintln!("td-compositor: owed paint failing: {error}");
-                    }
-                    Err(_) => {}
-                }
-            } else if !self.pending_paint && self.owed_paint_failing {
-                // A client's paint took it: the episode is over either way.
-                self.owed_paint_failing = false;
-                eprintln!("td-compositor: owed paint taken");
+                self.flush_paint();
+            } else {
+                // Another paint may have taken it: the episode is over.
+                self.owe_refused(Ok(()));
             }
             self.flush_cursor();
             return Ok(());
@@ -3691,9 +3711,7 @@ impl Runtime {
         self.pending_paint = true;
         // Whole: the wake is what may begin a pointer-free run.
         self.owed_clip = None;
-        if let Err(error) = self.flush_paint() {
-            eprintln!("td-compositor: waking the display: {error}");
-        }
+        self.flush_paint();
         true
     }
 
@@ -3728,7 +3746,7 @@ impl Runtime {
                     },
                 );
                 if self.desktop.prompt.is_none() {
-                    let _ = self.repaint();
+                    self.repaint();
                 }
             }
         }
@@ -3796,10 +3814,8 @@ impl Runtime {
     /// that answer becomes `Presented`; what waits on its paint is told; and
     /// the paint owed while it was in flight is taken now.
     ///
-    /// That paint failing is logged, not returned. The frame's completion
-    /// was accepted, and the paint stays owed for the next request or
-    /// watchdog tick, as any failed paint does; returning it would end the
-    /// process from the thread that delivers completions.
+    /// That paint refused is owed as any other: the frame's completion was
+    /// accepted.
     fn frame_on_glass(
         &mut self,
         shown: InFlight,
@@ -3819,12 +3835,7 @@ impl Runtime {
             self.mark_on_glass(shown.epoch);
             self.republish_application_cursor();
         }
-        if let Err(error) = self.flush_paint() {
-            eprintln!(
-                "td-compositor: owed paint after frame {:#x}: {error}",
-                shown.frame.cookie()
-            );
-        }
+        self.flush_paint();
         // A cursor change staged while the frame was in flight, which no
         // paint took, goes alone.
         self.flush_cursor();
@@ -3986,9 +3997,7 @@ impl Runtime {
             return;
         }
         if self.pending_paint && !self.resume_withholds() {
-            // A paint that fails stays owed, and the watchdog's owed-paint
-            // tick retries and reports it, once per episode.
-            let _ = self.flush_paint();
+            self.flush_paint();
             return;
         }
         self.commit_cursor_now();
@@ -4026,9 +4035,7 @@ impl Runtime {
             self.cursor_plane_refused(fault);
             // The pointer is now on neither the plane nor a frame: paint the
             // frame that draws it, and carries the plane's last clear, now.
-            if let Err(error) = self.flush_paint() {
-                eprintln!("td-compositor: drawing the pointer after a refusal: {error}");
-            }
+            self.flush_paint();
         }
     }
 
@@ -4077,9 +4084,15 @@ impl Runtime {
 
     /// Take a paint already owed, which asks for nothing new: what it must
     /// redraw is whatever the requests that owed it said.
-    pub fn flush_paint(&mut self) -> Result<(), String> {
+    /// Refused, it stays owed, as `repaint` leaves one.
+    pub fn flush_paint(&mut self) {
+        let painted = self.try_flush_paint();
+        self.owe_refused(painted);
+    }
+
+    pub(crate) fn try_flush_paint(&mut self) -> Result<(), String> {
         if self.pending_paint {
-            return self.repaint_with_damage(self.owed_damage);
+            return self.try_repaint_with_damage(self.owed_damage);
         }
         Ok(())
     }
@@ -4606,7 +4619,7 @@ impl Runtime {
         request: Option<CursorRequest>,
     ) -> Result<(), String> {
         if self.scene.set_cursor(client, request) {
-            self.repaint()?;
+            self.repaint();
             self.publish_application_cursor()?;
         }
         Ok(())
@@ -4631,7 +4644,7 @@ impl Runtime {
         // promoted here may have just lost its last holder.
         self.collect_leases();
         if self.scene.offset_cursor(key, offset) || contents {
-            self.repaint()?;
+            self.repaint();
             self.publish_application_cursor()?;
         }
         Ok(())
@@ -4642,7 +4655,8 @@ impl Runtime {
     pub fn detach_cursor(&mut self, key: SurfaceKey, offset: (i32, i32)) -> Result<(), String> {
         let contents = self.scene.detach_cursor(key);
         if self.scene.offset_cursor(key, offset) || contents {
-            return self.repaint();
+            self.repaint();
+            return Ok(());
         }
         Ok(())
     }
@@ -4696,9 +4710,7 @@ impl Runtime {
             return Ok(());
         }
         let mut failures = Vec::new();
-        if let Err(error) = self.repaint_with_damage(self.owed_damage) {
-            failures.push(error);
-        }
+        self.repaint_with_damage(self.owed_damage);
         if let Err(error) = self.refresh_focus() {
             failures.push(error);
         }
@@ -4729,19 +4741,14 @@ impl Runtime {
             layout_changed |= self.enforce_parent_layout();
         }
         let mut failures = Vec::new();
-        let painted = if compound.paint {
-            self.repaint()
+        if compound.paint {
+            self.repaint();
         } else if compound.paint_contents {
-            self.repaint_with_damage(self.owed_damage)
-        } else {
-            Ok(())
-        };
+            self.repaint_with_damage(self.owed_damage);
+        }
         // After the paint is requested, so a buffer this transaction stopped
         // showing waits for the paint that renders the scene without it.
         self.collect_leases();
-        if let Err(error) = painted {
-            failures.push(error);
-        }
         if compound.focus {
             if let Err(error) = self.refresh_focus() {
                 failures.push(error);
@@ -4814,7 +4821,7 @@ impl Runtime {
     /// the band would show the previous name with nothing on screen to say so.
     pub fn set_title(&mut self, key: SurfaceKey, title: String) -> Result<(), String> {
         if self.scene.set_title(key, title) && self.scene.is_mapped(key) {
-            self.repaint()?;
+            self.repaint();
         }
         Ok(())
     }
@@ -4843,7 +4850,7 @@ impl Runtime {
         {
             self.revalidate_prompt();
             if self.asking() {
-                self.repaint()?;
+                self.repaint();
             }
         }
         let mapped = self.scene.is_mapped(key);
@@ -5488,7 +5495,7 @@ impl Runtime {
             remaining,
         )?;
         self.owed_damage = Damage::Whole;
-        if let Err(error) = self.repaint() {
+        if let Err(error) = self.try_repaint() {
             self.scene.discard_attention_request();
             self.owed_damage = Damage::Whole;
             self.defer_repaint();
@@ -5566,9 +5573,7 @@ impl Runtime {
         if self.scene.attention_request() == Some(request) {
             self.scene.discard_attention_request();
             self.owed_damage = Damage::Whole;
-            if let Err(error) = self.repaint() {
-                eprintln!("td-compositor: withdrawn prompt: {error}");
-            }
+            self.repaint();
         }
     }
 
@@ -5623,7 +5628,7 @@ impl Runtime {
     fn paint_attention_field(&mut self, field: crate::attention::Field) -> Result<(), String> {
         self.scene.set_attention_field(field)?;
         self.owed_damage = Damage::Whole;
-        let painted = self.repaint();
+        let painted = self.try_repaint();
         if painted.is_err() {
             self.scene.clear_attention_field();
         }
@@ -5675,7 +5680,7 @@ impl Runtime {
         let epoch = self.paints.checked_add(1).ok_or("paint epochs exhausted")?;
         self.scene.set_attention_notice(notice);
         self.owed_damage = Damage::Whole;
-        self.repaint()?;
+        self.repaint();
         Ok(self.presented.notice(epoch))
     }
 
@@ -5728,7 +5733,7 @@ impl Runtime {
             self.scene.lock();
             self.desktop.lock_epoch = self.paints.saturating_add(1);
         }
-        self.repaint()
+        self.try_repaint()
     }
 
     /// Root's latest `1a` answer: the lock surface's rows and the
@@ -5748,7 +5753,8 @@ impl Runtime {
         };
         if shown {
             self.owed_damage = Damage::Whole;
-            return self.repaint();
+            self.repaint();
+            return Ok(());
         }
         Ok(())
     }
@@ -5785,11 +5791,10 @@ impl Runtime {
             Err(error) => Err(error),
         };
         let focused = self.refresh_focus();
-        let painted = self.repaint();
+        self.repaint();
         released?;
         suspended?;
         focused?;
-        painted?;
         Ok(self.presented.notice(epoch?))
     }
 
@@ -5804,7 +5809,7 @@ impl Runtime {
         }
         let epoch = self.paints.checked_add(1).ok_or("paint epochs exhausted")?;
         self.owed_damage = Damage::Whole;
-        self.repaint()?;
+        self.try_repaint()?;
         Ok(Some(self.presented.notice(epoch)))
     }
 
@@ -5831,7 +5836,8 @@ impl Runtime {
         }
         self.scene.drain_attention();
         self.owed_damage = Damage::Whole;
-        self.repaint()
+        self.repaint();
+        Ok(())
     }
 
     pub(crate) fn attention(
@@ -5855,10 +5861,10 @@ impl Runtime {
             self.publish_keyboard(events)?;
             if visible {
                 self.refresh_focus()?;
-                self.repaint()?;
+                self.try_repaint()?;
                 Ok(0)
             } else {
-                self.repaint()?;
+                self.try_repaint()?;
                 self.refresh_focus()?;
                 self.application_stored_surfaces(None)?;
                 crate::sys::monotonic_time()
@@ -5881,7 +5887,9 @@ impl Runtime {
                     .keyboard
                     .suspend()
                     .and_then(|events| self.publish_keyboard(events));
-                for recovery in [keyboard, self.refresh_focus(), self.repaint()] {
+                let focus = self.refresh_focus();
+                self.repaint();
+                for recovery in [keyboard, focus] {
                     if let Err(failure) = recovery {
                         error.push_str("; trusted-screen recovery: ");
                         error.push_str(&failure);
@@ -5937,7 +5945,8 @@ impl Runtime {
             None => "NO PANEL BACKLIGHT".into(),
         };
         self.notice(message);
-        self.repaint()
+        self.repaint();
+        Ok(())
     }
 
     /// A client's `xdg_toplevel.set_fullscreen` or `unset_fullscreen`.
@@ -6034,22 +6043,14 @@ impl Runtime {
         }
         let checkpoint = self.scene.launcher_checkpoint();
         let request = self.scene.launcher(action);
-        // Published BEFORE the paint that can fail. The arrangement a drag
-        // was put back to is the clients' business and nothing below owes it
-        // to them; the rollback restores only the overlay, which no tiling
-        // geometry reads, so it cannot invalidate this.
+        // Published whatever follows: the arrangement a drag was put back to
+        // is the clients' business, and the rollback below restores only the
+        // overlay, which no tiling geometry reads.
         self.cancel_drag_under_overlay();
-        if let Err(error) = self.repaint() {
-            self.scene.restore_launcher(checkpoint);
-            return Err(error);
-        }
+        self.repaint();
         if let Err(error) = self.refresh_focus() {
             self.scene.restore_launcher(checkpoint);
-            if let Err(restore_error) = self.repaint() {
-                return Err(format!(
-                    "{error}; restore launcher after focus failure: {restore_error}"
-                ));
-            }
+            self.repaint();
             return Err(error);
         }
         if request == Some(LaunchRequest::Sandbox) {
@@ -6105,7 +6106,7 @@ impl Runtime {
             outcome.watch(sent.is_ok());
         }
         if self.refresh_launch() {
-            self.repaint()?;
+            self.repaint();
         }
         Ok(())
     }
@@ -6312,7 +6313,7 @@ impl Runtime {
         }
         self.choice = Some(ChoiceStage::Shown(request.identity));
         self.cancel_drag_under_overlay();
-        self.repaint()?;
+        self.repaint();
         self.refresh_focus()
     }
 
@@ -6326,7 +6327,7 @@ impl Runtime {
         self.scene.close_open_with();
         self.record_choice_closed(false, now);
         self.queue_choice_answer(identity, answer);
-        self.repaint()?;
+        self.repaint();
         self.refresh_focus()
     }
 
@@ -6350,7 +6351,7 @@ impl Runtime {
         // Lent out for the start rather than cloned, and put back after.
         let Some(starter) = self.starter.take() else {
             self.queue_choice_answer(identity, ChoiceAnswer::Refused);
-            self.repaint()?;
+            self.repaint();
             return self.refresh_focus();
         };
         let base = self
@@ -6392,7 +6393,7 @@ impl Runtime {
                 });
             }
         }
-        self.repaint()?;
+        self.repaint();
         self.refresh_focus()
     }
 
@@ -6415,7 +6416,7 @@ impl Runtime {
         if matches!(stage, ChoiceStage::Shown(_)) {
             self.record_choice_closed(false, Instant::now());
             if self.scene.close_open_with() {
-                self.repaint()?;
+                self.repaint();
                 return self.refresh_focus();
             }
         }
@@ -6535,7 +6536,7 @@ impl Runtime {
         };
         // The bar changed, which no clip names.
         self.owed_clip = None;
-        if let Err(error) = self.repaint_with_damage(damage) {
+        if let Err(error) = self.try_repaint_with_damage(damage) {
             if let Some(previous) = previous {
                 self.scene.set_status(previous);
             }
@@ -6603,7 +6604,8 @@ impl Runtime {
         };
         self.notice_until = Some(Instant::now() + NOTICE_TIME);
         self.scene.set_audio_notice(text);
-        self.repaint()
+        self.repaint();
+        Ok(())
     }
 
     /// The bar's audio field, if there is one.
@@ -6692,10 +6694,10 @@ impl Runtime {
     }
 
     fn paint_memo(&mut self) -> Result<(), String> {
-        if let Err(e) = self.repaint().and_then(|()| self.refresh_focus()) {
+        self.repaint();
+        if let Err(e) = self.refresh_focus() {
             self.scene.screenshot.close();
-            // Attempt both restorations even when the display is failing.
-            let _ = self.repaint();
+            self.repaint();
             let _ = self.refresh_focus();
             return Err(e);
         }
@@ -6838,11 +6840,7 @@ impl Runtime {
             Err(TrySendError::Full(job)) => {
                 self.notice("SCREENSHOT BUSY: TRY AGAIN".into());
                 if self.scene.open_chooser(job.capture, saves) {
-                    if let Err(error) = self.repaint() {
-                        // Down after any failure, as the adapter assumes.
-                        self.scene.take_chooser();
-                        return Err(error);
-                    }
+                    self.repaint();
                     return Ok(true);
                 }
             }
@@ -6889,14 +6887,11 @@ impl Runtime {
             return Ok(false);
         }
         self.cancel_drag_under_overlay();
-        if let Err(error) = self.repaint().and_then(|()| self.refresh_focus()) {
+        self.repaint();
+        if let Err(error) = self.refresh_focus() {
             self.scene.take_chooser();
-            return Err(match self.repaint() {
-                Ok(()) => error,
-                Err(restore_error) => {
-                    format!("{error}; restore after screenshot card: {restore_error}")
-                }
-            });
+            self.repaint();
+            return Err(error);
         }
         Ok(true)
     }
@@ -6904,7 +6899,7 @@ impl Runtime {
     /// The card is down: repaint and give hover back. The capture is gone
     /// either way, so a failure leaves the card down and says so.
     fn chooser_closed(&mut self) -> Result<(), String> {
-        self.repaint()?;
+        self.repaint();
         self.refresh_focus()
     }
 
@@ -6943,7 +6938,7 @@ impl Runtime {
             return Ok(());
         }
         if self.notice(text.to_string()) {
-            self.repaint()?;
+            self.repaint();
         }
         Ok(())
     }
@@ -6951,7 +6946,7 @@ impl Runtime {
     /// The worker's outcome, shown at once.
     pub(crate) fn screenshot_notice(&mut self, text: String) -> Result<(), String> {
         if self.notice(text) {
-            self.repaint()?;
+            self.repaint();
         }
         Ok(())
     }
@@ -6993,8 +6988,8 @@ impl Runtime {
     }
 
     /// The cheat sheet has no model to restore, unlike the launcher: it is one
-    /// bit. Both failures put that bit back and repaint what was there —
-    /// `refresh_focus` as well as the paint, since a scene showing a modal
+    /// bit. A failed `refresh_focus` puts that bit back and repaints what was
+    /// there, since a scene showing a modal
     /// sheet the input layer does not believe is up withdraws pointer hover
     /// with nothing left able to dismiss it.
     pub fn help(&mut self, action: HelpAction) -> Result<bool, String> {
@@ -7003,21 +6998,13 @@ impl Runtime {
             return Ok(before);
         }
         self.cancel_drag_under_overlay();
-        if let Err(error) = self.repaint() {
-            return Err(self.restore_help(before, error));
-        }
+        self.repaint();
         if let Err(error) = self.refresh_focus() {
-            return Err(self.restore_help(before, error));
+            self.scene.set_help(before);
+            self.repaint();
+            return Err(error);
         }
         Ok(self.scene.help_visible())
-    }
-
-    fn restore_help(&mut self, before: bool, error: String) -> String {
-        self.scene.set_help(before);
-        match self.repaint() {
-            Ok(()) => error,
-            Err(restore_error) => format!("{error}; restore help overlay: {restore_error}"),
-        }
     }
 
     #[cfg(test)]
@@ -7033,6 +7020,11 @@ impl Runtime {
     #[cfg(test)]
     pub fn fail_next_repaint(&mut self) {
         self.framebuffer_for_test().fail_next_paint();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_every_repaint(&mut self) {
+        self.framebuffer_for_test().fail_every_paint();
     }
 
     #[cfg(test)]
@@ -7868,7 +7860,7 @@ impl Runtime {
         if self.scene.screenshot.memo.take().is_some()
             | self.scene.screenshot.prompt.take().is_some()
         {
-            self.repaint()?;
+            self.repaint();
         }
         self.desktop.protected = self
             .desktop
@@ -7896,7 +7888,7 @@ impl Runtime {
             return false;
         }
         if self.scene.screenshot.prompt.take().is_some() {
-            let _ = self.repaint();
+            self.repaint();
         }
         self.desktop.paused = false;
         self.desktop.menu_keys = [0; 4];
@@ -8363,7 +8355,7 @@ impl Runtime {
         if cancel {
             p.forwarded = false;
             p.finish(b"Remote request canceled.");
-            let _ = self.repaint();
+            self.repaint();
             return None;
         }
         if p.pending.is_some() || p.task.is_some() || p.apps.is_some() {
@@ -8520,7 +8512,7 @@ impl Runtime {
                 }
                 self.settle_cursor();
                 if !self.scene.locked() {
-                    self.repaint()?;
+                    self.repaint();
                 }
             }
             Request::PrepareText => {
@@ -10079,9 +10071,7 @@ impl Runtime {
         // its paint BEFORE this runs, and what would otherwise be left on
         // screen is a departed client's cursor.
         if self.settle_cursor() {
-            if let Err(error) = self.repaint() {
-                failures.push(error);
-            }
+            self.repaint();
             // Logged: an observer that went away fails nothing it did not ask.
             if let Err(error) = self.publish_application_cursor() {
                 eprintln!("td-compositor: application cursor: {error}");
@@ -10677,7 +10667,7 @@ mod tests {
                 (0, 0),
             )
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         let with_cursor = fs::read(&cleanup.0).unwrap();
 
         runtime
@@ -10703,7 +10693,7 @@ mod tests {
         let cleanup = Cleanup(path);
         let framebuffer = Framebuffer::test_file(&cleanup.0, 120, 80, 120 * 4).unwrap();
         let mut runtime = Runtime::new(framebuffer);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         runtime.take_writes();
         assert!(!runtime.paint_pending());
 
@@ -10715,12 +10705,12 @@ mod tests {
         assert!(runtime.paint_pending());
         assert_eq!(runtime.take_writes(), vec![]);
 
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert!(!runtime.paint_pending());
         assert_eq!(runtime.take_writes().len(), 1);
 
         // A second flush owes nothing and must not touch the device.
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(runtime.take_writes(), vec![]);
     }
 
@@ -10780,13 +10770,13 @@ mod tests {
         let cleanup = Cleanup(path);
         let framebuffer = Framebuffer::test_file(&cleanup.0, 120, 80, 120 * 4).unwrap();
         let mut runtime = Runtime::new(framebuffer);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         runtime.take_writes();
 
         runtime
             .pointer_frame(1, 30, 30, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         let banded = runtime.take_writes();
         assert_eq!(banded.len(), 1);
         assert!(banded.iter().all(|(_, length)| *length < 120 * 4 * 80));
@@ -10812,7 +10802,7 @@ mod tests {
         // the assignment was deleted.
         assert_eq!(runtime.last_submission(), None);
 
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         // fbdev's submit IS its completion: `write` returns when the bytes are
         // the device's and there is no later event. A KMS backend answers
         // `Queued` here and completes at the page flip, which is the whole
@@ -10822,7 +10812,7 @@ mod tests {
         runtime
             .pointer_frame(1, 30, 30, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(runtime.last_submission(), Some(Submission::Presented));
     }
 
@@ -12659,12 +12649,14 @@ mod tests {
         rt.memo_ticker = true;
         app_window(&mut rt, 3, "td-recorder");
         let (client, _app) = std::os::unix::net::UnixStream::pair().unwrap();
-        rt.fail_next_repaint();
-        assert!(rt.request_memo(client).is_err());
-        assert!(!rt.local_card_open());
         let before = std::fs::read(&path).unwrap();
-        let (client, _app) = std::os::unix::net::UnixStream::pair().unwrap();
+        rt.fail_next_repaint();
         rt.request_memo(client).unwrap();
+        assert!(rt.local_card_open() && rt.paint_pending());
+        assert!(std::fs::read(&path).unwrap() == before);
+        rt.try_flush_paint().unwrap();
+        assert!(std::fs::read(&path).unwrap() != before);
+
         assert!(rt.local_card_open());
         let (tx, rx) = std::sync::mpsc::channel();
         rt.voice_delivery = Some(rx);
@@ -12672,8 +12664,9 @@ mod tests {
         rt.advance_voice();
         assert!(rt.voice_delivery.is_none());
         rt.fail_next_repaint();
-        assert!(rt.screenshot(ScreenshotAction::Submit).is_err());
-        assert!(!rt.local_card_open());
+        assert!(!rt.screenshot(ScreenshotAction::Cancel).unwrap());
+        assert!(!rt.local_card_open() && rt.paint_pending());
+        rt.try_flush_paint().unwrap();
         assert!(std::fs::read(&path).unwrap() == before);
     }
 
@@ -13148,7 +13141,7 @@ mod tests {
             .answer()
             .starts_with(b"Could not start"));
         let actual = frames.lock().unwrap().last().unwrap().clone();
-        rt.repaint().unwrap();
+        rt.try_repaint().unwrap();
         assert!(frames.lock().unwrap().last() == Some(&actual));
     }
 
@@ -13678,7 +13671,7 @@ mod tests {
             .answer()
             .starts_with(b"Could not move"));
         let actual = frames.lock().unwrap().last().unwrap().clone();
-        rt.repaint().unwrap();
+        rt.try_repaint().unwrap();
         assert!(frames.lock().unwrap().last() == Some(&actual));
     }
 
@@ -14457,7 +14450,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_question_revalidates_the_outline_and_closes_on_paint_error() {
+    fn desktop_question_revalidates_the_outline_and_outlives_a_refused_paint() {
         use ScreenshotAction::*;
         let dir = crate::temp_dir::TempDir::new("td-runtime-draft").unwrap();
         let mut rt =
@@ -14530,8 +14523,8 @@ mod tests {
         rt.screenshot(Review).unwrap();
         rt.control_focus(other).unwrap();
         rt.fail_next_repaint();
-        assert!(rt.screenshot(CopyAnswer).is_err());
-        assert!(!rt.scene.modal() && rt.prompt_mut().is_none());
+        assert!(!rt.screenshot(CopyAnswer).unwrap());
+        assert!(rt.prompt_mut().is_some());
         rt.clear_repaint_failure();
         assert!(rt.screenshot(Ask).unwrap());
         rt.prompt_mut().unwrap().complete(b"draft");
@@ -15042,11 +15035,10 @@ mod tests {
         runtime
             .scene
             .set_notice(Some("SCREENSHOT BUSY: TRY AGAIN".into()));
-        // A card put back but not painted is down again, as the adapter
-        // takes every error to mean.
+        // A card put back whose paint is refused is up all the same, owed.
         runtime.fail_next_repaint();
-        assert!(runtime.screenshot(ScreenshotAction::Copy).is_err());
-        assert!(!runtime.scene.chooser_visible() && !runtime.scene.modal());
+        assert!(runtime.screenshot(ScreenshotAction::Copy).unwrap());
+        assert!(runtime.scene.chooser_visible() && runtime.paint_pending());
         assert!(runtime.screenshot(ScreenshotAction::Take).unwrap());
         assert!(!runtime.screenshot(ScreenshotAction::Cancel).unwrap());
         runtime.set_status("LOAD 0.00".into()).unwrap();
@@ -15487,25 +15479,25 @@ mod tests {
         assert_eq!(runtime.observe_output().unwrap(), expected(0, "no"));
         assert_eq!(runtime.observe_output().unwrap(), expected(0, "no"));
         assert!(runtime.take_writes().is_empty());
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         assert_eq!(runtime.observe_output().unwrap(), expected(1, "yes"));
         runtime.defer_repaint();
         assert_eq!(runtime.observe_output().unwrap(), expected(1, "no"));
         runtime.begin_compound_commit().unwrap();
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         assert_eq!(runtime.observe_output().unwrap(), expected(1, "no"));
         runtime.finish_compound_commit().unwrap();
         assert_eq!(runtime.observe_output().unwrap(), expected(2, "yes"));
         runtime.fail_next_repaint();
-        assert!(runtime.repaint().is_err());
+        assert!(runtime.try_repaint().is_err());
         assert_eq!(runtime.observe_output().unwrap(), expected(2, "no"));
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(runtime.observe_output().unwrap(), expected(3, "yes"));
         runtime.capture_public_ppm().unwrap();
         assert_eq!(runtime.observe_output().unwrap(), expected(4, "yes"));
         runtime.headless_output.as_mut().unwrap().output = u64::MAX;
         runtime.take_writes();
-        assert!(runtime.repaint().is_err());
+        assert!(runtime.try_repaint().is_err());
         assert!(runtime.take_writes().is_empty());
         assert_eq!(runtime.observe_output().unwrap(), expected(u64::MAX, "no"));
         assert!(runtime.capture_public_ppm().is_err());
@@ -15563,12 +15555,12 @@ mod tests {
             .unwrap()
             .ends_with("current=no\n"));
         runtime.fail_next_repaint();
-        assert!(runtime.repaint().is_err());
+        assert!(runtime.try_repaint().is_err());
         assert!(runtime
             .observe_client(7, handle)
             .unwrap()
             .ends_with("current=no\n"));
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         runtime.begin_client_commit(3).unwrap();
         // Even a successful fresh paint cannot repair a failed transaction.
         runtime.capture_public_ppm().unwrap();
@@ -15636,21 +15628,21 @@ mod tests {
         )));
         let mut runtime =
             Runtime::new(Framebuffer::test_file(&cleanup.0, 120, 80, 120 * 4).unwrap());
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         assert_eq!(runtime.last_submission(), Some(Submission::Presented));
         runtime.fail_next_repaint();
-        assert!(runtime.repaint().is_err());
+        assert!(runtime.try_repaint().is_err());
         assert_eq!(runtime.last_submission(), None);
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(runtime.last_submission(), Some(Submission::Presented));
 
         runtime.defer_repaint();
         assert_eq!(runtime.last_submission(), None);
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(runtime.last_submission(), Some(Submission::Presented));
 
         runtime.begin_compound_commit().unwrap();
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         assert_eq!(runtime.last_submission(), None);
         runtime.finish_compound_commit().unwrap();
         assert_eq!(runtime.last_submission(), Some(Submission::Presented));
@@ -15667,12 +15659,12 @@ mod tests {
             .unwrap();
         assert_eq!(runtime.last_submission(), None);
         runtime.fail_next_repaint();
-        assert!(runtime.finish_compound_commit().is_err());
+        runtime.finish_compound_commit().unwrap();
         assert_eq!(runtime.last_submission(), None);
         runtime.fail_next_repaint();
-        assert!(runtime.flush_paint().is_err());
+        assert!(runtime.try_flush_paint().is_err());
         assert_eq!(runtime.last_submission(), None);
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(runtime.last_submission(), Some(Submission::Presented));
     }
 
@@ -15788,7 +15780,7 @@ mod tests {
             runtime
                 .pointer_frame(1, at, at, &[], PointerScroll::default())
                 .unwrap();
-            runtime.flush_paint().unwrap();
+            runtime.try_flush_paint().unwrap();
         }
         assert_eq!(flips(&log), 1, "a second flip was queued over the first");
         assert!(runtime.paint_pending());
@@ -15844,7 +15836,7 @@ mod tests {
         runtime.commit(key, surface([9, 8, 7, 0])).unwrap();
         runtime.scene.lock();
         runtime.owed_damage = Damage::Whole;
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         runtime.output_watchdog(idle).unwrap();
         assert_eq!(flips(&log), 1, "a paint reached a dark CRTC");
         assert!(runtime.paint_pending());
@@ -15886,6 +15878,111 @@ mod tests {
             .unwrap();
         assert_eq!(chain.front_index(), 0);
         assert_eq!(&chain.buffer(0)[..current.len()], &current[..]);
+    }
+    /// A display that goes on refusing, as one unplugged while it slept may,
+    /// costs neither the reader that woke it nor the program that draws: the
+    /// picture is owed, frame callbacks wait, and the watchdog's next tick
+    /// once it answers lights the screen.
+    #[test]
+    fn a_display_that_keeps_refusing_costs_no_reader_and_no_program() {
+        let (chain, log) = crate::drm::testing::chain(120, 80);
+        let mut runtime = Runtime::new(chain);
+        runtime.set_idle_sleep(Some(crate::drm::IDLE_SLEEP));
+        let (_wake, _stop) = runtime.subscribe(3).unwrap().split();
+        let start = Instant::now();
+        runtime.input_activity(start);
+        runtime.display_idle_tick(start + crate::drm::IDLE_SLEEP);
+        assert!(runtime.display_asleep());
+
+        log.lock().unwrap().refuse_frames = true;
+        // What one input batch asks: the wake, a motion and the flush.
+        assert!(runtime.input_activity(start));
+        runtime
+            .pointer_frame(1, 5, 5, &[], PointerScroll::default())
+            .unwrap();
+        runtime.flush_paint();
+        assert!(runtime.paint_pending());
+        let window = SurfaceKey {
+            client: 3,
+            object: 1,
+        };
+        runtime.commit(window, surface([1, 2, 3, 0])).unwrap();
+        runtime.set_title(window, "BUSY".to_string()).unwrap();
+        assert!(runtime.pace_frame_callbacks(3, vec![50], start).is_empty());
+        runtime.output_watchdog(start).unwrap();
+        assert!(runtime.owed_paint_failing && runtime.paint_pending());
+        assert!(runtime.input_activity(start), "keys act at a dark screen");
+
+        log.lock().unwrap().refuse_frames = false;
+        runtime.output_watchdog(start).unwrap();
+        assert!(!runtime.owed_paint_failing && !runtime.paint_pending());
+        assert!(!runtime.input_activity(start), "the screen is lit");
+        assert_eq!(
+            runtime
+                .take_presented_callbacks(3, start + Duration::from_secs(1))
+                .0,
+            [50]
+        );
+
+        // Lit, a refused flip is owed the same way.
+        log.lock().unwrap().refuse_frames = true;
+        runtime.commit(window, surface([4, 5, 6, 0])).unwrap();
+        assert!(runtime.pace_frame_callbacks(3, vec![51], start).is_empty());
+        assert!(runtime.paint_pending());
+        runtime.remove_client(3).unwrap();
+        log.lock().unwrap().refuse_frames = false;
+        runtime.output_watchdog(start).unwrap();
+        assert!(!runtime.paint_pending());
+    }
+
+    /// The authority worker's notices are owed, since its error ends the
+    /// session, while what must be seen before it counts still fails.
+    #[test]
+    fn a_refused_notice_is_owed_and_a_refused_prompt_fails() {
+        use crate::authority::consent::{Operation, Request, Role};
+        let dir = crate::temp_dir::TempDir::new("td-runtime-refused-notice").unwrap();
+        let framebuffer =
+            Framebuffer::test_file(&dir.path().join("fb"), 800, 600, 800 * 4).unwrap();
+        let mut runtime = Runtime::new(framebuffer);
+        runtime.try_repaint().unwrap();
+        runtime.fail_every_repaint();
+        runtime.input_notice("FORCE QUIT REFUSED").unwrap();
+        assert!(runtime.has_notice() && runtime.paint_pending());
+        runtime.clear_repaint_failure();
+
+        let origin = crate::input::test_origin();
+        runtime.enable_attention(true);
+        runtime.attention(&origin, true).unwrap();
+        runtime.fail_every_repaint();
+        let notice = runtime
+            .attention_notice(&origin, crate::attention::Notice::StateUnknown)
+            .unwrap();
+        assert!(!notice.on_glass());
+        let request = Request::new(
+            [1; 32],
+            1000,
+            Operation::Unlock {
+                role: Role::Primary,
+            },
+        )
+        .unwrap();
+        assert!(runtime
+            .begin_attention_presentation(&origin, request, None)
+            .is_err());
+        assert!(runtime.scene.attention_request().is_none());
+        assert!(runtime.attention(&origin, false).is_err());
+        assert!(runtime.scene.attention_visible());
+        assert!(runtime.lock_session(&origin).is_err());
+        runtime.drain_attention(&origin).unwrap();
+        runtime.lock_session(&origin).unwrap();
+        assert!(runtime.suspend_presentation().unwrap().is_none());
+
+        runtime.clear_repaint_failure();
+        runtime.flush_paint();
+        assert!(notice.on_glass());
+        runtime.attention(&origin, false).unwrap();
+        runtime.fail_every_repaint();
+        assert!(runtime.suspend_presentation().is_err());
     }
 
     /// The menu's `D` sleeps the display at the next tick without waiting
@@ -16226,7 +16323,7 @@ mod tests {
         runtime
             .pointer_frame(1, 30, 30, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert!(runtime.paint_pending());
         let first = crate::drm::FIRST_FLIP;
         let second = first.next();
@@ -16294,7 +16391,7 @@ mod tests {
             runtime
                 .pointer_frame(1, at, at, &[], PointerScroll::default())
                 .unwrap();
-            runtime.flush_paint().unwrap();
+            runtime.try_flush_paint().unwrap();
             stalled.push(runtime.frame_in_flight().unwrap());
             let late = Instant::now() + FLIP_DEADLINE + Duration::from_secs(1);
             runtime.output_watchdog(late).unwrap();
@@ -16324,7 +16421,7 @@ mod tests {
                 .pointer_frame(1, at, at, &[], PointerScroll::default())
                 .unwrap();
             runtime.commit(key, surface([1, 2, 3, 0])).unwrap();
-            runtime.flush_paint().unwrap();
+            runtime.try_flush_paint().unwrap();
             let late = Instant::now() + FLIP_DEADLINE + Duration::from_secs(1);
             for _ in 1..MAX_FAILED_RECOVERIES {
                 log.lock().unwrap().fail_next_set = true;
@@ -16343,7 +16440,7 @@ mod tests {
         runtime
             .pointer_frame(1, 90, 90, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         let late = Instant::now() + FLIP_DEADLINE + Duration::from_secs(1);
         for _ in 1..MAX_FAILED_RECOVERIES {
             log.lock().unwrap().fail_next_set = true;
@@ -16371,7 +16468,7 @@ mod tests {
         runtime
             .pointer_frame(1, 30, 30, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         log.lock().unwrap().fail_next_flip = true;
         runtime
             .output_event(OutputEvent::Presented(crate::drm::FIRST_FLIP))
@@ -16397,7 +16494,7 @@ mod tests {
         )));
         let mut runtime =
             Runtime::new(Framebuffer::test_file(&cleanup.0, 120, 80, 120 * 4).unwrap());
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         assert!(runtime
             .output_event(OutputEvent::Presented(crate::drm::FIRST_FLIP))
             .is_err());
@@ -16612,7 +16709,7 @@ mod tests {
     fn gpu_reset_that_finishes_inside_a_failed_modeset_does_not_exhaust_retries() {
         let (chain, log) = crate::drm::testing::chain(120, 80);
         let mut runtime = Runtime::new(chain);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         runtime.failed_recoveries = MAX_FAILED_RECOVERIES - 1;
         log.lock().unwrap().fail_next_set = true;
         log.lock().unwrap().reset_on_set = Some(crate::output::ResetState::Repaint);
@@ -16630,7 +16727,7 @@ mod tests {
         for fail_query in [false, true] {
             let (chain, log) = crate::drm::testing::chain(120, 80);
             let mut runtime = Runtime::new(chain);
-            runtime.repaint().unwrap();
+            runtime.try_repaint().unwrap();
             let due = runtime.current_epoch();
             let frame = runtime.frame_in_flight().unwrap();
             log.lock().unwrap().fail_query = fail_query;
@@ -16659,7 +16756,7 @@ mod tests {
         let before = flips(&log);
         log.lock().unwrap().reset = crate::output::ResetState::InProgress;
         runtime.output_watchdog(now).unwrap();
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         assert!(runtime.paint_pending());
         assert!(runtime.backend.completed().is_none());
         assert_eq!(flips(&log), before);
@@ -16681,7 +16778,7 @@ mod tests {
         for stalled in [false, true] {
             let (chain, log) = crate::drm::testing::chain(120, 80);
             let mut runtime = Runtime::new(chain);
-            runtime.repaint().unwrap();
+            runtime.try_repaint().unwrap();
             let first = runtime.frame_in_flight().unwrap();
             let due = runtime.current_epoch();
             log.lock().unwrap().reset = crate::output::ResetState::Repaint;
@@ -16741,7 +16838,7 @@ mod tests {
             runtime
                 .pointer_frame(1, dx, dy, &[], PointerScroll::default())
                 .unwrap();
-            runtime.flush_paint().unwrap();
+            runtime.try_flush_paint().unwrap();
         }
         // The first move is in flight; the second waits for it.
         assert_eq!(cursor_calls(&log)[1..], [Some((24, 14))]);
@@ -16860,7 +16957,7 @@ mod tests {
         runtime
             .pointer_frame(1, 30, 20, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(
             calls_since(&log, from),
             [],
@@ -16905,7 +17002,7 @@ mod tests {
             runtime
                 .pointer_frame(1, dx, dy, &[], PointerScroll::default())
                 .unwrap();
-            runtime.flush_paint().unwrap();
+            runtime.try_flush_paint().unwrap();
         }
         assert_eq!(calls_since(&log, from), []);
         let deadline = runtime.cursor_deadline.unwrap();
@@ -16923,7 +17020,7 @@ mod tests {
         runtime
             .pointer_frame(1, 2, 2, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(calls_since(&log, from).len(), 1);
         assert_eq!(vsync.land(&mut runtime), 1);
         assert_eq!(
@@ -16956,7 +17053,7 @@ mod tests {
         runtime
             .pointer_frame(1, 30, 20, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(cursor_calls(&log)[1..], [Some((24, 14))]);
         assert_eq!(runtime.cursor_deadline, None);
     }
@@ -16970,7 +17067,7 @@ mod tests {
             runtime
                 .pointer_frame(1, 30, 20, &[], PointerScroll::default())
                 .unwrap();
-            runtime.flush_paint().unwrap();
+            runtime.try_flush_paint().unwrap();
             assert!(runtime.cursor_deadline.is_some());
             (runtime, log)
         };
@@ -17000,7 +17097,7 @@ mod tests {
         runtime
             .pointer_frame(1, 30, 20, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         runtime
             .commit(
                 SurfaceKey {
@@ -17044,7 +17141,7 @@ mod tests {
         runtime
             .pointer_frame(1, 7, 7, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         land_frames(&mut runtime);
         assert_eq!(cursor_calls(&log).last(), Some(&None));
 
@@ -17083,7 +17180,7 @@ mod tests {
         runtime
             .pointer_frame(1, 9, 9, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         land_frames(&mut runtime);
         assert!(
             runtime.paints > painted,
@@ -17151,7 +17248,7 @@ mod tests {
         runtime
             .pointer_frame(1, 9, 9, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(runtime.scene.cursor_plane(), None);
         assert_eq!(runtime.paints, painted + 1);
         land_frames(&mut runtime);
@@ -17160,7 +17257,7 @@ mod tests {
         runtime
             .pointer_frame(1, 9, 9, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         land_frames(&mut runtime);
         assert_eq!(runtime.paints, painted + 2);
         assert_eq!(
@@ -17591,7 +17688,7 @@ mod tests {
         runtime
             .pointer_frame(1, 10, 10, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         let shown = runtime.frame_in_flight().unwrap();
         assert!(runtime
             .pace_frame_callbacks(3, vec![50, 51], now)
@@ -17626,7 +17723,7 @@ mod tests {
         runtime
             .pointer_frame(1, -10, -10, &[], PointerScroll::default())
             .unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert!(runtime.pace_frame_callbacks(3, vec![53], now).is_empty());
         assert_eq!(runtime.paced_frame_callbacks(3), 1);
 
@@ -17669,11 +17766,11 @@ mod tests {
         let mut runtime = Runtime::new(chain);
         let (_wake, _stop) = runtime.subscribe(3).unwrap().split();
         let now = Instant::now();
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         let frame = runtime.frame_in_flight().unwrap();
         runtime.output_event(OutputEvent::Presented(frame)).unwrap();
         assert_eq!(runtime.pace_frame_callbacks(3, vec![40], now), [40]);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         assert_eq!(runtime.last_submission(), Some(Submission::Presented));
         assert!(runtime.frame_in_flight().is_none());
         assert!(runtime.pace_frame_callbacks(3, vec![41], now).is_empty());
@@ -17726,7 +17823,7 @@ mod tests {
         let cleanup = Cleanup(path);
         let framebuffer = Framebuffer::test_file(&cleanup.0, 120, 80, 120 * 4).unwrap();
         let mut runtime = Runtime::new(framebuffer);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         runtime.take_writes();
 
         // The repair gesture, with the paint it asks for failing. The debt is
@@ -17735,11 +17832,11 @@ mod tests {
         // above the paint leaves the next frame a band instead of the whole
         // image, and nothing else in the suite notices.
         runtime.fail_next_repaint();
-        assert!(runtime.command(Command::Focus(Direction::Left)).is_err());
+        runtime.command(Command::Focus(Direction::Left)).unwrap();
         runtime.clear_repaint_failure();
         assert_eq!(runtime.take_writes(), vec![]);
 
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         assert_eq!(runtime.take_writes(), vec![(0, 120 * 4 * 80)]);
     }
 
@@ -17753,20 +17850,20 @@ mod tests {
         let cleanup = Cleanup(path);
         let framebuffer = Framebuffer::test_file(&cleanup.0, 120, 80, 120 * 4).unwrap();
         let mut runtime = Runtime::new(framebuffer);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         runtime.take_writes();
 
         runtime
             .pointer_frame(1, 5, 5, &[], PointerScroll::default())
             .unwrap();
         runtime.fail_next_repaint();
-        assert!(runtime.flush_paint().is_err());
+        assert!(runtime.try_flush_paint().is_err());
         // Settling on a failed paint would close the device showing the pointer
         // where it no longer is, with nothing left to say so.
         assert!(runtime.paint_pending());
         assert_eq!(runtime.take_writes(), vec![]);
 
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert!(!runtime.paint_pending());
         assert_eq!(runtime.take_writes().len(), 1);
     }
@@ -17782,9 +17879,9 @@ mod tests {
         let framebuffer = Framebuffer::test_file(&cleanup.0, 120, 80, 120 * 4).unwrap();
         let mut runtime = Runtime::new(framebuffer);
         runtime.fail_next_repaint();
-        assert!(runtime.repaint().is_err());
+        assert!(runtime.try_repaint().is_err());
         assert!(runtime.paint_pending());
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert!(!runtime.paint_pending());
     }
 
@@ -17814,7 +17911,7 @@ mod tests {
         // The commit painted the scene the motion had already updated.
         assert!(!runtime.paint_pending());
         runtime.take_writes();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(runtime.take_writes(), vec![]);
     }
 
@@ -17828,7 +17925,7 @@ mod tests {
         let cleanup = Cleanup(path);
         let framebuffer = Framebuffer::test_file(&cleanup.0, 640, 240, 640 * 4).unwrap();
         let mut runtime = Runtime::new(framebuffer);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         let layout = runtime.layout_snapshot();
         let hidden = fs::read(&cleanup.0).unwrap();
 
@@ -17852,7 +17949,7 @@ mod tests {
     }
 
     #[test]
-    fn launcher_repaint_failure_restores_visibility_and_activation() {
+    fn a_refused_paint_changes_no_launcher_answer() {
         let path = std::env::temp_dir().join(format!(
             "td-runtime-launcher-failure-test-{}-{}",
             std::process::id(),
@@ -17861,17 +17958,17 @@ mod tests {
         let cleanup = Cleanup(path);
         let framebuffer = Framebuffer::test_file(&cleanup.0, 640, 240, 640 * 4).unwrap();
         let mut runtime = Runtime::new(framebuffer);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         runtime.launcher(LauncherAction::Open).unwrap();
         assert!(runtime.launcher_visible());
 
         runtime.framebuffer_for_test().fail_next_paint();
-        assert!(runtime.launcher(LauncherAction::Activate).is_err());
         assert!(runtime.launcher_visible());
         assert_eq!(
             runtime.launcher(LauncherAction::Activate).unwrap(),
             Some(LaunchRequest::Terminal)
         );
+        assert!(runtime.paint_pending());
         assert!(!runtime.launcher_visible());
     }
 
@@ -18211,7 +18308,7 @@ mod tests {
         // A refill that changed the pointer's pixels too: the drawn cross
         // over the damage is redrawn whole.
         runtime.scene.move_pointer(30, 50, 240, 240);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         refill_rect(&mut runtime, window, 7, [0, 0, 100, 100]);
         assert_eq!(runtime.clipped_paints, 2);
         assert!(shows_full_render(&runtime));
@@ -18219,7 +18316,7 @@ mod tests {
         runtime.fail_next_repaint();
         runtime.begin_compound_commit().unwrap();
         refill_rect(&mut runtime, window, 5, [0, 0, 4, 4]);
-        assert!(runtime.finish_compound_commit().is_err());
+        runtime.finish_compound_commit().unwrap();
         refill_rect(&mut runtime, window, 6, [0, 0, 4, 4]);
         assert_eq!(
             runtime.clipped_paints, 2,
@@ -21125,7 +21222,7 @@ mod tests {
                 .pointer_frame(1, x - at_x, y - at_y, buttons, PointerScroll::default())
                 .unwrap()
         };
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         let settled_order = order(&runtime);
 
         goto(&mut runtime, at_x, at_y, &[press(2)]);
@@ -21984,11 +22081,7 @@ mod tests {
                 let before = runtime.layout_snapshot();
                 runtime.fail_next_repaint();
                 let outcome: Result<(), String> = $op;
-                assert!(
-                    outcome.is_err(),
-                    "{}: the paint was supposed to fail",
-                    $what
-                );
+                outcome.unwrap();
                 assert!(
                     runtime.paint_pending(),
                     "{}: the screen was not owed",
@@ -22007,7 +22100,7 @@ mod tests {
                 );
                 // The screen still gets there, one flush later.
                 runtime.clear_repaint_failure();
-                runtime.flush_paint().unwrap();
+                runtime.try_flush_paint().unwrap();
                 assert!(
                     !runtime.paint_pending(),
                     "{}: the screen stayed owed",
@@ -22173,26 +22266,20 @@ mod tests {
         let target = at(&runtime, 3).rect;
         let aimed = (target.x + target.width / 2, target.y + target.height - 3);
         runtime.fail_next_repaint();
-        assert!(
-            goto(&mut runtime, aimed.0, aimed.1, &[]).is_err(),
-            "the paint was supposed to fail"
-        );
+        goto(&mut runtime, aimed.0, aimed.1, &[]).unwrap();
         assert_eq!(published(&runtime), settled, "aiming published a layout");
         assert!(
             runtime.scene.hint_is_live(),
             "a failed paint cost the drag its block"
         );
         runtime.clear_repaint_failure();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
 
         // The RELEASE's settle, which is the one that owes configures: the
         // drop lands whatever the screen did, or the clients are left sized
         // for an arrangement the layout no longer has.
         runtime.fail_next_repaint();
-        assert!(
-            goto(&mut runtime, aimed.0, aimed.1, &[release(3)]).is_err(),
-            "the paint was supposed to fail"
-        );
+        goto(&mut runtime, aimed.0, aimed.1, &[release(3)]).unwrap();
         assert_ne!(
             published(&runtime),
             settled,
@@ -22200,7 +22287,7 @@ mod tests {
         );
         assert!(!runtime.scene.clear_hint(), "the block was stranded");
         runtime.clear_repaint_failure();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
 
         // And `cancel_drag`, which is the Alt gesture's revert: the block comes
         // down and the clients, never having been told about it, are owed
@@ -22222,7 +22309,7 @@ mod tests {
             "the Alt drag promised nothing"
         );
         runtime.fail_next_repaint();
-        assert!(alt(&mut runtime, false).is_err(), "the paint was to fail");
+        alt(&mut runtime, false).unwrap();
         assert!(
             !runtime.scene.hint_is_live(),
             "a failed paint stranded the block a cancelled drag left"
@@ -22233,7 +22320,7 @@ mod tests {
             "a cancelled drag reconfigured the clients"
         );
         runtime.clear_repaint_failure();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         runtime.scene.layout().check_invariants().unwrap();
     }
 
@@ -22319,7 +22406,7 @@ mod tests {
                 state: PointerButtonState::Released,
             }],
         );
-        assert!(dropped.is_err(), "the paint was supposed to fail");
+        dropped.unwrap();
 
         // The release APPLIES the block rather than leaving one up: nothing
         // is left to clear, and the arrangement is where the block was.
@@ -22331,7 +22418,7 @@ mod tests {
         assert!(runtime.dragging.is_none());
         runtime.scene.layout().check_invariants().unwrap();
         runtime.clear_repaint_failure();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
     }
 
     #[test]
@@ -22416,9 +22503,9 @@ mod tests {
             // The overlay goes up, drops the drag — and its paint fails.
             runtime.fail_next_repaint();
             if overlay == 0 {
-                assert!(runtime.help(HelpAction::Toggle).is_err());
+                assert!(runtime.help(HelpAction::Toggle).unwrap());
             } else {
-                assert!(runtime.launcher(LauncherAction::Open).is_err());
+                runtime.launcher(LauncherAction::Open).unwrap();
             }
             assert!(
                 !runtime.scene.hint_is_live(),
@@ -22431,8 +22518,13 @@ mod tests {
                 "a drag the overlay cancelled reconfigured the clients"
             );
             runtime.clear_repaint_failure();
-            runtime.flush_paint().unwrap();
+            runtime.try_flush_paint().unwrap();
 
+            if overlay == 0 {
+                assert!(!runtime.help(HelpAction::Close).unwrap());
+            } else {
+                runtime.launcher(LauncherAction::Close).unwrap();
+            }
             // Let the button go and put the screen back for the next round.
             goto(
                 &mut runtime,
@@ -23780,7 +23872,7 @@ mod tests {
         // Motion onto the other tile AND the Alt press that picks it up, in
         // one report, with the focusing paint failing. The press is withheld
         // from its client by the claim, so a gesture dropped here is one the
-        // operator has no way to retry — and the failure is still reported.
+        // operator has no way to retry.
         runtime.fail_next_repaint();
         let outcome = runtime.pointer_frame(
             1,
@@ -23793,7 +23885,7 @@ mod tests {
             }],
             PointerScroll::default(),
         );
-        assert!(outcome.is_err(), "the failed paint was not reported");
+        outcome.unwrap();
         runtime.clear_repaint_failure();
         assert_eq!(
             runtime.dragging.as_ref().map(|drag| drag.key),
@@ -23817,7 +23909,7 @@ mod tests {
             object: 10,
         };
         runtime.commit(key, surface([1, 2, 3, 0])).unwrap();
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert!(!runtime.paint_pending());
 
         // Every edge of this output is bar or gap, so the pointer's window
@@ -23830,7 +23922,7 @@ mod tests {
             runtime.paint_pending(),
             "travelling to the edge owed no paint"
         );
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert!(!runtime.paint_pending());
 
         runtime
@@ -24232,16 +24324,15 @@ mod tests {
         runtime.unsubscribe_keyboard(1);
         runtime.help(HelpAction::Close).unwrap();
 
-        // A paint that fails puts the bit back, or the compositor would think
-        // a sheet is up that the screen never showed — and every key after it
-        // would be swallowed as a dismissal.
+        // A refused paint changes neither answer: the sheet is up, or down,
+        // and the screen is owed.
         runtime.fail_next_repaint();
-        assert!(runtime.help(HelpAction::Toggle).is_err());
-        assert!(!runtime.help_visible());
         assert!(runtime.help(HelpAction::Toggle).unwrap());
+        assert!(runtime.help_visible() && runtime.paint_pending());
         runtime.fail_next_repaint();
-        assert!(runtime.help(HelpAction::Close).is_err());
-        assert!(runtime.help_visible());
+        assert!(!runtime.help(HelpAction::Close).unwrap());
+        assert!(!runtime.help_visible() && runtime.paint_pending());
+        runtime.try_flush_paint().unwrap();
     }
 
     #[test]
@@ -24903,15 +24994,11 @@ mod tests {
         runtime
             .apply_commit(key, Some(application_content_surface()), None, None)
             .unwrap();
-        assert!(runtime.finish_compound_commit().is_err());
+        runtime.finish_compound_commit().unwrap();
         assert_eq!(ready.try_recv(), Err(TryRecvError::Empty));
 
-        // A later successful frame retries the still-live observation.
-        runtime.begin_compound_commit().unwrap();
-        runtime
-            .apply_commit(key, Some(application_content_surface()), None, None)
-            .unwrap();
-        runtime.finish_compound_commit().unwrap();
+        // The evidence waits for the paint that shows it.
+        runtime.try_flush_paint().unwrap();
         assert!(ready.try_recv().is_ok());
     }
 
@@ -25228,12 +25315,12 @@ mod tests {
         runtime.clear_repaint_failure();
         assert_eq!(fs::read(&cleanup.0).unwrap(), renamed);
 
-        // And a failed paint surfaces rather than being swallowed, leaving the
-        // screen owed: the scene holds a name the screen has not shown.
+        // And a refused paint leaves the screen owed: the scene holds a name
+        // the screen has not shown.
         runtime.fail_next_repaint();
-        assert!(runtime.set_title(key, "THIRD".to_string()).is_err());
+        runtime.set_title(key, "THIRD".to_string()).unwrap();
         assert!(runtime.paint_pending());
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_ne!(fs::read(&cleanup.0).unwrap(), renamed);
     }
 
@@ -25245,7 +25332,7 @@ mod tests {
         let mut runtime = Runtime::new(Framebuffer::test_file(&path, 320, 200, stride).unwrap());
         // A pointer straddling the strip must be restored above the new text.
         runtime.scene.move_pointer(100, 23, 320, 200);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         let before = fs::read(&path).unwrap();
         let below = crate::bar::BAR_HEIGHT * stride;
         // Mark the retained render target below the strip to detect a full
@@ -25267,7 +25354,7 @@ mod tests {
         assert_eq!(&settled[below..], &before[below..]);
         runtime.set_status("LOAD 0.42".into()).unwrap();
         let reference = fs::read(&path).unwrap();
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         assert_eq!(fs::read(&path).unwrap(), reference);
         assert_eq!(&partial[..below], &reference[..below]);
     }
@@ -25282,7 +25369,7 @@ mod tests {
         let cleanup = Cleanup(path);
         let framebuffer = Framebuffer::test_file(&cleanup.0, 320, 200, 320 * 4).unwrap();
         let mut runtime = Runtime::new(framebuffer);
-        runtime.repaint().unwrap();
+        runtime.try_repaint().unwrap();
         let blank = fs::read(&cleanup.0).unwrap();
 
         runtime.set_status("LOAD 0.42".to_string()).unwrap();
@@ -27150,7 +27237,7 @@ mod tests {
         assert!(runtime.scene.attention_visible());
         assert!(runtime.scene.attention_request().is_none());
         assert!(runtime.present_attention_request(&origin, request).is_err());
-        runtime.flush_paint().unwrap();
+        runtime.try_flush_paint().unwrap();
         assert_eq!(std::fs::read(&cleanup.0).unwrap(), inert);
     }
 

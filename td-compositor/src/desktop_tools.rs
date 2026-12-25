@@ -353,7 +353,7 @@ impl Runtime {
             }
             // launch_application may already have painted the waiting card.
             if result.is_ok() && self.asking() {
-                self.repaint()?;
+                self.repaint();
             }
         }
         result
@@ -1848,7 +1848,7 @@ impl Runtime {
             }
         }
         if self.desktop.prompt.is_none() && self.paints == paints {
-            return result.and(self.repaint());
+            self.repaint();
         }
         result
     }

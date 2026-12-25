@@ -349,6 +349,8 @@ struct KeyBindings {
     /// The screen draining now began closing without a key
     /// (`Seat::close_itself`, `lock_for_suspend`).
     keyless_close: Option<KeylessClose>,
+    /// The draining screen could not be closed when last asked, said once.
+    close_failing: bool,
     /// After such a close, the end of the settle window that replaces the
     /// first-report discard for `cutoff`.
     settled: Option<u128>,
@@ -2897,7 +2899,7 @@ impl AutomationSeat {
             &mut self.bindings,
             time,
         );
-        automation_outcome([keyboard, pointer, runtime.flush_paint()])
+        automation_outcome([keyboard, pointer, runtime.try_flush_paint()])
     }
 
     fn admit(runtime: &Runtime) -> Result<(), String> {
@@ -2984,7 +2986,7 @@ impl InputTarget for AutomationTarget<'_> {
     }
 
     fn flush(&mut self) -> Result<(), String> {
-        self.runtime.flush_paint()
+        self.runtime.try_flush_paint()
     }
 }
 
@@ -3321,7 +3323,8 @@ impl InputTarget for LiveInputTarget {
         self.runtime
             .lock()
             .map_err(|_| "runtime lock poisoned".to_string())?
-            .flush_paint()
+            .flush_paint();
+        Ok(())
     }
 }
 
@@ -4873,16 +4876,18 @@ fn deliver_key_decision<T: InputTarget>(
         if !visible {
             finish_attention(runtime, bindings)?;
         } else if !runtime.session_locked() {
-            runtime.attention(true)?;
-            bindings.login_shown = runtime.attention_menu_shown();
+            if open_attention(runtime, bindings) {
+                bindings.login_shown = runtime.attention_menu_shown();
+            }
         } else if decision.unlock {
             // On the lock surface the chord is the selection, with no
             // menu: a login unlock, the lifetime's one operation, while the
             // last `1a` answer is enrolled. Otherwise nothing is sent and
             // the screen says why until Escape.
-            runtime.attention(true)?;
+            let opened = open_attention(runtime, bindings);
             bindings.secret_selected = true;
             match bindings.login.state() {
+                _ if !opened => {}
                 Some(crate::authority::LoginState::Enrolled(_)) => {
                     decision.secret = Some(crate::secret_client::Selection::Login(
                         crate::secret_client::LoginSelection::Unlock,
@@ -4953,6 +4958,21 @@ fn deliver_key_decision<T: InputTarget>(
     Ok(())
 }
 
+/// Opens the trusted screen, or fails closed: one the display refused to
+/// show selects nothing in this lifetime, and capture stays until Escape
+/// drains it. This reader goes on, since Escape comes through one.
+fn open_attention<T: InputTarget>(runtime: &mut T, bindings: &mut KeyBindings) -> bool {
+    let opened = runtime.attention(true);
+    if let Err(error) = &opened {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "td-compositor: trusted screen not shown: {error}"
+        );
+        bindings.secret_selected = true;
+    }
+    opened.is_ok()
+}
+
 /// Why a login operation that needs enrolled keys is not sent: unenrolled
 /// shows `NO LOGIN KEYS ENROLLED`, unavailable its cause's rows, and no
 /// answer at all, which the paired profile never has once connected,
@@ -4975,7 +4995,22 @@ fn finish_attention<T: InputTarget>(
     bindings: &mut KeyBindings,
 ) -> Result<(), String> {
     if bindings.attention_can_close() {
-        let cutoff = runtime.attention(false)?;
+        // A trusted screen that could not be left stays up with capture held,
+        // and the next input asks again: ending this reader for it would
+        // leave nothing to ask with.
+        let cutoff = match runtime.attention(false) {
+            Ok(cutoff) => cutoff,
+            Err(error) => {
+                if !std::mem::replace(&mut bindings.close_failing, true) {
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "td-compositor: trusted screen stays up: {error}"
+                    );
+                }
+                return Ok(());
+            }
+        };
+        bindings.close_failing = false;
         if let Err(mut error) = runtime.modifiers(bindings.modifiers()) {
             for recovery in [
                 runtime.attention(true).map(|_| ()),
@@ -11140,7 +11175,7 @@ mod tests {
         let framebuffer =
             crate::framebuffer::Framebuffer::test_file(&cleanup.0, 640, 240, 640 * 4).unwrap();
         let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
-        runtime.lock().unwrap().repaint().unwrap();
+        runtime.lock().unwrap().try_repaint().unwrap();
         let launches = LaunchProcesses::new(LaunchOptions {
             socket: PathBuf::from("/run/user/1000/wayland-0"),
             client: PathBuf::from("/bin/td-ui-demo"),
@@ -11165,17 +11200,19 @@ mod tests {
         )
         .unwrap();
         runtime.lock().unwrap().fail_next_repaint();
-        assert!(apply(
+        apply(
             &target,
             key(KEY_ENTER, KEY_PRESS),
             0,
             &bindings,
             &mut pointer,
-            None
+            None,
         )
-        .is_err());
-        assert!(!runtime.lock().unwrap().launcher_visible());
-        assert!(!bindings.lock().unwrap().launcher_open);
+        .unwrap();
+        // The card is up and owed: what the keys do agrees with the scene.
+        assert!(runtime.lock().unwrap().launcher_visible());
+        assert!(runtime.lock().unwrap().paint_pending());
+        assert!(bindings.lock().unwrap().launcher_open);
     }
 
     /// The live adapter collects the runtime's answer for a press on the
@@ -11189,7 +11226,7 @@ mod tests {
         let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
         let field = {
             let mut runtime = runtime.lock().unwrap();
-            runtime.repaint().unwrap();
+            runtime.try_repaint().unwrap();
             runtime.set_launcher_authority(true);
             runtime
                 .set_bar_status(crate::bar::Status {
@@ -11250,7 +11287,7 @@ mod tests {
         let framebuffer =
             crate::framebuffer::Framebuffer::test_file(&cleanup.0, 640, 480, 640 * 4).unwrap();
         let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
-        runtime.lock().unwrap().repaint().unwrap();
+        runtime.lock().unwrap().try_repaint().unwrap();
         let launches = LaunchProcesses::new(LaunchOptions {
             socket: PathBuf::from("/run/user/1000/wayland-0"),
             client: PathBuf::from("/bin/td-ui-demo"),
@@ -11334,7 +11371,7 @@ mod tests {
         let framebuffer =
             crate::framebuffer::Framebuffer::test_file(&cleanup.0, 120, 80, 120 * 4).unwrap();
         let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
-        runtime.lock().unwrap().repaint().unwrap();
+        runtime.lock().unwrap().try_repaint().unwrap();
         let launches = LaunchProcesses::new(LaunchOptions {
             socket: PathBuf::from("/run/user/1000/wayland-0"),
             client: PathBuf::from("/bin/td-ui-demo"),
@@ -11377,7 +11414,7 @@ mod tests {
         )
         .unwrap();
         runtime.lock().unwrap().fail_next_repaint();
-        // The report itself now only owes the paint, so the failure surfaces at
+        // The report itself only owes the paint, so the display refuses it at
         // the batch flush -- and must still leave the press for cleanup.
         apply(
             &target,
@@ -11394,7 +11431,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(flush_target(&target).is_err());
+        flush_target(&target).unwrap();
+        assert!(runtime.lock().unwrap().paint_pending());
         {
             let bindings = bindings.lock().unwrap();
             assert!(bindings.pointer_pressed.contains(&(0, BTN_MOUSE)));
@@ -17072,6 +17110,43 @@ mod tests {
         assert!(paired == sheet(true));
     }
 
+    /// A keyboard outlives a display that keeps refusing: ordinary bindings
+    /// act, the trusted screen selects nothing unseen, and once the display
+    /// answers, the next key leaves the screen Escape drained.
+    #[test]
+    fn a_reader_survives_a_display_that_keeps_refusing() {
+        let seat = LockedSeat::open(&[]);
+        seat.runtime.lock().unwrap().fail_every_repaint();
+        seat.press(&[KEY_A], 10);
+        let moved = Event {
+            timestamp: 20_000_000,
+            time: 20,
+            kind: EV_REL,
+            code: REL_X,
+            value: 4,
+        };
+        seat.read(1, 19, vec![moved, syn(20)]);
+        seat.chord(30);
+        assert!(seat.attention_open());
+        seat.press(&[KEY_W], 50);
+        assert!(seat.queued.attempt().is_none(), "chosen on an unseen menu");
+        seat.press(&[KEY_ESC], 60);
+        assert!(seat.attention_open(), "left a screen still on glass");
+        assert_eq!(seat.runtime.lock().unwrap().keyboard_snapshot().focus, None);
+
+        seat.runtime.lock().unwrap().clear_repaint_failure();
+        seat.press(&[KEY_A], 70);
+        assert!(!seat.attention_open());
+        assert!(seat
+            .runtime
+            .lock()
+            .unwrap()
+            .keyboard_snapshot()
+            .focus
+            .is_some());
+        assert!(seat.client_shown());
+    }
+
     /// A lock never depends on the drain's paint: when the paint that
     /// drains the open lifetime fails, the menu's `L` still locks, and the
     /// reader's cleanup, which closes attention, returns to the lock
@@ -17081,7 +17156,7 @@ mod tests {
         let seat = LockedSeat::open(&[]);
         seat.chord(10);
         seat.runtime.lock().unwrap().fail_next_repaint();
-        assert!(seat.try_read(0, 20, presses(&[KEY_L], 21)).is_err());
+        seat.try_read(0, 20, presses(&[KEY_L], 21)).unwrap();
         assert!(seat.locked());
         assert_eq!(seat.runtime.lock().unwrap().keyboard_snapshot().focus, None);
         assert!(!seat.attention_open());
@@ -17099,12 +17174,9 @@ mod tests {
         seat.press(&[KEY_W], 20);
         let _attempt = seat.queued.attempt().unwrap();
         seat.runtime.lock().unwrap().fail_next_repaint();
-        assert!(seat.lock().is_err());
+        seat.lock().unwrap();
         assert!(seat.locked());
         assert_eq!(seat.runtime.lock().unwrap().keyboard_snapshot().focus, None);
-        assert!(seat.bindings.lock().unwrap().attention == AttentionState::Draining);
-        // The next report closes the drained screen.
-        seat.press(&[KEY_A], 30);
         assert!(!seat.attention_open() && seat.locked());
         assert_eq!(seat.runtime.lock().unwrap().keyboard_snapshot().focus, None);
         assert!(seat.glass() == seat.lock_surface());

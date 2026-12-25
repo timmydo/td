@@ -4143,7 +4143,7 @@ pub struct MappedRegion {
         assert!(first_paint.contains(
             "        let locks = connected.is_some_and(|answer| answer.locks() && !answer.admitted());\n        \
              if self.attention_enabled && locks {\n            \
-             self.scene.lock();\n            self.desktop.lock_epoch = self.paints.saturating_add(1);\n        }\n        self.repaint()"
+             self.scene.lock();\n            self.desktop.lock_epoch = self.paints.saturating_add(1);\n        }\n        self.try_repaint()"
         ));
         assert_eq!(occurrences(first_paint, "locks()"), 1);
         assert_eq!(occurrences(first_paint, "admitted()"), 1);
@@ -4404,7 +4404,7 @@ pub struct MappedRegion {
         assert_eq!(occurrences(runtime, "self.resume_frames.submitted("), 1);
         let repaint = runtime
             .split_once(
-                "    fn repaint_with_damage(&mut self, damage: Damage) -> Result<(), String> {\n",
+                "    fn try_repaint_with_damage(&mut self, damage: Damage) -> Result<(), String> {\n",
             )
             .unwrap()
             .1
@@ -4470,7 +4470,7 @@ pub struct MappedRegion {
             .unwrap()
             .0;
         assert_eq!(occurrences(run, ".first_paint("), 1);
-        assert_eq!(occurrences(run, ".repaint("), 0);
+        assert_eq!(occurrences(run, "repaint("), 0);
         assert!(run.contains(".first_paint(connected.as_ref(), login.as_ref())?;"));
         // Nothing reads the handle before the guard is taken.
         assert_eq!(occurrences(run, "current"), 0);

@@ -38,7 +38,7 @@ pub struct Framebuffer {
     #[cfg(test)]
     writes: Vec<(u64, usize)>,
     #[cfg(test)]
-    fail_next_paint: bool,
+    failing_paints: usize,
     #[cfg(test)]
     fail_next_write: bool,
     #[cfg(test)]
@@ -164,7 +164,7 @@ impl Framebuffer {
             #[cfg(test)]
             writes: Vec::new(),
             #[cfg(test)]
-            fail_next_paint: false,
+            failing_paints: 0,
             #[cfg(test)]
             fail_next_write: false,
             #[cfg(test)]
@@ -199,7 +199,7 @@ impl Framebuffer {
             resend_all: true,
             since_resend: 0,
             writes: Vec::new(),
-            fail_next_paint: false,
+            failing_paints: 0,
             fail_next_write: false,
             #[cfg(test)]
             after_next_write: None,
@@ -233,7 +233,7 @@ impl Framebuffer {
             #[cfg(test)]
             writes: Vec::new(),
             #[cfg(test)]
-            fail_next_paint: false,
+            failing_paints: 0,
             #[cfg(test)]
             fail_next_write: false,
             #[cfg(test)]
@@ -243,14 +243,20 @@ impl Framebuffer {
 
     #[cfg(test)]
     pub fn fail_next_paint(&mut self) {
-        self.fail_next_paint = true;
+        self.failing_paints = 1;
+    }
+
+    /// A display that refuses until `clear_paint_failure`.
+    #[cfg(test)]
+    pub fn fail_every_paint(&mut self) {
+        self.failing_paints = usize::MAX;
     }
 
     /// Disarm one that was never consumed, so a test can prove a path took
     /// NO paint rather than only that it survived one.
     #[cfg(test)]
     pub fn clear_paint_failure(&mut self) {
-        self.fail_next_paint = false;
+        self.failing_paints = 0;
     }
 
     /// Fail the next write after the shadow copy has been marked untrustworthy.
@@ -320,7 +326,8 @@ impl OutputBackend for Framebuffer {
 
     fn begin_frame(&mut self, damage: Damage) -> Result<FrameTarget<'_>, String> {
         #[cfg(test)]
-        if std::mem::take(&mut self.fail_next_paint) {
+        if self.failing_paints > 0 {
+            self.failing_paints -= 1;
             return Err("injected framebuffer paint failure".to_string());
         }
         // The caller's `Whole` is this backend's shadow-copy distrust: it says

@@ -4053,6 +4053,8 @@ pub(crate) mod testing {
         pub calls: Vec<CrtcCall>,
         pub fail_next_flip: bool,
         pub fail_next_set: bool,
+        /// Refuse every flip and modeset while set.
+        pub refuse_frames: bool,
         /// Refuse the next commit or test that names a cursor change.
         pub fail_next_cursor: bool,
         /// Answer the next commit naming a cursor change `EBUSY`.
@@ -4092,7 +4094,7 @@ pub(crate) mod testing {
             if cursor.is_some() && std::mem::take(&mut log.fail_next_cursor) {
                 return Err(REFUSED);
             }
-            if std::mem::take(&mut log.fail_next_flip) {
+            if log.refuse_frames || std::mem::take(&mut log.fail_next_flip) {
                 return Err(sys::DrmFailure::Errno {
                     operation: "FLIP_TEST",
                     errno: 16,
@@ -4111,7 +4113,7 @@ pub(crate) mod testing {
             if let Some(reset) = log.reset_on_set.take() {
                 log.reset = reset;
             }
-            if std::mem::take(&mut log.fail_next_set) {
+            if log.refuse_frames || std::mem::take(&mut log.fail_next_set) {
                 return Err("injected modeset failure".into());
             }
             log.calls.push(CrtcCall::Set { fb_id, cursor });

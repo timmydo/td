@@ -12371,7 +12371,7 @@ mod tests {
         )
         .unwrap();
         let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
-        runtime.lock().unwrap().repaint().unwrap();
+        runtime.lock().unwrap().try_repaint().unwrap();
         let (server, mut client) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -12627,7 +12627,7 @@ mod tests {
         )
         .unwrap();
         let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
-        runtime.lock().unwrap().repaint().unwrap();
+        runtime.lock().unwrap().try_repaint().unwrap();
         let (server, mut client) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -12784,7 +12784,7 @@ mod tests {
         let framebuffer =
             Framebuffer::test_file(&framebuffer_path, 640, 400 + BAR_HEIGHT, 640 * 4).unwrap();
         let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
-        runtime.lock().unwrap().repaint().unwrap();
+        runtime.lock().unwrap().try_repaint().unwrap();
         let (server, client) = UnixStream::pair().unwrap();
         let thread_runtime = Arc::clone(&runtime);
         let keymap = test_keymap();
@@ -12889,7 +12889,7 @@ mod tests {
             .unwrap();
         // Motion owes a paint rather than taking one; the reader batch flushes.
         assert_eq!(fs::read(&framebuffer_path).unwrap(), before_input);
-        runtime.lock().unwrap().flush_paint().unwrap();
+        runtime.lock().unwrap().try_flush_paint().unwrap();
         let compositor_pointer_frame = fs::read(&framebuffer_path).unwrap();
         assert_ne!(compositor_pointer_frame, before_input);
         connected
@@ -12927,7 +12927,7 @@ mod tests {
         let framebuffer =
             Framebuffer::test_file(&framebuffer_path, 640, 400 + BAR_HEIGHT, 640 * 4).unwrap();
         let runtime = Arc::new(Mutex::new(Runtime::new(framebuffer)));
-        runtime.lock().unwrap().repaint().unwrap();
+        runtime.lock().unwrap().try_repaint().unwrap();
         let (server, client) = UnixStream::pair().unwrap();
         let thread_runtime = Arc::clone(&runtime);
         let keymap = test_keymap();
@@ -16320,8 +16320,7 @@ mod tests {
             "rejected operation got a number"
         );
         assert!(observe().ends_with("current=no\n"));
-        // Production disconnects after the error; direct dispatch can recover
-        // here to exercise the independent failed-settlement branch as well.
+        // Production disconnects after the error; direct dispatch can recover.
         attach_surface(&mut client, 6, 40).unwrap();
         client
             .dispatch(
@@ -16332,20 +16331,20 @@ mod tests {
         assert!(observe().contains("commit=3 "));
         attach_surface(&mut client, 6, 42).unwrap();
         runtime.lock().unwrap().fail_next_repaint();
-        assert!(client
+        client
             .dispatch(
                 request(6, 6, wire::Builder::new()).unwrap(),
-                &mut VecDeque::new()
+                &mut VecDeque::new(),
             )
-            .is_err());
+            .unwrap();
         assert!(
-            observe().contains("commit=3 "),
-            "failed transaction got a number"
+            observe().contains("commit=4 ") && observe().ends_with("current=no\n"),
+            "an owed commit was called current"
         );
         runtime.lock().unwrap().capture_public_ppm().unwrap();
         assert!(
-            observe().ends_with("current=no\n"),
-            "paint hid a failed transaction"
+            observe().ends_with("current=yes\n"),
+            "the owed paint did not settle the commit"
         );
         runtime.lock().unwrap().remove_client(88).unwrap();
         assert!(runtime.lock().unwrap().observe_client(7, 1).is_err());
@@ -21231,7 +21230,7 @@ mod tests {
             runtime
                 .pointer_frame(1, 10, 10, &[], crate::pointer::PointerScroll::default())
                 .unwrap();
-            runtime.flush_paint().unwrap();
+            runtime.try_flush_paint().unwrap();
         }
         let shown = runtime.lock().unwrap().frame_in_flight().unwrap();
 

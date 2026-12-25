@@ -1862,10 +1862,7 @@ a failure costs nothing and risks nothing. The same reasoning orders an
 overlay's cancelled drag BEFORE the paint that may fail, and promotes a drop
 the release has already taken out of the drag's hands: a block left standing
 with nothing able to commit or clear it is the same loss seen from the scene's
-side. The paint debt is a weaker backstop here than elsewhere, which is part of
-why none of this may lean on it: an error out of a device's `apply` ends that
-reader thread, so the flush that would have paid the debt is gone with it and
-another device or the next client frame pays it instead.
+side.
 The shared logical-seat boundary spans a key decision through its runtime
 adapter delivery, so evdev inputs remain ordered behind that lock. Partial
 pointer records in the direct profile return before acquiring either lock;
@@ -1876,10 +1873,24 @@ command, launcher, key, modifier, and pointer operations from one report. This
 keeps process launch outside the scene lock without changing evdev ordering;
 the application card's start request is the one nonblocking queue send made
 under it.
-An input parse, runtime-delivery, or framebuffer-repaint error closes that
-device's reader after releasing its seat contribution. The first fixed-device
-VM profile deliberately fails stopped instead of retrying a potentially
-persistent error in a hot loop; the serial recovery console remains available.
+An input parse or runtime-delivery error closes that device's reader after
+releasing its seat contribution.
+
+**A refused paint is owed, not anyone's error.** The scene is current when
+the paint is asked for and `Runtime::repaint` keeps the debt, so a display
+that refuses a frame ends no input reader, client connection or authority
+worker, and rolls back no overlay. The log says when refusals start and when
+a paint is taken again, not each one. The next request retries it, and with a
+KMS backend the watchdog does each second; under fbdev the bar's next line
+does. Frame callbacks and evidence wait for the paint that lands. Only a
+caller that must know its paint was taken asks `try_repaint` and fails closed:
+the generation's first paint, public capture, input automation's settle, a
+presented prompt, the PIN field, the suspend receipt, and opening or closing
+the trusted screen. The reader survives those last two. A trusted screen that
+could not be shown selects nothing in that lifetime and keeps capture until
+Escape drains it; one that could not be closed stays up, with capture, and
+the next key or pointer report asks again.
+
 Launch and reap failures are contained inside the process adapter and leave
 the reader active so the launcher can be closed or retried.
 
@@ -5917,7 +5928,7 @@ pitch, since one frame is rendered at it and copied into either.
   completion older than all of them is late too, as a guest paused across
   many stalls delivers. On completion the latest paint's `Queued(frame)` becomes
   `Presented`, and the owed paint is taken. That paint failing is a failed
-  paint, not a failed completion: it is logged and stays owed.
+  paint, not a failed completion, and stays owed.
 - **`completed()`** lends the CPU front's shadow or the signalled compute
   front's mapping only while nothing is queued. Once a flip is queued,
   the glass shows the front buffer until a
@@ -5963,9 +5974,8 @@ pitch, since one frame is rendered at it and copied into either.
   the descriptors. The one exception is a dead vblank: the recovery
   "succeeds" and every later flip is refused. A restart cannot revive the
   vblank, so the process stays up, retrying the owed paint each tick and
-  logging when that starts and stops failing. Up is not usable: the screen is
-  frozen, and a paint failure reaches a committing client as it does under
-  fbdev, as an implementation error that disconnects it.
+  logging when that starts and stops failing. The screen is frozen, and
+  clients stay connected, waiting for their frame callbacks.
 - **The pointer on the cursor plane.** When discovery lists a cursor
   plane on the driven CRTC or on none, with every placement property,
   `open_kms` reads its size with `GET_CAP`, capped at
@@ -9633,7 +9643,8 @@ login unlock's lifetime stays locked; attention then closes onto the
 lock surface once held input is released. Neither entry lets a failure
 undo the lock: the adapter's locks even when the drain's paint failed,
 and the runtime's sets the lock state before anything that can fail and
-then tries every withdrawal whatever failed before it, so an error
+then tries every withdrawal whatever failed before it, a refused paint
+being owed, so an error
 reaches the input reader, whose cleanup closes attention, only with the
 session locked and no client focused. A lock also clears a
 draining unlock's success notice, so `SESSION UNLOCKED` never shows over

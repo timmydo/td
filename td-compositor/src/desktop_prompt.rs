@@ -262,7 +262,7 @@ impl Runtime {
         {
             p.speech = None;
             p.speech_failed = !ok;
-            let _ = self.repaint();
+            self.repaint();
         }
     }
     pub(super) fn poll_voice_delivery(&mut self) -> bool {
@@ -302,7 +302,7 @@ impl Runtime {
             return false;
         }
         if self.advance_voice() | self.advance_desktop_task(Instant::now()) {
-            let _ = self.repaint();
+            self.repaint();
         }
         true
     }
@@ -867,7 +867,7 @@ impl Runtime {
             p.card.success = success;
         }
         if self.asking() {
-            self.repaint()?;
+            self.repaint();
         }
         Ok(())
     }
@@ -922,7 +922,7 @@ impl Runtime {
                     p.finish(b"Could not apply desktop limits.");
                     let _ = stream.write_all(&[0]);
                     if self.asking() {
-                        let _ = self.repaint();
+                        self.repaint();
                     }
                     return;
                 }
@@ -940,7 +940,7 @@ impl Runtime {
         {
             p.receipt = Some((proposed, stream));
             if self.asking() {
-                let _ = self.repaint();
+                self.repaint();
             }
         }
     }
@@ -1019,7 +1019,7 @@ impl Runtime {
             if remote {
                 self.claim_viewer_prompt()?;
             } else {
-                self.repaint()?;
+                self.repaint();
                 self.refresh_focus()?;
             }
             Ok(true)
@@ -1071,7 +1071,7 @@ impl Runtime {
             std::mem::take(&mut p.context),
         );
         if self.asking() {
-            let _ = self.repaint();
+            self.repaint();
         }
         Some(capture)
     }
@@ -1127,7 +1127,7 @@ impl Runtime {
                 p.card.preview(answer);
             }
             if self.asking() {
-                self.repaint()?;
+                self.repaint();
             }
         }
         Ok(true)
@@ -1175,7 +1175,7 @@ impl Runtime {
             }
         }
         if self.scene.screenshot.prompt.is_some() {
-            self.repaint()?;
+            self.repaint();
         }
         Ok(())
     }
@@ -1233,7 +1233,8 @@ impl Runtime {
                 return Ok(self.scene.chooser_visible());
             }
         }
-        if let Err(e) = self.repaint().and_then(|()| self.refresh_focus()) {
+        self.repaint();
+        if let Err(e) = self.refresh_focus() {
             self.scene.screenshot.close();
             return Err(e);
         }

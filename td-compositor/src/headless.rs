@@ -314,7 +314,7 @@ pub(crate) fn run(args: &[String], mut input: impl Read + Send + 'static) -> Res
         if options.clipboard_control {
             runtime.enable_clipboard_control()?;
         }
-        runtime.repaint()?;
+        runtime.try_repaint()?;
         let runtime = Arc::new(Mutex::new(runtime));
         let wayland = directory.bind("wayland-0")?;
         let control = directory.bind("td-control")?;
@@ -523,7 +523,7 @@ mod tests {
         ));
         assert!(run.contains("clipboard_lifetime(&runtime, outcome)"));
         let identity = source.find("let identity = session_identity()?").unwrap();
-        let paint = source.find("runtime.repaint()?").unwrap();
+        let paint = source.find("runtime.try_repaint()?").unwrap();
         let bind = source.find("directory.bind(\"wayland-0\")?").unwrap();
         let serve = source.find("server::serve_headless(").unwrap();
         let ready = source
