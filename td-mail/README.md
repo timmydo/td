@@ -453,7 +453,9 @@ in, to the first empty line), of which `From`, `To`, `Cc`, `Bcc`,
 `Reply-To`, `Subject`, `In-Reply-To` and `References` are sent and any
 other is refused by name; the text after it; and each MML
 `<#part type="…" filename="/absolute/path" …>` tag as a regular file to
-attach, uploaded as a blob (the `type` a media type, `kind/subtype`;
+attach, uploaded as a blob (the `type` a media type, `kind/subtype`; an
+attached message that is not ASCII goes as `application/octet-stream`, so
+that everything td-mail sends is ASCII and any mail server relays it;
 a line quoted `<#!`, as forwarded text is written so a message cannot
 name a file to attach, is sent as text with one `!` fewer, as Emacs
 sends it). `From` must be one address that one of the account's

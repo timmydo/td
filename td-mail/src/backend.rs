@@ -3438,7 +3438,7 @@ fn send_draft(client: &JmapClient, path: &Path) -> Result<SentDraft, String> {
     }
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read the draft {}: {e}", path.display()))?;
-    let outgoing = submit::parse_draft(&text).map_err(|e| e.to_string())?;
+    let mut outgoing = submit::parse_draft(&text).map_err(|e| e.to_string())?;
 
     let from_email = outgoing
         .from
@@ -3491,7 +3491,7 @@ fn send_draft(client: &JmapClient, path: &Path) -> Result<SentDraft, String> {
     }
 
     let ceiling = client.upload_ceiling();
-    let read = submit::read_parts(&outgoing.parts, ceiling).map_err(|e| e.to_string())?;
+    let read = submit::read_parts(&mut outgoing.parts, ceiling).map_err(|e| e.to_string())?;
     let (drafts, mut sent) = sending_mailboxes(&mailboxes)?;
     if drafts.is_none() && sent.is_none() {
         let created = client

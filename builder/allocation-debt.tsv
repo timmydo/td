@@ -2233,7 +2233,7 @@ td-mail/src/spam.rs	allocation-macro	3
 td-mail/src/spam.rs	heap-owner	1
 td-mail/src/spam.rs	unchecked-growth-or-clone	12
 td-mail/src/submit.rs	allocating-constructor	3
-td-mail/src/submit.rs	allocating-conversion	16
+td-mail/src/submit.rs	allocating-conversion	17
 td-mail/src/submit.rs	allocation-macro	25
 td-mail/src/submit.rs	unchecked-growth-or-clone	30
 td-mail/src/testing.rs	allocating-conversion	1

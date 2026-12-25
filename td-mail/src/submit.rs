@@ -452,11 +452,17 @@ const O_NONBLOCK: i32 = 0o4000;
 
 /// The draft's attachment files read, each with its bytes, refusing one
 /// that is not a regular file or is past `ceiling` bytes (`read_regular`),
-/// before any is uploaded.
-pub fn read_parts(parts: &[Part], ceiling: u64) -> Result<Vec<(usize, Vec<u8>)>, DraftError> {
+/// before any is uploaded. A message that is not ASCII becomes a plain
+/// file: attached as a message it may not be encoded (RFC 2046, 5.2.1), and
+/// a server that relays only ASCII would refuse the whole.
+pub fn read_parts(parts: &mut [Part], ceiling: u64) -> Result<Vec<(usize, Vec<u8>)>, DraftError> {
     let mut out = Vec::with_capacity(parts.len());
-    for (index, part) in parts.iter().enumerate() {
-        out.push((index, read_regular(&part.path, ceiling)?));
+    for (index, part) in parts.iter_mut().enumerate() {
+        let bytes = read_regular(&part.path, ceiling)?;
+        if part.content_type.eq_ignore_ascii_case("message/rfc822") && !bytes.is_ascii() {
+            part.content_type = "application/octet-stream".to_string();
+        }
+        out.push((index, bytes));
     }
     Ok(out)
 }
@@ -914,22 +920,36 @@ mod tests {
             name: "x".to_string(),
             description: None,
         };
-        let read = read_parts(&[part(&small)], 5).unwrap();
+        let read = read_parts(&mut [part(&small)], 5).unwrap();
         assert_eq!(read, vec![(0, b"hello".to_vec())]);
-        let err = read_parts(&[part(&small)], 4).unwrap_err().0;
+        let err = read_parts(&mut [part(&small)], 4).unwrap_err().0;
         assert!(err.contains("is 5 bytes, past the 4"), "{err}");
-        let err = read_parts(&[part(&dir.join("missing"))], 4).unwrap_err().0;
+        let err = read_parts(&mut [part(&dir.join("missing"))], 4)
+            .unwrap_err()
+            .0;
         assert!(
             err.starts_with("attachment ") && err.contains("missing"),
             "{err}"
         );
         // A directory or a device is not read: only a regular file is.
-        let err = read_parts(&[part(&dir)], 4).unwrap_err().0;
+        let err = read_parts(&mut [part(&dir)], 4).unwrap_err().0;
         assert!(err.ends_with("is not a regular file"), "{err}");
-        let err = read_parts(&[part(Path::new("/dev/null"))], 4)
+        let err = read_parts(&mut [part(Path::new("/dev/null"))], 4)
             .unwrap_err()
             .0;
         assert_eq!(err, "attachment /dev/null is not a regular file");
+        // A message goes out as one only if it is ASCII.
+        for (text, sent_as) in [
+            ("Subject: a\r\n\r\ncafe\r\n", "message/rfc822"),
+            ("Subject: a\r\n\r\ncafé\r\n", "application/octet-stream"),
+        ] {
+            std::fs::write(&small, text).unwrap();
+            let mut message = part(&small);
+            message.content_type = "message/rfc822".to_string();
+            let read = read_parts(std::slice::from_mut(&mut message), 99).unwrap();
+            assert_eq!(read, vec![(0, text.as_bytes().to_vec())]);
+            assert_eq!(message.content_type, sent_as);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
