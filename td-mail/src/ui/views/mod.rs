@@ -445,6 +445,11 @@ pub trait View {
     fn waiting(&self) -> bool {
         false
     }
+    /// Whether the draft's file holds text the person has not saved, which
+    /// the view's close puts right.
+    fn ahead(&self) -> bool {
+        false
+    }
     /// Whether the view's draft is not to change: read-only in the pane
     /// while the view waits on the backend for it, and once the server
     /// has taken it, so the file retired is the file sent.

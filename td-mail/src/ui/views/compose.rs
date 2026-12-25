@@ -631,6 +631,10 @@ impl View for ComposeView {
         true
     }
 
+    fn ahead(&self) -> bool {
+        self.kept.ahead
+    }
+
     fn waiting(&self) -> bool {
         self.sending || self.attaching.is_some() || self.landed.is_some()
     }

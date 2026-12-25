@@ -1983,10 +1983,12 @@ impl Session {
     /// unless a draft is unsaved, when the draft's own question is put
     /// instead and its answer decides (a save or a discard closes the
     /// window; Escape keeps it, with the draft), so nothing typed is
-    /// lost to the close and a save that fails is seen.
+    /// lost to the close and a save that fails is seen. A draft whose file
+    /// holds text since undone closes the same way, asking nothing.
     fn close_requested(&mut self) -> Flow {
-        let waiting = self.stack.current().is_some_and(|view| view.waiting());
-        if self.editing(true) && (waiting || self.draft().dirty()) {
+        let holds = |view: &dyn View| view.waiting() || view.ahead();
+        let holds = self.stack.current().is_some_and(holds);
+        if self.editing(true) && (holds || self.draft().dirty()) {
             self.closing = true;
             self.request("close-tab");
             self.redraw();
@@ -6696,6 +6698,20 @@ mod frame_tests {
         key(&mut session, "C-z");
         key(&mut session, "C-w");
         assert_eq!(session.stack.depth(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), template);
+        // The window's own close does the same, and stays open when the
+        // file cannot be written.
+        let (path, template) = typed_draft(&mut session, &["x"]);
+        session.poll(200_000);
+        session.poll(200_000 + PAUSE_MS);
+        key(&mut session, "C-z");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let close = |session: &mut Session| session.input(Input::Close, &mut NoClipboard);
+        assert_eq!(close(&mut session), Flow::Continue);
+        assert!(status(&session).starts_with("Not closed"));
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(close(&mut session), Flow::Quit);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), template);
     }
 
