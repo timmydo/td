@@ -5533,7 +5533,12 @@ impl Scene<'_> {
             Mode::Cull => {}
             Mode::Export => line.push_str(" | export"),
         }
-        if let Some(note) = &model.export {
+        // A note the row leads with is not said twice.
+        if let Some(note) = model
+            .export
+            .as_ref()
+            .filter(|note| !refusal.starts_with(note.as_str()))
+        {
             line.push_str(" | ");
             line.push_str(note);
         }

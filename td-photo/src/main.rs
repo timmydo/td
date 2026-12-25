@@ -3888,7 +3888,8 @@ impl Session {
     /// the step is written, when nothing defers it (the replay), or is
     /// queued for the window's pool, `changed` as it is queued, the step
     /// written as it lands (`auto_landed`). A measure that fails is
-    /// `refused` with its reason on stderr.
+    /// `refused` with its reason on stderr and in the status row, as a
+    /// refused sidecar's is.
     fn auto(
         &mut self,
         index: usize,
@@ -3901,6 +3902,11 @@ impl Session {
             Ok(request) => AutoRequest { spot, ..request },
             Err(why) => {
                 note(&why);
+                self.failed(
+                    format_args!("auto of {name} refused"),
+                    original.parent(),
+                    &why,
+                );
                 return Err(ui::Error::Refused);
             }
         };
@@ -3919,6 +3925,11 @@ impl Session {
             },
             Err(why) => {
                 note(&why);
+                self.failed(
+                    format_args!("auto of {name} failed"),
+                    original.parent(),
+                    &why,
+                );
                 Err(ui::Error::Refused)
             }
         }
@@ -3939,7 +3950,7 @@ impl Session {
         let picks = match read_picks(&roll) {
             Ok(picks) => picks,
             Err(why) => {
-                note(&why);
+                self.refused("Picks not read", roll.parent(), &why);
                 return Err(ui::Error::Refused);
             }
         };
@@ -4085,7 +4096,8 @@ impl Session {
     /// batch, whose note is the status row's while that roll is held and
     /// stderr's once another is; one of its own is the row's note when it
     /// failed, was refused (a full history, say) or was superseded, its
-    /// reason on stderr, and silent when its roll is not held.
+    /// reason on stderr and leading the row, and silent when its roll is
+    /// not held.
     fn auto_landed(&mut self, request: &AutoRequest, result: Result<Auto, String>) {
         let (Some(roll), Some(name)) = (
             request.path.parent(),
@@ -4097,6 +4109,11 @@ impl Session {
             .ui
             .roll()
             .is_some_and(|open| Path::new(OsStr::from_bytes(open)) == roll);
+        if let (Err(why), true, false) = (&result, held, request.batch) {
+            // The worker noted why.
+            self.failed(format_args!("auto of {name} failed"), Some(roll), why);
+            return;
+        }
         let landing = if held {
             self.land(name, request, result)
         } else {
@@ -4124,10 +4141,11 @@ impl Session {
             return;
         }
         let word = match landing {
-            Landing::Written | Landing::Present | Landing::Dropped => return,
+            // A measure that failed is said above.
+            Landing::Written | Landing::Present | Landing::Dropped | Landing::Failed => return,
             Landing::Superseded => "superseded",
+            // The edit said why.
             Landing::Refused => "refused",
-            Landing::Failed => "failed",
         };
         self.ui.set_export(Some(format!("auto of {name} {word}")));
     }
@@ -4144,7 +4162,7 @@ impl Session {
     /// the action; the export itself runs on the request when nothing
     /// defers it (the replay), or is queued for the window's pool. The
     /// status row's note says what came of it, and a failure is `refused`
-    /// with its reason on stderr.
+    /// with its reason on stderr and leading the row.
     fn export(&mut self, name: String) -> Result<Outcome, ui::Error> {
         let roll = self.ui.roll().ok_or(ui::Error::NoRoll)?;
         let original = PathBuf::from(OsStr::from_bytes(roll)).join(&name);
@@ -4152,8 +4170,11 @@ impl Session {
             Ok(request) => request,
             Err(why) => {
                 note(&why);
-                self.ui
-                    .set_export(Some(format!("export of {name} refused")));
+                self.failed(
+                    format_args!("export of {name} refused"),
+                    original.parent(),
+                    &why,
+                );
                 return Err(ui::Error::Refused);
             }
         };
@@ -4170,7 +4191,11 @@ impl Session {
                 }
                 Err(why) => {
                     note(&why);
-                    self.ui.set_export(Some(format!("export of {name} failed")));
+                    self.failed(
+                        format_args!("export of {name} failed"),
+                        original.parent(),
+                        &why,
+                    );
                     Err(ui::Error::Refused)
                 }
             },
@@ -4190,7 +4215,7 @@ impl Session {
         let picks = match read_picks(&roll) {
             Ok(picks) => picks,
             Err(why) => {
-                note(&why);
+                self.refused("Picks not read", roll.parent(), &why);
                 return Err(ui::Error::Refused);
             }
         };
@@ -4294,7 +4319,7 @@ impl Session {
             Ok(request) => request,
             Err(why) => {
                 note(&why);
-                self.ui.set_export(Some("camera match refused".to_string()));
+                self.match_failed(format_args!("camera match refused"), &roll, &why);
                 return Err(ui::Error::Refused);
             }
         };
@@ -4317,7 +4342,7 @@ impl Session {
     /// A camera match landed: the fitted look is written (never over a
     /// look there meanwhile) and the looks are reported again, so the
     /// palette and the look band list it; the status row says which stem
-    /// it took, or that it failed, with why on stderr. Whether it was
+    /// it took, or that it failed and why, as stderr does. Whether it was
     /// written.
     fn match_landed(&mut self, request: &MatchRequest, result: Result<Fitted, String>) -> bool {
         if self.matching.as_ref() == Some(&request.path) {
@@ -4335,10 +4360,21 @@ impl Session {
             }
             Err(why) => {
                 note(&why);
-                self.ui.set_export(Some("camera match failed".to_string()));
+                self.match_failed(format_args!("camera match failed"), &request.roll, &why);
                 false
             }
         }
+    }
+
+    /// `failed` for a camera match, whose reason is about the user's looks
+    /// or about the roll.
+    fn match_failed(&mut self, what: std::fmt::Arguments<'_>, roll: &Path, why: &str) {
+        let own = config_dir().ok();
+        let folder = own
+            .as_deref()
+            .filter(|own| Path::new(why).starts_with(own))
+            .or_else(|| roll.parent());
+        self.failed(what, folder, why);
     }
 
     /// Makes `stem` the user's default look, or with `None` clears it, as
@@ -4500,6 +4536,22 @@ impl Session {
         note(why);
         let (before, after) = within(folder, why);
         self.say(format_args!("{what}: {before}{after}"));
+    }
+
+    /// Says that `what` came to nothing: with why, leading the status row
+    /// as a refusal does, and in its note, which stays. The caller has
+    /// said why on stderr.
+    pub(crate) fn failed(
+        &mut self,
+        what: std::fmt::Arguments<'_>,
+        folder: Option<&Path>,
+        why: &str,
+    ) {
+        let (before, after) = within(folder, why);
+        self.say(format_args!("{what}: {before}{after}"));
+        let admission = td_alloc::Alloc::UNLIMITED;
+        self.ui
+            .set_export(td_alloc::format_in(&admission, what).ok());
     }
 
     /// Leads the status row with a refusal.
@@ -4875,6 +4927,73 @@ mod tests {
         );
     }
 
+    /// What `session` answers `action` with, and its status row then.
+    fn refused_row(session: &mut Session, action: &str) -> String {
+        use driven::Controller;
+        let answer = session.action(action, &[]);
+        assert_eq!(answer, Err(ui::Error::Refused), "{action}");
+        session.ui.scene().status_line()
+    }
+
+    /// Auto and an export that come to nothing lead the row with why,
+    /// asked or landed, and leave a note once the next key takes that.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn auto_and_an_export_say_in_the_status_row_why_they_failed() {
+        use driven::Controller;
+        let temp = td_fs::TempDir::new("td-photo-auto-refused").unwrap();
+        let (mut session, path) = one_photo(&temp);
+        let request = auto_request(&path).unwrap();
+        session.action("develop", &[]).unwrap();
+        for (action, what) in [("auto", "auto of"), ("export", "export of")] {
+            // The file is no photo.
+            let line = refused_row(&mut session, action);
+            let failed = format!("{what} DSC_0001.NEF failed");
+            assert!(
+                line.starts_with(&format!("{failed}: DSC_0001.NEF: ")),
+                "{line}"
+            );
+            assert_eq!(line.matches(&failed).count(), 1, "{line}");
+            session.input(Input::Key { chord: "F12" }).unwrap();
+            let line = session.ui.scene().status_line();
+            assert!(!line.starts_with(what), "{line}");
+            assert!(line.ends_with(&format!(" | {failed}")), "{line}");
+        }
+        fs::write(sidecar_path(&path), "td-photo edit 1\nflag maybe\n").unwrap();
+        for (action, what) in [("auto", "auto of"), ("export", "export of")] {
+            let line = refused_row(&mut session, action);
+            let refused = format!("{what} DSC_0001.NEF refused: DSC_0001.NEF.edit: ");
+            assert!(line.starts_with(&refused), "{line}");
+        }
+        // As the window's pool lands one.
+        session.ui.set_refusal(None);
+        let why = format!("{}: no frame", path.display());
+        session.auto_landed(&request, Err(why));
+        let line = session.ui.scene().status_line();
+        assert!(
+            line.starts_with("auto of DSC_0001.NEF failed: DSC_0001.NEF: no frame | "),
+            "{line}"
+        );
+    }
+
+    /// A roll whose folder is gone says so when its picks are asked for.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn picks_that_cannot_be_read_are_said_in_the_status_row() {
+        let temp = td_fs::TempDir::new("td-photo-roll-gone").unwrap();
+        let roll = temp.path().join("roll");
+        fs::create_dir(&roll).unwrap();
+        let mut session = Session::new(Surface::new(800, 600, Scale::default()).unwrap());
+        session.open(roll.as_os_str().as_bytes()).unwrap();
+        fs::remove_dir(&roll).unwrap();
+        for action in ["auto-picks", "export-picks"] {
+            let line = refused_row(&mut session, action);
+            let gone = "Picks not read: roll: No such file or directory";
+            assert!(line.starts_with(gone), "{action}: {line}");
+            session.ui.set_refusal(None);
+        }
+    }
+
     /// A roll that does not open is said with none open, over the roll
     /// that stays, and in a chooser left open; the next key or a roll that
     /// opens takes it away.
@@ -5015,9 +5134,14 @@ mod tests {
             session.ui.export_note(),
             Some("a camera match is already running")
         );
-        assert!(!session.match_landed(&request, Err("why".to_string())));
+        let why = format!("{}: no photo to match", request.roll.display());
+        assert!(!session.match_landed(&request, Err(why)));
         assert_eq!(session.matching, None);
         assert_eq!(session.ui.export_note(), Some("camera match failed"));
+        let line = session.ui.scene().status_line();
+        let roll = request.roll.file_name().unwrap().to_str().unwrap();
+        let said = format!("camera match failed: {roll}: no photo to match | ");
+        assert!(line.starts_with(&said), "{line}");
         let fitted = Fitted {
             text: "td-photo look 1\nname Camera match\nsaturation 1.20\n".to_string(),
             photos: 2,

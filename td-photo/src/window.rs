@@ -2479,7 +2479,8 @@ impl Window {
     }
 
     /// An export finished: the status row's note says which name it took or
-    /// that it failed (its reason went to stderr on the worker), a new
+    /// that it failed (its reason, which went to stderr on the worker,
+    /// leading the row until the next key), a new
     /// generation either way, and the frame it decoded joins the raw cache
     /// when the roll is still the held one, so the photo develops from it.
     fn exported(
@@ -2497,6 +2498,14 @@ impl Window {
             .zip(key.as_ref())
             .is_some_and(|((roll, _), key)| *roll == key.roll);
         let name = key.as_ref().map_or("", |key| key.name.as_str());
+        if let (Err(why), true, false) = (&result, held, request.batch) {
+            self.session.failed(
+                format_args!("export of {name} failed"),
+                request.path.parent(),
+                why,
+            );
+            return;
+        }
         let failed = result.is_err();
         let text = match result {
             Ok((out, raw)) => {

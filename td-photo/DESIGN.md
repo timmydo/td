@@ -485,7 +485,8 @@ window, all speaking the toolkit's one vocabulary.
   step as the measure lands, a measure that failed or a step the file refuses
   (a full history) the status row's note; a measure of a roll no longer
   open is written on its file alone, as the verbs write, its failure on
-  stderr alone. `edit FILE auto` reads the file again after measuring and
+  stderr alone. Any other refusal or failure leads the status row with why
+  (The window). `edit FILE auto` reads the file again after measuring and
   fails, writing nothing, when its history moved to other values.
   `spot-auto X Y` asks for a `SpotAuto` effect, `Auto` metered on a spot
   (Auto): X and Y are `D.DDDD` fractions of the photo as shown, the
@@ -583,7 +584,8 @@ window, all speaking the toolkit's one vocabulary.
   `refused` with the reason on stderr; the window through its pool (Window),
   answering `changed` as the job is queued, `wait-idle` waiting for it. What
   came of it is the status row's export note (`exporting NAME`, `exported
-  NAME.jpg`, `export of NAME failed`, `export of NAME refused`): the adapter's
+  NAME.jpg`, `export of NAME failed`, `export of NAME refused`, the last two
+  leading the row with why until the next key): the adapter's
   report through `set_export`, a fact absent from `state` like the job count,
   but one the row shows, so a note that differs from the one held moves the
   generation and the same note again does not; it is cleared when a roll
@@ -847,8 +849,11 @@ window, all speaking the toolkit's one vocabulary.
   `limit`); a refusal's reason goes to stderr, since the line carries the code,
   and that of an edit not saved (a flag, a develop setting, a step turned off,
   on or taken out, an undo, a reset), of settings or a default look not
-  written, of rejects not moved and of a roll not opened to the status row as
-  well (The window), which moves the generation as it comes and goes.
+  written, of rejects not moved, of a roll not opened, of picks not read and
+  of an auto, an export or a camera match that came to nothing to the status
+  row as well (The window), which moves the generation as it comes and goes.
+  A pick that cannot be measured or exported is counted in its batch, its reason on
+  stderr alone.
   `action quit` answers `quit` and the runner keeps answering; the window closes
   on it.
 - **`--control-socket PATH`: the same vocabulary on the live window,** served
@@ -1977,8 +1982,8 @@ matched or the write failed, while the window hands the fit to its pool
 (`Session::match_landed`). Either way a written look is reported to the
 model with the looks listed again (`set_looks`), so the palette, the
 look band and `look-1`..`look-9` take it at once, and the status row
-says `fitted look STEM from N photos`, `camera match failed` (why on
-stderr) or, while the window's fit runs, `matching the camera over N
+says `fitted look STEM from N photos`, `camera match failed` or `refused`
+(with why, The window) or, while the window's fit runs, `matching the camera over N
 photos`. One fit at a time: a `match-look` while the window's is out is
 `ignored`, the row saying `a camera match is already running` (a roll
 opened meanwhile clears the row; the fit goes on, the look being the
@@ -2041,7 +2046,10 @@ reason with the file it names in the roll, such as a `NAME.edit.tmp` an
 interrupted write left, which td-photo reports and never removes. So do
 `Settings not saved:`, `Default look not changed:`, `Rejects not moved:`,
 `Rejects not all moved:` (with `(first of N)` when there are more) and
-`Not opened:`, before `No roll open` too, each naming its file without the
+`Not opened:`, before `No roll open` too, `Picks not read:`, and `refused:` or
+`failed:` after `auto of NAME`, `export of NAME` or `camera match`, asked or
+landed from the pool, of which the words before the reason stay as the row's
+note, shown at its end once the reason has gone; each naming its file without the
 folder it is about. It stays until the next key, press or `action`, or a roll
 that opens, and is drawn though no photo changed. A roll named on the command
 line that does not open ends the start instead, with the reason on stderr.

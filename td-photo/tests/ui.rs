@@ -2419,9 +2419,21 @@ fn the_status_row_says_why_the_users_files_were_not_written() {
         "{line}"
     );
     assert!(row(&replies[7]).starts_with("roll | "), "{replies:?}");
+    // Where the user's looks should be is no folder.
+    fs::write(own.join("looks"), "a file").unwrap();
+    let replies = session.send(&[
+        request(9, &["action", "match-look"]),
+        request(10, &["text"]),
+    ]);
+    assert_eq!(replies[0][1..3], ["error", "refused"]);
+    let line = row(&replies[1]);
+    assert!(
+        line.starts_with("camera match refused: looks/camera-match.look: Not a directory"),
+        "{line}"
+    );
     let (ok, _, err) = session.finish();
     assert!(ok, "{err}");
-    assert_eq!(names(&own), ["default-look.tmp", "export.tmp"]);
+    assert_eq!(names(&own), ["default-look.tmp", "export.tmp", "looks"]);
 }
 
 #[test]
@@ -5699,13 +5711,13 @@ fn the_binary_exports_over_the_replay_and_notes_the_status_row() {
     assert_eq!(&b[0][1..], ["ok", "changed"]);
     assert_eq!(b[1][1..3], ["error", "refused"]);
     assert!(
-        text_of(&b[2][1..]).ends_with("| export of DSC_0002.NEF failed"),
+        text_of(&b[2][1..]).contains("export of DSC_0002.NEF failed: DSC_0002.NEF: "),
         "{}",
         text_of(&b[2][1..])
     );
     assert_eq!(b[4][1..3], ["error", "refused"]);
     assert!(
-        text_of(&b[5][1..]).ends_with("| export of DSC_0003.NEF refused"),
+        text_of(&b[5][1..]).contains("export of DSC_0003.NEF refused: DSC_0003.NEF.edit: "),
         "{}",
         text_of(&b[5][1..])
     );
