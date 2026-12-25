@@ -370,6 +370,10 @@ fn every_suite_and_group_completes() {
                 let sent = |bytes: &[u8]| hello.windows(bytes.len()).any(|w| w == bytes);
                 assert!(cookie.is_empty() || sent(&extension(44, &run(2, cookie))));
                 server.hear(hello);
+                // A new share for a new group, and otherwise the same.
+                let secret = if group.is_some() { 5 } else { 4 };
+                let own = KeyShare::new(server.group, &[secret; 48]).unwrap();
+                assert_eq!(server.share, own.public.as_bytes());
             }
             let greeting = server.greet();
             // Everything but the hello in one record.
@@ -992,7 +996,7 @@ fn data_goes_both_ways_and_keys_change() {
 #[test]
 fn a_worn_key_is_replaced() {
     let (mut connection, _, mut opener) = connected();
-    connection.wear();
+    connection.wear(1);
     let [update, record] = &sent(&mut connection, b"after")[..] else {
         panic!("not two records");
     };
@@ -1002,6 +1006,18 @@ fn a_worn_key_is_replaced() {
     opener.update().unwrap();
     let whole = (Kind::Application, b"after".to_vec());
     assert_eq!(open(&mut opener, record), whole);
+}
+
+/// A key that is past replacing stands for any error on the way out: where it
+/// left the key is not known, so nothing goes out under it.
+#[test]
+fn a_failed_seal_ends_this_side() {
+    let (mut connection, _, _) = connected();
+    connection.wear(0);
+    let mut out = [0; 99];
+    assert_eq!(connection.send(b"data", &mut out), Err(Error::Limit));
+    assert_eq!(connection.send(b"data", &mut out), Err(Error::Closed));
+    assert_eq!(connection.close(&mut out), Err(Error::Closed));
 }
 
 #[test]

@@ -261,8 +261,8 @@ const UPDATE: &[u8] = &[KEY_UPDATE, 0, 0, 1, 0];
 
 #[cfg(test)]
 impl Connection {
-    /// As if the key had sealed all it may but one.
-    pub(crate) fn wear(&mut self) {
-        self.sealer.wear();
+    /// As if there were so many records left to seal.
+    pub(crate) fn wear(&mut self, left: u64) {
+        self.sealer.wear(left);
     }
 }

@@ -310,8 +310,9 @@ impl Opener {
 
 #[cfg(test)]
 impl Sealer {
-    pub(crate) fn wear(&mut self) {
-        self.keys.sequence = MAX_SEALED - 1;
+    /// As if there were so many records left to seal.
+    pub(crate) fn wear(&mut self, left: u64) {
+        self.keys.sequence = MAX_SEALED - left;
     }
 }
 

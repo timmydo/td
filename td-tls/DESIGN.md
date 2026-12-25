@@ -308,6 +308,11 @@ length of a record's padding shows in the time taken to strip it, as RFC
   read from the kernel, or fixed bytes in a test. A failure to read it is a
   handshake that does not start. A P-256 or P-384 scalar out of range, one
   in 2^32 at worst, fails the handshake rather than being drawn again.
+- A client asked for another group makes that share from randomness of its
+  own. The first secret has served X25519 already, and one secret on two
+  curves would let what one exchange gives away, by a fault or its timing,
+  tell of the other. Asked only for a cookie, it sends the same share again,
+  as RFC 8446 4.1.2 has it.
 - Time is the caller's argument. Only certificates use it.
 
 ### Limits a caller sets
