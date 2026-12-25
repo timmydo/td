@@ -16,11 +16,32 @@ The features are those td's programs use, and no more:
 | Consumer | Role and peer | Versions its peers need | ALPN |
 | --- | --- | --- | --- |
 | td-net, and td-web and td-agent through it | client of arbitrary web servers, source mirrors, proxies and private bundles | 1.3, 1.2 | `h2`, `http/1.1`, or none |
-| td-mta submission | client of the operator's smarthost | 1.3, 1.2 | none |
-| td-mta and other mail listeners | server to any sending host or mail reader | 1.3, 1.2 | none |
+| td-mta submission | client of the operator's smarthost, implicit TLS or STARTTLS | 1.3, 1.2 | none |
+| td-mta port 25 | server to any sending host, by STARTTLS | 1.3, 1.2 | none |
 | td-mta gateway | server that requires a client certificate from a private CA | 1.3 | none |
-| td-https | server to browsers | 1.3, 1.2 | `http/1.1` |
-| td-acme | client of the certificate authority | 1.3 | `http/1.1` |
+| td-mta JMAP | server to browsers and mail programs | 1.3, 1.2 | `http/1.1` |
+| td-https, for td-forge and td-web's site | server to browsers | 1.3, 1.2 | `http/1.1` |
+| td-acme, in td-mta and td-https | client of the certificate authority | 1.3 | `http/1.1` |
+
+What td-mta asks beyond a handshake:
+
+- STARTTLS. A session starts on a socket that has carried plaintext. The
+  protocol state holds no socket and reads no byte it is not lent, so what
+  was read before the reply to STARTTLS stays the caller's, who refuses any.
+  A handshake that fails closes the connection and is never retried in the
+  clear.
+- A choice of certificate by the name the client asks for. The server hands
+  its caller that name and the caller answers with an identity, a default or
+  a refusal: port 25 always answers, JMAP only for its own names, the gateway
+  for its own names or none.
+- Certificates that change while it runs. An identity is lent for one
+  handshake and copied nowhere, so a renewed one serves the next connection
+  and those open are not touched.
+- Peers that speak only TLS 1.2, on every row above but the gateway and the
+  authority. A connection says which version and suite it has, for the
+  `Received` line and the logs.
+- A clock that moves, and work that can be metered: each step takes one
+  record, and the time is an argument to it.
 
 ### Versions
 
@@ -52,7 +73,10 @@ offered TLS 1.3 refuses TLS 1.2 from a server whose random carries RFC 8446
 | Certificate signatures | ECDSA on the three curves with any of the three hashes, Ed25519, RSA-PSS, RSA PKCS#1; RSA keys as `td-primitives` takes them, 2048 bits and up |
 
 The client sends an X25519 share and answers a HelloRetryRequest for the
-other two. A server signs with a P-256 key.
+other two. The server takes the first suite of these that the client lists,
+since a client knows which its machine is quick at, and the first group above
+that the client sent a share of. It asks for a share, once, only from a
+client that sent none it can use. A server signs with a P-256 key.
 
 ### Extensions
 
@@ -75,6 +99,8 @@ at most 64.
   record size limits, post-handshake authentication, finite-field groups,
   CBC and static-RSA suites.
 - Revocation: CRLs, OCSP and stapling. No consumer checks it with Rustls.
+- Client certificates in TLS 1.2, and a client that has one. td-crypto's
+  gateway allows TLS 1.2 today; no peer of it needs that.
 - Hybrid post-quantum key exchange. `td-primitives` has ML-KEM-768, and
   X25519MLKEM768 would be one more group: an addition after the cutover, not
   part of it.
@@ -89,10 +115,12 @@ dependency, `unsafe`, a socket, a file, a clock or a thread.
 Their sources name only `core`, which a test in each holds, and they declare
 it when `td-primitives` can.
 
-Neither crate allocates. A caller lends every buffer: the record, which is
-opened in place, the output, and the handshake storage a peer's certificates
-are joined in. A length the peer states is compared with what is left before
-a byte is copied, so it can fill a buffer but not size one.
+Neither crate allocates; `td-primitives` does so once for a server's
+signature, of some 70 bytes. A caller lends every buffer: the record, which
+is opened in place, the output, and the handshake storage in which a peer's
+messages are joined and this side's made. A length the peer states is
+compared with what is left before a byte is copied, so it can fill a buffer
+but not size one.
 
 ## Certificates
 
@@ -106,10 +134,10 @@ time but RFC 5280's two forms in whole seconds. It never recurses on input.
 ### A certificate
 
 Version 3 only, at most 32 KiB and 64 extensions, none repeated. The two
-signature algorithm fields must be equal, and a CA has a name. Basic
-constraints, key usage, extended key usage, subject alternative name and
-name constraints are read;
-any other critical extension refuses the certificate, and policies are
+signature algorithm fields must be equal, a serial number is not negative, a
+CA has a name, and only a CA has name constraints. Basic constraints, key
+usage, extended key usage, subject alternative name and name constraints are
+read; any other critical extension refuses the certificate, and policies are
 among those: none is evaluated.
 
 ### A path
@@ -123,6 +151,7 @@ A path runs from the leaf by equal, byte-for-byte issuer and subject names
 to an anchor. On it:
 
 - every certificate is inside its validity at the caller's `now`;
+- the leaf's key is one td takes, whole and of a size it accepts;
 - the leaf is not a CA, and its key usage, if stated, allows signatures;
 - every CA says it is one, and its key usage, if stated, allows signing
   certificates;
@@ -187,6 +216,11 @@ either the handshake, still going, or an established connection. An error
 returns neither, so a failed handshake cannot be continued. With the error
 comes the alert to send, already sealed under the keys in force.
 
+`ServerHandshake` has the same form. It takes a `Service` with each record:
+how to choose an identity, the application protocols, and whom a client must
+be certified by, if by anyone. An identity is a chain and its key, lent for
+the one call that uses it.
+
 Two kinds of state are types, not flags:
 
 - Only `Connection` can seal or open application data, and only the function
@@ -197,15 +231,38 @@ Two kinds of state are types, not flags:
 
 A missing or reordered Certificate, CertificateVerify or Finished is
 therefore a program that does not compile, not a check that could be
-forgotten. Within a handshake each state names the one or two messages it
-takes; any other is an unexpected message and ends it.
+forgotten. A server that asks its client for nothing gets its
+`Authenticated` from a function that says so and is called in one place.
+Within a handshake each state names the one or two messages it takes; any
+other is an unexpected message and ends it.
+
+### The server
+
+- The caller chooses the identity by the DNS name in the client's hello, or
+  by the absence of one, and may answer with none, which ends the handshake
+  with `unrecognized_name`. A client that names an address has named nothing
+  (RFC 6066 3); any other text that is no DNS name is refused.
+- A client that offers application protocols, but none the server takes, is
+  refused. One that offers none is served without.
+- A client asked for a certificate must have one, valid for a client and
+  under the caller's anchors. Whose it is stays the caller's question, who
+  has the certificates presented. There is no asking without requiring.
+- The server speaks once. It sends no application data before the client's
+  Finished: until then nothing shows who the client is, or that it is there.
+- A client may offer a ticket from the server that was there before. It is
+  ignored, and the handshake is a full one. Early data sent with it is not
+  skipped but refused; no server of td's has ever taken any, so no client
+  has reason to send it.
 
 ### Records
 
 - A plaintext record holds at most 2^14 bytes and a ciphertext 256 more.
 - Once a side has read keys, only protected records are taken, apart from
   the single-byte ChangeCipherSpec that middlebox compatibility allows before
-  the peer's Finished.
+  the peer's Finished. A server also hears an alert in the clear until the
+  client's first protected record: a client that refuses the ServerHello has
+  no keys to say so with. It only ends the handshake, as closing the socket
+  would.
 - Empty handshake and alert records are refused. A handshake message split
   over records may have nothing between its parts, and one that changes keys
   must end its record.
@@ -258,11 +315,21 @@ that adds one says which were seen to fail.
   rests on handshakes with Rustls. Their server key is 1024-bit
   RSA, which td refuses, so its authentication is not replayed. Signature
   and cipher vectors stay with `td-primitives`.
+- **x509-limbo.** C2SP's 9,810 certificate paths, BetterTLS's among them, as
+  a source pin (`TRUST.md`, "Pinned upstream data"). The `td-x509-test`
+  recipe runs `td-x509-limbo` over them: td judges each as the corpus asks,
+  or `td-x509-limbo/src/exceptions.txt` names it, td's verdict and the reason.
+  An exception that stops being one fails the test too.
 - **Rejected input.** Certificates and flights minted by the tests with one
-  thing wrong each, after x509-limbo's and BoGo's cases, but td's own.
+  thing wrong each, after BoGo's cases, but td's own.
 - **Damaged input.** Every parser is run over its valid inputs cut at every
-  length and with every byte changed in several ways. It must return, and
-  what it accepts must satisfy its invariants. This needs only `std`.
+  length and with every byte changed in several ways, and then over inputs
+  damaged at random in several places at once: millions of messages, and
+  thousands of chains, whole flights and streams of records, sealed as they
+  should be. It must return, and what it accepts must satisfy its
+  invariants. The seeds and counts are fixed, so a run is the same every
+  time and takes seconds. This finds what small changes to valid input
+  reach; no fuzzer led by coverage has run.
 - **Against Rustls.** While Rustls is in the tree, `td-tls-provider`'s tests
   mount these sources and hold the two to the same answers: handshakes both
   ways in every suite and group, and paths and names against
@@ -270,8 +337,6 @@ that adds one says which were seen to fail.
 - **Against others.** Before the cutover, a host-only run against public
   servers and against the browsers and mail programs td serves. It is not
   part of a build, which is offline.
-
-An outside corpus would be a new pin in a new class and is not assumed.
 
 ## Adoption
 
@@ -291,18 +356,9 @@ before it teaches the policy to admit exactly those two sets of digests, the
 present and the next, and the cutover removes the old set.
 
 The cutover also needs: TLS 1.3 and 1.2, both roles, the root table, and an
-independent review of both crates whole, not only of each part.
-
-## Open decisions
-
-1. **TLS 1.2 with the extended master secret required everywhere.** td-crypto
-   requires it now; td-net does not. Recommended: keep 1.2 and require it, so
-   there is one key derivation.
-2. **No resumption in td-net**, which has it now. Recommended: accept the
-   cost stated under "Left out".
-3. **Roots from the pinned Mozilla bundle, with a hand-kept list** of
-   constraints and dates, in place of `webpki-roots`. Recommended: yes; the
-   list is short, and the alternative is another pin of the same data.
-4. **Outside test corpora** (x509-limbo, Wycheproof's certificate-level
-   cases, BoGo) as test-only pins. Recommended: pin x509-limbo before the
-   cutover, since td's own cases share its author's blind spots.
+independent review of both crates whole, not only of each part. It comes
+before td-mta moves its mail to td-db, so that the new server starts on
+td-tls. It changes three things a consumer can see: td-net requires the
+extended master secret of a TLS 1.2 server, td-net no longer resumes
+sessions, and the public roots come from the pinned bundle in place of
+`webpki-roots`.
