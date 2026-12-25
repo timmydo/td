@@ -281,7 +281,7 @@ impl TokenPool {
         leave_free: usize,
         aborted: &dyn Fn() -> bool,
     ) -> Result<Option<MemoryPermit>, String> {
-        self.admit_with_base(minimum, tokens, leave_free, 0, aborted)
+        self.admit_with_base(minimum, tokens, leave_free, 0, false, aborted)
     }
 
     fn admit_with_base(
@@ -290,6 +290,7 @@ impl TokenPool {
         tokens: usize,
         leave_free: usize,
         compiler_base: usize,
+        alone: bool,
         aborted: &dyn Fn() -> bool,
     ) -> Result<Option<MemoryPermit>, String> {
         if minimum == 0 || minimum > tokens || tokens.saturating_add(leave_free) > self.count {
@@ -340,6 +341,9 @@ impl TokenPool {
                     Ok(false) => locked_elsewhere = locked_elsewhere.saturating_add(1),
                     Err(e) => return Err(format!("lock memory token {}: {e}", path.display())),
                 }
+            }
+            if alone && locked_elsewhere > compiler_base {
+                return Ok(None);
             }
             let available = self.count.saturating_sub(locked_elsewhere + leave_free);
             let memory_tokens = (self.lendable)(self.reserve_bytes) / TOKEN_BYTES;
@@ -426,7 +430,7 @@ impl TokenPool {
             // available. Waiting for a loan could strand multiple bases.
             let base = base.min(maximum);
             let extra = if spare >= 2 {
-                self.admit_with_base(2, spare, reserve, base, aborted)?
+                self.admit_with_base(2, spare, reserve, base, false, aborted)?
             } else {
                 None
             };
@@ -439,6 +443,32 @@ impl TokenPool {
             base: 0,
             extra: Some(permit),
         })
+    }
+
+    /// What a compile alone in its request may add to the base grant, up to
+    /// a job for each CPU: in a check `guest` all that is idle, while
+    /// nothing but the base is held, and elsewhere what leaves a peer its
+    /// base and gate grants. It waits for no token.
+    fn compile_loan(
+        &self,
+        base: usize,
+        gate: usize,
+        cpus: usize,
+        guest: bool,
+    ) -> Option<MemoryPermit> {
+        let maximum = cpus.max(1).saturating_mul(2);
+        let lend = |reserve: usize, alone: bool| {
+            let spare = plan_spare_tokens(self.count, base, reserve, maximum)?;
+            if spare < 2 {
+                return None;
+            }
+            self.admit_with_base(2, spare, reserve, base, alone, &|| false)
+                .ok()?
+        };
+        guest
+            .then(|| lend(0, true))
+            .flatten()
+            .or_else(|| lend(base.saturating_add(gate), false))
     }
 }
 
@@ -647,10 +677,47 @@ fn standalone_jobs() -> Option<usize> {
     Some(jobs)
 }
 
-/// Jobs for one compile that is a whole command's work, such as placing a
-/// tool: the grant's, or a standalone build's own. Ask only when compiling.
-pub fn compile_jobs() -> usize {
-    standalone_jobs().unwrap_or_else(build_jobs)
+/// What one compile that is a whole command's work, such as placing a tool,
+/// may take, for as long as it lives. Ask only when compiling.
+pub struct CompileGrant {
+    jobs: usize,
+    _loan: Option<MemoryPermit>,
+}
+
+impl CompileGrant {
+    pub fn jobs(&self) -> usize {
+        self.jobs
+    }
+}
+
+/// The request's own grant with what the pool lends now, or a standalone
+/// build's size. `guest` when no other request can come to this host.
+pub fn compile_grant(guest: bool) -> CompileGrant {
+    if let Some(jobs) = standalone_jobs() {
+        return CompileGrant { jobs, _loan: None };
+    }
+    let loan = || {
+        let pool = TokenPool::from_env().ok()?;
+        let base = parse_env_usize(BASE_TOKENS_ENV).ok()?;
+        let gate = parse_env_usize(GATE_TOKENS_ENV).ok()?;
+        pool.compile_loan(base, gate, nproc(), guest)
+    };
+    let own = build_jobs();
+    let (Some(bytes), Some(loan)) = (request_job_budget(), loan()) else {
+        return CompileGrant {
+            jobs: own,
+            _loan: None,
+        };
+    };
+    let jobs = jobs_for_budget(bytes.saturating_add(loan.bytes()), nproc());
+    eprintln!(
+        "td-builder: {jobs} compiler jobs, {} MiB of memory lent beside the request's grant",
+        loan.bytes() / (1024 * 1024)
+    );
+    CompileGrant {
+        jobs,
+        _loan: Some(loan),
+    }
 }
 
 /// Pass a standalone build's own size on as its grant, so every step and
@@ -1203,6 +1270,49 @@ mod tests {
         assert_eq!(plan_spare_tokens(16, 4, 12, 32), Some(0));
         assert_eq!(plan_spare_tokens(8, 2, 8, 32), None);
         assert_eq!(plan_spare_tokens(3, 1, 3, 32), None);
+    }
+
+    /// A tool's compile takes a guest's idle memory while the request holds
+    /// its base alone, and beside anything else only what a peer's grants
+    /// leave.
+    #[test]
+    fn a_tool_compile_borrows_what_is_idle() {
+        // Guests of 16 and 24 GiB with eight CPUs, then a 32 GiB host.
+        assert_eq!(plan_spare_tokens(11, 2, 0, 16), Some(9));
+        assert_eq!(plan_spare_tokens(17, 4, 0, 16), Some(12));
+        assert_eq!(plan_spare_tokens(23, 4, 12, 16), Some(7));
+        let temp = crate::test_temp::TempDir::new("td-tool-loan").unwrap();
+        // Few enough tokens for any test machine's memory.
+        let budget = HostBudget {
+            work_bytes: 4 * TOKEN_BYTES,
+            reserve_bytes: 0,
+            token_count: 4,
+            base_tokens: 2,
+            gate_tokens: 2,
+        };
+        let pool = TokenPool::create(&temp, &budget).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let late = || std::time::Instant::now() > deadline;
+        let _base = pool.acquire(2, 0, &late).unwrap();
+        let lent = |guest| {
+            pool.compile_loan(2, 2, 8, guest)
+                .map(|loan| loan.bytes() / TOKEN_BYTES)
+        };
+        // Memory pressure can refuse one for a moment.
+        while lent(true) != Some(2) {
+            assert!(!late(), "an idle guest lends nothing");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(lent(false), None);
+        // One preflight lane, and the rest of the pool is no longer idle.
+        let wide = HostBudget {
+            token_count: 5,
+            ..budget
+        };
+        let pool = TokenPool::create(&temp, &wide).unwrap();
+        let _lane = pool.acquire(1, 0, &late).unwrap();
+        assert!(pool.compile_loan(2, 2, 8, true).is_none());
+        assert!(pool.admit(2, 2, 0, &late).unwrap().is_some());
     }
 
     #[test]

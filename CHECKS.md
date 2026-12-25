@@ -43,6 +43,24 @@ the oracles after the host preflight.
   checks the placed release ELF and exercises `list`, `emit` and rejection
   of an unknown `build-run` target.
 
+The two stage0 builds of `stage0-cold-start` are the only two of one
+compile in a run, and both are needed: equal bytes from two independent
+builds are what the canonical path compares. The evaluator's release build
+and the tests of `recipe-rs` are other compiles, of another crate and of
+another profile. Each of the four takes, beside the request's own grant,
+idle memory of the host's pool at 2 GiB for a build job, up to one job for
+each CPU, and returns it when Cargo ends (`compile_grant`,
+`builder/src/check_memory.rs`). In a check guest that is all of the pool
+while the request holds nothing but its base, as it does once the
+preflights ended: five jobs on 16 GiB and eight on 24 GiB with eight CPUs,
+where the base alone pays for one and two. Elsewhere, and beside the
+preflights, one base and one gate grant stay free for a peer. It never
+waits for memory, and a build job changes no output. The loan is bounded
+twice: it holds the pool's tokens, which leave out the host's reserve, so
+no other work is admitted to the same memory, and it is given only while
+that much is really available. A build job is counted as 2 GiB, as in every
+other grant.
+
 The hosted sandbox portions of `stage0-cold-start` and `recipe-rs`
 each request one 1 GiB memory token. These gates are blocking.
 The `build-recipes` prelude, `daemon-budget`, `sandbox-hardening` and

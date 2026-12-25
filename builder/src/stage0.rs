@@ -887,6 +887,7 @@ fn bootstrap_stage0(
         "built"
     };
     let target_dir = prebuilt.unwrap_or_else(|| work.join("target"));
+    let grant = crate::check_memory::compile_grant(forge_mode());
     let mut build = Command::new(&cargo);
     build.env_clear();
     // Encoded flags outrank host Cargo wrappers. Explicit --target keeps
@@ -904,10 +905,7 @@ fn bootstrap_stage0(
         .env("RUSTC", &rustc)
         .env("HOME", &work)
         .env("CARGO_HOME", work.join("cargo"))
-        .env(
-            "CARGO_BUILD_JOBS",
-            crate::check_memory::compile_jobs().to_string(),
-        )
+        .env("CARGO_BUILD_JOBS", grant.jobs().to_string())
         .args([
             "build",
             "--release",
@@ -924,6 +922,7 @@ fn bootstrap_stage0(
         .stdin(Stdio::null());
     let build = provisioning_output(&mut build, false)
         .map_err(|e| format!("spawn {}: {e}", cargo.display()))?;
+    drop(grant);
     forward_to_stderr(&build);
     if !build.status.success() {
         return Err("the stage0 cargo build failed (see stderr)".to_string());
@@ -1417,6 +1416,7 @@ fn evaluator_cargo(
     let home = base.join("home");
     std::fs::create_dir_all(&home)
         .map_err(|error| format!("create evaluator home {}: {error}", home.display()))?;
+    let grant = crate::check_memory::compile_grant(forge_mode());
     let mut cargo = Command::new(cargo);
     let log_path = base.join("build.log");
     let live = crate::host_bin::forge_live_log();
@@ -1462,13 +1462,11 @@ fn evaluator_cargo(
         .env("CARGO_ENCODED_RUSTFLAGS", flags)
         .env(target_linker_var(&host), cc)
         .env("CARGO_HOME", home)
-        .env(
-            "CARGO_BUILD_JOBS",
-            crate::check_memory::compile_jobs().to_string(),
-        )
+        .env("CARGO_BUILD_JOBS", grant.jobs().to_string())
         .stdin(Stdio::null());
     let output = provisioning_output(&mut cargo, !release)
         .map_err(|error| format!("spawn evaluator Cargo: {error}"))?;
+    drop(grant);
     let status = output.status;
     if !release {
         use std::io::Write;
