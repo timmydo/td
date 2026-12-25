@@ -776,8 +776,20 @@ impl GroupJob {
         heard
     }
 
-    /// Give the job the terminal and wait until it stops or ends.
+    /// Give the job the terminal and wait until it stops or ends. A shell that
+    /// ignores SIGINT counts it meanwhile, for the job: a key typed while a thread
+    /// of the job has the terminal on loan goes to the shell's group.
     pub fn foreground(&mut self, resume: bool, who: Interrupts) -> io::Result<Step> {
+        let count = || process::set_disposition(SIGINT, sys::Disposition::Record);
+        let before = (who == Interrupts::Deaf).then(count);
+        let step = self.in_front(resume, who);
+        if let Some(Ok(Some(before))) = before {
+            let _ = process::set_disposition(SIGINT, before);
+        }
+        step
+    }
+
+    fn in_front(&mut self, resume: bool, who: Interrupts) -> io::Result<Step> {
         let group = self.group.group();
         let shell_modes = Modes::now()?;
         if let Some(modes) = self.modes.as_ref().filter(|_| resume) {
@@ -798,7 +810,7 @@ impl GroupJob {
             group.interrupt();
         }
         group.begin();
-        let step = self.watch(resume, who);
+        let step = self.watch(resume);
         group.take_terminal()?;
         let keep = match &step {
             Ok(Step::Stopped(_)) => {
@@ -814,8 +826,8 @@ impl GroupJob {
         step
     }
 
-    fn watch(&mut self, resume: bool, mut who: Interrupts) -> io::Result<Step> {
-        who.settle();
+    fn watch(&mut self, resume: bool) -> io::Result<Step> {
+        let mut who = Interrupts::listening();
         if resume {
             self.go_on()?;
         }

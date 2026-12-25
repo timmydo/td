@@ -1446,3 +1446,33 @@ fn the_lines_a_paste_lost_are_told() -> Result<(), Box<dyn std::error::Error>> {
     assert!(at("syntax error")? < at("1 pasted line not run")?);
     Ok(())
 }
+
+/// A prompt that ignores interrupts passes on the one typed while its job reads
+/// the terminal, and ignores them again after.
+#[test]
+fn an_interrupt_ends_a_read_under_a_prompt_that_ignores_it(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ignores = "while read -r name mask; do [ \"$name\" = SigIgn: ] && \
+                   echo igno''red=$((0x$mask & 2)); done < /proc/$$/status";
+    let read = "{ trap - INT; echo REA''DY >&2; read x; echo mis''sed; }";
+    let (own, shared) = ("exec ./child", "./child; :");
+    for (start, job, status) in [
+        (own, format!("( {read} )"), 130),
+        (own, format!("{read} | cat"), 0),
+        (own, format!("( {read} ) & fg"), 130),
+        // Without job control the subshell is a part of the shell.
+        (shared, format!("( {read} )"), 130),
+    ] {
+        let mut shell = started(":", start)?;
+        shell.say(&format!("trap '' INT; {job}; echo aft''er=$?; {ignores}"))?;
+        shell.transcript.until(b"READY\r\n");
+        shell.at_rest()?;
+        shell.terminal.master().write_all(INTERRUPT)?;
+        let shown = shell.transcript.through(b"after=");
+        assert_eq!(position(&shown, b"missed"), None, "{start}: {job}");
+        shell.transcript.until(format!("{status}\r\n").as_bytes());
+        shell.transcript.until(b"ignored=2\r\n");
+        shell.transcript.until(b"PROMPT ");
+    }
+    Ok(())
+}

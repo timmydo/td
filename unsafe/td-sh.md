@@ -398,8 +398,11 @@ the holder's reports advance, and its programs get SIGINT and SIGQUIT at
 their defaults: the terminal sends the keys to the foreground group alone.
 A program counts as having had the key once it is in the group. A key that
 came while it was joining is taken for its own if `/proc/PID/status` says
-that it catches or ignores SIGINT, and for the list's otherwise. The next
-paragraph is about a shell that has no job control.
+that it catches or ignores SIGINT, and for the list's otherwise. While a
+thread of the job reads the terminal the keys go to the shell's group, and
+the shell passes on what its handler counts; a prompt under `trap '' INT`
+has the handler for as long as the job is in front, and then the ignore
+back. The next paragraph is about a shell that has no job control.
 
 A background job of an interactive shell has no count, and SIGINT and
 SIGQUIT are ignored in what it starts, as POSIX has it for an
