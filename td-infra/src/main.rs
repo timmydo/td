@@ -111,7 +111,8 @@ td-infra [--context NAME] apply forge [ACTION]
     ACTION: upload ARCHIVE | publish IP | snapshot TAG | recover TAG | schedule
             recover-daily NAME SNAPSHOT_ID DISK_ID POLICY_ID
 Production changes require --context NAME. Apply without ACTION provisions the machine.
-A command given ABS_DESKTOP_CLIENT_JSON signs in to Google. Put --browser desktop|print
+A command given ABS_DESKTOP_CLIENT_JSON signs in to Google, and a mail server's login and
+apply bootstrap to Microsoft. Put --browser desktop|print
 right after --context NAME to choose where the page opens: desktop hands it to Firefox
 through the td desktop portal and never prints the URL; print shows it here. Without
 the option: desktop when this user's td session bus is here, else print at a terminal,
@@ -132,6 +133,9 @@ td-infra rehearse-vm ABSOLUTE_TD_CHECKOUT
 Mail server on Azure (td-infra/MAIL.md):
 td-infra [--context NAME] plan mail [budget ASSUMPTIONS.json] | --context NAME plan bootstrap OBJECT_ID
 td-infra plan MAIL_PROFILE [budget ASSUMPTIONS.json]
+td-infra --context NAME apply bootstrap OBJECT_ID | login | logout
+td-infra [--context NAME] status mail [records DOMAIN]
+td-infra --context NAME apply mail [upload ABS_IMAGE.vhd | replace MACHINE_ID]
 Plan and exchange use JSON lines locally. Use a registered context for cloud access.
 Admin, monitor and enroll use SSH with --apply. Enroll gives the td-sandbox SANDBOX its
 own key and td-forge alias and delegates the key to agent AGENT through OPERATOR_ALIAS.

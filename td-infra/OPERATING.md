@@ -71,9 +71,11 @@ submission work: the agent works there outside untrusted builds.
 
 A command given the desktop client file signs in to Google: `login`,
 `operator-session`, and `apply bootstrap`, `inventory forge` and
-`apply forge teardown` without `--session`. Google returns the
-authorization to a one-time listener on the operator computer's IPv4
-loopback ([login](LOGIN.md#log-in)), so the browser must run there.
+`apply forge teardown` without `--session`. A [mail server's](MAIL.md#sign-in)
+`login` and `apply bootstrap` sign in to Microsoft in the same way. The
+provider returns the authorization to a one-time listener on the operator
+computer's IPv4 loopback ([login](LOGIN.md#log-in)), so the browser must
+run there.
 
 td-infra hands the sign-in page to Firefox through the desktop portal's
 `OpenURI` on the invoking user's session bus

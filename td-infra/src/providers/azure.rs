@@ -1,14 +1,19 @@
 //! One mail server in one Azure resource group (MAIL.md).
+mod api;
 mod budget;
+mod live;
+mod login;
 mod resource;
 
 use crate::profile::{dns, exact, field, name, network, Result};
-use crate::signin::syntax::guid;
+use crate::signin::{self, syntax::guid, Browser};
+use api::{Api, Bearer};
 use resource::{Step, Storage};
 use std::io::Write;
 use td_json::arena::Value;
 
 const OUTPUT: &str = "output failed";
+const USER: &str = "expected the daily account's object identifier";
 
 pub struct Profile<'a> {
     pub namespace: &'a str,
@@ -173,7 +178,7 @@ fn plan(p: &Profile<'_>, out: &mut impl Write) -> Result<()> {
 /// The rows of bootstrap for the daily account `user`.
 fn plan_bootstrap(p: &Profile<'_>, user: &str, out: &mut impl Write) -> Result<()> {
     if !guid(user) {
-        return Err("expected the daily account's object identifier");
+        return Err(USER);
     }
     for step in resource::bootstrap(user) {
         row(p, "bootstrap", step, out)?;
@@ -190,12 +195,79 @@ pub fn offline(p: &Profile<'_>, op: &str, rest: &[&str], out: &mut impl Write) -
     }
 }
 
+/// What a registered context adds to its profile.
+pub struct Session<'a> {
+    pub dir: &'a str,
+    pub id: &'a str,
+    /// The operator named this context rather than selecting it earlier.
+    pub explicit: bool,
+    pub browser: Browser,
+}
+
+const TOKEN: &str = "azure.token";
+
 /// Commands on a registered context.
-pub fn run(p: &Profile<'_>, words: &[&str], explicit: bool, out: &mut impl Write) -> Result<()> {
+pub fn run(p: &Profile<'_>, words: &[&str], s: &Session<'_>, out: &mut impl Write) -> Result<()> {
+    if !s.explicit && !matches!(words, ["plan" | "status", "mail", ..]) {
+        return Err("this command requires --context NAME");
+    }
     match words {
-        ["plan", "mail", rest @ ..] => offline(p, "plan", rest, out),
-        ["plan", "bootstrap", _] if !explicit => Err("bootstrap requires --context NAME"),
-        ["plan", "bootstrap", user] => plan_bootstrap(p, user, out),
+        ["plan", "mail", rest @ ..] => return offline(p, "plan", rest, out),
+        ["plan", "bootstrap", user] => return plan_bootstrap(p, user, out),
+        _ => (),
+    }
+    if *words == ["logout"] {
+        signin::store(s.dir, TOKEN, None::<fn(&mut [u8]) -> Result<usize>>)?;
+        return signed(s, false, out);
+    }
+    if [p.subscription, p.tenant, p.client]
+        .iter()
+        .any(|id| id.bytes().all(|b| matches!(b, b'0' | b'-')))
+    {
+        return Err("the profile still holds a placeholder identifier");
+    }
+    let mut net = [0; 4096];
+    let helper = crate::context::helper(&mut net)?;
+    match words {
+        ["login"] => {
+            let login = |token: &mut [u8]| login::daily(helper, p, s.browser, token);
+            signin::store(s.dir, TOKEN, Some(login))?;
+            return signed(s, true, out);
+        }
+        ["apply", "bootstrap", user] => {
+            if !guid(user) {
+                return Err(USER);
+            }
+            return login::with_owner(helper, p, s.browser, |api| {
+                live::bootstrap(p, user, api, out)
+            });
+        }
+        _ => (),
+    }
+    let mut token = [0; 4096];
+    let token = crate::context::credential(s.dir, TOKEN, &mut token)?;
+    let api = &mut Api::new(helper, Bearer::File(token));
+    match words {
+        ["status", "mail"] => live::status(p, api, out),
+        ["status", "mail", "records", domain] => live::records(p, domain, api, out),
+        ["apply", "mail"] => live::provision(p, api, out),
+        ["apply", "mail", "upload", file] => {
+            // The token must outlive the transfer and what follows it.
+            if !crate::context::younger(token, 15 * 60) {
+                return Err("sign in again first, an upload needs a login under 15 minutes old");
+            }
+            live::upload(p, file, api, out)
+        }
+        ["apply", "mail", "replace", machine] => live::replace(p, machine, api, out),
         _ => Err("invalid mail operation, see --help"),
     }
+}
+
+fn signed(s: &Session<'_>, login: bool, out: &mut impl Write) -> Result<()> {
+    writeln!(
+        out,
+        r#"{{"context":"{}","provider":"azure","login":{login}}}"#,
+        s.id
+    )
+    .map_err(|_| OUTPUT)
 }

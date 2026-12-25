@@ -37,6 +37,8 @@ pub enum Step<'a> {
     /// plan.
     Upload(Option<u64>),
     Image,
+    /// The machine's system disk, which Azure makes with the machine.
+    System,
     Firewall,
     Network,
     Address,
@@ -98,6 +100,7 @@ fn id<'a, 'p>(p: &'a Profile<'p>, step: Step<'_>) -> Id<'a, 'p> {
     let (kind, name, suffix) = match step {
         Upload(_) => ("Microsoft.Compute/disks", p.image, "-upload"),
         Image => ("Microsoft.Compute/images", p.image, ""),
+        System => ("Microsoft.Compute/disks", p.image, "-os"),
         Firewall => ("Microsoft.Network/networkSecurityGroups", p.namespace, ""),
         Network => ("Microsoft.Network/virtualNetworks", p.namespace, ""),
         Address => ("Microsoft.Network/publicIPAddresses", p.namespace, ""),
@@ -113,6 +116,79 @@ fn id<'a, 'p>(p: &'a Profile<'p>, step: Step<'_>) -> Id<'a, 'p> {
     }
 }
 
+/// A resource's identifier, as other resources refer to it.
+pub fn identity<'b>(p: &Profile<'_>, step: Step<'_>, buf: &'b mut [u8]) -> Result<&'b str> {
+    format_into(buf, format_args!("{}", id(p, step))).map_err(|_| SPACE)
+}
+
+/// Which resource groups the signing account can see.
+pub fn groups_url<'b>(p: &Profile<'_>, buf: &'b mut [u8]) -> Result<&'b str> {
+    let version = Group.version();
+    format_into(
+        buf,
+        format_args!(
+            "{API}/subscriptions/{}/resourcegroups?api-version={version}",
+            p.subscription
+        ),
+    )
+    .map_err(|_| SPACE)
+}
+
+/// Whether the subscription has a resource provider registered.
+pub fn provider_url<'b>(p: &Profile<'_>, provider: &str, buf: &'b mut [u8]) -> Result<&'b str> {
+    let version = Group.version();
+    format_into(
+        buf,
+        format_args!(
+            "{API}/subscriptions/{}/providers/{provider}?api-version={version}",
+            p.subscription
+        ),
+    )
+    .map_err(|_| SPACE)
+}
+
+/// Ends the write grant on a temporary disk.
+pub fn revoke_url<'b>(p: &Profile<'_>, disk: Step<'_>, buf: &'b mut [u8]) -> Result<&'b str> {
+    let version = disk.version();
+    format_into(
+        buf,
+        format_args!("{API}{}/endGetAccess?api-version={version}", id(p, disk)),
+    )
+    .map_err(|_| SPACE)
+}
+
+/// The machine with what it is doing now.
+pub fn running_url<'b>(p: &Profile<'_>, buf: &'b mut [u8]) -> Result<&'b str> {
+    let version = Machine.version();
+    format_into(
+        buf,
+        format_args!(
+            "{API}{}?api-version={version}&$expand=instanceView",
+            id(p, Machine)
+        ),
+    )
+    .map_err(|_| SPACE)
+}
+
+/// What must stay behind when a machine is deleted, whatever its image.
+/// Returns the length written.
+pub fn attachments(p: &Profile<'_>, buf: &mut [u8]) -> Result<usize> {
+    format_into(
+        buf,
+        format_args!(
+            concat!(
+                r#"{{"properties":{{"storageProfile":{{"osDisk":{{"deleteOption":"Detach"}},"#,
+                r#""dataDisks":[{{"lun":0,"deleteOption":"Detach","managedDisk":{{"id":"{}"}}}}]}},"#,
+                r#""networkProfile":{{"networkInterfaces":[{{"id":"{}","properties":{{"deleteOption":"Detach"}}}}]}}}}}}"#
+            ),
+            id(p, Data),
+            id(p, Interface)
+        ),
+    )
+    .map(str::len)
+    .map_err(|_| SPACE)
+}
+
 impl Step<'_> {
     pub fn kind(self) -> &'static str {
         match self {
@@ -122,6 +198,7 @@ impl Step<'_> {
             Role(_) => "daily-account-role",
             Upload(_) => "upload-disk",
             Image => "image",
+            System => "system-disk",
             Firewall => "security-group",
             Network => "network",
             Address => "address",
@@ -133,7 +210,7 @@ impl Step<'_> {
     fn version(self) -> &'static str {
         match self {
             Group => "2021-04-01",
-            Data | Upload(_) => "2026-03-02",
+            Data | Upload(_) | System => "2026-03-02",
             Lock => "2016-09-01",
             Role(_) => "2022-04-01",
             Image | Machine => "2026-04-01",
@@ -226,6 +303,8 @@ impl Step<'_> {
                     ),
                 )
             }
+            // Azure names it from the machine's own body.
+            System => return Err("a system disk is not created by itself"),
             Image => format_into(
                 buf,
                 format_args!(

@@ -38,3 +38,7 @@ indexing_slicing = "deny"
 [[test]]
 name = "driver"
 harness = false
+
+[[test]]
+name = "azure"
+harness = false

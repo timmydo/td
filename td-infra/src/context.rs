@@ -393,13 +393,13 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
         ["--context", id, rest @ ..] => (check_name(id)?, true, rest),
         _ => (current(root, &mut saved)?, false, args),
     };
-    // A command that signs in to Google may say where its page opens.
+    // A command that signs in may say where its page opens.
     let (browser, words) = match words {
         ["--browser", mode, rest @ ..] if explicit => (Some(Browser::parse(mode)?), rest),
         _ => (None, words),
     };
     if browser.is_some() && !signs_in(words) {
-        return Err("--browser applies only to a command that signs in to Google");
+        return Err("--browser applies only to a command that signs in");
     }
     let browser = browser.unwrap_or(Browser::Auto);
     let mut tmp = [0; MAX];
@@ -423,7 +423,15 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     let (deployment, digest) = load(dir, &mut bytes, &mut tokens)?;
     let p = match deployment {
         Deployment::Forge(p) => p,
-        Deployment::Mail(p) => return crate::providers::azure::run(&p, words, explicit, out),
+        Deployment::Mail(p) => {
+            let session = crate::providers::azure::Session {
+                dir,
+                id,
+                explicit,
+                browser,
+            };
+            return crate::providers::azure::run(&p, words, &session, out);
+        }
     };
     if write && p.environment == "production" && !explicit {
         return Err("production changes require --context NAME");
@@ -500,11 +508,12 @@ pub fn run(args: &[&str], out: &mut impl Write) -> Result<()> {
     crate::providers::gcp::cloud::run(&p, dir, ops, out)
 }
 
-/// Whether `words` asks Google for consent: a login, a session's start,
-/// or a bootstrap or cleanup command given a desktop client file.
+/// Whether `words` asks for consent in the browser: a login, a session's
+/// start, a mail server's bootstrap, or a forge's bootstrap or cleanup
+/// command given a desktop client file.
 fn signs_in(words: &[&str]) -> bool {
     match words {
-        ["login", _] | ["operator-session", ..] => true,
+        ["login"] | ["login", _] | ["operator-session", ..] | ["apply", "bootstrap", _] => true,
         ["apply", "bootstrap", client, _]
         | ["inventory", "forge", client]
         | ["apply", "forge", "teardown", client, _] => *client != "--session",
@@ -522,16 +531,20 @@ pub fn helper(buf: &mut [u8]) -> Result<&str> {
     }
 }
 
+/// Whether a file was written less than `seconds` ago, and not in the
+/// future.
+pub fn younger(file: &str, seconds: u64) -> bool {
+    fs::symlink_metadata(file)
+        .and_then(|meta| meta.modified())
+        .and_then(|time| time.elapsed().map_err(std::io::Error::other))
+        .is_ok_and(|age| age.as_secs() < seconds)
+}
+
 pub fn credential<'a>(dir: &str, leaf: &str, buf: &'a mut [u8]) -> Result<&'a str> {
     let file = path(dir, leaf, buf)?;
     let meta = fs::symlink_metadata(file).map_err(|_| "missing credential in selected context")?;
     check_file(&meta)?;
-    if matches!(leaf, "gcp.token" | "azure.token")
-        && !meta
-            .modified()
-            .and_then(|time| time.elapsed().map_err(std::io::Error::other))
-            .is_ok_and(|age| age.as_secs() < 3300)
-    {
+    if matches!(leaf, "gcp.token" | "azure.token") && !younger(file, 3300) {
         return Err("stale credential, repeat login");
     }
     Ok(file)

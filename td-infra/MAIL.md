@@ -178,8 +178,8 @@ td-infra --context NAME apply mail replace MACHINE_ID
 ```
 
 `plan` changes nothing and contacts nobody. It writes a header and one JSON
-line per resource with its phase, address and body. `$ADDRESS` and `$BYTES`
-stand for values known later. Only `apply` writes to Azure.
+line per resource with its phase, address and body. `$BYTES` stands for the
+size of the VHD, known at upload. Only `apply` writes to Azure.
 
 Each `apply` step reads the resource first. If it is absent, td-infra
 creates it, waits for Azure to finish and reads it back. An existing
@@ -214,14 +214,14 @@ prints `TD-FIRSTBOOT-HOSTKEY`, and compare it at the first connection.
 **Replace** puts a new image under the same address and data. td updates
 itself from source, so this is for a machine that cannot. Upload the new
 image after `context set-image`, read the old machine's identifier from
-`status mail`, and pass it. td-infra checks that the new image exists, that
-the identifier matches, and that the disks and the interface detach. Then it
-deletes that one machine, waits until the data disk is free and creates the
-machine again. Mail servers retry, so mail arriving in between is late, not
-lost. If the command stops after the deletion, `apply mail` finishes it. The
-old image and system disk stay. An image serves one machine once, since its
-system disk's name is then taken: to go back, upload the older image under
-a new name.
+`status mail`, and pass it. td-infra checks that the new image exists and
+has served no machine before, that the identifier matches, and that the
+disks and the interface detach. Then it deletes that one machine, waits
+until the data disk is free and creates the machine again. Mail servers
+retry, so mail arriving in between is late, not lost. If the command stops
+after the deletion, `apply mail` finishes it. The old image and system disk
+stay. An image serves one machine once, since its system disk's name is
+then taken: to go back, upload the older image under a new name.
 
 The image must keep the mail store on the disk at LUN 0. An image that
 keeps it on the system disk loses the store from service on replacement,
