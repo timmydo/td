@@ -337,3 +337,64 @@ fn what_was_sent_is_listed_by_time() {
     assert_eq!(found["list"], json!([{"id": sent[0], "emailId": email}]));
     assert_eq!(found["notFound"], json!([nothing]));
 }
+
+pub(super) fn cancel(service: Service<'_>, password: &DevicePassword, submission: &str) -> Json {
+    let args = json!({"update": {submission: {"undoStatus": "canceled"}}});
+    ask(service, password, "EmailSubmission/set", args)
+}
+
+/// Every recipient's state.
+pub(super) fn states(site: &Site, submission: &str) -> Vec<u64> {
+    recipients(site, submission)
+        .into_iter()
+        .map(|(_, state)| state)
+        .collect()
+}
+
+#[test]
+fn a_message_is_taken_back_for_all_its_recipients() {
+    let site = Site::new();
+    let to = (0..600).map(|number| format!("friend{number}@sender.test"));
+    let to = to.collect::<Vec<_>>().join(",\r\n ");
+    let mail = format!("From: alice@example.test\r\nTo: {to}\r\n\r\nHello.\r\n");
+    deliver(site.service(), &["alice@example.test"], &mail);
+    let email = emails(&site).remove(0);
+    let sent = hand_in(site.service(), &site.password, &email, json!({}));
+    let id = sent["created"]["s"]["id"].as_str().unwrap();
+    // The other device may do it.
+    let done = cancel(site.service(), &site.phone, id);
+    assert_eq!(done["updated"], json!({id: null}));
+    assert_eq!(done["oldState"], sent["newState"]);
+    assert_ne!(done["newState"], done["oldState"]);
+    assert_eq!(states(&site, id), [6; 600]);
+    // To do it again changes nothing.
+    let again = cancel(site.service(), &site.password, id);
+    assert_eq!(again["updated"], json!({id: null}));
+    assert_eq!(again["oldState"], done["newState"]);
+    assert_eq!(again["newState"], done["newState"]);
+    let nothing = local(SubmissionId::from_bytes([77; 16]));
+    let missing = cancel(site.service(), &site.password, &nothing);
+    assert_eq!(
+        missing["notUpdated"],
+        json!({nothing: {"type": "notFound"}})
+    );
+}
+
+#[test]
+fn a_cancellation_whose_answer_is_lost_is_made_once() {
+    let mut site = Site::new();
+    let email = drafted(&site, json!({}));
+    let run = site.run.clone();
+    for cut in [Cut::Before, Cut::After] {
+        let sent = hand_in(site.service(), &site.password, &email, json!({}));
+        let id = sent["created"]["s"]["id"].as_str().unwrap();
+        let relay = Relay::new(&run, Role::Frontend, cut, 1);
+        site.run = relay.run();
+        let done = cancel(site.service(), &site.password, id);
+        assert_eq!(relay.cuts.load(Ordering::SeqCst), 0);
+        site.run.clone_from(&run);
+        assert_eq!(done["updated"], json!({id: null}));
+        let again = cancel(site.service(), &site.password, id);
+        assert_eq!(again["newState"], done["newState"]);
+    }
+}

@@ -63,7 +63,7 @@ pub(crate) fn run_set<'state, 'c, 's, 'sr, 'a>(
     }
     let submissions = changes.sending.map(|_| SubmissionAccess {
         creator: changes,
-        canceler: None,
+        canceler: Some(changes),
         filer: changes,
         clock: changes.clock,
         device: changes.device,

@@ -27,9 +27,9 @@ to. Until `td-mta serve` runs on td-db:
 - the code for td-db is not called by `td-mta serve`. It receives messages
   and answers JMAP requests that read folders, messages and conversations,
   report what changed, search, mark, move and delete messages, make and
-  remove folders, keep drafts and hand messages in to be sent, and it takes
-  uploads and serves downloads. Nothing sends the messages in the queue yet,
-  and it does not take them back, renew certificates or offer operator
+  remove folders, keep drafts, and hand messages in to be sent and take them
+  back, and it takes uploads and serves downloads. Nothing sends the messages
+  in the queue yet, and it does not renew certificates or offer operator
   commands.
   No process fills the search index yet, so a search reads messages
   themselves, and those that it has no allowance left for it cannot search;

@@ -7,6 +7,7 @@ use td_mta_schema::SCHEMA;
 
 mod api;
 mod blobs;
+mod canceling;
 pub(crate) mod change;
 mod destroy;
 mod drafts;
