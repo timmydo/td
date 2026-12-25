@@ -95,7 +95,12 @@ fn damaged_messages_are_survived() {
         ),
         run(
             2,
-            &[extension(0, &[]), extension(16, &run(2, &run(1, b"h2")))].concat(),
+            &[
+                extension(0, &[]),
+                extension(10, &run(2, &[0, 29, 0, 23])),
+                extension(16, &run(2, &run(1, b"h2"))),
+            ]
+            .concat(),
         ),
         [&[0][..], &run(2, &extension(13, &run(2, &[4, 3])))].concat(),
         [run(1, &[]), run(3, &entries)].concat(),

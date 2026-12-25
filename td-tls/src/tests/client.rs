@@ -679,8 +679,18 @@ fn encrypted_extensions_answer_only_the_offer() {
     assert_eq!(judge(both, &[alpn(&[b"h2"])]), Ok(Some(Protocol::Http2)));
     let http1 = || alpn(&[b"http/1.1"]);
     assert_eq!(judge(both, &[http1()]), Ok(Some(Protocol::Http1)));
-    // A list of groups is let by.
-    assert_eq!(judge(both, &[extension(10, &[0, 2, 0, 29])]), Ok(None));
+    // A list of groups is read and let by, whatever they are.
+    let groups = |list: &[u8]| judge(both, &[extension(10, list)]);
+    assert_eq!(groups(&[0, 4, 0, 29, 0x4a, 0x4a]), Ok(None));
+    for list in [
+        &[][..],
+        &[0, 0],
+        &[0, 1, 0],
+        &[0, 2, 0, 29, 0],
+        &[0, 3, 0, 29],
+    ] {
+        assert_eq!(groups(list), Err(Error::Decode), "{list:x?}");
+    }
     for (offer, extensions, refused) in [
         (Alpn::None, vec![http1()], Error::Extension),
         (Alpn::Http1, vec![alpn(&[b"h2"])], Error::Illegal),

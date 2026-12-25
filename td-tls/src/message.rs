@@ -655,7 +655,7 @@ pub(crate) fn encrypted_extensions(
         SERVER_NAME if named && value.is_empty() => Ok(()),
         SERVER_NAME if named => Err(Error::Decode),
         // A hint for later connections, which td has no use for.
-        SUPPORTED_GROUPS => Ok(()),
+        SUPPORTED_GROUPS => Codes::whole(value).map(|_| ()),
         ALPN if alpn != Alpn::None => {
             let mut value = Reader::new(value);
             let mut names = Reader::new(value.run16()?);
