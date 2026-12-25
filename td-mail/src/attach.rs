@@ -110,51 +110,67 @@ pub fn size_text(bytes: u64) -> String {
 /// aside; `application/octet-stream` for one not known.
 pub fn media_type(name: &str) -> &'static str {
     let extension = match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => extension.to_ascii_lowercase(),
+        Some((stem, extension)) if !stem.is_empty() => extension,
         _ => return "application/octet-stream",
     };
-    match extension.as_str() {
-        "txt" | "text" | "log" => "text/plain",
-        "md" | "markdown" => "text/markdown",
-        "csv" => "text/csv",
-        "html" | "htm" => "text/html",
-        "ics" => "text/calendar",
-        "vcf" => "text/vcard",
-        "eml" => "message/rfc822",
-        "xml" => "application/xml",
-        "json" => "application/json",
-        "pdf" => "application/pdf",
-        "rtf" => "application/rtf",
-        "zip" => "application/zip",
-        "gz" => "application/gzip",
-        "tar" => "application/x-tar",
-        "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "ppt" => "application/vnd.ms-powerpoint",
-        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        "odt" => "application/vnd.oasis.opendocument.text",
-        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
-        "odp" => "application/vnd.oasis.opendocument.presentation",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
-        "tif" | "tiff" => "image/tiff",
-        "heic" => "image/heic",
-        "mp3" => "audio/mpeg",
-        "ogg" | "oga" => "audio/ogg",
-        "opus" => "audio/opus",
-        "flac" => "audio/flac",
-        "wav" => "audio/wav",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        _ => "application/octet-stream",
+    if let Some(media) = td_picture::media_for_extension(extension) {
+        return media;
     }
+    const TYPES: &[(&str, &str)] = &[
+        ("txt", "text/plain"),
+        ("text", "text/plain"),
+        ("log", "text/plain"),
+        ("md", "text/markdown"),
+        ("markdown", "text/markdown"),
+        ("csv", "text/csv"),
+        ("html", "text/html"),
+        ("htm", "text/html"),
+        ("ics", "text/calendar"),
+        ("vcf", "text/vcard"),
+        ("eml", "message/rfc822"),
+        ("xml", "application/xml"),
+        ("json", "application/json"),
+        ("pdf", "application/pdf"),
+        ("rtf", "application/rtf"),
+        ("zip", "application/zip"),
+        ("gz", "application/gzip"),
+        ("tar", "application/x-tar"),
+        ("doc", "application/msword"),
+        (
+            "docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        ("xls", "application/vnd.ms-excel"),
+        (
+            "xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        ("ppt", "application/vnd.ms-powerpoint"),
+        (
+            "pptx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+        ("odt", "application/vnd.oasis.opendocument.text"),
+        ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+        ("odp", "application/vnd.oasis.opendocument.presentation"),
+        ("bmp", "image/bmp"),
+        ("tif", "image/tiff"),
+        ("tiff", "image/tiff"),
+        ("heic", "image/heic"),
+        ("mp3", "audio/mpeg"),
+        ("ogg", "audio/ogg"),
+        ("oga", "audio/ogg"),
+        ("opus", "audio/opus"),
+        ("flac", "audio/flac"),
+        ("wav", "audio/wav"),
+        ("mp4", "video/mp4"),
+        ("webm", "video/webm"),
+        ("mov", "video/quicktime"),
+    ];
+    TYPES
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(extension))
+        .map_or("application/octet-stream", |(_, media)| media)
 }
 
 /// A file attached: the sidecar it was copied into and whether this
@@ -471,6 +487,10 @@ mod tests {
         assert_eq!(media_type("report.PDF"), "application/pdf");
         assert_eq!(media_type("a.tar.gz"), "application/gzip");
         assert_eq!(media_type("photo.jpeg"), "image/jpeg");
+        assert_eq!(media_type("photo.AviF"), "image/avif");
+        assert_eq!(media_type("logo.SVG"), "image/svg+xml");
+        assert_eq!(media_type(".png"), "application/octet-stream");
+        assert_eq!(media_type("photo.HEIC"), "image/heic");
         assert_eq!(media_type("notes"), "application/octet-stream");
         assert_eq!(media_type(".txt"), "application/octet-stream");
         assert_eq!(media_type("x.unknown"), "application/octet-stream");

@@ -166,24 +166,16 @@ fn kept_name(budget: &Budget, name: &str) -> Result<BudgetVec<u8>, BudgetError> 
     Ok(kept)
 }
 
-/// The types td-web names a file by its extension, in any case; another
-/// is `OCTET_STREAM`, as a browser with no type for a file sends it.
+/// Upload types for extensions outside the shared picture table.
 const TYPES: &[(&str, &str)] = &[
-    ("avif", "image/avif"),
     ("css", "text/css"),
     ("csv", "text/csv"),
-    ("gif", "image/gif"),
     ("htm", "text/html"),
     ("html", "text/html"),
-    ("jpeg", "image/jpeg"),
-    ("jpg", "image/jpeg"),
     ("json", "application/json"),
     ("md", "text/markdown"),
     ("pdf", "application/pdf"),
-    ("png", "image/png"),
-    ("svg", "image/svg+xml"),
     ("txt", "text/plain"),
-    ("webp", "image/webp"),
     ("xml", "application/xml"),
     ("zip", "application/zip"),
 ];
@@ -192,6 +184,9 @@ fn media_of(name: &str) -> &'static str {
     let Some((_, extension)) = name.rsplit_once('.') else {
         return OCTET_STREAM;
     };
+    if let Some(media) = td_picture::media_for_extension(extension) {
+        return media;
+    }
     TYPES
         .iter()
         .find(|(known, _)| known.eq_ignore_ascii_case(extension))
@@ -202,6 +197,14 @@ fn media_of(name: &str) -> &'static str {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_extensions_keep_the_upload_name_policy() {
+        assert_eq!(media_of(".png"), "image/png");
+        assert_eq!(media_of("x.AviF"), "image/avif");
+        assert_eq!(media_of("x.SVG"), "image/svg+xml");
+        assert_eq!(media_of("x.heic"), OCTET_STREAM);
+    }
 
     /// A file's name is its path's last element, control characters
     /// dropped, cut whole at `MAX_NAME` bytes; its type is its

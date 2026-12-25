@@ -21,6 +21,24 @@ use td_math::f64::{ceil, floor, round, sqrt};
 use td_pixels::{Fitted, Picture, MAX_PICTURE_AXIS, MAX_PICTURE_PIXELS};
 use td_std::vec::Vec;
 
+/// MIME label for an outgoing file's final extension, without its dot.
+/// Incoming picture selection uses the declared MIME type or body bytes.
+pub fn media_for_extension(extension: &str) -> Option<&'static str> {
+    const TYPES: &[(&str, &str)] = &[
+        ("avif", "image/avif"),
+        ("gif", "image/gif"),
+        ("jpeg", "image/jpeg"),
+        ("jpg", "image/jpeg"),
+        ("png", "image/png"),
+        ("svg", "image/svg+xml"),
+        ("webp", "image/webp"),
+    ];
+    TYPES
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(extension))
+        .map(|(_, media)| *media)
+}
+
 /// What a picture's body is, sniffed as browsers sniff an image (MIME
 /// Sniffing, "Sniffing in an image context"): by its signature, whatever
 /// its type says, unless that type is XML's. SVG is never sniffed, only
@@ -2403,6 +2421,25 @@ mod tests {
         let (out, _, _, left) = painted_within(&body, 1.0, (6400, 6400), 64 << 20);
         assert_eq!(size(&out.unwrap()), (80, 80));
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn outgoing_picture_extensions_use_canonical_media_types() {
+        for (extension, media, format) in [
+            ("AVIF", "image/avif", Format::Avif),
+            ("Gif", "image/gif", Format::Gif),
+            ("jpeg", "image/jpeg", Format::Jpeg),
+            ("JpG", "image/jpeg", Format::Jpeg),
+            ("png", "image/png", Format::Png),
+            ("svg", "image/svg+xml", Format::Svg),
+            ("WebP", "image/webp", Format::Webp),
+        ] {
+            assert_eq!(media_for_extension(extension), Some(media));
+            assert_eq!(Format::from_mime(media), Some(format));
+        }
+        for other in ["", "png ", ".jpeg", "photo.avif", "xml", "svgz", "heic"] {
+            assert_eq!(media_for_extension(other), None);
+        }
     }
 
     /// A raster is sniffed whatever its type but XML's; an SVG is only

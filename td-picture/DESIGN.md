@@ -7,6 +7,12 @@ mail"), at td-mail's limits: a 2 MiB body, 24 MiB of decoding. The decoder holds
 no state, starts no thread and fetches nothing: a caller brings a body
 and its own `Limits`, and gets a td-pixels picture or a refusal.
 
+Outgoing web uploads and mail attachments use `media_for_extension`
+for AVIF, GIF, JPEG (jpg or jpeg), PNG, SVG and WebP. It compares
+the extension without its dot, ignoring ASCII case. Each caller decides
+what counts as an extension and how to label other files. An incoming
+picture's format is independent of its file name.
+
 ## The path
 
 1. **Format.** From the body's type (`Format::from_mime`) or its bytes
