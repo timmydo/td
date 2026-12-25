@@ -507,7 +507,7 @@ fn the_server_is_authenticated() {
 
 /// Every kind of key and signature, in a whole handshake.
 #[test]
-fn every_signature_kind_authenticates_the_server() {
+pub(super) fn every_signature_kind_authenticates_the_server() {
     let steps = |key, how, scheme| {
         let side = "server";
         let mut steps = flight();
@@ -529,6 +529,24 @@ fn every_signature_kind_authenticates_the_server() {
         let error = error(&steps(key, how, scheme));
         assert_eq!(error, expected, "{key:?} {how:?} {scheme:04x}");
     }
+}
+
+/// As many certificates as are looked at, each but the last the next's.
+#[test]
+pub(super) fn the_longest_path_authenticates_the_server() {
+    let name = |key: u8| match key {
+        9 => "root".to_string(),
+        key => format!("a{key}"),
+    };
+    let mut path = vec![Cert::leaf("a2", 2).der()];
+    path.extend((2..9).map(|key| {
+        let (own, issuer) = (name(key), name(key + 1));
+        Cert::authority(&own, key, &issuer, key + 1).der()
+    }));
+    assert_eq!(path.len(), td_x509::MAX_CERTIFICATES);
+    let mut steps = flight();
+    steps[1] = Step::Certificate(path);
+    assert!(play(&steps).1.is_ok());
 }
 
 /// The name the client was started with is the one the leaf must have.

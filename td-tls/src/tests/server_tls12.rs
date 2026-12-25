@@ -231,7 +231,7 @@ fn talk(played: &mut Played) {
 }
 
 #[test]
-fn every_suite_and_group() {
+pub(super) fn every_suite_and_group() {
     for (code, suite) in [
         (0xc02c_u16, Suite::Aes256GcmSha384),
         (0xc02b, Suite::Aes128GcmSha256),

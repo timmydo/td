@@ -31,6 +31,11 @@ pub const fn room_for(chain: usize) -> usize {
     chain.saturating_add(2048)
 }
 
+/// The longest hello a server reads. Storage of this and of `room_for` its own
+/// chain, whichever is more, is enough for one that asks its clients for
+/// nothing.
+pub const MAX_HELLO: usize = message::HEADER + MAX_MESSAGE;
+
 /// What a server proves itself with.
 #[derive(Clone, Copy)]
 pub struct Identity<'a> {

@@ -343,7 +343,7 @@ fn every_suite_group_and_length_of_record() {
 }
 
 #[test]
-fn every_kind_of_signature() {
+pub(super) fn every_kind_of_signature() {
     let hashes = [(Hash::Sha256, 4), (Hash::Sha384, 5), (Hash::Sha512, 6)];
     let mut signatures = SIGNATURES.to_vec();
     for (hash, code) in hashes {

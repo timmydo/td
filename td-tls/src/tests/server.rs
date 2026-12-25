@@ -9,7 +9,7 @@ use super::super::peer;
 use super::super::proof::Trust;
 use super::super::record::{self, Kind, Opener, Sealer};
 use super::super::schedule::{HandshakeSecrets, Transcript};
-use super::super::server::{room_for, Identity, ServerHandshake, Service, MAX_CHAIN};
+use super::super::server::{room_for, Identity, ServerHandshake, Service, MAX_CHAIN, MAX_HELLO};
 use super::super::suite::{Suite, Version};
 use super::super::Error;
 use super::mint::{self, Cert};
@@ -588,7 +588,7 @@ fn a_client_is_authenticated() {
 
 /// Every kind of key and signature, in a whole handshake.
 #[test]
-fn every_signature_kind_authenticates_a_client() {
+pub(super) fn every_signature_kind_authenticates_a_client() {
     let steps = |key, how, scheme| {
         let side = "client";
         let mut steps = certified();
@@ -1315,6 +1315,35 @@ fn the_longest_chain_is_served() {
         let mute = Some((Error::Buffer, vec![]));
         assert_eq!(judge(room, room_for(0) - 1).err(), mute);
     }
+}
+
+/// The longest hello, and one byte more, in the least storage; which the
+/// program has back when the handshake is done.
+#[test]
+fn storage_is_for_a_hello_and_returned() {
+    let own = chain().concat();
+    assert!(room_for(own.len()) < MAX_HELLO);
+    let judge = |storage, length: usize| {
+        let around = message(1, &Hello::new().with(21, vec![]).body()).len();
+        let hello = Hello::new().with(21, vec![0; length - around]);
+        let hello = message(1, &hello.body());
+        assert_eq!(hello.len(), length);
+        let mut handshake = ServerHandshake::new(Entropy::fixed(3), vec![0; storage]);
+        for part in hello.chunks(1 << 14) {
+            match serve_chain(&own, ROOM, handshake, &plain(part), false) {
+                Ok((Progress::More(next, 0), _)) => handshake = next,
+                Ok(_) => return Ok(()),
+                Err((error, _)) => return Err(error),
+            }
+        }
+        panic!("the hello was not answered");
+    };
+    assert_eq!(judge(MAX_HELLO, MAX_HELLO), Ok(()));
+    assert_eq!(judge(MAX_HELLO - 1, MAX_HELLO), Err(Error::Limit));
+    assert_eq!(judge(MAX_HELLO + 1, MAX_HELLO + 1), Err(Error::Limit));
+
+    let established = play(true, &certified()).1.ok().unwrap();
+    assert_eq!(established.peer.into_storage().len(), 1 << 16);
 }
 
 /// And taken, by a client and by a server.

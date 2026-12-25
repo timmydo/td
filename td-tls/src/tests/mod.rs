@@ -10,6 +10,7 @@ mod mint;
 #[path = "../../../td-x509/tests/mint/mutate.rs"]
 mod mutate;
 mod mutation;
+mod room;
 mod server;
 mod server_tls12;
 #[path = "../../../td-x509/tests/mint/sign.rs"]
@@ -155,10 +156,13 @@ fn root() -> &'static [u8] {
     ROOT.get_or_init(|| Cert::authority("root", 9, "root", 9).der())
 }
 
-/// How often a test with random damage goes round: less where td-tls-provider
-/// mounts these sources, which it builds without optimisation.
+/// Not where td-tls-provider mounts these sources, which it builds without
+/// optimisation.
+const HERE: bool = env!("CARGO_PKG_NAME").len() == "td-tls".len();
+
+/// How often a test with random damage goes round.
 const fn rounds(here: usize) -> usize {
-    if env!("CARGO_PKG_NAME").len() == "td-tls".len() {
+    if HERE {
         here
     } else {
         here / 50

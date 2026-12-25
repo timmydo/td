@@ -470,6 +470,25 @@ lends less than its identity's chain needs fails that handshake with
 `internal_error`. A peer may have limits of its own: Rustls takes no
 certificates of more than 64 KiB with their framing.
 
+### What a session takes
+
+| For | How much | Until |
+| --- | --- | --- |
+| a handshake's storage, on a client | `room_for` the longest chain it reads: 66 KiB for 64 | the handshake is done |
+| the same, on a server that asks for nothing | `MAX_HELLO`, 16 KiB, or `room_for` its own chain if that is more | the same |
+| the same, on a server that asks for a certificate | `room_for` the longer of the two chains, and `MAX_HELLO` at least | the same |
+| a record, lent for one call | `MAX_RECORD` | the call returns |
+| output, lent for one call | `MAX_FLIGHT` on a client, `room_for` its chain on a server; then the data and `Connection::ROOM` | the call returns |
+| a handshake's state | under 2 KiB | the handshake is done |
+| a connection | under 384 bytes, and an AES key's schedule for each direction | it is dropped |
+| stack, for one call | under 96 KiB, with the tests' own frames | the call returns |
+
+Storage is a session's own; the program has it back with the peer's
+certificates in it, `Peer::into_storage`, and an error drops it. What is lent
+for one call can serve every session of a thread. The stack is measured on
+x86-64 as td-tls's tests build it, over every kind of signature and a path of
+eight certificates. td-mta holds its transport to a thread of 240 KiB.
+
 ## Proof
 
 Each rule above has a test that fails when the check is removed; a commit
@@ -559,11 +578,9 @@ td-mta and td-transport name nothing of Rustls, so mail moves with
 
 Still missing, each before the cutover:
 
-- **Storage.** For its handshake a session needs room for the peer's
-  certificates, 64 KiB as the facade has it, and for a server's flight. It
-  should hold them only until then. Rustls allocates as it goes, so td-mta's
-  memory and stack probes have to be run again; handshake states are moved
-  by value and are large.
+- **td-mta's own probes.** They count what the mail server allocates and how
+  deep its stack goes with Rustls behind the facade, and have to be run again
+  with these numbers ("What a session takes").
 - **The facade itself**, and its tests, the interoperability peer of td-mta
   among them, run over td-tls. None of that is written.
 
