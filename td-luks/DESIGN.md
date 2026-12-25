@@ -174,7 +174,7 @@ The interop tests pin both refusals. They also construct the proposed
 end-cleanup metadata with distinct old and new volume keys and verify
 cryptsetup accepts it before cleanup and after each old keyslot removal,
 without repairing either copy. This checks headers and keyslots only;
-actual reencryption and its interrupted states remain increment D's oracle.
+actual reencryption and its interrupted states are the interop oracle's ("Tests").
 
 Reencryption prints one `--progress-json`-shaped line a second,
 `{"device_bytes":"N","device_size":"M"}` with decimal strings, so the
@@ -320,8 +320,7 @@ crate for it (AGENTS.md "Avoid external dependencies"):
   over its existing table-free round function, pinned to IEEE 1619's
   vectors. The S-box is computed arithmetically with masked operations,
   so the cipher has no secret-indexed table and no branch on secret
-  data. td-fido/DESIGN.md is amended for PBKDF2 and XTS in the
-  increment that adds them.
+  data. td-fido/DESIGN.md states its PBKDF2 and XTS.
 - **Volume data:** encrypted only by the kernel's dm-crypt, never in
   software, including the data reencryption rewrites.
 - **Randomness:** the volume key, salts and wipe bytes are read from
@@ -340,8 +339,8 @@ negligible beside that.
 The ceiling is two seconds per `open` or `test`, whatever the number of
 keyslots tried. A protected header has up to about seven candidates:
 about 1.3 s at `opt-level = 3` but 2.1 s at `"s"`. So td-luks builds
-at `opt-level = 3`, in its manifest and its recipe alike. Increment B
-records the T14s figure here. A bitsliced round function in td-fido is
+at `opt-level = 3`, in its manifest and its recipe alike. The T14s
+has not been measured. A bitsliced round function in td-fido is
 the remedy if the T14s exceeds the ceiling.
 
 The ceiling covers td's own profile. A header stock cryptsetup wrote may

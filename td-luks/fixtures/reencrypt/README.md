@@ -3,7 +3,7 @@
 cryptsetup 2.8.8 produced these bytes in a QEMU 10.2.1/KVM guest using td's
 Linux 7.2.13 and the same static cryptsetup and td-init inputs recorded in
 `../README.md`. The capture helper is `../generate_reencrypt.rs`; the
-bounded container reader is `../replay.rs`. This is increment B4b.
+bounded container reader is `../replay.rs`.
 
 Each mode starts with an 18 MiB device: the profile's 16 MiB header/keyslot
 area and 2 MiB of data. The plaintext is 2 MiB of byte `0x5a`. The old volume
@@ -84,9 +84,9 @@ These are simulated completed-write prefixes, in the recorded order.
 They do not cover torn individual sectors, every possible write completion
 reordering, or interruptions inside stock recovery itself. Stock recovery
 and the independent ciphertext checks establish which retained prefixes
-are useful positive or negative evidence. Increment C's live activation
-oracle and increment D's td-luks interruption/resumption oracle remain
-separate requirements.
+are useful positive or negative evidence. The live activation oracle
+(`../ACTIVATION.md`) and td-luks's interruption and resumption oracle
+(`../REENCRYPTION.md`) are separate requirements.
 
 ## Regeneration
 
