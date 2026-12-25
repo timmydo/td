@@ -5578,3 +5578,52 @@ fn a_child_starts_in_the_shells_directory_whatever_its_descriptors(
     }
     Ok(())
 }
+
+/// A job whose write waits for a reader holds up neither the shell nor another
+/// job that writes to the same stream.
+#[test]
+fn a_write_that_waits_holds_up_nothing_else() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write as _};
+    use std::process::Stdio;
+    for (full, free) in [(2, 1), (1, 2)] {
+        // More than a pipe holds.
+        let script = format!(
+            "big=0123456789abcdef; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do \
+             big=$big$big; done; {{ echo $big >&{full}; }} & read go; \
+             no-such-program 2>&{full} & echo after >&{free}; wait"
+        );
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_td-sh"))
+            .args(["-c", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("stdin")?;
+        let stdout: Box<dyn Read + Send> = Box::new(child.stdout.take().ok_or("stdout")?);
+        let stderr: Box<dyn Read + Send> = Box::new(child.stderr.take().ok_or("stderr")?);
+        let (mut full_end, mut free_end) = match full {
+            1 => (stdout, stderr),
+            _ => (stderr, stdout),
+        };
+        // The first job is in its write.
+        full_end.read_exact(&mut [0])?;
+        let (send, said) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut line = [0; 6];
+            let _ = send.send(free_end.read_exact(&mut line).map(|()| line));
+        });
+        stdin.write_all(b"go\n")?;
+        let said = said.recv_timeout(std::time::Duration::from_secs(30));
+        if said.is_err() {
+            child.kill()?;
+        }
+        let mut rest = String::new();
+        full_end.read_to_string(&mut rest)?;
+        let status = child.wait()?;
+        reader.join().map_err(|_| "the reader panicked")?;
+        assert_eq!(&said.map_err(|_| "the shell did not go on")??, b"after\n");
+        assert!(status.success(), "{status}");
+        assert!(rest.contains("no-such-program: "), "{full}");
+    }
+    Ok(())
+}

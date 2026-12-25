@@ -18,10 +18,10 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ast::{plan_redirection, AndOr, Cmd, List, Plan, PlanError, Redir, Sep, Stage, STDOUT};
 use crate::exec::{
@@ -206,18 +206,12 @@ pub fn write_target(sh: &Shell, target: Option<&Fd>, bytes: &[u8]) -> std::io::R
             Err(std::io::Error::other("bad file descriptor"))
         }
         Some(Fd::Inherit(1)) => {
-            let stdout = std::io::stdout();
-            write_waiting(sh, 1, &mut stdout.lock(), bytes)
+            write_inherited(sh, output_raw(&STDOUT_RAW, &std::io::stdout())?, bytes)
         }
         Some(Fd::Inherit(_)) => {
-            let stderr = std::io::stderr();
-            write_waiting(sh, 2, &mut stderr.lock(), bytes)
+            write_inherited(sh, output_raw(&STDERR_RAW, &std::io::stderr())?, bytes)
         }
-        // `&File` is `Write`, so no lock is taken and none is HELD across the
-        // write. Two stages writing one entry interleave exactly as two
-        // processes sharing a descriptor do, which is what a forking shell gives
-        // them anyway.
-        Some(Fd::File(f)) => write_waiting(sh, f.as_raw_fd(), &mut &**f, bytes),
+        Some(Fd::File(f)) => write_waiting(sh, f, bytes),
         Some(Fd::WriteBuf(b)) => {
             if let Ok(mut v) = b.lock() {
                 v.write_bytes(&sh.allowance, bytes)
@@ -232,17 +226,16 @@ pub fn write_target(sh: &Shell, target: Option<&Fd>, bytes: &[u8]) -> std::io::R
 /// Write all of `bytes`, or in a shell that Ctrl-C returns to its prompt as much
 /// as was written before it: a full pipe holds a write until something reads. The
 /// shell that started this job may have to go on first, so it is let go.
-fn write_waiting(
-    sh: &Shell,
-    fd: RawFd,
-    sink: &mut impl Write,
-    bytes: &[u8],
-) -> std::io::Result<()> {
+///
+/// `&File` is `Write`, so no lock is taken and none is HELD across the write. Two
+/// stages writing one entry interleave exactly as two processes sharing a
+/// descriptor do, which is what a forking shell gives them anyway.
+fn write_waiting(sh: &Shell, mut sink: &File, bytes: &[u8]) -> std::io::Result<()> {
     let who = sh.listening();
     if !matches!(who, Interrupts::Abandon(_)) && sh.offer.is_none() {
-        sink.write_all(bytes)?;
-        return sink.flush();
+        return sink.write_all(bytes);
     }
+    let fd = sink.as_raw_fd();
     // What poll(2) promises a pipe has room for.
     const PIPE_BUF: usize = 4096;
     for chunk in bytes.chunks(PIPE_BUF) {
@@ -253,9 +246,33 @@ fn write_waiting(
         }
         who.before_write(fd)?;
         sink.write_all(chunk)?;
-        sink.flush()?;
     }
     Ok(())
+}
+
+/// `write_waiting` to a stream the shell was started with. One that was not
+/// opened for writing takes the text and drops it, as Rust's own handle does.
+fn write_inherited(sh: &Shell, sink: &File, bytes: &[u8]) -> std::io::Result<()> {
+    const EBADF: i32 = 9;
+    match write_waiting(sh, sink, bytes) {
+        Err(e) if e.raw_os_error() == Some(EBADF) => Ok(()),
+        done => done,
+    }
+}
+
+/// Handles on the real stdout and stderr, taken once and kept as `STDIN_RAW` is.
+/// Rust's own lock the stream for the whole process while they write, so a job
+/// whose write waits for a reader would hold up every other writer, and neither
+/// Ctrl-C nor an offer let go of ends a wait for a lock.
+static STDOUT_RAW: OnceLock<File> = OnceLock::new();
+static STDERR_RAW: OnceLock<File> = OnceLock::new();
+
+fn output_raw(slot: &'static OnceLock<File>, stream: &impl AsFd) -> std::io::Result<&'static File> {
+    if let Some(file) = slot.get() {
+        return Ok(file);
+    }
+    let file = File::from(stream.as_fd().try_clone_to_owned()?);
+    Ok(slot.get_or_init(|| file))
 }
 
 /// ONE unbuffered handle on the real stdin, taken once and kept.
