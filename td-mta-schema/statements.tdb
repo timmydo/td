@@ -2021,10 +2021,16 @@ query account_bootstrap(account bytes(16))
 -- there already: Ok with this Inbox's bootstrap, Conflict with
 -- another's, Exists with none) is td-mta's over account_state and
 -- account_bootstrap in the snapshot; an account created since is
--- `stale`. A new account has no device, so this guards itself.
+-- `stale`. The epoch and the barrier are checked again here, since a
+-- restore can be released between that snapshot and this write.
 command account_create(account bytes(16), inbox bytes(16), name text(1024),
                        parent bytes(16)?, role text(64)?, sort_order u32,
-                       subscribed bool) for owner {
+                       subscribed bool, epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
+    require one runtime_barrier where singleton = true else integrity;
+    require one runtime_barrier where singleton = true and not blocked
+        else barrier;
     require none accounts where id = $account else stale;
     insert accounts (id, sequence, floor) values ($account, 1, 0);
     insert account_usage (account, body_bytes, blob_count, upload_bytes,
@@ -2049,12 +2055,16 @@ query device_creation(account bytes(16), device bytes(16)) for owner {
     where account = $account and id = $device
 }
 
+-- Both device writes check the store's epoch: a release of a restored
+-- store can renew it after the owner read the operation's receipt.
 -- Keep revocation receipts for 30 days and age out up to 64 older
 -- rows per creation. Only active devices consume quota. Both indexes
 -- skip the other population, regardless of past revocation traffic.
 command device_create(account bytes(16), device bytes(16), salt bytes(32),
                       verifier bytes(32), label text(128), created time,
-                      digest bytes(32)) for owner {
+                      digest bytes(32), epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one accounts where id = $account else missing;
     require none devices where account = $account and id = $device
         else stale;
@@ -2094,7 +2104,9 @@ query device_revocation(account bytes(16), operation bytes(16)) for owner {
 -- The store's clock dates the revocation, which retention counts from;
 -- publish_begin refuses the device from this commit on.
 command device_revoke(account bytes(16), device bytes(16),
-                      operation bytes(16), digest bytes(32)) for owner {
+                      operation bytes(16), digest bytes(32), epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one accounts where id = $account else missing;
     require none devices using devices_account_revocation_id_key
         where account = $account and revocation_id = $operation
@@ -2136,8 +2148,12 @@ query config_version(id bytes(16))
 -- the snapshot (Ok when length and checksum match, Conflict when not);
 -- one stored since is `stale`. No statement can hold length or
 -- checksum to the blob (gap 17); every reader does.
+-- The source names the epoch it was prepared for, which a release of a
+-- restored store can renew during the upload, so it is checked here.
 command config_version_add(id bytes(16), length u32, checksum bytes(32),
-                           content blob) for owner {
+                           content blob, epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require none config_versions where id = $id else stale;
     insert config_versions (id, length, checksum, content)
         values ($id, $length, $checksum, $content);
@@ -2165,8 +2181,10 @@ query selection_receipt(operation bytes(16)) for owner {
 -- contradict the current selection and must not block a later insert.
 -- The service bindings are replaced by a later call of the same Txn.
 command selection_publish(operation bytes(16), digest bytes(32),
-                          expected u64, version bytes(16), source bytes(32))
-        for owner {
+                          expected u64, version bytes(16), source bytes(32),
+                          epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one config_selection
         where singleton = true and generation = $expected
         else stale;
@@ -2214,9 +2232,12 @@ query material(id bytes(16)) for owner {
 -- as PostgreSQL's unique violation was (Database), and an uncertain
 -- insert is settled by reading the same id. Kind::accepts and the
 -- table's checks bound the length; gap 17 leaves the blob's to the
--- reader.
+-- reader. The epoch is checked as config_version_add checks it, but not
+-- the barrier: material may be repaired during maintenance.
 command material_add(id bytes(16), kind u8, length u32, checksum bytes(32),
-                     content blob) for owner {
+                     content blob, epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     insert config_materials (id, kind, length, checksum, content)
         values ($id, $kind, $length, $checksum, $content);
 }
@@ -5342,7 +5363,10 @@ query service_material(id bytes(16)) for frontend, receive, relay, migadu {
 -- bounds is Integrity. td-db's tables always exist, so whether bindings
 -- are installed (to_regnamespace('td_mta_service')) is td-mta's
 -- deployment's fact, its service logins, not a catalog probe.
-command bindings_clear(generation u64, version bytes(16)) for owner {
+command bindings_clear(generation u64, version bytes(16),
+                       epoch bytes(16)) for owner {
+    require one store_identity where singleton = true and epoch = $epoch
+        else epoch;
     require one config_selection
         where singleton = true and generation = $generation
             and version_id = $version

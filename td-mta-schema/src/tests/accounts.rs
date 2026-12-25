@@ -12,6 +12,9 @@ use td_db_server::exec::Upload;
 
 /// Seeding and inspection statements of these tests, beside `SEED`.
 const SEED3: &str = "
+command s3_unbarrier() for owner {
+    delete from runtime_barrier where singleton = true;
+}
 command s3_devices(account bytes(16), revoked time?, ids [bytes(16); 320])
         for owner {
     for x in $ids {
@@ -346,6 +349,9 @@ fn port_create_account(m: &mut Mta<'_>, e: &mut Eng<'_>, account: u8, inbox: u8)
 
 /// account_create's call with format::row::INITIAL_INBOX's values.
 fn create_account(account: u8, inbox: u8) -> (&'static str, Vec<A>) {
+    create_at(account, inbox, EPOCH)
+}
+fn create_at(account: u8, inbox: u8, epoch: u8) -> (&'static str, Vec<A>) {
     (
         "account_create",
         vec![
@@ -356,8 +362,48 @@ fn create_account(account: u8, inbox: u8) -> (&'static str, Vec<A>) {
             s("inbox"),
             u(0),
             a(V::B(true)),
+            a(id(epoch)),
         ],
     )
+}
+
+#[test]
+fn an_account_is_created_only_in_the_store_it_was_prepared_for() {
+    let src = source();
+    let sch = schema(&src);
+    let p = plans(&sch);
+    with_store(32, |_, e, _| {
+        let cat = bootstrap(e, &sch);
+        let mut m = Mta::new(&sch, &p, &cat);
+        let before = account_rows(&mut m, e, 1);
+        assert!(before.iter().all(Vec::is_empty));
+        let create = || [create_account(1, 0x11)];
+        assert_eq!(m.txn(e, OWNER, &create()), refused(&m, "epoch"));
+        assert_eq!(account_rows(&mut m, e, 1), before);
+        ok(m.txn(e, OWNER, &[("store_install", vec![a(id(EPOCH))])]));
+        // Inject a late refusal after even the receipt has been
+        // written. No prefix of this transaction may survive.
+        assert_eq!(
+            m.txn(
+                e,
+                OWNER,
+                &[create_account(1, 0x11), create_account(1, 0x12)]
+            ),
+            End::Refused(1, m.code("stale"))
+        );
+        assert_eq!(account_rows(&mut m, e, 1), before);
+        assert_eq!(
+            m.txn(e, OWNER, &[create_at(1, 0x11, EPOCH + 1)]),
+            refused(&m, "epoch")
+        );
+        assert_eq!(account_rows(&mut m, e, 1), before);
+        ok(m.txn(e, OWNER, &[("maintenance_enter", vec![a(id(EPOCH))])]));
+        assert_eq!(m.txn(e, OWNER, &create()), refused(&m, "barrier"));
+        assert_eq!(account_rows(&mut m, e, 1), before);
+        ok(m.txn(e, OWNER, &[("s3_unbarrier", vec![])]));
+        assert_eq!(m.txn(e, OWNER, &create()), refused(&m, "integrity"));
+        assert_eq!(account_rows(&mut m, e, 1), before);
+    });
 }
 
 #[test]
@@ -388,7 +434,13 @@ fn an_account_is_created_as_postgres_creates_it() {
         ok(with_body(m, db, e, b"sources", |content| {
             vec![(
                 "config_version_add",
-                vec![a(v.clone()), u(7), a(bytes(0xC1, 32)), a(content)],
+                vec![
+                    a(v.clone()),
+                    u(7),
+                    a(bytes(0xC1, 32)),
+                    a(content),
+                    a(id(EPOCH)),
+                ],
             )]
         }));
         ok(m.txn(e, OWNER, &[publish_call(0x51, 0xD5, 0, 0x70, 0xC1)]));
@@ -437,11 +489,12 @@ fn creation(account: u8, n: u16, digest: u8) -> Vec<A> {
         s("laptop"),
         t(NOW + 1),
         a(bytes(digest, 32)),
+        a(id(EPOCH)),
     ]
 }
 
 /// device_create's call for a device id from `id(n)`.
-fn new_device(account: u8, n: u8, digest: u8) -> (&'static str, Vec<A>) {
+pub(super) fn new_device(account: u8, n: u8, digest: u8) -> (&'static str, Vec<A>) {
     let mut args = creation(account, 0, digest);
     args[1] = a(id(n));
     ("device_create", args)
@@ -457,7 +510,7 @@ fn val(x: &A) -> V {
 
 /// The row device_create writes for `creation`'s columns.
 fn created_row(c: &[A]) -> Vec<V> {
-    let mut row: Vec<V> = c[1..].iter().map(val).collect();
+    let mut row: Vec<V> = c[1..7].iter().map(val).collect();
     row.extend([V::N, V::N, V::N]);
     row
 }
@@ -621,6 +674,7 @@ fn port_revoke(
                 a(device.clone()),
                 a(op.clone()),
                 a(digest.clone()),
+                a(id(EPOCH)),
             ],
         );
         match m.txn(e, OWNER, &[call]) {
@@ -858,7 +912,13 @@ fn devices_are_revoked_as_postgres_revokes_them() {
         let revoke = |acct: u8, dev: &V, op: &V| {
             (
                 "device_revoke",
-                vec![a(id(acct)), a(dev.clone()), a(op.clone()), a(d1.clone())],
+                vec![
+                    a(id(acct)),
+                    a(dev.clone()),
+                    a(op.clone()),
+                    a(d1.clone()),
+                    a(id(EPOCH)),
+                ],
             )
         };
         for (call, code) in [
@@ -875,7 +935,13 @@ fn devices_are_revoked_as_postgres_revokes_them() {
         ok(with_body(m, db, e, b"sources", |content| {
             vec![(
                 "config_version_add",
-                vec![a(v.clone()), u(7), a(bytes(0xC1, 32)), a(content)],
+                vec![
+                    a(v.clone()),
+                    u(7),
+                    a(bytes(0xC1, 32)),
+                    a(content),
+                    a(id(EPOCH)),
+                ],
             )]
         }));
         ok(m.txn(e, OWNER, &[publish_call(0x51, 0xD5, 0, 0x70, 0xC1)]));
@@ -894,6 +960,34 @@ fn devices_are_revoked_as_postgres_revokes_them() {
         for st in ["device_revocation", "device_revoke", "device_list"] {
             assert_eq!(holders(m, st), ["owner"], "{st}");
         }
+    });
+}
+
+#[test]
+fn device_writes_require_the_observed_mail_epoch() {
+    with_install(32, |m, _, e, _| {
+        ok(m.txn(e, OWNER, &[("seed_account", vec![a(id(1)), u(1)])]));
+        let mut wrong = creation(1, 1, 0xC1);
+        *wrong.last_mut().unwrap() = a(id(EPOCH ^ 1));
+        assert_eq!(
+            m.txn(e, OWNER, &[("device_create", wrong)]),
+            refused(m, "epoch")
+        );
+        assert!(devices(m, e, 1).is_empty());
+        ok(m.txn(e, OWNER, &[("device_create", creation(1, 1, 0xC1))]));
+        let before = devices(m, e, 1);
+        let revoke = (
+            "device_revoke",
+            vec![
+                a(id(1)),
+                a(did(1)),
+                a(id(7)),
+                a(bytes(8, 32)),
+                a(id(EPOCH ^ 1)),
+            ],
+        );
+        assert_eq!(m.txn(e, OWNER, &[revoke]), refused(m, "epoch"));
+        assert_eq!(devices(m, e, 1), before);
     });
 }
 
@@ -937,13 +1031,86 @@ const KINDS: &[(u64, usize)] = &[
 ];
 
 #[test]
+fn material_publication_rechecks_the_local_epoch() {
+    let src = source();
+    let sch = schema(&src);
+    let p = plans(&sch);
+    with_store(32, |db, e, _| {
+        let cat = bootstrap(e, &sch);
+        let mut m = Mta::new(&sch, &p, &cat);
+        let body = b"x";
+        let publish = |m: &mut Mta<'_>, e: &mut Eng<'_>, epoch| {
+            with_body(m, db, e, body, |content| {
+                vec![(
+                    "material_add",
+                    vec![
+                        a(id(1)),
+                        u(5),
+                        u(1),
+                        a(bytes(2, 32)),
+                        a(content),
+                        a(id(epoch)),
+                    ],
+                )]
+            })
+        };
+        assert_eq!(publish(&mut m, e, EPOCH), refused(&m, "epoch"));
+        ok(m.txn(e, OWNER, &[("store_install", vec![a(id(EPOCH))])]));
+        assert_eq!(publish(&mut m, e, EPOCH + 1), refused(&m, "epoch"));
+        assert!(m.query(e, OWNER, "material", &[a(id(1))]).is_empty());
+        ok(m.txn(e, OWNER, &[("maintenance_enter", vec![a(id(EPOCH))])]));
+        ok(publish(&mut m, e, EPOCH));
+        assert_eq!(
+            m.query(e, OWNER, "material", &[a(id(1))]),
+            [vec![V::U(5), V::U(1), bytes(2, 32), blob(body)]]
+        );
+    });
+}
+
+#[test]
+fn source_publication_rechecks_the_local_epoch() {
+    let src = source();
+    let sch = schema(&src);
+    let p = plans(&sch);
+    with_store(32, |db, e, _| {
+        let cat = bootstrap(e, &sch);
+        let mut m = Mta::new(&sch, &p, &cat);
+        let body = b"x";
+        let publish = |m: &mut Mta<'_>, e: &mut Eng<'_>, epoch| {
+            with_body(m, db, e, body, |content| {
+                vec![(
+                    "config_version_add",
+                    vec![a(id(1)), u(1), a(bytes(2, 32)), a(content), a(id(epoch))],
+                )]
+            })
+        };
+        assert_eq!(publish(&mut m, e, EPOCH), refused(&m, "epoch"));
+        ok(m.txn(e, OWNER, &[("store_install", vec![a(id(EPOCH))])]));
+        assert_eq!(publish(&mut m, e, EPOCH + 1), refused(&m, "epoch"));
+        assert!(m.query(e, OWNER, "config_version", &[a(id(1))]).is_empty());
+        ok(m.txn(e, OWNER, &[("maintenance_enter", vec![a(id(EPOCH))])]));
+        ok(publish(&mut m, e, EPOCH));
+        assert_eq!(
+            m.query(e, OWNER, "config_version", &[a(id(1))]),
+            [vec![V::U(1), bytes(2, 32), blob(body)]]
+        );
+    });
+}
+
+#[test]
 fn versions_and_materials_are_stored_as_postgres_stores_them() {
     with_install(48, |m, db, e, _| {
         let add_version = |m: &mut Mta<'_>, e: &mut Eng<'_>, n: u8, body: &[u8], length: u64| {
             with_body(m, db, e, body, |content| {
                 vec![(
                     "config_version_add",
-                    vec![a(id(n)), u(length), a(bytes(n, 32)), a(content)],
+                    vec![
+                        a(id(n)),
+                        u(length),
+                        a(bytes(n, 32)),
+                        a(content),
+                        a(id(EPOCH)),
+                    ],
                 )]
             })
         };
@@ -991,6 +1158,7 @@ fn versions_and_materials_are_stored_as_postgres_stores_them() {
                         u(body.len() as u64),
                         a(bytes(n, 32)),
                         a(content),
+                        a(id(EPOCH)),
                     ],
                 )]
             })
@@ -1084,6 +1252,7 @@ fn publish_call(
             u(expected),
             a(id(version)),
             a(bytes(source, 32)),
+            a(id(EPOCH)),
         ],
     )
 }
@@ -1242,10 +1411,23 @@ fn two_versions(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>) {
         ok(with_body(m, db, e, &[v], |content| {
             vec![(
                 "config_version_add",
-                vec![a(id(v)), u(1), a(bytes(sum, 32)), a(content)],
+                vec![a(id(v)), u(1), a(bytes(sum, 32)), a(content), a(id(EPOCH))],
             )]
         }));
     }
+}
+
+#[test]
+fn selection_refuses_a_different_epoch_even_for_matching_sources() {
+    with_install(32, |m, db, e, _| {
+        two_versions(m, db, e);
+        let before = policy(m, e);
+        let mut call = publish_call(1, 0xD1, 0, 0x71, 0xC1);
+        *call.1.last_mut().unwrap() = a(id(EPOCH + 1));
+        assert_eq!(m.txn(e, OWNER, &[call]), refused(m, "epoch"));
+        assert_eq!(policy(m, e), before);
+        ok(m.txn(e, OWNER, &[publish_call(1, 0xD1, 0, 0x71, 0xC1)]));
+    });
 }
 
 #[test]

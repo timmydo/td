@@ -160,14 +160,27 @@ pub fn setup(owner: &mut Conn<'_>, front: &mut Conn<'_>, sh: &Shared) -> Result<
     let sum = td_db::checksum::sha256(&bytes);
     let cfg = cfg.call(
         "config_version_add",
-        vec![by(&VERSION), u(bytes.len() as u64), by(&sum), content],
+        vec![
+            by(&VERSION),
+            u(bytes.len() as u64),
+            by(&sum),
+            content,
+            epoch(sh),
+        ],
     );
     one(owner, cfg, "config_version_add")?;
     one(
         owner,
         Txn::new(Role::Owner).call(
             "selection_publish",
-            vec![by(&sh.op()), by(&[0x11; 32]), u(0), by(&VERSION), by(&sum)],
+            vec![
+                by(&sh.op()),
+                by(&[0x11; 32]),
+                u(0),
+                by(&VERSION),
+                by(&sum),
+                epoch(sh),
+            ],
         ),
         "selection_publish",
     )?;
@@ -184,6 +197,7 @@ pub fn setup(owner: &mut Conn<'_>, front: &mut Conn<'_>, sh: &Shared) -> Result<
                 role.map_or(null(), s),
                 u(0),
                 b(true),
+                epoch(sh),
             ],
         ),
         "account_create",
@@ -200,6 +214,7 @@ pub fn setup(owner: &mut Conn<'_>, front: &mut Conn<'_>, sh: &Shared) -> Result<
                 s("phone"),
                 t(1_000),
                 by(&[0x44; 32]),
+                epoch(sh),
             ],
         ),
         "device_create",

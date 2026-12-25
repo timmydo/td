@@ -881,7 +881,14 @@ fn a_service_reads_its_own_bindings_as_the_views_did() {
 }
 
 fn clear_call(generation: u64, version: u8) -> Call {
-    ("bindings_clear", vec![u(generation), a(id(version))])
+    clear_in(generation, version, EPOCH)
+}
+
+fn clear_in(generation: u64, version: u8, epoch: u8) -> Call {
+    (
+        "bindings_clear",
+        vec![u(generation), a(id(version)), a(id(epoch))],
+    )
 }
 
 fn materials_call(version: u8, login: &str, ids: A) -> Call {
@@ -928,6 +935,11 @@ fn bindings_are_replaced_as_publish_bindings_replaces_them() {
             ("d7_certificate_bindings", vec![]),
         ];
         let cases = vec![
+            (
+                "another epoch with the same generation and version",
+                vec![clear_in(1, VERSION, EPOCH + 1)],
+                refused(m, 0, "epoch"),
+            ),
             (
                 "another generation",
                 vec![clear_call(2, VERSION)],
@@ -1029,6 +1041,7 @@ fn bindings_are_replaced_as_publish_bindings_replaces_them() {
                     u(2),
                     a(bytes(0xC2, 32)),
                     a(blob_of(b"v2")),
+                    a(id(EPOCH)),
                 ],
             )],
         ));
@@ -1040,15 +1053,23 @@ fn bindings_are_replaced_as_publish_bindings_replaces_them() {
                 u(1),
                 a(id(OLD_VERSION)),
                 a(bytes(0xC2, 32)),
+                a(id(EPOCH)),
             ],
         );
         let mut with_selection = dumps.to_vec();
         with_selection.push(("d7_selection", vec![]));
-        let cases = vec![(
-            "the generation the publication replaced",
-            vec![publish.clone(), clear_call(1, VERSION)],
-            refused(m, 1, "conflict"),
-        )];
+        let cases = vec![
+            (
+                "another epoch after publication",
+                vec![publish.clone(), clear_in(2, OLD_VERSION, EPOCH + 1)],
+                refused(m, 1, "epoch"),
+            ),
+            (
+                "the generation the publication replaced",
+                vec![publish.clone(), clear_call(1, VERSION)],
+                refused(m, 1, "conflict"),
+            ),
+        ];
         refusals(m, e, db, OWNER, &[], &with_selection, cases);
         ok(m.txn(
             e,
