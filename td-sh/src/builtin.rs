@@ -6,9 +6,11 @@
 //! table (`process::write_fd`), never straight to `println!`, so a builtin obeys
 //! the redirections in force.
 
+use crate::allocation::{format_in, push_str_in};
 use crate::ast::TimeFormat;
 use crate::exec::{Local, Shell, Sig, R};
 use crate::interrupt::{Interrupts, KEYS};
+use crate::jobs::{Listing, Resumed};
 use crate::process::{self, write_fd};
 use crate::{ast, exec};
 
@@ -68,25 +70,8 @@ fn run_named(sh: &mut Shell, bi: Builtin, argv: &[String]) -> R<()> {
         Builtin::Type => type_of(sh, argv),
         Builtin::Wait => wait(sh, argv),
         Builtin::Jobs => jobs(sh, argv),
-        Builtin::Fg | Builtin::Bg => {
-            if argv.len() > 2 {
-                err_line(sh, "expected at most one jobspec");
-                return status(sh, 2);
-            }
-            let who = sh.listening();
-            let spec = argv.get(1).map(String::as_str);
-            match sh.jobs.resume(spec, matches!(bi, Builtin::Fg), who) {
-                Ok(crate::jobs::Resumed::Background(id)) => {
-                    sh.last_bg = Some(id);
-                    ok(sh)
-                }
-                Ok(crate::jobs::Resumed::Foreground(result)) => process::job_status(sh, result),
-                Err(why) => {
-                    err_line(sh, why);
-                    status(sh, 1)
-                }
-            }
-        }
+        Builtin::Fg => fg(sh, argv),
+        Builtin::Bg => bg(sh, argv),
         Builtin::Alias => alias(sh, argv),
         Builtin::Unalias => unalias(sh, argv),
         Builtin::Exec => exec_cmd(sh, argv),
@@ -99,57 +84,153 @@ fn ok(sh: &mut Shell) -> R<()> {
     Ok(())
 }
 
-/// `jobs [-p]` -- what this shell has running.
+/// `fg [job]` -- go on with a job in the foreground, saying which.
+fn fg(sh: &mut Shell, argv: &[String]) -> R<()> {
+    if argv.len() > 2 {
+        err_line(sh, "expected at most one jobspec");
+        return status(sh, 2);
+    }
+    let at = match sh.jobs.resumable(argv.get(1).map(String::as_str)) {
+        Ok(at) => at,
+        Err(why) => return no_job(sh, argv.get(1), why),
+    };
+    let line = format_in(&sh.allowance, format_args!("{}\n", sh.jobs.text(at)))
+        .map_err(|_| Sig::Allocation)?;
+    out(sh, line.as_bytes())?;
+    let who = sh.listening();
+    match sh.jobs.resume(at, true, who) {
+        Ok(Resumed::Foreground(result)) => process::job_status(sh, result),
+        Ok(Resumed::Group(step)) => crate::group::finish(sh, step),
+        Ok(_) => ok(sh),
+        Err(why) => no_job(sh, argv.get(1), why),
+    }
+}
+
+/// `bg [job...]` -- let stopped jobs go on in the background.
+fn bg(sh: &mut Shell, argv: &[String]) -> R<()> {
+    let mut code = 0;
+    let named = argv.get(1..).unwrap_or(&[]);
+    // With no operand, the current job.
+    let current = named.is_empty().then_some(None);
+    for spec in current.into_iter().chain(named.iter().map(Some)) {
+        let resumed = sh.jobs.resumable(spec.map(String::as_str)).and_then(|at| {
+            let (number, mark) = sh.jobs.label(at);
+            sh.jobs
+                .resume(at, false, Interrupts::Deaf)
+                .map(|resumed| (resumed, at, number, mark))
+        });
+        let line = match resumed {
+            Ok((Resumed::Background(id), at, number, mark)) => {
+                sh.last_bg = Some(id);
+                format_in(
+                    &sh.allowance,
+                    format_args!("[{number}]{mark} {} &\n", sh.jobs.text(at)),
+                )
+            }
+            Ok((_, _, number, _)) => format_in(
+                &sh.allowance,
+                format_args!("job {number} already in background\n"),
+            ),
+            Err(why) => {
+                no_job(sh, spec, why)?;
+                code = 1;
+                continue;
+            }
+        }
+        .map_err(|_| Sig::Allocation)?;
+        out(sh, line.as_bytes())?;
+        code = code.max(sh.status);
+    }
+    status(sh, code)
+}
+
+fn no_job(sh: &mut Shell, spec: Option<&String>, why: &str) -> R<()> {
+    let line = match spec {
+        Some(spec) => format_in(&sh.allowance, format_args!("{spec}: {why}")),
+        None => format_in(&sh.allowance, format_args!("{why}")),
+    }
+    .map_err(|_| Sig::Allocation)?;
+    err_line(sh, &line);
+    status(sh, 1)
+}
+
+/// `jobs [-lprs] [job...]` -- what this shell has running: `-r` and `-s` those
+/// that run and those that are stopped, `-l` with ids and `-p` the ids alone.
 ///
-/// A SUBSHELL has a table of its own and so lists nothing, which is not an
-/// omission but the whole of what the corpus grades: its `jobs | wc -l` case
-/// expects 0 under dash, because dash forks its pipeline stages and the stage
-/// running `jobs` inherits no jobs. td-sh clones per stage for the same reason,
-/// so the 0 falls out rather than being arranged.
-///
-/// `-p` prints ids alone. A listing takes no other options or operands.
+/// A script's subshell has a table of its own and so lists nothing, which is
+/// what the corpus grades: its `jobs | wc -l` case expects 0 under dash, whose
+/// stage running `jobs` inherits no jobs. One of a prompt lists the prompt's, so
+/// that `kill $(jobs -p)` and `jobs | grep ...` do what they say.
 fn jobs(sh: &mut Shell, argv: &[String]) -> R<()> {
-    let mut ids_only = false;
-    let mut rest = argv.iter().skip(1);
-    for arg in rest.by_ref() {
-        // `nextopt`'s asymmetry: `--` ends the options and is consumed, a lone
-        // `-` ends them and is NOT, so it reaches the operand arm below.
+    let outer = sh.outer_jobs.take_if(|_| sh.jobs.is_empty());
+    let Some(outer) = outer else {
+        return list_jobs(sh, argv);
+    };
+    let own = std::mem::replace(&mut sh.jobs, outer);
+    let listed = list_jobs(sh, argv);
+    sh.outer_jobs = Some(std::mem::replace(&mut sh.jobs, own));
+    listed
+}
+
+fn list_jobs(sh: &mut Shell, argv: &[String]) -> R<()> {
+    let mut how = Listing {
+        forget: sh.prompts(),
+        ..Listing::default()
+    };
+    let mut specs = argv.get(1..).unwrap_or(&[]);
+    // `nextopt`'s asymmetry: `--` ends the options and is consumed, a lone
+    // `-` ends them and is NOT, so it is an operand.
+    while let Some((arg, rest)) = specs.split_first() {
         let Some(letters) = arg.strip_prefix('-').filter(|f| !f.is_empty()) else {
-            // Named as an operand so the diagnostic says which mistake it was:
-            // `jobs %1` is a jobspec, not a bad option.
-            err_line(sh, &format!("{arg}: selecting a job is not supported"));
-            return status(sh, 2);
+            break;
         };
+        specs = rest;
         if letters == "-" {
-            break; // the arg was `--`
+            break;
         }
         for c in letters.chars() {
-            if c == 'p' {
-                ids_only = true;
-            } else {
-                err_line(sh, &format!("illegal option -{c}"));
-                return status(sh, 2);
+            match c {
+                'l' => how.long = true,
+                'p' => how.ids_only = true,
+                'r' => how.running = true,
+                's' => how.stopped = true,
+                _ => {
+                    err_line(sh, &format!("illegal option -{c}"));
+                    return status(sh, 2);
+                }
             }
         }
     }
-    if let Some(operand) = rest.next() {
-        err_line(sh, &format!("{operand}: selecting a job is not supported"));
-        return status(sh, 2);
-    }
-    let lines: Vec<String> = if ids_only {
-        sh.jobs.ids().iter().map(u32::to_string).collect()
-    } else {
-        sh.jobs.list()
-    };
     // One write, not one per job: a sibling stage sharing this descriptor would
     // otherwise be able to interleave between two lines of one listing.
-    let mut text = Vec::new();
-    for line in &lines {
-        text.extend_from_slice(line.as_bytes());
-        text.push(b'\n');
+    let mut text = String::new();
+    if specs.is_empty() {
+        text = sh
+            .jobs
+            .list(&sh.allowance, how)
+            .map_err(|_| Sig::Allocation)?;
+    }
+    for spec in specs {
+        let Some(at) = sh.jobs.position(spec) else {
+            err_line(sh, &format!("{spec}: no such job"));
+            return status(sh, 2);
+        };
+        // Those named after it are still to be looked up.
+        let one = Listing {
+            only: Some(at),
+            forget: false,
+            ..how
+        };
+        let line = sh.jobs.list(&sh.allowance, one);
+        push_str_in(
+            &sh.allowance,
+            &mut text,
+            &line.map_err(|_| Sig::Allocation)?,
+        )
+        .map_err(|_| Sig::Allocation)?;
     }
     // `out` sets `$?` (0, or 1 on write error); do not overwrite it.
-    out(sh, &text)
+    out(sh, text.as_bytes())
 }
 
 /// `wait [id...]` -- collect background jobs.
@@ -371,8 +452,21 @@ fn exit(sh: &mut Shell, argv: &[String]) -> R<()> {
         // already exiting with -- not whatever the action's own last command left.
         None => sh.trap_status.unwrap_or(sh.status),
     };
+    // An EXIT trap's own `exit` is past refusing.
+    if sh.prompts() && sh.trap_status.is_none() && refuse_exit(sh) {
+        return status(sh, 1);
+    }
     // No mask of its own: `set_status` and `main` are where a status narrows.
     Err(Sig::Exit(code))
+}
+
+/// Have a prompt stay, once, where leaving it would hang up stopped jobs.
+pub fn refuse_exit(sh: &mut Shell) -> bool {
+    let refuse = sh.jobs.refuse_exit();
+    if refuse {
+        sh.say("There are stopped jobs.\n");
+    }
+    refuse
 }
 
 fn ret(sh: &mut Shell, argv: &[String]) -> R<()> {
@@ -1747,6 +1841,8 @@ fn signal_name(n: u8) -> String {
 /// keeps SIGCHLD under its own control for the same reason. The trap is
 /// recorded and printed like any other; only the kernel is left out of it.
 const SIGCHLD: u8 = 17;
+/// What a prompt with job control ignores: SIGTSTP and SIGTTOU.
+const STOPS: &[u8] = &[20, 22];
 
 /// Whether td-sh may set `signo`'s disposition, asked of the kernel ONCE and
 /// remembered — dash's `sigmode`, and for the same reason: after the first
@@ -1853,6 +1949,9 @@ fn apply_disposition(sh: &mut Shell, signo: u8, want: crate::sys::Disposition) -
         return true;
     }
     let want = match want {
+        crate::sys::Disposition::Default if sh.ignores_stops && STOPS.contains(&signo) => {
+            crate::sys::Disposition::Ignore
+        }
         crate::sys::Disposition::Default => sh.interrupts.unignored(signo),
         other => other,
     };
@@ -1891,6 +1990,26 @@ pub fn start_listening(sh: &mut Shell) {
     for &signo in KEYS {
         if !apply_disposition(sh, signo, crate::sys::Disposition::Default) {
             return;
+        }
+    }
+    if crate::sys::owns_terminal() {
+        ignore_stops(sh, true);
+    }
+}
+
+/// With job control the keys stop jobs and never the shell: Ctrl-Z during work
+/// of its own does nothing, and neither does the job in front stop it for using
+/// the terminal. What the shell becomes with `exec` gets the default back.
+pub fn ignore_stops(sh: &mut Shell, ignore: bool) {
+    sh.ignores_stops = ignore;
+    for &signo in STOPS {
+        let trapped = sh.traps.get(&signo).is_some_and(String::is_empty);
+        if !trapped && may_install(sh, signo) {
+            let wanted = match ignore {
+                true => crate::sys::Disposition::Ignore,
+                false => crate::sys::Disposition::Default,
+            };
+            let _ = crate::process::set_disposition(signo, wanted);
         }
     }
 }
@@ -5067,7 +5186,7 @@ mod tests {
             // job`; what this pins is that `-` reaches that path at all.
             (
                 "jobs -",
-                "td-sh: jobs: line 1: -: selecting a job is not supported\n",
+                "td-sh: jobs: line 1: -: no such job\n",
                 "after=2\n",
                 0,
             ),

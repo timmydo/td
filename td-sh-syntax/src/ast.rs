@@ -661,8 +661,16 @@ pub enum TimeFormat {
     Posix,
 }
 
+/// Where a command stands in its source, in characters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct Pipeline {
+    pub span: Span,
     pub bang: bool,
     /// Only a source read as bash's sets this.
     pub time: Option<TimeFormat>,
@@ -671,6 +679,7 @@ pub struct Pipeline {
 
 #[derive(Clone, Debug)]
 pub struct AndOr {
+    pub span: Span,
     pub first: Pipeline,
     pub rest: Vec<(Conn, Pipeline)>,
 }

@@ -7,7 +7,7 @@
 //! the ordinary `?` operator carries it out to the right handler. A normal
 //! command just leaves its status in `Shell::status`.
 
-use crate::allocation::Reservations;
+use crate::allocation::{format_in, push_str_in, reserve_string_in, Reservations};
 pub use crate::ast::ShellAllowance;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -18,10 +18,11 @@ use std::sync::Arc;
 
 use crate::arith;
 use crate::ast::{
-    AndOr, ArithCmp, Cmd, CondExpr, CondOp, Conn, List, Pipeline, Redir, Sep, Stage, Word,
+    AndOr, ArithCmp, Cmd, CondExpr, CondOp, Conn, List, Pipeline, Redir, Sep, Span, Stage, Word,
 };
 use crate::builtin;
 use crate::expand;
+use crate::group;
 use crate::interrupt::{Interrupted, Interrupts};
 use crate::parser::{self, Aliases};
 use crate::pattern;
@@ -186,6 +187,49 @@ impl Opts {
     }
 }
 
+/// A unit as it was typed, and the part of it that is running.
+pub struct Typed {
+    source: String,
+    running: Span,
+    /// How many functions and other texts the running command is inside. Its
+    /// own place is in one of those, so the unit's part keeps the name.
+    inside: u32,
+}
+
+impl Typed {
+    pub fn new(source: String) -> Self {
+        Self {
+            source,
+            running: Span::default(),
+            inside: 0,
+        }
+    }
+
+    /// The running part.
+    fn part(&self) -> &str {
+        let Span { start, end } = self.running;
+        let byte = |at: u32| {
+            let place = self.source.char_indices().nth(at as usize);
+            place.map_or(self.source.len(), |(byte, _)| byte)
+        };
+        self.source.get(byte(start)..byte(end)).unwrap_or("").trim()
+    }
+}
+
+/// Add `text` to a job's on one line, fit for a terminal.
+fn name_job(sh: &Shell, name: &mut String, text: &str) -> R<()> {
+    let line = text.lines().next().unwrap_or("").trim_end();
+    reserve_string_in(&sh.allowance, name, line.len() + 4).map_err(oom)?;
+    for c in line.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        push_str_in(&sh.allowance, name, c.encode_utf8(&mut [0; 4])).map_err(oom)?;
+    }
+    if line.len() < text.len() {
+        push_str_in(&sh.allowance, name, " ...").map_err(oom)?;
+    }
+    Ok(())
+}
+
 pub struct Shell {
     pub allowance: ShellAllowance,
     #[cfg(test)]
@@ -233,6 +277,8 @@ pub struct Shell {
     /// under `set -u` and expands it to nothing otherwise, where a `0` default
     /// would silently name process zero.
     pub last_bg: Option<u32>,
+    /// The unit being run at a prompt, which is what its jobs are called by.
+    pub typed: Option<Typed>,
     pub opts: Opts,
     /// What a child process is started in and what a relative path resolves
     /// against.
@@ -259,6 +305,9 @@ pub struct Shell {
     /// becomes. Dropped as soon as the command turns out to need this thread, or
     /// may keep it from an answer, since the shell that wrote `&` waits for one.
     pub offer: Option<crate::jobs::Offer>,
+    /// In a clone of a prompt's shell, the prompt's jobs as they were, for
+    /// `jobs` alone: `kill $(jobs -p)`, `jobs | grep …`.
+    pub outer_jobs: Option<crate::jobs::Jobs>,
     /// The process substitutions this shell has open, oldest first. Each holds
     /// this shell's end of one pipe and the thread running the body on the
     /// other end of it.
@@ -314,6 +363,11 @@ pub struct Shell {
     pub interactive: bool,
     /// What SIGINT does here. `listening` is what a wait asks.
     pub interrupts: Interrupts,
+    /// Ctrl-Z does not stop this shell; see `builtin::ignore_stops`.
+    pub ignores_stops: bool,
+    /// The job of a prompt that this shell runs a part of, where the job has a
+    /// process group of its own.
+    pub group: Option<crate::group::Member>,
     /// This shell runs on a thread of its own beside its siblings — a pipeline
     /// stage or a background job, or something nested in one. It is what decides
     /// that the two PROCESS-global mechanisms are not this shell's to touch: the
@@ -583,9 +637,73 @@ impl Shell {
         change(&mut self.traps)
     }
 
+    /// Where the command about to run stands in the unit typed.
+    fn at(&mut self, span: Span) {
+        if let Some(typed) = self.typed.as_mut().filter(|typed| typed.inside == 0) {
+            typed.running = span;
+        }
+    }
+
+    /// Run `body`, whose commands are not the text of the unit typed.
+    fn inside<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        let step = |sh: &mut Self, by: i32| {
+            if let Some(typed) = &mut sh.typed {
+                typed.inside = typed.inside.saturating_add_signed(by);
+            }
+        };
+        step(self, 1);
+        let result = body(self);
+        step(self, -1);
+        result
+    }
+
+    /// Whether this is a prompt's own shell, whose jobs the operator is told of.
+    pub fn prompts(&self) -> bool {
+        self.interactive && !self.cloned
+    }
+
+    /// What to call the job being started: empty where nobody typed it. A
+    /// command inside a function has its words, and what has none there has the
+    /// text of what was typed to run it.
+    pub fn job_text(&self, words: &[String]) -> R<String> {
+        let mut name = String::new();
+        let Some(typed) = self.typed.as_ref() else {
+            return Ok(name);
+        };
+        if typed.inside == 0 || words.is_empty() {
+            name_job(self, &mut name, typed.part())?;
+        } else {
+            for word in words {
+                if !name.is_empty() {
+                    push_str_in(&self.allowance, &mut name, " ").map_err(oom)?;
+                }
+                name_job(self, &mut name, word)?;
+            }
+        }
+        Ok(name)
+    }
+
+    /// `&` has started the job `id`.
+    fn started(&mut self, id: u32) {
+        self.last_bg = Some(id);
+        self.set_status(0);
+        if let Some(number) = self.jobs.number(id).filter(|_| self.prompts()) {
+            let line = format_in(&self.allowance, format_args!("[{number}] {id}\n"));
+            self.say(&line.unwrap_or_default());
+        }
+    }
+
     /// Say something of a prompt's own, which no command is to blame for.
     pub fn say(&self, text: &str) {
         let _ = process::write_fd(self, 2, text.as_bytes());
+    }
+
+    /// Tell the operator what has become of the jobs.
+    pub fn tell_jobs(&mut self) {
+        // Refused memory leaves the news for the next prompt.
+        if let Ok(news) = self.jobs.news(&self.allowance) {
+            self.say(&news);
+        }
     }
 
     /// What this clone, having run its commands, leaves its parent to answer.
@@ -651,6 +769,7 @@ impl Shell {
             funcline: 0,
             status: 0,
             last_bg: None,
+            typed: None,
             random: None,
             opts: Opts::default(),
             logical_cwd: cwd.name().into_owned(),
@@ -669,9 +788,12 @@ impl Shell {
             errexit_suppressed: 0,
             interactive: false,
             interrupts: Interrupts::Fatal,
+            group: None,
+            ignores_stops: false,
             concurrent: false,
             jobs: crate::jobs::Jobs::new(),
             offer: None,
+            outer_jobs: None,
             procsubs: crate::process::ProcSubs::default(),
             procsub_seq: 0,
             in_ps4: false,
@@ -792,6 +914,7 @@ impl Shell {
             funcline: 0,
             status: 0,
             last_bg: None,
+            typed: None,
             opts: Opts::default(),
             logical_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
             cwd: Cwd::at(
@@ -812,9 +935,12 @@ impl Shell {
             errexit_suppressed: 0,
             interactive: false,
             interrupts: Interrupts::Fatal,
+            group: None,
+            ignores_stops: false,
             concurrent: false,
             jobs: crate::jobs::Jobs::new(),
             offer: None,
+            outer_jobs: None,
             procsubs: crate::process::ProcSubs::default(),
             procsub_seq: 0,
             in_ps4: false,
@@ -1316,6 +1442,11 @@ impl Shell {
         Ok(())
     }
 
+    /// The variable, which a clone that has run a pipeline leaves for its parent.
+    pub fn pipestatus(&mut self) -> Option<Var> {
+        self.vars.remove("PIPESTATUS").filter(|_| self.bash)
+    }
+
     /// bash's `PIPESTATUS`: the statuses of the stages just waited for, or the
     /// one status of a command that was no pipeline. Written past a readonly
     /// mark, and not at all where a script or `local` has made the name
@@ -1537,6 +1668,10 @@ fn run_exit_trap(sh: &mut Shell, status: i32) -> i32 {
 /// visible to the next line but not to the rest of its own line. A syntax error
 /// stops the run with status 2, reported as `$0: {what}{error}`.
 pub fn run_source(sh: &mut Shell, src: &str) -> R<()> {
+    sh.inside(|sh| run_text(sh, src))
+}
+
+fn run_text(sh: &mut Shell, src: &str) -> R<()> {
     let mut units = parser::Units::new(&sh.allowance, src, sh.bash);
     loop {
         match units.next_unit(&sh.aliases) {
@@ -1573,6 +1708,12 @@ pub fn run_list(sh: &mut Shell, list: &List) -> R<()> {
             // An ISOLATED subshell, so the job's variable/cwd/option changes
             // cannot leak back, on a THREAD of its own until it is known to be
             // one process -- `jobs.rs` has why, and what a thread costs.
+            sh.at(and_or.span);
+            let text = sh.job_text(&[])?;
+            if let Some(id) = group::background(sh, and_or, &text)? {
+                sh.started(id);
+                continue;
+            }
             match crate::jobs::spawn(process::fork_shell(sh), and_or) {
                 // A job that could not START is the shell failing, not the job
                 // reporting -- said out loud rather than left as a silent 0,
@@ -1588,10 +1729,9 @@ pub fn run_list(sh: &mut Shell, list: &List) -> R<()> {
                 // reason to pretend it is not: it is joined at the end like any
                 // other and only `$!`/`wait` cannot name it. Left where it was
                 // rather than unset, for the reason above.
-                Ok(job) => match sh.jobs.record(job) {
+                Ok(job) => match sh.jobs.record(job, text) {
                     Some(id) => {
-                        sh.last_bg = Some(id);
-                        sh.set_status(0);
+                        sh.started(id);
                     }
                     None => {
                         let _ = diag(sh, "too many jobs to name this one");
@@ -1727,6 +1867,7 @@ fn maybe_errexit(sh: &mut Shell) -> R<()> {
 /// is written however the pipeline ended, an `exit` or `set -e` inside it
 /// included, and `$?` stays the pipeline's.
 fn run_pipeline(sh: &mut Shell, pipe: &Pipeline) -> R<()> {
+    sh.at(pipe.span);
     let Some(format) = pipe.time else {
         return run_untimed(sh, pipe);
     };
@@ -1749,7 +1890,12 @@ fn run_untimed(sh: &mut Shell, pipe: &Pipeline) -> R<()> {
             run_command(sh, &stage.cmd)?;
         }
     } else {
-        process::run_pipeline(sh, &pipe.cmds)?;
+        if sh.prompts() {
+            let cmds = pipe.cmds.clone();
+            group::foreground(sh, move |sh| process::run_pipeline(sh, &cmds))?;
+        } else {
+            process::run_pipeline(sh, &pipe.cmds)?;
+        }
     }
     if pipe.bang {
         sh.set_status(i32::from(sh.status == 0));
@@ -1793,6 +1939,9 @@ pub fn run_command(sh: &mut Shell, cmd: &Cmd) -> R<()> {
 /// Abandon the command list once an interactive shell has counted an interrupt.
 /// Asked at the same choke point, which every turn of a loop passes.
 pub(crate) fn interrupt_pending(sh: &Shell) -> R<()> {
+    if let Some(signal) = sh.group.as_ref().and_then(|job| job.group().checkpoint()) {
+        return Err(Sig::Interrupt(128 + signal));
+    }
     if sh.listening().pending() {
         return Err(Interrupted.into());
     }
@@ -1866,7 +2015,7 @@ fn run_command_dispatch(sh: &mut Shell, cmd: &Cmd) -> R<()> {
         Cmd::Subshell { body, redirs } => {
             let list = body.clone();
             let redirs = redirs.clone();
-            process::run_subshell(sh, &list, &redirs)?;
+            group::foreground(sh, move |sh| process::run_subshell(sh, &list, &redirs))?;
             sh.set_pipestatus(std::iter::once(sh.status))
         }
         Cmd::Group { body, redirs } => with_redirs(sh, redirs, |sh| run_list(sh, body)),
@@ -3112,7 +3261,7 @@ fn call_function(
     // function's `$1`/`$#`.
     let result = match process::apply_redirs(sh, redirs) {
         Ok(process::RedirOutcome::Applied(saved)) => {
-            let r = run_command(sh, &func.body.cmd);
+            let r = sh.inside(|sh| run_command(sh, &func.body.cmd));
             process::restore_redirs(sh, saved);
             r
         }

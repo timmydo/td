@@ -8,7 +8,7 @@
 //! which only the parser knows.
 
 use crate::ast::ShellAllowance;
-use crate::ast::{is_name, Elem, Param, ParamOp, Seg, Subscript, Syn, SynErr, Word};
+use crate::ast::{is_name, Elem, Param, ParamOp, Seg, Span, Subscript, Syn, SynErr, Word};
 use td_std::prelude::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -766,6 +766,8 @@ pub struct Chunk {
 #[derive(Clone, Debug)]
 pub struct Placed {
     pub line: u32,
+    /// The characters read for it: its own, and the blanks before them.
+    pub span: Span,
     pub tok: Tok,
 }
 
@@ -912,6 +914,7 @@ impl Scan {
                     // reports the later one -- `x="a\nb" y=$LINENO` is 2.
                     toks.push(Placed {
                         line: self.lx.sc.line,
+                        span: span(mark.pos, self.lx.sc.pos),
                         tok,
                     });
                     if last {
@@ -953,6 +956,14 @@ impl Scan {
                 }
             }
         }
+    }
+}
+
+fn span(start: usize, end: usize) -> Span {
+    let at = |n| u32::try_from(n).unwrap_or(u32::MAX);
+    Span {
+        start: at(start),
+        end: at(end),
     }
 }
 

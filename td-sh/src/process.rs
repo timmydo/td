@@ -19,6 +19,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -232,7 +233,7 @@ pub fn write_target(sh: &Shell, target: Option<&Fd>, bytes: &[u8]) -> std::io::R
 /// descriptor do, which is what a forking shell gives them anyway.
 fn write_waiting(sh: &Shell, mut sink: &File, bytes: &[u8]) -> std::io::Result<()> {
     let who = sh.listening();
-    if !matches!(who, Interrupts::Abandon(_)) && sh.offer.is_none() {
+    if !who.abandons() && sh.offer.is_none() {
         return sink.write_all(bytes);
     }
     let fd = sink.as_raw_fd();
@@ -319,11 +320,13 @@ pub fn read_byte(sh: &Shell, fd: u32) -> std::io::Result<Option<u8>> {
     let n = match sh.fds.get(fd) {
         Some(Fd::Inherit(0)) => {
             let handle = stdin_raw()?;
+            let _loan = borrow_terminal(sh, fd)?;
             sh.listening().before_read(handle.as_raw_fd())?;
             let mut src: &File = &handle;
             src.read(&mut one)?
         }
         Some(Fd::File(f)) => {
+            let _loan = borrow_terminal(sh, fd)?;
             sh.listening().before_read(f.as_raw_fd())?;
             let mut src: &File = f;
             src.read(&mut one)?
@@ -332,6 +335,17 @@ pub fn read_byte(sh: &Shell, fd: u32) -> std::io::Result<Option<u8>> {
         _ => return Err(std::io::Error::other("descriptor not open for reading")),
     };
     Ok(if n == 0 { None } else { Some(one[0]) })
+}
+
+/// A job of a prompt has the terminal in the shell's place, so a thread of it
+/// that reads the terminal has to have it back meanwhile.
+fn borrow_terminal(sh: &Shell, fd: u32) -> std::io::Result<Option<crate::group::Loan>> {
+    match &sh.group {
+        Some(member) if sh.fds.is_terminal(fd) => {
+            member.group().borrow_terminal(sh.listening()).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Whether a read on `fd` would return without waiting, blocking up to
@@ -373,6 +387,9 @@ pub fn read_ready(sh: &Shell, fd: u32, timeout_ms: i32) -> Result<bool, String> 
         Some(Fd::Null | Fd::WriteBuf(_) | Fd::Closed) | None => {
             return Ok(true);
         }
+    };
+    let Ok(_loan) = borrow_terminal(sh, fd) else {
+        return Ok(true);
     };
     sh.listening().readable_within(raw, timeout_ms)
 }
@@ -841,7 +858,7 @@ fn open_waiting(
     path: &std::path::Path,
     opts: &OpenOptions,
 ) -> std::io::Result<File> {
-    if !matches!(who, Interrupts::Abandon(_)) || !is_fifo(path) {
+    if !who.abandons() || !is_fifo(path) {
         return opts.open(path);
     }
     let (opts, path) = (opts.clone(), path.to_path_buf());
@@ -1364,6 +1381,20 @@ pub(crate) struct InterruptibleChild {
     held: bool,
 }
 
+/// The process group a command runs in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lead {
+    /// The shell's.
+    Shared,
+    /// One of its own, as a prompt's foreground job.
+    Own,
+    /// The same, for one started in the background: it does not wait to be given
+    /// the terminal.
+    Behind,
+    /// That of the job it is a part of.
+    Join(u32),
+}
+
 /// Spawn a child that does NOT inherit the interrupt guard's ignore.
 ///
 /// A disposition is copied when a process is CREATED, and with pipeline stages
@@ -1425,9 +1456,15 @@ pub(crate) struct InterruptibleChild {
 fn spawn_uninherited(
     sh: &mut Shell,
     cmd: &mut Command,
-    controlled: bool,
+    lead: Lead,
     gate: Option<&Gate>,
 ) -> std::io::Result<crate::fd_exec::Child> {
+    let controlled = lead != Lead::Shared;
+    match lead {
+        Lead::Shared => {}
+        Lead::Own | Lead::Behind => drop(cmd.process_group(0)),
+        Lead::Join(group) => drop(i32::try_from(group).map(|group| cmd.process_group(group))),
+    }
     // What THIS shell wants its child to have, which is POSIX's rule: a signal
     // it ignores is inherited ignored, and everything else is default -- a
     // trapped signal included, since the handler is the shell's and the child
@@ -1770,11 +1807,16 @@ impl std::ops::DerefMut for Subshell {
 pub fn fork_shell(sh: &Shell) -> Subshell {
     // Taken before the clone, so the guard's life spans the child's.
     let mask = UmaskScope::capture();
+    let outer_jobs = match &sh.outer_jobs {
+        None if sh.prompts() => Some(sh.jobs.seen(&sh.allowance)),
+        outer => outer.as_ref().map(|jobs| jobs.seen(&sh.allowance)),
+    }
+    .transpose();
     let shell = Shell {
         allowance: sh.allowance.share(),
         #[cfg(test)]
         refusal_probe: sh.refusal_probe.as_ref().map(Arc::clone),
-        allocation_refused: false,
+        allocation_refused: outer_jobs.is_err(),
         bash: sh.bash,
         capture: sh.capture.as_ref().map(Arc::clone),
         vars: sh.vars.clone(),
@@ -1797,6 +1839,7 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
         funcline: sh.funcline,
         status: sh.status,
         last_bg: sh.last_bg,
+        typed: None,
         // CLEARED, not carried: ash does this in `forkchild` with the comment
         // "or else $RANDOM repeats in child" (ash.c:5344), so a subshell reseeds
         // from its own pid rather than replaying the parent's sequence. The
@@ -1824,11 +1867,14 @@ pub fn fork_shell(sh: &Shell) -> Subshell {
         errexit_suppressed: sh.errexit_suppressed,
         interactive: false,
         interrupts: sh.interrupts,
+        group: sh.group.as_ref().map(crate::group::Member::share),
+        ignores_stops: false,
         // Carried, so a subshell inside a stage is still inside the pipeline.
         concurrent: sh.concurrent,
         // Fresh, never cloned: see the field's note.
         jobs: crate::jobs::Jobs::new(),
         offer: None,
+        outer_jobs: outer_jobs.unwrap_or_default(),
         // NOT carried into the clone, exactly as `jobs` is not: the end an
         // entry holds belongs to the shell that opened it, and a clone that
         // dropped one would close a descriptor its parent is still naming.
@@ -2337,8 +2383,15 @@ pub fn exec_replace(sh: &mut Shell, argv: &[String], arg0: Option<&str>) -> R<()
     );
     #[cfg(test)]
     sh.refuse_for_test();
+    let ignored_stops = sh.ignores_stops;
+    if ignored_stops {
+        crate::builtin::ignore_stops(sh, false);
+    }
     // Safe: `CommandExt::exec` returns the error rather than trapping it.
     let e = crate::fd_exec::replace(&sh.allowance, &sh.fds, Some(&sh.cwd), &mut cmd);
+    if ignored_stops {
+        crate::builtin::ignore_stops(sh, true);
+    }
     if e.kind() == std::io::ErrorKind::OutOfMemory {
         let code = sh.allocation_status();
         return failed_exec(sh, code);
@@ -2361,7 +2414,7 @@ fn failed_exec(sh: &mut Shell, code: i32) -> R<()> {
 /// path needs `/proc` mounted; without it the retry fails as
 /// ash's does (busybox's default `CONFIG_BUSYBOX_EXEC_PATH` is the same
 /// file), reporting the script `not found`.
-const SELF_EXE: &str = "/proc/self/exe";
+pub(super) const SELF_EXE: &str = "/proc/self/exe";
 
 /// Whether `text` is `raw` with U+FFFD for what does not decode.
 fn reads_as(raw: &OsStr, text: &str) -> bool {
@@ -2476,21 +2529,101 @@ pub fn exec_external(
     path: Option<&str>,
     arg0: Option<&str>,
 ) -> R<()> {
+    if sh.prompts() && argv.first().is_some_and(|name| name == "kill") {
+        return kill(sh, argv, path, arg0);
+    }
     run_external(sh, argv, path, arg0, false)
 }
 
-/// Spawn `file` as argv[0] `word` for `run_external`. A `controlled` command
-/// leads its own process group, and one that is `launchable` runs behind a
-/// gate; `program` is the name a refusal is reported under.
+/// `kill` at a prompt, which is a program and knows no jobs: a job named by its
+/// `%` spec or by its `$!` becomes the process group it runs in.
+fn kill(sh: &mut Shell, argv: &[String], path: Option<&str>, arg0: Option<&str>) -> R<()> {
+    let mut signal = None;
+    let mut operands = 1;
+    let mut ended = false;
+    while let Some(option) = argv.get(operands).and_then(|arg| arg.strip_prefix('-')) {
+        operands += 1;
+        match option {
+            "-" => {
+                ended = true;
+                break;
+            }
+            "s" | "n" => {
+                signal = argv.get(operands).map(String::as_str);
+                operands += 1;
+            }
+            _ => signal = Some(option),
+        }
+    }
+    let allowance = sh.allowance.share();
+    let mut words = Vec::new();
+    let mut add = |word: std::fmt::Arguments<'_>| {
+        let word = crate::allocation::format_in(&allowance, word).map_err(|_| Sig::Allocation)?;
+        crate::allocation::push_in(&allowance, &mut words, word).map_err(exec::oom)
+    };
+    for word in argv.iter().take(operands) {
+        add(format_args!("{word}"))?;
+    }
+    // A group is a number with a `-`, which is no option past this.
+    if !ended && argv.len() > operands {
+        add(format_args!("--"))?;
+    }
+    let mut named = Vec::new();
+    for word in argv.iter().skip(operands) {
+        let at = if word.starts_with('%') {
+            sh.jobs.position(word)
+        } else {
+            word.parse().ok().and_then(|id| sh.jobs.led_by(id))
+        };
+        match at.map(|at| (at, sh.jobs.leader(at))) {
+            Some((at, Some(id))) => {
+                add(format_args!("-{id}"))?;
+                let job = (at, sh.jobs.pause(at));
+                crate::allocation::push_in(&sh.allowance, &mut named, job).map_err(exec::oom)?;
+            }
+            None if !word.starts_with('%') => add(format_args!("{word}"))?,
+            _ => {
+                let why = crate::allocation::format_in(
+                    &allowance,
+                    format_args!("kill: {word}: no such job"),
+                );
+                let _ = exec::diag(sh, &why.map_err(|_| Sig::Allocation)?);
+                sh.set_status(1);
+                return Ok(());
+            }
+        }
+    }
+    run_external(sh, &words, path, arg0, false)?;
+    let name = signal.map(|name| name.strip_prefix("SIG").unwrap_or(name));
+    let ends = matches!(
+        name,
+        None | Some("TERM" | "15" | "HUP" | "1" | "KILL" | "9")
+    );
+    let resumes = matches!(name, Some("CONT" | "18"));
+    if sh.status == 0 {
+        for (at, _) in &named {
+            if ends {
+                sh.jobs.end(*at);
+            } else if resumes {
+                sh.jobs.go_on(*at);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Spawn `file` as argv[0] `word` for `run_external`. A command that leads a
+/// group of its own runs behind a gate where it is `launchable`; `program` is
+/// the name a refusal is reported under.
 fn launch(
     sh: &mut Shell,
     program: &str,
     file: &OsStr,
     word: &str,
     args: &[&OsStr],
-    controlled: bool,
+    lead: Lead,
 ) -> R<(std::io::Result<crate::fd_exec::Child>, Option<Gate>)> {
-    let gated = controlled && !cfg!(test) && launchable(sh, std::path::Path::new(file));
+    let gated = lead == Lead::Own && !cfg!(test) && launchable(sh, std::path::Path::new(file));
     let file = sh.cwd.program(&sh.allowance, file);
     let file = file.map_err(|_| Sig::Allocation)?;
     if gated {
@@ -2499,10 +2632,7 @@ fn launch(
         }
     }
     let mut cmd = external_command(sh, &file, word, args.iter().copied());
-    if controlled {
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    }
-    Ok((spawn_uninherited(sh, &mut cmd, controlled, None), None))
+    Ok((spawn_uninherited(sh, &mut cmd, lead, None), None))
 }
 
 /// Whether a launcher may exec `file`: an x86-64 ELF program, or a `#!` naming
@@ -2617,8 +2747,7 @@ fn launch_gated(
         crate::fd_exec::LAUNCHER,
         operands.into_iter().chain(args.iter().copied()),
     );
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    match spawn_uninherited(sh, &mut cmd, true, Some(&gate)) {
+    match spawn_uninherited(sh, &mut cmd, Lead::Own, Some(&gate)) {
         Ok(child) => Ok(Some((child, gate))),
         Err(e) if refused_here(&e) => Err(Sig::Allocation),
         Err(_) => Ok(None),
@@ -2706,16 +2835,33 @@ fn run_external(
     // `Command`'s default is the program path. `exec -a` overrides the word.
     let word = arg0.unwrap_or(program);
     let args: Vec<&OsStr> = argv.iter().skip(1).map(OsStr::new).collect();
-    let controlled = sh.interactive && !sh.cloned && !replacing && crate::sys::owns_terminal();
+    let controlled = sh.prompts() && !replacing && crate::sys::owns_terminal();
+    let lead = match &sh.group {
+        _ if controlled => Lead::Own,
+        Some(_) if sh.offer.as_ref().is_some_and(crate::jobs::Offer::stands) => Lead::Behind,
+        Some(member) => Lead::Join(member.group().id()),
+        None => Lead::Shared,
+    };
+    let text = if controlled {
+        sh.job_text(argv)?
+    } else {
+        String::new()
+    };
     if controlled {
         sh.jobs
-            .reserve_terminal(&sh.allowance)
+            .make_room(&sh.allowance)
             .map_err(|_| Sig::Allocation)?;
     }
     // One that has already come would not reach the child.
     exec::interrupt_pending(sh)?;
-    let (mut spawned, mut gate) =
-        launch(sh, program, resolved.as_os_str(), word, &args, controlled)?;
+    let place = match (lead, &sh.group) {
+        (Lead::Join(_), Some(member)) => match member.group().enter() {
+            Ok(place) => Some(place),
+            Err(signal) => return Err(Sig::Interrupt(128 + signal)),
+        },
+        _ => None,
+    };
+    let (mut spawned, mut gate) = launch(sh, program, resolved.as_os_str(), word, &args, lead)?;
     // A file the kernel will not execute -- no `#!`, not an ELF -- is a
     // script for THIS shell, as POSIX asks and ash does: `tryexec`
     // (ash.c:8267) re-executes its own binary with the script as its first
@@ -2736,14 +2882,7 @@ fn run_external(
         let mut script: Vec<&OsStr> = vec![OsStr::new("--"), OsStr::new(&name)];
         script.extend(args.iter().copied());
         let shell = if sh.bash { "bash" } else { "sh" };
-        (spawned, gate) = launch(
-            sh,
-            program,
-            OsStr::new(SELF_EXE),
-            shell,
-            &script,
-            controlled,
-        )?;
+        (spawned, gate) = launch(sh, program, OsStr::new(SELF_EXE), shell, &script, lead)?;
     }
 
     let mut child = match spawned {
@@ -2785,14 +2924,22 @@ fn run_external(
         let mut task = crate::fd_exec::TerminalJob::new(child, gate);
         let result = task.foreground(false, who);
         if task.exited.is_none() {
-            sh.jobs.remember_terminal(task);
+            sh.jobs.remember_terminal(task, text);
         }
         result
     } else {
-        // One that came before the child did not reach it, and stays pending.
-        let unanswered = who.pending();
-        child
-            .wait()
+        let mut place = place;
+        if let Some(place) = &mut place {
+            place.joined(child.id());
+        }
+        // One that came before the child did not reach it, and stays pending. One
+        // that came as it started may have: it did if the child lives through it.
+        let unanswered = who.pending() && !lives_through_interrupts(sh, child.id());
+        let ended = match place {
+            Some(place) => place.wait(child.id()),
+            None => child.wait(),
+        };
+        ended
             .inspect(|status| {
                 if ended_by_interrupt(*status) {
                     who.catch_up();
@@ -2817,6 +2964,23 @@ fn run_external(
     }
 }
 
+/// Whether the process `pid` catches or ignores SIGINT.
+fn lives_through_interrupts(sh: &Shell, pid: u32) -> bool {
+    let path = crate::allocation::format_in(&sh.allowance, format_args!("/proc/{pid}/status"));
+    let status = path
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let status = status.unwrap_or_default();
+    status
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("SigCgt:")
+                .or(line.strip_prefix("SigIgn:"))
+        })
+        .filter_map(|set| u64::from_str_radix(set.trim(), 16).ok())
+        .any(|set| set & 1 << (SIGINT - 1) != 0)
+}
+
 /// Whether a command that shares the terminal's group with this shell was ended
 /// by the interrupt both of them got. One that ends any other way has answered
 /// it, as an editor or a nested shell does. A script td-sh ran says so with a
@@ -2827,16 +2991,24 @@ fn ended_by_interrupt(status: std::process::ExitStatus) -> bool {
 
 /// A stop or a keyboard interrupt abandons the current interactive unit.
 pub(super) fn job_status(sh: &mut Shell, status: std::process::ExitStatus) -> R<()> {
+    if let Some(signal) = status.stopped_signal() {
+        return job_stopped(sh, signal);
+    }
     let code = crate::jobs::status_code(status);
     sh.set_status(code);
-    if status.stopped_signal().is_some() {
-        let _ = write_fd(sh, 2, b"\nStopped\n");
-        return Err(Sig::Interrupt(code));
-    }
     if status.signal() == Some(i32::from(SIGINT)) && dies_of_interrupt(sh) {
         return Err(Sig::Interrupt(code));
     }
     Ok(())
+}
+
+/// A stop abandons the unit too, once the operator has been told of it.
+pub(super) fn job_stopped(sh: &mut Shell, signal: i32) -> R<()> {
+    sh.set_status(128 + signal);
+    // The cursor is past the terminal's `^Z`.
+    let _ = write_fd(sh, 2, b"\n");
+    sh.tell_jobs();
+    Err(Sig::Interrupt(128 + signal))
 }
 
 /// `command -p`'s default utility path: ash's `bb_default_path`, which is
@@ -3183,7 +3355,7 @@ mod tests {
                 for _ in 0..100 {
                     let mut command = std::process::Command::new("/bin/sh");
                     command.args(["-c", ":"]);
-                    super::spawn_uninherited(&mut sh, &mut command, false, None)
+                    super::spawn_uninherited(&mut sh, &mut command, super::Lead::Shared, None)
                         .unwrap()
                         .wait()
                         .unwrap();

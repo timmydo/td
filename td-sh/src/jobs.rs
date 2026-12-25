@@ -49,12 +49,20 @@
 //! `td-sh -c '{ sleep 100; } &'` takes the full 100 seconds where bash returns
 //! at once. That is the wrong end state and it is bounded by the same thing job
 //! control is -- a list in a PROCESS of its own, which needs `fork(2)` or a
-//! re-exec. Only standalone foreground external jobs have a group to resume. It
-//! is a visible failure rather than a silent one, which is the trade this crate
-//! takes everywhere else.
+//! re-exec. It is a visible failure rather than a silent one, which is the trade
+//! this crate takes everywhere else.
+//!
+//! A PROMPT'S JOBS each have a process group, so that the terminal's keys, `fg`,
+//! `bg` and `kill` have something to act on. A foreground program and a program
+//! started with `&` lead their own; `group.rs` has what else a prompt runs, whose
+//! `$!` is the PID of the process that leads the group. The prompt keeps the text
+//! of each job, tells of what stopped or ended before it prompts again, and then
+//! forgets what ended, except its status for `wait`. A stopped job does not hold
+//! the shell up when it leaves: the kernel hangs it up, and the first try to leave
+//! only warns.
 //!
 //! A JOB'S STDIN IS `/dev/null`, which POSIX 2.9.3 requires of an asynchronous
-//! list wherever job control is disabled, including these threaded lists. It reads as a nicety
+//! list wherever job control is disabled, which is all but at a prompt. It reads as a nicety
 //! and is the opposite: the script's own stdin is one descriptor with one
 //! offset, and `sh < script` reads the script through the very descriptor its
 //! commands share, deliberately, so that `cat` in a script sees the lines the
@@ -71,11 +79,14 @@
 //! either, the position query being a second syscall that races the same way.
 //! Both were tried and measured still broken. The descriptor was the bug.
 
+use crate::allocation::{self, FormatError, Reservations};
 use crate::ast::{AndOr, Cmd};
-use crate::exec::{self, Sig};
+use crate::exec::{self, Sig, R};
 use crate::fd_exec::{Child, TerminalJob};
+use crate::group::{GroupJob, Pause, Step};
 use crate::interrupt::{Interrupted, Interrupts, Worker};
 use crate::process::{self, Subshell};
+use std::io::ErrorKind;
 use std::os::unix::process::ExitStatusExt;
 use std::sync::Mutex;
 
@@ -89,8 +100,14 @@ pub(super) fn status_code(status: std::process::ExitStatus) -> i32 {
 }
 
 pub(super) enum Resumed {
+    /// Ctrl-C came before the job had the terminal. The list that brought it
+    /// forward answers that.
+    Interrupted,
     Background(u32),
+    /// In the background, where it was running all along.
+    Already,
     Foreground(std::process::ExitStatus),
+    Group(Step),
 }
 
 /// Where a job's thread hands over the process its command became.
@@ -100,6 +117,11 @@ impl Offer {
     /// Have `&` wait no longer: the job stays with its thread.
     pub fn withdraw(&self) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Whether `&` still waits for it.
+    pub fn stands(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Hand `child` over, or have it back where `&` has gone on without it.
@@ -122,7 +144,10 @@ enum Task {
     /// foreground.
     Process(Child),
     Terminal(TerminalJob),
+    Group(GroupJob),
     Done(i32),
+    /// Another shell's, running or stopped by a signal when it was `seen`.
+    Seen(Option<i32>),
 }
 
 impl Task {
@@ -158,6 +183,14 @@ static NEXT_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 /// list, and is the answer an id nobody kept would get anyway.
 const REMEMBERED: usize = 4096;
 
+/// A job as the operator last heard of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Heard {
+    Running,
+    Stopped,
+    Done,
+}
+
 struct Job {
     /// The `%N` number: small, 1-based, and REUSED once a job leaves the table,
     /// which is what makes `%1` the first job again after a `wait`. Distinct
@@ -169,6 +202,51 @@ struct Job {
     /// nothing can spell it.
     id: Option<u32>,
     task: Task,
+    /// The command as it was typed at a prompt, or empty in a script, which
+    /// keeps no text.
+    text: String,
+    heard: Heard,
+}
+
+impl Job {
+    fn state(&self) -> Heard {
+        match &self.task {
+            Task::Done(_) => Heard::Done,
+            Task::Group(job) if job.stopped.is_some() => Heard::Stopped,
+            Task::Terminal(task) if task.stopped.is_some() => Heard::Stopped,
+            Task::Seen(Some(_)) => Heard::Stopped,
+            _ => Heard::Running,
+        }
+    }
+}
+
+/// What ended a job that did not leave with 0, in bash's words. A shell run by
+/// the job reports a signal as this same status.
+fn ending(code: i32) -> Option<&'static str> {
+    Some(match code.checked_sub(128)? {
+        1 => "Hangup",
+        2 => "Interrupt",
+        3 => "Quit",
+        6 => "Aborted",
+        9 => "Killed",
+        11 => "Segmentation fault",
+        13 => "Broken pipe",
+        15 => "Terminated",
+        _ => return None,
+    })
+}
+
+/// Which jobs `jobs` lists, and how much of each.
+#[derive(Clone, Copy, Default)]
+pub struct Listing {
+    pub ids_only: bool,
+    pub long: bool,
+    pub running: bool,
+    pub stopped: bool,
+    /// One job, by its place in the table.
+    pub only: Option<usize>,
+    /// Drop the finished jobs once they are listed, as a prompt does.
+    pub forget: bool,
 }
 
 /// The shell's own background jobs. Not inherited by a clone: a subshell cannot
@@ -186,6 +264,12 @@ pub struct Jobs {
     free: std::collections::BinaryHeap<std::cmp::Reverse<u32>>,
     /// The next number never yet handed out, used when `free` is empty.
     next_number: u32,
+    /// The statuses of jobs a prompt has reported and dropped, for `wait`.
+    forgotten: std::collections::VecDeque<(u32, i32)>,
+    /// `refuse_exit` refused in this unit.
+    warned: bool,
+    /// It refused in the one before.
+    leaving: bool,
 }
 
 impl Jobs {
@@ -194,7 +278,36 @@ impl Jobs {
             jobs: Vec::new(),
             free: std::collections::BinaryHeap::new(),
             next_number: 1,
+            forgotten: std::collections::VecDeque::new(),
+            warned: false,
+            leaving: false,
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// The table as another shell may list it, with nothing in it to wait for.
+    pub fn seen(&self, room: &impl Reservations) -> Result<Self, allocation::Error> {
+        let mut seen = Self::new();
+        allocation::reserve_vec(room, &mut seen.jobs, self.jobs.len())?;
+        for job in &self.jobs {
+            seen.jobs.push(Job {
+                number: job.number,
+                id: job.id,
+                task: match &job.task {
+                    Task::Done(code) => Task::Done(*code),
+                    Task::Seen(stopped) => Task::Seen(*stopped),
+                    Task::Terminal(task) => Task::Seen(task.stopped),
+                    Task::Group(group) => Task::Seen(group.stopped),
+                    Task::Thread(_) | Task::Process(_) => Task::Seen(None),
+                },
+                text: allocation::string_in(room, &job.text)?,
+                heard: job.heard,
+            });
+        }
+        Ok(seen)
     }
 
     /// Give a number back, so the lowest free one is reused -- which is what
@@ -238,6 +351,11 @@ impl Jobs {
                         }
                     }
                 }
+                Task::Group(group) => {
+                    if let Ok(Some(Step::Done(outcome))) = group.look(0) {
+                        job.task = Task::Done(outcome.code());
+                    }
+                }
                 _ => {}
             }
         }
@@ -275,13 +393,13 @@ impl Jobs {
     /// un-waitable, silently. The bound is 2^32 - 2^30 jobs in one shell, which
     /// nothing reaches by accident; a shell that does is out of a resource and
     /// says so.
-    pub fn record(&mut self, started: Started) -> Option<u32> {
+    pub fn record(&mut self, started: Started, text: String) -> Option<u32> {
         self.reap();
         let handle = match started {
             Started::Thread(handle) => handle,
             Started::Process(child) => {
                 let pid = child.id();
-                self.add_process(pid, Task::Process(child));
+                self.remember(pid, Task::Process(child), text);
                 return Some(pid);
             }
         };
@@ -296,31 +414,35 @@ impl Jobs {
                 |n| n.checked_add(1),
             )
             .ok();
-        self.add(id, Task::Thread(handle));
+        self.add(id, Task::Thread(handle), text);
         id
     }
 
-    pub fn reserve_terminal(
+    pub fn make_room(
         &mut self,
         allowance: &impl crate::allocation::Reservations,
     ) -> Result<(), crate::allocation::Error> {
         crate::allocation::reserve_vec(allowance, &mut self.jobs, 1)
     }
 
-    pub fn remember_terminal(&mut self, task: TerminalJob) {
-        self.add_process(task.child.id(), Task::Terminal(task));
+    pub fn remember_terminal(&mut self, task: TerminalJob, text: String) {
+        self.remember(task.child.id(), Task::Terminal(task), text);
     }
 
-    fn add_process(&mut self, pid: u32, task: Task) {
+    pub fn remember_group(&mut self, job: GroupJob, text: String) {
+        self.remember(job.id(), Task::Group(job), text);
+    }
+
+    fn remember(&mut self, pid: u32, task: Task, text: String) {
         // The kernel can reuse a PID once its old status has been collected.
         if let Some(at) = self.jobs.iter().position(|j| j.id == Some(pid)) {
             let old = self.jobs.remove(at);
             self.release(old.number);
         }
-        self.add(Some(pid), task);
+        self.add(Some(pid), task, text);
     }
 
-    fn add(&mut self, id: Option<u32>, task: Task) {
+    fn add(&mut self, id: Option<u32>, task: Task, text: String) {
         // The lowest number not currently in use, as both references do.
         let number = match self.free.pop() {
             Some(std::cmp::Reverse(n)) => n,
@@ -330,7 +452,13 @@ impl Jobs {
                 n
             }
         };
-        self.jobs.push(Job { number, id, task });
+        self.jobs.push(Job {
+            number,
+            id,
+            task,
+            text,
+            heard: Heard::Running,
+        });
     }
 
     /// Prefer a stopped job, then a running terminal job. Retained statuses
@@ -339,8 +467,9 @@ impl Jobs {
         (0..=2).flat_map(move |priority| {
             self.jobs.iter().rev().filter(move |job| {
                 let rank = match &job.task {
-                    Task::Terminal(task) if task.stopped.is_some() => 0,
-                    Task::Terminal(_) => 1,
+                    Task::Terminal(_) | Task::Group(_) | Task::Seen(_) => {
+                        u8::from(job.state() != Heard::Stopped)
+                    }
                     _ => 2,
                 };
                 rank == priority
@@ -348,96 +477,143 @@ impl Jobs {
         })
     }
 
-    /// The id a `%…` jobspec names, or `None` if this shell has no such job.
-    ///
-    /// Only the four spellings POSIX gives without a command name: `%N`, and
-    /// `%%`/`%+` (the current job) and `%-` (the previous one). `%name` and
-    /// `%?string` search the COMMAND TEXT, which this shell does not keep --
-    /// see `list` -- so they are refused rather than guessed at.
-    pub fn spec_id(&self, spec: &str) -> Option<u32> {
-        let rest = spec.strip_prefix('%')?;
-        let job = match rest {
-            "%" | "+" => self.recent().next(),
-            "-" => self.recent().nth(1),
-            digits if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
-                let number: u32 = digits.parse().ok()?;
-                // `position` + `get` rather than the searching adaptor: this
-                // file is embedded verbatim in the td-sh RECIPE, and the ladder
-                // guard scans that text for the host findutils tools as bare
-                // tokens -- comments included, so the name cannot be written
-                // here either. The recipe documents the rule; this is the first
-                // module to have tripped it.
-                self.jobs
-                    .iter()
-                    .position(|j| j.number == number)
-                    .and_then(|at| self.jobs.get(at))
+    /// The place in the table a `%…` jobspec names, or `None` if this shell has
+    /// no such job: `%N`, `%%`/`%+` (the current job), `%-` (the previous one),
+    /// and by its text `%name`, which it begins with, and `%?text`, which it
+    /// has in it. A name two jobs answer to is neither's.
+    pub fn position(&self, spec: &str) -> Option<usize> {
+        let rest = spec.strip_prefix('%').filter(|rest| !rest.is_empty())?;
+        let number = match rest {
+            "%" | "+" => self.recent().next()?.number,
+            "-" => self.recent().nth(1)?.number,
+            digits if digits.bytes().all(|b| b.is_ascii_digit()) => digits.parse().ok()?,
+            name => {
+                let within = name.strip_prefix('?').filter(|part| !part.is_empty());
+                let mut named = self.jobs.iter().filter(|job| match within {
+                    Some(part) => job.text.contains(part),
+                    None => job.text.starts_with(name),
+                });
+                let first = named.next()?.number;
+                return self.place(first).filter(|_| named.next().is_none());
             }
-            _ => None,
         };
-        job?.id
+        self.place(number)
+    }
+
+    fn place(&self, number: u32) -> Option<usize> {
+        self.jobs.iter().position(|job| job.number == number)
+    }
+
+    pub fn spec_id(&self, spec: &str) -> Option<u32> {
+        self.jobs.get(self.position(spec)?)?.id
+    }
+
+    /// The marks of the current and the previous job.
+    fn marks(&self) -> (Option<u32>, Option<u32>) {
+        let mut recent = self.recent().map(|job| job.number);
+        (recent.next(), recent.next())
+    }
+
+    /// The places of the jobs in the order of their numbers, which reuse can
+    /// leave the table out of: collect `%2` of three, start a fourth, and it
+    /// reads 1, 3, 2.
+    fn numbered(&self, room: &impl Reservations) -> Result<Vec<usize>, FormatError> {
+        let refused = |_| FormatError::Allocation;
+        let mut order = allocation::with_capacity_in(room, self.jobs.len()).map_err(refused)?;
+        for at in 0..self.jobs.len() {
+            allocation::push_in(room, &mut order, at).map_err(refused)?;
+        }
+        order.sort_unstable_by_key(|&at| self.jobs.get(at).map(|job| job.number));
+        Ok(order)
     }
 
     /// One line per job, for the `jobs` builtin: the `%N` number, whether it is
-    /// the current (`+`) or previous (`-`) one, its state, and its id.
-    ///
-    /// What is NOT here is the COMMAND, which both references print and this
-    /// cannot: the AST carries no source span, so the text the operator typed is
-    /// gone by the time a job exists, and reconstructing it from the tree would
-    /// print something that is not what they wrote. The corpus never sees this
-    /// -- its one `jobs` case runs inside a pipeline, whose stage has a table of
-    /// its own and so has nothing to list -- which is why an approximation
-    /// would be graded by nobody and believed by an operator.
-    ///
-    /// Sorted by NUMBER rather than by the table's own order, which reuse can
-    /// leave out of step: collect `%2` of three, start a fourth, and the table
-    /// reads 1, 3, 2. The `+`/`-` marks stay positional, since they are about
-    /// which job is current and not about where it sits.
-    pub fn list(&mut self) -> Vec<String> {
+    /// the current (`+`) or previous (`-`) one, its state, and its command --
+    /// in a script, whose jobs have no text, its id.
+    pub fn list(&mut self, room: &impl Reservations, how: Listing) -> Result<String, FormatError> {
         // Reaped FIRST, or a job that has already finished is reported
         // `Running`: nothing else joins a thread, so without this the state
         // shown is whatever was true when the last `&` ran. Measured saying
         // `Running` for a job that had exited a fifth of a second earlier.
         self.reap();
-        let mut recent = self.recent();
-        let current = recent.next().map(|j| j.number);
-        let previous = recent.next().map(|j| j.number);
-        let mut lines: Vec<(u32, String)> = self
-            .jobs
-            .iter()
-            .map(|job| {
-                let mark = if Some(job.number) == current {
-                    '+'
-                } else if Some(job.number) == previous {
-                    '-'
-                } else {
-                    ' '
-                };
-                let done;
-                let state = match &job.task {
-                    Task::Done(0) => "Done",
-                    Task::Done(code) => {
-                        done = format!("Done({code})");
-                        &done
-                    }
-                    Task::Terminal(task) if task.stopped.is_some() => "Stopped",
-                    _ => "Running",
-                };
-                let line = match job.id {
-                    Some(id) => format!("[{}] {mark} {state}\t{id}", job.number),
-                    None => format!("[{}] {mark} {state}", job.number),
-                };
-                (job.number, line)
-            })
-            .collect();
-        lines.sort_by_key(|(number, _)| *number);
-        lines.into_iter().map(|(_, line)| line).collect()
+        let marks = self.marks();
+        let mut out = String::new();
+        for at in self.numbered(room)? {
+            let Some(job) = self.jobs.get_mut(at) else {
+                continue;
+            };
+            let state = job.state();
+            if how.only.is_some_and(|only| only != at)
+                || how.running && state != Heard::Running
+                || how.stopped && state != Heard::Stopped
+            {
+                continue;
+            }
+            if how.ids_only {
+                if let Some(id) = job.id {
+                    allocation::write_fmt_in(room, &mut out, format_args!("{id}\n"))?;
+                }
+                continue;
+            }
+            describe(room, &mut out, job, marks, how.long)?;
+            job.heard = state;
+        }
+        if how.forget {
+            self.forget_heard(room);
+        }
+        Ok(out)
     }
 
-    /// The ids of the jobs in the table, for `jobs -p`. Reaped first, for
-    /// `list`'s reason.
-    pub fn ids(&mut self) -> Vec<u32> {
+    /// What has happened to the jobs of a prompt since it last said so: each
+    /// that has stopped or ended. One that has ended leaves the table, and
+    /// `wait` can still ask for its status by id.
+    pub fn news(&mut self, room: &impl Reservations) -> Result<String, FormatError> {
         self.reap();
-        self.jobs.iter().filter_map(|j| j.id).collect()
+        let marks = self.marks();
+        let mut out = String::new();
+        if self.jobs.iter().all(|job| job.heard == job.state()) {
+            return Ok(out);
+        }
+        for at in self.numbered(room)? {
+            let Some(job) = self.jobs.get_mut(at) else {
+                continue;
+            };
+            let state = job.state();
+            if job.heard != state && state != Heard::Running {
+                describe(room, &mut out, job, marks, false)?;
+            }
+            job.heard = state;
+        }
+        self.forget_heard(room);
+        Ok(out)
+    }
+
+    fn forget_heard(&mut self, room: &impl Reservations) {
+        while let Some(at) = self.jobs.iter().position(|job| job.heard == Heard::Done) {
+            let job = self.jobs.remove(at);
+            self.release(job.number);
+            if let (Some(id), Task::Done(code)) = (job.id, job.task) {
+                if self.forgotten.len() >= REMEMBERED {
+                    self.forgotten.pop_front();
+                }
+                // Without room for it, `wait` answers as for any unknown id.
+                let _ = allocation::push_back(room, &mut self.forgotten, (id, code));
+            }
+        }
+    }
+
+    /// Whether leaving now would hang up a stopped job that the operator has
+    /// not been told of. `leaving` is the prompt's: one refusal is enough.
+    pub fn refuse_exit(&mut self) -> bool {
+        self.reap();
+        let refuse = !self.leaving && self.jobs.iter().any(|job| job.state() == Heard::Stopped);
+        self.warned = refuse;
+        refuse
+    }
+
+    /// Whether the unit about to run comes straight after such a refusal.
+    pub fn next_unit(&mut self) {
+        self.leaving = std::mem::take(&mut self.warned);
     }
 
     /// `wait` with no operands: collect every job, discarding statuses. POSIX
@@ -471,20 +647,40 @@ impl Jobs {
     /// the table.
     pub fn join_threads(&mut self, who: Interrupts) -> Result<(), Interrupted> {
         for job in self.jobs.iter_mut().rev() {
-            if let Task::Thread(worker) = &job.task {
-                worker.wait(who)?;
-                job.task.settle();
+            match &mut job.task {
+                Task::Thread(worker) => {
+                    worker.wait(who)?;
+                    job.task.settle();
+                }
+                Task::Group(group) if group.stopped.is_none() => {
+                    if let Some(Step::Done(outcome)) = group.wait(who)? {
+                        job.task = Task::Done(outcome.code());
+                    }
+                }
+                _ => {}
             }
         }
         self.reap();
         Ok(())
     }
 
+    /// Whether `join_threads` has any to wait for.
+    pub fn any_running(&self) -> bool {
+        self.jobs.iter().any(|job| match &job.task {
+            Task::Thread(_) => true,
+            Task::Group(group) => group.stopped.is_none(),
+            Task::Process(_) | Task::Terminal(_) | Task::Done(_) | Task::Seen(_) => false,
+        })
+    }
+
     pub fn wait_id(&mut self, id: u32, who: Interrupts) -> Result<Option<i32>, Interrupted> {
-        match self.jobs.iter().position(|j| j.id == Some(id)) {
-            Some(at) => self.wait_at(at, who),
-            None => Ok(None),
+        if let Some(at) = self.jobs.iter().position(|j| j.id == Some(id)) {
+            return self.wait_at(at, who);
         }
+        let told = self.forgotten.iter().rposition(|(told, _)| *told == id);
+        Ok(told
+            .and_then(|at| self.forgotten.remove(at))
+            .map(|(_, code)| code))
     }
 
     fn wait_at(&mut self, at: usize, who: Interrupts) -> Result<Option<i32>, Interrupted> {
@@ -502,48 +698,228 @@ impl Jobs {
                 job.task = Task::Done(status);
             }
             Task::Process(child) => job.task = Task::Done(wait_process(child, who)?),
+            Task::Group(group) => match group.wait(who)? {
+                Some(Step::Done(outcome)) => job.task = Task::Done(outcome.code()),
+                Some(Step::Stopped(signal)) => return Ok(Some(128 + signal)),
+                None => return Ok(None),
+            },
             Task::Thread(worker) => worker.wait(who)?,
-            Task::Done(_) => {}
+            Task::Done(_) | Task::Seen(_) => {}
         }
         let job = self.jobs.remove(at);
         self.release(job.number);
         Ok(match job.task {
             Task::Done(code) => Some(code),
             Task::Thread(worker) => Some(worker.finish().unwrap_or(128)),
-            Task::Process(_) | Task::Terminal(_) => None,
+            Task::Process(_) | Task::Terminal(_) | Task::Group(_) | Task::Seen(_) => None,
         })
+    }
+
+    /// The job with a process group of its own that `id` leads.
+    pub fn led_by(&self, id: u32) -> Option<usize> {
+        let at = self.jobs.iter().position(|job| job.id == Some(id))?;
+        self.leader(at).map(|_| at)
+    }
+
+    /// The process that leads the job's group, where it has one.
+    pub fn leader(&self, at: usize) -> Option<u32> {
+        let job = self.jobs.get(at)?;
+        job.id
+            .filter(|_| matches!(job.task, Task::Terminal(_) | Task::Group(_)))
+    }
+
+    /// No program joins the job's group until the answer is dropped.
+    pub fn pause(&self, at: usize) -> Option<Pause> {
+        match &self.jobs.get(at)?.task {
+            Task::Group(group) => Some(group.pause()),
+            _ => None,
+        }
+    }
+
+    /// Let a job that is stopped go on where it is.
+    pub fn go_on(&mut self, at: usize) {
+        // An error is a job that has gone by itself.
+        let _ = match self.jobs.get_mut(at).map(|job| &mut job.task) {
+            Some(Task::Terminal(task)) => task.resume(),
+            Some(Task::Group(group)) if group.stopped.is_some() => group.go_on(),
+            _ => Ok(()),
+        };
+    }
+
+    /// Let a job have the signal it was sent, which is to end it: a stopped one
+    /// gets it when it goes on, and one with threads has them told.
+    pub fn end(&mut self, at: usize) {
+        self.go_on(at);
+        for _ in 0..2000 {
+            self.reap();
+            match self.jobs.get(at).map(|job| &job.task) {
+                Some(Task::Group(group)) if !group.killed() => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// The place of the job `fg` or `bg` is to act on.
+    pub fn resumable(&mut self, spec: Option<&str>) -> Result<usize, &'static str> {
+        self.reap();
+        let at = self
+            .position(spec.unwrap_or("%+"))
+            .ok_or(if spec.is_none() {
+                "no current job"
+            } else {
+                "no such job"
+            })?;
+        match self.jobs.get(at).map(|job| &job.task) {
+            Some(Task::Terminal(_) | Task::Group(_)) => Ok(at),
+            Some(Task::Done(_)) => Err("job has terminated"),
+            _ => Err("job is not under terminal control"),
+        }
+    }
+
+    pub fn text(&self, at: usize) -> &str {
+        self.jobs.get(at).map_or("", |job| &job.text)
+    }
+
+    /// `[1]+`, as `bg` begins its line.
+    pub fn label(&self, at: usize) -> (u32, char) {
+        let number = self.jobs.get(at).map_or(0, |job| job.number);
+        (number, mark(self.marks(), number))
+    }
+
+    /// The number of the job `id` names.
+    pub fn number(&self, id: u32) -> Option<u32> {
+        let named = self.jobs.iter().rev().filter(|job| job.id == Some(id));
+        named.map(|job| job.number).next()
     }
 
     pub fn resume(
         &mut self,
-        spec: Option<&str>,
+        at: usize,
         foreground: bool,
         who: Interrupts,
     ) -> Result<Resumed, &'static str> {
-        self.reap();
-        let at = self
-            .spec_id(spec.unwrap_or("%+"))
-            .and_then(|id| self.jobs.iter().position(|j| j.id == Some(id)))
-            .ok_or("no such job")?;
         let job = self.jobs.get_mut(at).ok_or("no such job")?;
-        let Task::Terminal(task) = &mut job.task else {
-            return Err("job is not under terminal control");
+        job.heard = Heard::Running;
+        let task = match &mut job.task {
+            Task::Terminal(task) => task,
+            Task::Group(group) => {
+                if !foreground {
+                    if group.stopped.is_none() {
+                        return Ok(Resumed::Already);
+                    }
+                    group.go_on().map_err(|_| "cannot continue job")?;
+                    return Ok(Resumed::Background(group.id()));
+                }
+                let step = match group.foreground(true, who) {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {
+                        return Ok(Resumed::Interrupted);
+                    }
+                    step => step.map_err(|_| "cannot foreground job")?,
+                };
+                self.left(at, matches!(step, Step::Done(_)));
+                return Ok(Resumed::Group(step));
+            }
+            _ => return Err("job is not under terminal control"),
         };
         if !foreground {
+            if task.stopped.is_none() {
+                return Ok(Resumed::Already);
+            }
             task.resume().map_err(|_| "cannot continue job")?;
             return Ok(Resumed::Background(task.child.id()));
         }
-        let status = task
-            .foreground(true, who)
-            .map_err(|_| "cannot foreground job")?;
-        if task.exited.is_some() {
+        let status = match task.foreground(true, who) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(Resumed::Interrupted),
+            status => status.map_err(|_| "cannot foreground job")?,
+        };
+        let over = task.exited.is_some();
+        self.left(at, over);
+        Ok(Resumed::Foreground(status))
+    }
+
+    /// The job at `at` has left the foreground.
+    fn left(&mut self, at: usize, over: bool) {
+        if over {
             let job = self.jobs.remove(at);
             self.release(job.number);
-        } else {
+        } else if let Some(later) = self.jobs.get_mut(at..) {
             // The newly suspended job becomes current without changing its number.
-            self.jobs.get_mut(at..).ok_or("no such job")?.rotate_left(1);
+            later.rotate_left(1);
         }
-        Ok(Resumed::Foreground(status))
+    }
+}
+
+fn mark(marks: (Option<u32>, Option<u32>), number: u32) -> char {
+    match Some(number) {
+        n if n == marks.0 => '+',
+        n if n == marks.1 => '-',
+        _ => ' ',
+    }
+}
+
+/// One line of a listing or a notice.
+fn describe(
+    room: &impl Reservations,
+    out: &mut String,
+    job: &Job,
+    marks: (Option<u32>, Option<u32>),
+    long: bool,
+) -> Result<(), FormatError> {
+    let number = job.number;
+    let mark = mark(marks, number);
+    let scripted = job.text.is_empty();
+    let state = match &job.task {
+        Task::Done(0) => allocation::string_in(room, "Done"),
+        Task::Done(code) if scripted => {
+            allocation::format_in(room, format_args!("Done({code})")).map_err(|_| allocation::Error)
+        }
+        Task::Done(code) => match ending(*code) {
+            Some(name) => allocation::string_in(room, name),
+            None => allocation::format_in(room, format_args!("Exit {code}"))
+                .map_err(|_| allocation::Error),
+        },
+        Task::Group(GroupJob {
+            stopped: Some(signal),
+            ..
+        })
+        | Task::Terminal(TerminalJob {
+            stopped: Some(signal),
+            ..
+        })
+        | Task::Seen(Some(signal)) => allocation::string_in(
+            room,
+            match signal {
+                21 if long => "Stopped (tty input)",
+                22 if long => "Stopped (tty output)",
+                _ => "Stopped",
+            },
+        ),
+        _ => allocation::string_in(room, "Running"),
+    }
+    .map_err(|_| FormatError::Allocation)?;
+    let text = &job.text;
+    let after = if job.state() == Heard::Running {
+        " &"
+    } else {
+        ""
+    };
+    let args = |id: std::fmt::Arguments<'_>, out: &mut String| {
+        if scripted {
+            allocation::write_fmt_in(room, out, format_args!("[{number}] {mark} {state}{id}\n"))
+        } else {
+            allocation::write_fmt_in(
+                room,
+                out,
+                format_args!("[{number}]{mark} {id} {state:<24}{text}{after}\n"),
+            )
+        }
+    };
+    match job.id {
+        Some(id) if scripted => args(format_args!("\t{id}"), out),
+        Some(id) if long => args(format_args!("{id}"), out),
+        _ => args(format_args!(""), out),
     }
 }
 
@@ -606,11 +982,13 @@ impl Drop for Jobs {
     fn drop(&mut self) {
         for job in std::mem::take(&mut self.jobs) {
             match job.task {
-                Task::Thread(handle) => {
-                    let _ = handle.finish();
-                }
+                Task::Thread(handle) => drop(handle.finish()),
                 Task::Process(child) => orphan(child),
-                Task::Terminal(_) | Task::Done(_) => {}
+                // A stopped one is the kernel's to hang up.
+                Task::Group(mut group) if group.stopped.is_none() => {
+                    let _ = group.wait(Interrupts::Fatal);
+                }
+                Task::Group(_) | Task::Terminal(_) | Task::Done(_) | Task::Seen(_) => {}
             }
         }
     }
@@ -638,7 +1016,7 @@ mod tests {
             let mut jobs = Jobs::new();
             for code in [3, 4] {
                 let worker = Worker::start(std::thread::Builder::new(), move || code).unwrap();
-                jobs.add(None, Task::Thread(worker));
+                jobs.add(None, Task::Thread(worker), String::new());
             }
             jobs.join_threads(Interrupts::Fatal).unwrap();
             let kept = jobs.jobs.iter().map(|job| match job.task {
@@ -874,28 +1252,38 @@ mod tests {
         assert_eq!(lines.get(2), Some(&"w=4"), "{out}");
     }
 
-    /// Only `-p`. The other listing flags select or annotate by a state this
-    /// shell does not have -- nothing here is ever STOPPED, a thread having no
-    /// `SIGTSTP` -- so they are refused rather than ignored.
+    /// `-n` asks what has changed, which only a prompt keeps track of, and it
+    /// says so by itself.
     #[test]
     fn an_unserved_jobs_option_is_refused() {
-        for code in ["jobs -l", "jobs -r", "jobs -s", "jobs -n", "jobs %1"] {
+        for code in ["jobs -n", "jobs -x", "jobs %1"] {
             assert_eq!(run(code).0, 2, "{code}");
         }
-        assert!(run("jobs -l").2.contains("jobs"), "no diagnostic");
-        // An OPERAND is told apart from an option, so the diagnostic names the
-        // mistake that was made: `jobs %1` asks to select, `jobs -l` asks for a
-        // flag.
-        assert!(
-            run("jobs %1").2.contains("select"),
-            "{:?}",
-            run("jobs %1").2
-        );
+        assert!(run("jobs -n").2.contains("jobs"), "no diagnostic");
+        assert!(run("jobs %1").2.contains("%1: no such job"));
         // `--` ends the options here as it does for `wait`.
         assert_eq!(run("jobs --").0, 0);
         assert_eq!(run("{ exit 0; } &\njobs -p --").1.lines().count(), 1);
-        // After `--` a `-p` is an OPERAND, which this refuses.
+        // After `--` a `-p` is an OPERAND, and names no job.
         assert_eq!(run("jobs -- -p").0, 2);
+    }
+
+    /// `-r` and `-s` select by state, and an operand names one job of several.
+    /// A script's jobs are never stopped, a thread having no `SIGTSTP`.
+    #[test]
+    fn jobs_lists_what_was_asked_for() {
+        let two = format!("{{ {SLOW}; }} & {{ {SLOW}; }} &\n");
+        for (listing, numbers) in [
+            ("jobs", &["[1]", "[2]"][..]),
+            ("jobs -r", &["[1]", "[2]"]),
+            ("jobs -s", &[]),
+            ("jobs %2", &["[2]"]),
+            ("jobs -l %- %+", &["[1]", "[2]"]),
+        ] {
+            let (_, out, _) = run(&format!("{two}{listing}"));
+            let got: Vec<&str> = out.lines().filter_map(|line| line.get(..3)).collect();
+            assert_eq!(got, numbers, "{listing}: {out}");
+        }
     }
 
     /// `--` ends the options, which the Utility Syntax Guidelines require of
@@ -1036,9 +1424,16 @@ mod tests {
     }
 }
 
+/// Both ends of an offer, the first only where there is one to make.
+pub fn offer(and_or: &AndOr) -> (Option<Offer>, std::sync::mpsc::Receiver<Child>) {
+    let (offer, offered) = std::sync::mpsc::sync_channel(1);
+    let offer = is_one_command(and_or).then(|| Offer(Mutex::new(Some(offer))));
+    (offer, offered)
+}
+
 /// Whether `and_or` is one command by its form, whatever its words make of it.
 fn is_one_command(and_or: &AndOr) -> bool {
-    let AndOr { first, rest } = and_or;
+    let AndOr { first, rest, .. } = and_or;
     rest.is_empty()
         && !first.bang
         && first.time.is_none()
@@ -1052,8 +1447,8 @@ fn is_one_command(and_or: &AndOr) -> bool {
 /// changed, and what joins any job the job itself started. Not the signal
 /// dispositions: a job is `concurrent`, so it never installed one to put back.
 pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Started, String> {
-    let (offer, offered) = std::sync::mpsc::sync_channel(1);
-    child.offer = is_one_command(and_or).then(|| Offer(Mutex::new(Some(offer))));
+    let (offer, offered) = offer(and_or);
+    child.offer = offer;
     // Marked HERE rather than by the caller, since this is the only way to make
     // a job and forgetting it is not a thing a call site should be able to do.
     // It is the flag a pipeline stage carries, for the same reason: the
@@ -1086,39 +1481,9 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Started, String> {
     // error path.
     let worker = Worker::start(
         std::thread::Builder::new().stack_size(process::SHELL_THREAD_STACK),
-        move || {
-            // NOT `run_and_or`: `&`'s operand is a node ash treats specially when
-            // it is a bare compound carrying redirections. See
-            // `process::run_background_operand`.
-            let status = match process::run_background_operand(&mut child, &and_or) {
-                Ok(()) => child.status,
-                // `Return` is here beside them because a job IS the end of a
-                // shell environment: `f() { return 7 & }` has nowhere left to
-                // return TO, so 7 is the job's status, which is what bash
-                // reports. Falling into the catch-all read `child.status`, which
-                // `return` never sets, and lost the 7.
-                Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return(code)) => code,
-                // An interrupt does NOT come back out, where every other clone
-                // boundary re-raises it: there is no caller left on this thread
-                // to raise it to, and the parent is somewhere else entirely.
-                // Nothing is swallowed that the operator would miss -- a
-                // script's job takes no interrupt guard (`concurrent`), so the
-                // signal that ended it reached the whole process and the shell
-                // dies of it too, or was already ignored. An interactive
-                // shell's is interrupted only by a signal sent to its child.
-                Err(Sig::Interrupt(code)) => code,
-                Err(Sig::Allocation) => child.allocation_status(),
-                Err(_) => child.status,
-            };
-            // The EXIT trap RUNS even for that interrupt, where `run_pipeline`
-            // returns before it for an interrupted stage. The two agree on the
-            // rule and differ on the facts: a stage's interrupt is a signal that
-            // reached this process, so the stage is a shell environment ending
-            // in a signal DEATH and POSIX runs no trap for one. A job's is
-            // inferred from a CHILD of the job dying, and the job itself is
-            // ending normally with 130 -- nothing killed it, so its trap is
-            // owed.
-            exec::finish_environment(&mut child, status)
+        move || match run(&mut child, &and_or) {
+            Err(Sig::Interrupt(code)) => code,
+            _ => child.status,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -1130,4 +1495,38 @@ pub fn spawn(mut child: Subshell, and_or: &AndOr) -> Result<Started, String> {
         // The offer was let go of.
         Err(_) => Started::Thread(worker),
     })
+}
+
+/// Run `and_or` as the whole of a job, in the clone that is its shell, and leave
+/// the job's status in it. An interrupt comes back too: it does not end the
+/// shell that started the job, but a job that `fg` has brought forward is what
+/// the operator interrupted.
+pub fn run(child: &mut Subshell, and_or: &AndOr) -> R<()> {
+    // NOT `run_and_or`: `&`'s operand is a node ash treats specially when it is
+    // a bare compound carrying redirections. See
+    // `process::run_background_operand`.
+    let result = process::run_background_operand(child, and_or);
+    let status = match result {
+        // `Return` is here beside them because a job IS the end of a shell
+        // environment: `f() { return 7 & }` has nowhere left to return TO, so 7
+        // is the job's status, which is what bash reports. Falling into the
+        // catch-all read `child.status`, which `return` never sets, and lost
+        // the 7.
+        Err(Sig::Exit(code) | Sig::Abort(code) | Sig::Return(code) | Sig::Interrupt(code)) => code,
+        Err(Sig::Allocation) => child.allocation_status(),
+        _ => child.status,
+    };
+    // The EXIT trap RUNS even for that interrupt, where `run_pipeline` returns
+    // before it for an interrupted stage. The two agree on the rule and differ
+    // on the facts: a stage's interrupt is a signal that reached this process,
+    // so the stage is a shell environment ending in a signal DEATH and POSIX
+    // runs no trap for one. A job's is inferred from a CHILD of the job dying,
+    // and the job itself is ending normally with 130 -- nothing killed it, so
+    // its trap is owed.
+    let status = exec::finish_environment(child, status);
+    child.set_status(status);
+    match result {
+        Err(Sig::Interrupt(_)) => Err(Sig::Interrupt(status)),
+        _ => Ok(()),
+    }
 }

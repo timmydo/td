@@ -23,8 +23,9 @@
 //! on threads of the same shape, with a real `$!` and a `wait` that answers for
 //! them (`jobs.rs`). A foreground external command in an interactive terminal
 //! gets a process group, and starts once that group owns the terminal
-//! (`process::launched`). A stopped group is a job for `fg`, `bg` and `wait`.
-//! Pipelines and asynchronous lists still run as shell threads.
+//! (`process::launched`). A prompt's pipelines, subshells and asynchronous lists
+//! get one too, though the shell's threads run part of them (`group.rs`). Each is
+//! a job for `fg`, `bg`, `wait` and `kill`.
 #![deny(unsafe_code)]
 
 #[allow(dead_code, reason = "shared fallible allocation helpers")]
@@ -45,6 +46,7 @@ mod fd_exec;
 #[path = "../../td-sh-syntax/src/fields.rs"]
 mod fields;
 mod funcs;
+mod group;
 #[path = "../../td-alloc-std/src/hash_map.rs"]
 mod hash_map;
 mod interrupt;
@@ -80,6 +82,9 @@ use exec::{run_program, Shell};
 use process::SIGINT;
 
 fn main() -> ExitCode {
+    if let Some(code) = group::held(std::env::args_os()) {
+        return ExitCode::from(code);
+    }
     // Before anything else, and before any pipeline stage can exist: reading the
     // mask means briefly clearing it, so the one place that is safe to do is
     // here, while this thread is the only one.
@@ -447,6 +452,9 @@ fn run(
         Start::Repl => {
             let code = repl(&mut sh);
             builtin::stop_listening(&mut sh);
+            if sh.jobs.any_running() {
+                sh.say("Waiting for background jobs. Ctrl-C leaves now.\n");
+            }
             Ok(exec::finish_environment(&mut sh, code) & 0xff)
         }
         Start::Stdin => {
@@ -692,13 +700,18 @@ fn repl(sh: &mut Shell) -> i32 {
     // one-line commands, a four-line `if`, and one more command.
     let mut line_base: u32 = 1;
     loop {
-        sh.jobs.reap();
-        let (read, typed, eof) = read_complete(&mut editor, sh, line_base);
+        sh.tell_jobs();
+        let mut source = String::new();
+        let (read, typed, eof) = read_complete(&mut editor, sh, line_base, &mut source);
         line_base = line_base.saturating_add(typed);
         match read {
             ReadResult::Interrupted => sh.set_status(130),
             ReadResult::Unit(Ok(list)) if !list.items.is_empty() => {
-                match exec::run_interactive_unit(sh, &list) {
+                sh.jobs.next_unit();
+                sh.typed = Some(exec::Typed::new(source));
+                let next = exec::run_interactive_unit(sh, &list);
+                sh.typed = None;
+                match next {
                     exec::Next::Exit(code) => return code,
                     exec::Next::PromptAfresh => drop_paste(sh, &mut editor),
                     exec::Next::Prompt => {}
@@ -718,7 +731,10 @@ fn repl(sh: &mut Shell) -> i32 {
             ReadResult::Unit(Ok(_)) => {}
         }
         if eof {
-            break;
+            sh.jobs.next_unit();
+            if !builtin::refuse_exit(sh) {
+                break;
+            }
         }
     }
     sh.status
@@ -743,7 +759,13 @@ enum ReadResult {
     Interrupted,
 }
 
-fn read_complete(editor: &mut line::Editor, sh: &mut Shell, line: u32) -> (ReadResult, u32, bool) {
+/// `source` takes the lines read.
+fn read_complete(
+    editor: &mut line::Editor,
+    sh: &mut Shell,
+    line: u32,
+    source: &mut String,
+) -> (ReadResult, u32, bool) {
     // Expanded per call rather than once, because `\w` is a fact about where
     // the shell is NOW and the command just run may have been a `cd`. The cwd
     // is the shell's LOGICAL one -- what `$PWD` and `pwd` report, and what
@@ -802,7 +824,9 @@ fn read_complete(editor: &mut line::Editor, sh: &mut Shell, line: u32) -> (ReadR
             }
             line::Input::Line(mut text) => {
                 typed = typed.saturating_add(1);
-                if crate::allocation::push_str_in(&sh.allowance, &mut text, "\n").is_err() {
+                if crate::allocation::push_str_in(&sh.allowance, &mut text, "\n").is_err()
+                    || crate::allocation::push_str_in(&sh.allowance, source, &text).is_err()
+                {
                     refused = true;
                     parser::More::Eof
                 } else {
@@ -868,6 +892,7 @@ mod confinement {
         ),
         ("fd_exec.rs", include_str!("fd_exec.rs")),
         ("funcs.rs", include_str!("funcs.rs")),
+        ("group.rs", include_str!("group.rs")),
         ("interrupt.rs", include_str!("interrupt.rs")),
         ("jobs.rs", include_str!("jobs.rs")),
         ("lexer.rs", include_str!("../../td-sh-syntax/src/lexer.rs")),
@@ -1442,15 +1467,17 @@ mod confinement {
             1,
             "the pollfd length must stay asserted in the shipped build"
         );
-        // Each event twice and no more: the declaration and the ONE wrapper that
-        // asks for it.
-        for event in [concat!("POLL", "IN"), concat!("POLL", "OUT")] {
-            assert_eq!(sys.matches(event).count(), 2);
-            assert_eq!(
-                sys.matches(&format!("poll_ready(fd,{event},timeout_ms)"))
-                    .count(),
-                1
-            );
+        // Each event is asked for by its declaration's own wrappers alone: a
+        // read's by the one that goes on past a signal and the one that does not.
+        for (event, on) in [
+            (concat!("POLL", "IN"), &["true", "false"][..]),
+            (concat!("POLL", "OUT"), &["true"][..]),
+        ] {
+            assert_eq!(sys.matches(event).count(), 1 + on.len());
+            for on in on {
+                let call = format!("poll_ready(fd,{event},timeout_ms,{on})");
+                assert_eq!(sys.matches(&call).count(), 1, "{call}");
+            }
         }
         // The count reaches the kernel as an ARGUMENT, so pinning the
         // declaration is not enough on its own -- the call must pass the name.
@@ -1550,7 +1577,8 @@ mod confinement {
             "constSA_RESTART:usize=0x1000_0000;",
             "fnrecorder()->usize{recordasextern\"C\"fn(i32)asusize}",
             "extern\"C\"fnrecord(signo:i32){ifsigno==2{\
-             INTERRUPTS.fetch_add(1,Ordering::SeqCst);}}",
+             INTERRUPTS.fetch_add(1,Ordering::SeqCst);}\
+             elseifsigno==20{SUSPENDS.fetch_add(1,Ordering::SeqCst);}}",
         ] {
             assert_eq!(sys.matches(pin).count(), 1, "{pin}");
         }
@@ -1584,13 +1612,14 @@ mod confinement {
         assert_eq!(count(concat!("arch::", "asm", "!")), 1, "one asm site only");
     }
 
-    /// SIX modules reach the wrappers and no others: `builtin.rs` for the
+    /// SEVEN modules reach the wrappers and no others: `builtin.rs` for the
     /// `umask` and `trap` builtins, `process.rs` for the guards that give a
     /// subshell back the process state a fork would have kept for it, for the
     /// one that stops the shell listening to the terminal while a foreground
     /// child runs, `interrupt.rs` for the interrupt count, which thread
-    /// takes the keys and the readiness
-    /// questions of a wait that watches it, `fd_exec.rs` for a command's
+    /// takes the keys and the readiness questions of a wait that watches it,
+    /// `group.rs` for the terminal, the
+    /// signals and the waits of a job, `fd_exec.rs` for a command's
     /// descriptors, `limits.rs` for `ulimit`, and `term.rs` for the terminal mode
     /// and size the line editor needs — and
     /// `term.rs` is the ONLY module that knows what a `termios` byte means, so
@@ -1605,8 +1634,8 @@ mod confinement {
         for (name, text) in SOURCES {
             let uses = code_only(text).matches(call).count();
             match *name {
-                "builtin.rs" | "process.rs" | "term.rs" | "fd_exec.rs" | "limits.rs"
-                | "interrupt.rs" => {
+                "builtin.rs" | "process.rs" | "term.rs" | "fd_exec.rs" | "group.rs"
+                | "limits.rs" | "interrupt.rs" => {
                     assert!(uses > 0, "{name} stopped calling")
                 }
                 _ => assert_eq!(uses, 0, "{name} reaches the syscall module"),
@@ -1657,7 +1686,7 @@ mod confinement {
         let name = concat!("syscall", "4");
         assert_eq!(
             code.matches(name).count(),
-            20,
+            21,
             "unexpected raw syscall site"
         );
         assert_eq!(
@@ -1685,6 +1714,7 @@ mod confinement {
             "SYS_DUP3,src.as_raw_fd()asusize,destasusize,0,0,",
             "SYS_WAIT4,pidasusize,(&mutstatusas*muti32)asusize,options,0,",
             "SYS_KILL,(-group)asusize,18,0,0)",
+            "SYS_KILL,pidasusize,20,0,0)",
             "SYS_RT_SIGPROCMASK,0,(&moreas*constu64)asusize,(&mutpreviousas*mutu64)asusize,SIGSETSIZE,",
             "SYS_RT_SIGPROCMASK,2,(&previousas*constu64)asusize,0,SIGSETSIZE,",
             "SYS_CLOSE_RANGE,end,end,CLOSE_RANGE_UNSHARE,0)",
@@ -1709,7 +1739,7 @@ mod confinement {
             "constCLOSE_RANGE_UNSHARE:usize=2;",
             "letend=u32::MAXasusize;",
             "letmutstatus=0i32;",
-            "letoptions=matchhow{Wait::Exit=>0,Wait::Job=>2,Wait::PollJob=>1|2|8,};",
+            "letoptions=matchhow{Wait::Exit=>0,Wait::Job=>2,Wait::PollJob=>1|2|8,Wait::Change=>2|8,};",
             "letgroup=positive_pid(pid)?;ifgroup<=1{returnErr(std::io::ErrorKind::InvalidInput.into());}",
             "block(Mask(1<<(22-1)))?;",
             "block(Mask(1<<(2-1)|1<<(3-1)|1<<(20-1)))}",

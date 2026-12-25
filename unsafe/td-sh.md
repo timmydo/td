@@ -26,15 +26,34 @@ For a foreground external command, an interactive shell that owns stdin's
 terminal (`TIOCGPGRP`, 0x540f, returns its PID) and retains child exit
 statuses starts a fresh group with `CommandExt::process_group(0)`.
 `TIOCSPGRP` (0x5410) on fd 0 hands the terminal to that child or back to
-the shell. Around this ioctl `rt_sigprocmask` blocks SIGTTOU (22)
+the shell. Around this ioctl only, `rt_sigprocmask` blocks SIGTTOU (22)
 on the caller and restores the prior eight-byte mask. The exact-child
-`wait4` can request stops (WUNTRACED, 2) or poll background changes
+`wait4` can request stops (WUNTRACED, 2), stops and resumptions
+(WUNTRACED | WCONTINUED, 10) or poll background changes
 (WUNTRACED | WNOHANG | WCONTINUED, 11). A stopped child stays waitable.
 `fg` restores its terminal modes and foreground ownership before resuming
-it. `bg` resumes it in place. Only SIGCONT (18) can be sent, to the
-negative group ID of an owned unreaped child whose PID exceeds one.
-Pipelines, shell clones and asynchronous lists run on interpreter threads
-and retain their shared-group behavior.
+it. `bg` resumes it in place. Two signals can be sent: SIGCONT (18) to the
+negative group ID of an owned unreaped child whose PID exceeds one, and
+SIGTSTP (20) to one owned unreaped child. A program started with `&` at a
+prompt leads a group in the same way.
+
+A prompt's pipeline, subshell or other asynchronous list runs on interpreter
+threads, and has no one process that lives as long as it does. The shell
+starts itself through `/proc/self/exe` with `td-sh-holder` as argv[0] to
+lead the group (`td-sh/src/group.rs`). It inherits a pipe on stdin, a pipe
+on stdout and no environment, reads no other input and runs nothing. It
+records SIGINT and SIGTSTP with the handler below, ignores the signals
+meant for the job's programs, writes one byte for each event, answers a byte
+on stdin after the events before it, and ends at end of file. The job's
+programs join the group with `CommandExt::process_group`. A program that
+joined after a Ctrl-Z was typed is sent the SIGTSTP it missed. The
+terminal goes to the holder's group, and back to the shell's while a thread
+of the job reads it. Where no holder can be started, and in every script,
+these lists share the shell's group.
+
+An interactive shell that owns its terminal ignores SIGTSTP and SIGTTOU:
+the keys stop its jobs and not itself. Its children get the default back as
+described for `trap` below, and so does a program it becomes with `exec`.
 
 The thread a shell starts with only waits for the one that runs it. It
 blocks SIGINT, SIGQUIT and SIGTSTP with `rt_sigprocmask` before it starts
@@ -43,7 +62,7 @@ signal to the shell's own thread, unless other threads run a part of a
 pipeline or a job, so the handler has run before a `wait4` there returns the
 child the key was meant for.
 
-A foreground command starts only once its group owns the terminal. `Command`
+The foreground command starts only once its group owns the terminal. `Command`
 returns after the child has executed, so the shell spawns itself,
 through `/proc/self/exe` and with `td-sh-launcher` as argv[0], in the
 new group. The launcher waits for a byte on a pipe whose number is its
@@ -170,8 +189,9 @@ The third, `Record`, is the one HANDLER, and it exists because an
 interactive shell must survive Ctrl-C whatever it is doing, and stop
 doing it. `SIG_DFL` ends the session and `SIG_IGN` loses the key, so the
 signal has to be written down. `record` is that and nothing more: for
-SIGINT it adds one to a static `AtomicU32`, and for SIGQUIT, the other
-signal a shell installs it for, it does nothing. It takes no lock,
+SIGINT and for SIGTSTP, which only a job's holder records, it adds one to a
+static `AtomicU32` each, and for SIGQUIT, the other signal a shell installs
+it for, it does nothing. It takes no lock,
 allocates nothing and calls nothing, so it may run on any thread between
 any two instructions. A second signal may interrupt it, so its mask is
 empty.
@@ -186,7 +206,8 @@ attribute, and it holds no `unsafe` block. Only the kernel calls it.
 `SA_RESTORER` says it is there. `SA_RESTART` has every system call but
 the ones Linux never restarts go on after the handler: of those the
 shell issues `poll`, which counts its remaining time itself, and the
-sleeps and timed waits of `std`, which do the same.
+sleeps and timed waits of `std`, which do the same. The holder's `poll`
+returns to it instead, since the signal is what it waits for.
 
 Only a shell reading commands at a prompt installs it: `start_listening`
 does so before the login profiles are read and `stop_listening` puts the
@@ -372,6 +393,14 @@ list goes on. In a pipeline the last stage says it, as in bash. An
 interrupt sent to the shell alone while such a child runs is taken for
 answered too.
 
+A job of a prompt with a group of its own keeps a count of its own, which
+the holder's reports advance, and its programs get SIGINT and SIGQUIT at
+their defaults: the terminal sends the keys to the foreground group alone.
+A program counts as having had the key once it is in the group. A key that
+came while it was joining is taken for its own if `/proc/PID/status` says
+that it catches or ignores SIGINT, and for the list's otherwise. The next
+paragraph is about a shell that has no job control.
+
 A background job of an interactive shell has no count, and SIGINT and
 SIGQUIT are ignored in what it starts, as POSIX has it for an
 asynchronous list without job control: its threads and children share the
@@ -379,8 +408,8 @@ terminal's foreground group with whatever the operator means to
 interrupt. The ignore is process-global for the length of that spawn, and
 a key typed in that moment is lost. The spawn puts back what it found, so
 a change made by another thread in that moment would be undone, and could
-leave the shell deaf for good: `trap`, the end of a subshell and the end
-of the session change a disposition under the lock a spawn holds.
+leave the shell deaf for good: `trap`, `exec`, the end of a subshell and
+the end of the session change a disposition under the lock a spawn holds.
 
 A SCRIPT ends on Ctrl-C, and the rest of this section is about scripts.
 One waiting for a child leaves the decision to the child: the shell
@@ -446,13 +475,13 @@ matches them, since SIGQUIT infers nothing either way. Closing either
 needs a script to record the signal, or the child in a process group of
 its own.
 
-A BACKGROUND JOB can run while that guard is held: an interactive `cmd
-&` puts an external command on a terminal whose `ICANON`, `ECHO` and
-`ISIG` the editor has cleared for the line being typed, and the editor's
-restore-what-was-there writes back over whatever mode that command set.
-Neither half is reachable from a script, and the guard's lifetime is one
-line, so this is smaller than it sounds; the fix is a process group for
-the job, whose mode changes the terminal then refuses.
+A BACKGROUND JOB can run while that guard is held, on a terminal whose
+`ICANON`, `ECHO` and `ISIG` the editor has cleared for the line being
+typed. At a prompt with job control the job has a process group of its
+own, so the kernel stops it before it changes a mode or reads a key. In an
+interactive shell that does not lead the terminal's group, the job shares
+the shell's: it can set modes, and the editor's restore-what-was-there
+writes back over them. The guard's lifetime is one line.
 
 Clearing `ISIG` also removes the operator's last in-band escape if the
 restore never runs, which is worth stating because `Drop` is not a

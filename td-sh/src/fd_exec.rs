@@ -362,12 +362,27 @@ impl Child {
     }
 }
 
+/// The settings of the terminal on descriptor 0.
+pub(super) struct Modes([u8; sys::TERMIOS_LEN]);
+
+impl Modes {
+    pub(super) fn now() -> io::Result<Self> {
+        let mut modes = [0; sys::TERMIOS_LEN];
+        sys::termios_get(0, &mut modes).map_err(io::Error::other)?;
+        Ok(Self(modes))
+    }
+
+    pub(super) fn set(&self) -> io::Result<()> {
+        sys::termios_set(0, &self.0).map_err(io::Error::other)
+    }
+}
+
 /// The child leads a group created by Command::process_group(0).
 pub(super) struct TerminalJob {
     pub child: Child,
     pub stopped: Option<i32>,
     pub exited: Option<ExitStatus>,
-    modes: Option<[u8; sys::TERMIOS_LEN]>,
+    modes: Option<Modes>,
     /// Shut until the first handover; dropping it unopened ends the launcher.
     gate: Option<Gate>,
 }
@@ -416,16 +431,21 @@ impl TerminalJob {
     pub fn foreground(&mut self, resume: bool, who: Interrupts) -> io::Result<ExitStatus> {
         use std::os::unix::process::ExitStatusExt;
         let gate = self.gate.take();
-        let mut shell_modes = [0; sys::TERMIOS_LEN];
-        sys::termios_get(0, &mut shell_modes).map_err(io::Error::other)?;
+        let shell_modes = Modes::now()?;
         if let Some(modes) = self.modes.as_ref().filter(|_| resume) {
-            sys::termios_set(0, modes).map_err(io::Error::other)?;
+            modes.set()?;
         }
         if let Err(error) = sys::foreground(self.child.id()) {
-            sys::termios_set(0, &shell_modes).map_err(io::Error::other)?;
+            shell_modes.set()?;
             return Err(error);
         }
-        // An interrupt from before the handover went to the shell's group.
+        // An interrupt from before the handover went to the shell's group. A job
+        // brought forward is left as it was for it.
+        if resume && who.pending() {
+            sys::foreground(std::process::id())?;
+            shell_modes.set()?;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if let Some(gate) = gate.filter(|_| !who.pending()) {
             gate.open();
         }
@@ -448,12 +468,10 @@ impl TerminalJob {
             .as_ref()
             .is_ok_and(|status| status.stopped_signal().is_some())
         {
-            let mut modes = [0; sys::TERMIOS_LEN];
-            sys::termios_get(0, &mut modes).map_err(io::Error::other)?;
-            self.modes = Some(modes);
+            self.modes = Some(Modes::now()?);
         }
         if !result.as_ref().is_ok_and(|status| status.code().is_some()) {
-            sys::termios_set(0, &shell_modes).map_err(io::Error::other)?;
+            shell_modes.set()?;
         }
         result
     }

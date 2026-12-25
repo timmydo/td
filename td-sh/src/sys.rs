@@ -112,11 +112,20 @@ pub(super) fn interrupts() -> u32 {
     INTERRUPTS.load(Ordering::SeqCst)
 }
 
+/// The same for SIGTSTPs.
+static SUSPENDS: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn suspends() -> u32 {
+    SUSPENDS.load(Ordering::SeqCst)
+}
+
 /// The one signal handler. An atomic add is all it does, which is safe on any
 /// thread at any instruction: no lock, no allocation, no call into `std`.
 extern "C" fn record(signo: i32) {
     if signo == 2 {
         INTERRUPTS.fetch_add(1, Ordering::SeqCst);
+    } else if signo == 20 {
+        SUSPENDS.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -346,6 +355,8 @@ pub(super) enum Wait {
     Exit,
     Job,
     PollJob,
+    /// The next stop, continuation or end.
+    Change,
 }
 
 pub(super) fn wait_child(pid: u32, how: Wait) -> std::io::Result<Option<std::process::ExitStatus>> {
@@ -355,6 +366,7 @@ pub(super) fn wait_child(pid: u32, how: Wait) -> std::io::Result<Option<std::pro
         Wait::Exit => 0,
         Wait::Job => 2,             // WUNTRACED
         Wait::PollJob => 1 | 2 | 8, // WNOHANG | WUNTRACED | WCONTINUED
+        Wait::Change => 2 | 8,      // WUNTRACED | WCONTINUED
     };
     let mut status = 0i32;
     loop {
@@ -387,6 +399,12 @@ pub(super) fn continue_job(pid: u32) -> std::io::Result<()> {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     fd_result(syscall4(SYS_KILL, (-group) as usize, 18, 0, 0)).map(drop)
+}
+
+/// SIGTSTP for one child, which is this process's and unreaped.
+pub(super) fn suspend_child(pid: u32) -> std::io::Result<()> {
+    let pid = positive_pid(pid)?;
+    fd_result(syscall4(SYS_KILL, pid as usize, 20, 0, 0)).map(drop)
 }
 
 /// A kernel refusal, as the negative errno the raw ABI returns in place of
@@ -661,19 +679,24 @@ fn revents(words: &[u32; POLLFD_WORDS]) -> u32 {
 /// `timeout_ms` for that to become true (0 asks and returns at once; a negative
 /// value would wait forever and no caller passes one).
 pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> Result<bool, String> {
-    poll_ready(fd, POLLIN, timeout_ms)
+    poll_ready(fd, POLLIN, timeout_ms, true)
+}
+
+/// The same, but a signal handled on this thread ends the wait early.
+pub fn poll_or_signal(fd: RawFd, timeout_ms: i32) -> Result<bool, String> {
+    poll_ready(fd, POLLIN, timeout_ms, false)
 }
 
 /// The same for a write. On a pipe the answer promises room for `PIPE_BUF`
 /// bytes and no more.
 pub fn poll_writable(fd: RawFd, timeout_ms: i32) -> Result<bool, String> {
-    poll_ready(fd, POLLOUT, timeout_ms)
+    poll_ready(fd, POLLOUT, timeout_ms, true)
 }
 
 /// The ONE `poll` call site. What is pinned is the ARGUMENT: one descriptor, one
 /// of two events, and a buffer whose length the kernel is told matches what it
 /// may write.
-fn poll_ready(fd: RawFd, event: u32, timeout_ms: i32) -> Result<bool, String> {
+fn poll_ready(fd: RawFd, event: u32, timeout_ms: i32, go_on: bool) -> Result<bool, String> {
     // Both guards refuse an ANSWER rather than a failure, which is why they are
     // here and not left to the kernel. `poll` IGNORES a negative descriptor —
     // revents 0, not counted — so `read -t 5` on one would wait the whole five
@@ -704,6 +727,9 @@ fn poll_ready(fd: RawFd, event: u32, timeout_ms: i32) -> Result<bool, String> {
         // at the count.
         if ret != -4 {
             break ret;
+        }
+        if !go_on {
+            return Ok(false);
         }
         let spent = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
         left = timeout_ms.saturating_sub(spent).max(0);

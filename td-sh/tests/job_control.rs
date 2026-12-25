@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Child;
 use std::sync::mpsc::{sync_channel, Receiver};
@@ -97,12 +97,15 @@ fn started(setup: &str, start: &str) -> Result<Fixture, Box<dyn std::error::Erro
         pending: vec![],
     };
     transcript.until(b"PROMPT ");
-    Ok(Fixture {
+    let shell = Fixture {
         transcript,
         terminal,
         session,
         directory,
-    })
+    };
+    // The shells around it have started it, and wait.
+    shell.at_rest()?;
+    Ok(shell)
 }
 
 #[test]
@@ -592,17 +595,17 @@ fn suspend_and_resume(setup: &str) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     transcript.until(b"both\r\n");
     transcript.until(b"done-finish-two\r\n");
-    // Wait for the shell to collect the exit after the child's final write.
+    // Wait for the shell to collect the exit after the child's final write, and
+    // tell of it. The older job is then the current one.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        input.write_all(b"jobs > states; echo lis''ted\n")?;
-        transcript.until(b"listed\r\n");
-        if std::fs::read_to_string(directory.path().join("states"))?.contains("Done") {
+        input.write_all(b":\n")?;
+        let shown = transcript.through(PASTE_MARKS_ON);
+        if position(&shown, b"Done").is_some() {
             break;
         }
         assert!(Instant::now() < deadline, "the second job did not finish");
     }
-    // Keep the newer exit status listed while the older group is still alive.
     input.write_all(b"fg; echo foreground=$?\n")?;
     std::fs::write(directory.path().join("finish-one"), b"")?;
     transcript.until(b"done-finish-one\r\n");
@@ -639,6 +642,34 @@ impl Fixture {
         self.say("echo status=$?")?;
         self.transcript.until(b"status=130\r\n");
         self.transcript.until(b"PROMPT ");
+        Ok(())
+    }
+
+    /// Wait until every thread on the terminal sleeps, so that no shell is still
+    /// busy with the start of the one now prompting.
+    fn at_rest(&self) -> std::io::Result<()> {
+        let session = self.session.0.id().to_string();
+        let mut quiet = 0;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while quiet < 3 {
+            assert!(Instant::now() < deadline, "the shells do not come to rest");
+            quiet += 1;
+            for process in std::fs::read_dir("/proc")? {
+                let Ok(threads) = std::fs::read_dir(process?.path().join("task")) else {
+                    continue;
+                };
+                for thread in threads.flatten() {
+                    let stat = std::fs::read_to_string(thread.path().join("stat"));
+                    let stat = stat.unwrap_or_default();
+                    // After the name: the state, the parent, the group, the session.
+                    let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
+                    let state = fields.next();
+                    if fields.nth(2) == Some(&session) && state != Some("S") {
+                        quiet = 0;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -804,6 +835,7 @@ fn a_nested_shell_answers_its_own_interrupts() -> Result<(), Box<dyn std::error:
             shell.say("inner=1; echo se''t")?;
             shell.transcript.until(b"set\r\n");
             shell.transcript.until(b"INNER PROMPT ");
+            shell.at_rest()?;
             shell.interrupted("echo REA''DY; while :; do :; done")?;
             shell.say("exit $((inner + 2))")?;
             shell.transcript.until(b"after=3\r\n");
@@ -938,6 +970,13 @@ fn an_interrupt_ends_a_shell_that_is_leaving() -> Result<(), Box<dyn std::error:
 }
 
 impl Fixture {
+    /// Type `line` and wait until it has said READY.
+    fn ready(&mut self, line: &str) -> std::io::Result<()> {
+        self.say(line)?;
+        self.transcript.until(b"READY\r\n");
+        Ok(())
+    }
+
     /// Type `key`, and return what is shown up to the next prompt.
     fn key(&mut self, key: &[u8]) -> std::io::Result<String> {
         self.terminal.master().write_all(key)?;
@@ -958,6 +997,433 @@ impl Fixture {
         let end = shown.len() - PASTE_MARKS_ON.len();
         String::from_utf8_lossy(&shown[from..end]).into_owned()
     }
+
+    /// `fg`, and wait until the job, which is `line`, has read what is typed.
+    fn brought_forward(&mut self, line: &str) -> std::io::Result<()> {
+        self.say("fg")?;
+        self.transcript.until(format!("{line}\r\n").as_bytes());
+        self.say("typed")?;
+        self.transcript.until(b"got=typed\r\n");
+        Ok(())
+    }
+
+    /// Prompt until what the shell says of its jobs, `shown` so far, holds `news`.
+    fn told(&mut self, mut shown: String, news: &str) -> std::io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shown.contains(news) {
+            assert!(Instant::now() < deadline, "no {news:?} in {shown:?}");
+            shown.push_str(self.shown(":")?.trim_start());
+        }
+        Ok(())
+    }
+}
+
+/// Write a line to the fifo at `path` once something reads it.
+fn let_on(path: &Path) -> std::io::Result<()> {
+    const O_NONBLOCK: i32 = 0o4000;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path);
+        if let Ok(mut fifo) = fifo {
+            return fifo.write_all(b"on\n");
+        }
+        assert!(Instant::now() < deadline, "nothing reads {path:?}");
+        std::thread::yield_now();
+    }
+}
+
+/// The processes of the group `id`, by the state the kernel gives each.
+fn states(id: &str) -> std::io::Result<String> {
+    let mut states = String::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let stat = std::fs::read_to_string(entry?.path().join("stat")).unwrap_or_default();
+        // After the name: the state, the parent and the group.
+        let mut fields = stat.rsplit(") ").next().unwrap_or_default().split(' ');
+        let state = fields.next().unwrap_or_default();
+        if fields.nth(1) == Some(id) {
+            states.push_str(state);
+        }
+    }
+    Ok(states)
+}
+
+/// A stop, a resumption and an end each say which job it is and what it runs,
+/// and a job that has been told of as over is a job no more.
+#[test]
+fn a_job_is_told_of_by_number_and_command() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let wait = |name: &str| format!("./child -c 'echo REA\"\"DY; read a; exit 3' {name}");
+    let (one, two) = (wait("one"), wait("two"));
+    for (number, line) in [(1, &one), (2, &two)] {
+        shell.ready(line)?;
+        let shown = shell.key(SUSPEND)?;
+        let notice = format!("\r\n[{number}]+  Stopped                 {line}\r\n");
+        assert!(shown.contains(&notice), "{shown:?}");
+        assert!(shell.shown("echo status=$?")?.contains("status=148\r\n"));
+    }
+    let shown = shell.shown("jobs")?;
+    for (mark, line) in [("[1]-", &one), ("[2]+", &two)] {
+        let listed = format!("{mark}  Stopped                 {line}\r\n");
+        assert!(shown.contains(&listed), "{shown:?}");
+    }
+    for (command, lines) in [
+        ("jobs -s", 2),
+        ("jobs -r", 0),
+        ("jobs %1", 1),
+        ("jobs -l %+ %-", 2),
+        ("jobs '%?two'", 1),
+    ] {
+        let shown = shell.shown(command)?;
+        assert_eq!(
+            shown.matches("Stopped").count(),
+            lines,
+            "{command}: {shown:?}"
+        );
+    }
+    // `fg` names what it brings forward.
+    shell.say("fg '%?one'")?;
+    shell.transcript.until(format!("{one}\r\n").as_bytes());
+    shell.say("")?;
+    shell.prompt();
+    assert!(shell.shown("echo status=$?")?.contains("status=3\r\n"));
+    let shown = shell.shown("fg %1")?;
+    assert!(shown.contains("fg: %1: no such job\r\n"), "{shown:?}");
+    // And `bg` what it lets go on, which stops when it reads the terminal.
+    let shown = shell.shown("bg %2")?;
+    assert!(shown.contains(&format!("[2]+ {two} &\r\n")), "{shown:?}");
+    shell.told(shown, &format!("[2]+  Stopped                 {two}\r\n"))?;
+    shell.say("fg")?;
+    shell.transcript.until(format!("{two}\r\n").as_bytes());
+    shell.say("")?;
+    shell.prompt();
+
+    let shown = shell.shown("./child -c 'exit 3' &")?;
+    assert!(shown.contains("[1] "), "{shown:?}");
+    shell.told(
+        shown,
+        "[1]+  Exit 3                  ./child -c 'exit 3'\r\n",
+    )?;
+    assert_eq!(shell.shown("jobs")?.trim(), "");
+    Ok(())
+}
+
+/// Ctrl-Z stops all of a pipeline, a subshell and a list brought forward, `bg`
+/// and `fg` have all of it go on, and Ctrl-C ends it.
+#[test]
+fn a_job_of_several_parts_stops_and_goes_on_whole() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    // The first part is ready once the second has started.
+    let first = "./child -c 'echo; while read a; do echo $a; [ $a != end ] || exit; done'";
+    let last = "read b; echo READY; while read b; do echo got=$b; [ $b != end ] || exit 6; done";
+    for (line, programs) in [
+        (format!("{first} | ./child -c '{last}'"), 2),
+        (format!("{first} | {{ {last}; }}"), 1),
+        (format!("( {first} | {{ {last}; }} )"), 1),
+        (format!("( {first} | ./child -c '{last}'; exit 6 )"), 2),
+    ] {
+        shell.ready(&line)?;
+        let shown = shell.key(SUSPEND)?;
+        let notice = format!("[1]+  Stopped                 {line}\r\n");
+        assert!(shown.contains(&notice), "{shown:?}");
+        let shown = shell.shown("echo status=$?")?;
+        assert!(shown.contains("status=148\r\n"), "{line}: {shown:?}");
+        let shown = shell.shown("echo group=$(jobs -p)")?;
+        let id = shown
+            .rsplit("group=")
+            .next()
+            .and_then(|rest| rest.split("\r\n").next())
+            .ok_or("no group")?;
+        // The one that is not stopped is the job's holder.
+        let states = states(id)?;
+        assert_eq!(states.matches('T').count(), programs, "{line}: {states}");
+        assert_eq!(states.len(), programs + 1, "{line}: {states}");
+        // Twice, so that a second stop is one too.
+        shell.brought_forward(&line)?;
+        assert!(shell.key(SUSPEND)?.contains(&notice));
+        shell.brought_forward(&line)?;
+        shell.say("end")?;
+        shell.prompt();
+        let shown = shell.shown("echo status=$?")?;
+        assert!(shown.contains("status=6\r\n"), "{line}: {shown:?}");
+
+        // Stopped, and then interrupted.
+        shell.ready(&line)?;
+        shell.key(SUSPEND)?;
+        shell.brought_forward(&line)?;
+        shell.key(INTERRUPT)?;
+        let shown = shell.shown("echo status=$?")?;
+        assert!(shown.contains("status=130\r\n"), "{line}: {shown:?}");
+        assert_eq!(shell.shown("jobs")?.trim(), "");
+    }
+    Ok(())
+}
+
+/// The shell's own work in a job stops as a program does.
+#[test]
+fn the_shells_part_of_a_job_stops() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let line = "( echo REA''DY; while [ ! -f go ]; do :; done; echo e''nd; exit 4 )";
+    shell.ready(line)?;
+    let shown = shell.key(SUSPEND)?;
+    assert!(shown.contains("[1]+  Stopped "), "{shown:?}");
+    std::fs::write(shell.directory.path().join("go"), b"")?;
+    // Still stopped with nothing left to wait for.
+    assert!(shell.shown("jobs -s")?.contains("Stopped"));
+    let shown = shell.shown("fg")?;
+    assert!(shown.contains("\r\nend\r\n"), "{shown:?}");
+    assert!(shell.shown("echo status=$?")?.contains("status=4\r\n"));
+    Ok(())
+}
+
+/// A list started with `&` has the terminal's input when it is brought forward
+/// and stops for it before that, whether a program or the shell reads.
+#[test]
+fn a_background_list_stops_to_read_the_terminal() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    for line in [
+        "./child -c 'read a; echo got=$a'",
+        "{ read a; echo got=$a; }",
+        "./child -c 'read a; echo got=$a' | ./child -c 'read b; echo $b'",
+    ] {
+        let shown = shell.shown(&format!("{line} &"))?;
+        shell.told(shown, &format!("[1]+  Stopped                 {line}\r\n"))?;
+        shell.say("fg")?;
+        shell.transcript.until(format!("{line}\r\n").as_bytes());
+        shell.say("typed")?;
+        shell.transcript.until(b"got=typed\r\n");
+        shell.prompt();
+        assert!(shell.shown("echo status=$?")?.contains("status=0\r\n"));
+    }
+    // One that does not read is brought forward and stopped like any other.
+    // It says when the terminal is its own; see `a_command_starts_in_the_foreground`.
+    std::fs::write(
+        shell.directory.path().join("spin"),
+        "while :; do\nread -r stat < /proc/self/stat\nset -- $stat\n\
+         if [ $5 = $8 ] && [ ! \"$said\" ]; then echo FORE; said=1; fi\ndone\n",
+    )?;
+    let line = "./child spin";
+    shell.shown(&format!("{line} &"))?;
+    shell.say("fg")?;
+    shell.transcript.until(b"./child spin\r\n");
+    shell.transcript.until(b"FORE\r\n");
+    let shown = shell.key(SUSPEND)?;
+    assert!(shown.contains("[1]+  Stopped "), "{shown:?}");
+    shell.say("fg")?;
+    shell.transcript.until(format!("{line}\r\n").as_bytes());
+    shell.key(INTERRUPT)?;
+    assert!(shell.shown("echo status=$?")?.contains("status=130\r\n"));
+    Ok(())
+}
+
+/// `kill` takes a job by its spec or its `$!`, a stopped one too.
+#[test]
+fn kill_ends_a_job() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let spin = "./child -c 'echo REA\"\"DY >&2; while :; do :; done'";
+    for (line, kill, news) in [
+        (format!("{spin} &"), "kill %1", "Terminated"),
+        (format!("{spin} | {spin} &"), "kill $!", "Terminated"),
+        (format!("{spin} | {spin} &"), "kill -s KILL %+", "Killed"),
+        (
+            format!("{spin} | {{ read a; read b; }}"),
+            "kill %1",
+            "Terminated",
+        ),
+        (spin.into(), "kill -HUP %./child", "Hangup"),
+    ] {
+        // The job may say so before the prompt or after it.
+        if line.ends_with('&') {
+            if !shell.shown(&line)?.contains("READY\r\n") {
+                shell.transcript.until(b"READY\r\n");
+            }
+        } else {
+            shell.ready(&line)?;
+            shell.key(SUSPEND)?;
+        }
+        let mut shown = shell.shown(kill)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shown.contains(news) {
+            assert!(Instant::now() < deadline, "{line}, {kill}: {shown}");
+            shown.push_str(shell.shown(":")?.trim_start());
+        }
+        assert_eq!(shell.shown("jobs")?.trim(), "");
+    }
+    let shown = shell.shown("kill %1")?;
+    assert!(shown.contains("kill: %1: no such job\r\n"), "{shown:?}");
+    Ok(())
+}
+
+/// What the shell's own part of a job has left to do goes with the program that a
+/// `kill` ends, and goes on with one that it continues.
+#[test]
+fn a_signal_is_for_the_shells_part_of_a_job_too() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let line = "( ./child -c 'echo REA\"\"DY; while :; do :; done'; echo mo''re )";
+    for _ in 0..10 {
+        shell.ready(line)?;
+        shell.key(SUSPEND)?;
+        let mut shown = shell.shown("kill %1; echo ki''lled")?;
+        assert!(shown.contains("killed\r\n"), "{shown:?}");
+        shown.push_str(&shell.shown(":")?);
+        assert!(!shown.contains("more\r\n"), "{shown:?}");
+        shell.told(shown, "Terminated")?;
+    }
+    let hold = shell.fifo("hold")?;
+    shell.ready("( ./child -c 'echo REA\"\"DY; read a < hold'; echo mo''re )")?;
+    shell.key(SUSPEND)?;
+    let shown = shell.shown("kill -CONT %1; jobs")?;
+    assert!(shown.contains("[1]+  Running "), "{shown:?}");
+    let_on(&hold)?;
+    shell.transcript.until(b"more\r\n");
+    Ok(())
+}
+
+/// A `kill` typed ahead, as in a paste, reaches the parts of a job that were
+/// still to start when it was typed.
+#[test]
+fn a_signal_reaches_all_of_a_job_that_just_started() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let spin = "./child -c 'while :; do :; done'";
+    for _ in 0..10 {
+        let line = format!("{spin} | {spin} | {spin} &");
+        let mut shown = shell.shown(&format!("{line}\nkill %1"))?;
+        let id = shown
+            .split("[1] ")
+            .nth(1)
+            .and_then(|rest| rest.split("\r\n").next())
+            .ok_or("no group")?
+            .to_owned();
+        shown.push_str(&shell.prompt());
+        shell.told(shown, "Terminated")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !states(&id)?.replace('Z', "").is_empty() {
+            assert!(Instant::now() < deadline, "a part of {id} goes on");
+            std::thread::yield_now();
+        }
+    }
+    Ok(())
+}
+
+/// A program started with `&` whose shell part would wait, here to trace it
+/// into a full pipe, is waited for no longer. It is then a part of the job
+/// and in its group, where a signal for the job finds it.
+#[test]
+fn a_program_that_starts_late_is_in_its_jobs_group() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    std::fs::write(
+        shell.directory.path().join("who"),
+        "read -r stat < /proc/self/stat\nset -- $stat\n\
+         [ $1 = $5 ] && echo alone || echo within\n",
+    )?;
+    // More than any pipe holds, and no more than is read of it: both end.
+    shell.say(
+        "mkfifo p go; exec 7>&2 8<> p; head -c 2000000 /dev/zero >&8 & \
+         { read x < go; head -c 2000000 <&8 > /dev/null; } & echo fu''ll",
+    )?;
+    shell.transcript.until(b"full\r\n");
+    shell.transcript.until(b"PROMPT ");
+    shell.at_rest()?;
+    shell.say("{ set -x; } 2>&8; exec 2>&8; ./child who > said & exec 2>&7; set +x")?;
+    // Both the job and the shell wait for room.
+    shell.transcript.until(b"\x1b[?2004l");
+    shell.at_rest()?;
+    let_on(&shell.directory.path().join("go"))?;
+    shell.say("wait $!; echo it is $(cat said).")?;
+    shell.transcript.until(b"it is within.\r\n");
+    Ok(())
+}
+
+/// A program started with `&` is a job by itself: `$!` is its PID, and the shell
+/// leaves it running.
+#[test]
+fn a_background_program_outlives_the_shell() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let hold = shell.fifo("hold")?;
+    shell.shown("./child -c 'echo $$ > pid; read a < hold; echo $a > said' &")?;
+    let directory = shell.directory.path().to_owned();
+    let read = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = std::fs::read_to_string(directory.join(name)).unwrap_or_default();
+            if text.ends_with('\n') {
+                return Ok(text.trim().to_owned());
+            }
+            assert!(Instant::now() < deadline, "no {name}");
+            std::thread::yield_now();
+        }
+    };
+    let pid = read("pid")?;
+    let shown = shell.shown("echo id=$!")?;
+    assert!(shown.contains(&format!("id={pid}\r\n")), "{pid}: {shown:?}");
+    shell.say("exit")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shell.session.0.try_wait()?.is_none() {
+        assert!(Instant::now() < deadline, "the shell did not leave");
+        std::thread::yield_now();
+    }
+    let_on(&hold)?;
+    assert_eq!(read("said")?, "on");
+    Ok(())
+}
+
+/// Leaving would hang up what is stopped, so the first try only says so.
+#[test]
+fn leaving_with_a_stopped_job_takes_two_tries() -> Result<(), Box<dyn std::error::Error>> {
+    const END: &[u8] = &[0x04];
+    for leave in [b"exit\n".as_slice(), END] {
+        let mut shell = interactive(":")?;
+        shell.ready("./child -c 'echo REA\"\"DY; read a'")?;
+        shell.key(SUSPEND)?;
+        let shown = shell.key(leave)?;
+        assert!(shown.contains("There are stopped jobs.\r\n"), "{shown:?}");
+        // Another command in between has it said again.
+        shell.shown("jobs")?;
+        let shown = shell.key(leave)?;
+        assert!(shown.contains("There are stopped jobs.\r\n"), "{shown:?}");
+        shell.terminal.master().write_all(leave)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shell.session.0.try_wait()?.is_none() {
+            assert!(Instant::now() < deadline, "the shell did not leave");
+            std::thread::yield_now();
+        }
+    }
+    Ok(())
+}
+
+/// Ctrl-Z in a shell that cannot offer job control, sharing the group of the
+/// one that started it, leaves it running rather than stopping both.
+#[test]
+fn a_shell_without_job_control_is_not_stopped() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = started(":", "./child; :")?;
+    shell.ready("echo REA''DY; while [ ! -f go ]; do :; done; echo go''ne")?;
+    shell.terminal.master().write_all(SUSPEND)?;
+    // The driver echoes the key after it has sent the signal.
+    shell.transcript.until(b"^Z");
+    std::fs::write(shell.directory.path().join("go"), b"")?;
+    shell.transcript.until(b"gone\r\n");
+    shell.prompt();
+    Ok(())
+}
+
+/// Ctrl-Z while a nested shell does the work itself stops nothing: not that
+/// shell, which the outer one would then report.
+#[test]
+fn the_key_does_not_stop_a_nested_shell() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    shell.shown("PS1='IN''NER ' ./child")?;
+    shell.ready("echo REA''DY; while :; do :; done")?;
+    shell.terminal.master().write_all(SUSPEND)?;
+    shell.transcript.until(b"^Z");
+    let shown = shell.key(INTERRUPT)?;
+    assert!(!shown.contains("Stopped"), "{shown:?}");
+    assert!(shell.shown("echo status=$?")?.contains("status=130\r\n"));
+    let shown = shell.shown("exit 5")?;
+    assert!(!shown.contains("Stopped"), "{shown:?}");
+    assert!(shell.shown("echo status=$?")?.contains("status=5\r\n"));
+    Ok(())
 }
 
 /// The lines of a paste that a key or an error kept from running are counted.

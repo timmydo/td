@@ -11,6 +11,7 @@
 //! end the system call another thread is blocked in. A wait that may be long
 //! therefore looks up every `TICK`.
 
+use crate::group::Group;
 use crate::sys;
 use std::io;
 use std::os::fd::RawFd;
@@ -21,7 +22,7 @@ use std::time::Duration;
 /// How long a wait goes on before it looks for an interrupt.
 pub const TICK: Duration = Duration::from_millis(50);
 /// The same for `poll(2)`.
-const TICK_MS: i32 = 50;
+pub const TICK_MS: i32 = 50;
 
 /// The signals a terminal's keys send that an interactive shell records: SIGINT
 /// and SIGQUIT.
@@ -35,6 +36,9 @@ pub enum Interrupts {
     /// The foreground of an interactive shell, which abandons what it runs once
     /// the count differs from this one.
     Abandon(u32),
+    /// The same in a job of a prompt that has a group of its own, whose
+    /// interrupts are counted apart from the shell's.
+    Job(&'static Group, u32),
     /// A job of an interactive shell, or a shell under `trap '' INT`. The
     /// foreground's interrupt is not for it.
     Deaf,
@@ -71,22 +75,44 @@ impl Interrupts {
         Self::Abandon(sys::interrupts())
     }
 
+    /// The interrupts this shell has answered, and those that have come.
+    fn counts(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Abandon(seen) => Some((seen, sys::interrupts())),
+            Self::Job(group, seen) => Some((seen, group.interrupts())),
+            Self::Fatal | Self::Deaf => None,
+        }
+    }
+
+    /// Whether this shell gives up a wait for an interrupt.
+    pub fn abandons(self) -> bool {
+        self.counts().is_some()
+    }
+
     /// Whether an interrupt has come that this shell has not answered.
     pub fn pending(self) -> bool {
-        matches!(self, Self::Abandon(seen) if seen != sys::interrupts())
+        self.counts().is_some_and(|(seen, come)| seen != come)
     }
 
     /// Count every interrupt so far as answered.
     pub fn settle(&mut self) {
-        if matches!(self, Self::Abandon(_)) {
-            *self = Self::listening();
+        let Some((_, come)) = self.counts() else {
+            return;
+        };
+        if let Self::Abandon(seen) | Self::Job(_, seen) = self {
+            *seen = come;
         }
     }
 
     /// Take over what a finished clone had answered, where that is more: a
     /// `less` in it that handled Ctrl-C handled it for this shell too.
     pub fn adopt(&mut self, clone: Self) {
-        if let (Self::Abandon(own), Self::Abandon(other)) = (*self, clone) {
+        let same = match (*self, clone) {
+            (Self::Abandon(_), Self::Abandon(_)) => true,
+            (Self::Job(own, _), Self::Job(other, _)) => own == other,
+            _ => false,
+        };
+        if let (true, Some((own, _)), Some((other, _))) = (same, self.counts(), clone.counts()) {
             // The count wraps, so the later of two is a signed distance.
             if other.wrapping_sub(own) < 1 << 31 {
                 *self = clone;
@@ -98,7 +124,7 @@ impl Interrupts {
     pub fn for_job(self) -> Self {
         match self {
             Self::Fatal => Self::Fatal,
-            Self::Abandon(_) | Self::Deaf => Self::Deaf,
+            Self::Abandon(_) | Self::Job(..) | Self::Deaf => Self::Deaf,
         }
     }
 
@@ -116,7 +142,7 @@ impl Interrupts {
     /// can be seen to die, but this process counts when a thread of it next runs.
     pub fn catch_up(self) {
         for _ in 0..TICK.as_millis() {
-            if self.pending() || !matches!(self, Self::Abandon(_)) {
+            if self.pending() || !self.abandons() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -125,7 +151,7 @@ impl Interrupts {
 
     /// `poll_readable`, which an interrupt ends early with `true`.
     pub fn readable_within(self, fd: RawFd, timeout_ms: i32) -> Result<bool, String> {
-        if !matches!(self, Self::Abandon(_)) {
+        if !self.abandons() {
             return sys::poll_readable(fd, timeout_ms);
         }
         let mut left = timeout_ms;
@@ -151,7 +177,7 @@ impl Interrupts {
     }
 
     fn before(self, ready: impl Fn() -> Result<bool, String>) -> io::Result<()> {
-        if !matches!(self, Self::Abandon(_)) {
+        if !self.abandons() {
             return Ok(());
         }
         loop {
@@ -216,7 +242,7 @@ impl<T: Send + 'static> Worker<T> {
             if who.pending() {
                 return Err(Interrupted);
             }
-            flag = if matches!(who, Interrupts::Abandon(_)) {
+            flag = if who.abandons() {
                 self.finished
                     .changed
                     .wait_timeout(flag, TICK)

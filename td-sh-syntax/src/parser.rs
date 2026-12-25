@@ -13,7 +13,7 @@ use td_std::sync::Arc;
 
 use crate::ast::{
     is_name, AndOr, ArithCmp, Assign, CaseItem, Cmd, CondExpr, CondOp, Conn, IfArm, List, Pipeline,
-    Redir, RedirKind, Seg, Sep, Stage, Syn, SynErr, TimeFormat, Word,
+    Redir, RedirKind, Seg, Sep, Span, Stage, Syn, SynErr, TimeFormat, Word,
 };
 use crate::lexer::{tokenize, Op, Placed, Scan, Tok};
 
@@ -539,7 +539,10 @@ impl<'input> Units<'input> {
         // Where dash goes further and this shell does not is the REST of the
         // script: dash shifts it by the body's newlines, so a two-line body
         // makes the file's line 4 report 5.
-        let line = self.toks.get(self.pos).map_or(1, |p| p.line);
+        let named = self.toks.get(self.pos);
+        let line = named.map_or(1, |p| p.line);
+        // The text of a command is what was typed, which is the name.
+        let span = named.map_or_else(Span::default, |p| p.span);
         // Neither this nor the unclosed here-document below is incomplete input
         // however it failed: no amount of further input can complete a
         // replacement, so the unit loop must stop rather than read on. Both go
@@ -577,12 +580,13 @@ impl<'input> Units<'input> {
             .filter(|p| !matches!(p.tok, Tok::Eof))
             // Renumber onto the end of this source's table so a here-document
             // written inside an alias still resolves.
-            .map(|p| match p.tok {
-                Tok::Op(Op::DLess(id)) => Placed {
-                    line: p.line,
-                    tok: Tok::Op(Op::DLess(id + base)),
+            .map(|p| Placed {
+                line: p.line,
+                span,
+                tok: match p.tok {
+                    Tok::Op(Op::DLess(id)) => Tok::Op(Op::DLess(id + base)),
+                    tok => tok,
                 },
-                tok => Placed { line: p.line, tok },
             })
             .collect();
         let end = self.pos + sub.len();
@@ -636,6 +640,21 @@ impl<'input> Units<'input> {
             if self.active.pop().is_some_and(|r| r.blank) {
                 self.force_at = Some(self.pos);
             }
+        }
+    }
+
+    /// Where the token at `pos` starts, for `span_from`.
+    fn span_start(&mut self) -> u32 {
+        self.ensure(self.pos);
+        self.toks.get(self.pos).map_or(0, |p| p.span.start)
+    }
+
+    /// What was read from `start` up to the token at `pos`.
+    fn span_from(&self, start: u32) -> Span {
+        let last = self.pos.checked_sub(1).and_then(|at| self.toks.get(at));
+        Span {
+            start,
+            end: last.map_or(start, |p| p.span.end),
         }
     }
 
@@ -909,6 +928,7 @@ impl<'input> Units<'input> {
     }
 
     fn parse_and_or(&mut self) -> Syn<AndOr> {
+        let start = self.span_start();
         let first = self.parse_pipeline()?;
         let mut rest = Vec::new();
         loop {
@@ -921,10 +941,12 @@ impl<'input> Units<'input> {
             self.open_command()?;
             rest.push((conn, self.parse_pipeline()?));
         }
-        Ok(AndOr { first, rest })
+        let span = self.span_from(start);
+        Ok(AndOr { span, first, rest })
     }
 
     fn parse_pipeline(&mut self) -> Syn<Pipeline> {
+        let start = self.span_start();
         // Every command in the grammar is reached through here, so this is the one
         // place a command word's alias check has to be made.
         //
@@ -962,7 +984,13 @@ impl<'input> Units<'input> {
             self.open_command()?;
             cmds.push(self.staged()?);
         }
-        Ok(Pipeline { bang, time, cmds })
+        let span = self.span_from(start);
+        Ok(Pipeline {
+            span,
+            bang,
+            time,
+            cmds,
+        })
     }
 
     /// `time`'s own words: `-p` if it is next, then a `--`. What follows is
@@ -2062,6 +2090,49 @@ mod tests {
                 .unwrap();
                 assert_eq!(list.items.len(), count);
             }
+        }
+    }
+
+    /// The text of each job a line starts, which is what was typed and not what
+    /// an alias made of it.
+    #[test]
+    fn a_command_knows_its_own_text() {
+        let aliases = Aliases::from([("ll".into(), "ls -l | cat".into())]);
+        for (src, items, pipes) in [
+            (
+                " sleep 5 &  ( a; b ) | c && ! d x>y # end\n",
+                vec!["sleep 5", "( a; b ) | c && ! d x>y"],
+                vec!["sleep 5", "( a; b ) | c", "! d x>y"],
+            ),
+            ("ll é & ll\n", vec!["ll é", "ll"], vec!["ll é", "ll"]),
+            ("a |\n b\n", vec!["a |\n b"], vec!["a |\n b"]),
+            (
+                "cat <<E | b\nx\nE\n",
+                vec!["cat <<E | b"],
+                vec!["cat <<E | b"],
+            ),
+        ] {
+            let mut lines = src.split_inclusive('\n');
+            let list = prompt_unit(&ShellAllowance::default(), &aliases, 1, false, &mut || {
+                lines
+                    .next()
+                    .map_or(More::Eof, |line| More::Line(line.into()))
+            })
+            .unwrap();
+            let text = |span: Span| {
+                let (start, end) = (span.start as usize, span.end as usize);
+                let text: String = src.chars().take(end).skip(start).collect();
+                text.trim().to_string()
+            };
+            let got: Vec<String> = list.items.iter().map(|(item, _)| text(item.span)).collect();
+            assert_eq!(got, items);
+            let got: Vec<String> = (list.items.iter())
+                .flat_map(|(item, _)| {
+                    std::iter::once(&item.first).chain(item.rest.iter().map(|(_, pipe)| pipe))
+                })
+                .map(|pipe| text(pipe.span))
+                .collect();
+            assert_eq!(got, pipes);
         }
     }
 
