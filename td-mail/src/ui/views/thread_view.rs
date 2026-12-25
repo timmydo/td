@@ -414,15 +414,21 @@ impl View for ThreadView {
     fn handle_key_in(&mut self, admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
         if let Some(asked) = &self.destroying {
             let selected = self.emails.get(self.cursor);
-            let unchanged = selected.is_some_and(|email| email.id == *asked);
+            let chosen = selected.filter(|email| email.id == *asked);
+            let refused = match chosen {
+                Some(email) if self.deletable(email) => None,
+                Some(_) => Some(super::DESTROY_ELSEWHERE),
+                None => Some(super::DESTROY_CHANGED),
+            };
             let Some(yes) = super::deletes(key) else {
                 return ViewAction::Continue;
             };
             self.destroying = None;
-            if yes && unchanged {
-                self.destroy_selected();
-            } else if yes {
-                self.status_message = td_alloc::string_in(admission, super::DESTROY_CHANGED).ok();
+            if yes {
+                match refused {
+                    None => self.destroy_selected(),
+                    Some(why) => self.status_message = td_alloc::string_in(admission, why).ok(),
+                }
             }
             return ViewAction::Continue;
         }
@@ -787,6 +793,17 @@ mod tests {
         view.handle_key(Key::Char('n'), 24);
         assert!(destroyed().is_empty());
         assert_eq!(view.desktop_view(), Some("thread_view"));
+        // Taken out of the folder while it was asked, it is kept.
+        view.handle_key(Key::Char('D'), 24);
+        view.on_response(&messages("mbox-inbox"));
+        assert_eq!(view.scene().status, super::super::DESTROY_ASK);
+        view.handle_key(Key::Char('y'), 24);
+        assert!(destroyed().is_empty());
+        assert!(view
+            .scene()
+            .status
+            .starts_with("Only messages in the deleted folder"));
+        view.on_response(&messages("mbox-trash"));
         view.handle_key(Key::Char('D'), 24);
         view.handle_key(Key::Char('y'), 24);
         assert_eq!(destroyed(), ["e2"]);

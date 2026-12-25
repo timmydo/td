@@ -302,9 +302,10 @@ rendering.
 d moves a message to the deleted folder. D, on a message in that folder,
 deletes it for good, and X on the folder list deletes at once all the mail
 the `[retention.NAME]` rules no longer keep. Neither can be undone, so each
-asks first: y deletes, and n, Escape or Return keeps the mail. x lists the
-mail that X would delete, also as the answer to its question. D elsewhere,
-and X without a rule, only say so.
+asks first: y deletes, and n, Escape or Return keeps the mail. A message
+no longer shown in that folder when y is pressed is kept. x lists the mail
+that X would delete, also as the answer to its question. D elsewhere, and
+X without a rule, only say so.
 
 ## Local drafts
 

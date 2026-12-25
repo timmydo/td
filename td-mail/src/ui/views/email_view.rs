@@ -1091,11 +1091,13 @@ impl View for EmailView {
                 return text_scroll(key).map_or(ViewAction::Continue, ViewAction::Scroll);
             };
             self.destroying = false;
-            return if yes {
-                self.destroy()
-            } else {
-                ViewAction::Continue
-            };
+            if yes && self.deletable() {
+                return self.destroy();
+            }
+            if yes {
+                self.status_message = Some(super::DESTROY_ELSEWHERE.into());
+            }
+            return ViewAction::Continue;
         }
         if self.attachment_picking {
             let last = self.attachment_count().saturating_sub(1);
@@ -1940,6 +1942,14 @@ mod tests {
         ));
         assert_eq!(view.scene().labels, LABELS);
         assert!(!destroyed());
+        // Taken out of the folder while it was asked, it is kept.
+        view.handle_key(Key::Char('D'), 24);
+        let folders = &mut view.email.as_mut().unwrap().mailbox_ids;
+        folders.clear();
+        view.handle_key(Key::Char('y'), 24);
+        assert!(!destroyed(), "it has left the folder");
+        let folders = &mut view.email.as_mut().unwrap().mailbox_ids;
+        folders.insert("trash".to_string(), true);
         view.handle_key(Key::Char('D'), 24);
         assert!(matches!(
             view.handle_key(Key::Char('y'), 24),
