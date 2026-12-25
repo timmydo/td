@@ -1745,12 +1745,9 @@ impl Drop for Subshell {
         // a reader only this shell can release. The joins still come last, when
         // the `procsubs` field itself drops.
         self.shell.procsubs.release_all();
-        if self
-            .shell
-            .jobs
-            .join_threads(self.shell.listening())
-            .is_err()
-        {
+        let who = self.shell.listening();
+        self.shell.procsubs.owed_by(who);
+        if self.shell.jobs.join_threads(who).is_err() {
             self.shell.jobs.abandon();
         }
         // A clone that never set a mask has none to put back, and putting one
@@ -2081,6 +2078,14 @@ impl ProcSubs {
         }
     }
 
+    /// Have an interrupt end the waits as it would end `who`: the shell that owes
+    /// them may have changed its traps, or answered one, since it opened these.
+    fn owed_by(&mut self, who: Interrupts) {
+        for ps in &mut self.0 {
+            ps.who = who;
+        }
+    }
+
     pub(super) fn finish(
         &mut self,
         fds: &mut Fds,
@@ -2092,12 +2097,12 @@ impl ProcSubs {
         }
         fds.release();
         self.release_all();
+        self.owed_by(who);
         if jobs.join_threads(who).is_err() {
             jobs.abandon();
         }
         let mut refused = false;
         for mut worker in self.0.drain(..) {
-            worker.who = who;
             refused |= worker.join_refused();
         }
         refused

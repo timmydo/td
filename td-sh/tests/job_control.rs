@@ -715,6 +715,22 @@ fn a_stage_that_ignores_an_interrupt_goes_on() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// A subshell that ignored interrupts when it opened a process substitution does
+/// not wait for its body once an interrupt has ended the subshell.
+#[test]
+fn an_interrupt_ends_the_wait_for_a_substitution() -> Result<(), Box<dyn std::error::Error>> {
+    for start in SHELLS {
+        let mut shell = started(":", start)?;
+        shell.fifo("hold")?;
+        shell.interrupted(
+            "( trap '' INT; exec 3> >(read a < hold); trap - INT; \
+             echo REA''DY; while :; do :; done )",
+        )?;
+        std::fs::write(shell.directory.path().join("hold"), b"on\n")?;
+    }
+    Ok(())
+}
+
 /// The interrupt is the innermost interactive shell's. The one outside it goes
 /// on with the list that started it, as it does after any command that answered
 /// an interrupt itself.
