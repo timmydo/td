@@ -1,0 +1,270 @@
+# The td mail server
+
+td-mta runs on a td server image and keeps everything in one td-db store.
+This document owns the server: what it consists of, what it leaves out, how
+the image carries it and how an account moves in from another server. The
+[td-db documentation](../td-db/README.md) owns the engine,
+[QUEUE.md](QUEUE.md) the outgoing queue, [ACME.md](ACME.md) certificates and
+[MIGRATION.md](MIGRATION.md) the archive format.
+
+## Status
+
+This is the contract the code is being brought to. Until `td-mta serve` runs
+on td-db:
+
+- the PostgreSQL service this crate still contains is not a supported
+  deployment. It stays only so that the crate has a working server until
+  the change that replaces it, and that change deletes it;
+- a fix for a server that already runs the PostgreSQL release is made on a branch
+  from the last main commit that holds that service with its deploy tool, or
+  from the revision the server runs, never on main. Main gives such a server
+  no update, and there is no in-place conversion;
+- where another document of this crate describes PostgreSQL, it describes
+  that service, and this document wins for anything new.
+
+## What the server is
+
+One machine receives mail for its domains, serves it to td-mail over JMAP
+and hands outgoing mail to a smart host. It serves up to 16 accounts.
+
+One `td-db-server` process owns the store. It holds messages, folders, the
+queue, accounts, configuration, device passwords, smart host credentials,
+certificates and the application log. No other database, body directory or
+local registry exists. Each service process reaches the store through the
+socket of its own role, and the schema grants each role only its own
+statements.
+
+A delivery or a JMAP write is acknowledged only after its transaction is
+durable. When the answer to a transaction is lost, the process asks the
+store what became of it and never sends it again blindly. When a transaction
+is refused because something else changed the account first, nothing was
+written: the process reads again and retries within its deadline, unless the
+client named the state it expected.
+
+## Not supported
+
+- Replicas and a second live copy. Backups are the protection against loss.
+- IMAP, POP and SMTP submission. td-mail over JMAP is the only client.
+- Delivering straight to other mail servers. Outgoing mail always goes
+  through a smart host, which also signs it.
+- Filters, forwarding, catch-all addresses and vacation replies.
+- A gateway in front of the server, and MTA-STS.
+- Deleting an account.
+- PostgreSQL, and conversion of a PostgreSQL store.
+
+## The image
+
+`mail-server-x86-64` is the server image with the mail service added, in the
+way `forge-server-x86-64` is with the forge
+([td server profile](../td-forge/DESIGN.md#td-server-profile)). It is a
+machine of its own: the forge and mail do not share one, since each would
+then be exposed to the other's Internet-facing code.
+
+```text
+./build-server-image --mail PROFILE --user NAME --authorized-keys FILE --vhd --out FILE
+```
+
+PROFILE is a directory of public inputs, never secrets:
+
+| File | Contents |
+| --- | --- |
+| `operator.pub` | Ed25519 keys that may run operator commands |
+| `mail` | one line: host name, ACME contact address, ACME directory URL |
+
+Updates are the server's ordinary ones, `td-admin update-from-source` and a
+reboot. The database unit's readiness probe moves the store to the packaged
+schema before anything else starts. A schema step does not run backward, so a
+bad update is repaired by the next one.
+
+### The machine
+
+The server runs on Microsoft Azure, in a machine, network and address that
+td-infra creates and that share nothing with any other server. Nothing in the
+image depends on Azure beyond the metadata every td server image reads at
+first boot ([cloud images](../td-svc/DESIGN.md#cloud-images)).
+
+- The image is uploaded as a fixed-size VHD, which `--vhd` writes, and starts
+  as a generation 2 machine of the Standard security type: td boots by UEFI and
+  has no signed boot chain.
+- The machine has 4 GiB of memory, a static IPv4 address and two disks. The
+  system disk comes from the image and can be replaced. The data disk holds the
+  store and outlives the machine.
+- Azure's own agent is not installed, and its administrator name is ignored.
+
+### Accounts and units
+
+Each account is service-only, has a fixed numeric identity and no login
+shell, except that `td-mta` has the operator commands as its shell.
+
+| Unit | Account | Role | Work |
+| --- | --- | --- | --- |
+| `mta-db` | `td-mta` | | `td-db-server` on the store |
+| `mta-acme` | `td-mta-acme` | `acme` | HTTP-01 on TCP 80, certificate renewal |
+| `mta-receive` | `td-mta-in` | `receive` | SMTP on TCP 25 |
+| `mta-web` | `td-mta-web` | `frontend` | JMAP over HTTPS on TCP 443 |
+| `mta-relay` | `td-mta-out` | `relay` | the queue, to every smart host |
+| `mta-upkeep` | `td-mta` | `owner` | search index, integrity scrub, retention |
+
+Every unit uses `restart=always` and `stop=leaf`, logs under `/var/log/svc`
+and requires `mta-db`. There is one relay for all accounts. td-svc has no
+timers, so `mta-upkeep` is one process that schedules its own bounded work.
+
+The three listening units start as root in a fixed launcher that binds its
+one port and passes the listener to the service account through
+`td-login exec-service-as`, as the forge's HTTPS gateway does. Service
+processes hold no privilege and cannot bind another port. `mta-receive` and
+`mta-web` wait for the first certificate instead of failing.
+
+`/run/td-mta` belongs to `td-mta`. Each role's socket in it admits the one
+group of its account. A role's runtime directory is private to it.
+
+### Ports
+
+| Direction | Port | For |
+| --- | --- | --- |
+| in | TCP 25 | mail from other servers |
+| in | TCP 80 | HTTP-01 challenges only |
+| in | TCP 443 | JMAP |
+| in | TCP 22 | operator, administrator and backup keys |
+| out | TCP 465 or 587 | the smart host |
+| out | TCP 443, port 53 | the certificate authority, DNS |
+
+The provider's firewall admits TCP 25, 80 and 443 from anywhere and TCP 22
+from the operator's and the backup machine's addresses only. Outgoing TCP 25 is
+never used: Azure blocks it for most subscriptions, and the firewall denies it.
+
+### Storage and memory
+
+The store is `/var/home/td-mta/mail.store`, on the data disk, which is mounted
+at `/var/home/td-mta`. The first boot formats a data disk that is wholly blank.
+A disk that holds anything else is mounted if it carries this server's
+filesystem and refused otherwise, never formatted. Without its data disk the
+server starts no mail service, so it cannot take mail into an empty store on
+the system disk.
+
+The store is created at 256 MiB and grows to at most 32 GiB. The data disk must
+hold the store at its limit, one backup being streamed and the archive of an
+account being moved in: 100 GiB is enough for all three. When the store is
+full, incoming mail is refused with a temporary error and nothing is lost at
+the sender. The store admits 64 connections and caches 64 MiB.
+
+Each service process plans its buffers against its own 512 MiB budget
+([RESOURCES.md](RESOURCES.md)), most of it for messages of the largest size.
+Give the machine 4 GiB. The units' `memory-max` values are set from a
+measured run before the first domain moves.
+
+### Certificates
+
+The certificate names the host name in `mail` and nothing else. All served
+domains name that one host in their MX records, and clients use it in the
+JMAP address, so moving a domain in needs no new certificate.
+
+The server contacts no certificate authority until the operator accepts its
+terms once with `accept-terms`. It accepts no mail and serves no client
+before it has a certificate. A failed renewal keeps the current certificate
+and shows in `status`. After expiry the server refuses mail temporarily.
+
+### Operator commands
+
+`ssh operator COMMAND` runs one command as `td-mta`. A command prints one
+JSON line, takes secrets on standard input only and never prints one, except
+that `device-create` prints the new password once.
+
+| Command | Work |
+| --- | --- |
+| `accept-terms` | allow certificate issuance |
+| `domain-add` | receive for a domain |
+| `smart-host-set` | set a route's host, port and user, password on standard input |
+| `account-create`, `account-update`, `account-list` | accounts and their names |
+| `alias-add`, `alias-remove`, `identity-add`, `identity-remove` | receiving and sending addresses |
+| `device-create`, `device-list`, `device-revoke` | td-mail passwords |
+| `route-repair` | resume a route held for a refused password or certificate |
+| `account-copy` | move an account in |
+| `status`, `logs` | health and the application log |
+| `release-restored` | open a restored store |
+
+The versioned configuration, material and selection steps behind these
+commands remain internal. Each command validates and selects a complete
+configuration, and the services reload it by themselves.
+
+### Backup and restore
+
+A key with the `backup` role may only stream a verified online backup of the
+store. A machine elsewhere pulls it once a day and keeps the last seven. The
+backup contains all mail and all credentials, so that machine is trusted as
+the server is. A provider's daily disk snapshot is a second copy, not a
+replacement.
+
+If the disk is lost, mail and changes since the last backup are lost with
+it, up to one day.
+
+A restored store has a new epoch and refuses every service until
+`release-restored`. That command revokes all device passwords, closes the
+messages that were waiting in the queue as undecided, since some may already
+have been sent, and leaves a failure notice for each in its account; nothing is
+resent by itself. It then selects the restored configuration again under the
+new epoch. Fence the old machine first.
+
+### Monitoring
+
+`status` reports each unit, the certificate's remaining days, the age of the
+oldest queued message, held routes, how full the store and disk are, the age
+of the last backup and the last results of upkeep. It exits nonzero when any
+of them needs attention. The machine that pulls the backups runs it on a
+schedule and raises the alert. The server sends no mail about itself: a
+mail server that is down cannot report that it is.
+
+## Moving an account in
+
+The source is any server that speaks JMAP, a td-mta one included. It keeps
+running and is never written to.
+
+1. Create the account, its addresses and a device password on this server.
+   Mail for the domain still goes to the old server.
+2. Run `account-copy` with the source's address, account and user, and its
+   password on standard input. It copies folders and messages in the
+   background and can be interrupted and repeated.
+3. Check the account in td-mail beside the old one.
+4. Lower the DNS lifetime a day ahead, run `account-copy` again, then point
+   the domain's MX at this server and td-mail at the new account.
+5. Repeat `account-copy` until it copies nothing and the old records'
+   lifetime has passed. The old server accepts mail until then, so nothing
+   is refused on either side.
+
+Going back is a DNS change as long as no mail has arrived here. After that,
+the new mail has to be copied back first.
+
+### What a copy does
+
+Every source message and folder has a durable receipt, so a repeated copy
+never duplicates it. Each run compares the source with the receipts:
+
+- something new at the source is added;
+- a changed folder, keyword or folder membership is applied, if the local
+  object has not changed since it was copied;
+- a message the source confirms as deleted is deleted here under the same
+  condition;
+- an object changed here is left alone and counted in the report;
+- an object that did not come from the source is never touched, so mail that
+  already arrives here is safe.
+
+A run refuses a source that lists no messages when an earlier run found some.
+Message bytes, received dates, folders, memberships, keywords, read state,
+drafts and sent mail are kept exactly.
+
+### What a copy leaves out
+
+| Not copied | What to do |
+| --- | --- |
+| Device passwords | create one here |
+| Names, aliases and sending addresses | given when the account is created |
+| Smart host credentials | `smart-host-set` |
+| Messages still waiting to be sent | the old server sends them; leave it running until its queue is empty |
+| Delivery status of sent mail | stays on the old server; the sent messages are copied |
+| Stored sender check results | the `Authentication-Results` field in each message remains |
+
+## Moving a first domain
+
+A domain whose old mail does not matter needs only step 1 and the MX change.
+Move one first: it proves receiving, sending, renewal, backup and a restore on
+the real machine before an account that matters.

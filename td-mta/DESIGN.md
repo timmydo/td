@@ -1,8 +1,10 @@
 # td-mta: personal mail service
 
-[POSTGRES.md](POSTGRES.md) owns the active PostgreSQL backend and
-multi-instance authority model. [STORAGE.md](STORAGE.md) owns the local runtime
-and response scratch. PostgreSQL is the sole mail and configuration store.
+[SERVER.md](SERVER.md) owns the server this crate is for: td-mta on a td
+image with one td-db store. Until that replaces it, the crate contains the
+PostgreSQL service, whose store and multi-instance authority model
+[POSTGRES.md](POSTGRES.md) owns and which is not a supported deployment.
+[STORAGE.md](STORAGE.md) owns the local runtime and response scratch.
 
 ## 1. Status and scope
 
@@ -41,6 +43,7 @@ The current contract is organized by responsibility:
 | Concern | Document |
 | --- | --- |
 | Service invariants, protocol scope and performance targets | This document |
+| The server: image, store, backup, moving accounts in | [SERVER.md](SERVER.md) |
 | Durable state, SQL authorization and concurrency | [POSTGRES.md](POSTGRES.md) |
 | Local scratch and retained response ownership | [STORAGE.md](STORAGE.md) |
 | Configuration and hard resource limits | [CONFIG.md](CONFIG.md) |
@@ -3097,9 +3100,7 @@ owner administration and backup remain trusted. POSTGRES.md documents the
 role contract and PRODUCTION.md describes the cutover and rollback. Single-user
 installations can serve the same profiles with the shared runtime login.
 
-This standalone artifact does not automatically enter td's system image.
-Future image integration follows the target-graph provenance, profiling,
-service, credential and packaging contracts in the repository. A host musl
+[SERVER.md](SERVER.md) says how a td image carries the service. A host musl
 build is useful for other distros but is not a td target-graph artifact.
 
 ## 14. Implementation ownership
