@@ -40,6 +40,10 @@ use td_mta_schema::{
 };
 
 const PAUSE: Duration = Duration::from_millis(500);
+/// The reply (RFC 3463, 5.6.3) in place of one that a smart host without
+/// 8BITMIME would give to a message that is not ASCII.
+const NO_EIGHT_BIT: &str =
+    "554 5.6.3 Not sent: the smart host does not take 8-bit messages (8BITMIME)";
 /// How long a process that is to end still waits for the answer to a message
 /// it sent. Its service is killed a little later (stop-timeout).
 const ENDING: Duration = Duration::from_secs(60);
@@ -200,6 +204,10 @@ impl Worker<'_, '_> {
         let from = taken.from.as_str();
         let (encoding, from) = if bytes.is_ascii() {
             (Encoding::SevenBit, Command::MailFrom(from))
+        } else if !wire.takes_eight_bit() {
+            return string_in(budget, NO_EIGHT_BIT)
+                .map(Reply)
+                .map_err(|_| Broken::NETWORK);
         } else {
             (Encoding::EightBit, Command::MailFromEightBit(from))
         };

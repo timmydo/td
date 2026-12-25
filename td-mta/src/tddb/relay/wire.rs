@@ -113,6 +113,13 @@ impl<'w, B: TlsWireStorage> Conversation<'w, B> {
         }
     }
 
+    /// It offers 8BITMIME.
+    pub(super) fn takes_eight_bit(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.capabilities().eight_bit_mime())
+    }
+
     pub(super) fn say(
         &mut self,
         command: Command<'_>,

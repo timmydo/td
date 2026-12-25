@@ -383,6 +383,33 @@ fn a_refused_message_waits_or_fails() {
 }
 
 #[test]
+fn a_message_the_smart_host_cannot_take_fails_with_a_report() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let source =
+        "From: alice@example.test\r\nTo: carol@sender.test\r\nSubject: Lunch\r\n\r\ncaf\u{e9}\r\n";
+    deliver(site.service(), &["alice@example.test"], source);
+    let email = emails(&site).remove(0);
+    let sent = hand_in(site.service(), &site.password, &email, json!({}));
+    let id = sent["created"]["s"]["id"].as_str().unwrap();
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &polite);
+        host.eight_bit = false;
+        let relay = process.relay(site.service());
+        drain(&relay, &mut host);
+        assert_eq!(states(&site, id), [5]);
+        assert_eq!(host.taken(), []);
+        // The next one can go.
+        let id = message(&site);
+        drain(&relay, &mut host);
+        assert_eq!(states(&site, &id), [4, 4]);
+    });
+    let reports = reports(&site);
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].contains("does not take 8-bit"), "{reports:?}");
+}
+
+#[test]
 fn a_message_whose_last_answer_is_lost_is_tried_again() {
     let site = Site::new();
     let process = Process::new(1);

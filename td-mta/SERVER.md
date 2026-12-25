@@ -143,6 +143,12 @@ Only the code of a smart host's answer counts. A character in its text that
 is not plain ASCII is kept as `?`, so an answer in another language is
 understood like any other.
 
+A message that is not all ASCII goes only to a smart host that offers to take
+such messages (8BITMIME), as the large providers do. Any other smart host
+would refuse it every time, so it fails at once and the sender gets a report:
+the server does not rewrite messages. The messages that td-mail writes are
+always ASCII, whatever language they are in.
+
 A message is tried again for five days. Then the relay gives up on it and
 reports that to the sender. A clock that is wrong must not make it do so too
 early, so it does it only while the time service has heard the time from the

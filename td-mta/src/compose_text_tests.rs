@@ -518,3 +518,39 @@ fn attachments_refuse_unsafe_metadata_wire_lines_and_boundaries() {
         Err(Error::Invalid)
     );
 }
+
+#[test]
+fn a_composed_message_is_ascii_whatever_it_says() {
+    let someone = |email| Address {
+        name: "Zoë ☃",
+        email,
+    };
+    let mut length = 0;
+    compose_attachments(
+        &Message {
+            to: &[someone("to@example.com")],
+            cc: &[someone("cc@example.com")],
+            bcc: &[someone("bcc@example.com")],
+            reply_to: &[someone("reply@example.com")],
+            subject: "Déjeuner à midi ?",
+            ..message("Où ça ?\n")
+        },
+        &[Attachment {
+            name: "résumé.txt",
+            content_type: "text/plain",
+            description: Some("Pièce jointe"),
+            bytes: "été".as_bytes(),
+        }],
+        "=_fixture",
+        10000,
+        &TestClock(AtomicU64::new(0)),
+        &mut meter(),
+        |bytes| {
+            assert!(bytes.is_ascii());
+            length += bytes.len();
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_ne!(length, 0);
+}

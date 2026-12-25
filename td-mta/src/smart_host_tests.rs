@@ -51,6 +51,8 @@ pub(crate) struct SmartHost<'s, 'e> {
     lease: GenerationLease<TlsPolicies>,
     pool: HandshakePool,
     pub clock: Arc<RuntimeClock>,
+    /// It takes messages that are not ASCII.
+    pub eight_bit: bool,
     pub taken: Arc<Mutex<Vec<Taken>>>,
 }
 
@@ -62,6 +64,7 @@ impl<'s, 'e> SmartHost<'s, 'e> {
             lease: Material::new().published(&super::source(false)),
             pool: HandshakePool::new(2).unwrap(),
             clock: Arc::new(RuntimeClock::new()),
+            eight_bit: true,
             taken: Arc::default(),
         }
     }
@@ -79,8 +82,13 @@ impl<'s, 'e> SmartHost<'s, 'e> {
         let (client, server) = sockets();
         let held = self.session(TlsPolicies::listener(&self.lease, "smtp").unwrap());
         let (clock, taken, answer) = (self.clock.clone(), self.taken.clone(), self.answer);
+        let offer = if self.eight_bit {
+            "250-host\r\n250-8BITMIME\r\n250 AUTH PLAIN"
+        } else {
+            "250-host\r\n250 AUTH PLAIN"
+        };
         self.scope
-            .spawn(move || serve(server, held, clock, answer, &taken));
+            .spawn(move || serve(server, held, clock, offer, answer, &taken));
         (
             client,
             self.session(TlsPolicies::relay(&self.lease).unwrap()),
@@ -101,6 +109,7 @@ fn serve(
     plain: TcpTransport,
     held: SessionReservation<Wire>,
     clock: Arc<RuntimeClock>,
+    offer: &str,
     answer: &Answer<'_>,
     taken: &Mutex<Vec<Taken>>,
 ) {
@@ -125,7 +134,6 @@ fn serve(
         let heard = match line.split([' ', ':', '\r']).next().unwrap() {
             "" => return,
             "EHLO" => {
-                let offer = "250-host\r\n250-8BITMIME\r\n250 AUTH PLAIN";
                 say(&mut tls, Some(offer.into()));
                 continue;
             }
