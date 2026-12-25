@@ -91,7 +91,8 @@ signs with a P-256 key.
 Sent or read: server name (never for an address), supported versions,
 groups, signature algorithms, key share, cookie, ALPN, and in TLS 1.2 the
 extended master secret, point formats and renegotiation information. A
-client refuses an extension it did not offer. A server ignores one it does
+client refuses an extension it did not offer, and one in a message it is not
+for. A server ignores one it does
 not know. A repeated extension is refused, known or not, and a message has
 at most 64. The same holds for the groups of a client's key shares.
 
@@ -330,12 +331,9 @@ other is an unexpected message and ends it.
   client's first protected record: a client that refuses the ServerHello has
   no keys to say so with. It only ends the handshake, as closing the socket
   would.
-- A warning from a server that has not yet said hello, and may turn out to
-  speak TLS 1.2, is let by: some send one for a name they do not know
-  (RFC 6066 3).
 - A client's own ChangeCipherSpec goes before the first record it protects,
   an alert too: a middlebox may let neither by without it.
-- Empty handshake and alert records are refused. A handshake message split
+- Empty handshake records are refused. A handshake message split
   over records may have nothing between its parts, and one that changes keys
   must end its record.
 - In TLS 1.2 the peer's ChangeCipherSpec is what puts its key to use. It is
@@ -361,6 +359,56 @@ other is an unexpected message and ends it.
   TLS 1.3 updates its key and TLS 1.2 closes.
 - A record that does not open ends the connection. All such failures are one
   error and one alert.
+
+### A peer's alerts
+
+What a peer's alert does is decided in one place, `connection::alert`, by the
+version, the level and the description (RFC 5246 7.2, RFC 8446 6). TLS 1.2
+goes by the level, and TLS 1.3 by the description alone. "Ends" is the error
+`Alert` with the description, and nothing is sent back.
+
+| Level and description | Version not known | TLS 1.3 | TLS 1.2 |
+| --- | --- | --- | --- |
+| warning `close_notify` | closed | closed | closed |
+| fatal `close_notify` | ends | closed | ends |
+| warning `user_canceled` | passed over | passed over | passed over |
+| fatal `user_canceled` | ends | passed over | ends |
+| any other warning | held | ends | passed over |
+| any other fatal one | ends | ends | ends |
+
+- The version is known to a client from the ServerHello or HelloRetryRequest
+  on, or from the start if it takes only TLS 1.3, and to a server from the
+  ClientHello on. An alert that is held is judged then: passed over in
+  TLS 1.2, where some servers send one before their hello for a name they do
+  not know (RFC 6066 3), and in TLS 1.3 the end.
+- "Closed" before the handshake is done is the error `Closed`.
+- A level that is neither is `illegal_parameter`, an empty alert
+  `unexpected_message` and one of any length but two `decode_error`, in every
+  version. TLS 1.2 would let two alerts share a record; nobody sends that.
+- An alert passed over or held counts among the records in a row that carry no
+  data, of which 32 are allowed.
+
+### What a wrong message is called
+
+The first of these that holds, for a field as for a whole message:
+
+| What is wrong | Error | Alert |
+| --- | --- | --- |
+| It is not to come now, or not in this record | `Unexpected` | `unexpected_message` |
+| It is longer than a limit of td's | `Limit` | `internal_error` |
+| It cannot be read: a length that does not fit, bytes left over, or nothing where the RFC has something at least | `Decode` | `decode_error` |
+| It comes twice in a list that may have it once | `Illegal` | `illegal_parameter` |
+| An extension td knows, in a TLS 1.3 message it is not for | `Illegal` | `illegal_parameter` |
+| An extension that was not offered | `Extension` | `unsupported_extension` |
+| An extension TLS 1.3 requires, not there | `Missing` | `missing_extension` |
+| One td requires in TLS 1.2, not there, or an earlier handshake's `renegotiation_info` | `Negotiation` | `handshake_failure` |
+| A choice that was not offered, a share that is no key of its group, or any value the RFC forbids | `Illegal` | `illegal_parameter` |
+| An offer with nothing in it that td takes | `Version`, `Negotiation`, `Host` or `Protocol` | `protocol_version`, `handshake_failure`, `unrecognized_name` or `no_application_protocol` |
+
+One message can be wrong in several ways, and which is met first is no part of
+the contract. A Finished, a ServerHelloDone or a ClientKeyExchange over its
+limit has no form so long, so it is `Decode`. In a client's hello an extension
+td does not know is ignored, as in a server's CertificateRequest.
 
 ### After the handshake
 

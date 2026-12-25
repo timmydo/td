@@ -16,6 +16,7 @@ use super::peer::{Established, Next, Peer, Progress};
 use super::proof::{Authenticated, Confirmed, Trust};
 use super::record::{self, Kind, Opener, Sealer};
 use super::schedule::{HandshakeSecrets, Master, Transcript};
+use super::signature::Side;
 use super::suite::{Suite, Version};
 use super::wire::Wire;
 use super::Error;
@@ -182,10 +183,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> ClientHandshake<S> {
             entropy,
         };
         let written = offer.write(&[], 1, out)?;
-        let mut wire = Wire::new(storage, false);
-        wire.undecided = oldest == Version::Tls12;
+        let version = (oldest == Version::Tls13).then_some(oldest);
         let handshake = Self {
-            wire,
+            wire: Wire::new(storage, Side::Client, version),
             state: State::ServerHello {
                 offer,
                 retried: None,
@@ -358,11 +358,14 @@ impl Offer {
         if hello != ServerHello::Older {
             wire.must_end()?;
         }
-        wire.undecided = false;
         match hello {
-            ServerHello::Older if self.oldest == Version::Tls13 => Err(Error::Version),
+            ServerHello::Older if self.oldest == Version::Tls13 => return Err(Error::Version),
             // It has asked for a TLS 1.3 hello already.
-            ServerHello::Older if retried.is_some() => Err(Error::Illegal),
+            ServerHello::Older if retried.is_some() => return Err(Error::Illegal),
+            ServerHello::Older => wire.spoken.decide(Version::Tls12)?,
+            _ => wire.spoken.decide(Version::Tls13)?,
+        }
+        match hello {
             ServerHello::Older => client_tls12::State::new(self, wire).map(State::Tls12),
             ServerHello::Retry { .. } if retried.is_some() => Err(Error::Unexpected),
             ServerHello::Retry {

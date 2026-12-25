@@ -15,7 +15,7 @@ use super::proof::{Authenticated, Confirmed, Trust};
 use super::record::{self, Kind, Opener, Sealer};
 use super::schedule::{HandshakeSecrets, Secret, Transcript};
 use super::server_tls12;
-use super::signature;
+use super::signature::{self, Side};
 use super::suite::{Suite, Version};
 use super::wire::Wire;
 use super::Error;
@@ -140,7 +140,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> ServerHandshake<S> {
     /// hello and certificates, and this side's own.
     pub fn new(entropy: Entropy, storage: S) -> Self {
         Self {
-            wire: Wire::new(storage, true),
+            wire: Wire::new(storage, Side::Server, None),
             state: State::ClientHello {
                 entropy,
                 transcript: Transcript::new(),
@@ -311,6 +311,7 @@ fn greeted<S: AsRef<[u8]> + AsMut<[u8]>>(
             return Err(Error::Illegal);
         }
     }
+    wire.spoken.decide(hello.version)?;
     if hello.version == Version::Tls12 {
         let state = server_tls12::State::new(wire, &entropy, transcript, service, out)?;
         return Ok(State::Tls12(state));

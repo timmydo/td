@@ -3,6 +3,7 @@
 
 mod client;
 mod client_tls12;
+mod forms;
 #[allow(dead_code)]
 #[path = "../../../td-x509/tests/mint/mod.rs"]
 mod mint;
@@ -174,6 +175,53 @@ fn damage(plan: &mut Option<(usize, Mutator)>, message: &mut Vec<u8>) {
         Some((more, mutator)) => *plan = Some((more - 1, mutator)),
         None => {}
     }
+}
+
+/// DESIGN.md's table of a peer's alerts, by what is known of its version when
+/// the alert comes: nothing, and TLS 1.3 or 1.2 follows, or that it is one of
+/// them. `Ok` is an alert that is passed over.
+struct Alerts {
+    before_tls13: Result<(), Error>,
+    before_tls12: Result<(), Error>,
+    tls13: Result<(), Error>,
+    tls12: Result<(), Error>,
+}
+
+fn alerts() -> Vec<(Vec<u8>, Alerts)> {
+    let row = |content: &[u8], [before_tls13, before_tls12, tls13, tls12]: [_; 4]| {
+        let alerts = Alerts {
+            before_tls13,
+            before_tls12,
+            tls13,
+            tls12,
+        };
+        (content.to_vec(), alerts)
+    };
+    let (passed, closed) = (Ok(()), Err(Error::Closed));
+    let told = |code| Err(Error::Alert(code));
+    let mut rows = vec![
+        // close_notify and user_canceled, which are no errors.
+        row(&[1, 0], [closed; 4]),
+        row(&[2, 0], [told(0), told(0), closed, told(0)]),
+        row(&[1, 90], [passed; 4]),
+        row(&[2, 90], [told(90), told(90), passed, told(90)]),
+        row(&[], [Err(Error::Unexpected); 4]),
+        row(&[1], [Err(Error::Decode); 4]),
+        row(&[1, 0, 0], [Err(Error::Decode); 4]),
+        row(&[1, 112, 1, 0], [Err(Error::Decode); 4]),
+    ];
+    // Errors, among them ones TLS 1.2 has always fatal, and one unknown.
+    for code in [10, 40, 80, 100, 112, 255] {
+        let warned = [told(code), passed, told(code), passed];
+        rows.push(row(&[1, code], warned));
+        rows.push(row(&[2, code], [told(code); 4]));
+    }
+    for level in [0, 3, 255] {
+        for code in [0, 90, 40] {
+            rows.push(row(&[level, code], [Err(Error::Illegal); 4]));
+        }
+    }
+    rows
 }
 
 /// The records in what one side sent.

@@ -66,7 +66,6 @@ impl State {
 
         transcript.update(wire.joiner.message());
         let mut transcript = transcript.choose(suite.hash())?;
-        wire.version = Version::Tls12;
         wire.say(&mut transcript, out, |w| {
             server_hello(w, &server, code, &answered, protocol)
         })?;

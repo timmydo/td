@@ -89,7 +89,7 @@ impl<'a> ServerHello<'a> {
             match kind {
                 EXTENDED_MASTER_SECRET if value.is_empty() => bound = true,
                 EXTENDED_MASTER_SECRET => return Err(Error::Decode),
-                RENEGOTIATION if *value == [0] => fresh = true,
+                RENEGOTIATION if message::earlier(value)?.is_empty() => fresh = true,
                 RENEGOTIATION => return Err(Error::Negotiation),
                 POINT_FORMATS => uncompressed(value)?,
                 message::ALPN if alpn != Alpn::None => {
@@ -135,7 +135,7 @@ impl<'a> ServerKeyExchange<'a> {
             return Err(Error::Illegal);
         }
         let group = Group::from_code(group)?;
-        let share = rest.run8()?;
+        let share = point(&mut rest)?;
         let length = body.len() - rest.rest().len();
         let params = body.get(..length).ok_or(Error::Decode)?;
         // No group has a share so long.
@@ -246,9 +246,18 @@ pub(crate) fn server_hello_done(w: &mut Writer<'_>) -> Result<(), Error> {
 /// The share in a ClientKeyExchange.
 pub(crate) fn client_share(body: &[u8]) -> Result<&[u8], Error> {
     let mut body = Reader::new(body);
-    let share = body.run8()?;
+    let share = point(&mut body)?;
     body.end()?;
     Ok(share)
+}
+
+/// Either side's share, which is a byte at least (RFC 8422 5.4, 5.7).
+fn point<'a>(body: &mut Reader<'a>) -> Result<&'a [u8], Error> {
+    let point = body.run8()?;
+    if point.is_empty() {
+        return Err(Error::Decode);
+    }
+    Ok(point)
 }
 
 /// Checked only for form: td has no client certificate to choose.

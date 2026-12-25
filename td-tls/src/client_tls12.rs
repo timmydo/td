@@ -55,10 +55,6 @@ impl State {
         mut offer: Offer,
         wire: &mut Wire<S>,
     ) -> Result<Self, Error> {
-        // Before this side has a key it may come in TLS 1.3 alone.
-        if wire.changed {
-            return Err(Error::Unexpected);
-        }
         let named = offer.host.dns().is_some();
         let body = wire.joiner.body();
         let hello = ServerHello::parse(body, &offer.entropy.session, named, offer.alpn)?;
@@ -66,7 +62,6 @@ impl State {
         let server = *hello.random;
         offer.transcript = offer.transcript.choose(suite.hash())?;
         offer.transcript.update(wire.joiner.message());
-        wire.version = Version::Tls12;
         Ok(Self::Certificate(Agreed {
             offer,
             suite,

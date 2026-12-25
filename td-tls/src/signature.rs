@@ -32,7 +32,7 @@ pub(crate) const SCHEMES: &[Scheme] = &[
 /// What a server signs with: td issues itself P-256 certificates.
 pub(crate) const SERVER_SCHEME: u16 = 0x0403;
 
-/// Whose CertificateVerify it is, which is part of what is signed.
+/// Whose turn it is, or signature: that is part of what is signed.
 #[derive(Clone, Copy)]
 pub(crate) enum Side {
     Client,

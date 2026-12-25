@@ -473,10 +473,9 @@ fn the_extensions_a_server_must_and_may_send() {
     assert_eq!(only(&[&bound, &fresh, &fresh]), Err(Error::Illegal));
     let wrong = extension(23, &[0]);
     assert_eq!(only(&[&wrong, &fresh]), Err(Error::Decode));
-    for value in [&[][..], &[1], &[0, 0], &[1, 7]] {
-        let wrong = extension(0xff01, value);
-        assert_eq!(only(&[&bound, &wrong]), Err(Error::Negotiation));
-    }
+    // An earlier handshake's Finished, where there was none.
+    let wrong = extension(0xff01, &[1, 7]);
+    assert_eq!(only(&[&bound, &wrong]), Err(Error::Negotiation));
 
     assert_eq!(adding(0, &[]), Ok(None));
     assert_eq!(adding(0, &[0]), Err(Error::Decode));
@@ -628,7 +627,7 @@ fn an_exchange_is_judged_whole() {
     // A share that is short, long, of low order.
     assert_eq!(exchange(|p| drop(p.splice(3.., [31; 32]))), Error::Illegal);
     assert_eq!(exchange(|p| drop(p.splice(3.., [33; 34]))), Error::Illegal);
-    assert_eq!(exchange(|p| drop(p.splice(3.., [0]))), Error::Illegal);
+    assert_eq!(exchange(|p| drop(p.splice(3.., [0]))), Error::Decode);
     // Longer than any group's.
     assert_eq!(exchange(|p| drop(p.splice(3.., [98; 99]))), Error::Illegal);
     assert_eq!(exchange(|p| p[4..].fill(0)), Error::Illegal);
@@ -735,8 +734,33 @@ fn a_certificate_asked_for_is_refused_politely() {
     }
 }
 
+#[test]
+fn a_servers_alerts() {
+    for (content, expected) in super::alerts() {
+        let alert = plain(Kind::Alert, &content);
+        for (at, expected) in [(0, expected.before_tls12), (1, expected.tls12)] {
+            let (handshake, hello) = start("host.example", Version::Tls12, Alpn::None);
+            let messages = Script::new().messages(&hello);
+            let mut records: Vec<_> = messages
+                .iter()
+                .map(|message| plain(Kind::Handshake, message))
+                .collect();
+            records.insert(at, alert.clone());
+            let met = feed(handshake, &records).map(|_| ());
+            let met = met.map_err(|(error, _)| error);
+            assert_eq!(met, expected, "{content:?} at {at}");
+        }
+        let mut played = connected();
+        let record = seal(&mut played.sealer, Kind::Alert, &content);
+        let met = deliver(&mut played.connection, &record).map(|_| ());
+        assert_eq!(met, expected.tls12, "{content:?} after it");
+        let closed = expected.tls12 == Err(Error::Closed);
+        assert_eq!(played.connection.is_peer_closed(), closed);
+    }
+}
+
 /// Servers without a name for the client's say so with a warning, some before
-/// their hello (RFC 6066 3). What a TLS 1.3 server warns of ends it.
+/// their hello (RFC 6066 3).
 #[test]
 fn a_warning_before_the_hello_is_let_by() {
     let warned = |oldest, content: &[u8], count| {
@@ -753,10 +777,6 @@ fn a_warning_before_the_hello_is_let_by() {
     assert_eq!(warned(Version::Tls12, &unnamed, 1), Ok(()));
     assert_eq!(warned(Version::Tls12, &unnamed, 32), Ok(()));
     assert_eq!(warned(Version::Tls12, &unnamed, 33), Err(Error::Limit));
-    let fatal = warned(Version::Tls12, &[2, 112], 1);
-    assert_eq!(fatal, Err(Error::Alert(112)));
-    let newer = warned(Version::Tls13, &unnamed, 1);
-    assert_eq!(newer, Err(Error::Alert(112)));
 }
 
 #[test]

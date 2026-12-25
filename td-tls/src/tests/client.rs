@@ -719,8 +719,8 @@ fn encrypted_extensions_answer_only_the_offer() {
         (both, vec![alpn(&[])], Error::Decode),
         (both, vec![http1(), http1()], Error::Illegal),
         (both, vec![extension(0, b"\0")], Error::Decode),
-        (both, vec![VERSION.to_vec()], Error::Extension),
-        (both, vec![extension(42, &[])], Error::Extension),
+        (both, vec![VERSION.to_vec()], Error::Illegal),
+        (both, vec![extension(42, &[])], Error::Illegal),
         (both, vec![vec![0, 16, 0]], Error::Decode),
     ] {
         assert_eq!(judge(offer, &extensions), Err(refused), "{extensions:x?}");
@@ -752,8 +752,8 @@ fn server_hellos() {
         // A TLS 1.2 suite, and one of 1.3 that was not offered.
         (&|h| h.suite = 0xc02f, Error::Illegal),
         (&|h| h.suite = 0x1304, Error::Illegal),
-        (&|h| h.extensions.push(extension(42, &[])), Error::Extension),
-        (&|h| h.extensions.push(extension(44, &[])), Error::Extension),
+        (&|h| h.extensions.push(extension(42, &[])), Error::Illegal),
+        (&|h| h.extensions.push(extension(44, &[])), Error::Illegal),
         (&|h| h.extensions.push(VERSION.to_vec()), Error::Illegal),
         (&|h| h.extensions.truncate(1), Error::Missing),
         // Groups offered and not, without a share having been sent.
@@ -798,7 +798,7 @@ fn one_retry_that_changes_something() {
         (vec![cookie(b"")], Error::Decode),
         (vec![cookie(&[1; 1025])], Error::Limit),
         (vec![cookie(b"a"), cookie(b"b")], Error::Illegal),
-        (vec![cookie(b"a"), extension(10, &[])], Error::Extension),
+        (vec![cookie(b"a"), extension(10, &[])], Error::Illegal),
     ] {
         assert_eq!(retry(&extensions), Err(refused), "{extensions:x?}");
     }
@@ -1185,6 +1185,53 @@ fn what_an_established_connection_refuses() {
     // The compatibility record has no place after the handshake.
     let ccs = [20, 3, 3, 0, 1, 1];
     assert_eq!(deliver(&mut connection, &ccs), Err(Error::Unexpected));
+}
+
+#[test]
+fn a_servers_alerts() {
+    let clear = |content: &[u8]| [&[21, 3, 3][..], &run(2, content)].concat();
+    let finish = |handshake, mut server: Server, mut records: Vec<_>| {
+        for step in flight() {
+            let message = server.message(&step);
+            records.push(server.seal(Kind::Handshake, &message));
+        }
+        feed(handshake, &records).map(|_| ())
+    };
+    for (content, expected) in super::alerts() {
+        // By a client that would take either version, and one that would not.
+        for (oldest, expected) in [
+            (Version::Tls12, expected.before_tls13),
+            (Version::Tls13, expected.tls13),
+        ] {
+            let (handshake, hello) = start_from(oldest, Alpn::None);
+            let mut server = Server::new(SUITE, &hello);
+            let records = vec![clear(&content), server.greet()];
+            let met = finish(handshake, server, records);
+            assert_eq!(met, expected, "{content:?} before {oldest:?}");
+        }
+        // A retry is asked for by TLS 1.3 alone, so it settles the version.
+        let (handshake, hello) = start_from(Version::Tls12, Alpn::None);
+        let mut server = Server::new(SUITE, &hello);
+        let record = server.retry(Some(Group::P256), b"");
+        let (handshake, out) = more(handshake, &record).unwrap();
+        server.hear(&records(&out)[1]);
+        let records = vec![clear(&content), server.greet()];
+        let met = finish(handshake, server, records);
+        assert_eq!(met, expected.tls13, "{content:?} after a retry");
+
+        let (handshake, hello) = start_from(Version::Tls12, Alpn::None);
+        let mut server = Server::new(SUITE, &hello);
+        let records = vec![server.greet(), server.seal(Kind::Alert, &content)];
+        let met = finish(handshake, server, records);
+        assert_eq!(met, expected.tls13, "{content:?} in the handshake");
+
+        let (mut connection, mut sealer, _) = connected();
+        let record = seal(&mut sealer, Kind::Alert, &content);
+        let met = deliver(&mut connection, &record).map(|_| ());
+        assert_eq!(met, expected.tls13, "{content:?} after it");
+        let closed = expected.tls13 == Err(Error::Closed);
+        assert_eq!(connection.is_peer_closed(), closed);
+    }
 }
 
 #[test]

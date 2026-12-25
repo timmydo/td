@@ -53,6 +53,9 @@ struct Script {
     last: Last,
     /// How many messages the server can make.
     messages: usize,
+    /// An alert before the hello, and one before those last records.
+    early: Option<Vec<u8>>,
+    late: Option<Vec<u8>>,
 }
 
 struct Played {
@@ -82,6 +85,8 @@ impl Script {
             finished: |_| {},
             last: |_, records| records,
             messages: usize::MAX,
+            early: None,
+            late: None,
         }
     }
 
@@ -93,6 +98,12 @@ impl Script {
         };
         let mut start = fresh();
         start.fail_after(self.messages);
+        if let Some(alert) = &self.early {
+            start = match lend(start, &plain(Kind::Alert, alert))? {
+                (Progress::More(handshake, _), _) => handshake,
+                _ => panic!("it is over early"),
+            };
+        }
         let (mut handshake, out) = match lend(start, &record)? {
             (Progress::More(handshake, _), out) => (handshake, out),
             _ => panic!("it is over early"),
@@ -160,7 +171,10 @@ impl Script {
             seal(&mut sealer, Kind::Handshake, &finished),
         ];
         let mut spare = Sealer::tls12(suite, &client).unwrap();
-        let last = (self.last)(&mut spare, last);
+        let mut last = (self.last)(&mut spare, last);
+        if let Some(alert) = &self.late {
+            last.insert(0, plain(Kind::Alert, alert));
+        }
         for (at, record) in last.iter().enumerate() {
             let (established, out) = match lend(handshake, record)? {
                 (Progress::More(more, _), out) => {
@@ -291,10 +305,10 @@ fn what_a_hello_must_have() {
     // Its key's curve too, whatever group the shares are of.
     let groups = refused(&|h| h.set(GROUPS, run(2, &[0, 29, 0, 24])));
     assert_eq!(groups, Some(Error::Negotiation));
-    assert_eq!(refused(&|h| h.remove(GROUPS)), Some(Error::Missing));
+    assert_eq!(refused(&|h| h.remove(GROUPS)), Some(Error::Negotiation));
     let schemes = refused(&|h| h.set(SCHEMES, run(2, &[8, 4, 5, 3])));
     assert_eq!(schemes, Some(Error::Negotiation));
-    assert_eq!(refused(&|h| h.remove(SCHEMES)), Some(Error::Missing));
+    assert_eq!(refused(&|h| h.remove(SCHEMES)), Some(Error::Negotiation));
     let other = refused(&|h| h.set(NAME, named(b"other.example")));
     assert_eq!(other, Some(Error::Host));
 }
@@ -395,8 +409,8 @@ fn a_share_is_judged() {
     assert_eq!(refused(Group::P256, |s| s[1] = 2), illegal);
     assert_eq!(refused(Group::P256, |s| s[9] ^= 1), illegal);
     assert_eq!(refused(Group::X25519, |s| *s = run(1, &[9; 31])), illegal);
-    assert_eq!(refused(Group::X25519, |s| *s = vec![0]), illegal);
     let decode = Some(Error::Decode);
+    assert_eq!(refused(Group::X25519, |s| *s = vec![0]), decode);
     assert_eq!(refused(Group::X25519, |s| s.push(0)), decode);
     assert_eq!(refused(Group::X25519, |s| s.clear()), decode);
     // Another's: the keys differ, so the Finished does not open.
@@ -487,6 +501,29 @@ fn a_clients_records_in_their_order() {
             ..Script::new()
         };
         assert_eq!(script.error(), *error, "{at}");
+    }
+}
+
+#[test]
+fn a_clients_alerts() {
+    for (content, expected) in super::alerts() {
+        let met = |script: Script| script.error().map_or(Ok(()), Err);
+        let early = Script {
+            early: Some(content.clone()),
+            ..Script::new()
+        };
+        assert_eq!(met(early), expected.before_tls12, "{content:?} before");
+        let late = Script {
+            late: Some(content.clone()),
+            ..Script::new()
+        };
+        assert_eq!(met(late), expected.tls12, "{content:?} in the handshake");
+        let mut played = Script::new().done();
+        let record = seal(&mut played.sealer, Kind::Alert, &content);
+        let met = deliver(&mut played.connection, &record).map(|_| ());
+        assert_eq!(met, expected.tls12, "{content:?} after it");
+        let closed = expected.tls12 == Err(Error::Closed);
+        assert_eq!(played.connection.is_peer_closed(), closed);
     }
 }
 

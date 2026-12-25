@@ -201,6 +201,30 @@ pub(crate) fn extensions<'a>(
     Ok(())
 }
 
+/// Why an extension may not be in the message it is in: td knows it, so it is
+/// of another message, or it does not, so it was not offered (RFC 8446 4.2).
+pub(crate) fn misplaced(kind: u16) -> Error {
+    const KNOWN: &[u16] = &[
+        SERVER_NAME,
+        SUPPORTED_GROUPS,
+        SIGNATURE_ALGORITHMS,
+        ALPN,
+        message_tls12::POINT_FORMATS,
+        message_tls12::EXTENDED_MASTER_SECRET,
+        PRE_SHARED_KEY,
+        EARLY_DATA,
+        SUPPORTED_VERSIONS,
+        COOKIE,
+        PSK_KEY_EXCHANGE_MODES,
+        KEY_SHARE,
+        message_tls12::RENEGOTIATION,
+    ];
+    match KNOWN.contains(&kind) {
+        true => Error::Illegal,
+        false => Error::Extension,
+    }
+}
+
 /// The codes met in a list that may have each only once.
 struct Seen([Option<u16>; MAX_EXTENSIONS]);
 
@@ -318,11 +342,7 @@ impl<'a> Greeting<'a> {
                     modes = true;
                 }
                 message_tls12::EXTENDED_MASTER_SECRET => bound = true,
-                message_tls12::RENEGOTIATION => {
-                    let mut value = Reader::new(value);
-                    renegotiation = Some(value.run8()?);
-                    value.end()?;
-                }
+                message_tls12::RENEGOTIATION => renegotiation = Some(earlier(value)?),
                 message_tls12::POINT_FORMATS => points = Some(octets(value)?),
                 _ => {}
             }
@@ -332,6 +352,9 @@ impl<'a> Greeting<'a> {
         if version == Version::Tls12 && oldest == Version::Tls13 {
             return Err(Error::Version);
         }
+        if compression.is_empty() {
+            return Err(Error::Decode);
+        }
         let plain = match version {
             Version::Tls12 => compression.contains(&0),
             Version::Tls13 => compression == [0],
@@ -339,14 +362,18 @@ impl<'a> Greeting<'a> {
         if !plain {
             return Err(Error::Illegal);
         }
-        // A ticket goes with how it may be used, or a server must refuse it
-        // though it has no use for either (4.2.9).
-        if resumes && !modes {
-            return Err(Error::Missing);
-        }
-        let shares = match (version, shares.map(entries).transpose()?) {
-            (Version::Tls12, _) => &[][..],
-            (Version::Tls13, shares) => shares.ok_or(Error::Missing)?,
+        // TLS 1.2 requires no extension, and has no word for one td does.
+        let missing = match version {
+            Version::Tls12 => Error::Negotiation,
+            Version::Tls13 => Error::Missing,
+        };
+        let shares = shares.map(entries).transpose()?;
+        let shares = match version {
+            Version::Tls12 => &[][..],
+            // A ticket goes with how it may be used, or a server must refuse
+            // it though it has no use for either (4.2.9).
+            Version::Tls13 if resumes && !modes => return Err(missing),
+            Version::Tls13 => shares.ok_or(missing)?,
         };
         Ok(Self {
             version,
@@ -355,8 +382,8 @@ impl<'a> Greeting<'a> {
             host: name.map(host).transpose()?.flatten(),
             early,
             suites,
-            groups: Codes::whole(groups.ok_or(Error::Missing)?)?,
-            schemes: Codes::whole(schemes.ok_or(Error::Missing)?)?,
+            groups: Codes::whole(groups.ok_or(missing)?)?,
+            schemes: Codes::whole(schemes.ok_or(missing)?)?,
             shares,
             protocols: protocols.map(names).transpose()?,
             bound,
@@ -498,12 +525,18 @@ pub(crate) fn repeated(body: &[u8]) -> Result<[u8; 32], Error> {
 
 /// An extension that is one list of octets, some at least.
 pub(crate) fn octets(value: &[u8]) -> Result<&[u8], Error> {
-    let mut value = Reader::new(value);
-    let list = value.run8()?;
-    value.end()?;
+    let list = earlier(value)?;
     if list.is_empty() {
         return Err(Error::Decode);
     }
+    Ok(list)
+}
+
+/// A `renegotiation_info`, which on a connection's first handshake is empty.
+pub(crate) fn earlier(value: &[u8]) -> Result<&[u8], Error> {
+    let mut value = Reader::new(value);
+    let list = value.run8()?;
+    value.end()?;
     Ok(list)
 }
 
@@ -758,13 +791,13 @@ impl<'a> ServerHello<'a> {
         // An older server may end here.
         let list = if body.is_empty() { &[] } else { body.run16()? };
         body.end()?;
-        let (mut version, mut share, mut cookie, mut foreign) = (None, None, None, false);
+        let (mut version, mut share, mut cookie, mut foreign) = (None, None, None, None);
         extensions(list, |kind, value| {
             match kind {
                 SUPPORTED_VERSIONS => version = Some(value),
                 KEY_SHARE => share = Some(value),
                 COOKIE if retry => cookie = Some(value),
-                _ => foreign = true,
+                _ => foreign = foreign.or(Some(misplaced(kind))),
             }
             Ok(())
         })?;
@@ -783,8 +816,8 @@ impl<'a> ServerHello<'a> {
         if chosen != TLS13 || legacy != LEGACY_VERSION {
             return Err(Error::Illegal);
         }
-        if foreign {
-            return Err(Error::Extension);
+        if let Some(error) = foreign {
+            return Err(error);
         }
         if echoed != session || compression != 0 {
             return Err(Error::Illegal);
@@ -856,7 +889,9 @@ pub(crate) fn encrypted_extensions(
             protocol = Some(chosen_protocol(value, alpn)?);
             Ok(())
         }
-        _ => Err(Error::Extension),
+        // Not offered.
+        SERVER_NAME | ALPN => Err(Error::Extension),
+        _ => Err(misplaced(kind)),
     })?;
     Ok(protocol)
 }
@@ -868,6 +903,9 @@ pub(crate) fn chosen_protocol(value: &[u8], alpn: Alpn) -> Result<Protocol, Erro
     value.end()?;
     let chosen = names.run8()?;
     names.end()?;
+    if chosen.is_empty() {
+        return Err(Error::Decode);
+    }
     let offered = alpn.taken().iter().find(|own| own.name() == chosen);
     offered.copied().ok_or(Error::Illegal)
 }
@@ -883,8 +921,13 @@ pub(crate) fn certificate_request(body: &[u8]) -> Result<(), Error> {
         if kind == SIGNATURE_ALGORITHMS {
             Codes::whole(value)?;
             algorithms = true;
+            return Ok(());
         }
-        Ok(())
+        // One that is not known is let by, as nothing answers it (4.3.2).
+        match misplaced(kind) {
+            Error::Extension => Ok(()),
+            error => Err(error),
+        }
     })?;
     if !context.is_empty() {
         return Err(Error::Illegal);
@@ -934,9 +977,9 @@ impl<'a> Certificates<'a> {
         if certificate.is_empty() {
             return Err(Error::Decode);
         }
-        if version == Version::Tls13 && !list.run16()?.is_empty() {
+        if version == Version::Tls13 {
             // Stapled responses and timestamps, which were not asked for.
-            return Err(Error::Extension);
+            extensions(list.run16()?, |kind, _| Err(misplaced(kind)))?;
         }
         Ok(certificate)
     }

@@ -692,7 +692,7 @@ fn hellos() {
         (&|h| h.suites.clear(), Error::Decode),
         (&|h| h.suites.push(0), Error::Decode),
         (&|h| h.suites = vec![0xc0, 0x2f], Error::Negotiation),
-        (&|h| h.compression.clear(), Error::Illegal),
+        (&|h| h.compression.clear(), Error::Decode),
         (&|h| h.compression.push(1), Error::Illegal),
         (&|h| h.compression = vec![1], Error::Illegal),
         (&|h| h.tail.push(0), Error::Decode),
@@ -1105,6 +1105,66 @@ fn other_records_during_the_handshake() {
     };
     assert_eq!(several(32), Ok(()));
     assert_eq!(several(33), Err(Error::Limit));
+}
+
+#[test]
+fn a_clients_alerts() {
+    let clear = |content: &[u8]| [&[21, 3, 3][..], &run(2, content)].concat();
+    let lend = |oldest, handshake, record: &[u8]| {
+        let (progress, out) = serve_from(oldest, handshake, record, Alpn::None, false)
+            .map_err(|(failure, _)| failure.error)?;
+        match progress {
+            Progress::More(handshake, _) => Ok((handshake, out)),
+            Progress::Done(..) => panic!("it is over early"),
+        }
+    };
+    for (content, expected) in super::alerts() {
+        // A server hears which version it is from the hello alone.
+        for oldest in [Version::Tls12, Version::Tls13] {
+            let met = lend(oldest, fresh(), &clear(&content)).and_then(|(handshake, _)| {
+                let mut client = Client::new();
+                let hello = client.say(&Hello::new());
+                let (handshake, out) = lend(oldest, handshake, &hello)?;
+                client.hear(&out, false, &Hello::new().session);
+                let finished = client.message(&FINISHED);
+                let record = client.seal(Kind::Handshake, &finished);
+                let done = feed(handshake, &[record], false);
+                done.map(|_| ()).map_err(|(error, _)| error)
+            });
+            assert_eq!(met, expected.before_tls13, "{content:?} before {oldest:?}");
+        }
+        let mut hello = Hello::new().with(SHARES, shares(&[]));
+        hello.set(GROUPS, run(2, &[0, 23]));
+        let hello = Client::new().say(&hello);
+        let (retried, _) = lend(Version::Tls12, fresh(), &hello).ok().unwrap();
+        let met = lend(Version::Tls12, retried, &clear(&content)).map(|_| ());
+        assert_eq!(met, expected.tls13, "{content:?} after a retry");
+
+        let within = |sealed: bool| {
+            let (mut client, handshake) = greet(&Hello::new(), false);
+            let alert = match sealed {
+                true => client.seal(Kind::Alert, &content),
+                false => clear(&content),
+            };
+            let finished = client.message(&FINISHED);
+            let finished = client.seal(Kind::Handshake, &finished);
+            let done = feed(handshake, &[alert, finished], false);
+            done.map(|_| ()).map_err(|(error, _)| error)
+        };
+        assert_eq!(within(true), expected.tls13, "{content:?} in the handshake");
+        // In the clear it has no proof of its sender: at best it is the end.
+        let end = expected.tls13.and(Err(Error::Closed));
+        assert_eq!(within(false), end, "{content:?} in the clear");
+
+        let (client, outcome) = play(false, &[FINISHED]);
+        let mut connection = outcome.ok().unwrap().connection;
+        let (mut sealer, _) = client.application.unwrap();
+        let record = seal(&mut sealer, Kind::Alert, &content);
+        let met = deliver(&mut connection, &record).map(|_| ());
+        assert_eq!(met, expected.tls13, "{content:?} after it");
+        let closed = expected.tls13 == Err(Error::Closed);
+        assert_eq!(connection.is_peer_closed(), closed);
+    }
 }
 
 /// The client hears why under the keys it reads with when it hears it.

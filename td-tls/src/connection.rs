@@ -48,16 +48,33 @@ impl Failure {
     }
 }
 
-/// What a peer's alert means: nothing, an orderly close, or its error.
-pub(crate) fn alert(content: &[u8], version: Version) -> Result<bool, Error> {
-    match content {
-        [_, CLOSE_NOTIFY] => Ok(true),
-        [_, USER_CANCELED] => Ok(false),
-        // The level says nothing in TLS 1.3 (RFC 8446 6).
-        [WARNING, _] if version == Version::Tls12 => Ok(false),
-        [_, code] => Err(Error::Alert(*code)),
-        [] => Err(Error::Unexpected),
-        _ => Err(Error::Decode),
+/// A peer's alert that is not an error.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Alert {
+    Nothing,
+    /// The peer will send no more.
+    Close,
+    /// A warning of this, which is nothing in TLS 1.2 and an error in TLS 1.3.
+    Doubtful(u8),
+}
+
+/// What a peer's alert means, in a version that may not be known yet:
+/// DESIGN.md, "Alerts", has it as a table.
+pub(crate) fn alert(content: &[u8], version: Option<Version>) -> Result<Alert, Error> {
+    let (level, code) = match *content {
+        [level @ (WARNING | FATAL), code] => (level, code),
+        [_, _] => return Err(Error::Illegal),
+        [] => return Err(Error::Unexpected),
+        _ => return Err(Error::Decode),
+    };
+    let warning = level == WARNING;
+    match (version, code) {
+        (Some(Version::Tls13), CLOSE_NOTIFY) => Ok(Alert::Close),
+        (Some(Version::Tls13), USER_CANCELED) => Ok(Alert::Nothing),
+        (Some(Version::Tls12) | None, CLOSE_NOTIFY) if warning => Ok(Alert::Close),
+        (Some(Version::Tls12), _) | (None, USER_CANCELED) if warning => Ok(Alert::Nothing),
+        (None, code) if warning => Ok(Alert::Doubtful(code)),
+        (_, code) => Err(Error::Alert(code)),
     }
 }
 
@@ -179,7 +196,7 @@ impl Connection {
             Kind::Handshake if self.version == Version::Tls12 => return Err(Error::Unexpected),
             Kind::Handshake => self.handshake(content)?,
             Kind::Alert => {
-                if alert(content, self.version)? {
+                if alert(content, Some(self.version))? == Alert::Close {
                     (self.closed, self.reading) = (true, false);
                     return Ok(Received::Closed);
                 }

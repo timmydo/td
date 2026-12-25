@@ -1,7 +1,7 @@
 //! What a handshake holds apart from its state, so that a state can be spent
 //! while an error still finds the keys its alert goes out under.
 use super::codec::Writer;
-use super::connection::{alert, Failure, MAX_QUIET};
+use super::connection::{alert, Alert, Failure, MAX_QUIET};
 use super::joiner::Joiner;
 use super::message::FINISHED;
 use super::prf::MasterSecret;
@@ -11,10 +11,33 @@ use super::signature::Side;
 use super::suite::Version;
 use super::Error;
 
+/// Which version the peer speaks, and what it sent before that was known.
+pub(crate) struct Spoken {
+    /// `None` while it may be either.
+    version: Option<Version>,
+    /// Whether a ChangeCipherSpec was let by as TLS 1.3 has it.
+    changed: bool,
+    /// The first warning let by as TLS 1.2 has it.
+    warned: Option<u8>,
+}
+
+impl Spoken {
+    /// The peer's hello says so, and with it what was meant by the records that
+    /// came before.
+    pub(crate) fn decide(&mut self, version: Version) -> Result<(), Error> {
+        self.version = Some(version);
+        match (version, self.warned) {
+            (Version::Tls13, Some(code)) => Err(Error::Alert(code)),
+            // Before this side has a key it may come in TLS 1.3 alone.
+            (Version::Tls12, _) if self.changed => Err(Error::Unexpected),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub(crate) struct Wire<S> {
     pub(crate) joiner: Joiner<S>,
-    /// What TLS 1.2 changes about records, once it is chosen.
-    pub(crate) version: Version,
+    pub(crate) spoken: Spoken,
     pub(crate) opener: Option<Opener>,
     /// What opens the peer's records from its ChangeCipherSpec on.
     pub(crate) next: Option<Opener>,
@@ -22,11 +45,6 @@ pub(crate) struct Wire<S> {
     /// Whether the ChangeCipherSpec that goes before a TLS 1.3 client's first
     /// protected record is still to be sent.
     pub(crate) unannounced: bool,
-    /// Whether this is a client that would take a TLS 1.2 server and does not
-    /// know yet if it has one.
-    pub(crate) undecided: bool,
-    /// Whether a ChangeCipherSpec was let by as TLS 1.3 has it.
-    pub(crate) changed: bool,
     /// Whether the peer may yet send an alert in the clear though this side
     /// has keys: a client that refuses the ServerHello has none.
     hears_plain: bool,
@@ -40,17 +58,20 @@ pub(crate) struct Wire<S> {
 }
 
 impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
-    pub(crate) fn new(storage: S, hears_plain: bool) -> Self {
+    /// `version` is the peer's, if only one will do.
+    pub(crate) fn new(storage: S, side: Side, version: Option<Version>) -> Self {
         Self {
             joiner: Joiner::new(storage),
-            version: Version::Tls13,
+            spoken: Spoken {
+                version,
+                changed: false,
+                warned: None,
+            },
             opener: None,
             next: None,
             sealer: None,
             unannounced: false,
-            undecided: false,
-            changed: false,
-            hears_plain,
+            hears_plain: matches!(side, Side::Server),
             quiet: 0,
             last: false,
             written: 0,
@@ -84,10 +105,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
         self.written = 0;
         let (outer, header, body) = record::split(record)?;
         let (kind, content) = match (outer, &mut self.opener) {
-            _ if self.version == Version::Tls12 => match self.open_tls12(outer, header, body)? {
-                Some(opened) => opened,
-                None => return Ok(&[]),
-            },
+            _ if self.spoken.version == Some(Version::Tls12) => {
+                match self.open_tls12(outer, header, body)? {
+                    Some(opened) => opened,
+                    None => return Ok(&[]),
+                }
+            }
             (Kind::Application, Some(opener)) => {
                 self.hears_plain = false;
                 opener.open(outer, &header, body)?
@@ -95,7 +118,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
             (Kind::Handshake | Kind::Alert, None) | (Kind::ChangeCipherSpec, _) => (outer, body),
             // It has no proof of its sender, so all it can do is end this.
             (Kind::Alert, Some(_)) if self.hears_plain => {
-                alert(body, self.version)?;
+                alert(body, self.spoken.version)?;
                 return Err(Error::Closed);
             }
             _ => return Err(Error::Unexpected),
@@ -109,14 +132,14 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
         if !self.joiner.is_idle() {
             return Err(Error::Unexpected);
         }
-        let version = match self.undecided {
-            true => Version::Tls12,
-            false => self.version,
-        };
+        let spoken = &mut self.spoken;
         match kind {
-            Kind::ChangeCipherSpec if *content == *COMPATIBILITY => self.changed = true,
-            Kind::Alert if alert(content, version)? => return Err(Error::Closed),
-            Kind::Alert => {}
+            Kind::ChangeCipherSpec if *content == *COMPATIBILITY => spoken.changed = true,
+            Kind::Alert => match alert(content, spoken.version)? {
+                Alert::Nothing => {}
+                Alert::Close => return Err(Error::Closed),
+                Alert::Doubtful(code) => spoken.warned = spoken.warned.or(Some(code)),
+            },
             _ => return Err(Error::Unexpected),
         }
         self.quiet += 1;
