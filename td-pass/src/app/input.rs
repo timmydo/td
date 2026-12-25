@@ -75,7 +75,6 @@ pub(super) const SECTIONS: &[(&str, Rows)] = &[
         &[
             ("Up/Down", "select a key"),
             ("Space", "mark or unmark the key for replacing"),
-            ("Return", "use the selected key for saves"),
             ("Insert", "add a backup key"),
             ("Delete", "replace the marked keys, or the selected one"),
             ("C-e", "export an encrypted copy"),

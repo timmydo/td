@@ -1597,6 +1597,21 @@ fn a_held_space_marks_once_and_the_hint_does_not_outlive_the_view() {
 }
 
 #[test]
+fn return_does_nothing_in_the_keys_view_and_is_not_listed() {
+    let mut board = Board::default();
+    let mut app = keys_view(&mut board);
+    app.take_out();
+    key(&mut app, &mut board, "Return");
+    assert!(app.take_out().is_empty());
+    assert_eq!(app.status, KEYS_HINT);
+    let (_, rows) = input::SECTIONS
+        .iter()
+        .find(|(title, _)| *title == "Keys view")
+        .unwrap();
+    assert!(rows.iter().all(|(keys, _)| !keys.contains("Return")));
+}
+
+#[test]
 fn a_list_laid_out_without_room_takes_its_keys_when_the_window_grows() {
     let mut board = Board::default();
     let mut app = unlocked(&mut board, vec![item(1, "Bank")]);
