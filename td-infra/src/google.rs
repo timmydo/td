@@ -1,36 +1,18 @@
 //! The operator's OAuth code and user token stay in this login process
 //! and its two fixed-purpose td-net children.
-use crate::{admin, parse, profile::Result};
+use crate::signin::{self, browse, syntax, Answer, Browser, Handoff, Link, Secret, Site, MESSAGE};
+use crate::{parse, profile::Result};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::OwnedFd;
-use std::os::unix::{fs::MetadataExt, net::UnixStream};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use td_alloc::format_into;
 use td_json::arena::Token;
-use td_primitives::{
-    ct, random,
-    sha::{Digest, Sha256},
-};
-
-mod callback;
-mod desktop;
-pub(crate) use desktop::Browser;
-#[path = "../../net/src/infra/syntax.rs"]
-pub(crate) mod syntax;
+use td_primitives::ct;
 
 const CLIENT: &str = "expected the project's private Google desktop OAuth client file";
 const FAILED: &str = "Google login failed";
-const MESSAGE: usize = 16384;
-
-struct Secret<const N: usize>([u8; N]);
-impl<const N: usize> Drop for Secret<N> {
-    fn drop(&mut self) {
-        ct::zero(&mut self.0);
-    }
-}
 
 fn read_client<'a>(path: &Path, buf: &'a mut [u8]) -> Result<&'a mut [u8]> {
     if !path.is_absolute() {
@@ -85,12 +67,6 @@ impl std::fmt::Display for Signer<'_> {
     }
 }
 
-/// Where the sign-in page opens and whom the person should choose there.
-struct Prompt<'a> {
-    handoff: desktop::Handoff<'a>,
-    signer: Signer<'a>,
-}
-
 fn desktop_client<'a>(
     bytes: &'a mut [u8],
     records: &'a mut [Token],
@@ -110,49 +86,9 @@ fn desktop_client<'a>(
     Ok(Client { id, secret })
 }
 
-fn base64url<'a>(raw: &[u8; 32], out: &'a mut [u8; 44]) -> Result<&'a str> {
-    td_encoding::base64_into(raw, out).ok_or(FAILED)?;
-    for b in out.iter_mut() {
-        match *b {
-            b'+' => *b = b'-',
-            b'/' => *b = b'_',
-            _ => (),
-        }
-    }
-    std::str::from_utf8(out.as_slice().strip_suffix(b"=").ok_or(FAILED)?).map_err(|_| FAILED)
-}
-
-fn nonce(buf: &mut [u8; 44]) -> Result<&str> {
-    let mut raw = Secret([0; 32]);
-    random::fill(&mut raw.0).map_err(|_| "cannot generate OAuth randomness")?;
-    base64url(&raw.0, buf)
-}
-
+/// One helper run with the bound every Google exchange has.
 pub(crate) fn call(helper: &str, args: &[&str], parts: &[&[u8]], out: &mut [u8]) -> Result<usize> {
-    const FAILED: &str = "helper exchange failed";
-    let (reader, mut writer) = UnixStream::pair().map_err(|_| FAILED)?;
-    writer.set_nonblocking(true).map_err(|_| FAILED)?;
-    for part in parts {
-        writer.write_all(part).map_err(|_| FAILED)?;
-    }
-    drop(writer);
-    let mut command = Command::new(helper);
-    command.env_clear().arg("infra").args(args);
-    let input = Stdio::from(OwnedFd::from(reader));
-    let (status, size) = admin::exchange_with_input(command, input, Duration::from_secs(100), out)
-        .map_err(|_| FAILED)?;
-    if status.success() {
-        return Ok(size);
-    }
-    if let ["operator", _, _] = args {
-        if let Some(&(_, _, label)) = syntax::OPERATOR_FAILURES
-            .iter()
-            .find(|&&(code, _, _)| Some(code) == status.code())
-        {
-            return Err(label);
-        }
-    }
-    Err(FAILED)
+    signin::call(helper, args, parts, Duration::from_secs(100), out)
 }
 
 fn invoke(helper: &str, action: &str, body: &str, out: &mut [u8]) -> Result<usize> {
@@ -166,38 +102,56 @@ fn fresh(expiry: &str, now: i64) -> bool {
             .is_some_and(|s| (3300..=3900).contains(&s))
 }
 
+fn page(
+    id: &str,
+    privileged: bool,
+    link: &Link<'_>,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    let Link {
+        port,
+        challenge,
+        state,
+    } = link;
+    let prompt = if privileged {
+        "select_account%20consent"
+    } else {
+        "select_account"
+    };
+    write!(f, "https://accounts.google.com/o/oauth2/v2/auth?client_id={id}&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2F&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&access_type=online&prompt={prompt}&code_challenge={challenge}&code_challenge_method=S256&state={state}")
+}
+
 fn consent<'a>(
     client: Client<'_>,
     operator: &mut impl Write,
     mut send: impl FnMut(&str, &str, &mut [u8]) -> Result<usize>,
-    prompt: &Prompt<'_>,
+    handoff: &Handoff<'_>,
+    signer: &Signer<'_>,
     user: &'a mut [u8],
     fields: &'a mut [Token],
 ) -> Result<&'a str> {
-    let mut state = Secret([0; 44]);
-    let state = nonce(&mut state.0)?;
-    let mut verifier = Secret([0; 44]);
-    let verifier = nonce(&mut verifier.0)?;
-    let mut encoded = [0; 44];
-    let challenge = base64url(&Sha256::digest(verifier.as_bytes()), &mut encoded)?;
-    let mut code = Secret([0; 4096]);
-    let privileged = matches!(prompt.signer, Signer::Administrator(_));
-    let (port, code) = callback::receive(
-        operator,
-        prompt,
-        client.id,
-        challenge,
-        state,
-        privileged,
-        &mut code.0,
-    )?;
-    let mut request = Secret([0; MESSAGE]);
-    let payload = format_into(&mut request.0, format_args!(
-        r#"{{"client_id":"{}","client_secret":"{}","code":"{code}","code_verifier":"{verifier}","port":{port}}}"#,
-        client.id, client.secret,
-    )).map_err(|_| FAILED)?;
-    let used =
-        send("exchange", payload, user).map_err(|_| "Google authorization code exchange failed")?;
+    let privileged = matches!(signer, Signer::Administrator(_));
+    let site = Site {
+        name: "Google",
+        loopback: "127.0.0.1",
+        issuer: "https://accounts.google.com",
+        signer,
+        page: &|link, f| page(client.id, privileged, link, f),
+    };
+    let used = browse(operator, handoff, &site, |answer| {
+        let Answer {
+            port,
+            code,
+            verifier,
+        } = answer;
+        let mut request = Secret([0; MESSAGE]);
+        let payload = format_into(&mut request.0, format_args!(
+            r#"{{"client_id":"{}","client_secret":"{}","code":"{code}","code_verifier":"{verifier}","port":{port}}}"#,
+            client.id, client.secret,
+        )).map_err(|_| FAILED)?;
+        send("exchange", payload, &mut *user)
+            .map_err(|_| "Google authorization code exchange failed")
+    })?;
     let json = parse(user.get_mut(..used).ok_or(FAILED)?, fields)?;
     let access = json
         .get("access_token")
@@ -215,20 +169,17 @@ fn authorize(
     service_account: &str,
     token: &mut [u8],
     operator: &mut impl Write,
-    handoff: desktop::Handoff<'_>,
+    handoff: Handoff<'_>,
     mut send: impl FnMut(&str, &str, &mut [u8]) -> Result<usize>,
 ) -> Result<usize> {
     let mut user = Secret([0; MESSAGE + 1]);
     let mut records = [Token::EMPTY; 8];
-    let prompt = Prompt {
-        handoff,
-        signer: Signer::Agent(service_account),
-    };
     let access = consent(
         client,
         operator,
         &mut send,
-        &prompt,
+        &handoff,
+        &Signer::Agent(service_account),
         &mut user.0,
         &mut records,
     )?;
@@ -276,36 +227,15 @@ pub(crate) fn session(
     browser: Browser,
     out: &mut impl Write,
 ) -> Result<()> {
-    use crate::context;
-    let mut path = [0; 4096];
-    let file = context::path(dir, "gcp.token", &mut path)?;
-    let present = match fs::symlink_metadata(file) {
-        Ok(meta) => {
-            context::check_file(&meta)?;
-            true
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => return Err("cannot inspect Google credential"),
-    };
     let account = p.gcp().service_account;
-    if let Some(client) = client {
-        let mut net = [0; 4096];
-        let mut token = Secret([0; syntax::MAX_TOKEN]);
-        let used = login(
-            context::helper(&mut net)?,
-            client,
-            p.project(),
-            account,
-            browser,
-            &mut token.0,
-        )?;
-        td_fs::replace(Path::new(file), token.0.get(..used).ok_or(FAILED)?, 0o600)
-            .map_err(|_| "cannot store Google credential")?;
-    } else if present {
-        fs::remove_file(file)
-            .and_then(|()| fs::File::open(dir)?.sync_all())
-            .map_err(|_| "cannot clear Google credential")?;
-    }
+    let sign_in = client.map(|client| {
+        move |token: &mut [u8]| {
+            let mut net = [0; 4096];
+            let helper = crate::context::helper(&mut net)?;
+            login(helper, client, p.project(), account, browser, token)
+        }
+    });
+    signin::store(dir, "gcp.token", sign_in)?;
     writeln!(
         out,
         r#"{{"context":"{id}","provider":"gcp","service_account":"{account}","login":{}}}"#,
@@ -336,17 +266,14 @@ pub(crate) fn with_operator(
     let mut records = [Token::EMPTY; 128];
     let client = load(client, project, &mut bytes.0, &mut records)?;
     let mut bus = [0; 4096];
-    let prompt = Prompt {
-        handoff: desktop::handoff(browser, &mut bus)?,
-        signer: Signer::Administrator(project),
-    };
     let mut user = Secret([0; MESSAGE + 1]);
     let mut fields = [Token::EMPTY; 8];
     let access = consent(
         client,
         &mut io::stderr().lock(),
         |op, body, buf| invoke(helper, op, body, buf),
-        &prompt,
+        &signin::handoff(browser, &mut bus)?,
+        &Signer::Administrator(project),
         &mut user.0,
         &mut fields,
     )?;
@@ -373,7 +300,7 @@ fn login(
         service_account,
         token,
         &mut io::stderr().lock(),
-        desktop::handoff(browser, &mut bus)?,
+        signin::handoff(browser, &mut bus)?,
         |op, body, out| invoke(helper, op, body, out),
     )
 }
@@ -384,6 +311,7 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, TcpStream};
     use std::os::unix::fs::PermissionsExt;
+    use td_primitives::sha::{Digest, Sha256};
 
     const FILE: &str = r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"private","project_id":"expected"}}"#;
 
@@ -391,15 +319,6 @@ mod tests {
     fn expiry_requires_valid_seconds() {
         assert!(fresh("1970-01-01T01:00:59Z", 59));
         assert!(!fresh("1970-01-01T01:00:99Z", 59));
-    }
-
-    #[test]
-    fn pkce_rfc7636_appendix_b() {
-        let verifier = b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        assert_eq!(
-            base64url(&Sha256::digest(verifier), &mut [0; 44]),
-            Ok("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
-        );
     }
 
     #[test]
@@ -507,7 +426,7 @@ mod tests {
                 account,
                 &mut token,
                 &mut browser,
-                desktop::Handoff::Print,
+                Handoff::Print,
                 |op, request, out| {
                     calls.push(op.to_string());
                     let reply = if op == "exchange" {
@@ -516,8 +435,9 @@ mod tests {
                         let args = parse(&mut input, &mut fields)?;
                         assert_eq!(args.get("code").unwrap().as_str(), Some("4/private-code"));
                         let verifier = args.get("code_verifier").unwrap().as_str().unwrap();
-                        challenge = base64url(&Sha256::digest(verifier.as_bytes()), &mut [0; 44])?
-                            .to_string();
+                        challenge =
+                            signin::base64url(&Sha256::digest(verifier.as_bytes()), &mut [0; 44])?
+                                .to_string();
                         r#"{"access_token":"user-bearer"}"#.to_string()
                     } else {
                         assert_eq!(

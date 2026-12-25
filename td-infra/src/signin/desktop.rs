@@ -1,4 +1,4 @@
-//! Where a Google sign-in page opens. The OAuth callback listens on this
+//! Where a sign-in page opens. The OAuth callback listens on this
 //! computer's loopback, so the browser must run here too. On a td desktop
 //! the page goes to Firefox through the desktop portal's `OpenURI` on the
 //! invoking user's session bus (applications/portals.md, the `.OpenURI`
@@ -23,7 +23,7 @@ const NO_DESKTOP: &str =
 const NO_TERMINAL: &str = "no td desktop session for this user on this computer and no terminal to show the sign-in URL: sign in to the desktop and open Firefox, or run at a terminal with --browser print";
 const BAD_ADDRESS: &str = "DBUS_SESSION_BUS_ADDRESS names no single unix:path= socket";
 pub(crate) const REFUSED: &str =
-    "Firefox did not open the Google sign-in page: open Firefox on this computer and retry";
+    "Firefox did not open the sign-in page: open Firefox on this computer and retry";
 
 /// How the operator asked for the sign-in page to open.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,7 +48,7 @@ impl Browser {
 }
 
 /// Where this sign-in's page goes, decided before the callback listens.
-pub(super) enum Handoff<'a> {
+pub(crate) enum Handoff<'a> {
     Print,
     Desktop(&'a Path),
 }
@@ -58,7 +58,7 @@ pub(super) enum Handoff<'a> {
 /// as over SSH. `buf` holds the derived path. Without an option, an
 /// address naming no usable socket counts as no session bus; with
 /// `--browser desktop` it is refused by name.
-pub(super) fn handoff<'a>(browser: Browser, buf: &'a mut [u8]) -> Result<Handoff<'a>> {
+pub(crate) fn handoff<'a>(browser: Browser, buf: &'a mut [u8]) -> Result<Handoff<'a>> {
     if browser == Browser::Print {
         return Ok(Handoff::Print);
     }

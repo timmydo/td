@@ -263,7 +263,7 @@ fence the old machine first. Everything after the copy is lost.
 
 ## On expiry
 
-- `stale Google credential, repeat login`, or a Google refusal after a
+- `stale credential, repeat login`, or a Google refusal after a
   long pause: ask the human, repeat `login` with `--browser desktop`, and
   have the human choose the agent Google account again. Inspect provider
   state with `status forge` or `verify-upload forge` before repeating a
@@ -272,7 +272,7 @@ fence the old machine first. Everything after the copy is lost.
   start a new `operator-session` with the administrator. Repeat
   `inventory forge --session` before any teardown, and review the new
   digest; a teardown accepts only the digest of the current inventory.
-- `Google login expired`: nobody answered within five minutes. Repeat
+- `sign-in expired`: nobody answered within five minutes. Repeat
   the command.
 - `open Firefox on this computer and retry`, or `no td desktop session`:
   ask the human to sign in to the desktop and open Firefox, then repeat

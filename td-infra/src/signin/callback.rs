@@ -1,16 +1,16 @@
 //! One response on a fresh IPv4 loopback listener. Neither the code
 //! nor any value supplied by a browser is echoed.
 use super::desktop::{self, Handoff};
-use super::{ct, format_into, Prompt, Result, Secret, MESSAGE};
+use super::{ct, format_into, Address, Link, Result, Secret, Site, MESSAGE};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 const LOGIN: Duration = Duration::from_secs(300);
 const PEER: Duration = Duration::from_secs(3);
-const IO: &str = "cannot receive Google login on IPv4 loopback";
-const EXPIRED: &str = "Google login expired";
-const DENIED: &str = "Google authorization denied";
+const IO: &str = "cannot receive the sign-in on IPv4 loopback";
+const EXPIRED: &str = "sign-in expired";
+const DENIED: &str = "authorization denied";
 
 fn decode<'a>(text: &str, out: &'a mut [u8]) -> Option<&'a str> {
     let mut input = text.bytes();
@@ -65,7 +65,7 @@ fn query<'a>(request: &'a str, host: &str) -> Option<&'a str> {
     found.then_some(args)
 }
 
-fn response(args: &str, state: &str, code: &mut [u8]) -> Option<Result<usize>> {
+fn response(args: &str, state: &str, issued_by: &str, code: &mut [u8]) -> Option<Result<usize>> {
     let mut supplied = None;
     let mut value = None;
     let mut issuer = false;
@@ -82,9 +82,7 @@ fn response(args: &str, state: &str, code: &mut [u8]) -> Option<Result<usize>> {
             "code" if value.is_none() => value = Some(Ok(field)),
             "error" if value.is_none() => value = Some(Err(DENIED)),
             "state" if supplied.is_none() => supplied = Some(field),
-            "iss" if !issuer && decode(field, &mut [0; 64])? == "https://accounts.google.com" => {
-                issuer = true
-            }
+            "iss" if !issuer && decode(field, &mut [0; 128])? == issued_by => issuer = true,
             "state" | "code" | "error" | "iss" => return None,
             _ => (),
         }
@@ -121,11 +119,10 @@ fn request<'a>(stream: &mut TcpStream, until: Instant, buffer: &'a mut [u8]) -> 
 
 pub(super) fn receive<'a>(
     operator: &mut impl Write,
-    prompt: &Prompt<'_>,
-    id: &str,
+    handoff: &Handoff<'_>,
+    site: &Site<'_>,
     challenge: &str,
     state: &str,
-    privileged: bool,
     code: &'a mut [u8],
 ) -> Result<(u16, &'a str)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| IO)?;
@@ -135,18 +132,18 @@ pub(super) fn receive<'a>(
         return Err(IO);
     }
     let mut host = [0; 32];
-    let host = format_into(&mut host, format_args!("127.0.0.1:{port}")).map_err(|_| IO)?;
+    let host = format_into(&mut host, format_args!("{}:{port}", site.loopback)).map_err(|_| IO)?;
     let until = Instant::now().checked_add(LOGIN).ok_or(IO)?;
-    let prompt_kind = if privileged {
-        "select_account%20consent"
-    } else {
-        "select_account"
+    let link = Link {
+        port,
+        challenge,
+        state,
     };
     let mut url = Secret([0; 2048]);
-    let url = format_into(&mut url.0, format_args!("https://accounts.google.com/o/oauth2/v2/auth?client_id={id}&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}%2F&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&access_type=online&prompt={prompt_kind}&code_challenge={challenge}&code_challenge_method=S256&state={state}")).map_err(|_| IO)?;
-    match prompt.handoff {
+    let url = format_into(&mut url.0, format_args!("{}", Address(site, link))).map_err(|_| IO)?;
+    match handoff {
         Handoff::Print => {
-            writeln!(operator, "{}", prompt.signer).map_err(|_| IO)?;
+            writeln!(operator, "{}", site.signer).map_err(|_| IO)?;
             writeln!(
                 operator,
                 "Open this URL on this computer in the next five minutes. Keep it private."
@@ -156,10 +153,11 @@ pub(super) fn receive<'a>(
         }
         Handoff::Desktop(bus) => {
             desktop::open(bus, url, operator)?;
+            let name = site.name;
             writeln!(
                 operator,
-                "td-infra: the Google sign-in page is open in Firefox on this computer.\n{}\nApprove there within five minutes; td-infra waits for Google's answer.",
-                prompt.signer
+                "td-infra: the {name} sign-in page is open in Firefox on this computer.\n{}\nApprove there within five minutes; td-infra waits for {name}'s answer.",
+                site.signer
             )
             .map_err(|_| IO)?;
         }
@@ -185,7 +183,7 @@ pub(super) fn receive<'a>(
         let deadline = until.min(Instant::now().checked_add(PEER).ok_or(IO)?);
         let answer = request(&mut stream, deadline, &mut buffer.0)
             .and_then(|text| query(text, host))
-            .and_then(|args| response(args, state, code));
+            .and_then(|args| response(args, state, site.issuer, code));
         let status = if matches!(answer, Some(Ok(_))) {
             "200 OK"
         } else {
@@ -205,6 +203,8 @@ pub(super) fn receive<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GOOGLE: &str = "https://accounts.google.com";
 
     #[test]
     fn header_must_address_this_listener() {
@@ -242,13 +242,14 @@ mod tests {
             response(
                 "scope=x&code=4%2F%2B%3D&iss=https%3A%2F%2Faccounts.google.com&state=s",
                 "s",
+                GOOGLE,
                 &mut code
             ),
             Some(Ok(4))
         );
         assert_eq!(code, *b"4/+=\0\0");
         assert_eq!(
-            response("state=s&error=access_denied", "s", &mut code),
+            response("state=s&error=access_denied", "s", GOOGLE, &mut code),
             Some(Err(DENIED))
         );
         for input in [
@@ -271,7 +272,7 @@ mod tests {
             "state=s&code=%",
             "state=s&code=toolong",
         ] {
-            assert_eq!(response(input, "s", &mut code), None, "{input}");
+            assert_eq!(response(input, "s", GOOGLE, &mut code), None, "{input}");
         }
     }
 }

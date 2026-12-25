@@ -260,7 +260,7 @@ pub(crate) fn run(
     p: &Profile<'_>,
     digest: [u8; 32],
     words: &[&str],
-    browser: google::Browser,
+    browser: crate::signin::Browser,
     out: &mut impl Write,
 ) -> Result<()> {
     let start = matches!(words.first(), Some(&"operator-session"));

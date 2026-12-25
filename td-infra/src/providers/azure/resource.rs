@@ -1,8 +1,8 @@
 //! Every Azure resource, in dependency order, which is also the restart
 //! order. All addresses come from the validated profile, never from a reply.
 use super::{Profile, Result};
-pub use crate::google::syntax::AZURE_GROUP as GROUP;
 use crate::providers::Resource;
+pub use crate::signin::syntax::AZURE_GROUP as GROUP;
 use core::fmt;
 use td_alloc::format_into;
 use td_json::arena::Value;

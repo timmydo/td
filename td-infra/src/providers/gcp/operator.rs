@@ -21,7 +21,7 @@ pub(crate) fn plan(p: &Profile<'_>, user: &str, out: &mut impl Write) -> Result<
 
 pub(crate) fn run(
     p: &Profile<'_>,
-    client: Option<(&str, google::Browser)>,
+    client: Option<(&str, crate::signin::Browser)>,
     task: Task<'_>,
     out: &mut impl Write,
 ) -> Result<()> {

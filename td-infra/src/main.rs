@@ -8,7 +8,7 @@ mod admin;
 mod agent;
 mod backup;
 // The session bus client, codec and portal request td-open makes, for the
-// sign-in handoff to the desktop's browser (google/desktop.rs). Their
+// sign-in handoff to the desktop's browser (signin/desktop.rs). Their
 // tests, compiled here too, keep their own unwrap and panic style.
 #[path = "../../td-busd/src/bus_client.rs"]
 #[cfg_attr(
@@ -74,6 +74,7 @@ mod portal_open;
 mod preflight;
 mod profile;
 mod providers;
+mod signin;
 #[path = "../../td-busd/src/wire.rs"]
 #[cfg_attr(
     test,

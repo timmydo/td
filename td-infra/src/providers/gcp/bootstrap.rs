@@ -3,8 +3,8 @@ use super::{
     exchange::preflight::{BACKUP, BUCKET, COMPUTE},
     operator::{Api, IO},
 };
-use crate::google::syntax::{activation_name, ACTIVATION_FIELDS};
 use crate::profile::{field, Profile, Result};
+use crate::signin::syntax::{activation_name, ACTIVATION_FIELDS};
 use std::{fmt, io::Write};
 use td_json::arena::Value;
 

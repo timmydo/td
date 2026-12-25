@@ -1,8 +1,8 @@
 //! A trusted operator owns this private registry. A named context is
 //! installed once. The current pointer is a convenience for local use.
-use crate::google::Browser;
 use crate::profile::{name, Deployment, Result, RETIRED_PUBLIC};
 use crate::providers::gcp::operator::{self, Task};
+use crate::signin::Browser;
 use core::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -526,13 +526,13 @@ pub fn credential<'a>(dir: &str, leaf: &str, buf: &'a mut [u8]) -> Result<&'a st
     let file = path(dir, leaf, buf)?;
     let meta = fs::symlink_metadata(file).map_err(|_| "missing credential in selected context")?;
     check_file(&meta)?;
-    if leaf == "gcp.token"
+    if matches!(leaf, "gcp.token" | "azure.token")
         && !meta
             .modified()
             .and_then(|time| time.elapsed().map_err(std::io::Error::other))
             .is_ok_and(|age| age.as_secs() < 3300)
     {
-        return Err("stale Google credential, repeat login");
+        return Err("stale credential, repeat login");
     }
     Ok(file)
 }
