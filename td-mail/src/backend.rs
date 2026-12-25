@@ -1070,37 +1070,43 @@ fn queue_offline(
 }
 
 /// An attachment's `bytes` saved as `name` (its path separators and NULs
-/// made `_`) in `dir`, never over another file: with `reopen`, a name
-/// taken by a regular file of the same bytes, as when the window opens
-/// the same attachment again, is that file; a name taken otherwise, or
-/// at all without `reopen`, is refused.
+/// made `_`) in `dir`, never over another file. A name that is taken is
+/// refused without `reopen`; with it, as when the window opens an
+/// attachment, a regular file of the same bytes there, as the same
+/// attachment opened before, is that file, and anything else leaves the
+/// name to it and the next is tried (`attach::numbered`).
 fn save_download(dir: &Path, name: &str, bytes: &[u8], reopen: bool) -> Result<PathBuf, String> {
     let safe_name = name.replace(['/', '\\', '\0'], "_");
-    let path = dir.join(&safe_name);
-    let mut file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(e)
-            if reopen
-                && e.kind() == std::io::ErrorKind::AlreadyExists
-                && same_file(&path, bytes) =>
+    let mut n = 1;
+    let (path, mut file) = loop {
+        let path = dir.join(crate::attach::numbered(&safe_name, n));
+        let e = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
         {
+            Ok(file) => break (path, file),
+            Err(e) => e,
+        };
+        let taken = reopen && e.kind() == std::io::ErrorKind::AlreadyExists;
+        if taken && same_file(&path, bytes) {
             log_info!("[Backend] Attachment already saved: {}", path.display());
             return Ok(path);
         }
-        Err(e) => {
+        if !taken || n >= crate::attach::NAME_TRIES {
             return Err(format!(
                 "Cannot create download {}: {} (choose an unused name)",
                 path.display(),
                 e
-            ))
+            ));
         }
+        n += 1;
     };
-    std::io::Write::write_all(&mut file, bytes)
-        .map_err(|e| format!("Failed to write file: {}", e))?;
+    if let Err(e) = std::io::Write::write_all(&mut file, bytes) {
+        // The part written would hold the name at the next try.
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("Failed to write file: {}", e));
+    }
     log_info!(
         "[Backend] Attachment saved: {} ({} bytes)",
         path.display(),
@@ -4354,37 +4360,49 @@ mod tests {
     /// An attachment is saved under its name, never over another file:
     /// opened again from the window (`reopen`), the same bytes are the file
     /// already saved, as when its picture is pressed twice; other bytes, or
-    /// a link, under that name are refused and left as they were; and
-    /// without `reopen`, as the CLI asks, any file of that name refuses it.
+    /// a link, under that name are left as they were and the attachment is
+    /// saved beside them, there to be found again too; and without
+    /// `reopen`, as the CLI asks, any file of that name refuses it.
     #[test]
     fn a_download_is_saved_once_and_never_over_another_file() {
         let dir = td_fs::TempDir::new("mail-download").unwrap();
-        let saved = save_download(dir.path(), "a/b.png", b"one", true).unwrap();
+        let open = |name: &str, bytes: &[u8]| save_download(dir.path(), name, bytes, true).unwrap();
+        let saved = open("a/b.png", b"one");
         assert_eq!(saved, dir.path().join("a_b.png"));
         assert_eq!(std::fs::read(&saved).unwrap(), b"one");
-        assert_eq!(
-            save_download(dir.path(), "a/b.png", b"one", true).unwrap(),
-            saved
-        );
-        assert!(save_download(dir.path(), "a/b.png", b"one", false).is_err());
-        let refused = save_download(dir.path(), "a/b.png", b"two", true).unwrap_err();
+        assert_eq!(open("a/b.png", b"one"), saved);
+        let refused = save_download(dir.path(), "a/b.png", b"one", false).unwrap_err();
         assert!(refused.contains("choose an unused name"), "{refused}");
+        for _ in 0..2 {
+            let second = open("a/b.png", b"two");
+            assert_eq!(second, dir.path().join("a_b-2.png"));
+            assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        }
+        assert_eq!(open("a/b.png", b"six"), dir.path().join("a_b-3.png"));
         assert_eq!(std::fs::read(&saved).unwrap(), b"one");
         let link = dir.path().join("link.png");
         std::os::unix::fs::symlink(&saved, &link).unwrap();
-        assert!(save_download(dir.path(), "link.png", b"one", true).is_err());
+        assert_eq!(open("link.png", b"one"), dir.path().join("link-2.png"));
+        assert!(link.is_symlink());
         // Past the comparison's buffer, the same bytes again are the file;
-        // of that length but differing at its end, they are refused.
+        // of that length but differing at its end, they are another.
         let long: Vec<u8> = (0..20_000u32).map(|n| (n % 251) as u8).collect();
-        let saved = save_download(dir.path(), "long.png", &long, true).unwrap();
-        assert_eq!(
-            save_download(dir.path(), "long.png", &long, true).unwrap(),
-            saved
-        );
+        let saved = open("long.png", &long);
+        assert_eq!(open("long.png", &long), saved);
         let mut other = long.clone();
         *other.last_mut().unwrap() ^= 1;
-        assert!(save_download(dir.path(), "long.png", &other, true).is_err());
+        assert_eq!(open("long.png", &other), dir.path().join("long-2.png"));
         assert_eq!(std::fs::read(&saved).unwrap(), long);
+        // The last name tried is found again too; past it there is none.
+        let tries = crate::attach::NAME_TRIES;
+        for n in 1..tries {
+            std::fs::write(dir.path().join(crate::attach::numbered("n.png", n)), b"").unwrap();
+        }
+        let last = dir.path().join(crate::attach::numbered("n.png", tries));
+        for _ in 0..2 {
+            assert_eq!(open("n.png", b"one"), last);
+        }
+        assert!(save_download(dir.path(), "n.png", b"two", true).is_err());
     }
 
     #[test]

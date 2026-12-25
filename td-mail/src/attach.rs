@@ -326,35 +326,39 @@ fn clean_name(name: &str) -> String {
     }
 }
 
-/// The most names tried for one copy before the sidecar is called full.
-const NAME_TRIES: usize = 1000;
+/// The most names tried for one file before the directory is called full.
+pub(crate) const NAME_TRIES: usize = 1000;
 
 /// The bytes of one path component Linux takes.
 const NAME_MAX: usize = 255;
 
-/// A new private file in `dir` under `name`, or under `name` with `-2`,
-/// `-3`, … before its extension when that is taken, the stem shortened
-/// so the name stays one component long where the extension leaves room.
-fn claim(dir: &Path, name: &str) -> io::Result<(PathBuf, fs::File)> {
+/// The `n`th name to try for `name`: itself, then with `-2`, `-3`, …
+/// before its extension, the stem shortened so the name stays one
+/// component long where the extension leaves room.
+pub(crate) fn numbered(name: &str, n: usize) -> String {
+    if n <= 1 {
+        return name.to_string();
+    }
     let (stem, extension) = match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
         _ => (name, None),
     };
+    let suffix = match extension {
+        Some(extension) => format!("-{n}.{extension}"),
+        None => format!("-{n}"),
+    };
+    let mut room = NAME_MAX.saturating_sub(suffix.len()).min(stem.len());
+    while !stem.is_char_boundary(room) {
+        room -= 1;
+    }
+    format!("{}{suffix}", stem.get(..room).unwrap_or_default())
+}
+
+/// A new private file in `dir` under the first name of `name`'s that is
+/// not taken (`numbered`).
+fn claim(dir: &Path, name: &str) -> io::Result<(PathBuf, fs::File)> {
     for n in 1..=NAME_TRIES {
-        let candidate = if n == 1 {
-            name.to_string()
-        } else {
-            let suffix = match extension {
-                Some(extension) => format!("-{n}.{extension}"),
-                None => format!("-{n}"),
-            };
-            let mut room = NAME_MAX.saturating_sub(suffix.len()).min(stem.len());
-            while !stem.is_char_boundary(room) {
-                room -= 1;
-            }
-            format!("{}{suffix}", stem.get(..room).unwrap_or_default())
-        };
-        let path = dir.join(&candidate);
+        let path = dir.join(numbered(name, n));
         match compose::create_secure_file(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
