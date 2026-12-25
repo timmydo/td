@@ -2804,6 +2804,7 @@ A reviewer asks for work with
 ```text
 review-next PROJECT SECONDS
 review-bundle PROJECT BRANCH TIP MAIN
+review-stands PROJECT BRANCH TIP
 ```
 
 The forge answers the first with `none` once SECONDS, at most 40, have
@@ -2818,6 +2819,11 @@ MAIN, as they would land. The second request gives them as a Git bundle,
 `refs/heads/candidate` on top of MAIN, while that candidate is current. A
 reviewer reads RESULT, not TIP: the two differ once main has moved, and
 where the forge merged lines nobody else has seen what they became.
+
+The third asks whether a review of the push TIP could still be posted. The
+answer is `running` or, once the branch was pushed again, landed, deleted or
+decided on, `ended`, and LF. A move of main does not end it. The request
+records nothing and leaves the reviewer the push it has.
 
 `reviewers` keeps when each of at most 64 reviewers last asked and the push
 it has. A reviewer has one at a time: to ask again is to have ended the one
@@ -2873,6 +2879,12 @@ command exits with zero in time, the reply is UTF-8 without NUL of at most
 `VERDICT comment` or `VERDICT wait`. Anything else is a failed run, never
 an approval; the reason goes to standard error, and the next request for
 work comes 30 seconds later. The checkout is then removed.
+
+While the command runs, the program asks `review-stands` every 30 seconds
+over a connection of its own. On `ended` it kills the command with every
+process it started, says so on standard error and asks for work at once;
+that is no failed run. Any other answer, a failed connection, or a forge
+that does not know the request changes nothing.
 
 The command is the unmodified CLI under the login of the person who signed
 in. The program does not open, copy or forward that login, and the forge

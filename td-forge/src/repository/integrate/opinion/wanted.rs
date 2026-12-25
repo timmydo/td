@@ -1,6 +1,7 @@
 //! The reviews asked for, and the reviewers that take them (DESIGN.md,
 //! "Asking for a review").
 use super::*;
+use jobs::Standing;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
@@ -297,15 +298,9 @@ pub(in super::super) fn needed(
     Ok(())
 }
 
-/// What a branch's push at `revision` says of itself: its gate, none if it
-/// is no longer the branch's current one or the owner has decided on it,
-/// and how its review stands.
-pub(super) fn standing(
-    db: &mut Db<'_>,
-    topic: &str,
-    revision: u64,
-    tip: Id,
-) -> Result<(Option<Gate>, Progress), Failure> {
+/// Whether a push is its branch's current one and waits for a decision, as a
+/// review of it must when it is posted.
+fn awaits(db: &mut Db<'_>, topic: &str, revision: u64, tip: Id) -> Result<bool, Failure> {
     let mut id = [0; 64];
     let mut active = false;
     let args = [
@@ -317,7 +312,19 @@ pub(super) fn standing(
         active = true;
         Ok(())
     })?;
-    if !active {
+    Ok(active)
+}
+
+/// What a branch's push at `revision` says of itself: its gate, none if it
+/// is no longer the branch's current one or the owner has decided on it,
+/// and how its review stands.
+pub(super) fn standing(
+    db: &mut Db<'_>,
+    topic: &str,
+    revision: u64,
+    tip: Id,
+) -> Result<(Option<Gate>, Progress), Failure> {
+    if !awaits(db, topic, revision, tip)? {
         return Ok((None, Progress::None));
     }
     // Not prepared yet, no review can have been posted.
@@ -576,6 +583,40 @@ pub(in crate::repository) fn bundle<'a>(
     })?;
     let (ticket, selected, ()) = Ticket::load(admission, path, &ticket, |_, _, _, _, _| Ok(()))?;
     ticket.inspect(admission, selected, "candidate-bundle", out)
+}
+
+/// `review-stands BRANCH TIP`: whether a review of that push can still be
+/// posted. A move of main does not end it.
+pub(in crate::repository) fn stands<'a>(
+    path: &Path,
+    mut args: impl Iterator<Item = &'a str>,
+    mut out: impl Write,
+) -> Result<(), Failure> {
+    let (Some(topic), Some(tip), None) = (args.next(), args.next(), args.next()) else {
+        return Err(Failure::Usage);
+    };
+    if !submittable(topic) {
+        return Err(Failure::Usage);
+    }
+    let stands = connect(|db| {
+        Objects::open(path, &db.ready.store_id, false)?;
+        db.snapshot(|db| {
+            let (format, _) = current(db)?;
+            let tip = Id::from_hex(format, tip).ok_or(Failure::Usage)?;
+            let revision = match newest(db, format, topic) {
+                Err(Failure::MissingBranch) => return Ok(false),
+                push => push?.0,
+            };
+            awaits(db, topic, revision, tip)
+        })
+    })?;
+    let standing = if stands {
+        Standing::Running
+    } else {
+        Standing::Ended
+    };
+    out.write_all(standing.word())?;
+    Ok(out.flush()?)
 }
 
 /// `review-request`, from an agent's key or the operator.

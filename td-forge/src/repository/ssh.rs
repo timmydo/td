@@ -402,12 +402,16 @@ fn serve_reviewer(
     integrate::check_name(project)?;
     integrate::check_name(reviewer)?;
     let mut words = original.split(' ');
-    if let Some(op @ ("review" | "review-next" | "review-bundle")) = words.next() {
+    if let Some(op @ ("review" | "review-next" | "review-stands" | "review-bundle")) = words.next()
+    {
         if words.next() != Some(project) {
             return Err(Failure::Usage);
         }
         if op == "review-next" {
             return integrate::opinion::wanted::next(admission, path, reviewer, words, out);
+        }
+        if op == "review-stands" {
+            return integrate::opinion::wanted::stands(path, words, out);
         }
         if op == "review-bundle" {
             return integrate::opinion::wanted::bundle(admission, path, words, out);

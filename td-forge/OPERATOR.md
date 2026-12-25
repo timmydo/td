@@ -1485,7 +1485,8 @@ ssh -T forge-review review-bundle td.git refs/heads/work/topic \
 git fetch review.bundle refs/heads/candidate
 ```
 
-[A program](#serve-reviews-from-a-devbox) can do all of this.
+[A program](#serve-reviews-from-a-devbox) can do all of this, and stops a
+review whose push was replaced, landed or deleted meanwhile.
 
 A branch lands [by itself](#land-when-ready) only once such a review of
 its newest push says `approve` or `comment`, so connect a reviewer before

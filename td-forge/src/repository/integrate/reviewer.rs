@@ -1,6 +1,7 @@
 //! The program that serves the reviews the forge asks for, on a machine
 //! where an agent's CLI is signed in (DESIGN.md, "The reviewer").
 use super::*;
+use jobs::Inquiry;
 use std::fs::{self, TryLockError};
 use std::path::{Component, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -23,6 +24,8 @@ const LONGEST: u64 = 1800;
 /// A run that failed is asked for once more. Not at once, since what
 /// ended it may end the next as well.
 const REST: Duration = Duration::from_secs(30);
+/// Between two questions whether a review that runs is still wanted.
+const ASK: Duration = Duration::from_secs(30);
 
 /// A problem whose words the operator reads.
 fn wrong(why: &'static str) -> Failure {
@@ -459,6 +462,19 @@ impl Reviewer<'_> {
         self.git(repo, &["checkout", "-q", "--detach", result])
     }
 
+    /// Ask whether the forge still takes a review of the offered push.
+    fn ask(&self, offer: &Offer, answer: Stdio) -> Result<Child, Failure> {
+        Ok(self
+            .ssh(format_args!(
+                "review-stands {} {} {}",
+                self.config.project, offer.topic, offer.tip
+            ))?
+            .stdin(Stdio::null())
+            .stdout(answer)
+            .stderr(Stdio::null())
+            .spawn()?)
+    }
+
     fn post(&self, offer: &Offer, text: &str, verdict: &str) -> Result<(), Failure> {
         let config = &self.config;
         for left in [2u8, 1, 0] {
@@ -494,7 +510,18 @@ impl Reviewer<'_> {
         self.check_out(work.path(), job, offer)?;
         let mut reply = td_alloc::filled_vec(admission, sandbox::REPLY + 1, 0u8)
             .map_err(|_| refs::Error::Allocation)?;
-        let used = self.run(work.path(), &offer.prompt, &mut reply)?;
+        let mut wanted = Inquiry::new(ASK, |answer| self.ask(offer, answer));
+        let used = self.run(work.path(), &offer.prompt, &mut reply, &mut || {
+            wanted.ended()
+        })?;
+        let Some(used) = used else {
+            eprintln!(
+                "td-forge reviewer: stopped {} {}: this push needs no review any more",
+                offer.topic.escape_debug(),
+                offer.tip
+            );
+            return Ok(());
+        };
         let reply = reply.get(..used).ok_or_else(invalid)?;
         let Some((text, verdict)) = verdict(reply) else {
             let end = reply.get(used.saturating_sub(512)..).unwrap_or(reply);

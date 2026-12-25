@@ -7,6 +7,7 @@ pub(crate) mod managed;
 mod pull;
 pub(crate) mod ready;
 pub(crate) use pull::worker;
+pub(super) use pull::{Inquiry, Standing};
 
 // Automatic claims of a key stop after this many lost attempts, the
 // lost_count query's limit.

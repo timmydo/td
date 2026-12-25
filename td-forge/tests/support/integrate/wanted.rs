@@ -501,3 +501,53 @@ fn a_store_from_before_requests_takes_them() {
         assert_eq!(take(&f, "critic"), None);
     }
 }
+
+/// What `review-stands` says of `tip`, none if it was refused.
+fn still(f: &Fixture, topic: &str, tip: &str) -> Option<String> {
+    let line = format!("review-stands td.git {topic} {tip}");
+    let out = ask(f, "critic", &line, b"");
+    assert!(out.status.success() || out.stdout.is_empty());
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_stands_until_its_push_is_replaced_decided_on_or_landed() {
+    let (f, base, p) = unreviewed("branch");
+    f.run(&["review-request", "repo", TOPIC]);
+    assert!(take(&f, "critic").is_some());
+    let says = |tip: &str| still(&f, TOPIC, tip).unwrap();
+    assert_eq!(says(&p.tip), "running\n");
+    // A move of main leaves it, and asking takes nothing and ends nothing.
+    land_other(&f, &base, "b/y.rs", "other\n");
+    ready(&f);
+    assert_eq!(says(&p.tip), "running\n");
+    assert_eq!(stands(&f), "reviewing");
+    // A push replaces it.
+    edit(&f, "a/x.rs", lines("a/x.rs", 11));
+    let p2 = ready(&f);
+    let tip = f.git(&["rev-parse", "HEAD"]);
+    assert_eq!(says(&p.tip), "ended\n");
+    assert_eq!(says(&tip), "running\n");
+    // A landing deletes the branch.
+    review(&f, "approve", "");
+    p2.pass(&f, &pin(&f), 0);
+    assert!(lands(&f));
+    assert_eq!(says(&tip), "ended\n");
+    assert_eq!(
+        still(&f, "refs/heads/work/none", &tip).as_deref(),
+        Some("ended\n")
+    );
+    for bad in [
+        format!("review-stands other.git {TOPIC} {tip}"),
+        format!("review-stands td.git {MAIN} {tip}"),
+        format!("review-stands td.git {TOPIC} main"),
+        format!("review-stands td.git {TOPIC}"),
+        format!("review-stands td.git {TOPIC} {tip} {base}"),
+    ] {
+        let out = ask(&f, "critic", &bad, b"");
+        assert!(!out.status.success() && out.stdout.is_empty(), "{bad}");
+    }
+}

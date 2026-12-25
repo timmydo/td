@@ -400,3 +400,67 @@ fn as_a_service_it_waits_its_turn_and_ends_without_a_setup() {
     assert!(line.contains(&format!("approve {TOPIC}")), "{line}");
     assert!(reviews(&f).contains("approve critic neon-1 high "));
 }
+
+/// It asks every 30 seconds, so this takes as long.
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_of_a_replaced_push_is_stopped_with_its_children() {
+    let (f, _) = wanted();
+    let old = f.git(&["rev-parse", "HEAD"]);
+    let account = Account::new(
+        &f,
+        "(while :; do echo x >> \"$HOME/.agy/beat\"; sleep 0.1; done) &\nsleep 300",
+    );
+    let beat = account.home.join(".agy/beat");
+    let (good, said) = std::thread::scope(|scope| {
+        let run = scope.spawn(|| account.once());
+        while !beat.exists() && !run.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        edit(&f, "a/x.rs", lines("a/x.rs", 11));
+        ready(&f);
+        run.join().unwrap()
+    });
+    assert!(
+        good && said.contains(&format!("stopped {TOPIC} {old}")),
+        "{said}"
+    );
+    let beats = fs::metadata(&beat).unwrap().len();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(fs::metadata(&beat).unwrap().len(), beats);
+    // The newer push is next, and nothing failed.
+    script(
+        &account.home.join("bin/agy"),
+        "echo Fine.; echo VERDICT approve",
+    );
+    let (good, said) = account.once();
+    let new = f.git(&["rev-parse", "HEAD"]);
+    assert!(
+        good && said.contains(&format!("approve {TOPIC} {new}")),
+        "{said}"
+    );
+}
+
+/// Nor does a forge that does not know the question.
+#[test]
+#[ignore = "requires host Git"]
+fn a_lost_connection_stops_no_review() {
+    let (f, _) = wanted();
+    let account = Account::new(&f, "sleep 35; echo Fine.; echo VERDICT approve");
+    let ssh = account.home.join("bin/ssh");
+    let real = account.home.join("bin/ssh.real");
+    fs::rename(&ssh, &real).unwrap();
+    script(
+        &ssh,
+        &format!(
+            "for last; do :; done\n\
+             case $last in review-stands*) echo ended; echo x > {}/asked; exit 255;; esac\n\
+             exec {} \"$@\"\n",
+            account.home.path().display(),
+            real.display()
+        ),
+    );
+    let (good, said) = account.once();
+    assert!(good && said.contains(&format!("approve {TOPIC}")), "{said}");
+    assert!(account.home.join("asked").exists());
+}

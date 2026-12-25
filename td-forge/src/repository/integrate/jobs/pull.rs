@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 mod inquiry;
 mod poll;
-use inquiry::Inquiry;
+pub(in crate::repository::integrate) use inquiry::Inquiry;
 use poll::CANCEL_POLL;
 
 pub(super) const MAGIC: &[u8] = b"td-forge check 1\n";
@@ -84,19 +84,19 @@ pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failu
     Ok(Request::Work)
 }
 
-/// The forge's standing for a marked job, after it recovered lost jobs.
+/// How a job, or a review a reviewer took, stands on the forge.
 #[derive(Debug, PartialEq)]
-enum Standing {
-    /// An endpoint still holds it; ask again later.
+pub(in crate::repository::integrate) enum Standing {
+    /// An endpoint still holds it, or its review is wanted; ask again later.
     Running,
-    /// It can never record a report from this worker.
+    /// Nothing it reports is recorded any more.
     Ended,
     /// Not a job of this builder.
     Unknown,
 }
 
 impl Standing {
-    fn word(&self) -> &'static [u8] {
+    pub(in crate::repository::integrate) fn word(&self) -> &'static [u8] {
         match self {
             Self::Running => b"running\n",
             Self::Ended => b"ended\n",
@@ -593,7 +593,7 @@ fn exchange(
     connection.mode.assigned(id)?;
     let report = match runner {
         Runner::Ready(config) if connection.daemon => {
-            let mut inquiry = Inquiry::new(suite, transport, id);
+            let mut inquiry = inquiry::of_job(suite, transport, id);
             config
                 .exchange(admission, line, size, &mut input, &mut output, &mut || {
                     inquiry.ended()

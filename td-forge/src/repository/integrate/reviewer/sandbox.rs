@@ -117,13 +117,15 @@ impl Reviewer<'_> {
         Ok(cmd)
     }
 
-    /// Run the command on the checkout in `work/job`. Its reply's length.
+    /// Run the command on the checkout in `work/job`. Its reply's length, or
+    /// none if `ended` stopped it.
     pub(super) fn run(
         &self,
         work: &Path,
         prompt: &str,
         reply: &mut [u8],
-    ) -> Result<usize, Failure> {
+        ended: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<usize>, Failure> {
         let (name, _) = self.config.program(&self.home)?;
         let mut cmd = self.sandbox(work)?;
         cmd.arg(name);
@@ -148,6 +150,7 @@ impl Reviewer<'_> {
         let mut said = Err(io::Error::other("no reader ran"));
         let mut noted = Ok(0);
         let mut why = None;
+        let mut stopped = false;
         let status = std::thread::scope(|scope| {
             let start = |name: &str| std::thread::Builder::new().name(name.into());
             let readers = [
@@ -169,12 +172,21 @@ impl Reviewer<'_> {
                     return child.wait();
                 }
                 match child.try_wait() {
+                    Ok(None) if ended() => {
+                        stopped = true;
+                        // As above.
+                        let _ = child.kill();
+                        return child.wait();
+                    }
                     Ok(None) => std::thread::sleep(Duration::from_millis(100)),
                     Ok(Some(status)) => return Ok(status),
                     Err(e) => return Err(e),
                 }
             }
         })?;
+        if stopped {
+            return Ok(None);
+        }
         if full.load(Ordering::Relaxed) {
             why = Some("the reply is longer than a review's text may be");
         }
@@ -189,7 +201,7 @@ impl Reviewer<'_> {
             );
             return Err(wrong(why));
         }
-        Ok(said?)
+        Ok(Some(said?))
     }
 
     /// Have the CLI say its version in the sandbox, which uses no model, to

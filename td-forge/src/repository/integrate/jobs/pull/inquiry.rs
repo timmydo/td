@@ -1,38 +1,45 @@
-//! Whether the forge still wants the check a slot runs. Its endpoint
-//! keeps the assignment's stream for a late report and sends nothing
-//! over it, so the slot asks as it does for a job its marker names.
+//! Whether the forge still wants what runs here: the check of a slot, or
+//! the review of a push. A check's endpoint keeps the assignment's stream
+//! for a late report and sends nothing over it, so the slot asks as it does
+//! for a job its marker names.
 use super::*;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::Child;
 
-/// Between two questions, and the longest wait for an answer.
+/// Between two questions of a slot, and the longest wait for an answer.
 const EVERY: Duration = Duration::from_secs(60);
 
-pub(super) struct Inquiry<'a> {
-    suite: &'a [u8; 32],
-    transport: &'a [OsString],
-    job: Id,
+pub(in crate::repository::integrate) struct Inquiry<A> {
+    /// Starts the question, its answer going to the output it is given.
+    ask: A,
     every: Duration,
     asked: Instant,
     open: Option<(Child, UnixStream)>,
 }
 
-impl<'a> Inquiry<'a> {
-    pub(super) fn new(suite: &'a [u8; 32], transport: &'a [OsString], job: Id) -> Self {
+/// About the job a slot runs.
+pub(super) fn of_job<'a>(
+    suite: &'a [u8; 32],
+    transport: &'a [OsString],
+    job: Id,
+) -> Inquiry<impl Fn(Stdio) -> Result<Child, Failure> + use<'a>> {
+    Inquiry::new(EVERY, move |output| ask(suite, transport, job, output))
+}
+
+impl<A: Fn(Stdio) -> Result<Child, Failure>> Inquiry<A> {
+    pub(in crate::repository::integrate) fn new(every: Duration, ask: A) -> Self {
         Self {
-            suite,
-            transport,
-            job,
-            every: EVERY,
+            ask,
+            every,
             asked: Instant::now(),
             open: None,
         }
     }
 
-    /// Whether the forge says that the job has ended. Never waits: it asks,
+    /// Whether the forge says that it has ended. Never waits: it asks,
     /// and reads the answer in a later call. No answer means no.
-    pub(super) fn ended(&mut self) -> bool {
+    pub(in crate::repository::integrate) fn ended(&mut self) -> bool {
         if let Some((child, _)) = &mut self.open {
             match child.try_wait() {
                 Ok(None) if self.asked.elapsed() < self.every => return false,
@@ -44,19 +51,21 @@ impl<'a> Inquiry<'a> {
             }
         } else if self.asked.elapsed() >= self.every {
             self.asked = Instant::now();
-            self.open = self.ask().ok();
+            self.open = self.start().ok();
         }
         false
     }
 
-    fn ask(&self) -> Result<(Child, UnixStream), Failure> {
+    fn start(&self) -> Result<(Child, UnixStream), Failure> {
         // A process the transport left behind can hold its output open.
         let (input, output) = UnixStream::pair()?;
         input.set_nonblocking(true)?;
         let output = Stdio::from(OwnedFd::from(output));
-        Ok((ask(self.suite, self.transport, self.job, output)?, input))
+        Ok(((self.ask)(output)?, input))
     }
+}
 
+impl<A> Inquiry<A> {
     fn close(&mut self) {
         if let Some((mut child, _)) = self.open.take() {
             let _ = child.kill();
@@ -65,7 +74,7 @@ impl<'a> Inquiry<'a> {
     }
 }
 
-impl Drop for Inquiry<'_> {
+impl<A> Drop for Inquiry<A> {
     fn drop(&mut self) {
         self.close();
     }
@@ -79,7 +88,7 @@ mod tests {
     /// Ask through `script` until it was answered or given up.
     fn answer(script: &str) -> bool {
         let transport = ["sh", "-c", script].map(OsString::from);
-        let mut inquiry = Inquiry::new(&[1; 32], &transport, Id::Sha256([2; 32]));
+        let mut inquiry = of_job(&[1; 32], &transport, Id::Sha256([2; 32]));
         inquiry.every = Duration::ZERO;
         assert!(!inquiry.ended());
         assert!(inquiry.open.is_some());
@@ -122,7 +131,7 @@ mod tests {
     #[test]
     fn a_silent_transport_is_given_up_and_asked_again() {
         let transport = ["sleep", "30"].map(OsString::from);
-        let mut inquiry = Inquiry::new(&[1; 32], &transport, Id::Sha256([2; 32]));
+        let mut inquiry = of_job(&[1; 32], &transport, Id::Sha256([2; 32]));
         assert!(!inquiry.ended() && inquiry.open.is_none());
         inquiry.every = Duration::ZERO;
         assert!(!inquiry.ended() && inquiry.open.is_some());
