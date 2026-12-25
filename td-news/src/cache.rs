@@ -2,13 +2,29 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::feed::{Article, FeedMeta};
+use crate::feed::{datetime_sort_key, Article, FeedMeta};
 use td_json::{Json, ToJson};
-use td_kv::{Key, Store, WriteTxn};
+use td_kv::{Key, ReadTxn, Store, WriteTxn};
 
 const ARTICLES: &str = "articles";
 const FEEDS: &str = "feeds";
 const FEED_INDEX: &str = "feed_index";
+/// The hashes of read articles `trim` dropped, each with when, so that a
+/// feed still carrying one does not bring it back as unread.
+const DROPPED: &str = "dropped";
+
+/// What the stored articles may take before `trim` drops read ones: with
+/// the store's own overhead it fits what the jail leaves beside the
+/// costliest rendering at the largest window measured (README.md,
+/// "Memory").
+pub const ARTICLE_BYTES: usize = 8 << 20;
+
+/// How many dropped articles are remembered, some 2 MB of them.
+const REMEMBERED: usize = 16 << 10;
+
+/// A read article `trim` may drop: when it was published, its place in the
+/// feed's index, whose newest arrivals lead, and what it takes.
+type Droppable = (Option<i64>, usize, usize);
 
 /// The cache file. A new name, because the store is a different format:
 /// a redb file left at the old name would be read as a damaged log, and
@@ -17,6 +33,34 @@ const CACHE_FILE: &str = "cache.tdkv";
 
 pub struct Cache {
     store: Arc<Store>,
+}
+
+/// Why a trim dropped nothing.
+#[derive(Debug)]
+enum Untrimmed {
+    Memory(td_alloc::Error),
+    Store(td_kv::Error),
+}
+
+impl From<td_alloc::Error> for Untrimmed {
+    fn from(error: td_alloc::Error) -> Self {
+        Self::Memory(error)
+    }
+}
+
+impl From<td_kv::Error> for Untrimmed {
+    fn from(error: td_kv::Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl std::fmt::Display for Untrimmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Memory(error) => error.fmt(f),
+            Self::Store(error) => error.fmt(f),
+        }
+    }
 }
 
 /// A feed's article hashes, as the array the index table holds.
@@ -159,7 +203,8 @@ impl Cache {
                 // article this batch has already staged counts as present
                 // and its read state is not reset by a second feed
                 // carrying it.
-                if txn.get(ARTICLES, &Key::from_str(&article.hash)).is_some() {
+                let key = Key::from_str(&article.hash);
+                if txn.get(ARTICLES, &key).is_some() || txn.get(DROPPED, &key).is_some() {
                     continue;
                 }
                 insert_json(&mut txn, ARTICLES, &article.hash, &article.to_json());
@@ -179,7 +224,6 @@ impl Cache {
             insert_json(&mut txn, FEEDS, &meta.url, &meta.to_json());
         }
 
-        let mut hashes_by_url = HashMap::<String, Vec<String>>::new();
         for refresh in refreshes {
             let mut hashes: Vec<String> = txn
                 .get(FEED_INDEX, &Key::from_str(&refresh.url))
@@ -196,20 +240,22 @@ impl Cache {
             }
 
             insert_json(&mut txn, FEED_INDEX, &refresh.url, &hashes_to_json(&hashes));
-            hashes_by_url.insert(refresh.url.clone(), hashes);
         }
+        txn.commit()?;
+        self.trim();
 
+        let stored = self.store.read();
         let mut summaries = Vec::with_capacity(refreshes.len());
         for refresh in refreshes {
-            let hashes = hashes_by_url.get(&refresh.url).cloned().unwrap_or_default();
+            let hashes = self.get_feed_index(&refresh.url).unwrap_or_default();
             let unread = hashes
                 .iter()
                 .filter(|hash| {
-                    txn.get(ARTICLES, &Key::from_str(hash))
-                        .and_then(|value| td_json::parse_slice(value).ok())
-                        .and_then(|value| Article::from_json(&value))
-                        .map(|article| !article.read)
-                        .unwrap_or(false)
+                    stored
+                        .table(ARTICLES)
+                        .and_then(|table| table.get(&Key::from_str(hash)))
+                        .and_then(parse_article)
+                        .is_some_and(|article| !article.read)
                 })
                 .count();
             summaries.push(FeedRefreshSummary {
@@ -224,12 +270,129 @@ impl Cache {
                 unread,
             });
         }
-
-        txn.commit()?;
         Ok(summaries)
     }
 
+    /// Brings the stored articles under `ARTICLE_BYTES` by dropping read
+    /// ones, never an unread one. The feed that holds the most gives
+    /// first, and of its read articles the oldest. A failure is logged:
+    /// what is stored stays whole, and the next refresh trims again.
+    pub fn trim(&self) {
+        let said = |line: std::fmt::Arguments<'_>| {
+            td_alloc::format_in(&td_alloc::Alloc::UNLIMITED, line).unwrap_or_default()
+        };
+        match self.trim_to(ARTICLE_BYTES, REMEMBERED) {
+            Ok(0) => {}
+            Ok(n) => crate::log::info(said(format_args!("{n} old read articles dropped"))),
+            Err(error) => crate::log::warn(said(format_args!("articles not trimmed: {error}"))),
+        }
+    }
+
+    /// `trim` to `limit` bytes, remembering `remembered` dropped articles;
+    /// how many were dropped.
+    fn trim_to(&self, limit: usize, remembered: usize) -> Result<usize, Untrimmed> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        // The writer first, so that nothing is marked unread in between.
+        let mut txn = self.store.write();
+        let stored = self.store.read();
+        let mut total = article_bytes(&stored);
+        if total <= limit {
+            return Ok(0);
+        }
+        // Room for some refreshes, so that not each of them does this.
+        let target = limit - limit / 8;
+        let articles = stored.table(ARTICLES);
+        let mut feeds: Vec<(&[u8], Vec<String>, usize, Vec<Droppable>)> = Vec::new();
+        for (url, index) in stored.table(FEED_INDEX).iter().flat_map(|t| t.iter()) {
+            let hashes = td_json::parse_slice(index)
+                .ok()
+                .and_then(|value| hashes_from_json(&value))
+                .unwrap_or_default();
+            let mut held = 0usize;
+            let mut read: Vec<Droppable> = Vec::new();
+            for (place, hash) in hashes.iter().enumerate() {
+                let key = Key::from_str(hash);
+                let Some(value) = articles.as_ref().and_then(|table| table.get(&key)) else {
+                    continue;
+                };
+                let bytes = key.len().saturating_add(value.len());
+                held = held.saturating_add(bytes);
+                if let Some(article) = parse_article(value).filter(|article| article.read) {
+                    let published = datetime_sort_key(article.published.as_deref());
+                    td_alloc::push_in(&admission, &mut read, (published, place, bytes))?;
+                }
+            }
+            // The next to go is last: the oldest, or of one date the
+            // earliest to arrive.
+            read.sort_unstable_by_key(|&(published, place, _)| {
+                (std::cmp::Reverse(published), place)
+            });
+            td_alloc::push_in(&admission, &mut feeds, (url, hashes, held, read))?;
+        }
+
+        let now = td_civil_std::now_unix().max(0).to_be_bytes();
+        let mut dropped = 0usize;
+        while total > target {
+            let Some((_, hashes, held, read)) = feeds
+                .iter_mut()
+                .filter(|(_, _, _, read)| !read.is_empty())
+                .max_by_key(|(_, _, held, _)| *held)
+            else {
+                break;
+            };
+            let Some((_, place, bytes)) = read.pop() else {
+                break;
+            };
+            *held = held.saturating_sub(bytes);
+            let Some(key) = hashes.get(place).map(|hash| Key::from_str(hash)) else {
+                continue;
+            };
+            // Another feed's index may have named it already.
+            if txn.get(ARTICLES, &key).is_some() {
+                total = total.saturating_sub(bytes);
+                txn.remove(ARTICLES, &key);
+                txn.insert(DROPPED, &key, &now);
+                dropped += 1;
+            }
+        }
+        if dropped == 0 {
+            return Ok(0);
+        }
+        for (url, hashes, _, _) in &mut feeds {
+            let before = hashes.len();
+            hashes.retain(|hash| txn.get(ARTICLES, &Key::from_str(hash)).is_some());
+            if let Some(url) = Key::as_str(url).filter(|_| hashes.len() != before) {
+                insert_json(&mut txn, FEED_INDEX, url, &hashes_to_json(hashes));
+            }
+        }
+        if let Some(table) = stored.table(DROPPED) {
+            let excess = table
+                .len()
+                .saturating_add(dropped)
+                .saturating_sub(remembered);
+            let mut known: Vec<(&[u8], &[u8])> = Vec::new();
+            for (key, when) in table.iter().filter(|_| excess > 0) {
+                td_alloc::push_in(&admission, &mut known, (when, key))?;
+            }
+            known.sort_unstable();
+            for (_, key) in known.iter().take(excess) {
+                txn.remove(DROPPED, key);
+            }
+        }
+        drop(feeds);
+        drop(stored);
+        txn.commit()?;
+        Ok(dropped)
+    }
+
+    /// What the stored articles take when that is over the limit, which
+    /// after a `trim` unread ones alone do.
+    pub fn over_limit(&self) -> Option<usize> {
+        Some(article_bytes(&self.store.read())).filter(|&bytes| bytes > ARTICLE_BYTES)
+    }
+
     /// Apply the whole selection to the current versions in one transaction.
+    /// An article `trim` dropped is read, and stays so.
     pub fn mark_read(
         &self,
         hashes: impl IntoIterator<Item = impl AsRef<str>>,
@@ -239,11 +402,16 @@ impl Cache {
         let mut changed = 0;
         for hash in hashes {
             let hash = hash.as_ref();
-            let mut article = txn
-                .get(ARTICLES, &Key::from_str(hash))
-                .and_then(|bytes| td_json::parse_slice(bytes).ok())
-                .and_then(|json| Article::from_json(&json))
-                .ok_or_else(|| format!("article not found: {hash}"))?;
+            let key = Key::from_str(hash);
+            let Some(mut article) = txn.get(ARTICLES, &key).and_then(parse_article) else {
+                if txn.get(DROPPED, &key).is_none() {
+                    return Err(format!("article not found: {hash}"));
+                }
+                if read {
+                    continue;
+                }
+                return Err(NOT_KEPT.into());
+            };
             if article.read != read {
                 changed += 1;
                 article.read = read;
@@ -326,6 +494,22 @@ fn cache_dir() -> Result<PathBuf, String> {
     td_ui::xdg::from_env(td_ui::xdg::Base::Cache)
         .map(|dir| dir.join("td-news"))
         .ok_or_else(|| td_ui::xdg::Base::Cache.missing())
+}
+
+/// What a person who opens or marks a dropped article is told.
+pub const NOT_KEPT: &str = "This article was read and is no longer kept";
+
+fn parse_article(value: &[u8]) -> Option<Article> {
+    Article::from_json(&td_json::parse_slice(value).ok()?)
+}
+
+/// The stored articles' keys and JSON, in bytes.
+fn article_bytes(stored: &ReadTxn) -> usize {
+    stored.table(ARTICLES).map_or(0, |table| {
+        table.iter().fold(0usize, |total, (key, value)| {
+            total.saturating_add(key.len()).saturating_add(value.len())
+        })
+    })
 }
 
 fn insert_json(txn: &mut WriteTxn<'_>, table: &str, key: &str, value: &Json) {
@@ -463,6 +647,173 @@ mod tests {
         drop(cache);
         let cache = Cache::open_at(path).unwrap();
         assert!(cache.get_article("a").unwrap().read && cache.get_article("b").unwrap().read);
+    }
+
+    /// An article of `kib` KiB, published `day` days into June 2026.
+    fn sized(hash: &str, read: bool, day: u32, kib: usize) -> Article {
+        Article {
+            content: "x".repeat(kib << 10),
+            published: Some(format!("2026-06-{day:02} 09:00:00")),
+            ..article(hash, read)
+        }
+    }
+
+    fn refresh(url: &str, articles: Vec<Article>) -> FeedRefresh {
+        FeedRefresh {
+            url: url.to_string(),
+            name: FEED_NAME.to_string(),
+            title: FEED_NAME.to_string(),
+            fetched_at: "2026-06-30 10:00:00".to_string(),
+            articles,
+        }
+    }
+
+    fn hashes(cache: &Cache, url: &str) -> Vec<String> {
+        let mut hashes = cache.get_feed_index(url).unwrap();
+        hashes.sort();
+        hashes
+    }
+
+    /// The oldest read articles go, an unread one never does, and an
+    /// article the feed still carries does not come back as unread.
+    #[test]
+    fn a_trim_drops_the_oldest_read_articles_and_a_refresh_leaves_them_dropped() {
+        let dir = tempdir().unwrap();
+        let path = dir.join("cache.tdkv");
+        let cache = Cache::open_at(path.clone()).unwrap();
+        let carried = || {
+            vec![
+                sized("new", true, 9, 10),
+                sized("old", true, 2, 10),
+                sized("unread", false, 1, 10),
+                sized("older", true, 1, 10),
+            ]
+        };
+        cache
+            .apply_refresh_batch(&[refresh(FEED_URL, carried())])
+            .unwrap();
+        assert_eq!(cache.trim_to(64 << 10, 8).unwrap(), 0, "under the limit");
+        assert_eq!(cache.trim_to(30 << 10, 8).unwrap(), 2);
+        drop(cache);
+        let cache = Cache::open_at(path).unwrap();
+        assert_eq!(hashes(&cache, FEED_URL), ["new", "unread"]);
+        assert!(cache.get_article("old").is_none() && cache.get_article("older").is_none());
+
+        let summaries = cache
+            .apply_refresh_batch(&[refresh(FEED_URL, carried())])
+            .unwrap();
+        assert_eq!(summaries[0].new_articles, 0);
+        assert_eq!((summaries[0].total, summaries[0].unread), (2, 1));
+        assert_eq!(hashes(&cache, FEED_URL), ["new", "unread"]);
+
+        // Nothing left but what is unread: that stays, over the limit.
+        assert_eq!(cache.trim_to(1 << 10, 8).unwrap(), 1);
+        assert_eq!(cache.trim_to(1 << 10, 8).unwrap(), 0);
+        assert_eq!(hashes(&cache, FEED_URL), ["unread"]);
+    }
+
+    /// The feed that holds the most gives first, so a busy one does not
+    /// push out what a quiet one published long ago.
+    #[test]
+    fn a_trim_takes_from_the_feed_that_holds_the_most() {
+        const QUIET: &str = "https://example.com/quiet";
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.join("cache.tdkv")).unwrap();
+        let busy = (10..20)
+            .map(|day| sized(&format!("busy{day}"), true, day, 10))
+            .collect();
+        cache
+            .apply_refresh_batch(&[
+                refresh(QUIET, vec![sized("quiet", true, 1, 10)]),
+                refresh(FEED_URL, busy),
+            ])
+            .unwrap();
+        assert_eq!(cache.trim_to(60 << 10, 64).unwrap(), 6);
+        assert_eq!(hashes(&cache, QUIET), ["quiet"]);
+        assert_eq!(
+            hashes(&cache, FEED_URL),
+            ["busy16", "busy17", "busy18", "busy19"]
+        );
+    }
+
+    /// Undated articles of one feed go by arrival, the earliest first.
+    #[test]
+    fn undated_articles_go_in_the_order_they_arrived() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.join("cache.tdkv")).unwrap();
+        for hash in ["first", "second", "third"] {
+            let undated = Article {
+                published: None,
+                ..sized(hash, true, 1, 10)
+            };
+            cache
+                .apply_refresh_batch(&[refresh(FEED_URL, vec![undated])])
+                .unwrap();
+        }
+        assert_eq!(cache.trim_to(25 << 10, 8).unwrap(), 1);
+        assert_eq!(hashes(&cache, FEED_URL), ["second", "third"]);
+    }
+
+    /// A selection may name an article dropped since it was shown: marking
+    /// it read changes nothing and refuses nothing.
+    #[test]
+    fn a_mark_skips_a_dropped_article_and_marks_the_rest() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.join("cache.tdkv")).unwrap();
+        cache
+            .apply_refresh_batch(&[refresh(
+                FEED_URL,
+                vec![sized("gone", true, 1, 10), sized("kept", false, 2, 10)],
+            )])
+            .unwrap();
+        assert_eq!(cache.trim_to(15 << 10, 8).unwrap(), 1);
+        assert_eq!(cache.mark_read(["gone", "kept"], true).unwrap(), 1);
+        assert!(cache.get_article("kept").unwrap().read);
+        assert_eq!(cache.mark_read(["gone"], false).unwrap_err(), NOT_KEPT);
+        assert!(cache.mark_read(["never"], true).is_err());
+    }
+
+    #[test]
+    fn only_the_latest_dropped_articles_are_remembered() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.join("cache.tdkv")).unwrap();
+        let mut txn = cache.store.write();
+        for age in 1..=4i64 {
+            let key = Key::from_str(&format!("gone{age}"));
+            txn.insert(DROPPED, &key, &(1_000 - age).to_be_bytes());
+        }
+        txn.commit().unwrap();
+        cache
+            .apply_refresh_batch(&[refresh(FEED_URL, vec![sized("now", true, 1, 10)])])
+            .unwrap();
+        assert_eq!(cache.trim_to(1 << 10, 3).unwrap(), 1);
+        let stored = cache.store.read();
+        let known: Vec<_> = stored
+            .table(DROPPED)
+            .unwrap()
+            .iter()
+            .filter_map(|(key, _)| Key::as_str(key))
+            .collect();
+        assert_eq!(known, ["gone1", "gone2", "now"]);
+    }
+
+    /// A refresh trims by itself, to the limit the README states.
+    #[test]
+    fn a_refresh_over_the_limit_trims() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.join("cache.tdkv")).unwrap();
+        let read = (1..=10).map(|day| sized(&format!("a{day}"), true, day, 1 << 10));
+        let summaries = cache
+            .apply_refresh_batch(&[refresh(FEED_URL, read.collect())])
+            .unwrap();
+        assert_eq!((summaries[0].new_articles, summaries[0].total), (10, 6));
+        assert!(cache.over_limit().is_none());
+        let unread = (1..=9).map(|day| sized(&format!("u{day}"), false, day, 1 << 10));
+        cache
+            .apply_refresh_batch(&[refresh(FEED_URL, unread.collect())])
+            .unwrap();
+        assert_eq!(cache.get_feed_index(FEED_URL).unwrap().len(), 9);
+        assert!(cache.over_limit().is_some_and(|bytes| bytes > 9 << 20));
     }
 
     fn article(hash: &str, read: bool) -> Article {

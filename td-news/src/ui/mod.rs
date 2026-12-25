@@ -314,7 +314,16 @@ impl App {
             search_mode: false,
             search_first: 0,
             admission: td_alloc::Alloc::UNLIMITED,
-            status: if offline {
+            status: if let Some(bytes) = cache.over_limit() {
+                td_alloc::format_in(
+                    &td_alloc::Alloc::UNLIMITED,
+                    format_args!(
+                        "Unread articles take {} MiB of memory: mark old ones read to make room",
+                        bytes >> 20
+                    ),
+                )
+                .map_or("Unread articles take too much memory".into(), Into::into)
+            } else if offline {
                 "Offline mode: browsing cache".into()
             } else {
                 "Ready".into()

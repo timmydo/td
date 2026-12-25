@@ -155,6 +155,24 @@ article's title, description and content in turn
 (`filtered_article_indices`), so it costs some three times the largest
 article beside the articles held.
 
+The articles stored are held in memory too, as td-kv holds its whole
+store, so they are kept to 8 MiB of hashes and JSON
+(`cache::ARTICLE_BYTES`). Past it, at the start and after each refresh,
+td-news drops articles down to seven eighths of the limit:
+
+- only read ones. An unread article is never dropped, whatever its age or
+  size, nor when its feed has left the configuration;
+- first from the feed whose articles take the most, the oldest of that
+  feed first by date, an undated one before any dated;
+- for good: the hashes of the latest 16,384 dropped are remembered, so a
+  feed that still carries one does not bring it back as unread. Marking
+  one read, in a selection made before it went, changes nothing; marking
+  one unread says it is no longer kept.
+
+Unread articles alone may therefore pass the limit, and the memory the
+jail gives. td-news then says at its start how much they take, and that
+marking old ones read makes room.
+
 A bulk mark-read command snapshots the displayed selection before the
 worker writes to the cache. It stores the hashes in one string with an
 end offset per entry, preserving their order across feed refreshes.

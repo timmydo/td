@@ -127,6 +127,8 @@ fn run() -> io::Result<()> {
         }
     };
 
+    cache.trim();
+
     if opts.cli {
         if let Err(e) = cli::run(&cache, output(io::stdout())?) {
             log::error(format!("cli error: {}", e));

@@ -3111,7 +3111,7 @@ td-news/src/cache.rs	allocating-constructor	1
 td-news/src/cache.rs	allocating-conversion	8
 td-news/src/cache.rs	allocation-macro	7
 td-news/src/cache.rs	heap-owner	1
-td-news/src/cache.rs	unchecked-growth-or-clone	20
+td-news/src/cache.rs	unchecked-growth-or-clone	19
 td-news/src/cli.rs	allocating-conversion	13
 td-news/src/cli.rs	allocation-macro	12
 td-news/src/cli.rs	unchecked-growth-or-clone	8
