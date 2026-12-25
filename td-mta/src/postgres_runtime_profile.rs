@@ -64,6 +64,20 @@ impl std::fmt::Debug for SendingIdentity {
     }
 }
 impl Binding {
+    pub(crate) fn mutation_context(
+        &self,
+        device: crate::ids::DeviceId,
+    ) -> crate::mutation::Context<'_> {
+        crate::mutation::Context {
+            epoch: self.epoch(),
+            account: self.account(),
+            selected: self.selection(),
+            roles: self.roles(),
+            profile: self.profile(),
+            device,
+        }
+    }
+
     pub(crate) fn relay_policy(&self) -> Option<crate::ports::TlsPolicyId> {
         self.relay_policy
     }

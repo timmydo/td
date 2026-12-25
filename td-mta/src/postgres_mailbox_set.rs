@@ -19,9 +19,9 @@ use std::{
     },
     time::Instant,
 };
-use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
+use td_crypto::{Entropy, SystemEntropy};
 
-pub const MAX_CREATES: usize = 256;
+pub use crate::mailbox_mutation::{ResultEntry, MAX_CREATES};
 pub const MAX_RECEIPTS: i64 = 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -39,19 +39,6 @@ pub enum Error {
     Crypto,
     Database,
     Indeterminate,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ResultEntry {
-    Created(MailboxId),
-    InvalidName,
-    AlreadyExists,
-    /// The whole creation batch was refused. No receipt is written.
-    OverQuota,
-    Destroyed(MailboxId),
-    NotFound,
-    Forbidden,
-    HasChild,
-    HasEmail,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Outcome {
@@ -175,31 +162,13 @@ pub fn prepare_with_meter(
             id: MailboxId::from_bytes(id),
         });
     }
-    let selected = binding.selection();
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for part in [
-        b"td-mta PostgreSQL mailbox creation v1\0".as_slice(),
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        &selected.generation.to_be_bytes(),
-        selected.version.as_bytes().as_slice(),
-        device.as_bytes().as_slice(),
-        &[u8::from(expected.is_some()), binding.roles().bits()],
-        &expected.unwrap_or(0).to_be_bytes(),
-        &(binding.profile().len() as u64).to_be_bytes(),
-        binding.profile().as_bytes(),
-        &(entries.len() as u64).to_be_bytes(),
-    ] {
-        hash.update(part).map_err(|_| Error::Crypto)?;
-    }
-    for entry in &entries {
-        hash.update(&(entry.name.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(entry.name.as_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(entry.id.as_bytes())
-            .map_err(|_| Error::Crypto)?;
-    }
+    let digest = binding
+        .mutation_context(device)
+        .mailbox_creation(
+            expected,
+            entries.iter().map(|entry| (entry.name.as_str(), entry.id)),
+        )
+        .map_err(|_| Error::Crypto)?;
     if Instant::now() >= deadline {
         return Err(Error::Connection(postgres_probe::Error::Deadline));
     }
@@ -210,7 +179,7 @@ pub fn prepare_with_meter(
         expected,
         operation: MailboxOperationId::from_bytes(operation),
         entries,
-        digest: hash.finish().map_err(|_| Error::Crypto)?,
+        digest,
     })
 }
 /// Prepare one deletion; a valid foreign-format JMAP ID has no local target.
@@ -240,16 +209,8 @@ pub fn prepare_delete_with_meter(
                 ports::Error::Capacity
             })
         })?;
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    hash.update(b"td-mta PostgreSQL mailbox deletion v1\0")
-        .map_err(|_| Error::Crypto)?;
-    hash.update(&change.digest).map_err(|_| Error::Crypto)?;
-    hash.update(&[u8::from(mailbox.is_some())])
-        .map_err(|_| Error::Crypto)?;
-    if let Some(id) = mailbox {
-        hash.update(id.as_bytes()).map_err(|_| Error::Crypto)?;
-    }
-    change.digest = hash.finish().map_err(|_| Error::Crypto)?;
+    change.digest =
+        crate::mailbox_mutation::deletion(&change.digest, mailbox).map_err(|_| Error::Crypto)?;
     change.kind = Kind::Destroy(mailbox);
     if Instant::now() >= deadline {
         return Err(Error::Connection(postgres_probe::Error::Deadline));
@@ -296,34 +257,15 @@ fn receipt(client: &Client, creation: &Change) -> Result<Option<Outcome>, Error>
         .try_reserve_exact(count)
         .map_err(|_| Error::Capacity)?;
     if let Kind::Destroy(target) = creation.kind {
-        let id = bytes.get(1..).ok_or(Error::Integrity)?;
-        results.push(match bytes.first() {
-            Some(4) if target.is_some_and(|target| target.as_bytes() == id) => {
-                ResultEntry::Destroyed(target.ok_or(Error::Integrity)?)
-            }
-            Some(5) if id == [0; 16] => ResultEntry::NotFound,
-            Some(6) if id == [0; 16] && target.is_some() => ResultEntry::Forbidden,
-            Some(7) if id == [0; 16] && target.is_some() => ResultEntry::HasChild,
-            Some(8) if id == [0; 16] && target.is_some() => ResultEntry::HasEmail,
-            _ => return Err(Error::Integrity),
-        });
+        results.push(ResultEntry::removal(bytes, target).ok_or(Error::Integrity)?);
     }
     for (bytes, entry) in bytes.as_chunks::<17>().0.iter().zip(&creation.entries) {
-        let id = bytes.get(1..).ok_or(Error::Integrity)?;
-        results.push(match bytes.first() {
-            Some(1) if id == entry.id.as_bytes() && !entry.name.is_empty() => {
-                ResultEntry::Created(entry.id)
-            }
-            Some(2) if id == [0; 16] && entry.name.is_empty() => ResultEntry::InvalidName,
-            Some(3) if id == [0; 16] && !entry.name.is_empty() => ResultEntry::AlreadyExists,
-            _ => return Err(Error::Integrity),
-        });
+        results.push(
+            ResultEntry::creation(bytes, entry.id, !entry.name.is_empty())
+                .ok_or(Error::Integrity)?,
+        );
     }
-    if results
-        .iter()
-        .any(|result| matches!(result, ResultEntry::Created(_) | ResultEntry::Destroyed(_)))
-        != (new_sequence != old_sequence)
-    {
+    if results.iter().any(ResultEntry::changed) != (new_sequence != old_sequence) {
         return Err(Error::Integrity);
     }
     Ok(Some(Outcome {
@@ -430,38 +372,9 @@ pub fn publish(
             .try_reserve_exact(results.len() * 17)
             .map_err(|_| Error::Capacity)?;
         for result in &results {
-            match result {
-                ResultEntry::Created(id) => {
-                    encoded.push(1);
-                    encoded.extend_from_slice(id.as_bytes());
-                }
-                ResultEntry::InvalidName => {
-                    encoded.push(2);
-                    encoded.extend_from_slice(&[0; 16]);
-                }
-                ResultEntry::AlreadyExists => {
-                    encoded.push(3);
-                    encoded.extend_from_slice(&[0; 16]);
-                }
-                ResultEntry::OverQuota => return Err(Error::Integrity),
-                ResultEntry::Destroyed(id) => {
-                    encoded.push(4);
-                    encoded.extend_from_slice(id.as_bytes());
-                }
-                ResultEntry::NotFound
-                | ResultEntry::Forbidden
-                | ResultEntry::HasChild
-                | ResultEntry::HasEmail => {
-                    encoded.push(match result {
-                        ResultEntry::NotFound => 5,
-                        ResultEntry::Forbidden => 6,
-                        ResultEntry::HasChild => 7,
-                        ResultEntry::HasEmail => 8,
-                        _ => return Err(Error::Integrity),
-                    });
-                    encoded.extend_from_slice(&[0; 16]);
-                }
-            }
+            let (tag, id) = result.encode().ok_or(Error::Integrity)?;
+            encoded.push(tag);
+            encoded.extend_from_slice(&id);
         }
         client.execute("INSERT INTO td_mta.mailbox_create_receipts(account,operation,request_digest,old_sequence,new_sequence,results,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)", &[&account_bytes,&creation.operation.as_bytes().as_slice(),&creation.digest.as_slice(),&old.to_be_bytes().as_slice(),&next.to_be_bytes().as_slice(),&encoded,&created_at]).map_err(|_|Error::Database)?;
         marker.store(true, Ordering::Relaxed);

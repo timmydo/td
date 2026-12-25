@@ -33,16 +33,8 @@ pub fn prepare(
         }],
         None,
     )?;
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    hash.update(b"td-mta PostgreSQL success filing v1\0")
-        .map_err(|_| Error::Crypto)?;
-    hash.update(&change.digest).map_err(|_| Error::Crypto)?;
-    hash.update(&[u8::from(movement.is_some())])
-        .map_err(|_| Error::Crypto)?;
-    if let Some((source, _)) = movement {
-        hash.update(source.as_bytes()).map_err(|_| Error::Crypto)?;
-    }
-    change.digest = hash.finish().map_err(|_| Error::Crypto)?;
+    change.digest =
+        crate::email_mutation::filing(&change.digest, movement).map_err(|_| Error::Crypto)?;
     change.filing = Some(Patch { movement });
     Ok(Filing(change))
 }

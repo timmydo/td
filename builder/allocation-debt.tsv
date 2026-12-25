@@ -2816,7 +2816,7 @@ td-mta/src/postgres_logs.rs	allocating-conversion	2
 td-mta/src/postgres_logs.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_mailbox_set.rs	direct-reservation	10
 td-mta/src/postgres_mailbox_set.rs	heap-owner	1
-td-mta/src/postgres_mailbox_set.rs	unchecked-growth-or-clone	26
+td-mta/src/postgres_mailbox_set.rs	unchecked-growth-or-clone	18
 td-mta/src/postgres_mailboxes.rs	allocating-conversion	1
 td-mta/src/postgres_mailboxes.rs	direct-reservation	2
 td-mta/src/postgres_mailboxes.rs	unchecked-growth-or-clone	2

@@ -16,13 +16,13 @@ use std::{
     },
     time::Instant,
 };
-use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
+use td_crypto::{Entropy, SystemEntropy};
 
 pub mod deletion;
 pub mod filing;
 
 pub const MAX_RECEIPTS: i64 = 1024;
-pub const MAX_UPDATES: usize = 256;
+pub use crate::email_mutation::{Outcome, Update, UpdateResult, MAX_UPDATES};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Connection(postgres_probe::Error),
@@ -40,26 +40,6 @@ pub enum Error {
     Crypto,
     Database,
     Indeterminate,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Outcome {
-    pub old_sequence: u64,
-    pub new_sequence: u64,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Update {
-    /// Replace all memberships with one existing account mailbox.
-    pub mailbox: Option<MailboxId>,
-    pub email: EmailId,
-    pub seen: Option<bool>,
-    pub flagged: Option<bool>,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum UpdateResult {
-    Updated,
-    NotFound,
-    InvalidMailbox,
-    Destroyed,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchOutcome {
@@ -100,28 +80,6 @@ pub fn prepare(
     SystemEntropy::try_new()
         .and_then(|mut rng| rng.fill(&mut id))
         .map_err(|_| Error::Crypto)?;
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    let selected = binding.selection();
-    let options = [
-        u8::from(expected.is_some()),
-        flag(seen),
-        flag(flagged),
-        binding.roles().bits(),
-    ];
-    for part in [
-        b"td-mta PostgreSQL flags v1\0".as_slice(),
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        &selected.generation.to_be_bytes(),
-        selected.version.as_bytes().as_slice(),
-        device.as_bytes().as_slice(),
-        email.as_bytes().as_slice(),
-        &expected.unwrap_or(0).to_be_bytes(),
-        &options,
-        binding.profile().as_bytes(),
-    ] {
-        hash.update(part).map_err(|_| Error::Crypto)?;
-    }
     Ok(Change {
         binding: binding.clone(),
         operation: EmailOperationId::from_bytes(id),
@@ -136,7 +94,10 @@ pub fn prepare(
         destroy: false,
         filing: None,
         expected,
-        digest: hash.finish().map_err(|_| Error::Crypto)?,
+        digest: binding
+            .mutation_context(device)
+            .single(email, expected, seen, flagged)
+            .map_err(|_| Error::Crypto)?,
     })
 }
 
@@ -176,40 +137,10 @@ fn prepare_batch_kind(
     SystemEntropy::try_new()
         .and_then(|mut rng| rng.fill(&mut id))
         .map_err(|_| Error::Crypto)?;
-    let selected = binding.selection();
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for part in [
-        if destroy {
-            b"td-mta PostgreSQL Email destroy batch v1\0".as_slice()
-        } else {
-            b"td-mta PostgreSQL Email update batch v2\0".as_slice()
-        },
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        &selected.generation.to_be_bytes(),
-        selected.version.as_bytes().as_slice(),
-        device.as_bytes().as_slice(),
-        &[u8::from(expected.is_some()), binding.roles().bits()],
-        &expected.unwrap_or(0).to_be_bytes(),
-        &(binding.profile().len() as u64).to_be_bytes(),
-        binding.profile().as_bytes(),
-        &(updates.len() as u64).to_be_bytes(),
-    ] {
-        hash.update(part).map_err(|_| Error::Crypto)?;
-    }
-    for update in &updates {
-        hash.update(update.email.as_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(&[
-            flag(update.seen),
-            flag(update.flagged),
-            u8::from(update.mailbox.is_some()),
-        ])
+    let digest = binding
+        .mutation_context(device)
+        .batch(&updates, expected, destroy)
         .map_err(|_| Error::Crypto)?;
-        if let Some(mailbox) = update.mailbox {
-            hash.update(mailbox.as_bytes()).map_err(|_| Error::Crypto)?;
-        }
-    }
     Ok(Change {
         binding: binding.clone(),
         operation: EmailOperationId::from_bytes(id),
@@ -219,7 +150,7 @@ fn prepare_batch_kind(
         destroy,
         filing: None,
         expected,
-        digest: hash.finish().map_err(|_| Error::Crypto)?,
+        digest,
     })
 }
 fn copy_updates(updates: &[Update]) -> Result<Vec<Update>, Error> {
@@ -240,13 +171,6 @@ fn single(outcome: BatchOutcome) -> Result<Outcome, Error> {
     Ok(outcome.state)
 }
 
-fn flag(value: Option<bool>) -> u8 {
-    match value {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    }
-}
 fn sequence(bytes: &[u8]) -> Result<u64, Error> {
     Ok(u64::from_be_bytes(
         bytes.try_into().map_err(|_| Error::Integrity)?,
@@ -286,15 +210,10 @@ fn receipt(client: &Client, change: &Change) -> Result<Option<BatchOutcome>, Err
         .try_reserve_exact(bytes.len())
         .map_err(|_| Error::Capacity)?;
     for (byte, update) in bytes.iter().zip(&change.updates) {
-        results.push(match byte {
-            1 if !change.destroy => UpdateResult::Updated,
-            2 if !change.single => UpdateResult::NotFound,
-            3 if !change.single && !change.destroy && update.mailbox.is_some() => {
-                UpdateResult::InvalidMailbox
-            }
-            4 if change.destroy => UpdateResult::Destroyed,
-            _ => return Err(Error::Integrity),
-        });
+        results.push(
+            UpdateResult::decode(*byte, update, change.single, change.destroy)
+                .ok_or(Error::Integrity)?,
+        );
     }
     if change.destroy
         && results.contains(&UpdateResult::Destroyed) != (new_sequence != old_sequence)
@@ -666,12 +585,7 @@ fn publish_record(
             .try_reserve_exact(results.len())
             .map_err(|_| Error::Capacity)?;
         for result in &results {
-            encoded.push(match result {
-                UpdateResult::Updated => 1u8,
-                UpdateResult::NotFound => 2,
-                UpdateResult::InvalidMailbox => 3,
-                UpdateResult::Destroyed => 4,
-            });
+            encoded.push(result.encode());
         }
         client.execute("INSERT INTO td_mta.flag_receipts(account,operation,request_digest,old_sequence,new_sequence,results,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)", &[&account.as_bytes().as_slice(), &change.operation.as_bytes().as_slice(), &change.digest.as_slice(), &old.to_be_bytes().as_slice(), &next.to_be_bytes().as_slice(), &encoded, &created_at]).map_err(|_| Error::Database)?;
         marker.store(true, Ordering::Relaxed);
