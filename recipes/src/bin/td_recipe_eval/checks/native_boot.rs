@@ -10825,7 +10825,7 @@ mod tests {
         ));
         let editor = include_str!("../../../../../td-sh/src/line.rs");
         assert!(editor.contains("// Ctrl-L: clear the screen and redraw on the top line."));
-        assert!(editor.contains("let _ = write!(out, \"\\x1b[H\\x1b[2J\");"));
+        assert!(editor.contains("view.say(out, \"\\x1b[H\\x1b[2J\");"));
     }
 
     #[test]

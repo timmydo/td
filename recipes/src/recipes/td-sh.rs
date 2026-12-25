@@ -83,6 +83,10 @@ const MODULES: &[(&str, &str)] = &[
     ("limits", include_str!("../../../td-sh/src/limits.rs")),
     ("line", include_str!("../../../td-sh/src/line.rs")),
     (
+        "line_draw",
+        include_str!("../../../td-sh-syntax/src/line_draw.rs"),
+    ),
+    (
         "line_edit",
         include_str!("../../../td-sh-syntax/src/line_edit.rs"),
     ),
@@ -109,6 +113,7 @@ fn module_path(name: &str) -> String {
         "allocation" => "{src}/td-alloc/src/lib.rs".into(),
         "hash_map" => "{src}/td-alloc-std/src/hash_map.rs".into(),
         "arithmetic" => "{src}/td-sh-syntax/src/arithmetic.rs".into(),
+        "line_draw" => "{src}/td-sh-syntax/src/line_draw.rs".into(),
         "line_edit" => "{src}/td-sh-syntax/src/line_edit.rs".into(),
         "completion" => "{src}/td-sh-syntax/src/completion.rs".into(),
         "fields" => "{src}/td-sh-syntax/src/fields.rs".into(),

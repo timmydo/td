@@ -53,6 +53,8 @@ mod jobs;
 mod lexer;
 mod limits;
 mod line;
+#[path = "../../td-sh-syntax/src/line_draw.rs"]
+mod line_draw;
 #[path = "../../td-sh-syntax/src/line_edit.rs"]
 mod line_edit;
 #[path = "../../td-sh-syntax/src/parser.rs"]
@@ -663,6 +665,7 @@ fn read_complete(editor: &mut line::Editor, sh: &mut Shell, line: u32) -> (ReadR
     // td-sh differs from dash, which runs the action.
     let ignored_on_entry = !builtin::may_set_signal(sh, SIGINT);
     let interruptible = !ignored_on_entry && !sh.traps.get(&SIGINT).is_some_and(String::is_empty);
+    editor.set_terminal(sh.get_var("TERM").as_deref());
     let home = sh.get_var("HOME");
     let user = sh.get_var("USER").or_else(|| sh.get_var("LOGNAME"));
     let env = line::PromptEnv {
@@ -773,6 +776,10 @@ mod confinement {
         ("lexer.rs", include_str!("../../td-sh-syntax/src/lexer.rs")),
         ("limits.rs", include_str!("limits.rs")),
         ("line.rs", include_str!("line.rs")),
+        (
+            "line_draw.rs",
+            include_str!("../../td-sh-syntax/src/line_draw.rs"),
+        ),
         (
             "line_edit.rs",
             include_str!("../../td-sh-syntax/src/line_edit.rs"),
@@ -1449,7 +1456,7 @@ mod confinement {
     /// subshell back the process state a fork would have kept for it, for the
     /// one that stops the shell listening to the terminal while a foreground
     /// child runs, and for the readiness question `read -t` asks, and
-    /// `term.rs` for the terminal mode and width the line editor needs — and
+    /// `term.rs` for the terminal mode and size the line editor needs — and
     /// `term.rs` is the ONLY module that knows what a `termios` byte means, so
     /// the layout lives beside the readback that checks it. Nothing renames the
     /// module — an alias would give the audited calls a name no scan looks for.

@@ -279,7 +279,7 @@ the gate has no terminal to ask. Every assertion above is about source
 TEXT, and a wrapper that returned a plausible value without issuing
 anything would satisfy all of them.
 
-The shell shares td-util's mode and width requests and adds the two
+The shell shares td-util's mode and window-size requests and adds the two
 foreground-group requests above. The five values form the checked roster
 at the single `ioctl` entry point. Deliberately NOT in it: `TIOCSWINSZ`
 (the setter; nothing td ships has a reason to resize an operator's

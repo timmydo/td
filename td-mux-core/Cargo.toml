@@ -10,6 +10,11 @@ license = "MIT"
 [dependencies]
 td-widgets = { path = "../td-widgets" }
 
+# The command line is drawn by the shell and seen through this redraw.
+[dev-dependencies]
+td-alloc = { path = "../td-alloc" }
+td-sh-syntax = { path = "../td-sh-syntax" }
+
 [package.metadata.td-gate]
 clippy-all-targets = true
 

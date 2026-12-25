@@ -9,6 +9,7 @@ pub mod ast;
 pub mod completion;
 pub mod fields;
 pub mod lexer;
+pub mod line_draw;
 pub mod line_edit;
 pub mod parser;
 pub mod pathname;

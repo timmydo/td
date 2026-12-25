@@ -126,6 +126,10 @@ cursor, mode and style operations, the bell and printable characters reach
 the viewer. Clipboard writes, hyperlink targets, window titles and raw
 escape streams stay out of the redraw. The model's single-scalar cells
 can differ from a viewer's treatment of wide or combining characters.
+A row that goes on at the next is drawn so that the viewer's terminal
+wraps it there and copies the rows as one line. Not so on a grid of 400
+columns, whose viewer may be wider, nor at a character that a viewer may
+not give one cell.
 The viewer drains the display independently of keyboard reads and resize
 polling. It uses the alternate screen and restores terminal attributes and
 normal display modes on ordinary exit. At shutdown allow up to 750 ms to

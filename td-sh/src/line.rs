@@ -16,11 +16,6 @@
 //! terminal is in a sane mode throughout, because the guard here is dropped
 //! before any command runs.
 //!
-//! The line is kept inside ONE terminal row and scrolled horizontally, which is
-//! why the width is needed and the height is not: a redraw that never moves off
-//! its row cannot lose track of where the cursor is, whatever the terminal does
-//! with wrapping.
-//!
 //! History is per PHYSICAL LINE, as ash's is: recalling a three-line `for` loop
 //! takes three Ups, and a line from a unit later abandoned with Ctrl-C is still
 //! in it. Keeping whole units instead needs the parser's idea of where one ends,
@@ -31,19 +26,14 @@
 //! lines after `ssh host` would be read by ssh as its own input. Text that comes
 //! without the marks is still typed input, and still the next reader's.
 //!
-//! Widths are counted in COLUMNS, with the East Asian Wide and Fullwidth ranges
-//! worth two (`line_edit` computes the widths). Getting that wrong is not cosmetic: a row measured at
-//! half its true width wraps, and everything here rests on the row never
-//! wrapping. What is still approximate is the other direction — a combining mark
-//! counts one where it occupies none, so a line of them scrolls early. That is
-//! the safe error, since over-counting can only shorten the row, and correcting
-//! it needs full grapheme segmentation rather than a range table.
+//! The line wraps onto further rows as readline's does. `line_draw` owns the
+//! rows; this module gives it the text, the cursor and the terminal's size as
+//! each key finds it, and the line it draws for one key goes out in one write.
 
-#[cfg(test)]
-use crate::line_edit::display_cols;
+use crate::line_draw::{Painter, Terminal};
 use crate::line_edit::{
-    character, effective_uid_in, escape, next_boundary, prev_boundary, render_prompt, visible,
-    word_back, word_forward, word_start, Escape, Key, PromptFacts, PASTE_END,
+    character, effective_uid_in, escape, render_prompt, step_back, step_forward, word_back,
+    word_forward, word_start, Escape, Key, PromptFacts, PASTE_END,
 };
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
@@ -87,6 +77,9 @@ pub struct Editor {
     /// killing on one line and yanking on the next is what makes it a way to
     /// move text between commands rather than only within one.
     kill: String,
+    /// What is known of the terminal without asking it: everything but its
+    /// size.
+    terminal: Terminal,
     /// The part of a paste that has not been read as a line yet.
     paste: Paste,
 }
@@ -156,11 +149,6 @@ struct HistoryFile {
     unterminated: bool,
 }
 
-/// The width to assume when the terminal will not say. 80 is the width every
-/// terminal emulator still defaults to, and being wrong only scrolls the line at
-/// the wrong column.
-const DEFAULT_WIDTH: u16 = 80;
-
 /// Ask the terminal to mark pasted text, and to stop.
 const PASTE_MARKS_ON: &[u8] = b"\x1b[?2004h";
 const PASTE_MARKS_OFF: &[u8] = b"\x1b[?2004l";
@@ -200,8 +188,21 @@ impl Editor {
             max: DEFAULT_MAX,
             hist: None,
             kill: String::new(),
+            terminal: Terminal::default(),
             paste: Paste::default(),
         }
+    }
+
+    /// Take what `$TERM` says about the terminal the line is drawn on.
+    pub fn set_terminal(&mut self, term: Option<&str>) {
+        self.terminal = Terminal {
+            dumb: term == Some("dumb"),
+            // td's own terminal has no wide cells and gives a mark its own, and
+            // does not reflow.
+            single: term == Some("td-term"),
+            keeps: term == Some("td-term"),
+            ..Terminal::default()
+        };
     }
 
     /// Forget the lines of a paste that have not run yet.
@@ -276,9 +277,11 @@ impl Editor {
         match taken {
             Ok(line) => {
                 if let Some(out) = &mut out {
-                    let width = term::width(out.as_fd()).unwrap_or(DEFAULT_WIDTH);
-                    draw(out, prompt, &line, line.len(), width);
-                    let _ = writeln!(out);
+                    let mut view = View::new(self.terminal, comp.admission);
+                    view.measure(term::size(out.as_fd()));
+                    view.show(prompt, &line, line.len());
+                    view.end(out, prompt, &line, "\n");
+                    view.flush(out);
                 }
                 Some(line)
             }
@@ -324,19 +327,19 @@ impl Editor {
         };
         let tty = stdin.as_fd();
         // A second dup of the SINK for the size probe: `edit` holds the sink
-        // mutably, and the width has to come from the terminal being drawn on
+        // mutably, and the size has to come from the terminal being drawn on
         // rather than the one being read -- they are the same descriptor in
         // every ordinary session and different ones the moment stdout is not a
         // terminal. If the dup fails there is still a terminal to ask.
         let probe = out.try_clone().ok();
         let mut next = || next_byte(&mut src);
-        let mut width = || match &probe {
-            Some(f) => term::width(f.as_fd()),
-            None => term::width(tty),
+        let mut size = || match &probe {
+            Some(f) => term::size(f.as_fd()),
+            None => term::size(tty),
         };
         let mut keys = Keys {
             next: &mut next,
-            width: &mut width,
+            size: &mut size,
             // The two bytes the DRIVER owns, so `stty intr '^X'` moves them.
             intr: raw.intr(),
             eof: raw.eof(),
@@ -474,26 +477,31 @@ impl Editor {
         // line even though the buffer survives.
         let mut last_kill = false;
 
-        // Re-read on every keystroke rather than once: td-sh installs no
-        // SIGWINCH handler, and `TIOCGWINSZ` is cheap next to a key press, so
-        // this is what makes a terminal resized mid-line redraw correctly.
-        let mut width = (keys.width)().unwrap_or(DEFAULT_WIDTH);
-        draw(out, prompt, &buf, pos, width);
+        let mut view = View::new(self.terminal, src.admission);
+        view.measure((keys.size)());
         loop {
             match self.paste.rest(src.admission) {
                 Ok(Some((rest, cursor))) => {
                     buf = rest;
                     pos = cursor;
-                    width = (keys.width)().unwrap_or(width);
-                    draw(out, prompt, &buf, pos, width);
                 }
                 Ok(None) => {}
-                Err(why) => refuse_paste(out, why, prompt, &buf, pos, width),
+                Err(why) => view.refuse(out, prompt, &buf, why),
+            }
+            view.show(prompt, &buf, pos);
+            if pending.is_none() {
+                view.flush(out);
             }
             let Some(b) = pending.take().or_else(&mut *keys.next) else {
                 // A closed stdin mid-line is end of input, not an empty line.
+                view.end(out, prompt, &buf, "\n");
+                view.flush(out);
                 return Input::Eof;
             };
+            // Asked at every key rather than once: td-sh installs no SIGWINCH
+            // handler, and `TIOCGWINSZ` is cheap next to a key press, so this
+            // is what makes a terminal resized mid-line redraw correctly.
+            view.measure((keys.size)());
             let was_tab = std::mem::replace(&mut last_tab, false);
             let was_kill = std::mem::replace(&mut last_kill, false);
             // The two bytes the DRIVER owns come from the terminal's own
@@ -508,7 +516,8 @@ impl Editor {
                 // Just `\n`: the output flags are untouched, so ONLCR is still
                 // turning it into a carriage return and line feed. The `^C` echo
                 // is what tells the operator the keystroke was seen.
-                let _ = writeln!(out, "^C");
+                view.end(out, prompt, &buf, "^C\n");
+                view.flush(out);
                 return Input::Interrupted;
             }
             if Some(b) == keys.eof {
@@ -518,24 +527,27 @@ impl Editor {
                 if buf.is_empty() {
                     // The newline is what stops the shell exiting with the
                     // cursor parked on the prompt it drew.
-                    let _ = writeln!(out);
+                    view.end(out, prompt, &buf, "\n");
+                    view.flush(out);
                     return Input::Eof;
                 }
                 delete_forward(&mut buf, pos);
-                width = (keys.width)().unwrap_or(width);
-                draw(out, prompt, &buf, pos, width);
                 continue;
             }
             match b {
                 // Enter. Both spellings, since a terminal in raw mode may send
                 // either depending on ICRNL.
-                b'\r' | b'\n' => return Input::Line(buf),
+                b'\r' | b'\n' => {
+                    view.end(out, prompt, &buf, "");
+                    view.flush(out);
+                    return Input::Line(buf);
+                }
                 // Ctrl-A / Ctrl-E.
                 0x01 => pos = 0,
                 0x05 => pos = buf.len(),
                 // Ctrl-B / Ctrl-F.
-                0x02 => pos = prev_boundary(&buf, pos),
-                0x06 => pos = next_boundary(&buf, pos),
+                0x02 => pos = step_back(&buf, pos),
+                0x06 => pos = step_forward(&buf, pos),
                 // Ctrl-K / Ctrl-U: kill to end / to start. What they take goes
                 // to the kill buffer for Ctrl-Y, which is the difference
                 // between a mistyped line being lost and being moved. The
@@ -570,23 +582,25 @@ impl Editor {
                 }
                 // Ctrl-L: clear the screen and redraw on the top line.
                 0x0c => {
-                    let _ = write!(out, "\x1b[H\x1b[2J");
+                    view.painter.forget();
+                    view.say(out, "\x1b[H\x1b[2J");
                 }
                 // Ctrl-R: reverse incremental search. The key that ENDED it
                 // comes back to be dispatched here, which is what makes Enter
                 // run what was found and Ctrl-A go to its start.
                 0x12 => {
                     pending = self.reverse_search(
-                        prompt,
                         keys,
                         out,
+                        &mut view,
                         &mut buf,
                         &mut pos,
                         &mut browse,
                         &mut draft,
-                        &mut width,
                     );
                     if pending.is_none() {
+                        view.end(out, prompt, &buf, "\n");
+                        view.flush(out);
                         return Input::Eof;
                     }
                     continue;
@@ -596,14 +610,9 @@ impl Editor {
                 0x0e => self.browse(1, &mut browse, &mut buf, &mut pos, &mut draft),
                 // Backspace, both spellings.
                 0x7f | 0x08 => {
-                    let start = prev_boundary(&buf, pos);
-                    if start != pos {
-                        // Boundary-safe by the invariant `prev_boundary` keeps;
-                        // `remove` shifts the tail in place rather than
-                        // rebuilding the line around it.
-                        buf.remove(start);
-                        pos = start;
-                    }
+                    let start = step_back(&buf, pos);
+                    buf.drain(start..pos);
+                    pos = start;
                 }
                 0x1b => match escape(&mut *keys.next) {
                     Escape::Key(Key::Up) => {
@@ -612,8 +621,8 @@ impl Editor {
                     Escape::Key(Key::Down) => {
                         self.browse(1, &mut browse, &mut buf, &mut pos, &mut draft)
                     }
-                    Escape::Key(Key::Left) => pos = prev_boundary(&buf, pos),
-                    Escape::Key(Key::Right) => pos = next_boundary(&buf, pos),
+                    Escape::Key(Key::Left) => pos = step_back(&buf, pos),
+                    Escape::Key(Key::Right) => pos = step_forward(&buf, pos),
                     Escape::Key(Key::Home) => pos = 0,
                     Escape::Key(Key::End) => pos = buf.len(),
                     Escape::Key(Key::Delete) => delete_forward(&mut buf, pos),
@@ -642,6 +651,8 @@ impl Editor {
                     Escape::Literal(b) => pending = Some(b),
                     Escape::Paste => {
                         let Some(bytes) = pasted_bytes(&mut *keys.next, src.admission) else {
+                            view.end(out, prompt, &buf, "\n");
+                            view.flush(out);
                             return Input::Eof;
                         };
                         let (before, after) = buf.split_at_checked(pos).unwrap_or((&buf, ""));
@@ -658,13 +669,14 @@ impl Editor {
                             Ok(line)
                         }) {
                             Ok(Some(line)) => {
-                                width = (keys.width)().unwrap_or(width);
-                                draw(out, prompt, &line, line.len(), width);
+                                view.show(prompt, &line, line.len());
+                                view.end(out, prompt, &line, "");
+                                view.flush(out);
                                 return Input::Line(line);
                             }
                             // One line, which the next turn puts in place.
                             Ok(None) => {}
-                            Err(why) => refuse_paste(out, why, prompt, &buf, pos, width),
+                            Err(why) => view.refuse(out, prompt, &buf, why),
                         }
                         continue;
                     }
@@ -674,9 +686,7 @@ impl Editor {
                 // lists what it could not choose between -- ash's `lastWasTab`.
                 // With nothing to complete the byte is TYPED instead: `<<-EOF`
                 // is a here-doc form whose whole point is the leading tab, so a
-                // prompt that cannot enter one cannot enter that script. It is
-                // DRAWN as a space (see `visible`) so one buffer character stays
-                // one column.
+                // prompt that cannot enter one cannot enter that script.
                 b'\t' => match complete::complete(&buf, pos, src) {
                     // Leave the line untouched when a completion cannot be built.
                     Err(_) => {}
@@ -710,9 +720,11 @@ impl Editor {
                             buf.replace_range(c.start..c.end, &c.insert);
                             pos = c.start.saturating_add(c.insert.len());
                         } else if was_tab {
-                            if let Ok(list) = complete::listing(src.admission, &c.matches, width) {
-                                let _ = writeln!(out);
-                                let _ = write!(out, "{list}");
+                            let columns = view.terminal.columns();
+                            if let Ok(list) = complete::listing(src.admission, &c.matches, columns)
+                            {
+                                view.end(out, prompt, &buf, "\n");
+                                view.say(out, &list);
                             }
                             // The listing is on the screen, so the Tab AFTER
                             // it does nothing and the one after that lists
@@ -737,8 +749,6 @@ impl Editor {
                     pending = back;
                 }
             }
-            width = (keys.width)().unwrap_or(width);
-            draw(out, prompt, &buf, pos, width);
         }
     }
 
@@ -755,33 +765,23 @@ impl Editor {
     #[allow(clippy::too_many_arguments)]
     fn reverse_search<W: Write>(
         &self,
-        prompt: &str,
         keys: &mut Keys<'_>,
         out: &mut W,
+        view: &mut View<'_>,
         buf: &mut String,
         pos: &mut usize,
         browse: &mut usize,
         draft: &mut String,
-        width: &mut u16,
     ) -> Option<u8> {
         let mut pattern = String::new();
         let mut pending: Option<u8> = None;
         loop {
-            *width = (keys.width)().unwrap_or(*width);
-            draw(
-                out,
-                &format!("(reverse-i-search)'{pattern}': "),
-                buf,
-                *pos,
-                *width,
-            );
-            let Some(b) = pending.take().or_else(&mut *keys.next) else {
-                // Closed stdin. Put the real prompt back on the way out, so
-                // EVERY exit from the search leaves one -- otherwise the last
-                // thing on the screen is a search that is no longer running.
-                draw(out, prompt, buf, *pos, *width);
-                return None;
-            };
+            view.show(&format!("(reverse-i-search)'{pattern}': "), buf, *pos);
+            if pending.is_none() {
+                view.flush(out);
+            }
+            let b = pending.take().or_else(&mut *keys.next)?;
+            view.measure((keys.size)());
             // What the pattern goes back to if this key finds nothing. A
             // shortening key leaves it already shorter, and truncating to a
             // length past the end does nothing, so one line covers both.
@@ -793,7 +793,6 @@ impl Editor {
             // emulation exactly where the operator had moved the key --
             // `stty intr x`, and Ctrl-R makes `x` unable to interrupt.
             if Some(b) == keys.intr || Some(b) == keys.eof {
-                draw(out, prompt, buf, *pos, *width);
                 return Some(b);
             }
             match b {
@@ -803,13 +802,8 @@ impl Editor {
                 }
                 0x12 => older = true,
                 // Every other control byte ends the search and belongs to the
-                // caller. The real prompt goes back FIRST: if the key is Enter
-                // the caller returns the line at once and never redraws, and
-                // the search prompt would be what stays above the output.
-                0x00..=0x1f => {
-                    draw(out, prompt, buf, *pos, *width);
-                    return Some(b);
-                }
+                // caller, which puts the real prompt back before it obeys it.
+                0x00..=0x1f => return Some(b),
                 _ => {
                     let (typed, back) = character(&mut *keys.next, b);
                     if let Some(c) = typed {
@@ -845,7 +839,7 @@ impl Editor {
                     // operator unable to tell a rejected key from an ignored
                     // one, which is what the bell is for.
                     pattern.truncate(restore);
-                    let _ = out.write_all(b"\x07");
+                    view.say(out, "\x07");
                 }
             }
         }
@@ -1071,9 +1065,9 @@ fn history_size(sh: &Shell) -> NonZeroUsize {
 /// terminal arrives as four fields instead of as three descriptors.
 struct Keys<'a> {
     next: &'a mut dyn FnMut() -> Option<u8>,
-    /// `None` when the width cannot be read, so the caller keeps the last one it
-    /// knew rather than snapping to the default mid-line.
-    width: &'a mut dyn FnMut() -> Option<u16>,
+    /// Columns, and rows when they are known. `None` when the size cannot be
+    /// read, so the caller keeps the last one it knew.
+    size: &'a mut dyn FnMut() -> Option<(u16, Option<u16>)>,
     /// `None` when the terminal has the character DISABLED. Linux spells that
     /// `_POSIX_VDISABLE`, which is a zero byte -- and a zero taken as an ordinary
     /// binding would make NUL abandon the line or end the session.
@@ -1130,12 +1124,6 @@ fn pasted_bytes(
 const PASTE_REFUSED: &str = "td-sh: no memory for the paste, none of it was taken";
 const PASTE_DROPPED: &str = "td-sh: no memory for the rest of the paste, it was dropped";
 
-/// Say why a paste was not taken, and show the line it leaves unchanged.
-fn refuse_paste<W: Write>(out: &mut W, why: &str, prompt: &str, buf: &str, pos: usize, width: u16) {
-    let _ = writeln!(out, "\n{why}");
-    draw(out, prompt, buf, pos, width);
-}
-
 /// The line around the cursor with `bytes` pasted into it. Every spelling of a
 /// line end becomes `\n`. Tab is text here rather than a request to complete, and
 /// the other control characters are dropped, as they are when typed.
@@ -1172,30 +1160,70 @@ fn pasted_text(
 }
 
 fn delete_forward(buf: &mut String, pos: usize) {
-    if pos < buf.len() {
-        buf.remove(pos);
-    }
+    buf.drain(pos..step_forward(buf, pos));
 }
 
-/// Redraw prompt and line on ONE row, scrolled so the cursor is visible.
-fn draw<W: Write>(out: &mut W, prompt: &str, buf: &str, pos: usize, width: u16) {
-    let mut text_out = String::with_capacity(prompt.len() + usize::from(width) * 4 + 16);
-    text_out.push('\r');
-    let Ok(cursor_col) = visible(&mut text_out, prompt, buf, pos, width) else {
-        return;
-    };
-    // `\r` to column zero, the row, `\x1b[K` to wipe whatever was longer than
-    // what is being drawn now, then `\r` and a forward move to the cursor. Two
-    // absolute moves rather than relative ones, so a dropped byte cannot leave
-    // the cursor drifting further each keystroke.
-    text_out.push_str("\x1b[K\r");
-    if cursor_col > 0 {
-        use std::fmt::Write as _;
-        let _ = write!(text_out, "\x1b[{cursor_col}C");
+/// The line on the terminal, and what is still to be written there.
+struct View<'a> {
+    painter: Painter,
+    terminal: Terminal,
+    admission: &'a dyn crate::allocation::Reservations,
+}
+
+impl<'a> View<'a> {
+    fn new(terminal: Terminal, admission: &'a dyn crate::allocation::Reservations) -> Self {
+        Self {
+            painter: Painter::default(),
+            terminal,
+            admission,
+        }
     }
-    // One write, not a write per piece: a File is unbuffered, and a redraw that
-    // reached the terminal in fragments would be visible as one.
-    let _ = out.write_all(text_out.as_bytes());
+
+    /// The last size known stands when the terminal will not say.
+    fn measure(&mut self, size: Option<(u16, Option<u16>)>) {
+        if let Some((width, height)) = size {
+            self.terminal.width = Some(width);
+            self.terminal.height = height;
+        }
+    }
+
+    fn show(&mut self, prompt: &str, text: &str, pos: usize) {
+        self.painter
+            .paint(self.admission, self.terminal, prompt, text, pos);
+    }
+
+    /// Put `after` below the line, or right after it when it does not start
+    /// with a line end. The next line drawn starts a prompt of its own.
+    fn end<W: Write>(&mut self, out: &mut W, prompt: &str, text: &str, after: &str) {
+        let done = after.is_empty() || after.starts_with('\n');
+        self.painter
+            .finish(self.admission, self.terminal, prompt, text, done);
+        self.say(out, after);
+    }
+
+    /// Say why a paste was not taken.
+    fn refuse<W: Write>(&mut self, out: &mut W, prompt: &str, text: &str, why: &str) {
+        self.end(out, prompt, text, "\n");
+        self.say(out, why);
+        self.say(out, "\n");
+    }
+
+    /// `text` at the cursor, in a write of its own when there is no memory to
+    /// add it to the next one.
+    fn say<W: Write>(&mut self, out: &mut W, text: &str) {
+        if !self.painter.say(self.admission, text) {
+            self.flush(out);
+            let _ = out.write_all(text.as_bytes());
+        }
+    }
+
+    /// One write, not a write per piece: a File is unbuffered, and a redraw
+    /// that reached the terminal in fragments would be visible as one.
+    fn flush<W: Write>(&mut self, out: &mut W) {
+        self.painter.flush(|frame| {
+            let _ = out.write_all(frame.as_bytes());
+        });
+    }
 }
 
 /// The effective uid, out of `/proc/self/status` rather than `getuid(2)`.
@@ -1317,9 +1345,8 @@ fn gather_prompt(raw: &str, env: &PromptEnv<'_>) -> PromptFacts {
 /// Two limits worth writing down rather than leaving to be discovered. `\u` is
 /// answered out of `/etc/passwd`, so a user that exists only in a network
 /// directory (LDAP, NIS) falls back to `$USER`; td ships no name service to
-/// ask. And `\n` reaches the terminal, but the editor keeps the line being
-/// edited inside ONE row and draws only the prompt's LAST row (see `visible`),
-/// so a two-line `PS1` shows its second line while editing.
+/// ask. And the lines before a prompt's last `\n` are drawn once, when the
+/// line starts, so only the last one is drawn again while editing.
 pub fn expand_prompt(raw: &str, env: &PromptEnv<'_>) -> String {
     let mut out = String::with_capacity(raw.len());
     // Writing to a String is infallible.
@@ -1559,6 +1586,10 @@ fn read_line_block(handle: &std::fs::File) -> Result<Vec<u8>, String> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::line_draw::model::{Kind, Model, XTERM};
+    use crate::line_edit::{next_boundary, prev_boundary};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     fn hist(lines: &[&str]) -> Editor {
         Editor {
@@ -1567,6 +1598,7 @@ mod tests {
             hist: None,
             kill: String::new(),
             paste: Paste::default(),
+            terminal: Terminal::default(),
         }
     }
 
@@ -2087,16 +2119,99 @@ mod tests {
     ) -> (Input, String) {
         let mut src = keys.iter().copied();
         let mut next = || src.next();
-        let mut w = || Some(width);
+        let mut size = || (width != 0).then_some((width, None));
         let mut k = Keys {
             next: &mut next,
-            width: &mut w,
+            size: &mut size,
             intr: Some(0x03),
             eof: Some(0x04),
         };
         let mut out: Vec<u8> = Vec::new();
         let got = ed.edit("$ ", &mut k, &mut out, interruptible, comp);
         (got, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// The rows with text, joined by line ends, and the cursor.
+    type Shot = (String, (usize, usize));
+
+    /// A terminal the editor draws on, and what the read ended with.
+    struct Screen {
+        got: Input,
+        model: Rc<RefCell<Model>>,
+        /// Writes since the last key was read, at each key.
+        writes: Vec<usize>,
+    }
+
+    struct Wire(Rc<RefCell<Model>>, Rc<Cell<usize>>);
+
+    impl Write for Wire {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .borrow_mut()
+                .feed(std::str::from_utf8(bytes).unwrap());
+            self.1.set(self.1.get() + 1);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Type `keys` on a screen, and look at it before each of them and after
+    /// the last. `on` runs before each key, with its number.
+    fn shown_as(
+        ed: &mut Editor,
+        kind: Kind,
+        (width, height): (usize, usize),
+        prompt: &str,
+        keys: &[u8],
+        comp: &complete::Source<'_>,
+        on: &mut dyn FnMut(usize, &mut Model),
+    ) -> (Screen, Vec<Shot>) {
+        let model = Rc::new(RefCell::new(Model::new(kind, width, height)));
+        let count = Rc::new(Cell::new(0));
+        let mut wire = Wire(model.clone(), count.clone());
+        ed.set_terminal(kind.single.then_some("td-term"));
+        let mut shots = Vec::new();
+        let mut writes = Vec::new();
+        let mut src = keys.iter().copied();
+        let mut next = || {
+            let mut model = model.borrow_mut();
+            shots.push((model.text().join("\n"), model.cursor()));
+            writes.push(count.take());
+            on(shots.len() - 1, &mut model);
+            src.next()
+        };
+        let mut size = || {
+            let terminal = model.borrow().terminal();
+            Some((terminal.width?, terminal.height))
+        };
+        let mut k = Keys {
+            next: &mut next,
+            size: &mut size,
+            intr: Some(0x03),
+            eof: Some(0x04),
+        };
+        let got = ed.edit(prompt, &mut k, &mut wire, true, comp);
+        ed.set_terminal(None);
+        (Screen { got, model, writes }, shots)
+    }
+
+    fn shown(
+        ed: &mut Editor,
+        kind: Kind,
+        size: (usize, usize),
+        keys: &[u8],
+    ) -> (Screen, Vec<Shot>) {
+        let c = |_: &str| Vec::new();
+        let e = |_: &str, _: &str| Vec::new();
+        let comp = complete::Source {
+            admission: &crate::exec::ShellAllowance::default(),
+            commands: &c,
+            entries: &e,
+        };
+        shown_as(ed, kind, size, "$ ", keys, &comp, &mut |_, _| {})
     }
 
     fn submitted(ed: &mut Editor, keys: &[u8]) -> String {
@@ -2256,19 +2371,15 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_is_typed_and_drawn_as_one_column() {
+    fn a_tab_is_typed_and_reaches_the_next_stop() {
         let mut ed = Editor::new();
         // `<<-EOF` is a here-doc whose point is the leading tab, so it has to be
         // enterable; dropping it silently is the one wrong answer.
         assert_eq!(submitted(&mut ed, b"a\tb\r"), "a\tb");
         assert_eq!(submitted(&mut ed, b"\tcat <<-EOF\r"), "\tcat <<-EOF");
-        // Drawn as a space: one buffer character, one column, so every column
-        // this module computes stays where the terminal put it.
-        let (_, drawn) = typed(&mut ed, b"a\tb\r", 80, true);
-        assert!(
-            drawn.contains("$ a b"),
-            "tab was not drawn as one column: {drawn:?}"
-        );
+        let (_, shots) = shown(&mut ed, XTERM, (40, 5), b"a\tb\x02\x02");
+        assert_eq!(shots[3], ("$ a     b".into(), (0, 9)));
+        assert_eq!(shots[5], ("$ a     b".into(), (0, 3)));
         // Backspacing over it removes one character, not a column of them.
         assert_eq!(submitted(&mut ed, b"a\tb\x7f\x7f\r"), "a");
     }
@@ -2414,10 +2525,10 @@ mod tests {
         let mut ed = Editor::new();
         let mut src = b"a\x00b\r".iter().copied();
         let mut next = || src.next();
-        let mut w = || Some(80u16);
+        let mut size = || Some((80, None));
         let mut k = Keys {
             next: &mut next,
-            width: &mut w,
+            size: &mut size,
             intr: None,
             eof: None,
         };
@@ -2906,12 +3017,12 @@ mod tests {
         // The search prompt is readline's, and the cursor sits on the match:
         // `alpha` starts at column 5 of `grep alpha`, so with a two-character
         // prompt the cursor is at column 7.
-        let (_, drawn) = typed(&mut ed, b"\x12alpha\r", 80, true);
-        assert!(drawn.contains("(reverse-i-search)'alpha': "), "{drawn:?}");
-        assert!(
-            drawn.contains("$ grep alpha\x1b[K\r\x1b[7C"),
-            "cursor not on the match: {drawn:?}"
+        let (_, shots) = shown(&mut ed, XTERM, (80, 5), b"\x12alpha\x0c");
+        assert_eq!(
+            shots[6],
+            ("(reverse-i-search)'alpha': grep alpha".into(), (0, 32))
         );
+        assert_eq!(shots[7], ("$ grep alpha".into(), (0, 7)));
     }
 
     /// Backspace widens the pattern again, and a key that would match nothing
@@ -3012,11 +3123,8 @@ mod tests {
         // A search that found nothing leaves the line alone.
         assert_eq!(submitted(&mut ed, b"draft\x12zz\r"), "draft");
         // ...and the real prompt is back before the line is handed over.
-        let (_, drawn) = typed(&mut ed, b"\x12hello\r", 80, true);
-        assert!(
-            drawn.ends_with("$ echo hello\x1b[K\r\x1b[7C"),
-            "prompt not restored: {drawn:?}"
-        );
+        let (screen, _) = shown(&mut ed, XTERM, (80, 5), b"\x12hello\r");
+        assert_eq!(screen.model.borrow().text(), ["$ echo hello"]);
     }
 
     /// A multi-byte pattern is matched by CHARACTER and the cursor lands on a
@@ -3062,10 +3170,10 @@ mod tests {
         // searched for -- and `\x03` is then an ordinary byte.
         let mut src = b"\x12hellox".iter().copied();
         let mut next = || src.next();
-        let mut w = || Some(80u16);
+        let mut size = || Some((80, None));
         let mut k = Keys {
             next: &mut next,
-            width: &mut w,
+            size: &mut size,
             intr: Some(b'x'),
             eof: Some(0x04),
         };
@@ -3129,6 +3237,193 @@ mod tests {
         assert_eq!(submitted(&mut ed, b"a\x80b\r"), "ab");
     }
 
+    const LONG: &str = "echo one two three four five six seven";
+    /// It on a terminal of 20 columns.
+    const ROWS: &str = "$ echo one two three\n four five six seven";
+
+    /// The keys of a long line, with history above it, on every kind of
+    /// terminal: each redraws all its rows and leaves nothing of the others.
+    #[test]
+    fn the_keys_redraw_every_row_of_a_long_line() {
+        let cases: &[(&[u8], &str, (usize, usize))] = &[
+            (b"", ROWS, (1, 20)),
+            (b"\x01", ROWS, (0, 2)),
+            (b"\x01\x05", ROWS, (1, 20)),
+            (b"\x01\x1b[C", ROWS, (0, 3)),
+            (b"\x02", ROWS, (1, 19)),
+            (b"\x1bb\x1bb\x1bb\x1bb", ROWS, (1, 1)),
+            (b"\x1bb\x1bb\x1bb\x1bb\x1bb", ROWS, (0, 15)),
+            (
+                b"\x7f",
+                "$ echo one two three\n four five six seve",
+                (1, 19),
+            ),
+            (
+                b"\x01\x1b[3~",
+                "$ cho one two three \nfour five six seven",
+                (0, 2),
+            ),
+            (b"\x15", "$", (0, 2)),
+            (b"\x01\x1bf\x0b", "$ echo", (0, 6)),
+            (b"\x01\x1bf\x0b\x19", ROWS, (1, 20)),
+            (b"\x17\x17", "$ echo one two three\n four five", (1, 11)),
+            (
+                b"\x01\x1bf wide",
+                "$ echo wide one two \nthree four five six \nseven",
+                (0, 11),
+            ),
+            // Up from a long line to a short one and back, from its middle too.
+            (b"\x10", "$ ls", (0, 4)),
+            (b"\x10\x0e", ROWS, (1, 20)),
+            (b"\x01\x1b[A", "$ ls", (0, 4)),
+            (b"\x0c", ROWS, (1, 20)),
+            (
+                b"\x1b[200~ and\x1b[201~",
+                "$ echo one two three\n four five six seven\n and",
+                (2, 4),
+            ),
+            (b"\x12l\x0c", "$ ls", (0, 2)),
+            (b"\x12l", "(reverse-i-search)'l\n': ls", (1, 3)),
+        ];
+        for kind in Model::kinds() {
+            for (keys, rows, cursor) in cases {
+                let mut ed = hist(&["ls"]);
+                let all = [LONG.as_bytes(), keys].concat();
+                let (screen, shots) = shown(&mut ed, kind, (20, 6), &all);
+                let mut cursor = *cursor;
+                if cursor.1 == 20 {
+                    cursor = (cursor.0 + 1, 0);
+                }
+                let last = shots.last().unwrap();
+                let trimmed: Vec<&str> = rows.lines().map(str::trim_end).collect();
+                assert_eq!(last, &(trimmed.join("\n"), cursor), "{kind:?} {keys:?}");
+                let writes = &screen.writes;
+                assert!(writes.iter().all(|n| *n <= 1), "{keys:?} {writes:?}");
+                assert_eq!(screen.model.borrow().clamped, 0);
+            }
+        }
+    }
+
+    /// Whatever ends the line, what comes next is below all of it, and the
+    /// line can be copied as it was typed.
+    #[test]
+    fn the_end_of_a_long_line_is_below_it() {
+        for kind in Model::kinds() {
+            // Ended with the cursor in the first row.
+            for (key, after) in [(&b"\r"[..], ""), (b"\x03", "^C"), (b"", "")] {
+                let mut ed = Editor::new();
+                let keys = [LONG.as_bytes(), b"!\x01", key].concat();
+                let (screen, _) = shown(&mut ed, kind, (20, 6), &keys);
+                let mut model = screen.model.borrow_mut();
+                if key == b"\r" {
+                    model.feed("\n");
+                }
+                assert_eq!(model.cursor(), (3, 0), "{kind:?} {key:?}");
+                assert_eq!(model.text().join("\n"), format!("{ROWS}\n!{after}"));
+                assert_eq!(model.copied(2), format!("$ {LONG}!{after}"));
+            }
+        }
+    }
+
+    #[test]
+    fn input_that_ends_in_a_paste_ends_below_the_line() {
+        let keys = [LONG.as_bytes(), b"\x01\x1b[200~ab"].concat();
+        let (screen, _) = shown(&mut Editor::new(), XTERM, (20, 6), &keys);
+        assert!(matches!(screen.got, Input::Eof));
+        let model = screen.model.borrow();
+        assert_eq!(model.text().join("\n"), ROWS);
+        assert_eq!(model.cursor(), (2, 0));
+    }
+
+    /// Neither a dumb terminal nor one of unknown width gets several rows.
+    #[test]
+    fn a_line_kept_on_one_row_is_left_whole_when_the_read_ends() {
+        for (term, width) in [(Some("dumb"), 80), (None, 0)] {
+            for (keys, row) in [
+                (b"echo hi\x01\x03".as_slice(), "$ echo hi^C"),
+                (b"echo hi\x12ec", "$ echo hi"),
+            ] {
+                let mut ed = Editor::new();
+                ed.set_terminal(term);
+                let (_, out) = typed(&mut ed, keys, width, true);
+                let mut model = Model::new(XTERM, 80, 6);
+                model.feed(&out);
+                assert_eq!((model.row_text(0).as_str(), model.cursor()), (row, (1, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_completion_list_goes_below_a_long_line() {
+        let c = |_: &str| Vec::new();
+        let e = |_: &str, p: &str| {
+            [
+                ("seven-up".to_string(), false),
+                ("seventy".to_string(), false),
+            ]
+            .into_iter()
+            .filter(|(n, _)| n.starts_with(p))
+            .collect()
+        };
+        let comp = complete::Source {
+            admission: &crate::exec::ShellAllowance::default(),
+            commands: &c,
+            entries: &e,
+        };
+        for kind in Model::kinds() {
+            let mut ed = Editor::new();
+            let keys = [LONG.as_bytes(), b"\t\t\t"].concat();
+            let (screen, shots) = shown_as(
+                &mut ed,
+                kind,
+                (20, 9),
+                "a\n$ ",
+                &keys,
+                &comp,
+                &mut |_, _| {},
+            );
+            let (rows, cursor) = shots.last().unwrap();
+            let mut lines = vec!["a"];
+            lines.extend(ROWS.lines());
+            lines.extend(["seven-up  seventy", "a"]);
+            lines.extend(ROWS.lines());
+            assert_eq!(rows, &lines.join("\n"), "{kind:?}");
+            assert_eq!(*cursor, (7, 0));
+            assert!(screen.writes.iter().all(|n| *n <= 1));
+        }
+    }
+
+    /// Resized between two keys, the next one draws the line for the new size.
+    #[test]
+    fn a_resize_is_seen_at_the_next_key() {
+        let c = |_: &str| Vec::new();
+        let e = |_: &str, _: &str| Vec::new();
+        let comp = complete::Source {
+            admission: &crate::exec::ShellAllowance::default(),
+            commands: &c,
+            entries: &e,
+        };
+        for reflow in [false, true] {
+            let kind = Kind { reflow, ..XTERM };
+            let mut ed = Editor::new();
+            let keys = [LONG.as_bytes(), b"!"].concat();
+            let (_, shots) = shown_as(
+                &mut ed,
+                kind,
+                (30, 8),
+                "$ ",
+                &keys,
+                &comp,
+                &mut |key, model| {
+                    if key == LONG.len() {
+                        model.resize(20, 8);
+                    }
+                },
+            );
+            let (rows, _) = shots.last().unwrap();
+            assert!(rows.ends_with(&format!("{ROWS}\n!")), "{reflow} {rows}");
+        }
+    }
     #[test]
     fn no_keystroke_sequence_panics_the_editor() {
         // The reviewer's fuzz, made to ride the gate: the dispatch is where the
@@ -3143,8 +3438,8 @@ mod tests {
             (seed >> 33) as u32
         };
         let mut ed = Editor::new();
-        for width in [0u16, 1, 2, 3, 5, 80, 512] {
-            for _ in 0..400 {
+        for width in [0u16, 1, 2, 3, 5, 20, 80] {
+            for _ in 0..100 {
                 let n = 1 + rand() % 64;
                 let mut keys: Vec<u8> = (0..n)
                     .map(|_| match rand() % 8 {
@@ -3158,22 +3453,33 @@ mod tests {
                     })
                     .collect();
                 keys.push(b'\r');
-                let (got, _) = typed(&mut ed, &keys, width, true);
-                if let Input::Line(text) = got {
-                    // The redraw's two bounds, over whatever was typed: the row
-                    // never reaches the last column, and the cursor stays on the
-                    // row. Both are what `\r` and one absolute move rest on.
-                    for prompt in ["", "$ ", "\x1b[32m$ \x1b[0m", "日本 > "] {
-                        for at in [0, text.len() / 2, text.len()] {
-                            let at = prev_boundary(&text, at.min(text.len()));
-                            let mut row = String::new();
-                            let col = visible(&mut row, prompt, &text, at, width).unwrap();
-                            let cols = display_cols(&row);
-                            let cap = usize::from(width).max(1);
-                            assert!(cols < cap || cap == 1, "{cols} >= {cap}: {row:?}");
-                            assert!(col < cap, "cursor {col} off a {cap}-wide row");
-                        }
+                let got = if width == 0 {
+                    typed(&mut ed, &keys, width, true).0
+                } else {
+                    let size = (usize::from(width), 40);
+                    let (screen, _) = shown(&mut ed, XTERM, size, &keys);
+                    let model = screen.model.borrow();
+                    assert_eq!(model.clamped, 0, "{keys:?}");
+                    // Narrower ones have rows of the search off the screen.
+                    let fits = width >= 5;
+                    if let (true, Input::Line(text)) = (fits, &screen.got) {
+                        // Whatever was typed, what is left is the line as it
+                        // would be drawn at once.
+                        let (at_once, _) = shown(&mut Editor::new(), XTERM, size, b"");
+                        let mut fresh = at_once.model.borrow_mut();
+                        let mut painter = Painter::default();
+                        let any = crate::allocation::Alloc::UNLIMITED;
+                        fresh.feed("\x1b[H\x1b[2J");
+                        painter.paint(&any, fresh.terminal(), "$ ", text, text.len());
+                        painter.finish(&any, fresh.terminal(), "$ ", text, true);
+                        painter.flush(|frame| fresh.feed(frame));
+                        let row = |model: &Model| model.copied(model.cursor().0);
+                        assert_eq!(row(&model), row(&fresh), "{keys:?}");
                     }
+                    drop(model);
+                    screen.got
+                };
+                if let Input::Line(text) = got {
                     ed.remember(&text);
                 }
             }

@@ -9747,7 +9747,8 @@ mod tests {
             readers_of("td-vm"),
             ["td-authd", "td-compositor", "td-vm-guest"]
         );
-        assert_eq!(readers_of("td-sh-syntax"), ["td-sh"]);
+        // td-mux edits a long line through its redraw.
+        assert_eq!(readers_of("td-sh-syntax"), ["td-mux-core", "td-sh"]);
         assert_eq!(readers_of("td-txt-model"), ["td-txt"]);
         assert_eq!(readers_of("td-util-model"), ["td-util"]);
         assert!(readers_of("td-sh").is_empty(), "{readers:?}");
@@ -13314,7 +13315,7 @@ mod tests {
         assert_eq!(names(&sh), ["td-sh"]);
         assert_eq!(
             names(&one("td-sh-syntax/src/pattern.rs")),
-            ["td-sh", "td-sh-syntax"]
+            ["td-mux", "td-mux-core", "td-sh", "td-sh-syntax"]
         );
         // td-setup is now a target recipe with a realized-output check, but
         // no other host crate reads it: its host selection remains its own
@@ -15419,7 +15420,13 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 consumers,
-                ["td-ecma-regex", "td-js", "td-mime", "td-page"],
+                [
+                    "td-ecma-regex",
+                    "td-js",
+                    "td-mime",
+                    "td-page",
+                    "td-sh-syntax"
+                ],
                 "td-unicode gained a reader; revisit its affected-check mapping"
             );
             let consumers = readers

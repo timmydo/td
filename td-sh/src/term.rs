@@ -1,4 +1,4 @@
-//! Terminal mode and width — the only module that knows what a `termios` byte
+//! Terminal mode and size — the only module that knows what a `termios` byte
 //! means.
 //!
 //! `sys.rs` hands the kernel opaque buffers; the field offsets live HERE, next to
@@ -173,29 +173,23 @@ pub fn raw(tty: BorrowedFd<'_>) -> Result<Raw<'_>, String> {
     Ok(Raw { fd: tty, saved })
 }
 
-/// The terminal's width in columns, or `None` when it will not say.
-///
-/// Only the columns: the editor keeps its line inside ONE row and scrolls it
-/// horizontally, so it never needs to know how many rows there are. That is also
-/// why a wrong answer here is survivable — the line scrolls at the wrong point
-/// rather than the redraw losing track of where the cursor is.
-pub fn width(tty: BorrowedFd<'_>) -> Option<u16> {
+/// The terminal's columns and rows. `None` when it will not say how wide it
+/// is, and no rows when only they are missing.
+pub fn size(tty: BorrowedFd<'_>) -> Option<(u16, Option<u16>)> {
     let mut buf = [0u8; sys::WINSIZE_LEN];
     sys::window_size(tty.as_raw_fd(), &mut buf).ok()?;
-    columns_of(&buf)
+    size_of(&buf)
 }
 
-/// The columns field of a `winsize`, or `None` when the terminal will not say.
+/// The two fields of a `winsize` the editor lays its line out by.
 ///
-/// Split from `width` because it is the part a test without a terminal can
+/// Split from `size` because it is the part a test without a terminal can
 /// reach, and the part where being wrong is silent: rows and columns are two
 /// `u16` side by side, so reading the wrong one is a well-formed answer about
-/// the wrong axis.
-fn columns_of(buf: &[u8; sys::WINSIZE_LEN]) -> Option<u16> {
-    let cols = read_u16(buf, 2);
-    // A terminal that reports zero is one that does not know; treating it as a
-    // width would make every line scroll immediately.
-    (cols != 0).then_some(cols)
+/// the wrong axis. A terminal that reports zero is one that does not know.
+fn size_of(buf: &[u8; sys::WINSIZE_LEN]) -> Option<(u16, Option<u16>)> {
+    let known = |size: u16| (size != 0).then_some(size);
+    Some((known(read_u16(buf, 2))?, known(read_u16(buf, 0))))
 }
 
 /// The local-mode word raw mode asks for: signal generation, canonical input and
@@ -336,7 +330,7 @@ mod tests {
     }
 
     /// The window-size reader takes COLUMNS, the second `u16`, not the rows.
-    /// Swapping the pair is a well-formed number and a line that scrolls at the
+    /// Swapping the pair is a well-formed number and a line that wraps at the
     /// wrong place, so the offset is asserted rather than trusted.
     #[test]
     fn the_width_is_the_second_field_of_winsize() {
@@ -368,7 +362,7 @@ mod tests {
             err.contains("25"),
             "expected ENOTTY from a regular file, got {err}"
         );
-        assert_eq!(width(f.as_fd()), None, "a regular file has no width");
+        assert_eq!(size(f.as_fd()), None, "a regular file has no size");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -393,12 +387,11 @@ mod tests {
         assert_eq!(raw_lflag(0), 0);
     }
 
-    /// The width is the SECOND `u16` of a `winsize`. Rows and columns sit side by
-    /// side, so reading the wrong one is a well-formed answer about the wrong
-    /// axis -- and a shell that lays its line out for the row count looks broken
-    /// with every test green.
+    /// Rows and columns sit side by side, so reading the wrong one is a
+    /// well-formed answer about the wrong axis -- and a shell that lays its
+    /// line out for the row count looks broken with every test green.
     #[test]
-    fn the_width_comes_from_the_columns_field() {
+    fn the_size_comes_from_the_rows_and_columns_fields() {
         let mut buf = [0u8; sys::WINSIZE_LEN];
         // rows = 24, columns = 80, then the two pixel fields td ignores.
         buf.get_mut(..2)
@@ -409,13 +402,16 @@ mod tests {
             .map(|s| s.copy_from_slice(&640u16.to_le_bytes()));
         buf.get_mut(6..8)
             .map(|s| s.copy_from_slice(&480u16.to_le_bytes()));
-        assert_eq!(columns_of(&buf), Some(80));
-        // A terminal that does not know its width says zero, which is not one.
-        let mut unknown = buf;
-        unknown
-            .get_mut(2..4)
-            .map(|s| s.copy_from_slice(&0u16.to_le_bytes()));
-        assert_eq!(columns_of(&unknown), None);
+        assert_eq!(size_of(&buf), Some((80, Some(24))));
+        // A terminal that does not know says zero, which is not a size. The
+        // width alone is still worth having.
+        let without = |at: usize| {
+            let mut unknown = buf;
+            unknown.get_mut(at..at + 2).map(|s| s.fill(0));
+            size_of(&unknown)
+        };
+        assert_eq!(without(2), None);
+        assert_eq!(without(0), Some((80, None)));
     }
 
     /// The two bytes the DRIVER owns come from the terminal's own `c_cc`, and

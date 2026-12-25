@@ -62,11 +62,21 @@ version = "0.1.0"
 name = "td-mux-core"
 version = "0.1.0"
 dependencies = [
+ "td-alloc",
+ "td-sh-syntax",
  "td-widgets",
 ]
 
 [[package]]
 name = "td-pixels"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
+name = "td-sh-syntax"
 version = "0.1.0"
 dependencies = [
  "td-alloc",

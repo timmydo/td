@@ -8,7 +8,7 @@
 //! guards that hand a subshell back the process state a real fork would have
 //! kept for it, for the one that stops the shell listening to the terminal
 //! while a foreground child runs, AND for the descriptor question `read -t`
-//! asks; `term.rs`, for terminal mode and width; and `fd_exec.rs`, for
+//! asks; `term.rs`, for terminal mode and size; and `fd_exec.rs`, for
 //! transferring explicit numbered descriptors to an external command; and
 //! `limits.rs`, for changes to the sole interpreter’s resource limits.
 //! None is reachable through safe `std`, which exposes no umask API, no
@@ -468,8 +468,8 @@ const _: () = assert!(WINSIZE_LEN == 4 * 2);
 ///
 /// `TCGETS`/`TCSETS` read and set the line discipline, which is what lets the
 /// shell take a keystroke without waiting for Enter. `TIOCGWINSZ` asks how many
-/// columns there are, so a line longer than the terminal can be scrolled inside
-/// one row rather than wrapping into a redraw nothing can undo.
+/// columns and rows there are, so that a line longer than the terminal is wide
+/// can be drawn again over the rows it takes.
 const TCGETS: usize = 0x5401;
 const TCSETS: usize = 0x5402;
 const TIOCGWINSZ: usize = 0x5413;
