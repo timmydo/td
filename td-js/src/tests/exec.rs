@@ -1216,6 +1216,49 @@ fn arrays_stay_dense() {
     assert_eq!(dense(&e, 1), (0, 5001));
 }
 
+/// An array made at its length fills its dense elements too: `map` and
+/// the others leave no element an ordinary property, while one with a
+/// property of any name keeps to the rule for its end, since an element
+/// already kept so would be hidden.
+#[test]
+fn arrays_made_at_their_length_stay_dense() {
+    let of = |src: &str| {
+        let (_b, mut e) = engine(Opts::default());
+        let mut host = TestHost::default();
+        assert_eq!(
+            e.run_script(&mut host, src.as_bytes(), ALL_FUEL).unwrap(),
+            Outcome::Normal
+        );
+        let o = e.result().unwrap().object().unwrap();
+        let crate::heap::object::Class::Array { elements, length } = e.heap().class(o).unwrap()
+        else {
+            panic!()
+        };
+        (elements.len(), *length, e.heap().property_count(o).unwrap())
+    };
+    let hundred = "var s = []; for (var i = 0; i < 100; i++) s.push(i); ";
+    for made in [
+        "s.map(x => x)",
+        "s.slice()",
+        "Array.from({length: 100}, (_, i) => i)",
+        "new Array(100).fill(0)",
+        "var a = new Array(100); for (var i = 0; i < 100; i++) a[i] = i; a",
+        "var a = new Array(100); for (var i = 99; i >= 0; i--) a[i] = i; a",
+        "s.toSorted()",
+        "s.toReversed()",
+        "s.with(3, 4)",
+        "s.toSpliced(0, 0)",
+        "s.splice(0)",
+        "Array.of(...s)",
+    ] {
+        assert_eq!(of(&format!("{hundred}{made}")), (100, 100, 0), "{made}");
+    }
+    let far = "var a = new Array(9000); a[8000] = 1; a[0] = 2; a";
+    assert_eq!(of(far), (0, 9000, 2), "past the gap");
+    let named = "var a = new Array(9); a.x = 1; a[0] = 2; a";
+    assert_eq!(of(named), (0, 9, 2), "with a property");
+}
+
 fn find_op(ops: &[u8], want: Op) -> bool {
     starts(ops).iter().any(|&(_, op)| op == want)
 }

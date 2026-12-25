@@ -473,9 +473,12 @@ An accessor property's slot holds its hidden getter-and-setter object,
 its attributes marked as an accessor's. An array keeps its elements
 dense, a hole for each one missing, and its `length`, at least as many:
 a write at most `DENSE_GAP` (1,024) past the dense ones extends them
-with holes, one further, or below a length already past them, is an
-ordinary property keyed by the index's atom, so `a[4294967294] = x`
-costs one property, not four billion slots.
+with holes, so an array made at its length (`new Array(n)`, `map`,
+`Array.from`) fills up dense. One further, or below a length already past
+them in an array that has any ordinary property, which could be an
+element the dense ones would hide, is an ordinary property keyed by the
+index's atom, so `a[4294967294] = x` costs one property, not four billion
+slots.
 
 A per-engine cache holds 64 named-property entries in 32 two-way sets.
 The high bits of mixed shape and atom indices select a set, shared

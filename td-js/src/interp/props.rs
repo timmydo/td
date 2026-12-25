@@ -820,8 +820,9 @@ impl Engine {
         }
         let gap = i - dense;
         // Sparse entries at those indices would be shadowed: move none in,
-        // so take the dense path only past every sparse index.
-        if gap <= DENSE_GAP && length <= dense {
+        // so take the dense path only past every sparse index, or where there
+        // is no property at all, as in an array made at its length.
+        if gap <= DENSE_GAP && (length <= dense || self.heap.property_count(arr)? == 0) {
             self.heap.reserve_elements(arr, gap as usize + 1)?;
             if let Class::Array { elements, length } = self.heap.class_mut(arr)? {
                 for _ in 0..gap {
