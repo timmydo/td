@@ -4,10 +4,14 @@ use super::service::{client_error, Service};
 use crate::ports::Error;
 use std::time::{Duration, Instant};
 use td_crypto::SystemEntropy;
-use td_db_client::{client::Resolved, wire::AbortReason};
+use td_db_client::{
+    client::Resolved,
+    wire::{AbortReason, BLOB_DATA_MAX, UPLOAD_TIMEOUT_MAX_MS},
+    Transport,
+};
 use td_mta_schema::{
     abort,
-    write::{Attempt, Failure as Refused, Pending},
+    write::{Attempt, Failure as Refused, Pending, Writer},
 };
 
 /// How long to leave a busy store alone.
@@ -34,9 +38,27 @@ impl From<td_alloc::Error> for Stop {
 }
 
 /// The milliseconds left until `job`.
-pub(super) fn left(job: Instant) -> u32 {
+fn left(job: Instant) -> u32 {
     let left = job.saturating_duration_since(Instant::now());
     u32::try_from(left.as_millis()).unwrap_or(u32::MAX)
+}
+
+/// Send `bytes`, whose digest is `digest`, for a transaction of this
+/// connection to store. `before` is asked before each part of them.
+pub(super) fn upload<T: Transport>(
+    db: &mut Writer<'_, T>,
+    (bytes, digest): (&[u8], &[u8; 32]),
+    job: Instant,
+    mut before: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<[u8; 32], Error> {
+    let timeout = left(job).clamp(1, UPLOAD_TIMEOUT_MAX_MS);
+    db.blob_begin(bytes.len() as u64, digest, timeout)
+        .map_err(client_error)?;
+    for part in bytes.chunks(BLOB_DATA_MAX) {
+        before(part)?;
+        db.blob_data(part).map_err(client_error)?;
+    }
+    db.blob_end().map_err(client_error)
 }
 
 /// Let a transaction be tried until `job`.

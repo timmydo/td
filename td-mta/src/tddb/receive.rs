@@ -1,8 +1,8 @@
 //! Received mail: each message becomes durable in one transaction for all
 //! its accounts, before the sender is told so.
 use super::{
-    publish::{left, refusal, until, Stop},
-    service::{client_error, id, role_mailbox, sequence, sequence_within, uint, Service},
+    publish::{refusal, until, upload, Stop},
+    service::{id, role_mailbox, sequence, sequence_within, uint, Service},
     RoleSocket,
 };
 use crate::{
@@ -27,7 +27,7 @@ use std::{net::IpAddr, sync::Arc, time::Instant};
 use td_alloc::Alloc;
 use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
 use td_db_client::{
-    wire::{AbortReason, Arg, CallIn, BLOB_DATA_MAX, UPLOAD_TIMEOUT_MAX_MS},
+    wire::{AbortReason, Arg, CallIn, BLOB_DATA_MAX},
     Transport,
 };
 use td_db_types::Value;
@@ -421,20 +421,14 @@ impl Delivery<'_> {
         meter: &mut Meter,
         body: (&[u8], &[u8; 32]),
     ) -> Result<[u8; 32], Stop> {
-        let (bytes, digest) = body;
-        let timeout = left(self.job).clamp(1, UPLOAD_TIMEOUT_MAX_MS);
-        db.blob_begin(bytes.len() as u64, digest, timeout)
-            .map_err(client_error)?;
-        for part in bytes.chunks(BLOB_DATA_MAX) {
+        Ok(upload(db, body, self.job, |part| {
             self.backend
                 .charge(meter, part.len())
                 .map_err(|error| match error {
-                    Failure::Refused(error) => Stop::Refused(error),
-                    _ => Stop::Refused(Error::Invalid),
-                })?;
-            db.blob_data(part).map_err(client_error)?;
-        }
-        Ok(db.blob_end().map_err(client_error)?)
+                    Failure::Refused(error) => error,
+                    _ => Error::Invalid,
+                })
+        })?)
     }
 
     /// Upload the notice. All full accounts share its text, as one connection

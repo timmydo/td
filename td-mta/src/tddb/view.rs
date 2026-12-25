@@ -128,7 +128,7 @@ pub(super) fn admitted(
     Ok(matched && active)
 }
 
-fn digest(bytes: &[u8]) -> Result<[u8; 32], snapshot::Error> {
+pub(super) fn digest(bytes: &[u8]) -> Result<[u8; 32], snapshot::Error> {
     bytes.try_into().map_err(|_| snapshot::Error::Integrity)
 }
 
@@ -280,17 +280,9 @@ impl View<'_, '_> {
             EmailScope::Mailbox(mailbox) => Some(mailbox),
             EmailScope::Empty => return Ok(page),
         };
-        let mut range = Range {
-            lower: query.after.unwrap_or(i64::MIN),
-            upper: match query.before.map(|before| before.checked_sub(1)) {
-                None => i64::MAX,
-                Some(Some(upper)) => upper,
-                Some(None) => return Ok(page),
-            },
-        };
-        if range.is_empty() {
+        let Some(mut range) = Range::of(&query) else {
             return Ok(page);
-        }
+        };
         if query.calculate_total {
             page.total = Some(self.count(mailbox, range)?);
         }
@@ -692,7 +684,7 @@ impl View<'_, '_> {
         };
         let length = usize::try_from(stored.row.length).map_err(|_| Error::Capacity)?;
         let mut bytes = Buffer::filled(self.budget, length, 0u8).map_err(|_| Error::Capacity)?;
-        self.keep(|view| view.read_body(&stored, &mut bytes))?;
+        self.keep(|view| read_body(view.db, &stored.body, &stored.row.digest, &mut bytes))?;
         let mut source = Body {
             bytes: &bytes,
             end: self.end,
@@ -700,27 +692,32 @@ impl View<'_, '_> {
         let mut pin = PinnedBlob::from_verified(&mut source, stored.email.blob, stored.row)?;
         Ok(Some(read(&mut pin)))
     }
+}
 
-    fn read_body(&mut self, stored: &Stored, bytes: &mut [u8]) -> Result<(), snapshot::Error> {
-        let mut hash = Provider.sha256().map_err(capacity)?;
-        let mut done = 0usize;
-        while let Some(rest) = bytes.get_mut(done..).filter(|rest| !rest.is_empty()) {
-            let part = rest.len().min(PART);
-            let part = rest.get_mut(..part).ok_or(snapshot::Error::Integrity)?;
-            let count = self
-                .db
-                .blob_read(&stored.body, done as u64, part)
-                .map_err(snapshot::Error::Client)?;
-            let read = part.get(..count).filter(|read| !read.is_empty());
-            let read = read.ok_or(snapshot::Error::Integrity)?;
-            hash.update(read).map_err(capacity)?;
-            done += count;
-        }
-        if hash.finish().map_err(capacity)? != stored.row.digest {
-            return Err(snapshot::Error::Integrity);
-        }
-        Ok(())
+/// Read a body into `bytes`, which are as long as it, and check its digest.
+pub(super) fn read_body(
+    db: &mut Writer<'_, RoleSocket>,
+    handle: &[u8; 32],
+    expected: &[u8; 32],
+    bytes: &mut [u8],
+) -> Result<(), snapshot::Error> {
+    let mut hash = Provider.sha256().map_err(capacity)?;
+    let mut done = 0usize;
+    while let Some(rest) = bytes.get_mut(done..).filter(|rest| !rest.is_empty()) {
+        let part = rest.len().min(PART);
+        let part = rest.get_mut(..part).ok_or(snapshot::Error::Integrity)?;
+        let count = db
+            .blob_read(handle, done as u64, part)
+            .map_err(snapshot::Error::Client)?;
+        let read = part.get(..count).filter(|read| !read.is_empty());
+        let read = read.ok_or(snapshot::Error::Integrity)?;
+        hash.update(read).map_err(capacity)?;
+        done += count;
     }
+    if hash.finish().map_err(capacity)? != *expected {
+        return Err(snapshot::Error::Integrity);
+    }
+    Ok(())
 }
 
 /// The received times a query asks for, both ends included.
@@ -730,6 +727,16 @@ struct Range {
     upper: i64,
 }
 impl Range {
+    /// None if the query's bounds leave no time.
+    fn of(query: &EmailQuery) -> Option<Self> {
+        let range = Self {
+            lower: query.after.unwrap_or(i64::MIN),
+            upper: query
+                .before
+                .map_or(Some(i64::MAX), |before| before.checked_sub(1))?,
+        };
+        (!range.is_empty()).then_some(range)
+    }
     fn is_empty(&self) -> bool {
         self.lower > self.upper
     }
@@ -747,9 +754,9 @@ impl Range {
 }
 
 /// A verified body in memory.
-struct Body<'a> {
-    bytes: &'a [u8],
-    end: Instant,
+pub(super) struct Body<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) end: Instant,
 }
 impl BlobReader for Body<'_> {
     fn len(&self) -> u64 {
