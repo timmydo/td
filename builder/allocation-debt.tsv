@@ -2765,10 +2765,8 @@ td-mta/src/postgres_email_set/deletion.rs	unchecked-growth-or-clone	9
 td-mta/src/postgres_email_set/filing.rs	direct-reservation	3
 td-mta/src/postgres_email_set/filing.rs	unchecked-growth-or-clone	7
 td-mta/src/postgres_envelope_checks.rs	unchecked-growth-or-clone	3
-td-mta/src/postgres_failure_notice.rs	allocation-macro	2
-td-mta/src/postgres_failure_notice.rs	direct-reservation	1
 td-mta/src/postgres_failure_notice.rs	heap-owner	1
-td-mta/src/postgres_failure_notice.rs	unchecked-growth-or-clone	3
+td-mta/src/postgres_failure_notice.rs	unchecked-growth-or-clone	2
 td-mta/src/postgres_final_capacity.rs	direct-reservation	2
 td-mta/src/postgres_final_capacity.rs	unchecked-growth-or-clone	2
 td-mta/src/postgres_header_cache.rs	direct-reservation	3

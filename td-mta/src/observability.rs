@@ -198,21 +198,35 @@ fn connect_error(error: Option<crate::ports::Error>) -> &'static str {
         Some(Error::Io { .. }) => "io",
     }
 }
-fn notice_error(error: crate::storage::failure_notice::Error) -> &'static str {
-    use crate::storage::failure_notice::Error;
+/// Only the stable event classes cross the storage adapter boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoticeError {
+    Connection,
+    Owner,
+    Work(crate::ports::Error),
+    Policy,
+    Integrity,
+    Capacity,
+    Quota,
+    Database,
+    Crypto,
+    Indeterminate,
+}
+fn notice_error(error: NoticeError) -> &'static str {
     match error {
-        Error::Connection(_) => "connection",
-        Error::Owner(_) => "owner",
-        Error::Work(error) => connect_error(Some(error)),
-        Error::Policy => "policy",
-        Error::Integrity => "integrity",
-        Error::Capacity => "capacity",
-        Error::Quota => "quota",
-        Error::Database => "database",
-        Error::Crypto => "crypto",
-        Error::Indeterminate => "indeterminate",
+        NoticeError::Connection => "connection",
+        NoticeError::Owner => "owner",
+        NoticeError::Work(error) => connect_error(Some(error)),
+        NoticeError::Policy => "policy",
+        NoticeError::Integrity => "integrity",
+        NoticeError::Capacity => "capacity",
+        NoticeError::Quota => "quota",
+        NoticeError::Database => "database",
+        NoticeError::Crypto => "crypto",
+        NoticeError::Indeterminate => "indeterminate",
     }
 }
+
 /// SMTP refusal diagnostics admit bounded, validated envelope spellings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -234,7 +248,7 @@ pub enum Kind {
         sample: crate::performance::Sample,
     },
     DeliveryNoticeDeferred {
-        error: crate::storage::failure_notice::Error,
+        error: NoticeError,
     },
     RelayConnectionFailed {
         stage: crate::storage::relay_connect::Stage,
@@ -644,6 +658,25 @@ fn quoted(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
 mod tests {
     use super::*;
 
+    #[test]
+    fn notice_classes_keep_version_one_codes() {
+        use NoticeError::*;
+        for (error, code) in [
+            (Connection, "connection"),
+            (Owner, "owner"),
+            (Work(crate::ports::Error::Deadline), "deadline"),
+            (Policy, "policy"),
+            (Integrity, "integrity"),
+            (Capacity, "capacity"),
+            (Quota, "quota"),
+            (Database, "database"),
+            (Crypto, "crypto"),
+            (Indeterminate, "indeterminate"),
+        ] {
+            assert_eq!(notice_error(error), code);
+        }
+    }
+
     fn context() -> Context {
         Context {
             boot: BootId::from_bytes([0; 16]),
@@ -727,7 +760,7 @@ mod tests {
             },
             Kind::LogWriteFailed { os_code: None },
             Kind::DeliveryNoticeDeferred {
-                error: crate::storage::failure_notice::Error::Indeterminate,
+                error: NoticeError::Indeterminate,
             },
             Kind::ServiceStopped { failed: false },
             Kind::ServiceStopped { failed: true },

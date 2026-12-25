@@ -3,12 +3,17 @@ use crate::postgres_probe::{Client, Row};
 use crate::{
     admission::work::{Charge, Meter},
     clock::RuntimeClock,
-    compose_text::{self, Address, Message},
+    failure_report::{
+        append, count_line, detail, heading, outcome, reason_text, render_recipient,
+        Error as ReportError, Recipient, COMPACT_INTRO,
+    },
     ids::{BlobId, EmailId, SubmissionId, ThreadId},
+    observability::NoticeError,
     ports::{self, Clock, Deadline},
     postgres_probe::{self, Request},
     postgres_publication as publication,
     postgres_route_owners::{self as owners, Claim},
+    quota_notice::{self, COMPACT_MESSAGE, COMPACT_TEXT},
 };
 use std::{
     sync::{
@@ -19,13 +24,10 @@ use std::{
 };
 use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
 
-const MAX_TEXT: usize = 10 * 1024 * 1024;
+#[cfg(test)]
+use crate::failure_report::{decimal, MAX_TEXT};
 const RECIPIENT_PAGE: &str = "SELECT ordinal,address,state,uncertain,next_attempt_at,rcpt_reply,data_reply,reason,diagnostic,changed FROM td_mta.recipients WHERE account=$1 AND submission_id=$2 AND ordinal >= $3 ORDER BY ordinal LIMIT 100";
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
-/// A compact notice's text and message stay this small, so storing one past
-/// the account's quota overshoots it by a fixed amount.
-const COMPACT_TEXT: usize = 4 * 1024;
-const COMPACT_MESSAGE: usize = 16 * 1024;
 /// Failed or unknown recipients a compact notice names.
 const COMPACT_ADDRESSES: i64 = 8;
 /// Older completed submissions get a compact notice even when a full one
@@ -63,36 +65,38 @@ fn publication_error(error: publication::Error) -> Error {
         _ => Error::Integrity,
     }
 }
-fn append(text: &mut String, value: &str) -> Result<(), Error> {
-    if text
-        .len()
-        .checked_add(value.len())
-        .is_none_or(|n| n > MAX_TEXT)
-    {
-        return Err(Error::Capacity);
+impl crate::failure_report::Text for String {
+    fn len(&self) -> usize {
+        String::len(self)
     }
-    text.try_reserve(value.len()).map_err(|_| Error::Capacity)?;
-    text.push_str(value);
-    Ok(())
+    fn put(&mut self, value: &str) -> Result<(), ReportError> {
+        let admission = td_alloc::Alloc::UNLIMITED;
+        td_alloc::push_str_in(&admission, self, value).map_err(|_| ReportError::Capacity)
+    }
 }
-fn detail(text: &mut String, label: &str, value: &str, maximum: usize) -> Result<(), Error> {
-    if value.len() > maximum {
-        return Err(Error::Integrity);
+impl From<Error> for NoticeError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Connection(_) => Self::Connection,
+            Error::Owner(_) => Self::Owner,
+            Error::Work(error) => Self::Work(error),
+            Error::Policy => Self::Policy,
+            Error::Integrity => Self::Integrity,
+            Error::Capacity => Self::Capacity,
+            Error::Quota => Self::Quota,
+            Error::Database => Self::Database,
+            Error::Crypto => Self::Crypto,
+            Error::Indeterminate => Self::Indeterminate,
+        }
     }
-    append(text, label)?;
-    // Peer text is body data, never a header or terminal control sequence.
-    for c in value.chars() {
-        let mut bytes = [0; 4];
-        append(
-            text,
-            if c.is_control() {
-                "?"
-            } else {
-                c.encode_utf8(&mut bytes)
-            },
-        )?;
+}
+impl From<ReportError> for Error {
+    fn from(value: ReportError) -> Self {
+        match value {
+            ReportError::Integrity => Self::Integrity,
+            ReportError::Capacity => Self::Capacity,
+        }
     }
-    append(text, "\n")
 }
 fn recipient(text: &mut String, row: &Row, ordinal: usize) -> Result<(), Error> {
     if field::<i64>(*row, 0)? != ordinal as i64 || field::<Option<i64>>(*row, 4)?.is_some() {
@@ -109,53 +113,9 @@ fn recipient(text: &mut String, row: &Row, ordinal: usize) -> Result<(), Error> 
             reason: field(*row, 7)?,
             diagnostic: field(*row, 8)?,
         },
-    )
+    )?;
+    Ok(())
 }
-struct Recipient<'a> {
-    address: &'a str,
-    state: i64,
-    uncertain: i64,
-    rcpt: Option<&'a str>,
-    data: Option<&'a str>,
-    reason: i64,
-    diagnostic: &'a str,
-}
-fn reason_text(reason: i64) -> Result<&'static str, Error> {
-    Ok(match reason {
-        0 => "None",
-        1 => "Temporary SMTP refusal",
-        2 => "Permanent SMTP refusal",
-        3 => "Network failure",
-        4 => "TLS failure",
-        5 => "Authentication failure",
-        6 => "Delivery deadline expired",
-        7 => "Canceled",
-        8 => "Protocol failure",
-        9 => "Uncertain delivery",
-        10 => "Restored backup; delivery uncertain; resend disabled",
-        _ => return Err(Error::Integrity),
-    })
-}
-
-fn render_recipient(text: &mut String, row: Recipient<'_>) -> Result<(), Error> {
-    let status = match (row.state, row.uncertain) {
-        (4, 0 | 1) => "Accepted by the relay; final mailbox delivery is not confirmed.\n",
-        (5, 0) => "Failed; no further delivery attempts are scheduled.\n",
-        (6, 0) => "Canceled.\n",
-        (7, 1) => "Delivery outcome unknown; the recipient may have received this message.\n",
-        _ => return Err(Error::Integrity),
-    };
-    detail(text, "\nRecipient: ", row.address, 254)?;
-    append(text, status)?;
-    detail(text, "Reason: ", reason_text(row.reason)?, 64)?;
-    for (reply, label) in [(row.rcpt, "RCPT reply: "), (row.data, "Message reply: ")] {
-        if let Some(reply) = reply {
-            detail(text, label, reply, 4096)?;
-        }
-    }
-    detail(text, "Diagnostic: ", row.diagnostic, 512)
-}
-
 /// Publish at most one notice. A retry takes the same account lock before
 /// selecting Pending again: Stored is the receipt, even if its Email was deleted.
 /// A lost COMMIT response needs no replay token or generated-ID retention because
@@ -233,13 +193,14 @@ pub fn publish_next(
                 crate::postgres_sequence::Error::Database => Error::Database,
             })?;
         let mailbox = inbox(client, account, old)?;
-        let heading = format!("Local delivery report\nSubmission: {submission}\nOriginal Email: {original}\n\nNo further attempts are scheduled for this submission.\nAn unknown outcome is not proof of failure; resending may deliver a duplicate.\n");
+        let mut storage = [0; 512];
+        let heading = heading(&mut storage, submission, original)?;
         // A recent notice reports every recipient in full; an older one, or
         // one its size or the account's quota refuses, is stored compact.
         let mut text = String::new();
         let mut full = now.saturating_sub(completed_at) <= FULL_WINDOW_MS;
         if full {
-            append(&mut text, &heading)?;
+            append(&mut text, heading)?;
             let built = (|| {
                 for start in (0..count).step_by(100) {
                     let rows = client
@@ -299,13 +260,15 @@ pub fn publish_next(
         let email = EmailId::from_bytes(id()?);
         let blob = BlobId::from_bytes(id()?);
         let thread = ThreadId::from_bytes(id()?);
-        let message_id = format!("notice-{email}@localhost.invalid");
+        let mut id_storage = [0; 64];
+        let message_id =
+            quota_notice::message_id(email, &mut id_storage).map_err(|_| Error::Capacity)?;
         let mut prepared = None;
         if full {
             match render(
                 &admission,
                 &text,
-                &message_id,
+                message_id,
                 now,
                 MAX_MESSAGE,
                 &clock,
@@ -333,11 +296,11 @@ pub fn publish_next(
         let (bytes, digest, interpretation, usage) = match prepared {
             Some(prepared) => prepared,
             None => {
-                let compact = compact_text(client, account, submission, &heading, count, old)?;
+                let compact = compact_text(client, account, submission, heading, count, old)?;
                 let bytes = render(
                     &admission,
                     &compact,
-                    &message_id,
+                    message_id,
                     now,
                     COMPACT_MESSAGE,
                     &clock,
@@ -362,7 +325,7 @@ pub fn publish_next(
                 email,
                 blob,
                 thread,
-                message_id: &message_id,
+                message_id,
                 bytes: &bytes,
                 digest: &digest,
                 interpretation: interpretation.as_ref(),
@@ -506,45 +469,6 @@ pub(crate) struct Refused<'a> {
     /// The account sequence observed under the caller's row lock.
     pub old: u64,
 }
-/// Recipient addresses a refused-delivery notice names.
-const REFUSED_ADDRESSES: usize = 8;
-const REFUSED_HEADING: &str = "Local delivery report\n\nA message to this account was not stored: the account's mail storage\nquota is full. Other local recipients of the same delivery received it,\nso the sending server was told it was delivered and will normally not\nsend it again. Delete mail to make room for new messages.\n\n";
-
-fn refused_text(
-    admission: &td_alloc::Alloc,
-    reverse_path: &str,
-    recipients: &[String],
-    length: u64,
-) -> Result<String, Error> {
-    let mut text = String::new();
-    td_alloc::reserve_string_in(admission, &mut text, COMPACT_TEXT).map_err(|_| Error::Capacity)?;
-    append(&mut text, REFUSED_HEADING)?;
-    let sender = if reverse_path.is_empty() {
-        "(none)"
-    } else {
-        reverse_path
-    };
-    detail(&mut text, "Sender (unverified): ", sender, 254)?;
-    let mut buffer = [0; 20];
-    append(&mut text, "Size: ")?;
-    append(&mut text, decimal(length, &mut buffer))?;
-    append(&mut text, " bytes\n")?;
-    for address in recipients.iter().take(REFUSED_ADDRESSES) {
-        detail(&mut text, "Recipient: ", address, 254)?;
-    }
-    if let Some(more) = recipients.len().checked_sub(REFUSED_ADDRESSES) {
-        if more > 0 {
-            append(&mut text, "Further recipients: ")?;
-            append(&mut text, decimal(more as u64, &mut buffer))?;
-            append(&mut text, "\n")?;
-        }
-    }
-    if text.len() > COMPACT_TEXT {
-        return Err(Error::Integrity);
-    }
-    Ok(text)
-}
-
 /// Store a compact notice in an account whose quota refused an incoming
 /// message that another local account of the same DATA transaction received.
 /// The caller holds the selection and this account's row lock, and commits.
@@ -556,12 +480,20 @@ pub(crate) fn store_refused(
     refused: Refused<'_>,
     deadline: Instant,
 ) -> Result<(EmailId, u64), Error> {
-    let text = refused_text(
-        admission,
+    let mut storage = [0; COMPACT_TEXT];
+    let text = quota_notice::refused_text(
+        &mut storage,
         refused.reverse_path,
-        refused.recipients,
+        refused
+            .recipients
+            .iter()
+            .map(|address| Ok(address.as_str())),
         refused.length,
-    )?;
+    )
+    .map_err(|e| match e {
+        ports::Error::Corrupt => Error::Integrity,
+        _ => Error::Work(e),
+    })?;
     let account_id = refused.binding.account();
     let account = account_id.as_bytes().as_slice();
     let next =
@@ -595,11 +527,8 @@ pub(crate) fn store_refused(
         ThreadId::from_bytes(thread),
     );
     let mut id_storage = [0; 64];
-    let message_id = td_alloc::format_into(
-        &mut id_storage,
-        format_args!("notice-{email}@localhost.invalid"),
-    )
-    .map_err(|_| Error::Capacity)?;
+    let message_id =
+        quota_notice::message_id(email, &mut id_storage).map_err(|_| Error::Capacity)?;
     let clock = RuntimeClock::new();
     let left = deadline
         .checked_duration_since(Instant::now())
@@ -621,7 +550,7 @@ pub(crate) fn store_refused(
     );
     let bytes = render(
         admission,
-        &text,
+        text,
         message_id,
         now,
         COMPACT_MESSAGE,
@@ -677,11 +606,10 @@ fn margin(
     caps: crate::postgres_configuration::SharedQuotas,
     notices: u64,
 ) -> crate::postgres_configuration::SharedQuotas {
+    let (body_bytes, blob_count) = quota_notice::margin(caps.body_bytes, caps.blob_count, notices);
     crate::postgres_configuration::SharedQuotas {
-        body_bytes: caps
-            .body_bytes
-            .saturating_add(notices.saturating_mul(COMPACT_MESSAGE as u64)),
-        blob_count: caps.blob_count.saturating_add(notices),
+        body_bytes,
+        blob_count,
         ..caps
     }
 }
@@ -704,31 +632,10 @@ fn render(
     meter: &mut Meter,
 ) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    compose_text::compose(
-        &Message {
-            from: Address {
-                name: "Mail Delivery System",
-                email: "postmaster@localhost.invalid",
-            },
-            to: &[],
-            cc: &[],
-            bcc: &[],
-            reply_to: &[],
-            subject: "Delivery status report",
-            message_id,
-            in_reply_to: &[],
-            references: &[],
-            sent_at_ms: now,
-            text,
-        },
-        maximum as u64,
-        clock,
-        meter,
-        |chunk| {
-            td_alloc::extend_from_slice_in(admission, &mut bytes, chunk)
-                .map_err(|_| ports::Error::Capacity)
-        },
-    )
+    quota_notice::render(text, message_id, now, maximum, clock, meter, |chunk| {
+        td_alloc::extend_from_slice_in(admission, &mut bytes, chunk)
+            .map_err(|_| ports::Error::Capacity)
+    })
     .map_err(Error::Work)?;
     Ok(bytes)
 }
@@ -742,45 +649,6 @@ fn seal(
     let digest = hash.finish().map_err(|_| Error::Crypto)?;
     let interpretation = crate::postgres_mime_evidence::prepare(bytes, &digest, deadline);
     Ok((digest, interpretation))
-}
-
-fn decimal(mut value: u64, buffer: &mut [u8; 20]) -> &str {
-    let mut start = buffer.len();
-    loop {
-        start -= 1;
-        if let Some(digit) = buffer.get_mut(start) {
-            *digit = b'0' + (value % 10) as u8;
-        }
-        value /= 10;
-        if value == 0 || start == 0 {
-            break;
-        }
-    }
-    buffer
-        .get(start..)
-        .and_then(|digits| std::str::from_utf8(digits).ok())
-        .unwrap_or("0")
-}
-
-fn outcome(state: i64, uncertain: i64) -> Result<&'static str, Error> {
-    Ok(match (state, uncertain) {
-        (4, 0) => "Accepted by the relay: ",
-        (4, 1) => "Accepted by the relay, outcome uncertain: ",
-        (5, 0) => "Failed: ",
-        (6, 0) => "Canceled: ",
-        (7, 1) => "Delivery outcome unknown: ",
-        _ => return Err(Error::Integrity),
-    })
-}
-
-const COMPACT_INTRO: &str = "\nThis compact report omits per-recipient replies. The submission's\ndelivery status keeps them until the submission is retired, which may\nalready have happened.\n\n";
-
-fn count_line(text: &mut String, state: i64, uncertain: i64, number: i64) -> Result<(), Error> {
-    append(text, outcome(state, uncertain)?)?;
-    let mut buffer = [0; 20];
-    let number = u64::try_from(number).map_err(|_| Error::Integrity)?;
-    append(text, decimal(number, &mut buffer))?;
-    append(text, "\n")
 }
 
 /// Counts by outcome and the first Failed or unknown recipients: never more
@@ -863,9 +731,12 @@ mod tests {
     fn compact_worst_case_fits_its_fixed_bounds() {
         let submission = SubmissionId::from_bytes([0xff; 16]);
         let original = EmailId::from_bytes([0xff; 16]);
-        let heading = format!("Local delivery report\nSubmission: {submission}\nOriginal Email: {original}\n\nNo further attempts are scheduled for this submission.\nAn unknown outcome is not proof of failure; resending may deliver a duplicate.\n");
+        let expected = format!("Local delivery report\nSubmission: {submission}\nOriginal Email: {original}\n\nNo further attempts are scheduled for this submission.\nAn unknown outcome is not proof of failure; resending may deliver a duplicate.\n");
         let mut text = String::new();
-        append(&mut text, &heading).unwrap();
+        let mut storage = [0; 512];
+        let heading = heading(&mut storage, submission, original).unwrap();
+        assert_eq!(heading, expected);
+        append(&mut text, heading).unwrap();
         append(&mut text, COMPACT_INTRO).unwrap();
         for (state, uncertain) in [(4, 0), (4, 1), (5, 0), (6, 0), (7, 1)] {
             count_line(&mut text, state, uncertain, 1000).unwrap();
@@ -902,10 +773,10 @@ mod tests {
         )
         .unwrap();
         assert!(bytes.len() <= COMPACT_MESSAGE);
-        assert_eq!(outcome(5, 1), Err(Error::Integrity));
+        assert_eq!(outcome(5, 1), Err(ReportError::Integrity));
         assert_eq!(
             count_line(&mut String::new(), 5, 0, -1),
-            Err(Error::Integrity)
+            Err(ReportError::Integrity)
         );
     }
     #[test]
@@ -943,28 +814,41 @@ mod tests {
     }
     #[test]
     fn refused_notice_text_stays_compact_with_a_null_sender_and_many_recipients() {
+        use quota_notice::REFUSED_ADDRESSES;
+        let mut storage = [0; COMPACT_TEXT];
         let address = format!("{}\u{1b}", "a".repeat(253));
         let recipients = vec![address; 1000];
-        let text = refused_text(&td_alloc::Alloc::new(1), "", &recipients, u64::MAX).unwrap();
+        let text = quota_notice::refused_text(
+            &mut storage,
+            "",
+            recipients.iter().map(|v| Ok(v.as_str())),
+            u64::MAX,
+        )
+        .unwrap();
         assert!(text.contains("Sender (unverified): (none)\n"), "{text}");
         assert!(text.contains(&format!("Size: {} bytes\n", u64::MAX)));
         assert_eq!(text.matches("Recipient: ").count(), REFUSED_ADDRESSES);
         assert!(text.contains("Further recipients: 992\n"), "{text}");
         assert!(!text.contains('\u{1b}'));
         assert!(text.len() <= COMPACT_TEXT, "{}", text.len());
-        let few = refused_text(
-            &td_alloc::Alloc::new(1),
+        let few = quota_notice::refused_text(
+            &mut storage,
             "sender@example.test",
-            recipients.get(..2).unwrap(),
+            recipients.iter().take(2).map(|v| Ok(v.as_str())),
             7,
         )
         .unwrap();
         assert!(few.contains("Sender (unverified): sender@example.test\n"));
         assert!(!few.contains("Further recipients"));
-        let too_long = vec!["b".repeat(255)];
+        let too_long = ["b".repeat(255)];
         assert_eq!(
-            refused_text(&td_alloc::Alloc::new(1), "", &too_long, 1),
-            Err(Error::Integrity)
+            quota_notice::refused_text(
+                &mut storage,
+                "",
+                too_long.iter().map(|v| Ok(v.as_str())),
+                1
+            ),
+            Err(ports::Error::Corrupt)
         );
     }
     #[test]
@@ -1035,7 +919,7 @@ mod tests {
                         ..row()
                     }
                 ),
-                Err(Error::Integrity)
+                Err(ReportError::Integrity)
             );
         }
     }
@@ -1071,7 +955,7 @@ mod tests {
                     ..row()
                 }
             ),
-            Err(Error::Integrity)
+            Err(ReportError::Integrity)
         );
     }
 }

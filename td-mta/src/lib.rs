@@ -304,8 +304,10 @@ pub mod postgres_smtp_storage;
 pub mod postgres_uploads;
 pub mod postgres_usage_audit;
 
+mod failure_report;
 mod mailbox_name;
 pub mod postgres_mailbox_set;
+mod quota_notice;
 mod receiving_data;
 mod receiving_headers;
 mod receiving_input;

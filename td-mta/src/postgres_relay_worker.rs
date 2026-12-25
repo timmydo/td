@@ -279,7 +279,9 @@ impl Worker<'_, '_> {
             if let Err(error) = notice {
                 state.active = true;
                 control.log(
-                    crate::observability::Kind::DeliveryNoticeDeferred { error },
+                    crate::observability::Kind::DeliveryNoticeDeferred {
+                        error: error.into(),
+                    },
                     None,
                     None,
                 );
