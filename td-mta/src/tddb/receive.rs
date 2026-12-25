@@ -1,6 +1,7 @@
 //! Received mail: each message becomes durable in one transaction for all
 //! its accounts, before the sender is told so.
 use super::{
+    publish::{left, refusal, until, Stop},
     service::{client_error, id, role_mailbox, sequence, sequence_within, uint, Service},
     RoleSocket,
 };
@@ -21,15 +22,10 @@ use crate::{
     smtp_ingress::{Ingress, Publication},
     smtp_storage::{Begin, Commits, Completion, Failure, Job, Recipient, Storage},
 };
-use std::{
-    net::IpAddr,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{net::IpAddr, sync::Arc, time::Instant};
 use td_alloc::Alloc;
 use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
 use td_db_client::{
-    client::Resolved,
     wire::{AbortReason, Arg, CallIn, BLOB_DATA_MAX, UPLOAD_TIMEOUT_MAX_MS},
     Transport,
 };
@@ -37,13 +33,11 @@ use td_db_types::Value;
 use td_mta_schema::{
     abort,
     snapshot::{self, rows, singleton},
-    write::{Attempt, Failure as Refused, Pending, Role, Writer},
+    write::{Failure as Refused, Role, Writer},
 };
 
 /// The most folders an account has.
 const MAX_MAILBOXES: usize = 256;
-/// How long to leave a busy store alone.
-const PAUSE: Duration = Duration::from_millis(3);
 
 /// What one message may bring and use.
 #[derive(Clone, Copy)]
@@ -310,26 +304,6 @@ impl Job for Incoming<'_, '_> {
     }
 }
 
-/// Why an attempt stored nothing, as far as is known.
-enum Stop {
-    /// It certainly stored nothing, and may be made again.
-    Again,
-    /// It may have stored the message, and the store does not say.
-    Unknown,
-    /// It certainly stored nothing.
-    Refused(Error),
-}
-impl From<Error> for Stop {
-    fn from(error: Error) -> Self {
-        Self::Refused(error)
-    }
-}
-impl From<td_alloc::Error> for Stop {
-    fn from(_: td_alloc::Error) -> Self {
-        Self::Refused(Error::Capacity)
-    }
-}
-
 struct Target<'a> {
     account: AccountId,
     recipients: Vec<Value<'a>>,
@@ -402,34 +376,12 @@ impl Delivery<'_> {
                 }) => {}
                 Err(Refused::Unknown { pending, .. }) => {
                     drop(db);
-                    self.settle(&pending, entropy)?;
+                    service.settle(&pending, self.job, entropy)?;
                     return self.commits(&places);
                 }
                 Err(error) => return Err(refusal(error).into()),
             }
         }
-    }
-
-    /// Ask the store what became of a transaction whose answer was lost.
-    fn settle(&self, pending: &Pending, entropy: &mut SystemEntropy) -> Result<(), Stop> {
-        while Instant::now() < self.job {
-            let connected = self
-                .backend
-                .service
-                .connect(pending.role(), self.job, entropy);
-            if let Ok(mut db) = connected {
-                match db.resolve(pending) {
-                    Some(Resolved::Committed { .. }) => return Ok(()),
-                    Some(Resolved::Absent | Resolved::Aborted(AbortReason::Abandoned)) => {
-                        return Err(Stop::Again)
-                    }
-                    Some(Resolved::Refused(_) | Resolved::Lost(_)) => {}
-                    Some(Resolved::Aborted(_) | Resolved::Forgotten) | None => break,
-                }
-            }
-            std::thread::sleep(PAUSE);
-        }
-        Err(Stop::Unknown)
     }
 
     fn commits(&self, places: &[Place]) -> Result<Commits, Stop> {
@@ -445,18 +397,13 @@ impl Delivery<'_> {
         Commits::new(commits).map_err(|_| Stop::Unknown)
     }
 
-    fn left(&self) -> u32 {
-        let left = self.job.saturating_duration_since(Instant::now());
-        u32::try_from(left.as_millis()).unwrap_or(u32::MAX)
-    }
-
     fn upload<T: Transport>(
         &self,
         db: &mut Writer<'_, T>,
         meter: &mut Meter,
     ) -> Result<[u8; 32], Stop> {
         let bytes = &self.content.bytes;
-        let timeout = self.left().clamp(1, UPLOAD_TIMEOUT_MAX_MS);
+        let timeout = left(self.job).clamp(1, UPLOAD_TIMEOUT_MAX_MS);
         db.blob_begin(bytes.len() as u64, &self.digest, timeout)
             .map_err(client_error)?;
         for part in bytes.chunks(BLOB_DATA_MAX) {
@@ -674,29 +621,7 @@ impl Delivery<'_> {
             let statement = db.statement(name).ok_or(Error::Corrupt)?;
             calls.push(CallIn { statement, args });
         }
-        let permit = |attempt| {
-            if attempt == Attempt::Busy {
-                std::thread::sleep(PAUSE);
-            }
-            self.left()
-        };
-        Ok(db.publish(&calls, permit, |_, _| ()))
-    }
-}
-
-fn refusal(error: Refused) -> Error {
-    match error {
-        Refused::Client(error) => client_error(error),
-        Refused::Stopped => Error::Deadline,
-        Refused::Aborted { reason, .. } => match reason {
-            AbortReason::Constraint(abort::QUOTA) => Error::Quota,
-            AbortReason::Constraint(abort::POLICY) => Error::Forbidden,
-            AbortReason::Constraint(abort::CAPACITY) | AbortReason::Space => Error::Capacity,
-            AbortReason::Constraint(_) => Error::Corrupt,
-            AbortReason::Deadline => Error::Deadline,
-            _ => Error::Busy,
-        },
-        Refused::Exhausted | Refused::Unknown { .. } => Error::Busy,
+        Ok(db.publish(&calls, until(self.job), |_, _| ()))
     }
 }
 
@@ -805,21 +730,5 @@ mod tests {
             names.see("Other", true);
         }
         assert_eq!(names.free(), None);
-    }
-
-    #[test]
-    fn a_refused_transaction_says_whose_fault_it_was() {
-        let abort = |code| {
-            refusal(Refused::Aborted {
-                reason: AbortReason::Constraint(code),
-                call: 0,
-            })
-        };
-        assert_eq!(abort(abort::QUOTA), Error::Quota);
-        assert_eq!(abort(abort::POLICY), Error::Forbidden);
-        assert_eq!(abort(abort::CAPACITY), Error::Capacity);
-        assert_eq!(abort(u16::MAX), Error::Corrupt);
-        assert_eq!(refusal(Refused::Stopped), Error::Deadline);
-        assert_eq!(refusal(Refused::Exhausted), Error::Busy);
     }
 }
