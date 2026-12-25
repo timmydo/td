@@ -147,7 +147,7 @@ pub(in super::super) fn inventory(
         let table = sessions.lock().map_err(|_| invalid())?;
         (
             table.appliance,
-            table.passkeys.as_ref().map(|p| p.store.fingerprints()),
+            table.passkeys.as_ref().map(|p| p.fingerprints()),
         )
     };
     page.text("<div class=\"row\"><h1>Keys</h1><a href=\"?keys\">Refresh</a></div><p>Compare the full SHA-256 fingerprints before changing access. Key changes require SSH or server administration.</p>")?;
@@ -164,9 +164,9 @@ pub(in super::super) fn inventory(
             }
             page.text("<details><summary>Manage passkeys</summary>")?;
             if appliance {
-                page.text("<p>Use the operator SSH connection. Register a new passkey with <code>register-passkey CODE</code>. Run <code>revoke-review</code> to end all sessions and cancel pending requests. <code>revoke-passkeys</code> also removes every registered passkey.</p>")?;
+                page.text("<p>Use the operator SSH connection. Approve a new passkey with <code>register-passkey CODE</code>. Run <code>revoke-review</code> to end all sessions and cancel pending requests. <code>revoke-passkeys</code> also removes every registered passkey.</p>")?;
             } else {
-                page.text("<p>As the handler user, run <code>td-forge register-passkey RUN CODE</code> to register a new passkey. Run <code>td-forge revoke-review RUN</code> to end all sessions and cancel pending requests. <code>td-forge revoke-passkeys RUN</code> also removes every registered passkey. Replace RUN with the private review runtime directory.</p>")?;
+                page.text("<p>As the handler user, run <code>td-forge register-passkey RUN CODE</code> to approve a new passkey. Run <code>td-forge revoke-review RUN</code> to end all sessions and cancel pending requests. <code>td-forge revoke-passkeys RUN</code> also removes every registered passkey. Replace RUN with the private review runtime directory.</p>")?;
             }
             page.text("</details>")?;
         }

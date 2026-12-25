@@ -1855,7 +1855,9 @@ td-forge review-scgi /srv/forge/private review.example.org alex /run/td-review
 On your own browser check the private HTTPS address, then choose
 **Get pairing code**. Run the command shown on that device. Never
 approve someone else's code. On the td appliance use your own SSH
-client and the appliance's SSH hostname.
+client and the appliance's SSH hostname. The command cannot tell a
+mistyped or expired code from a good one; the browser then answers
+**Pairing incomplete**.
 
 ```sh
 ssh td-git@review.example.org pair-review "$code"
@@ -1907,7 +1909,9 @@ Start the database first. Leave the option off to keep SSH pairing alone.
    run `ssh td-git@review.example.org register-passkey CODE` using the 32 hex digits
    shown on your browser. Never register a code sent by anyone else.
    On other hosts run `td-forge register-passkey /run/td-review CODE`
-   as the handler user.
+   as the handler user. Then choose **Register passkey** in the same
+   browser, still within the five minutes. If the page returns, the
+   code it shows is not approved.
 3. Choose **Use a passkey**, then **Sign in with passkey**. Verify
    on your device to open a 24-hour review session. Repeat this last
    step for future sign-ins. A passkey can approve and land changes

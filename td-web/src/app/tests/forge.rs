@@ -608,6 +608,16 @@ fn qualify_passkey() {
                 "private",
                 code.split_ascii_whitespace().last().unwrap(),
             ]);
+            // The button carries the proposal, whose JSON opens it.
+            let submit = button(&app, "passkey", "ey");
+            press(&mut app, submit);
+            wait(&mut app, |a| a.current.task.is_none());
+            relaid(&mut app);
+            assert!(
+                page_text(&app).contains("Passkey registered"),
+                "{}",
+                page_text(&app)
+            );
         }
     }
     assert!(page_text(&app).contains("Signed in"), "{}", page_text(&app));

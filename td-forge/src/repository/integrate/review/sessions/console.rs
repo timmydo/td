@@ -140,7 +140,7 @@ impl Hub {
             root: table
                 .passkeys
                 .as_ref()
-                .map(|k| k.store.root.try_clone())
+                .map(|store| store.root.try_clone())
                 .transpose()?,
             slots: Mutex::new(std::array::from_fn(|_| None)),
         })
@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn one_cookie_and_one_use_per_exchange() {
         let now = Instant::now();
-        let mut table = Sessions::new();
+        let mut table = Sessions::new().unwrap();
         let owner = cookie(&format!(
             "{COOKIE}={}",
             Sessions::activate(&mut table.active, now).unwrap()

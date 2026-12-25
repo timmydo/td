@@ -87,6 +87,8 @@ struct Key {
     secret: SecretKey,
     handle: Vec<u8>,
     id: Vec<u8>,
+    waiting: String,
+    form: String,
 }
 
 impl Key {
@@ -129,15 +131,36 @@ impl Key {
             .0;
         assert_eq!(code.len(), 32);
         visit_at(fd, host, "", cookie(&page), "", host, 401);
-        (
-            Self {
-                host,
-                secret,
-                handle,
-                id,
-            },
-            code.to_owned(),
+        assert!(proposal.contains(&form.replacen('=', "\" value=\"", 1)));
+        let key = Self {
+            host,
+            secret,
+            handle,
+            id,
+            waiting: cookie(&page).to_owned(),
+            form,
+        };
+        assert!(key.finish(fd, 200).contains(code));
+        (key, code.to_owned())
+    }
+
+    /// Sends the proposal again, as its page does after the approval.
+    fn finish(&self, fd: &fs::File, status: u16) -> String {
+        visit_at(
+            fd,
+            self.host,
+            "",
+            &self.waiting,
+            &self.form,
+            self.host,
+            status,
         )
+    }
+
+    fn enroll(&self, f: &Fixture, fd: &fs::File, code: &str) {
+        f.run(&["register-passkey", "gateway", code]);
+        let done = self.finish(fd, 200);
+        assert!(done.contains("Passkey registered") && done.contains("Max-Age=0\r\n"));
     }
 
     fn assertion(&self, json: &str, auth: &[u8]) -> String {
@@ -203,7 +226,7 @@ fn console_only_reaches_configured_devboxes_from_a_paired_browser() {
     let page = get();
     assert!(page.contains("data-box=\"lab\"") && !page.contains("127.0.0.1"));
     let (key, code) = Key::propose(&fd, 1);
-    f.run(&["register-passkey", "gateway", &code]);
+    key.enroll(&f, &fd, &code);
     let passkey = key.login(&fd, 1, 200);
     assert_eq!(visit(&fd, "devboxes", &passkey, "", HOST, 200), page);
     let script = page
@@ -235,7 +258,7 @@ fn a_new_host_revokes_the_old_hosts_passkeys_and_sessions() {
     let store = Store::new();
     let (service, fd) = configured(&f, USER, &store.options());
     let (key, code) = Key::propose(&fd, 1);
-    f.run(&["register-passkey", "gateway", &code]);
+    key.enroll(&f, &fd, &code);
     let session = key.login(&fd, 1, 200);
     let paired = pair(&f, &fd);
     let record = store.0.join("host");
@@ -253,7 +276,7 @@ fn a_new_host_revokes_the_old_hosts_passkeys_and_sessions() {
     }
     key.login_at(&fd, RENAMED, 3, 403);
     let (renamed, code) = Key::propose_at(&fd, RENAMED, 2, "td-forge register-passkey RUN ");
-    f.run(&["register-passkey", "gateway", &code]);
+    renamed.enroll(&f, &fd, &code);
     renamed.login(&fd, 1, 200);
     // Renaming back does not restore the first host's key.
     drop(service);
@@ -263,7 +286,7 @@ fn a_new_host_revokes_the_old_hosts_passkeys_and_sessions() {
     // A crash between the reset and the record repeats the reset.
     td_fs::replace(&record, RENAMED.as_bytes(), 0o600).unwrap();
     let (key, code) = Key::propose(&fd, 3);
-    f.run(&["register-passkey", "gateway", &code]);
+    key.enroll(&f, &fd, &code);
     drop(service);
     let (_service, fd) = configured(&f, USER, &store.options());
     key.login(&fd, 1, 403);
@@ -283,6 +306,8 @@ fn private_inventory_shows_only_registered_fingerprints() {
     let (key, code) = Key::propose(&fd, 1);
     assert!(keys().contains("No registered passkeys"));
     f.run(&["register-passkey", "gateway", &code]);
+    assert!(keys().contains("No registered passkeys"));
+    key.finish(&fd, 200);
     let inventory = keys();
     let point = key.secret.public_key().unwrap();
     let digest = td_encoding::base64(&Sha256::digest(&point));
@@ -316,12 +341,84 @@ fn appliance_approval_uses_the_configured_review_host() {
         .unwrap()
         .0;
     f.run(&["pair-review", "gateway", code]);
-    let (_, code) = Key::propose_using(
+    let (key, code) = Key::propose_using(
         &fd,
         1,
         "<code>ssh td-git@review.example.org register-passkey ",
     );
+    key.enroll(&f, &fd, &code);
+}
+
+/// More strangers than any table ever held start signing in, some offering
+/// a key of their own. None of them takes the owner's place.
+#[test]
+#[ignore = "requires host Git"]
+fn strangers_cannot_keep_the_owner_out() {
+    let (f, _) = start("sha1", "split");
+    let store = Store::new();
+    let (_service, fd) = configured(&f, USER, &store.options());
+    let flood = || {
+        for number in 0..80 {
+            visit(&fd, "", "", "pair=start", HOST, 200);
+            prompt(&fd, "signin");
+            if number >= 70 {
+                Key::propose(&fd, number);
+            }
+        }
+    };
+    flood();
+    let (key, code) = Key::propose(&fd, 1);
+    flood();
+    key.enroll(&f, &fd, &code);
+    flood();
+    let session = key.login(&fd, 1, 200);
+    let paired = pair(&f, &fd);
+    flood();
+    for cookie in [&session, &paired] {
+        visit(&fd, "", cookie, "", HOST, 200);
+    }
+}
+
+/// What a waiting browser holds serves its own ceremony, in its own
+/// browser, until the handler's key changes.
+#[test]
+#[ignore = "requires host Git"]
+fn a_waiting_cookie_serves_one_purpose_and_one_handler() {
+    let (f, _) = start("sha256", "candidate");
+    let store = Store::new();
+    let (service, fd) = configured(&f, USER, &store.options());
+    let (key, code) = Key::propose(&fd, 1);
+    let (other, _) = Key::propose(&fd, 2);
     f.run(&["register-passkey", "gateway", &code]);
+    // The approval names one key in one browser.
+    visit(&fd, "", &other.waiting, &key.form, HOST, 403);
+    visit(&fd, "", &key.waiting, &other.form, HOST, 403);
+    visit(&fd, "", "", &key.form, HOST, 403);
+    assert!(other.finish(&fd, 200).contains("Approve this passkey"));
+    visit(&fd, "", &key.waiting, "pair=claim", HOST, 403);
+    key.finish(&fd, 200);
+    key.finish(&fd, 403);
+    let begin = || {
+        let page = prompt(&fd, "signin");
+        let form = key.assertion(&client(&page, "get"), &authenticator(0x0d, 0));
+        (cookie(&page).to_owned(), form)
+    };
+    let (waiting, form) = begin();
+    visit(&fd, "", &waiting, "", HOST, 401);
+    visit(&fd, "", &waiting, "pair=claim", HOST, 403);
+    // A counter of zero never advances: only the memory of the answered
+    // challenge refuses it the second time, signed out or not.
+    let session = visit(&fd, "", &waiting, &form, HOST, 200);
+    visit(&fd, "", cookie(&session), "pair=logout", HOST, 200);
+    visit(&fd, "", &waiting, &form, HOST, 403);
+    let (waiting, form) = begin();
+    f.run(&["revoke-review", "gateway"]);
+    visit(&fd, "", &waiting, &form, HOST, 403);
+    other.finish(&fd, 403);
+    let (waiting, form) = begin();
+    drop(service);
+    let (_service, fd) = configured(&f, USER, &store.options());
+    visit(&fd, "", &waiting, &form, HOST, 403);
 }
 
 #[test]
@@ -339,13 +436,16 @@ fn operator_enrolls_and_resets_passkeys() {
     visit(&fd, "", "", "passkey=register", "other.example", 403);
     visit(&fd, "bad", "", "passkey=signin", HOST, 400);
     let (key, code) = Key::propose(&fd, 1);
-    let enroll = ["register-passkey", "gateway", &code];
+    let approve = ["register-passkey", "gateway", &code];
     f.reject(&["pair-review", "gateway", &code]);
     f.reject(&["register-passkey", "gateway", "abc"]);
     key.login(&fd, 0, 403);
     assert!(!store.0.join("credentials").exists());
-    f.run(&enroll);
-    f.reject(&enroll);
+    f.run(&approve);
+    f.reject(&approve);
+    assert!(!store.0.join("credentials").exists());
+    key.finish(&fd, 200);
+    f.reject(&approve);
     let file = store.0.join("credentials");
     assert_eq!(
         file.metadata().unwrap().permissions().mode() & 0o7777,
@@ -355,7 +455,7 @@ fn operator_enrolls_and_resets_passkeys() {
     visit(&fd, "", &session, "pair=logout", HOST, 200);
     visit(&fd, "", &session, "", HOST, 401);
     let (other, code) = Key::propose(&fd, 2);
-    f.run(&["register-passkey", "gateway", &code]);
+    other.enroll(&f, &fd, &code);
     let session = other.login(&fd, 1, 200);
     f.run(&["revoke-review", "gateway"]);
     visit(&fd, "", &session, "", HOST, 401);
@@ -368,18 +468,47 @@ fn operator_enrolls_and_resets_passkeys() {
     visit(&fd, "", &session, "", HOST, 401);
     key.login(&fd, 1, 403);
     let (duplicate, duplicate_code) = Key::propose(&fd, 1);
-    f.reject(&["register-passkey", "gateway", &duplicate_code]);
+    f.run(&["register-passkey", "gateway", &duplicate_code]);
+    duplicate.finish(&fd, 403);
     duplicate.login(&fd, 2, 403);
     let session = other.login(&fd, 2, 200);
     let paired = pair(&f, &fd);
-    let (_, proposal) = Key::propose(&fd, 3);
+    let (late, proposal) = Key::propose(&fd, 3);
     f.run(&["revoke-passkeys", "gateway"]);
-    f.reject(&["register-passkey", "gateway", &proposal]);
+    f.run(&["register-passkey", "gateway", &proposal]);
+    late.finish(&fd, 403);
     visit(&fd, "", &session, "", HOST, 401);
     visit(&fd, "", &paired, "", HOST, 401);
     key.login(&fd, 3, 403);
     other.login(&fd, 3, 403);
     pair(&f, &fd);
+}
+
+/// An answer sent again is refused before it can put back what the key
+/// reported then.
+#[test]
+#[ignore = "requires host Git"]
+fn a_replayed_answer_changes_no_stored_key() {
+    let (f, _) = start("sha256", "candidate");
+    let store = Store::new();
+    let (_service, fd) = configured(&f, USER, &store.options());
+    let (key, code) = Key::propose(&fd, 1);
+    key.enroll(&f, &fd, &code);
+    let stored = || fs::read(store.0.join("credentials")).unwrap();
+    let begin = |flags| {
+        let page = prompt(&fd, "signin");
+        let form = key.assertion(&client(&page, "get"), &authenticator(flags, 0));
+        (cookie(&page).to_owned(), form)
+    };
+    let (waiting, form) = begin(0x0d);
+    visit(&fd, "", &waiting, &form, HOST, 200);
+    let before = stored();
+    let (later, backed_up) = begin(0x1d);
+    visit(&fd, "", &later, &backed_up, HOST, 200);
+    let after = stored();
+    assert_ne!(after, before);
+    visit(&fd, "", &waiting, &form, HOST, 403);
+    assert_eq!(stored(), after);
 }
 
 #[test]
@@ -389,7 +518,7 @@ fn signature_user_verification_and_browser_binding() {
     let store = Store::new();
     let (_service, fd) = configured(&f, USER, &store.options());
     let (key, code) = Key::propose(&fd, 1);
-    f.run(&["register-passkey", "gateway", &code]);
+    key.enroll(&f, &fd, &code);
     for flags in [0x09, 0x0c, 0x05, 0x15, 0x4d, 0x8d] {
         let page = prompt(&fd, "signin");
         let form = key.assertion(&client(&page, "get"), &authenticator(flags, 0));
@@ -426,6 +555,8 @@ fn signature_user_verification_and_browser_binding() {
     let at = forgery.rfind('.').unwrap() + 1;
     forgery.replace_range(at..at + 1, "A");
     visit(&fd, "", cookie(&page), &forgery, HOST, 403);
+    // A refused answer leaves no trace; one that verified is remembered.
+    visit(&fd, "", cookie(&page), &form, HOST, 200);
     visit(&fd, "", cookie(&page), &form, HOST, 403);
     key.login(&fd, 0, 200);
 }

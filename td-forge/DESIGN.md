@@ -3245,23 +3245,57 @@ an error page, a page cut short or a closed connection goes to stderr,
 the handler's log, as one line with the query, the time it ran and
 what failed; a refused request or a changed review does not.
 
-Only a same-origin POST starts pairing. Give the browser a random
-256-bit cookie and display an independent random 16-hex-digit code
-for the operator to approve over SSH. For pairing and passkey setup
-the appliance shows the full SSH command using `td-git` and the validated
-review hostname. Standalone handlers show the local command with a
-placeholder for the private runtime directory. `pair-review RUN CODE` authorizes
-one pending request through `RUN/operator/control.sock`, an owner-only
-socket inside a private subdirectory. A separate POST from the same
-browser consumes that approval and rotates the cookie before repository
-access. Keep only SHA-256 digests of cookies in memory. The host-only
+Only a same-origin POST starts pairing. It gives the browser a
+[waiting cookie](#waiting-sign-ins) and displays the 16-hex-digit code
+that belongs to it, for the operator to approve over SSH. For pairing
+and passkey setup the appliance shows the full SSH command using
+`td-git` and the validated review hostname. Standalone handlers show the
+local command with a placeholder for the private runtime directory.
+`pair-review RUN CODE` approves a code through
+`RUN/operator/control.sock`, an owner-only socket inside a private
+subdirectory. A separate POST from the browser that holds the cookie
+consumes that approval and replaces the cookie before repository access.
+Keep only SHA-256 digests of session cookies in memory. The host-only
 `__Host-td-review` cookie has Path=/, Secure, HttpOnly and SameSite=Strict.
-Allow 64 pending requests for five minutes and 16 active sessions for
-24 hours from successful claim, measured using the monotonic clock.
-Activity does not extend access. Sign-out removes one pairing or session.
-`revoke-review RUN` and process restart clear all of them. Revocation
-applies to subsequent authorization checks. A previously admitted
-action can still finish. Do not restore a live process from a snapshot.
+Allow 16 active sessions for 24 hours from successful claim. Activity
+does not extend access. Sign-out ends one session, or spends the approval
+of the pairing the browser waits on. `revoke-review RUN` and process
+restart end every session and waiting sign-in. Revocation applies to
+subsequent authorization checks. A previously admitted action can still
+finish. Do not restore a live process from a snapshot: it would forget
+which challenges were answered since.
+
+#### Waiting sign-ins
+
+A visitor who has not signed in takes no place on the server, so no
+number of them keeps the owner out. What a sign-in needs until it
+succeeds is in the browser's cookie: its purpose (pairing, passkey
+sign-in or passkey setup), its expiry five minutes after it started, 32
+random bytes and an HMAC-SHA-256 tag over all three. The tag's key is 32
+random bytes drawn when the handler starts and kept only in memory. One
+handler serves one host, so the key also binds the cookie to that host.
+A restart or a revocation draws another key and thereby refuses every
+cookie issued before. Compare tags and codes in constant time.
+
+The expiry counts from the handler's start on the monotonic clock, as
+every limit here does, so setting the wall clock neither extends nor ends
+a sign-in. Derive the pairing code, the passkey challenge, the user
+handle and the registration code from the cookie with the same key, each
+under its own label. The page shows them, but they reveal nothing of the
+cookie, so they serve only the browser that holds it.
+
+Keep two tables of 64 places in memory. One holds the codes the operator
+approved, each with its command, for five minutes from the approval. The
+other holds the challenges of assertions that verified, until their
+cookies expire. A place is taken only over the operator socket or with a
+registered passkey, and a full table refuses rather than drops an entry.
+A code or challenge is used once and keeps its place until it expires,
+so it can be neither replayed nor approved again.
+
+The handler has no list of the codes it showed. `pair-review` and
+`register-passkey` therefore accept any well-formed code not approved
+already, and a mistyped or expired one shows only in the browser, which
+does not continue. An approved code that no browser holds does nothing.
 
 The paired operator can also open the [browser console](DEVBOXES.md#browser-console)
 for explicitly configured devboxes. The handler's private passkey
@@ -3309,13 +3343,13 @@ database and matching repository available on startup in this mode.
 
 Only same-origin, query-free form POSTs to / can begin a ceremony.
 Use `passkey=register` or `passkey=signin`. Replace any presented
-session with a five-minute pending cookie. Bind each operation and
-fresh random 32-byte challenge to the digest of that cookie. Keep
-32 slots separate from SSH pairing. Consume a challenge on the first
-passkey answer with that cookie. The challenge page has no repository
-data and permits one embedded script by SHA-256 in its content security
-policy. Only this page and the configured devbox console allow script,
-each by its own hash. Use native form submission and
+session with a [waiting cookie](#waiting-sign-ins) for that operation,
+which fixes its 32-byte challenge. Consume a challenge when an assertion
+for it verifies; a refused answer, a repeated one included, changes
+nothing, the key's stored state neither. The challenge page has
+no repository data and permits one embedded script by SHA-256 in its
+content security policy. Only this page and the configured devbox console
+allow script, each by its own hash. Use native form submission and
 keep the 1024-byte limit, even for authenticators with long IDs.
 
 The script requests a discoverable credential with user verification
@@ -3331,12 +3365,15 @@ Require the RP ID hash of HOST, user presence, user verification and
 consistent backup flags. Only creation can carry attested credential
 data. Accept only a canonical ES256 P-256 COSE key with both coordinates
 and validate the point. Ignore unsolicited extensions. Neither a browser
-session nor creation proves the new key is trusted. Display a fresh
-32-hex-digit code for `register-passkey RUN CODE` on the operator
-socket. Only this separate approval within the original five minutes
-can persist the candidate. It starts no session. Trust the operator's
-browser and authenticator for enrollment and local verification. No
-device provenance or hardware protection is established.
+session nor creation proves the new key is trusted. Store nothing of it:
+display a 32-hex-digit code for `register-passkey RUN CODE` on the
+operator socket, and put the answer itself in the page's button. The
+code covers the cookie and every field a record would hold, so an
+approval admits that one key from that one browser. After the approval
+the browser sends the answer again, within the original five minutes; it
+is verified again and only then persisted. It starts no session. Trust
+the operator's browser and authenticator for enrollment and local
+verification. No device provenance or hardware protection is established.
 
 For sign-in require the approved credential ID and handle, unchanged
 backup eligibility and a valid P-256 signature over the original
@@ -3346,7 +3383,7 @@ counter and backup state changes before issuing a fresh 24-hour cookie
 in the same session table as SSH pairing. Sign-out, `revoke-review`
 and a restart for the same host clear the corresponding ephemeral
 state. They preserve registered passkeys. `revoke-passkeys RUN` resets
-the full credential set, all pending requests and all browser
+the full credential set, all waiting sign-ins and all browser
 sessions. Serialize these operations with login. Keep an independent
 SSH operator key for recovery.
 

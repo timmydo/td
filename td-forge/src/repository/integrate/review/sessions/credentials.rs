@@ -17,6 +17,19 @@ pub(super) struct Credential {
     pub count: u32,
 }
 
+impl Credential {
+    /// What an operator approves: every field that would be stored.
+    pub(super) fn digest(&self) -> Digest32 {
+        let mut hash = Sha256::new();
+        hash.update(&self.id);
+        hash.update(&self.handle);
+        hash.update(&self.public);
+        hash.update(&[self.backup]);
+        hash.update(&self.count.to_be_bytes());
+        hash.finalize()
+    }
+}
+
 type Records = [Option<Credential>; MAX_KEYS];
 
 pub(super) struct Store {
@@ -278,35 +291,5 @@ mod tests {
         assert!(store.load().is_err());
         store.reset().unwrap();
         assert!(file.symlink_metadata().unwrap().is_file());
-    }
-
-    #[test]
-    fn challenge_slots_expire_and_recover() {
-        let repo = TempDir::new("forge-ephemeral-repo").unwrap();
-        let root = TempDir::new("forge-ephemeral-keys").unwrap();
-        let mut passkeys = Passkeys::new(Store {
-            root: Runtime::lock(repo.path(), root.path()).unwrap(),
-            binding: [0; 32],
-        });
-        let now = Instant::now();
-        let mut active = [None; 16];
-        for _ in 0..32 {
-            passkeys
-                .submit("review.test", "signin", None, now, &mut active)
-                .unwrap();
-        }
-        assert!(passkeys
-            .submit(
-                "review.test",
-                "signin",
-                None,
-                now + PENDING - Duration::from_secs(1),
-                &mut active
-            )
-            .is_err());
-        passkeys
-            .submit("review.test", "signin", None, now + PENDING, &mut active)
-            .unwrap();
-        assert!(active.iter().all(Option::is_none));
     }
 }

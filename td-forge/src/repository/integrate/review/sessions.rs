@@ -4,13 +4,15 @@ mod console;
 mod credentials;
 mod keys;
 pub(super) use keys::inventory;
+mod waiting;
 mod webauthn;
 use crate::scgi::{self, Runtime, REVIEW_COOKIE as COOKIE};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use webauthn::{Passkeys, Response};
+use waiting::{Purpose, Ticket, Waiting};
+use webauthn::{Challenge, Response};
 
 const PENDING: Duration = Duration::from_secs(300);
 const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
@@ -20,14 +22,12 @@ type Digest32 = [u8; 32];
 struct Link {
     hash: Digest32,
     expires: Instant,
-    code: u64,
-    approved: bool,
 }
 
 pub(super) struct Sessions {
     appliance: bool,
-    passkeys: Option<Passkeys>,
-    pending: [Option<Link>; 64],
+    passkeys: Option<credentials::Store>,
+    waiting: Waiting,
     active: [Option<Link>; 16],
 }
 
@@ -37,7 +37,8 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn cookie(header: &str) -> Option<Digest32> {
+/// The one value the browser presents: a session or a waiting sign-in.
+fn presented(header: &str) -> Option<&str> {
     let mut value = None;
     for pair in header.split(';') {
         let Some((name, raw)) = pair.trim().split_once('=') else {
@@ -47,10 +48,14 @@ fn cookie(header: &str) -> Option<Digest32> {
             if value.is_some() {
                 return None;
             }
-            value = Some(Sha256::digest(&checks::digest(raw).ok()?));
+            value = Some(raw);
         }
     }
     value
+}
+
+fn cookie(header: &str) -> Option<Digest32> {
+    Some(Sha256::digest(&checks::digest(presented(header)?).ok()?))
 }
 
 fn free(entries: &mut [Option<Link>], now: Instant) -> io::Result<&mut Option<Link>> {
@@ -61,58 +66,20 @@ fn free(entries: &mut [Option<Link>], now: Instant) -> io::Result<&mut Option<Li
 }
 
 impl Sessions {
-    fn new() -> Self {
-        Self {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
             appliance: false,
             passkeys: None,
-            pending: [None; 64],
+            waiting: Waiting::new()?,
             active: [None; 16],
-        }
+        })
     }
-    fn begin(&mut self, now: Instant) -> io::Result<(u64, Id)> {
-        free(&mut self.pending, now)?;
-        let code = u64::from_be_bytes(random()?);
-        if self
-            .pending
-            .iter()
-            .flatten()
-            .any(|l| now < l.expires && l.code == code)
-        {
-            return Err(invalid());
-        }
-        let key = random()?;
-        *free(&mut self.pending, now)? = Some(Link {
-            hash: Sha256::digest(&key),
-            code,
-            expires: now + PENDING,
-            approved: false,
-        });
-        Ok((code, Id::Sha256(key)))
-    }
-    fn approve(&mut self, code: u64, now: Instant) -> bool {
-        let Some(link) = self
-            .pending
-            .iter_mut()
-            .flatten()
-            .find(|l| l.code == code && !l.approved && now < l.expires)
-        else {
-            return false;
-        };
-        link.approved = true;
-        true
-    }
-    fn claim(&mut self, hash: Option<Digest32>, now: Instant) -> io::Result<Option<Id>> {
-        let Some(slot) = self.pending.iter_mut().find(|e| {
-            e.is_some_and(|l| {
-                l.approved
-                    && hash.is_some_and(|h| td_primitives::ct::eq(&l.hash, &h))
-                    && now < l.expires
-            })
-        }) else {
+    fn claim(&mut self, ticket: Option<Ticket>, now: Instant) -> io::Result<Option<Id>> {
+        let Some(place) = ticket.and_then(|t| self.waiting.paired(&t, now)) else {
             return Ok(None);
         };
         let key = Self::activate(&mut self.active, now)?;
-        *slot = None;
+        place.spend();
         Ok(Some(key))
     }
     fn activate(active: &mut [Option<Link>], now: Instant) -> io::Result<Id> {
@@ -121,8 +88,6 @@ impl Sessions {
         *active = Some(Link {
             hash: Sha256::digest(&key),
             expires: now + LIFETIME,
-            code: 0,
-            approved: true,
         });
         Ok(Id::Sha256(key))
     }
@@ -133,14 +98,23 @@ impl Sessions {
             .any(|l| hash.is_some_and(|h| td_primitives::ct::eq(&l.hash, &h)) && now < l.expires)
     }
     fn remove(&mut self, hash: Option<Digest32>) {
-        if let Some(keys) = &mut self.passkeys {
-            keys.remove(hash);
-        }
-        for slot in self.pending.iter_mut().chain(&mut self.active) {
+        for slot in &mut self.active {
             if slot.is_some_and(|l| hash.is_some_and(|h| td_primitives::ct::eq(&l.hash, &h))) {
                 *slot = None;
             }
         }
+    }
+    /// Ends the presented session, or the approval its pairing waits on.
+    fn sign_out(&mut self, hash: Option<Digest32>, ticket: Option<Ticket>, now: Instant) {
+        self.remove(hash);
+        if let Some(place) = ticket.and_then(|t| self.waiting.paired(&t, now)) {
+            place.spend();
+        }
+    }
+    /// Sessions end first: a failure to draw a new key must not keep them.
+    fn revoke(&mut self) -> io::Result<()> {
+        self.active.fill(None);
+        self.waiting.revoke()
     }
 }
 
@@ -158,16 +132,17 @@ pub(in super::super) fn control(
 ) -> Result<(), Failure> {
     let mut buffer = [0; 64];
     let (wire, done) = match (command, request) {
-        ("pair-review", Some(s)) if code(s).is_some() => {
-            (s, "Approved browser pairing. Continue in the same browser.")
-        }
+        ("pair-review", Some(s)) if code(s).is_some() => (
+            s,
+            "Approved this pairing code for five minutes. Continue in the browser that shows it.",
+        ),
         ("revoke-review", None) => (
             "revoke",
             "Revoked all browser sessions and pending requests.",
         ),
         ("register-passkey", Some(s)) if enrollment(s).is_some() => (
             format_into(&mut buffer, format_args!("register {s}")).map_err(|_| invalid())?,
-            "Registered passkey. Sign in with the passkey to open reviews.",
+            "Approved this passkey code for five minutes. Continue in the browser that shows it.",
         ),
         ("revoke-passkeys", None) => (
             "reset",
@@ -206,35 +181,32 @@ fn authorize(mut stream: UnixStream, sessions: &Mutex<Sessions>) -> io::Result<(
             return Err(invalid());
         }
         if matches!(request, "revoke" | "reset") {
-            table.pending.fill(None);
-            table.active.fill(None);
-            if let Some(keys) = &mut table.passkeys {
-                keys.revoke();
-                if request == "reset" {
-                    keys.store.reset()?;
-                }
+            let revoked = table.revoke();
+            if let Some(store) = table.passkeys.as_ref().filter(|_| request == "reset") {
+                store.reset()?;
             }
-            true
+            revoked.is_ok()
         } else if let Some(code) = request.strip_prefix("register ").and_then(enrollment) {
-            table
-                .passkeys
-                .as_mut()
-                .ok_or_else(invalid)?
-                .approve(code, Instant::now())
-                .is_ok()
+            table.passkeys.is_some()
+                && table
+                    .waiting
+                    .approve(Purpose::Register, code, Instant::now())
         } else {
-            table.approve(code(request).ok_or_else(invalid)?, Instant::now())
+            let code = code(request).ok_or_else(invalid)?.into();
+            table.waiting.approve(Purpose::Pair, code, Instant::now())
         }
     };
     stream.write_all(if ok { b"+" } else { b"-" })
 }
 
-fn reply(
-    out: impl Write,
-    status: &str,
-    body: &str,
-    set: Option<(Option<Id>, Duration)>,
-) -> Result<(), Failure> {
+/// What a response makes of the browser's cookie.
+enum Grant {
+    Session(Id),
+    Waiting(Ticket),
+    Nothing,
+}
+
+fn reply(out: impl Write, status: &str, body: &str, set: Option<Grant>) -> Result<(), Failure> {
     screen(out, status, body, set, None)
 }
 
@@ -242,17 +214,25 @@ fn screen(
     mut out: impl Write,
     status: &str,
     body: &str,
-    set: Option<(Option<Id>, Duration)>,
+    set: Option<Grant>,
     script: Option<&str>,
 ) -> Result<(), Failure> {
     let mut buf = [0; 8192];
     let html=format_into(&mut buf,format_args!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sign in · td-forge</title><style>body{{font:1rem/1.55 system-ui;max-width:32rem;margin:10vh auto;padding:1.5rem;color:#192e38}}small{{color:#056052;font-weight:650}}code{{display:block;background:#eff5f5;padding:1rem;overflow-wrap:anywhere}}button{{padding:.85rem 1rem;font:inherit;font-weight:600;background:#056052;color:white;border:none;border-radius:.4rem;cursor:pointer}}</style><small>td-forge / Private review</small>{body}</html>"#)).map_err(|_|invalid())?;
     page_headers(&mut out, status, script.map(Script::Passkey))?;
-    if let Some((id, age)) = set {
+    if let Some(grant) = set {
         write!(out, "Set-Cookie: {COOKIE}=")?;
-        if let Some(id) = id {
-            write!(out, "{id}")?;
-        }
+        let age = match grant {
+            Grant::Session(id) => {
+                write!(out, "{id}")?;
+                LIFETIME
+            }
+            Grant::Waiting(ticket) => {
+                write!(out, "{ticket}")?;
+                PENDING
+            }
+            Grant::Nothing => Duration::ZERO,
+        };
         write!(
             out,
             "; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}\r\n",
@@ -292,26 +272,21 @@ fn passkey(
     out: impl Write,
     host: &str,
     form: &str,
-    hash: Option<Digest32>,
+    cookies: &str,
     sessions: &Mutex<Sessions>,
 ) -> Result<(), Failure> {
+    let ticket = presented(cookies).and_then(Ticket::parse);
     let (result, appliance) = {
         let mut table = sessions.lock().map_err(|_| invalid())?;
-        let Sessions {
-            active, passkeys, ..
-        } = &mut *table;
-        let result = passkeys
-            .as_mut()
-            .ok_or_else(invalid)
-            .and_then(|keys| keys.submit(host, form, hash, Instant::now(), active));
+        let result = table.passkey(host, form, ticket, Instant::now());
         if matches!(result, Ok(Response::Prompt(_, _))) {
-            table.remove(hash);
+            table.remove(cookie(cookies));
         }
         (result, table.appliance)
     };
     let mut html = [0; 4096];
     match result {
-        Ok(Response::Prompt(challenge, key)) => {
+        Ok(Response::Prompt(ticket, challenge)) => {
             let (title, detail) = if challenge.handle.is_some() {
                 ("Create passkey","After creating a passkey, approve it with your operator SSH key. This will allow future sign-ins without SSH.")
             } else {
@@ -332,7 +307,7 @@ fn passkey(
                 out,
                 "200 OK",
                 body,
-                Some((Some(key), PENDING)),
+                Some(Grant::Waiting(ticket)),
                 Some(SCRIPT),
             )
         }
@@ -345,14 +320,22 @@ fn passkey(
                 "register-passkey",
                 format_args!("{code:032x}"),
             )?;
-            let body=format_into(&mut html,format_args!(r#"<h1>Approve this passkey</h1><p>Check the address is <strong>https://{host}/</strong>. Register this passkey within five minutes of starting setup. Never approve a code from someone else.</p>{command}<p>After approval sign in to verify the passkey.</p><form method="post" action="/"><button name="passkey" value="signin">Use a passkey</button><button name="pair" value="logout">Cancel</button></form>"#)).map_err(|_|invalid())?;
+            // The proposal waits in the page: verify admitted only
+            // base64url and dots, so `form` needs no escaping.
+            let body=format_into(&mut html,format_args!(r#"<h1>Approve this passkey</h1><p>Check the address is <strong>https://{host}/</strong>. Finish within five minutes of starting setup. Never approve a code from someone else.</p>{command}<p>After approval, register the passkey here. This page returns while the code is not approved.</p><form method="post" action="/"><button name="passkey" value="{form}">Register passkey</button> <button name="pair" value="logout">Cancel</button></form>"#)).map_err(|_|invalid())?;
             reply(out, "200 OK", body, None)
         }
+        Ok(Response::Enrolled) => reply(
+            out,
+            "200 OK",
+            r#"<h1>Passkey registered</h1><p>Sign in to verify the passkey.</p><form method="post" action="/"><button name="passkey" value="signin">Use a passkey</button></form>"#,
+            Some(Grant::Nothing),
+        ),
         Ok(Response::SignedIn(key)) => reply(
             out,
             "200 OK",
             r#"<h1>Signed in</h1><p>Access expires in 24 hours. Sign out when you finish.</p><a href="/">Open review queue</a>"#,
-            Some((Some(key), LIFETIME)),
+            Some(Grant::Session(key)),
         ),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => respond(
             out,
@@ -534,7 +517,7 @@ fn request(
     };
     let hash = cookie(r.cookies);
     let lock = || sessions.lock().map_err(|_| invalid());
-    let expired = Some((None, Duration::ZERO));
+    let ticket = || presented(r.cookies).and_then(Ticket::parse);
     let start = if lock()?.passkeys.is_some() {
         LOGIN
     } else {
@@ -545,23 +528,26 @@ fn request(
             stream,
             host,
             form.strip_prefix("passkey=").ok_or_else(invalid)?,
-            hash,
+            r.cookies,
             sessions,
         ),
         Some("pair=logout") => {
-            lock()?.remove(hash);
-            reply(stream, "200 OK", start, expired)
+            lock()?.sign_out(hash, ticket(), Instant::now());
+            reply(stream, "200 OK", start, Some(Grant::Nothing))
         }
         Some("pair=start") => {
             let (result, appliance) = {
                 let mut table = lock()?;
-                let result = table.begin(Instant::now());
+                let result = table
+                    .waiting
+                    .issue(Purpose::Pair, Instant::now())
+                    .map(|t| (table.waiting.pairing(&t), t));
                 if result.is_ok() {
                     table.remove(hash);
                 }
                 (result, table.appliance)
             };
-            let Ok((code, key)) = result else {
+            let Ok((code, ticket)) = result else {
                 return respond(
                     stream,
                     "503 Service Unavailable",
@@ -578,16 +564,16 @@ fn request(
             )?;
             let mut html = [0; 2048];
             let body=format_into(&mut html,format_args!("<h1>Approve this device</h1><p>Check the address is <strong>https://{host}/</strong>. Pair this browser within five minutes. Never approve a code sent by someone else.</p>{command}{CLAIM}")).map_err(|_|invalid())?;
-            reply(stream, "200 OK", body, Some((Some(key), PENDING)))
+            reply(stream, "200 OK", body, Some(Grant::Waiting(ticket)))
         }
         Some("pair=claim") => {
-            let claimed = lock()?.claim(hash, Instant::now());
+            let claimed = lock()?.claim(ticket(), Instant::now());
             match claimed {
                 Ok(Some(key)) => reply(
                     stream,
                     "200 OK",
                     r#"<h1>Browser paired</h1><p>Access expires in 24 hours. Sign out when you finish.</p><a href="/">Open review queue</a>"#,
-                    Some((Some(key), LIFETIME)),
+                    Some(Grant::Session(key)),
                 ),
                 Ok(None) => reply(
                     stream,
@@ -644,12 +630,10 @@ pub(in super::super) fn listen(
     // td-https waits 30 seconds for a response's head, less than a
     // complete verification of a long history takes.
     objects::defer_rebuilds();
-    let mut table = Sessions::new();
+    let mut table = Sessions::new()?;
     table.appliance = appliance;
     if let Some(dir) = keys {
-        table.passkeys = Some(Passkeys::new(credentials::Store::open(
-            path, dir, host, actor,
-        )?));
+        table.passkeys = Some(credentials::Store::open(path, dir, host, actor)?);
     }
     let control = runtime.control()?;
     let web = runtime.bind("review.sock")?;
@@ -693,52 +677,68 @@ mod tests {
     fn hash(id: Id) -> Digest32 {
         cookie(&format!("{COOKIE}={id}")).unwrap()
     }
+    fn start(sessions: &Sessions, now: Instant) -> (u128, Option<Ticket>) {
+        let ticket = sessions.waiting.issue(Purpose::Pair, now).unwrap();
+        let header = format!("other; {COOKIE}={ticket};");
+        assert!(cookie(&header).is_none());
+        let ticket = Ticket::parse(presented(&header).unwrap()).unwrap();
+        (sessions.waiting.pairing(&ticket).into(), Some(ticket))
+    }
+    fn approve(sessions: &mut Sessions, code: u128, now: Instant) -> bool {
+        sessions.waiting.approve(Purpose::Pair, code, now)
+    }
     #[test]
     fn expiry_rotation_and_capacity() {
-        let mut sessions = Sessions::new();
+        let mut sessions = Sessions::new().unwrap();
         let now = Instant::now();
-        let (code, key) = sessions.begin(now).unwrap();
-        assert!(!sessions.approve(code, now + PENDING));
-        assert!(sessions.approve(code, now));
-        assert!(!sessions.approve(code, now));
-        assert!(sessions
-            .claim(Some(hash(key)), now + PENDING)
-            .unwrap()
-            .is_none());
-        let actual = sessions.claim(Some(hash(key)), now).unwrap().unwrap();
-        assert_ne!(hash(key), hash(actual));
-        assert!(!sessions.authorized(Some(hash(key)), now));
+        let (code, ticket) = start(&sessions, now);
+        assert!(sessions.claim(ticket, now).unwrap().is_none());
+        assert!(approve(&mut sessions, code, now));
+        assert!(!approve(&mut sessions, code, now));
+        assert!(sessions.claim(ticket, now + PENDING).unwrap().is_none());
+        let actual = sessions.claim(ticket, now).unwrap().unwrap();
         assert!(sessions.authorized(Some(hash(actual)), now));
+        // Used once, and the same code cannot be approved again.
+        assert!(!approve(&mut sessions, code, now));
+        assert!(sessions.claim(ticket, now).unwrap().is_none());
         let deadline = now + Duration::from_secs(86_400);
         assert!(sessions.authorized(Some(hash(actual)), deadline - Duration::from_secs(1)));
         assert!(!sessions.authorized(Some(hash(actual)), deadline));
-        assert!(sessions.claim(Some(hash(key)), now).unwrap().is_none());
         assert!(cookie(&format!("{COOKIE}={actual}; {COOKIE}={actual}")).is_none());
-        for _ in 0..sessions.pending.len() {
-            sessions.begin(now).unwrap();
-        }
-        assert!(sessions.begin(now).is_err());
-        assert!(sessions.authorized(Some(hash(actual)), now));
-        assert!(sessions.begin(now + PENDING).is_ok());
         sessions.remove(Some(hash(actual)));
         assert!(!sessions.authorized(Some(hash(actual)), now));
     }
 
     #[test]
+    fn signing_out_and_revoking_end_an_approved_pairing() {
+        let now = Instant::now();
+        let mut s = Sessions::new().unwrap();
+        let (code, ticket) = start(&s, now);
+        assert!(approve(&mut s, code, now));
+        s.sign_out(None, ticket, now);
+        assert!(s.claim(ticket, now).unwrap().is_none());
+        let (code, ticket) = start(&s, now);
+        assert!(approve(&mut s, code, now));
+        s.revoke().unwrap();
+        assert!(approve(&mut s, code, now));
+        assert!(s.claim(ticket, now).unwrap().is_none());
+    }
+
+    #[test]
     fn full_sessions_preserve_approved_pairing() {
         let now = Instant::now();
-        let mut s = Sessions::new();
+        let mut s = Sessions::new().unwrap();
         let mut last = None;
         for _ in 0..s.active.len() {
-            let (c, k) = s.begin(now).unwrap();
-            assert!(s.approve(c, now));
-            last = s.claim(Some(hash(k)), now).unwrap().map(hash);
+            let (c, k) = start(&s, now);
+            assert!(approve(&mut s, c, now));
+            last = s.claim(k, now).unwrap().map(hash);
         }
-        let (c, k) = s.begin(now).unwrap();
-        assert!(s.approve(c, now));
-        assert!(s.claim(Some(hash(k)), now).is_err());
+        let (c, k) = start(&s, now);
+        assert!(approve(&mut s, c, now));
+        assert!(s.claim(k, now).is_err());
         s.remove(last);
-        let key = s.claim(Some(hash(k)), now).unwrap().unwrap();
+        let key = s.claim(k, now).unwrap().unwrap();
         assert_eq!(cookie(&format!("other; {COOKIE}={key};")), Some(hash(key)));
     }
 

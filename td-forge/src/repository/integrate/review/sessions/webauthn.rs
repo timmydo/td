@@ -1,6 +1,7 @@
-//! A bounded, discoverable ES256 credential. Registration only proposes a
-//! public key to the SSH operator. Only an assertion can start a session.
+//! A discoverable ES256 credential. Registration only proposes a public
+//! key to the SSH operator. Only an assertion can start a session.
 use super::credentials::{Credential, Store};
+use super::waiting::{Purpose, State, Ticket};
 use super::*;
 use td_primitives::ec::p256;
 
@@ -157,126 +158,58 @@ fn check_extensions(flags: u8, bytes: &[u8]) -> Option<()> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Step {
-    Challenge(Challenge),
-    Proposed(u128, Credential),
-}
-
-#[derive(Clone, Copy)]
-struct Pending {
-    cookie: Digest32,
-    expires: Instant,
-    step: Step,
-}
-
-pub(super) struct Passkeys {
-    pub store: Store,
-    pending: [Option<Pending>; 32],
-}
-
 pub(super) enum Response {
-    Prompt(Challenge, Id),
+    Prompt(Ticket, Challenge),
     Approval(u128),
+    Enrolled,
     SignedIn(Id),
 }
 
-impl Passkeys {
-    pub(super) fn new(store: Store) -> Self {
-        Self {
-            store,
-            pending: [None; 32],
-        }
-    }
-
-    pub(super) fn remove(&mut self, cookie: Option<Digest32>) {
-        for slot in &mut self.pending {
-            if slot
-                .is_some_and(|p| cookie.is_some_and(|hash| td_primitives::ct::eq(&p.cookie, &hash)))
-            {
-                *slot = None;
-            }
-        }
-    }
-
-    pub(super) fn revoke(&mut self) {
-        self.pending.fill(None);
-    }
-
-    pub(super) fn approve(&mut self, code: u128, now: Instant) -> io::Result<()> {
-        let slot = self
-            .pending
-            .iter_mut()
-            .find(|p| {
-                p.is_some_and(|p| {
-                    p.expires > now && matches!(p.step, Step::Proposed(c,_) if c==code)
-                })
-            })
-            .ok_or_else(invalid)?;
-        let Step::Proposed(_, key) = slot.take().ok_or_else(invalid)?.step else {
-            return Err(invalid());
-        };
-        self.store.enroll(key)
-    }
-
-    pub(super) fn submit(
+impl Sessions {
+    /// One step of a ceremony. A visitor leaves nothing behind here: the
+    /// ticket carries the ceremony, and a proposed key comes back from the
+    /// browser after the operator approved its code.
+    pub(super) fn passkey(
         &mut self,
         host: &str,
         form: &str,
-        cookie: Option<Digest32>,
+        ticket: Option<Ticket>,
         now: Instant,
-        active: &mut [Option<Link>],
     ) -> io::Result<Response> {
-        if matches!(form, "register" | "signin") {
-            let challenge = Challenge {
-                nonce: random()?,
-                handle: if form == "register" {
-                    Some(random()?)
-                } else {
-                    None
-                },
-            };
-            let token = random()?;
-            let slot = self
-                .pending
-                .iter_mut()
-                .find(|p| p.is_none_or(|p| p.expires <= now))
-                .ok_or(io::ErrorKind::WouldBlock)?;
-            *slot = Some(Pending {
-                cookie: Sha256::digest(&token),
-                expires: now + PENDING,
-                step: Step::Challenge(challenge),
-            });
-            return Ok(Response::Prompt(challenge, Id::Sha256(token)));
+        let store = self.passkeys.as_ref().ok_or_else(invalid)?;
+        let begin = match form {
+            "register" => Some(Purpose::Register),
+            "signin" => Some(Purpose::SignIn),
+            _ => None,
+        };
+        if let Some(purpose) = begin {
+            let ticket = self.waiting.issue(purpose, now)?;
+            let challenge = self.waiting.challenge(&ticket, purpose);
+            return Ok(Response::Prompt(ticket, challenge));
         }
-        let hash = cookie.ok_or_else(invalid)?;
-        let slot = self
-            .pending
-            .iter_mut()
-            .find(|p| {
-                p.is_some_and(|p| {
-                    p.expires > now
-                        && matches!(p.step, Step::Challenge(_))
-                        && td_primitives::ct::eq(&p.cookie, &hash)
-                })
-            })
+        let ticket = ticket.ok_or_else(invalid)?;
+        let (purpose, expires) = [Purpose::SignIn, Purpose::Register]
+            .into_iter()
+            .find_map(|p| Some((p, self.waiting.admit(&ticket, p, now)?)))
             .ok_or_else(invalid)?;
-        let mut pending = slot.take().ok_or_else(invalid)?;
-        let Step::Challenge(challenge) = pending.step else {
-            return Err(invalid());
+        let challenge = self.waiting.challenge(&ticket, purpose);
+        if purpose == Purpose::SignIn {
+            self.waiting.answerable(&challenge, now)?;
+        }
+        let proof = challenge.verify(host, form, store).ok_or_else(invalid)?;
+        let Proof::Registration(key) = proof else {
+            self.waiting.answer(&challenge, expires, now)?;
+            return Ok(Response::SignedIn(Self::activate(&mut self.active, now)?));
         };
-        let Proof::Registration(key) = challenge
-            .verify(host, form, &self.store)
-            .ok_or_else(invalid)?
-        else {
-            return Ok(Response::SignedIn(Sessions::activate(
-                active,
-                Instant::now(),
-            )?));
-        };
-        let code = u128::from_be_bytes(random()?);
-        pending.step = Step::Proposed(code, key);
-        *slot = Some(pending);
-        Ok(Response::Approval(code))
+        let code = self.waiting.registration(&ticket, &key.digest());
+        match self.waiting.state(Purpose::Register, code, now) {
+            State::Unknown => Ok(Response::Approval(code)),
+            State::Used => Err(invalid()),
+            State::Approved(place) => {
+                place.spend();
+                store.enroll(key)?;
+                Ok(Response::Enrolled)
+            }
+        }
     }
 }
