@@ -1,6 +1,8 @@
 # td-infra
 
-td-infra is a host CLI for an agent operating a td forge. To run it as
+td-infra is a host CLI for an agent operating a td deployment: a forge on
+Google Cloud, which this document describes, or a [mail server on
+Azure](MAIL.md). To run it as
 an agent, see [Run td-infra as an agent](OPERATING.md). Its profile
 module validates inputs and renders bounded provider requests. The CLI
 owns the files, standard streams and local VM check. Build from the root
@@ -44,7 +46,7 @@ name reads the current selection. `use` atomically replaces that
 selection. A command resolves it once. Pass `--context NAME` first to
 override it without changing other processes. Always use this form for
 automation. Missing or malformed selections fail closed. A context
-serves one deployment, currently `forge`. This word in the profile
+serves one deployment, `forge` or [`mail`](MAIL.md). This word in the profile
 position selects the registered context. Use `./forge` for a local
 file of that name. Bare profile paths work for local operations and
 certificate probes. Only registered contexts can use cloud credentials.
@@ -109,8 +111,9 @@ a synthetic origin. Both use documentation SSH addresses. Replace
 placeholders before use. Keep secrets out of these regular JSON files.
 Each fits in 4096 bytes. Duplicate and additional keys are errors.
 
-* `provider` selects the hosting implementation. Only `gcp` is currently
-  supported. Its own section names a project, zone, private
+* `provider` selects the hosting implementation and with it the kind of
+  deployment: `gcp` for the forge described here, `azure` for a
+  [mail server](MAIL.md). The `gcp` section names a project, zone, private
   staging bucket and service account belonging to the project.
 * `namespace` names the VM and its dedicated network. Use distinct names,
   service accounts and buckets per environment. Project-wide grants

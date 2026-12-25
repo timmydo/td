@@ -37,6 +37,10 @@ Two Google identities sign in, each chosen by the human in Firefox:
   [bootstrap](BOOTSTRAP.md) allowed to impersonate the deployment service
   account, for `login`.
 
+For a mail server the two are Azure accounts instead: the subscription's
+owner for `apply bootstrap` and a separate daily account for `login`
+([sign-in](MAIL.md#sign-in)). The rest of this page applies to both.
+
 td-infra names the account on stderr each time; the agent relays it.
 
 The owner chose this split: the agent Google account signs in for

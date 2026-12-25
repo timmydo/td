@@ -38,6 +38,7 @@ it in the same landing.
   - login or credentials: `td-login/THREAT-MODEL.md`;
   - trusted-main remote administration: `td-update/ADMIN.md`;
   - operating the Google Cloud forge with td-infra: `td-infra/OPERATING.md`;
+  - the mail server on Azure: `td-infra/MAIL.md`;
   - disk encryption or session unlock: `td-install/ENCRYPTION.md`;
   - target compiler flags, ELF debug handling, profiler code or profiler
     image integration: `td-profiler/DESIGN.md`.

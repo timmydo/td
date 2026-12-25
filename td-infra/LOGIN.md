@@ -1,5 +1,8 @@
 # Google Cloud operator login
 
+This is the forge's sign-in. The Azure one is in
+[Mail server on Azure](MAIL.md#sign-in).
+
 To run these commands as an agent, see
 [Run td-infra as an agent](OPERATING.md).
 
