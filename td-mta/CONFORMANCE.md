@@ -50,7 +50,7 @@ V1 targets `urn:ietf:params:jmap:core`, `urn:ietf:params:jmap:mail` and
 `urn:ietf:params:jmap:submission` as the wire vocabulary used by td-mail.
 Enable each surface only with tested support for its intended td-mail flows;
 this is a td-mail compatibility profile, not a claim of full RFC conformance.
-VacationResponse is omitted; td's replication, partial-search and
+VacationResponse is omitted; td's partial-search and
 sender-authentication extensions are advertised. The Core
 recommended minimum limits are recommendations; publish our actual bounded
 limits, including 32 MiB uploads and 256-object get/set windows.
@@ -368,22 +368,3 @@ Ordinary attachment octets use base64. Aggregate decoded input and encoded
 message each obey the selected message-size ceiling, capped at 32 MiB.
 MIME-part locators must first be downloaded/uploaded, as td-mail does; they
 are not local upload IDs. HTML draft composition remains outside this flow.
-
-## Replica source reader
-
-Source-reader unit fixtures exercise bounded JSON bytes, node counts, nesting,
-malformed/trailing input and already-expired deadlines before constructing an
-owned tree. Body staging tests require exact size and digest across chunk sizes,
-refuse short/oversized/wrong-digest input and cover empty bodies. Request tests
-pin the required capabilities and single invocation. Invalid limits and origins
-refuse before DNS. No elapsed-time performance assertion is added.
-
-Mailbox/change decoder tests cover scoped state kinds, exact old state,
-monotonic new state, empty advancing pages, aggregate ID limits, disjoint sets,
-duplicate/wrong-kind IDs, stored mailbox fields, invalid rows, duplicate roles,
-missing parents and cycles.
-
-Discovery rejects missing, false, malformed and duplicate inventoryBaseFence
-capabilities; the source Session fixture advertises the required true value.
-Older source semantics therefore refuse before copying rather than silently
-weakening the inventory/change boundary.

@@ -11,7 +11,6 @@ mod lifecycle;
 mod limits;
 mod queue;
 mod recovery;
-mod replica;
 mod service;
 mod statements;
 
@@ -42,7 +41,7 @@ fn schema_parses_and_plans() {
     assert_eq!(s.store(), "mail");
     assert_eq!(s.version(), 1);
     assert!(s.table("route_owner_receipts").is_none());
-    assert_eq!(s.tables().len(), 64);
+    assert_eq!(s.tables().len(), 57);
 }
 
 fn widest(s: &Schema<'_>) -> Vec<(String, u32)> {
@@ -90,7 +89,7 @@ fn keys_and_rows_are_within_limits() {
     let want = [
         ("acme_profiles".to_string(), 33_970),
         ("blob_interpretations".to_string(), 32_881),
-        ("replica_pending".to_string(), 16_707),
+        ("blob_summary_fields".to_string(), 16_389),
     ];
     assert_eq!(
         rows[..3],

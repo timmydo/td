@@ -19,8 +19,6 @@ pub use crate::postgres_probe as probe;
 pub use crate::postgres_read as read;
 pub use crate::postgres_relay_connect as relay_connect;
 pub use crate::postgres_relay_worker as relay_worker;
-pub use crate::postgres_replica_apply as replica_apply;
-pub use crate::postgres_replica_source as replica_source;
 pub use crate::postgres_route_owners as route_owners;
 pub use crate::postgres_runtime_profile as runtime_profile;
 pub use crate::postgres_schema as schema;

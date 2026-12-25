@@ -184,13 +184,13 @@ mod tests {
     fn unix_endpoint_binds_socket_credentials_and_profile() {
         let bootstrap = Bootstrap::parse(
             "postgresql://alice%40tenant:p%40ss%3A%2F%25@:35434/mail%20box?host=%2Fhome%2Falice%2Fsocket&sslmode=disable",
-            "replica-1",
+            "desktop-1",
         )
         .unwrap();
         let socket =
             td_fs::SocketPath::new(Path::new("/home/alice/socket/.s.PGSQL.35434")).unwrap();
         assert_eq!(bootstrap.socket(), &socket);
-        assert_eq!(bootstrap.profile(), "replica-1");
+        assert_eq!(bootstrap.profile(), "desktop-1");
         let request = bootstrap.request();
         assert_eq!(request.socket, socket);
         assert_eq!(request.user, "alice@tenant");
@@ -237,7 +237,7 @@ mod tests {
                 Error::TlsPolicy,
             ),
         ] {
-            assert_eq!(Bootstrap::parse(uri, "replica").err(), Some(error), "{uri}");
+            assert_eq!(Bootstrap::parse(uri, "desktop").err(), Some(error), "{uri}");
         }
     }
 
@@ -269,11 +269,11 @@ mod tests {
             "postgresql://alice:secret@/mail?host=/home/alice/socket%00",
             "postgresql://alice:secret@/mail?host=/home/alice/socket&host=/other",
         ] {
-            assert!(Bootstrap::parse(uri, "replica").is_err(), "{uri}");
+            assert!(Bootstrap::parse(uri, "desktop").is_err(), "{uri}");
         }
         let long = format!("postgresql://alice:secret@/mail?host=/{}", "a".repeat(100));
         assert_eq!(
-            Bootstrap::parse(&long, "replica").err(),
+            Bootstrap::parse(&long, "desktop").err(),
             Some(Error::Endpoint)
         );
     }

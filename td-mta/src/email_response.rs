@@ -69,8 +69,8 @@ const SIZE: u8 = 16;
 const RECEIVED: u8 = 32;
 const AUTHENTICATION: u8 = 64;
 
-/// Only the stored fields; id is always emitted. `all` is the replica
-/// metadata set, which excludes sender authentication.
+/// Only the stored fields; id is always emitted. `all` excludes sender
+/// authentication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Stored(u8);
 impl Stored {

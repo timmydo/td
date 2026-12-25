@@ -243,18 +243,7 @@ pub fn append_loaded(
     profile: &str,
     events: &[Event],
 ) -> Result<Written, Error> {
-    append_loaded_mode(loaded, deadline, epoch, profile, events, Mode::Runtime)
-}
-
-pub(crate) fn append_loaded_mode(
-    loaded: &crate::postgres_input::Loaded,
-    deadline: Instant,
-    epoch: StoreEpoch,
-    profile: &str,
-    events: &[Event],
-    mode: Mode,
-) -> Result<Written, Error> {
     let mut request = loaded.bootstrap.request();
-    request.mode = mode;
+    request.mode = Mode::Runtime;
     append(&request, deadline, epoch, profile, events)
 }

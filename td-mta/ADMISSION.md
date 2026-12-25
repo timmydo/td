@@ -572,8 +572,8 @@ than the ordinary `https_connections` budget. Construction does not prove those 
 does not authenticate or activate discovery: the runtime must enforce the
 same counts and finish the advertised Core contract before serving it.
 
-It includes Core, Mail and td's replication and partial-search extensions and,
-unless read-only, Submission and sender authentication; collationAlgorithms is
+It includes Core, Mail, td's partial-search extension, Submission and
+sender authentication; collationAlgorithms is
 empty. URL templates use
 canonical configured DNS origin/port and fixed paths, never request Host.
 The opaque state is SHA-256 over a version domain and every serialized field

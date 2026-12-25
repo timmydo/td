@@ -6764,8 +6764,7 @@ method envelopes and retained response ownership remain separate.
 ## Retained Mailbox/get
 
 The retained dispatcher accepts Mailbox/get only when the validated request
-opts into Mail. The live HTTPS preflight and Session expose the read-only
-td-mail profile described in CONFORMANCE.md.
+opts into Mail. CONFORMANCE.md lists the flows td-mail needs of a service.
 Arguments are accountId, ids and properties. The account must be the sole
 configured personal account. Unknown arguments, invalid shapes and unknown
 properties return invalidArguments; a well-formed unavailable account returns
@@ -6848,7 +6847,7 @@ output as provisional, and check that view before publishing the response.
 ## Retained Mailbox/changes dispatch
 
 The retained dispatcher executes Mailbox/changes only when the admitted
-request opts into Mail, including the live read-only profile.
+request opts into Mail.
 Validate accountId, required string
 sinceState, optional nullable maxChanges, and reject unknown arguments.
 Malformed or unavailable state strings return cannotCalculateChanges;
@@ -6899,7 +6898,7 @@ methods or advertise Mail.
 ## Retained Thread/get dispatch
 
 The retained dispatcher executes Thread/get only for an admitted request
-opting into Mail, including the live read-only profile.
+opting into Mail.
 Null or omitted ids enumerate visible threads in ascending local
 ID order if the complete result fits maxObjectsInGet; otherwise return
 requestTooLarge. Empty explicit arrays are valid. accountId is required;
@@ -6952,7 +6951,7 @@ the standard result-reference resolver.
 
 Every enabled writer of Thread rows or Email thread membership must commit
 matching Thread history atomically. Delivery is the only active production
-writer in the read profile and has native history tests. This dispatcher does
+writer in the read profile. This dispatcher does
 not enforce that pairing at the generic storage boundary; future import, set
 and purge paths require their own evidence before admission.
 
@@ -7281,8 +7280,8 @@ import/set values belongs to their method admission before storage.
 
 email_response::write_stored emits a complete object for the explicit
 stored Email fields, always including id: the seven metadata fields and the
-opt-in `senderAuthentication`, which `Stored::all` (the replica metadata
-set) excludes. It comes from `Source::email_authentication` in the same
+opt-in `senderAuthentication`, which `Stored::all`
+excludes. It comes from `Source::email_authentication` in the same
 snapshot; a recorded name the Authentication-Results field could not state
 is corruption, so stored names need no JSON escaping. Email/get admits the
 property only under its capability. Stored::include refuses derived
@@ -8309,9 +8308,9 @@ Email/parse download surface is added.
 
 ### Live td-mail read profile
 
-The mailbox-access Session advertises Core and Mail, names the sole Mail
-primary account and marks it read-only. HTTPS envelope admission accepts
-those two capabilities; Submission and unimplemented methods remain explicit
+The Session advertises Core, Mail and Submission and names the sole
+primary account. HTTPS envelope admission accepts the
+capabilities the Session advertises; unimplemented methods remain explicit
 errors. The advertised EventSource URL also serves account-scoped state
 changes. Clients retrieve changed objects through the ordinary JMAP methods.
 No generic-client or complete RFC Mail claim follows from this activation.

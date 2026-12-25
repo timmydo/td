@@ -1235,7 +1235,7 @@ password_command = "false"
 
     #[test]
     fn unix_account_validates_configuration_without_touching_the_socket() {
-        let text = "[account.replica]\nwell_known_url = \"http://localhost/.well-known/jmap\"\nusername = \"mail@example.com\"\npassword_command = \"false\"\nunix_socket = \"/not-running/socket\"\n";
+        let text = "[account.local]\nwell_known_url = \"http://localhost/.well-known/jmap\"\nusername = \"mail@example.com\"\npassword_command = \"false\"\nunix_socket = \"/not-running/socket\"\n";
         let config = Config::parse(text).unwrap();
         assert_eq!(
             config.accounts[0].unix_socket.as_deref(),

@@ -22,9 +22,7 @@ pub(crate) fn receive(
     transport: &mut dyn Transport,
     control: &Control,
 ) -> Result<Response, Error> {
-    if service.binding.read_only()
-        || service.session.is_read_only()
-        || request.account != service.binding.account()
+    if request.account != service.binding.account()
         || !service.binding.roles().jmap()
         || service.loaded.bootstrap.profile() != service.binding.profile()
         || Presented::parse(request.credentials.password()).is_none_or(|p| p.id() != request.device)

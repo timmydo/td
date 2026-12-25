@@ -128,21 +128,6 @@ pub(crate) fn write_blob(client: &Client, value: Blob<'_>, deadline: Instant) ->
     {
         return Err(Error::Conflict);
     }
-    write_reserved_blob(client, value, deadline)
-}
-
-/// The replica caller proves a retained same-ID length/digest receipt under
-/// its account lock. Ordinary fresh publication reserves the ID above.
-pub(crate) fn write_reserved_blob(
-    client: &Client,
-    value: Blob<'_>,
-    deadline: Instant,
-) -> Result<(), Error> {
-    if value.bytes.len() as u64 > crate::postgres_body::MAX_BODY_BYTES {
-        return Err(Error::Capacity);
-    }
-    let account = value.account.as_bytes().as_slice();
-    let blob = value.id.as_bytes().as_slice();
     let length = i64::try_from(value.bytes.len()).map_err(|_| Error::Capacity)?;
     let chunks = i64::try_from(value.bytes.len().div_ceil(CHUNK)).map_err(|_| Error::Capacity)?;
     if client

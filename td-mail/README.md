@@ -617,8 +617,7 @@ Or use the compiled release binary directly:
 
 On an ordinary host, `./install-apps` builds and installs the native client
 and its fetch-service launcher. Restart td-mail after updating. This does not
-update a local td-mta replica or any remote mail server. Replica owners use
-[the replica operations runbook](../td-mta/REPLICA-OPERATIONS.md).
+update any mail server.
 
 On a td system, mail is a packaged application launched from the desktop.
 It updates with the system deployment, not with a host `./install-apps`
@@ -639,9 +638,9 @@ not confer it.
 For a direct connection to td-mta, set the account's HTTPS discovery URL and
 username in the app, for example `https://mx.example.com/.well-known/jmap`
 and `me@example.com`. Keep portal credentials in the packaged app.
-No local td-mta, PostgreSQL, Unix socket, or replica renewal service is needed.
+No local td-mta or Unix socket is needed.
 After connecting, verify that folders and one message load online. Keep an
-existing local-replica account distinct from a direct-server account on hosts
+existing local-socket account distinct from a direct-server account on hosts
 that intentionally use both.
 
 ## Setup
@@ -705,17 +704,18 @@ does not load, and the rules file is not used. So is an unknown key in
 a rule, its actions or its triage, so a misspelled `account` cannot
 leave a rule running for every account.
 
-A local replica can use a private Unix socket without certificates:
+A td-mta on the same machine can serve a private Unix socket without
+certificates (its `local_jmap` listener):
 
 ```toml
-[account.replica]
+[account.local]
 well_known_url = "http://localhost/.well-known/jmap"
-unix_socket = "/home/me/.local/state/td-mta-replica/jmap/socket"
+unix_socket = "/home/me/.local/state/td-mta/jmap/socket"
 username = "mail@example.com"
-password_command = "cat /home/me/.config/td-mail/replica.password"
+password_command = "cat /home/me/.config/td-mail/local.password"
 ```
 
-Use the path of the replica's JMAP socket. It must be an absolute,
+Use the socket path the listener is configured with. It must be an absolute,
 canonical path of at most 107 bytes, with no control characters. The socket
 must belong to your user with mode 0600 in a mode-0700 directory. Parent
 components must be physical directories owned by root or your user; a
@@ -727,7 +727,7 @@ After `./install-apps`, ordinary `td-mail` grants its fetch service only the
 configured socket paths. No shell wrapper or renewal job is needed. All
 session, API and download requests stay on that socket; a remote advertised
 URL or redirect is refused, with no TCP fallback. Public content requests
-cannot use it. The replica may be stopped when launching; the grant is
+cannot use it. The server may be stopped when launching; the grant is
 checked on connection, so cached offline mail remains available. Restart
 td-mail after changing `unix_socket`; edit these accounts in the config file
 rather than the HTTPS setup form. Configuration files are limited to 1 MiB.
@@ -995,7 +995,7 @@ The cache retains the last discovered account policy across offline restarts
 and refuses offline queueing for a known read-only account. Discovery updates
 that policy when reconnecting. A cache write failure is logged; a missing or
 recreated cache has no retained policy. The server remains authoritative.
-Use a separate configured account name/cache for a local replica.
+Use a separate configured account name/cache for each server of one mailbox.
 
 ## Memory
 

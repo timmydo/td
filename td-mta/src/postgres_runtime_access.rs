@@ -31,11 +31,11 @@ const TABLES: &[(&str, Access)] = &[
     ("runtime_barrier", Access::Read),
     ("replica_source", Access::Read),
     ("replica_accounts", Access::Read),
-    ("replica_email_receipts", Access::Replica),
-    ("replica_blob_identities", Access::Replica),
-    ("replica_progress", Access::Replica),
-    ("replica_pending", Access::Replica),
-    ("replica_mailbox_receipts", Access::Replica),
+    ("replica_email_receipts", Access::Read),
+    ("replica_blob_identities", Access::Read),
+    ("replica_progress", Access::Read),
+    ("replica_pending", Access::Read),
+    ("replica_mailbox_receipts", Access::Read),
     ("config_materials", Access::Read),
     ("config_material_chunks", Access::Read),
     ("config_versions", Access::Read),
@@ -94,44 +94,21 @@ const TABLES: &[(&str, Access)] = &[
 
 #[derive(Clone, Copy)]
 enum Access {
-    Replica,
     Read,
     Lease,
     Selection,
     Mail,
 }
 
-/// The application role on a serving primary. Replica-specific roles have
-/// separate contracts and are never selected by the production deployer.
+/// What the shared runtime login holds, table by table: exactly what
+/// `qualify` accepts.
 pub fn primary_grants() -> impl Iterator<Item = (&'static str, &'static str)> {
     TABLES.iter().map(|(table, access)| {
         let privileges = match access {
-            Access::Read | Access::Replica => "SELECT",
+            Access::Read => "SELECT",
             Access::Lease => "SELECT, INSERT, DELETE",
             Access::Selection => "SELECT, UPDATE (singleton)",
             Access::Mail => "SELECT, INSERT, UPDATE, DELETE",
-        };
-        (*table, privileges)
-    })
-}
-
-/// What a replica's shared logins hold: the publisher (`reader` false)
-/// writes replica progress and mail, the reader reads, with the few writes
-/// serving needs. Exactly what `qualify_replica` and
-/// `qualify_replica_reader` accept, table by table.
-pub fn replica_grants(reader: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
-    TABLES.iter().map(move |(table, access)| {
-        let privileges = match (access, reader) {
-            (Access::Read, _) | (Access::Replica, true) => "SELECT",
-            (Access::Replica | Access::Mail, false) => "SELECT, INSERT, UPDATE, DELETE",
-            (Access::Lease, false) => "SELECT, INSERT, DELETE",
-            (Access::Lease, true) => "SELECT, INSERT",
-            (Access::Selection, _) => "SELECT, UPDATE (singleton)",
-            (Access::Mail, true) => match *table {
-                "accounts" => "SELECT, UPDATE (id)",
-                "application_log_state" | "application_logs" => "SELECT, INSERT, UPDATE, DELETE",
-                _ => "SELECT",
-            },
         };
         (*table, privileges)
     })
@@ -161,18 +138,6 @@ const PRIVILEGES: &str = "SELECT c.relname::text,
             AND pg_catalog.has_column_privilege(c.oid,a.attnum,'UPDATE'))
         ELSE false END,
     pg_catalog.has_table_privilege(c.oid,'INSERT')
-        AND NOT pg_catalog.has_any_column_privilege(c.oid,'UPDATE')
-        AND NOT pg_catalog.has_table_privilege(c.oid,'DELETE'),
-    CASE WHEN c.relname='accounts' THEN
-        pg_catalog.has_column_privilege(c.oid,'id','UPDATE')
-        AND NOT pg_catalog.has_any_column_privilege(c.oid,'INSERT')
-        AND NOT pg_catalog.has_table_privilege(c.oid,'DELETE')
-        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a
-            WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
-            AND a.attname<>'id'
-            AND pg_catalog.has_column_privilege(c.oid,a.attnum,'UPDATE'))
-        ELSE false END,
-    pg_catalog.has_table_privilege(c.oid,'INSERT')
         AND pg_catalog.has_table_privilege(c.oid,'DELETE')
         AND NOT pg_catalog.has_any_column_privilege(c.oid,'UPDATE')
     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
@@ -186,7 +151,6 @@ pub enum Error {
     Role,
     Privileges,
     Maintenance,
-    Replica,
     Database,
 }
 
@@ -206,68 +170,19 @@ pub fn inspect(request: &Request<'_>, deadline: Instant) -> Result<Receipt, Erro
 }
 
 pub(crate) fn qualify(client: &Client) -> Result<(), Error> {
-    qualify_role(client, Authority::Primary)?;
-    if crate::postgres_replica_source::read(client)
-        .map_err(|_| Error::Database)?
-        .is_some()
-    {
-        return Err(Error::Replica);
-    }
-    Ok(())
-}
-
-pub(crate) fn qualify_replica(
-    client: &Client,
-    source: &crate::postgres_replica_source::Source,
-) -> Result<(), Error> {
-    qualify_role(client, Authority::Publisher)?;
-    let actual = crate::postgres_replica_source::read(client)
-        .map_err(|_| Error::Database)?
-        .ok_or(Error::Replica)?;
-    if &actual != source {
-        return Err(Error::Replica);
-    }
-    Ok(())
-}
-
-pub(crate) fn qualify_replica_reader(
-    client: &Client,
-    epoch: crate::ids::StoreEpoch,
-) -> Result<(), Error> {
-    qualify_role(client, Authority::Reader)?;
-    let source = crate::postgres_replica_source::read(client)
-        .map_err(|_| Error::Database)?
-        .ok_or(Error::Replica)?;
-    if source.epoch() == epoch {
-        return Err(Error::Replica);
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Authority {
-    Primary,
-    Publisher,
-    Reader,
-}
-
-fn qualify_role(client: &Client, authority: Authority) -> Result<(), Error> {
     let row = client.query_one(ROLE, &[]).map_err(|_| Error::Database)?;
     if !row.try_get::<_, bool>(0).map_err(|_| Error::Database)? {
         return Err(Error::Role);
     }
     let user: &str = row.try_get(1).map_err(|_| Error::Database)?;
     if let Some(role) = ServiceRole::for_login(user) {
-        if authority != Authority::Primary {
-            return Err(Error::Role);
-        }
         service::qualify(client, role)?;
     } else {
-        qualify_shared(client, authority)?;
+        qualify_shared(client)?;
     }
     let rows = client
         .query(
-            "SELECT singleton,blocked FROM td_mta.runtime_barrier LIMIT 2",
+            "SELECT singleton,blocked OR EXISTS(SELECT 1 FROM td_mta.replica_source) FROM td_mta.runtime_barrier LIMIT 2",
             &[],
         )
         .map_err(|_| Error::Database)?;
@@ -281,7 +196,7 @@ fn qualify_role(client: &Client, authority: Authority) -> Result<(), Error> {
     Ok(())
 }
 
-fn qualify_shared(client: &Client, authority: Authority) -> Result<(), Error> {
+fn qualify_shared(client: &Client) -> Result<(), Error> {
     let limit = i64::try_from(TABLES.len() + 1).map_err(|_| Error::Privileges)?;
     let rows = client
         .query(PRIVILEGES, &[&limit])
@@ -297,7 +212,7 @@ fn qualify_shared(client: &Client, authority: Authority) -> Result<(), Error> {
             .map(|(_, access)| access)
             .ok_or(Error::Privileges)?;
         let value = |index| row.try_get::<_, bool>(index).map_err(|_| Error::Database);
-        if !allowed(authority, *access, name, value)? {
+        if !allowed(*access, value)? {
             return Err(Error::Privileges);
         }
     }
@@ -305,34 +220,16 @@ fn qualify_shared(client: &Client, authority: Authority) -> Result<(), Error> {
 }
 
 /// Whether one table's `PRIVILEGES` row, read column by column through
-/// `value`, is what `authority` may hold.
-fn allowed(
-    authority: Authority,
-    access: Access,
-    name: &str,
-    value: impl Fn(usize) -> Result<bool, Error>,
-) -> Result<bool, Error> {
+/// `value`, is what a runtime login may hold.
+fn allowed(access: Access, value: impl Fn(usize) -> Result<bool, Error>) -> Result<bool, Error> {
     if !value(1)? || !value(2)? || value(5)? {
         return Ok(false);
     }
     Ok(match access {
         Access::Read => !value(4)?,
-        Access::Replica => {
-            if authority == Authority::Publisher {
-                value(3)?
-            } else {
-                !value(4)?
-            }
-        }
         // Writers reclaim expired upload leases; none may extend one.
-        Access::Lease if authority == Authority::Reader => value(7)?,
-        Access::Lease => value(9)?,
+        Access::Lease => value(7)?,
         Access::Selection => value(6)?,
-        Access::Mail if authority == Authority::Reader => match name {
-            "accounts" => value(8)?,
-            "application_log_state" | "application_logs" => value(3)?,
-            _ => !value(4)?,
-        },
         Access::Mail => value(3)?,
     })
 }
@@ -343,51 +240,36 @@ mod tests {
 
     /// The `PRIVILEGES` columns of `name` for a login holding exactly
     /// `grants` there, as PostgreSQL computes them.
-    fn columns(name: &str, grants: &str) -> [bool; 10] {
+    fn columns(name: &str, grants: &str) -> [bool; 8] {
         let held: Vec<&str> = grants.split(", ").collect();
         let has = |p: &str| held.contains(&p);
-        let column = held.iter().find_map(|p| p.strip_prefix("UPDATE ("));
         let (insert, update, delete) = (has("INSERT"), has("UPDATE"), has("DELETE"));
-        let any_update = update || column.is_some();
-        let only = |c: &str| {
-            column.and_then(|c| c.strip_suffix(')')) == Some(c) && !update && !insert && !delete
-        };
+        let singleton = has("UPDATE (singleton)");
         [
             true,
             true,
             has("SELECT"),
             insert && update && delete,
-            insert || any_update || delete,
+            insert || update || singleton || delete,
             false,
-            name == "config_selection" && only("singleton"),
-            insert && !any_update && !delete,
-            name == "accounts" && only("id"),
-            insert && delete && !any_update,
+            name == "config_selection" && singleton && !update && !insert && !delete,
+            insert && delete && !update && !singleton,
         ]
     }
 
-    fn qualifies(authority: Authority, reader: bool) -> bool {
-        replica_grants(reader).all(|(name, grants)| {
-            let row = columns(name, grants);
-            TABLES
-                .iter()
-                .find(|(table, _)| *table == name)
-                .is_some_and(|(_, access)| {
-                    let value = |i| row.get(i).copied().ok_or(Error::Database);
-                    allowed(authority, *access, name, value) == Ok(true)
-                })
-        })
-    }
-
     #[test]
-    fn replica_grants_are_what_each_replica_login_qualifies_with() {
-        assert_eq!(replica_grants(false).count(), TABLES.len());
-        assert!(qualifies(Authority::Publisher, false));
-        assert!(qualifies(Authority::Reader, true));
-        // Each holds what the other may not.
-        assert!(!qualifies(Authority::Reader, false));
-        assert!(!qualifies(Authority::Publisher, true));
-        // A serving primary's grants leave replica progress read-only.
-        assert!(primary_grants().ne(replica_grants(false)));
+    fn primary_grants_are_what_the_runtime_login_qualifies_with() {
+        assert_eq!(primary_grants().count(), TABLES.len());
+        for ((name, grants), (_, access)) in primary_grants().zip(TABLES) {
+            let check =
+                |row: [bool; 8]| allowed(*access, |i| row.get(i).copied().ok_or(Error::Database));
+            assert_eq!(check(columns(name, grants)), Ok(true), "{name}");
+            let more = if matches!(access, Access::Mail) {
+                "SELECT"
+            } else {
+                "SELECT, INSERT, UPDATE, DELETE"
+            };
+            assert_eq!(check(columns(name, more)), Ok(false), "{name}");
+        }
     }
 }

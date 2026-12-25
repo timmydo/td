@@ -9,10 +9,7 @@ database over its Unix socket. One instance can receive and relay mail while
 another serves JMAP or relays through a configured smart host. This remains a bounded personal service, not a general
 multi-tenant platform. Peer-to-peer replication, an offline writable mail store
 and routing reads to a PostgreSQL standby are outside its scope: serving reads
-use the writable primary (section 3). Application-level account replication
-into a separate local database served read-only is a distinct feature owned
-by [REPLICATION.md](REPLICATION.md); it uses this schema and grants its
-serving instance no mail write authority.
+use the writable primary (section 3).
 
 PostgreSQL stores message and attachment bytes, metadata, configuration,
 device verifiers, TLS/ACME keys and smart-host credentials. The embedded
@@ -71,7 +68,7 @@ References give each mechanism's rules; use these entry points:
 | Submission queue, relay scheduling, route health and retention | [15. Submission queue, relay scheduling and route health](#15-submission-queue-relay-scheduling-and-route-health) |
 | One relay attempt from `Prepared` to final result | [16. Relay attempt execution and custody](#16-relay-attempt-execution-and-custody) |
 | Audits, maintenance barrier, restore quarantine, scrubbing and retained diagnostics | [17. Maintenance, audit and recovery](#17-maintenance-audit-and-recovery) |
-| Local replica source binding and publication | [18. Replica source and follower storage](#18-replica-source-and-follower-storage) |
+| Tables no code uses | [18. Unused replica tables](#18-unused-replica-tables) |
 | Durable list summaries | [Persistent common-header summaries](#persistent-common-header-summaries-schema-33) |
 | MIME evidence and selective body verification | [Persistent MIME interpretation](#persistent-mime-interpretation-schema-34) |
 
@@ -116,9 +113,7 @@ loads and validates a complete profile/configuration generation, checks
 required secrets and certificates, and initializes bounded pools before
 opening service admission. An unavailable database never starts an offline
 service. Unsupported schema or invalid configuration fails startup with a
-redacted actionable error. Serving does not create or upgrade a schema. A
-`serve --read-only` replica qualifies its bound local replica instead of a
-writable primary, as [REPLICATION.md](REPLICATION.md) specifies.
+redacted actionable error. Serving does not create or upgrade a schema.
 
 ## 2. Schema, configuration and trust
 
@@ -644,8 +639,8 @@ while schema, immutable configuration, selection receipts, bootstrap
 receipts, replica bookkeeping and reserved import tables are read-only.
 Upload leases require SELECT, INSERT and DELETE, so upload publication and
 relay retention can reclaim expired ones ([Expired upload lease reclamation](#expired-upload-lease-reclamation)); any UPDATE, which
-could extend a lease, refuses. The replica reader keeps SELECT and INSERT
-only on leases. The selection singleton permits only column-level UPDATE on
+could extend a lease, refuses. The selection singleton permits only
+column-level UPDATE on
 `singleton`, which allows FOR SHARE policy fencing without changing its
 generation/version. Application tables must be ordinary logged tables
 without row security. Extra/missing tables, grant options, TRUNCATE,
@@ -801,15 +796,14 @@ listeners.
 
 ```text
 td-mta serve --connection-file PATH --profile NAME --runtime PATH \
-    --scratch PATH [--read-only] [--minimum-retry-seconds 1..300]
+    --scratch PATH [--minimum-retry-seconds 1..300]
 ```
 
 `serve` loads its bootstrap through the protected loader and, within a
 ten-second startup deadline, qualifies a runtime-mode connection over the
 bootstrap's socket, reads the managed-certificate revisions and
 prepares the selected database profile ([Selected-profile runtime preparation](#selected-profile-runtime-preparation)) with a dedicated or
-shared runtime login. `--read-only` selects the restricted replica-reader
-mode, which admits only a JMAP-only profile. A transport failure stops
+shared runtime login. A transport failure stops
 startup as `connection`, and any other failure with its own fixed redacted
 category, before listeners open. The process
 then publishes its TLS generation, binds its private control endpoint and
@@ -1720,7 +1714,6 @@ change. The original at-most-ten-second deadline covers source
 verification, repeated profile preparation, account inspection and final
 observation. The source candidate is discarded before the final check;
 retained text and TLS objects belong to the caller's cold control worker.
-A replica-reader request admits only a JMAP-only profile.
 
 ## 10. Accounts, devices and administration
 
@@ -2262,8 +2255,7 @@ projections and blob downloads. `serve` constructs one
 service dispatches Core/echo, Mailbox/get, Mailbox/changes, Email/get,
 Email/query, Email/changes, Thread/get, Thread/changes, Identity/get,
 EmailSubmission/get and EmailSubmission/query through the read dispatcher
-below, together with the replica methods of [Replica source inventory
-windows](#replica-source-inventory-windows). Mutations use the separate
+below. Mutations use the separate
 publication adapters; they share only authentication and the method boundary
 in [Read snapshots before mutations](#read-snapshots-before-mutations).
 
@@ -2300,8 +2292,7 @@ JMAP role. The ten-second worker ceiling can only shorten the original
 request allowance. No connection queue is created, and all failed paths
 release their slot after closing owned work.
 
-`Snapshot::open_runtime` requires the binding's runtime connection mode
-(replica read for a read-only binding) and acquires a
+`Snapshot::open_runtime` requires the runtime connection mode and acquires a
 slot before connecting. Both runtime constructors return an owned,
 thread-confined snapshot after primary/schema/privilege qualification and
 fresh profile/device admission. The connection drops before the slot is
@@ -2594,7 +2585,7 @@ qualifying Emails. For ascending dates it can scan the index backwards and
 sort equal-date groups by ascending ID. A selective mailbox may use its
 membership index first. Large offsets still skip rows, and a requested
 total counts all matches. The index consumes database, WAL and physical
-backup space on the primary and each replica. Logical dumps carry its
+backup space. Logical dumps carry its
 definition and rebuild it during restore; account body quotas measure
 message storage separately.
 
@@ -2881,11 +2872,7 @@ and captures the account state its dispatcher reports; it then finishes
 that snapshot and drops the reservation before the mutation adapters
 acquire their own capacity. No read snapshot spans a mutation. A read
 batch keeps its single snapshot for every method; a write method inside
-it returns unknownMethod. A read-only Session (`serve --read-only`)
-refuses the whole request as Forbidden before dispatch when any call is
-outside its allowlist (Core/echo, the Mailbox, Email and Thread read
-methods and the two TdReplica methods), and a read-only binding refuses
-a Session that is not read-only.
+it returns unknownMethod.
 
 ### PostgreSQL read dispatch
 
@@ -2894,8 +2881,8 @@ runtime snapshot and a response retention owner. Core/echo and the read
 methods use the whole-request admission, argument parser, result
 references, method-error handling and retained response encoder.
 Identity/get, EmailSubmission/get and EmailSubmission/query additionally
-require Submission in the request's `using`; the replica methods require
-their capability. Every other method, including Mailbox/query and
+require Submission in the request's `using`. Every other method, including
+Mailbox/query and
 Mailbox/queryChanges, returns unknownMethod; it never falls through to a
 write path.
 
@@ -4264,12 +4251,10 @@ response.
 
 ### Submission capability in the JMAP Session
 
-`serve` builds each writable profile's Session with the sending
+`serve` builds each profile's Session with the sending
 constructor (`Session::mail_submission`): Submission appears in global and
 account capabilities and primaryAccounts, `maxDelayedSend` is zero and
-`submissionExtensions` is empty. A `--read-only` profile uses
-`Session::mail_read_only`, which advertises no Submission and permits only
-its closed read method allowlist. Capability bytes participate in the
+`submissionExtensions` is empty. Capability bytes participate in the
 Session state digest, and the request parser accepts exactly the
 capabilities in the document. The Session itself grants no authority.
 Identity/get and submission reconciliation reads use the same admission
@@ -4806,9 +4791,8 @@ incomplete report without signatures, and DMARC `temperror`; a DMARC pass
 through DKIM alignment is withdrawn with the DKIM it rests on. The field's
 DMARC comment states the requested disposition as `policy=`. A peer cannot
 add rows. Separate service logins grant INSERT to the receiving login and
-SELECT to the frontend; a single runtime login and a replica's publisher
-need full DML and a replica reader SELECT
-(REPLICA-OPERATIONS.md). Rows cascade with their Email.
+SELECT to the frontend; a single runtime login needs full DML. Rows
+cascade with their Email.
 
 The receiver accepts DNS A-labels in From. A raw Unicode domain requires
 IDNA conversion and yields a temporary DMARC result on this SMTP profile.
@@ -4826,13 +4810,9 @@ between the RFC's two descriptions of a missing `p` is recorded in
 
 ### Reading sender authentication over JMAP
 
-A serving primary's session advertises
+The session advertises
 `https://timmydouglas.com/ns/td-mta/sender-authentication` globally and for
-its account, with no members. A read-only session does not; a replica,
-which is served read-only, holds no rows because replication carries
-none. A request naming the capability there fails with
-`unknownCapability`, and clients read the replicated
-Authentication-Results header instead. A request that names it in
+its account, with no members. A request that names it in
 `using` may select the read-only Email property `senderAuthentication`;
 selecting it without the capability is `invalidArguments` (RFC 8620
 section 1.8). The property is not a default. It is `null` for an Email
@@ -6151,9 +6131,7 @@ the owner deletes mail; 16 KiB of room then suffices. Every
 charge refuses only a column it grows past its cap, so a column already
 past a cap (an operator lowered it, or this margin was used) does not
 refuse a charge that leaves it unchanged; a lowered queue cap therefore
-cannot hold back a notice either. A replica of the account
-(REPLICATION.md) refuses such a source unless its own body/blob limits
-allow the same margin.
+cannot hold back a notice either.
 
 ### Failure-notice publication and receipt
 
@@ -8151,7 +8129,7 @@ refuses with the distinct maintenance error; query/type failures also refuse.
 
 This check applies to each new ordinary Runtime connection and retained
 validators' runtime qualification. HTTPS authentication performs a fresh
-maintenance fence in each job snapshot, and the retained SMTP storage session, retained mutation sessions and the replica publisher session check the barrier at the start of each job ([Replica publisher session](#replica-publisher-session)). Neither check revokes
+maintenance fence in each job snapshot, and the retained SMTP storage session and retained mutation sessions check the barrier at the start of each job. Neither check revokes
 already-admitted network I/O or makes a previously captured snapshot see
 newer rows. Operations retain their original finite limits and migration
 locks. Owner Preparation schema inspection remains available while the
@@ -8433,183 +8411,12 @@ Different chain/key reads cannot observe different renewals. No arbitrary file
 path, material version, configuration selection or mail-delivery authority is
 created by this mapping.
 
-## 18. Replica source and follower storage
+## 18. Unused replica tables
 
-This chapter covers the PostgreSQL side of application-level account
-replication: the inventory windows a source primary serves, the source
-binding that turns a local database into a follower, the follower's
-replica tables, and the closed operations of the replica publisher session.
-[REPLICATION.md](REPLICATION.md) owns the protocol, cursor, receipt, quota and
-retry contracts and the read service;
-[REPLICA-OPERATIONS.md](REPLICA-OPERATIONS.md) owns routine operation.
-Promotion, unbinding and recovery qualification are not provided
-(REPLICATION.md, "Recovery boundary").
-
-### Replica source inventory windows
-
-The snapshot read adapter enumerates account-wide Email IDs for the
-follower's copy worker. REPLICATION.md owns its coverage boundary. A first
-page captures the committed sequence and greatest ID together; continuation
-queries use `id > after AND id <= upper ORDER BY id`, under the
-account/ID primary key, with a maximum of 256 returned IDs and one lookahead.
-Rows changed after the starting sequence are left exclusively to change
-catch-up. This excludes post-base creations that could otherwise be copied and
-then disappear from a coalesced Created/Destroyed change page. Post-base updates
-to older objects are also omitted from inventory and recovered through changes.
-The SQL filter still selects revisions newer than the observed snapshot so the
-ordinary integrity check refuses them; corruption is not silently filtered out.
-This predicate bounds returned rows, not the number of index entries PostgreSQL
-may examine; the statement and operation deadlines still apply.
-
-Every page authenticates through its enclosing snapshot and rejects a source
-account, epoch or kind mismatch, a future starting sequence, expired history,
-or inverted bounds. Row revisions and strict ID ordering are validated before
-returning detached data. Storage, integrity and deadline failures latch the
-snapshot; ordinary cursor/limit validation refusals do not poison later
-methods in the same request. The adapter creates no retained transaction or
-retention lease; its enclosing snapshot keeps its ordinary caller-owned
-lifetime and deadline. It reads only core mail tables and adds nothing to the
-source's schema.
-
-REPLICATION.md specifies its authenticated HTTPS inventory/metadata extension
-and versioned cursor. Metadata returns the stored complete-body digest and
-exact timestamp without reading raw chunks, through the same snapshot and
-metadata prefetch as Email/get. An inventory page grants no deletion
-authority and advances no replica checkpoint; catch-up uses changes.
-Source Session advertises `inventoryBaseFence: true`; discovery requires it
-so an older source cannot silently weaken the starting-state guarantee.
-
-### Replica source binding (schema 36)
-
-Schema 36 adds `replica_source`, an owner-writable singleton with canonical
-HTTPS origin (at most 4096 bytes), a 16-byte source epoch and protocol
-version 1. Runtime grants permit SELECT only. The ordinary runtime qualifier
-requires the row to be absent; a bound or invalid source refuses before mail
-SQL. This is a cold connection check, not another per-message query. Retained
-sessions keep their shared migration lock. The replica reader and replica
-publisher qualify through their own modes, which require a valid binding
-(REPLICATION.md).
-
-Owner initialization (`replica-source-init`) takes its exclusive
-transaction migration lock, validates the local epoch and owner, and refuses
-accounts, selected configuration or ACME profiles before insertion. A matching
-binding can be inspected or repeated; a conflicting binding refuses. COMMIT
-uncertainty is retained explicitly. No source credentials or source
-operational configuration are stored in the identity row.
-
-Core mail tables are those of primary mode, and source and local JMAP state stay separate. A schema-35 binary cannot serve schema 36; use the documented
-fenced upgrade and consistent backup.
-
-### Replica account tables (schema 37)
-
-Schema 37 adds `replica_accounts`, `replica_progress`, `replica_pending` and
-`replica_mailbox_receipts`. The owner-only account row binds its source and
-immutable seed digest and records explicit body-byte, blob, Email and receipt
-limits. Progress holds independent source Email replay and Mailbox state,
-inventory phase and counters. Pending work is bounded to one page per account,
-with at most 16384 ID bytes and a 128-byte completion bitmap. Mailbox receipts
-initially cover at most 256 folders. All four tables revoke PUBLIC access and
-ordinary runtime grants allow SELECT only. The replica publisher qualifier
-([Replica publisher session](#replica-publisher-session)) admits its narrowly
-selected mutable control tables.
-
-The initializer behind `replica-account-init` takes the shared migration
-lock, checks local epoch, schema owner and the exact persisted source, and
-publishes one source account in a synchronous transaction. The core account
-insertion serializes concurrent initializations. A matching existing seed
-receipt returns without changing any later state; conflicts refuse. Batch
-typed SQL preserves mailbox IDs, parent relationships, roles, order and
-subscriptions, emits local Created history, records the source Inbox and
-zero usage, and persists the initial work page in the same commit. A failure
-before COMMIT leaves no partially created account; uncertain COMMIT remains
-explicit and may be settled using the retained seed. The owner connection
-has the reconciliation window: 2 MiB output, 4 MiB input, 2048 frames and a
-finite ten-second cold operation deadline.
-
-[REPLICATION.md](REPLICATION.md) defines the page and checkpoint semantics.
-Initialization publishes no Email bodies. Source credentials and transport
-authentication remain outside passive seed preparation. A schema-36 binary
-cannot serve schema 37; retain a consistent backup and follow the fenced
-upgrade procedure.
-
-### Replica publisher session
-
-A separate replica runtime qualifier requires the exact source binding and
-mutable replica control grants; source identity and account limits remain
-owner-controlled. Its retained connection holds the migration lock and checks
-the local epoch and maintenance barrier per job. It offers closed typed
-operations only, never a caller-selected SQL operation or an unbounded
-queue: Email publication, pending-page transition, mailbox graph
-publication and progress inspection. REPLICATION.md owns the finite
-session/window bounds.
-
-Progress inspection reads source-bound account progress in a
-repeatable-read, read-only transaction, then rolls back. Epoch, maintenance,
-source/account qualification and the same finite connection/turn windows
-apply. It shares the owner's progress decoder and returns no future writer
-authority. Malformed state or deadline failure retires the session and
-returns no snapshot; confirmed mutation COMMIT handling is unaffected. The
-copy worker loads progress this way, without holding the schema-owner
-password or opening a new database connection for each read.
-
-### Replica Email publication (schema 38)
-
-Schema 38 adds `replica_email_receipts` and `replica_blob_identities`, both
-account-scoped and inaccessible to PUBLIC. Primary runtime grants are SELECT
-only.
-
-[REPLICATION.md](REPLICATION.md) owns the observation, receipt, quota and
-retry contract. One account-locked synchronous transaction publishes the
-full effect, local change history and its pending completion bit. No global
-checkpoint is advanced. Body garbage collection keeps an immutable identity
-receipt and core ID reservation; replica-only restoration requires matching
-length and digest. Normal publication retains fresh-ID refusal.
-
-Schema 44 charges receipts for live Emails and Blobs and backfills the Email
-identity tuple for visible messages. Deletions release capacity under the
-account lock. Permanent Blob identity evidence and cursor-based Email
-receipt reclamation are specified in REPLICATION.md. For a large existing
-replica, the schema owner can give the fenced `postgres schema-upgrade`
-operation `--timeout-seconds N` (1 through 3600, default 10). The single
-deadline covers connection and all migration work. PostgreSQL uses the
-remaining time for the migration transaction and its statements. New
-connections and lock acquisition keep their bounds. A schema-37 binary
-cannot serve schema 38. Use the fenced upgrade procedure and a consistent
-backup.
-
-### Replica reuse of verified immutable Blobs
-
-A metadata-only replica effect can reuse an account-scoped live Blob only when
-its retained identity receipt and current manifest match source ID, length and
-digest. Email identity checks remain mandatory. A missing live Blob
-for a new Email returns MissingBody without publication or progress; its
-acknowledged rollback allows reuse of the bounded session. Any rollback or
-deadline failure retires it. A retained identity without live bytes cannot
-publish mail. Raw storage is not rehashed for this metadata operation, matching
-the immutable-body/derived-metadata trust boundary. Publication with
-fresh bytes still requires the full verified body capability. Reuse changes
-no schema, ordinary fresh-ID publication or source checkpoint policy.
-
-### Replica pending-page transitions
-
-The page-transition operation locks the core account, reloads validated
-progress, and requires the exact completed previous ticket before replacing
-pending work. The source replay cursor/phase update and complete next
-pending row commit together; local mail and JMAP sequences remain unchanged.
-Matching retries preserve the new page's existing completion bitmap.
-[REPLICATION.md](REPLICATION.md) defines cursor provenance,
-inventory-to-change catch-up and retry recognition.
-
-### Replica mailbox graph publication (schema 39)
-
-Schema 39 adds indexes on mailbox receipt account/observation and current
-present account/ID. Tables and role grants are unchanged. The complete-graph
-operation runs under the publisher's finite budgets and the account lock.
-It validates source/account/generation, the initialized Inbox and
-observation ordering, and commits graph changes, local history, receipts,
-receipt usage and the completed Mailbox checkpoint together.
-[REPLICATION.md](REPLICATION.md) owns deferred retirement dependencies and
-the explicit 256-folder union capacity boundary. The operation never removes
-Email memberships to force a folder deletion or claims completeness while
-retirement is pending. A schema-38 binary cannot serve schema 39; retain a
-consistent backup and use the fenced upgrade procedure.
+Schemas 36 to 39 and 44 create `replica_source`, `replica_accounts`,
+`replica_progress`, `replica_pending`, `replica_mailbox_receipts`,
+`replica_email_receipts` and `replica_blob_identities`. td-mta neither
+writes them nor serves from them; they stay because the ledger's ordered
+migrations do. Runtime logins hold SELECT only. A database whose
+`replica_source` holds a row was a read-only copy of another server's
+accounts: runtime qualification refuses it with the maintenance error.

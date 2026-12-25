@@ -210,7 +210,7 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
                 .acquire()
                 .map_err(|error| ApiError::Io(read_error(error)))?;
             let mut request = self.loaded.bootstrap.request();
-            request.mode = self.binding.runtime_mode();
+            request.mode = crate::postgres_probe::Mode::Runtime;
             let session = ReadSession::open_body(&request, deadline).map_err(probe_error)?;
             *cache = Some(CachedRead {
                 session: Some(session),
@@ -369,9 +369,6 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
         {
             return Err(Error::Forbidden);
         }
-        if self.binding.read_only() && !self.session.is_read_only() {
-            return Err(Error::Forbidden);
-        }
         let presented = Presented::parse(request.credentials.password()).ok_or(Error::Forbidden)?;
         if presented.id() != request.device {
             return Err(Error::Forbidden);
@@ -403,7 +400,7 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
             },
         );
         let mut connection = self.loaded.bootstrap.request();
-        connection.mode = self.binding.runtime_mode();
+        connection.mode = postgres_probe::Mode::Runtime;
         let result = postgres_body::with_pinned_blob_cached(
             &connection,
             deadline,
@@ -448,9 +445,6 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
         cache: Option<&RefCell<Option<CachedRead<'s>>>>,
         headers: Option<&mut crate::postgres_header_cache::Cache>,
     ) -> Result<(), ApiError> {
-        if self.binding.read_only() && !self.session.is_read_only() {
-            return Err(Error::Forbidden.into());
-        }
         let presented = Presented::parse(request.credentials.password()).ok_or(Error::Forbidden)?;
         if presented.id() != request.device {
             return Err(Error::Forbidden.into());
@@ -472,14 +466,6 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
         // for reads is established below, after bounded input preparation.
         let (plan, execution) =
             exchange.receive(request, sender, start, &mut retention, |_| Ok(()))?;
-        if plan
-            .request()
-            .map_err(|_| ApiError::Io(Error::Invalid))?
-            .calls()
-            .any(|call| !self.session.permits_method(call.name))
-        {
-            return Err(Error::Forbidden.into());
-        }
         retention.admit_work_turn()?;
         let execution = execution.min(crate::ports::Deadline::after(sender.last, 10_000)?);
         let (mutation, send_batch) = {
@@ -511,12 +497,7 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
                     headers,
                     |snapshot| {
                         dispatch::run_with_postgres_read(
-                            plan,
-                            retention,
-                            execution,
-                            snapshot,
-                            self.clock,
-                            !self.session.is_read_only(),
+                            plan, retention, execution, snapshot, self.clock,
                         )
                         .map_err(dispatch_error)
                     },
@@ -639,7 +620,6 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
                 execution,
                 &mut snapshot,
                 self.clock,
-                !self.session.is_read_only(),
             );
             drop(snapshot);
             result

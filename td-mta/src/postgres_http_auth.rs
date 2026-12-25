@@ -21,7 +21,6 @@ pub struct Authentication<'a> {
     loaded: &'a Loaded,
     accounts: &'a [(&'a str, &'a Binding)],
     clock: &'a RuntimeClock,
-    mode: Mode,
     state: Mutex<State>,
 }
 struct State {
@@ -34,7 +33,6 @@ impl<'a> Authentication<'a> {
         accounts: &'a [(&'a str, &'a Binding)],
         clock: &'a RuntimeClock,
     ) -> Result<Self, Error> {
-        let mode = accounts.first().ok_or(Error::Invalid)?.1.runtime_mode();
         if accounts.is_empty()
             || accounts.len() > crate::config::identities::MAX_ACCOUNTS
             || accounts
@@ -46,7 +44,6 @@ impl<'a> Authentication<'a> {
                         || !username
                             .bytes()
                             .all(|byte| (33..=126).contains(&byte) && byte != b':')
-                        || binding.runtime_mode() != mode
                         || !binding.roles().jmap()
                         || loaded.bootstrap.profile() != binding.profile()
                         || accounts.iter().take(index).any(|(prior, other)| {
@@ -60,7 +57,6 @@ impl<'a> Authentication<'a> {
             loaded,
             accounts,
             clock,
-            mode,
             state: Mutex::new(State {
                 owner: None,
                 session: None,
@@ -222,7 +218,7 @@ impl Authentication<'_> {
     }
     fn connect(&self, deadline: Instant) -> Result<AuthenticationSession, Error> {
         let mut request = self.loaded.bootstrap.request();
-        request.mode = self.mode;
+        request.mode = Mode::Runtime;
         let result = AuthenticationSession::open(&request, deadline);
         if Instant::now() >= deadline {
             return Err(Error::Deadline);

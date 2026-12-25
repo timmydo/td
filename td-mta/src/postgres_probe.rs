@@ -23,8 +23,6 @@ pub struct Request<'a> {
 pub enum Mode {
     Preparation,
     Runtime,
-    /// Restricted local mail reader; never ordinary primary or publisher access.
-    ReplicaRead,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,7 +36,6 @@ pub enum Error {
     RuntimeRole,
     RuntimePrivileges,
     RuntimeMaintenance,
-    RuntimeReplica,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -372,9 +369,6 @@ pub(crate) fn validation_worker(
     deadline: Instant,
     budget: Option<ValidationBudget>,
 ) -> Result<Worker, Error> {
-    if request.mode == Mode::ReplicaRead {
-        return Err(Error::Invalid);
-    }
     let (output, input) = match budget {
         Some(budget) => (budget.output(), Input::validation_checks(budget)),
         None => (64 * 1024, Input::mutations()),
@@ -400,12 +394,11 @@ fn connect_worker_bounded(
 ) -> Result<Worker, Error> {
     let mut worker =
         connect_authenticated_bounded(request, deadline, output_limit, input, maximum)?;
-    let mode = request.mode;
-    if mode != Mode::Preparation {
+    if request.mode != Mode::Preparation {
         let schema = worker.run(|client| {
             let receipt = crate::postgres_schema::lock_and_inspect(client)
                 .map_err(|_| Error::RuntimeSchema)?;
-            qualify_runtime_mode(client, mode, Some(receipt.store_epoch))?;
+            qualify_runtime(client)?;
             Ok(receipt)
         })??;
         worker
@@ -418,27 +411,10 @@ fn connect_worker_bounded(
 }
 
 pub(crate) fn qualify_runtime(client: &Client) -> Result<(), Error> {
-    qualify_runtime_mode(client, Mode::Runtime, None)
-}
-
-pub(crate) fn qualify_runtime_mode(
-    client: &Client,
-    mode: Mode,
-    epoch: Option<crate::ids::StoreEpoch>,
-) -> Result<(), Error> {
     let mut timing = crate::performance::Timer::start(crate::performance::Phase::DbRuntime);
-    let result = match mode {
-        Mode::Runtime => crate::postgres_runtime_access::qualify(client),
-        Mode::ReplicaRead => crate::postgres_runtime_access::qualify_replica_reader(
-            client,
-            epoch.ok_or(Error::Invalid)?,
-        ),
-        Mode::Preparation => return Err(Error::Invalid),
-    }
-    .map_err(|error| match error {
+    let result = crate::postgres_runtime_access::qualify(client).map_err(|error| match error {
         crate::postgres_runtime_access::Error::Role => Error::RuntimeRole,
         crate::postgres_runtime_access::Error::Maintenance => Error::RuntimeMaintenance,
-        crate::postgres_runtime_access::Error::Replica => Error::RuntimeReplica,
         _ => Error::RuntimePrivileges,
     });
     if result.is_ok() {
@@ -755,8 +731,6 @@ mod audit_budget;
 pub(crate) use audit_budget::AuditBudget;
 mod retained;
 pub(crate) use retained::{ReadIsolation, ReadSession};
-mod replica;
-pub(crate) use replica::ReplicaSession;
 mod mutation;
 pub(crate) use mutation::MutationSession;
 mod authentication;
@@ -795,26 +769,6 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         (listener, td_fs::SocketPath::new(&path).unwrap())
-    }
-
-    #[test]
-    fn replica_reader_cannot_open_outbound_validation_worker() {
-        let root = td_fs::TempDir::new("pg-replica-reader").unwrap();
-        let (listener, socket) = listener(&root);
-        let request = Request {
-            socket,
-            mode: Mode::ReplicaRead,
-            user: "reader",
-            database: "probe",
-            password: b"fixture",
-        };
-        assert!(matches!(
-            validation_worker(&request, Instant::now() + MAX_DURATION, None),
-            Err(Error::Invalid)
-        ));
-        assert!(
-            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
-        );
     }
 
     /// A peer that accepts and then says nothing holds the startup only to

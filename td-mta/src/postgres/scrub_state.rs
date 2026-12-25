@@ -161,12 +161,6 @@ fn read_key(j: &Json, name: &str) -> Result<Option<Key>> {
 }
 impl FileState {
     pub fn open(path: &str, wait: Duration) -> Result<Self> {
-        Self::open_inner(path, wait, false)
-    }
-    pub(super) fn open_follow(path: &str) -> Result<Self> {
-        Self::open_inner(path, Duration::ZERO, true)
-    }
-    fn open_inner(path: &str, wait: Duration, follow: bool) -> Result<Self> {
         let until = Instant::now() + wait;
         let lock = loop {
             match PrivateRoot::open(path)
@@ -191,11 +185,6 @@ impl FileState {
             let entry = entry.map_err(|_| "scrub-state-read")?;
             let name = entry.file_name();
             if name == "LOCK" {
-                continue;
-            }
-            if follow && name == "observer" {
-                PrivateRoot::open(entry.path().to_str().ok_or("scrub-state-path")?)
-                    .map_err(|_| "scrub-state-root")?;
                 continue;
             }
             if name != "state.json" && name != "partial" {
@@ -228,10 +217,6 @@ impl FileState {
     }
     pub(super) fn load_text(&self) -> Result<Option<String>> {
         read_snapshot_from(self.lock.root(), &self.path)
-    }
-    pub(super) fn read_snapshot(path: &str) -> Result<Option<String>> {
-        let root = PrivateRoot::open(path).map_err(|_| "scrub-state-root")?;
-        read_snapshot_from(&root, &PathBuf::from(path))
     }
     pub fn save(&self, state: &State) -> Result<()> {
         self.save_text(&state.json().to_string())

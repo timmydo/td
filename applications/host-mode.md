@@ -386,7 +386,7 @@ program finds no service of its own any other way.
 
 The installed `td-mail` name starts its managed fetch service with
 `--allow-private-loopback`. Mail-server requests may reach loopback, so an
-account configured for a local replica works through ordinary `td-mail`
+account configured for a local mail server works through ordinary `td-mail`
 after `./install-apps`. Requests marked `public`, such as public content
 fetches, retain loopback and local-network refusals on every resolution,
 including redirect hops. Buffered connection reuse includes the effective
@@ -408,7 +408,7 @@ and read deadline, and kills/reaps a failed exporter before serving anything.
 Help, prompts, log/rules display and offline launches skip discovery. A
 missing configuration yields no grants; invalid configuration fails closed.
 No socket needs to exist until an actual fetch, so offline caching remains
-usable while the replica is stopped. Changing a configured socket requires
+usable while the server is stopped. Changing a configured socket requires
 restarting td-mail. The path is carried in every request, so a changed
 configuration cannot silently bind credentials to a different granted path.
 Each local account still authenticates normally. The generic launcher and

@@ -13546,7 +13546,7 @@ mod tests {
             );
         }
         // Row writes, and tree operations of any kind. A transaction's
-        // rows are td-mta's largest replica effect's (DESIGN.md §12).
+        // rows are those of one email replaced whole (DESIGN.md §12).
         assert_eq!(MAX_ROW_WRITES, 8_192);
         for (n, row, want) in [
             (MAX_ROW_WRITES, Write::Row, None),

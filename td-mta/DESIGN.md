@@ -49,7 +49,6 @@ The current contract is organized by responsibility:
 | Configuration and hard resource limits | [CONFIG.md](CONFIG.md) |
 | Supported flows and test evidence | [CONFORMANCE.md](CONFORMANCE.md) |
 | Native certificate issuance and renewal | [ACME.md](ACME.md) |
-| Local read-only account replicas and recovery boundaries | [REPLICATION.md](REPLICATION.md) |
 | Logs and diagnostic counters | [OBSERVABILITY.md](OBSERVABILITY.md) |
 
 [IMPLEMENTATION.md](IMPLEMENTATION.md) says what the milestone names cited
@@ -1378,7 +1377,7 @@ SMTP and JMAP so unauthenticated connections cannot starve an authenticated
 mail reader or health checks. Resolve configured outbound hostnames using a
 bounded std-only DNS adapter with explicit UDP/TCP deadlines and A/AAAA/CNAME
 limits; do not hide uninterruptible resolver work in unbounded threads.
-Outbound HTTPS clients, including the native ACME worker, replica copying
+Outbound HTTPS clients, the native ACME worker
 and the migration source, are a separate cold-path exception: they resolve
 their fixed origin through the [System-resolver helper](#system-resolver-helper).
 The database needs no lookup: it is reached only over its Unix socket
@@ -1625,7 +1624,7 @@ Current commands use stable JSON output and exit codes:
 | Command | Contract |
 | --- | --- |
 | `postgres config-import`, `postgres config-check`, `postgres config-converge`, `postgres config-select` | Validate, store, converge to the defaults and select database configuration |
-| `serve --connection-file PATH --profile NAME --runtime PATH --scratch PATH` | Foreground PostgreSQL receive/JMAP/relay service; `--read-only` serves a replica, `--minimum-retry-seconds` shortens the relay retry floor |
+| `serve --connection-file PATH --profile NAME --runtime PATH --scratch PATH` | Foreground PostgreSQL receive/JMAP/relay service; `--minimum-retry-seconds` shortens the relay retry floor |
 | `acme`, `acme-status` | Native certificate issuance and inspection ([ACME.md](ACME.md)) |
 | `status --json --runtime PATH` | Selected service lifecycle; `--require-ready` makes its exit code a readiness probe |
 | `stop --runtime PATH` | Request orderly shutdown through the private control socket |
@@ -1673,8 +1672,8 @@ and sending identities, requires a bounded drain and reload. A managed
 certificate renewal updates the running profile's inbound TLS policies in
 place as specified in ACME.md.
 A serving process observes the selected configuration generation, and the
-managed certificate revisions, in a 30-second certificate watcher; this
-includes idle read-only replicas, so activation does not depend on client
+managed certificate revisions, in a 30-second certificate watcher, so
+activation does not depend on client
 traffic. A definite selection change requests a bounded drain and reload; a
 failed observation retains the current selection. A reload drains the old
 generation before loading the new one, with a brief listener gap, and log
@@ -2284,12 +2283,6 @@ backend response must explicitly authorize reuse after its complete framing
 and flush. Backend failures, framing failures, HTTP authentication/routing/admission
 refusals, uploads, EventSource and the request-count limit close the
 connection.
-The outbound source-replication client separately supports bounded sequential
-HTTP/1.1 reuse under REPLICATION.md's fixed-origin, lifetime, idle, framing and
-no-replay contract. It owns at most one connection and uses bounded blocking
-input waits only when no buffered TLS work can progress. Existing ACME and
-migration callers keep single-use sockets. This adds no listener, pool or
-relaxation of per-request authentication on the server.
 
 Authenticated upload POSTs use the shared bounded body worker specified in
 ADMISSION.md, with quota admission before 100 Continue and commit-time device
@@ -2517,8 +2510,7 @@ metadata trust, extension setup and upgrade/restore requirements.
 ### 10.4 Session and mail writes
 
 Authenticated discovery returns one Session per account and allowed origin.
-It advertises Core, Mail, td's replication and partial-search extensions
-and, unless the instance serves `--read-only`, Submission and sender
+It advertises Core, Mail, td's partial-search extension, Submission and sender
 authentication. The Core API
 runs on the bounded HTTPS body worker.
 ADMISSION.md owns its request/response lifetime and quota contract; STORAGE.md
@@ -2543,8 +2535,8 @@ Authenticated Mailbox/set accepts the root-folder name-only create objects
 td-mail emits. The PostgreSQL creation transaction (POSTGRES.md, [Root-folder creation](POSTGRES.md#root-folder-creation))
 owns validation, uniqueness, IDs, authorization and commit outcomes. The
 adapter prepays the entire response before calling it, preserves
-per-object refusals and exposes mayCreateTopLevelMailbox except on
-read-only replicas. When the batch would exceed 256 mailboxes, report
+per-object refusals and exposes mayCreateTopLevelMailbox.
+When the batch would exceed 256 mailboxes, report
 `overQuota` in `notCreated` for each otherwise valid creation. Keep
 the old state and all name errors. Singleton deletion uses the same transaction family
 (POSTGRES.md, [Empty folder deletion](POSTGRES.md#empty-folder-deletion)) and deletes only empty roleless
@@ -2743,9 +2735,9 @@ Its fixed logical origin is `http://localhost`; network JMAP continues to
 require HTTPS. A private profile owns its connection pool and authentication
 worker. Local peers share that profile's bounded sign-in budget. Connections
 and sign-in attempts on a public HTTPS profile consume its own limits.
-All account authorization, durable-write, body integrity and read-only
-replica rules are unchanged. The transport choice does not select replica
-mode or grant write authority. Clients must explicitly bind this logical
+All account authorization, durable-write and body integrity
+rules are unchanged. The transport choice does not
+grant write authority. Clients must explicitly bind this logical
 origin to the configured private socket, without DNS or TCP fallback.
 
 ## 11. Submission and retry semantics

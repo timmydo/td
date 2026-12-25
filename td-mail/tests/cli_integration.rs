@@ -2523,16 +2523,16 @@ fn request_logs_report_timings_without_message_payloads() {
 }
 
 #[test]
-fn endpoint_export_needs_neither_password_execution_nor_a_running_replica() {
+fn endpoint_export_needs_neither_password_execution_nor_a_running_server() {
     let root = td_fs::TempDir::new("mail-endpoint-export").unwrap();
     let config = root.path().join("config.toml");
     std::fs::write(
         &config,
-        r#"[account.replica]
+        r#"[account.local]
 well_known_url = "http://localhost/.well-known/jmap"
 username = "mail@example.com"
 password_command = "this-command-must-not-run"
-unix_socket = "/absent-replica/socket"
+unix_socket = "/absent-server/socket"
 "#,
     )
     .unwrap();
@@ -2548,7 +2548,7 @@ unix_socket = "/absent-replica/socket"
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"td-mail-unix-v1\n/absent-replica/socket\n");
+    assert_eq!(output.stdout, b"td-mail-unix-v1\n/absent-server/socket\n");
     assert!(!root.path().join("state").exists());
     assert!(!root.path().join("cache").exists());
 }

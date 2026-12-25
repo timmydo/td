@@ -18,12 +18,6 @@ mod search_reads;
 #[path = "postgres_read_values.rs"]
 mod value_reads;
 
-#[path = "postgres_read_replication.rs"]
-mod replication_reads;
-pub use replication_reads::{
-    ReplicaInventoryCursor, ReplicaInventoryPage, MAX_REPLICA_INVENTORY_PAGE,
-};
-
 #[path = "postgres_read_submissions.rs"]
 mod submission_reads;
 pub use submission_reads::{
@@ -479,7 +473,7 @@ impl<'a> Snapshot<'a> {
         binding: &Binding,
         password: &[u8],
     ) -> Result<Self, Error> {
-        if request.mode != binding.runtime_mode() {
+        if request.mode != postgres_probe::Mode::Runtime {
             return Err(Error::Invalid);
         }
         Self::open(slots, request, deadline, binding, password)
@@ -665,7 +659,7 @@ impl<'a> BetweenMethods<'a> {
             return Err(Error::Connection(postgres_probe::Error::Deadline));
         }
         let mut request = loaded.bootstrap.request();
-        request.mode = self.binding.runtime_mode();
+        request.mode = postgres_probe::Mode::Runtime;
         let result = connect_authenticated(&request, self.deadline, &self.binding, presented);
         if Instant::now() >= self.deadline {
             return Err(Error::Connection(postgres_probe::Error::Deadline));

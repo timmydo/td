@@ -33,7 +33,6 @@ pub struct Concurrency {
 pub struct Session {
     origin: String,
     submission: bool,
-    read_only: bool,
     concurrency: Concurrency,
     bytes: Vec<u8>,
     state: [u8; 64],
@@ -43,23 +42,6 @@ impl std::fmt::Debug for Session {
         out.write_str("Session(<redacted>)")
     }
 }
-/// A read-only session, such as a replica's, which holds no
-/// sender-authentication rows, does not offer the property; clients read
-/// the stored header instead.
-struct Advertised(bool);
-impl std::fmt::Display for Advertised {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0 {
-            write!(
-                f,
-                ",\"{}\":{{}}",
-                crate::jmap_request::SENDER_AUTHENTICATION
-            )
-        } else {
-            Ok(())
-        }
-    }
-}
 impl Session {
     pub fn mail_access(
         origin: Origin<'_>,
@@ -67,7 +49,7 @@ impl Session {
         resources: &ResourcePlan,
         concurrency: Concurrency,
     ) -> Result<Self, Error> {
-        Self::prepare(origin, account, resources, concurrency, false, false)
+        Self::prepare(origin, account, resources, concurrency, false)
     }
     /// Prepared PostgreSQL sending profile; caller must implement the td-mail
     /// send and reconciliation flows before exposing this Session.
@@ -77,39 +59,7 @@ impl Session {
         resources: &ResourcePlan,
         concurrency: Concurrency,
     ) -> Result<Self, Error> {
-        Self::prepare(origin, account, resources, concurrency, true, false)
-    }
-    /// Read-only mail metadata. Callers must enforce this policy on every
-    /// request and separately qualify the database for replica reads.
-    pub fn mail_read_only(
-        origin: Origin<'_>,
-        account: AccountView<'_>,
-        resources: &ResourcePlan,
-        concurrency: Concurrency,
-    ) -> Result<Self, Error> {
-        Self::prepare(origin, account, resources, concurrency, false, true)
-    }
-    pub fn is_read_only(&self) -> bool {
-        self.read_only
-    }
-    /// Closed allowlist: future methods cannot silently grant replica writes.
-    pub fn permits_method(&self, method: &[u8]) -> bool {
-        !self.read_only
-            || matches!(
-                method,
-                b"Core/echo"
-                    | b"Mailbox/get"
-                    | b"Mailbox/query"
-                    | b"Mailbox/queryChanges"
-                    | b"Mailbox/changes"
-                    | b"Email/get"
-                    | b"Email/query"
-                    | b"Email/changes"
-                    | b"Thread/get"
-                    | b"Thread/changes"
-                    | b"TdReplica/inventory"
-                    | b"TdReplica/metadata"
-            )
+        Self::prepare(origin, account, resources, concurrency, true)
     }
     fn prepare(
         origin: Origin<'_>,
@@ -117,7 +67,6 @@ impl Session {
         resources: &ResourcePlan,
         concurrency: Concurrency,
         submission: bool,
-        read_only: bool,
     ) -> Result<Self, Error> {
         let limits = resources.limits();
         if account.username.len() > 254
@@ -157,7 +106,7 @@ impl Session {
                 ",\"maxCallsInRequest\":{}",
                 ",\"maxObjectsInGet\":{}",
                 ",\"maxObjectsInSet\":{}",
-                ",\"collationAlgorithms\":[]}},\"urn:ietf:params:jmap:mail\":{{}},\"{replication}\":{{}},\"{partial_search}\":{{}}{sender_authentication}{submission_global}}}",
+                ",\"collationAlgorithms\":[]}},\"urn:ietf:params:jmap:mail\":{{}},\"{partial_search}\":{{}},\"{sender_authentication}\":{{}}{submission_global}}}",
                 ",\"accounts\":{{\"{}\":{{\"name\":",
             ),
             limits.message_bytes,
@@ -172,32 +121,26 @@ impl Session {
                 .min(crate::store_fs::MAX_MAILBOX_CREATES)
                 .min(crate::store_fs::MAX_EMAIL_DESTROYS),
             id,
-            replication = crate::jmap_request::REPLICATION,
             partial_search = crate::jmap_request::PARTIAL_SEARCH,
-            sender_authentication = Advertised(!read_only),
+            sender_authentication = crate::jmap_request::SENDER_AUTHENTICATION,
             submission_global = if submission { ",\"urn:ietf:params:jmap:submission\":{}" } else { "" },
         ))
         .map_err(|_| Error::Capacity)?;
         quoted(&mut out, account.name)?;
         out.format(format_args!(
             concat!(
-            ",\"isPersonal\":true,\"isReadOnly\":{read_only},\"accountCapabilities\":{{",
+            ",\"isPersonal\":true,\"isReadOnly\":false,\"accountCapabilities\":{{",
             "\"urn:ietf:params:jmap:core\":{{}},\"urn:ietf:params:jmap:mail\":{{",
             "\"maxMailboxesPerEmail\":null,\"maxMailboxDepth\":null,",
             "\"maxSizeMailboxName\":{},\"maxSizeAttachmentsPerEmail\":{},",
-            "\"emailQuerySortOptions\":[\"receivedAt\"],\"mayCreateTopLevelMailbox\":{may_create}}},\"{replication}\":{{\"inventoryBaseFence\":true,\"maxInventoryIds\":{inventory_limit},\"maxMetadataIds\":{metadata_limit}}},\"{partial_search}\":{{}}{sender_authentication}{submission_account}}}}}}}",
+            "\"emailQuerySortOptions\":[\"receivedAt\"],\"mayCreateTopLevelMailbox\":true}},\"{partial_search}\":{{}},\"{sender_authentication}\":{{}}{submission_account}}}}}}}",
             ",\"primaryAccounts\":{{\"urn:ietf:params:jmap:mail\":\"{}\""
         ),
             crate::format::row::MAX_MAILBOX_NAME,
             limits.message_bytes,
             id,
-            replication = crate::jmap_request::REPLICATION,
             partial_search = crate::jmap_request::PARTIAL_SEARCH,
-            sender_authentication = Advertised(!read_only),
-            read_only = read_only,
-            may_create = !read_only,
-            inventory_limit = limits.query_page.min(crate::storage::read::MAX_REPLICA_INVENTORY_PAGE),
-            metadata_limit = limits.objects_per_method.min(crate::storage::body::MAX_METADATA_IDS),
+            sender_authentication = crate::jmap_request::SENDER_AUTHENTICATION,
             submission_account = if submission { ",\"urn:ietf:params:jmap:submission\":{\"maxDelayedSend\":0,\"submissionExtensions\":{}}" } else { "" },
         ))
         .map_err(|_| Error::Capacity)?;
@@ -243,7 +186,6 @@ impl Session {
         Ok(Self {
             origin: retained_origin,
             submission,
-            read_only,
             bytes,
             state,
             concurrency,
@@ -251,32 +193,17 @@ impl Session {
     }
     /// The request parser accepts exactly the capabilities in this document.
     pub fn capabilities(&self) -> &'static [&'static str] {
-        use crate::jmap_request::{
-            CORE, MAIL, PARTIAL_SEARCH, REPLICATION, SENDER_AUTHENTICATION, SUBMISSION,
-        };
-        if self.read_only {
-            if self.submission {
-                &[CORE, MAIL, SUBMISSION, REPLICATION, PARTIAL_SEARCH]
-            } else {
-                &[CORE, MAIL, REPLICATION, PARTIAL_SEARCH]
-            }
-        } else if self.submission {
+        use crate::jmap_request::{CORE, MAIL, PARTIAL_SEARCH, SENDER_AUTHENTICATION, SUBMISSION};
+        if self.submission {
             &[
                 CORE,
                 MAIL,
                 SUBMISSION,
-                REPLICATION,
                 PARTIAL_SEARCH,
                 SENDER_AUTHENTICATION,
             ]
         } else {
-            &[
-                CORE,
-                MAIL,
-                REPLICATION,
-                PARTIAL_SEARCH,
-                SENDER_AUTHENTICATION,
-            ]
+            &[CORE, MAIL, PARTIAL_SEARCH, SENDER_AUTHENTICATION]
         }
     }
     pub fn origin(&self) -> Result<Origin<'_>, Error> {
@@ -353,56 +280,6 @@ mod tests {
         )
         .unwrap()
     }
-    #[test]
-    fn read_only_session_advertises_and_enforces_closed_read_surface() {
-        let session = Session::mail_read_only(
-            Origin::parse_jmap("https://mail.example.test").unwrap(),
-            account(),
-            &Limits::default().plan().unwrap(),
-            Concurrency {
-                uploads: 1,
-                requests: 2,
-            },
-        )
-        .unwrap();
-        assert!(session.is_read_only());
-        assert!(!session
-            .capabilities()
-            .contains(&crate::jmap_request::SUBMISSION));
-        let value = td_json::parse(std::str::from_utf8(session.bytes()).unwrap()).unwrap();
-        let authentication = crate::jmap_request::SENDER_AUTHENTICATION;
-        assert!(!session.capabilities().contains(&authentication));
-        assert!(value["capabilities"][authentication].is_null());
-        let (_, listed) = value["accounts"].as_object().unwrap().first().unwrap();
-        assert!(listed["accountCapabilities"][authentication].is_null());
-        let accounts = value["accounts"].as_object().unwrap();
-        let (_, account) = accounts.first().unwrap();
-        assert_eq!(account["isReadOnly"].as_bool(), Some(true));
-        assert_eq!(
-            account["accountCapabilities"][crate::jmap_request::MAIL]["mayCreateTopLevelMailbox"]
-                .as_bool(),
-            Some(false)
-        );
-        for method in [
-            b"Email/get".as_slice(),
-            b"Mailbox/get",
-            b"Email/query",
-            b"Email/changes",
-            b"TdReplica/metadata",
-        ] {
-            assert!(session.permits_method(method));
-        }
-        for method in [
-            b"Email/set".as_slice(),
-            b"Mailbox/set",
-            b"EmailSubmission/set",
-            b"Blob/copy",
-            b"PushSubscription/set",
-            b"Future/mutate",
-        ] {
-            assert!(!session.permits_method(method));
-        }
-    }
 
     #[test]
     fn complete_core_document_uses_only_configured_origin_and_limits() {
@@ -423,25 +300,18 @@ mod tests {
         assert_eq!(core["maxObjectsInGet"].as_u64(), Some(256));
         assert_eq!(core["maxObjectsInSet"].as_u64(), Some(256));
         assert!(core["collationAlgorithms"].as_array().unwrap().is_empty());
-        assert_eq!(value["capabilities"].as_object().unwrap().len(), 5);
+        assert_eq!(value["capabilities"].as_object().unwrap().len(), 4);
         assert_eq!(value["accounts"].as_object().unwrap().len(), 1);
         let object = &value["accounts"]["a07070707070707070707070707070707"];
         assert_eq!(object["name"].as_str(), Some("Personal mail"));
         assert_eq!(object["isPersonal"].as_bool(), Some(true));
         assert_eq!(object["isReadOnly"].as_bool(), Some(false));
-        let replication = crate::jmap_request::REPLICATION;
-        assert!(session.capabilities().contains(&replication));
-        assert!(value["capabilities"][replication].as_object().is_some());
         let authentication = crate::jmap_request::SENDER_AUTHENTICATION;
         assert!(session.capabilities().contains(&authentication));
         assert_eq!(value["capabilities"][authentication], td_json::json!({}));
         assert_eq!(
             object["accountCapabilities"][authentication],
             td_json::json!({})
-        );
-        assert_eq!(
-            object["accountCapabilities"][replication],
-            td_json::json!({"inventoryBaseFence":true,"maxInventoryIds":256,"maxMetadataIds":16})
         );
         let mail = &object["accountCapabilities"][crate::jmap_request::MAIL];
         assert_eq!(

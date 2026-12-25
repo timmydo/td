@@ -313,7 +313,6 @@ fn acme_login(user: &str) -> bool {
 }
 
 // Claiming before bind establishes an ACME row under the shared schema lock.
-// Empty-database replica initialization subsequently refuses that row.
 fn claim_turn<'a>(
     loaded: &'a td_mta::storage::input::Loaded,
     profile: &str,

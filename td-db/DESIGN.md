@@ -1626,8 +1626,8 @@ has 64 extents only when its upload found no larger free run; one
 uploaded into contiguous free blocks has one. Replay and the archive
 apply a record's ops without counting them.
 
-Table-row writes are sized for td-mta's largest replica effect, which
-publishes as one transaction for the same reasons: an email's 256
+Table-row writes are sized for replacing one email whole, which
+must fit one transaction for the same reasons: its 256
 memberships and 1,024 keywords replaced by 256 memberships and 1,022
 keywords (leaving room for `$seen` and `$flagged`), the 512 mailboxes
 touched, and the mailbox counts each membership gained or

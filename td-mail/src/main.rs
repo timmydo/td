@@ -830,7 +830,7 @@ fn print_help_config() -> io::Result<()> {
         "  username = \"user@example.com\"                    # Email address (required)"
     )?;
     writeln!(out, "  secret = \"portal\"                                # The credential portal, mail/NAME (this, password_file or password_command)")?;
-    writeln!(out, "  # unix_socket = \"/absolute/path/jmap/socket\"      # Local replica; use http://localhost/.well-known/jmap and no TLS CA")?;
+    writeln!(out, "  # unix_socket = \"/absolute/path/jmap/socket\"      # Server on this machine; use http://localhost/.well-known/jmap and no TLS CA")?;
     writeln!(out, "  tls_ca_file = \"/absolute/path/ca.pem\"              # Optional private CA for this HTTPS origin")?;
     writeln!(out, "  password_command = \"pass show email/example\"     # Shell command printing the password (or secret)")?;
     writeln!(out, "  password_file = \"mail.password\"                  # File holding it, beside this config, chmod 600 (or secret)")?;
@@ -866,7 +866,7 @@ fn print_help_config() -> io::Result<()> {
 }
 
 /// Launcher-only export: parse configuration without running credentials,
-/// touching logs or caches, or requiring the replica to be running.
+/// touching logs or caches, or requiring the server to be running.
 fn fetch_unix_endpoints(args: &[String]) -> Result<(), String> {
     if args
         .iter()

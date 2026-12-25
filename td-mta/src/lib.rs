@@ -175,7 +175,6 @@ pub mod postgres_relay_finish;
 pub mod postgres_relay_mail;
 pub mod postgres_relay_rcpt;
 pub mod postgres_relay_worker;
-pub mod postgres_replica_source;
 pub mod postgres_route_health;
 pub mod postgres_route_owners;
 pub mod postgres_route_repair;
@@ -199,7 +198,6 @@ pub mod preview_json;
 pub mod property_selection;
 pub mod recipient_sweep;
 pub mod reference_sweep;
-pub mod replica_source;
 pub mod root_headers;
 pub mod row_references;
 pub mod sender_authentication;
@@ -330,24 +328,6 @@ pub mod outbound_credentials;
 pub use td_http::outbound_http;
 
 pub mod migration;
-
-pub mod postgres_replica_accounts;
-pub mod replica_pending;
-pub mod replica_seed;
-
-pub mod postgres_replica_progress;
-
-pub mod replica_effect;
-
-pub mod postgres_replica_apply;
-
-mod postgres_replica_transition;
-pub mod replica_transition;
-
-pub mod postgres_replica_mailboxes;
-pub mod replica_mailboxes;
-
-pub mod replica_copy;
 
 /// Passive operational capacity inspection.
 pub mod postgres_capacity;

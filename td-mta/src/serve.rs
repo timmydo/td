@@ -28,21 +28,12 @@ pub(super) struct Options {
     profile: String,
     runtime: String,
     scratch: String,
-    read_only: bool,
     retry_floor: td_mta::queue_clock::RetryFloor,
 }
 pub(super) fn arguments(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<Options> {
     let (mut connection, mut profile, mut runtime, mut scratch) = (None, None, None, None);
     let mut retry_floor = None;
-    let mut read_only = false;
     while let Some(flag) = args.next() {
-        if flag == "--read-only" {
-            if read_only {
-                return None;
-            }
-            read_only = true;
-            continue;
-        }
         let value = args.next()?.into_string().ok()?;
         match flag.to_str()? {
             "--connection-file" if connection.is_none() => connection = Some(value),
@@ -65,7 +56,6 @@ pub(super) fn arguments(mut args: impl Iterator<Item = std::ffi::OsString>) -> O
         profile: profile?,
         runtime: runtime?,
         scratch: scratch?,
-        read_only,
         retry_floor: retry_floor.unwrap_or(td_mta::queue_clock::RetryFloor::DEFAULT),
     })
 }
@@ -96,18 +86,13 @@ fn run_once(
     endpoint: &mut Option<Endpoint>,
 ) -> Result<(), ConfigFailure> {
     let allocation = td_alloc::Alloc::UNLIMITED;
-    let mode = if options.read_only {
-        td_mta::storage::probe::Mode::ReplicaRead
-    } else {
-        td_mta::storage::probe::Mode::Runtime
-    };
     let clock = Arc::new(RuntimeClock::new());
     let loaded = td_mta::storage::input::Loaded::open(&options.connection, &options.profile)
         .map_err(|error| config_failure("postgres", error.code()))?;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut generations = td_mta::generations::GenerationSet::at_startup();
     let mut database = loaded.bootstrap.request();
-    database.mode = mode;
+    database.mode = td_mta::storage::probe::Mode::Runtime;
     let schema = match td_mta::storage::schema::inspect(&database, until) {
         Ok(schema) => schema,
         Err(td_mta::storage::schema::Error::Connection(
@@ -174,11 +159,8 @@ fn run_once(
                     .profile(index)
                     .map_err(|_| config_failure("certificate", "configuration"))?
                     .ok_or_else(|| config_failure("certificate", "configuration"))?;
-                if certificate.mode == td_mta::config::certificate::Mode::Acme {
-                    if options.read_only {
-                        return Err(config_failure("certificate", "replica-acme"));
-                    }
-                    if policies
+                if certificate.mode == td_mta::config::certificate::Mode::Acme
+                    && policies
                         .value()
                         .coverage()
                         .includes_server_identity(view, certificate.name)
@@ -186,7 +168,6 @@ fn run_once(
                     {
                         managed_names.push(certificate.name.to_owned());
                     }
-                }
             }
             certificate_revisions.retain(|(name, _)| managed_names.contains(name));
             let rows = view
@@ -202,16 +183,6 @@ fn run_once(
                     .listener(index)
                     .map_err(|_| config_failure("configuration", "invariant"))?
                     .ok_or_else(|| config_failure("configuration", "invariant"))?;
-                if options.read_only
-                    && !(row.kind == Kind::LocalJmap
-                        || (row.kind == Kind::Https
-                            && row
-                                .bind
-                                .tcp()
-                                .is_some_and(|address| address.ip().is_loopback())))
-                {
-                    return Err(config_failure("listeners", "replica-local-jmap-only"));
-                }
                 match row.kind {
                     Kind::DirectSmtp => direct.push(row),
                     Kind::Https | Kind::LocalJmap if mailbox_access => https_rows.push(row),
@@ -323,11 +294,7 @@ fn run_once(
                         .binding_for(account.id)
                         .ok_or_else(|| config_failure("configuration", "invariant"))?;
                     for origin in origins.iter().copied() {
-                        let session = (if options.read_only {
-                            td_mta::jmap_session::Session::mail_read_only
-                        } else {
-                            td_mta::jmap_session::Session::mail_submission
-                        })(
+                        let session = td_mta::jmap_session::Session::mail_submission(
                             origin,
                             account,
                             resources,
@@ -469,11 +436,6 @@ fn run_once(
                 candidate.minimum_severity(),
             )
             .map_err(|error| adapter("logging", error))?;
-            let log_writer = if options.read_only {
-                log_writer.for_replica_reader()
-            } else {
-                log_writer
-            };
             let control = Control::with_logging(logging);
             control.log(td_mta::observability::Kind::BootStarted, None, None);
             control.log(td_mta::observability::Kind::ConfigActivated, None, None);
@@ -526,7 +488,7 @@ fn run_once(
                                 std::time::Instant::now() + std::time::Duration::from_secs(10);
                             let observation = (|| {
                                 let mut request = loaded.bootstrap.request();
-                                request.mode = mode;
+                                request.mode = td_mta::storage::probe::Mode::Runtime;
                                 let selected = td_mta::storage::selection::observe(
                                     &request,
                                     until,

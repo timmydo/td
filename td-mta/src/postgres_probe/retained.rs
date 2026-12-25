@@ -103,11 +103,10 @@ impl ReadSession {
             LIFETIME,
         )?;
         worker.deadline = deadline;
-        let mode = request.mode;
         let schema = worker.run(|client| {
             let receipt =
                 postgres_schema::lock_and_inspect(client).map_err(|_| Error::RuntimeSchema)?;
-            super::qualify_runtime_mode(client, mode, Some(receipt.store_epoch))?;
+            super::qualify_runtime(client)?;
             Ok(receipt)
         })??;
         Ok(Self {

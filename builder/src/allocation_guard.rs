@@ -895,7 +895,6 @@ const METHOD_STORAGE_SOURCES: &[&str] = &[
     "td-mta/src/jmap_request/submission_set.rs",
     "td-mta/src/jmap_request/get_ids.rs",
     "td-mta/src/jmap_request/push.rs",
-    "td-mta/src/jmap_request/replica.rs",
     "td-mta/src/jmap_request/mailbox_get.rs",
     "td-mta/src/jmap_request/identity_get.rs",
     "td-mta/src/jmap_request/submission_get.rs",

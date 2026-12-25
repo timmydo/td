@@ -637,8 +637,8 @@ For a `local_jmap` listener only, `Origin::parse_jmap` also accepts the exact
 logical origin `http://localhost` (with an optional terminal slash). It has
 port 80, no aliases and a distinct scheme in origin comparisons. This is
 HTTP carried by a private pathname socket, not permission for plaintext TCP.
-`Origin::parse` and `HttpsUri` remain HTTPS-only, including replication sources
-and ACME URLs.
+`Origin::parse` and `HttpsUri` remain HTTPS-only, including
+ACME URLs.
 The origin writer restores the visible `bounded::TextBuffer` length on
 capacity failure. The request target writer checks capacity before
 writing to the supplied byte slice. Both allocate nothing.
@@ -1078,7 +1078,7 @@ socket descriptor plus directory and lock descriptors (at most 16 listeners);
 no per-connection TLS wire buffers are allocated. Root and same-UID namespace writers
 remain trusted. A local connection enters the existing bounded HTTP engine
 directly, without a TLS session or certificate check. Account authentication,
-origin checks, deadlines, admission limits and read-only enforcement remain
+origin checks, deadlines and admission limits remain
 mandatory; local peers share their own attempt bucket, distinct from IP peers.
 
  Loopback fixtures require
@@ -1862,7 +1862,7 @@ version identifiers, deadlines and redacted errors.
 
 `td-mta serve --connection-file PATH --profile NAME --runtime PATH --scratch
 PATH` starts the named database profile. Each of those options is required
-once. Optional `--read-only` serves restricted local mail reading, and
+once. The
 optional `--minimum-retry-seconds N`, at most once with N a decimal in
 1..300 (default 300), sets the relay's minimum retry interval (QUEUE.md
 section 4, POSTGRES.md, [Minimum retry interval (schema
@@ -1958,8 +1958,8 @@ Raw downloads form part of the advertised Core capability.
 Authenticated POST `/jmap/api` executes Core/echo, PushSubscription/get and
 /set, the single-account Blob/copy contract, Mailbox/get, /query,
 /queryChanges, /changes and /set, Email/get, /query, /changes and /set,
-Thread/get and /changes, Identity/get, EmailSubmission/get, /query and /set,
-and the replication methods TdReplica/inventory and TdReplica/metadata.
+Thread/get and /changes, Identity/get, and EmailSubmission/get, /query and
+/set.
 Provision the `--scratch` directory mode 0700 under the service owner before
 starting a profile with the JMAP role. Startup locks and cleans it before
 accepting requests, and refuses any entry other than its own `LOCK` and

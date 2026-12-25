@@ -181,7 +181,7 @@ kernel's CRNG is initialized, so the constructor's fill, and any fill before
 that point, can wait without a deadline; this constructor supplies no timeout
 or cancellation mechanism. A process that may wait therefore draws first,
 before it blocks SIGTERM and SIGINT or opens anything a stop must reach;
-td-mta's `serve`, `acme` and `postgres replica-follow` do, a source test
+td-mta's `serve` and `acme` do, a source test
 pins it. On Linux 5.6
 or newer, once that read returns no later read on the system waits, so
 worker handles, handshakes and per-operation handles cannot block, though
