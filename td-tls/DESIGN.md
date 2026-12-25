@@ -37,7 +37,9 @@ encrypted and bound to the whole transcript.
 
 TLS 1.2 is an ECDHE key exchange with an AEAD suite and the extended master
 secret (RFC 7627), or no connection. Renegotiation is refused, and
-`renegotiation_info` is sent and checked empty (RFC 5746).
+`renegotiation_info` is sent and checked empty (RFC 5746). A client that
+offered TLS 1.3 refuses TLS 1.2 from a server whose random carries RFC 8446
+4.1.3's downgrade mark, and td's server sets that mark.
 
 ### Algorithms
 
@@ -103,8 +105,9 @@ time but RFC 5280's two forms in whole seconds. It never recurses on input.
 ### A certificate
 
 Version 3 only, at most 32 KiB and 64 extensions, none repeated. The two
-signature algorithm fields must be equal. Basic constraints, key usage,
-extended key usage, subject alternative name and name constraints are read;
+signature algorithm fields must be equal, and a CA has a name. Basic
+constraints, key usage, extended key usage, subject alternative name and
+name constraints are read;
 any other critical extension refuses the certificate, and policies are
 among those: none is evaluated.
 
@@ -130,7 +133,9 @@ to an anchor. On it:
 - signatures verify from the anchor down, so no key is used before
   something above it has vouched for it.
 
-An anchor is a name, a key and optional limits. Its own certificate's dates
+An anchor is a name, a key and optional limits: name constraints, a path
+length and extended key usage, as its own certificate states them. One whose
+usage names neither servers nor clients is refused. That certificate's dates
 and signature mean nothing: being in the caller's list is what trusts it.
 
 The peer chooses what the search costs, so it is bounded: 128 issuers tried,
@@ -141,10 +146,11 @@ otherwise.
 
 ### Name constraints
 
-DNS and address subtrees are held in full. A wildcard name is permitted only
-if everything it stands for is, and excluded if anything it stands for is. A
-constraint on any other kind of name refuses every certificate below that holds
-a name of that kind: for directory names, every certificate.
+DNS and address subtrees are held in full, and an address's mask is ones and
+then zeros. A wildcard name is permitted only if everything it stands for is,
+and excluded if anything it stands for is. A constraint on any other kind of
+name refuses every certificate below that holds a name of that kind: for
+directory names, every certificate.
 
 ### Names
 
@@ -231,7 +237,8 @@ length of a record's padding shows in the time taken to strip it, as RFC
 
 - Randomness is a value, `Entropy`, that a handshake takes whole at its start:
   read from the kernel, or fixed bytes in a test. A failure to read it is a
-  handshake that does not start.
+  handshake that does not start. A P-256 or P-384 scalar out of range, one
+  in 2^32 at worst, fails the handshake rather than being drawn again.
 - Time is the caller's argument. Only certificates use it.
 
 ### Limits a caller sets

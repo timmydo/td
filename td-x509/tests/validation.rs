@@ -1,0 +1,195 @@
+//! Paths, names and constraints through the public API.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+#[path = "mint/cases.rs"]
+mod cases;
+mod mint;
+
+use cases::NOW;
+use mint::*;
+use td_x509::{Anchor, Chain, Error, PublicKey, ServerName, VerifiedLeaf, MAX_CERTIFICATES};
+
+/// AWS-LC's paths, valid from 2025 to 2035.
+const CORPUS: &str = include_str!("../../td-crypto/src/fixtures/certificate_paths.txt");
+
+fn verify<'a>(
+    chain: &'a [Vec<u8>],
+    anchors: &[Vec<u8>],
+    server: Option<&str>,
+    now: u64,
+) -> Result<VerifiedLeaf<'a>, Error> {
+    let anchors: Vec<_> = anchors
+        .iter()
+        .map(|der| Anchor::from_certificate(der).unwrap())
+        .collect();
+    let chain = Chain::parse(chain.iter().map(Vec::as_slice))?;
+    match server {
+        Some(name) => chain.verify_server(&anchors, &ServerName::parse(name)?, now),
+        None => chain.verify_client(&anchors, now),
+    }
+}
+
+#[test]
+fn every_case_is_judged_as_stated() {
+    let mut wrong = vec![];
+    for case in cases::cases() {
+        let server = (!case.client).then_some(case.server);
+        let judged = verify(&case.chain, &case.anchors, server, case.now).map(|_| ());
+        if judged != case.expected {
+            wrong.push((case.about, case.expected, judged));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_proof_holds_the_leafs_key() {
+    let chain = [
+        Cert::leaf("middle", 8).der(),
+        Cert::authority("middle", 8, "root", 9).der(),
+    ];
+    let leaf = verify(&chain, &[cases::root().der()], Some("host.example"), NOW).unwrap();
+    assert_eq!(
+        leaf.public_key(),
+        &PublicKey::P256(&key(1).public_key().unwrap())
+    );
+}
+
+#[test]
+fn certificates_are_counted() {
+    let mut chain = vec![
+        Cert::leaf("middle", 8).der(),
+        Cert::authority("middle", 8, "root", 9).der(),
+    ];
+    chain.resize(MAX_CERTIFICATES, vec![0]);
+    let anchors = [cases::root().der()];
+    let judge = |chain: &[Vec<u8>]| verify(chain, &anchors, Some("host.example"), NOW).map(|_| ());
+    // Those that do not parse are only absent.
+    assert_eq!(judge(&chain), Ok(()));
+    chain.push(vec![0]);
+    assert_eq!(judge(&chain), Err(Error::Limit));
+    assert_eq!(judge(&[]), Err(Error::Untrusted));
+    assert_eq!(judge(&[vec![0]]), Err(Error::Encoding));
+}
+
+/// Seven CAs of one name that all vouch for each other: 7! orders.
+#[test]
+fn a_search_ends() {
+    let mut chain = vec![Cert::leaf("loop", 2).der()];
+    chain.extend((2..9).map(|n| Cert::authority("loop", n, "loop", n).der()));
+    let judged = verify(&chain, &[cases::root().der()], Some("host.example"), NOW);
+    assert_eq!(judged.map(|_| ()), Err(Error::Limit));
+}
+
+/// Three such CAs make 16 paths, and each costs a signature for every anchor
+/// of the name with another key.
+#[test]
+fn signature_work_ends() {
+    let mut chain = vec![Cert::leaf("loop", 2).der()];
+    chain.extend((2..5).map(|n| Cert::authority("loop", n, "loop", n).der()));
+    let judge = |anchors: u8| {
+        let anchors: Vec<_> = (10..10 + anchors)
+            .map(|n| Cert::authority("loop", n, "loop", n).der())
+            .collect();
+        verify(&chain, &anchors, Some("host.example"), NOW).map(|_| ())
+    };
+    assert_eq!(judge(1), Err(Error::Signature));
+    assert_eq!(judge(2), Err(Error::Limit));
+}
+
+#[test]
+fn constraint_work_ends() {
+    let many: Vec<_> = (0..1000).map(|n| dns(&format!("a{n}.test"))).collect();
+    let mut names = many.clone();
+    names.push(dns("host.example"));
+    let chain = [
+        Cert {
+            extensions: vec![alternative_names(&names)],
+            ..Cert::leaf("middle", 8)
+        }
+        .der(),
+        Cert::authority("middle", 8, "root", 9)
+            .with(constraints(
+                &[],
+                &many.iter().map(|_| dns("b.test")).collect::<Vec<_>>(),
+            ))
+            .der(),
+    ];
+    let judged = verify(&chain, &[cases::root().der()], Some("host.example"), NOW);
+    assert_eq!(judged.map(|_| ()), Err(Error::Limit));
+}
+
+#[test]
+fn an_anchor_from_parts_is_the_same_anchor() {
+    let der = cases::root().der();
+    let whole = Anchor::from_certificate(&der).unwrap();
+    let parts = |constraints| Anchor::from_parts(whole.subject(), whole.key(), constraints);
+    let chain = [Cert::leaf("root", 9).der()];
+    let parsed = Chain::parse(chain.iter().map(Vec::as_slice)).unwrap();
+    let name = ServerName::parse("host.example").unwrap();
+    let judge = |anchor| parsed.verify_server(&[anchor], &name, NOW).map(|_| ());
+    assert_eq!(judge(parts(None).unwrap()), Ok(()));
+    // webpki-roots' form: [0] { { "test" } }
+    let test = tlv(0xa0, &[&tlv(0x30, &[&dns(".test")])]);
+    assert_eq!(judge(parts(Some(&test)).unwrap()), Err(Error::Constraint));
+    let example = tlv(0xa0, &[&tlv(0x30, &[&dns(".example")])]);
+    assert_eq!(judge(parts(Some(&example)).unwrap()), Ok(()));
+    assert!(parts(Some(&[])).is_err());
+    assert!(Anchor::from_parts(&[], whole.key(), None).is_err());
+    assert!(Anchor::from_parts(whole.subject(), &[], None).is_err());
+}
+
+/// A leaf is not an anchor, nor is a CA that may not issue, nor one for mail
+/// alone, nor one without a name.
+#[test]
+fn an_anchor_is_a_ca() {
+    let refused = |cert: Cert| {
+        Anchor::from_certificate(&cert.der())
+            .map(|_| ())
+            .unwrap_err()
+    };
+    assert_eq!(refused(Cert::leaf("root", 9)), Error::Usage);
+    let silent = Cert {
+        extensions: vec![authority(None), key_usage(&[1, 2])],
+        ..cases::root()
+    };
+    assert_eq!(refused(silent), Error::Usage);
+    let mail = cases::root().with(extended_usage(&[4]));
+    assert_eq!(refused(mail), Error::Usage);
+    let nameless = Cert {
+        subject: vec![],
+        ..cases::root()
+    };
+    assert_eq!(refused(nameless), Error::Encoding);
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    let digits = text.as_bytes().chunks(2);
+    digits
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+/// AWS-LC's paths, one or two for every certificate algorithm td takes.
+#[test]
+fn every_algorithm_verifies_and_a_changed_signature_does_not() {
+    let name = ServerName::parse("localhost").unwrap();
+    let mut paths = 0;
+    for line in CORPUS.lines() {
+        let fields: Vec<_> = line.split(' ').collect();
+        let ["PATH", about, root, leaf] = fields[..] else {
+            continue;
+        };
+        let (root, mut leaf) = (unhex(root), unhex(leaf));
+        let anchors = [Anchor::from_certificate(&root).unwrap()];
+        let judge = |leaf: &[u8]| {
+            let chain = Chain::parse([leaf])?;
+            chain.verify_server(&anchors, &name, NOW).map(|_| ())
+        };
+        assert_eq!(judge(&leaf), Ok(()), "{about}");
+        *leaf.last_mut().unwrap() ^= 1;
+        assert_eq!(judge(&leaf), Err(Error::Signature), "{about}");
+        paths += 1;
+    }
+    assert_eq!(paths, 20);
+}

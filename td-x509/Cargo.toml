@@ -1,0 +1,31 @@
+[package]
+name = "td-x509"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Strict X.509 certificate parsing, path validation and name checks over borrowed bytes"
+
+[workspace]
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[dependencies]
+td-primitives = { path = "../td-primitives" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+# Tests only: they sign and verify, minutes of work unoptimised. Overflow and
+# debug assertions stay on.
+[profile.test]
+opt-level = 2
