@@ -1,7 +1,7 @@
 use crate::types::Recipe;
 
-/// Native PTY owner and local attachment client. td-widgets' VT model
-/// shares sources with the compositor. No graphical runtime is needed.
+/// Native PTY owner and local attachment client. Only the VT model is
+/// needed for detached sessions and redraws.
 pub fn recipe() -> Recipe {
     Recipe::rust("td-mux", "0.1.0")
         .local_source("td-mux")
@@ -9,15 +9,8 @@ pub fn recipe() -> Recipe {
             "td-mux-core",
             "td-pty",
             "td-fs",
-            "td-widgets",
+            "td-vt",
             "td-alloc",
-            "td-coverage",
-            "td-draw",
-            "td-encoding",
-            "td-font",
-            "td-keyboard",
-            "td-math",
-            "td-pixels",
             "td-std",
         ])
         .build_root()

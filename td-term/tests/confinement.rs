@@ -148,7 +148,8 @@ fn the_manifest_declares_only_the_expected_siblings_and_joins_the_gate() {
         assert!(manifest.contains(&format!("{lint} = \"deny\"")), "{lint}");
     }
     let lock = read("Cargo.lock");
-    assert_eq!(lock.matches("[[package]]").count(), 16);
+    assert_eq!(lock.matches("[[package]]").count(), 17);
+    assert!(lock.contains("name = \"td-vt\""));
     assert!(lock.contains("name = \"td-gpu\""));
     assert!(lock.contains("name = \"td-gpu-linux\""));
     assert!(lock.contains("name = \"td-widgets\""));

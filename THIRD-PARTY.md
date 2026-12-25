@@ -50,7 +50,7 @@ yet.
 | `td-txt/spec/gnu-sed/` | GNU sed 4.2.2 `testsuite/` (`uniq.inp` and `uniq.good` hold PCRE source, © 1997-2000 University of Cambridge, under the licence it carries in that text; `xemacs.inp` an Automake notice) | GNU sed | GPL-3.0-or-later |
 | `td-busd/spec/auth/` | dbus 1.16.2 `test/data/auth` | dbus | AFL-2.1 OR GPL-2.0-or-later ([LICENSES/AFL-2.1.txt](LICENSES/AFL-2.1.txt)) |
 | `td-busd/spec/*.conversation` | traffic recorded from dbus-daemon, dbus-send, dbus-monitor and busctl (elogind 255), including generated introspection XML; program output, none of it taken from their source | dbus; elogind | listed for their output, under AFL-2.1 OR GPL-2.0-or-later and LGPL-2.1-or-later |
-| `td-widgets/spec/vt/libvterm-0.3.3.*` | generated from the libvterm 0.3.3 test suite | libvterm, Paul Evans | MIT (`td-widgets/spec/vt/LICENSE.libvterm`) |
+| `td-vt/spec/vt/libvterm-0.3.3.*` | generated from the libvterm 0.3.3 test suite | libvterm, Paul Evans | MIT (`td-vt/spec/vt/LICENSE.libvterm`) |
 | `td-ui/tests/fixtures/us.xkb`, `us-keys.tsv`, `us-types.tsv` | compiled from xkeyboard-config 2.44, and xkbcommon's reading of it | xkeyboard-config | MIT/X11 and HPND-style notices (`td-ui/tests/fixtures/XKB-COPYING`) |
 | `td-fido/tests/p256_vectors.txt` (its NIST rows; the rest are OpenSSL output), and the SP 800-38A vectors in `td-fido/src/fido_aes.rs`'s tests | test vectors from NIST's CAVP corpora and SP 800-38A | NIST | public domain (a US government work) |
 | the IEEE 1619 XTS-AES vectors in `td-fido/src/fido_aes.rs`'s tests | test vectors from IEEE Std 1619-2007 Annex B, as Linux's `crypto/testmgr.h` also carries them | IEEE | factual test data, reproduced for interoperability testing |

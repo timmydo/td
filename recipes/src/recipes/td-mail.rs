@@ -49,6 +49,7 @@ pub fn recipe() -> Recipe {
             "td-std",
             "td-alloc",
             "td-draw",
+            "td-vt",
             "td-widgets",
             "td-keyboard",
             "td-ui",
@@ -139,6 +140,7 @@ mod tests {
                 "td-ui",
                 "td-unicode",
                 "td-url",
+                "td-vt",
                 "td-webp",
                 "td-widgets",
             ]

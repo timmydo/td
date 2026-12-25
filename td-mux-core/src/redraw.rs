@@ -1,7 +1,7 @@
 //! Render a fresh attachment or changed rows only. Never replay child bytes.
 use crate::MAX_COLUMNS;
 use core::fmt::{self, Write};
-use td_widgets::vt::{Attributes, Cell, Color, MouseTracking, Terminal, Underline};
+use td_vt::vt::{Attributes, Cell, Color, MouseTracking, Terminal, Underline};
 
 pub const ENTER: &str = "\x1b[?1049h\x1b[?7l";
 pub const LEAVE: &str = "\x1b[0m\x1b[?1;9;1000;1002;1003;1006;2004l\x1b[?7;25h\x1b[?1049l";

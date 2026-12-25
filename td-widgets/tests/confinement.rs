@@ -2,13 +2,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used)]
 
-/// Keep the terminal's private specification mount and the capability
-/// tests out of production. Only the two specs can read fixtures.
-fn terminal_source(name: &str, source: &str) -> String {
-    const SPEC: &str = "#[cfg(test)]\n#[path = \"vt_spec.rs\"]\nmod spec;\n";
-    const HASH: &str =
-        "#[allow(dead_code)]\n#[path = \"../../engine/src/sha256.rs\"]\nmod migration_sha256;";
-    const TEST: &str = "#[cfg(test)]\n#[allow(\n    clippy::unwrap_used,\n    clippy::expect_used,\n    clippy::indexing_slicing,\n    clippy::panic\n)]\n";
+/// Only the renderer spec can read fixtures.
+fn renderer_source(name: &str, source: &str) -> String {
     if name == "vt_render_spec.rs" {
         let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(!compact.contains("#[cfg("));
@@ -16,58 +11,16 @@ fn terminal_source(name: &str, source: &str) -> String {
         assert!(source.contains(image));
         return source.replacen(image, "", 1);
     }
-    if name == "vt_spec.rs" {
-        assert!(source.contains(HASH));
-        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(!compact.contains("#[cfg("));
-        return source.replacen(HASH, "", 1);
-    }
     let (production, _) = source.split_once("\n#[cfg(test)]\n").unwrap();
     assert!(!production
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .any(|word| word == "mod"));
-    if matches!(name, "vt.rs" | "vt_render.rs") {
-        let spec = SPEC.replace("vt_spec.rs", &name.replace(".rs", "_spec.rs"));
-        assert!(source.ends_with(&spec));
-        assert_eq!(
-            source.strip_suffix(&spec).unwrap().trim_end(),
-            production.trim_end()
-        );
-        return production.to_owned();
-    }
-
-    // Each module closes at column zero. The second terminfo module
-    // carries documentation between the two test blocks.
-    let modules: &[&str] = if name == "vt_keys.rs" {
-        &["tests"]
-    } else {
-        &["tests", "effects"]
-    };
-    let mut tests = source.strip_prefix(production).unwrap();
-    for module in modules {
-        tests = tests.trim_start();
-        while tests.starts_with("///") {
-            tests = tests.split_once('\n').unwrap().1;
-        }
-        let header = format!("{TEST}mod {module} {{\n");
-        let body = tests.strip_prefix(&header).unwrap();
-        let (body, rest) = body.split_once("\n}\n").unwrap();
-        assert!(
-            body.lines()
-                .all(|line| line.is_empty() || line.starts_with(' ')),
-            "{name}"
-        );
-        tests = rest;
-    }
-    assert!(tests.trim().is_empty());
-    let embedded = "include_str!(\"vt.rs\")";
-    if name == "vt_terminfo.rs" {
-        assert!(!production.contains(embedded));
-        assert!(source.contains(embedded));
-        source.replacen(embedded, "", 1)
-    } else {
-        source.to_owned()
-    }
+    const SPEC: &str = "#[cfg(test)]\n#[path = \"vt_render_spec.rs\"]\nmod spec;\n";
+    assert_eq!(
+        source.strip_suffix(SPEC).unwrap().trim_end(),
+        production.trim_end()
+    );
+    production.to_owned()
 }
 
 #[test]
@@ -119,21 +72,14 @@ fn widgets_take_no_host_or_embedded_inputs() {
 mod test_fonts;"#;
             assert!(source.contains(FONTS));
             source = source.replacen(FONTS, "", 1);
-            for module in ["filter", "font", "font_data", "reportable", "wire"] {
+            assert!(source.contains("pub use td_vt::{reportable, vt, vt_keys, vt_terminfo};"));
+            for module in ["filter", "font", "font_data", "wire"] {
                 let visibility = if module == "font_data" { "" } else { "pub " };
                 assert!(source.contains(&format!("{visibility}mod {module};")));
             }
         }
-        if matches!(
-            name.as_str(),
-            "vt.rs"
-                | "vt_keys.rs"
-                | "vt_terminfo.rs"
-                | "vt_spec.rs"
-                | "vt_render.rs"
-                | "vt_render_spec.rs"
-        ) {
-            source = terminal_source(&name, &source);
+        if matches!(name.as_str(), "vt_render.rs" | "vt_render_spec.rs") {
+            source = renderer_source(&name, &source);
         }
         for spec in ["vt_spec", "vt_render_spec"] {
             if name != format!("{spec}.rs") {
@@ -178,9 +124,7 @@ mod test_fonts;"#;
             "include!(",
             "#[path",
         ] {
-            if (name == "vt_spec.rs" && matches!(forbidden, "std::fs" | "include_str!"))
-                || (name == "vt_render_spec.rs" && forbidden == "std::fs")
-            {
+            if name == "vt_render_spec.rs" && forbidden == "std::fs" {
                 continue;
             }
             assert!(!compact.contains(forbidden), "{name} contains {forbidden}");
@@ -316,7 +260,6 @@ mod test_fonts;"#;
             "prose.rs",
             "prose/pages.rs",
             "raster.rs",
-            "reportable.rs",
             "rich.rs",
             "selection.rs",
             "session.rs",
@@ -330,12 +273,8 @@ mod test_fonts;"#;
             "tree_table_paint.rs",
             "typeface.rs",
             "viewer.rs",
-            "vt.rs",
-            "vt_keys.rs",
             "vt_render.rs",
             "vt_render_spec.rs",
-            "vt_spec.rs",
-            "vt_terminfo.rs",
             "window.rs",
             "wire.rs",
             "xdg.rs"

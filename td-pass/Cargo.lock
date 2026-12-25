@@ -123,6 +123,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "td-vt"
+version = "0.1.0"
+dependencies = [
+ "td-alloc",
+ "td-std",
+]
+
+[[package]]
 name = "td-widgets"
 version = "0.1.0"
 dependencies = [
@@ -134,4 +142,5 @@ dependencies = [
  "td-keyboard",
  "td-pixels",
  "td-std",
+ "td-vt",
 ]

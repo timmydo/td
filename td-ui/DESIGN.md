@@ -11,16 +11,18 @@ changes and submission.
 
 ## What lives where
 
-The no_std `td-widgets` crate holds the controls, raster, editor core,
-terminal model and codecs, and td-ui reexports them ("Public surface").
+The no_std `td-widgets` crate holds the controls, raster, editor core
+and terminal renderer. It reexports the model, codecs and report-text
+predicate from `td-vt`, which td-mux uses directly. The toolkit
+reexports these modules ("Public surface").
 td-ui adds what needs a system: the Wayland connection, client and
 clipboard transfers, the widget window, the driven control transport,
 files (themes, faces, XDG directories) and the message list. There is one
 Unifont face, one wire codec, one rule for which characters a report
 prints and one reading of a process's effective uid in the tree.
 
-`td-widgets` also holds the terminal's native corpus and PPM goldens
-(`td-widgets/spec/vt`, `td-widgets/spec/vt_render`), and td-ui the libvterm
+`td-vt/spec/vt` holds the terminal's native corpus and
+`td-widgets/spec/vt_render` its PPM goldens. td-ui holds the libvterm
 importer `td-ui-import-libvterm`. The PTY with its threads is td-pty's
 (`unsafe/td-pty.md`), so a program or test that needs only a terminal
 device does not depend on the toolkit; `td-term/DESIGN.md` is the contract
@@ -46,13 +48,13 @@ compiled in, chosen by name; a user cannot define one. It carries
 no foreign payload and no external crate. Its manifest names eight td
 siblings, td-alloc, td-coverage, td-draw, td-encoding, td-font,
 td-keyboard, td-pixels and td-widgets. Its confinement tests pin the lock to the
-toolkit, those eight siblings and their td-math and td-std dependencies.
+toolkit, those eight siblings and their td-math, td-std and td-vt dependencies.
 
 A consumer names it as `td-ui = { path = "../td-ui" }`. That is the one
 sibling-dependency spelling `builder/src/affected.rs` admits, and the
 consumer's lock then lists exactly its own package, td-ui and td-ui's
 own siblings (td-alloc, td-coverage, td-draw, td-encoding, td-font,
-td-keyboard, td-math, td-pixels, td-std, td-widgets), and any
+td-keyboard, td-math, td-pixels, td-std, td-vt, td-widgets), and any
 other td crate it names the same way (td-news, td-mail and td-agent also
 name td's shared library crates, td-json, td-toml and td-fetch-client
 among them). A program that depends on td-ui is built by a cargo recipe
@@ -60,6 +62,7 @@ that stages sibling source trees (`local_source_trees`, the td-net
 shape); a flat-staged direct-rustc recipe cannot link a second crate.
 td-portal, td-taskmgr, td-editor, td-news, td-mail, td-review, td-agent,
 td-setup, td-mixer and td-term are built that way. Each stages `td-ui`, `td-widgets` (shared controls),
+`td-vt` (terminal protocols),
 `td-keyboard` (XKB, translation and repeat), `td-draw` (drawing
 commands, fixed-cell and hint runs, and palette roles),
 `td-encoding` (the control protocol’s hex and framing codecs), `td-pixels`, `td-font`, `td-coverage`, `td-math` and `td-std` (td-ui's pictures, TrueType
@@ -67,7 +70,7 @@ reader, rasterizer, stroker, glyph cache, their arithmetic and its heap facade)
 beside its own tree. td-portal, td-setup and td-agent stage further
 siblings of their own. In the other direction the compositor's flat
 recipe stages td-ui's `face_file.rs` and `proc_status.rs`, td-widgets'
-`font_search.rs`, font modules, wire codec, filter and report predicate,
+`font_search.rs`, font modules, wire codec and filter, td-vt's report predicate,
 td-keyboard's `keymap.rs`, td-coverage's `atlas.rs`, `face.rs`,
 `coverage.rs` and `std_math.rs` and td-font's `sfnt.rs` and `style.rs` beside its own,
 since its chrome mounts them, and td-font's `tests/fonts/mod.rs` as
@@ -110,7 +113,7 @@ to `PathBuf`, handles file I/O and owns the display connection.
   A failed write prevents sending the message, including when a word
   setter has no immediate error return.
 - `reportable`: the shared report-text predicate in
-  `td-widgets/src/reportable.rs` unchanged, which says whether a
+  `td-vt/src/reportable.rs`, which says whether a
   character may appear in a line a reader parses as a record; td-term
   blanks what it refuses in a program name and a last-screen report.
 - `proc_status`: `effective_uid`, the second field of a
@@ -854,7 +857,7 @@ to `PathBuf`, handles file I/O and owns the display connection.
   `MAX_QUERY`, `MouseMode` with `MouseTracking`, `Cell`, `Attributes`
   with its `Underline` style and underline color, `Color`,
   `MAX_DIMENSION`, and `selftest`. Pure; its specification,
-  `td-widgets/src/vt_spec.rs`, runs the corpus under `td-widgets/spec/vt`.
+  `td-vt/src/vt_spec.rs`, runs the corpus under `td-vt/spec/vt`.
 - `vt_render`: `Palette` (`pinned`, foot's with its own default ink),
   `Snapshot` (`new` with focus and bell, `with_cursor`, `scrolled_back`,
   `with_selection`, `with_link`, a `Hover` ruled in black or white
@@ -2048,8 +2051,8 @@ and the packed RGB body from the original XRGB storage.
   document is the terminal's behavioural specification; this one does not
   restate it.
 - The compositor mounts the toolkit's process status reader, along
-  with the wire codec, font, font data, filter and report-text predicate
-  owned by `td-widgets`. Toolkit consumers stage no compositor tree.
+  with the wire codec, font, font data and filter owned by `td-widgets`
+  and the report-text predicate owned by `td-vt`. Toolkit consumers stage no compositor tree.
 - The text entry's masked mode is a plain rendering option, not a trust
   boundary. It draws a fixed mask glyph for each of the field's
   characters instead of the characters, so a consumer can collect a PIN
@@ -2540,29 +2543,29 @@ retired device); the editor keeps its transfer, request and control coverage
 and its reactions to the client's device and clipboard outcomes.
 
 The terminal's suites are its specification files and in-file tests,
-listed by obligation in `td-term/DESIGN.md` §6. In `td-widgets`, the model's
+listed by obligation in `td-term/DESIGN.md` §6. In `td-vt`, the model's
 private `vt_spec.rs` test module runs the native corpus under `spec/vt`
 against its generated `expectations.txt` overlay, checks the libvterm
 migration against its report and source manifest, and holds the model to
 chunking invariance, malformed-stream recovery, bounded replies and
 history, and the terminfo entry's attribution; its `key` cases run through
-td's own keymap, compiled from the compositor's source, and `vt_keys`.
-`vt_render_spec.rs`, compiled only as `vt_render.rs`'s test module, holds
+td's own keymap, compiled from `td-keyboard/keymap.rs`, and `vt_keys`.
+`td-widgets/src/vt_render_spec.rs`, compiled only as `vt_render.rs`'s test module, holds
 the renderer to the exact PPM goldens under `spec/vt_render` and the
 structural rendition, palette, cursor, selection, bell and viewport
 oracles, writing an actual frame and a diff beneath the build's temporary
 output on a mismatch, and holds `render_with` to its outline oracles over
-fonts the tests encode (td-font's `tests/fonts`, mounted by path). `td-widgets/src/vt_keys.rs` pins
+fonts the tests encode (td-font's `tests/fonts`, mounted by path). `td-vt/src/vt_keys.rs` pins
 the chord table and the viewport; and `vt_terminfo.rs` its capability
 order, binary layout, decoder refusals, key bytes and per-capability
 effects. td-pty's own tests cover the input queue and a real PTY.
 `td-ui-import-libvterm` is a developer tool, run only by hand against a
 supplied archive tree.
 
-The confinement tests in td-ui and td-widgets pin their source inventories
+The confinement tests in td-ui, td-vt and td-widgets pin their source inventories
 (including each pure
 module under `td-widgets/src/prose/`, the only nested source directory), the shared
-modules the compositor reads from both crates, the
+modules the compositor reads from these crates, the
 worker's test-only `td-fs` temporary
 directory guard, the absence of ambient I/O in pure modules, that `notices` is
 three embedded texts and the outline face's literal and nothing else, the
@@ -2593,9 +2596,9 @@ one plane descriptor, callback and release, global withdrawal and SHM
 fallback. A stand-in file exercises transport only.
 For the terminal the toolkit pins all four public reexports and the
 absence of a PTY module. Prose cache and renderer tests share one
-test-only font encoder mount in td-widgets. The widget confinement
-suite pins the renderer and model to their exact specification mounts
-and checks all four modules for purity. No environment,
+test-only font encoder mount in td-widgets. The td-widgets and td-vt
+confinement suites pin the renderer and model to their respective
+specification mounts and check all four modules for purity. No environment,
 filesystem, network, process, clock, I/O, embedded file, path mount
 or nested module enters their production code. The model mounts
 `vt_spec.rs` only in tests, and only that specification mounts the

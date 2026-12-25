@@ -3,13 +3,13 @@ use crate::types::Recipe;
 /// td-term, the terminal (td-term/DESIGN.md), built as a TARGET recipe from
 /// the checkout's own trees. The crate depends on the shared UI toolkit
 /// `td-ui` by path for the renderer and the terminal model, keyboard
-/// encoder and terminfo compiler it reexports from td-widgets, and on
+/// encoder and terminfo compiler it reexports from td-vt, and on
 /// `td-pty` for the PTY.
 /// td-fs, whose atomic replace installs the
 /// runtime terminfo entry and whose bounded read takes the status and
 /// passwd files, is staged too. Its lock lists only itself, td-alloc,
 /// td-gpu-linux and its encoder td-gpu,
-/// td-fs, td-pty and td-ui with td-ui's td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and
+/// td-fs, td-pty and td-ui with td-ui's td-draw, td-keyboard, td-vt, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and
 /// td-std, so the
 /// closure is std and the vendor set is
 /// empty; the binary
@@ -26,6 +26,7 @@ pub fn recipe() -> Recipe {
             "td-gpu-linux",
             "td-pty",
             "td-draw",
+            "td-vt",
             "td-widgets",
             "td-keyboard",
             "td-encoding",

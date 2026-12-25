@@ -3,7 +3,7 @@ use crate::types::Recipe;
 /// td-editor, the Wayland text editor (applications/updates.md#the-mail-and-text-editor), built as
 /// a TARGET recipe from the checkout's own trees. The crate depends on the shared UI toolkit
 /// `td-ui` by path. Its lock lists only itself,
-/// td-alloc, td-calendar, td-civil, td-editor-model, td-remote, td-ui (with its td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and
+/// td-alloc, td-calendar, td-civil, td-editor-model, td-remote, td-ui (with its td-draw, td-keyboard, td-vt, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and
 /// td-std), td-fs (td-remote's, and the PATH lookup its tests use) and td-test-compositor, the
 /// native harness its tests use (each staged too: cargo reads a dev-dependency to resolve the
 /// lock), so the closure is std and the vendor set is empty; the binary is linked fully static, as
@@ -20,6 +20,7 @@ pub fn recipe() -> Recipe {
             "td-remote",
             "td-alloc",
             "td-draw",
+            "td-vt",
             "td-widgets",
             "td-keyboard",
             "td-encoding",

@@ -188,7 +188,8 @@ fn the_manifest_declares_the_calendar_the_decoder_and_the_toolkit_and_joins_the_
     }
     let lock = read("Cargo.lock");
     assert!(lock.contains("name = \"td-photo-core\""));
-    assert_eq!(lock.matches("[[package]]").count(), 19);
+    assert_eq!(lock.matches("[[package]]").count(), 20);
+    assert!(lock.contains("name = \"td-vt\""));
     assert!(lock.contains("name = \"td-widgets\""));
     assert!(lock.contains("name = \"td-keyboard\""));
     assert!(lock.contains("name = \"td-pixels\""));

@@ -8,7 +8,7 @@ license = "MIT"
 [workspace]
 
 [dependencies]
-td-widgets = { path = "../td-widgets" }
+td-vt = { path = "../td-vt" }
 
 # The command line is drawn by the shell and seen through this redraw.
 [dev-dependencies]

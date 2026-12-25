@@ -7,6 +7,7 @@ pub fn recipe() -> Recipe {
             "td-alloc",
             "td-taskmgr-model",
             "td-draw",
+            "td-vt",
             "td-widgets",
             "td-keyboard",
             "td-encoding",

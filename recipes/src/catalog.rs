@@ -817,6 +817,7 @@ mod tests {
                 "td-ui",
                 "td-unicode",
                 "td-url",
+                "td-vt",
                 "td-vtpm",
                 "td-web",
                 "td-web-content",

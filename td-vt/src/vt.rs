@@ -1567,7 +1567,7 @@ const REPLY_OVERHEAD: usize = core::mem::size_of::<usize>();
 ///
 /// ```compile_fail
 /// fn needs_clone<T: Clone>() {}
-/// needs_clone::<td_widgets::vt::Terminal>();
+/// needs_clone::<td_vt::vt::Terminal>();
 /// ```
 #[derive(Debug, Eq, PartialEq)]
 pub struct Terminal {

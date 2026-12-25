@@ -291,6 +291,8 @@ fn source_inventory_and_shared_mounts_are_closed() {
             let widgets = self::compact(
                 &std::fs::read_to_string(root.join("../td-widgets/src/lib.rs")).unwrap(),
             );
+            let vt =
+                self::compact(&std::fs::read_to_string(root.join("../td-vt/src/lib.rs")).unwrap());
             for (file, declaration) in [
                 ("filter.rs", "pubmodfilter;"),
                 ("font.rs", "pubmodfont;"),
@@ -301,6 +303,8 @@ fn source_inventory_and_shared_mounts_are_closed() {
             ] {
                 let (owner, src) = if file == "proc_status.rs" {
                     (&compact, root.join("src"))
+                } else if file == "reportable.rs" {
+                    (&vt, root.join("../td-vt/src"))
                 } else {
                     (&widgets, root.join("../td-widgets/src"))
                 };
@@ -989,8 +993,8 @@ fn the_toolkit_declares_its_shared_libraries_and_gate() {
         lock.lines()
             .filter(|line| line.trim() == "[[package]]")
             .count(),
-        11,
-        "the toolkit lock lists itself, td-alloc, td-coverage, td-draw, td-encoding, td-font, td-keyboard, td-math, td-pixels, td-std, td-widgets"
+        12,
+        "the toolkit lock lists itself, td-alloc, td-coverage, td-draw, td-encoding, td-font, td-keyboard, td-math, td-pixels, td-std, td-vt, td-widgets"
     );
     assert!(!lock.contains("source ="));
 }

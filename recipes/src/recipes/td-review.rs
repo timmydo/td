@@ -11,6 +11,7 @@ pub fn recipe() -> Recipe {
             "td-alloc",
             "td-alloc-std",
             "td-draw",
+            "td-vt",
             "td-widgets",
             "td-keyboard",
             "td-encoding",

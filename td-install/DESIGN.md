@@ -2118,7 +2118,7 @@ which ones is written down in `TARGET_INCLUDED_ENGINE_SOURCES`:
 | source | target consumer |
 |---|---|
 | `principals.rs` | td-firstboot identity parsing and reservations |
-| `sha256.rs` | td-boot, td-update, td-install live ESP kernel check and its td-tpm rlib, td-authd, td-secret, td-firstboot, td-compositor Unifont importer and source checks, td-ui libvterm importer and td-widgets terminal corpus verifier |
+| `sha256.rs` | td-boot, td-update, td-install live ESP kernel check and its td-tpm rlib, td-authd, td-secret, td-firstboot, td-compositor Unifont importer and source checks, td-ui libvterm importer and td-vt terminal corpus verifier |
 | `crc32.rs` | td-install (via gpt) |
 | `gpt.rs` | td-install |
 | `cpio.rs` | td-install selector identity preparation, td-boot's selector appendix |

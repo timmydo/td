@@ -21,7 +21,7 @@ use std::{
 use td_alloc::Reservations;
 use td_mux_core::{Grid, BLANK, MAX_CELLS};
 use td_pty::{ChildCommand, Input, Output, Pty};
-use td_widgets::vt::{Cell, Terminal};
+use td_vt::vt::{Cell, Terminal};
 
 pub fn command(admission: &impl Reservations, target: &str) -> Result<ChildCommand> {
     let mut arguments = Vec::<OsString>::new();

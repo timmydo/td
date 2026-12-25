@@ -7,9 +7,6 @@ description = "Display-independent controls for td's graphical applications"
 
 [workspace]
 
-[package.metadata.review]
-source-inputs = ["../engine"]
-
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-coverage = { path = "../td-coverage" }
@@ -19,6 +16,7 @@ td-font = { path = "../td-font" }
 td-keyboard = { path = "../td-keyboard" }
 td-pixels = { path = "../td-pixels" }
 td-std = { path = "../td-std" }
+td-vt = { path = "../td-vt" }
 
 [package.metadata.td-gate]
 clippy-all-targets = true

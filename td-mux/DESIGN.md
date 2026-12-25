@@ -117,7 +117,9 @@ release that attachment. Terminal replies share that queue and can ring
 the bell on refusal. A full output channel backpressures the child.
 
 The owner continuously drains output into the bounded
-[td-widgets VT model](../td-widgets/src/vt.rs), including when detached.
+[td-vt terminal model](../td-vt/src/vt.rs), including when detached.
+The server and redraw encoder depend on this model directly. Neither
+requires the graphical toolkit, font data or renderer.
 Grid sizes default to 24 by 80 for missing dimensions and cap at 160 rows
 and 400 columns. Resize applies only to the inner PTY. Reattachment draws
 the current screen from cells, then only changed rows, at most one pending

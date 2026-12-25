@@ -164,10 +164,7 @@ mod positioner;
 )]
 mod proc_status;
 mod quit_target;
-#[cfg_attr(
-    not(feature = "target-recipe"),
-    path = "../../td-widgets/src/reportable.rs"
-)]
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-vt/src/reportable.rs")]
 mod reportable;
 mod runtime;
 mod scene;
@@ -1606,7 +1603,7 @@ mod confinement {
         ),
         (
             "reportable.rs",
-            include_str!("../../td-widgets/src/reportable.rs"),
+            include_str!("../../td-vt/src/reportable.rs"),
         ),
         ("quit_target.rs", include_str!("quit_target.rs")),
         ("runtime.rs", include_str!("runtime.rs")),

@@ -19,8 +19,8 @@ are refused at compile time rather than inheriting its ABI. The rest of
 the toolkit — the client over the transport, the raster, the chrome
 bands, the keymap compiler, the repeat policy, the pointer and
 data-device decoders, the widget window, the terminal model, renderer,
-keyboard encoder and terminfo compiler, and the mounted font, wire and
-report-text sources — has no raw boundary.
+keyboard encoder and terminfo compiler, and td-widgets' font and wire
+sources and td-vt's report-text predicate — has no raw boundary.
 
 Every td-owned graphical program shares this one client, and every such
 program's clipboard writes through its one destination owner; td-editor's

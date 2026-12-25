@@ -217,6 +217,7 @@ fn the_manifest_and_lock_name_the_model_and_its_siblings() {
             "td-pixels",
             "td-std",
             "td-ui",
+            "td-vt",
             "td-widgets"
         ]
     );

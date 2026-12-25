@@ -10,56 +10,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "td-coverage"
-version = "0.1.0"
-dependencies = [
- "td-alloc",
- "td-font",
- "td-math",
- "td-std",
-]
-
-[[package]]
-name = "td-draw"
-version = "0.1.0"
-dependencies = [
- "td-alloc",
- "td-font",
- "td-pixels",
- "td-std",
-]
-
-[[package]]
-name = "td-encoding"
-version = "0.1.0"
-dependencies = [
- "td-alloc",
- "td-std",
-]
-
-[[package]]
-name = "td-font"
-version = "0.1.0"
-dependencies = [
- "td-alloc",
- "td-std",
-]
-
-[[package]]
 name = "td-fs"
-version = "0.1.0"
-
-[[package]]
-name = "td-keyboard"
-version = "0.1.0"
-dependencies = [
- "td-alloc",
- "td-encoding",
- "td-std",
-]
-
-[[package]]
-name = "td-math"
 version = "0.1.0"
 
 [[package]]
@@ -70,22 +21,14 @@ dependencies = [
  "td-fs",
  "td-mux-core",
  "td-pty",
- "td-widgets",
+ "td-vt",
 ]
 
 [[package]]
 name = "td-mux-core"
 version = "0.1.0"
 dependencies = [
- "td-widgets",
-]
-
-[[package]]
-name = "td-pixels"
-version = "0.1.0"
-dependencies = [
- "td-alloc",
- "td-std",
+ "td-vt",
 ]
 
 [[package]]
@@ -97,15 +40,9 @@ name = "td-std"
 version = "0.1.0"
 
 [[package]]
-name = "td-widgets"
+name = "td-vt"
 version = "0.1.0"
 dependencies = [
  "td-alloc",
- "td-coverage",
- "td-draw",
- "td-encoding",
- "td-font",
- "td-keyboard",
- "td-pixels",
  "td-std",
 ]

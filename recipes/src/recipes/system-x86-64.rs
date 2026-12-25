@@ -17537,7 +17537,7 @@ different deployment'; healthy=0; else echo {marker}; fi; fi;",
     /// an image build refused for a mode it could not read.
     #[test]
     fn the_terminfo_entry_is_packed_at_the_mode_the_jail_admits() {
-        let terminfo = include_str!("../../../td-widgets/src/vt_terminfo.rs");
+        let terminfo = include_str!("../../../td-vt/src/vt_terminfo.rs");
         assert!(
             terminfo.contains("const INSTALL_PATH: &str = \"share/terminfo/t/td-term\";"),
             "td-term installs its entry somewhere else"

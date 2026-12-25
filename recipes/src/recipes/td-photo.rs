@@ -3,7 +3,7 @@ use crate::types::Recipe;
 /// td-photo, the photo tool (td-photo/DESIGN.md), built as a TARGET recipe from
 /// the checkout's own trees. The crate depends on the shared UI toolkit `td-ui`
 /// by path. Its lock lists only itself, td-photo-core, td-alloc, td-av1, td-calendar, td-civil,
-/// td-jpeg, td-std, td-ui, td-font, td-pixels, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage and td-math (td-ui's) and
+/// td-jpeg, td-std, td-ui, td-font, td-pixels, td-draw, td-keyboard, td-vt, td-widgets, td-encoding, td-coverage and td-math (td-ui's) and
 /// the dev-only td-fs and
 /// td-test-compositor, each
 /// staged too, so the closure is td's own and the vendor set is empty; the
@@ -23,6 +23,7 @@ pub fn recipe() -> Recipe {
             "td-std",
             "td-alloc",
             "td-draw",
+            "td-vt",
             "td-widgets",
             "td-keyboard",
             "td-encoding",

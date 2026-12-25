@@ -115,7 +115,7 @@ fn run(admission: &impl Reservations) -> Result<()> {
 }
 
 fn selftest(admission: &impl Reservations) -> Result<()> {
-    use td_widgets::vt::Terminal;
+    use td_vt::vt::Terminal;
     let mut model = Terminal::new_in(admission, 3, 20).map_err(|_| "grid refused")?;
     model.feed(b"ready\x1b]52;c;YQ==\x07");
     let mut frame = server::Frame::new();

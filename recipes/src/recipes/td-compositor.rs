@@ -170,7 +170,7 @@ const MODULES: &[(&str, &str)] = &[
     ),
     (
         "reportable",
-        include_str!("../../../td-widgets/src/reportable.rs"),
+        include_str!("../../../td-vt/src/reportable.rs"),
     ),
     ("runtime", RUNTIME_RS),
     (

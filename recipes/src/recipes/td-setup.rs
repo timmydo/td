@@ -20,6 +20,7 @@ pub fn recipe() -> Recipe {
             "td-fs",
             "td-alloc",
             "td-draw",
+            "td-vt",
             "td-widgets",
             "td-keyboard",
             "td-ui",

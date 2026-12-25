@@ -1962,8 +1962,9 @@ the frame. Characters are not case-folded: a title shows as its client
 wrote it.
 
 The compositor mounts the shared keyboard profile from `td-keyboard/keymap.rs`,
-the process status reader from td-ui and the filter, report predicate, wire
-codec and bitmap font from td-widgets. It also mounts td-font's `sfnt` and `style`, td-coverage's
+the process status reader from td-ui, the report predicate from td-vt and
+the filter, wire codec and bitmap font from td-widgets. It also mounts
+td-font's `sfnt` and `style`, td-coverage's
 `coverage`, `atlas`, `face` and `std_math` (as `math`), td-ui's
 `face_file` and td-widgets' `font_search` by path. The target recipe stages
 them flat like any module. They use only `std`, td-alloc, `core` and td-std's `vec`,

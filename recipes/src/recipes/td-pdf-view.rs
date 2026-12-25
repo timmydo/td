@@ -18,6 +18,7 @@ pub fn recipe() -> Recipe {
             "td-busd",
             "td-coverage",
             "td-draw",
+            "td-vt",
             "td-widgets",
             "td-keyboard",
             "td-encoding",
@@ -92,6 +93,7 @@ mod tests {
                 "td-std",
                 "td-test-compositor",
                 "td-ui",
+                "td-vt",
                 "td-widgets",
             ]
         );

@@ -44,7 +44,7 @@ mod tests {
     /// points that name at this output.
     #[test]
     fn the_entry_is_written_where_the_encoder_expects() {
-        let terminfo = include_str!("../../../td-widgets/src/vt_terminfo.rs");
+        let terminfo = include_str!("../../../td-vt/src/vt_terminfo.rs");
         assert!(terminfo.contains(r#"pub const INSTALL_PATH: &str = "share/terminfo/t/td-term";"#));
         let main = include_str!("../../../td-term/src/main.rs");
         assert!(main.contains("\"terminfo\" =>"));

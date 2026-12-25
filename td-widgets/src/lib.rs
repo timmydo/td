@@ -54,7 +54,6 @@ pub mod pointer;
 pub mod present;
 pub mod prose;
 pub mod raster;
-pub mod reportable;
 pub mod rich;
 pub mod selection;
 pub mod session;
@@ -68,13 +67,12 @@ mod tree_table_model;
 mod tree_table_paint;
 pub mod typeface;
 pub mod viewer;
-pub mod vt;
-pub mod vt_keys;
 pub mod vt_render;
-pub mod vt_terminfo;
 pub mod window;
 pub mod wire;
 pub mod xdg;
+
+pub use td_vt::{reportable, vt, vt_keys, vt_terminfo};
 
 #[cfg(test)]
 #[allow(

@@ -1,0 +1,30 @@
+[package]
+name = "td-vt"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Terminal model, keyboard chord encoder and terminfo codec"
+
+[workspace]
+
+[package.metadata.review]
+source-inputs = ["../engine"]
+
+[dependencies]
+td-alloc = { path = "../td-alloc" }
+td-std = { path = "../td-std" }
+
+[dev-dependencies]
+td-keyboard = { path = "../td-keyboard" }
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

@@ -17,7 +17,7 @@ const MAIN_RS: &str = include_str!("../../../td-portal/src/main.rs");
 /// trees are staged beside td-portal so cargo compiles exactly what the crate
 /// names. td-portal's dependencies are the roster siblings `td-ui` and
 /// `td-tpm`, so its lock lists only those, td-tpm's td-fido, td-ui's
-/// td-alloc, td-draw, td-keyboard, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and td-std, and itself
+/// td-alloc, td-draw, td-keyboard, td-vt, td-widgets, td-encoding, td-coverage, td-pixels, td-font, td-math and td-std, and itself
 /// (with its test-only compositor harness, and td-vtpm and its td-primitives,
 /// the TPM td-secret's `#[path]` oracles run against in its tests). Cargo
 /// resolves the root package's dev-dependencies even to build, so those
@@ -43,6 +43,7 @@ pub fn recipe() -> Recipe {
             "engine",
             "td-alloc",
             "td-draw",
+            "td-vt",
             "td-widgets",
             "td-keyboard",
             "td-encoding",

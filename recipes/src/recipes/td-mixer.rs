@@ -19,6 +19,7 @@ pub fn recipe() -> Recipe {
             "td-pulse",
             "td-pulse-protocol",
             "td-draw",
+            "td-vt",
             "td-widgets",
             "td-keyboard",
             "td-encoding",

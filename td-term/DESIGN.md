@@ -2,15 +2,15 @@
 
 td-term is td's terminal: one Wayland window over one PTY, a standalone
 program built on td's shared UI toolkit (`td-ui/DESIGN.md`). The no_std
-td-widgets library owns the VT parser and model, renderer, keyboard chord encoder
-and terminfo codec. The toolkit reexports them
+td-vt library owns the VT parser and model, keyboard chord encoder
+and terminfo codec. The renderer lives in td-widgets. The toolkit reexports them
 so another td-owned program can embed a terminal. The PTY, its threads
 and bounded input queue live in td-pty, shared by programs and tests
 that need a terminal device without a window. This crate holds what
 makes them one terminal program: the window and its readiness, the child's
 session policy, the pointer and clipboard gestures, and the readiness socket.
 This document is the normative contract for the terminal as a whole,
-including the terminal modules in td-widgets and the PTY
+including the terminal modules in td-vt and td-widgets and the PTY
 in td-pty. The root `AGENTS.md` and `DEVELOPMENT.md` still govern changes and submission.
 The raw surface beneath the PTY is `unsafe/td-pty.md`'s; td-term itself forbids
 `unsafe`.
@@ -37,8 +37,8 @@ clipboard's transfer owners are the toolkit's, shared with every td-owned
 graphical program rather than copied. td-term was
 once an argv[0] personality of the compositor multicall; it left so that the
 compositor carries no terminal and so that the terminal can run under a
-Wayland compositor other than td's (§7). The two share the encoder and td-widgets' Unifont face,
-wire codec and report-text predicate. The compositor treats td-term as it treats
+Wayland compositor other than td's (§7). The two share the encoder, td-widgets' Unifont face
+and wire codec, and td-vt's report-text predicate. The compositor treats td-term as it treats
 any client: its launcher runs `/bin/td-term run` for a terminal window, and
 its terminal authority learns that a terminal it launched is up by running
 `/bin/td-term probe SOCKET` as a subprocess (§4).
@@ -58,9 +58,9 @@ The implementation has four separable layers:
 
 The parser and model are `td_ui::vt`, the renderer `td_ui::vt_render`, the
 keyboard encoder with its scrollback viewport `td_ui::vt_keys`, and the
-terminfo entry `td_ui::vt_terminfo`. The toolkit reexports the model, renderer,
-keyboard encoder and terminfo codec from the no_std `td-widgets`
-library. The adapters are `td_pty` (the device,
+terminfo entry `td_ui::vt_terminfo`. The toolkit reexports all four from
+`td-widgets`, which owns the renderer and reexports the model,
+keyboard encoder and terminfo codec from `td-vt`. The adapters are `td_pty` (the device,
 the child, the reader, writer and waiter threads, and the bounded input
 queue), `td_ui::client` (the Wayland client and its turn loop), and
 td-term's own `app.rs` (the window), `session.rs` (account, environment and
@@ -69,7 +69,7 @@ readiness socket and its probe).
 
 The parser, terminal model, renderer, keyboard encoder, and terminfo compiler
 read no descriptors, sockets, clocks, environment, or global process state;
-the confinement tests in td-ui and td-widgets check these boundaries.
+the confinement tests in td-ui, td-vt and td-widgets check these boundaries.
 Tests can therefore drive every
 state transition with explicit bytes, sizes, keys, and time values. Adapter
 failures close the affected terminal without corrupting model state.
@@ -1628,11 +1628,11 @@ restartable.
 
 ## 5. Native terminal corpus
 
-td-term behavior is specified in one td-native text corpus in td-widgets. Imported
+td-term behavior is specified in one td-native text corpus in td-vt. Imported
 and td-authored cases use the same format and live together by subject:
 
 ```
-td-widgets/spec/vt/
+td-vt/spec/vt/
   README
   parser.term
   cursor.term
@@ -1650,7 +1650,7 @@ td-widgets/spec/vt/
   LICENSE.libvterm
 ```
 
-The corpus runner is `td-widgets/src/vt_spec.rs`, compiled only as `vt.rs`'s test
+The corpus runner is `td-vt/src/vt_spec.rs`, compiled only as `vt.rs`'s test
 module, which embeds every file above; an inventory test holds the embedded
 list to the directory.
 
@@ -1669,7 +1669,7 @@ suite. A sibling license file retains the complete upstream copyright and
 permission notice. The archive and original harness do not enter td's build
 or repository. The dependency-free Rust importer, `td-ui-import-libvterm`
 (`td-ui/tools/import-libvterm.rs`), accepts an explicitly supplied source
-tree, verifies its source-file manifest (`td-widgets/tools/libvterm-0.3.3.sources`),
+tree, verifies its source-file manifest (`td-vt/tools/libvterm-0.3.3.sources`),
 rejects every unknown source command or assertion, and emits deterministic
 native cases. Its migration report counts source files, cases, assertions,
 converted assertions, and every intentional exclusion. The landing records
@@ -1825,7 +1825,7 @@ the gallery adjudicates taste and exposes behavioral disagreements for a
 native semantic case to settle. The required check remains green when these
 optional host-side comparison tools are absent.
 
-The proof is split the way the code is. The td-widgets and td-ui suites prove the reusable
+The proof is split the way the code is. The td-vt, td-widgets and td-ui suites prove the reusable
 terminal, and td-term's prove the program:
 
 - the native corpus is structurally valid, attributed, consistent with the
