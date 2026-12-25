@@ -294,13 +294,15 @@ impl<A: Reservations> Thin<'_, A> {
     // except that the push itself may not carry one object twice.
     fn hold(&mut self, item: Held) -> Result<(usize, bool), Error> {
         if let Some(i) = self.find(item.id) {
-            let held = self.held.get(i).ok_or(Error::Index)?;
+            let held = self.held.get_mut(i).ok_or(Error::Index)?;
             if held.kind != item.kind {
                 return Err(Error::WrongKind);
             }
             if held.sent && item.sent {
                 return Err(Error::Duplicate);
             }
+            // The held copy stays, but the push has now sent its own.
+            held.sent |= item.sent;
             return Ok((i, false));
         }
         td_alloc::reserve_vec(self.admission, &mut self.held, 1)?;
@@ -1291,6 +1293,112 @@ mod tests {
         assert!(whole.iter().any(|w| w == b"hello world"), "{whole:?}");
         let base = id("blob", b"hello");
         assert!(!out.windows(20).any(|w| w == base.as_bytes()));
+    }
+
+    #[test]
+    fn a_copy_of_a_base_object_stays_behind() {
+        let a = Alloc::UNLIMITED;
+        let [_, (y, y_tip), _, _] = rival_donors();
+        let grow = [5, 11, 0x90, 5, 6, b' ', b'w', b'o', b'r', b'l', b'd'];
+        let new_tree = tree(&[
+            ("x", id("blob", b"hello world")),
+            ("y", id("blob", b"hello")),
+        ]);
+        let new = commit(id("tree", &new_tree), Some(y_tip));
+        let new_tip = id("commit", &new);
+        let names = [y_tip.to_string(), new_tip.to_string()];
+        // The base holds "hello", which the push sends again: whole, as
+        // the base of a delta naming it by ID or by offset, or itself as
+        // a delta of a new object.
+        let sent = |form: u8| {
+            let mut data = Vec::new();
+            whole(&mut data, 1, &new);
+            whole(&mut data, 2, &new_tree);
+            let at = data.len();
+            match form {
+                0 | 1 => whole(&mut data, 3, b"hello"),
+                _ => whole(&mut data, 3, b"hello world"),
+            }
+            match form {
+                0 => ref_delta(&mut data, id("blob", b"hello"), &grow),
+                1 => {
+                    let distance = u8::try_from(data.len() - at).unwrap();
+                    data.extend([0x60 | 11, distance]);
+                    data.extend(stream(&grow));
+                }
+                _ => ref_delta(&mut data, id("blob", b"hello world"), &[11, 5, 0x90, 5]),
+            }
+            data
+        };
+        let body = y.get(..y.len() - 20).unwrap();
+        for form in 0..3 {
+            let push = pack(4, &sent(form));
+            // A stored pack may not repeat an object, so the push alone
+            // does not extend the base.
+            let pushed = tip(&names[1]);
+            let update = pushed.increment(&push, digest).unwrap();
+            assert_eq!(
+                update.rebuild_index(&a, y_tip, body, digest).err(),
+                Some(Error::Duplicate)
+            );
+            let mut base = tip(&names[0]).reader(&a, &y, None, digest).unwrap();
+            let mut thin = pushed.thin(&a, &push, &digest).unwrap();
+            thin.resolve(&mut base, &digest).unwrap();
+            let mut in_base = |id| base.contains(id);
+            let mut out = Vec::new();
+            thin.finish(&mut in_base, &digest, &mut out).unwrap();
+            assert_eq!(out.get(8..12), Some(&3u32.to_be_bytes()[..]));
+            let update = pushed.increment(&out, digest).unwrap();
+            let index = update.rebuild_index(&a, y_tip, body, digest).unwrap();
+            // The stored copy stays the one used.
+            let mut stored = base.offset_of(id("blob", b"hello")).unwrap();
+            assert_eq!(index.find(id("blob", b"hello")).unwrap().offset, stored);
+            stored = index.find(id("blob", b"hello world")).unwrap().offset;
+            assert!(stored >= body.len());
+        }
+        // A copy whose bytes differ is another object, reached by nothing
+        // and never taken for the stored one.
+        let mut wrong = Vec::new();
+        whole(&mut wrong, 1, &new);
+        whole(&mut wrong, 2, &new_tree);
+        whole(&mut wrong, 3, b"hellO");
+        ref_delta(&mut wrong, id("blob", b"hello"), &grow);
+        let push = pack(4, &wrong);
+        let mut base = tip(&names[0]).reader(&a, &y, None, digest).unwrap();
+        let mut thin = tip(&names[1]).thin(&a, &push, &digest).unwrap();
+        thin.resolve(&mut base, &digest).unwrap();
+        let mut out = Vec::new();
+        thin.finish(&mut |id| base.contains(id), &digest, &mut out)
+            .unwrap();
+        assert_eq!(out.get(8..12), Some(&3u32.to_be_bytes()[..]));
+    }
+
+    #[test]
+    fn a_push_sends_an_object_once_whatever_was_borrowed_before() {
+        let a = Alloc::UNLIMITED;
+        let [_, (y, y_tip), (x, x_tip), (_, push_tip)] = rival_donors();
+        let names = [y_tip, x_tip, push_tip].map(|id| id.to_string());
+        // "hello world" twice, each a delta of "hello", and a delta of it
+        // that has the first snapshot supply its own copy.
+        let grow = [5, 11, 0x90, 5, 6, b' ', b'w', b'o', b'r', b'l', b'd'];
+        let mut data = Vec::new();
+        ref_delta(&mut data, id("blob", b"hello"), &grow);
+        ref_delta(&mut data, id("blob", b"hello"), &grow);
+        ref_delta(&mut data, id("blob", b"hello world"), &[11, 4, 0x90, 4]);
+        let push = pack(3, &data);
+        let mut holds_y = tip(&names[0]).reader(&a, &y, None, digest).unwrap();
+        let mut holds_x = tip(&names[1]).reader(&a, &x, None, digest).unwrap();
+        for borrow_first in [false, true] {
+            let mut thin = tip(&names[2]).thin(&a, &push, &digest).unwrap();
+            if borrow_first {
+                thin.resolve(&mut holds_x, &digest).unwrap();
+            }
+            assert_eq!(
+                thin.resolve(&mut holds_y, &digest),
+                Err(Error::Duplicate),
+                "{borrow_first}"
+            );
+        }
     }
 
     #[test]

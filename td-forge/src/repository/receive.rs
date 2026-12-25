@@ -154,11 +154,12 @@ impl Offer<'_> {
             let installed = objects.receive_pack(admission, base.as_ref(), name, tip, &bytes);
             match (installed, &base) {
                 (
-                    Err(Failure::Pack(pack::Error::Exceeds(
-                        pack::Bound::Depth | pack::Bound::Chain,
-                    ))),
+                    Err(Failure::Pack(
+                        pack::Error::Duplicate
+                        | pack::Error::Exceeds(pack::Bound::Depth | pack::Bound::Chain),
+                    )),
                     Some(base),
-                ) => restart_chains(admission, &objects, format, base, name, tip, &bytes),
+                ) => complete_over(admission, &objects, format, base, name, tip, &bytes),
                 (installed, _) => installed,
             }
         });
@@ -176,10 +177,11 @@ impl Offer<'_> {
     }
 }
 
-// A thin pack whose deltas would extend stored chains past their caps,
-// completed against the branch's snapshot so each delta whose base is
-// stored there travels whole.
-fn restart_chains(
+// A pack that carries objects the branch's snapshot stores, or whose
+// deltas would extend stored chains past their caps, completed against
+// that snapshot: a copy of a stored object stays behind, and each delta
+// whose base is stored there travels whole.
+fn complete_over(
     admission: &(impl Reservations + Sync),
     objects: &Objects,
     format: Format,

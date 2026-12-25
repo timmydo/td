@@ -903,15 +903,16 @@ An explicit object format must match and is required for SHA-256.
 Deletions, shallow boundaries and multiple commands fail.
 
 The sender must close its write end after the pack, before waiting for
-status. An update may send only new
-objects, including thin packs whose reference deltas use objects in the
-advertised pack. No other branch supplies bases. Check the incoming
+status. An update may leave out objects the advertised pack holds, and
+may be a thin pack, whose reference deltas name them. No other branch
+supplies bases. Check the incoming
 header and trailer before reading the stored pack. Enforce both
 counts and entry boundaries separately.
 Offset deltas must point inside their own input. Apply one snapshot's
 entry, pack and link limits across both sets of entries; the work
-limits are the advance's own. Reject duplicate
-IDs, including a sender resending an object from the old snapshot.
+limits are the advance's own. Verification refuses duplicate IDs,
+whether twice in the pack or once there and once in the old snapshot:
+a stored increment repeats nothing its base holds.
 
 Require the old commit in the stored input and the new commit in the
 incoming one. Exact closure from the new commit must include every old
@@ -940,6 +941,17 @@ the entire old closure. Walk every new object from the new tip.
 Merge the two ID lists, remap old positions and sort only new entries
 by offset. The receiver still reads and rewrites a complete index.
 With a matching index even a checkpoint can skip reading the seed body.
+
+A client may still send an object the branch stores. It leaves out only
+what the commits it builds on hold in their own trees, so reverting an
+older change, or restoring a directory, sends the old blobs and trees
+again. Such a pack is completed against the branch's snapshot as an agent
+push is ("Private Git over SSH"). The ID of every sent copy is computed
+from its bytes, and each copy counts against the entry, object,
+inflation, depth and memory limits. What the snapshot holds then stays
+behind: the stored copy remains the only one, the increment kept has no
+entry for it, and a delta that names the sent copy, by ID or by offset,
+travels whole. A pack that carries one object twice is refused.
 
 Thin pushes can extend a delta chain across revisions. A pack whose
 deltas would carry a stored chain past the depth (64) or chain size
@@ -1047,7 +1059,8 @@ is no longer the branch's can complete.
 
 A client omits every object reachable from any advertised ref it holds
 and may send deltas against them. A pack that does not extend the
-chosen snapshot alone is completed in memory: delta bases and missing
+chosen snapshot alone, such as one that repeats objects the snapshot
+stores, is completed in memory: delta bases and missing
 objects are taken from the snapshots of the branch's previous tip,
 main and then each other branch, and the completed pack is verified
 again like any other. Each object outside the base travels as its

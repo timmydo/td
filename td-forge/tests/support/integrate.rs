@@ -11,6 +11,8 @@ mod keys;
 mod overrides;
 #[path = "integrate/ready.rs"]
 mod ready;
+#[path = "integrate/restored.rs"]
+mod restored;
 #[path = "integrate/review.rs"]
 mod review;
 #[path = "integrate/schedule.rs"]
