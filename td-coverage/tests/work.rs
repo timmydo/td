@@ -162,3 +162,32 @@ fn no_other_glyph_is_tried_once_the_work_is_spent() {
     }
     assert_eq!(look(&mut face, cost, Style::Bold, 'a'), (Some(slot), 0));
 }
+
+#[test]
+fn a_glyph_refused_for_its_place_is_missing_though_it_takes_the_last_unit() {
+    // Nested offsets put a small box past the reach a cover takes.
+    let far = |glyph| Glyph::Composite(vec![fonts::offset(glyph, 32767, 0)]);
+    let small = Glyph::Simple(vec![rectangle(0, 0, 4, 4)]);
+    let glyphs = [('0', small), ('a', far(1)), ('b', far(2)), ('c', far(3))];
+    let glyphs: Vec<_> = glyphs.map(|(c, g)| (c, g, 8)).into();
+    let mut bytes = fonts::encoded_per_em(&glyphs, 16, 0, 16);
+    // The builder's line gap, 90 units, passes the cell's bound here.
+    let record = bytes.windows(4).position(|tag| tag == b"hhea").unwrap();
+    let hhea = u32::from_be_bytes(bytes[record + 8..record + 12].try_into().unwrap()) as usize;
+    bytes[hhea + 8..hhea + 10].fill(0);
+    let outline = outline(&bytes, 'c');
+    let mut work = Work::new(u64::MAX);
+    let refused = Rasterizer::new().rasterize_within(
+        &UNLIMITED,
+        &outline,
+        16.0,
+        &mut work,
+        &mut Mask::default(),
+    );
+    assert_eq!(refused, Err(Error::Limit("coverage")));
+    let cost = MISS + (u64::MAX - work.left());
+    let mut face = Face::new(bytes, None, 256).unwrap();
+    assert_eq!(look(&mut face, cost - 1, Style::Regular, 'c'), (None, 0));
+    let missing = (Some(Slot::Missing), 0);
+    assert_eq!(look(&mut face, cost, Style::Regular, 'c'), missing);
+}

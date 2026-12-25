@@ -2483,3 +2483,58 @@ fn a_page_fonts_glyph_past_the_work_is_the_bitmap_faces_until_the_next_raster() 
         "as fresh faces draw it"
     );
 }
+
+#[test]
+fn a_page_font_refusing_its_size_costs_a_raster_its_parses() {
+    let surface = Surface::new(600, 520, scale(1)).unwrap();
+    // Its line at 16 px/em passes the cell's bound.
+    let refused = one_page(shared(encoded_reaching(
+        &[('a', Glyph::Simple(vec![rectangle(0, 0, 500, 500)]), 500)],
+        32000,
+        -200,
+        (-200, 800),
+    )));
+    let mut faces = faces();
+    let font = pinned().unwrap();
+    let mut pixels = vec![GARBAGE; surface.width * surface.height * 4];
+    let mut raster = Raster::new(&mut pixels, &font, surface, surface.width * 4)
+        .unwrap()
+        .with_prose(Some(&mut faces));
+    raster.set_page(&refused);
+    let near = glyph(surface.bounds(), (0, 480), 'a', style(TextFamily::Page(0)));
+    let mut parses = 0u64;
+    while raster.page_work_left() > 0 && parses < 100_000 {
+        raster.draw(near);
+        parses += 1;
+    }
+    println!("{parses} parses a raster");
+    assert_eq!(parses, PAGE_FONT_WORK / 2048);
+}
+
+#[test]
+fn a_page_font_at_more_sizes_than_there_are_pages_costs_a_raster_their_making() {
+    let surface = Surface::new(600, 520, scale(1)).unwrap();
+    let page = one_page(shared(encoded(
+        &[('a', Glyph::Simple(vec![rectangle(0, 0, 500, 500)]), 500)],
+        800,
+        -200,
+    )));
+    let mut faces = faces();
+    {
+        let font = pinned().unwrap();
+        let mut pixels = vec![GARBAGE; surface.width * surface.height * 4];
+        let mut raster = Raster::new(&mut pixels, &font, surface, surface.width * 4)
+            .unwrap()
+            .with_prose(Some(&mut faces));
+        raster.set_page(&page);
+        for at in 0..20_000u32 {
+            let mut style = style(TextFamily::Page(0));
+            style.size = Size::new(u32::from(MIN_SIZE) + at % (PAGES as u32 + 1)).unwrap();
+            raster.draw(glyph(surface.bounds(), (0, 480), 'a', style));
+        }
+        assert_eq!(raster.page_work_left(), 0);
+    }
+    println!("{} pages made", faces.pages_made());
+    // A parse to ask the size, two to make it and the glyph's own.
+    assert!(faces.pages_made() < PAGE_FONT_WORK / (4 * 2048));
+}

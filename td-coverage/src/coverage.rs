@@ -198,6 +198,9 @@ pub struct Work {
     left: u64,
 }
 
+/// A glyph refused for the work it takes.
+pub const OVERWORK: Error = Error::Limit("coverage work");
+
 impl Work {
     pub const fn new(units: u64) -> Self {
         Self { left: units }
@@ -223,7 +226,7 @@ impl Work {
             }
             None => {
                 self.left = 0;
-                Err(Error::Limit("coverage work"))
+                Err(OVERWORK)
             }
         }
     }

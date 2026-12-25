@@ -78,7 +78,8 @@ glyphs so a steady state allocates nothing; `Point` in font units with
 its on-curve bit; `Error` (`Truncated`, `Missing`, `Unsupported`,
 `Malformed`, `Limit`, `Refused`, each naming its item); `Grow`, the
 storage an outline grows into; and the bounds `MAX_FONT_BYTES` (32
-MiB), `MAX_TABLES`, `MAX_POINTS`,
+MiB), `MAX_TABLES`, `MAX_CMAP_RECORDS` (64, the records searched for a
+Unicode map, past which the font has none), `MAX_POINTS`,
 `MAX_CONTOURS`, `MAX_COMPONENTS` and `MAX_DEPTH`.
 
 ### Programs a document embeds

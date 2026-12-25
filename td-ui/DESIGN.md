@@ -5590,7 +5590,11 @@ A page's fonts are not trusted, so what they cost a raster is bounded,
 where the pinned faces' glyphs are not charged: covering their glyphs
 (td-coverage/DESIGN.md, §2, "A glyph's cost") and blending them, two
 units a pixel inside the clip, share `PAGE_FONT_WORK`, 2²⁶ units of
-about a nanosecond, a raster, `Raster::page_work_left` what is left. An
+about a nanosecond, a raster, `Raster::page_work_left` what is left. So
+does making a page of such a font at a size not held, 2048 for each of
+its three parses, the first alone where the font refuses the size, at
+every glyph asked for; one with too little left to look its glyph up too
+takes no place. An
 ordinary font's glyph costs a few thousand units once and its pixels
 after. Once it is spent the page's glyphs draw from the bitmap face, as
 a refused outline's do, until the next raster; those already in the

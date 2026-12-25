@@ -66,6 +66,9 @@ impl core::fmt::Debug for FaceBytes {
 
 pub const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TABLES: usize = 64;
+/// Encoding records a cmap searched for its Unicode subtable may have, so
+/// a parse costs little whatever the font: real fonts have a few.
+pub const MAX_CMAP_RECORDS: usize = 64;
 /// Points and contours in one glyph's outline, components included.
 pub const MAX_POINTS: usize = 8192;
 pub const MAX_CONTOURS: usize = 1024;
@@ -1038,6 +1041,9 @@ impl Transform {
 /// candidate's error, only when none is usable.
 fn select_cmap(cmap: &[u8]) -> Result<Cmap<'_>, Error> {
     let count = usize::from(be_u16(cmap, 2).ok_or(Error::Truncated("cmap"))?);
+    if count > MAX_CMAP_RECORDS {
+        return Err(Error::Limit("cmap records"));
+    }
     let mut best: Option<(u8, Cmap<'_>)> = None;
     let mut refusal = None;
     for index in 0..count {

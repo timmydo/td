@@ -10,7 +10,7 @@ use td_std::sync::Arc;
 use td_std::vec::Vec;
 
 use crate::atlas::{Atlas, Slot, Style};
-use crate::coverage::{Mask, Rasterizer, Work, MAX_MASK_AXIS};
+use crate::coverage::{Mask, Rasterizer, Work, MAX_MASK_AXIS, OVERWORK};
 use crate::sfnt::{Error, Font, Outline, MAX_POINTS};
 use crate::style::stand_in;
 
@@ -66,7 +66,7 @@ fn next_id() -> u64 {
 
 /// A miss's fixed cost in `Work`: the parses of the face and the glyph's
 /// composite components, which its points do not show.
-const MISS_WORK: u64 = 2048;
+pub const MISS_WORK: u64 = 2048;
 
 static GLYPH_ADMISSION: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
 
@@ -392,7 +392,7 @@ impl Face {
             }
             let scale = fitted(outline, *scale);
             let covered = rasterizer.rasterize_within(&GLYPH_ADMISSION, outline, scale, work, mask);
-            spent = covered.is_err() && work.left() == 0;
+            spent = covered == Err(OVERWORK);
             covered.ok()
         });
         if spent {

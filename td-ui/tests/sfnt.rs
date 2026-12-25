@@ -12,7 +12,9 @@
 //! point matching, and each refusal with the item it names.
 
 use td_ui::coverage::{Mask, Rasterizer};
-use td_ui::sfnt::{Error, Font, Outline, Point, MAX_COMPONENTS, MAX_POINTS, MAX_TABLES};
+use td_ui::sfnt::{
+    Error, Font, Outline, Point, MAX_CMAP_RECORDS, MAX_COMPONENTS, MAX_POINTS, MAX_TABLES,
+};
 
 #[path = "../../td-font/tests/fonts/mod.rs"]
 mod fonts;
@@ -652,3 +654,33 @@ fn the_component_budget_offsets_and_overlap_flags_are_exact() {
 }
 
 static UNLIMITED: td_alloc::Alloc = td_alloc::Alloc::UNLIMITED;
+
+#[test]
+fn a_cmap_of_more_records_than_the_bound_is_refused_unread() {
+    let with = |records: u16| {
+        let cmap = base().cmap();
+        // The records all but the first name no Unicode map.
+        let mut table = vec![0, 0];
+        table.extend(records.to_be_bytes());
+        table.extend([0, 3, 0, 1]);
+        table.extend((4 + 8 * u32::from(records)).to_be_bytes());
+        for _ in 1..records {
+            table.extend([0, 1, 0, 0, 0, 0, 0, 0]);
+        }
+        let old = u32::from_be_bytes(cmap[8..12].try_into().unwrap()) as usize;
+        table.extend(&cmap[old..]);
+        let mut builder = base();
+        builder.omit = vec![b"cmap"];
+        builder.extra = vec![(*b"cmap", table)];
+        builder.font()
+    };
+    for records in [1, MAX_CMAP_RECORDS as u16] {
+        let bytes = with(records);
+        assert_eq!(Font::parse(&bytes).unwrap().glyph('A'), Some(1));
+    }
+    for records in [MAX_CMAP_RECORDS as u16 + 1, u16::MAX] {
+        let bytes = with(records);
+        assert_eq!(parse_error(&bytes), Error::Limit("cmap records"));
+        assert_eq!(Font::parse_program(&bytes).unwrap().glyph('A'), None);
+    }
+}

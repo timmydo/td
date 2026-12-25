@@ -118,7 +118,8 @@ default unknown, is an element's place among its siblings from either end,
 all of them or those of its type; known, a structural pseudo-class costs
 one step however many siblings there are, and unknown it walks them, a
 step each, no further than the place it asks for (`:first-child`,
-`:nth-child(-n+3)`). Attributes are
+`:nth-child(-n+3)`), and not at all for none (`:nth-child(0)`).
+Attributes are
 queried by name as a selector wrote it, `id` and `class` in lowercase:
 the caller matches an HTML element's ASCII case-insensitively and
 another's exactly (Selectors 4 §6.1; HTML, "Case-sensitivity of

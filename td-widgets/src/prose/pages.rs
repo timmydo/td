@@ -10,7 +10,7 @@
 use super::{Bytes, PAGES, PAGE_KEYS};
 use crate::atlas::{Atlas, Slot, Style};
 use crate::coverage::Work;
-use crate::face::{Face, Scratch};
+use crate::face::{Face, Scratch, MISS_WORK};
 use crate::raster::TextFamily;
 
 #[derive(Debug)]
@@ -63,6 +63,9 @@ impl Pages {
     /// refused at the size or no storage is available. A page font that
     /// refuses the size is rejected before any place is taken.
     /// A page font's glyph is covered within `work`; none once it is spent.
+    /// A page of it not held is charged too, a `MISS_WORK` for each parse:
+    /// one to ask its size and two to make it, before which no place is
+    /// taken without enough left to look a glyph up.
     pub(super) fn glyph(
         &mut self,
         bytes: Bytes<'_>,
@@ -70,7 +73,7 @@ impl Pages {
         pixels: u16,
         style: Style,
         scalar: char,
-        work: Option<&mut Work>,
+        mut work: Option<&mut Work>,
     ) -> Option<(Slot, &Atlas)> {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
@@ -80,8 +83,17 @@ impl Pages {
         let index = match found {
             Some(index) => index,
             None => {
+                if let Some(work) = &mut work {
+                    work.take(MISS_WORK).ok()?;
+                }
                 if !bytes.sizes(pixels) {
                     return None;
+                }
+                if let Some(work) = &mut work {
+                    if work.left() < 3 * MISS_WORK {
+                        work.take(u64::MAX).ok()?;
+                    }
+                    work.take(2 * MISS_WORK).ok()?;
                 }
                 let (index, atlas) = self.storage(&super::ATLAS_ADMISSION)?;
                 let place = self.held.get_mut(index)?;
@@ -186,6 +198,42 @@ mod tests {
         let admission = Alloc::new(2);
         assert_eq!(pages.storage(&admission).unwrap().0, PAGES - 1);
         assert!(pages.storage(&admission).is_some());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_page_font_too_dear_to_make_takes_no_place() {
+        use crate::test_fonts::{encoded, Glyph};
+        let bytes: std::sync::Arc<[u8]> = encoded(&[('0', Glyph::Empty, 500)], 800, -200).into();
+        let bytes = td_font::sfnt::FaceBytes::from(bytes);
+        let mut pages = Pages::default();
+        let mut look = |pixels, units| {
+            let mut work = Work::new(units);
+            let family = TextFamily::Page(0);
+            let slot = pages
+                .glyph(
+                    Bytes::Page(&bytes),
+                    family,
+                    pixels,
+                    Style::Regular,
+                    '0',
+                    Some(&mut work),
+                )
+                .map(|(slot, _)| slot);
+            let sizes: Vec<_> = pages.drawn().map(|page| page.pixels).collect();
+            (slot, work.left(), pages.made(), sizes)
+        };
+        let sizes: Vec<_> = (16..16 + PAGES as u16).collect();
+        for (at, &pixels) in sizes.iter().enumerate() {
+            // Three parses for the page, and the glyph's own.
+            let (slot, left, made, _) = look(pixels, 4 * MISS_WORK + 5);
+            assert_eq!((slot, left, made), (Some(Slot::Blank), 5, at as u64 + 1));
+        }
+        let made = PAGES as u64;
+        for units in [0, 1, MISS_WORK, 3 * MISS_WORK, 4 * MISS_WORK - 1] {
+            assert_eq!(look(90, units), (None, 0, made, sizes.clone()), "{units}");
+        }
+        assert_eq!(look(90, 4 * MISS_WORK).2, made + 1);
     }
 
     #[test]

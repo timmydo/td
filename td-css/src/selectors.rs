@@ -1054,7 +1054,8 @@ fn matches_complex<E: Element>(
 }
 
 /// `Element::place`, walked where the caller's tree does not know it. A
-/// walk stops once past `most`, whose places the test cannot tell apart.
+/// walk stops once past `most`, whose places the test cannot tell apart:
+/// at once where that is no place.
 fn position<E: Element>(
     element: &E,
     reverse: bool,
@@ -1073,7 +1074,7 @@ fn position<E: Element>(
     };
     let mut current = *element;
     let mut count = 1i64;
-    loop {
+    while count <= most {
         budget.step()?;
         let next = if reverse {
             current.next_sibling()
@@ -1088,12 +1089,10 @@ fn position<E: Element>(
             None => true,
         } {
             count += 1;
-            if count > most {
-                return Ok(count);
-            }
         }
         current = next;
     }
+    Ok(count)
 }
 fn matches_simple<E: Element>(
     simple: &Simple,

@@ -247,9 +247,11 @@ takes `Segment`s in their own units, an `Affine` to device pixels, a
   glyph of an untrusted font is covered by `rasterize_within`, and looked
   up by `Face::glyph_within`, in a `Work`: 8 units a point, 8 for each
   row and column an edge crosses and two more, one a cell of its grid,
-  and a lookup that misses the atlas 2048 and, for an outline refused,
-  8192 more. Past it the glyph is refused with `Error::Limit("coverage
-  work")`, the `Work` is spent whole, so the glyphs after it are refused
+  and a lookup that misses the atlas 2048 (`MISS_WORK`, more than a parse
+  takes, its cmap being bounded) and, for an outline refused,
+  8192 more. Past it the glyph is refused with `OVERWORK`,
+  `Error::Limit("coverage work")`, the `Work` is spent whole, so the
+  glyphs after it are refused
   at once, and the face tries no fallback for it and records nothing: a
   later lookup given work covers it. A glyph costing just what is left is
   covered. `rasterize`, `glyph` and `glyph_with` are the same with no

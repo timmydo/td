@@ -346,6 +346,10 @@ fn matching_budgets_bound_cycles_and_large_attributes() {
         (":only-child", 3),
         (":nth-child(-n+20)", 22),
         (":nth-last-child(20)", 22),
+        (":nth-child(0)", 2),
+        (":nth-of-type(0)", 11),
+        (":nth-last-of-type(-n)", 11),
+        (":nth-of-type(-2n-3)", 11),
     ] {
         let mut budget = MatchBudget::default();
         let list = SelectorList::parse(input).unwrap();
