@@ -383,12 +383,6 @@ with no jail, stays as the decision's one deliberate exception, with
 what it holds (above); every other agent workspace is jailed under its
 own account.
 
-## Landing order
-
-Source comments cite step 8 of this section. It is the rule that a td-agent
-workspace runs on a ledger account and takes no grant rows: its directory
-views come from its launches' plans ("Grants").
-
 ## Open questions
 
 - How the human reads a sandbox's or workspace's home: a reverse idmapped

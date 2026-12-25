@@ -236,7 +236,7 @@ impl GrantPath {
 
 /// The account kind a grant request names: `application` or `sandbox`;
 /// a workspace takes no grants, its views coming from its launches' plans
-/// (WORKLOADS.md, "Landing order", step 8).
+/// (WORKLOADS.md, "Grants").
 fn grant_kind(word: Option<&str>, verb: &str) -> Result<GrantKind, String> {
     match word {
         Some("application") => Ok(GrantKind::Application),

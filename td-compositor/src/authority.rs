@@ -102,7 +102,7 @@ impl GrantAccess {
 }
 
 /// The kind of account a grant request names. A workspace's takes no
-/// grants: its views come from its launches' plans (WORKLOADS.md step 8).
+/// grants: its views come from its launches' plans (WORKLOADS.md, "Grants").
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GrantKind {
     Application,
