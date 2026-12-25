@@ -27,6 +27,10 @@ pub(crate) trait Plan {
     fn clock(&self) -> Arc<RuntimeClock>;
     fn accepts(&self, policy: ports::TlsPolicyId) -> bool;
     fn deadline(&self, meter: &Meter) -> Result<Deadline, ports::Error>;
+    /// When the connection ends, no matter who still uses it.
+    fn session(&self, meter: &Meter) -> Result<Deadline, ports::Error> {
+        self.deadline(meter)
+    }
     fn validate(&mut self, database: &mut Meter) -> Result<(), Self::Refusal>;
 }
 pub(crate) trait Profile {
@@ -326,8 +330,11 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
         username,
         password,
     } = peer;
-    let cap = match plan.deadline(wire) {
-        Ok(cap) => cap,
+    let deadlines = plan
+        .deadline(wire)
+        .and_then(|cap| Ok((cap, plan.session(wire)?)));
+    let (cap, end) = match deadlines {
+        Ok(deadlines) => deadlines,
         Err(error) => {
             return Err(SocketFailure::local(
                 match transport {
@@ -342,7 +349,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
     let mut connection: TlsConnection<B> =
         match transport {
             outbound::Transport::ImplicitTls => reserved
-                .handoff(plain, &[], clock.clone(), cap, cap)
+                .handoff(plain, &[], clock.clone(), end, cap)
                 .map_err(|error| SocketFailure::session(Stage::Handshake, error))?,
             outbound::Transport::RequiredStartTls => {
                 let mut initial = RelayStartTls::new(
@@ -351,7 +358,7 @@ pub(crate) fn open<B: TlsWireStorage, P: Plan>(
                     hostname,
                     scratch.ehlo(),
                     clock.clone(),
-                    cap,
+                    end,
                     cap,
                 )
                 .map_err(|error| SocketFailure::session(Stage::StartTls, error))?;
