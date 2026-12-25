@@ -68,7 +68,11 @@ impl<'a> Pin<'a> {
             && file.bytes().all(|b| b.is_ascii_graphic() && b != b'/');
         let https = url.len() < URL
             && url.starts_with("https://")
-            && url.bytes().all(|b| b.is_ascii_graphic());
+            // curl reads these as a pattern of several addresses, and
+            // td-curl has no option to tell it otherwise.
+            && url
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b"[]{}".contains(&b));
         Some(Self {
             origin: Origin::Url { file, url },
             sha256: checks::digest(sha256).ok().filter(|_| plain && https)?,
@@ -466,7 +470,7 @@ pub(super) fn expire(scratch: &Path) -> io::Result<bool> {
             .and_then(|meta| meta.modified())
             .is_ok_and(|time| time.elapsed().unwrap_or_default() > KEEP);
         if old {
-            fs::remove_file(entry.path())?;
+            landed::remove(&entry.path())?;
             any = true;
         }
     }
@@ -984,6 +988,13 @@ mod tests {
         for name in ["../x", "-x", "", "a/b", "a b"] {
             assert_eq!(Pin::package(name, "1", SHA), None);
         }
+        for url in [
+            "http://up.test/x",
+            "https://up.test/{a,b}",
+            "https://up.test/[1-2]",
+        ] {
+            assert!(Pin::url("x", SHA, url).is_none(), "{url}");
+        }
         for file in ["crates", "crate-vendor", ".x", "a/b", "a b", ""] {
             assert!(Pin::url(file, SHA, "https://up.test/x").is_none());
         }
@@ -1039,7 +1050,8 @@ mod tests {
             // reach a sibling test's child and fail the run with ETXTBSY.
             let script =
                 "#!/bin/sh\nwhile [ $# -gt 1 ]; do\n[ \"$1\" = -o ] && out=$2\n\
-                 [ \"$1\" = -H ] && auth=$2\nshift\ndone\n\
+                 [ \"$1\" = -H ] && auth=$2\n\
+                 case $1 in -*) echo \"$1\" >> \"${0%/*}/web.options\";; esac\nshift\ndone\n\
                  web=${0%/*}/web\necho \"$1\" >> \"$web.log\"\n\
                  case $1 in https://releases.*) echo 'no mirror' >&2; exit 22;; esac\n\
                  [ -e \"$web/full\" ] && exit 23\n\
@@ -1108,6 +1120,18 @@ mod tests {
                     ended: &mut || ended,
                 },
             );
+            let td_curl = concat!(env!("CARGO_MANIFEST_DIR"), "/../net/src/td_curl.rs");
+            let td_curl = fs::read_to_string(td_curl)?;
+            // td-curl, a td worker's curl, refuses an option it does not list.
+            let options = fs::read_to_string(self.dir.join("web.options")).unwrap_or_default();
+            for option in options.lines() {
+                let long = format!("      {option} ");
+                let short = format!("\n  {option}, --");
+                assert!(
+                    td_curl.contains(&long) || td_curl.contains(&short),
+                    "td-curl has no {option}"
+                );
+            }
             result?;
             let notes = fs::read(job.join(NOTES))?;
             let _ = fs::remove_dir_all(self.dir.join("kept"));
@@ -1365,6 +1389,10 @@ mod tests {
         drop(store);
         assert!(expire(dir.path())? && !old.exists());
         assert!(!expire(dir.path())?);
+        // A stray directory is no reason to stop.
+        fs::create_dir(&old)?;
+        File::open(&old)?.set_modified(std::time::SystemTime::now() - KEEP * 2)?;
+        assert!(expire(dir.path())? && !old.exists());
         Ok(())
     }
 

@@ -1701,8 +1701,9 @@ After a pass the worker keeps the disk in `SCRATCH/landed/TREE`, under the
 tree that was checked, with the time at which its line of disks began with
 an empty one. Before a full check it asks Git for the trees of the job's
 main and its first parents, 64 commits in all. The disk of the nearest one
-is what the job gets a reflink copy of. Kept disks of trees further back
-go. The others wait for main to have their trees, at most four, and the
+is what the job gets a reflink copy of. Kept disks of trees further back go,
+but not the newest main's, which has such a tree again after a revert. The
+others wait for main to have their trees, at most four, and the
 oldest goes first. A disk whose tree is on the job's main or on the newest
 main the worker's mirror knows is none of them. A check that starts adds
 none either: only one more that waits takes a place. Without a disk that

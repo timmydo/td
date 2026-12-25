@@ -107,18 +107,42 @@ impl<'a> Store<'a> {
         Ok(())
     }
 
-    /// The first of `trees` with a disk. Those further back go.
-    fn nearest<'t>(&self, trees: &'t str) -> io::Result<Option<&'t str>> {
-        let mut found = None;
+    /// The first of `trees` with a disk.
+    fn first<'t>(&self, trees: &'t str) -> io::Result<Option<&'t str>> {
         for tree in trees.lines() {
+            if child_path(self.dir, tree, &mut [0; 4096])?.try_exists()? {
+                return Ok(Some(tree));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The last of `trees` with a disk, each at its newest place: a revert
+    /// gives main a tree twice.
+    fn furthest<'t>(&self, trees: &'t str) -> io::Result<Option<&'t str>> {
+        let mut found = None;
+        for (at, tree) in trees.lines().enumerate() {
+            if !trees.lines().take(at).any(|newer| newer == tree)
+                && child_path(self.dir, tree, &mut [0; 4096])?.try_exists()?
+            {
+                found = Some(tree);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The first of `trees` with a disk. Those further back go, but not the
+    /// first of `main`: a revert gives main a tree it had before.
+    fn nearest<'t>(&self, trees: &'t str, main: &str) -> io::Result<Option<&'t str>> {
+        let found = self.first(trees)?;
+        let newest = self.first(main)?;
+        for tree in trees
+            .lines()
+            .filter(|t| ![found, newest].contains(&Some(*t)))
+        {
             let mut buf = [0; 4096];
             let path = child_path(self.dir, tree, &mut buf)?;
-            if !path.try_exists()? || found == Some(tree) {
-                continue;
-            }
-            if found.is_none() {
-                found = Some(tree);
-            } else {
+            if path.try_exists()? {
                 remove(path)?;
             }
         }
@@ -159,7 +183,7 @@ impl<'a> Store<'a> {
     /// trees. The check's own disk is no waiting one yet.
     fn pick<'t>(&self, trees: &'t str, main: &str, now: u64) -> io::Result<Option<&'t str>> {
         self.sweep(now)?;
-        let found = self.nearest(trees)?;
+        let found = self.nearest(trees, main)?;
         self.trim(&[trees, main], WAITING)?;
         Ok(found)
     }
@@ -325,15 +349,11 @@ pub(super) fn remove_one(scratch: &Path, mirror: Option<&Path>) -> io::Result<bo
         remove(&oldest)?;
         return Ok(true);
     }
-    for tree in trees.lines().rev() {
-        let mut b = [0; 4096];
-        let path = child_path(store.dir, tree, &mut b)?;
-        if path.try_exists()? {
-            remove(path)?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let Some(tree) = store.furthest(trees)? else {
+        return Ok(false);
+    };
+    remove(child_path(store.dir, tree, &mut [0; 4096])?)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -402,9 +422,9 @@ mod tests {
         // Main's tip has no disk, D is of a check that has not landed.
         // A revert gives main a tree it had before.
         let trees = format!("{A}\n{B}\n{C}\n{B}\n");
-        assert_eq!(store.nearest(&trees)?, Some(B));
+        assert_eq!(store.nearest(&trees, "")?, Some(B));
         assert_eq!(stored(dir.path())?, [B, D]);
-        assert_eq!(store.nearest(A)?, None);
+        assert_eq!(store.nearest(A, "")?, None);
         assert_eq!(stored(dir.path())?, [B, D]);
         Ok(())
     }
@@ -594,6 +614,25 @@ mod tests {
         let store = Store::open(dir.path(), &mut buf)?;
         assert_eq!(store.pick(&old, &format!("{new}\n{old}\n"), now)?, None);
         assert_eq!(stored(dir.path())?, [A, B, C, D, &new]);
+        Ok(())
+    }
+
+    /// Main went A, B and back to A, and both have disks.
+    #[test]
+    fn a_revert_keeps_the_newest_main_s_disk() -> io::Result<()> {
+        let dir = scratch()?;
+        let now = LINE.as_secs();
+        for (tree, kept) in [(A, 1), (B, 2), (C, 3)] {
+            plant(dir.path(), tree, now, kept)?;
+        }
+        let mut buf = [0; 4096];
+        let store = Store::open(dir.path(), &mut buf)?;
+        // A job on B leaves main's own, and what lies behind both goes.
+        let main = format!("{A}\n{B}\n{A}\n{C}\n");
+        let own = format!("{B}\n{A}\n{C}\n");
+        assert_eq!(store.pick(&own, &main, now)?, Some(B));
+        assert_eq!(stored(dir.path())?, [A, B]);
+        assert_eq!(store.furthest(&main)?, Some(B));
         Ok(())
     }
 }
