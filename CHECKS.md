@@ -76,6 +76,13 @@ on the machine contributes to both. A missing phase, unavailable
 reading or counter reset yields `null` and no stderr fields for that
 interval. These measurements never affect scheduling or verdicts.
 
+`cargo_workers_cpu` gives what the machine's processors did while the
+Cargo workers ran, from `/proc/stat`, summed over the processors:
+`total_ms`, and `idle_ms` of it with nothing to run, waits for storage
+included. In a check guest, a large idle share means that more lanes or
+build jobs would help if memory allows. It is `null` where it could not
+be read, and stderr then has no `cargo-workers-cpu` fields.
+
 The history also records host-wide `disk` deltas from `/proc/diskstats`
 over the whole invocation. Divide `write_ms` by `writes` for mean write
 request time in milliseconds when the count is positive. Use `read_ms`
@@ -446,11 +453,16 @@ Each further lane borrows that lane's tokens, all or none and without
 waiting, from those no request holds beyond one base and one gate grant,
 and none under memory pressure. A Forge guest serves one request, so
 while no check target runs beside its lanes they keep back no grant for
-a peer, only what the first lane needs beyond its base: a guest with
-eight CPUs runs four lanes on 16 GiB and two on 8 GiB. When the pool
-lends too little to beat
-the base grant split between lanes at a job each, the run takes that
-split. While more groups remain, a worker that ran a command returns
+a peer, only what the first lane needs beyond its base, and they may
+number half the CPUs whatever a lane's jobs: a guest with eight CPUs
+runs four lanes of one job on 16 GiB, four of two on 24 GiB and two of
+one on 8 GiB. The guest then borrows 2 GiB for each CPU still without a
+job, while the pool lends it (one more job on 16 GiB), shares those jobs
+between the lanes and holds the memory to the end of the run.
+
+When the pool lends too little to beat the base grant split between lanes
+at a job each, the run takes that split. While more groups remain, a
+worker that ran a command returns
 one loan at the end of its group and tries to borrow it again if the
 current lane count exceeds the width that split could support.
 Groups answered entirely from the journal skip this step. The same

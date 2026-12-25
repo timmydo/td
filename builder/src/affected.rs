@@ -4394,19 +4394,52 @@ fn lanes_alone(forge: bool, beside: usize) -> bool {
 /// beyond the first borrows). The request's base grant pays for the first
 /// lane, so a lane takes no more jobs than that grant pays for, and the
 /// lanes together no more than the CPUs the `beside` jobs of check targets
-/// running alongside leave. Lanes of one job each may be half as many as
-/// those CPUs, still at most `MAX_CARGO_GROUPS`.
-fn hosted_lanes(groups: usize, cpus: usize, beside: usize, base: u64) -> (usize, usize, usize) {
-    use crate::check_memory::{jobs_for_budget, BUILD_JOB_TOKEN_BYTES, TOKEN_BYTES};
+/// running alongside leave. Lanes of one job each, or `alone` in a guest,
+/// where no peer wants the memory, may be half as many as those CPUs, still
+/// at most `MAX_CARGO_GROUPS`.
+fn hosted_lanes(
+    groups: usize,
+    cpus: usize,
+    beside: usize,
+    base: u64,
+    alone: bool,
+) -> (usize, usize, usize) {
+    use crate::check_memory::jobs_for_budget;
     let width = cargo_group_width(groups, cpus);
     let free = cpus.saturating_sub(beside).max(1);
+    let most = width.max((free / 2).min(MAX_CARGO_GROUPS).min(groups));
+    let width = if alone { most } else { width };
     let jobs = jobs_for_budget(base, free).min((free / width.max(1)).max(1));
-    let width = match jobs {
-        1 => width.max((free / 2).min(MAX_CARGO_GROUPS).min(groups)),
-        _ => width,
-    };
-    let per_job = usize::try_from(BUILD_JOB_TOKEN_BYTES / TOKEN_BYTES).unwrap_or(usize::MAX);
-    (width, jobs, jobs.saturating_mul(per_job))
+    let width = if jobs == 1 { most } else { width };
+    (width, jobs, jobs.saturating_mul(job_tokens()))
+}
+
+/// The memory tokens one build job costs.
+fn job_tokens() -> usize {
+    use crate::check_memory::{BUILD_JOB_TOKEN_BYTES, TOKEN_BYTES};
+    usize::try_from(BUILD_JOB_TOKEN_BYTES / TOKEN_BYTES).unwrap_or(usize::MAX)
+}
+
+/// The most jobs a run borrows beside its lanes' own (`spare_jobs`).
+const MAX_SPARE_JOBS: usize = 16;
+
+/// Alone in a guest, the grants for jobs beyond the lanes' own: one for
+/// each CPU without one, while the pool lends the memory it costs.
+fn spare_jobs<T>(
+    cpus: usize,
+    lanes: usize,
+    borrow: impl Fn() -> Option<T>,
+) -> ([Option<T>; MAX_SPARE_JOBS], usize) {
+    let mut grants = [const { None }; MAX_SPARE_JOBS];
+    let mut jobs = 0;
+    for grant in grants.iter_mut().take(cpus.saturating_sub(lanes)) {
+        *grant = borrow();
+        if grant.is_none() {
+            break;
+        }
+        jobs += 1;
+    }
+    (grants, jobs)
 }
 
 /// `run_cargo_groups`, with whether a journaled pass may answer a command,
@@ -4786,7 +4819,7 @@ fn run_cargo_groups_on(
             ..
         }) => {
             shared_jobs = shared;
-            let (lanes, jobs, tokens) = hosted_lanes(to_run.max(1), cpus, beside, base);
+            let (lanes, jobs, tokens) = hosted_lanes(to_run.max(1), cpus, beside, base, alone);
             for grant in lane_grants.iter_mut().take(lanes).skip(1) {
                 *grant = borrow(tokens);
                 if grant.is_none() {
@@ -4815,11 +4848,26 @@ fn run_cargo_groups_on(
         }
         None => cargo_group_plan(groups.len(), crate::check_memory::nproc(), caller),
     };
+    let own_jobs = match shared_jobs {
+        Some(_) => None,
+        None => shared_jobs::SharedJobs::new(admission).ok(),
+    };
+    let shared_jobs = shared_jobs.or(own_jobs.as_ref());
+    // Held to the end of the run, as nothing else can want them.
+    let (_spare_grants, spare) = match hosted {
+        Some(CargoHost { cpus, borrow, .. }) if alone && shared_jobs.is_some() => {
+            spare_jobs(cpus, width.saturating_mul(jobs), || borrow(job_tokens()))
+        }
+        _ => spare_jobs(0, 0, || None),
+    };
     if groups.len() > 1 {
         print!(
             "affected-checks: {} cargo groups, {width} at a time, {jobs} build job(s) each",
             groups.len()
         );
+        if spare > 0 {
+            print!(" and {spare} more between them");
+        }
         // Beside the check targets, the first lane runs on the lent twin.
         let grant = match &hosted {
             Some(h) if h.beside > 0 => "the lent twin of the request's grant",
@@ -4836,15 +4884,10 @@ fn run_cargo_groups_on(
         }
         println!();
     }
-    let own_jobs = match shared_jobs {
-        Some(_) => None,
-        None => shared_jobs::SharedJobs::new(admission).ok(),
-    };
-    let shared_jobs = shared_jobs.or(own_jobs.as_ref());
     // Each running cargo has one job; the rest of a lane's are shared.
     let lane_jobs = jobs.saturating_sub(1);
     if let Some(shared) = shared_jobs {
-        shared.add(width.saturating_mul(lane_jobs));
+        shared.add(width.saturating_mul(lane_jobs).saturating_add(spare));
     }
     // The lanes still taking groups.
     let running = AtomicUsize::new(width);
@@ -5557,7 +5600,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "47c160414d5018d3ff028a2429e1f3c0bf8c3e2e77a1560285c08ee69f901b2c";
+    "1fdd65c0485195a30ee74fac3cce70176761f5f0795878b4cc31b9f180ba2e7c";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -17404,23 +17447,45 @@ mod tests {
         assert_eq!(cargo_group_plan(20, 16, Some(0)), (4, 4));
         // Hosted: the base grant's jobs per lane, at most the CPUs over the
         // lanes, each further lane borrowing a job's 2 GiB per job.
-        assert_eq!(hosted_lanes(87, 16, 0, 4 << 30), (4, 2, 4));
-        assert_eq!(hosted_lanes(87, 16, 0, 32 << 30), (4, 4, 8));
-        assert_eq!(hosted_lanes(2, 16, 0, 4 << 30), (2, 2, 4));
-        assert_eq!(hosted_lanes(87, 4, 0, 8 << 30), (1, 4, 8));
-        assert_eq!(hosted_lanes(87, 16, 0, 1 << 30), (4, 1, 2));
-        assert_eq!(hosted_lanes(1, 1, 0, 4 << 30), (1, 1, 2));
+        assert_eq!(hosted_lanes(87, 16, 0, 4 << 30, false), (4, 2, 4));
+        assert_eq!(hosted_lanes(87, 16, 0, 32 << 30, false), (4, 4, 8));
+        assert_eq!(hosted_lanes(2, 16, 0, 4 << 30, false), (2, 2, 4));
+        assert_eq!(hosted_lanes(87, 4, 0, 8 << 30, false), (1, 4, 8));
+        assert_eq!(hosted_lanes(87, 16, 0, 1 << 30, false), (4, 1, 2));
+        assert_eq!(hosted_lanes(1, 1, 0, 4 << 30, false), (1, 1, 2));
         // Beside check targets, the lanes keep their width and leave the
         // targets' jobs on the CPUs.
-        assert_eq!(hosted_lanes(87, 16, 2, 4 << 30), (4, 2, 4));
-        assert_eq!(hosted_lanes(87, 16, 2, 32 << 30), (4, 3, 6));
-        assert_eq!(hosted_lanes(87, 4, 2, 8 << 30), (1, 2, 4));
+        assert_eq!(hosted_lanes(87, 16, 2, 4 << 30, false), (4, 2, 4));
+        assert_eq!(hosted_lanes(87, 16, 2, 32 << 30, false), (4, 3, 6));
+        assert_eq!(hosted_lanes(87, 4, 2, 8 << 30, false), (1, 2, 4));
         // A 16 GiB check guest's base pays for one job, so its lanes are
         // half its CPUs.
-        assert_eq!(hosted_lanes(442, 8, 0, 2 << 30), (4, 1, 2));
-        assert_eq!(hosted_lanes(3, 8, 0, 2 << 30), (3, 1, 2));
-        assert_eq!(hosted_lanes(442, 8, 4, 2 << 30), (2, 1, 2));
-        assert_eq!(hosted_lanes(442, 2, 0, 2 << 30), (1, 1, 2));
+        assert_eq!(hosted_lanes(442, 8, 0, 2 << 30, false), (4, 1, 2));
+        assert_eq!(hosted_lanes(3, 8, 0, 2 << 30, false), (3, 1, 2));
+        assert_eq!(hosted_lanes(442, 8, 4, 2 << 30, false), (2, 1, 2));
+        assert_eq!(hosted_lanes(442, 2, 0, 2 << 30, false), (1, 1, 2));
+        // Alone in a guest, a base that pays for two jobs costs no lane.
+        assert_eq!(hosted_lanes(442, 8, 0, 4 << 30, false), (2, 2, 4));
+        assert_eq!(hosted_lanes(442, 8, 0, 4 << 30, true), (4, 2, 4));
+        assert_eq!(hosted_lanes(442, 8, 0, 2 << 30, true), (4, 1, 2));
+        assert_eq!(hosted_lanes(442, 16, 0, 4 << 30, true), (4, 2, 4));
+        assert_eq!(hosted_lanes(442, 4, 0, 4 << 30, true), (2, 2, 4));
+        assert_eq!(hosted_lanes(1, 8, 0, 4 << 30, true), (1, 2, 4));
+        // Then a job for each CPU left, as far as the pool lends.
+        let spare = |cpus, lanes, pool: usize| {
+            let left = std::cell::Cell::new(pool);
+            let (grants, jobs) = spare_jobs(cpus, lanes, || {
+                left.set(left.get().checked_sub(1)?);
+                Some(())
+            });
+            assert_eq!(grants.iter().flatten().count(), jobs);
+            jobs
+        };
+        assert_eq!(spare(8, 4, 1), 1);
+        assert_eq!(spare(8, 4, 9), 4);
+        assert_eq!(spare(8, 8, 9), 0);
+        assert_eq!(spare(4, 8, 9), 0);
+        assert_eq!(spare(64, 8, 99), MAX_SPARE_JOBS);
         assert!(lanes_alone(true, 0));
         assert!(!lanes_alone(true, 2) && !lanes_alone(false, 0) && !lanes_alone(false, 2));
     }
@@ -17607,29 +17672,36 @@ mod tests {
 
     /// Two lanes of one job: the one that runs out of groups leaves its job
     /// to the other's build, whether the run's own grant pays for both or,
-    /// in a run nothing else can borrow beside, a loan it then keeps.
+    /// in a run nothing else can borrow beside, a loan it then keeps. Such
+    /// a run also shares a job the pool can pay for beside the lanes' own.
     #[test]
     fn a_finished_cargo_lane_leaves_its_job_to_the_others() {
         use crate::check_memory::{HostBudget, TokenPool, GIB};
         let waits = "test $CARGO_BUILD_JOBS = 1; head -c 1 \"${CARGO_MAKEFLAGS##*fifo:}\" > held; \
-                     : --manifest-path a/Cargo.toml";
-        let cmds = [
-            waits.to_string(),
-            ": --manifest-path b/Cargo.toml".to_string(),
-        ];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+                     touch took; : --manifest-path a/Cargo.toml";
+        let ends = ": --manifest-path b/Cargo.toml";
+        let stays = "until [ -e took ]; do sleep 0.01; done; : --manifest-path b/Cargo.toml";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let late = || std::time::Instant::now() > deadline;
-        for alone in [false, true] {
+        for (alone, tokens, other) in [(false, 3, ends), (true, 3, ends), (true, 5, stays)] {
+            let cmds = [waits.to_string(), other.to_string()];
             let dir = crate::test_temp::TempDir::new("td-cargo-last").unwrap();
             let budget = HostBudget {
-                work_bytes: 3 * GIB,
+                work_bytes: tokens as u64 * GIB,
                 reserve_bytes: 0,
-                token_count: 3,
+                token_count: tokens,
                 base_tokens: 1,
                 gate_tokens: 2,
             };
             let pool = TokenPool::create(&dir.join("tokens"), &budget).unwrap();
-            let borrow = |tokens| alone.then(|| pool.acquire(tokens, 0, &late).unwrap());
+            // Refused by count, so memory pressure here only delays a loan.
+            let left = std::sync::atomic::AtomicUsize::new(if alone { tokens } else { 0 });
+            let borrow = |tokens| {
+                use std::sync::atomic::Ordering::Relaxed;
+                left.try_update(Relaxed, Relaxed, |left| left.checked_sub(tokens))
+                    .ok()?;
+                pool.acquire(tokens, 0, &late).ok()
+            };
             let shared = shared_jobs::SharedJobs::new(&allocation::Alloc::UNLIMITED).unwrap();
             let (gained, code) = std::thread::scope(|scope| {
                 let run = scope.spawn(|| {
@@ -17659,10 +17731,10 @@ mod tests {
                 }
                 (gained, run.join().unwrap())
             });
-            assert!(gained, "alone {alone}: the finished lane kept its job");
+            assert!(gained, "alone {alone}, {tokens} tokens: no job to share");
             assert_eq!(code, 0);
             assert!(
-                pool.acquire(3, 0, &|| true).is_ok(),
+                pool.acquire(tokens, 0, &late).is_ok(),
                 "a loan outlived the run"
             );
         }

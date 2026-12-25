@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use td_engine::allocation;
 
+mod processor;
 mod storage;
 
 pub(crate) const ID_ENV: &str = "TD_LOOP_TIMING_ID";
@@ -116,6 +117,7 @@ pub(crate) struct DbTimes {
 struct Times {
     io: IoSpan,
     cargo_workers_io: IoSpan,
+    cargo_workers_cpu: Option<processor::Processor>,
     gates_io: IoSpan,
     host_key: u64,
     misses: Misses,
@@ -164,7 +166,12 @@ pub(crate) enum Phase {
     Gates,
 }
 
-pub(crate) struct Span(Phase, Instant, Option<IoTotals>);
+pub(crate) struct Span(
+    Phase,
+    Instant,
+    Option<IoTotals>,
+    Option<processor::Processor>,
+);
 
 pub(crate) fn start(phase: Phase) -> Span {
     let io = if matches!(phase, Phase::CargoWorkers | Phase::Gates) && id().is_some() {
@@ -172,7 +179,11 @@ pub(crate) fn start(phase: Phase) -> Span {
     } else {
         None
     };
-    Span(phase, Instant::now(), io)
+    let cpu = match (&phase, id()) {
+        (Phase::CargoWorkers, Some(_)) => processor::Processor::read(),
+        _ => None,
+    };
+    Span(phase, Instant::now(), io, cpu)
 }
 
 impl Drop for Span {
@@ -192,7 +203,12 @@ impl Drop for Span {
         };
         *slot += self.1.elapsed();
         match self.0 {
-            Phase::CargoWorkers => times.cargo_workers_io.finish(self.2),
+            Phase::CargoWorkers => {
+                times.cargo_workers_io.finish(self.2);
+                times.cargo_workers_cpu = self
+                    .3
+                    .and_then(|start| processor::Processor::read()?.since(start));
+            }
             Phase::Gates => times.gates_io.finish(self.2),
             _ => {}
         }
@@ -305,6 +321,13 @@ pub(crate) fn measure(verb: &str, run: impl FnOnce() -> ExitCode) -> ExitCode {
             );
         }
     }
+    if let Some(cpu) = t.cargo_workers_cpu {
+        let _ = write!(
+            out,
+            " cargo-workers-cpu={}ms cargo-workers-cpu-idle={}ms",
+            cpu.total, cpu.idle
+        );
+    }
     if t.cargo_selected > 0 {
         let _ = write!(
             out,
@@ -381,7 +404,7 @@ impl Row<'_> {
                 "{{\"run\":\"{}\",\"at\":{},\"command\":\"{}\",\"role\":\"{}\",\"cgroup\":\"{}\",\"ok\":{},\
                  \"wall_ms\":{},\"forward_ms\":{},\"selection_ms\":{},\"preflight_ms\":{},\
                  \"plan_wait_ms\":{},\"plan_grant_mib\":{},\
-                 \"io\":{},\"cargo_workers_io\":{},\"gates_io\":{},{},\
+                 \"io\":{},\"cargo_workers_io\":{},\"cargo_workers_cpu\":{},\"gates_io\":{},{},\
                  \"cargo_setup_ms\":{},\"cargo_workers_ms\":{},\"cargo_selected\":{},\"cargo_reused\":{},\
                 \"cargo_db_wait_ms\":{},\"cargo_db_run_ms\":{},\
                 \"cargo_host\":\"{:016x}\",\"cargo_misses\":{{\"forced\":{},\"unavailable\":{},\
@@ -391,7 +414,7 @@ impl Row<'_> {
                 self.id, self.at, self.verb, self.role, crate::check_host::placement::current(), self.ok, self.elapsed.as_millis(),
                 t.forward.as_millis(), t.selection.as_millis(), t.preflight.as_millis(),
                 t.plan_wait.as_millis(), t.plan_grant_mib,
-                t.io, t.cargo_workers_io, t.gates_io, self.storage,
+                t.io, t.cargo_workers_io, processor::Json(t.cargo_workers_cpu), t.gates_io, self.storage,
                 t.cargo_setup.as_millis(), t.cargo_workers.as_millis(), t.cargo_selected, t.cargo_reused,
                 t.db.wait.as_millis(), t.db.run.as_millis(),
                 t.host_key, m.forced, m.unavailable, m.empty, m.blocked, m.no_pass, m.not_compared, m.affected,
@@ -460,7 +483,7 @@ mod tests {
         for _ in 0..2 {
             let now = Instant::now();
             let earlier = now.checked_sub(Duration::from_millis(10)).unwrap();
-            drop(Span(Phase::Preflight, earlier, None));
+            drop(Span(Phase::Preflight, earlier, None, None));
         }
         cargo(
             7,
@@ -497,6 +520,10 @@ mod tests {
                     full: 9030,
                 }),
                 cargo_workers_io: IoSpan::Measured(IoTotals::default()),
+                cargo_workers_cpu: Some(processor::Processor {
+                    idle: 90,
+                    total: 360,
+                }),
                 plan_wait: Duration::from_millis(4),
                 plan_grant_mib: 20480,
                 preflight: Duration::from_millis(50),
@@ -539,6 +566,10 @@ mod tests {
         assert_eq!(
             rows[0].get("cargo_workers_io"),
             Some(&parse(r#"{"some_ms":0,"full_ms":0}"#).unwrap())
+        );
+        assert_eq!(
+            rows[0].get("cargo_workers_cpu"),
+            Some(&parse(r#"{"idle_ms":90,"total_ms":360}"#).unwrap())
         );
         assert_eq!(rows[0].get("gates_io"), Some(&Json::Null));
         assert_eq!(rows[0].get("disk"), Some(&Json::Null));

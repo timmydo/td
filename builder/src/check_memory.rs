@@ -984,9 +984,13 @@ mod tests {
     /// the lanes together hold their 2 GiB each.
     #[test]
     fn a_check_guest_pays_for_its_lanes_without_a_peer_reserve() {
-        const LANE: usize = 2;
+        const JOB: usize = 2;
         // The kernel keeps some of each guest's memory from MemTotal.
-        for (gib, pool, lanes) in [(16, (11, 2, 8), 4), (8, (5, 1, 4), 2)] {
+        for (gib, pool, lane, lanes, spare) in [
+            (24, (17, 4, 8), 4, 4, 0),
+            (16, (11, 2, 8), 2, 4, 1),
+            (8, (5, 1, 4), 2, 2, 0),
+        ] {
             let mut budget = HostBudget::from_observed(gib * GIB - GIB / 4, &[]).unwrap();
             let (count, base) = (budget.token_count, budget.base_tokens);
             assert_eq!((count, base, budget.gate_tokens), pool);
@@ -996,16 +1000,20 @@ mod tests {
             let pool = TokenPool::create(&temp, &budget).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(60);
             let late = || std::time::Instant::now() > deadline;
-            let refused = |reserve| pool.acquire(LANE, reserve, &|| true).is_err();
+            let refused = |reserve| pool.acquire(JOB, reserve, &|| true).is_err();
             let _base = pool.acquire(base, 0, &late).unwrap();
             assert!(refused(base + budget.gate_tokens));
-            let alone = alone_reserve(LANE, base);
+            let alone = alone_reserve(lane, base);
             let _loans: Vec<_> = (1..lanes)
-                .map(|_| pool.acquire(LANE, alone, &late).unwrap())
+                .map(|_| pool.acquire(lane, alone, &late).unwrap())
                 .collect();
-            assert!(lanes * LANE <= count);
-            // Four lanes are the most a run has.
-            assert!(lanes == 4 || refused(alone), "{gib} GiB guest");
+            assert!(lanes * lane <= count);
+            // Then single jobs, as far as the pool goes.
+            let alone = alone_reserve(JOB, base);
+            let _jobs: Vec<_> = (0..spare)
+                .map(|_| pool.acquire(JOB, alone, &late).unwrap())
+                .collect();
+            assert!(refused(alone), "{gib} GiB guest");
         }
     }
 
