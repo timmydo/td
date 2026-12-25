@@ -329,7 +329,7 @@ mod tests {
         let client = include_str!("../../../../../../../../td-authd/src/set_hostname.rs");
         for line in [
             "\"A settings change to {} waits. Press Ctrl+Alt+Escape, then H to review it.\",",
-            "\"Settings change completed: {}. The admin service started that job.\",",
+            "\" The admin service started that job.\",",
         ] {
             assert!(client.contains(line), "{line}");
         }

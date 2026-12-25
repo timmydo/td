@@ -1046,3 +1046,23 @@ fn hostname_frames_spend_the_request_allowance_before_admission() {
         }
     }
 }
+
+/// Every kind of request shares this client, but only a hostname waits for a
+/// restart.
+#[test]
+fn only_a_hostname_change_says_that_it_requires_a_restart() {
+    let key = "0".repeat(64);
+    let publisher = format!("publisher {key}");
+    for (request, consequence) in [
+        ("notebook", " Hostname changes require a restart."),
+        (
+            "admin-update update",
+            " The admin service started that job.",
+        ),
+        ("time automatic on", ""),
+        (publisher.as_str(), ""),
+    ] {
+        let setting = Setting::parse(request).unwrap();
+        assert_eq!(setting.consequence(), consequence, "{request}");
+    }
+}

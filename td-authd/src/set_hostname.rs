@@ -72,6 +72,14 @@ impl Setting {
             elevation::Operation::SetHostname
         }
     }
+    /// What a completed change still needs, or has set going.
+    fn consequence(&self) -> &'static str {
+        match self.operation() {
+            elevation::Operation::SetHostname => " Hostname changes require a restart.",
+            elevation::Operation::AdminUpdate => " The admin service started that job.",
+            _ => "",
+        }
+    }
 }
 
 const SOCKET: &str = "/run/td-authd/1000/hostname";
@@ -728,19 +736,12 @@ pub(crate) fn request(name: &str) -> Result<(), String> {
         .read_exact(&mut reply)
         .map_err(|e| format!("hostname change ended without a completion receipt: {e}"))?;
     if reply == [1] {
-        if name.operation() == elevation::Operation::AdminUpdate {
-            writeln!(
-                io::stdout(),
-                "Settings change completed: {}. The admin service started that job.",
-                name.name()
-            )
-        } else {
-            writeln!(
-                io::stdout(),
-                "Settings change completed: {}. Hostname changes require a restart.",
-                name.name()
-            )
-        }
+        writeln!(
+            io::stdout(),
+            "Settings change completed: {}.{}",
+            name.name(),
+            name.consequence()
+        )
         .map_err(|e| e.to_string())
     } else {
         Err("hostname change was declined, expired or failed".into())

@@ -2792,7 +2792,8 @@ mod tests {
         let client = include_str!("../../../../../../td-authd/src/set_hostname.rs");
         for line in [
             "\"A settings change to {} waits. Press Ctrl+Alt+Escape, then H to review it.\"",
-            "\"Settings change completed: {}. Hostname changes require a restart.\"",
+            "\"Settings change completed: {}.{}\"",
+            "\" Hostname changes require a restart.\"",
             "\"hostname admission unavailable (busy or disconnected): {e}\"",
             "\"hostname change was not admitted: the intake is backing off \\\n                 after unapproved requests\"",
             "\"hostname change was declined, expired or failed\"",
