@@ -572,12 +572,12 @@ root gives only to its token worker. The backend encodes replies into a
 fixed-size buffer and clears it when the send ends. Its own reservation
 allowance covers fingerprints shown to the user and the service's refusal
 text. The worker validates cancelled prompts without formatting them.
-It classifies a refusal before reserving its text. If that reservation
-fails, the window can still show the recovery guidance for that category
-and the channel can serve the next operation. The window never receives a vault
-key or a token's output. These operations use the same lifecycle as
-standalone mode. Encrypted import/export file access stays in the
-human's GUI process. The shell-based password-store importer is
+It classifies a refusal, by the service's whole sentence, before reserving
+its text. If that reservation fails, the window can still show the recovery
+guidance for that category and the channel can serve the next operation. The
+window never receives a vault key or a token's output. These operations use
+the same lifecycle as standalone mode. Encrypted import/export file access stays
+in the human's GUI process. The shell-based password-store importer is
 unavailable in trusted mode.
 
 On td a key may instead be this computer's TPM (td-secret/PORTABLE.md,

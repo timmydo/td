@@ -177,8 +177,8 @@ fn fingerprint(admission: &td_alloc::Alloc, key: [u8; 4]) -> Result<String, Stri
 impl<L: Link> Backend<'_, L> {
     fn failure(&self, text: &str) -> Failure {
         Failure {
-            stale: text.contains("Stale"),
-            uncertain: text.contains("Uncertain"),
+            stale: text == wire::STALE,
+            uncertain: text == wire::UNCERTAIN,
             text: td_alloc::string_in(&self.admission, text).unwrap_or_default(),
             cancelled: false,
         }
@@ -1058,7 +1058,7 @@ mod tests {
                     Some(if turns == 1 {
                         frame(3, 1, 0, Some([0xab, 0, 0x12, 0xff]))
                     } else if turns == 2 {
-                        failure("Uncertain Stale")
+                        failure(wire::UNCERTAIN)
                     } else {
                         vec![0]
                     })
@@ -1072,12 +1072,9 @@ mod tests {
                 let failure = result.err().unwrap();
                 assert_eq!(
                     failure.text,
-                    if attempts == 2 { "Uncertain Stale" } else { "" }
+                    if attempts == 2 { wire::UNCERTAIN } else { "" }
                 );
-                assert_eq!(
-                    (failure.uncertain, failure.stale),
-                    (attempts > 0, attempts > 0)
-                );
+                assert_eq!((failure.uncertain, failure.stale), (attempts > 0, false));
                 if attempts == 0 {
                     assert!(shown.try_recv().is_err());
                 } else {
@@ -1093,6 +1090,28 @@ mod tests {
                     );
                 }
             };
+        }
+    }
+
+    /// The two refusals the window acts on are told by the service's whole
+    /// sentence, never by a word another refusal may hold.
+    #[test]
+    fn only_the_service_s_own_sentences_mean_stale_or_uncertain() {
+        let (_answering, answers) = std::sync::mpsc::channel();
+        let (replies, _shown) = std::sync::mpsc::channel();
+        for (text, stale, uncertain) in [
+            (wire::STALE, true, false),
+            (wire::UNCERTAIN, false, true),
+            ("another entry has this title", false, false),
+            ("Stale and Uncertain are a key's words", false, false),
+        ] {
+            let (mut backend, _) = backend(|_| Some(failure(text)), &answers);
+            let refused = backend
+                .exchange(Frame(vec![6]), 4, &pass::Cancel::new(), &replies)
+                .err()
+                .unwrap();
+            assert_eq!((refused.stale, refused.uncertain), (stale, uncertain));
+            assert_eq!(refused.text, text);
         }
     }
 

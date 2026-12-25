@@ -260,21 +260,10 @@ impl Backend {
     }
 }
 
+/// A refusal in the words standalone mode uses. They contain no PIN, key,
+/// notebook text or device response.
 fn reason(error: lifecycle::Error) -> String {
-    format!("{}", Reason(error))
-}
-
-/// A refusal in words: a token's in the words standalone mode uses, any
-/// other the lifecycle's. Neither contains a PIN, key, notebook text or
-/// device response.
-struct Reason(lifecycle::Error);
-impl std::fmt::Display for Reason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.0 {
-            lifecycle::Error::Token(token) => f.write_str(super::pass::token_text(token)),
-            error => write!(f, "notebook operation refused: {error:?}"),
-        }
-    }
+    format!("{}", super::pass::Failure(error))
 }
 
 fn change(input: &mut Reader<'_>) -> Result<Change, String> {
@@ -598,6 +587,39 @@ mod tests {
             .request(&retrieve.0, &mut tokens, &mut random)
             .is_err());
         assert!(backend.session.is_none());
+    }
+
+    #[test]
+    fn refusals_are_sentences_and_the_two_the_window_acts_on_are_exact() {
+        for error in super::super::pass::tests::every_failure() {
+            let code = format!("{error:?}");
+            let text = reason(error);
+            assert!(!text.contains(&code), "{text}");
+            assert!(!text.contains("operation refused"), "{text}");
+        }
+        assert_eq!(
+            reason(lifecycle::Error::Entry(
+                super::super::notebook::EntryError::Stale
+            )),
+            crate::notebook_wire::STALE
+        );
+        assert_eq!(
+            reason(lifecycle::Error::Uncertain),
+            crate::notebook_wire::UNCERTAIN
+        );
+        let (_temp, mut backend, mut tokens, mut random) = fixture();
+        tokens.present(&[0, 0]);
+        backend
+            .request(&[2, 0, 0, 0], &mut tokens, &mut random)
+            .unwrap();
+        let mut create = Bytes(vec![6, 1]);
+        field(&mut create, b"Bank").unwrap();
+        field(&mut create, b"body").unwrap();
+        backend
+            .request(&create.0, &mut tokens, &mut random)
+            .unwrap();
+        let refused = backend.request(&create.0, &mut tokens, &mut random);
+        assert_eq!(refused.err().unwrap(), "another entry has this title");
     }
 
     #[test]

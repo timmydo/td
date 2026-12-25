@@ -69,6 +69,14 @@ pub(crate) const MAIL_LIMIT: usize = 8192;
 #[allow(dead_code, reason = "shared portal and root notebook intake contract")]
 pub(crate) const MAIL_PENDING: usize = 16;
 
+/// The words of the two refusals the window acts on, which the service's
+/// replies carry as text and the window compares whole.
+#[allow(dead_code, reason = "the service's and the window's halves")]
+pub(crate) const STALE: &str = "the entry changed since it was opened; nothing was saved";
+#[allow(dead_code, reason = "the service's and the window's halves")]
+pub(crate) const UNCERTAIN: &str =
+    "the save may or may not have been published; lock and unlock to see the vault";
+
 pub(crate) fn read_binding(input: &mut Reader<'_>) -> Result<MailBinding, String> {
     MailBinding::new(
         input.text(256)?.to_owned(),

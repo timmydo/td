@@ -204,7 +204,7 @@ fn cancelled() -> Error {
 /// A refused or failed operation. Its text, and its `Debug`, name the
 /// reason without any PIN, entry content or token output.
 #[derive(PartialEq, Eq)]
-pub struct Failure(Error);
+pub struct Failure(pub(super) Error);
 
 impl Failure {
     /// The entry changed since it was read; nothing was saved.
@@ -238,16 +238,14 @@ impl std::fmt::Display for Failure {
             Error::Refused(reason) => f.write_str(reason),
             Error::Entry(entry) => f.write_str(match entry {
                 EntryError::Missing => "the entry no longer exists",
-                EntryError::Stale => "the entry changed since it was opened; nothing was saved",
+                EntryError::Stale => crate::notebook_wire::STALE,
                 EntryError::Title => "a title is 1 to 512 bytes of text without control characters",
                 EntryError::Duplicate => "another entry has this title",
                 EntryError::Body => "the entry is too large",
                 EntryError::Full => "the notebook is full",
                 EntryError::Credential => "invalid credential or conflicting account binding",
             }),
-            Error::Uncertain => f.write_str(
-                "the save may or may not have been published; lock and unlock to see the vault",
-            ),
+            Error::Uncertain => f.write_str(crate::notebook_wire::UNCERTAIN),
         }
     }
 }
@@ -1099,11 +1097,11 @@ impl Drop for Trusted {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::portable) mod tests {
     use super::super::lifecycle::Purpose;
     use super::*;
 
-    fn every_failure() -> Vec<Error> {
+    pub(in crate::portable) fn every_failure() -> Vec<Error> {
         let mut errors = vec![
             Error::Store("busy".into()),
             Error::State("no portable vault exists"),

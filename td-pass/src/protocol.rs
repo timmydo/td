@@ -243,11 +243,12 @@ pub struct Failure {
     pub cancelled: bool,
 }
 
+/// A failure of the window's own: neither of the vault's two refusals.
 impl From<String> for Failure {
     fn from(text: String) -> Self {
         Self {
-            stale: text.contains("Stale"),
-            uncertain: text.contains("Uncertain"),
+            stale: false,
+            uncertain: false,
             text,
             cancelled: false,
         }

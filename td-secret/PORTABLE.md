@@ -1481,6 +1481,11 @@ Keys replies include the current session credential as a bounded field,
 empty while locked, so replacement never guesses which enrolled key now
 authorizes further changes.
 
+A refused vault operation answers the sentence standalone mode shows. The
+window acts on two of them, a stale entry and an uncertain save, which
+`notebook_wire.rs` states once for both sides: it compares the whole
+sentence and reads nothing from any other text.
+
 The private request tags are: 1 keys, 2 create, 3 unlock, 4 list, 5 read,
 6 edit, 7 encrypted export, 8 encrypted import, 9 add key, 10 replace keys,
 11 lock, 12 mail credential, 13 heartbeat and 14 remembered binding. Tag 6
