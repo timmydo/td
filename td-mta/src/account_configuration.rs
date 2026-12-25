@@ -407,6 +407,104 @@ fn edit_identity(source: &[u8], edit: &Edit<'_>, identity: IdentityId) -> Result
     Ok(out)
 }
 
+/// Whom an address belongs to, if to anyone.
+pub fn owner(source: &[u8], address: &str) -> Result<Option<AccountId>, Error> {
+    let (mut inside, mut found) = (false, None);
+    walk(source, |_, statement| {
+        match statement {
+            Statement::Section { name, label, .. } => {
+                inside = name == "alias" && same_alias(label.ok_or(Error::Syntax)?, address)?;
+            }
+            Statement::Assignment {
+                key: "account",
+                value: Value::Text(id),
+                ..
+            } if inside => found = Some(AccountId::parse(id).map_err(|_| Error::Invalid)?),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Receive mail for `name`, if it is not one of the domains yet.
+pub fn domain(source: &[u8], name: &str) -> Result<Vec<u8>, Error> {
+    values::dns_name(name).map_err(|_| Error::Invalid)?;
+    let (mut out, mut known) = (Vec::new(), false);
+    append(&mut out, source)?;
+    walk(source, |_, statement| {
+        known |= matches!(statement, Statement::Section { name: "domain", label: Some(label), .. }
+            if label.eq_ignore_ascii_case(name));
+        Ok(())
+    })?;
+    if !known {
+        section(&mut out, b"domain", name)?;
+    }
+    Ok(out)
+}
+
+/// The server that takes all outgoing mail, and the names of its secrets.
+#[derive(Clone, Copy)]
+pub struct SmartHost<'a> {
+    pub host: &'a str,
+    /// TLS from the start on 465, and after STARTTLS on any other.
+    pub port: u16,
+    pub username: &'a str,
+    pub password: &'a str,
+    /// Who vouches for its certificate, if no public authority does.
+    pub authority: Option<&'a str>,
+}
+
+/// Send over this smart host and no longer over the one before it.
+pub fn smart_host(source: &[u8], new: &SmartHost<'_>) -> Result<Vec<u8>, Error> {
+    let (mut out, mut old) = (Vec::new(), false);
+    walk(source, |line, statement| {
+        if let Statement::Section { name, .. } = statement {
+            old = name == "relay";
+        }
+        if old {
+            return Ok(());
+        }
+        append(&mut out, line)
+    })?;
+    if !out.ends_with(b"\n") {
+        append(&mut out, b"\n")?;
+    }
+    append(&mut out, b"[relay]\n")?;
+    field(&mut out, b"host", new.host)?;
+    let mut digits = [0; 24];
+    let port = td_alloc::format_into(&mut digits, format_args!("port = {}\n", new.port));
+    append(&mut out, port.map_err(|_| Error::Capacity)?.as_bytes())?;
+    if new.port != 465 {
+        field(&mut out, b"transport", "required_starttls")?;
+    }
+    field(&mut out, b"username", new.username)?;
+    field(&mut out, b"password_file", new.password)?;
+    if let Some(authority) = new.authority {
+        field(&mut out, b"ca_file", authority)?;
+    }
+    Ok(out)
+}
+
+/// What a configuration needs before any service has work.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Has {
+    pub smart_host: bool,
+    pub account: bool,
+}
+
+pub fn has(source: &[u8]) -> Result<Has, Error> {
+    let mut has = Has::default();
+    walk(source, |_, statement| {
+        if let Statement::Section { name, .. } = statement {
+            has.smart_host |= name == "relay";
+            has.account |= name == "account";
+        }
+        Ok(())
+    })?;
+    Ok(has)
+}
+
 /// Preserve the singleton's implicit postmaster when adding a second account.
 pub fn explicit_postmaster(source: &[u8], account: AccountId) -> Result<Vec<u8>, Error> {
     let mut server = false;
@@ -474,6 +572,58 @@ mod tests {
             .unwrap(),
             output
         );
+    }
+    #[test]
+    fn an_address_has_one_owner_and_a_domain_one_entry() {
+        let text = source();
+        let owner = |address| owner(text.as_bytes(), address).unwrap();
+        assert_eq!(owner("old@example.test"), Some(A));
+        assert_eq!(owner("new@example.test"), None);
+
+        let domain = |name| domain(text.as_bytes(), name);
+        assert_eq!(domain("EXAMPLE.test").unwrap(), text.as_bytes());
+        let two = domain("other.test").unwrap();
+        assert!(std::str::from_utf8(&two)
+            .unwrap()
+            .ends_with("[domain \"other.test\"]\n"));
+        assert_eq!(domain("no domain"), Err(Error::Invalid));
+    }
+    #[test]
+    fn a_smart_host_replaces_the_one_before() {
+        let first = SmartHost {
+            host: "first.test",
+            port: 587,
+            username: "user",
+            password: "/secret/one",
+            authority: Some("/secret/two"),
+        };
+        let second = SmartHost {
+            host: "second.test",
+            port: 465,
+            authority: None,
+            ..first
+        };
+        assert_eq!(
+            has(source().as_bytes()),
+            Ok(Has {
+                smart_host: false,
+                account: true
+            })
+        );
+        let one = smart_host(source().as_bytes(), &first).unwrap();
+        let text = std::str::from_utf8(&one).unwrap();
+        assert!(text.contains("transport = \"required_starttls\""));
+        assert!(text.contains("ca_file = \"/secret/two\""));
+        assert!(has(&one).unwrap().smart_host);
+        assert_eq!(smart_host(&one, &first).unwrap(), one);
+
+        let two = smart_host(&one, &second).unwrap();
+        assert_eq!(two, smart_host(source().as_bytes(), &second).unwrap());
+        let text = std::str::from_utf8(&two).unwrap();
+        assert!(text.starts_with(&source()));
+        for gone in ["first.test", "transport", "ca_file"] {
+            assert!(!text.contains(gone), "{gone}");
+        }
     }
     #[test]
     fn alias_edits_match_case_variants() {
