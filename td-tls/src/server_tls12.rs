@@ -55,7 +55,7 @@ impl State {
         hello.is_sound()?;
         let (code, suite) = hello.suite_tls12()?;
         let (group, _) = hello.group()?;
-        let identity = (service.identity)(hello.asked).ok_or(Error::Host)?;
+        let identity = service.identity(hello.asked)?;
         let protocol = hello.protocol(service.alpn)?;
         if !hello.takes(signature::SERVER_SCHEME) {
             return Err(Error::Negotiation);

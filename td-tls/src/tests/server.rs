@@ -1293,6 +1293,24 @@ fn serve_chain(
     }
 }
 
+/// Neither one of nothing nor one that is no certificates. The client is told
+/// that the fault is not its own.
+#[test]
+fn a_useless_chain_is_not_served() {
+    let own = chain().concat();
+    let mut older = Hello::new().with(23, vec![]);
+    older.suites = vec![0xcc, 0xa9];
+    older.remove(VERSIONS);
+    for hello in [Hello::new(), older] {
+        let hello = plain(&message(1, &hello.body()));
+        for chain in [&[][..], &own[..own.len() - 1]] {
+            let refused = serve_chain(chain, ROOM, fresh(), &hello, false).err();
+            let told = vec![21, 3, 3, 0, 2, 2, 80];
+            assert_eq!(refused, Some((Error::Identity, told)));
+        }
+    }
+}
+
 /// The longest chain there may be, in the room a caller is told to lend.
 #[test]
 fn the_longest_chain_is_served() {

@@ -39,6 +39,8 @@ pub enum Error {
     Certificate(td_x509::Error),
     /// More than the caller's storage or this crate's limits take.
     Limit,
+    /// This side's own certificates cannot be sent, or its key does not sign.
+    Identity,
     /// The kernel gave no randomness.
     Random,
     /// The caller's output buffer is too small.
@@ -67,7 +69,7 @@ impl Error {
             Self::Decode => 50,
             Self::Signature | Self::Finished => 51,
             Self::Version => 70,
-            Self::Limit | Self::Random | Self::Buffer | Self::Worn => 80,
+            Self::Limit | Self::Identity | Self::Random | Self::Buffer | Self::Worn => 80,
             Self::Missing => 109,
             Self::Extension => 110,
             Self::Host => 112,
@@ -98,6 +100,7 @@ impl core::fmt::Display for Error {
             Self::Signature => "bad TLS handshake signature",
             Self::Finished => "bad TLS Finished",
             Self::Limit => "TLS peer over a limit",
+            Self::Identity => "this side's TLS identity is of no use",
             Self::Random => "no randomness for TLS",
             Self::Buffer => "TLS buffer too small",
             Self::Worn => "TLS connection has sent all it may",

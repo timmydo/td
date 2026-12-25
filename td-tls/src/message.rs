@@ -780,7 +780,7 @@ pub(crate) fn certificate(w: &mut Writer<'_>, chain: &[u8]) -> Result<(), Error>
         w.run8(|_| Ok(()))?;
         w.run24(|w| {
             while !chain.is_empty() {
-                let certificate = chain.any()?.encoded;
+                let certificate = chain.any().map_err(|_| Error::Identity)?.encoded;
                 w.run24(|w| w.bytes(certificate))?;
                 w.u16(0)?;
             }

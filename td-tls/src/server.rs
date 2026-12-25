@@ -79,7 +79,8 @@ impl Identity<'_> {
 /// holds from its next handshake on.
 #[derive(Clone, Copy)]
 pub struct Service<'a> {
-    /// The identity for whom the client asks for. None ends the handshake.
+    /// The identity for whom the client asks for. None ends the handshake. One
+    /// that `Identity::check` refuses may end it here or at the client.
     pub identity: &'a dyn Fn(Asked<'_>) -> Option<Identity<'a>>,
     /// The oldest version taken, from a client that has nothing newer.
     pub oldest: Version,
@@ -97,6 +98,15 @@ impl Service<'_> {
             Some(_) => Version::Tls13,
             None => self.oldest,
         }
+    }
+
+    pub(crate) fn identity(&self, asked: Asked<'_>) -> Result<Identity<'_>, Error> {
+        let identity = (self.identity)(asked).ok_or(Error::Host)?;
+        // Which may not be sent (RFC 8446 4.4.2).
+        if identity.chain.is_empty() {
+            return Err(Error::Identity);
+        }
+        Ok(identity)
     }
 }
 
@@ -337,7 +347,7 @@ fn greeted<S: AsRef<[u8]> + AsMut<[u8]>>(
         None => hello.group()?,
     };
     // Before it is asked for more: no other share would mend these.
-    let identity = (service.identity)(hello.asked).ok_or(Error::Host)?;
+    let identity = service.identity(hello.asked)?;
     let named = hello.is_named();
     let protocol = hello.protocol(service.alpn)?;
     if !hello.takes(signature::SERVER_SCHEME) {

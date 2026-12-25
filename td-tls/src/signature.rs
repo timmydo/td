@@ -140,7 +140,7 @@ pub(crate) fn verify_exchange(
 /// derived, so bad randomness cannot give the key away.
 pub(crate) fn sign_server(key: &SecretKey, transcript: &[u8]) -> Result<impl AsRef<[u8]>, Error> {
     key.sign_sha256(signed(Side::Server, transcript)?.as_bytes())
-        .map_err(|_| Error::Signature)
+        .map_err(|_| Error::Identity)
 }
 
 /// The same for a TLS 1.2 server's share.
@@ -150,5 +150,5 @@ pub(crate) fn sign_exchange(
     params: &[u8],
 ) -> Result<impl AsRef<[u8]>, Error> {
     key.sign_sha256(exchanged(randoms, params)?.as_bytes())
-        .map_err(|_| Error::Signature)
+        .map_err(|_| Error::Identity)
 }
