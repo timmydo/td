@@ -140,6 +140,9 @@ impl SeatSender {
             Channel::Closed => return KeyboardQueueResult::Closed,
         }
         let waiting = state.waiting.len();
+        if !required && waiting >= RELAXED_WAITING {
+            return KeyboardQueueResult::Overflowed;
+        }
         if let (KeyboardDelivery::Pointer(frame), Some(KeyboardDelivery::Pointer(newest))) =
             (&delivery, state.waiting.back_mut())
         {
@@ -147,12 +150,7 @@ impl SeatSender {
                 return KeyboardQueueResult::Sent;
             }
         }
-        let limit = if required {
-            MAX_WAITING
-        } else {
-            RELAXED_WAITING
-        };
-        if waiting >= limit
+        if waiting >= MAX_WAITING
             || crate::allocation::push_back(
                 &crate::allocation::Alloc::UNLIMITED,
                 &mut state.waiting,
@@ -484,6 +482,28 @@ mod tests {
             sender.send(KeyboardDelivery::DeleteId(1)),
             KeyboardQueueResult::Overflowed
         );
+    }
+
+    /// Joining a waiting report is no way past the refusal.
+    #[test]
+    fn a_transient_move_is_refused_where_a_required_one_joins() {
+        let (sender, receiver) = seat_queue();
+        for _ in 1..RELAXED_WAITING {
+            sender.send(KeyboardDelivery::DeleteId(1));
+        }
+        sender.send(report(1, vec![moved(ONE, 1)]));
+        assert_eq!(
+            sender.send_transient(report(2, vec![moved(ONE, 2)])),
+            KeyboardQueueResult::Overflowed
+        );
+        assert!(sender.is_open());
+        assert_eq!(
+            sender.send(report(3, vec![moved(ONE, 3)])),
+            KeyboardQueueResult::Sent
+        );
+        let reports = taken(&receiver);
+        assert_eq!(reports.len(), RELAXED_WAITING);
+        assert_eq!(reports.last().unwrap(), &[moved(ONE, 3)]);
     }
 
     #[test]
