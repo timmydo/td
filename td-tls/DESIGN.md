@@ -422,10 +422,51 @@ before it teaches the policy to admit exactly those two sets of digests, the
 present and the next, and the cutover removes the old set.
 
 It comes before td-mta moves its mail to td-db, so that the new server
-starts on td-tls. It changes three things a consumer can see: td-net requires
-the extended master secret of a TLS 1.2 server, td-net no longer resumes
-sessions, and the public roots come from the pinned bundle in place of
-`webpki-roots`.
+starts on td-tls. What a consumer can see of it: td-net requires the extended
+master secret of a TLS 1.2 server, td-net no longer resumes sessions, the
+public roots come from the pinned bundle in place of `webpki-roots`, and a
+server follows the client's order of suites, not its own.
+
+### Behind td-crypto's facade
+
+td-mta and td-transport name nothing of Rustls, so mail moves with
+`td-crypto` alone. What they rely on, and where it comes from:
+
+| Need | From |
+| --- | --- |
+| no socket, one record at a time | td-tls's shape |
+| partial reads and writes, output drained before more input | the session's own buffers: td-tls takes and gives whole records |
+| 1 to 16 identities, 512 exact names, a name required (HTTPS) or not (SMTP) | the routing the facade has, inside `Service::identity` |
+| a changed name after a retry refused | td-tls |
+| a live change of certificate | a session keeps its `ServerConfig` and makes a `Service` of it for each record |
+| STARTTLS | a new handshake on the same stream; what was buffered before it is the caller's to refuse |
+| a clean close told from a cut | `Connection::is_peer_closed`, which `transport_eof` asks |
+| the clock, and one that fails | the facade reads it for each call, and `Trust::now` takes it |
+| version and peer, for a Received header | `Connection::version`, `Peer::certificates` |
+| no failed session used again | handshakes are taken by value; a `Connection` refuses |
+
+Still missing, each before the cutover:
+
+- **The name as it was sent.** td-tls tells `identity` nothing of a client
+  that names an address, and drops a trailing dot. The facade refuses both
+  today, on SMTP as well, where no name at all is served. td-tls must tell
+  them apart, or refuse them itself.
+- **Long chains.** The facade admits an identity's chain of up to 64 KiB;
+  `MAX_CHAIN` is 16 KiB. Either the facade's limit comes down, so that a
+  longer one is refused when it is loaded, or td-tls's goes up, and with it
+  the output every server handshake needs.
+- **Storage.** For its handshake a session needs room for the peer's
+  certificates, 64 KiB as the facade has it, and for a server's flight. It
+  should hold them only until then. Rustls allocates as it goes, so td-mta's
+  memory and stack probes have to be run again; handshake states are moved
+  by value and are large.
+- **Private roots.** An `Anchor` borrows from its certificate, so a
+  `TrustStore` keeps certificates and makes the anchors again for the call
+  that judges a chain.
+- **Client certificates in TLS 1.2.** A listener that demands one takes TLS
+  1.3 only. That is the gateway's case, which mail gives up.
+- **The facade itself**, and its tests, the interoperability peer of td-mta
+  among them, run over td-tls. None of that is written.
 
 ### Conditions
 
