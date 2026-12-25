@@ -28,7 +28,8 @@ to. Until `td-mta serve` runs on td-db:
   and answers JMAP requests that read folders, messages and conversations,
   report what changed, search, mark, move and delete messages, make and
   remove folders, keep drafts, and hand messages in to be sent and take them
-  back, and it takes uploads and serves downloads. It hands the messages in
+  back, and it takes uploads and serves downloads. It signs devices in and
+  tells an open td-mail what changed. It hands the messages in
   the queue to a smart host, reports to the sender what was not delivered,
   and removes what the queue need not keep any longer. It fills the search
   index. It does not renew certificates, check the store or offer operator
@@ -92,6 +93,10 @@ if nothing in the account has changed, and reads again if something has. A
 search in many messages goes on in any case, since the text of a message never
 changes. It answers with the state in which it began, so that td-mail asks for
 what changed since.
+
+An open td-mail hears of a new message, or of what another device changed,
+within about five seconds, over a connection that the server keeps open to it.
+A device that is revoked loses that connection in the same time.
 
 A job, such as one received message or one JMAP request, has its own deadline;
 a JMAP request has a minute, also one that uploads. Each request to the store

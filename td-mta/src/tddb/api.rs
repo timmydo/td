@@ -13,10 +13,11 @@ use crate::{
     https_exchange::Sender,
     https_upload::{self, Backend, Response},
     ids::{AccountId, DeviceId},
+    jmap_events::Snapshot,
     jmap_request::dispatch,
     jmap_session::Session,
     limits::ResourcePlan,
-    ports::{Deadline, Error, Transport},
+    ports::{Deadline, Error, Transport, ViewIdentity},
     smtp_receiving::Control,
     store_fs::ResponseCoordinator,
 };
@@ -48,6 +49,14 @@ impl Backend for Api<'_, '_, '_> {
 
     fn session(&self) -> Option<&Session> {
         Some(self.session)
+    }
+
+    fn event_snapshot(&self, identity: ViewIdentity) -> Result<Snapshot, Error> {
+        let identities = self
+            .sending
+            .map(|sending| sending.catalog.state(identity))
+            .transpose()?;
+        Snapshot::mail(identity, self.sending.is_some(), identities)
     }
 
     fn receive(

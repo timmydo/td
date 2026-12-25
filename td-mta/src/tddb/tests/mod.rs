@@ -71,6 +71,7 @@ mod relay;
 mod relaying;
 mod search;
 mod sending;
+mod signin;
 mod store_server;
 use relay::{Cut, Relay};
 use store_server::Store;

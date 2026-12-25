@@ -19,6 +19,7 @@ mod receive;
 mod relay;
 mod sending;
 mod service;
+mod signin;
 mod socket;
 mod update;
 mod upkeep;
@@ -29,6 +30,7 @@ pub use receive::{Backend, Limits};
 pub use relay::{Failed, Host, Patience, Relay, Turn};
 pub use sending::Sending;
 pub use service::{Quotas, Selection, Service};
+pub use signin::SignIn;
 pub use socket::{endpoint, ConnectError, RoleSocket, STEP};
 
 /// The schema every connection names in its hello, with the digest of the
