@@ -6,8 +6,10 @@ hr, main, menu, nav, ol, p, pre, section, ul { display: block }
    block, and so is its summary here rather than a disclosure list item,
    whose marker td-css does not draw. */
 details, summary { display: block }
-head, title, base, link, meta, script, style, template { display: none }
-/* HTML §15.3.1, Hidden elements. */
+/* HTML §15.3.1, Hidden elements, less those that hold no text and rp,
+   whose brackets set off a reading no ruby layout places. */
+head, title, base, link, meta, script, style, template, datalist, noembed,
+noframes { display: none }
 input[type=hidden i] { display: none !important }
 body { margin: 8px }
 p, dir, dl, menu, ol, ul, pre, blockquote, figure { margin: 1em 0 }

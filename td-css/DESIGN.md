@@ -941,9 +941,12 @@ per-axis `-webkit-border-horizontal-spacing` and
 not parsed: a single longhand cannot take one axis alone, and one
 longhand costs each element's style one value where two cost two
 (below, "Computed-style sharing").
-Its hidden elements follow HTML §15.3.1 as far as the rest of the
-sheet's tags: a hidden `input` (`type=hidden`, any case) is not
-rendered anywhere, over any author display.
+Its hidden elements follow HTML §15.3.1: metadata, scripts and styles, a
+`datalist` and the unparsed markup in `noembed` and `noframes`, which an
+author display shows, and a hidden `input` (`type=hidden`, any case),
+which none does. It leaves out `area` and `param`, which hold no text,
+and `rp`: td lays out no ruby, so its brackets keep a reading apart from
+its base.
 Its tables follow HTML §15.3.9 without the presentational hints of
 `cellspacing`, `cellpadding`, `align` or `valign`: a table is
 border-box with 2px spacing, separate borders and an initial

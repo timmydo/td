@@ -747,7 +747,7 @@ impl<'d> StyledDocument<'d> {
                 }
                 *parents.get_mut(node_id.index()).ok_or(Error::Invalid)? = Some(id);
                 *depths.get_mut(node_id.index()).ok_or(Error::Invalid)? = depth;
-                descend = !matches!(kind, BoxKind::Image | BoxKind::Break);
+                descend = !matches!(kind, BoxKind::Image | BoxKind::Break) && !opaque(node);
                 // Its `::before` box, its first child.
                 if extra > 0 && matches!(kind, BoxKind::Block | BoxKind::Inline) {
                     if let Some(style) = generation.style_of(node_id.index(), PseudoElement::Before)
@@ -1263,6 +1263,12 @@ fn replaced(node: &Node) -> bool {
         )
     )
 }
+/// Whether `node`'s children are never laid, whatever its display: an
+/// `iframe`'s are its unparsed markup, no fallback to show.
+fn opaque(node: &Node) -> bool {
+    node.element()
+        .is_some_and(|e| e.namespace == Namespace::Html && e.name == "iframe")
+}
 /// Whether `node` has no pseudo-element boxes: a replaced element or a
 /// break, or an element browsers replace by what it embeds (`iframe`,
 /// `object`, `embed`, `video`, `audio`, `canvas`), which td lays as a
@@ -1513,6 +1519,30 @@ mod tests {
                 }
             );
             assert!(dom.nodes().any(|(_, n)| n.text() == Some("fallback")));
+        }
+    }
+
+    #[test]
+    fn text_browsers_hide_makes_no_box() {
+        let html = "<datalist><option>choice</datalist><noembed><b>x</b></noembed>\
+                    <body><noframes><p>x</p></noframes><iframe><p>x</p></iframe>\
+                    <ruby>base<rp>(<rt>reading<rp>)</ruby>";
+        let dom = td_html::document::parse(html).unwrap();
+        for css in ["", "iframe { display: block; width: 10px }"] {
+            let styled =
+                StyledDocument::new(&dom, &sheets(css), html.len(), Limits::default()).unwrap();
+            let boxes = styled.boxes();
+            let texts: Vec<_> = boxes
+                .iter()
+                .filter_map(|b| dom.node(b.node)?.text())
+                .collect();
+            assert_eq!(texts, ["base", "(", "reading", ")"], "{css}");
+            let frame = boxes.iter().filter(|b| {
+                dom.node(b.node)
+                    .and_then(|n| n.element())
+                    .is_some_and(|e| e.name == "iframe")
+            });
+            assert_eq!(frame.count(), 1);
         }
     }
 

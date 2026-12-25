@@ -756,6 +756,10 @@ fn ua_sheet_uses_the_same_pipeline_and_has_no_hidden_injection() {
     );
     for (tag, display) in [
         ("script", "none"),
+        ("datalist", "none"),
+        ("noembed", "none"),
+        ("noframes", "none"),
+        ("rp", "inline"),
         ("table", "table"),
         ("tr", "table-row"),
         ("td", "table-cell"),

@@ -899,7 +899,8 @@ right: -4px }`, sits on its element's corner. An `img`, an inline drawing, a for
 have no pseudo-element boxes, nor have the elements browsers replace
 by what they embed (`iframe`, `object`, `embed`, `video`, `audio`,
 `canvas`), even when laying out their fallback content, nor has
-anything in a subtree laid as none. A pseudo-element whose display is
+anything in a subtree laid as none. An `iframe` has none to lay: its
+children, unparsed markup, make no boxes whatever its display. A pseudo-element whose display is
 `list-item` is laid as a block, neither numbered nor given a marker.
 `content` on an element itself is ignored.
 
