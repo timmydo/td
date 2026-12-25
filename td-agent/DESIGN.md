@@ -3148,13 +3148,14 @@ smaller, and what the context has left cuts it.
 A reply that ends at the limit (`length`) is read one way. With text and
 no calls it stands, and is said to be cut. With neither, it is no reply:
 it is logged incomplete, which no later request sends, the turn says the
-limit was used up before an answer and offers `C-r`, and the next turn
-request asks for the largest limit any may. Where a spending limit has no
-room for that, it asks for what there is room for, within 1,024 tokens
-for the day's, down to the limit it never asks below. Of its tool calls,
-one whose arguments are empty or do not parse may have been cut, so it is
-answered as not run, told to send less in one reply, and the others run.
-A cut summary does not stand (§14).
+limit was used up before an answer and offers `C-r`, and turn requests
+ask for the largest limit any may until one is replied to, those that
+failed notwithstanding. Where a spending limit has no
+room for that, a request asks for what there is room for, within 1,024
+tokens for the day's, down to the limit it never asks below. Of the
+reply's tool calls, one whose arguments are empty or do not parse may
+have been cut, so it is answered as not run, told to send less in one
+reply, and the others run. A cut summary does not stand (§14).
 
 **Spending limits.** Cost is known only after a response, so limits are
 enforced by reservation. Before every request (acting, classifier,

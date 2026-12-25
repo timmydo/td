@@ -5105,6 +5105,40 @@ fn a_reply_that_runs_out_of_room_is_asked_again_with_more() {
     assert!(!requests[1].text().contains("Hmm"));
 }
 
+/// A request that fails after a reply ran out leaves the next its larger
+/// limit; an answer ends that.
+#[test]
+fn a_failed_retry_after_a_reply_ran_out_keeps_the_room() {
+    let mut h = Harness::new(
+        "ran-out-failed",
+        Role::Orchestrator,
+        vec![
+            ran_out(r#""content":"","reasoning":"Hmm""#),
+            Reply::status(502, "error-502.json"),
+            Reply::sse("stream-sonnet.sse").cut_after("paths you name"),
+            Reply::sse("stream-sonnet.sse"),
+            Reply::sse("stream-sonnet.sse"),
+        ],
+    );
+    h.setup(Client::default());
+    h.say("What is a sparse checkout?");
+    for _ in 0..3 {
+        let (_, outcome, retry) = h.turn();
+        assert!(retry, "{outcome}");
+        h.down(&Down::Retry);
+    }
+    assert_eq!(h.turn().1, "replied", "{}", h.said());
+    h.say("And a shallow one?");
+    assert_eq!(h.turn().1, "replied", "{}", h.said());
+    let asked: Vec<_> = h
+        .mock
+        .requests()
+        .iter()
+        .map(|request| flat(&request.text())["max_tokens"].clone())
+        .collect();
+    assert_eq!(asked, ["16384", "64000", "64000", "64000", "16384"]);
+}
+
 /// Where a spending limit has no room for the largest limit, a request
 /// asked again gets what there is room for: no less than ran out, unless
 /// the limit has room for less.

@@ -8274,24 +8274,39 @@ fn over_day(why: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(' '))
 }
 
-/// Whether the last turn request's reply used up its limit before it
-/// answered (`limit::ran_out`).
+/// Whether the last reply to a turn request used up its limit before it
+/// answered (`limit::ran_out`). A request that failed since, with part of
+/// a reply or none, says nothing of that.
 fn ran_out(events: &[Event]) -> bool {
-    let last = events.iter().rev().find(|e| {
-        matches!(
-            e.kind,
-            Kind::Request {
-                purpose: Purpose::Turn,
-                ..
-            }
-        )
-    });
-    last.is_some_and(|last| {
-        events.iter().rev().any(|e| {
-            matches!(&e.kind, Kind::Assistant { request, finish, incomplete: true, .. }
-                if *request == last.seq && finish == "length")
-        })
-    })
+    for (at, event) in events.iter().enumerate().rev() {
+        let Kind::Assistant {
+            request,
+            finish,
+            incomplete,
+            ..
+        } = &event.kind
+        else {
+            continue;
+        };
+        let cut = finish == "length";
+        if *incomplete && !cut {
+            continue;
+        }
+        // Not a sub-agent's or a summary's.
+        let asked = events.iter().take(at).rev().find(|e| e.seq == *request);
+        if asked.is_some_and(|e| {
+            matches!(
+                e.kind,
+                Kind::Request {
+                    purpose: Purpose::Turn,
+                    ..
+                }
+            )
+        }) {
+            return *incomplete;
+        }
+    }
+    false
 }
 
 /// How far a request's compaction has gone (DESIGN.md §14): pruning

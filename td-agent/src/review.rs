@@ -70,9 +70,8 @@ copies a compatible td-builder into scratch; otherwise a source
 
 --max-cost caps all requests, defaulting to max_cost_per_turn (or $0.50
 when disabled). Missing usage is charged at its reservation. --max-tokens
-defaults to 32768, or 65536 at --effort xhigh, cut to the model's limit.
-An incomplete review exits nonzero. The API key and fetch service are the
-configured td-agent ones.
+defaults to 32768, cut to the model's limit. An incomplete review exits
+nonzero. The API key and fetch service are the configured td-agent ones.
 
 Full traces remain in $XDG_STATE_HOME/td-agent/reviews (or
 ~/.local/state/td-agent/reviews), shared across worktrees and sessions.
@@ -1027,6 +1026,8 @@ mod tests {
             Options::parse(&args("-- -x.diff")).unwrap().input,
             Some(PathBuf::from("-x.diff"))
         );
+        // The help names no effort that is refused below.
+        assert!(!USAGE.contains("xhigh") && USAGE.contains("[--effort high]"));
         for bad in [
             "--tool-output-bytes 1024",
             "--repo . --tool-output-bytes 0",

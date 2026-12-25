@@ -3165,10 +3165,14 @@ impl Conversation {
                 meta.directory_exposures.push(grant.path.clone());
             }
         }
-        let grown = grants.len() > meta.directory_grants.len();
+        // A change of one there is may take what `META_ROOM` keeps.
+        let most = match grants.len() > meta.directory_grants.len() {
+            true => MAX_META - META_ROOM,
+            false => MAX_META,
+        };
         meta.directory_grants = grants;
-        if grown && trimmed(&mut meta).len() as u64 > MAX_META - META_ROOM {
-            return Err("the conversation's record has no room for another grant".into());
+        if trimmed(&mut meta).len() as u64 > most {
+            return Err("the conversation's record has no room for this grant".into());
         }
         Ok(meta)
     }
@@ -4851,6 +4855,35 @@ pub mod tests {
         let (conversation, _) = Conversation::open(&state, &id, None, LOCK_WAIT).unwrap();
         assert!(conversation.meta().directory_grants.is_empty());
         assert_eq!(conversation.meta().directory_exposures, [grant.path]);
+    }
+
+    /// A grant's change that `meta` could not record is known before
+    /// anybody is asked for it.
+    #[test]
+    fn a_full_metas_grant_is_not_changed_to_a_longer_one() {
+        let scratch = Scratch::new("grant-change");
+        let id = Id::random().unwrap();
+        let (mut conversation, _) =
+            Conversation::open(&scratch.state(), &id, Some(Role::Conversation), LOCK_WAIT).unwrap();
+        let grant = |write| {
+            vec![crate::workspace::Shared {
+                path: "/d".into(),
+                write,
+            }]
+        };
+        conversation.set_directory_grants(grant(true)).unwrap();
+        conversation.set_prepared(Path::new("/p")).unwrap();
+        let length = |c: &Conversation| c.meta().to_json().to_string().len();
+        // Filled but for nothing: `,"/ppp"`.
+        let left = MAX_META as usize - length(&conversation) - 4;
+        let filler = format!("/{}", "p".repeat(left));
+        conversation.set_prepared(Path::new(&filler)).unwrap();
+        assert_eq!(length(&conversation) as u64, MAX_META);
+        // `false` is one byte longer than `true`.
+        assert!(conversation.with_directory_grants(grant(false)).is_err());
+        assert!(conversation.set_directory_grants(grant(false)).is_err());
+        conversation.set_directory_grants(grant(true)).unwrap();
+        conversation.set_directory_grants(Vec::new()).unwrap();
     }
 
     /// However many refs a conversation fetched, its `meta` still opens,
