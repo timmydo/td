@@ -5484,16 +5484,6 @@ fn payload_names(
     Ok(names)
 }
 
-fn sole_object_field(value: &json::Json) -> Option<(&str, &json::Json)> {
-    let json::Json::Obj(fields) = value else {
-        return None;
-    };
-    if fields.len() != 1 {
-        return None;
-    }
-    fields.first().map(|(name, value)| (name.as_str(), value))
-}
-
 /// Bind one native package validator to the manifest and a quiescent output.
 /// Earlier steps are builder-native and spawn no package process. The marker is
 /// terminal, so package bytes cannot race or mutate the tree after approval.
@@ -5550,7 +5540,7 @@ fn validate_application_step_contract(
         ));
     }
     for step in steps.iter().take(marker_index) {
-        let Some((operation, _)) = sole_object_field(step) else {
+        let Some((operation, _)) = td_engine::build_step::operation(step) else {
             return Err(format!(
                 "recipe `{name}': an application package step must name one operation"
             ));
@@ -5570,7 +5560,7 @@ fn validate_application_step_contract(
             ));
         }
     }
-    let Some((operation, value)) = sole_object_field(
+    let Some((operation, value)) = td_engine::build_step::operation(
         steps
             .get(marker_index)
             .ok_or_else(|| format!("recipe `{name}': application validator index is missing"))?,

@@ -3071,10 +3071,7 @@ impl StepCtx {
     }
 }
 
-/// One literal `SubstituteText` edit as the engine consumes it: `(from, to,
-/// expect)`. The recipe-side `TextEdit` struct serializes to this tuple over the
-/// build-JSON wire.
-type TextEdit = (String, String, usize);
+use td_engine::build_step::{Step, TextEdit};
 
 /// Apply a `Step::SubstituteText`'s literal, count-checked edits to `content`
 /// (re #469's host-free `patch`/`sed`). Each `(from, to, expect)` requires
@@ -3093,7 +3090,7 @@ type TextEdit = (String, String, usize);
 /// mangled bytes. ASCII is byte-identical through that path; anything else fails
 /// closed here rather than silently corrupting the patched output.
 fn apply_text_edits(file: &str, mut content: String, edits: &[TextEdit]) -> Result<String, String> {
-    for (j, (from, to, expect)) in edits.iter().enumerate() {
+    for (j, TextEdit { from, to, expect }) in edits.iter().enumerate() {
         let at = |m: String| format!("substituteText {file} edit {}: {m}", j + 1);
         if from.is_empty() {
             return Err(at("empty `from' string".into()));
@@ -3151,42 +3148,6 @@ fn write_preserving_mode(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         Ok(())
     };
     wrote.and(restored)
-}
-
-/// Parse a `substituteText` step: expand ONLY `file` (the target path) with
-/// `ctx`; read every edit's `from`/`to`/`expect` LITERALLY. `from`/`to` are
-/// source text — a `{in:…}`/`{src}` inside a patched hunk must survive verbatim,
-/// so they are NEVER template-expanded (only `file` is). Returns the expanded
-/// path and the literal edits (validated for content by `apply_text_edits`).
-fn parse_substitute_edits(ctx: &StepCtx, o: &Json) -> Result<(String, Vec<TextEdit>), String> {
-    let file = ctx.expand(
-        o.get("file")
-            .and_then(Json::as_str)
-            .ok_or("substituteText: missing/non-string `file'")?,
-    )?;
-    let edits_json = o
-        .get("edits")
-        .and_then(Json::as_arr)
-        .ok_or("substituteText: `edits' not an array")?;
-    let mut edits: Vec<TextEdit> = Vec::with_capacity(edits_json.len());
-    for (j, e) in edits_json.iter().enumerate() {
-        let where_ = |m: String| format!("substituteText edit {}: {m}", j + 1);
-        let from = e
-            .get("from")
-            .and_then(Json::as_str)
-            .ok_or_else(|| where_("`from' missing or not a string".into()))?;
-        let to = e
-            .get("to")
-            .and_then(Json::as_str)
-            .ok_or_else(|| where_("`to' missing or not a string".into()))?;
-        let expect: usize = e
-            .get("expect")
-            .and_then(Json::as_str)
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| where_("`expect' missing or not a count".into()))?;
-        edits.push((from.to_string(), to.to_string(), expect));
-    }
-    Ok((file, edits))
 }
 
 /// Minimal glob for mesboot `glob:` argv elements: exactly one `*`, in the LAST
@@ -4035,22 +3996,6 @@ fn compile_application_tables_in(
     write_application_table(launcher_path, &launcher.to_tsv())
 }
 
-fn string_array(object: &Json, key: &str) -> Result<Vec<String>, String> {
-    let values = object
-        .get(key)
-        .and_then(Json::as_arr)
-        .ok_or_else(|| format!("`{key}' not an array"))?;
-    values
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| format!("`{key}' contains a non-string"))
-        })
-        .collect()
-}
-
 fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -4578,9 +4523,35 @@ fn split_debug_tree(root: &Path, objcopy: &Path, recipe_name: &str) -> Result<()
     Ok(())
 }
 
+fn decode_steps(
+    admission: &td_engine::allocation::Alloc,
+    steps: Json,
+) -> Result<Vec<Step>, std::borrow::Cow<'static, str>> {
+    use std::borrow::Cow;
+    use td_engine::allocation;
+    let storage = || Cow::Borrowed("TD_STEPS storage refused");
+    let Json::Arr(values) = steps else {
+        return Err("TD_STEPS file is not a JSON array".into());
+    };
+    let mut steps = allocation::with_capacity_in(admission, values.len()).map_err(|_| storage())?;
+    for (i, value) in values.into_iter().enumerate() {
+        let step = Step::from_json(admission, value).map_err(|err| {
+            if err == td_engine::build_step::DecodeError::Storage {
+                storage()
+            } else {
+                allocation::format_in(admission, format_args!("mesboot step {}: {err}", i + 1))
+                    .map(Cow::Owned)
+                    .unwrap_or_else(|_| storage())
+            }
+        })?;
+        allocation::push_in(admission, &mut steps, step).map_err(|_| storage())?;
+    }
+    Ok(steps)
+}
+
 /// mesboot-build — td's typed-step build "system" (#378 slices 2+3; sibling
 /// of `run`/`run_rust`/`run_cmake`). Executes the recipe's typed
-/// steps (materialized from the drv's `TD_STEPS` data; see recipes/src/types.rs
+/// steps (materialized from the drv's `TD_STEPS` data; see engine/src/build_step.rs
 /// `Step`) over the staged inputs (TD_INPUT_MAP: lock name → store path,
 /// `{in:NAME}` templates). The engine interprets NO shell: a `run` step spawns
 /// its argv directly with the EXACT env given (cleared otherwise — the ladder's
@@ -4588,7 +4559,7 @@ fn split_debug_tree(root: &Path, objcopy: &Path, recipe_name: &str) -> Result<()
 /// because their argv names the declared bash input. `{jobs}` is the available
 /// parallelism (execution-time, not baked into the drv — the double-build repro
 /// oracle guards it).
-pub fn run_mesboot() -> Result<(), String> {
+pub fn run_mesboot() -> Result<(), std::borrow::Cow<'static, str>> {
     let out = env::var("out").map_err(|_| "out not set".to_string())?;
     let recipe_name =
         env::var("TD_RECIPE_NAME").map_err(|_| "TD_RECIPE_NAME not set".to_string())?;
@@ -4604,7 +4575,8 @@ pub fn run_mesboot() -> Result<(), String> {
             steps_json.len()
         )
     })?;
-    let steps = steps.as_arr().ok_or("TD_STEPS file is not a JSON array")?;
+    let admission = td_engine::allocation::Alloc::UNLIMITED;
+    let steps = decode_steps(&admission, steps)?;
     let map = crate::json::parse(&map_json).map_err(|e| format!("TD_INPUT_MAP JSON: {e}"))?;
     let inputs: Vec<(String, String)> = match &map {
         Json::Obj(kvs) => kvs
@@ -4638,346 +4610,301 @@ pub fn run_mesboot() -> Result<(), String> {
         fs::create_dir_all(d).map_err(|e| format!("mkdir {d}: {e}"))?;
     }
 
-    let field = |o: &Json, k: &str| -> Result<String, String> {
-        o.get(k)
-            .and_then(Json::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| format!("mesboot step: missing/non-string `{k}'"))
-    };
-    let pairs = |o: &Json, k: &str| -> Result<Vec<(String, String)>, String> {
-        let a = o
-            .get(k)
-            .and_then(Json::as_arr)
-            .ok_or_else(|| format!("mesboot step: `{k}' not an array"))?;
-        a.iter()
-            .map(|p| {
-                let pa = p
-                    .as_arr()
-                    .filter(|pa| pa.len() == 2)
-                    .ok_or("mesboot step: pair is not a 2-array")?;
-                match (
-                    pa.first().and_then(Json::as_str),
-                    pa.get(1).and_then(Json::as_str),
-                ) {
-                    (Some(a), Some(b)) => Ok((a.to_string(), b.to_string())),
-                    _ => Err("mesboot step: non-string pair".to_string()),
-                }
-            })
-            .collect()
-    };
-    for (i, step) in steps.iter().enumerate() {
+    execute_steps(&ctx, &recipe_name, steps).map_err(Into::into)
+}
+
+fn execute_steps(ctx: &StepCtx, recipe_name: &str, steps: Vec<Step>) -> Result<(), String> {
+    for (i, step) in steps.into_iter().enumerate() {
         let err = |m: String| format!("mesboot step {}: {m}", i + 1);
-        if let Some(o) = step.get("run") {
-            // `glob:PAT` argv elements expand to the SORTED matches (one `*`,
-            // basename component only) — `ar r out.a tg/*.o`-shaped rung steps
-            // without any shell. Zero matches is a hard error (a silent empty
-            // splice would turn an install step into a no-op).
-            let mut argv: Vec<String> = Vec::new();
-            for a in ctx
-                .expand_all(&string_array(o, "argv").map_err(err)?)
-                .map_err(err)?
-            {
-                match a.strip_prefix("glob:") {
-                    None => argv.push(a),
-                    Some(pat) => {
-                        ctx.check_glob_dir(pat).map_err(err)?;
-                        let mut hits = glob_one_star(pat).map_err(err)?;
-                        if hits.is_empty() {
-                            return Err(err(format!("glob:{pat} matched nothing")));
+        match step {
+            Step::Run {
+                argv: templates,
+                mut env,
+                dir,
+            } => {
+                // `glob:PAT` argv elements expand to the SORTED matches (one `*`,
+                // basename component only) — `ar r out.a tg/*.o`-shaped rung steps
+                // without any shell. Zero matches is a hard error (a silent empty
+                // splice would turn an install step into a no-op).
+                let mut argv: Vec<String> = Vec::new();
+                for a in ctx.expand_all(&templates).map_err(err)? {
+                    match a.strip_prefix("glob:") {
+                        None => argv.push(a),
+                        Some(pat) => {
+                            ctx.check_glob_dir(pat).map_err(err)?;
+                            let mut hits = glob_one_star(pat).map_err(err)?;
+                            if hits.is_empty() {
+                                return Err(err(format!("glob:{pat} matched nothing")));
+                            }
+                            hits.sort();
+                            argv.extend(hits);
                         }
-                        hits.sort();
-                        argv.extend(hits);
+                    }
+                }
+                let dir = ctx.expand(&dir).map_err(err)?;
+                for (_, value) in &mut env {
+                    *value = ctx.expand(value).map_err(err)?;
+                }
+                let (prog, rest) = argv
+                    .split_first()
+                    .ok_or_else(|| err("run: empty argv".into()))?;
+                let restv: Vec<&str> = rest.iter().map(String::as_str).collect();
+                run_cmd(prog, &restv, &dir, &env, &WATCH_PHASE)?;
+            }
+            Step::ToolFarm { links } => {
+                for (name, target) in links {
+                    let target = ctx.expand(&target).map_err(err)?;
+                    create_tool_farm_link(Path::new(&ctx.tools), &name, Path::new(&target))
+                        .map_err(err)?;
+                }
+            }
+            Step::WriteFile {
+                path,
+                content,
+                exec,
+            } => {
+                let path = ctx.expand(&path).map_err(err)?;
+                let content = ctx.expand(&content).map_err(err)?;
+                if let Some(parent) = Path::new(&path).parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| err(format!("mkdir {}: {e}", parent.display())))?;
+                }
+                fs::write(&path, content).map_err(|e| err(format!("write {path}: {e}")))?;
+                let mode = if exec { 0o755 } else { 0o644 };
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+                    .map_err(|e| err(format!("chmod {path}: {e}")))?;
+            }
+            Step::Unpack {
+                input,
+                dest,
+                keep_top,
+            } => {
+                // Engine-native source unpack (re #469): td's own std-only
+                // tar/gzip/bzip2/xz readers, so no recipe declares an unpacker
+                // package. keepTop=false strips the unique top-level dir
+                // (`--strip-components=1`); anything else is a hard error.
+                let input = ctx.expand_data(&input).map_err(err)?;
+                let dest = ctx.expand(&dest).map_err(err)?;
+                crate::tar::unpack_archive(Path::new(&input), Path::new(&dest), keep_top)
+                    .map_err(err)?;
+            }
+            Step::CopyFiles { files, dest } => {
+                let dest = ctx.expand(&dest).map_err(err)?;
+                for f in ctx.expand_all(&files).map_err(err)? {
+                    copy_file_writable(Path::new(&f), Path::new(&dest)).map_err(err)?;
+                }
+            }
+            Step::CopyTree { from, dest } => {
+                // `from` is the DATA side and may name a payload; `dest` is inside this
+                // build's own output and may not.
+                let from = ctx.expand_data(&from).map_err(err)?;
+                let dest = ctx.expand(&dest).map_err(err)?;
+                copy_tree_writable(Path::new(&from), Path::new(&dest)).map_err(err)?;
+            }
+            Step::CopyFile { file, to, exec } => {
+                // `file` is the DATA side and may name a payload; `to` is an exact
+                // path inside this build's own output and may not.
+                let file = ctx.expand_data(&file).map_err(err)?;
+                let to = ctx.expand(&to).map_err(err)?;
+                copy_single_file(Path::new(&ctx.out), Path::new(&file), Path::new(&to), exec)
+                    .map_err(err)?;
+            }
+            Step::DebianRuntime { kind } => {
+                if env::var_os("TD_BUILD_ROOT").is_none() {
+                    return Err(err(
+                        "debianRuntime requires the pinned Debian build root".into()
+                    ));
+                }
+                crate::debian_runtime::import(Path::new("/"), Path::new(&ctx.out), &kind)
+                    .map_err(err)?;
+            }
+            Step::SplitDebugTree { root, objcopy } => {
+                let root = ctx.expand(&root).map_err(err)?;
+                let objcopy = ctx.expand(&objcopy).map_err(err)?;
+                require_debug_companion_policy().map_err(err)?;
+                split_debug_tree(Path::new(&root), Path::new(&objcopy), recipe_name)
+                    .map_err(err)?;
+            }
+            Step::AssertDebugSize {
+                root,
+                report,
+                scope,
+                ceiling,
+            } => {
+                let root = ctx.expand(&root).map_err(err)?;
+                let report = ctx.expand(&report).map_err(err)?;
+                assert_debug_size(Path::new(&root), Path::new(&report), &scope, ceiling)
+                    .map_err(err)?;
+            }
+            Step::CompareFiles { left, right } => {
+                let left = ctx.expand(&left).map_err(err)?;
+                let right = ctx.expand(&right).map_err(err)?;
+                compare_files(Path::new(&left), Path::new(&right)).map_err(err)?;
+            }
+            Step::StageRuntimeClosure { roots, dest } => {
+                let roots = ctx.expand_data_all(&roots).map_err(err)?;
+                let dest = ctx.expand(&dest).map_err(err)?;
+                stage_runtime_closure(&ctx.inputs, &ctx.payloads, &roots, Path::new(&dest))
+                    .map_err(err)?;
+            }
+            Step::CompileApplicationTables {
+                names,
+                packages,
+                runtimes,
+                registry,
+                launcher,
+            } => {
+                let packages = ctx.expand_data_all(&packages).map_err(err)?;
+                let runtimes = ctx.expand_data_all(&runtimes).map_err(err)?;
+                let registry = ctx.expand(&registry).map_err(err)?;
+                let launcher = ctx.expand(&launcher).map_err(err)?;
+                compile_application_tables(
+                    &names,
+                    &packages,
+                    &runtimes,
+                    &ctx.payloads,
+                    Path::new(&registry),
+                    Path::new(&launcher),
+                )
+                .map_err(err)?;
+            }
+            Step::PackErofs { root, output } => {
+                let root = ctx.expand(&root).map_err(err)?;
+                let output = ctx.expand(&output).map_err(err)?;
+                pack_erofs(Path::new(&root), Path::new(&output)).map_err(err)?;
+            }
+            Step::Sha256Manifest {
+                output,
+                mut entries,
+            } => {
+                let output = ctx.expand(&output).map_err(err)?;
+                for (_, path) in &mut entries {
+                    *path = ctx.expand(path).map_err(err)?;
+                }
+                write_sha256_manifest(Path::new(&output), entries).map_err(err)?;
+            }
+            Step::Symlink { target, link } => {
+                let target = ctx.expand(&target).map_err(err)?;
+                let link = ctx.expand(&link).map_err(err)?;
+                // Create the link's parent (every sibling step does), so a symlink into a
+                // not-yet-made dir does not red ENOENT; then replace any existing entry.
+                if let Some(parent) = Path::new(&link).parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| err(format!("mkdir {}: {e}", parent.display())))?;
+                }
+                let _ = fs::remove_file(&link);
+                std::os::unix::fs::symlink(&target, &link)
+                    .map_err(|e| err(format!("symlink {link} -> {target}: {e}")))?;
+            }
+            Step::MkDir { path } => {
+                let path = ctx.expand(&path).map_err(err)?;
+                fs::create_dir_all(&path).map_err(|e| err(format!("mkdir {path}: {e}")))?;
+            }
+            Step::Truncate { path, bytes } => {
+                let path = ctx.expand(&path).map_err(err)?;
+                if let Some(parent) = Path::new(&path).parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| err(format!("mkdir {}: {e}", parent.display())))?;
+                }
+                // Create-or-resize, and the length is READ BACK: `set_len` past a
+                // filesystem's limit is the failure a disk image cares about, and a
+                // destination shorter than asked for is a partition table written
+                // over the end of it.
+                let f = fs::File::create(&path)
+                    .map_err(|e| err(format!("truncate {path}: create: {e}")))?;
+                f.set_len(bytes)
+                    .map_err(|e| err(format!("truncate {path} to {bytes}: {e}")))?;
+                let got = f
+                    .metadata()
+                    .map_err(|e| err(format!("truncate {path}: stat: {e}")))?
+                    .len();
+                if got != bytes {
+                    return Err(err(format!("truncate {path}: asked {bytes}, got {got}")));
+                }
+            }
+            Step::RelocateLdScripts { dir, prefix } => {
+                let dir = ctx.expand(&dir).map_err(err)?;
+                let prefix = ctx.expand(&prefix).map_err(err)?;
+                relocate_ld_scripts(Path::new(&dir), &prefix).map_err(err)?;
+            }
+            Step::Require { paths, exec } => {
+                for p in ctx.expand_all(&paths).map_err(err)? {
+                    let meta = fs::metadata(&p)
+                        .map_err(|_| err(format!("required product missing: {p}")))?;
+                    if exec && (!meta.is_file() || meta.permissions().mode() & 0o111 == 0) {
+                        return Err(err(format!("required product not an executable file: {p}")));
                     }
                 }
             }
-            let dir = ctx.expand(&field(o, "dir")?).map_err(err)?;
-            let mut envs: Vec<(String, String)> = Vec::new();
-            for (k, v) in pairs(o, "env")? {
-                envs.push((k, ctx.expand(&v).map_err(err)?));
+            Step::AssertEfiApplication { path } => {
+                let path = ctx.expand(&path).map_err(err)?;
+                crate::efi::assert_application(Path::new(&path)).map_err(err)?;
             }
-            let (prog, rest) = argv
-                .split_first()
-                .ok_or_else(|| err("run: empty argv".into()))?;
-            let restv: Vec<&str> = rest.iter().map(String::as_str).collect();
-            run_cmd(prog, &restv, &dir, &envs, &WATCH_PHASE)?;
-        } else if let Some(o) = step.get("toolFarm") {
-            let links = o
-                .as_arr()
-                .ok_or_else(|| err("toolFarm: not an array".into()))?;
-            for p in links {
-                let pa = p
-                    .as_arr()
-                    .filter(|pa| pa.len() == 2)
-                    .ok_or_else(|| err("toolFarm: pair".into()))?;
-                let (name, target) = match (
-                    pa.first().and_then(Json::as_str),
-                    pa.get(1).and_then(Json::as_str),
-                ) {
-                    (Some(a), Some(b)) => (a.to_string(), ctx.expand(b).map_err(err)?),
-                    _ => return Err(err("toolFarm: non-string pair".into())),
-                };
-                create_tool_farm_link(Path::new(&ctx.tools), &name, Path::new(&target))
-                    .map_err(err)?;
-            }
-        } else if let Some(o) = step.get("writeFile") {
-            let path = ctx.expand(&field(o, "path")?).map_err(err)?;
-            let content = ctx.expand(&field(o, "content")?).map_err(err)?;
-            let exec = o.get("exec").is_some_and(Json::is_true);
-            if let Some(parent) = Path::new(&path).parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| err(format!("mkdir {}: {e}", parent.display())))?;
-            }
-            fs::write(&path, content).map_err(|e| err(format!("write {path}: {e}")))?;
-            let mode = if exec { 0o755 } else { 0o644 };
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
-                .map_err(|e| err(format!("chmod {path}: {e}")))?;
-        } else if let Some(o) = step.get("unpack") {
-            // Engine-native source unpack (re #469): td's own std-only
-            // tar/gzip/bzip2/xz readers, so no recipe declares an unpacker
-            // package. keepTop=false strips the unique top-level dir
-            // (`--strip-components=1`); anything else is a hard error.
-            let input = ctx.expand_data(&field(o, "input")?).map_err(err)?;
-            let dest = ctx.expand(&field(o, "dest")?).map_err(err)?;
-            let keep_top = o.get("keepTop").is_some_and(Json::is_true);
-            crate::tar::unpack_archive(Path::new(&input), Path::new(&dest), keep_top)
-                .map_err(err)?;
-        } else if let Some(o) = step.get("copyFiles") {
-            let dest = ctx.expand(&field(o, "dest")?).map_err(err)?;
-            for f in ctx
-                .expand_all(&string_array(o, "files").map_err(err)?)
-                .map_err(err)?
-            {
-                copy_file_writable(Path::new(&f), Path::new(&dest)).map_err(err)?;
-            }
-        } else if let Some(o) = step.get("copyTree") {
-            // `from` is the DATA side and may name a payload; `dest` is inside this
-            // build's own output and may not.
-            let from = ctx.expand_data(&field(o, "from")?).map_err(err)?;
-            let dest = ctx.expand(&field(o, "dest")?).map_err(err)?;
-            copy_tree_writable(Path::new(&from), Path::new(&dest)).map_err(err)?;
-        } else if let Some(o) = step.get("copyFile") {
-            // `file` is the DATA side and may name a payload; `to` is an exact
-            // path inside this build's own output and may not.
-            let file = ctx.expand_data(&field(o, "file")?).map_err(err)?;
-            let to = ctx.expand(&field(o, "to")?).map_err(err)?;
-            let exec = o.get("exec").is_some_and(Json::is_true);
-            copy_single_file(Path::new(&ctx.out), Path::new(&file), Path::new(&to), exec)
-                .map_err(err)?;
-        } else if let Some(kind) = step.get("debianRuntime") {
-            if env::var_os("TD_BUILD_ROOT").is_none() {
-                return Err(err(
-                    "debianRuntime requires the pinned Debian build root".into()
-                ));
-            }
-            crate::debian_runtime::import(
-                Path::new("/"),
-                Path::new(&ctx.out),
-                kind.as_str()
-                    .ok_or_else(|| err("debianRuntime must name a kind".into()))?,
-            )
-            .map_err(err)?;
-        } else if let Some(o) = step.get("splitDebugTree") {
-            let root = ctx.expand(&field(o, "root")?).map_err(err)?;
-            let objcopy = ctx.expand(&field(o, "objcopy")?).map_err(err)?;
-            require_debug_companion_policy().map_err(err)?;
-            split_debug_tree(Path::new(&root), Path::new(&objcopy), &recipe_name).map_err(err)?;
-        } else if let Some(o) = step.get("assertDebugSize") {
-            let root = ctx.expand(&field(o, "root")?).map_err(err)?;
-            let report = ctx.expand(&field(o, "report")?).map_err(err)?;
-            let scope = field(o, "scope")?;
-            let ceiling = match o.get("ceiling") {
-                Some(Json::Num(number)) => number
-                    .parse::<u64>()
-                    .map_err(|e| err(format!("assertDebugSize.ceiling: {e}")))?,
-                _ => return Err(err("assertDebugSize.ceiling: missing/non-number".into())),
-            };
-            assert_debug_size(Path::new(&root), Path::new(&report), &scope, ceiling)
-                .map_err(err)?;
-        } else if let Some(o) = step.get("compareFiles") {
-            let left = ctx.expand(&field(o, "left")?).map_err(err)?;
-            let right = ctx.expand(&field(o, "right")?).map_err(err)?;
-            compare_files(Path::new(&left), Path::new(&right)).map_err(err)?;
-        } else if let Some(o) = step.get("stageRuntimeClosure") {
-            let roots = ctx
-                .expand_data_all(&string_array(o, "roots").map_err(err)?)
-                .map_err(err)?;
-            let dest = ctx.expand(&field(o, "dest")?).map_err(err)?;
-            stage_runtime_closure(&ctx.inputs, &ctx.payloads, &roots, Path::new(&dest))
-                .map_err(err)?;
-        } else if let Some(o) = step.get("compileApplicationTables") {
-            if field(o, "format")? != td_engine::launcher::TABLES_FORMAT {
-                return Err(err("unsupported application table format".into()));
-            }
-            let names = string_array(o, "names").map_err(err)?;
-            let packages = ctx
-                .expand_data_all(&string_array(o, "packages").map_err(err)?)
-                .map_err(err)?;
-            let runtimes = ctx
-                .expand_data_all(&string_array(o, "runtimes").map_err(err)?)
-                .map_err(err)?;
-            let registry = ctx.expand(&field(o, "registry")?).map_err(err)?;
-            let launcher = ctx.expand(&field(o, "launcher")?).map_err(err)?;
-            compile_application_tables(
-                &names,
-                &packages,
-                &runtimes,
-                &ctx.payloads,
-                Path::new(&registry),
-                Path::new(&launcher),
-            )
-            .map_err(err)?;
-        } else if let Some(o) = step.get("packErofs") {
-            if field(o, "format")? != td_engine::EROFS_FORMAT {
-                return Err(err("unsupported EROFS producer format".into()));
-            }
-            let root = ctx.expand(&field(o, "root")?).map_err(err)?;
-            let output = ctx.expand(&field(o, "output")?).map_err(err)?;
-            pack_erofs(Path::new(&root), Path::new(&output)).map_err(err)?;
-        } else if let Some(o) = step.get("sha256Manifest") {
-            let output = ctx.expand(&field(o, "output")?).map_err(err)?;
-            let mut entries = Vec::new();
-            for (label, path) in pairs(o, "entries")? {
-                entries.push((label, ctx.expand(&path).map_err(err)?));
-            }
-            write_sha256_manifest(Path::new(&output), entries).map_err(err)?;
-        } else if let Some(o) = step.get("symlink") {
-            let target = ctx.expand(&field(o, "target")?).map_err(err)?;
-            let link = ctx.expand(&field(o, "link")?).map_err(err)?;
-            // Create the link's parent (every sibling step does), so a symlink into a
-            // not-yet-made dir does not red ENOENT; then replace any existing entry.
-            if let Some(parent) = Path::new(&link).parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| err(format!("mkdir {}: {e}", parent.display())))?;
-            }
-            let _ = fs::remove_file(&link);
-            std::os::unix::fs::symlink(&target, &link)
-                .map_err(|e| err(format!("symlink {link} -> {target}: {e}")))?;
-        } else if let Some(p) = step.get("mkDir") {
-            let path = ctx
-                .expand(
-                    p.as_str()
-                        .ok_or_else(|| err("mkDir: not a string".into()))?,
-                )
-                .map_err(err)?;
-            fs::create_dir_all(&path).map_err(|e| err(format!("mkdir {path}: {e}")))?;
-        } else if let Some(o) = step.get("truncate") {
-            let path = ctx.expand(&field(o, "path")?).map_err(err)?;
-            let raw = field(o, "bytes")?;
-            let bytes: u64 = raw
-                .parse()
-                .map_err(|_| err(format!("truncate {path}: {raw:?} is not a byte count")))?;
-            if let Some(parent) = Path::new(&path).parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| err(format!("mkdir {}: {e}", parent.display())))?;
-            }
-            // Create-or-resize, and the length is READ BACK: `set_len` past a
-            // filesystem's limit is the failure a disk image cares about, and a
-            // destination shorter than asked for is a partition table written
-            // over the end of it.
-            let f = fs::File::create(&path)
-                .map_err(|e| err(format!("truncate {path}: create: {e}")))?;
-            f.set_len(bytes)
-                .map_err(|e| err(format!("truncate {path} to {bytes}: {e}")))?;
-            let got = f
-                .metadata()
-                .map_err(|e| err(format!("truncate {path}: stat: {e}")))?
-                .len();
-            if got != bytes {
-                return Err(err(format!("truncate {path}: asked {bytes}, got {got}")));
-            }
-        } else if let Some(o) = step.get("relocateLdScripts") {
-            let dir = ctx.expand(&field(o, "dir")?).map_err(err)?;
-            let prefix = ctx.expand(&field(o, "prefix")?).map_err(err)?;
-            relocate_ld_scripts(Path::new(&dir), &prefix).map_err(err)?;
-        } else if let Some(o) = step.get("require") {
-            let exec = o.get("exec").is_some_and(Json::is_true);
-            for p in ctx
-                .expand_all(&string_array(o, "paths").map_err(err)?)
-                .map_err(err)?
-            {
-                let meta =
-                    fs::metadata(&p).map_err(|_| err(format!("required product missing: {p}")))?;
-                if exec && (!meta.is_file() || meta.permissions().mode() & 0o111 == 0) {
-                    return Err(err(format!("required product not an executable file: {p}")));
+            Step::AssertStatic { paths } => {
+                // Runtime-provenance gate (re #469): each product must be a fully
+                // static ELF -- no host loader (PT_INTERP), no host libc (DT_NEEDED),
+                // no run-path. A dynamically linked tcc/make/yacc would pull a host
+                // loader + glibc in at run time; fail closed here naming the leak.
+                for p in ctx.expand_all(&paths).map_err(err)? {
+                    crate::elf::assert_static(Path::new(&p)).map_err(err)?;
                 }
             }
-        } else if let Some(o) = step.get("assertEfiApplication") {
-            let path = ctx.expand(&field(o, "path").map_err(err)?).map_err(err)?;
-            crate::efi::assert_application(Path::new(&path)).map_err(err)?;
-        } else if let Some(o) = step.get("assertStatic") {
-            // Runtime-provenance gate (re #469): each product must be a fully
-            // static ELF -- no host loader (PT_INTERP), no host libc (DT_NEEDED),
-            // no run-path. A dynamically linked tcc/make/yacc would pull a host
-            // loader + glibc in at run time; fail closed here naming the leak.
-            for p in ctx
-                .expand_all(&string_array(o, "paths").map_err(err)?)
-                .map_err(err)?
-            {
-                crate::elf::assert_static(Path::new(&p)).map_err(err)?;
+            Step::ValidateStaticApplication {
+                entry,
+                runtime: runtime_name,
+            } => {
+                let runtime = ctx
+                    .payloads
+                    .iter()
+                    .find(|(name, _)| name == &runtime_name)
+                    .map(|(_, path)| path)
+                    .ok_or_else(|| {
+                        err(format!(
+                            "application runtime {runtime_name:?} is not a declared payload"
+                        ))
+                    })?;
+                validate_static_application(Path::new(&ctx.out), &entry, Path::new(runtime))
+                    .map_err(err)?;
             }
-        } else if let Some(o) = step.get("validateStaticApplication") {
-            let entry = field(o, "entry")?;
-            let runtime_name = field(o, "runtime")?;
-            let runtime = ctx
-                .payloads
-                .iter()
-                .find(|(name, _)| name == &runtime_name)
-                .map(|(_, path)| path)
-                .ok_or_else(|| {
-                    err(format!(
-                        "application runtime {runtime_name:?} is not a declared payload"
-                    ))
-                })?;
-            validate_static_application(Path::new(&ctx.out), &entry, Path::new(runtime))
-                .map_err(err)?;
-        } else if let Some(o) = step.get("validateDynamicApplication") {
-            let entry = field(o, "entry")?;
-            let runtime_name = field(o, "runtime")?;
-            let library_paths = string_array(o, "libraryPaths").map_err(err)?;
-            let optional_targets = string_array(o, "optionalTargets").map_err(err)?;
-            let optional_links = match o.get("optionalLinks") {
-                Some(Json::Num(number)) => number
-                    .parse::<usize>()
-                    .map_err(|error| err(format!("optionalLinks: {error}")))?,
-                _ => return Err(err("optionalLinks: missing/non-number".into())),
-            };
-            let runtime = ctx
-                .payloads
-                .iter()
-                .find(|(name, _)| name == &runtime_name)
-                .map(|(_, path)| path)
-                .ok_or_else(|| {
-                    err(format!(
-                        "application runtime {runtime_name:?} is not a declared payload"
-                    ))
-                })?;
-            td_engine::dynamic_application::validate_dynamic_application(
-                Path::new(&ctx.out),
-                &entry,
-                Path::new(runtime),
-                &library_paths,
-                &optional_targets,
+            Step::ValidateDynamicApplication {
+                entry,
+                runtime: runtime_name,
+                library_paths,
+                optional_targets,
                 optional_links,
-            )
-            .map_err(err)?;
-        } else if let Some(o) = step.get("substituteText") {
-            // Host-free `patch`/`sed` (re #469): literal, fail-closed text edits
-            // in pure Rust. `parse_substitute_edits` expands ONLY `file`; the
-            // `from`/`to` source text stays literal (C braces / `{…}` pass
-            // through untouched). `apply_text_edits` requires each edit's exact
-            // occurrence count, so a drift in the pinned source reds the rung
-            // instead of silently no-op'ing; edits apply in order.
-            let (file, edits) = parse_substitute_edits(&ctx, o).map_err(err)?;
-            let content = fs::read_to_string(&file)
-                .map_err(|e| err(format!("substituteText: read {file}: {e}")))?;
-            let out = apply_text_edits(&file, content, &edits).map_err(err)?;
-            // Some tarballs ship source files READ-ONLY (GNU patch's pch.c is
-            // 0444); write_preserving_mode grants owner-write for the rewrite and
-            // restores the original mode, so the tree differs only in content.
-            write_preserving_mode(Path::new(&file), out.as_bytes())
-                .map_err(|e| err(format!("substituteText: write {file}: {e}")))?;
-        } else {
-            return Err(err("unknown step kind".into()));
+            } => {
+                let runtime = ctx
+                    .payloads
+                    .iter()
+                    .find(|(name, _)| name == &runtime_name)
+                    .map(|(_, path)| path)
+                    .ok_or_else(|| {
+                        err(format!(
+                            "application runtime {runtime_name:?} is not a declared payload"
+                        ))
+                    })?;
+                td_engine::dynamic_application::validate_dynamic_application(
+                    Path::new(&ctx.out),
+                    &entry,
+                    Path::new(runtime),
+                    &library_paths,
+                    &optional_targets,
+                    optional_links,
+                )
+                .map_err(err)?;
+            }
+            Step::SubstituteText { file, edits } => {
+                // Only the path is a template. Source hunks are literal.
+                let file = ctx.expand(&file).map_err(err)?;
+                let content = fs::read_to_string(&file)
+                    .map_err(|e| err(format!("substituteText: read {file}: {e}")))?;
+                let out = apply_text_edits(&file, content, &edits).map_err(err)?;
+                // Some tarballs ship source files READ-ONLY (GNU patch's pch.c is
+                // 0444); write_preserving_mode grants owner-write for the rewrite and
+                // restores the original mode, so the tree differs only in content.
+                write_preserving_mode(Path::new(&file), out.as_bytes())
+                    .map_err(|e| err(format!("substituteText: write {file}: {e}")))?;
+            }
         }
     }
     Ok(())
@@ -5567,7 +5494,7 @@ mod tests {
     fn compact_mesboot_dispatch() -> String {
         let source = include_str!("build.rs");
         let (_, dispatch) = source
-            .split_once("    for (i, step) in steps.iter().enumerate() {")
+            .split_once("    for (i, step) in steps.into_iter().enumerate() {")
             .expect("mesboot dispatch must remain identifiable");
         let (dispatch, _) = dispatch
             .split_once("\n    Ok(())\n}")
@@ -5759,8 +5686,8 @@ mod tests {
         );
     }
 
-    fn edit(from: &str, to: &str, expect: usize) -> (String, String, usize) {
-        (from.to_string(), to.to_string(), expect)
+    fn edit(from: &str, to: &str, expect: usize) -> TextEdit {
+        TextEdit::new(from, to, expect)
     }
 
     #[test]
@@ -5951,30 +5878,24 @@ mod tests {
 
     #[test]
     fn substitute_edits_expand_only_the_file_path_not_from_to() {
-        // The executor-level guarantee: `parse_substitute_edits` expands `{src}`
-        // in the FILE path, but `from`/`to` are literal source text — a `{in:…}`
-        // / `{src}` inside a hunk must NOT be template-expanded (it is real C
-        // that happens to contain braces). Pins the arm the 5 helper tests can't.
+        let dir = test_dir("edit-path");
+        let file = dir.join("x.c");
+        fs::write(&file, "a{in:mes}b").unwrap();
         let ctx = StepCtx {
             root: "/r".into(),
-            src: "/r/src".into(),
+            src: dir.to_string_lossy().into_owned(),
             out: "/o".into(),
             tools: "/r/tools".into(),
             jobs: "4".into(),
             inputs: vec![("mes".into(), "/td/store/abc-mes".into())],
             payloads: Vec::new(),
         };
-        let o = crate::json::parse(
-            r#"{"file":"{src}/x.c","edits":[{"from":"a{in:mes}b","to":"c{src}d","expect":"1"}]}"#,
-        )
-        .unwrap();
-        let (file, edits) = parse_substitute_edits(&ctx, &o).unwrap();
-        assert_eq!(file, "/r/src/x.c", "the file path IS expanded");
-        assert_eq!(
-            edits,
-            vec![("a{in:mes}b".to_string(), "c{src}d".to_string(), 1)],
-            "from/to stay literal — no template expansion"
-        );
+        let raw = crate::json::parse(
+            r#"[{"substituteText":{"file":"{src}/x.c","edits":[{"from":"a{in:mes}b","to":"c{src}d","expect":"1"}]}}]"#,
+        ).unwrap();
+        let steps = decode_steps(&td_engine::allocation::Alloc::UNLIMITED, raw).unwrap();
+        execute_steps(&ctx, "test", steps).unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), "c{src}d");
     }
 
     #[test]
@@ -6489,39 +6410,70 @@ mod tests {
     }
 
     #[test]
-    fn mesboot_string_arrays_refuse_non_strings() {
-        let object = Json::Obj(vec![(
-            "packages".into(),
-            Json::Arr(vec![Json::Str("package".into()), Json::Bool(false)]),
-        )]);
-        let error = string_array(&object, "packages").unwrap_err();
-        assert_eq!(error, "`packages' contains a non-string");
+    fn step_plan_storage_refusal_needs_no_error_allocation() {
+        use td_engine::allocation::Alloc;
+        for attempts in 0..=2 {
+            let wire = Json::Arr(vec![Step::run(".", &["a"]).to_json()]);
+            let result = decode_steps(&Alloc::new(attempts), wire);
+            if attempts < 2 {
+                assert!(matches!(
+                    result,
+                    Err(std::borrow::Cow::Borrowed("TD_STEPS storage refused"))
+                ));
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+        let invalid = Json::Arr(vec![Json::Null]);
+        assert!(matches!(
+            decode_steps(&Alloc::new(1), invalid),
+            Err(std::borrow::Cow::Borrowed("TD_STEPS storage refused"))
+        ));
+        assert!(matches!(
+            decode_steps(&Alloc::new(0), Json::Null),
+            Err(std::borrow::Cow::Borrowed(
+                "TD_STEPS file is not a JSON array"
+            ))
+        ));
     }
 
     #[test]
-    fn every_mesboot_string_array_error_gets_its_step_number() {
-        let compact = compact_mesboot_dispatch();
-        assert_eq!(
-            compact.match_indices("string_array(o,").count(),
-            10,
-            "every production array call must remain pinned"
-        );
-        for (field, count) in [
-            ("argv", 1),
-            ("files", 1),
-            ("roots", 1),
-            ("names", 1),
-            ("packages", 1),
-            ("runtimes", 1),
-            ("libraryPaths", 1),
-            ("optionalTargets", 1),
-            ("paths", 2),
+    fn mesboot_array_errors_keep_the_field_and_step_number() {
+        for (field, body) in [
+            ("argv", r#"{"run":{"argv":[0]}}"#),
+            ("files", r#"{"copyFiles":{"files":[0]}}"#),
+            ("roots", r#"{"stageRuntimeClosure":{"roots":[0]}}"#),
+            (
+                "names",
+                r#"{"compileApplicationTables":{"format":"launcher-app-id-v1","names":[0]}}"#,
+            ),
+            (
+                "packages",
+                r#"{"compileApplicationTables":{"format":"launcher-app-id-v1","names":[],"packages":[0]}}"#,
+            ),
+            (
+                "runtimes",
+                r#"{"compileApplicationTables":{"format":"launcher-app-id-v1","names":[],"packages":[],"runtimes":[0]}}"#,
+            ),
+            (
+                "libraryPaths",
+                r#"{"validateDynamicApplication":{"entry":"a","runtime":"r","libraryPaths":[0]}}"#,
+            ),
+            (
+                "optionalTargets",
+                r#"{"validateDynamicApplication":{"entry":"a","runtime":"r","libraryPaths":[],"optionalTargets":[0]}}"#,
+            ),
+            ("paths", r#"{"assertStatic":{"paths":[0]}}"#),
+            ("paths", r#"{"require":{"paths":[0]}}"#),
         ] {
-            let site = format!("string_array(o,\"{field}\").map_err(err)?");
+            let steps = Json::Arr(vec![
+                Step::MkDir { path: "a".into() }.to_json(),
+                crate::json::parse(body).unwrap(),
+            ]);
+            let error = decode_steps(&td_engine::allocation::Alloc::UNLIMITED, steps).unwrap_err();
             assert_eq!(
-                compact.match_indices(&site).count(),
-                count,
-                "array field {field:?} bypasses or duplicates the numbered wrapper"
+                error,
+                format!("mesboot step 2: `{field}' contains a non-string")
             );
         }
     }
@@ -6688,15 +6640,18 @@ mod tests {
             .find("pub fn run_mesboot()")
             .and_then(|at| shipped.get(at..))
             .expect("run_mesboot is in this file");
+        let (body, dispatch) = body.split_once("\nfn execute_steps(").unwrap();
         let at = |needle: &str| {
             body.find(needle)
                 .unwrap_or_else(|| panic!("{needle} is not called by run_mesboot"))
         };
         let parse = at("parse_payload_map(&text)");
         let alias = at("refuse_aliased_payloads(&inputs, &payloads)");
-        let steps = at("for (i, step) in steps.iter().enumerate()");
+        let call = at("execute_steps(&ctx, &recipe_name, steps)");
         assert!(parse < alias, "the map is parsed before it is checked");
-        assert!(alias < steps, "both guards run before the first step does");
+        assert!(alias < call, "both guards run before dispatch");
+        let at = |needle: &str| dispatch.find(needle).unwrap();
+        let steps = at("for (i, step) in steps.into_iter().enumerate()");
         // The glob guard is inside the step loop and per-pattern, so its position
         // is the other way round — but it must still run BEFORE the expansion it
         // gates, or it reports on matches already spliced into argv.
@@ -6721,12 +6676,12 @@ mod tests {
     fn only_the_six_typed_data_fields_use_the_data_expander() {
         let compact = compact_mesboot_dispatch();
         let sites = [
-            "ctx.expand_data(&field(o,\"input\")?)",
-            "ctx.expand_data(&field(o,\"from\")?)",
-            "ctx.expand_data(&field(o,\"file\")?)",
-            "ctx.expand_data_all(&string_array(o,\"roots\").map_err(err)?)",
-            "ctx.expand_data_all(&string_array(o,\"packages\").map_err(err)?)",
-            "ctx.expand_data_all(&string_array(o,\"runtimes\").map_err(err)?)",
+            "ctx.expand_data(&input)",
+            "ctx.expand_data(&from)",
+            "ctx.expand_data(&file)",
+            "ctx.expand_data_all(&roots)",
+            "ctx.expand_data_all(&packages)",
+            "ctx.expand_data_all(&runtimes)",
         ];
         assert_eq!(
             compact.match_indices("ctx.expand_data").count(),

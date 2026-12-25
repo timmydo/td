@@ -7492,17 +7492,11 @@ mod tests {
         );
         let builder = include_str!("../../../../builder/src/build.rs");
         let (_, dispatch) = builder
-            .split_once("    for (i, step) in steps.iter().enumerate() {")
+            .split_once("\nfn execute_steps(")
             .expect("builder step dispatch must remain identifiable");
         let (dispatch, _) = dispatch
             .split_once("\n    Ok(())\n}\n\n#[cfg(test)]")
             .expect("builder step dispatch must remain bounded");
-        let (_, edits) = builder
-            .split_once("fn parse_substitute_edits(")
-            .expect("builder substituteText parser must remain identifiable");
-        let (edits, _) = edits
-            .split_once("\n}\n\n")
-            .expect("builder substituteText parser must remain bounded");
         let count = |text: &str, methods: &[&str]| {
             methods
                 .iter()
@@ -7516,7 +7510,7 @@ mod tests {
             ".expand_data_all(",
         ];
         assert_eq!(
-            count(dispatch, &methods) + count(edits, &methods),
+            count(dispatch, &methods),
             expected.len(),
             "the builder and audit must expose the same number of template fields"
         );
@@ -7528,12 +7522,12 @@ mod tests {
         );
         let compact_dispatch: String = dispatch.split_whitespace().collect();
         for site in [
-            "ctx.expand_data(&field(o,\"input\")?)",
-            "ctx.expand_data(&field(o,\"from\")?)",
-            "ctx.expand_data(&field(o,\"file\")?)",
-            "ctx.expand_data_all(&string_array(o,\"roots\").map_err(err)?)",
-            "ctx.expand_data_all(&string_array(o,\"packages\").map_err(err)?)",
-            "ctx.expand_data_all(&string_array(o,\"runtimes\").map_err(err)?)",
+            "ctx.expand_data(&input)",
+            "ctx.expand_data(&from)",
+            "ctx.expand_data(&file)",
+            "ctx.expand_data_all(&roots)",
+            "ctx.expand_data_all(&packages)",
+            "ctx.expand_data_all(&runtimes)",
         ] {
             assert!(
                 compact_dispatch.contains(site),

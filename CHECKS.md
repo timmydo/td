@@ -781,8 +781,8 @@ still take every crate, as does any other builder path. Beside a crate the narro
 legs, and a builder path leaves the recipe-checks run unscoped either
 way.
 
-Five engine modules used by the control plane also owe the workspace
-Cargo legs. These are `application_spec.rs`, `debian_root.rs`,
+Six engine modules used by the control plane also owe the workspace
+Cargo legs. These are `application_spec.rs`, `build_step.rs`, `debian_root.rs`,
 `dynamic_application.rs`, `local_source.rs` and `ostree_deploy.rs`
 under `engine/src/`. The list is `CONTROL_ENGINE_SOURCES`. A missing or
 symlinked changed file, a roster reference to one of these filenames,

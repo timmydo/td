@@ -7874,6 +7874,7 @@ fn uncertain_compositor_path(reader: &str, before: &str, after: &str) -> bool {
 /// modules mounted by roster crates. Any new roster read cancels this rule.
 const CONTROL_ENGINE_SOURCES: &[&str] = &[
     "engine/src/application_spec.rs",
+    "engine/src/build_step.rs",
     "engine/src/debian_root.rs",
     "engine/src/dynamic_application.rs",
     "engine/src/local_source.rs",
