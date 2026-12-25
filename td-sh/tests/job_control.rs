@@ -698,10 +698,10 @@ fn an_ignored_interrupt_is_not_answered_later() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// A stage's `trap '' INT` holds for the stage where the terminal's interrupt ends
-/// a subshell of it that no longer ignores it.
+/// A stage's own trap decides whether it outlives an interrupt that ended its
+/// child, and not that of the shell around it.
 #[test]
-fn a_stage_that_ignores_an_interrupt_goes_on() -> Result<(), Box<dyn std::error::Error>> {
+fn a_stage_answers_an_interrupt_by_its_own_trap() -> Result<(), Box<dyn std::error::Error>> {
     for start in SHELLS {
         let mut shell = started(":", start)?;
         shell.say(
@@ -710,6 +710,16 @@ fn a_stage_that_ignores_an_interrupt_goes_on() -> Result<(), Box<dyn std::error:
         shell.transcript.until(b"READY\r\n");
         shell.terminal.master().write_all(INTERRUPT)?;
         shell.transcript.until(b"after=130\r\n");
+        shell.transcript.until(b"PROMPT ");
+        shell.say(
+            "trap '' INT; : | { trap - INT; ./child -c 'echo REA''DY; while :; do :; done'; \
+             echo mis''sed; }; echo aft''er=$?; trap - INT",
+        )?;
+        shell.transcript.until(b"READY\r\n");
+        shell.terminal.master().write_all(INTERRUPT)?;
+        let shown = shell.transcript.through(b"after=");
+        assert_eq!(position(&shown, b"missed"), None, "{start}");
+        shell.transcript.until(b"130\r\n");
         shell.transcript.until(b"PROMPT ");
     }
     Ok(())

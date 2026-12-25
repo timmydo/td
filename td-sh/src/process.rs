@@ -900,36 +900,14 @@ enum StageError {
 /// Whether the shell ASKING would itself have died of an interrupt, or gone back
 /// to its prompt. That is what decides both raising one from a dead child and
 /// letting one out of a clone: under `trap '' INT`, or a SIGINT ignored on entry,
-/// the signal would have done nothing to this process and there is no death to
-/// stand in for.
-fn dies_of_interrupt(sh: &Shell) -> bool {
-    // A job of a prompt and a stage under `trap '' INT` ignore it without telling
-    // the kernel, whose answer below is then their foreground's.
-    if sh.listening() == Interrupts::Deaf {
-        return false;
-    }
-    // A CONCURRENT stage may be holding the guard, and the guard's whole job is
-    // to make the answer `Ignore` -- so asking the kernel while one is standing
-    // reads this shell as uninterruptible when it is merely busy, and a Ctrl-C
-    // during a pipeline would abort nothing. What the guard SAVED is the honest
-    // answer: it only ever takes a signal it found at `Default`. The lock is held
-    // for the question too, since a spawn moves the disposition under it.
-    let guard = GUARD.lock();
-    if let Ok(g) = &guard {
-        if g.depth > 0 {
-            // By POSITION in `HELD`, not by index 0: SIGINT happens to be first
-            // today, and a signal prepended to that roster would otherwise
-            // silently answer this question with SIGQUIT's disposition.
-            let at = HELD.iter().position(|s| *s == SIGINT);
-            return at.and_then(|i| g.restore.get(i).copied()).unwrap_or(false);
-        }
-    }
-    matches!(
-        crate::sys::signal_get(SIGINT),
-        Ok(Some(
-            crate::sys::Disposition::Default | crate::sys::Disposition::Record
-        ))
-    )
+/// the signal would have done nothing to this shell and there is no death to stand
+/// in for.
+///
+/// Asked of the shell and never of the kernel, whose disposition is one for every
+/// thread: a stage or a job changes its traps without moving it, and a standing
+/// guard has it say `Ignore` of a shell that is only busy.
+fn dies_of_interrupt(sh: &mut Shell) -> bool {
+    sh.listening() != Interrupts::Deaf && crate::builtin::may_set_signal(sh, SIGINT)
 }
 
 /// End an in-process clone an interrupt reached, and answer whether the interrupt
@@ -1357,10 +1335,7 @@ fn is_own_redirected_compound(cmd: &Cmd) -> bool {
 /// guard with nothing left to die of it is lost outright.
 ///
 /// A disposition is PROCESS-global, so the guard is REFERENCE-COUNTED rather than
-/// per-command: the outermost holder takes it, the last one out puts it back,
-/// and `dies_of_interrupt` reads what was SAVED rather than the kernel, since a
-/// standing guard would have the kernel say this shell ignores SIGINT when it is
-/// only busy.
+/// per-command: the outermost holder takes it, and the last one out puts it back.
 ///
 /// Today nothing reaches a second `hold`, and saying otherwise would be the
 /// second wrong claim about this mechanism. `hold` returns early for any
