@@ -2854,8 +2854,8 @@ td-mta/src/postgres_read_values.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_receiving.rs	heap-owner	4
 td-mta/src/postgres_receiving.rs	unchecked-growth-or-clone	3
 td-mta/src/postgres_receiving/fanout.rs	heap-owner	1
-td-mta/src/postgres_receiving/fanout.rs	unchecked-growth-or-clone	10
-td-mta/src/postgres_receiving/input.rs	unchecked-growth-or-clone	3
+td-mta/src/postgres_receiving/fanout.rs	unchecked-growth-or-clone	8
+td-mta/src/postgres_receiving/input.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_recovery.rs	allocation-macro	1
 td-mta/src/postgres_recovery.rs	heap-owner	1
 td-mta/src/postgres_recovery.rs	unchecked-growth-or-clone	1
@@ -2917,6 +2917,7 @@ td-mta/src/preview_json_tests.rs	allocating-conversion	2
 td-mta/src/preview_json_tests.rs	allocation-macro	4
 td-mta/src/preview_json_tests.rs	unchecked-growth-or-clone	2
 td-mta/src/property_selection/json.rs	unchecked-growth-or-clone	1
+td-mta/src/receiving_data.rs	unchecked-growth-or-clone	2
 td-mta/src/receiving_headers.rs	direct-reservation	1
 td-mta/src/receiving_headers.rs	unchecked-growth-or-clone	5
 td-mta/src/root_headers_tests.rs	allocating-conversion	6

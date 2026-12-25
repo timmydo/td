@@ -91,27 +91,16 @@ pub(crate) fn prepare_observed(
     {
         return Err(Error::Policy);
     }
-    // Check the partition rather than trusting equal recipient counts. Repeated
-    // RCPT spellings remain legal, so compare sorted multisets including repeats.
-    let mut original = td_alloc::with_capacity_in(admission, total).map_err(|_| Error::Capacity)?;
-    for address in message
-        .receipt
-        .recipients
-        .iter()
-        .map_err(|_| Error::Integrity)?
+    let mut original = td_alloc::filled_vec(admission, total, "").map_err(|_| Error::Capacity)?;
+    let mut partition = td_alloc::filled_vec(admission, total, "").map_err(|_| Error::Capacity)?;
+    if !crate::receiving_input::partition(
+        message.receipt.recipients,
+        targets.iter().map(|t| t.recipients),
+        &mut original,
+        &mut partition,
+    )
+    .map_err(|_| Error::Integrity)?
     {
-        original.push(address.map_err(|_| Error::Integrity)?);
-    }
-    let mut partition =
-        td_alloc::with_capacity_in(admission, total).map_err(|_| Error::Capacity)?;
-    for target in targets {
-        for address in target.recipients.iter().map_err(|_| Error::Integrity)? {
-            partition.push(address.map_err(|_| Error::Integrity)?);
-        }
-    }
-    original.sort_unstable();
-    partition.sort_unstable();
-    if original != partition {
         return Err(Error::Policy);
     }
     super::preparation_time(first.binding, deadline)?;

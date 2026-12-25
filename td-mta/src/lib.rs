@@ -306,7 +306,9 @@ pub mod postgres_usage_audit;
 
 mod mailbox_name;
 pub mod postgres_mailbox_set;
+mod receiving_data;
 mod receiving_headers;
+mod receiving_input;
 
 pub mod smtp_data_encode;
 mod smtp_ehlo;
