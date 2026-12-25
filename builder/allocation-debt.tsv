@@ -862,7 +862,7 @@ td-agent/src/confirm.rs	allocation-macro	37
 td-agent/src/confirm.rs	unchecked-growth-or-clone	15
 td-agent/src/conversation.rs	allocating-constructor	1
 td-agent/src/conversation.rs	allocating-conversion	159
-td-agent/src/conversation.rs	allocation-macro	233
+td-agent/src/conversation.rs	allocation-macro	231
 td-agent/src/conversation.rs	heap-owner	3
 td-agent/src/conversation.rs	unchecked-growth-or-clone	361
 td-agent/src/cost.rs	allocating-conversion	1

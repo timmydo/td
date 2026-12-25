@@ -5846,10 +5846,20 @@ impl Session {
             Ok(timeout) => timeout,
             Err(why) => return Ok(Err(why)),
         };
-        if let Err(why) = self.explicit_access(started, "host_shell", Some(&command), "Run on host with full access".into(), vec![
-            tools::visible(&command), format!("Directory: {}", tools::visible(&workdir.display().to_string())),
-            "This command can read and change your home, credentials and host files, and use host services. It runs outside the filesystem and process boundaries. Stopping the shell cannot guarantee that its descendants stop.".into(),
-        ])? { return Ok(Err(why)); }
+        let admission = td_alloc::Alloc::UNLIMITED;
+        let details = match tools::host_card(&admission, &command, &workdir) {
+            Ok(details) => details,
+            Err(why) => return Ok(Err(why.to_string())),
+        };
+        if let Err(why) = self.explicit_access(
+            started,
+            "host_shell",
+            Some(&command),
+            "Run on host with full access".into(),
+            details,
+        )? {
+            return Ok(Err(why));
+        }
         if !self
             .setup
             .as_ref()

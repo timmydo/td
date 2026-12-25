@@ -7033,7 +7033,11 @@ directory and git tools, as far as the workspace has what they act on.
   main workspace conversation, disabled unless the person configures
   `host_commands = true`. The status row and prompt show that it is enabled.
   Each exact command requires a fresh human card showing full home, credential
-  and host-service authority, even in auto mode or under an allow rule. Deny
+  and host-service authority, even in auto mode or under an allow rule. The
+  card shows the command line by line, after what td-agent says of it and
+  never cut: one past 237 lines, 4,096 bytes a line or 128 KiB, or whose
+  directory takes a longer line, is refused unasked, and the model told to
+  send a shorter one. Deny
   rules still refuse it. There is no automatic host fallback after a jail
   failure. It runs outside filesystem and process namespaces with the normal
   scrubbed shell environment and bounded output/timeout (at most ten minutes).

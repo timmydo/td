@@ -1853,6 +1853,73 @@ pub fn mcp_card(
     ("Call an MCP server's tool".to_string(), card.done())
 }
 
+/// The lines of a `host_shell` command's card, the command last and line
+/// by line; or why there is no card, since what the person allows must be
+/// what they saw, with nothing cut.
+pub fn host_card(
+    admission: &td_alloc::Alloc,
+    command: &str,
+    workdir: &std::path::Path,
+) -> Result<Vec<String>, NoHostCard> {
+    let said = |text: std::fmt::Arguments<'_>| -> Result<(String, bool), NoHostCard> {
+        let line = td_alloc::format_in(admission, text).map_err(|_| NoHostCard::Memory)?;
+        let fits = line.len() <= td_ui::confirmations::DETAIL_BYTES;
+        Ok((line, fits))
+    };
+    let (warning, _) = said(format_args!("This command can read and change your home, credentials and host files, and use host services. It runs outside the filesystem and process boundaries. Stopping the shell cannot guarantee that its descendants stop."))?;
+    let (directory, fits) = said(format_args!("Directory: {}", Visible(workdir.display())))?;
+    if !fits {
+        return Err(NoHostCard::Directory);
+    }
+    let (heading, _) = said(format_args!("The command, to the end of this card:"))?;
+    let mut lines = Vec::new();
+    for line in [warning, directory, heading] {
+        td_alloc::push_in(admission, &mut lines, line)?;
+    }
+    let mut bytes = 0usize;
+    for piece in command.strip_suffix('\n').unwrap_or(command).split('\n') {
+        let (line, fits) = said(format_args!("{}", Visible(piece)))?;
+        bytes += line.len();
+        if !fits || bytes > CARD_BYTES || lines.len() >= CARD_LINES {
+            return Err(NoHostCard::Command);
+        }
+        td_alloc::push_in(admission, &mut lines, line)?;
+    }
+    Ok(lines)
+}
+
+/// Why a `host_shell` command has no card, as the model is told.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoHostCard {
+    Command,
+    Directory,
+    Memory,
+}
+
+impl From<td_alloc::Error> for NoHostCard {
+    fn from(_: td_alloc::Error) -> Self {
+        Self::Memory
+    }
+}
+
+impl std::fmt::Display for NoHostCard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const LINE: usize = td_ui::confirmations::DETAIL_BYTES;
+        match self {
+            Self::Command => write!(
+                f,
+                "the person must see the whole command to allow it, and this one is past what a card shows: {} lines, {LINE} bytes a line and {CARD_BYTES} in all. Nothing ran. Send a shorter command, or write a script with the file tools and run that",
+                CARD_LINES - 3
+            ),
+            Self::Directory => write!(
+                f,
+                "the person must see the whole directory to allow the command, and this one's path is past the {LINE} bytes a line of a card shows. Nothing ran. Give a directory with a shorter path"
+            ),
+            Self::Memory => f.write_str("there is no memory for the command's card. Nothing ran"),
+        }
+    }
+}
+
 /// The card that asks the human whether `call` may run (DESIGN.md §11):
 /// its title and the exact action, line by line, what it runs before the
 /// lists it runs over.
@@ -3189,6 +3256,45 @@ mod tests {
             expected: None,
         });
         assert!(lines.contains(&"+ the new text".to_string()), "{lines:?}");
+    }
+
+    /// A `host_shell` card shows its command line by line and whole, or
+    /// there is none.
+    #[test]
+    fn a_host_card_shows_the_command_whole_or_is_refused() {
+        let unlimited = td_alloc::Alloc::UNLIMITED;
+        let host_card = |command: &str, workdir: &str| {
+            host_card(&unlimited, command, std::path::Path::new(workdir))
+        };
+        let lines = host_card("cd src\nmake \u{202e}all\n", "/home/p").unwrap();
+        assert_eq!(lines[1], "Directory: /home/p");
+        assert_eq!(lines[3..], ["cd src", "make <U+202E>all"]);
+        let script = "echo a long enough line of a script\n".repeat(CARD_LINES - 3);
+        let whole = host_card(&script, "/").unwrap();
+        for lines in [&whole, &host_card(&"x".repeat(4096), "/").unwrap()] {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            td_ui::confirmations::Model::new("t", "Allow", &lines, (), 0u64).unwrap();
+        }
+        assert_eq!(whole[3..].join("\n") + "\n", script);
+        for long in [
+            format!("{script}echo one more\n"),
+            "x".repeat(4097),
+            format!("{}\n", "x".repeat(4096)).repeat(33),
+        ] {
+            let why = host_card(&long, "/").unwrap_err();
+            assert_eq!(why, NoHostCard::Command);
+            assert!(why.to_string().contains("Send a shorter command"), "{why}");
+        }
+        // The directory too is shown whole, as it is shown.
+        let most = "d".repeat(4096 - "Directory: /".len());
+        let lines = host_card("ls", &format!("/{most}")).unwrap();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        td_ui::confirmations::Model::new("t", "Allow", &lines, (), 0u64).unwrap();
+        for long in [format!("/{most}d"), format!("/{}", "\u{202e}".repeat(600))] {
+            assert_eq!(host_card("ls", &long), Err(NoHostCard::Directory));
+        }
+        let none = super::host_card(&td_alloc::Alloc::new(0), "ls", std::path::Path::new("/"));
+        assert_eq!(none, Err(NoHostCard::Memory));
     }
 
     /// A served program's argv is shown so that two never look alike: a

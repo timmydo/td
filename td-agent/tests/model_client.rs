@@ -10390,6 +10390,40 @@ fn host_execution_is_disabled_by_default() {
         .any(|(_, result, error)| *error && result.contains("host_shell is disabled")));
 }
 
+/// A command too long for its card is refused at once: no card is asked
+/// that cannot be answered.
+#[test]
+fn a_host_command_its_card_cannot_show_is_refused_unasked() {
+    let command = format!("echo {}", "x".repeat(5000));
+    let mut h = Harness::new_in(
+        "host-long",
+        Role::Conversation,
+        Some("scratch"),
+        false,
+        vec![
+            access_reply(
+                "host_shell",
+                td_json::Json::Obj(vec![
+                    ("command".into(), command.into()),
+                    ("workdir".into(), "/".into()),
+                ]),
+            ),
+            Reply::sse("stream-sonnet.sse"),
+            Reply::ok("title.json"),
+        ],
+    );
+    h.setup(Client {
+        host_commands: true,
+        ..Client::default()
+    });
+    h.say("Run it.");
+    let (events, outcome, _) = h.turn();
+    assert_eq!(outcome, "replied", "{}", h.said());
+    assert!(results(&events)
+        .iter()
+        .any(|(_, result, error)| *error && result.contains("Send a shorter command")));
+}
+
 #[test]
 fn host_execution_requires_a_human_even_in_auto_and_can_be_refused() {
     let owned = td_fs::TempDir::new("host-command").unwrap();
@@ -10423,6 +10457,7 @@ fn host_execution_requires_a_human_even_in_auto_and_can_be_refused() {
     let (call, title, details) = h.until_ask();
     assert_eq!(title, "Run on host with full access");
     assert!(details.iter().any(|line| line.contains("credentials")));
+    assert_eq!(details.last().unwrap(), "echo reached > proof");
     assert!(!root.join("proof").exists());
     h.down(&Down::Decision {
         call,
