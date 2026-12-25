@@ -2117,8 +2117,9 @@ tables, preformatted text, emphasis, code, links joined against the
 page's base and each image as its `alt` text in brackets, each element
 written with its `id`, so a link within the page finds its target in
 the view; other containers pass their content on, and scripts, styles,
-forms and their controls, navigation, asides, footers, frames, media,
-drawings, and elements `hidden` or `aria-hidden`, are left out. Each
+forms and their controls, a `datalist`'s choices, navigation, asides,
+footers, frames, media, drawings, the unparsed markup in `noembed` and
+`noframes`, and elements `hidden` or `aria-hidden`, are left out. Each
 walk over the tree visits a node once, so td-html's bounds
 (`MAX_NODES`, `MAX_DEPTH`) bound the choosing and the writing; the
 markup is held to `MAX_MARKUP`, cut in text or between tags, never in

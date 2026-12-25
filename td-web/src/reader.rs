@@ -218,7 +218,8 @@ fn shape(element: &Element) -> Shape {
     match name {
         "head" | "script" | "style" | "noscript" | "template" | "nav" | "aside" | "footer"
         | "form" | "button" | "input" | "select" | "textarea" | "label" | "iframe" | "object"
-        | "embed" | "canvas" | "video" | "audio" | "dialog" | "menu" => Shape::Skip,
+        | "embed" | "canvas" | "video" | "audio" | "dialog" | "menu" | "datalist" | "noembed"
+        | "noframes" => Shape::Skip,
         "h1" => Shape::Tag("h1"),
         "h2" => Shape::Tag("h2"),
         "h3" => Shape::Tag("h3"),
@@ -634,6 +635,25 @@ mod tests {
             body.starts_with("<div><h1>Head</h1>"),
             "no second title: {body}"
         );
+    }
+
+    /// What a page never shows, a control's choices and the unparsed
+    /// markup for browsers without frames or plugins, is neither written
+    /// nor scored.
+    #[test]
+    fn choices_and_fallback_markup_are_left_out() {
+        let few = format!("<p>{}</p>", words(10)).repeat(3);
+        let long = words(200);
+        for hidden in [
+            format!("<datalist><option>{long}</option><p>{long}</p></datalist>"),
+            format!("<noembed><p>{long}</p></noembed>"),
+            format!("<noframes><p>{long}</p></noframes>"),
+        ] {
+            let page = format!("<article>{hidden}{few}</article>");
+            assert_eq!(body_of(&read(&page)), format!("<div>{few}</div>"), "{page}");
+            let page = format!("<div>{hidden}</div><article>{few}</article>");
+            assert_eq!(body_of(&read(&page)), format!("<div>{few}</div>"), "{page}");
+        }
     }
 
     /// The markup is held to its bound, ended by `CUT_NOTE` where cut.
