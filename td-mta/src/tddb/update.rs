@@ -248,17 +248,16 @@ impl Updates {
 }
 
 impl Plan for Updates {
-    fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
-        let mut calls = Calls::new(budget)?;
+    fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error> {
         if self.items.is_empty() {
-            return Ok(calls);
+            return Ok(());
         }
         for item in &self.items {
             calls.id(&item.email)?;
         }
         calls.add_ids("emails_touch", None)?;
-        let left = by_folder(&mut calls, "memberships_remove", &self.removed)?;
-        let gained = by_folder(&mut calls, "memberships_add", &self.added)?;
+        let left = by_folder(calls, "memberships_remove", &self.removed)?;
+        let gained = by_folder(calls, "memberships_add", &self.added)?;
         let (mut keyword_rows, mut keyword_calls, mut held) = (0u64, 0u64, 0u64);
         for keyword in [SEEN, FLAGGED] {
             for (name, value) in [("keywords_add", true), ("keywords_remove", false)] {
@@ -301,7 +300,7 @@ impl Plan for Updates {
             calls.id(folder)?;
         }
         calls.add_ids("mailboxes_touch", Some(Value::Uint(batch.changed)))?;
-        Ok(calls)
+        Ok(())
     }
 }
 

@@ -47,8 +47,9 @@ struct Link<'s> {
 
 /// A change as one snapshot decided it.
 pub(super) trait Plan {
-    /// What it writes, in order; nothing if the account already is as asked.
-    fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error>;
+    /// Add what it writes, in order; nothing if the account already is as
+    /// asked.
+    fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error>;
 }
 
 pub(super) struct Done<P> {
@@ -130,7 +131,8 @@ impl Changes<'_> {
                 }
                 Ok(Ok((last, plan(db, last)?)))
             })??;
-            let calls = plan.calls(service.budget)?;
+            let mut calls = Calls::new(service.budget)?;
+            plan.calls(&mut calls)?;
             let next = if calls.list.is_empty() {
                 Ok(last)
             } else {
@@ -186,18 +188,17 @@ impl Changes<'_> {
         .map(Arg::Value);
         let budget = self.service.budget;
         let mut args = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
+        let mut arg = |arg| args.try_push(arg).map_err(|_| Error::Capacity);
         for call in &calls.list {
-            let mut row = [Arg::Value(Value::Null); 6];
-            let values = [account, Value::Uint(next)];
-            let values = values.into_iter().chain(call.values.into_iter().flatten());
-            let ids = calls.ids.get(call.ids.clone()).ok_or(Error::Corrupt)?;
-            let ids = (!call.ids.is_empty()).then_some(Arg::Array(ids));
-            let mut used = 0;
-            for (slot, arg) in row.iter_mut().zip(values.map(Arg::Value).chain(ids)) {
-                *slot = arg;
-                used += 1;
+            let values = calls.values.get(call.values.clone());
+            let values = values.ok_or(Error::Corrupt)?.iter().copied();
+            for value in [account, Value::Uint(next)].into_iter().chain(values) {
+                arg(Arg::Value(value))?;
             }
-            args.try_push((row, used)).map_err(|_| Error::Capacity)?;
+            if !call.items.is_empty() {
+                let items = calls.items.get(call.items.clone());
+                arg(Arg::Array(items.ok_or(Error::Corrupt)?))?;
+            }
         }
         let mut all = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
         let mut add = |name, args| {
@@ -206,52 +207,63 @@ impl Changes<'_> {
                 .map_err(|_| Error::Capacity)
         };
         add("publish_begin", begin.as_slice())?;
-        for (call, (row, used)) in calls.list.iter().zip(&args) {
-            add(call.name, row.get(..*used).ok_or(Error::Corrupt)?)?;
+        let mut rest = args.as_slice();
+        for call in &calls.list {
+            let used = call.values.len() + 2 + usize::from(!call.items.is_empty());
+            let (own, after) = rest.split_at_checked(used).ok_or(Error::Corrupt)?;
+            add(call.name, own)?;
+            rest = after;
         }
         Ok(db.publish(&all, until(self.job), |_, _| next))
     }
 }
 
 /// The calls of one transaction after `publish_begin`. Each takes the
-/// account and the number of the change, then its own values and ids.
+/// account and the number of the change, then its own values, then its list
+/// if it has one.
 pub(super) struct Calls<'a> {
-    ids: BudgetVec<Value<'a>>,
-    list: BudgetVec<Call<'a>>,
+    values: BudgetVec<Value<'a>>,
+    items: BudgetVec<Value<'a>>,
+    list: BudgetVec<Call>,
 }
 
-struct Call<'a> {
+struct Call {
     name: &'static str,
-    values: [Option<Value<'a>>; 3],
-    /// Which of the ids are its own; none if it takes no list.
-    ids: Range<usize>,
+    /// Which of the values are its own.
+    values: Range<usize>,
+    /// Which of the items are its own; none if it takes no list.
+    items: Range<usize>,
 }
 
 impl<'a> Calls<'a> {
     pub(super) fn new(budget: &Budget) -> Result<Self, Error> {
+        let new = || BudgetVec::new(budget).map_err(|_| Error::Capacity);
         Ok(Self {
-            ids: BudgetVec::new(budget).map_err(|_| Error::Capacity)?,
+            values: new()?,
+            items: new()?,
             list: BudgetVec::new(budget).map_err(|_| Error::Capacity)?,
         })
     }
 
-    /// Give the next call to be added this id too.
+    /// Put this id in the list of the next call to be added.
     pub(super) fn id(&mut self, id: &'a Id) -> Result<(), Error> {
-        self.ids
+        self.items
             .try_push(Value::Bytes(id))
             .map_err(|_| Error::Capacity)
     }
 
-    pub(super) fn add(
-        &mut self,
-        name: &'static str,
-        values: [Option<Value<'a>>; 3],
-    ) -> Result<(), Error> {
-        let start = self.list.last().map_or(0, |call| call.ids.end);
+    pub(super) fn add(&mut self, name: &'static str, values: &[Value<'a>]) -> Result<(), Error> {
+        let (first, item) = self
+            .list
+            .last()
+            .map_or((0, 0), |call| (call.values.end, call.items.end));
+        self.values
+            .try_extend_from_slice(values)
+            .map_err(|_| Error::Capacity)?;
         let call = Call {
             name,
-            values,
-            ids: start..self.ids.len(),
+            values: first..self.values.len(),
+            items: item..self.items.len(),
         };
         self.list.try_push(call).map_err(|_| Error::Capacity)
     }
@@ -262,10 +274,10 @@ impl<'a> Calls<'a> {
         name: &'static str,
         value: Option<Value<'a>>,
     ) -> Result<bool, Error> {
-        let start = self.list.last().map_or(0, |call| call.ids.end);
-        let some = start < self.ids.len();
+        let start = self.list.last().map_or(0, |call| call.items.end);
+        let some = start < self.items.len();
         if some {
-            self.add(name, [value, None, None])?;
+            self.add(name, value.as_slice())?;
         }
         Ok(some)
     }

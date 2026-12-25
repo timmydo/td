@@ -198,10 +198,9 @@ fn distinct(
 }
 
 impl Plan for Deletions {
-    fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
-        let mut calls = Calls::new(budget)?;
+    fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error> {
         if self.items.is_empty() {
-            return Ok(calls);
+            return Ok(());
         }
         if !self.counts.fits() {
             return Err(Error::Capacity);
@@ -209,40 +208,24 @@ impl Plan for Deletions {
         // Each call goes on numbering the changes where the last one ended.
         let mut first = 0u64;
         for item in self.items.iter().filter(|item| item.wide) {
-            let values = [
-                Some(Value::Uint(first)),
-                Some(Value::Bytes(&item.email)),
-                None,
-            ];
-            calls.add("email_destroy_wide", values)?;
+            let values = [Value::Uint(first), Value::Bytes(&item.email)];
+            calls.add("email_destroy_wide", &values)?;
             first += 1;
         }
         let narrow = self.items.iter().filter(|item| !item.wide);
         let narrow = narrow.map(|item| &item.email);
-        first = in_parts(
-            &mut calls,
-            "email_destroy",
-            first,
-            DESTROY_CALL_EMAILS,
-            narrow,
-        )?;
+        first = in_parts(calls, "email_destroy", first, DESTROY_CALL_EMAILS, narrow)?;
         let folders = self.folders.iter();
-        first = in_parts(&mut calls, "mailboxes_touch", first, u64::MAX, folders)?;
+        first = in_parts(calls, "mailboxes_touch", first, u64::MAX, folders)?;
         let threads = self.threads.iter();
-        in_parts(
-            &mut calls,
-            "threads_settle",
-            first,
-            SETTLE_CALL_THREADS,
-            threads,
-        )?;
+        in_parts(calls, "threads_settle", first, SETTLE_CALL_THREADS, threads)?;
         for blobs in self.blobs.chunks(RETIRE_CALL_BLOBS as usize) {
             for blob in blobs {
                 calls.id(blob)?;
             }
             calls.add_ids("blobs_retire", None)?;
         }
-        Ok(calls)
+        Ok(())
     }
 }
 

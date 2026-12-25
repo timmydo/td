@@ -314,8 +314,8 @@ fn a_device_revoked_meanwhile_is_not_told_what_another_one_did() {
 fn a_device_revoked_before_a_change_is_not_told_that_there_is_none() {
     struct Nothing;
     impl Plan for Nothing {
-        fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
-            Calls::new(budget)
+        fn calls<'a>(&'a self, _: &mut Calls<'a>) -> Result<(), Error> {
+            Ok(())
         }
     }
     let site = Site::new();

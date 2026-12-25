@@ -16,7 +16,6 @@ use crate::{
         MailboxDeleteRequest, MailboxDeleteResult, MailboxResults, UploadError,
     },
 };
-use td_alloc::Budget;
 use td_db_client::wire::Arg;
 use td_db_types::Value;
 use td_mta_schema::snapshot::{self, rows, singleton};
@@ -164,29 +163,23 @@ impl MailboxMutator for Changes<'_> {
 }
 
 impl Plan for Creations<'_> {
-    fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
-        let mut calls = Calls::new(budget)?;
+    fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error> {
         let made = self.entries.iter().zip(&self.results);
         let made = made.filter(|(_, result)| matches!(result, ResultEntry::Created(_)));
         for (ordinal, (entry, _)) in (0u64..).zip(made) {
-            let values = [
-                Some(Value::Uint(ordinal)),
-                Some(Value::Bytes(&entry.id)),
-                entry.name.map(Value::Text),
-            ];
-            calls.add("mailbox_create", values)?;
+            let name = entry.name.map_or(Value::Null, Value::Text);
+            let values = [Value::Uint(ordinal), Value::Bytes(&entry.id), name];
+            calls.add("mailbox_create", &values)?;
         }
-        Ok(calls)
+        Ok(())
     }
 }
 
 impl Plan for Deletion {
-    fn calls<'a>(&'a self, budget: &'a Budget) -> Result<Calls<'a>, Error> {
-        let mut calls = Calls::new(budget)?;
+    fn calls<'a>(&'a self, calls: &mut Calls<'a>) -> Result<(), Error> {
         if self.result == MailboxDeleteResult::Destroyed {
-            let folder = Some(Value::Bytes(&self.folder));
-            calls.add("mailbox_destroy", [folder, None, None])?;
+            calls.add("mailbox_destroy", &[Value::Bytes(&self.folder)])?;
         }
-        Ok(calls)
+        Ok(())
     }
 }
