@@ -24,6 +24,16 @@ to. Until `td-mta serve` runs on td-db:
   and cannot convert it in place. An urgent fix for it is made on a branch
   from the last main commit that holds that service with its deploy tool,
   or from the revision the server runs;
+- the code for td-db is not called by `td-mta serve`. It receives messages
+  and answers JMAP requests that read folders and messages. It does not yet
+  search text, report changes, threads or submissions, change anything over
+  JMAP, take uploads, send, renew certificates or offer operator commands;
+- a full account is refused when the sender names it, and the others still
+  receive the message. When an account turns out to be full only after the
+  message has arrived, the message is refused for all its accounts,
+  temporarily. Nothing is stored then, so no account gets it twice when the
+  sender tries again. This ends with the notice to a full account: it is told
+  that it missed a message, and the others receive theirs at once;
 - where another document of this crate describes PostgreSQL, it describes
   that service, and this document wins for anything new.
 

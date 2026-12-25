@@ -1,21 +1,68 @@
 //! The mail service against a real, fresh store.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-use super::{MailSchema, RoleSocket};
-use crate::ports::Error;
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+use super::{view::View, Api, Backend, Limits, MailSchema, Quotas, RoleSocket, Selection, Service};
+use crate::{
+    admission::{logical, timers::NetworkLimits, DiskLimits, ViewMode, WorkLimits},
+    clock::RuntimeClock,
+    config::{
+        endpoint::Origin,
+        identities::AccountView,
+        routing::{AliasSlot, Builder, DomainSlot, Routing},
+        syntax::Location,
+    },
+    device_credentials::{self, DevicePassword, Presented},
+    dkim, dmarc,
+    http_request::Framing,
+    https_api::Request,
+    https_api_storage::RequestMemory,
+    https_download::Failure as Unserved,
+    ids::{AccountId, EmailId, MailboxId, StoreEpoch},
+    jmap_session::{Concurrency, Session as JmapSession},
+    ownership::SlotState,
+    ports::{Clock, CommitFailure, Deadline, Error, FlushProgress, IoProgress, Transport},
+    sender_authentication::Observed,
+    smtp_receiving::Control,
+    smtp_session::{Pending, Session, Settings},
+    smtp_storage::{Begin, Failure as Refusal, Job, Storage},
+    spf,
+    storage::read::{EmailQuery, EmailScope},
+    store_fs::{tests::Fixture, RequestSpool, ResponseCoordinator},
+    tls_policy::tests::https_tests::base64,
+    wire,
+};
 use std::{
-    path::Path,
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
-use td_alloc::Budget;
+use td_alloc::{Alloc, Budget};
 use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
 use td_db_client::{client, wire::Arg, wire::CallIn};
 use td_db_types::Value;
+use td_json::{json, Json};
 use td_mta_schema::write::{Failure, Role, Writer};
 
+mod relay;
 mod store_server;
+use relay::{Cut, Relay};
 use store_server::Store;
 
 const EPOCH: [u8; 16] = [7; 16];
+const VERSION: [u8; 16] = [9; 16];
+const ALICE: AccountId = AccountId::from_bytes([1; 16]);
+const BOB: AccountId = AccountId::from_bytes([2; 16]);
+const HOST: &str = "mx.example.test";
+const MESSAGE: &str = "From: Carol <carol@sender.test>\r\n\
+To: alice@example.test\r\n\
+Subject: Lunch\r\n\
+Message-ID: <first@sender.test>\r\n\r\n\
+At noon?\r\n";
 
 fn budget() -> Budget {
     Budget::new(512 << 20).unwrap()
@@ -41,6 +88,381 @@ fn call(db: &mut Writer<'_, RoleSocket>, name: &str, args: &[Value<'_>]) -> Resu
         args: &args,
     }];
     db.publish(&calls, |_| 5000, |_, _| ())
+}
+
+/// A store with a selected configuration, the accounts of Alice and Bob,
+/// and one device of each.
+struct Site {
+    mail: MailSchema,
+    budget: Budget,
+    store: Store,
+    run: PathBuf,
+    password: DevicePassword,
+    bobs: DevicePassword,
+}
+
+impl Site {
+    fn new() -> Self {
+        use Value::{Blob, Bool, Bytes, Null, Text, Time, Uint};
+        let budget = budget();
+        let mail = MailSchema::load(&budget).unwrap();
+        let mut store = Store::create();
+        store.start();
+        let mut entropy = SystemEntropy::try_new().unwrap();
+        let (device, password) = device_credentials::generate(ALICE, &mut entropy).unwrap();
+        let (other, bobs) = device_credentials::generate(BOB, &mut entropy).unwrap();
+        let mut db = connect(&mail, &store.run(), Role::Owner, &budget);
+        call(&mut db, "store_install", &[Bytes(&EPOCH)]).unwrap();
+        let text = b"configuration";
+        let mut hash = Provider.sha256().unwrap();
+        hash.update(text).unwrap();
+        let sum = hash.finish().unwrap();
+        db.blob_begin(text.len() as u64, &sum, 5000).unwrap();
+        db.blob_data(text).unwrap();
+        let content = db.blob_end().unwrap();
+        let version = [
+            Bytes(&VERSION),
+            Uint(text.len() as u64),
+            Bytes(&sum),
+            Blob(&content),
+            Bytes(&EPOCH),
+        ];
+        call(&mut db, "config_version_add", &version).unwrap();
+        let select = [
+            Bytes(&[3; 16]),
+            Bytes(&[4; 32]),
+            Uint(0),
+            Bytes(&VERSION),
+            Bytes(&sum),
+            Bytes(&EPOCH),
+        ];
+        call(&mut db, "selection_publish", &select).unwrap();
+        for account in [ALICE, BOB] {
+            let create = [
+                Bytes(account.as_bytes()),
+                Bytes(&[5; 16]),
+                Text("Inbox"),
+                Null,
+                Text("inbox"),
+                Uint(0),
+                Bool(true),
+                Bytes(&EPOCH),
+            ];
+            call(&mut db, "account_create", &create).unwrap();
+        }
+        for (account, device) in [(ALICE, device), (BOB, other)] {
+            let create = [
+                Bytes(account.as_bytes()),
+                Bytes(device.id.as_bytes()),
+                Bytes(&device.salt),
+                Bytes(&device.verifier),
+                Text("laptop"),
+                Time(0),
+                Bytes(&[6; 32]),
+                Bytes(&EPOCH),
+            ];
+            call(&mut db, "device_create", &create).unwrap();
+        }
+        drop(db);
+        Self {
+            run: store.run(),
+            mail,
+            budget,
+            store,
+            password,
+            bobs,
+        }
+    }
+
+    fn service(&self) -> Service<'_> {
+        Service {
+            schema: &self.mail,
+            run: &self.run,
+            budget: &self.budget,
+            epoch: StoreEpoch::from_bytes(EPOCH),
+            selection: Selection {
+                generation: 1,
+                version: VERSION,
+            },
+            quotas: Quotas {
+                body_bytes: 1 << 30,
+                blob_count: 100_000,
+            },
+        }
+    }
+}
+
+fn routing<V>(run: impl FnOnce(&Routing<'_>) -> V) -> V {
+    let (mut text, mut domains) = ([0; 1024], [DomainSlot::EMPTY; 1]);
+    let mut aliases = [AliasSlot::EMPTY; 2];
+    let at = Location {
+        line: NonZeroU32::new(1).unwrap(),
+        column: 1,
+    };
+    let mut routes = Builder::new(&mut text, &mut domains, &mut aliases).unwrap();
+    routes.account(ALICE, at).unwrap();
+    routes.account(BOB, at).unwrap();
+    routes.postmaster(ALICE, at).unwrap();
+    routes.domain("example.test", at).unwrap();
+    routes.alias("alice@example.test", ALICE, at).unwrap();
+    routes.alias("bob@example.test", BOB, at).unwrap();
+    run(&routes.finish().unwrap())
+}
+
+/// The last SMTP reply to `mail`, sent as one transaction.
+fn send(
+    service: Service<'_>,
+    to: &[&str],
+    mail: &str,
+    mut observed: Option<Observed>,
+    milliseconds: u64,
+) -> String {
+    let clock = Arc::new(RuntimeClock::new());
+    let limits = Limits {
+        message_bytes: 1 << 20,
+        header_bytes: 64 << 10,
+        recipients: 100,
+        work: WorkLimits::default(),
+    };
+    let accounts = [ALICE, BOB];
+    let backend = Backend::new(service, &accounts, limits, clock.clone(), 1).unwrap();
+    let now = clock.sample().unwrap().monotonic;
+    let deadline = Deadline::after(now, milliseconds).unwrap();
+    let mut entropy = SystemEntropy::try_new().unwrap();
+    let mut input = String::from("EHLO sender.test\r\nMAIL FROM:<carol@sender.test>\r\n");
+    for address in to {
+        input += &format!("RCPT TO:<{address}>\r\n");
+    }
+    input += &format!("DATA\r\n{mail}.\r\n");
+    routing(|routes| {
+        let allocation = Alloc::UNLIMITED;
+        let settings = Settings {
+            allocation: &allocation,
+            hostname: HOST,
+            message_bytes: limits.message_bytes,
+            trace_bytes: crate::smtp_storage::trace_allowance(HOST).unwrap(),
+            recipients: limits.recipients,
+            starttls: false,
+        };
+        let mut session = Session::new(routes, settings).unwrap();
+        let (mut rest, mut job, mut last) = (input.as_bytes(), None, String::new());
+        loop {
+            match session.pending() {
+                Pending::Input if rest.is_empty() => return last,
+                Pending::Input => {
+                    let used = session.feed(rest).unwrap();
+                    rest = &rest[used..];
+                }
+                Pending::Reply { bytes, .. } => {
+                    last = String::from_utf8(bytes.to_vec()).unwrap();
+                    session.reply_sent().unwrap();
+                    if last.starts_with(['4', '5']) {
+                        return last;
+                    }
+                }
+                Pending::Recipient {
+                    account,
+                    declared_bytes,
+                } => {
+                    let check = backend.recipient(account, declared_bytes, deadline);
+                    let check = check.map_err(|_| Error::Busy);
+                    session.recipient_checked(check).unwrap();
+                }
+                Pending::BeginData { .. } => {
+                    let begin = Begin {
+                        admission: Alloc::UNLIMITED,
+                        config_generation: 1,
+                        peer: "192.0.2.1".parse().unwrap(),
+                        tls: crate::format::row::ReceiptTls::Plain,
+                        clock: clock.clone(),
+                        session: &session,
+                        header_bytes: limits.header_bytes,
+                        deadline,
+                    };
+                    let begun = backend.begin(begin, &mut entropy);
+                    let ready = begun.map(|begun| job = Some(begun));
+                    session.data_ready(ready.map_err(|_| Error::Busy)).unwrap();
+                }
+                Pending::Data(bytes) => {
+                    job.as_mut().unwrap().write(bytes).unwrap();
+                    session.data_written(Ok(())).unwrap();
+                }
+                Pending::Commit => {
+                    let mut job = job.take().unwrap();
+                    match observed.take() {
+                        Some(observed) => job.prepare_authenticated(deadline, observed),
+                        None => job.prepare(deadline),
+                    }
+                    .unwrap();
+                    let outcome = match job.commit() {
+                        Ok(completion) => completion.outcome,
+                        Err(Refusal::Refused(error)) => Err(CommitFailure::Rejected(error)),
+                        Err(other) => panic!("{other:?}"),
+                    };
+                    session.committed(outcome).unwrap();
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    })
+}
+
+fn deliver(service: Service<'_>, to: &[&str], mail: &str) {
+    let reply = send(service, to, mail, None, 30_000);
+    assert!(reply.starts_with("250 "), "{reply}");
+}
+
+/// Takes a whole request at once and keeps the response.
+struct Wire(Vec<u8>);
+impl Transport for Wire {
+    fn read(&mut self, _: &mut [u8]) -> Result<IoProgress, Error> {
+        Err(Error::Invalid)
+    }
+    fn write(&mut self, bytes: &[u8]) -> Result<IoProgress, Error> {
+        self.0.extend_from_slice(bytes);
+        Ok(IoProgress::Bytes(bytes.len()))
+    }
+    fn flush(&mut self) -> Result<FlushProgress, Error> {
+        Ok(FlushProgress::Complete)
+    }
+    fn close(&mut self) -> Result<FlushProgress, Error> {
+        Ok(FlushProgress::Complete)
+    }
+    fn abort(&mut self) {}
+}
+
+fn local(id: impl wire::LocalId) -> String {
+    let mut text = [0; wire::IdKind::WIRE_BYTES];
+    wire::encode_id(id, &mut text).unwrap().to_owned()
+}
+
+/// The body of the answer to `calls` on Alice's account.
+fn request(service: Service<'_>, password: &[u8], calls: Json) -> Result<Json, Error> {
+    let files = Fixture::new();
+    let mut root = files.locked();
+    let clock = Arc::new(RuntimeClock::new());
+    let now = clock.sample().unwrap().monotonic;
+    let deadline = Deadline::after(now, 30_000).unwrap();
+    let spool = RequestSpool::open(&mut root, clock.clone(), deadline).unwrap();
+    let resources = crate::limits::Limits::default().plan().unwrap();
+    let plan = DiskLimits::default()
+        .plan(
+            &resources,
+            WorkLimits::default(),
+            ViewMode::OnlineBackground,
+        )
+        .unwrap();
+    let mut states = [const { SlotState::EMPTY }; 4];
+    let mut cells = [const { logical::Cell::EMPTY }; 4];
+    let responses =
+        ResponseCoordinator::new(spool, &plan, &mut states, &mut cells, clock.clone()).unwrap();
+    let session = JmapSession::mail_access(
+        Origin::parse_jmap("https://mail.example.test").unwrap(),
+        AccountView {
+            id: ALICE,
+            username: "alice",
+            name: "Alice",
+        },
+        &resources,
+        Concurrency {
+            uploads: 1,
+            requests: 1,
+        },
+    )
+    .unwrap();
+    let api = Api {
+        service,
+        account: ALICE,
+        responses: &responses,
+        resources: &resources,
+        memory: &RequestMemory::new(&resources).unwrap(),
+        session: &session,
+        response_maximum: plan.disk().response_bytes,
+        clock: &clock,
+        timeouts: &NetworkLimits::default().plan(&plan).unwrap(),
+    };
+    let body = json!({
+        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+        "methodCalls": calls,
+    })
+    .to_string();
+    let login = base64(&[b"alice:".as_slice(), password].concat());
+    let credentials = crate::http_auth::parse_basic(Some(&format!("Basic {login}"))).unwrap();
+    let request = Request {
+        keep_alive: false,
+        device: Presented::parse(password).unwrap().id(),
+        credentials: &credentials,
+        framing: Framing::Length(body.len() as u64),
+        prefix: body.as_bytes(),
+        expect_continue: false,
+        deadline,
+    };
+    let mut wire = Wire(Vec::new());
+    match api.serve(&request, &mut wire, &Control::default()) {
+        Ok(_) => {}
+        Err(Unserved::Before(error)) => return Err(error),
+        Err(error) => panic!("{error:?}"),
+    }
+    let split = wire.0.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&wire.0[..split]).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    Ok(td_json::parse_slice(&wire.0[split + 4..]).unwrap())
+}
+
+/// The methods' answers to one request of Alice's device.
+fn jmap(site: &Site, calls: Json) -> Vec<Json> {
+    let body = request(site.service(), site.password.expose(), calls).unwrap();
+    let answers = &body["methodResponses"];
+    (0..answers.as_array().unwrap().len())
+        .map(|index| answers[index][1].clone())
+        .collect()
+}
+
+/// What `read` finds in one snapshot of the mail of `account`.
+fn view<V>(site: &Site, account: AccountId, read: impl FnOnce(&mut View<'_, '_>) -> V) -> V {
+    let mut entropy = SystemEntropy::try_new().unwrap();
+    let password = if account == ALICE {
+        &site.password
+    } else {
+        &site.bobs
+    };
+    let device = Presented::parse(password.expose()).unwrap();
+    let end = Instant::now() + Duration::from_secs(300);
+    site.service()
+        .view(account, &device, end, &mut entropy, read)
+        .unwrap()
+}
+
+/// Alice's emails in `scope`, a page at a time, and the total the store counts.
+fn all(site: &Site, scope: EmailScope, ascending: bool, limit: usize) -> (Vec<EmailId>, u64) {
+    view(site, ALICE, |view| {
+        let mut ids = Vec::new();
+        loop {
+            let page = view
+                .query(EmailQuery {
+                    scope,
+                    after: None,
+                    before: None,
+                    ascending,
+                    position: ids.len() as u64,
+                    limit,
+                    calculate_total: true,
+                })
+                .unwrap();
+            ids.extend(&page.ids);
+            if !page.has_more {
+                return (ids, page.total.unwrap());
+            }
+        }
+    })
+}
+
+fn total(site: &Site, account: AccountId) -> u64 {
+    let folders = view(site, account, |view| view.mailboxes().unwrap());
+    folders
+        .iter()
+        .map(|folder| folder.counts.total_emails)
+        .sum()
 }
 
 #[test]
@@ -85,4 +507,229 @@ fn only_the_owner_installs_the_store_and_a_restart_keeps_it() {
     assert!(read.is_ok(), "{read:?}");
     let other = td_mta_schema::snapshot::service(&mut db, 5000, &[8; 16], |_| Ok(()));
     assert!(other.is_err());
+}
+
+#[test]
+fn a_message_received_by_smtp_is_read_by_jmap() {
+    let mut site = Site::new();
+    deliver(
+        site.service(),
+        &["alice@example.test", "bob@example.test"],
+        MESSAGE,
+    );
+    let reply = "From: dave@sender.test\r\nSubject: Re: Lunch\r\n\
+        In-Reply-To: <first@sender.test>\r\n\r\nYes.\r\n";
+    deliver(site.service(), &["alice@example.test"], reply);
+    site.store.stop();
+    site.store.start();
+
+    let account = local(ALICE);
+    let answers = jmap(
+        &site,
+        json!([
+            ["Mailbox/get", {"accountId": account, "ids": null}, "0"],
+            ["Email/query", {
+                "accountId": account,
+                "filter": {"inMailbox": local(MailboxId::from_bytes([5; 16]))},
+                "sort": [{"property": "receivedAt", "isAscending": true}],
+                "calculateTotal": true
+            }, "1"],
+            ["Email/get", {
+                "accountId": account,
+                "#ids": {"resultOf": "1", "name": "Email/query", "path": "/ids"},
+                "properties": ["threadId", "mailboxIds", "keywords", "subject", "from",
+                    "textBody", "bodyValues"],
+                "fetchTextBodyValues": true
+            }, "2"]
+        ]),
+    );
+    let [folders, found, emails] = answers.as_slice() else {
+        panic!("{answers:?}");
+    };
+    let inbox = &folders["list"][0];
+    assert_eq!(inbox["role"], json!("inbox"));
+    assert_eq!(inbox["totalEmails"], json!(2));
+    assert_eq!(inbox["unreadEmails"], json!(2));
+    assert_eq!(inbox["totalThreads"], json!(1));
+    assert_eq!(found["total"], json!(2));
+    let (first, second) = (&emails["list"][0], &emails["list"][1]);
+    assert_eq!(first["subject"], json!("Lunch"));
+    assert_eq!(first["from"][0]["email"], json!("carol@sender.test"));
+    assert_eq!(
+        first["mailboxIds"],
+        json!({inbox["id"].as_str().unwrap(): true})
+    );
+    assert_eq!(first["keywords"], json!({}));
+    let part = first["textBody"][0]["partId"].as_str().unwrap();
+    assert_eq!(first["bodyValues"][part]["value"], json!("At noon?\n"));
+    assert_eq!(second["subject"], json!("Re: Lunch"));
+    assert_eq!(second["threadId"], first["threadId"]);
+
+    // What td-db cannot answer yet says so, and the rest still answers.
+    let answers = jmap(
+        &site,
+        json!([
+            ["Email/changes", {"accountId": account, "sinceState": emails["state"]}, "0"],
+            ["Mailbox/get", {"accountId": account, "ids": []}, "1"]
+        ]),
+    );
+    assert_eq!(answers[0]["type"], json!("cannotCalculateChanges"));
+    assert_eq!(answers[1]["list"], json!([]));
+}
+
+#[test]
+fn only_the_devices_own_password_shows_mail() {
+    let site = Site::new();
+    let calls = || json!([["Core/echo", {}, "0"]]);
+    let password = site.password.expose();
+    assert!(request(site.service(), password, calls()).is_ok());
+    for index in [0, 96] {
+        // Another device, then another secret.
+        let mut wrong = password.to_vec();
+        wrong[index] = if wrong[index] == b'0' { b'1' } else { b'0' };
+        let answer = request(site.service(), &wrong, calls());
+        assert_eq!(answer, Err(Error::Forbidden));
+    }
+}
+
+#[test]
+fn deliveries_to_one_account_at_once_all_succeed() {
+    const EACH: usize = 80;
+    let site = Site::new();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..EACH {
+                    deliver(site.service(), &["alice@example.test"], MESSAGE);
+                }
+            });
+        }
+    });
+    let inbox = EmailScope::Mailbox(MailboxId::from_bytes([5; 16]));
+    for scope in [EmailScope::All, inbox] {
+        let (up, total) = all(&site, scope, true, 1024);
+        assert_eq!((up.len(), total), (4 * EACH, 4 * EACH as u64));
+        for (ascending, limit) in [(true, 100), (false, 1024), (false, 100)] {
+            let (mut ids, total) = all(&site, scope, ascending, limit);
+            assert_eq!(total, 4 * EACH as u64);
+            if ascending {
+                assert_eq!(ids, up);
+            }
+            let mut sorted = up.clone();
+            ids.sort();
+            sorted.sort();
+            assert_eq!(ids, sorted, "{ascending} {limit}");
+        }
+    }
+}
+
+#[test]
+fn a_lost_connection_stores_the_message_once() {
+    let mut site = Site::new();
+    let run = site.run.clone();
+    for (count, cut) in [Cut::Before, Cut::After].into_iter().enumerate() {
+        let relay = Relay::new(&run, cut, 1);
+        site.run = relay.run();
+        deliver(site.service(), &["alice@example.test"], MESSAGE);
+        assert_eq!(relay.cuts.load(Ordering::SeqCst), 0);
+        site.run.clone_from(&run);
+        assert_eq!(total(&site, ALICE), count as u64 + 1);
+    }
+    // A store that never answers gets a temporary refusal in time.
+    let relay = Relay::new(&run, Cut::Before, usize::MAX);
+    site.run = relay.run();
+    let reply = send(site.service(), &["alice@example.test"], MESSAGE, None, 1500);
+    assert!(reply.starts_with("451 "), "{reply}");
+}
+
+#[test]
+fn a_full_account_or_another_configuration_takes_no_mail() {
+    let site = Site::new();
+    let to = ["alice@example.test"];
+    let mut full = site.service();
+    full.quotas.blob_count = 1;
+    deliver(full, &to, MESSAGE);
+    assert!(send(full, &to, MESSAGE, None, 30_000).starts_with("452 "));
+    let mut other = site.service();
+    other.selection.generation = 2;
+    assert!(send(other, &to, MESSAGE, None, 30_000).starts_with("451 "));
+    assert_eq!(total(&site, ALICE), 1);
+}
+
+#[test]
+fn a_message_refused_for_a_full_account_arrives_once_when_sent_again() {
+    let site = Site::new();
+    let both = ["alice@example.test", "bob@example.test"];
+    let mail = format!("{MESSAGE}{}\r\n", "x".repeat(900));
+    let mut tight = site.service();
+    tight.quotas.body_bytes = 2 * mail.len() as u64;
+    deliver(tight, &both[1..], &mail);
+    // Bob has room for something, but not for this.
+    let reply = send(tight, &both, &mail, None, 30_000);
+    assert!(reply.starts_with("452 "), "{reply}");
+    assert_eq!((total(&site, ALICE), total(&site, BOB)), (0, 1));
+    // The sender tries again once Bob has room.
+    deliver(site.service(), &both, &mail);
+    assert_eq!((total(&site, ALICE), total(&site, BOB)), (1, 2));
+}
+
+#[test]
+fn mail_the_senders_policy_disowns_goes_to_one_junk_folder() {
+    let site = Site::new();
+    let observed = || Observed {
+        spf: spf::Outcome::Fail,
+        dkim: dkim::Report {
+            signatures: vec![dkim::SignatureResult {
+                outcome: dkim::Outcome::Fail,
+                domain: Some("sender.test".into()),
+                selector: Some("mail".into()),
+                algorithm: None,
+                key_bits: Some(2048),
+            }],
+            incomplete: false,
+            unavailable: false,
+        },
+        dmarc: dmarc::Report {
+            outcome: dmarc::Outcome::Fail,
+            author: Some("sender.test".into()),
+            policy_domain: Some("sender.test".into()),
+            policy: Some(dmarc::Requested {
+                disposition: dmarc::Disposition::Quarantine,
+                effective: Some(dmarc::Disposition::Quarantine),
+                strict_spf: false,
+                strict_dkim: true,
+            }),
+            aligned: None,
+        },
+    };
+    for _ in 0..2 {
+        let to = ["alice@example.test"];
+        let reply = send(site.service(), &to, MESSAGE, Some(observed()), 30_000);
+        assert!(reply.starts_with("250 "), "{reply}");
+    }
+    let calls = json!([["Mailbox/get", {"accountId": local(ALICE), "ids": null}, "0"]]);
+    let folders = jmap(&site, calls);
+    let folders = folders[0]["list"].as_array().unwrap();
+    assert_eq!(folders.len(), 2);
+    let junk = folders
+        .iter()
+        .find(|folder| folder["role"] == json!("junk"));
+    let junk = junk.unwrap();
+    assert_eq!(junk["name"], json!("Junk"));
+    assert_eq!(junk["totalEmails"], json!(2));
+
+    let (ids, _) = all(&site, EmailScope::All, true, 10);
+    let admission = Alloc::UNLIMITED;
+    let results = view(&site, ALICE, |view| {
+        view.authentication(&admission, ids[0]).unwrap()
+    })
+    .unwrap();
+    let observed = observed();
+    assert_eq!(results.spf, observed.spf);
+    assert_eq!(results.spf_domain.as_deref(), Some("sender.test"));
+    assert_eq!(results.dkim, observed.dkim);
+    assert_eq!(results.dmarc.author, observed.dmarc.author);
+    let policy = results.dmarc.policy.unwrap();
+    assert_eq!(policy.disposition, dmarc::Disposition::Quarantine);
+    assert!(policy.strict_dkim && !policy.strict_spf);
 }

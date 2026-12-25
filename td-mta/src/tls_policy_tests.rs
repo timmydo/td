@@ -8,7 +8,7 @@ mod credentials_tests;
 #[path = "tls_gateway_process_tests.rs"]
 mod gateway_process_tests;
 #[path = "https_tests.rs"]
-mod https_tests;
+pub(crate) mod https_tests;
 #[path = "tls_policy_io_tests.rs"]
 mod io_tests;
 #[path = "smtp_relay_auth_tests.rs"]

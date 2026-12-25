@@ -117,7 +117,7 @@ fn local_source(address: std::net::SocketAddr, origin_text: &str) -> String {
         .replace("https://localhost", origin_text)
         .replace("127.0.0.1:443", &address.to_string())
 }
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for group in bytes.chunks(3) {

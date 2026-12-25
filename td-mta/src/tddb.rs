@@ -5,9 +5,12 @@ use td_crypto::{Crypto, Digest, Provider};
 use td_db_client::schema::{ErrorKind, Schema};
 use td_mta_schema::SCHEMA;
 
+mod api;
 mod receive;
 mod service;
 mod socket;
+pub(crate) mod view;
+pub use api::Api;
 pub use receive::{Backend, Limits};
 pub use service::{Quotas, Selection, Service};
 pub use socket::{endpoint, ConnectError, RoleSocket, STEP};

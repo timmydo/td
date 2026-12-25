@@ -1,0 +1,796 @@
+//! One account's mail, as one snapshot of the store shows it.
+use super::{
+    service::{id, read_error, sequence_within, uint, Service},
+    RoleSocket,
+};
+use crate::{
+    device_credentials::Presented,
+    dkim, dmarc,
+    email_response::EmailMetadata,
+    format::{row::BlobRow, Sequence},
+    ids::{AccountId, BlobId, EmailId, MailboxId, ThreadId},
+    mailbox_response::MailboxCounts,
+    ports::{BlobReader, Error, ViewIdentity},
+    sender_authentication::{stored, trace_name, Results},
+    storage::{
+        mailboxes::{self, Mailbox, MAX_MAILBOXES},
+        read::{EmailPage, EmailQuery, EmailScope, MAX_EMAIL_PAGE},
+    },
+    store_fs::{PinnedBlob, VerifiedSource},
+    sync::{QueryState, QueryType},
+};
+use std::time::Instant;
+use td_alloc::{Budget, Buffer, Reservations};
+use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
+use td_db_client::wire::{Arg, Row};
+use td_db_types::Value;
+use td_mta_schema::{
+    snapshot::{self, rows, singleton},
+    write::{Role, Writer},
+};
+
+/// The most emails one query for their stored values takes.
+const EMAILS: usize = 16;
+/// The rows after which an email page and a count of emails end.
+const PAGE: u64 = 256;
+const COUNT_PAGE: u64 = 4096;
+/// The most bytes one read of a body takes.
+const PART: usize = 64 * 1024;
+
+/// An email's stored values and the handle of its body.
+#[derive(Clone, Copy)]
+struct Stored {
+    email: EmailMetadata,
+    row: BlobRow,
+    body: [u8; 32],
+}
+
+/// Everything read through it comes from the same snapshot. After a
+/// failure it reads nothing more.
+pub(crate) struct View<'a, 's> {
+    db: &'a mut Writer<'s, RoleSocket>,
+    budget: &'a Budget,
+    identity: ViewIdentity,
+    end: Instant,
+    /// The emails asked for last, those that do not exist left out.
+    emails: [Option<Stored>; EMAILS],
+    failed: Option<snapshot::Error>,
+}
+
+impl Service<'_> {
+    /// Show `read` the mail of `account`, if the device may see it. What
+    /// `read` returns is worth something only if this succeeds.
+    pub(crate) fn view<V>(
+        &self,
+        account: AccountId,
+        device: &Presented,
+        end: Instant,
+        entropy: &mut SystemEntropy,
+        read: impl FnOnce(&mut View<'_, '_>) -> V,
+    ) -> Result<V, Error> {
+        let mut db = self.connect(Role::Frontend, end, entropy)?;
+        self.read(&mut db, |db| {
+            let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
+            let (last, floor) = singleton(db, "account_state", &args, |row| {
+                Ok((uint(row, 0)?, uint(row, 1)?))
+            })?
+            .filter(|(last, floor)| floor <= last)
+            .ok_or(snapshot::Error::Integrity)?;
+            if !admitted(db, account, device)? {
+                return Ok(None);
+            }
+            let mut view = View {
+                db,
+                budget: self.budget,
+                identity: ViewIdentity {
+                    account,
+                    epoch: self.epoch,
+                    committed_sequence: Sequence::from_u64(last),
+                    history_floor: Sequence::from_u64(floor),
+                },
+                end,
+                emails: [None; EMAILS],
+                failed: None,
+            };
+            let value = read(&mut view);
+            view.failed.map_or(Ok(Some(value)), Err)
+        })?
+        .ok_or(Error::Forbidden)
+    }
+}
+
+fn admitted(
+    db: &mut Writer<'_, RoleSocket>,
+    account: AccountId,
+    device: &Presented,
+) -> Result<bool, snapshot::Error> {
+    let id = device.id();
+    let args = [
+        Value::Bytes(account.as_bytes()),
+        Value::Bytes(id.as_bytes()),
+    ]
+    .map(Arg::Value);
+    let stored = singleton(db, "device_credential", &args, |row| {
+        match (row.get(0), row.get(1), row.get(2)) {
+            (Some(Value::Bytes(salt)), Some(Value::Bytes(verifier)), Some(revoked)) => {
+                Ok((digest(salt)?, digest(verifier)?, revoked.is_null()))
+            }
+            _ => Err(snapshot::Error::Integrity),
+        }
+    })?;
+    // An unknown device costs the same work as a wrong password.
+    let (salt, verifier, active) = stored.unwrap_or(([0; 32], [0; 32], false));
+    let matched = device
+        .matches(account, &salt, &verifier)
+        .map_err(|_| snapshot::Error::Integrity)?;
+    Ok(matched && active)
+}
+
+fn digest(bytes: &[u8]) -> Result<[u8; 32], snapshot::Error> {
+    bytes.try_into().map_err(|_| snapshot::Error::Integrity)
+}
+
+fn time(row: Row<'_>, column: usize) -> Result<i64, snapshot::Error> {
+    match row.get(column) {
+        Some(Value::Time(value)) => Ok(value),
+        _ => Err(snapshot::Error::Integrity),
+    }
+}
+
+fn text(row: Row<'_>, column: usize) -> Result<Option<&str>, snapshot::Error> {
+    match row.get(column) {
+        Some(Value::Text(value)) => Ok(Some(value)),
+        Some(Value::Null) => Ok(None),
+        _ => Err(snapshot::Error::Integrity),
+    }
+}
+
+fn flag(row: Row<'_>, column: usize) -> Result<Option<bool>, snapshot::Error> {
+    match row.get(column) {
+        Some(Value::Bool(value)) => Ok(Some(value)),
+        Some(Value::Null) => Ok(None),
+        _ => Err(snapshot::Error::Integrity),
+    }
+}
+
+fn word<T>(
+    row: Row<'_>,
+    column: usize,
+    parse: fn(&str) -> Option<T>,
+) -> Result<Option<T>, snapshot::Error> {
+    text(row, column)?
+        .map(|text| parse(text).ok_or(snapshot::Error::Integrity))
+        .transpose()
+}
+
+/// The id after `id` in the store's order.
+fn successor(id: [u8; 16]) -> Option<[u8; 16]> {
+    u128::from_be_bytes(id)
+        .checked_add(1)
+        .map(u128::to_be_bytes)
+}
+
+fn capacity<E>(_: E) -> snapshot::Error {
+    snapshot::Error::Capacity
+}
+
+impl View<'_, '_> {
+    pub(crate) fn identity(&self) -> ViewIdentity {
+        self.identity
+    }
+
+    pub(crate) fn check(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.failed {
+            return Err(read_error(error));
+        }
+        if Instant::now() >= self.end {
+            return Err(Error::Deadline);
+        }
+        Ok(())
+    }
+
+    fn keep<V>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<V, snapshot::Error>,
+    ) -> Result<V, Error> {
+        self.check()?;
+        read(self).map_err(|error| {
+            self.failed = Some(error);
+            read_error(error)
+        })
+    }
+
+    fn last(&self) -> u64 {
+        self.identity.committed_sequence.number()
+    }
+
+    pub(crate) fn mailboxes(&mut self) -> Result<Vec<Mailbox>, Error> {
+        self.keep(Self::read_mailboxes)
+    }
+
+    fn read_mailboxes(&mut self) -> Result<Vec<Mailbox>, snapshot::Error> {
+        let (identity, budget) = (self.identity, self.budget);
+        let args = [Arg::Value(Value::Bytes(identity.account.as_bytes()))];
+        let mut list: Vec<Mailbox> =
+            td_alloc::with_capacity_in(budget, MAX_MAILBOXES).map_err(capacity)?;
+        rows(self.db, "mailbox_list", &args, |row| {
+            if list.len() == MAX_MAILBOXES {
+                return Err(snapshot::Error::Capacity);
+            }
+            let copy = |text| td_alloc::string_in(budget, text).map_err(capacity);
+            let mailbox = MailboxId::from_bytes(id(row, 0)?);
+            list.push(Mailbox {
+                id: mailbox,
+                name: copy(text(row, 1)?.ok_or(snapshot::Error::Integrity)?)?,
+                parent: match row.get(2) {
+                    Some(Value::Null) => None,
+                    _ => Some(MailboxId::from_bytes(id(row, 2)?)),
+                },
+                role: text(row, 3)?.map(copy).transpose()?,
+                sort_order: u32::try_from(uint(row, 4)?).map_err(|_| snapshot::Error::Integrity)?,
+                subscribed: flag(row, 5)?.ok_or(snapshot::Error::Integrity)?,
+                changed: uint(row, 6)?,
+                counts: MailboxCounts {
+                    identity,
+                    mailbox,
+                    total_emails: 0,
+                    unread_emails: 0,
+                    total_threads: 0,
+                    unread_threads: 0,
+                },
+            });
+            Ok(())
+        })?;
+        rows(self.db, "mailbox_count_list", &args, |row| {
+            let mailbox = MailboxId::from_bytes(id(row, 0)?);
+            let counts = list
+                .iter_mut()
+                .find(|row| row.id == mailbox)
+                .map(|row| &mut row.counts)
+                .ok_or(snapshot::Error::Integrity)?;
+            counts.total_emails = uint(row, 1)?;
+            counts.unread_emails = uint(row, 2)?;
+            counts.total_threads = uint(row, 3)?;
+            counts.unread_threads = uint(row, 4)?;
+            Ok(())
+        })?;
+        list.iter()
+            .try_for_each(|mailbox| mailbox.check(identity))
+            .and_then(|()| mailboxes::hierarchy(&list))
+            .map_err(|_| snapshot::Error::Integrity)?;
+        Ok(list)
+    }
+
+    /// Emails by received time, those of one time by id.
+    pub(crate) fn query(&mut self, query: EmailQuery) -> Result<EmailPage, Error> {
+        self.keep(|view| view.read_query(query))
+    }
+
+    fn read_query(&mut self, query: EmailQuery) -> Result<EmailPage, snapshot::Error> {
+        if query.limit > MAX_EMAIL_PAGE {
+            return Err(snapshot::Error::Capacity);
+        }
+        let mut page = EmailPage {
+            state: QueryState::current(self.identity, QueryType::Email),
+            position: query.position,
+            ids: td_alloc::with_capacity_in(self.budget, query.limit).map_err(capacity)?,
+            total: query.calculate_total.then_some(0),
+            has_more: false,
+        };
+        let mailbox = match query.scope {
+            EmailScope::All => None,
+            EmailScope::Mailbox(mailbox) => Some(mailbox),
+            EmailScope::Empty => return Ok(page),
+        };
+        let mut range = Range {
+            lower: query.after.unwrap_or(i64::MIN),
+            upper: match query.before.map(|before| before.checked_sub(1)) {
+                None => i64::MAX,
+                Some(Some(upper)) => upper,
+                Some(None) => return Ok(page),
+            },
+        };
+        if range.is_empty() {
+            return Ok(page);
+        }
+        if query.calculate_total {
+            page.total = Some(self.count(mailbox, range)?);
+        }
+        let mut position = 0u64;
+        let take = |email| {
+            if position >= query.position {
+                if page.ids.len() == query.limit {
+                    page.has_more = true;
+                    return false;
+                }
+                page.ids.push(email);
+            }
+            position += 1;
+            true
+        };
+        if query.ascending {
+            self.ascending(mailbox, &mut range, take)?;
+        } else {
+            self.descending(mailbox, &mut range, take)?;
+        }
+        Ok(page)
+    }
+
+    /// Give `take` the emails of one page until it wants no more, and
+    /// return the last row if there may be more emails.
+    fn page(
+        &mut self,
+        names: (&str, &str),
+        mailbox: Option<MailboxId>,
+        rest: &[Value<'_>],
+        take: &mut impl FnMut(EmailId) -> bool,
+    ) -> Result<Option<(i64, [u8; 16])>, snapshot::Error> {
+        let account = self.identity.account;
+        let last = self.last();
+        let mut args = [Arg::Value(Value::Null); 5];
+        let values = std::iter::once(Value::Bytes(account.as_bytes()))
+            .chain(mailbox.iter().map(|id| Value::Bytes(id.as_bytes())))
+            .chain(rest.iter().copied());
+        let mut used = 0;
+        for (arg, value) in args.iter_mut().zip(values) {
+            *arg = Arg::Value(value);
+            used += 1;
+        }
+        let name = if mailbox.is_some() { names.1 } else { names.0 };
+        let (mut seen, mut end, mut more) = (0, None, true);
+        rows(
+            self.db,
+            name,
+            args.get(..used).ok_or(snapshot::Error::Integrity)?,
+            |row| {
+                sequence_within(row, 2, last)?;
+                let email = id(row, 0)?;
+                end = Some((time(row, 1)?, email));
+                seen += 1;
+                more = more && take(EmailId::from_bytes(email));
+                Ok(())
+            },
+        )?;
+        Ok(end.filter(|_| more && seen == PAGE))
+    }
+
+    fn ascending(
+        &mut self,
+        mailbox: Option<MailboxId>,
+        range: &mut Range,
+        mut take: impl FnMut(EmailId) -> bool,
+    ) -> Result<(), snapshot::Error> {
+        let mut after = [0; 16];
+        loop {
+            let rest = [
+                Value::Time(range.lower),
+                Value::Bytes(&after),
+                Value::Time(range.upper),
+            ];
+            let names = ("email_page_asc", "email_page_asc_in");
+            let Some(last) = self.page(names, mailbox, &rest, &mut take)? else {
+                return Ok(());
+            };
+            let Some(next) = range.resume(last) else {
+                return Ok(());
+            };
+            after = next;
+        }
+    }
+
+    fn descending(
+        &mut self,
+        mailbox: Option<MailboxId>,
+        range: &mut Range,
+        mut take: impl FnMut(EmailId) -> bool,
+    ) -> Result<(), snapshot::Error> {
+        while !range.is_empty() {
+            let rest = [Value::Time(range.upper), Value::Time(range.lower)];
+            let names = ("email_page_desc", "email_page_desc_in");
+            let Some((at, mut after)) = self.page(names, mailbox, &rest, &mut take)? else {
+                return Ok(());
+            };
+            // The rest of the emails received at the last one's time.
+            loop {
+                let mut stopped = false;
+                let mut take = |email| {
+                    let more = take(email);
+                    stopped |= !more;
+                    more
+                };
+                let rest = [Value::Time(at), Value::Bytes(&after)];
+                let names = ("email_page_desc_tie", "email_page_desc_tie_in");
+                let last = self.page(names, mailbox, &rest, &mut take)?;
+                if stopped {
+                    return Ok(());
+                }
+                match last {
+                    Some((_, id)) => after = id,
+                    None => break,
+                }
+            }
+            let Some(upper) = at.checked_sub(1) else {
+                return Ok(());
+            };
+            range.upper = upper;
+        }
+        Ok(())
+    }
+
+    fn count(
+        &mut self,
+        mailbox: Option<MailboxId>,
+        mut range: Range,
+    ) -> Result<u64, snapshot::Error> {
+        let account = self.identity.account;
+        let account = Value::Bytes(account.as_bytes());
+        let mut total = 0;
+        let mut after = [0; 16];
+        loop {
+            let (mut seen, mut last) = (0, None);
+            let (lower, upper) = (Value::Time(range.lower), Value::Time(range.upper));
+            if let Some(mailbox) = mailbox {
+                let mailbox = Value::Bytes(mailbox.as_bytes());
+                let args = [account, mailbox, lower, upper, Value::Bytes(&after)].map(Arg::Value);
+                rows(self.db, "email_total_in", &args, |row| {
+                    seen += 1;
+                    last = Some((0, id(row, 0)?));
+                    Ok(())
+                })?;
+            } else {
+                let args = [account, lower, Value::Bytes(&after), upper].map(Arg::Value);
+                rows(self.db, "email_total", &args, |row| {
+                    seen += 1;
+                    last = Some((time(row, 0)?, id(row, 1)?));
+                    Ok(())
+                })?;
+            }
+            total += seen;
+            let Some(last) = last.filter(|_| seen == COUNT_PAGE) else {
+                return Ok(total);
+            };
+            // A folder's emails come by id alone, all others by time first.
+            let next = if mailbox.is_some() {
+                successor(last.1)
+            } else {
+                range.resume(last)
+            };
+            let Some(next) = next else {
+                return Ok(total);
+            };
+            after = next;
+        }
+    }
+
+    /// Read the stored values of at most 16 emails ahead of their use.
+    pub(crate) fn prefetch(&mut self, ids: &[EmailId]) -> Result<(), Error> {
+        self.keep(|view| view.read_emails(ids))
+    }
+
+    fn read_emails(&mut self, ids: &[EmailId]) -> Result<(), snapshot::Error> {
+        self.emails = [None; EMAILS];
+        let mut keys = [Value::Null; EMAILS];
+        for (key, id) in keys.iter_mut().zip(ids) {
+            *key = Value::Bytes(id.as_bytes());
+        }
+        let keys = keys.get(..ids.len()).ok_or(snapshot::Error::Capacity)?;
+        let (identity, last) = (self.identity, self.last());
+        let args = [
+            Arg::Value(Value::Bytes(identity.account.as_bytes())),
+            Arg::Array(keys),
+        ];
+        let mut free = self.emails.iter_mut();
+        rows(self.db, "email_metadata", &args, |row| {
+            for column in [4, 8, 9] {
+                sequence_within(row, column, last)?;
+            }
+            let (Some(Value::Bytes(sum)), Some(Value::Blob(body))) = (row.get(6), row.get(10))
+            else {
+                return Err(snapshot::Error::Integrity);
+            };
+            let blob = BlobRow {
+                length: uint(row, 5)?,
+                digest: digest(sum)?,
+                created_at: time(row, 7)?,
+            };
+            *free.next().ok_or(snapshot::Error::Integrity)? = Some(Stored {
+                email: EmailMetadata {
+                    identity,
+                    email: EmailId::from_bytes(id(row, 0)?),
+                    blob: BlobId::from_bytes(id(row, 1)?),
+                    thread: ThreadId::from_bytes(id(row, 2)?),
+                    size: blob.length,
+                    received_at: time(row, 3)?,
+                },
+                row: blob,
+                body: *body,
+            });
+            Ok(())
+        })
+    }
+
+    fn stored(&mut self, email: EmailId) -> Result<Option<Stored>, Error> {
+        let known = |view: &Self| {
+            let mut emails = view.emails.iter().flatten();
+            emails.find(|stored| stored.email.email == email).copied()
+        };
+        self.check()?;
+        if known(self).is_none() {
+            self.prefetch(&[email])?;
+        }
+        Ok(known(self))
+    }
+
+    pub(crate) fn email(&mut self, email: EmailId) -> Result<Option<EmailMetadata>, Error> {
+        Ok(self.stored(email)?.map(|stored| stored.email))
+    }
+
+    /// The folders of `email` after `after`, and whether there are more.
+    pub(crate) fn email_mailboxes(
+        &mut self,
+        email: EmailId,
+        after: Option<MailboxId>,
+        maximum: usize,
+    ) -> Result<(Vec<MailboxId>, bool), Error> {
+        self.keep(|view| {
+            let mut values = td_alloc::with_capacity_in(view.budget, maximum).map_err(capacity)?;
+            let mut more = false;
+            let from = match after {
+                None => [0; 16],
+                Some(after) => match successor(*after.as_bytes()) {
+                    Some(from) => from,
+                    None => return Ok((values, false)),
+                },
+            };
+            let account = view.identity.account;
+            let last = view.last();
+            let args = [
+                Value::Bytes(account.as_bytes()),
+                Value::Bytes(email.as_bytes()),
+                Value::Bytes(&from),
+            ]
+            .map(Arg::Value);
+            rows(view.db, "email_mailboxes_after", &args, |row| {
+                sequence_within(row, 1, last)?;
+                sequence_within(row, 2, last)?;
+                more = values.len() == maximum;
+                if !more {
+                    values.push(MailboxId::from_bytes(id(row, 0)?));
+                }
+                Ok(())
+            })?;
+            Ok((values, more))
+        })
+    }
+
+    /// The keywords of `email` after `after`, and whether there are more.
+    pub(crate) fn email_keywords(
+        &mut self,
+        email: EmailId,
+        after: Option<&str>,
+        maximum: usize,
+    ) -> Result<(Vec<String>, bool), Error> {
+        self.keep(|view| {
+            let budget = view.budget;
+            let mut values = td_alloc::with_capacity_in(budget, maximum).map_err(capacity)?;
+            let mut more = false;
+            let account = view.identity.account;
+            let last = view.last();
+            let args = [
+                Value::Bytes(account.as_bytes()),
+                Value::Bytes(email.as_bytes()),
+                Value::Text(after.unwrap_or_default()),
+            ]
+            .map(Arg::Value);
+            rows(view.db, "email_keywords_after", &args, |row| {
+                sequence_within(row, 1, last)?;
+                more = values.len() == maximum;
+                if !more {
+                    let keyword = text(row, 0)?.ok_or(snapshot::Error::Integrity)?;
+                    values.push(td_alloc::string_in(budget, keyword).map_err(capacity)?);
+                }
+                Ok(())
+            })?;
+            Ok((values, more))
+        })
+    }
+
+    /// What this server found out about the sender when `email` arrived.
+    pub(crate) fn authentication(
+        &mut self,
+        admission: &dyn Reservations,
+        email: EmailId,
+    ) -> Result<Option<Results>, Error> {
+        self.keep(|view| {
+            let account = view.identity.account;
+            let ids = [Value::Bytes(email.as_bytes())];
+            let args = [
+                Arg::Value(Value::Bytes(account.as_bytes())),
+                Arg::Array(&ids),
+            ];
+            let results = singleton(view.db, "email_authentications", &args, |row| {
+                decode_results(admission, row)
+            })?;
+            let Some(mut results) = results else {
+                return Ok(None);
+            };
+            let signatures = &mut results.dkim.signatures;
+            td_alloc::reserve_vec_exact(admission, signatures, dkim::MAX_SIGNATURES)
+                .map_err(capacity)?;
+            rows(view.db, "email_signatures", &args, |row| {
+                if signatures.len() == dkim::MAX_SIGNATURES
+                    || uint(row, 1)? != signatures.len() as u64
+                {
+                    return Err(snapshot::Error::Integrity);
+                }
+                signatures.push(decode_signature(admission, row)?);
+                Ok(())
+            })?;
+            Ok(Some(results))
+        })
+    }
+
+    /// Read the whole body of `email`, verified, or none without one.
+    pub(crate) fn body<V>(
+        &mut self,
+        email: EmailId,
+        read: impl FnOnce(&mut PinnedBlob<'_, '_>) -> V,
+    ) -> Result<Option<V>, Error> {
+        let Some(stored) = self.stored(email)? else {
+            return Ok(None);
+        };
+        let length = usize::try_from(stored.row.length).map_err(|_| Error::Capacity)?;
+        let mut bytes = Buffer::filled(self.budget, length, 0u8).map_err(|_| Error::Capacity)?;
+        self.keep(|view| view.read_body(&stored, &mut bytes))?;
+        let mut source = Body {
+            bytes: &bytes,
+            end: self.end,
+        };
+        let mut pin = PinnedBlob::from_verified(&mut source, stored.email.blob, stored.row)?;
+        Ok(Some(read(&mut pin)))
+    }
+
+    fn read_body(&mut self, stored: &Stored, bytes: &mut [u8]) -> Result<(), snapshot::Error> {
+        let mut hash = Provider.sha256().map_err(capacity)?;
+        let mut done = 0usize;
+        while let Some(rest) = bytes.get_mut(done..).filter(|rest| !rest.is_empty()) {
+            let part = rest.len().min(PART);
+            let part = rest.get_mut(..part).ok_or(snapshot::Error::Integrity)?;
+            let count = self
+                .db
+                .blob_read(&stored.body, done as u64, part)
+                .map_err(snapshot::Error::Client)?;
+            let read = part.get(..count).filter(|read| !read.is_empty());
+            let read = read.ok_or(snapshot::Error::Integrity)?;
+            hash.update(read).map_err(capacity)?;
+            done += count;
+        }
+        if hash.finish().map_err(capacity)? != stored.row.digest {
+            return Err(snapshot::Error::Integrity);
+        }
+        Ok(())
+    }
+}
+
+/// The received times a query asks for, both ends included.
+#[derive(Clone, Copy)]
+struct Range {
+    lower: i64,
+    upper: i64,
+}
+impl Range {
+    fn is_empty(&self) -> bool {
+        self.lower > self.upper
+    }
+    /// Start after `last`, and return the least id to accept at the new
+    /// lower end, or none when nothing is left.
+    fn resume(&mut self, (at, id): (i64, [u8; 16])) -> Option<[u8; 16]> {
+        let next = successor(id);
+        self.lower = if next.is_some() {
+            at
+        } else {
+            at.checked_add(1)?
+        };
+        (!self.is_empty()).then_some(next.unwrap_or_default())
+    }
+}
+
+/// A verified body in memory.
+struct Body<'a> {
+    bytes: &'a [u8],
+    end: Instant,
+}
+impl BlobReader for Body<'_> {
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+    fn read_at(&mut self, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
+        let rest = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| self.bytes.get(offset..))
+            .ok_or(Error::Invalid)?;
+        let count = rest.len().min(output.len());
+        output
+            .iter_mut()
+            .zip(rest)
+            .for_each(|(out, byte)| *out = *byte);
+        Ok(count)
+    }
+}
+impl VerifiedSource for Body<'_> {
+    fn check(&mut self) -> Result<(), Error> {
+        if Instant::now() >= self.end {
+            return Err(Error::Deadline);
+        }
+        Ok(())
+    }
+}
+
+/// A name the store kept; one that cannot stand in a trace field is damage.
+fn name(
+    admission: &dyn Reservations,
+    row: Row<'_>,
+    column: usize,
+) -> Result<Option<String>, snapshot::Error> {
+    text(row, column)?
+        .map(|text| {
+            if !trace_name(text) {
+                return Err(snapshot::Error::Integrity);
+            }
+            td_alloc::string_in(admission, text).map_err(capacity)
+        })
+        .transpose()
+}
+
+fn decode_results(admission: &dyn Reservations, row: Row<'_>) -> Result<Results, snapshot::Error> {
+    let damaged = snapshot::Error::Integrity;
+    let policy = match (
+        word(row, 8, stored::disposition)?,
+        flag(row, 9)?,
+        flag(row, 10)?,
+    ) {
+        (Some(disposition), Some(strict_spf), Some(strict_dkim)) => Some(dmarc::Requested {
+            disposition,
+            effective: None,
+            strict_spf,
+            strict_dkim,
+        }),
+        (None, None, None) => None,
+        _ => return Err(damaged),
+    };
+    Ok(Results {
+        spf: word(row, 1, stored::spf)?.ok_or(damaged)?,
+        spf_domain: name(admission, row, 2)?,
+        spf_helo: flag(row, 3)?.ok_or(damaged)?,
+        dkim: dkim::Report {
+            signatures: Vec::new(),
+            incomplete: !flag(row, 4)?.ok_or(damaged)?,
+            // Only the evaluation that produced the DMARC result uses it.
+            unavailable: false,
+        },
+        dmarc: dmarc::Report {
+            outcome: word(row, 5, stored::dmarc)?.ok_or(damaged)?,
+            author: name(admission, row, 6)?,
+            policy_domain: name(admission, row, 7)?,
+            policy,
+            aligned: word(row, 11, stored::identifier)?,
+        },
+    })
+}
+
+fn decode_signature(
+    admission: &dyn Reservations,
+    row: Row<'_>,
+) -> Result<dkim::SignatureResult, snapshot::Error> {
+    let damaged = snapshot::Error::Integrity;
+    Ok(dkim::SignatureResult {
+        outcome: word(row, 2, stored::dkim)?.ok_or(damaged)?,
+        algorithm: word(row, 3, stored::algorithm)?,
+        domain: name(admission, row, 4)?,
+        selector: name(admission, row, 5)?,
+        key_bits: match row.get(6) {
+            Some(Value::Null) => None,
+            _ => Some(u16::try_from(uint(row, 6)?).map_err(|_| damaged)?),
+        },
+    })
+}

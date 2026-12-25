@@ -45,6 +45,8 @@ mod mailbox_get;
 mod object_changes;
 #[path = "push.rs"]
 mod push;
+#[path = "store_read.rs"]
+pub(crate) mod store_read;
 #[path = "thread_get.rs"]
 mod thread_get;
 use super::{MAIL, PARTIAL_SEARCH, SENDER_AUTHENTICATION, SUBMISSION};
