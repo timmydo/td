@@ -542,27 +542,47 @@ pub(super) fn owns_terminal() -> bool {
         })
 }
 
-/// Linux sends SIGTTOU when a background group reclaims the terminal.
-/// Block it only on this thread for the ioctl, restoring the exact prior mask.
-pub(super) fn foreground(pid: u32) -> std::io::Result<()> {
-    let group = positive_pid(pid)?;
-    let ttou = 1u64 << (22 - 1);
+/// The signals `block` and `restore_mask` move, bit 0 being signal 1.
+#[derive(Clone, Copy)]
+pub(super) struct Mask(u64);
+
+/// Block `more` on this thread, and return what was blocked before.
+fn block(Mask(more): Mask) -> std::io::Result<Mask> {
     let mut previous = 0u64;
     fd_result(syscall4(
         SYS_RT_SIGPROCMASK,
         0,
-        (&ttou as *const u64) as usize,
+        (&more as *const u64) as usize,
         (&mut previous as *mut u64) as usize,
         SIGSETSIZE,
     ))?;
-    let result = ioctl(0, TIOCSPGRP, (&group as *const i32) as usize);
+    Ok(Mask(previous))
+}
+
+/// Put back on this thread what `block` returned.
+pub(super) fn restore_mask(Mask(previous): Mask) -> std::io::Result<()> {
     fd_result(syscall4(
         SYS_RT_SIGPROCMASK,
         2,
         (&previous as *const u64) as usize,
         0,
         SIGSETSIZE,
-    ))?;
+    ))
+    .map(drop)
+}
+
+/// Block SIGINT, SIGQUIT and SIGTSTP, for `interrupt::Withheld`.
+pub(super) fn block_keys() -> std::io::Result<Mask> {
+    block(Mask(1 << (2 - 1) | 1 << (3 - 1) | 1 << (20 - 1)))
+}
+
+/// Linux sends SIGTTOU when a background group reclaims the terminal.
+/// Block it only on this thread for the ioctl, restoring the exact prior mask.
+pub(super) fn foreground(pid: u32) -> std::io::Result<()> {
+    let group = positive_pid(pid)?;
+    let previous = block(Mask(1 << (22 - 1)))?;
+    let result = ioctl(0, TIOCSPGRP, (&group as *const i32) as usize);
+    restore_mask(previous)?;
     result.map_err(std::io::Error::other)
 }
 

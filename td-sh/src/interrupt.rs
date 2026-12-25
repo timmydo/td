@@ -40,6 +40,27 @@ pub enum Interrupts {
     Deaf,
 }
 
+/// The terminal's keys, withheld from the thread the process starts with, which
+/// only waits for the one that runs the shell. The kernel would give them to the
+/// first, and the shell could see what a key did to a child before the key is
+/// counted here.
+#[derive(Clone, Copy)]
+pub struct Withheld(Option<sys::Mask>);
+
+impl Withheld {
+    /// On the first thread, before it starts the other.
+    pub fn here() -> Self {
+        Self(sys::block_keys().ok())
+    }
+
+    /// On the thread that takes them.
+    pub fn take(self) {
+        if let Some(mask) = self.0 {
+            let _ = sys::restore_mask(mask);
+        }
+    }
+}
+
 /// A wait given up for an interrupt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interrupted;

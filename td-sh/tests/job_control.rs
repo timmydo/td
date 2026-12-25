@@ -768,6 +768,40 @@ fn a_nested_shell_answers_its_own_interrupts() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// The first thread of a shell waits for the one that runs it, and leaves the
+/// keys to that one: SIGINT, SIGQUIT and SIGTSTP. With the first thread free to
+/// take them, the interrupt a nested shell has answered could be counted only
+/// after that shell had ended.
+#[test]
+fn the_shells_own_thread_takes_the_keys() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    std::fs::write(
+        shell.directory.path().join("masks"),
+        "for at in /proc/$1/task/*; do\nwhile read -r name mask; do\n\
+         [ \"$name\" = SigBlk: ] && echo \"thread ${at##*/} $mask.\"\n\
+         done < $at/status\ndone\n",
+    )?;
+    let shown = shell.shown("echo \"first $$.\"; ./child masks $$")?;
+    let first = shown.rsplit("first ").next().unwrap_or_default();
+    let first = first.split('.').next().unwrap_or_default();
+    let mut masks: Vec<(bool, &str)> = shown
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("thread ")?
+                .strip_suffix('.')?
+                .split_once(' ')
+        })
+        .map(|(thread, mask)| (thread == first, mask))
+        .collect();
+    masks.sort_by_key(|(first, _)| !first);
+    assert_eq!(
+        masks,
+        [(true, "0000000000080006"), (false, "0000000000000000")],
+        "{shown:?}"
+    );
+    Ok(())
+}
+
 /// A background job, and what it runs, are not the foreground's to interrupt.
 #[test]
 fn a_background_job_outlives_an_interrupt() -> Result<(), Box<dyn std::error::Error>> {

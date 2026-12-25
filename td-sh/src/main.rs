@@ -112,8 +112,13 @@ fn main() -> ExitCode {
     // ending the shell: that is what every version before this ran on, and a
     // guard that may sit above the end of a small stack beats a `/bin/sh` that
     // exits before reading the script.
-    let started = process::on_shell_stack(|| run(&args, &mut fds, &allowance))
-        .unwrap_or_else(|_| run(&args, &mut fds, &allowance));
+    let keys = interrupt::Withheld::here();
+    let evaluate = |fds: &mut process::Fds| {
+        keys.take();
+        run(&args, fds, &allowance)
+    };
+    let started =
+        process::on_shell_stack(|| evaluate(&mut fds)).unwrap_or_else(|_| evaluate(&mut fds));
     let code = match started {
         Ok(code) => code,
         Err(msg) => {
@@ -1583,7 +1588,8 @@ mod confinement {
     /// `umask` and `trap` builtins, `process.rs` for the guards that give a
     /// subshell back the process state a fork would have kept for it, for the
     /// one that stops the shell listening to the terminal while a foreground
-    /// child runs, `interrupt.rs` for the interrupt count and the readiness
+    /// child runs, `interrupt.rs` for the interrupt count, which thread
+    /// takes the keys and the readiness
     /// questions of a wait that watches it, `fd_exec.rs` for a command's
     /// descriptors, `limits.rs` for `ulimit`, and `term.rs` for the terminal mode
     /// and size the line editor needs — and
@@ -1679,7 +1685,7 @@ mod confinement {
             "SYS_DUP3,src.as_raw_fd()asusize,destasusize,0,0,",
             "SYS_WAIT4,pidasusize,(&mutstatusas*muti32)asusize,options,0,",
             "SYS_KILL,(-group)asusize,18,0,0)",
-            "SYS_RT_SIGPROCMASK,0,(&ttouas*constu64)asusize,(&mutpreviousas*mutu64)asusize,SIGSETSIZE,",
+            "SYS_RT_SIGPROCMASK,0,(&moreas*constu64)asusize,(&mutpreviousas*mutu64)asusize,SIGSETSIZE,",
             "SYS_RT_SIGPROCMASK,2,(&previousas*constu64)asusize,0,SIGSETSIZE,",
             "SYS_CLOSE_RANGE,end,end,CLOSE_RANGE_UNSHARE,0)",
             "SYS_FCNTL,destasusize,F_SETFD,FD_CLOEXEC,0)",
@@ -1705,7 +1711,8 @@ mod confinement {
             "letmutstatus=0i32;",
             "letoptions=matchhow{Wait::Exit=>0,Wait::Job=>2,Wait::PollJob=>1|2|8,};",
             "letgroup=positive_pid(pid)?;ifgroup<=1{returnErr(std::io::ErrorKind::InvalidInput.into());}",
-            "letttou=1u64<<(22-1);",
+            "block(Mask(1<<(22-1)))?;",
+            "block(Mask(1<<(2-1)|1<<(3-1)|1<<(20-1)))}",
         ] {
             assert_eq!(squeezed.matches(pin).count(), 1, "{pin}");
         }

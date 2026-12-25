@@ -26,7 +26,7 @@ For a foreground external command, an interactive shell that owns stdin's
 terminal (`TIOCGPGRP`, 0x540f, returns its PID) and retains child exit
 statuses starts a fresh group with `CommandExt::process_group(0)`.
 `TIOCSPGRP` (0x5410) on fd 0 hands the terminal to that child or back to
-the shell. Around this ioctl only, `rt_sigprocmask` blocks SIGTTOU (22)
+the shell. Around this ioctl `rt_sigprocmask` blocks SIGTTOU (22)
 on the caller and restores the prior eight-byte mask. The exact-child
 `wait4` can request stops (WUNTRACED, 2) or poll background changes
 (WUNTRACED | WNOHANG | WCONTINUED, 11). A stopped child stays waitable.
@@ -36,7 +36,14 @@ negative group ID of an owned unreaped child whose PID exceeds one.
 Pipelines, shell clones and asynchronous lists run on interpreter threads
 and retain their shared-group behavior.
 
-That command starts only once its group owns the terminal. `Command`
+The thread a shell starts with only waits for the one that runs it. It
+blocks SIGINT, SIGQUIT and SIGTSTP with `rt_sigprocmask` before it starts
+that one, which first restores the prior mask. The kernel then gives a key's
+signal to the shell's own thread, unless other threads run a part of a
+pipeline or a job, so the handler has run before a `wait4` there returns the
+child the key was meant for.
+
+A foreground command starts only once its group owns the terminal. `Command`
 returns after the child has executed, so the shell spawns itself,
 through `/proc/self/exe` and with `td-sh-launcher` as argv[0], in the
 new group. The launcher waits for a byte on a pipe whose number is its
