@@ -1014,7 +1014,14 @@ fuel for each and reads the deadline and the cancel flag at least every
 `CHECK_EVERY` of them ("Bounded work"), as does each step unwrapping a
 bound function or `call`, each key an object's own keys are gathered
 from and each element a length cut deletes, charged before anything
-changes so a deadline met there leaves no half-done change. A
+changes so a deadline met there leaves no half-done change. `shift`,
+`unshift`, `splice` and `copyWithin` move a dense array's elements in its
+storage, one fuel for every `MOVED_AT_ONCE` (16) and one more, where
+script could not tell: no element moved or replaced is a hole, `length`
+is writable, and past the end the array is extensible and no prototype
+has a property there or is anything but an ordinary object or an array
+of no elements (one fuel for each index and prototype looked at). Any
+other object's elements move one by one through [[Get]] and [[Set]]. A
 prototype walk is not charged: it is bounded by the objects there are,
 as the interpreter's own property lookups are. None recurses in Rust on
 anything script controls: a built-in calling back into script re-enters
@@ -1320,8 +1327,8 @@ As built: `FUEL_PLAIN` (1), a property or global access, `in` or
 `instanceof` `FUEL_PROPERTY` (2), an instruction that allocates an
 object, closure or environment `FUEL_ALLOC` (4), a call, `new` or iterator operation
 `FUEL_CALL` (16), and a backward jump `FUEL_BACK_EDGE` (4) more;
-a built-in charges one for each element, key, byte or code unit it visits
-("Built-ins").
+a built-in charges one for each element, key, byte or code unit it visits,
+or for sixteen elements it moves within a dense array ("Built-ins").
 The interpreter checks fuel before charging each instruction or
 advancing its program counter. Exhaustion ends the slice at the next
 resumable check ("Suspension"), even in straight-line code. With

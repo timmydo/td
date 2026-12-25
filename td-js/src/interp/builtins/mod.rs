@@ -48,6 +48,12 @@ impl Engine {
         r
     }
 
+    /// The fuel left to the slice that last ran.
+    #[cfg(test)]
+    pub(crate) fn fuel_left(&self) -> i64 {
+        self.fuel
+    }
+
     /// Charges a built-in's work: `units` elements, code units or steps of
     /// fuel, and the deadline and cancel flag read at least every
     /// `CHECK_EVERY` of them (td-js/DESIGN.md, "Bounded work").

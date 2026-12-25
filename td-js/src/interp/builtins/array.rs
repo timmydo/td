@@ -5,9 +5,13 @@ use super::super::props::Key;
 use super::super::{fault, Engine, ErrorKind, Host, Piece, I, X};
 use crate::heap::{object::Class, PropertyKey};
 use crate::value::Value;
+use crate::ObjRef;
 use td_alloc::BudgetVec;
 
 const MAX: u64 = (1 << 53) - 1;
+/// Elements a dense array moves for one unit of fuel, read twice for a
+/// hole and moved once in place.
+const MOVED_AT_ONCE: u64 = 16;
 fn number(i: u64) -> Value {
     Value::number(i as f64)
 }
@@ -486,6 +490,8 @@ impl Engine {
             _ => Err(fault()),
         }
     }
+    /// Moves `count` elements from `src` to `dest`, at once where they lie
+    /// in a dense array (`move_dense`), else each through the object.
     fn move_items(
         &mut self,
         h: &mut dyn Host,
@@ -495,12 +501,107 @@ impl Engine {
         count: u64,
         back: bool,
     ) -> X<()> {
+        if count == 0 || self.move_dense(h, o, src, dest, count)? {
+            return Ok(());
+        }
         for k in 0..count {
             let d = if back { count - 1 - k } else { k };
             let v = self.read_at(h, o, src + d, true)?;
             self.write_at(h, o, dest + d, v, false)?;
         }
         Ok(())
+    }
+    /// `move_items` in an array's own storage; false, and nothing done,
+    /// unless that shows no difference. So the elements moved and those
+    /// they replace are dense and none a hole, which a prototype would
+    /// answer for, `length` may change, and a move past the end finds the
+    /// array extensible and no prototype with an index there.
+    fn move_dense(
+        &mut self,
+        h: &mut dyn Host,
+        o: Value,
+        src: u64,
+        dest: u64,
+        count: u64,
+    ) -> X<bool> {
+        let Some(arr) = o.object() else {
+            return Ok(false);
+        };
+        let Class::Array { elements, length } = self.heap.class(arr)? else {
+            return Ok(false);
+        };
+        let len = elements.len() as u64;
+        let (from, end) = (src.saturating_add(count), dest.saturating_add(count));
+        if u64::from(*length) != len
+            || from > len
+            || dest > len
+            || end >= u64::from(u32::MAX)
+            || self.heap.has_fixed_length(arr)?
+            || (end > len
+                && !(self.heap.is_extensible(arr)? && self.inherits_no_index(h, arr, len..end)?))
+        {
+            return Ok(false);
+        }
+        let units = count / MOVED_AT_ONCE + 1;
+        self.charge(h, u32::try_from(units).unwrap_or(u32::MAX))?;
+        let Class::Array { elements, .. } = self.heap.class(arr)? else {
+            return Err(fault());
+        };
+        let (src, from, dest) = (src as usize, from as usize, dest as usize);
+        let kept = end.min(len) as usize;
+        for range in [src..from, dest..kept] {
+            if elements
+                .get(range)
+                .ok_or_else(fault)?
+                .contains(&Value::HOLE)
+            {
+                return Ok(false);
+            }
+        }
+        let more = end.saturating_sub(len) as usize;
+        if more > 0 {
+            self.heap.reserve_elements(arr, more)?;
+        }
+        let Class::Array { elements, length } = self.heap.class_mut(arr)? else {
+            return Err(fault());
+        };
+        for _ in 0..more {
+            elements
+                .push_within_capacity(Value::HOLE)
+                .map_err(|_| fault())?;
+        }
+        *length = elements.len() as u32;
+        elements.copy_within(src..from, dest);
+        Ok(true)
+    }
+    /// Whether no prototype of `arr` has a property at one of `indices` or
+    /// answers for its own.
+    fn inherits_no_index(
+        &mut self,
+        h: &mut dyn Host,
+        arr: ObjRef,
+        indices: core::ops::Range<u64>,
+    ) -> X<bool> {
+        let mut at = self.heap.proto(arr)?;
+        while let Some(p) = at {
+            match self.heap.class(p)? {
+                Class::Ordinary => {}
+                Class::Array { elements, .. } if elements.is_empty() => {}
+                _ => return Ok(false),
+            }
+            let count = indices.end.saturating_sub(indices.start);
+            self.charge(h, u32::try_from(count).unwrap_or(u32::MAX))?;
+            for i in indices.clone() {
+                let Some(key) = self.index_atom(i as u32, false)? else {
+                    continue;
+                };
+                if self.heap.get_own(p, PropertyKey::String(key))?.is_some() {
+                    return Ok(false);
+                }
+            }
+            at = self.heap.proto(p)?;
+        }
+        Ok(true)
     }
     fn array_splice(
         &mut self,

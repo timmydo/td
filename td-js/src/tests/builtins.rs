@@ -1700,3 +1700,78 @@ fn error_brand_and_suppressed() {
          "true SuppressedError: boom 1 2 false 0\nmessage,error,suppressed\ntrue true\n"),
     ]);
 }
+
+/// Moves within an array: `shift`, `unshift`, `splice` and `copyWithin`
+/// give a dense one what they give one whose elements are ordinary
+/// properties, and holes, prototypes with indices, fixed lengths and
+/// non-extensible arrays what the object's own steps do.
+#[test]
+fn dense_moves_match_the_objects_steps() {
+    cases(&[
+        (
+            "function sparse(a) { Object.defineProperty(a, 0, {value: a[0], writable: true, enumerable: false, configurable: true}); return a }
+             var n = 0;
+             for (var op of [a => a.shift(), a => a.unshift(7), a => a.unshift(7, 8, 9, 10, 11, 12), a => a.splice(1, 2), a => a.splice(2, 1, 'x', 'y', 'z'),
+                             a => a.splice(0, 1, 'x'), a => a.splice(-1), a => a.splice(5, 0, 1), a => a.copyWithin(1, 0), a => a.copyWithin(0, 2), a => a.copyWithin(3, 1, 3)]) {
+               var a = [1, 2, 3, 4, 5], b = sparse([1, 2, 3, 4, 5]);
+               var r = String(op(a)), s = String(op(b));
+               if (r !== s || a.join() !== b.join() || a.length !== b.length) print(op, r, s, a, b);
+               n++;
+             }
+             print(n)",
+            "11\n",
+        ),
+        (
+            "Array.prototype[1] = 'p'; var a = [0, , 2]; print(a.shift(), a, a.hasOwnProperty(0)); delete Array.prototype[1]; a = [0, , 2]; a.shift(); print(a.hasOwnProperty(0))",
+            "0 p,2 true\nfalse\n",
+        ),
+        (
+            "var log = ''; Object.defineProperty(Object.prototype, 3, {set(v) { log += v }, configurable: true}); var a = [1, 2, 3]; a.unshift(0); print(log, a.length, 3 in a, a.hasOwnProperty(3)); delete Object.prototype[3]",
+            "3 4 true false\n",
+        ),
+        (
+            "function t(f) { try { f(); print('ok') } catch (e) { print(e.name) } }
+             var a = [1, 2, 3]; Object.defineProperty(a, 'length', {writable: false}); t(() => a.shift()); print(a);
+             a = Object.freeze([1, 2, 3]); t(() => a.shift()); print(a);
+             a = Object.seal([1, 2, 3]); t(() => a.shift()); print(a);
+             a = Object.preventExtensions([1, 2, 3]); t(() => a.shift()); print(a); t(() => a.unshift(9)); print(a)",
+            "TypeError\n2,3,\nTypeError\n1,2,3\nTypeError\n2,3,3\nok\n2,3\nTypeError\n2,3\n",
+        ),
+        (
+            "var log = []; var p = new Proxy([1, 2, 3], {set(t, k, v) { log.push(k); t[k] = v; return true }}); p.shift(); print(log)",
+            "0,1,length\n",
+        ),
+        (
+            "class A extends Array {} var a = A.from([1, 2, 3]); a.shift(); a.unshift(8, 9); print(a, a instanceof A)",
+            "8,9,2,3 true\n",
+        ),
+    ]);
+}
+
+/// Emptying a dense queue costs a sixteenth of an element's step for each
+/// element moved, not two.
+#[test]
+fn shifting_a_dense_array_moves_its_storage() {
+    let spent = |n: usize| {
+        let (_b, mut e) = engine(Opts::default());
+        let mut host = TestHost::default();
+        let make = format!("var a = new Array({n}).fill(1), s = 0");
+        assert_eq!(
+            e.run_script(&mut host, make.as_bytes(), u64::MAX / 4),
+            Ok(Outcome::Normal)
+        );
+        let before = i64::MAX / 4;
+        let drain = b"while (a.length) s += a.shift(); s";
+        assert_eq!(
+            e.run_script(&mut host, drain, before as u64),
+            Ok(Outcome::Normal)
+        );
+        assert_eq!(super::run::display(&e, e.result().unwrap()), n.to_string());
+        usize::try_from(before - e.fuel_left()).unwrap()
+    };
+    let costs = [250, 500, 1000, 2000].map(|n| (n, spent(n)));
+    println!("shifted: {costs:?} fuel");
+    for (n, spent) in costs {
+        assert!(spent < n * n / 32 + 64 * n, "{n}: {spent}");
+    }
+}
