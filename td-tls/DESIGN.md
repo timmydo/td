@@ -285,8 +285,9 @@ other is an unexpected message and ends it.
   Finished: until then nothing shows who the client is, or that it is there.
 - A client may offer a ticket from the server that was there before. It is
   ignored, and the handshake is a full one, but its extension must be the last
-  (RFC 8446 4.2.11). Early data sent with it is not skipped but refused; no
-  server of td's has ever taken any, so no client has reason to send it.
+  (RFC 8446 4.2.11), with `psk_key_exchange_modes` beside it (4.2.9). Early data
+  sent with it is not skipped but refused; no server of td's has ever taken any,
+  so no client has reason to send it.
 
 ### Records
 

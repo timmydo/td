@@ -29,6 +29,7 @@ const SUPPORTED_VERSIONS: u16 = 43;
 const COOKIE: u16 = 44;
 const KEY_SHARE: u16 = 51;
 const PRE_SHARED_KEY: u16 = 41;
+const PSK_KEY_EXCHANGE_MODES: u16 = 45;
 const EARLY_DATA: u16 = 42;
 /// What a client's second hello may have otherwise: its share, early data,
 /// tickets and padding (4.1.2), and a hello encrypted for another server.
@@ -287,7 +288,7 @@ impl<'a> Greeting<'a> {
         body.end()?;
         let (mut name, mut groups, mut schemes) = (None, None, None);
         let (mut protocols, mut versions, mut shares) = (None, None, None);
-        let (mut early, mut resumes, mut bound) = (false, false, false);
+        let (mut early, mut resumes, mut modes, mut bound) = (false, false, false, false);
         let (mut renegotiation, mut points) = (None, None);
         extensions(list, |kind, value| {
             // It is ignored, but nothing may follow it: its binder is over what is
@@ -308,6 +309,7 @@ impl<'a> Greeting<'a> {
                 }
                 EARLY_DATA => early = true,
                 PRE_SHARED_KEY => resumes = true,
+                PSK_KEY_EXCHANGE_MODES => modes = true,
                 message_tls12::EXTENDED_MASTER_SECRET => bound = true,
                 message_tls12::RENEGOTIATION => renegotiation = Some(value),
                 message_tls12::POINT_FORMATS => points = Some(value),
@@ -325,6 +327,11 @@ impl<'a> Greeting<'a> {
         };
         if !plain {
             return Err(Error::Illegal);
+        }
+        // A ticket goes with how it may be used, or a server must refuse it
+        // though it has no use for either (4.2.9).
+        if resumes && !modes {
+            return Err(Error::Missing);
         }
         let shares = match version {
             Version::Tls12 => &[][..],
