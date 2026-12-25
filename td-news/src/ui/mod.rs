@@ -570,6 +570,18 @@ impl App {
         if self.quitting {
             return true;
         }
+        // Held in the search, these do nothing more: a cut again would
+        // take text the clipboard is not given, and what the press said
+        // stays up.
+        if let Input::Key {
+            chord: "C-c" | "C-v" | "C-x",
+            repeat: true,
+        } = input
+        {
+            if self.search_mode {
+                return false;
+            }
+        }
         // The note is up until the next key or press.
         let presses = matches!(
             input,
@@ -4179,6 +4191,28 @@ pub(super) mod tests {
         assert_eq!(app.visible.len(), 2);
         assert!(board.copies.iter().all(|copy| &**copy == "q?"));
         assert_eq!(board.copies.len(), 2);
+
+        // Held, C-x cuts what its press did and nothing more, and what
+        // the press said stays.
+        let held = |app: &mut App, board: &mut Board, chord| {
+            let repeat = true;
+            take(app, board, Input::Key { chord, repeat });
+        };
+        assert_eq!(app.note.as_deref(), Some("Copied to the clipboard"));
+        held(&mut app, &mut board, "C-x");
+        assert_eq!(app.note.as_deref(), Some("Copied to the clipboard"));
+        press(&mut app, &mut board, &["a", "b", "C-a"]);
+        for chord in ["C-x", "C-c", "C-v"] {
+            held(&mut app, &mut board, chord);
+            assert_eq!(app.search.text(), "ab", "{chord}");
+            assert_eq!(app.search.selection(), Some((0, 2)), "{chord}");
+        }
+        assert_eq!((board.copies.len(), board.pastes), (2, 0));
+        // Any other key repeats.
+        press(&mut app, &mut board, &["End"]);
+        held(&mut app, &mut board, "Backspace");
+        held(&mut app, &mut board, "Backspace");
+        assert_eq!(app.search.text(), "");
 
         press(&mut app, &mut board, &["C-v"]);
         assert_eq!(board.pastes, 1);
