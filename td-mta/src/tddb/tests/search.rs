@@ -2,8 +2,11 @@
 use super::{
     super::Pass,
     changes::{ask, emails, folder, inbox, set, TO},
+    relaying::{select, Stop},
     *,
 };
+use crate::smtp_receiving::Control;
+use td_mta_schema::snapshot;
 
 /// Fill the index, and say what the pass did.
 fn index(site: &Site) -> (u64, u64) {
@@ -138,6 +141,56 @@ fn text_is_found_in_what_messages_say() {
     assert_eq!(find(&site, &mail, json!({"text": "harbour"})), [0, 3]);
     set(&site, &site.password, json!({"destroy": [&mail[0]]}));
     assert_eq!(find(&site, &mail, json!({"text": "harbour"})), [3]);
+}
+
+/// How many texts the index lacks.
+fn lacking(site: &Site) -> usize {
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let version = crate::jmap_request::dispatch::SearchFields::VERSION;
+    let args = [
+        Value::Bytes(&[0; 16]),
+        Value::Bytes(&[0; 16]),
+        Value::Bytes(&[0xff; 16]),
+        Value::Bytes(&[0xff; 16]),
+        Value::Uint(u64::from(version)),
+    ]
+    .map(Arg::Value);
+    let mut count = 0;
+    snapshot::service(&mut db, 5000, &EPOCH, |db| {
+        snapshot::rows(db, "search_prepare_blobs", &args, |_| {
+            count += 1;
+            Ok(())
+        })
+    })
+    .unwrap();
+    count
+}
+
+#[test]
+fn upkeep_adds_what_comes_until_it_is_told_to_stop() {
+    let site = &Site::new();
+    let control = &Control::default();
+    std::thread::scope(|scope| {
+        let service = site.service();
+        let rest = Duration::from_secs(1);
+        let upkeep = scope.spawn(move || service.upkeep_after(rest, control));
+        let stop = Stop(control);
+        for _ in 0..2 {
+            deliver(site.service(), TO, MESSAGE);
+            let began = Instant::now();
+            while lacking(site) > 0 {
+                assert!(began.elapsed() < Duration::from_secs(300));
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        drop(stop);
+        assert_eq!(upkeep.join().unwrap(), Ok(()));
+        // Another process has to begin with the new configuration.
+        let service = site.service();
+        select(site);
+        let end = service.upkeep(&Control::default());
+        assert_eq!(end, Err(Error::Forbidden));
+    });
 }
 
 /// The answer to a search for `text` that may leave out messages.

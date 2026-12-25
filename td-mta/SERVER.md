@@ -32,10 +32,9 @@ to. Until `td-mta serve` runs on td-db:
   the queue to a smart host, reports to the sender what was not delivered,
   and removes what the queue need not keep any longer. It gives up on a
   message after five days, and removes one after thirty more, only once its
-  clock is confirmed, for which there is no command yet. It does not renew
-  certificates or offer operator commands.
-  No process fills the search index yet, so a search reads messages
-  themselves, and those that it has no allowance left for it cannot search;
+  clock is confirmed, for which there is no command yet. It fills the search
+  index. It does not renew certificates, check the store or offer operator
+  commands;
 - where another document of this crate describes PostgreSQL, it describes
   that service, and this document wins for anything new.
 

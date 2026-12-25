@@ -566,7 +566,7 @@ fn a_slow_smart_host_and_a_busy_account_cost_no_attempt() {
 }
 
 /// Another configuration is selected.
-fn select(site: &Site) {
+pub(super) fn select(site: &Site) {
     let old = site.selected.fetch_add(1, Ordering::SeqCst);
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let source = Content::of(CONFIGURATION).unwrap();
@@ -726,7 +726,7 @@ fn what_was_sent_long_ago_is_forgotten() {
 }
 
 /// Tells `control` to stop at the end, also of a test that fails.
-struct Stop<'a>(&'a Control);
+pub(super) struct Stop<'a>(pub(super) &'a Control);
 impl Drop for Stop<'_> {
     fn drop(&mut self) {
         self.0.stop();

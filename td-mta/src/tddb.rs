@@ -21,6 +21,7 @@ mod sending;
 mod service;
 mod socket;
 mod update;
+mod upkeep;
 pub(crate) mod view;
 pub use api::Api;
 pub use index::Pass;
