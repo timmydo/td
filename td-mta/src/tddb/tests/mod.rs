@@ -469,6 +469,23 @@ fn total(site: &Site, account: AccountId) -> u64 {
         .sum()
 }
 
+/// The bytes and messages Alice's account holds.
+fn usage(site: &Site) -> [u64; 2] {
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
+        let args = [Arg::Value(Value::Bytes(ALICE.as_bytes()))];
+        td_mta_schema::snapshot::singleton(db, "account_usage", &args, |row| {
+            let number = |column| match row.get(column) {
+                Some(Value::Uint(value)) => value,
+                other => panic!("{other:?}"),
+            };
+            Ok([number(0), number(1)])
+        })
+    })
+    .unwrap()
+    .unwrap()
+}
+
 #[test]
 fn the_schema_and_its_digest_cover_the_same_bytes() {
     let budget = budget();

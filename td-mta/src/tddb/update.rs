@@ -1,6 +1,7 @@
 //! Marking emails and moving them between folders.
 use super::{
     change::{Calls, Changes, Id, Plan},
+    destroy::Deletions,
     emails::{memberships, of, with_capacity, Ids, Pair, FILED},
     service::{capacity, id, sequence_within, Service},
     RoleSocket,
@@ -82,13 +83,26 @@ impl EmailMutator for Changes<'_> {
         })
     }
 
-    /// Nothing is deleted for good here yet.
     fn destroy(
         &self,
-        _: EmailDestroyRequest<'_>,
+        request: EmailDestroyRequest<'_>,
         _: &mut Meter,
     ) -> Result<EmailDestroyCompletion, UploadError> {
-        Err(Error::Invalid.into())
+        self.allow(request.account, request.device)?;
+        let emails = request.emails;
+        if emails.len() > MAX_UPDATES {
+            return Err(Error::Capacity.into());
+        }
+        let done = self.apply(request.expected, |db, last| {
+            Deletions::plan(self.service.budget, db, self.account, last, emails)
+        })?;
+        Ok(EmailDestroyCompletion {
+            before_epoch: self.service.epoch,
+            before_sequence: done.before,
+            outcome: done.outcome,
+            results: EmailResults::deletions(&done.plan.results)?,
+            admission_stopped: false,
+        })
     }
 }
 

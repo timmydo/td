@@ -7,6 +7,7 @@ use td_mta_schema::SCHEMA;
 
 mod api;
 pub(crate) mod change;
+mod destroy;
 mod emails;
 mod folders;
 mod publish;

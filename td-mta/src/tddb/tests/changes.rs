@@ -257,6 +257,10 @@ fn a_whole_screen_of_emails_changes_at_once() {
     );
     assert_eq!(done["notUpdated"], json!(null));
     assert_eq!(counts(&site, &friends), [many, many, 1, 1]);
+    let done = set(&site, &site.password, json!({"destroy": mail.clone()}));
+    assert_eq!(done["notDestroyed"], json!(null));
+    assert_eq!(counts(&site, &friends), [0; 4]);
+    assert_eq!(emails(&site), [""; 0]);
 }
 
 #[test]
@@ -294,4 +298,161 @@ fn changes_of_two_devices_to_one_email_are_both_kept() {
             assert_eq!(marks, json!({}));
         }
     }
+}
+
+#[test]
+fn deleted_emails_are_gone_with_all_they_used() {
+    let site = Site::new();
+    for _ in 0..2 {
+        deliver(site.service(), TO, MESSAGE);
+    }
+    let reply = "From: dave@sender.test\r\nSubject: Other\r\n\r\nYes.\r\n";
+    deliver(site.service(), TO, reply);
+    let mail = emails(&site);
+    let (first, second, other) = (&mail[0], &mail[1], &mail[2]);
+    let unknown = local(EmailId::from_bytes([8; 16]));
+    let destroy = json!({"destroy": [first, unknown, other]});
+    let done = set(&site, &site.password, destroy);
+    let gone = done["destroyed"].as_array().unwrap();
+    assert_eq!(gone.len(), 2);
+    assert_eq!(
+        done["notDestroyed"][unknown.as_str()]["type"],
+        json!("notFound")
+    );
+    assert_eq!(&emails(&site), std::slice::from_ref(second));
+    assert_eq!(counts(&site, &inbox()), [1, 1, 1, 1]);
+    let [bytes, blobs] = usage(&site);
+    assert_eq!(blobs, 1);
+    assert!(bytes > 0);
+    set(&site, &site.password, json!({"destroy": [second]}));
+    assert_eq!(usage(&site), [0, 0]);
+}
+
+#[test]
+fn an_email_moved_on_another_device_is_not_deleted() {
+    let site = Site::new();
+    deliver(site.service(), TO, MESSAGE);
+    let trash = folder(&site, "Trash");
+    let email = emails(&site).remove(0);
+    let to = |folder: &str| json!({"update": {email.as_str(): {"mailboxIds": {folder: true}}}});
+    set(&site, &site.password, to(&trash));
+    // This device sees the email in the trash; the other takes it out.
+    let (folders, _, state) = seen(&site, &email);
+    assert_eq!(folders, json!({trash.as_str(): true}));
+    set(&site, &site.phone, to(&inbox()));
+    let delete = |state: &Json| json!({"ifInState": state, "destroy": [email]});
+    let refused = set(&site, &site.password, delete(&state));
+    assert_eq!(refused["type"], json!("stateMismatch"));
+    let (folders, _, state) = seen(&site, &email);
+    assert_eq!(folders, json!({inbox().as_str(): true}));
+    // Nothing happened since this state, so it may go.
+    let done = set(&site, &site.password, delete(&state));
+    assert_eq!(done["destroyed"], json!([email]));
+}
+
+#[test]
+fn a_move_and_a_deletion_at_once_never_delete_a_moved_email() {
+    let site = Site::new();
+    let trash = folder(&site, "Trash");
+    let to = |email: &str, folder: &str| json!({"update": {email: {"mailboxIds": {folder: true}}}});
+    for _ in 0..30 {
+        deliver(site.service(), TO, MESSAGE);
+        let email = emails(&site).remove(0);
+        set(&site, &site.password, to(&email, &trash));
+        let (_, _, state) = seen(&site, &email);
+        let (moved, deleted) = std::thread::scope(|scope| {
+            let moved = scope.spawn(|| set(&site, &site.phone, to(&email, &inbox())));
+            let delete = json!({"ifInState": state, "destroy": [email]});
+            let deleted = set(&site, &site.password, delete);
+            (moved.join().unwrap(), deleted)
+        });
+        let kept = deleted["type"] == json!("stateMismatch");
+        assert!(kept || deleted["destroyed"] == json!([email]), "{deleted}");
+        // Exactly one of the two happened.
+        if kept {
+            assert_eq!(moved["updated"], json!({email.as_str(): null}), "{moved}");
+            assert_eq!(seen(&site, &email).0, json!({inbox().as_str(): true}));
+            set(&site, &site.password, json!({"destroy": [email]}));
+        } else {
+            let refused = &moved["notUpdated"][email.as_str()]["type"];
+            assert_eq!(refused, &json!("notFound"), "{moved}");
+        }
+    }
+}
+
+#[test]
+fn emails_in_very_many_folders_are_marked_and_deleted() {
+    const FOLDERS: usize = 250;
+    let site = Site::new();
+    for _ in 0..5 {
+        deliver(site.service(), TO, MESSAGE);
+    }
+    for start in (0..FOLDERS).step_by(50) {
+        let name = |number| (format!("f{number}"), json!({"name": format!("F {number}")}));
+        let create = Json::from((start..start + 50).map(name).collect::<Vec<_>>());
+        let made = json!({"create": create});
+        let made = ask(site.service(), &site.password, "Mailbox/set", made);
+        assert_eq!(made["notCreated"], json!(null));
+    }
+    // No device can do this over JMAP; imported mail can be like this.
+    let list = view(&site, ALICE, |view| view.mailboxes().unwrap());
+    let (ids, _) = all(&site, EmailScope::All, true, 10);
+    let mut db = connect(&site.mail, &site.run, Role::Frontend, &site.budget);
+    let last = view(&site, ALICE, |view| {
+        view.identity().committed_sequence.number()
+    });
+    let device = Presented::parse(site.password.expose()).unwrap().id();
+    let account = Arg::Value(Value::Bytes(ALICE.as_bytes()));
+    let next = Arg::Value(Value::Uint(last + 1));
+    let begin = [
+        account,
+        Arg::Value(Value::Uint(last)),
+        Arg::Value(Value::Bool(true)),
+        Arg::Value(Value::Uint(1)),
+        Arg::Value(Value::Bytes(&VERSION)),
+        Arg::Value(Value::Bytes(device.as_bytes())),
+    ];
+    let emails: Vec<_> = ids.iter().map(|id| Value::Bytes(id.as_bytes())).collect();
+    let adds: Vec<_> = list
+        .iter()
+        .filter(|folder| folder.role.is_none())
+        .map(|folder| {
+            let folder = Arg::Value(Value::Bytes(folder.id.as_bytes()));
+            [account, next, folder, Arg::Array(&emails)]
+        })
+        .collect();
+    let add = db.statement("memberships_add").unwrap();
+    let mut calls = vec![CallIn {
+        statement: db.statement("publish_begin").unwrap(),
+        args: &begin,
+    }];
+    calls.extend(adds.iter().map(|args| CallIn {
+        statement: add,
+        args,
+    }));
+    db.publish(&calls, |_| 5000, |_, _| ()).unwrap();
+
+    let mail: Vec<_> = ids.into_iter().map(local).collect();
+    let every = |mark: Json| {
+        let patch = json!({"keywords/$seen": mark});
+        let update = mail.iter().map(|email| (email.clone(), patch.clone()));
+        let update = json!({"update": Json::from(update.collect::<Vec<_>>())});
+        let done = set(&site, &site.password, update);
+        assert_eq!(done["notUpdated"], json!(null), "{done}");
+    };
+    let sums = || {
+        let list = view(&site, ALICE, |view| view.mailboxes().unwrap());
+        let total: u64 = list.iter().map(|own| own.counts.total_emails).sum();
+        let unread: u64 = list.iter().map(|own| own.counts.unread_emails).sum();
+        (total, unread)
+    };
+    let places = 5 * (FOLDERS as u64 + 1);
+    assert_eq!(sums(), (places, places));
+    every(json!(true));
+    assert_eq!(sums(), (places, 0));
+    every(json!(null));
+    assert_eq!(sums(), (places, places));
+    let done = set(&site, &site.password, json!({"destroy": mail}));
+    assert_eq!(done["notDestroyed"], json!(null), "{done}");
+    assert_eq!(sums(), (0, 0));
 }
