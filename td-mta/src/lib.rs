@@ -321,6 +321,7 @@ pub mod smtp_relay_body;
 pub mod smtp_relay_command;
 mod smtp_relay_connect;
 pub mod smtp_relay_ehlo;
+mod smtp_relay_work;
 
 pub mod application_log;
 pub mod postgres_logs;

@@ -4,10 +4,11 @@ use crate::{
     ports::{BlobReader, Clock, Deadline, Error, FlushProgress, IoProgress, Tick, Transport},
     smtp_data_encode::{self as encode, Body, Encoder, Status},
     smtp_relay_auth::Session,
+    smtp_relay_work::{check, work},
     tls_io::TlsWireStorage,
 };
 use std::sync::Arc;
-use td_mime::work::{Charge, Meter, Stop};
+use td_mime::work::{Charge, Meter};
 
 pub const INPUT_BYTES: usize = 4096;
 pub const OUTPUT_BYTES: usize = 16 * 1024;
@@ -279,26 +280,11 @@ impl<'a, B: TlsWireStorage> Exchange<'a, B> {
         self.session.into_buffers()
     }
 }
-fn work(stop: Stop) -> Error {
-    if stop == Stop::Deadline {
-        Error::Deadline
-    } else {
-        Error::Capacity
-    }
-}
 fn codec(error: encode::Error) -> Error {
     match error {
         encode::Error::Work(stop) => work(stop),
         _ => Error::Invalid,
     }
-}
-fn check(clock: &dyn Clock, deadline: Deadline, meter: &mut Meter) -> Result<Tick, Error> {
-    let now = clock.sample()?.monotonic;
-    if deadline.expired(now) {
-        return Err(Error::Deadline);
-    }
-    meter.charge(now, Charge::default()).map_err(work)?;
-    Ok(now)
 }
 fn refuse<B: TlsWireStorage>(mut session: Session<B>, error: Error) -> Refusal<B> {
     session.connection_mut().abort();

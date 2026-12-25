@@ -4,11 +4,12 @@ use crate::{
     format::row::MAX_ADDRESS,
     ports::{Clock, Deadline, Error, FlushProgress, IoProgress, Tick, Transport},
     smtp_relay_auth::Session,
+    smtp_relay_work::{check, work},
     smtp_wire::{NormalizedReplyReader, LINE_BYTES},
     tls_io::TlsWireStorage,
 };
 use std::sync::Arc;
-use td_mime::work::{Charge, Meter, Stop};
+use td_mime::work::{Charge, Meter};
 
 /// Only command framing; trusted runtime owns envelope and phase authority.
 #[derive(Clone, Copy)]
@@ -311,21 +312,6 @@ fn frame<'a>(command: Command<'_>, output: &'a mut [u8]) -> Result<&'a [u8], Err
         used = end;
     }
     output.get(..used).ok_or(Error::Invalid)
-}
-fn work(stop: Stop) -> Error {
-    if stop == Stop::Deadline {
-        Error::Deadline
-    } else {
-        Error::Capacity
-    }
-}
-fn check(clock: &dyn Clock, deadline: Deadline, meter: &mut Meter) -> Result<Tick, Error> {
-    let now = clock.sample()?.monotonic;
-    if deadline.expired(now) {
-        return Err(Error::Deadline);
-    }
-    meter.charge(now, Charge::default()).map_err(work)?;
-    Ok(now)
 }
 fn refuse<'a, B: TlsWireStorage>(mut session: Session<B>, error: Error) -> Refusal<'a, B> {
     session.connection_mut().abort();

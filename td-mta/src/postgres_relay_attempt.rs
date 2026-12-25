@@ -9,7 +9,6 @@ use crate::{
     postgres_relay_data as data, postgres_relay_finish as finish, postgres_relay_mail as mail,
     postgres_relay_rcpt as rcpt,
     smtp_data_encode::Body,
-    smtp_relay_body, smtp_relay_command,
     tls_io::TlsWireStorage,
 };
 use std::time::{Duration, Instant};
@@ -54,31 +53,7 @@ pub struct Completed<B: TlsWireStorage> {
     pub outcome: Outcome,
     pub buffers: Result<(B, B), ports::Error>,
 }
-/// Caller-reserved cells are reborrowed across commands, never copied per turn.
-pub struct Scratch<'a> {
-    pub input: &'a mut [u8],
-    pub line: &'a mut [u8],
-    pub reply: &'a mut [u8],
-    pub command: &'a mut [u8],
-    pub body_input: &'a mut [u8],
-    pub body_output: &'a mut [u8],
-}
-impl Scratch<'_> {
-    fn command(&mut self) -> smtp_relay_command::Scratch<'_> {
-        smtp_relay_command::Scratch {
-            input: self.input,
-            line: self.line,
-            reply: self.reply,
-            command: self.command,
-        }
-    }
-    fn body(&mut self) -> smtp_relay_body::Scratch<'_> {
-        smtp_relay_body::Scratch {
-            input: self.body_input,
-            output: self.body_output,
-        }
-    }
-}
+pub use crate::smtp_relay_work::Scratch;
 /// Run synchronously on the connector's admitted owning worker. No phase gains
 /// a new meter/deadline. This does not select jobs, retry, or settle failures.
 #[allow(

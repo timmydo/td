@@ -27,7 +27,7 @@ mod failure;
 mod routes;
 pub use failure::{FailedPrepared, FailureOutcome};
 
-const ATTEMPT_IO: u64 = 2 * 1024 * 1024 + 192 * 1024;
+use crate::smtp_relay_work::ATTEMPT_IO;
 const PHASE_IO: u64 = 3 * 1024 * 1024 + 128 * 1024;
 const BODY_CHECK_IO: u64 = 1024 * 1024 + 128 * 1024;
 
