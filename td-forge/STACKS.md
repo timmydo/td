@@ -223,7 +223,3 @@ Each lands with its tests and amends the sections named.
   survives an amended PR below and a push; an unlanded policy is never read;
   the commits a closed PR below leaves are reviewed. Amends "Standing
   approval".
-
-The incremental result check (`WARM-CHECKS.md`) finds a PR's earlier
-report by the PR's own check key. It must also accept a group's report for
-each PR in it.

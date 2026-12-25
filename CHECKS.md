@@ -712,8 +712,7 @@ tests they run exercise these lookups. The preflights run as shell lines
 keep it, so a td-builder or evaluator one starts stays in the mode. The
 sandbox gates and recipe checks run in the builder and evaluator stage0
 compiled from the checkout, so there the mode is the candidate's own
-code to honour, and the provenance rule is what covers it. No read-only
-set of passes exists yet, so every selected check runs
+code to honour. Every selected check runs, whatever outputs it starts from
 (`td-forge/WARM-CHECKS.md`, "Verdicts in the guest").
 
 The run writes a manifest of how each check was answered and where its
