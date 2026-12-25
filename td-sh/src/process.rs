@@ -902,7 +902,12 @@ enum StageError {
 /// letting one out of a clone: under `trap '' INT`, or a SIGINT ignored on entry,
 /// the signal would have done nothing to this process and there is no death to
 /// stand in for.
-fn dies_of_interrupt() -> bool {
+fn dies_of_interrupt(sh: &Shell) -> bool {
+    // A job of a prompt and a stage under `trap '' INT` ignore it without telling
+    // the kernel, whose answer below is then their foreground's.
+    if sh.listening() == Interrupts::Deaf {
+        return false;
+    }
     // A CONCURRENT stage may be holding the guard, and the guard's whole job is
     // to make the answer `Ignore` -- so asking the kernel while one is standing
     // reads this shell as uninterruptible when it is merely busy, and a Ctrl-C
@@ -939,7 +944,7 @@ fn dies_of_interrupt() -> bool {
 /// never reaches one.
 pub(crate) fn leave_clone(sh: &mut Shell, clone: Subshell, code: i32) -> R<()> {
     drop(clone);
-    if dies_of_interrupt() {
+    if dies_of_interrupt(sh) {
         return Err(Sig::Interrupt(code));
     }
     sh.set_status(code);
@@ -1151,7 +1156,7 @@ pub fn run_pipeline(sh: &mut Shell, cmds: &[Stage]) -> R<()> {
     };
     sh.set_pipestatus(outcomes.iter().map(status_of))?;
     if let Some(code) = interrupted {
-        if dies_of_interrupt() {
+        if dies_of_interrupt(sh) {
             return Err(Sig::Interrupt(code));
         }
     }
@@ -2845,7 +2850,7 @@ pub(super) fn job_status(sh: &mut Shell, status: std::process::ExitStatus) -> R<
         let _ = write_fd(sh, 2, b"\nStopped\n");
         return Err(Sig::Interrupt(code));
     }
-    if status.signal() == Some(i32::from(SIGINT)) && dies_of_interrupt() {
+    if status.signal() == Some(i32::from(SIGINT)) && dies_of_interrupt(sh) {
         return Err(Sig::Interrupt(code));
     }
     Ok(())
@@ -3142,6 +3147,39 @@ pub(crate) fn alone<T>(_test: T) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{exec, OpenKind, EEXIST, ENOENT, ENOTDIR};
+
+    /// A command that died of SIGINT ends the list of a shell that would have died
+    /// with it, and of no other.
+    #[test]
+    fn a_dead_child_does_not_end_a_shell_that_ignores_the_interrupt() {
+        use crate::exec::{Shell, Sig};
+        use crate::interrupt::Interrupts;
+        use std::os::unix::process::ExitStatusExt as _;
+        if !super::alone(a_dead_child_does_not_end_a_shell_that_ignores_the_interrupt) {
+            return;
+        }
+        for (interrupts, ends) in [
+            (Interrupts::Fatal, true),
+            (Interrupts::listening(), true),
+            (Interrupts::Deaf, false),
+        ] {
+            for ignored in [false, true] {
+                let mut sh = Shell::new_for_test();
+                sh.interrupts = interrupts;
+                sh.concurrent = true;
+                if ignored {
+                    sh.change_traps(|traps| traps.insert(super::SIGINT, String::new()));
+                }
+                let went = super::job_status(&mut sh, std::process::ExitStatus::from_raw(2));
+                assert_eq!(
+                    matches!(went, Err(Sig::Interrupt(130))),
+                    ends && !ignored,
+                    "{interrupts:?} {ignored}"
+                );
+                assert_eq!(sh.status, 130);
+            }
+        }
+    }
 
     /// A launcher the kernel has no memory for is not the shell's allowance
     /// running out: the command may still be spawned directly.

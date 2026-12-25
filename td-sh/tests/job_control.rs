@@ -698,6 +698,23 @@ fn an_ignored_interrupt_is_not_answered_later() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// A stage's `trap '' INT` holds for the stage where the terminal's interrupt ends
+/// a subshell of it that no longer ignores it.
+#[test]
+fn a_stage_that_ignores_an_interrupt_goes_on() -> Result<(), Box<dyn std::error::Error>> {
+    for start in SHELLS {
+        let mut shell = started(":", start)?;
+        shell.say(
+            ": | { trap '' INT; ( trap - INT; echo REA''DY; while :; do :; done ); echo aft''er=$?; }",
+        )?;
+        shell.transcript.until(b"READY\r\n");
+        shell.terminal.master().write_all(INTERRUPT)?;
+        shell.transcript.until(b"after=130\r\n");
+        shell.transcript.until(b"PROMPT ");
+    }
+    Ok(())
+}
+
 /// The interrupt is the innermost interactive shell's. The one outside it goes
 /// on with the list that started it, as it does after any command that answered
 /// an interrupt itself.
