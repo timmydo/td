@@ -324,7 +324,8 @@ row says why; a draft that cannot be kept while typing is said there
 once. While the window holds a draft the file is its own: an edit made to
 it elsewhere
 is overwritten by the next save. A draft larger than the document view's
-ceiling (16 MiB) is retained but not opened, and the log says so. Cut,
+ceiling (16 MiB) is retained but not opened, and the log says so. A draft
+that cannot be written or read back is said in the status row. Cut,
 copy and paste are C-x, C-c and C-v (C-a selects all): a
 selection made in any text, a message's view or an error's, is copied to
 the system clipboard and kept in td-mail's own kill ring, a cut one too.

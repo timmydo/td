@@ -1046,8 +1046,8 @@ impl Session {
 
     /// Retains the draft as a file, as the `$EDITOR` child was handed
     /// it, and opens it in the pane to edit; a draft that cannot be
-    /// retained is logged and not opened, since there would be nothing
-    /// to save it over.
+    /// retained is said in the status row and not opened, since there would
+    /// be nothing to save it over.
     fn compose(&mut self, draft: &compose::ComposeDraft) {
         let prepared = match &self.setup.draft_dir {
             Some(dir) => compose::write_compose_draft_in(draft, dir),
@@ -1057,7 +1057,7 @@ impl Session {
             Ok(prepared) => prepared,
             Err(e) => {
                 crate::log_error!("Failed to retain draft: {}", e);
-                self.redraw();
+                self.say(format_args!("The draft could not be written: {e}"));
                 return;
             }
         };
@@ -1073,14 +1073,16 @@ impl Session {
             Ok(view) => self.act(ViewAction::PushFor(account, Box::new(view))),
             Err(e) => {
                 crate::log_error!("Failed to read the retained draft back: {}", e);
-                self.redraw();
+                self.say(format_args!(
+                    "The draft is kept but could not be opened: {e}"
+                ));
             }
         }
     }
 
     /// The drafts retained where `compose` retains them, and those sent
     /// beside them, listed; a directory the environment does not name is
-    /// logged and nothing opens.
+    /// said in the status row and nothing opens.
     fn drafts(&mut self) {
         let dir = match &self.setup.draft_dir {
             Some(dir) => Ok(dir.clone()),
@@ -1097,7 +1099,7 @@ impl Session {
             )),
             Err(e) => {
                 crate::log_error!("No drafts to list: {}", e);
-                self.redraw();
+                self.say(format_args!("The drafts cannot be listed: {e}"));
             }
         }
     }
@@ -1240,6 +1242,14 @@ impl Session {
     fn note(&mut self, text: impl Into<std::borrow::Cow<'static, str>>) {
         self.note = Some(text.into());
         self.redraw();
+    }
+
+    /// `note` of `args`, which there may be no memory for.
+    fn say(&mut self, args: std::fmt::Arguments<'_>) {
+        match td_alloc::format_in(&self.admission, args) {
+            Ok(text) => self.note(text),
+            Err(_) => self.note("There is no memory to say what failed"),
+        }
     }
 
     /// The top view's scene, its status row the clipboard's note while
@@ -6591,6 +6601,30 @@ mod frame_tests {
         );
         // A clean draft lets the window close at once.
         assert_eq!(small.input(Input::Close, &mut NoClipboard), Flow::Quit);
+    }
+
+    /// Compose with nowhere to keep the draft says so, rather than doing
+    /// nothing.
+    #[test]
+    fn a_draft_that_cannot_be_retained_is_said_in_the_status_row() {
+        let (_state, mut session, _cmd_rx, _resp_tx) = session(true);
+        let dir = session.setup.draft_dir.clone().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, "").unwrap();
+        session.setup.draft_dir = Some(file.join("drafts"));
+        key(&mut session, "c");
+        assert_eq!(session.stack.depth(), 1);
+        let shown = session
+            .scene(session.stack.top().unwrap())
+            .status
+            .into_owned();
+        assert!(
+            shown.starts_with("The draft could not be written: "),
+            "{shown}"
+        );
+        key(&mut session, "j");
+        assert!(session.note.is_none(), "until the next key");
     }
 
     /// Text typed into a new draft of `session`: its file, and what the
