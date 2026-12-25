@@ -1,0 +1,360 @@
+//! Searching what messages say: the emails whose text may hold a term, from
+//! the store's index, and the text kept there to match a query against.
+use super::{
+    super::service::{capacity, id, sequence_within, uint},
+    digest, successor, time, Range, View, COUNT_PAGE, EMAILS, PAGE, PART,
+};
+use crate::{
+    admission::work::{Charge, Meter, Stop},
+    ids::{EmailId, MailboxId},
+    jmap_request::dispatch::{Error as SearchError, SearchFields},
+    ports::{Clock, Error},
+    storage::{
+        read::{EmailPage, EmailQuery, EmailScope, MAX_EMAIL_PAGE},
+        search,
+    },
+    sync::{QueryState, QueryType},
+};
+use td_db_client::wire::{Arg, Row};
+use td_db_types::Value;
+use td_mta_schema::snapshot::{self, rows};
+
+const VERSION: Value<'static> = Value::Uint(SearchFields::VERSION as u64);
+/// The longest term the index takes.
+const TERM: usize = 4096;
+/// The emails of one text the index gives before they are asked for by id.
+const TOGETHER: usize = 16;
+
+type Id = [u8; 16];
+
+/// The text kept of one message, and the message it was taken from.
+#[derive(Clone, Copy)]
+pub(super) struct Text {
+    blob: Id,
+    length: u64,
+    digest: [u8; 32],
+    fields: [u8; 32],
+    expected: [u8; 32],
+}
+
+/// The emails one search is about, in its order.
+pub(super) struct Found {
+    bounds: (EmailScope, Option<i64>, Option<i64>, bool),
+    term: String,
+    /// None if they are too many to be told apart from all others.
+    list: Option<Vec<(i64, Id)>>,
+}
+
+impl View<'_, '_> {
+    /// The emails that may hold `term`: those whose kept text does, and those
+    /// without one. Without a term these are all the query is about.
+    pub(crate) fn search_candidates(
+        &mut self,
+        query: EmailQuery,
+        term: Option<&str>,
+    ) -> Result<EmailPage, Error> {
+        let Some(term) = term else {
+            return self.query(query);
+        };
+        // What holds the term holds its beginning.
+        let term = term.get(..term.floor_char_boundary(TERM)).unwrap_or(term);
+        let bounds = (query.scope, query.after, query.before, query.ascending);
+        self.keep(|view| {
+            let same = |found: &Found| found.bounds == bounds && found.term == term;
+            let found = match view.found.take().filter(same) {
+                Some(found) => found,
+                None => Found {
+                    bounds,
+                    term: td_alloc::string_in(view.budget, term).map_err(capacity)?,
+                    list: view.find(&query, term)?,
+                },
+            };
+            let page = match &found.list {
+                Some(list) => view.cut(&query, list),
+                None => view.read_query(query),
+            };
+            view.found = Some(found);
+            page
+        })
+    }
+
+    fn cut(&self, query: &EmailQuery, list: &[(i64, Id)]) -> Result<EmailPage, snapshot::Error> {
+        if query.limit > MAX_EMAIL_PAGE {
+            return Err(snapshot::Error::Capacity);
+        }
+        let from = usize::try_from(query.position).unwrap_or(usize::MAX);
+        let rest = list.get(from..).unwrap_or_default();
+        let mut ids = td_alloc::with_capacity_in(self.budget, query.limit).map_err(capacity)?;
+        ids.extend(
+            rest.iter()
+                .take(query.limit)
+                .map(|(_, id)| EmailId::from_bytes(*id)),
+        );
+        Ok(EmailPage {
+            state: QueryState::current(self.identity, QueryType::Email),
+            position: query.position,
+            has_more: rest.len() > ids.len(),
+            ids,
+            total: None,
+        })
+    }
+
+    fn find(
+        &mut self,
+        query: &EmailQuery,
+        term: &str,
+    ) -> Result<Option<Vec<(i64, Id)>>, snapshot::Error> {
+        let mailbox = match query.scope {
+            EmailScope::All => None,
+            EmailScope::Mailbox(mailbox) => Some(mailbox),
+            EmailScope::Empty => return Ok(Some(Vec::new())),
+        };
+        let Some(range) = Range::of(query) else {
+            return Ok(Some(Vec::new()));
+        };
+        let account = self.identity.account;
+        let args = [Value::Bytes(account.as_bytes()), VERSION, Value::Text(term)];
+        let mut texts = 0u64;
+        rows(
+            self.db,
+            "search_candidate_blobs",
+            &args.map(Arg::Value),
+            |_| {
+                texts += 1;
+                Ok(())
+            },
+        )?;
+        // The index leaves out what comes after as many as this.
+        if texts >= COUNT_PAGE {
+            return Ok(None);
+        }
+        let mut list = Vec::new();
+        self.indexed(mailbox, range, term, &mut list)?;
+        self.unindexed(mailbox, range, &mut list)?;
+        list.sort_unstable();
+        list.dedup();
+        if !query.ascending {
+            // Emails of one time stay in the order of their ids.
+            list.sort_by(|(one, _), (other, _)| other.cmp(one));
+        }
+        Ok(Some(list))
+    }
+
+    fn indexed(
+        &mut self,
+        mailbox: Option<MailboxId>,
+        range: Range,
+        term: &str,
+        list: &mut Vec<(i64, Id)>,
+    ) -> Result<(), snapshot::Error> {
+        let (budget, known) = (self.budget, self.last());
+        let names = ("search_candidates", "search_candidates_in");
+        let rest = [
+            VERSION,
+            Value::Text(term),
+            Value::Time(range.lower),
+            Value::Time(range.upper),
+        ];
+        let mut held: Vec<(Id, Id)> = Vec::new();
+        self.matching(names, mailbox, &rest, |row| {
+            let email = id(row, 1)?;
+            sequence_within(row, 3, known)?;
+            td_alloc::push_in(budget, &mut held, (id(row, 0)?, email)).map_err(capacity)?;
+            td_alloc::push_in(budget, list, (time(row, 2)?, email)).map_err(capacity)
+        })?;
+        held.sort_unstable();
+        for held in held.chunk_by(|(one, _), (other, _)| one == other) {
+            let Some((blob, mut after)) = held.last().filter(|_| held.len() >= TOGETHER) else {
+                continue;
+            };
+            loop {
+                let names = ("search_blob_emails", "search_blob_emails_in");
+                let rest = [
+                    Value::Bytes(blob),
+                    Value::Bytes(&after),
+                    Value::Time(range.lower),
+                    Value::Time(range.upper),
+                ];
+                let last = self.listed(names, mailbox, &rest, list)?;
+                match last {
+                    Some(last) => after = last,
+                    None => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The emails whose text the index does not have yet.
+    fn unindexed(
+        &mut self,
+        mailbox: Option<MailboxId>,
+        range: Range,
+        list: &mut Vec<(i64, Id)>,
+    ) -> Result<(), snapshot::Error> {
+        let mut from = [0; 16];
+        loop {
+            let names = ("search_unprepared", "search_unprepared_in");
+            let rest = [
+                VERSION,
+                Value::Bytes(&from),
+                Value::Time(range.lower),
+                Value::Time(range.upper),
+            ];
+            let last = self.listed(names, mailbox, &rest, list)?;
+            match last.and_then(successor) {
+                Some(next) => from = next,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Add one page of emails, and return the last if there may be more.
+    fn listed(
+        &mut self,
+        names: (&str, &str),
+        mailbox: Option<MailboxId>,
+        rest: &[Value<'_>],
+        list: &mut Vec<(i64, Id)>,
+    ) -> Result<Option<Id>, snapshot::Error> {
+        let (budget, known) = (self.budget, self.last());
+        let (mut seen, mut last) = (0, None);
+        self.matching(names, mailbox, rest, |row| {
+            sequence_within(row, 2, known)?;
+            let email = id(row, 0)?;
+            seen += 1;
+            last = Some(email);
+            td_alloc::push_in(budget, list, (time(row, 1)?, email)).map_err(capacity)
+        })?;
+        Ok(last.filter(|_| seen == PAGE))
+    }
+
+    /// Ask for the emails of the account, or of one of its folders.
+    fn matching(
+        &mut self,
+        names: (&str, &str),
+        mailbox: Option<MailboxId>,
+        rest: &[Value<'_>],
+        take: impl FnMut(Row<'_>) -> Result<(), snapshot::Error>,
+    ) -> Result<(), snapshot::Error> {
+        let account = self.identity.account;
+        let mut args = [Arg::Value(Value::Null); 6];
+        let values = std::iter::once(Value::Bytes(account.as_bytes()))
+            .chain(mailbox.iter().map(|id| Value::Bytes(id.as_bytes())))
+            .chain(rest.iter().copied());
+        let mut used = 0;
+        for (arg, value) in args.iter_mut().zip(values) {
+            *arg = Arg::Value(value);
+            used += 1;
+        }
+        let name = if mailbox.is_some() { names.1 } else { names.0 };
+        let args = args.get(..used).ok_or(snapshot::Error::Integrity)?;
+        rows(self.db, name, args, take)
+    }
+
+    /// The text the index keeps of an email, or none if it has none that
+    /// serves.
+    pub(crate) fn search_fields(
+        &mut self,
+        email: EmailId,
+        work: &mut Meter,
+        clock: &dyn Clock,
+    ) -> Result<Option<SearchFields>, Error> {
+        let Some(stored) = self.stored(email)? else {
+            return Ok(None);
+        };
+        if self.texts.is_none() {
+            let texts = self.keep(Self::read_texts)?;
+            self.texts = Some(texts);
+        }
+        let own = |text: &&Text| {
+            text.blob == *stored.email.blob.as_bytes()
+                && (text.length, text.digest) == (stored.row.length, stored.row.digest)
+        };
+        let texts = self.texts.iter().flatten().flatten();
+        let Some(text) = { texts }.find(own).copied() else {
+            return Ok(None);
+        };
+        let mut fields = Vec::new();
+        loop {
+            self.check()?;
+            let start = fields.len();
+            let room = PART.min((SearchFields::MAX_ENCODED + 1).saturating_sub(start));
+            td_alloc::resize_in(self.budget, &mut fields, start + room, 0u8)
+                .map_err(|_| Error::Capacity)?;
+            let part = fields.get_mut(start..).unwrap_or_default();
+            if part.is_empty() {
+                return Ok(None);
+            }
+            let count = self.keep(|view| {
+                view.db
+                    .blob_read(&text.fields, start as u64, part)
+                    .map_err(snapshot::Error::Client)
+            })?;
+            let bytes = count as u64;
+            spend(work, clock, 4 * bytes, 1 + bytes.div_ceil(4096))?;
+            fields.truncate(start + count);
+            if count == 0 {
+                break;
+            }
+        }
+        let found = search::digest(&text.digest, text.length, &fields, self.end)?;
+        if found != text.expected {
+            return Ok(None);
+        }
+        let charge = || spend(work, clock, 0, 1).map_err(SearchError::Storage);
+        match SearchFields::decode_charged(&fields, charge) {
+            Ok(fields) => Ok(Some(fields)),
+            Err(SearchError::Storage(error)) => Err(error),
+            Err(SearchError::StorageCapacity) => Err(Error::Capacity),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The texts of the emails asked for last.
+    fn read_texts(&mut self) -> Result<[Option<Text>; EMAILS], snapshot::Error> {
+        let account = self.identity.account;
+        let mut texts = [None; EMAILS];
+        let mut keys = [Value::Null; EMAILS];
+        let mut used = 0;
+        for (key, stored) in keys.iter_mut().zip(self.emails.iter().flatten()) {
+            *key = Value::Bytes(stored.email.blob.as_bytes());
+            used += 1;
+        }
+        let args = [
+            Arg::Value(Value::Bytes(account.as_bytes())),
+            Arg::Array(keys.get(..used).ok_or(snapshot::Error::Integrity)?),
+            Arg::Value(VERSION),
+        ];
+        let mut free = texts.iter_mut();
+        rows(self.db, "search_descriptors", &args, |row| {
+            let (Some(Value::Bytes(sum)), Some(Value::Blob(fields)), Some(Value::Bytes(expected))) =
+                (row.get(2), row.get(3), row.get(4))
+            else {
+                return Err(snapshot::Error::Integrity);
+            };
+            *free.next().ok_or(snapshot::Error::Integrity)? = Some(Text {
+                blob: id(row, 0)?,
+                length: uint(row, 1)?,
+                digest: digest(sum)?,
+                fields: *fields,
+                expected: digest(expected)?,
+            });
+            Ok(())
+        })?;
+        Ok(texts)
+    }
+}
+
+fn spend(work: &mut Meter, clock: &dyn Clock, io_bytes: u64, records: u64) -> Result<(), Error> {
+    let charge = Charge {
+        io_bytes,
+        records,
+        ..Charge::default()
+    };
+    work.charge(clock.monotonic()?, charge)
+        .map_err(|stop| match stop {
+            Stop::Deadline => Error::Deadline,
+            _ => Error::Capacity,
+        })
+}

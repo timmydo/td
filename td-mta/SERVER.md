@@ -26,9 +26,11 @@ to. Until `td-mta serve` runs on td-db:
   or from the revision the server runs;
 - the code for td-db is not called by `td-mta serve`. It receives messages
   and answers JMAP requests that read folders, messages and conversations,
-  report what changed, mark, move and delete messages, and make and remove
-  folders. It does not yet search text, keep drafts, take uploads, send,
-  report submissions, renew certificates or offer operator commands;
+  report what changed, search, mark, move and delete messages, and make and
+  remove folders. It does not yet keep drafts, take uploads, send, report
+  submissions, renew certificates or offer operator commands. No process
+  fills the search index yet, so a search over more than about a hundred
+  messages is refused;
 - where another document of this crate describes PostgreSQL, it describes
   that service, and this document wins for anything new.
 
@@ -58,6 +60,11 @@ short notice in its place, all in one transaction. The notice may go over the
 quota by its own size. When no account has room, or a full one not even for
 the notice, the message is refused for all its accounts, temporarily, and
 nothing is stored: no account gets it twice when the sender tries again.
+
+A search finds a message as soon as it has arrived. It uses an index of what
+messages say, which `mta-upkeep` fills a little later; a message that is not
+in the index yet is read whole. A search that would have to read too many
+such messages is refused, never answered with a part of what it should find.
 
 A job, such as one received message or one JMAP request, has its own deadline.
 Each request to the store and its answer have ten seconds of that, or what is

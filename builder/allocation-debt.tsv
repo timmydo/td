@@ -2982,6 +2982,7 @@ td-mta/src/tddb/receive.rs	unchecked-growth-or-clone	9
 td-mta/src/tddb/update.rs	allocating-constructor	2
 td-mta/src/tddb/update.rs	unchecked-growth-or-clone	4
 td-mta/src/tddb/view.rs	unchecked-growth-or-clone	6
+td-mta/src/tddb/view/search.rs	unchecked-growth-or-clone	2
 td-mta/src/tls_admission.rs	heap-owner	1
 td-mta/src/tls_gateway_process_tests.rs	allocating-conversion	9
 td-mta/src/tls_gateway_process_tests.rs	allocation-macro	2

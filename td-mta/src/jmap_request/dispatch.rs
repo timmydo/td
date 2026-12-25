@@ -421,22 +421,7 @@ impl MailRead for crate::storage::read::Snapshot<'_> {
             self.check().map_err(postgres_read_error)?;
             return Ok(result);
         }
-        if metadata.body.length > crate::storage::body::MAX_BODY_BYTES {
-            return Err(Error::StorageCapacity);
-        }
-        let turns = metadata.body.length.div_ceil(4096);
-        work.charge(
-            clock.monotonic().map_err(Error::Storage)?,
-            crate::admission::work::Charge {
-                io_bytes: turns.checked_mul(4096).ok_or(Error::StorageCapacity)?,
-                records: turns,
-                ..Default::default()
-            },
-        )
-        .map_err(|stop| match stop {
-            crate::admission::work::Stop::Deadline => Error::ExecutionDeadline,
-            _ => Error::StorageCapacity,
-        })?;
+        email_search::charge_body(work, clock, metadata.body.length)?;
         let mut result = Err(Error::State);
         self.with_interpreted_body(id, |_, pin| {
             result = email_get::search_verified(pin, limits, search, clock, work);

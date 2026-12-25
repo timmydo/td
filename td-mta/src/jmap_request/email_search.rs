@@ -19,6 +19,26 @@ pub(super) fn charge(work: &mut Meter, clock: &dyn Clock, records: u64) -> Resul
         _ => Error::StorageCapacity,
     })
 }
+
+/// Charge the whole reading of a body before any of it is read.
+pub(super) fn charge_body(work: &mut Meter, clock: &dyn Clock, length: u64) -> Result<(), Error> {
+    if length > crate::storage::body::MAX_BODY_BYTES {
+        return Err(Error::StorageCapacity);
+    }
+    let turns = length.div_ceil(4096);
+    work.charge(
+        clock.monotonic().map_err(Error::Storage)?,
+        Charge {
+            io_bytes: turns.checked_mul(4096).ok_or(Error::StorageCapacity)?,
+            records: turns,
+            ..Charge::default()
+        },
+    )
+    .map_err(|stop| match stop {
+        crate::admission::work::Stop::Deadline => Error::ExecutionDeadline,
+        _ => Error::StorageCapacity,
+    })
+}
 fn space(c: char) -> bool {
     c.is_ascii_whitespace() || c == '\u{a0}'
 }

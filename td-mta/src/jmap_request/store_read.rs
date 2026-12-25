@@ -1,8 +1,7 @@
-//! JMAP methods over the td-db store. Searching text and submissions are not
-//! served from it yet.
+//! JMAP methods over the td-db store. Submissions are not served from it yet.
 use super::{
-    admit_body, email_get, mailbox_get::storage, object_changes, response, run_inner, Completed,
-    EmailOutput, Error, MailRead, Profile, ResponseRetention,
+    admit_body, email_get, email_search, mailbox_get::storage, object_changes, response, run_inner,
+    Completed, EmailOutput, Error, MailRead, Profile, ResponseRetention,
 };
 use crate::{
     email_response::{EmailMetadata, EmailValues, Source, Stored},
@@ -124,13 +123,24 @@ impl MailRead for View<'_, '_> {
     }
     fn search_email(
         &mut self,
-        _: EmailId,
-        _: &crate::limits::Limits,
-        _: &mut super::email_search::Search,
-        _: &dyn ports::Clock,
-        _: &mut crate::admission::work::Meter,
+        id: EmailId,
+        limits: &crate::limits::Limits,
+        search: &mut email_search::Search,
+        clock: &dyn ports::Clock,
+        work: &mut crate::admission::work::Meter,
     ) -> Result<bool, Error> {
-        Err(Error::UnsupportedFilter)
+        if crate::storage::search::compatible(limits) {
+            if let Some(fields) = self.search_fields(id, work, clock).map_err(storage)? {
+                return fields.matches_search(search, work, clock);
+            }
+        }
+        let email = self.email(id).map_err(storage)?.ok_or(Error::State)?;
+        email_search::charge_body(work, clock, email.size)?;
+        self.body(id, |pin| {
+            email_get::search_verified(pin, limits, search, clock, work)
+        })
+        .map_err(storage)?
+        .ok_or(Error::State)?
     }
     fn identity(&self) -> ports::ViewIdentity {
         View::identity(self)
@@ -146,10 +156,10 @@ impl MailRead for View<'_, '_> {
     }
     fn search_candidates(
         &mut self,
-        _: read::EmailQuery,
-        _: Option<&str>,
+        query: read::EmailQuery,
+        term: Option<&str>,
     ) -> Result<read::EmailPage, Error> {
-        Err(Error::UnsupportedFilter)
+        View::search_candidates(self, query, term).map_err(storage)
     }
     fn query_submissions(
         &mut self,

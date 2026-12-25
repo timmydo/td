@@ -30,6 +30,7 @@ use td_mta_schema::{
 };
 
 mod history;
+mod search;
 
 /// The most emails one query for their stored values takes.
 const EMAILS: usize = 16;
@@ -56,6 +57,9 @@ pub(crate) struct View<'a, 's> {
     end: Instant,
     /// The emails asked for last, those that do not exist left out.
     emails: [Option<Stored>; EMAILS],
+    /// What the search index keeps of them, once that was asked for.
+    texts: Option<[Option<search::Text>; EMAILS]>,
+    found: Option<search::Found>,
     failed: Option<snapshot::Error>,
 }
 
@@ -92,6 +96,8 @@ impl Service<'_> {
                 },
                 end,
                 emails: [None; EMAILS],
+                texts: None,
+                found: None,
                 failed: None,
             };
             let value = read(&mut view);
@@ -459,6 +465,7 @@ impl View<'_, '_> {
 
     fn read_emails(&mut self, ids: &[EmailId]) -> Result<(), snapshot::Error> {
         self.emails = [None; EMAILS];
+        self.texts = None;
         let mut keys = [Value::Null; EMAILS];
         for (key, id) in keys.iter_mut().zip(ids) {
             *key = Value::Bytes(id.as_bytes());

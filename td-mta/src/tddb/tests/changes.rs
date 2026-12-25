@@ -2,7 +2,12 @@
 use super::*;
 
 /// The answer to one `method` of Alice's, sent with `password`.
-fn ask(service: Service<'_>, password: &DevicePassword, method: &str, args: Json) -> Json {
+pub(super) fn ask(
+    service: Service<'_>,
+    password: &DevicePassword,
+    method: &str,
+    args: Json,
+) -> Json {
     let args = args.to_string();
     let args = format!("{{\"accountId\":\"{}\",{}", local(ALICE), &args[1..]);
     let args: Json = args.parse().unwrap();
@@ -20,13 +25,13 @@ fn folders(site: &Site) -> Json {
 }
 
 /// Alice's new folder `name`.
-fn folder(site: &Site, name: &str) -> String {
+pub(super) fn folder(site: &Site, name: &str) -> String {
     let create = json!({"create": {"new": {"name": name}}});
     let answer = ask(site.service(), &site.password, "Mailbox/set", create);
     answer["created"]["new"]["id"].as_str().unwrap().to_owned()
 }
 
-fn inbox() -> String {
+pub(super) fn inbox() -> String {
     local(MailboxId::from_bytes([5; 16]))
 }
 
