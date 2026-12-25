@@ -32,6 +32,14 @@ fn scratch(tag: &str) -> temp_dir::TempDir {
     temp_dir::TempDir::new(&format!("td-launch-it-{tag}")).unwrap()
 }
 
+/// A fixture's directory for sockets, its runtime directory among them:
+/// under `/tmp` and not `TMPDIR`, since a socket's path may have at most
+/// 107 bytes and one too long ends the service like any refused start.
+fn sockets() -> temp_dir::TempDir {
+    temp_dir::TempDir::new_in(Path::new("/tmp"), "td-launch-it")
+        .expect("sockets need a short path, so a directory in /tmp")
+}
+
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
@@ -162,8 +170,7 @@ fn nothing_served(runtime: &Path, mark: &Path) {
 #[test]
 fn a_launch_serves_its_program_and_ends_with_it() {
     let base = scratch("launch");
-    let (runtime, mark) = (base.join("run"), base.join("mark"));
-    std::fs::create_dir_all(&runtime).unwrap();
+    let (runtime, mark) = (sockets(), base.join("mark"));
     let status = launch(&runtime, &mark).status().unwrap();
     assert!(status.success(), "{status}");
     nothing_served(&runtime, &mark);
@@ -173,8 +180,7 @@ fn a_launch_serves_its_program_and_ends_with_it() {
 #[test]
 fn the_launch_exits_as_its_program_does() {
     let base = scratch("exit");
-    let (runtime, mark) = (base.join("run"), base.join("mark"));
-    std::fs::create_dir_all(&runtime).unwrap();
+    let (runtime, mark) = (sockets(), base.join("mark"));
     let status = launch(&runtime, &mark).env(EXIT, "3").status().unwrap();
     assert_eq!(status.code(), Some(3));
     nothing_served(&runtime, &mark);
@@ -184,8 +190,7 @@ fn the_launch_exits_as_its_program_does() {
 #[test]
 fn a_killed_program_takes_its_service_along() {
     let base = scratch("kill");
-    let (runtime, mark) = (base.join("run"), base.join("mark"));
-    std::fs::create_dir_all(&runtime).unwrap();
+    let (runtime, mark) = (sockets(), base.join("mark"));
     let mut child = launch(&runtime, &mark)
         .env(HOLD, "1")
         .stdout(Stdio::null())
@@ -208,7 +213,7 @@ fn a_killed_program_takes_its_service_along() {
 
 #[test]
 fn the_service_ends_when_its_parent_is_not_the_one_named() {
-    let dir = scratch("parent");
+    let dir = sockets();
     let socket = dir.join("td-fetch/socket");
     // Its parent is this test, never pid 1.
     let mut service = Command::new(TD_NET)
@@ -223,12 +228,11 @@ fn the_service_ends_when_its_parent_is_not_the_one_named() {
     });
     assert!(!socket.exists(), "its socket is removed");
     assert!(!socket.parent().unwrap().exists(), "and its directory");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn a_refused_start_removes_nothing_it_did_not_make() {
-    let dir = scratch("refused");
+    let dir = sockets();
     let socket = dir.join("td-fetch/socket");
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     std::fs::write(&socket, b"not a socket").unwrap();
@@ -241,14 +245,12 @@ fn a_refused_start_removes_nothing_it_did_not_make() {
         .unwrap();
     assert_eq!(status.code(), Some(1));
     assert_eq!(std::fs::read(&socket).unwrap(), b"not a socket");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn a_program_is_a_path_and_one_that_cannot_run_leaves_nothing() {
     let base = scratch("refuse");
-    let (runtime, mark) = (base.join("run"), base.join("mark"));
-    std::fs::create_dir_all(&runtime).unwrap();
+    let (runtime, mark) = (sockets(), base.join("mark"));
     let status = Command::new(TD_NET)
         .args(["launch", "td-news"])
         .env("XDG_RUNTIME_DIR", &runtime)
@@ -295,8 +297,7 @@ fn a_link_named_for_an_application_launches_it_from_beside_the_binary() {
     std::fs::copy(TD_NET, lib.join("td-net")).unwrap();
     std::fs::copy(std::env::current_exe().unwrap(), lib.join("td-news")).unwrap();
     std::os::unix::fs::symlink(lib.join("td-net"), bin.join("td-news")).unwrap();
-    let (runtime, mark) = (base.join("run"), base.join("mark"));
-    std::fs::create_dir_all(&runtime).unwrap();
+    let (runtime, mark) = (sockets(), base.join("mark"));
     let mut command = Command::new(bin.join("td-news"));
     let egress = base.join("egress");
     as_child(&mut command, &runtime, &mark).env(EGRESS, &egress);
@@ -320,8 +321,7 @@ fn the_agent_is_given_its_companions_and_never_an_inherited_one() {
     std::fs::copy(std::env::current_exe().unwrap(), lib.join("td-agent")).unwrap();
     std::fs::write(lib.join("td-jail"), b"").unwrap();
     std::os::unix::fs::symlink(lib.join("td-net"), bin.join("td-agent")).unwrap();
-    let (runtime, mark, record) = (base.join("run"), base.join("mark"), base.join("record"));
-    std::fs::create_dir_all(&runtime).unwrap();
+    let (runtime, mark, record) = (sockets(), base.join("mark"), base.join("record"));
     let mut command = Command::new(bin.join("td-agent"));
     let egress = base.join("egress");
     as_child(&mut command, &runtime, &mark)
@@ -374,8 +374,7 @@ fn the_names_are_listed_for_the_installer() {
 #[test]
 fn loopback_requires_explicit_launch_opt_in() {
     let base = scratch("loopback");
-    let runtime = base.join("run");
-    std::fs::create_dir(&runtime).unwrap();
+    let runtime = sockets();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -473,8 +472,8 @@ fn installed_mail_reaches_local_accounts_but_public_content_stays_blocked() {
     let base = scratch("mail-local");
     let lib = base.join("lib");
     let bin = base.join("bin");
-    let runtime = base.join("run");
-    for dir in [&lib, &bin, &runtime] {
+    let runtime = sockets();
+    for dir in [&lib, &bin] {
         std::fs::create_dir(dir).unwrap();
     }
     std::fs::copy(TD_NET, lib.join("td-net")).unwrap();
@@ -586,9 +585,9 @@ fn installed_mail_grants_only_its_exported_unix_path() {
     let base = scratch("unix-mail");
     let lib = base.join("lib");
     let bin = base.join("bin");
-    let runtime = base.join("run");
-    let endpoint = base.join("socket");
-    for dir in [&lib, &bin, &runtime] {
+    let runtime = sockets();
+    let endpoint = runtime.join("mail");
+    for dir in [&lib, &bin] {
         std::fs::create_dir(dir).unwrap();
     }
     std::fs::copy(TD_NET, lib.join("td-net")).unwrap();
