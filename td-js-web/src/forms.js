@@ -1,6 +1,6 @@
 // Public controls only. No chooser handles, browser editors or paths
 // enter this closure. The window separately admits a pending request.
-((native,root,wrap,receiver,inputId,select,lengthOf,contains,constant,Event,dispatch,
+((native,root,wrap,receiver,inputId,contains,constant,Event,dispatch,
     Element,Input,lookup,edit,activationParent)=>{
     "use strict";
     const get=WeakMap.prototype.get,put=WeakMap.prototype.set,apply=Reflect.apply,
@@ -76,28 +76,24 @@
         }
         return target;
     }
+    // The tree lists the controls owner() gives a form.
+    function controlAt(id,i){return wrap(native("formControl",id,i));}
     function controls(id){
-        // Snapshot the candidates before dispatching any invalid event.
-        let top=id;
-        while(parent(top)!==null)top=parent(top);
-        const scope=native("parent",top)===root?root:top;
-        const nodes=select("all",scope,["input,button,textarea,select"]),result=list();
-        for(let i=0,n=lengthOf(nodes);i<n;i++){
-            const target=nodes[i];
-            const candidate=receiver(target);
-            if(tag(candidate)!==null && owner(candidate)===id)result[result.length]=target;
-        }
+        // Snapshot them before dispatching any invalid event.
+        const result=list();
+        for(let i=0,n=native("formControls",id);i<n;i++)result[i]=controlAt(id,i);
         return result;
     }
-    function collection(self){
+    function formOf(self){
         const object=apply(get,forms,[self]);
         if(!object)throw new Bad("Illegal invocation");
-        return controls(form(object));
+        return form(object);
     }
+    function collection(self){return controls(formOf(self));}
     class HTMLFormControlsCollection {
         constructor(){throw new Bad("Illegal constructor");}
-        get length(){return collection(this).length;}
-        item(i){return collection(this)[i>>>0]??null;}
+        get length(){return native("formControls",formOf(this));}
+        item(i){return controlAt(formOf(this),i>>>0);}
         namedItem(key){
             const name=text(key),a=collection(this);
             if(name)for(let i=0;i<a.length;i++){
@@ -116,7 +112,7 @@
         c=new ProxyType(create(HTMLFormControlsCollection.prototype),{
             __proto__:null,get(target,key,r){
                 if(typeof key==="string" && key.length<=10 && string(key>>>0)===key)
-                    return collection(c)[key>>>0];
+                    return controlAt(formOf(c),key>>>0)??undefined;
                 if(key in target)return reflect(target,key,r);
                 if(typeof key==="string"){
                     const a=collection(c);

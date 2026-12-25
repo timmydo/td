@@ -541,6 +541,7 @@ impl Dom {
                 if !writable(name) && !canvas_size && !drawing && !disabled && !open {
                     return Err(BindingError::Type("Unsupported attribute mutation"));
                 }
+                let identity = name == "id";
                 if matches!(action, RemoveAttribute) {
                     let removed = self.tree.remove_attribute(id, name, fuel).map_err(edit)?;
                     if canvas_size && removed {
@@ -548,6 +549,9 @@ impl Dom {
                             .as_mut()
                             .ok_or(Termination::Fault(Fault::Corrupt))?
                             .forget(id);
+                    }
+                    if identity {
+                        self.lookups.identified(&self.tree, id, call);
                     }
                     Ok(())
                 } else if matches!(action, Toggle) {
@@ -571,6 +575,9 @@ impl Dom {
                             .ok_or(Termination::Fault(Fault::Corrupt))?
                             .forget(id);
                     }
+                    if identity {
+                        self.lookups.identified(&self.tree, id, call);
+                    }
                     return Ok(Reply::Bool(want));
                 } else {
                     if !bounded_string(
@@ -590,6 +597,9 @@ impl Dom {
                             .as_mut()
                             .ok_or(Termination::Fault(Fault::Corrupt))?
                             .forget(id);
+                    }
+                    if identity {
+                        self.lookups.identified(&self.tree, id, call);
                     }
                     Ok(())
                 }

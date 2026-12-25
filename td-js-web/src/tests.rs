@@ -41,7 +41,11 @@ impl Host for Clock {
 }
 
 fn page(markup: &str, stress: bool) -> Page {
-    let budget = Budget::new(32 << 20).unwrap();
+    page_within(markup, stress, 32 << 20)
+}
+
+fn page_within(markup: &str, stress: bool, bytes: usize) -> Page {
+    let budget = Budget::new(bytes).unwrap();
     let limits = ParseLimits::default();
     let (doc, _) = parse_with_options(markup, limits, &budget, ParseOptions { scripting: true });
     Page::new(

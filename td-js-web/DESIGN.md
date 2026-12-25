@@ -1162,15 +1162,62 @@ corresponding wrappers.
 Invalid or unsupported selectors outside forgiving lists throw
 SyntaxError. A td-css resource limit throws RangeError and allocation
 failure terminates the task. Each query charges input conversion and
-parsing by string length, six steps per document slot to cover
-initialization, template exclusion and index construction, one more
-per slot up to MAX_DEPTH for the root walk, and the steps each
-candidate's test used. Each candidate has a td-css MAX_MATCH_STEPS
+parsing by string length, the steps its tree took ("Task lookups") and
+the steps each candidate's test used. Each candidate has a td-css MAX_MATCH_STEPS
 allowance of its own, as each element styled does, so a query's result
 does not depend on how many elements the document holds. A native
 query checks for cancellation and the deadline during input
 conversion, after parsing, during indexing and between matches.
 Suspension happens at the engine boundary.
+
+### Task lookups
+
+What a task's queries, getElementById calls and form control lists work
+out of the tree is kept in `dom/lookup.rs` for its next ones, in the
+page's budget, and dropped when the task ends, before it collects
+detached trees, or when it stops, so between tasks it holds nothing. All
+of it is live: no script sees an older tree through it.
+
+- td-dom's `LiveIndex` of the document's tree serves every query until an
+  edit changes a projected element's or the document's child list or
+  whether one of their texts is empty, which td-html reports from the one
+  place each happens; the next query makes it again. Making it charges
+  two steps a slot and one for each node visited, watched or placed. A
+  query from an element of the document charges none of that, and one in
+  a detached tree the steps of its own size and depth. A query after
+  which, answered or thrown, the index holds more than a quarter of the
+  budget's room drops it, leaving that to the task's other storage. It
+  is linked by slot, with no hash.
+- getElementById walks the document to the element, charging a step a
+  node and attribute and reading the deadline at each node, until the
+  task's walks have visited as many nodes as the tree has slots. The next
+  makes a hash table of every live element's id but an empty one,
+  attached or not, at two passes over the slots: a task's lookups so
+  walk at most three times what they would with no table, and one whose
+  elements are near the front makes none. Where the budget has no room
+  for it the rest of the task goes on walking.
+- The table has one entry a hash, a SipHash under the page's hash key, so
+  a page cannot choose ids that collide: the one element that had such an
+  id last, or a mark that two have had one at once, for which a lookup
+  walks. An element is entered as it gains an id: the id and
+  setAttribute and toggleAttribute edits, and the elements a markup
+  fragment makes. Nothing is taken out: a lookup checks that the entry's
+  node lives, that its id is the one asked for and, by its parents, that
+  the document holds it, so removal, freeing and a changed id need no
+  edit of the table. As it passes half full it is dropped, and made again
+  after as much walking as before the first, so its size is by the ids
+  there are, however often they change.
+- Whatever the ids, a hash is looked for in `PROBES` (32) slots. Entering
+  an element costs at most those, its id's length and one other element's
+  attributes and id. A lookup costs at most those, the id's length and
+  one element's attributes and depth, and then, where the mark or 32
+  other hashes hold its slots, the walk it would be with no table. So
+  100,000 elements of one id are 100,000 entries of one step.
+- One form's control list is kept while no id has changed and the index
+  stands or, for a detached form or where there was no room to keep the
+  index, no node has moved. length, item and an index charge a step where
+  it is kept. Making it costs a query, one lookup of the form's id and,
+  for each control in the tree, its attributes and depth.
 
 ## HTML fragments
 
@@ -1450,8 +1497,8 @@ paint and submission code (td-js/DESIGN.md, "Form state").
 
 An HTML form's live elements collection covers inputs, buttons,
 textareas and selects in tree order, including controls associated by
-the form attribute. Named lookup returns the first match. An input
-or button exposes its form and a live ValidityState. The JS checks
+the form attribute ("Task lookups"). Named lookup returns the first
+match. An input or button exposes its form and a live ValidityState. The JS checks
 cover required public fields, lengths in UTF-16 units on nonempty
 user-edited public text and search values, and custom errors on
 eligible public controls and submit buttons. A script write or reset

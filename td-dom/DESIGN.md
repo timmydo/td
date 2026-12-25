@@ -27,22 +27,28 @@ original element. IDs remain local to their document. The document and
 state provider must outlive the index; the API exposes no mutation.
 
 Rendering indexes a parse or a snapshot (td-js/DESIGN.md, "Rendering
-updates"). For script queries `HtmlTree::for_query` borrows the live
-mutable document until matching ends, with the default state provider,
-the same projection and the document's budget. The
-`for_query_with_state` variant takes a provider for the same borrow,
-used by td-js-web for live checkbox states and to withhold the value
+updates"). For script queries a `LiveIndex` holds the links of the live
+mutable document's tree apart from any borrow of it, in the document's
+budget, and watches the nodes they come from (td-html/DESIGN.md, "Mutable
+document"), so it stays `current` from one query to the next until an
+edit changes what it holds: a projected element's or the document's child
+list, or whether a text child of one is empty. Attributes and states it
+does not hold, and reads live. `LiveIndex::query` lends it as an
+`HtmlTree`, the same projection, until matching ends, with a state
+provider td-js-web uses for live checkbox states and to withhold the value
 attribute of private HTML inputs from script queries. Rendering keeps
 the markup attributes. Its receiver must be
-the document or a live element. The index starts at the root found by
-walking at most td-html's MAX_DEPTH parents. It can see ancestors and
+the document, a fragment or a live element. An element of the document's
+tree needs no walk; from any other the root is found by
+walking at most td-html's MAX_DEPTH parents, and a detached tree is linked
+in the same arrays, at the cost of its own size, until the next query
+clears it: a slot is in one tree at most, and a query's tree knows no
+element of another. A query can see ancestors and
 siblings outside the receiver, even in a detached subtree. For an
 element in an ordinary document fragment, projected top-level siblings
-remain linked with no element parent. For a fragment root only, search
-the arena once for a template hosting that fragment, at most
-MAX_INDEX_NODES slots in addition to traversal, polling cancellation
-every 1,024 live nodes. Template contents remain excluded. The index records the contiguous range of
-the receiver's strict descendants in tree order for `candidates()`.
+remain linked with no element parent. Template contents, a fragment that
+is some template's (`template_of`), remain excluded. `candidates()` walks
+the links of the receiver's strict descendants in tree order.
 A fragment receiver selects all eligible descendants in its tree
 without an element scope. This includes an open shadow root queried
 by script. A template contents fragment is still excluded.

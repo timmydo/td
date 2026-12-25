@@ -2,6 +2,9 @@
 //! node identities, and a published identity survives detachment.
 pub(super) mod canvas;
 pub(super) mod controls;
+mod lookup;
+#[cfg(test)]
+pub(crate) use lookup::counted;
 mod markup;
 mod nodes;
 mod style;
@@ -9,7 +12,6 @@ mod sweep;
 use controls::{Controls, Field};
 use td_alloc::{BudgetString, BudgetVec};
 use td_css::selectors::{Element, MatchBudget, SelectorList};
-use td_dom::HtmlTree;
 use td_html::document::{
     mutable::{Fuel, MutableDocument, MutationError},
     Document, Namespace, NodeId,
@@ -30,6 +32,7 @@ pub(super) struct Dom {
     pub(crate) swept: bool,
     sweep: Option<sweep::Sweep>,
     ids: BudgetVec<Option<NodeId>>,
+    lookups: lookup::Lookups,
     scratch: BudgetString,
     attribute_name: BudgetString,
     pub controls: Controls,
@@ -152,7 +155,7 @@ fn css_error(error: td_css::Error) -> BindingError {
 }
 
 impl Dom {
-    pub fn new(doc: Document, limits: ParseLimits) -> Result<Self, Termination> {
+    pub fn new(doc: Document, limits: ParseLimits, seed: [u64; 2]) -> Result<Self, Termination> {
         let mut ids = BudgetVec::filled(doc.budget(), doc.len(), None)?;
         let mut controls = Controls::new(doc.budget())?;
         for (id, node) in doc.nodes() {
@@ -182,6 +185,7 @@ impl Dom {
             controls,
             canvases: None,
             ids,
+            lookups: lookup::Lookups::new(seed),
             scratch,
             attribute_name,
             errors: 0,
@@ -287,6 +291,26 @@ impl Dom {
             id = parent;
         }
         root
+    }
+
+    /// Lets go of what lookups keep between a task's calls.
+    pub fn end_lookups(&mut self) {
+        self.lookups.clear();
+    }
+
+    #[cfg(test)]
+    pub fn keeps_lookups(&self) -> bool {
+        self.lookups.keeps()
+    }
+
+    #[cfg(test)]
+    pub fn keeps_index(&self) -> bool {
+        self.lookups.keeps_index()
+    }
+
+    #[cfg(test)]
+    pub fn id_slots(&self) -> usize {
+        self.lookups.id_slots()
     }
 
     pub fn trim(&mut self) {
@@ -412,28 +436,14 @@ impl Dom {
     }
 
     fn find(
-        &self,
+        &mut self,
         host: &mut dyn Host,
         call: &mut Binding<'_>,
     ) -> Result<Reply<'static>, BindingError> {
-        if self.scratch.is_empty() {
-            return Ok(Reply::Null);
-        }
-        let doc = self.tree.document();
-        for (id, node) in descendants(doc, doc.root()) {
-            call.charge(1);
-            check(host)?;
-            if let Some(e) = node.element() {
-                call.charge(e.attributes.len() as u32);
-                if e.attribute("id").is_some_and(|id| {
-                    call.charge(id.len() as u32);
-                    id == self.scratch.as_str()
-                }) {
-                    return Ok(Reply::Number(id.index() as f64));
-                }
-            }
-        }
-        Ok(Reply::Null)
+        let found = self
+            .lookups
+            .by_id(&self.tree, self.scratch.as_str(), host, call)?;
+        Ok(found.map_or(Reply::Null, |id| Reply::Number(id.index() as f64)))
     }
 
     fn select(
@@ -448,10 +458,8 @@ impl Dom {
             return Err(BindingError::Range("Selector limit exceeded"));
         }
         string(host, &mut self.scratch, input)?;
-        let doc = self.tree.document();
         call.charge(self.scratch.len() as u32);
-        let slots = doc.len();
-        let parsed = SelectorList::parse_with_budget(self.scratch.as_str(), doc.budget());
+        let parsed = SelectorList::parse_with_budget(self.scratch.as_str(), self.tree.budget());
         self.scratch.clear();
         self.trim();
         check(host)?;
@@ -459,18 +467,34 @@ impl Dom {
             Err(td_css::Error::InvalidSelector) => return Ok(Reply::Undefined),
             result => result.map_err(css_error)?,
         };
-        // Slot initialization, template check, traversal, placing and
-        // root search.
-        call.charge((6 * slots + slots.min(td_html::html5::MAX_DEPTH)) as u32);
+        // A script may catch what a match throws, and go on.
+        let found = self.matched(host, call, query, id, &selector);
+        self.lookups.settle(&self.tree);
+        match (query, found?) {
+            (Query::Matches, found) => Ok(Reply::Bool(found.is_some())),
+            (Query::All, _) => Ok(Reply::Text(self.scratch.as_str())),
+            (_, None) => Ok(Reply::Null),
+            (_, Some(id)) => Ok(Reply::Number(id.index() as f64)),
+        }
+    }
+
+    /// The query's element, or for `All` none and their slots in `scratch`.
+    fn matched(
+        &mut self,
+        host: &mut dyn Host,
+        call: &mut Binding<'_>,
+        query: Query,
+        id: NodeId,
+        selector: &SelectorList,
+    ) -> Result<Option<NodeId>, BindingError> {
+        let index = self.lookups.index(&mut self.tree, host, call)?;
         let mut stopped = None;
-        let tree = HtmlTree::for_query_with_state(&self.tree, id, &self.controls, &mut || {
+        let queried = index.query(&self.tree, id, &self.controls, &mut || {
             stopped = check(host).err();
             stopped.is_some()
-        })
-        .map_err(|err| match err {
-            td_dom::Error::Memory(e) => Termination::from(e),
-            _ => stopped.unwrap_or(Termination::Fault(Fault::Corrupt)),
-        })?;
+        });
+        let (tree, steps) = queried.map_err(|e| lookup::refused(e, stopped))?;
+        call.charge(steps as u32);
         check(host)?;
         // A budget an element: how many a document has is its node
         // limit's to bound, and the deadline, read between them, the time.
@@ -481,30 +505,31 @@ impl Dom {
             check(host)?;
             result.map_err(css_error)
         };
+        let mut found = None;
         match query {
-            Query::Matches => Ok(Reply::Bool(
-                tree.element(id)
-                    .map(&mut matches)
-                    .transpose()?
-                    .unwrap_or(false),
-            )),
+            Query::Matches => {
+                if let Some(element) = tree.element(id) {
+                    found = matches(element)?.then_some(id);
+                }
+            }
             Query::Closest => {
                 let mut current = tree.element(id);
                 while let Some(element) = current {
                     if matches(element)? {
-                        return Ok(Reply::Number(element.node_id().index() as f64));
+                        found = Some(element.node_id());
+                        break;
                     }
                     current = element.parent();
                 }
-                Ok(Reply::Null)
             }
             Query::First | Query::All => {
                 for element in tree.candidates() {
                     if matches(element)? {
-                        let slot = element.node_id().index();
                         if matches!(query, Query::First) {
-                            return Ok(Reply::Number(slot as f64));
+                            found = Some(element.node_id());
+                            break;
                         }
+                        let slot = element.node_id().index();
                         // A parsed slot fits in two nine-bit UTF-16 units.
                         if slot >= (1 << 18) {
                             return Err(Termination::Fault(Fault::Corrupt).into());
@@ -516,13 +541,9 @@ impl Dom {
                         }
                     }
                 }
-                if matches!(query, Query::All) {
-                    Ok(Reply::Text(self.scratch.as_str()))
-                } else {
-                    Ok(Reply::Null)
-                }
             }
         }
+        Ok(found)
     }
 
     fn set_text(&mut self, id: NodeId, fuel: &mut Fuel) -> Result<(), MutationError> {
@@ -948,6 +969,12 @@ impl Host for Environment<'_> {
             let found = dom.find(self.host, call);
             dom.trim();
             return found;
+        }
+        let one = is(b"formControl");
+        if one || is(b"formControls") {
+            let form = dom.resolve(call.number(1)?)?;
+            let at = if one { Some(call.number(2)?) } else { None };
+            return dom.form_control(self.host, call, form, at);
         }
         let query = if is(b"first") {
             Some(Query::First)

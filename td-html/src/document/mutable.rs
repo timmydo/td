@@ -18,6 +18,8 @@ const KEPT_RECORDS: usize = 64;
 const KEPT_RECORD_NODES: usize = 256;
 
 const NO_SLOT: u32 = u32::MAX;
+/// A live slot's `next_free` while its node is watched.
+const WATCHED: u32 = NO_SLOT - 1;
 
 /// Why an edit was refused; the document is unchanged by a refused edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +177,8 @@ pub struct MutableDocument {
     record_nodes: BudgetVec<NodeId>,
     dropped: usize,
     record_bytes: usize,
+    watched_edit: bool,
+    moves: u64,
 }
 
 fn string_bytes(len: usize) -> usize {
@@ -323,6 +327,8 @@ impl MutableDocument {
             live_bytes: 0,
             dropped: 0,
             record_bytes: 0,
+            watched_edit: false,
+            moves: 0,
         };
         for index in 0..len {
             let word = this.doc.generation_word(index);
@@ -401,6 +407,47 @@ impl MutableDocument {
     /// Slots retired at the last generation, never to be reused.
     pub fn retired_slots(&self) -> usize {
         self.retired
+    }
+
+    /// The template whose contents fragment `id` is.
+    pub fn template_of(&self, id: NodeId) -> Option<NodeId> {
+        let host = self.slots.get(id.index())?.host?;
+        let element = self.doc.node(host)?.element()?;
+        (element.template_contents == Some(id)).then_some(host)
+    }
+
+    /// Watches a node for an index kept over the tree: `watched_edit`
+    /// from then on tells whether its child list, or whether one of its
+    /// text children is empty, has changed. A freed node is watched no
+    /// longer.
+    pub fn watch(&mut self, id: NodeId) -> Result<(), MutationError> {
+        self.live(id)?;
+        self.slot_mut(id.index())?.next_free = WATCHED;
+        Ok(())
+    }
+    /// Watches no node, none of them edited.
+    pub fn unwatch(&mut self) {
+        for slot in self.slots.iter_mut() {
+            if slot.next_free == WATCHED {
+                slot.next_free = NO_SLOT;
+            }
+        }
+        self.watched_edit = false;
+    }
+    /// Whether a watched node was edited since the last `unwatch`.
+    pub fn watched_edit(&self) -> bool {
+        self.watched_edit
+    }
+    /// Counts the nodes linked and unlinked, anywhere: the same count, the
+    /// same trees.
+    pub fn moves(&self) -> u64 {
+        self.moves
+    }
+    fn edited(&mut self, parent: NodeId) {
+        self.watched_edit |= self
+            .slots
+            .get(parent.index())
+            .is_some_and(|s| s.next_free == WATCHED);
     }
 
     pub fn records(&self) -> impl Iterator<Item = MutationRecord<'_>> {
@@ -985,6 +1032,11 @@ impl MutableDocument {
             _ => return Err(MutationError::State),
         };
         self.live_bytes = bytes;
+        if old.is_empty() != data.is_empty() {
+            if let Some(parent) = self.live(node)?.parent {
+                self.edited(parent);
+            }
+        }
         self.commit_record(keep, RecordKind::CharacterData, node, None, Some(old))
     }
 
@@ -1004,6 +1056,8 @@ impl MutableDocument {
         let index = id.index();
         let host = self.slots.get(index).ok_or(MutationError::State)?.host;
         self.detach(id)?;
+        self.edited(id);
+        self.moves += 1;
         let mut child = self.live(id)?.first;
         while let Some(c) = child {
             let cn = self.node_mut(c)?;
@@ -1497,6 +1551,8 @@ impl MutableDocument {
         let n = self.live(id)?;
         let (parent, previous, next) = (n.parent, n.previous, n.next);
         if let Some(parent) = parent {
+            self.edited(parent);
+            self.moves += 1;
             match previous {
                 Some(p) => self.node_mut(p)?.next = next,
                 None => self.node_mut(parent)?.first = next,
@@ -1523,6 +1579,8 @@ impl MutableDocument {
             Some(b) => self.live(b)?.previous,
             None => self.live(parent)?.last,
         };
+        self.edited(parent);
+        self.moves += 1;
         let n = self.node_mut(id)?;
         n.parent = Some(parent);
         n.previous = previous;

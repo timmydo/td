@@ -254,6 +254,7 @@ impl Dom {
                     call.charge(e.attribute("value").map_or(0, |s| s.len() as u32));
                     self.controls.register(id, e)?;
                 }
+                self.lookups.identified(&self.tree, id, call);
                 self.expose(id)?;
             }
         }

@@ -86,8 +86,9 @@ fn a_known_place_is_the_one_a_walk_finds() {
     let fragment = live
         .parse_fragment(context, &children(20, 40), options, &mut fuel)
         .unwrap();
+    let mut index = indexed(&mut live);
     for receiver in [live.root(), fragment] {
-        let tree = HtmlTree::for_query(&live, receiver, &mut || false).unwrap();
+        let tree = query(&mut index, &live, receiver).unwrap();
         assert!(tree.len() >= 40);
         for text in STRUCTURAL {
             let list = selector(text);

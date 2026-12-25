@@ -1,4 +1,5 @@
 use super::*;
+use crate::dom::counted::{COLLIDE, PROBED};
 
 #[test]
 fn a_querys_answer_does_not_depend_on_how_many_elements_there_are() {
@@ -20,4 +21,457 @@ fn a_querys_answer_does_not_depend_on_how_many_elements_there_are() {
         if(document.querySelector(".x").textContent!=="last") throw 4;
     "#,
     );
+}
+
+/// How many slices of `fuel` a script takes, near enough while no one
+/// call charges as much: what it charges past a slice's end is lost.
+fn slices(p: &mut Page, source: &str, fuel: u64) -> usize {
+    let mut h = Clock::default();
+    let mut out = p.run_script(&mut h, source.as_bytes(), fuel).unwrap();
+    let mut count = 1;
+    while out == Outcome::Suspended {
+        out = p.resume(&mut h, fuel).unwrap();
+        count += 1;
+    }
+    assert_eq!(out, Outcome::Normal, "{source}");
+    count
+}
+
+#[test]
+fn repeated_lookups_do_not_walk_the_document_again() {
+    let mut pages = [100, 10_000].map(|count| {
+        let markup = format!(
+            "<form id=f>{}</form>{}<p id=last class=last>last</p>",
+            "<label>x<input name=n></label>".repeat(100),
+            "<p class=c>text</p>".repeat(count)
+        );
+        page(&markup, false)
+    });
+    let mut most = 0;
+    for (each, source) in [
+        (
+            "matches",
+            "const e=document.getElementById('last');let n=0;
+             for(let i=0;i<500;i++){if(e.matches('p.last'))n++;e.className=i%2?'last':'last b';}
+             if(n!==500)throw 1;",
+        ),
+        (
+            "getElementById",
+            "let n=0,b=document.body;for(let i=0;i<500;i++){
+             if(document.getElementById('last').localName==='p')n++;
+             b.append(b.firstChild);}
+             if(n!==500)throw 1;",
+        ),
+        (
+            "querySelector on a detached tree",
+            "let n=0;for(let i=0;i<500;i++){const d=document.createElement('div');
+             d.append(document.createElement('b'));if(d.querySelector('b'))n++;}
+             if(n!==500)throw 1;",
+        ),
+        (
+            "form.elements",
+            "const a=document.getElementById('f').elements;let n=0;
+             for(let k=0;k<5;k++)for(let i=0;i<a.length;i++){if(a[i].checked===false)n++;a[i].title='t';}
+             if(n!==500)throw 1;",
+        ),
+        (
+            "a detached form's elements",
+            "const f=document.createElement('form');
+             for(let i=0;i<500;i++)f.append(document.createElement('input'));
+             let n=0;for(const e of f.elements)n++;for(let i=0;i<500;i++)if(f.elements[i])n++;
+             if(n!==1000)throw 1;",
+        ),
+        (
+            "form.elements without room to keep the index",
+            "const hold=new ArrayBuffer(ROOM),a=document.getElementById('f').elements;let n=0;
+             for(let k=0;k<5;k++)for(let i=0;i<a.length;i++)if(a[i].checked===false)n++;
+             if(n!==500 || !hold.byteLength)throw 1;",
+        ),
+    ] {
+        let [small, large] = pages.each_mut().map(|p| {
+            // All but two megabytes of the page's budget.
+            let budget = p.dom.tree.budget();
+            let room = budget.limit() - budget.used() - (2 << 20);
+            let source = source.replace("ROOM", &room.to_string());
+            let count = slices(p, &format!("(()=>{{{source}}})()"), 100_000);
+            assert!(!p.dom.keeps_lookups(), "{each}");
+            count
+        });
+        println!("{each}: {small} slices, and {large} on a page of 20,000 nodes");
+        most = most.max(large.saturating_sub(small));
+    }
+    // A few walks more, not one a call, some 200 slices.
+    assert!(most <= 8, "{most}");
+}
+
+#[test]
+fn lookups_see_every_edit_at_once() {
+    let mut p = page(
+        r#"<div id=a class=x><p id=p>one<i id=i class=x></i></p><p id=q></p></div>
+        <form id=f><input id=one><fieldset id=set><button id=two></button></fieldset></form>
+        <input id=three form=f><form id=g><select id=four></select></form><b id=b></b>
+        <template id=t><u id=u></u></template>"#,
+        false,
+    );
+    slices(
+        &mut p,
+        r#"
+        try{
+        const d=document;
+        // What the lookups must give, by walking.
+        const under=(n,out=[])=>{
+            for(let c=n.firstChild;c;c=c.nextSibling){if(c.nodeType===1){out.push(c);under(c,out);}}
+            return out;
+        };
+        const all=()=>under(d);
+        const ids=["a","p","i","q","f","one","set","two","three","g","four","b","t","u","new","z",""];
+        const formOf=e=>{
+            if(e.hasAttribute("form")){
+                const f=all().find(x=>x.id===e.getAttribute("form"));
+                return all().includes(e) && f?.localName==="form"?f:null;
+            }
+            for(let p=e.parentElement;p;p=p.parentElement)if(p.localName==="form")return p;
+            return null;
+        };
+        const same=(x,y,what)=>{
+            if(x.length!==y.length || !y.every((e,i)=>x[i]===e))
+                throw what+": "+[...x].map(e=>e.id)+" not "+y.map(e=>e.id);
+        };
+        let checks=0;
+        function check(what){
+            const list=all();
+            for(const id of ids)
+                if(d.getElementById(id)!==(id && list.find(e=>e.id===id) || null))throw what+" id "+id;
+            same(d.querySelectorAll(".x"),list.filter(e=>e.classList.contains("x")),what+" class");
+            same(d.querySelectorAll("p:empty"),
+                 list.filter(e=>e.localName==="p" && !e.firstElementChild && !e.textContent),what+" empty");
+            same(d.querySelectorAll(":first-child:not(html)"),
+                 list.filter(e=>e.parentElement && e.parentElement.firstElementChild===e),what+" first");
+            for(const f of [formA,formG,loose]){
+                const top=list.includes(f)?list:under(f.getRootNode());
+                same(f.elements,top.filter(e=>["input","button","select","textarea"].includes(e.localName)
+                    && formOf(e)===f),what+" form "+f.id);
+                if(f.elements.length && f.elements[0]!==f.elements.item(0))throw what+" item";
+                if(f.elements[99]!==undefined || f.elements.item(99)!==null)throw what+" past the end";
+            }
+            checks++;
+        }
+        const by=id=>d.getElementById(id), make=(name,id,cls)=>{
+            const e=d.createElement(name);
+            if(id)e.id=id;
+            if(cls)e.className=cls;
+            return e;
+        };
+        const formA=by("f"), formG=by("g"), loose=make("form","loose");
+        const wrap=make("div");
+        wrap.append(loose);
+        loose.append(make("input"));
+        check("start");
+        const a=by("a"),p=by("p"),i=by("i"),q=by("q"),b=by("b"),one=by("one"),two=by("two"),three=by("three");
+        const steps=[
+            ()=>a.appendChild(make("b","new","x")),
+            ()=>a.insertBefore(make("p","z","x"),p),
+            ()=>a.insertBefore(by("new"),a.firstChild),
+            ()=>a.removeChild(by("z")),
+            ()=>{a.insertBefore(make("p","z"),q);q.remove();},
+            ()=>a.replaceChildren(q,p),
+            ()=>q.append("text"),
+            ()=>{q.firstChild.data="";},
+            ()=>{q.firstChild.data="more";},
+            ()=>{q.textContent="";},
+            ()=>{p.firstChild.data="two";},
+            ()=>{q.textContent="again";},
+            ()=>{q.innerHTML="<b id=new class=x></b><i id=z></i>";},
+            ()=>{by("z").outerHTML="<p id=z></p><p class=x></p>";},
+            ()=>q.insertAdjacentHTML("afterbegin","<i id=i class=x></i>"),
+            ()=>q.prepend(make("i","z")),
+            ()=>a.insertBefore(make("i","new"),q),
+            ()=>a.insertBefore(make("i","i"),q.nextSibling),
+            ()=>{q.outerHTML="<p id=q class=x></p>";},
+            ()=>i.remove(),
+            ()=>{b.id="new";},
+            ()=>b.setAttribute("id","z"),
+            ()=>b.removeAttribute("id"),
+            ()=>b.toggleAttribute("id"),
+            ()=>b.toggleAttribute("id"),
+            ()=>{b.id="b";},
+            ()=>{b.classList.add("x");},
+            ()=>{b.className="";},
+            // A form's controls: moved, made, gone, and owned by id.
+            ()=>formA.append(make("button")),
+            ()=>formG.append(one),
+            ()=>loose.append(two),
+            ()=>loose.firstChild.remove(),
+            ()=>{formA.id="other";},
+            ()=>{formG.id="f";},
+            ()=>{formG.id="g";formA.id="f";},
+            ()=>a.append(make("form","f")),
+            ()=>a.prepend(make("p","f")),
+            ()=>by("f").remove(),
+            ()=>three.remove(),
+            ()=>formA.append(three),
+            ()=>wrap.append(three),
+            ()=>b.append(wrap),
+            ()=>wrap.remove(),
+            ()=>formG.remove(),
+            ()=>b.append(formG),
+            ()=>a.append(d.createTextNode("t"),make("u","u")),
+            ()=>d.body.replaceChildren(),
+            ()=>d.body.append(formA,a),
+        ];
+        for(const step of steps){step();check(String(step));}
+        if(checks!==steps.length+1)throw "checks";
+        // Many of one id, then the first of them again as the others go.
+        const many=[];
+        for(let n=0;n<30;n++){const e=make("i","many");many.push(e);d.body.append(e);}
+        for(const e of many){if(by("many")!==e)throw "many";e.remove();}
+        if(by("many"))throw "none";
+        // The table grows, over ids since changed.
+        for(let n=0;n<300;n++)d.body.append(make("i","n"+n));
+        for(let n=0;n<300;n+=3)by("n"+n).id="m"+n;
+        for(let n=0;n<300;n++){
+            const e=by("n"+n);
+            if(n%3?e?.id!=="n"+n:e!==null || by("m"+n)?.id!=="m"+n)throw "grown "+n;
+        }
+        }catch(e){document.documentElement.title=String(e);}
+    "#,
+        u64::MAX / 4,
+    );
+    let doc = p.document();
+    let html = doc.nodes().find_map(|(_, n)| n.element());
+    assert_eq!(html.and_then(|e| e.attribute("title")), None);
+}
+
+#[test]
+fn lookups_hold_nothing_once_their_task_ends() {
+    let mut p = page("<p id=p class=c>text</p><form id=f><input></form>", false);
+    let mut h = Clock::default();
+    for (source, end) in [
+        ("", Outcome::Normal),
+        ("throw 1;", Outcome::Threw),
+        (
+            "Promise.resolve().then(()=>d.querySelector('b'));",
+            Outcome::Normal,
+        ),
+    ] {
+        let source = format!(
+            "{{const d=document;d.getElementById('p').matches('.c');d.getElementById('p');
+             d.getElementById('f').elements[0].title='t';{source}}}"
+        );
+        let mut out = p.run_script(&mut h, source.as_bytes(), 1).unwrap();
+        let mut kept = 0;
+        while out == Outcome::Suspended {
+            kept += usize::from(p.dom.keeps_lookups());
+            out = p.resume(&mut h, 1).unwrap();
+        }
+        assert_eq!(out, end, "{source}");
+        assert!(kept > 0, "{source}");
+        assert!(!p.dom.keeps_lookups(), "{source}");
+    }
+}
+
+#[test]
+fn the_id_table_is_as_large_as_the_ids_there_are() {
+    let markup = "<i id></i>".repeat(40) + "<p id=a></p><p id=keep></p>";
+    let mut p = page(&markup, false);
+    let mut h = Clock::default();
+    let source = b"{const d=document,e=d.getElementById('a'),keep=d.getElementById('keep');
+        d.getElementById('a');
+        for(let i=0;i<5000;i++){
+            e.id='x'+i;
+            if(i%100===0){
+                if(d.getElementById('x'+i)!==e || i && d.getElementById('x'+(i-1)))throw 1;
+                e.id='';e.toggleAttribute('id');e.toggleAttribute('id');
+                if(d.getElementById('x'+i) || d.getElementById('keep')!==keep)throw 2;
+            }
+        }
+        if(d.getElementById('x4999')!==e)throw 3;}";
+    let mut out = p.run_script(&mut h, source, 10_000).unwrap();
+    let mut most = 0;
+    while out == Outcome::Suspended {
+        most = most.max(p.dom.id_slots());
+        out = p.resume(&mut h, 10_000).unwrap();
+    }
+    assert_eq!(out, Outcome::Normal);
+    println!("{most} slots for two ids");
+    assert!((1..=64).contains(&most), "{most}");
+}
+
+/// Counts the deadline's readings, one a node of a walk.
+struct Polls(usize);
+impl PageHost for Polls {}
+impl Host for Polls {
+    fn now(&mut self) -> u64 {
+        self.0 += 1;
+        0
+    }
+    fn deadline(&self) -> Option<u64> {
+        Some(1)
+    }
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn wall_time_ms(&mut self) -> i64 {
+        0
+    }
+    fn print(&mut self, _: StrView<'_>) {}
+    fn random_u64(&mut self) -> u64 {
+        42
+    }
+    fn allow_compile_strings(&self) -> bool {
+        false
+    }
+}
+
+/// The nodes walked and the slots of the id table probed by a script with
+/// `by`, getElementById.
+fn work(p: &mut Page, source: &str) -> (usize, usize) {
+    let mut h = Polls(0);
+    PROBED.set(0);
+    let source = format!("{{const by=id=>document.getElementById(id);{source}}}");
+    assert_eq!(
+        p.run_script(&mut h, source.as_bytes(), u64::MAX / 4),
+        Ok(Outcome::Normal),
+        "{source}"
+    );
+    (h.0, PROBED.get() as usize)
+}
+
+fn ids(count: usize) -> String {
+    (0..count).map(|n| format!("<i id=n{n}></i>")).collect()
+}
+
+#[test]
+fn the_id_table_is_made_by_as_much_walking_as_it_costs() {
+    let count = 20_000;
+    let mut p = page(&ids(count), false);
+    // Near the front it never is.
+    let (walked, probed) = work(
+        &mut p,
+        "for(let i=0;i<1000;i++)if(by('n1').id!=='n1')throw 1;",
+    );
+    println!("near: {walked} walked, {probed} probed");
+    assert!(walked < 20_000 && probed == 0, "{walked} {probed}");
+    // The third lookup of none makes it, both passes reading the deadline.
+    let [two, three] = [2, 3].map(|n| {
+        let source = format!("for(let i=0;i<{n};i++)if(by('none'))throw 1;");
+        work(&mut p, &source).0
+    });
+    println!("making: {} read", three - two);
+    assert!((2 * count..2 * count + 100).contains(&(three - two)));
+    // Two walks and the table's two, each reading the deadline, and then
+    // none for any id, there or not, past the few readings of a call.
+    let (walked, probed) = work(
+        &mut p,
+        "for(let i=0;i<20000;i+=7)if(by('n'+(19999-i)).id!=='n'+(19999-i)||by('none'+i))throw 1;",
+    );
+    println!("far: {walked} walked, {probed} probed");
+    assert!((4 * count..6 * count).contains(&walked), "{walked}");
+    assert!((count..3 * count).contains(&probed), "{probed}");
+}
+
+#[test]
+fn a_task_without_room_for_the_id_table_goes_on_walking() {
+    // The table would take 65,536 slots of twelve bytes; 100 KiB are left.
+    let count = 20_000;
+    let mut p = page(&ids(count), false);
+    let budget = p.dom.tree.budget();
+    let room = budget.limit() - budget.used() - (100 << 10);
+    let source = format!(
+        "const hold=new ArrayBuffer({room});
+         for(let i=0;i<100;i++)if(by('n19999').localName!=='i')throw 1;
+         if(!hold.byteLength)throw 2;"
+    );
+    let (walked, probed) = work(&mut p, &source);
+    println!("{walked} walked");
+    assert_eq!(probed, 0, "it had room");
+    // Its one try counted the ids.
+    assert!((101 * count..103 * count).contains(&walked), "{walked}");
+}
+
+#[test]
+fn an_id_looked_up_after_each_change_is_seldom_walked_for() {
+    let count = 2000;
+    let mut p = page(&("<b></b>".repeat(count) + "<i id=x></i>"), false);
+    let (walked, _) = work(
+        &mut p,
+        "const e=by('x');for(let i=0;i<2000;i++){e.id='x'+i;if(by('x'+i)!==e)throw 1;}",
+    );
+    println!("{walked} walked for 2,000 changes and lookups");
+    // Four walks each time the table's 64 slots are half full.
+    assert!(walked < 2000 * count / 5, "{walked}");
+}
+
+#[test]
+fn elements_of_one_id_each_cost_the_id_table_a_step() {
+    let count = 100_000;
+    let markup = "<i id=first></i>".to_owned() + &"<i id=a></i>".repeat(count) + "<i id=last></i>";
+    let mut p = page_within(&markup, false, 256 << 20);
+    let (walked, probed) = work(
+        &mut p,
+        "const a=by('a'),last=by('last');
+         for(let i=0;i<500;i++)
+             if(by('a')!==a||by('last')!==last||by('none')||by('first')!==a.previousSibling)throw 1;
+         for(let i=0,e=last;i<500;i++){
+             e=e.previousSibling;
+             e.id='b';if(by('b')!==e)throw 2;
+             e.id='a';if(by('a')!==a||by('b'))throw 3;
+         }",
+    );
+    println!("{walked} walked, {probed} probed for {count} of one id");
+    assert!(walked < 5 * count, "{walked}");
+    assert!(probed < 2 * count, "{probed}");
+}
+
+#[test]
+fn ids_that_collide_cost_the_id_table_no_more_than_its_probes() {
+    let count = 20_000;
+    let mut p = page(&ids(count), false);
+    COLLIDE.set(true);
+    let (walked, probed) = work(
+        &mut p,
+        "const last=by('n19999');by('none');
+         for(let i=0;i<50;i++){
+             const at='n'+i*399;
+             if(by(at)?.id!==at||by('none'+i)||by('n19999')!==last)throw 1;
+         }
+         for(let i=0;i<5000;i++)last.id='x'+i;
+         if(by('n19999')||by('x4998')||by('x4999')!==last)throw 2;",
+    );
+    println!("{walked} walked, {probed} probed for {count} colliding");
+    let (entries, lookups) = (count + 5000, 155);
+    assert!(probed <= 32 * (entries + lookups), "{probed}");
+    // The table's two walks past one a lookup.
+    assert!(walked <= (lookups + 2) * (count + 9), "{walked}");
+}
+
+#[test]
+fn a_query_that_throws_leaves_no_index_too_large_to_keep() {
+    // The index is some 800 KiB; two megabytes are left.
+    let mut p = page(&("<i></i>".repeat(20_000) + "<u></u>"), false);
+    let budget = p.dom.tree.budget();
+    let room = budget.limit() - budget.used() - (2 << 20);
+    for query in ["querySelectorAll", "querySelector", "matches", "closest"] {
+        let source = format!(
+            "{{const hold=new ArrayBuffer({room}),last=document.body.lastChild;let threw=0;
+             const on='{query}'[0]==='q'?document:last;
+             const list=Array(12).fill('b ~ u').join();
+             try{{on['{query}'](list)}}catch(e){{threw=e instanceof RangeError?1:2}}
+             if(threw!==1)throw threw;
+             for(let i=0;i<20000;i++);
+             if(!hold.byteLength)throw 3;}}"
+        );
+        let mut h = Clock::default();
+        let mut out = p.run_script(&mut h, source.as_bytes(), 1000).unwrap();
+        let mut kept = Vec::new();
+        while out == Outcome::Suspended {
+            kept.push(p.dom.keeps_index());
+            out = p.resume(&mut h, 1000).unwrap();
+        }
+        assert_eq!(out, Outcome::Normal, "{query}");
+        assert!(
+            kept.len() > 20 && !kept.contains(&true),
+            "{query}: {kept:?}"
+        );
+    }
 }

@@ -234,8 +234,9 @@ impl Page {
         grants: Grants<'_>,
     ) -> Result<Self, Termination> {
         dom::check(host)?;
+        let seed = options.hash_key;
         let mut engine = Engine::new(doc.budget(), options, grants.site.map(|l| (l, 0)))?;
-        let mut dom = Dom::new(doc, limits)?;
+        let mut dom = Dom::new(doc, limits, seed)?;
         if host.has_canvas() {
             dom.canvases = Some(dom::canvas::Bitmaps::new(dom.tree.budget())?);
         }
@@ -408,6 +409,7 @@ impl Page {
                 // The page's jobs have drained. Preserve its outcome while
                 // the private wrapper pass runs in the same sliced task.
                 self.collecting = Some(outcome);
+                env.dom.end_lookups();
                 env.dom.sweeping = true;
                 outcome = self.engine.run_callback(
                     &mut env,
@@ -428,6 +430,7 @@ impl Page {
         // The task includes its entire microtask checkpoint.
         if result != Ok(Outcome::Suspended) {
             self.dom.timer_level = 0;
+            self.dom.end_lookups();
         }
         self.dom.trim();
         self.stopped = result.err();

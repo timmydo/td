@@ -1525,6 +1525,9 @@ budget or past the engine's ArrayBuffer capacity bound is a host
 contract fault. For UTF-8 replies, `Binding::text_storage` reserves
 scratch space with the same collection retry.
 
+`keyed_hash` is the hash of property names, under a key the host gives,
+for the host's own tables of names a page chose.
+
 An idle host can release the last task's result or uncaught exception
 with `Engine::clear_result` before running another task.
 For copying data graphs, `Binding::data_kind` reads a non-proxy

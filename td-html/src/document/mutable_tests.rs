@@ -2023,3 +2023,53 @@ fn retired_slots_refuse_before_the_copy_is_paid() {
     d.create_comment("long data", f).unwrap();
     invariants(&d);
 }
+
+#[test]
+fn an_edit_of_a_watched_node_is_told_until_all_are_unwatched() {
+    let f = &mut plenty();
+    let html = "<p id=p>one<i id=i></i></p><b id=b>two</b>";
+    type Edit = fn(&mut MutableDocument, NodeId, &mut Fuel) -> Result<(), MutationError>;
+    let edits: &[(&str, bool, Edit)] = &[
+        ("append", true, |d, p, f| {
+            d.append_child(p, by_id(d, "b"), f)
+        }),
+        ("remove", true, |d, p, f| {
+            d.remove_child(p, kids(d, p)[1], f)
+        }),
+        ("move out", true, |d, p, f| {
+            d.append_child(body(d), kids(d, p)[0], f)
+        }),
+        ("empty", true, |d, p, f| d.set_data(kids(d, p)[0], "", f)),
+        ("free a child", true, |d, p, _| d.free(kids(d, p)[1])),
+        // Alone, no parent of it is watched.
+        ("free", true, |d, p, _| d.free(p)),
+        ("text", false, |d, p, f| d.set_data(kids(d, p)[0], "2", f)),
+        ("attribute", false, |d, p, f| {
+            d.set_attribute(p, "id", "q", f).map(|_| ())
+        }),
+        ("under a child", false, |d, p, f| {
+            d.append_child(kids(d, p)[1], by_id(d, "b"), f)
+        }),
+        ("elsewhere", false, |d, _, f| {
+            d.remove_child(body(d), by_id(d, "b"), f)
+        }),
+    ];
+    for (name, seen, edit) in edits {
+        for detached in [false, true] {
+            let mut d = open(html);
+            let p = by_id(&d, "p");
+            if detached {
+                d.remove_child(body(&d), p, f).unwrap();
+            }
+            d.watch(p).unwrap();
+            assert!(!d.watched_edit());
+            edit(&mut d, p, f).unwrap();
+            assert_eq!(d.watched_edit(), *seen, "{name} {detached}");
+            invariants(&d);
+            d.unwatch();
+            assert!(!d.watched_edit());
+            d.append_child(body(&d), by_id(&d, "b"), f).unwrap();
+            assert!(!d.watched_edit(), "{name} {detached}: watched yet");
+        }
+    }
+}

@@ -10,6 +10,9 @@ pub const MAX_INDEX_WORK: usize = MAX_INDEX_NODES * 4;
 /// Element types one parent's children are placed among. Children of any
 /// others have no known place among their type.
 const MAX_PLACED_TYPES: usize = 16;
+/// The marks of the document's tree, and of the one beside it.
+const DOCUMENT: u8 = 1;
+const DETACHED: u8 = 2;
 /// Maximum index payload, excluding allocator metadata and the borrowed tree.
 pub const MAX_INDEX_BYTES: usize =
     MAX_INDEX_NODES * (core::mem::size_of::<Links>() + core::mem::size_of::<NodeId>());
@@ -70,7 +73,8 @@ struct Links {
     place: u32,
     typed: u32,
     typed_back: u32,
-    eligible: bool,
+    /// The `Tree::mark` of the one it is linked in, or zero, none.
+    mark: u8,
     text: bool,
     /// A drawing, a leaf, holds an element: not `:empty`.
     holds: bool,
@@ -95,110 +99,73 @@ fn check_size(nodes: usize) -> Result<(), Error> {
         Ok(())
     }
 }
-/// An HTML projection. Foreign subtrees and template fragments are excluded,
-/// but for an inline drawing: an SVG `svg` whose parent is projected is a
-/// leaf of it, its own subtree excluded. Structural selectors, including
-/// :empty, observe this projection. Navigation is indexed once so
-/// comments/text never make CSS callbacks scan.
-pub struct HtmlTree<'d> {
-    document: &'d Document,
+/// Trees' elements linked: `links` by slot, each slot in at most one of
+/// the trees, and `order` a tree after another, each in its own order.
+struct Index {
     links: BudgetVec<Links>,
     order: BudgetVec<NodeId>,
+}
+/// One tree in an `Index`; by default none, of no elements.
+#[derive(Clone, Copy, Default)]
+struct Tree {
+    mark: u8,
+    start: usize,
+    end: usize,
     /// The last element without a projected parent.
     last_top: Option<NodeId>,
-    state: &'d dyn StateProvider,
-    scope: Option<NodeId>,
-    descendants: core::ops::Range<usize>,
 }
-impl<'d> HtmlTree<'d> {
-    pub fn new(document: &'d Document) -> Result<Self, Error> {
-        Self::with_state(document, &NO_STATE)
-    }
-    pub fn with_state(document: &'d Document, state: &'d dyn StateProvider) -> Result<Self, Error> {
-        Self::with_state_and_budget(document, state, document.budget())
-    }
-    /// Allocate the index from a caller-selected page budget.
-    pub fn with_budget(document: &'d Document, budget: &Budget) -> Result<Self, Error> {
-        Self::with_state_and_budget(document, &NO_STATE, budget)
-    }
-    pub fn with_state_and_budget(
-        document: &'d Document,
-        state: &'d dyn StateProvider,
-        budget: &Budget,
-    ) -> Result<Self, Error> {
-        Self::index(document, state, budget, document.root(), None, &mut || {
-            false
+impl Index {
+    fn new(budget: &Budget, slots: usize) -> Result<Self, Error> {
+        check_size(slots)?;
+        Ok(Self {
+            links: BudgetVec::filled(budget, slots, Links::default())?,
+            order: td_alloc::BudgetVec::with_capacity(budget, slots)?,
         })
     }
-    /// Borrow the live tree for one query. Retain the receiver's context,
-    /// even after detachment. A cancelled build returns Error::Work.
-    pub fn for_query(
-        live: &'d MutableDocument,
-        receiver: NodeId,
-        cancelled: &mut dyn FnMut() -> bool,
-    ) -> Result<Self, Error> {
-        Self::for_query_with_state(live, receiver, &NO_STATE, cancelled)
+    fn bytes(&self) -> usize {
+        self.links.capacity() * core::mem::size_of::<Links>()
+            + self.order.capacity() * core::mem::size_of::<NodeId>()
     }
-    /// As for_query with interaction state stable throughout the borrow.
-    pub fn for_query_with_state(
-        live: &'d MutableDocument,
-        receiver: NodeId,
-        state: &'d dyn StateProvider,
-        cancelled: &mut dyn FnMut() -> bool,
-    ) -> Result<Self, Error> {
-        let document = live.document();
-        let scope = match document.node(receiver).ok_or(Error::InvalidTree)?.kind() {
-            NodeKind::Document | NodeKind::DocumentFragment => None,
-            NodeKind::Element(_) => Some(receiver),
-            _ => return Err(Error::InvalidTree),
-        };
-        let mut root = receiver;
-        let mut left = td_html::html5::MAX_DEPTH;
-        while let Some(parent) = document.node(root).ok_or(Error::InvalidTree)?.parent() {
-            left = left.checked_sub(1).ok_or(Error::InvalidTree)?;
-            root = parent;
+    /// Forgets the elements past the first `kept` of `order`.
+    fn truncate(&mut self, kept: usize) {
+        for id in self.order.get(kept..).unwrap_or_default() {
+            if let Some(link) = self.links.get_mut(id.index()) {
+                *link = Links::default();
+            }
         }
-        Self::index(document, state, document.budget(), root, scope, cancelled)
+        self.order.truncate(kept);
     }
-    fn index(
-        document: &'d Document,
-        state: &'d dyn StateProvider,
-        budget: &Budget,
+    /// Room for `slots` nodes.
+    fn grow(&mut self, slots: usize) -> Result<(), Error> {
+        check_size(slots)?;
+        let more = slots.saturating_sub(self.links.len());
+        BudgetVec::try_reserve(&mut self.links, more)?;
+        while self.links.len() < slots {
+            self.links
+                .push_within_capacity(Links::default())
+                .map_err(|_| Error::InvalidTree)?;
+        }
+        let more = slots.saturating_sub(self.order.len());
+        Ok(BudgetVec::try_reserve(&mut self.order, more)?)
+    }
+    /// Links the elements of the tree at `root`, none of them linked yet.
+    fn add(
+        &mut self,
+        document: &Document,
+        mark: u8,
         root: NodeId,
-        scope: Option<NodeId>,
-        cancelled: &mut dyn FnMut() -> bool,
-    ) -> Result<Self, Error> {
-        check_size(document.len())?;
-        let mut tree = Self {
-            document,
-            links: BudgetVec::filled(budget, document.len(), Links::default())?,
-            order: td_alloc::BudgetVec::with_capacity(budget, document.len())?,
+        work: &mut Work<'_>,
+    ) -> Result<Tree, Error> {
+        let mut tree = Tree {
+            mark,
+            start: self.order.len(),
+            end: self.order.len(),
             last_top: None,
-            state,
-            scope,
-            descendants: 0..0,
-        };
-        let mut work = Work {
-            left: MAX_INDEX_WORK,
-            cancelled,
         };
         let start = document.node(root).ok_or(Error::InvalidTree)?;
         let mut next = match start.kind() {
-            NodeKind::Document => start.first_child(),
+            NodeKind::Document | NodeKind::DocumentFragment => start.first_child(),
             NodeKind::Element(_) => Some(root),
-            NodeKind::DocumentFragment => {
-                // An ordinary fragment may be observable after conversion.
-                // Exclude the separate tree hosted by a template.
-                for (i, (_, node)) in document.nodes().enumerate() {
-                    if i.is_multiple_of(1024) && (work.cancelled)() {
-                        return Err(Error::Work);
-                    }
-                    if node.element().and_then(|e| e.template_contents) == Some(root) {
-                        return Ok(tree);
-                    }
-                }
-                start.first_child()
-            }
             _ => return Err(Error::InvalidTree),
         };
         while let Some(id) = next {
@@ -207,29 +174,32 @@ impl<'d> HtmlTree<'d> {
             let mut descend = true;
             let parent = n
                 .parent()
-                .filter(|p| tree.links.get(p.index()).is_some_and(|l| l.eligible));
+                .filter(|p| self.links.get(p.index()).is_some_and(|l| l.mark == mark));
             // The walk enters only the root and projected elements'
             // children, so an element reached has a projected parent but
             // for the root.
             match n.kind() {
                 NodeKind::Element(e) if e.namespace == Namespace::Html || drawing(e) => {
                     let previous = if let Some(parent) = parent {
-                        tree.links.get(parent.index()).and_then(|l| l.last)
+                        self.links.get(parent.index()).and_then(|l| l.last)
                     } else {
                         core::mem::replace(&mut tree.last_top, Some(id))
                     };
-                    let link = tree.links.get_mut(id.index()).ok_or(Error::InvalidTree)?;
-                    link.eligible = true;
+                    let link = self.links.get_mut(id.index()).ok_or(Error::InvalidTree)?;
+                    link.mark = mark;
                     link.parent = parent;
                     link.previous = previous;
+                    self.order
+                        .push_within_capacity(id)
+                        .map_err(|_| Error::InvalidTree)?;
                     if let Some(previous) = previous {
-                        tree.links
+                        self.links
                             .get_mut(previous.index())
                             .ok_or(Error::InvalidTree)?
                             .next = Some(id);
                     }
                     if let Some(parent) = parent {
-                        let link = tree
+                        let link = self
                             .links
                             .get_mut(parent.index())
                             .ok_or(Error::InvalidTree)?;
@@ -238,18 +208,12 @@ impl<'d> HtmlTree<'d> {
                         }
                         link.last = Some(id);
                     }
-                    tree.order
-                        .push_within_capacity(id)
-                        .map_err(|_| Error::InvalidTree)?;
-                    if scope == Some(id) {
-                        tree.descendants.start = tree.order.len();
-                    }
                     // A drawing is a leaf: what it holds counts only
                     // against `:empty`.
                     if e.namespace != Namespace::Html {
                         descend = false;
-                        let (text, element) = holds(document, n, &mut work)?;
-                        let link = tree.links.get_mut(id.index()).ok_or(Error::InvalidTree)?;
+                        let (text, element) = holds(document, n, work)?;
+                        let link = self.links.get_mut(id.index()).ok_or(Error::InvalidTree)?;
                         link.text = text;
                         link.holds = element;
                     }
@@ -257,11 +221,11 @@ impl<'d> HtmlTree<'d> {
                 NodeKind::Element(_) => descend = false,
                 NodeKind::Text(s) if !s.is_empty() => {
                     if let Some(parent) = n.parent() {
-                        let l = tree
+                        let l = self
                             .links
                             .get_mut(parent.index())
                             .ok_or(Error::InvalidTree)?;
-                        if l.eligible {
+                        if l.mark == mark {
                             l.text = true;
                         }
                     }
@@ -276,14 +240,6 @@ impl<'d> HtmlTree<'d> {
             }
             let mut current = id;
             loop {
-                if scope == Some(current)
-                    && tree
-                        .links
-                        .get(current.index())
-                        .is_some_and(|link| link.eligible)
-                {
-                    tree.descendants.end = tree.order.len();
-                }
                 let node = document.node(current).ok_or(Error::InvalidTree)?;
                 if let Some(sibling) = node.next_sibling() {
                     next = Some(sibling);
@@ -301,29 +257,26 @@ impl<'d> HtmlTree<'d> {
                 }
             }
         }
-        if scope.is_none() {
-            tree.descendants.end = tree.order.len();
-        }
-        tree.place(&mut work)?;
-        Ok(tree)
-    }
-    /// Places every element among its siblings.
-    fn place(&mut self, work: &mut Work<'_>) -> Result<(), Error> {
-        self.place_siblings(self.order.first().copied(), work)?;
-        for at in 0..self.order.len() {
+        tree.end = self.order.len();
+        self.place_siblings(document, self.order.get(tree.start).copied(), work)?;
+        for at in tree.start..tree.end {
             let parent = self.order.get(at).ok_or(Error::InvalidTree)?.index();
             let first = self.links.get(parent).ok_or(Error::InvalidTree)?.first;
-            self.place_siblings(first, work)?;
+            self.place_siblings(document, first, work)?;
         }
-        Ok(())
+        Ok(tree)
     }
     /// Places `first` and the siblings after it, visiting each twice: a
     /// place from the last needs the count of its type.
-    fn place_siblings(&mut self, first: Option<NodeId>, work: &mut Work<'_>) -> Result<(), Error> {
+    fn place_siblings(
+        &mut self,
+        document: &Document,
+        first: Option<NodeId>,
+        work: &mut Work<'_>,
+    ) -> Result<(), Error> {
         let mut types = [("", 0u32); MAX_PLACED_TYPES];
         let mut place = 0;
         let mut next = first;
-        let document = self.document;
         while let Some(id) = next {
             work.step()?;
             place += 1;
@@ -358,29 +311,228 @@ impl<'d> HtmlTree<'d> {
         }
         Ok(())
     }
+    /// The element after `id` in tree order among `scope`'s descendants.
+    fn after(&self, id: NodeId, scope: NodeId) -> Option<NodeId> {
+        let link = self.links.get(id.index())?;
+        if link.first.is_some() {
+            return link.first;
+        }
+        let mut at = id;
+        while at != scope {
+            let link = self.links.get(at.index())?;
+            if link.next.is_some() {
+                return link.next;
+            }
+            at = link.parent?;
+        }
+        None
+    }
+}
+/// A live document's index, kept from one query to the next. The nodes it
+/// reads are watched (td-html's `MutableDocument::watch`), so it is
+/// `current` until an edit changes what it holds; attributes it reads live.
+pub struct LiveIndex {
+    index: Index,
+    document: Tree,
+}
+impl LiveIndex {
+    /// Indexes the document's tree and watches its nodes, giving the steps
+    /// that took. A cancelled build returns Error::Work and keeps nothing.
+    pub fn new(
+        live: &mut MutableDocument,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<(Self, usize), Error> {
+        let slots = live.document().len();
+        live.unwatch();
+        let mut work = Work {
+            left: MAX_INDEX_WORK,
+            cancelled,
+        };
+        let mut index = Index::new(live.budget(), slots)?;
+        let document = index.add(live.document(), DOCUMENT, live.root(), &mut work)?;
+        for &id in core::iter::once(&live.root()).chain(index.order.iter()) {
+            live.watch(id).map_err(|_| Error::InvalidTree)?;
+        }
+        let steps = 2 * slots + index.order.len() + MAX_INDEX_WORK - work.left;
+        Ok((Self { index, document }, steps))
+    }
+    /// Whether no edit has changed the document's tree since.
+    pub fn current(&self, live: &MutableDocument) -> bool {
+        !live.watched_edit()
+    }
+    pub fn bytes(&self) -> usize {
+        self.index.bytes()
+    }
+    /// The document's elements in tree order.
+    pub fn elements(&self) -> &[NodeId] {
+        self.index
+            .order
+            .get(self.document.start..self.document.end)
+            .unwrap_or_default()
+    }
+    /// Forgets the last query's detached tree, giving the steps it took.
+    fn settle(&mut self) -> usize {
+        let steps = self.index.order.len() - self.document.end;
+        self.index.truncate(self.document.end);
+        steps
+    }
+    /// Whether `id` is one of them.
+    pub fn contains(&mut self, id: NodeId) -> bool {
+        self.settle();
+        let link = self.index.links.get(id.index());
+        link.is_some_and(|l| l.mark == DOCUMENT)
+    }
+    /// The live tree of `receiver`, the document's or a detached one, for
+    /// one query with interaction state stable throughout the borrow, and
+    /// the steps it took: a detached tree is indexed beside the
+    /// document's until the next query. The index must be `current`.
+    pub fn query<'q>(
+        &'q mut self,
+        live: &'q MutableDocument,
+        receiver: NodeId,
+        state: &'q dyn StateProvider,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<(HtmlTree<'q>, usize), Error> {
+        let document = live.document();
+        let mut steps = self.settle();
+        let scope = match document.node(receiver).ok_or(Error::InvalidTree)?.kind() {
+            NodeKind::Document | NodeKind::DocumentFragment => None,
+            NodeKind::Element(_) => Some(receiver),
+            _ => return Err(Error::InvalidTree),
+        };
+        let mut root = receiver;
+        if self.contains(receiver) {
+            root = document.root();
+        }
+        let mut left = td_html::html5::MAX_DEPTH;
+        while let Some(parent) = document.node(root).ok_or(Error::InvalidTree)?.parent() {
+            left = left.checked_sub(1).ok_or(Error::InvalidTree)?;
+            steps += 1;
+            root = parent;
+        }
+        let tree = if root == document.root() {
+            self.document
+        } else if live.template_of(root).is_some() {
+            // A template's contents are not projected.
+            Tree::default()
+        } else {
+            steps += document.len().saturating_sub(self.index.links.len());
+            self.index.grow(document.len())?;
+            let mut work = Work {
+                left: MAX_INDEX_WORK,
+                cancelled,
+            };
+            let tree = self.index.add(document, DETACHED, root, &mut work)?;
+            steps += MAX_INDEX_WORK - work.left;
+            tree
+        };
+        let tree = HtmlTree {
+            document,
+            index: Held::Kept(&self.index),
+            tree,
+            state,
+            scope,
+        };
+        Ok((tree, steps))
+    }
+}
+enum Held<'d> {
+    Own(Index),
+    Kept(&'d Index),
+}
+/// An HTML projection. Foreign subtrees and template fragments are excluded,
+/// but for an inline drawing: an SVG `svg` whose parent is projected is a
+/// leaf of it, its own subtree excluded. Structural selectors, including
+/// :empty, observe this projection. Navigation is indexed once so
+/// comments/text never make CSS callbacks scan.
+pub struct HtmlTree<'d> {
+    document: &'d Document,
+    index: Held<'d>,
+    tree: Tree,
+    state: &'d dyn StateProvider,
+    scope: Option<NodeId>,
+}
+impl<'d> HtmlTree<'d> {
+    pub fn new(document: &'d Document) -> Result<Self, Error> {
+        Self::with_state(document, &NO_STATE)
+    }
+    pub fn with_state(document: &'d Document, state: &'d dyn StateProvider) -> Result<Self, Error> {
+        Self::with_state_and_budget(document, state, document.budget())
+    }
+    /// Allocate the index from a caller-selected page budget.
+    pub fn with_budget(document: &'d Document, budget: &Budget) -> Result<Self, Error> {
+        Self::with_state_and_budget(document, &NO_STATE, budget)
+    }
+    pub fn with_state_and_budget(
+        document: &'d Document,
+        state: &'d dyn StateProvider,
+        budget: &Budget,
+    ) -> Result<Self, Error> {
+        let mut index = Index::new(budget, document.len())?;
+        let mut work = Work {
+            left: MAX_INDEX_WORK,
+            cancelled: &mut || false,
+        };
+        let tree = index.add(document, DOCUMENT, document.root(), &mut work)?;
+        Ok(Self {
+            document,
+            index: Held::Own(index),
+            tree,
+            state,
+            scope: None,
+        })
+    }
+    #[inline]
+    fn index(&self) -> &Index {
+        match &self.index {
+            Held::Own(index) => index,
+            Held::Kept(index) => index,
+        }
+    }
+    #[inline]
+    fn links(&self, id: NodeId) -> Option<&Links> {
+        self.index().links.get(id.index())
+    }
+    fn order(&self) -> &[NodeId] {
+        self.index()
+            .order
+            .get(self.tree.start..self.tree.end)
+            .unwrap_or_default()
+    }
     /// Projected strict descendants of the query receiver in tree order.
     pub fn candidates(&self) -> impl Iterator<Item = ElementRef<'_, 'd>> {
-        self.order
-            .get(self.descendants.start..self.descendants.end)
-            .unwrap_or_default()
+        let index = self.index();
+        let (whole, within) = match self.scope {
+            None => (self.order(), None),
+            Some(scope) => {
+                let first = self.links(scope).and_then(|l| l.first);
+                let walk = core::iter::successors(first, move |&id| index.after(id, scope));
+                (Default::default(), Some(walk))
+            }
+        };
+        whole
             .iter()
-            .filter_map(|id| self.element(*id))
+            .copied()
+            .chain(within.into_iter().flatten())
+            .filter_map(|id| self.element(id))
     }
     pub fn document(&self) -> &'d Document {
         self.document
     }
     pub fn len(&self) -> usize {
-        self.order.len()
+        self.order().len()
     }
     pub fn is_empty(&self) -> bool {
-        self.order.is_empty()
+        self.order().is_empty()
     }
     pub fn index_bytes(&self) -> usize {
-        self.links.capacity() * core::mem::size_of::<Links>()
-            + self.order.capacity() * core::mem::size_of::<NodeId>()
+        self.index().bytes()
     }
+    /// `id`, where it is an element of this tree: a kept index holds
+    /// another's beside it.
     pub fn element(&self, id: NodeId) -> Option<ElementRef<'_, 'd>> {
-        if !self.links.get(id.index())?.eligible {
+        let mark = self.links(id)?.mark;
+        if mark == 0 || mark != self.tree.mark {
             return None;
         }
         Some(ElementRef {
@@ -391,7 +543,7 @@ impl<'d> HtmlTree<'d> {
     }
     /// Actual document order, not arena allocation order after HTML repair.
     pub fn elements(&self) -> impl Iterator<Item = ElementRef<'_, 'd>> {
-        self.order.iter().filter_map(|id| self.element(*id))
+        self.order().iter().filter_map(|id| self.element(*id))
     }
 }
 #[derive(Clone, Copy)]
@@ -444,8 +596,7 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
         }
     }
     fn parent(&self) -> Option<Self> {
-        self.tree
-            .element(self.tree.links.get(self.id.index())?.parent?)
+        self.tree.element(self.tree.links(self.id)?.parent?)
     }
     fn is_root(&self) -> bool {
         let doc = self.tree.document;
@@ -458,22 +609,20 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
             .map_or_else(|| self.is_root(), |id| self.id == id)
     }
     fn previous_sibling(&self) -> Option<Self> {
-        self.tree
-            .element(self.tree.links.get(self.id.index())?.previous?)
+        self.tree.element(self.tree.links(self.id)?.previous?)
     }
     fn next_sibling(&self) -> Option<Self> {
-        self.tree
-            .element(self.tree.links.get(self.id.index())?.next?)
+        self.tree.element(self.tree.links(self.id)?.next?)
     }
     fn place(&self, reverse: bool, of_type: bool) -> Option<u32> {
-        let links = &self.tree.links;
+        let links = &self.tree.index().links;
         let link = links.get(self.id.index())?;
         let place = match (of_type, reverse) {
             (false, false) => link.place,
             (false, true) => {
                 let last = match link.parent {
                     Some(parent) => links.get(parent.index())?.last?,
-                    None => self.tree.last_top?,
+                    None => self.tree.tree.last_top?,
                 };
                 links.get(last.index())?.place.checked_sub(link.place)? + 1
             }
@@ -483,19 +632,13 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
         (place != 0).then_some(place)
     }
     fn first_child(&self) -> Option<Self> {
-        self.tree
-            .element(self.tree.links.get(self.id.index())?.first?)
+        self.tree.element(self.tree.links(self.id)?.first?)
     }
     fn has_text(&self) -> bool {
-        self.tree.links.get(self.id.index()).is_some_and(|l| l.text)
+        self.tree.links(self.id).is_some_and(|l| l.text)
     }
     fn empty(&self) -> bool {
-        self.first_child().is_none()
-            && !self
-                .tree
-                .links
-                .get(self.id.index())
-                .is_some_and(|l| l.text || l.holds)
+        self.first_child().is_none() && !self.tree.links(self.id).is_some_and(|l| l.text || l.holds)
     }
     fn is_link(&self) -> bool {
         link_element(self.element) && self.element.attribute("href").is_some()

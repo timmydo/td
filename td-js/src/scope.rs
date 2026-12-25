@@ -665,6 +665,12 @@ pub(crate) fn siphash13(key: [u64; 2], units: &[u16]) -> u64 {
     siphash::<1, 3>(key, units)
 }
 
+/// `siphash13` of a text, for a host's own table of names a page chose,
+/// under its engine's `hash_key`.
+pub fn keyed_hash(key: [u64; 2], text: &str) -> u64 {
+    siphash_units::<1, 3>(key, text.encode_utf16())
+}
+
 /// SipHash-c-d over UTF-16LE bytes; 2-4 is the instance a test checks
 /// against the standard library's.
 pub(crate) fn siphash<const C: usize, const D: usize>(key: [u64; 2], units: &[u16]) -> u64 {

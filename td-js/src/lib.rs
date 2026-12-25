@@ -48,6 +48,7 @@ pub use interp::{
 };
 pub use lexer::{Checkpoint, Goal, Lexer, Options};
 pub use parser::{parse_module, parse_script, ParseOptions, Scratch, Work, MAX_NESTING};
+pub use scope::keyed_hash;
 pub use syntax_error::{Feature, ParseError, ParseErrorKind};
 pub use token::{
     Cooked, Error, ErrorKind, Flags, Legacy, Part, Punct, Span, Token, TokenKind, Word, WordClass,

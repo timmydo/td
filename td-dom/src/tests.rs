@@ -13,6 +13,18 @@ fn subject<'t, 'd>(tree: &'t HtmlTree<'d>, id: &str) -> ElementRef<'t, 'd> {
         .find(|e| e.attribute("id") == Some(id))
         .unwrap()
 }
+fn indexed(live: &mut MutableDocument) -> LiveIndex {
+    LiveIndex::new(live, &mut || false).unwrap().0
+}
+fn query<'q>(
+    index: &'q mut LiveIndex,
+    live: &'q MutableDocument,
+    receiver: NodeId,
+) -> Result<HtmlTree<'q>, Error> {
+    index
+        .query(live, receiver, &NO_STATE, &mut || false)
+        .map(|(tree, _)| tree)
+}
 #[test]
 fn document_navigation_filters_non_elements_and_detached_foreign_content() {
     let doc=td_html::document::parse("<div id=p> <!--x--> <span id=a></span>text<!--z--><i id=b></i><svg><foreignObject><p id=foreign></p></foreignObject></svg><template><p id=hidden></template><b id=c></b></div>").unwrap();
@@ -256,9 +268,11 @@ fn dynamic_states_are_caller_owned_and_visited_never_matches() {
     );
     drop(tree);
     drop(plain);
-    let live = MutableDocument::new(doc, Default::default()).unwrap();
-    let query =
-        HtmlTree::for_query_with_state(&live, state.checked, &state, &mut || false).unwrap();
+    let mut live = MutableDocument::new(doc, Default::default()).unwrap();
+    let mut index = indexed(&mut live);
+    let (query, _) = index
+        .query(&live, state.checked, &state, &mut || false)
+        .unwrap();
     assert!(subject(&query, "i").state(State::Checked));
     assert!(subject(&query, "i").is_scope());
     assert!(!subject(&query, "a").state(State::Checked));
@@ -371,13 +385,14 @@ fn live_queries_keep_scope_separate_from_the_document_root() {
     let mut live = MutableDocument::new(doc, Default::default()).unwrap();
     let baseline = live.document().budget().used();
     assert!(matches!(
-        HtmlTree::for_query(&live, div, &mut || true),
+        LiveIndex::new(&mut live, &mut || true),
         Err(Error::Work)
     ));
     assert_eq!(live.document().budget().used(), baseline);
     let mut fuel = Fuel::new(10000);
     for attached in [true, false] {
-        let tree = HtmlTree::for_query(&live, div, &mut || false).unwrap();
+        let mut index = indexed(&mut live);
+        let tree = query(&mut index, &live, div).unwrap();
         assert!(tree.element(div).unwrap().is_scope());
         assert!(!tree.element(main).unwrap().is_scope());
         assert!(tree
@@ -400,8 +415,9 @@ fn live_queries_keep_scope_separate_from_the_document_root() {
         }
     }
     live.free(div).unwrap();
+    let mut index = indexed(&mut live);
     assert!(matches!(
-        HtmlTree::for_query(&live, div, &mut || false),
+        query(&mut index, &live, div),
         Err(Error::InvalidTree)
     ));
 }
@@ -412,7 +428,8 @@ fn query_candidates_exclude_foreign_receivers_and_template_contents() {
         "<p>text</p><math id=m></math><svg><g id=g></g></svg><template><i id=i></i></template>",
     )
     .unwrap();
-    let live = MutableDocument::new(doc, Default::default()).unwrap();
+    let mut live = MutableDocument::new(doc, Default::default()).unwrap();
+    let mut index = indexed(&mut live);
     for name in ["m", "g", "i"] {
         let id = live
             .document()
@@ -420,7 +437,7 @@ fn query_candidates_exclude_foreign_receivers_and_template_contents() {
             .find(|(_, n)| n.element().and_then(|e| e.attribute("id")) == Some(name))
             .unwrap()
             .0;
-        let tree = HtmlTree::for_query(&live, id, &mut || false).unwrap();
+        let tree = query(&mut index, &live, id).unwrap();
         assert_eq!(tree.candidates().count(), 0, "{name}");
         assert!(tree.element(id).is_none());
     }
@@ -431,7 +448,7 @@ fn query_candidates_exclude_foreign_receivers_and_template_contents() {
         .unwrap()
         .0;
     assert!(matches!(
-        HtmlTree::for_query(&live, text, &mut || false),
+        query(&mut index, &live, text),
         Err(Error::InvalidTree)
     ));
 }
@@ -448,14 +465,15 @@ fn ordinary_fragment_siblings_and_cancellation() {
     let f = live.create_fragment(&mut fuel).unwrap();
     live.append_child(f, b, &mut fuel).unwrap();
     live.append_child(f, i, &mut fuel).unwrap();
+    let mut index = indexed(&mut live);
     assert!(matches!(
-        HtmlTree::for_query(&live, i, &mut || true),
+        index.query(&live, i, &NO_STATE, &mut || true),
         Err(Error::Work)
     ));
-    let whole = HtmlTree::for_query(&live, f, &mut || false).unwrap();
+    let whole = query(&mut index, &live, f).unwrap();
     assert_eq!(whole.candidates().count(), 3);
     assert!(!whole.element(i).unwrap().is_scope());
-    let query = HtmlTree::for_query(&live, i, &mut || false).unwrap();
+    let query = query(&mut index, &live, i).unwrap();
     let first = query.element(b).unwrap();
     let second = query.element(i).unwrap();
     assert_eq!(first.next_sibling().unwrap().node_id(), i);
@@ -465,4 +483,5 @@ fn ordinary_fragment_siblings_and_cancellation() {
     assert_eq!(query.candidates().count(), 1);
 }
 
+mod live;
 mod places;

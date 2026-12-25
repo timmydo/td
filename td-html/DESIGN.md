@@ -473,6 +473,16 @@ unlinks the node without a record and leaves its children parentless,
 never freeing them with it, as dropping the document is not recursive
 either. The document node is never freed.
 
+A caller keeping an index over the live tree marks the nodes it reads
+with `watch`; `watched_edit` then says whether any edit since the last
+`unwatch` changed a watched node's child list (every insertion, removal,
+move, replacement and `free`, at the one place each unlinks or links a
+node) or made one of its text children empty or not. Attribute edits,
+other text edits and edits elsewhere, in detached trees among them, do
+not. The mark is a live slot's free-list link, which it has no other use
+for, so it takes no storage. `moves` counts every node linked or
+unlinked, for what holds no watch. `template_of` names the template
+whose contents a fragment is.
 Each tree edit queues the DOM's records ("Queuing a mutation record")
 for the caller to drain, in "insert"'s and "replace"'s own order: a
 childList record with its target, the nodes added and removed and the
