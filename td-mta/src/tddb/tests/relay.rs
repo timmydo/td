@@ -1,4 +1,4 @@
-//! A run directory whose receive socket leads to a store's own and can
+//! A run directory with one role's socket, which leads to a store's own and can
 //! lose the connection at a transaction.
 use std::{
     fs,
@@ -33,12 +33,12 @@ pub struct Relay {
 }
 
 impl Relay {
-    pub fn new(run: &Path, cut: Cut, cuts: usize) -> Self {
+    pub fn new(run: &Path, role: Role, cut: Cut, cuts: usize) -> Self {
         let relay = Self {
             dir: TempDir::new("store-relay").unwrap(),
             cuts: Arc::new(AtomicUsize::new(cuts)),
         };
-        let name = Path::new(Role::Receive.name());
+        let name = Path::new(role.name());
         let own = relay.run().join(name);
         fs::DirBuilder::new().mode(0o700).create(&own).unwrap();
         let socket = own.join("socket");

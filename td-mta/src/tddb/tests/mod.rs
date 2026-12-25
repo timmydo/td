@@ -48,6 +48,7 @@ use td_db_types::Value;
 use td_json::{json, Json};
 use td_mta_schema::write::{Failure, Role, Writer};
 
+mod changes;
 mod relay;
 mod store_server;
 use relay::{Cut, Relay};
@@ -91,13 +92,14 @@ fn call(db: &mut Writer<'_, RoleSocket>, name: &str, args: &[Value<'_>]) -> Resu
 }
 
 /// A store with a selected configuration, the accounts of Alice and Bob,
-/// and one device of each.
+/// and two devices of Alice and one of Bob.
 struct Site {
     mail: MailSchema,
     budget: Budget,
     store: Store,
     run: PathBuf,
     password: DevicePassword,
+    phone: DevicePassword,
     bobs: DevicePassword,
 }
 
@@ -110,6 +112,7 @@ impl Site {
         store.start();
         let mut entropy = SystemEntropy::try_new().unwrap();
         let (device, password) = device_credentials::generate(ALICE, &mut entropy).unwrap();
+        let (second, phone) = device_credentials::generate(ALICE, &mut entropy).unwrap();
         let (other, bobs) = device_credentials::generate(BOB, &mut entropy).unwrap();
         let mut db = connect(&mail, &store.run(), Role::Owner, &budget);
         call(&mut db, "store_install", &[Bytes(&EPOCH)]).unwrap();
@@ -150,7 +153,7 @@ impl Site {
             ];
             call(&mut db, "account_create", &create).unwrap();
         }
-        for (account, device) in [(ALICE, device), (BOB, other)] {
+        for (account, device) in [(ALICE, device), (ALICE, second), (BOB, other)] {
             let create = [
                 Bytes(account.as_bytes()),
                 Bytes(device.id.as_bytes()),
@@ -170,6 +173,7 @@ impl Site {
             budget,
             store,
             password,
+            phone,
             bobs,
         }
     }
@@ -628,7 +632,7 @@ fn a_lost_connection_stores_the_message_once() {
     let mut site = Site::new();
     let run = site.run.clone();
     for (count, cut) in [Cut::Before, Cut::After].into_iter().enumerate() {
-        let relay = Relay::new(&run, cut, 1);
+        let relay = Relay::new(&run, Role::Receive, cut, 1);
         site.run = relay.run();
         deliver(site.service(), &["alice@example.test"], MESSAGE);
         assert_eq!(relay.cuts.load(Ordering::SeqCst), 0);
@@ -636,7 +640,7 @@ fn a_lost_connection_stores_the_message_once() {
         assert_eq!(total(&site, ALICE), count as u64 + 1);
     }
     // A store that never answers gets a temporary refusal in time.
-    let relay = Relay::new(&run, Cut::Before, usize::MAX);
+    let relay = Relay::new(&run, Role::Receive, Cut::Before, usize::MAX);
     site.run = relay.run();
     let reply = send(site.service(), &["alice@example.test"], MESSAGE, None, 1500);
     assert!(reply.starts_with("451 "), "{reply}");

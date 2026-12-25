@@ -30,14 +30,12 @@
 -- would outlive its Txn and pass a later one, so none of these is
 -- held here (the commit's td-db gap 11).
 --
--- The engine's receipt does not replace flag_receipts. It is kept per
--- role and op id, answers only a byte-identical resend, and holds the
--- Txn's result (publish_begin's new sequence); inspect_batch reads by
--- the Email/set operation alone, from the owner, and needs the old
--- sequence and the results byte of each update, which td-mta computed
--- in the snapshot. flag_receipts stays a table: flag_receipt_add writes
--- it as the publication's last call, a batch that changes nothing too,
--- and flag_receipt reads it.
+-- td-mta writes no receipt of a flag publication or of a folder made or
+-- removed. The operation is known only to the request that makes it,
+-- which settles a lost answer by the engine's receipt (Resolve), and a
+-- batch that changes nothing sends no Txn. So flag_receipts,
+-- mailbox_create_receipts, their statements and `advance` false have no
+-- caller, and fit.rs reserves flag_receipt_add's rows without need.
 --
 -- A login td_mta_ROLE is the role ROLE; the owner login td_mta, which
 -- runs maintenance and every path of a single-login install, is owner.

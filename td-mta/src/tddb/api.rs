@@ -1,5 +1,5 @@
-//! JMAP requests for one account, answered from the store. Requests that
-//! change something are not served yet.
+//! JMAP requests for one account. A batch that only changes its
+//! folders makes that change; every other one is answered from one snapshot.
 use super::service::Service;
 use crate::{
     admission::timers::TimeoutPlan,
@@ -10,7 +10,7 @@ use crate::{
     https_download::Failure,
     https_exchange::Sender,
     ids::AccountId,
-    jmap_request::dispatch,
+    jmap_request::{dispatch, Mutation},
     jmap_session::Session,
     limits::ResourcePlan,
     ports::{Deadline, Error, Transport},
@@ -73,12 +73,19 @@ impl Api<'_, '_, '_> {
         let execution = execution.min(Deadline::after(sender.last, EXECUTION_MS)?);
         let end = self.clock.deadline_instant(execution)?;
         let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
-        let complete = self
-            .service
-            .view(self.account, &device, end, &mut entropy, |view| {
-                dispatch::store_read::run(plan, retention, execution, view)
-            })?
-            .map_err(dispatch_error)?;
+        let batch = plan.request().map_err(|_| Error::Invalid)?;
+        let complete = if let Some(Mutation::Mailbox) = batch.mutation() {
+            let changes = self
+                .service
+                .changes(self.account, &device, self.clock, end, entropy)?;
+            dispatch::store_read::run_set(plan, retention, execution, &changes)
+        } else {
+            self.service
+                .view(self.account, &device, end, &mut entropy, |view| {
+                    dispatch::store_read::run(plan, retention, execution, view)
+                })?
+        }
+        .map_err(dispatch_error)?;
         https_api::send_response(complete, sender)
     }
 }

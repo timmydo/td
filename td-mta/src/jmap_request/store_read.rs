@@ -1,5 +1,5 @@
-//! JMAP methods over one snapshot of the td-db store. Searching text,
-//! changes, threads and submissions are not served from it yet.
+//! JMAP methods over the td-db store. Searching text, changes, threads and
+//! submissions are not served from it yet.
 use super::{
     admit_body, email_get, mailbox_get::storage, response, run_inner, Completed, EmailOutput,
     Error, MailRead, Profile, ResponseRetention,
@@ -7,10 +7,11 @@ use super::{
 use crate::{
     email_response::{EmailMetadata, EmailValues, Source, Stored},
     ids::{EmailId, MailboxId, SubmissionId, ThreadId},
+    jmap_request::Mutation,
     ports,
     storage::{body::MAX_BODY_BYTES, mailboxes::Mailbox, read},
     sync::{DataState, DataType},
-    tddb::view::View,
+    tddb::{change::Changes, view::View},
 };
 
 /// Run a batch that changes nothing. `execution` must not end before
@@ -29,6 +30,30 @@ pub(crate) fn run<'state, 'c, 's, 'sr, 'a>(
         account,
         Profile {
             read: Some(view),
+            ..Profile::default()
+        },
+    )
+}
+
+/// Run the one change that is the whole batch. `execution` must not end
+/// before `changes` does.
+pub(crate) fn run_set<'state, 'c, 's, 'sr, 'a>(
+    plan: response::Plan<'state>,
+    retention: ResponseRetention<'c, 's, 'sr, 'a>,
+    execution: ports::Deadline,
+    changes: &Changes<'_>,
+) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
+    let request = plan.request().map_err(|_| Error::State)?;
+    if !matches!(request.mutation(), Some(Mutation::Mailbox)) {
+        return Err(Error::InvalidArguments);
+    }
+    run_inner(
+        plan,
+        retention,
+        execution,
+        changes.account,
+        Profile {
+            mailboxes: Some((changes, changes.device)),
             ..Profile::default()
         },
     )

@@ -123,6 +123,10 @@ pub(super) fn read_error(error: snapshot::Error) -> Error {
     }
 }
 
+pub(super) fn capacity<E>(_: E) -> snapshot::Error {
+    snapshot::Error::Capacity
+}
+
 /// The number of an account's last change.
 pub(super) fn sequence<T: Transport>(
     db: &mut Writer<'_, T>,

@@ -6,6 +6,8 @@ use td_db_client::schema::{ErrorKind, Schema};
 use td_mta_schema::SCHEMA;
 
 mod api;
+pub(crate) mod change;
+mod folders;
 mod publish;
 mod receive;
 mod service;

@@ -1,6 +1,6 @@
 //! One account's mail, as one snapshot of the store shows it.
 use super::{
-    service::{id, read_error, sequence_within, uint, Service},
+    service::{capacity, id, read_error, sequence_within, uint, Service},
     RoleSocket,
 };
 use crate::{
@@ -99,7 +99,7 @@ impl Service<'_> {
     }
 }
 
-fn admitted(
+pub(super) fn admitted(
     db: &mut Writer<'_, RoleSocket>,
     account: AccountId,
     device: &Presented,
@@ -168,10 +168,6 @@ fn successor(id: [u8; 16]) -> Option<[u8; 16]> {
     u128::from_be_bytes(id)
         .checked_add(1)
         .map(u128::to_be_bytes)
-}
-
-fn capacity<E>(_: E) -> snapshot::Error {
-    snapshot::Error::Capacity
 }
 
 impl View<'_, '_> {
