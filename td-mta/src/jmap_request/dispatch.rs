@@ -137,57 +137,6 @@ pub fn run<'state, 'c, 's, 'sr, 'a>(
     run_inner(plan, retention, execution, account, Profile::default())
 }
 
-/// Email-only mutation fixture; runtime uses the complete mail-access profile.
-#[cfg(test)]
-pub fn run_with_email_updates<'state, 'c, 's, 'sr, 'a>(
-    plan: response::Plan<'state>,
-    retention: ResponseRetention<'c, 's, 'sr, 'a>,
-    execution: ports::Deadline,
-    account: AccountId,
-    device: crate::ids::DeviceId,
-    flags: &dyn EmailMutator,
-) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
-    run_inner(
-        plan,
-        retention,
-        execution,
-        account,
-        Profile {
-            flags: Some((flags, device)),
-            ..Profile::default()
-        },
-    )
-}
-/// Prepared singleton Email/set. Refuse mixed requests before any effect;
-/// this path has no native read adapter or draft implementation.
-pub fn run_with_postgres_updates<'state, 'c, 's, 'sr, 'a>(
-    plan: response::Plan<'state>,
-    retention: ResponseRetention<'c, 's, 'sr, 'a>,
-    execution: ports::Deadline,
-    account: AccountId,
-    device: crate::ids::DeviceId,
-    flags: &dyn EmailMutator,
-) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
-    let request = plan.request().map_err(|_| Error::State)?;
-    if request.call_count() != 1
-        || request
-            .calls()
-            .next()
-            .is_none_or(|call| call.name != b"Email/set")
-    {
-        return Err(Error::InvalidArguments);
-    }
-    run_inner(
-        plan,
-        retention,
-        execution,
-        account,
-        Profile {
-            flags: Some((flags, device)),
-            ..Profile::default()
-        },
-    )
-}
 /// Prepared singleton Mailbox/set. Refuse mixed requests before any effect;
 /// this path has no native read adapter or draft implementation.
 pub fn run_with_postgres_mailboxes<'state, 'c, 's, 'sr, 'a>(
@@ -337,56 +286,6 @@ pub fn run_with_postgres_mail_access<'state, 'c, 's, 'sr, 'a>(
                 device,
                 state: Some(state),
             }),
-            ..Profile::default()
-        },
-    )
-}
-/// Authenticated td-mail mutations, including root-folder creation.
-pub fn run_with_mail_access<'state, 'c, 's, 'sr, 'a>(
-    plan: response::Plan<'state>,
-    retention: ResponseRetention<'c, 's, 'sr, 'a>,
-    execution: ports::Deadline,
-    account: AccountId,
-    device: crate::ids::DeviceId,
-    mutations: &(impl EmailMutator + MailboxMutator),
-    drafts: Option<&dyn DraftCreator>,
-) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
-    run_inner(
-        plan,
-        retention,
-        execution,
-        account,
-        Profile {
-            flags: Some((mutations, device)),
-            mailboxes: Some((mutations, device)),
-            drafts: drafts.map(|creator| DraftAccess {
-                creator,
-                device,
-                state: None,
-            }),
-            identities: None,
-            read: None,
-            email_updates: false,
-            submissions: None,
-        },
-    )
-}
-/// Prepared identity read fixture; runtime integration requires a device.
-#[cfg(test)]
-pub fn run_with_identities<'state, 'c, 's, 'sr, 'a>(
-    plan: response::Plan<'state>,
-    retention: ResponseRetention<'c, 's, 'sr, 'a>,
-    execution: ports::Deadline,
-    account: AccountId,
-    identities: &crate::identity_catalog::Catalog,
-) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
-    run_inner(
-        plan,
-        retention,
-        execution,
-        account,
-        Profile {
-            identities: Some(identities),
             ..Profile::default()
         },
     )
