@@ -1,11 +1,121 @@
 //! One metered DATA filter for resident SMTP messages.
-use crate::{ports, receiving_headers as headers, receiving_input::Message};
+use crate::{
+    admission::work::{Charge, Meter, Stop},
+    ids::EmailId,
+    limits::MIB,
+    ports::{self, Clock, Deadline, Tick},
+    receiving_headers as headers,
+    receiving_input::Message,
+    sender_authentication::Results,
+};
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Error {
     Input(ports::Error),
+    Capacity,
     Integrity,
     HeaderLimit,
+}
+
+/// The message as it is stored, with what finds its thread.
+pub(crate) struct Content {
+    pub bytes: Vec<u8>,
+    /// Message-IDs that name an earlier message of the thread, best first,
+    /// then the message's own.
+    pub anchors: Vec<String>,
+    /// Empty when the message has none.
+    pub message_id: String,
+}
+
+/// Put the trace before `message` and drop the fields it must not bring.
+/// The result has at most `maximum` bytes.
+pub(crate) fn content(
+    admission: &td_alloc::Alloc,
+    maximum: usize,
+    message: &Message<'_>,
+    email: EmailId,
+    clock: &dyn Clock,
+    meter: &mut Meter,
+    results: Option<&Results>,
+) -> Result<Content, Error> {
+    let maximum = maximum.min(32 * MIB);
+    let allowance = headers::allowance(message.hostname, results).map_err(Error::Input)?;
+    if message.header_bytes == 0
+        || message.header_bytes > MIB
+        || message.header_bytes > maximum
+        || message.bytes.len() > maximum.checked_sub(allowance).ok_or(Error::Capacity)?
+    {
+        return Err(Error::Capacity);
+    }
+    // Prepay bounded metadata validation, encoding, copies and trace scratch.
+    charge(
+        clock,
+        meter,
+        4 * crate::format::MAX_VALUE_BYTES,
+        2 * crate::format::MAX_VALUE_BYTES + allowance,
+    )?;
+    message.validate_receipt().map_err(|_| Error::Integrity)?;
+    let trace = headers::trace(
+        admission,
+        &message.receipt,
+        message.hostname,
+        message.extended,
+        email,
+        message.received_at,
+        results,
+    )
+    .map_err(Error::Input)?;
+    let mut last = clock.sample().map_err(Error::Input)?.monotonic;
+    let deadline = Deadline::after(Tick(0), meter.deadline().tick().0).map_err(Error::Input)?;
+    let mut work = headers::Work {
+        clock,
+        deadline,
+        meter,
+        last: &mut last,
+    };
+    // Filtering only removes input; allowance includes trace and separator.
+    let limit = message
+        .bytes
+        .len()
+        .checked_add(allowance)
+        .filter(|size| *size <= maximum)
+        .ok_or(Error::Capacity)?;
+    let mut bytes = td_alloc::with_capacity_in(admission, limit).map_err(|_| Error::Capacity)?;
+    let append = |part: &[u8]| {
+        if bytes
+            .len()
+            .checked_add(part.len())
+            .is_none_or(|size| size > limit)
+        {
+            return Err(ports::Error::Capacity);
+        }
+        bytes.extend_from_slice(part);
+        Ok(())
+    };
+    let header = filter(message, trace.as_bytes(), append, &mut work)?;
+    let (anchors, message_id) = header
+        .thread_identifiers(admission, &mut work)
+        .map_err(Error::Input)?;
+    charge(clock, work.meter, 0, 0)?;
+    Ok(Content {
+        bytes,
+        anchors,
+        message_id,
+    })
+}
+
+fn charge(clock: &dyn Clock, meter: &mut Meter, bytes: usize, output: usize) -> Result<(), Error> {
+    meter
+        .charge(
+            clock.sample().map_err(Error::Input)?.monotonic,
+            Charge {
+                io_bytes: bytes as u64,
+                output_bytes: output as u64,
+                records: 1,
+                ..Charge::default()
+            },
+        )
+        .map_err(body_work_error)
 }
 
 /// Copy one complete message through `append`: the trace, the header fields
@@ -26,7 +136,7 @@ pub(crate) fn filter<'a>(
         work.meter
             .charge(
                 work.clock.sample().map_err(Error::Input)?.monotonic,
-                td_mime::work::Charge {
+                Charge {
                     io_bytes: window.len() as u64,
                     records: 1,
                     ..Default::default()
@@ -87,10 +197,10 @@ fn copy_body(
             work.meter
                 .charge(
                     now,
-                    td_mime::work::Charge {
+                    Charge {
                         io_bytes: window.len() as u64,
                         records: 1,
-                        ..td_mime::work::Charge::default()
+                        ..Charge::default()
                     },
                 )
                 .map_err(body_work_error)?;
@@ -102,10 +212,10 @@ fn copy_body(
             work.meter
                 .charge(
                     now,
-                    td_mime::work::Charge {
+                    Charge {
                         io_bytes: line.len() as u64,
                         output_bytes: line.len() as u64,
-                        ..td_mime::work::Charge::default()
+                        ..Charge::default()
                     },
                 )
                 .map_err(body_work_error)?;
@@ -117,8 +227,8 @@ fn copy_body(
     work.tick().map_err(Error::Input)?;
     Ok(())
 }
-fn body_work_error(error: td_mime::work::Stop) -> Error {
-    Error::Input(if error == td_mime::work::Stop::Deadline {
+fn body_work_error(error: Stop) -> Error {
+    Error::Input(if error == Stop::Deadline {
         ports::Error::Deadline
     } else {
         ports::Error::Capacity
@@ -136,12 +246,8 @@ fn header_error(error: headers::HeaderError) -> Error {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::{
-        admission::work::Meter,
-        ports::{Clock, Deadline, Tick, Time},
-    };
+    use crate::ports::Time;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use td_mime::work::Charge;
 
     struct CountingClock(AtomicU64);
     impl Clock for CountingClock {

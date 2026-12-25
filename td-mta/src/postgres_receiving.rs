@@ -192,17 +192,17 @@ fn prepare_observed(
         BlobId::from_bytes(blob),
         ThreadId::from_bytes(new_thread),
     );
-    let (bytes, anchors, message_id, provenance) =
+    let (content, provenance) =
         input::prepare(admission, binding, message, email, &clock, meter, results)?;
     let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for part in bytes.chunks(publication::CHUNK) {
+    for part in content.bytes.chunks(publication::CHUNK) {
         charge(&clock, meter, part.len(), 0)?;
         hash.update(part).map_err(|_| Error::Crypto)?;
     }
     let body_digest = hash.finish().map_err(|_| Error::Crypto)?;
     charge(&clock, meter, 0, 0)?;
     let interpretation = crate::postgres_mime_evidence::prepare_metered(
-        &bytes,
+        &content.bytes,
         &body_digest,
         deadline,
         meter,
@@ -217,12 +217,12 @@ fn prepare_observed(
         email,
         blob,
         new_thread,
-        bytes: Arc::new(bytes),
+        bytes: Arc::new(content.bytes),
         body_digest,
         interpretation,
         identifiers: Arc::new(ThreadIdentifiers {
-            message_id,
-            anchors,
+            message_id: content.message_id,
+            anchors: content.anchors,
         }),
         provenance,
     })
