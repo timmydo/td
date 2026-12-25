@@ -52,12 +52,20 @@ impl Drop for Relay {
 
 impl Relay {
     pub fn new(run: &Path, role: Role, cut: Cut, cuts: usize) -> Self {
+        Self::later(run, role, cut, 0, cuts)
+    }
+
+    /// The first `skip` transactions get through.
+    pub fn later(run: &Path, role: Role, cut: Cut, skip: usize, cuts: usize) -> Self {
         let cuts = Arc::new(AtomicUsize::new(cuts));
         let left = cuts.clone();
-        let mut relay = Self::with(run, role, move |_| {
+        let mut relay = Self::with(run, role, move |before| {
             let count = |n: usize| n.checked_sub(1);
-            let lost = left.try_update(Ordering::SeqCst, Ordering::SeqCst, count);
-            lost.is_ok().then_some(cut)
+            let lost = before >= skip
+                && left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, count)
+                    .is_ok();
+            lost.then_some(cut)
         });
         relay.cuts = cuts;
         relay

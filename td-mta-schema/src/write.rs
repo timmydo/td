@@ -146,6 +146,12 @@ impl<'s, T: Transport> Writer<'s, T> {
         self.client.begin(max_age_ms)
     }
 
+    /// The store's clock now. `now()` in a snapshot is the time of the last
+    /// change instead, which can be long ago.
+    pub fn now(&mut self) -> Result<i64, Error> {
+        Ok(i64::try_from(self.client.now()?).unwrap_or(i64::MAX))
+    }
+
     pub fn end(&mut self) -> Result<(), Error> {
         self.client.end()
     }

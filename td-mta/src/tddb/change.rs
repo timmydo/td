@@ -268,7 +268,7 @@ struct Call {
 }
 
 impl<'a> Calls<'a> {
-    fn new(budget: &Budget, content: Option<&'a [u8; 32]>) -> Result<Self, Error> {
+    pub(super) fn new(budget: &Budget, content: Option<&'a [u8; 32]>) -> Result<Self, Error> {
         let new = || BudgetVec::new(budget).map_err(|_| Error::Capacity);
         Ok(Self {
             content,
@@ -276,6 +276,11 @@ impl<'a> Calls<'a> {
             items: new()?,
             list: BudgetVec::new(budget).map_err(|_| Error::Capacity)?,
         })
+    }
+
+    /// Whether any of them takes the number of a change.
+    pub(super) fn numbered(&self) -> bool {
+        self.list.iter().any(|call| call.numbered)
     }
 
     pub(super) fn is_empty(&self) -> bool {

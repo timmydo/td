@@ -28,9 +28,10 @@ to. Until `td-mta serve` runs on td-db:
   and answers JMAP requests that read folders, messages and conversations,
   report what changed, search, mark, move and delete messages, make and
   remove folders, keep drafts, and hand messages in to be sent and take them
-  back, and it takes uploads and serves downloads. Nothing sends the messages
-  in the queue yet, and it does not renew certificates or offer operator
-  commands.
+  back, and it takes uploads and serves downloads. It hands the messages in
+  the queue to a smart host. It does not report what was not delivered yet,
+  never gives up on a message and never empties the queue, and it does not
+  renew certificates or offer operator commands.
   No process fills the search index yet, so a search reads messages
   themselves, and those that it has no allowance left for it cannot search;
 - where another document of this crate describes PostgreSQL, it describes
@@ -103,6 +104,15 @@ snapshot while it waits, and connects again afterwards. The relay holds a
 message under a lease of 30 seconds that it renews while the smart host is
 still answering, so a long send neither ends at a fixed time nor lets a second
 process take the message.
+
+The relay notes in the store how far a message has got before the smart host
+hears of it. After a crash it therefore knows whether the smart host can have
+taken the message. If it cannot, the message is sent again and arrives once. If
+only the smart host's last answer is missing, the message is sent again later
+and may arrive twice, but is never lost. Another configuration does not
+interrupt the message being sent; the next one is sent under the new one. A
+smart host that refuses the password or shows a wrong certificate gets no more
+messages until `route-repair` or another configuration releases it.
 
 ## Not supported
 

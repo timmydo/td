@@ -88,6 +88,15 @@ impl<'a> Service<'a> {
             .map_err(connect_error)
     }
 
+    /// The configuration selected by now.
+    pub(super) fn selected<T: Transport>(
+        &self,
+        db: &mut Writer<'_, T>,
+    ) -> Result<Selection, Error> {
+        let selected = snapshot::service(db, SNAPSHOT_MS, self.epoch.as_bytes(), selection);
+        selected.map_err(read_error)?.ok_or(Error::Corrupt)
+    }
+
     /// Read in one snapshot of the store, under the selected configuration.
     pub(super) fn read<T: Transport, V>(
         &self,

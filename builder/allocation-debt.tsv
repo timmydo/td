@@ -2925,6 +2925,10 @@ td-mta/src/serve.rs	allocating-conversion	6
 td-mta/src/serve.rs	direct-reservation	7
 td-mta/src/serve.rs	heap-owner	1
 td-mta/src/serve.rs	unchecked-growth-or-clone	19
+td-mta/src/smart_host_tests.rs	allocating-conversion	6
+td-mta/src/smart_host_tests.rs	allocation-macro	1
+td-mta/src/smart_host_tests.rs	heap-owner	1
+td-mta/src/smart_host_tests.rs	unchecked-growth-or-clone	8
 td-mta/src/smtp_data_encode_tests.rs	allocation-macro	1
 td-mta/src/smtp_data_encode_tests.rs	unchecked-growth-or-clone	3
 td-mta/src/smtp_ingress.rs	unchecked-growth-or-clone	6
@@ -2982,6 +2986,10 @@ td-mta/src/tddb/drafts.rs	unchecked-growth-or-clone	3
 td-mta/src/tddb/emails.rs	unchecked-growth-or-clone	1
 td-mta/src/tddb/folders.rs	unchecked-growth-or-clone	2
 td-mta/src/tddb/receive.rs	unchecked-growth-or-clone	9
+td-mta/src/tddb/relay.rs	unchecked-growth-or-clone	1
+td-mta/src/tddb/relay/attempt.rs	unchecked-growth-or-clone	4
+td-mta/src/tddb/relay/host.rs	unchecked-growth-or-clone	2
+td-mta/src/tddb/relay/wire.rs	unchecked-growth-or-clone	2
 td-mta/src/tddb/sending.rs	unchecked-growth-or-clone	3
 td-mta/src/tddb/update.rs	allocating-constructor	2
 td-mta/src/tddb/update.rs	unchecked-growth-or-clone	4

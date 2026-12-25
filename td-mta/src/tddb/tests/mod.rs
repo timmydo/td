@@ -6,8 +6,9 @@
     clippy::indexing_slicing
 )]
 use super::{
-    publish::Stop, view::View, Api, Backend, Limits, MailSchema, Quotas, RoleSocket, Selection,
-    Sending, Service,
+    publish::{Content, Stop},
+    view::View,
+    Api, Backend, Limits, MailSchema, Quotas, RoleSocket, Selection, Sending, Service,
 };
 use crate::{
     admission::{logical, timers::NetworkLimits, DiskLimits, ViewMode, WorkLimits},
@@ -45,7 +46,10 @@ use crate::{
 use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use td_alloc::{Alloc, Budget};
@@ -59,6 +63,7 @@ mod blobs;
 mod changes;
 mod drafts;
 mod relay;
+mod relaying;
 mod search;
 mod sending;
 mod store_server;
@@ -66,6 +71,7 @@ use relay::{Cut, Relay};
 use store_server::Store;
 
 const EPOCH: [u8; 16] = [7; 16];
+const CONFIGURATION: &[u8] = b"configuration";
 const VERSION: [u8; 16] = [9; 16];
 const ALICE: AccountId = AccountId::from_bytes([1; 16]);
 const BOB: AccountId = AccountId::from_bytes([2; 16]);
@@ -133,6 +139,8 @@ struct Site {
     password: DevicePassword,
     phone: DevicePassword,
     bobs: DevicePassword,
+    /// The number of the selected configuration.
+    selected: AtomicU64,
 }
 
 impl Site {
@@ -152,7 +160,7 @@ impl Site {
         let (other, bobs) = device_credentials::generate(BOB, &mut entropy).unwrap();
         let mut db = connect(&mail, &store.run(), Role::Owner, &budget);
         call(&mut db, "store_install", &[Bytes(&EPOCH)]).unwrap();
-        let text = b"configuration";
+        let text = CONFIGURATION;
         let mut hash = Provider.sha256().unwrap();
         hash.update(text).unwrap();
         let sum = hash.finish().unwrap();
@@ -211,6 +219,7 @@ impl Site {
             password,
             phone,
             bobs,
+            selected: AtomicU64::new(1),
         }
     }
 
@@ -221,7 +230,7 @@ impl Site {
             budget: &self.budget,
             epoch: StoreEpoch::from_bytes(EPOCH),
             selection: Selection {
-                generation: 1,
+                generation: self.selected.load(Ordering::SeqCst),
                 version: VERSION,
             },
             quotas: Quotas {

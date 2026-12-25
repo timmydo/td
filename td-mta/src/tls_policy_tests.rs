@@ -21,6 +21,8 @@ mod relay_command_tests;
 mod relay_connect_tests;
 #[path = "smtp_relay_ehlo_tests.rs"]
 mod relay_ehlo_tests;
+#[path = "smart_host_tests.rs"]
+pub(crate) mod smart_host;
 #[path = "smtp_starttls_tests.rs"]
 mod smtp_starttls_tests;
 #[path = "tls_stack_tests.rs"]

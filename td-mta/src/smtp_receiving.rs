@@ -178,6 +178,17 @@ impl Control {
         self.https_wake.notify();
         self.smtp_wake.notify();
     }
+    /// Wait for so long, or until told to stop.
+    pub fn pause(&self, time: std::time::Duration) {
+        let began = std::time::Instant::now();
+        while !self.stop_requested() {
+            let left = time.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+        }
+    }
     pub fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }

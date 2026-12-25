@@ -19,10 +19,16 @@ pub mod abort {
     pub const POLICY: u16 = 2;
     /// The device or its password is no longer valid.
     pub const UNAUTHENTICATED: u16 = 3;
+    /// Another attempt or owner has the route.
+    pub const BUSY: u16 = 4;
+    /// The caller's time does not go with the store's.
+    pub const CLOCK: u16 = 5;
     pub const CAPACITY: u16 = 6;
     /// The store already holds something else there.
     pub const CONFLICT: u16 = 7;
     pub const QUOTA: u16 = 9;
+    /// The message is not to be sent now, or not to be given up yet.
+    pub const NOT_DUE: u16 = 10;
     /// What the call names is not there, or not for it.
     pub const MISSING: u16 = 11;
     /// The store was replaced by another since the caller read it.

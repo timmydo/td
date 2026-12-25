@@ -40,6 +40,7 @@ pub struct Exchange<'a, B: TlsWireStorage> {
     consumed: usize,
     output: &'a mut [u8],
     written: usize,
+    progress: bool,
 }
 #[must_use = "continue transfer or retain the pre-terminator session"]
 #[allow(
@@ -75,6 +76,10 @@ impl<B: TlsWireStorage> Refusal<B> {
     }
 }
 impl<'a, B: TlsWireStorage> Exchange<'a, B> {
+    /// Whether the last turn did anything but wait for the smart host.
+    pub(crate) fn progress(&self) -> bool {
+        self.progress
+    }
     pub(crate) fn writes_pending(&self) -> bool {
         matches!(self.phase, Phase::Write(_) | Phase::Flush)
     }
@@ -125,12 +130,14 @@ impl<'a, B: TlsWireStorage> Exchange<'a, B> {
                 consumed: 0,
                 output,
                 written: 0,
+                progress: false,
             }),
         }
     }
     /// One bounded source read, codec poll or TLS operation per turn. Source
     /// implementations must keep their own I/O within the original deadline.
     pub fn advance(mut self) -> Result<Progress<'a, B>, Refusal<B>> {
+        self.progress = true;
         let result = (|| {
             let now = check(self.clock.as_ref(), self.deadline, self.meter)?;
             self.meter
@@ -245,7 +252,7 @@ impl<'a, B: TlsWireStorage> Exchange<'a, B> {
                     )
                     .map_err(work)?;
                 match self.session.connection_mut().write(remaining)? {
-                    IoProgress::Pending => {}
+                    IoProgress::Pending => self.progress = false,
                     IoProgress::Bytes(n) if n > 0 && n <= remaining.len() => {
                         let next = offset.checked_add(n).ok_or(Error::Invalid)?;
                         self.phase = if next == self.written {
@@ -263,7 +270,8 @@ impl<'a, B: TlsWireStorage> Exchange<'a, B> {
                 if self.source.len() != self.length {
                     return Err(Error::Invalid);
                 }
-                Ok(self.session.connection_mut().flush()? == FlushProgress::Complete)
+                self.progress = self.session.connection_mut().flush()? == FlushProgress::Complete;
+                Ok(self.progress)
             }
         }
     }

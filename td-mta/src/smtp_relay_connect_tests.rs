@@ -17,7 +17,7 @@ use std::{
 };
 use td_crypto::TlsError;
 
-type Wire = Box<[u8; TLS_WIRE_BYTES]>;
+pub(super) type Wire = Box<[u8; TLS_WIRE_BYTES]>;
 struct Script(AtomicU64);
 impl Clock for Script {
     fn sample(&self) -> Result<Time, Error> {
@@ -72,7 +72,7 @@ enum Act {
     Close,
     Reply(&'static [u8]),
 }
-fn sockets() -> (TcpTransport, TcpTransport) {
+pub(super) fn sockets() -> (TcpTransport, TcpTransport) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let left = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (right, _) = listener.accept().unwrap();
@@ -81,7 +81,7 @@ fn sockets() -> (TcpTransport, TcpTransport) {
         TcpTransport::from_stream(right).unwrap(),
     )
 }
-fn send(peer: &mut impl Transport, mut bytes: &[u8]) {
+pub(super) fn send(peer: &mut impl Transport, mut bytes: &[u8]) {
     loop {
         if bytes.is_empty() {
             match peer.flush() {
@@ -98,7 +98,7 @@ fn send(peer: &mut impl Transport, mut bytes: &[u8]) {
         std::thread::yield_now();
     }
 }
-fn command(peer: &mut impl Transport) -> Vec<u8> {
+pub(super) fn command(peer: &mut impl Transport) -> Vec<u8> {
     let mut line = Vec::new();
     while !line.ends_with(b"\r\n") {
         let mut bytes = [0; LINE_BYTES];

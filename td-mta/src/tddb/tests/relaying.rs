@@ -1,0 +1,642 @@
+//! Messages on their way from the queue to a smart host in this process.
+use super::{
+    changes::{ask, emails},
+    sending::{cancel, drafted, hand_in, states},
+    *,
+};
+use crate::{
+    ids::BootId,
+    queue_clock::{Guard, RetryFloor},
+    route_health::Failure,
+    smtp_receiving::Control,
+    smtp_relay_auth::{PLAIN_BYTES, RESPONSE_BYTES},
+    smtp_relay_connect::{open, Peer, Scratch},
+    smtp_wire::LINE_BYTES,
+    tddb::relay::{
+        attempt::{Connected, Smarthost, Unreachable},
+        host::Stages,
+        wire::{unlimited, Hold},
+        Patience, Relay as Outgoing, Turn,
+    },
+    tls_io::TLS_WIRE_BYTES,
+    tls_policy::tests::smart_host::{polite, Heard, SmartHost, Taken},
+};
+use std::sync::{atomic::AtomicUsize, Mutex};
+
+const TO: [&str; 2] = ["carol@sender.test", "dave@sender.test"];
+/// The shortest time between two attempts.
+const FLOOR: Duration = Duration::from_secs(1);
+
+impl Smarthost for SmartHost<'_, '_> {
+    type Wire<'w>
+        = Box<[u8; TLS_WIRE_BYTES]>
+    where
+        Self: 'w;
+
+    fn connect<'w>(
+        &'w mut self,
+        hold: &mut Hold<'_>,
+    ) -> Result<Connected<Self::Wire<'w>>, Unreachable> {
+        let (client, reserved) = self.dial();
+        let mut cells = [[0; LINE_BYTES]; 5];
+        let [input, first, second, third, command] = &mut cells;
+        let mut cache = Default::default();
+        let mut scratch = Scratch {
+            input,
+            first,
+            second,
+            third,
+            command,
+            plain: &mut [0; PLAIN_BYTES],
+            encoded: &mut [0; RESPONSE_BYTES],
+            dns: &mut [0; crate::dns_transport::PACKET_BYTES],
+            dns_cache: &mut cache,
+        };
+        let mut stages = Stages::new(self.clock.clone(), hold).unwrap();
+        let end = stages.end;
+        let meter = || crate::admission::work::Meter::new(end, unlimited());
+        let peer = Peer {
+            transport: crate::config::outbound::Transport::ImplicitTls,
+            hostname: HOST,
+            username: "private-relay",
+            password: "password",
+        };
+        let clock = self.clock.clone();
+        let session = open(
+            &mut stages,
+            clock,
+            reserved,
+            client,
+            peer,
+            &mut scratch,
+            &mut meter(),
+            &mut meter(),
+        );
+        match session {
+            Ok(session) => Ok(Connected { session, end }),
+            Err(failure) => {
+                let why = stages.failed(failure);
+                eprintln!("DBG {:?}", why.1);
+                Err(why.0)
+            }
+        }
+    }
+}
+
+/// A smart host nobody can log in to.
+struct Closed(Failure);
+impl Smarthost for Closed {
+    type Wire<'w> = Box<[u8; TLS_WIRE_BYTES]>;
+    fn connect<'w>(
+        &'w mut self,
+        _: &mut Hold<'_>,
+    ) -> Result<Connected<Self::Wire<'w>>, Unreachable> {
+        Err(Unreachable(Some(self.0)))
+    }
+}
+
+/// What a relay process keeps between its turns.
+struct Process {
+    guard: Mutex<Guard>,
+    clock: Arc<RuntimeClock>,
+    boot: BootId,
+}
+
+impl Process {
+    fn new(boot: u8) -> Self {
+        let clock = Arc::new(RuntimeClock::new());
+        let floor = RetryFloor::from_seconds(FLOOR.as_secs()).unwrap();
+        let guard = Guard::with_retry_floor(clock.sample().unwrap(), floor).unwrap();
+        Self {
+            guard: Mutex::new(guard),
+            clock,
+            boot: BootId::from_bytes([boot; 16]),
+        }
+    }
+
+    fn relay<'a>(&'a self, service: Service<'a>) -> Outgoing<'a> {
+        Outgoing {
+            service,
+            account: ALICE,
+            route: "smarthost",
+            destination: [11; 32],
+            boot: self.boot,
+            clock: self.clock.clone(),
+            guard: &self.guard,
+            retry: RetryFloor::from_seconds(FLOOR.as_secs()).unwrap(),
+            patience: Patience::default(),
+        }
+    }
+}
+
+/// Take turns until there is nothing to do right now.
+fn drain<H: Smarthost>(relay: &Outgoing<'_>, host: &mut H) {
+    for _ in 0..50 {
+        if relay.step(host).unwrap() == Turn::Idle {
+            return;
+        }
+    }
+    panic!("the relay never came to rest");
+}
+
+/// Take turns until every recipient of `submission` is in one of `states`.
+fn until<H: Smarthost>(
+    site: &Site,
+    relay: &Outgoing<'_>,
+    host: &mut H,
+    submission: &str,
+    done: impl Fn(&[u64]) -> bool,
+) {
+    let end = Instant::now() + Duration::from_secs(300);
+    while !done(&states(site, submission)) {
+        let now = states(site, submission);
+        assert!(Instant::now() < end, "{now:?}");
+        if relay.step(host).unwrap() != Turn::Done {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Alice's new message to Carol and, unseen by her, to Dave.
+fn message(site: &Site) -> String {
+    let email = drafted(site, json!({}));
+    let sent = hand_in(site.service(), &site.password, &email, json!({}));
+    sent["created"]["s"]["id"].as_str().unwrap().to_owned()
+}
+
+/// The relay's lease runs out.
+fn lapse(site: &Site) {
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let route = [Value::Bytes(ALICE.as_bytes()), Value::Text("smarthost")];
+    let owner = td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
+        td_mta_schema::snapshot::singleton(db, "route_owner", &route.map(Arg::Value), |row| {
+            let id = |column| match row.get(column) {
+                Some(Value::Bytes(bytes)) => Some(bytes.to_vec()),
+                _ => None,
+            };
+            let Some(Value::Uint(generation)) = row.get(0) else {
+                panic!("no generation");
+            };
+            Ok((generation, id(1), id(2)))
+        })
+    });
+    let Some((generation, Some(boot), Some(operation))) = owner.unwrap() else {
+        return;
+    };
+    let release = [
+        route[0],
+        route[1],
+        Value::Bytes(&[11; 32]),
+        Value::Uint(generation),
+        Value::Bytes(&boot),
+        Value::Bytes(&operation),
+    ];
+    call(&mut db, "route_release", &release).unwrap();
+}
+
+fn to(taken: &[Taken]) -> Vec<Vec<&str>> {
+    let to = taken.iter().map(|taken| &taken.to);
+    to.map(|to| to.iter().map(String::as_str).collect())
+        .collect()
+}
+
+#[test]
+fn a_message_reaches_the_smart_host_once() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let id = message(&site);
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &polite);
+        let relay = process.relay(site.service());
+        assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+        assert_eq!(states(&site, &id), [4, 4]);
+        assert_eq!(relay.step(&mut host), Ok(Turn::Idle));
+        let taken = host.taken();
+        assert_eq!(to(&taken), [TO]);
+        assert_eq!(taken[0].from, "alice@example.test");
+        assert!(taken[0].body.contains("Subject:"), "{}", taken[0].body);
+        assert!(!taken[0].body.contains("dave"));
+    });
+}
+
+#[test]
+fn each_recipient_gets_its_own_answer() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let to_three = "From: alice@example.test\r\nTo: carol@sender.test, dave@sender.test,\r\n \
+        erin@sender.test\r\nSubject: Lunch\r\n\r\n..At noon, caf\u{e9}?\r\n";
+    deliver(site.service(), &["alice@example.test"], to_three);
+    let email = emails(&site).remove(0);
+    let sent = hand_in(site.service(), &site.password, &email, json!({}));
+    let id = sent["created"]["s"]["id"].as_str().unwrap();
+    let busy = AtomicUsize::new(1);
+    let answer = |heard: Heard<'_>| match heard {
+        Heard::Rcpt("carol@sender.test") => Some("550 no such\tuser".to_owned()),
+        Heard::Rcpt("dave@sender.test")
+            if busy
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok() =>
+        {
+            Some("450-come\r\n450 later".to_owned())
+        }
+        heard => polite(heard),
+    };
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &answer);
+        let relay = process.relay(site.service());
+        assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+        assert_eq!(states(&site, id), [5, 3, 4]);
+        until(&site, &relay, &mut host, id, |states| states == [5, 4, 4]);
+        drain(&relay, &mut host);
+        let taken = host.taken();
+        assert_eq!(to(&taken), [["erin@sender.test"], ["dave@sender.test"]]);
+        assert_eq!(taken[0].body, taken[1].body);
+        assert!(taken[0].body.contains("\r\n.At noon, caf\u{e9}?\r\n"));
+    });
+}
+
+#[test]
+fn a_refused_message_waits_or_fails() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let (later, never) = (message(&site), message(&site));
+    let messages = AtomicUsize::new(0);
+    let answer = |heard: Heard<'_>| match heard {
+        Heard::Message(_) => Some(
+            match messages.fetch_add(1, Ordering::SeqCst) {
+                0 => "452 full",
+                1 => "554 not this",
+                _ => "250 fine",
+            }
+            .to_owned(),
+        ),
+        heard => polite(heard),
+    };
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &answer);
+        let relay = process.relay(site.service());
+        for _ in 0..2 {
+            assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+        }
+        let mut both = [states(&site, &later), states(&site, &never)];
+        both.sort();
+        assert_eq!(both, [[3, 3], [5, 5]]);
+        let waits = [&later, &never];
+        let waits = waits.iter().find(|id| states(&site, id) == [3, 3]).unwrap();
+        until(&site, &relay, &mut host, waits, |states| states == [4, 4]);
+        assert_eq!(host.taken().len(), 1);
+        drain(&relay, &mut host);
+    });
+}
+
+#[test]
+fn a_message_whose_last_answer_is_lost_is_tried_again() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let id = message(&site);
+    let lost = AtomicUsize::new(0);
+    let answer = |heard: Heard<'_>| match heard {
+        Heard::Message(_) if lost.fetch_add(1, Ordering::SeqCst) == 0 => None,
+        heard => polite(heard),
+    };
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &answer);
+        let relay = process.relay(site.service());
+        assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+        // Nobody can say whether the smart host took it.
+        assert_eq!(states(&site, &id), [7, 7]);
+        until(&site, &relay, &mut host, &id, |states| states == [4, 4]);
+        drain(&relay, &mut host);
+        assert_eq!(lost.load(Ordering::SeqCst), 2);
+    });
+}
+
+/// The store is gone for a relay after so many of its transactions, as if
+/// the relay were. Another one then finishes the work.
+#[test]
+fn a_relay_that_dies_at_any_step_neither_loses_nor_repeats_a_message() {
+    // Claim the route, take the message, announce its body, announce its
+    // end, record the answer, release the route.
+    for step in 0..6 {
+        let mut site = Site::new();
+        let id = message(&site);
+        let run = site.run.clone();
+        let cut = Relay::later(&run, Role::Relay, Cut::Before, step, usize::MAX);
+        std::thread::scope(|scope| {
+            let mut host = SmartHost::new(scope, &polite);
+            site.run = cut.run();
+            let first = Process::new(1);
+            let mut relay = first.relay(site.service());
+            relay.patience = Patience {
+                change: Duration::from_millis(300),
+                answer: Duration::from_secs(1),
+                ..Patience::default()
+            };
+            let end = relay.step(&mut host);
+            assert_eq!(end.is_ok(), step == 5, "{step} {end:?}");
+            let before = host.taken().len();
+            assert_eq!(before, usize::from(step >= 4), "{step}");
+            site.run.clone_from(&run);
+            lapse(&site);
+            let second = Process::new(2);
+            let relay = second.relay(site.service());
+            until(&site, &relay, &mut host, &id, |states| states == [4, 4]);
+            drain(&relay, &mut host);
+            // Only an answer the store never heard of costs a second copy.
+            let copies = 1 + usize::from(step == 4);
+            assert_eq!(host.taken().len(), copies, "{step}");
+        });
+    }
+}
+
+#[test]
+fn a_change_whose_answer_is_lost_is_made_once() {
+    let mut site = Site::new();
+    let run = site.run.clone();
+    for cut in [Cut::Before, Cut::After] {
+        for step in 0..6 {
+            let id = message(&site);
+            let lost = Relay::later(&run, Role::Relay, cut, step, 1);
+            site.run = lost.run();
+            std::thread::scope(|scope| {
+                let mut host = SmartHost::new(scope, &polite);
+                let process = Process::new(1);
+                drain(&process.relay(site.service()), &mut host);
+                assert_eq!(lost.cuts.load(Ordering::SeqCst), 0, "{step} {cut:?}");
+                assert_eq!(host.taken().len(), 1, "{step} {cut:?}");
+            });
+            site.run.clone_from(&run);
+            assert_eq!(states(&site, &id), [4, 4], "{step} {cut:?}");
+        }
+    }
+}
+
+#[test]
+fn a_relay_that_lost_the_route_does_not_end_the_message() {
+    let site = Site::new();
+    let id = message(&site);
+    let run = &site.run;
+    let (at_the_end, wait) = std::sync::mpsc::channel();
+    let (go_on, gone) = std::sync::mpsc::channel::<()>();
+    let gone = Mutex::new(gone);
+    let slow = Relay::with(run, Role::Relay, move |before| {
+        // It is about to say that the smart host may have the message.
+        if before == 3 {
+            at_the_end.send(()).unwrap();
+            gone.lock().unwrap().recv().unwrap();
+        }
+        None
+    });
+    let (first, second) = (Process::new(1), Process::new(2));
+    let service = Service {
+        run: &slow.run(),
+        ..site.service()
+    };
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &polite);
+        let relay = first.relay(service);
+        let (site, id, second) = (&site, &id, &second);
+        scope.spawn(move || {
+            wait.recv().unwrap();
+            lapse(site);
+            let other = second.relay(site.service());
+            let settled = other.step(&mut Closed(Failure::Network));
+            assert_eq!(settled, Ok(Turn::Done));
+            assert_eq!(states(site, id), [3, 3]);
+            go_on.send(()).unwrap();
+        });
+        let _ = relay.step(&mut host);
+        assert_eq!(host.taken(), []);
+        until(site, &relay, &mut host, id, |states| states == [4, 4]);
+        assert_eq!(host.taken().len(), 1);
+    });
+}
+
+#[test]
+fn only_one_relay_at_a_time_has_the_route() {
+    let site = Site::new();
+    let id = message(&site);
+    let (first, second) = (Process::new(1), Process::new(2));
+    let other = |site: &Site| {
+        second
+            .relay(site.service())
+            .step(&mut Closed(Failure::Network))
+    };
+    let stolen = AtomicUsize::new(0);
+    let answer = |heard: Heard<'_>| {
+        if heard == Heard::Data && stolen.fetch_add(1, Ordering::SeqCst) == 0 {
+            assert_eq!(other(&site), Ok(Turn::Busy));
+            lapse(&site);
+            // It settles what the first one began.
+            assert_eq!(other(&site), Ok(Turn::Done));
+            assert_eq!(states(&site, &id), [3, 3]);
+        }
+        polite(heard)
+    };
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &answer);
+        let relay = first.relay(site.service());
+        let _ = relay.step(&mut host);
+        assert_eq!(host.taken(), []);
+        assert_eq!(states(&site, &id), [3, 3]);
+        until(&site, &relay, &mut host, &id, |states| states == [4, 4]);
+        assert_eq!(host.taken().len(), 1);
+    });
+}
+
+#[test]
+fn a_message_taken_back_in_time_is_not_sent() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let (early, late) = (message(&site), AtomicUsize::new(0));
+    let now = Mutex::new(early.clone());
+    let answer = |heard: Heard<'_>| {
+        let id = now.lock().unwrap().clone();
+        let stage = late.load(Ordering::SeqCst);
+        if (heard == Heard::Data && stage == 0) || matches!(heard, Heard::Message(_)) {
+            let done = cancel(site.service(), &site.password, &id);
+            let expected = match heard {
+                Heard::Data => json!({"updated": {id: null}}),
+                _ => json!({"notUpdated": {id: {"type": "cannotUnsend"}}}),
+            };
+            for (key, value) in expected.as_object().unwrap() {
+                assert_eq!(&done[key.as_str()], value);
+            }
+        }
+        polite(heard)
+    };
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &answer);
+        let relay = process.relay(site.service());
+        assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+        assert_eq!(states(&site, &early), [6, 6]);
+        assert_eq!(host.taken(), []);
+        late.store(1, Ordering::SeqCst);
+        let id = message(&site);
+        now.lock().unwrap().clone_from(&id);
+        drain(&relay, &mut host);
+        assert_eq!(states(&site, &id), [4, 4]);
+        assert_eq!(host.taken().len(), 1);
+    });
+}
+
+/// A store whose leases last nine seconds, and the relays for it.
+fn short_leases() -> Site {
+    let from = "now() + 30000";
+    assert!(td_mta_schema::SCHEMA.contains(from));
+    let schema = td_mta_schema::SCHEMA.replace(from, "now() + 9000");
+    Site::with(schema.leak())
+}
+
+fn short(mut relay: Outgoing<'_>) -> Outgoing<'_> {
+    relay.patience.lease = Duration::from_secs(9);
+    relay.patience.renew = Duration::from_secs(3);
+    relay
+}
+
+#[test]
+fn a_slow_smart_host_and_a_busy_account_cost_no_attempt() {
+    let site = short_leases();
+    let process = Process::new(1);
+    let id = message(&site);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let answer = |heard: Heard<'_>| {
+        if matches!(heard, Heard::Message(_)) {
+            // Longer than a lease lasts by itself.
+            std::thread::sleep(Duration::from_secs(11));
+            let other = Process::new(2);
+            let other = other.relay(site.service());
+            assert_eq!(other.step(&mut Closed(Failure::Network)), Ok(Turn::Busy));
+        }
+        polite(heard)
+    };
+    let email = emails(&site).remove(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                for flag in [json!(true), Json::Null] {
+                    let update = json!({"update": {email.as_str(): {"keywords/$flagged": flag}}});
+                    let done = ask(site.service(), &site.password, "Email/set", update);
+                    assert_ne!(done["updated"], Json::Null, "{done:?}");
+                }
+            }
+        });
+        let mut host = SmartHost::new(scope, &answer);
+        let end = short(process.relay(site.service())).step(&mut host);
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(end, Ok(Turn::Done));
+        assert_eq!(host.taken().len(), 1);
+    });
+    assert_eq!(states(&site, &id), [4, 4]);
+}
+
+/// Another configuration is selected.
+fn select(site: &Site) {
+    let old = site.selected.fetch_add(1, Ordering::SeqCst);
+    let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
+    let source = Content::of(CONFIGURATION).unwrap();
+    let mut operation = [0; 16];
+    operation[..8].copy_from_slice(&old.to_be_bytes());
+    let select = [
+        Value::Bytes(&operation),
+        Value::Bytes(&[4; 32]),
+        Value::Uint(old),
+        Value::Bytes(&VERSION),
+        Value::Bytes(&source.digest),
+        Value::Bytes(&EPOCH),
+    ];
+    call(&mut db, "selection_publish", &select).unwrap();
+}
+
+#[test]
+fn a_smart_host_that_fails_is_left_alone_for_a_while() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let ids = [message(&site), message(&site)];
+    let mut relay = process.relay(site.service());
+    relay.retry = RetryFloor::from_seconds(4).unwrap();
+    // The other message is not tried in vain.
+    drain(&relay, &mut Closed(Failure::Network));
+    let mut now = ids.each_ref().map(|id| states(&site, id));
+    now.sort();
+    assert_eq!(now, [[1, 1], [3, 3]]);
+    std::thread::sleep(Duration::from_millis(4500));
+    // A refused password waits for another configuration, not for time.
+    drain(&relay, &mut Closed(Failure::Auth));
+    std::thread::sleep(Duration::from_secs(9));
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &polite);
+        drain(&relay, &mut host);
+        assert_eq!(host.taken(), []);
+        select(&site);
+        assert_eq!(relay.step(&mut host), Err(Error::Forbidden));
+        let relay = process.relay(site.service());
+        for id in &ids {
+            until(&site, &relay, &mut host, id, |states| states == [4, 4]);
+        }
+        assert_eq!(host.taken().len(), 2);
+    });
+}
+
+#[test]
+fn another_configuration_lets_the_message_being_sent_finish() {
+    let site = Site::new();
+    let process = Process::new(1);
+    let id = message(&site);
+    let answer = |heard: Heard<'_>| {
+        if matches!(heard, Heard::Data | Heard::Message(_)) {
+            select(&site);
+        }
+        polite(heard)
+    };
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &answer);
+        let relay = process.relay(site.service());
+        assert_eq!(relay.step(&mut host), Ok(Turn::Done));
+        assert_eq!(host.taken().len(), 1);
+        assert_eq!(states(&site, &id), [4, 4]);
+        assert_eq!(relay.step(&mut host), Err(Error::Forbidden));
+    });
+}
+
+/// Tells `control` to stop at the end, also of a test that fails.
+struct Stop<'a>(&'a Control);
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+#[test]
+fn a_relay_at_work_sends_what_comes_until_it_is_told_to_stop() {
+    let site = &Site::new();
+    let control = &Control::default();
+    let process = Process::new(1);
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &polite);
+        let sender = scope.spawn(move || {
+            let _stop = Stop(control);
+            for _ in 0..2 {
+                let id = message(site);
+                let began = Instant::now();
+                while states(site, &id) != [4, 4] {
+                    assert!(began.elapsed() < Duration::from_secs(300));
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        assert_eq!(
+            process.relay(site.service()).work(&mut host, control),
+            Ok(())
+        );
+        sender.join().unwrap();
+        assert_eq!(host.taken().len(), 2);
+        // Another process has to begin with the new configuration.
+        let service = site.service();
+        select(site);
+        let work = process.relay(service).work(&mut host, &Control::default());
+        assert_eq!(work, Err(Error::Forbidden));
+    });
+}
