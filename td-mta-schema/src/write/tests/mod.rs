@@ -333,3 +333,4 @@ fn every_role_exists_and_an_expired_snapshot_says_so() {
     assert!(w.query(st, &[], &mut cont, &mut |_| panic!()).is_err());
     assert_eq!(w.message(), "snapshot expired");
 }
+mod snapshot;

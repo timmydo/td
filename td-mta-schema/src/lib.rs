@@ -8,6 +8,7 @@
 //! the statements in td-db's executor.
 
 pub mod fit;
+pub mod snapshot;
 pub mod write;
 
 /// Lifetime of a new mail transaction in milliseconds.

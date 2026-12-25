@@ -32,13 +32,13 @@ opt-level = 0
 
 [dependencies]
 td-db-client = { path = "../td-db-client" }
+td-db-types = { path = "../td-db-types" }
 
 [dev-dependencies]
 td-alloc = { path = "../td-alloc" }
 td-db = { path = "../td-db" }
 td-db-plan = { path = "../td-db-plan" }
 td-db-server = { path = "../td-db-server" }
-td-db-types = { path = "../td-db-types" }
 td-fs = { path = "../td-fs" }
 td-primitives = { path = "../td-primitives" }
 
