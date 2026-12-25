@@ -2,12 +2,13 @@
 use super::*;
 use crate::{
     admission::{logical::Cell, DiskLimits, ViewMode, WorkLimits},
+    email_mutation::UpdateResult,
     ids::{AccountId, BlobId, EmailId, IdentityId, StoreEpoch, SubmissionId, ThreadId},
     jmap_request::{dispatch, response, CORE, MAIL, SUBMISSION},
     limits::Limits,
     ownership::SlotState,
     ports::{Deadline, Tick, Time},
-    store_fs::{tests::Fixture, RequestSpool, ResponseCoordinator},
+    store_fs::{tests::Fixture, EmailResults, RequestSpool, ResponseCoordinator},
 };
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -175,7 +176,7 @@ impl SubmissionCreator for Service {
 impl SubmissionFiler for Service {
     fn file(
         &self,
-        input: filing::FilingRequest,
+        input: FilingRequest,
         meter: &mut Meter,
     ) -> Result<EmailUpdateCompletion, UploadError> {
         assert_eq!(self.creates.load(Ordering::Relaxed), 1);
@@ -203,11 +204,11 @@ impl SubmissionFiler for Service {
                     3 + self.drafts.load(Ordering::Relaxed) as u64,
                 ))
             },
-            results: vec![match self.file_mode {
-                4 => EmailUpdateResult::InvalidMailbox,
-                5 => EmailUpdateResult::NotFound,
-                _ => EmailUpdateResult::Updated,
-            }],
+            results: EmailResults::updates(&[match self.file_mode {
+                4 => UpdateResult::InvalidMailbox,
+                5 => UpdateResult::NotFound,
+                _ => UpdateResult::Updated,
+            }])?,
             admission_stopped: false,
         })
     }

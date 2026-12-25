@@ -14,8 +14,8 @@ use crate::{
     postgres_runtime_profile::Binding,
     postgres_settlement::{self as settlement, Retained},
     store_fs::{
-        EmailDestroyCompletion, EmailDestroyRequest, EmailDestroyResult, EmailUpdate,
-        EmailUpdateCompletion, EmailUpdateRequest, EmailUpdateResult, UploadError,
+        EmailDestroyCompletion, EmailDestroyRequest, EmailResults, EmailUpdate,
+        EmailUpdateCompletion, EmailUpdateRequest, FilingRequest, UploadError,
     },
 };
 use std::{
@@ -100,23 +100,9 @@ impl Input<'_> {
             Self::Destroy(values) => deletion::prepare(binding, device, values, expected)
                 .map(Operation::Destroy)
                 .map_err(map_error),
-            Self::Update(values) => {
-                let mut updates = Vec::new();
-                updates
-                    .try_reserve_exact(values.len())
-                    .map_err(|_| Error::Capacity)?;
-                for update in *values {
-                    updates.push(changes::Update {
-                        mailbox: update.mailbox,
-                        email: update.email,
-                        seen: update.seen,
-                        flagged: update.flagged,
-                    });
-                }
-                changes::prepare_batch(binding, device, &updates, expected)
-                    .map(Operation::Update)
-                    .map_err(map_error)
-            }
+            Self::Update(values) => changes::prepare_batch(binding, device, values, expected)
+                .map(Operation::Update)
+                .map_err(map_error),
         }
     }
 }
@@ -222,15 +208,6 @@ pub struct Updates<'a> {
     pub pending: &'a Pending,
     pub password: &'a [u8],
 }
-/// Apply only after a known successful submission. Filing is an independent
-/// Email transaction and must never replace the submission's durable outcome.
-pub struct FilingRequest {
-    pub account: AccountId,
-    pub device: DeviceId,
-    pub email: EmailId,
-    pub movement: Option<(MailboxId, MailboxId)>,
-    pub deadline: Deadline,
-}
 impl EmailMutator for Updates<'_> {
     fn update(
         &self,
@@ -240,10 +217,6 @@ impl EmailMutator for Updates<'_> {
         if request.updates.len() > changes::MAX_UPDATES {
             return Err(Error::Capacity.into());
         }
-        let mut results = Vec::new();
-        results
-            .try_reserve_exact(request.updates.len())
-            .map_err(|_| Error::Capacity)?;
         let complete = self.apply(
             MutationRequest {
                 account: request.account,
@@ -254,14 +227,7 @@ impl EmailMutator for Updates<'_> {
             },
             meter,
         )?;
-        for result in complete.results {
-            results.push(match result {
-                changes::UpdateResult::Updated => EmailUpdateResult::Updated,
-                changes::UpdateResult::NotFound => EmailUpdateResult::NotFound,
-                changes::UpdateResult::InvalidMailbox => EmailUpdateResult::InvalidMailbox,
-                _ => return Err(Error::Corrupt.into()),
-            });
-        }
+        let results = EmailResults::updates(&complete.results)?;
         Ok(EmailUpdateCompletion {
             before_epoch: self.binding.epoch(),
             before_sequence: complete.before_sequence,
@@ -278,10 +244,6 @@ impl EmailMutator for Updates<'_> {
         if request.emails.len() > changes::MAX_UPDATES {
             return Err(Error::Capacity.into());
         }
-        let mut results = Vec::new();
-        results
-            .try_reserve_exact(request.emails.len())
-            .map_err(|_| Error::Capacity)?;
         let complete = self.apply(
             MutationRequest {
                 account: request.account,
@@ -292,13 +254,7 @@ impl EmailMutator for Updates<'_> {
             },
             meter,
         )?;
-        for result in complete.results {
-            results.push(match result {
-                changes::UpdateResult::Destroyed => EmailDestroyResult::Destroyed,
-                changes::UpdateResult::NotFound => EmailDestroyResult::NotFound,
-                _ => return Err(Error::Corrupt.into()),
-            });
-        }
+        let results = EmailResults::deletions(&complete.results)?;
         Ok(EmailDestroyCompletion {
             before_epoch: self.binding.epoch(),
             before_sequence: complete.before_sequence,
@@ -314,8 +270,6 @@ impl Updates<'_> {
         request: FilingRequest,
         meter: &mut Meter,
     ) -> Result<EmailUpdateCompletion, UploadError> {
-        let mut results = Vec::new();
-        results.try_reserve_exact(1).map_err(|_| Error::Capacity)?;
         let complete = self.apply(
             MutationRequest {
                 account: request.account,
@@ -326,14 +280,7 @@ impl Updates<'_> {
             },
             meter,
         )?;
-        for result in complete.results {
-            results.push(match result {
-                changes::UpdateResult::Updated => EmailUpdateResult::Updated,
-                changes::UpdateResult::NotFound => EmailUpdateResult::NotFound,
-                changes::UpdateResult::InvalidMailbox => EmailUpdateResult::InvalidMailbox,
-                _ => return Err(Error::Corrupt.into()),
-            });
-        }
+        let results = EmailResults::updates(&complete.results)?;
         Ok(EmailUpdateCompletion {
             before_epoch: self.binding.epoch(),
             before_sequence: complete.before_sequence,

@@ -14,8 +14,8 @@ use crate::{
     postgres_runtime_profile::Binding,
     postgres_settlement::{self as settlement, Retained},
     store_fs::{
-        MailboxCreateCompletion, MailboxCreateRequest, MailboxCreateResult,
-        MailboxDeleteCompletion, MailboxDeleteRequest, MailboxDeleteResult, UploadError,
+        MailboxCreateCompletion, MailboxCreateRequest, MailboxDeleteCompletion,
+        MailboxDeleteRequest, MailboxDeleteResult, MailboxResults, UploadError,
     },
 };
 use std::{
@@ -105,16 +105,6 @@ pub struct Mailboxes<'a> {
     pub password: &'a [u8],
 }
 
-fn creation_result(entry: changes::ResultEntry) -> Result<MailboxCreateResult, Error> {
-    match entry {
-        changes::ResultEntry::Created(id) => Ok(MailboxCreateResult::Created(id)),
-        changes::ResultEntry::InvalidName => Ok(MailboxCreateResult::InvalidName),
-        changes::ResultEntry::OverQuota => Ok(MailboxCreateResult::OverQuota),
-        changes::ResultEntry::AlreadyExists => Ok(MailboxCreateResult::AlreadyExists),
-        _ => Err(Error::Corrupt),
-    }
-}
-
 impl MailboxMutator for Mailboxes<'_> {
     fn create_mailboxes(
         &self,
@@ -124,10 +114,6 @@ impl MailboxMutator for Mailboxes<'_> {
         if request.names.len() > changes::MAX_CREATES {
             return Err(Error::Capacity.into());
         }
-        let mut results = Vec::new();
-        results
-            .try_reserve_exact(request.names.len())
-            .map_err(|_| Error::Capacity)?;
         let complete = self.apply(
             Request {
                 account: request.account,
@@ -139,9 +125,7 @@ impl MailboxMutator for Mailboxes<'_> {
             },
             meter,
         )?;
-        for result in complete.results {
-            results.push(creation_result(result)?);
-        }
+        let results = MailboxResults::creations(&complete.results)?;
         Ok(MailboxCreateCompletion {
             before_epoch: complete.before_epoch,
             before_sequence: complete.before_sequence,
@@ -169,16 +153,7 @@ impl MailboxMutator for Mailboxes<'_> {
         let result = complete
             .results
             .first()
-            .map(|result| match result {
-                changes::ResultEntry::Destroyed(id) if Some(*id) == request.mailbox => {
-                    Ok(MailboxDeleteResult::Destroyed)
-                }
-                changes::ResultEntry::NotFound => Ok(MailboxDeleteResult::NotFound),
-                changes::ResultEntry::Forbidden => Ok(MailboxDeleteResult::Forbidden),
-                changes::ResultEntry::HasChild => Ok(MailboxDeleteResult::HasChild),
-                changes::ResultEntry::HasEmail => Ok(MailboxDeleteResult::HasEmail),
-                _ => Err(Error::Corrupt),
-            })
+            .map(|result| MailboxDeleteResult::deletion(request.mailbox, *result))
             .transpose()?;
         Ok(MailboxDeleteCompletion {
             before_epoch: complete.before_epoch,
@@ -322,26 +297,5 @@ fn map_error(error: changes::Error) -> Error {
         changes::Error::Integrity => Error::Corrupt,
         changes::Error::Validation(error) => error,
         _ => Error::Invalid,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn creation_preserves_quota_and_name_errors() {
-        use changes::ResultEntry as Entry;
-        for (entry, want) in [
-            (Entry::OverQuota, MailboxCreateResult::OverQuota),
-            (Entry::InvalidName, MailboxCreateResult::InvalidName),
-            (Entry::AlreadyExists, MailboxCreateResult::AlreadyExists),
-        ] {
-            assert_eq!(creation_result(entry), Ok(want));
-        }
-        assert!(matches!(
-            creation_result(Entry::NotFound),
-            Err(Error::Corrupt)
-        ));
     }
 }

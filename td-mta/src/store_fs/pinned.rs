@@ -1,4 +1,4 @@
-//! Snapshot-bound bounded reads of a verified PostgreSQL body.
+//! Snapshot-bound bounded reads of a verified body.
 use crate::{
     format::row::BlobRow,
     ids::BlobId,

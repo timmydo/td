@@ -211,7 +211,7 @@ impl Worker<'_, '_, '_, '_, '_> {
             out.format(format_args!(",\"{field}\":"))
                 .map_err(|_| Error::State)?;
             let mut first = true;
-            for (create, result) in creates.iter().zip(&complete.results) {
+            for (create, result) in creates.iter().zip(complete.results.iter()) {
                 if matches!(result, MailboxCreateResult::Created(_)) == errors {
                     continue;
                 }
@@ -386,9 +386,10 @@ mod tests {
         ids::{AccountId, DeviceId, MailboxId, StoreEpoch},
         jmap_request::{dispatch, response, CORE, MAIL},
         limits::Limits,
+        mailbox_mutation::ResultEntry,
         ownership::SlotState,
         ports::{self, Clock, Deadline, Tick, Time},
-        store_fs::{tests::Fixture, RequestSpool, ResponseCoordinator},
+        store_fs::{tests::Fixture, MailboxResults, RequestSpool, ResponseCoordinator},
     };
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -424,11 +425,11 @@ mod tests {
                 before_epoch: StoreEpoch::from_bytes([4; 16]),
                 before_sequence: Sequence::from_u64(1),
                 outcome: Ok(Sequence::from_u64(1)),
-                results: vec![
-                    MailboxCreateResult::OverQuota,
-                    MailboxCreateResult::InvalidName,
-                    MailboxCreateResult::AlreadyExists,
-                ],
+                results: MailboxResults::creations(&[
+                    ResultEntry::OverQuota,
+                    ResultEntry::InvalidName,
+                    ResultEntry::AlreadyExists,
+                ])?,
                 admission_stopped: false,
             })
         }

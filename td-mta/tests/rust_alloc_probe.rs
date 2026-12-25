@@ -34,7 +34,7 @@ mod admission;
 #[allow(unused)]
 mod row_references;
 use row_references as measured_row_references;
-use td_mta::mailbox_parents;
+use td_mta::{email_mutation, mailbox_mutation, mailbox_parents};
 #[path = "../src/mailbox_sweep.rs"]
 #[allow(unused)]
 mod measured_mailbox_sweep;

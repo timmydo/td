@@ -9,7 +9,7 @@ use crate::{
     storage::http_submissions as sending,
     storage::http_updates as filing,
     storage::submissions,
-    store_fs::{CommitError, EmailUpdateCompletion, EmailUpdateResult, UploadError},
+    store_fs::{CommitError, EmailUpdateCompletion, EmailUpdateResult, FilingRequest, UploadError},
     submission_request,
     sync::{DataState, DataType},
     wire,
@@ -41,14 +41,14 @@ impl SubmissionCreator for sending::Submissions<'_> {
 pub trait SubmissionFiler {
     fn file(
         &self,
-        input: filing::FilingRequest,
+        input: FilingRequest,
         meter: &mut Meter,
     ) -> Result<EmailUpdateCompletion, UploadError>;
 }
 impl SubmissionFiler for filing::Updates<'_> {
     fn file(
         &self,
-        input: filing::FilingRequest,
+        input: FilingRequest,
         meter: &mut Meter,
     ) -> Result<EmailUpdateCompletion, UploadError> {
         filing::Updates::file(self, input, meter)
@@ -300,7 +300,7 @@ impl Worker<'_, '_, '_, '_, '_> {
                         Ok(movement) => {
                             Some(self.retention.with_mutation_meter(self.execution, |meter| {
                                 access.filer.file(
-                                    filing::FilingRequest {
+                                    FilingRequest {
                                         account: self.account,
                                         device: access.device,
                                         email,
