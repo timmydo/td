@@ -1,6 +1,7 @@
 //! What a certificate may look like, and that damage to one is survived.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+#[allow(dead_code)]
 mod mint;
 
 use mint::*;
@@ -36,9 +37,18 @@ fn versions_and_fields() {
         ..leaf()
     };
     assert_eq!(parse(&serial(&[0x7f; 21])), Ok(()));
-    for refused in [&[1u8; 22][..], &[], &[0, 1]] {
+    for refused in [&[1u8; 22][..], &[], &[0, 1], &[0x80]] {
         assert_eq!(parse(&serial(refused)), encoding);
     }
+    let nameless = Cert {
+        subject: vec![],
+        ..leaf()
+    };
+    assert_eq!(parse(&nameless), Ok(()));
+    assert_eq!(parse(&nameless.with(authority(None))), encoding);
+    let limits = constraints(&[dns("example")], &[]);
+    assert_eq!(parse(&leaf().with(limits.clone())), encoding);
+    assert_eq!(parse(&leaf().with(limits).with(authority(None))), Ok(()));
     for other in [
         // SHA-384 outside, SHA-256 signed.
         Cert {

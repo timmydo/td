@@ -1,0 +1,117 @@
+# x509-limbo's cases that td-x509 judges otherwise than the corpus asks, by
+# td's verdict and the reason. main.rs fails for one that is missing here, and
+# for one here that td no longer judges so.
+
+taken: td reads no revocation lists (td-tls/DESIGN.md, "Left out").
+  rfc5280::crl::crl-invalid-signature
+  rfc5280::crl::crl-unknown-critical-extension
+  rfc5280::crl::crl-validity-no-overlap
+  rfc5280::crl::crl-wrong-signing-key
+  rfc5280::crl::crlnumber-critical
+  rfc5280::crl::crlnumber-missing
+  rfc5280::crl::entry-unknown-critical-extension
+  rfc5280::crl::entry-unknown-noncritical-extension
+  rfc5280::crl::issuer-missing-crlsign
+  rfc5280::crl::next-update-in-past
+  rfc5280::crl::revocation-date-before-not-before
+  rfc5280::crl::revocation-date-in-future
+  rfc5280::crl::revoked-certificate-with-crl
+  rfc5280::crl::this-update-in-future
+  webpki::crl::crl-duplicate-revoked-serial
+
+taken: the caller cannot ask for a shorter path than td's own limit.
+  pathlen::max-chain-depth-0-exhausted
+  pathlen::max-chain-depth-1-exhausted
+
+taken: an anchor is a name, a key and limits; being trusted is enough.
+  rfc5280::root-non-critical-basic-constraints
+  rfc5280::ski::root-missing-ski
+  rfc5280::validity::expired-root
+  webpki::aki::root-with-aki-all-fields
+  webpki::aki::root-with-aki-authoritycertissuer
+  webpki::aki::root-with-aki-authoritycertserialnumber
+  webpki::aki::root-with-aki-missing-keyidentifier
+  webpki::aki::root-with-aki-ski-mismatch
+  webpki::eku::root-has-eku
+
+taken: key identifiers are hints for a search, and td searches by name.
+  rfc5280::aki::cross-signed-root-missing-aki
+  rfc5280::aki::intermediate-missing-aki
+  rfc5280::aki::leaf-missing-aki
+  rfc5280::ski::intermediate-missing-ski
+
+taken: the common name is never read, so what it says cannot matter.
+  webpki::cn::case-mismatch
+  webpki::cn::ipv4-hex-mismatch
+  webpki::cn::ipv4-leading-zeros-mismatch
+  webpki::cn::ipv6-non-rfc5952-mismatch
+  webpki::cn::ipv6-uncompressed-mismatch
+  webpki::cn::ipv6-uppercase-mismatch
+  webpki::cn::not-in-san
+  webpki::cn::punycode-not-in-san
+  webpki::cn::utf8-vs-punycode-mismatch
+
+taken: td holds to the extension whether or not it is marked critical.
+  rfc5280::nc::permitted-dns-match-noncritical
+  rfc5280::san::noncritical-with-empty-subject
+  webpki::eku::ee-critical-eku
+  webpki::san::san-critical-with-nonempty-subject
+
+taken: td evaluates no policies, and refuses them only where critical.
+  rfc5280::pc::ica-noncritical-pc
+
+taken: a leading dot is common in private CAs; td reads it as RFC 5280 reads one in a URI, only names below.
+  rfc5280::nc::invalid-dnsname-leading-period
+
+taken: only basicConstraints makes a CA; the leaf signs no certificate.
+  rfc5280::leaf-ku-keycertsign
+
+taken: the serial number is not used, and RFC 5280 asks for grace with zero.
+  rfc5280::serial::zero
+
+taken: the extension is not critical and td does not read it.
+  webpki::malformed-aia
+
+taken: hosts have such names; it still matches only itself.
+  rfc5280::san::underscore-dns
+
+taken: a rule for what public CAs may issue, not for who the server is.
+  webpki::eku::ee-anyeku
+  webpki::eku::ee-without-eku
+  webpki::forbidden-rsa-key-not-divisible-by-8-in-leaf
+  webpki::forbidden-rsa-not-divisible-by-8-in-root
+
+taken: td has no public suffix list where it checks certificates.
+  webpki::san::public-suffix-multi-label-wildcard-san
+
+refused Usage: a leaf that is a CA is refused.
+  pathlen::validation-ignores-pathlen-in-leaf
+  rfc5280::ca-as-leaf
+
+refused Signature: td makes no exception for a self-issued CA: it counts against a path length and its names are held to constraints. (The signature is of a shorter path tried first.)
+  pathlen::self-issued-certs-pathlen
+  rfc5280::nc::permitted-self-issued
+
+refused Constraint: a constraint on a kind of name td does not compare refuses every name of that kind.
+  rfc5280::nc::nc-permits-email-domain
+  rfc5280::nc::nc-permits-email-exact
+  rfc5280::nc::nc-permits-email-literal-asterisk-exact-match
+  rfc5280::nc::nc-permits-email-literal-double-asterisk
+  rfc5280::nc::nc-permits-email-literal-mid-asterisk
+  rfc5280::nc::permitted-dn-match
+
+refused Limit: more certificates than td takes from a peer.
+  bettertls::pathbuilding::tc61
+  bettertls::pathbuilding::tc62
+  bettertls::pathbuilding::tc63
+  bettertls::pathbuilding::tc64
+  bettertls::pathbuilding::tc65
+  bettertls::pathbuilding::tc66
+  bettertls::pathbuilding::tc67
+  bettertls::pathbuilding::tc68
+  cve::cve-2024-0567
+
+refused Unsupported: td-tls offers no ML-DSA certificates.
+  rfc9881::ml-dsa-44
+  rfc9881::ml-dsa-65
+  rfc9881::ml-dsa-87

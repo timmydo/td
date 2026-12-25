@@ -158,6 +158,7 @@ pub const RUST_PROFILED_RECIPES: &[&str] = &[
     "td-util",
     "td-vm-guest",
     "td-web",
+    "td-x509-limbo",
     "uutils",
     "vm-fixture-runners",
 ];

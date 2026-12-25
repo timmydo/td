@@ -206,6 +206,13 @@ for byte with their pin, or a source pin only those checks read, never
 an input to a shipped output, never shipped, and executed by nothing
 but the interpreter under test.
 
+Test vectors too large to commit are of this class as they are, since
+nothing executes them: C2SP's x509-limbo, one 42 MB JSON file of
+certificate paths under Apache-2.0, is a source pin that the
+`td-x509-test` recipe alone reads. That recipe's program parses it, and
+neither program, corpus nor recipe is an input of any other recipe, which
+a test in it holds.
+
 ## Guest firmware for hardware integration tests
 
 The native boot tests and interactive `test-iso` use the x86-64 OVMF code

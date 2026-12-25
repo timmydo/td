@@ -91,7 +91,8 @@ impl<'a> Certificate<'a> {
         }
         // Read by nothing here, so only its form is held: 20 octets and a sign.
         let serial = der::integer(body.take(der::INTEGER)?)?;
-        if serial.len() > 21 || body.take(der::SEQUENCE)? != signature_algorithm {
+        let negative = serial.first().is_some_and(|first| first & 0x80 != 0);
+        if serial.len() > 21 || negative || body.take(der::SEQUENCE)? != signature_algorithm {
             return Err(Error::Encoding);
         }
         let issuer = body.take(der::SEQUENCE)?;
@@ -123,8 +124,11 @@ impl<'a> Certificate<'a> {
             certificate.extensions(der::whole(extensions, der::SEQUENCE)?)?;
         }
         body.end()?;
-        // RFC 5280 4.1.2.6: a CA has a name.
-        if certificate.authority && subject.is_empty() {
+        // RFC 5280 4.1.2.6 and 4.2.1.10: a CA has a name, and only a CA
+        // limits names.
+        if certificate.authority && subject.is_empty()
+            || !certificate.authority && certificate.constraints.is_some()
+        {
             return Err(Error::Encoding);
         }
         Ok(certificate)

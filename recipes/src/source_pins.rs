@@ -1183,6 +1183,16 @@ const PINS: &[PinDef] = &[
         version: "10.6p2",
     },
     PinDef {
+        // C2SP's certificate path cases, Apache-2.0: data td-x509-test alone
+        // reads (TRUST.md, "Pinned upstream data"). At commit 815c1fbd1e84.
+        key: "x509-limbo-source",
+        aliases: &[],
+        url: "https://raw.githubusercontent.com/C2SP/x509-limbo/815c1fbd1e84768bfb7d4b830f358a3e234a0901/limbo.json",
+        sha256: "5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540",
+        file: "x509-limbo-2026-12-22.json",
+        version: "2026-12-22",
+    },
+    PinDef {
         key: "ovmf-code-source",
         aliases: &[],
         url: "https://raw.githubusercontent.com/qemu/qemu/v11.2.0/pc-bios/edk2-x86_64-code.fd.bz2",
@@ -1550,7 +1560,7 @@ mod tests {
 
     #[test]
     fn catalog_carries_all_legacy_source_locks() {
-        assert_eq!(all().len(), 147);
+        assert_eq!(all().len(), 148);
     }
 
     /// A roster keyed by NAME can name nothing, and this workstream has twice

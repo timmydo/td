@@ -1,0 +1,29 @@
+[package]
+name = "td-x509-limbo"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Holds td-x509 to the x509-limbo certificate path cases, for td-x509-test"
+
+[package.metadata.td-gate]
+clippy-all-targets = true
+
+[workspace]
+
+[dependencies]
+td-civil = { path = "../td-civil" }
+td-encoding = { path = "../td-encoding" }
+td-json = { path = "../td-json" }
+td-x509 = { path = "../td-x509" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"

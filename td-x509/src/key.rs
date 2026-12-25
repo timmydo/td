@@ -7,7 +7,7 @@ use td_primitives::rsa;
 use td_primitives::sha::{Digest, Sha256, Sha384, Sha512};
 use td_primitives::Refused;
 
-/// A key from a SubjectPublicKeyInfo. `verify` checks that it is one.
+/// A key from a SubjectPublicKeyInfo. `check` and `verify` say if it is one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublicKey<'a> {
     P256(&'a [u8]),
@@ -125,6 +125,20 @@ impl<'a> PublicKey<'a> {
                 .map_err(|_| Error::Encoding),
             _ => Err(Error::Unsupported),
         }
+    }
+
+    /// Whether td takes signatures from this key at all: a point on its
+    /// curve, or an RSA modulus and exponent of a size it takes.
+    pub fn check(&self) -> Result<(), Error> {
+        match self {
+            Self::P256(point) => p256::uncompressed(point).map(|_| ()),
+            Self::P384(point) => p384::uncompressed(point).map(|_| ()),
+            Self::P521(point) => p521::uncompressed(point).map(|_| ()),
+            Self::Rsa(key) => rsa::PublicKey::from_der(key).map(|_| ()),
+            // Judged with each signature.
+            Self::Ed25519(_) => Ok(()),
+        }
+        .map_err(|Refused| Error::Unsupported)
     }
 
     /// Whether this key signed `message`. A key and an algorithm of different

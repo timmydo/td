@@ -146,6 +146,7 @@ impl<'a> Chain<'a> {
         now: u64,
     ) -> Result<VerifiedLeaf<'a>, Error> {
         let key = self.leaf.public_key()?;
+        key.check()?;
         self.leaf.check_time(now)?;
         self.leaf.check_leaf_usage(purpose)?;
         let mut search = Search {

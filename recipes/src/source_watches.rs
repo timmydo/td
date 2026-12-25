@@ -76,6 +76,10 @@ const OVMF: Watch = Watch::Index {
 };
 
 const WATCHES: &[(&str, Watch)] = &[
+    (
+        "x509-limbo-source",
+        Watch::Held("x509-limbo makes no releases; take its newest commit when td-x509 changes"),
+    ),
     ("ovmf-code-source", OVMF),
     // QEMU 11.1 is the last line that ships the i386 variable template.
     (

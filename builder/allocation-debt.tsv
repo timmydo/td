@@ -774,6 +774,7 @@ recipes/src/recipes/td-util-test.rs	unchecked-growth-or-clone	27
 recipes/src/recipes/td-util.rs	allocation-macro	5
 recipes/src/recipes/td-util.rs	unchecked-growth-or-clone	11
 recipes/src/recipes/td-vm-guest.rs	allocation-macro	3
+recipes/src/recipes/td-x509-test.rs	allocation-macro	2
 recipes/src/recipes/tzdata.rs	allocating-conversion	2
 recipes/src/recipes/tzdata.rs	allocation-macro	8
 recipes/src/recipes/tzdata.rs	unchecked-growth-or-clone	1
@@ -4188,3 +4189,6 @@ td-widgets/src/vt_render_spec.rs	allocating-constructor	1
 td-widgets/src/vt_render_spec.rs	allocating-conversion	32
 td-widgets/src/vt_render_spec.rs	allocation-macro	42
 td-widgets/src/vt_render_spec.rs	unchecked-growth-or-clone	51
+td-x509-limbo/src/main.rs	allocating-conversion	6
+td-x509-limbo/src/main.rs	allocation-macro	12
+td-x509-limbo/src/main.rs	unchecked-growth-or-clone	4

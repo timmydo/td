@@ -572,6 +572,7 @@ mod tests {
                 "td-term",
                 "td-time",
                 "td-web",
+                "td-x509-limbo",
                 "uutils",
             ]
         );
@@ -824,6 +825,8 @@ mod tests {
                 "td-webp",
                 "td-widgets",
                 "td-woff",
+                "td-x509",
+                "td-x509-limbo",
             ]
         );
         lone.sort_unstable();

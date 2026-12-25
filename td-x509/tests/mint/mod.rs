@@ -20,6 +20,20 @@ pub fn key(n: u8) -> SecretKey {
     SecretKey::from_bytes(&[n; 32]).unwrap()
 }
 
+/// A P-256 SubjectPublicKeyInfo's contents.
+pub fn p256(point: &[u8]) -> Vec<u8> {
+    let curve = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07";
+    [tlv(0x30, &[curve]), tlv(3, &[&[0], point])].concat()
+}
+
+/// An RSA one, of a modulus with all its bits set.
+pub fn rsa(bytes: usize) -> Vec<u8> {
+    let modulus = tlv(2, &[&[0], &vec![0xff; bytes]]);
+    let key = tlv(0x30, &[&modulus, b"\x02\x03\x01\0\x01"]);
+    let algorithm = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\0";
+    [tlv(0x30, &[algorithm]), tlv(3, &[&[0], &key])].concat()
+}
+
 /// A Name's contents: one common name.
 pub fn name(text: &str) -> Vec<u8> {
     rdn(b"\x55\x04\x03", text)
@@ -106,6 +120,8 @@ pub struct Cert {
     pub not_after: (u8, &'static str),
     pub subject: Vec<u8>,
     pub key: u8,
+    /// A SubjectPublicKeyInfo's contents, in place of `key`'s.
+    pub public: Option<Vec<u8>>,
     pub extensions: Vec<Vec<u8>>,
     pub body_tail: Vec<u8>,
     pub outer_algorithm: Vec<u8>,
@@ -123,6 +139,7 @@ impl Cert {
             not_after: (0x17, "491231235959Z"),
             subject: name(subject),
             key,
+            public: None,
             extensions: vec![],
             body_tail: vec![],
             outer_algorithm: ECDSA_SHA256.to_vec(),
@@ -155,16 +172,10 @@ impl Cert {
         let validity = [self.not_before, self.not_after]
             .map(|(tag, text)| tlv(tag, &[text.as_bytes()]))
             .concat();
-        let public = tlv(
-            0x30,
-            &[
-                &tlv(
-                    0x30,
-                    &[b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"],
-                ),
-                &tlv(3, &[&[0], &key(self.key).public_key().unwrap()]),
-            ],
-        );
+        let public = self
+            .public
+            .clone()
+            .unwrap_or_else(|| p256(&key(self.key).public_key().unwrap()));
         let extensions = if self.extensions.is_empty() {
             vec![]
         } else {
@@ -179,7 +190,7 @@ impl Cert {
                 &tlv(0x30, &[&self.issuer]),
                 &tlv(0x30, &[&validity]),
                 &tlv(0x30, &[&self.subject]),
-                &public,
+                &tlv(0x30, &[&public]),
                 &extensions,
                 &self.body_tail,
             ],

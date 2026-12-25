@@ -78,6 +78,13 @@ fn named(names: &[Vec<u8>]) -> Cert {
     }
 }
 
+fn keyed(public: Vec<u8>) -> Cert {
+    Cert {
+        public: Some(public),
+        ..leaf()
+    }
+}
+
 /// A middle CA with these extensions in place of its own.
 fn middle_with(extensions: &[Vec<u8>]) -> Cert {
     Cert {
@@ -272,6 +279,23 @@ fn usages(all: &mut Vec<Case>) {
             &[&leaf().with(authority(None)), &middle()],
             Err(Error::Usage),
         ),
+        case(
+            "the leaf's key is RSA",
+            &[&keyed(rsa(256)), &middle()],
+            Ok(()),
+        ),
+        case(
+            "an RSA key too short",
+            &[&keyed(rsa(255)), &middle()],
+            Err(Error::Unsupported),
+        )
+        .strict(),
+        case(
+            "a key that is no point",
+            &[&keyed(p256(&[4; 65])), &middle()],
+            Err(Error::Unsupported),
+        )
+        .strict(),
         case(
             "the leaf may not sign",
             &[&leaf().with(key_usage(&[5, 0x20])), &middle()],
