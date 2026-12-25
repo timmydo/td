@@ -16,7 +16,8 @@ use std::{
 };
 use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
 
-pub const LEASE_MS: i64 = 30_000;
+pub use crate::route_lease::{Grant, LEASE_MS};
+use crate::route_lease::{Owner, Refusal};
 /// An acquisition receipt stays inspectable this long after its first lease.
 pub const RECEIPT_RETENTION_MS: i64 = 3_600_000;
 const MAX_ROWS: i64 = 1024;
@@ -64,14 +65,6 @@ impl Claim {
         self.boot
     }
 }
-/// Historical receipt only; observe/renew must establish current ownership.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Grant {
-    pub generation: u64,
-    pub claimed_at: i64,
-    pub expires_at: i64,
-}
-
 pub fn prepare(binding: &Binding, boot: BootId) -> Result<Claim, Error> {
     if !binding.roles().relay() {
         return Err(Error::Policy);
@@ -206,14 +199,6 @@ pub fn inspect(
     })
     .map_err(Error::Connection)?
 }
-struct Owner {
-    generation: u64,
-    boot: Option<BootId>,
-    operation: Option<RouteClaimId>,
-    destination: [u8; 32],
-    last_clock: i64,
-    expires_at: Option<i64>,
-}
 fn owner(client: &Client, claim: &Claim) -> Result<Option<Owner>, Error> {
     let rows = client.query("SELECT generation,owner_boot,operation,destination,last_clock,expires_at FROM td_mta.route_owners WHERE account=$1 AND route_name=$2 FOR UPDATE", &[&claim.binding.account().as_bytes().as_slice(), &claim.binding.route().name()]).map_err(|_|Error::Database)?;
     let Some(row) = rows.first() else {
@@ -244,16 +229,21 @@ fn owner(client: &Client, claim: &Claim) -> Result<Option<Owner>, Error> {
         last_clock: row.try_get(4).map_err(|_| Error::Integrity)?,
         expires_at: row.try_get(5).map_err(|_| Error::Integrity)?,
     };
-    if owner.generation == 0
-        || owner.boot.is_some() != owner.operation.is_some()
-        || owner.boot.is_some() != owner.expires_at.is_some()
-        || owner
-            .expires_at
-            .is_some_and(|expiry| expiry <= owner.last_clock)
-    {
+    if !owner.valid() {
         return Err(Error::Integrity);
     }
     Ok(Some(owner))
+}
+
+impl From<Refusal> for Error {
+    fn from(reason: Refusal) -> Self {
+        match reason {
+            Refusal::Busy => Self::Busy,
+            Refusal::Clock => Self::Clock,
+            Refusal::Stale => Self::Stale,
+            Refusal::Capacity => Self::Capacity,
+        }
+    }
 }
 fn current(
     owner: &Owner,
@@ -262,18 +252,16 @@ fn current(
     now: i64,
     unexpired: bool,
 ) -> Result<(), Error> {
-    if now < owner.last_clock {
-        return Err(Error::Clock);
-    }
-    if owner.generation != generation
-        || owner.boot != Some(claim.boot)
-        || owner.operation != Some(claim.operation)
-        || owner.destination != *claim.binding.route().destination()
-        || (unexpired && owner.expires_at.is_none_or(|expiry| expiry <= now))
-    {
-        return Err(Error::Stale);
-    }
-    Ok(())
+    owner
+        .current(
+            claim.boot,
+            claim.operation,
+            claim.binding.route().destination(),
+            generation,
+            now,
+            unexpired,
+        )
+        .map_err(Error::from)
 }
 /// An owner row of another route name retires once unleased and untouched
 /// this long; a selected route's relay renews it every few seconds.
@@ -399,17 +387,7 @@ pub fn acquire(request: &Request<'_>, deadline: Instant, claim: &Claim) -> Resul
         }
         let old = owner(client, &claim)?;
         let timestamp = now(client)?;
-        let generation = if let Some(old) = &old {
-            if timestamp < old.last_clock {
-                return Err(Error::Clock);
-            }
-            if old.expires_at.is_some_and(|expiry| expiry > timestamp) {
-                return Err(Error::Busy);
-            }
-            old.generation.checked_add(1).ok_or(Error::Capacity)?
-        } else {
-            1
-        };
+        let generation = Owner::successor(old.as_ref(), timestamp)?;
         // A full ledger can prevent this account from obtaining any lease
         // to run its ordinary upkeep. Reclaim before counting owner slots.
         reclaim_abandoned(client, &claim, timestamp)?;

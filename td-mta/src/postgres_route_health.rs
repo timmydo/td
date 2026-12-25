@@ -12,7 +12,7 @@ use std::{
     },
     time::Instant,
 };
-use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
+use td_crypto::SystemEntropy;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Connection(postgres_probe::Error),
@@ -29,23 +29,7 @@ pub enum Error {
     Database,
     Indeterminate,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Failure {
-    Network,
-    Tls,
-    Auth,
-    Protocol,
-}
-impl Failure {
-    fn code(self) -> i64 {
-        match self {
-            Self::Network => 3,
-            Self::Tls => 4,
-            Self::Auth => 5,
-            Self::Protocol => 8,
-        }
-    }
-}
+pub use crate::route_health::Failure;
 #[derive(Clone)]
 pub struct Change {
     claim: Claim,
@@ -62,15 +46,7 @@ impl Change {
         self.attempt == other.attempt && self.digest == other.digest
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct State {
-    pub revision: u64,
-    pub failure_count: u32,
-    pub reason: i64,
-    pub failed_at: Option<i64>,
-    pub next_at: Option<i64>,
-    pub repair_generation: Option<u64>,
-}
+pub use crate::route_health::State;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Outcome {
     pub old_revision: u64,
@@ -88,29 +64,23 @@ pub fn prepare(
         return Err(Error::Integrity);
     }
     let binding = claim.binding();
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for field in [
-        b"td-mta route failure v1".as_slice(),
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        binding.route().name().as_bytes(),
-        binding.route().destination().as_slice(),
-        claim.operation().as_bytes().as_slice(),
-        claim.boot().as_bytes().as_slice(),
-        &generation.to_be_bytes(),
-        attempt.as_bytes().as_slice(),
-        &failure.code().to_be_bytes(),
-    ] {
-        hash.update(&(field.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(field).map_err(|_| Error::Crypto)?;
+    let digest = crate::route_health::Key {
+        epoch: binding.epoch(),
+        account: binding.account(),
+        route: binding.route().name(),
+        destination: binding.route().destination(),
+        operation: claim.operation(),
+        boot: claim.boot(),
+        generation,
     }
+    .digest(crate::route_health::Action::Failure(attempt, failure))
+    .ok_or(Error::Crypto)?;
     Ok(Change {
         claim: claim.clone(),
         generation,
         attempt,
         failure,
-        digest: hash.finish().map_err(|_| Error::Crypto)?,
+        digest,
     })
 }
 pub(crate) fn number(bytes: &[u8]) -> Result<u64, Error> {
@@ -126,35 +96,18 @@ pub(crate) fn state(row: &Row, offset: usize, revision: u64) -> Result<State, Er
     let repair: Option<&[u8]> = row.try_get(offset + 4).map_err(|_| Error::Integrity)?;
     let repair = repair.map(number).transpose()?;
     let count = u32::try_from(count).map_err(|_| Error::Integrity)?;
-    if revision == 0
-        || !matches!(reason, 0 | 3 | 4 | 5 | 8)
-        || repair.is_some_and(|g| g == 0 || !matches!(reason, 4 | 5))
-    {
-        return Err(Error::Integrity);
-    }
-    if count == 0 {
-        if reason != 0 || failed.is_some() || next.is_some() || repair.is_some() {
-            return Err(Error::Integrity);
-        }
-    } else {
-        let failed = failed.ok_or(Error::Integrity)?;
-        let next = next.ok_or(Error::Integrity)?;
-        if failed < 0
-            || next.checked_sub(failed).is_none_or(|delay| {
-                !(crate::queue_clock::RetryFloor::LOWEST_MS..=3_600_000).contains(&delay)
-            })
-        {
-            return Err(Error::Integrity);
-        }
-    }
-    Ok(State {
+    let value = State {
         revision,
         failure_count: count,
         reason,
         failed_at: failed,
         next_at: next,
         repair_generation: repair,
-    })
+    };
+    if !value.valid() {
+        return Err(Error::Integrity);
+    }
+    Ok(value)
 }
 pub(crate) fn current(client: &Client, claim: &Claim) -> Result<Option<State>, Error> {
     let binding = claim.binding();
@@ -173,20 +126,16 @@ pub(crate) fn current(client: &Client, claim: &Claim) -> Result<Option<State>, E
 /// rather than replaces, queue-clock, recipient due-time and transport checks.
 pub(crate) fn admit_locked(client: &Client, claim: &Claim, timestamp: i64) -> Result<(), Error> {
     if let Some(state) = current(client, claim)? {
-        if state.failed_at.is_some_and(|failed| timestamp < failed) {
-            return Err(Error::Clock);
-        }
-        if state.repair_generation.is_some() {
-            return Err(Error::RepairRequired);
-        }
-        if state.next_at.is_some_and(|next| timestamp < next) {
-            return Err(Error::Backoff);
-        }
+        use crate::route_health::Block;
+        state.admit(timestamp).map_err(|block| match block {
+            Block::Clock => Error::Clock,
+            Block::RepairRequired => Error::RepairRequired,
+            Block::Backoff => Error::Backoff,
+        })?;
     }
     Ok(())
 }
-/// Another route's retired settlement is kept this long after preparation.
-pub const RECEIPT_RETENTION_MS: i64 = 3_600_000;
+pub use crate::route_health::RECEIPT_RETENTION_MS;
 /// Older repair receipts each publication keeps per route destination;
 /// repairs are explicit and rare.
 pub(crate) const REPAIR_RECEIPTS: i64 = 4;

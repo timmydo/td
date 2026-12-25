@@ -13,7 +13,7 @@ use std::{
     },
     time::Instant,
 };
-use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
+use td_crypto::{Entropy, SystemEntropy};
 #[derive(Clone)]
 pub struct Repair {
     claim: Claim,
@@ -38,28 +38,25 @@ pub fn prepare(claim: &Claim, generation: u64) -> Result<Repair, Error> {
         .fill(&mut operation)
         .map_err(|_| Error::Crypto)?;
     let binding = claim.binding();
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for field in [
-        b"td-mta route repair v1".as_slice(),
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        binding.route().name().as_bytes(),
-        binding.route().destination().as_slice(),
-        claim.operation().as_bytes().as_slice(),
-        claim.boot().as_bytes().as_slice(),
-        &generation.to_be_bytes(),
-        &binding.selection().generation.to_be_bytes(),
-        &operation,
-    ] {
-        hash.update(&(field.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(field).map_err(|_| Error::Crypto)?;
+    let digest = crate::route_health::Key {
+        epoch: binding.epoch(),
+        account: binding.account(),
+        route: binding.route().name(),
+        destination: binding.route().destination(),
+        operation: claim.operation(),
+        boot: claim.boot(),
+        generation,
     }
+    .digest(crate::route_health::Action::Repair(
+        RouteRepairId::from_bytes(operation),
+        binding.selection().generation,
+    ))
+    .ok_or(Error::Crypto)?;
     Ok(Repair {
         claim: claim.clone(),
         generation,
         operation: RouteRepairId::from_bytes(operation),
-        digest: hash.finish().map_err(|_| Error::Crypto)?,
+        digest,
     })
 }
 fn receipt(client: &Client, value: &Repair) -> Result<Option<Outcome>, Error> {

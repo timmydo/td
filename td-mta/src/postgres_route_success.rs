@@ -13,7 +13,7 @@ use std::{
     },
     time::Instant,
 };
-use td_crypto::{Crypto, Digest, Provider};
+
 #[derive(Clone)]
 pub struct Change {
     claim: Claim,
@@ -27,27 +27,22 @@ pub fn prepare(claim: &Claim, generation: u64, attempt: AttemptId) -> Result<Cha
         return Err(Error::Integrity);
     }
     let binding = claim.binding();
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for field in [
-        b"td-mta route success v1".as_slice(),
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        binding.route().name().as_bytes(),
-        binding.route().destination().as_slice(),
-        claim.operation().as_bytes().as_slice(),
-        claim.boot().as_bytes().as_slice(),
-        &generation.to_be_bytes(),
-        attempt.as_bytes().as_slice(),
-    ] {
-        hash.update(&(field.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(field).map_err(|_| Error::Crypto)?;
+    let digest = crate::route_health::Key {
+        epoch: binding.epoch(),
+        account: binding.account(),
+        route: binding.route().name(),
+        destination: binding.route().destination(),
+        operation: claim.operation(),
+        boot: claim.boot(),
+        generation,
     }
+    .digest(crate::route_health::Action::Success(attempt))
+    .ok_or(Error::Crypto)?;
     Ok(Change {
         claim: claim.clone(),
         generation,
         attempt,
-        digest: hash.finish().map_err(|_| Error::Crypto)?,
+        digest,
     })
 }
 fn receipt(client: &Client, value: &Change) -> Result<Option<Outcome>, Error> {
