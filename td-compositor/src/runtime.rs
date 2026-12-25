@@ -36,6 +36,7 @@ use std::io::Write;
 // comparing format numbers, so the enumerants are now a fixture vocabulary.
 #[cfg(test)]
 use crate::scene::{SHM_ARGB8888, SHM_XRGB8888};
+use crate::seat_queue::{seat_queue, KeyboardQueueResult, SeatReceiver, SeatSender};
 use crate::server::TransferEndpoint;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,7 +158,6 @@ fn lease_total<'a>(
     Ok(total)
 }
 
-pub(crate) const MAX_PENDING_KEYBOARD_DELIVERIES: usize = 64;
 pub(crate) const MIN_APPLICATION_CONTENT_PIXELS: usize = 4_096;
 pub(crate) const MAX_APPLICATION_PIXEL_SCAN: usize = 1_048_576;
 const MAX_APPLICATION_SCAN_DIAGNOSTICS: usize = 8;
@@ -445,7 +445,7 @@ impl KeyboardSubscriptionStop {
 #[derive(Clone)]
 struct KeyboardSender {
     reader: Option<u32>,
-    channel: Arc<Mutex<KeyboardChannel>>,
+    queue: SeatSender,
     keyboard_active: Arc<AtomicBool>,
     pointer_active: Arc<AtomicBool>,
     data_device_active: Arc<AtomicBool>,
@@ -713,28 +713,9 @@ pub struct PopupRegistration {
 
 pub type PopupRegistrations = Arc<Mutex<BTreeMap<u32, PopupRegistration>>>;
 
-enum KeyboardChannel {
-    Open(SyncSender<KeyboardDelivery>),
-    Overflowed,
-    Closed,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum KeyboardQueueResult {
-    Sent,
-    Overflowed,
-    Closed,
-}
-
 impl KeyboardSender {
     fn accepts_keys(&self) -> bool {
-        self.keyboard_active.load(Ordering::Acquire) && self.open()
-    }
-
-    fn open(&self) -> bool {
-        self.channel
-            .lock()
-            .is_ok_and(|channel| matches!(*channel, KeyboardChannel::Open(_)))
+        self.keyboard_active.load(Ordering::Acquire) && self.queue.is_open()
     }
 
     fn try_send_event(&self, event: RoutedKeyboardEvent) -> KeyboardQueueResult {
@@ -754,64 +735,25 @@ impl KeyboardSender {
     /// Refuse a clipboard transfer or a staged pointer gesture without
     /// poisoning a full seat queue. Neither operation committed state yet.
     fn try_send_transient(&self, delivery: KeyboardDelivery) -> KeyboardQueueResult {
-        let mut channel = match self.channel.lock() {
-            Ok(channel) => channel,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match &*channel {
-            KeyboardChannel::Open(sender) => match sender.try_send(delivery) {
-                Ok(()) => KeyboardQueueResult::Sent,
-                Err(TrySendError::Full(_)) => KeyboardQueueResult::Overflowed,
-                Err(TrySendError::Disconnected(_)) => {
-                    *channel = KeyboardChannel::Closed;
-                    KeyboardQueueResult::Closed
-                }
-            },
-            KeyboardChannel::Overflowed => KeyboardQueueResult::Overflowed,
-            KeyboardChannel::Closed => KeyboardQueueResult::Closed,
-        }
+        self.queue.send_transient(delivery)
     }
 
     fn try_send(&self, delivery: KeyboardDelivery) -> KeyboardQueueResult {
-        let mut channel = match self.channel.lock() {
-            Ok(channel) => channel,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match &*channel {
-            KeyboardChannel::Open(sender) => match sender.try_send(delivery) {
-                Ok(()) => KeyboardQueueResult::Sent,
-                Err(TrySendError::Full(_)) => {
-                    *channel = KeyboardChannel::Overflowed;
-                    KeyboardQueueResult::Overflowed
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    *channel = KeyboardChannel::Closed;
-                    KeyboardQueueResult::Closed
-                }
-            },
-            KeyboardChannel::Overflowed => KeyboardQueueResult::Overflowed,
-            KeyboardChannel::Closed => KeyboardQueueResult::Closed,
-        }
+        self.queue.send(delivery)
     }
 
     fn close(&self) {
-        let mut channel = match self.channel.lock() {
-            Ok(channel) => channel,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if !matches!(*channel, KeyboardChannel::Overflowed) {
-            *channel = KeyboardChannel::Closed;
-        }
+        self.queue.close();
     }
 }
 
 pub struct KeyboardSubscription {
-    receiver: Receiver<KeyboardDelivery>,
+    receiver: SeatReceiver,
     stop: KeyboardSubscriptionStop,
 }
 
 impl KeyboardSubscription {
-    pub fn split(self) -> (Receiver<KeyboardDelivery>, KeyboardSubscriptionStop) {
+    pub fn split(self) -> (SeatReceiver, KeyboardSubscriptionStop) {
         (self.receiver, self.stop)
     }
 }
@@ -8765,10 +8707,10 @@ impl Runtime {
         if self.keyboard_subscribers.contains_key(&id) {
             return Err(format!("keyboard subscriber {id} already exists"));
         }
-        let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_KEYBOARD_DELIVERIES);
+        let (queue, receiver) = seat_queue();
         let sender = KeyboardSender {
             reader: None,
-            channel: Arc::new(Mutex::new(KeyboardChannel::Open(sender))),
+            queue,
             keyboard_active,
             pointer_active,
             data_device_active,
@@ -10300,6 +10242,7 @@ mod tests {
     use crate::keyboard::{KeyState, KeyboardEvent, MOD_SHIFT};
     use crate::layout::{Direction, Presentation};
     use crate::pointer::{PointerButtonState, PointerEvent};
+    use crate::seat_queue::{MAX_WAITING, RELAXED_WAITING};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -10434,7 +10377,7 @@ mod tests {
     /// and a test whose subject is a focus that may not happen must say so
     /// rather than block. `recv_event` is right for the tests that expect an
     /// event unconditionally and would hang only if the compositor broke.
-    fn taken_event(receiver: &Receiver<KeyboardDelivery>) -> KeyboardEvent {
+    fn taken_event(receiver: &SeatReceiver) -> KeyboardEvent {
         match receiver.try_recv() {
             Ok(KeyboardDelivery::Event(event)) => event.event,
             Ok(KeyboardDelivery::Keys(_) | KeyboardDelivery::Search { .. }) => {
@@ -10462,7 +10405,7 @@ mod tests {
         }
     }
 
-    fn recv_event(receiver: &Receiver<KeyboardDelivery>) -> RoutedKeyboardEvent {
+    fn recv_event(receiver: &SeatReceiver) -> RoutedKeyboardEvent {
         match receiver.recv().unwrap() {
             KeyboardDelivery::Event(event) => event,
             KeyboardDelivery::Keys(_) | KeyboardDelivery::Search { .. } => {
@@ -10492,7 +10435,7 @@ mod tests {
     /// Bounded, not a bare `recv`: a compositor that stops emitting an event
     /// a test expects should FAIL it, not wedge the whole binary — which is
     /// how a mutation of the modal pointer path presented before this.
-    fn recv_pointer(receiver: &Receiver<KeyboardDelivery>) -> RoutedPointerFrame {
+    fn recv_pointer(receiver: &SeatReceiver) -> RoutedPointerFrame {
         match receiver
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("expected a pointer delivery")
@@ -10883,13 +10826,7 @@ mod tests {
         assert_eq!(runtime.last_submission(), Some(Submission::Presented));
     }
 
-    fn clipboard_fixture() -> (
-        Cleanup,
-        Runtime,
-        Receiver<KeyboardDelivery>,
-        DataSourceIdentity,
-        u64,
-    ) {
+    fn clipboard_fixture() -> (Cleanup, Runtime, SeatReceiver, DataSourceIdentity, u64) {
         let cleanup = Cleanup(std::env::temp_dir().join(format!(
             "td-runtime-hold-{}-{}",
             std::process::id(),
@@ -11720,7 +11657,7 @@ mod tests {
         rt.tool_agent(id, b"MORE LIST").unwrap();
         let (id, _) = take(&mut rt);
         let sender = rt.keyboard_subscribers.get(&1).unwrap();
-        for _ in 0..MAX_PENDING_KEYBOARD_DELIVERIES {
+        for _ in 0..RELAXED_WAITING {
             let _ = sender.try_send_transient(KeyboardDelivery::DeleteId(2));
         }
         rt.tool_agent(id, b"MORE APP 1 42 open |").unwrap();
@@ -13771,7 +13708,7 @@ mod tests {
             rt.output_event(OutputEvent::Presented(frame)).unwrap();
         }
         let before = (rt.scene.pointer_at(), rt.pointer.snapshot());
-        for _ in 0..MAX_PENDING_KEYBOARD_DELIVERIES {
+        for _ in 0..RELAXED_WAITING {
             assert!(rt.queue_keyboard_delete(key.client, 20).unwrap());
         }
         rt.tool_agent(id, b"CLICK 1 50 90").unwrap();
@@ -18775,44 +18712,14 @@ mod tests {
     }
 
     #[test]
-    fn a_full_transient_transfer_queue_does_not_poison_the_source_channel() {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let sender = KeyboardSender {
-            reader: None,
-            channel: Arc::new(Mutex::new(KeyboardChannel::Open(sender))),
-            keyboard_active: Arc::new(AtomicBool::new(false)),
-            pointer_active: Arc::new(AtomicBool::new(false)),
-            data_device_active: Arc::new(AtomicBool::new(false)),
-        };
-        assert_eq!(
-            sender.try_send_transient(KeyboardDelivery::DeleteId(7)),
-            KeyboardQueueResult::Sent
-        );
-        assert_eq!(
-            sender.try_send_transient(KeyboardDelivery::DeleteId(8)),
-            KeyboardQueueResult::Overflowed
-        );
-        assert!(matches!(
-            *sender.channel.lock().unwrap(),
-            KeyboardChannel::Open(_)
-        ));
-        assert!(matches!(
-            receiver.try_recv().unwrap(),
-            KeyboardDelivery::DeleteId(7)
-        ));
-        assert_eq!(
-            sender.try_send_transient(KeyboardDelivery::DeleteId(9)),
-            KeyboardQueueResult::Sent
-        );
-    }
-
-    #[test]
     fn a_stalled_data_client_cannot_fail_shared_input_or_another_copy() {
-        let (sender, _receiver) = mpsc::sync_channel(1);
-        sender.send(KeyboardDelivery::DeleteId(7)).unwrap();
+        let (queue, _receiver) = seat_queue();
+        for _ in 0..MAX_WAITING {
+            queue.send(KeyboardDelivery::DeleteId(7));
+        }
         let sender = KeyboardSender {
             reader: None,
-            channel: Arc::new(Mutex::new(KeyboardChannel::Open(sender))),
+            queue,
             keyboard_active: Arc::new(AtomicBool::new(false)),
             pointer_active: Arc::new(AtomicBool::new(false)),
             data_device_active: Arc::new(AtomicBool::new(true)),
@@ -21736,7 +21643,7 @@ mod tests {
             )
             .unwrap();
         let (events, events_stop) = subscription.split();
-        let buttons_seen = |events: &Receiver<KeyboardDelivery>| {
+        let buttons_seen = |events: &SeatReceiver| {
             let mut seen = Vec::new();
             loop {
                 match events.try_recv() {
@@ -23129,7 +23036,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        for time in 0..=MAX_PENDING_KEYBOARD_DELIVERIES {
+        for time in 0..=MAX_WAITING {
             runtime
                 .key(KeyInput {
                     time: u32::try_from(time).unwrap(),
@@ -26028,7 +25935,7 @@ mod tests {
     }
 
     #[test]
-    fn inactive_pointer_delivery_is_quiet_and_pointer_overflow_fails_closed() {
+    fn an_inactive_pointer_is_quiet_and_only_clicks_overflow_the_queue() {
         let path = std::env::temp_dir().join(format!(
             "td-runtime-pointer-bound-test-{}-{}",
             std::process::id(),
@@ -26071,28 +25978,40 @@ mod tests {
         assert!(!runtime.queue_keyboard_delete(5, 8).unwrap());
 
         pointer_active.store(true, Ordering::Release);
-        for time in 2..=u32::try_from(MAX_PENDING_KEYBOARD_DELIVERIES)
-            .unwrap()
-            .saturating_add(2)
-        {
+        // Movement alone is one entry, however long the client is busy.
+        for time in 2..=10_000 {
             let dx = if time % 2 == 0 { 1 } else { -1 };
             runtime
                 .pointer_frame(time, dx, 0, &[], PointerScroll::default())
                 .unwrap();
         }
-        // Bounded rather than `events.iter()`, which blocks until the channel
-        // DISCONNECTS — and the only thing that disconnects it here is the
-        // very overflow being asserted. A regression that stopped the pointer
-        // landing on a surface queued nothing, overflowed nothing, and so
-        // WEDGED `cargo test` instead of failing it. Now the tiling geometry
-        // is composed in two places, that is a failure mode worth bounding.
-        let mut retained: Vec<RoutedPointerFrame> = Vec::new();
-        while let Ok(delivery) = events.recv_timeout(std::time::Duration::from_secs(10)) {
-            if let KeyboardDelivery::Pointer(frame) = delivery {
-                retained.push(frame);
-            }
+        assert!(matches!(
+            recv_pointer(&events).events.as_slice(),
+            [PointerEvent::Motion { time: 10_000, .. }]
+        ));
+        assert!(events.try_recv().is_err());
+        for time in 0..=u32::try_from(MAX_WAITING).unwrap() {
+            let state = if time % 2 == 0 {
+                PointerButtonState::Pressed
+            } else {
+                PointerButtonState::Released
+            };
+            let button = PointerButtonInput {
+                time,
+                button: 272,
+                state,
+            };
+            runtime
+                .pointer_frame(time, 0, 0, &[button], PointerScroll::default())
+                .unwrap();
         }
-        assert_eq!(retained.len(), MAX_PENDING_KEYBOARD_DELIVERIES);
+        // Bounded rather than `events.iter()`, which blocks until the queue
+        // closes, and only the overflow being asserted closes it here.
+        let mut retained = 0;
+        while let Ok(delivery) = events.recv_timeout(std::time::Duration::from_secs(10)) {
+            retained += usize::from(matches!(delivery, KeyboardDelivery::Pointer(_)));
+        }
+        assert_eq!(retained, MAX_WAITING);
         assert!(runtime.queue_keyboard_delete(5, 9).is_err());
         stop.stop();
         runtime.unsubscribe_keyboard(5);
@@ -26121,7 +26040,7 @@ mod tests {
             .unwrap();
         recv_event(&events);
         recv_event(&events);
-        for time in 0..=MAX_PENDING_KEYBOARD_DELIVERIES {
+        for time in 0..=MAX_WAITING {
             runtime
                 .key(KeyInput {
                     time: u32::try_from(time).unwrap(),
@@ -26152,7 +26071,7 @@ mod tests {
                 | KeyboardDelivery::PortalChoice(..) => None,
             })
             .collect();
-        assert_eq!(retained.len(), MAX_PENDING_KEYBOARD_DELIVERIES);
+        assert_eq!(retained.len(), MAX_WAITING);
         assert!(runtime.queue_keyboard_delete(5, 7).is_err());
         assert!(runtime.subscribe_keyboard(5).is_err());
         stop.stop();
@@ -28436,7 +28355,7 @@ mod open_with_tests {
 
     struct Fixture {
         runtime: Runtime,
-        deliveries: Receiver<KeyboardDelivery>,
+        deliveries: SeatReceiver,
         queued: crate::authority::Queued,
         launcher: crate::authority::Launcher,
         _stop: KeyboardSubscriptionStop,
@@ -28485,7 +28404,7 @@ mod open_with_tests {
         }
     }
 
-    fn answer(deliveries: &Receiver<KeyboardDelivery>) -> (PortalChoiceIdentity, ChoiceAnswer) {
+    fn answer(deliveries: &SeatReceiver) -> (PortalChoiceIdentity, ChoiceAnswer) {
         loop {
             match deliveries.try_recv() {
                 Ok(KeyboardDelivery::PortalChoice(identity, answer)) => return (identity, answer),
@@ -28495,7 +28414,7 @@ mod open_with_tests {
         }
     }
 
-    fn unanswered(deliveries: &Receiver<KeyboardDelivery>) -> bool {
+    fn unanswered(deliveries: &SeatReceiver) -> bool {
         deliveries
             .try_iter()
             .all(|delivery| !matches!(delivery, KeyboardDelivery::PortalChoice(..)))

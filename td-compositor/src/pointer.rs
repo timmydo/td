@@ -207,6 +207,120 @@ pub struct RoutedPointerFrame {
     pub events: Vec<PointerEvent>,
 }
 
+impl RoutedPointerFrame {
+    /// The surface this report only moves or scrolls over, and which of the
+    /// two it does; none for a report that carries anything else.
+    fn travel(&self) -> Option<(SurfaceKey, bool, bool)> {
+        let surface = self.events.first()?.surface();
+        let mut moves = false;
+        let mut scrolls = false;
+        for event in &self.events {
+            match event {
+                _ if event.surface() != surface => return None,
+                PointerEvent::Motion { .. } => moves = true,
+                PointerEvent::Axis { .. } => scrolls = true,
+                PointerEvent::Enter { .. }
+                | PointerEvent::Leave { .. }
+                | PointerEvent::Button { .. } => return None,
+            }
+        }
+        Some((surface, moves, scrolls))
+    }
+
+    /// Whether a wheel turned back between this report and the next.
+    fn turned_back(&self, next: &RoutedPointerFrame) -> bool {
+        self.events.iter().any(|held| {
+            let PointerEvent::Axis { step: held, .. } = held else {
+                return false;
+            };
+            next.events.iter().any(|event| {
+                matches!(event, PointerEvent::Axis { step, .. } if step.axis == held.axis
+                    && step.detents.signum() * held.detents.signum() < 0)
+            })
+        })
+    }
+
+    /// Add this client's next report into this one, which it has not been
+    /// sent: the newest position, and each axis's detents summed. Answers
+    /// false, changing nothing, unless both only move or only scroll one way
+    /// over one surface: a view at its end ignores the rest of a turn, so the
+    /// turn back counts from there and cannot be taken from it.
+    /// `mixed` allows all of these together, which places a scroll where the
+    /// pointer went after it.
+    pub fn absorb(&mut self, next: &RoutedPointerFrame, mixed: bool) -> bool {
+        let (Some(held), Some(added)) = (self.travel(), next.travel()) else {
+            return false;
+        };
+        let (_, moves, scrolls) = held;
+        let alike = held == added && moves != scrolls && !self.turned_back(next);
+        if held.0 != added.0 || !(mixed || alike) {
+            return false;
+        }
+        let admission = crate::allocation::Alloc::UNLIMITED;
+        if crate::allocation::reserve_vec(&admission, &mut self.events, next.events.len()).is_err()
+        {
+            return false;
+        }
+        for event in &next.events {
+            match event {
+                PointerEvent::Motion { time, target } => {
+                    let motion = PointerEvent::Motion {
+                        time: *time,
+                        target: *target,
+                    };
+                    let held = self
+                        .events
+                        .iter_mut()
+                        .find(|event| matches!(event, PointerEvent::Motion { .. }));
+                    if let Some(held) = held {
+                        *held = motion;
+                    } else if crate::allocation::push_in(&admission, &mut self.events, motion)
+                        .is_ok()
+                    {
+                        self.events.rotate_right(1);
+                    }
+                }
+                PointerEvent::Axis {
+                    surface,
+                    time,
+                    step,
+                } => {
+                    let held = self.events.iter_mut().find_map(|event| match event {
+                        PointerEvent::Axis {
+                            time, step: held, ..
+                        } if held.axis == step.axis => Some((time, held)),
+                        _ => None,
+                    });
+                    if let Some((held_time, held)) = held {
+                        *held_time = *time;
+                        *held = AxisStep::of(step.axis, held.detents.saturating_add(step.detents));
+                    } else {
+                        let axis = PointerEvent::Axis {
+                            surface: *surface,
+                            time: *time,
+                            step: *step,
+                        };
+                        let _ = crate::allocation::push_in(&admission, &mut self.events, axis);
+                    }
+                }
+                PointerEvent::Enter { .. }
+                | PointerEvent::Leave { .. }
+                | PointerEvent::Button { .. } => {}
+            }
+        }
+        self.revision = next.revision;
+        true
+    }
+
+    /// Drop the axes whose summed scroll came to nothing. False when that
+    /// leaves the client nothing to be told.
+    pub fn settle(&mut self) -> bool {
+        self.events
+            .retain(|event| !matches!(event, PointerEvent::Axis { step, .. } if step.detents == 0));
+        !self.events.is_empty()
+    }
+}
+
 /// What one report produced: the routed events, and — separately — the surface
 /// a press in it established a grab on, which is what the click half of the
 /// focus policy needs and what the events alone do not say.

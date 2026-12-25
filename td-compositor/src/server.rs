@@ -25,6 +25,7 @@ use crate::scene::{
     MAX_CURSOR_DIMENSION, MAX_INPUT_REGION_OPERATIONS, MAX_SUBSURFACE_DEPTH, SHM_ARGB8888,
     SHM_XRGB8888,
 };
+use crate::seat_queue::SeatReceiver;
 use crate::session::SocketPolicy;
 use crate::{socket, sys, wire, MAX_UI_DIMENSION, MAX_UI_FRAME_BYTES};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -2174,7 +2175,7 @@ fn send_portal_dialogs_standalone(
 
 #[allow(clippy::too_many_arguments)]
 fn seat_worker(
-    receiver: Receiver<KeyboardDelivery>,
+    receiver: SeatReceiver,
     stop: KeyboardSubscriptionStop,
     keyboards: Arc<Mutex<BTreeMap<u32, KeyboardRegistration>>>,
     pointers: Arc<Mutex<BTreeMap<u32, PointerRegistration>>>,
@@ -2383,7 +2384,7 @@ fn seat_worker(
 #[allow(clippy::too_many_arguments)]
 fn supervise_seat_worker(
     client: u64,
-    receiver: Receiver<KeyboardDelivery>,
+    receiver: SeatReceiver,
     stop: KeyboardSubscriptionStop,
     keyboards: Arc<Mutex<BTreeMap<u32, KeyboardRegistration>>>,
     pointers: Arc<Mutex<BTreeMap<u32, PointerRegistration>>>,
@@ -12162,6 +12163,97 @@ mod tests {
         fs::remove_file(framebuffer_path).unwrap();
     }
 
+    /// A program that stops reading for a moment while the pointer crosses it
+    /// is still there afterwards, and learns where the pointer ended.
+    #[test]
+    fn a_busy_client_survives_a_moving_pointer() {
+        let directory = crate::temp_dir::TempDir::new("td-wayland-busy-pointer").unwrap();
+        let framebuffer = Framebuffer::test_file(
+            &directory.path().join("fb"),
+            120,
+            crate::scene::least_output_height(8),
+            120 * 4,
+        )
+        .unwrap();
+        let mut runtime = Runtime::new(framebuffer);
+        let (receiver, stop) = runtime
+            .subscribe_input_with_activity(
+                99,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+            )
+            .unwrap()
+            .split();
+        let key = SurfaceKey {
+            client: 99,
+            object: 7,
+        };
+        let pixels = Surface::from_shm_pixels(8, 8, [1, 2, 3, 0].repeat(64), SHM_XRGB8888).unwrap();
+        runtime.commit(key, pixels).unwrap();
+        let rect = runtime.layout_snapshot().get(&key).unwrap().rect;
+        let place = |value: usize| i32::try_from(value).unwrap();
+        let mut steer = |time: u32, x: i32, y: i32| {
+            runtime
+                .pointer_frame(time, x, y, &[], crate::pointer::PointerScroll::default())
+                .unwrap();
+        };
+        steer(1, place(rect.x + 3), place(rect.y + 3));
+
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let outbound = Arc::new(Mutex::new(Outbound::for_test(server)));
+        let worker_outbound = Arc::clone(&outbound);
+        let worker_stop = stop.clone();
+        let worker = thread::spawn(move || {
+            supervise_seat_worker(
+                99,
+                receiver,
+                worker_stop,
+                Arc::new(Mutex::new(BTreeMap::new())),
+                Arc::new(Mutex::new(BTreeMap::from([(
+                    9,
+                    PointerRegistration {
+                        after_revision: 0,
+                        version: 5,
+                    },
+                )]))),
+                Arc::new(Mutex::new(BTreeMap::new())),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(BTreeMap::new())),
+                Arc::new(DataObjectState::new(DataObjects::default())),
+                Arc::new(Mutex::new(BTreeMap::new())),
+                Arc::new(Mutex::new(PortalManagerState::default())),
+                worker_outbound,
+            )
+        });
+        // Nobody reads the peer: the socket fills, the worker blocks, and
+        // the rest of the movement waits.
+        const LAST: u32 = 2_001;
+        for time in 2..=LAST {
+            steer(time, if time % 2 == 0 { 1 } else { -1 }, 0);
+        }
+        let mut bytes = Vec::new();
+        let mut scratch = [0u8; 4096];
+        let mut motions = 0;
+        let mut last = 0;
+        while last != LAST {
+            let count = peer.read(&mut scratch).unwrap();
+            assert!(count > 0, "the client was dropped after {motions} motions");
+            bytes.extend_from_slice(scratch.get(..count).unwrap());
+            while let Some(message) = wire::take(&mut bytes).unwrap() {
+                if message.object == 9 && message.opcode == 2 {
+                    motions += 1;
+                    last = wire::Cursor::new(&message.payload).u32().unwrap();
+                }
+            }
+        }
+        assert!(motions < LAST, "nothing waited, so this proves nothing");
+        stop.stop();
+        worker.join().unwrap().unwrap();
+        assert!(!outbound.lock().unwrap().disconnected);
+    }
+
     #[test]
     fn bound_seat_worker_disconnects_after_queue_overflow() {
         let stem = format!(
@@ -12183,7 +12275,7 @@ mod tests {
                 Surface::from_shm_pixels(1, 1, vec![1, 2, 3, 0], SHM_XRGB8888).unwrap(),
             )
             .unwrap();
-        for time in 0..=crate::runtime::MAX_PENDING_KEYBOARD_DELIVERIES {
+        for time in 0..=crate::seat_queue::MAX_WAITING {
             runtime
                 .key(KeyInput {
                     time: u32::try_from(time).unwrap(),

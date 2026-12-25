@@ -6154,7 +6154,7 @@ mod tests {
         seat.pointer(&mut runtime, report).unwrap();
         let focused = runtime.pointer_snapshot().focus.unwrap();
         assert_eq!((focused.x - target.x, focused.y - target.y), (5, 5));
-        let pointer_events = |events: &std::sync::mpsc::Receiver<KeyboardDelivery>| {
+        let pointer_events = |events: &crate::seat_queue::SeatReceiver| {
             events
                 .try_iter()
                 .filter_map(|delivery| match delivery {
@@ -15887,9 +15887,7 @@ mod tests {
 
         /// The keys root's client, the window's, was handed since `events`
         /// subscribed.
-        fn client_keys(
-            events: &std::sync::mpsc::Receiver<crate::runtime::KeyboardDelivery>,
-        ) -> Vec<u32> {
+        fn client_keys(events: &crate::seat_queue::SeatReceiver) -> Vec<u32> {
             use crate::keyboard::KeyboardEvent;
             use crate::runtime::KeyboardDelivery;
             events
@@ -17863,9 +17861,7 @@ mod tests {
     /// What `events` delivered since it subscribed, by kind: key and
     /// button transitions with their direction, and every other delivery
     /// by name.
-    fn delivered(
-        events: &std::sync::mpsc::Receiver<crate::runtime::KeyboardDelivery>,
-    ) -> Vec<String> {
+    fn delivered(events: &crate::seat_queue::SeatReceiver) -> Vec<String> {
         use crate::keyboard::KeyboardEvent;
         use crate::pointer::PointerEvent;
         use crate::runtime::KeyboardDelivery;
@@ -17905,7 +17901,7 @@ mod tests {
     ) -> impl FnMut(
         u64,
     ) -> (
-        std::sync::mpsc::Receiver<crate::runtime::KeyboardDelivery>,
+        crate::seat_queue::SeatReceiver,
         crate::runtime::KeyboardSubscriptionStop,
     ) + '_ {
         move |client| {

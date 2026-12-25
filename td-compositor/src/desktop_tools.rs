@@ -811,7 +811,7 @@ impl Runtime {
         let available = self
             .keyboard_subscribers
             .get(&key.client)
-            .is_some_and(|s| s.pointer_active.load(Ordering::Acquire) && s.open());
+            .is_some_and(|s| s.pointer_active.load(Ordering::Acquire) && s.queue.is_open());
         // Check live pixels under the same runtime lock as the hit test
         // and input delivery, even between viewer frames.
         if !available || self.current_digest(tile) != Some(aim.digest) {

@@ -187,6 +187,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-compositor/src/screenshot.rs"),
     ),
     (
+        "seat_queue",
+        include_str!("../../../td-compositor/src/seat_queue.rs"),
+    ),
+    (
         "server",
         include_str!("../../../td-compositor/src/server.rs"),
     ),

@@ -1832,8 +1832,10 @@ page flip, vblank, acceleration, DMA-BUF, or tear-free claim.
 
 Pointer motion is a scene change, and a moving pointer is the highest-rate
 source of them. A reader drains up to 64 evdev records per read and takes one
-paint for the batch rather than one per `SYN_REPORT`: every record still crosses
-the seat in order, so clients see the whole motion path, but the framebuffer
+paint for the batch rather than one per `SYN_REPORT`: every record still enters
+the seat in order, so a client that keeps reading sees the whole motion path
+("Keyboard and pointer deliveries", below, says what one that does not sees),
+but the framebuffer
 only ever shows the newest state. This is the throttle, and it is
 self-regulating — it costs a lone report nothing, because a read returns as soon
 as one record is available, and it coalesces exactly as hard as the compositor
@@ -2458,7 +2460,8 @@ keyboard focus under the runtime lock, closing the interval before a queued
 focus event reaches the destination's seat worker. A transfer that loses that
 race, or reaches a full or stopped source queue, is closed so the destination
 observes EOF rather than a protocol error. The endpoint otherwise travels on
-that source client's existing 64-entry seat queue and is sent with one
+that source client's seat queue, which refuses a transfer once 64 deliveries
+wait, and is sent with one
 `wl_data_source.send`; teardown and stale object-id generation checks also
 close it. Selection, cancellation and focus-loss queue overflow is isolated to
 the stalled clipboard client and never fails the shared input reader or a
@@ -2546,7 +2549,7 @@ Foreign object and relationship counts need no independent unbounded
 allocator: every export and import consumes one of the client's 512 objects,
 there are at most 32 clients, generated handles have fixed size, and rejected
 handles are not retained. One revocation batches all invalidated generations
-per importing client into one item on the existing 64-entry seat queue and
+per importing client into one item on its bounded seat queue and
 removes all affected relationships in one bounded map pass. Thus the number of
 imports behind one export neither creates one queue entry apiece nor repeatedly
 rescans the relationship map. A full queue drops its sender and eventually
@@ -5530,7 +5533,22 @@ physical guess, and it is a clamp rather than an error because the error would
 propagate out of the seat worker: one malformed report would end a client's
 whole event delivery rather than one absurd scroll.
 
-Keyboard and pointer deliveries share one bounded per-client seat queue.
+Keyboard and pointer deliveries share one bounded per-client seat queue
+(`seat_queue.rs`), which holds 256 deliveries. A program may be busy for the
+whole write deadline ("Time is bounded", below) while the pointer moves over
+it, so waiting movement does not take an entry per report: a report that only
+moves the pointer replaces the newest waiting one when that also only moves
+it over the same surface, and reports that only scroll one surface the same
+way are summed, per axis. A turn back is a report of its own, because a view
+at its end ignores the rest of a turn and counts the turn back from there.
+The client gets the last position and the exact totals. Past 64 waiting
+entries movement, scrolling and turns back all join, which can place a scroll
+where the pointer went after it and take one turn from the other; a total of
+zero is then not sent. Nothing is merged across a button, a key, an enter, a
+leave or any other delivery, so those keep their order; they take an entry
+each, and one that finds the queue full ends the client. A delivery that may
+be refused, a clipboard transfer or a staged agent gesture, is refused past
+64 instead.
 Each event serial is shared by all matching resources, and a resource bound
 after an event receives an exact current snapshot rather than queued history.
 A client with neither resource receives no seat deliveries. Surface leave,
@@ -5541,7 +5559,7 @@ event naming that surface is serialized.
 Resource ceilings are part of the protocol boundary: at most 32 clients run
 at once, each has at most 512 objects, sixteen retained shm pool resources,
 256 MiB of aggregate declared shm, 64 queued descriptors, one pending layout
-wakeup, 64 pending seat deliveries, 128 unapplied synchronized-subsurface
+wakeup, 256 pending seat deliveries, 128 unapplied synchronized-subsurface
 commits, and 256 pending frame callbacks. The retained surface-pixel budget
 is set from the active output as described below.
 The pool-resource identity stays charged through live buffer objects, pending

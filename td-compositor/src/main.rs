@@ -169,6 +169,7 @@ mod reportable;
 mod runtime;
 mod scene;
 mod screenshot;
+mod seat_queue;
 mod secret_client;
 // td-secret's memory rules for a process holding a PIN (secret_client.rs).
 #[cfg_attr(
@@ -1611,6 +1612,7 @@ mod confinement {
         ("desktop_tools.rs", include_str!("desktop_tools.rs")),
         ("scene.rs", include_str!("scene.rs")),
         ("screenshot.rs", include_str!("screenshot.rs")),
+        ("seat_queue.rs", include_str!("seat_queue.rs")),
         ("secret_client.rs", include_str!("secret_client.rs")),
         (
             "secret_memory.rs",
