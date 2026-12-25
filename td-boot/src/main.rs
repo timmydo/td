@@ -227,6 +227,13 @@ enum Mode {
         mountpoint: PathBuf,
         deployment_id: String,
     },
+    /// Exits successfully only if a deployment on the already mounted volume
+    /// has no boot attempts left to spend: it passed health, or was installed
+    /// with nothing to fall back to. Writes nothing.
+    Acknowledged {
+        root: OsString,
+        deployment_id: String,
+    },
     /// Read-only payload-integrity preflight of a source directory, which
     /// prints its deployment id; no publication.
     ValidateSource {
@@ -326,7 +333,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 fn usage_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: td-boot initramfs /init\n       td-boot on-volume <boot|install|update|rollback|success|mount-root|mount-var> <arguments without device>\n       td-boot volume [UUID]\n       td-boot verify <volume-root>\n       td-boot root-loop <volume-root> <deployment-id> <loop-device>\n       td-boot boot <device> <mountpoint> <cmdline>\n       td-boot install <device> <mountpoint> <deployment-directory>\n       td-boot update <device> <mountpoint> <volume> <channel>\n       td-boot reinstall <device> <mountpoint> <deployment-directory>\n       td-boot publish <volume-root> <deployment-directory>\n       td-boot rollback <device> <mountpoint> <current-id> <previous-id>\n       td-boot success <device> <mountpoint> <deployment-id>\n       td-boot validate-source <deployment-directory>\n       td-boot live-boot <mountpoint> <cmdline>\n       td-boot live-root <mountpoint> <deployment-id> <loop-device>\n       td-boot live-seed <mountpoint> <deployment-id> <seed-directory>\n       td-boot admit <run>\n       td-boot os-release <system-root>\n       td-boot fido-worker <index> <inode> <rdev>",
+        "usage: td-boot initramfs /init\n       td-boot on-volume <boot|install|update|rollback|success|mount-root|mount-var> <arguments without device>\n       td-boot volume [UUID]\n       td-boot verify <volume-root>\n       td-boot root-loop <volume-root> <deployment-id> <loop-device>\n       td-boot boot <device> <mountpoint> <cmdline>\n       td-boot install <device> <mountpoint> <deployment-directory>\n       td-boot update <device> <mountpoint> <volume> <channel>\n       td-boot reinstall <device> <mountpoint> <deployment-directory>\n       td-boot publish <volume-root> <deployment-directory>\n       td-boot rollback <device> <mountpoint> <current-id> <previous-id>\n       td-boot success <device> <mountpoint> <deployment-id>\n       td-boot acknowledged <volume-root> <deployment-id>\n       td-boot validate-source <deployment-directory>\n       td-boot live-boot <mountpoint> <cmdline>\n       td-boot live-root <mountpoint> <deployment-id> <loop-device>\n       td-boot live-seed <mountpoint> <deployment-id> <seed-directory>\n       td-boot admit <run>\n       td-boot os-release <system-root>\n       td-boot fido-worker <index> <inode> <rdev>",
     )
 }
 
@@ -432,6 +439,17 @@ fn parse_args<I: Iterator<Item = OsString>>(mut args: I) -> io::Result<Mode> {
             }
             Ok(Mode::Verify {
                 root: PathBuf::from(root),
+            })
+        }
+        Some(mode) if mode == OsStr::new("acknowledged") => {
+            let root = args.next().ok_or_else(usage_error)?;
+            let deployment_id = parse_deployment_id(args.next().ok_or_else(usage_error)?)?;
+            if args.next().is_some() {
+                return Err(usage_error());
+            }
+            Ok(Mode::Acknowledged {
+                root,
+                deployment_id,
             })
         }
         Some(mode) if mode == OsStr::new("validate-source") => {
@@ -1441,10 +1459,14 @@ fn rollback_deployment(root: &Path, current: &str, previous: &str) -> io::Result
     Ok(previous_id)
 }
 
+fn require_boot_directory(root: &Path) -> io::Result<()> {
+    require_real_directory(&root.join(protocol::BOOT_DIR), "boot selector directory")
+}
+
 fn current_attempt_state(root: &Path, deployment_id: &str) -> io::Result<Option<u8>> {
     require_absolute(root, "volume root")?;
     require_real_directory(root, "volume root")?;
-    require_real_directory(&root.join(protocol::BOOT_DIR), "boot selector directory")?;
+    require_boot_directory(root)?;
     let current_id = read_selector(root, "current")?;
     if current_id != deployment_id {
         return Err(invalid(format!(
@@ -3117,6 +3139,21 @@ fn run_success(device: &Path, mountpoint: &Path, deployment_id: &str) -> io::Res
     writeln!(io::stdout(), "{id}")
 }
 
+/// `td-boot acknowledged <volume-root> <deployment-id>`: refuses a deployment
+/// whose attempt record stands or cannot be read. An update that has since
+/// become `current` does not change the answer for the one still running.
+fn run_acknowledged(root: &Path, deployment_id: &str) -> io::Result<()> {
+    // An unmounted, foreign or damaged volume holds no attempt record either.
+    manifest_bytes(root, deployment_id)?;
+    require_boot_directory(root)?;
+    if read_attempt_state(root, deployment_id)?.is_some() {
+        return Err(invalid(
+            "the deployment is not acknowledged: its boot attempts are still counted",
+        ));
+    }
+    Ok(())
+}
+
 /// `td-boot validate-source <deployment-directory>`: the source's payloads
 /// checked against its manifest, and its id printed.
 fn run_validate_source(directory: &Path, out: &mut dyn Write) -> io::Result<()> {
@@ -4108,6 +4145,10 @@ fn dispatch(mode: Mode) -> io::Result<()> {
             mountpoint,
             deployment_id,
         } => run_success(&device, &mountpoint, &deployment_id),
+        Mode::Acknowledged {
+            root,
+            deployment_id,
+        } => run_acknowledged(Path::new(&root), &deployment_id),
         Mode::ValidateSource { directory } => run_validate_source(&directory, &mut io::stdout()),
         Mode::LiveBoot {
             mountpoint,
@@ -4591,6 +4632,7 @@ mod tests {
             (vec!["live-root", "/media", &id, "/dev/loop0"], true),
             (vec!["live-seed", "/media", &id, "/live-seed"], true),
             (vec!["os-release", "/sysroot"], false),
+            (vec!["acknowledged", "/volume", &id], false),
             (vec!["on-volume", "success", "/run/td-update", &id], false),
             (
                 vec![
@@ -6223,6 +6265,67 @@ mod tests {
         let decision = select_boot_deployment(&fixture.root).unwrap();
         assert_eq!(decision.deployment_id, candidate);
         assert_eq!(decision.remaining_attempts, None);
+    }
+
+    #[test]
+    fn acknowledged_holds_for_the_running_deployment_until_it_is_a_candidate() {
+        let fixture = Fixture::new();
+        let initial = fixture.valid_deployment();
+        // Naming a deployment the volume does not hold is not a pass.
+        assert!(run_acknowledged(&fixture.root, &"a".repeat(64)).is_err());
+        fixture.selector("current", &initial);
+        fixture.selector("previous", &initial);
+        run_acknowledged(&fixture.root, &initial).unwrap();
+
+        let (source, candidate) = fixture.source_bundle("candidate", "next");
+        install_deployment(&fixture.root, &source).unwrap();
+        // The update is current now; what ran before it still passed.
+        run_acknowledged(&fixture.root, &initial).unwrap();
+        for _ in 0..=protocol::DEFAULT_BOOT_ATTEMPTS {
+            let error = run_acknowledged(&fixture.root, &candidate).unwrap_err();
+            assert!(error.to_string().contains("not acknowledged"), "{error}");
+            consume_boot_attempt(&fixture.root, &candidate).unwrap();
+        }
+        mark_deployment_successful(&fixture.root, &candidate).unwrap();
+        run_acknowledged(&fixture.root, &candidate).unwrap();
+
+        // A record that cannot be read is not a pass either.
+        let attempts = fixture.root.join(protocol::ATTEMPTS_DIR);
+        fs::write(attempts.join(&candidate), b"malformed\n").unwrap();
+        assert!(run_acknowledged(&fixture.root, &candidate).is_err());
+
+        // Nor is a volume without its boot directory, or with a link for one.
+        let boot = fixture.root.join(protocol::BOOT_DIR);
+        let moved = fixture.root.join("moved");
+        fs::rename(&boot, &moved).unwrap();
+        assert!(run_acknowledged(&fixture.root, &initial).is_err());
+        symlink(&moved, &boot).unwrap();
+        assert!(run_acknowledged(&fixture.root, &initial).is_err());
+    }
+
+    #[test]
+    fn acknowledged_takes_exactly_a_volume_root_and_a_canonical_id() {
+        let id = "a".repeat(64);
+        let parse = |words: &[&str]| parse_args(words.iter().map(OsString::from));
+        let Mode::Acknowledged {
+            root,
+            deployment_id,
+        } = parse(&["acknowledged", "/volume", &id]).unwrap()
+        else {
+            panic!("acknowledged must select its read-only operation");
+        };
+        assert_eq!(
+            (root, deployment_id),
+            (OsString::from("/volume"), id.clone())
+        );
+        for words in [
+            &["acknowledged", "/volume"][..],
+            &["acknowledged", "/volume", ""],
+            &["acknowledged", "/volume", &id, "x"],
+            &["on-volume", "acknowledged", "/volume", &id],
+        ] {
+            assert!(parse(words).is_err(), "{words:?}");
+        }
     }
 
     #[test]

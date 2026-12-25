@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use td_recipe::{
-    shared::{SERVER_HEALTH_REBOOT_MARKER, SERVER_HEALTH_STEADY_MARKER},
+    shared::{SERVER_HEALTH_KEPT_MARKER, SERVER_HEALTH_REBOOT_MARKER, SERVER_HEALTH_STEADY_MARKER},
     td_boot_protocol as protocol,
 };
 
@@ -1000,12 +1000,12 @@ exec /bin/reboot -f
             ..*self
         };
         successful.read_only_recovery(&previous)?;
-        successful.acknowledge(&healthy, candidate, &select_candidate, key)?;
-
         let fail = line(
             admission,
             format_args!("{healthy} {BOOT_FAIL_TARGET_CMDLINE_TOKEN}"),
         )?;
+        successful.acknowledge(&healthy, &fail, candidate, &select_candidate, key)?;
+
         for remaining in (0..protocol::DEFAULT_BOOT_ATTEMPTS).rev() {
             let consumed = attempt_record(admission, candidate, remaining)?;
             let seen = self.boot(
@@ -1052,6 +1052,7 @@ exec /bin/reboot -f
     fn acknowledge(
         &self,
         healthy: &str,
+        fail: &str,
         candidate: &str,
         selected: &str,
         key: Fingerprint,
@@ -1074,6 +1075,19 @@ exec /bin/reboot -f
                     "healthy candidate changed the machine host key",
                 ));
             }
+        }
+        // Its health failing afterwards no longer costs the machine a reboot.
+        let kept = [
+            selected,
+            KEXEC,
+            TD_FIRSTBOOT_STABLE_MARKER,
+            SERVER_HEALTH_KEPT_MARKER,
+        ];
+        if self.boot(fail, &kept, End::Cut)? != key {
+            return Err(message(
+                admission,
+                "kept deployment changed the machine host key",
+            ));
         }
         Ok(())
     }
@@ -1525,6 +1539,7 @@ const DECISIONS: &[&str] = &[
     protocol::CURRENT_REJECTED_MARKER,
     protocol::SELECTED_CURRENT_MARKER,
     protocol::SELECTED_PREVIOUS_MARKER,
+    SERVER_HEALTH_KEPT_MARKER,
     SERVER_HEALTH_REBOOT_MARKER,
     SERVER_HEALTH_STEADY_MARKER,
     SYSTEM_BOOT_SUCCESS_MARKER,

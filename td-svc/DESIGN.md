@@ -1910,28 +1910,38 @@ bootfail is absent and healthwatch takes its place. It is ordered
 decided: it succeeded, failed, timed out, or was skipped because sshd or
 the hostname failed. If the health record (`/run/td-boot-success-ok`)
 reads success, healthwatch prints `TD-SERVER-HEALTH-STEADY` and the
-machine stays up. Otherwise it prints `TD-SERVER-HEALTH-REBOOT` and asks
-td-svc to reboot. A candidate therefore spends its attempts unattended
+machine stays up. Otherwise it asks `td-boot acknowledged` whether the
+running deployment has an attempt record on the volume. A candidate has
+one: healthwatch prints `TD-SERVER-HEALTH-REBOOT` and asks
+td-svc to reboot, so the candidate spends its attempts unattended
 and td-boot's countdown falls back to the previous deployment (td-boot
 owns that contract). A machine with no console would otherwise hold an
 unreachable candidate until someone power-cycled it. A disk image
 provisioned with an admin key can receive a candidate through td-admin.
 
-An acknowledged deployment that fails health reboots too, so a fault
-that persists across boots repeats as a reboot loop, unbounded; a
-bound on consecutive reboots of an acknowledged deployment is a later
-refinement. Retrying is the only repair a headless machine can make
-itself, and I5's console has no server equivalent. Because a failure
-costs a reboot, a server's health transaction retries for its full
+An acknowledged deployment stays up when its health fails: healthwatch
+prints `TD-SERVER-HEALTH-KEPT` and a warning, and the health record keeps
+the failure. td-boot would select the same deployment again, so a reboot
+could only repeat the fault, without bound, and take the services down
+each time; whatever can fail a probe must not be able to do that to a
+machine that was working. The first installation counts as acknowledged,
+having nothing to fall back to. Two things still reboot any deployment: a
+root check that did not pass, and an attempt record or volume that
+cannot be read. The probes run in full on every boot either way, so the
+image oracle sees each marker, and it refuses the kept marker where it
+expects health. Because a failure costs a candidate a reboot, a server's
+health transaction retries for its full
 ceiling by default, where the desktop's gives up sooner. Because
 bootsuccess requires sshd, an sshd whose first start fails or does
 not become ready in time fails the boot even if its restart would
-have recovered; on a server that is the right answer for a candidate
-and one extra reboot for an acknowledged deployment.
+have recovered; that is the right answer for a candidate. An
+acknowledged deployment relies on td-svc restarting an sshd that exits,
+and stays up without a way in while one that runs does not listen.
 
-`native-boot-server` checks both outcomes on td-vmm. A pending
+`native-boot-server` checks these outcomes on td-vmm. A pending
 candidate must reach healthwatch’s steady marker and boot again as
-current with its attempt counter cleared. For failure, the oracle starts
+current with its attempt counter cleared; a further boot whose health
+fails must then reach the kept marker. For failure, the oracle starts
 from the same installed candidate and checks the remaining count on each
 candidate attempt, healthwatch’s reboot request, td-svc’s shutdown and
 the guest’s reset. The next boot selects the previous deployment and

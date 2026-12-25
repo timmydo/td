@@ -1194,6 +1194,11 @@ pub const SYSTEM_BOOT_SUCCESS_MARKER: &str = "TD-BOOT-SUCCESS-OK";
 /// ended without recording success, just before it asks td-svc to reboot.
 pub const SERVER_HEALTH_REBOOT_MARKER: &str = "TD-SERVER-HEALTH-REBOOT";
 
+/// Printed by a server's `/etc/healthwatch` when the health transaction
+/// ended without recording success on a deployment that had already passed,
+/// which it leaves running.
+pub const SERVER_HEALTH_KEPT_MARKER: &str = "TD-SERVER-HEALTH-KEPT";
+
 /// Printed by a server's `/etc/healthwatch` when it read the recorded
 /// success and leaves the machine running.
 pub const SERVER_HEALTH_STEADY_MARKER: &str = "TD-SERVER-HEALTH-STEADY";

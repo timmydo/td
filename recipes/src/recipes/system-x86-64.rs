@@ -2130,8 +2130,8 @@ fn build_td_svc_conf(sys: &SystemDef) -> String {
 ///   greeter: no console logs anyone in on a server, so ttyS0 carries boot
 ///     output, with local console input only for live server setup;
 ///   bootfail: it parks a failed candidate through the greeter's handshake.
-///     healthwatch takes its place: it reboots a boot whose health did not
-///     record success, and that reboot moves a candidate to its next attempt.
+///     healthwatch takes its place: it reboots a candidate whose health did not
+///     record success, and that reboot moves it to its next attempt.
 ///
 /// td-firstboot provisions the identity only: there is no application home
 /// to seed and no session principal to enroll.
@@ -2265,7 +2265,7 @@ fn build_server_td_svc_conf(sys: &SystemDef) -> String {
          \n\
          # Ordering, not a strict edge: bootsuccess failing, timing out or\n\
          # being skipped over an unmet requirement is a decision too, and\n\
-         # each one ends in a reboot that spends the candidate's attempt.\n\
+         # a candidate's reboot after each one spends its attempt.\n\
          [healthwatch]\n\
          type=oneshot\n\
          exec=/etc/{HEALTHWATCH_ETC_NAME}\n\
@@ -4589,7 +4589,7 @@ fn build_bootsuccess(sys: &SystemDef) -> String {
     let nocloud_key_token = crate::shared::NOCLOUD_KEY_CHECK_TOKEN;
     let metadata_keys = ssh_policy::SSHD_METADATA_AUTHORIZED_KEYS;
     let netd_credentials = netd_credentials();
-    // A failed health transaction reboots a server (healthwatch), so a
+    // A failed health transaction reboots a server candidate (healthwatch), so a
     // token-free server boot retries its probes for the full ceiling.
     let retry_default = if sys.desktop() {
         BOOT_SUCCESS_RETRY_SECS
@@ -5856,17 +5856,26 @@ const HEALTH_RECORD: &str = "/run/td-boot-success-ok";
 const HEALTH_RECORD_SUCCESS: &str = "td-boot-success-v1";
 const HEALTH_RECORD_FAILURE: &str = "td-boot-failure-v1";
 
-/// Runs once bootsuccess has decided, whatever it decided: a recorded success
-/// ends it, anything else asks td-svc to reboot, so an unacknowledged
+/// Runs once bootsuccess has decided, whatever it decided. A recorded success
+/// ends it. Otherwise a deployment that has already passed keeps running, so
+/// a failed probe never costs a good server its services: rebooting it would
+/// select it again. Anything else asks td-svc to reboot, so an unacknowledged
 /// candidate's boot, whose attempt td-boot consumed at selection, ends and
-/// the next selection counts down until td-boot can fall back.
+/// the next selection counts down until td-boot can fall back. So does a
+/// failed root check on any deployment.
 /// A server has no console to repair it from and no greeter to park.
 fn build_healthwatch() -> String {
+    use crate::shared::SERVER_HEALTH_KEPT_MARKER;
     format!(
         "#!/bin/sh\n\
          set -f\n\
          if [ \"$(/bin/td-util cat {HEALTH_RECORD} 2>/dev/null)\" = {HEALTH_RECORD_SUCCESS} ]; then \
          echo {SERVER_HEALTH_STEADY_MARKER}; exit 0; fi\n\
+         if [ \"$(/bin/td-util cat /run/td-rootcheck-ok 2>/dev/null)\" = td-rootcheck-v1 ] && \
+         /bin/td-boot acknowledged /run/td-volume \"$(/bin/td-util cat /run/td-deployment 2>/dev/null)\"; then \
+         echo {SERVER_HEALTH_KEPT_MARKER}; \
+         echo 'healthwatch: WARNING: this boot failed its health check; the deployment passed before, so it keeps running'; \
+         exit 0; fi\n\
          echo {SERVER_HEALTH_REBOOT_MARKER}\n\
          exec /bin/td-svc reboot >/dev/console 2>&1\n"
     )
@@ -20506,7 +20515,26 @@ mod server_tests {
             build_bootsuccess(&SERVER).contains(&format!("finish {HEALTH_RECORD_SUCCESS}; exit 0"))
         );
         assert!(healthwatch.contains(HEALTH_RECORD));
-        // A failure reboots a server, so its token-free health retries for
+        // Only a deployment that already passed outlives its failed health,
+        // and only with a good root check; the reboot is what is left.
+        let kept = format!(
+            "if [ \"$(/bin/td-util cat /run/td-rootcheck-ok 2>/dev/null)\" = td-rootcheck-v1 ] && \
+             /bin/td-boot acknowledged /run/td-volume \
+             \"$(/bin/td-util cat /run/td-deployment 2>/dev/null)\"; then \
+             echo {}; ",
+            crate::shared::SERVER_HEALTH_KEPT_MARKER
+        );
+        let order = [
+            SERVER_HEALTH_STEADY_MARKER,
+            kept.as_str(),
+            "exit 0; fi\necho TD-SERVER-HEALTH-REBOOT\nexec /bin/td-svc reboot",
+        ]
+        .map(|step| healthwatch.find(step));
+        assert!(
+            order.is_sorted() && order.iter().all(Option::is_some),
+            "{healthwatch}"
+        );
+        // A failure reboots a candidate, so its token-free health retries for
         // the whole ceiling; the desktop keeps its shorter default.
         for (sys, retry) in [
             (&SERVER, BOOT_SUCCESS_RETRY_MAX_SECS),
