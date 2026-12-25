@@ -799,8 +799,9 @@ fn native_directory_tabs_reuse_shift_open_refresh_and_copy_path() {
         editor.wait_field("state", "active", "2");
         assert_eq!(editor.ok("state").matches("\ttab=").count(), 3);
         editor.ok("select-tab\t3\t0");
-        compositor.chord(&[], KEY_Q); // q closes only the directory tab.
-        editor.wait_field("state", "active", "1");
+        // q closes only the directory tab, the last: the one before it shows.
+        compositor.chord(&[], KEY_Q);
+        editor.wait_field("state", "active", "2");
         assert_eq!(editor.ok("state").matches("\ttab=").count(), 2);
         editor.ok("select-tab\t1\t2");
         std::fs::write(root.join("added"), b"new").unwrap();
