@@ -1041,7 +1041,7 @@ td-agent/src/shell.rs	unchecked-growth-or-clone	34
 td-agent/src/skills.rs	allocating-conversion	7
 td-agent/src/skills.rs	unchecked-growth-or-clone	2
 td-agent/src/sse.rs	unchecked-growth-or-clone	3
-td-agent/src/store.rs	allocating-conversion	101
+td-agent/src/store.rs	allocating-conversion	96
 td-agent/src/store.rs	allocation-macro	98
 td-agent/src/store.rs	unchecked-growth-or-clone	130
 td-agent/src/subagent.rs	allocating-conversion	6

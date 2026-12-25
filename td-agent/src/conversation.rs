@@ -3679,9 +3679,10 @@ impl Session {
         {
             return Ok(Ok(()));
         }
-        let said = match track(&self.state, &meta.id, &entries, &heads, false) {
+        let set = track(&self.state, &meta.id, &entries, &heads, false)
+            .and_then(|()| self.conversation.set_tracked(remote, &heads));
+        let said = match set {
             Ok(()) => {
-                self.conversation.set_tracked(remote, &heads)?;
                 self.untracked.retain(|failed| failed.remote != remote);
                 let told: Vec<String> = moved
                     .iter()
@@ -5971,7 +5972,9 @@ impl Session {
                 return Ok(Err(why));
             }
         }
-        self.conversation.set_directory_grants(grants)?;
+        if let Err(why) = self.conversation.set_directory_grants(grants) {
+            return Ok(Err(why));
+        }
         if let Err(why) = self.placed(&client, |_, _| ()) {
             return Ok(Err(why));
         }

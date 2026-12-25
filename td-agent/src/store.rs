@@ -31,8 +31,11 @@ pub(crate) const O_NOFOLLOW: i32 = 0o400000;
 #[cfg(target_arch = "aarch64")]
 pub(crate) const O_NOFOLLOW: i32 = 0o100000;
 
-/// The longest `meta` read back.
+/// The longest `meta` read back, and what of it is kept from the lists
+/// that grow, its remote-tracking refs and grants, so that a new title or
+/// model still fits.
 const MAX_META: u64 = 64 * 1024;
+const META_ROOM: u64 = 8 * 1024;
 /// The longest `prefix` read back.
 pub const MAX_PREFIX: u64 = 1024 * 1024;
 /// The file holding the window's default model.
@@ -552,7 +555,7 @@ impl StateDir {
         let written = read_meta(&dir).and_then(|mut meta| {
             meta.archived = archived;
             meta.removed |= removed;
-            replace(&dir, "meta", meta.to_json().to_string().as_bytes())
+            write_meta(&dir, &mut meta)
         });
         // Its background processes' output is kept until it is archived
         // (DESIGN.md §12), and only then; `remove_dir_all` follows no link.
@@ -1073,6 +1076,14 @@ pub struct Tracked {
 }
 
 impl Meta {
+    /// Whether a worktree of the workspace is based on `tracked`.
+    fn based_on(&self, tracked: &Tracked) -> bool {
+        matches!(&self.workspace, Some(Workspace::Repositories(repositories))
+        if repositories.entries.iter().any(|entry| {
+            entry.remote == tracked.remote && entry.base == tracked.base
+        }))
+    }
+
     fn to_json(&self) -> Json {
         Json::Obj(vec![
             ("version".into(), Json::from(1u32)),
@@ -1277,14 +1288,29 @@ fn optional_str(value: &Json, name: &str) -> Option<Option<String>> {
     }
 }
 
-/// `meta`'s text, refused past what `read_meta` reads, so a record that
-/// grows never leaves a conversation that cannot be opened.
-fn bounded(meta: &Meta) -> Result<String, String> {
-    let text = meta.to_json().to_string();
+/// `meta`'s text, the oldest remote-tracking refs no worktree is based on
+/// forgotten where it would leave no `META_ROOM`.
+fn trimmed(meta: &mut Meta) -> String {
+    let mut text = meta.to_json().to_string();
+    while text.len() as u64 > MAX_META - META_ROOM {
+        let Some(oldest) = meta.tracked.iter().position(|t| !meta.based_on(t)) else {
+            break;
+        };
+        meta.tracked.remove(oldest);
+        text = meta.to_json().to_string();
+    }
+    text
+}
+
+/// Writes `dir`'s `meta`, `trimmed` and refused past what `read_meta`
+/// reads, so a record that grows never leaves a conversation that cannot
+/// be opened.
+fn write_meta(dir: &Path, meta: &mut Meta) -> Result<(), String> {
+    let text = trimmed(meta);
     if text.len() as u64 > MAX_META {
         return Err(format!("meta would be past {MAX_META} bytes"));
     }
-    Ok(text)
+    replace(dir, "meta", text.as_bytes())
 }
 
 fn read_meta(dir: &Path) -> Result<Meta, String> {
@@ -2723,7 +2749,7 @@ impl Conversation {
         let lock = lock_conversation(&dir, wait)?;
         let meta = match create {
             Some((role, workspace, unconfined)) => {
-                let meta = Meta {
+                let mut meta = Meta {
                     routing: None,
                     unconfined,
                     id: id.clone(),
@@ -2753,7 +2779,7 @@ impl Conversation {
                     .as_bytes(),
                 )?;
                 create_file(&dir.join("log"), b"")?;
-                replace(&dir, "meta", meta.to_json().to_string().as_bytes())?;
+                write_meta(&dir, &mut meta)?;
                 meta
             }
             None => read_meta(&dir)?,
@@ -3113,6 +3139,13 @@ impl Conversation {
         Ok(())
     }
 
+    /// Writes `meta` and takes it as the conversation's.
+    fn keep(&mut self, mut meta: Meta) -> Result<(), String> {
+        write_meta(&self.dir, &mut meta)?;
+        self.meta = meta;
+        Ok(())
+    }
+
     pub fn set_directory_grants(
         &mut self,
         grants: Vec<crate::workspace::Shared>,
@@ -3123,10 +3156,12 @@ impl Conversation {
                 meta.directory_exposures.push(grant.path.clone());
             }
         }
+        let grown = grants.len() > meta.directory_grants.len();
         meta.directory_grants = grants;
-        replace(&self.dir, "meta", bounded(&meta)?.as_bytes())?;
-        self.meta = meta;
-        Ok(())
+        if grown && trimmed(&mut meta).len() as u64 > MAX_META - META_ROOM {
+            return Err("the conversation's record has no room for another grant".into());
+        }
+        self.keep(meta)
     }
 
     /// Records repository `repository` checked out in `meta`, once.
@@ -3136,14 +3171,13 @@ impl Conversation {
         }
         let mut meta = self.meta.clone();
         meta.prepared.push(repository.to_path_buf());
-        replace(&self.dir, "meta", bounded(&meta)?.as_bytes())?;
-        self.meta = meta;
-        Ok(())
+        self.keep(meta)
     }
 
     /// Records `remote`'s `heads`, each a base and the commit its
     /// remote-tracking ref was set to, in `meta`, in place of what was
-    /// recorded of those bases.
+    /// recorded of those bases. The oldest others are forgotten where
+    /// `meta` has no room for them (`write_meta`).
     pub fn set_tracked(&mut self, remote: &str, heads: &[(String, String)]) -> Result<(), String> {
         let mut meta = self.meta.clone();
         meta.tracked.retain(|tracked| {
@@ -3154,9 +3188,7 @@ impl Conversation {
             base: base.clone(),
             id: id.clone(),
         }));
-        replace(&self.dir, "meta", bounded(&meta)?.as_bytes())?;
-        self.meta = meta;
-        Ok(())
+        self.keep(meta)
     }
 
     /// Marks the conversation paused or resumed in its `meta`, the list's
@@ -3164,9 +3196,7 @@ impl Conversation {
     pub fn set_paused(&mut self, paused: bool) -> Result<(), String> {
         let mut meta = self.meta.clone();
         meta.paused = paused;
-        replace(&self.dir, "meta", meta.to_json().to_string().as_bytes())?;
-        self.meta = meta;
-        Ok(())
+        self.keep(meta)
     }
 
     /// The model and effort the log's last `Choice` holds, none being the
@@ -3196,9 +3226,7 @@ impl Conversation {
     pub fn set_routing(&mut self, routing: Option<String>) -> Result<(), String> {
         let mut meta = self.meta.clone();
         meta.routing = routing;
-        replace(&self.dir, "meta", meta.to_json().to_string().as_bytes())?;
-        self.meta = meta;
-        Ok(())
+        self.keep(meta)
     }
 
     /// Records the human's choice in `meta`, the list's copy of the log's
@@ -3211,9 +3239,7 @@ impl Conversation {
         let mut meta = self.meta.clone();
         meta.model = model;
         meta.effort = effort;
-        replace(&self.dir, "meta", meta.to_json().to_string().as_bytes())?;
-        self.meta = meta;
-        Ok(())
+        self.keep(meta)
     }
 
     /// Every effect started and neither finished nor interrupted.
@@ -3283,9 +3309,7 @@ impl Conversation {
         if meta.title.is_empty() {
             return Ok(());
         }
-        replace(&self.dir, "meta", meta.to_json().to_string().as_bytes())?;
-        self.meta = meta;
-        Ok(())
+        self.keep(meta)
     }
 }
 
@@ -4818,6 +4842,56 @@ pub mod tests {
         let (conversation, _) = Conversation::open(&state, &id, None, LOCK_WAIT).unwrap();
         assert!(conversation.meta().directory_grants.is_empty());
         assert_eq!(conversation.meta().directory_exposures, [grant.path]);
+    }
+
+    /// However many refs a conversation fetched, its `meta` still opens,
+    /// and a change to anything else in it still fits.
+    #[test]
+    fn meta_forgets_the_oldest_refs_before_it_outgrows_its_reader() {
+        let scratch = Scratch::new("tracked-bound");
+        let state = scratch.state();
+        let id = Id::random().unwrap();
+        let (mut conversation, _) =
+            Conversation::open(&state, &id, Some(Role::Conversation), LOCK_WAIT).unwrap();
+        let commit = "a".repeat(40);
+        for n in 0..100 {
+            let heads: Vec<_> = (0..16)
+                .map(|m| (format!("feature/{n}-{m}"), commit.clone()))
+                .collect();
+            conversation
+                .set_tracked("https://example.com/td.git", &heads)
+                .unwrap();
+        }
+        conversation.retitle(&"\"".repeat(MAX_TITLE)).unwrap();
+        conversation
+            .set_choice(Some("m".repeat(256)), Some("high".into()))
+            .unwrap();
+        conversation.set_paused(true).unwrap();
+        drop(conversation);
+        let (mut conversation, _) = Conversation::open(&state, &id, None, LOCK_WAIT).unwrap();
+        let tracked = &conversation.meta().tracked;
+        assert!(tracked.len() > 300, "{}", tracked.len());
+        assert_eq!(tracked.last().unwrap().base, "feature/99-15");
+        assert!(tracked.iter().all(|t| !t.base.starts_with("feature/0-")));
+        // Grants past what can be forgotten are refused, with room left to
+        // take one back and retitle.
+        let grants = |some: std::ops::Range<usize>| -> Vec<_> {
+            some.map(|n| crate::workspace::Shared {
+                path: format!("/{n}{}", "d".repeat(4000)).into(),
+                write: true,
+            })
+            .collect()
+        };
+        let most = (1..=16)
+            .take_while(|n| conversation.set_directory_grants(grants(0..*n)).is_ok())
+            .count();
+        assert!((2..16).contains(&most), "{most}");
+        assert!(conversation.meta().tracked.len() < 100);
+        conversation.set_directory_grants(grants(1..most)).unwrap();
+        conversation.retitle("Still here").unwrap();
+        drop(conversation);
+        let (conversation, _) = Conversation::open(&state, &id, None, LOCK_WAIT).unwrap();
+        assert_eq!(conversation.meta().title, "Still here");
     }
 
     #[test]

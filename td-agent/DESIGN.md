@@ -4376,7 +4376,9 @@ remote-tracking ref, `refs/remotes/origin/<base>` in the workspace
 repository, to the commit the worktree started at, in a maintenance
 instance (`track`, below), clearing the ref locks a killed run of it
 left, as a checkout does, and records it in `meta`'s `tracked`, a
-remote, a base and a commit each, which only that process writes and
+remote, a base and a commit each (the oldest no worktree is based on
+forgotten before `meta` is within 8 KiB of the 64 KiB it is read up to,
+which nothing written to it may pass), which only that process writes and
 never from what a jail could have written; a repository whose refs
 cannot be set is not prepared, and is tried again as any preparation
 is. A retried preparation keeps a worktree an earlier run made at the
