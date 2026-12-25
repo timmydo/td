@@ -34,7 +34,7 @@ impl Group {
 }
 
 /// The longest public share: an uncompressed P-384 point.
-const MAX_SHARE: usize = 97;
+pub(crate) const MAX_SHARE: usize = 97;
 const MAX_SHARED: usize = 48;
 
 enum Private {

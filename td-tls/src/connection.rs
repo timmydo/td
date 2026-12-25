@@ -4,6 +4,7 @@ use super::error::CLOSE_NOTIFY;
 use super::message::{HEADER, KEY_UPDATE, NEW_SESSION_TICKET};
 use super::proof::Confirmed;
 use super::record::{self, Kind, Opener, Sealer, MAX_CONTENT, OVERHEAD};
+use super::suite::Version;
 use super::Error;
 
 const USER_CANCELED: u8 = 90;
@@ -48,11 +49,12 @@ impl Failure {
 }
 
 /// What a peer's alert means: nothing, an orderly close, or its error.
-pub(crate) fn alert(content: &[u8]) -> Result<bool, Error> {
+pub(crate) fn alert(content: &[u8], version: Version) -> Result<bool, Error> {
     match content {
-        // The level says nothing in TLS 1.3 (RFC 8446 6).
         [_, CLOSE_NOTIFY] => Ok(true),
         [_, USER_CANCELED] => Ok(false),
+        // The level says nothing in TLS 1.3 (RFC 8446 6).
+        [WARNING, _] if version == Version::Tls12 => Ok(false),
         [_, code] => Err(Error::Alert(*code)),
         [] => Err(Error::Unexpected),
         _ => Err(Error::Decode),
@@ -72,6 +74,7 @@ pub enum Received<'r> {
 /// A connection whose peer is authenticated and whose handshake is confirmed:
 /// the only type that carries application data.
 pub struct Connection {
+    version: Version,
     opener: Opener,
     sealer: Sealer,
     /// Whether the peer is a server, which alone may send tickets.
@@ -99,8 +102,15 @@ impl Connection {
     /// What `send` needs beside the data: a KeyUpdate may go before it.
     pub const ROOM: usize = OVERHEAD + UPDATE.len() + OVERHEAD;
 
-    pub(crate) fn new(_handshake: Confirmed, opener: Opener, sealer: Sealer, served: bool) -> Self {
+    pub(crate) fn new(
+        _handshake: Confirmed,
+        version: Version,
+        opener: Opener,
+        sealer: Sealer,
+        served: bool,
+    ) -> Self {
         Self {
+            version,
             opener,
             sealer,
             served,
@@ -111,6 +121,10 @@ impl Connection {
             reading: true,
             writing: true,
         }
+    }
+
+    pub fn version(&self) -> Version {
+        self.version
     }
 
     /// Whether the peer has closed its side. A stream that ends before this is
@@ -143,10 +157,8 @@ impl Connection {
     }
 
     fn open<'r>(&mut self, record: &'r mut [u8]) -> Result<Received<'r>, Error> {
-        let (Kind::Application, header, body) = record::split(record)? else {
-            return Err(Error::Unexpected);
-        };
-        let (kind, content) = self.opener.open(&header, body)?;
+        let (outer, header, body) = record::split(record)?;
+        let (kind, content) = self.opener.open(outer, &header, body)?;
         if kind != Kind::Handshake && self.ticket.have != 0 {
             return Err(Error::Unexpected);
         }
@@ -156,9 +168,11 @@ impl Connection {
                 return Ok(Received::Data(content));
             }
             Kind::Application => {}
+            // All that could follow a TLS 1.2 handshake is another.
+            Kind::Handshake if self.version == Version::Tls12 => return Err(Error::Unexpected),
             Kind::Handshake => self.handshake(content)?,
             Kind::Alert => {
-                if alert(content)? {
+                if alert(content, self.version)? {
                     (self.closed, self.reading) = (true, false);
                     return Ok(Received::Closed);
                 }
@@ -217,7 +231,8 @@ impl Connection {
 
     /// Seal `data`, at most `MAX_CONTENT`, into `out`, which must have `ROOM`
     /// more, and return how much of `out` to send. A `Buffer` or `Overflow`
-    /// error is the caller's, and changes nothing.
+    /// error is the caller's, and changes nothing. A `Worn` one says that the
+    /// connection has sent all it may, and is only to be closed.
     pub fn send(&mut self, data: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         if !self.writing {
             return Err(Error::Closed);
@@ -227,6 +242,9 @@ impl Connection {
         }
         if out.len() < data.len() + Self::ROOM {
             return Err(Error::Buffer);
+        }
+        if self.sealer.is_spent() && !self.sealer.has_next() {
+            return Err(Error::Worn);
         }
         let sealed = self.seal(Kind::Application, data, out);
         // A key half changed is not one to go on with.
@@ -248,7 +266,7 @@ impl Connection {
 
     fn seal(&mut self, kind: Kind, content: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         let mut at = 0;
-        if self.owed || self.sealer.is_spent() {
+        if self.owed || (self.sealer.is_spent() && self.sealer.has_next()) {
             at = self.sealer.seal(Kind::Handshake, UPDATE, out)?;
             self.sealer.update()?;
             self.owed = false;

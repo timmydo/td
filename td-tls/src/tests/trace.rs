@@ -40,7 +40,7 @@ fn open(opener: &mut Opener, bytes: &[u8]) -> Result<(Kind, Vec<u8>), Error> {
     let (kind, header, body) = record::split(&mut bytes)?;
     assert_eq!(kind, Kind::Application);
     opener
-        .open(&header, body)
+        .open(kind, &header, body)
         .map(|(kind, content)| (kind, content.to_vec()))
 }
 

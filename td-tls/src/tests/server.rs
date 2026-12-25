@@ -1,7 +1,7 @@
 //! The server against a client that does as it is told, right or wrong.
 #![allow(clippy::panic)]
 use super::super::client::{ClientHandshake, MAX_FLIGHT};
-use super::super::connection::{Connection, Failure, Received};
+use super::super::connection::{Connection, Failure};
 use super::super::entropy::Entropy;
 use super::super::exchange::{Group, KeyShare};
 use super::super::message::{Alpn, Certificates, Greeting, Protocol};
@@ -12,12 +12,12 @@ use super::super::schedule::{HandshakeSecrets, Transcript};
 use super::super::server::{
     Identity, ServerHandshake, Service, MAX_CHAIN, MAX_SERVER_FLIGHT as ROOM,
 };
-use super::super::suite::Suite;
+use super::super::suite::{Suite, Version};
 use super::super::Error;
 use super::mint::{self, Cert};
 use super::mutate::Mutator;
 use super::sign::{Hash, How, Key};
-use super::{chain, extension, message, open, records, root, rounds, run, seal};
+use super::{chain, deliver, extension, message, open, records, root, rounds, run, seal};
 use super::{chain_of, MISUSED, NOW, SESSION, SIGNATURES, SUITE};
 use td_x509::{Anchor, ServerName};
 
@@ -383,15 +383,6 @@ fn error(asks: bool, steps: &[Step]) -> Error {
     }
 }
 
-fn deliver(connection: &mut Connection, record: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-    match connection.receive(&mut record.to_vec(), &mut [0; 64]) {
-        Ok(Received::Data(data)) => Ok(Some(data.to_vec())),
-        Ok(Received::Nothing) => Ok(None),
-        Ok(Received::Closed) => Err(Error::Closed),
-        Err(failure) => Err(failure.error),
-    }
-}
-
 #[test]
 fn every_suite_and_group_completes() {
     for suite in Suite::ALL {
@@ -448,7 +439,7 @@ fn every_suite_and_group_completes() {
                 let extensions = run(2, &[named, http2].concat());
                 assert_eq!(client.said[0], message(8, &extensions));
                 let certificate = &client.said[kinds.len() - 3];
-                let sent = Certificates::parse(&certificate[4..]).unwrap();
+                let sent = Certificates::parse(&certificate[4..], Version::Tls13).unwrap();
                 assert!(sent.eq(chain().iter().map(Vec::as_slice)));
 
                 let steps = if asks { certified() } else { vec![FINISHED] };
@@ -1131,8 +1122,15 @@ fn td_speaks_to_itself() {
     let name = ServerName::parse("host.example").unwrap();
     let mut out = vec![0; MAX_FLIGHT];
     let entropy = Entropy::fixed(8);
-    let (mut client, length) =
-        ClientHandshake::start(&name, Alpn::Http1, entropy, vec![0; 1 << 16], &mut out).unwrap();
+    let (mut client, length) = ClientHandshake::start(
+        &name,
+        Version::Tls13,
+        Alpn::Http1,
+        entropy,
+        vec![0; 1 << 16],
+        &mut out,
+    )
+    .unwrap();
     let served = serve(fresh(), &out[..length], Alpn::Http2OrHttp1, false);
     let Ok((Progress::More(mut server, _), said)) = served else {
         panic!("no answer");

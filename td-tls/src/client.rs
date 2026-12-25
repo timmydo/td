@@ -2,6 +2,7 @@
 //! message needs and names the only messages it takes; the proofs of
 //! `super::proof` pass from one to the next.
 #![allow(clippy::large_enum_variant)] // The cure is a box, and there is no heap.
+use super::client_tls12;
 use super::codec::{Short, Writer};
 use super::connection::{Connection, Failure};
 use super::entropy::Entropy;
@@ -11,11 +12,11 @@ use super::message::{
     CERTIFICATE, CERTIFICATE_REQUEST, CERTIFICATE_VERIFY, ENCRYPTED_EXTENSIONS, FINISHED,
     MAX_CERTIFICATES, MAX_MESSAGE, MAX_VERIFY, SERVER_HELLO,
 };
-use super::peer::{Established, Peer, Progress};
+use super::peer::{Established, Next, Peer, Progress};
 use super::proof::{Authenticated, Confirmed, Trust};
 use super::record::{self, Kind, Opener, Sealer};
 use super::schedule::{HandshakeSecrets, Master, Transcript};
-use super::suite::Suite;
+use super::suite::{Suite, Version};
 use super::wire::Wire;
 use super::Error;
 use td_x509::ServerName;
@@ -25,7 +26,7 @@ use td_x509::ServerName;
 pub const MAX_FLIGHT: usize = 2048;
 
 /// Who the client asked for, in its own storage.
-enum Host {
+pub(crate) enum Host {
     Dns(Short<253>),
     Ip(core::net::IpAddr),
 }
@@ -38,14 +39,14 @@ impl Host {
         })
     }
 
-    fn dns(&self) -> Option<&str> {
+    pub(crate) fn dns(&self) -> Option<&str> {
         match self {
             Self::Ip(_) => None,
             Self::Dns(name) => core::str::from_utf8(name.as_bytes()).ok(),
         }
     }
 
-    fn name(&self) -> Result<ServerName<'_>, Error> {
+    pub(crate) fn name(&self) -> Result<ServerName<'_>, Error> {
         match self {
             Self::Ip(address) => Ok(ServerName::Ip(*address)),
             Self::Dns(_) => Ok(ServerName::parse(self.dns().unwrap_or(""))?),
@@ -54,12 +55,13 @@ impl Host {
 }
 
 /// What the client says in both of its hellos.
-struct Offer {
-    entropy: Entropy,
-    host: Host,
-    alpn: Alpn,
+pub(crate) struct Offer {
+    oldest: Version,
+    pub(crate) entropy: Entropy,
+    pub(crate) host: Host,
+    pub(crate) alpn: Alpn,
     key: KeyShare,
-    transcript: Transcript,
+    pub(crate) transcript: Transcript,
 }
 
 impl Offer {
@@ -70,6 +72,7 @@ impl Offer {
             .ok_or(Error::Buffer)?;
         let mut writer = Writer::new(body);
         ClientHello {
+            oldest: self.oldest,
             random: &self.entropy.random,
             session: &self.entropy.session,
             host: self.host.dns(),
@@ -123,12 +126,14 @@ enum State {
         asked: bool,
         server: Authenticated,
     },
+    Tls12(client_tls12::State),
 }
 
 impl State {
     /// The longest body of a message of this type here; no other type may come.
     fn limit(&self, kind: u8) -> Result<usize, Error> {
         match (self, kind) {
+            (Self::Tls12(state), _) => state.limit(kind),
             (Self::ServerHello { .. }, SERVER_HELLO)
             | (Self::EncryptedExtensions(_), ENCRYPTED_EXTENSIONS)
             | (Self::Certificate { asked: false, .. }, CERTIFICATE_REQUEST) => Ok(MAX_MESSAGE),
@@ -138,12 +143,6 @@ impl State {
             _ => Err(Error::Unexpected),
         }
     }
-
-    /// Whether the keys change after this state's message, which must then end
-    /// its record: what follows would be under the wrong ones.
-    fn changes_keys(&self) -> bool {
-        matches!(self, Self::ServerHello { .. } | Self::Finished { .. })
-    }
 }
 
 /// A handshake that has said hello and not finished.
@@ -152,17 +151,22 @@ pub struct ClientHandshake<S> {
     state: State,
 }
 
-enum Next {
-    State(State),
-    Done(Connection, Option<Protocol>, Suite),
+#[cfg(test)]
+impl<S> ClientHandshake<S> {
+    /// As if no more messages than this could be made.
+    pub(crate) fn fail_after(&mut self, messages: usize) {
+        self.wire.fail_after = Some(messages);
+    }
 }
 
 impl<S: AsRef<[u8]> + AsMut<[u8]>> ClientHandshake<S> {
-    /// Say hello to `name`. `storage` is where the server's certificates are
-    /// joined, and bounds them; `out` must hold `MAX_FLIGHT`. Returns how much
-    /// of `out` to send.
+    /// Say hello to `name`, offering TLS 1.3 and what lies between it and
+    /// `oldest`. `storage` is where the server's certificates are joined, and
+    /// bounds them; `out` must hold `MAX_FLIGHT`. Returns how much of `out` to
+    /// send.
     pub fn start(
         name: &ServerName<'_>,
+        oldest: Version,
         alpn: Alpn,
         entropy: Entropy,
         storage: S,
@@ -172,6 +176,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> ClientHandshake<S> {
             return Err(Error::Buffer);
         }
         let mut offer = Offer {
+            oldest,
             host: Host::new(name)?,
             alpn,
             key: KeyShare::new(Group::X25519, &entropy.first)?,
@@ -211,10 +216,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> ClientHandshake<S> {
             }
             Ok(Next::Done(connection, protocol, suite)) => Ok(Progress::Done(
                 Established {
+                    peer: Peer::new(wire.joiner.into_storage(), connection.version()),
                     connection,
                     protocol,
                     suite,
-                    peer: Peer::new(wire.joiner.into_storage()),
                 },
                 wire.written,
             )),
@@ -230,7 +235,7 @@ impl State {
         record: &mut [u8],
         trust: &Trust<'_>,
         out: &mut [u8],
-    ) -> Result<Next, Error> {
+    ) -> Result<Next<Self>, Error> {
         let mut content = wire.open(record)?;
         while !content.is_empty() {
             let whole = wire
@@ -239,9 +244,7 @@ impl State {
             if !whole {
                 break;
             }
-            if self.changes_keys() && !content.is_empty() {
-                return Err(Error::Unexpected);
-            }
+            wire.last = content.is_empty();
             match self.step(wire, trust, out)? {
                 Next::State(next) => self = next,
                 done => return Ok(done),
@@ -257,8 +260,16 @@ impl State {
         wire: &mut Wire<S>,
         trust: &Trust<'_>,
         out: &mut [u8],
-    ) -> Result<Next, Error> {
+    ) -> Result<Next<Self>, Error> {
         let next = match self {
+            Self::Tls12(state) => {
+                return Ok(match state.step(wire, trust, out)? {
+                    Next::State(state) => Next::State(Self::Tls12(state)),
+                    Next::Done(connection, protocol, suite) => {
+                        Next::Done(connection, protocol, suite)
+                    }
+                })
+            }
             Self::ServerHello { offer, retried } => offer.answered(wire, retried, out)?,
             Self::EncryptedExtensions(mut agreed) => {
                 let named = agreed.host.dns().is_some();
@@ -323,6 +334,7 @@ impl State {
                 asked,
                 server,
             } => {
+                wire.must_end()?;
                 let suite = agreed.suite;
                 let connection = agreed.finish(wire, asked, server, out)?;
                 return Ok(Next::Done(connection, protocol, suite));
@@ -340,7 +352,17 @@ impl Offer {
         retried: Option<Suite>,
         out: &mut [u8],
     ) -> Result<State, Error> {
-        match ServerHello::parse(wire.joiner.body(), &self.entropy.session)? {
+        let hello = ServerHello::parse(wire.joiner.body(), &self.entropy.session)?;
+        // What follows a TLS 1.2 one is under no key yet, and may share its
+        // record.
+        if hello != ServerHello::Older {
+            wire.must_end()?;
+        }
+        match hello {
+            ServerHello::Older if self.oldest == Version::Tls13 => Err(Error::Version),
+            // It has asked for a TLS 1.3 hello already.
+            ServerHello::Older if retried.is_some() => Err(Error::Illegal),
+            ServerHello::Older => client_tls12::State::new(self, wire).map(State::Tls12),
             ServerHello::Retry { .. } if retried.is_some() => Err(Error::Unexpected),
             ServerHello::Retry {
                 suite,
@@ -420,6 +442,7 @@ impl Agreed {
         wire.finished(&mut self.transcript, out)?;
         Ok(Connection::new(
             confirmed,
+            Version::Tls13,
             Opener::new(self.suite, application.server)?,
             Sealer::new(self.suite, application.client)?,
             true,

@@ -4,18 +4,27 @@ use super::codec::Writer;
 use super::connection::{alert, MAX_QUIET};
 use super::joiner::Joiner;
 use super::message::FINISHED;
-use super::record::{self, Kind, Opener, Sealer, COMPATIBILITY, MAX_CONTENT};
+use super::prf::MasterSecret;
+use super::record::{self, Kind, Opener, Sealer, COMPATIBILITY, HEADER, MAX_CONTENT};
 use super::schedule::Transcript;
+use super::signature::Side;
+use super::suite::Version;
 use super::Error;
 
 pub(crate) struct Wire<S> {
     pub(crate) joiner: Joiner<S>,
+    /// What TLS 1.2 changes about records, once it is chosen.
+    pub(crate) version: Version,
     pub(crate) opener: Option<Opener>,
+    /// What opens the peer's records from its ChangeCipherSpec on.
+    pub(crate) next: Option<Opener>,
     pub(crate) sealer: Option<Sealer>,
     /// Whether the peer may yet send an alert in the clear though this side
     /// has keys: a client that refuses the ServerHello has none.
     hears_plain: bool,
     quiet: u8,
+    /// Whether the message in the joiner is the last of its record.
+    pub(crate) last: bool,
     /// How much of the caller's output this call has filled.
     pub(crate) written: usize,
     #[cfg(test)]
@@ -26,14 +35,23 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
     pub(crate) fn new(storage: S, hears_plain: bool) -> Self {
         Self {
             joiner: Joiner::new(storage),
+            version: Version::Tls13,
             opener: None,
+            next: None,
             sealer: None,
             hears_plain,
             quiet: 0,
+            last: false,
             written: 0,
             #[cfg(test)]
             fail_after: None,
         }
+    }
+
+    /// Asked of a message after which the keys change or this side speaks: no
+    /// other may share its record.
+    pub(crate) fn must_end(&self) -> Result<(), Error> {
+        self.last.then_some(()).ok_or(Error::Unexpected)
     }
 
     /// The handshake bytes of one whole record, opened where it lies, or none
@@ -42,14 +60,18 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
         self.written = 0;
         let (outer, header, body) = record::split(record)?;
         let (kind, content) = match (outer, &mut self.opener) {
+            _ if self.version == Version::Tls12 => match self.open_tls12(outer, header, body)? {
+                Some(opened) => opened,
+                None => return Ok(&[]),
+            },
             (Kind::Application, Some(opener)) => {
                 self.hears_plain = false;
-                opener.open(&header, body)?
+                opener.open(outer, &header, body)?
             }
             (Kind::Handshake | Kind::Alert, None) | (Kind::ChangeCipherSpec, _) => (outer, body),
             // It has no proof of its sender, so all it can do is end this.
             (Kind::Alert, Some(_)) if self.hears_plain => {
-                alert(body)?;
+                alert(body, self.version)?;
                 return Err(Error::Closed);
             }
             _ => return Err(Error::Unexpected),
@@ -65,7 +87,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
         }
         match kind {
             Kind::ChangeCipherSpec if *content == *COMPATIBILITY => {}
-            Kind::Alert if alert(content)? => return Err(Error::Closed),
+            Kind::Alert if alert(content, self.version)? => return Err(Error::Closed),
             Kind::Alert => {}
             _ => return Err(Error::Unexpected),
         }
@@ -74,6 +96,29 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
             return Err(Error::Limit);
         }
         Ok(&[])
+    }
+
+    /// The kind and content of a TLS 1.2 record, or none for the one that says
+    /// the peer's key is in use. That comes once, when this side has the key
+    /// too: taken any earlier, it would have let others choose the keys
+    /// (CVE-2014-0224). No message is half read then, as the last one ended
+    /// its record.
+    fn open_tls12<'r>(
+        &mut self,
+        outer: Kind,
+        header: [u8; HEADER],
+        body: &'r mut [u8],
+    ) -> Result<Option<(Kind, &'r mut [u8])>, Error> {
+        match (outer, &mut self.opener) {
+            (Kind::ChangeCipherSpec, None) if *body == *COMPATIBILITY => {
+                self.opener = Some(self.next.take().ok_or(Error::Unexpected)?);
+                Ok(None)
+            }
+            (Kind::Handshake, None) if self.next.is_none() => Ok(Some((outer, body))),
+            (Kind::Alert, None) => Ok(Some((outer, body))),
+            (_, Some(opener)) => opener.open(outer, &header, body).map(Some),
+            _ => Err(Error::Unexpected),
+        }
     }
 
     /// One more record behind those already in `out`.
@@ -86,7 +131,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
         Ok(())
     }
 
-    /// This side's Finished, over everything before it.
+    /// This side's TLS 1.3 Finished, over everything before it.
     pub(crate) fn finished(
         &mut self,
         transcript: &mut Transcript,
@@ -98,6 +143,26 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
             w.bytes(&[FINISHED])?;
             w.run24(|w| w.bytes(verify.as_bytes()))
         })
+    }
+
+    /// The same in TLS 1.2.
+    pub(crate) fn finished_tls12(
+        &mut self,
+        transcript: &mut Transcript,
+        master: &MasterSecret,
+        side: Side,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let verify = master.finished(side, &transcript.digest()?);
+        let said = self.say(transcript, out, |w| {
+            w.bytes(&[FINISHED])?;
+            w.run24(|w| w.bytes(&verify))
+        });
+        if said.is_err() {
+            // The ChangeCipherSpec is lost with it: the peer knows of no key.
+            self.sealer = None;
+        }
+        said
     }
 
     /// Say one handshake message, in the clear before there are keys, and add

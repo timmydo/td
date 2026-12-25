@@ -1,5 +1,7 @@
-//! Handshake signatures (RFC 8446 4.2.3, 4.4.3).
+//! Handshake signatures (RFC 8446 4.2.3, 4.4.3, RFC 8422 5.4).
 use super::codec::{Short, Writer};
+use super::message_tls12::{ServerKeyExchange, MAX_PARAMS};
+use super::suite::Signer;
 use super::Error;
 use td_primitives::ec::p256::SecretKey;
 use td_x509::{Algorithm, PublicKey};
@@ -86,6 +88,52 @@ pub(crate) fn verify(
     let signed = signed(side, transcript)?;
     key.verify(scheme.algorithm, signed.as_bytes(), signature)
         .map_err(|_| Error::Signature)
+}
+
+/// What a TLS 1.2 server signs: both randoms and its share (RFC 8422 5.4).
+const MAX_EXCHANGE: usize = 2 * 32 + MAX_PARAMS;
+
+pub(crate) fn exchanged(
+    [client, server]: [&[u8; 32]; 2],
+    params: &[u8],
+) -> Result<Short<MAX_EXCHANGE>, Error> {
+    let mut bytes = [0; MAX_EXCHANGE];
+    let mut w = Writer::new(&mut bytes);
+    w.bytes(client)?;
+    w.bytes(server)?;
+    w.bytes(params)?;
+    let length = w.len();
+    Short::new(bytes.get(..length).unwrap_or(&[]))
+}
+
+/// Whether `key` signed this exchange, and is of the suite's kind. TLS 1.2
+/// ties no curve to a hash, and has RSA's older padding too.
+pub(crate) fn verify_exchange(
+    key: &PublicKey<'_>,
+    signer: Signer,
+    randoms: [&[u8; 32]; 2],
+    exchange: &ServerKeyExchange<'_>,
+) -> Result<(), Error> {
+    let own = match key {
+        PublicKey::P256(_) | PublicKey::P384(_) | PublicKey::P521(_) | PublicKey::Ed25519(_) => {
+            Signer::Ecdsa
+        }
+        PublicKey::Rsa(_) => Signer::Rsa,
+    };
+    let scheme = SCHEMES
+        .iter()
+        .find(|scheme| scheme.code == exchange.scheme)
+        .ok_or(Error::Illegal)?;
+    if own != signer {
+        return Err(Error::Illegal);
+    }
+    let signed = exchanged(randoms, exchange.params)?;
+    key.verify(scheme.algorithm, signed.as_bytes(), exchange.signature)
+        .map_err(|error| match error {
+            // Not a scheme for this key.
+            td_x509::Error::Unsupported => Error::Illegal,
+            _ => Error::Signature,
+        })
 }
 
 /// A server's signature over this transcript, by `SERVER_SCHEME`. Its nonce is

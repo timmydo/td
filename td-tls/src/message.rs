@@ -2,8 +2,9 @@
 //! before it returns a part of one.
 use super::codec::{Reader, Writer};
 use super::exchange::Group;
+use super::message_tls12;
 use super::signature::SCHEMES;
-use super::suite::Suite;
+use super::suite::{Suite, Version};
 use super::Error;
 use td_primitives::sha::{Digest, Sha256};
 use td_x509::ServerName;
@@ -20,10 +21,10 @@ pub(crate) const CERTIFICATE_VERIFY: u8 = 15;
 pub(crate) const FINISHED: u8 = 20;
 pub(crate) const KEY_UPDATE: u8 = 24;
 
-const SERVER_NAME: u16 = 0;
-const SUPPORTED_GROUPS: u16 = 10;
+pub(crate) const SERVER_NAME: u16 = 0;
+pub(crate) const SUPPORTED_GROUPS: u16 = 10;
 const SIGNATURE_ALGORITHMS: u16 = 13;
-const ALPN: u16 = 16;
+pub(crate) const ALPN: u16 = 16;
 const SUPPORTED_VERSIONS: u16 = 43;
 const COOKIE: u16 = 44;
 const KEY_SHARE: u16 = 51;
@@ -43,7 +44,8 @@ pub(crate) const MAX_CERTIFICATES: usize = (1 << 24) - 1;
 /// The most extensions, or key shares, in one message, several times what any peer sends.
 const MAX_EXTENSIONS: usize = 64;
 
-const LEGACY_VERSION: u16 = 0x0303;
+/// TLS 1.2's, which TLS 1.3 gives where that had it.
+pub(crate) const LEGACY_VERSION: u16 = 0x0303;
 const TLS13: u16 = 0x0304;
 
 /// The longest HelloRetryRequest cookie sent back.
@@ -91,6 +93,7 @@ impl Alpn {
 }
 
 pub(crate) struct ClientHello<'a> {
+    pub(crate) oldest: Version,
     pub(crate) random: &'a [u8; 32],
     pub(crate) session: &'a [u8; 32],
     /// A DNS name; an address is not sent.
@@ -102,7 +105,7 @@ pub(crate) struct ClientHello<'a> {
     pub(crate) cookie: &'a [u8],
 }
 
-fn extension(
+pub(crate) fn say_extension(
     w: &mut Writer<'_>,
     kind: u16,
     fill: impl FnOnce(&mut Writer<'_>) -> Result<(), Error>,
@@ -118,29 +121,50 @@ impl ClientHello<'_> {
             w.u16(LEGACY_VERSION)?;
             w.bytes(self.random)?;
             w.run8(|w| w.bytes(self.session))?;
-            w.run16(|w| Suite::ALL.iter().try_for_each(|suite| w.u16(suite.code())))?;
+            w.run16(|w| {
+                Suite::ALL
+                    .iter()
+                    .try_for_each(|suite| w.u16(suite.code()))?;
+                let mut older = Suite::TLS12.iter().filter(|_| self.has_tls12());
+                older.try_for_each(|(code, ..)| w.u16(*code))
+            })?;
             // Null compression alone.
             w.bytes(&[1, 0])?;
             w.run16(|w| self.extensions(w))
         })
     }
 
+    fn has_tls12(&self) -> bool {
+        self.oldest == Version::Tls12
+    }
+
     fn extensions(&self, w: &mut Writer<'_>) -> Result<(), Error> {
         if let Some(host) = self.host {
-            extension(w, SERVER_NAME, |w| {
+            say_extension(w, SERVER_NAME, |w| {
                 w.run16(|w| {
                     w.bytes(&[0])?;
                     w.run16(|w| w.bytes(host.as_bytes()))
                 })
             })?;
         }
-        extension(w, SUPPORTED_VERSIONS, |w| w.run8(|w| w.u16(TLS13)))?;
-        extension(w, SUPPORTED_GROUPS, |w| {
+        say_extension(w, SUPPORTED_VERSIONS, |w| {
+            w.run8(|w| {
+                w.u16(TLS13)?;
+                if self.has_tls12() {
+                    w.u16(LEGACY_VERSION)?;
+                }
+                Ok(())
+            })
+        })?;
+        if self.has_tls12() {
+            message_tls12::offer(w)?;
+        }
+        say_extension(w, SUPPORTED_GROUPS, |w| {
             w.run16(|w| Group::ALL.iter().try_for_each(|group| w.u16(group.code())))
         })?;
         schemes(w)?;
         if self.alpn != Alpn::None {
-            extension(w, ALPN, |w| {
+            say_extension(w, ALPN, |w| {
                 w.run16(|w| {
                     let mut names = self.alpn.taken().iter();
                     names.try_for_each(|protocol| w.run8(|w| w.bytes(protocol.name())))
@@ -148,9 +172,9 @@ impl ClientHello<'_> {
             })?;
         }
         if !self.cookie.is_empty() {
-            extension(w, COOKIE, |w| w.run16(|w| w.bytes(self.cookie)))?;
+            say_extension(w, COOKIE, |w| w.run16(|w| w.bytes(self.cookie)))?;
         }
-        extension(w, KEY_SHARE, |w| {
+        say_extension(w, KEY_SHARE, |w| {
             w.run16(|w| {
                 w.u16(self.group.code())?;
                 w.run16(|w| w.bytes(self.share))
@@ -160,7 +184,7 @@ impl ClientHello<'_> {
 }
 
 /// Every extension of a list to `each`, none of them twice, known or not.
-fn extensions<'a>(
+pub(crate) fn extensions<'a>(
     list: &'a [u8],
     mut each: impl FnMut(u16, &'a [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -195,10 +219,10 @@ impl Seen {
 
 /// A list of 16-bit codes, some at least.
 #[derive(Clone, Copy)]
-struct Codes<'a>(&'a [[u8; 2]]);
+pub(crate) struct Codes<'a>(&'a [[u8; 2]]);
 
 impl<'a> Codes<'a> {
-    fn new(list: &'a [u8]) -> Result<Self, Error> {
+    pub(crate) fn new(list: &'a [u8]) -> Result<Self, Error> {
         let (codes, half) = list.as_chunks();
         if codes.is_empty() || !half.is_empty() {
             return Err(Error::Decode);
@@ -207,7 +231,7 @@ impl<'a> Codes<'a> {
     }
 
     /// An extension that is one list, behind a 16-bit length.
-    fn whole(value: &'a [u8]) -> Result<Self, Error> {
+    pub(crate) fn whole(value: &'a [u8]) -> Result<Self, Error> {
         let mut value = Reader::new(value);
         let list = value.run16()?;
         value.end()?;
@@ -456,8 +480,8 @@ fn answer(
         w.u16(suite.code())?;
         w.bytes(&[0])?;
         w.run16(|w| {
-            extension(w, SUPPORTED_VERSIONS, |w| w.u16(TLS13))?;
-            extension(w, KEY_SHARE, share)
+            say_extension(w, SUPPORTED_VERSIONS, |w| w.u16(TLS13))?;
+            say_extension(w, KEY_SHARE, share)
         })
     })
 }
@@ -497,10 +521,10 @@ pub(crate) fn server_extensions(
     w.run24(|w| {
         w.run16(|w| {
             if named {
-                extension(w, SERVER_NAME, |_| Ok(()))?;
+                say_extension(w, SERVER_NAME, |_| Ok(()))?;
             }
             if let Some(protocol) = protocol {
-                extension(w, ALPN, |w| {
+                say_extension(w, ALPN, |w| {
                     w.run16(|w| w.run8(|w| w.bytes(protocol.name())))
                 })?;
             }
@@ -545,7 +569,7 @@ pub(crate) fn verify(w: &mut Writer<'_>, scheme: u16, signature: &[u8]) -> Resul
 }
 
 fn schemes(w: &mut Writer<'_>) -> Result<(), Error> {
-    extension(w, SIGNATURE_ALGORITHMS, |w| {
+    say_extension(w, SIGNATURE_ALGORITHMS, |w| {
         w.run16(|w| SCHEMES.iter().try_for_each(|scheme| w.u16(scheme.code)))
     })
 }
@@ -564,6 +588,8 @@ pub(crate) enum ServerHello<'a> {
         group: Option<Group>,
         cookie: &'a [u8],
     },
+    /// One of TLS 1.2, or older: to be read as `message_tls12` does.
+    Older,
 }
 
 impl<'a> ServerHello<'a> {
@@ -589,7 +615,10 @@ impl<'a> ServerHello<'a> {
             Ok(())
         })?;
         // The version first: under another, the rest means something else.
-        let mut version = Reader::new(version.ok_or(Error::Version)?);
+        let Some(version) = version else {
+            return Ok(Self::Older);
+        };
+        let mut version = Reader::new(version);
         let chosen = version.u16()?;
         version.end()?;
         if chosen != TLS13 || legacy != LEGACY_VERSION {
@@ -665,18 +694,23 @@ pub(crate) fn encrypted_extensions(
         // A hint for later connections, which td has no use for.
         SUPPORTED_GROUPS => Codes::whole(value).map(|_| ()),
         ALPN if alpn != Alpn::None => {
-            let mut value = Reader::new(value);
-            let mut names = Reader::new(value.run16()?);
-            value.end()?;
-            let chosen = names.run8()?;
-            names.end()?;
-            let offered = alpn.taken().iter().find(|own| own.name() == chosen);
-            protocol = Some(*offered.ok_or(Error::Illegal)?);
+            protocol = Some(chosen_protocol(value, alpn)?);
             Ok(())
         }
         _ => Err(Error::Extension),
     })?;
     Ok(protocol)
+}
+
+/// The one protocol a server's ALPN extension names, of those offered.
+pub(crate) fn chosen_protocol(value: &[u8], alpn: Alpn) -> Result<Protocol, Error> {
+    let mut value = Reader::new(value);
+    let mut names = Reader::new(value.run16()?);
+    value.end()?;
+    let chosen = names.run8()?;
+    names.end()?;
+    let offered = alpn.taken().iter().find(|own| own.name() == chosen);
+    offered.copied().ok_or(Error::Illegal)
 }
 
 /// Checked only for form: td has no client certificate to choose.
@@ -706,12 +740,18 @@ pub(crate) fn is_empty_certificate(body: &[u8]) -> bool {
 
 /// A Certificate message's certificates in DER, the leaf first.
 #[derive(Clone)]
-pub struct Certificates<'a>(Reader<'a>);
+pub struct Certificates<'a> {
+    list: Reader<'a>,
+    version: Version,
+}
 
 impl<'a> Certificates<'a> {
-    pub(crate) fn parse(body: &'a [u8]) -> Result<Self, Error> {
+    pub(crate) fn parse(body: &'a [u8], version: Version) -> Result<Self, Error> {
         let mut body = Reader::new(body);
-        let context = body.run8()?;
+        let context = match version {
+            Version::Tls12 => &[],
+            Version::Tls13 => body.run8()?,
+        };
         let list = Reader::new(body.run24()?);
         body.end()?;
         if !context.is_empty() {
@@ -722,17 +762,17 @@ impl<'a> Certificates<'a> {
         }
         let mut entries = list;
         while !entries.is_empty() {
-            Self::entry(&mut entries)?;
+            Self::entry(&mut entries, version)?;
         }
-        Ok(Self(list))
+        Ok(Self { list, version })
     }
 
-    fn entry(list: &mut Reader<'a>) -> Result<&'a [u8], Error> {
+    fn entry(list: &mut Reader<'a>, version: Version) -> Result<&'a [u8], Error> {
         let certificate = list.run24()?;
         if certificate.is_empty() {
             return Err(Error::Decode);
         }
-        if !list.run16()?.is_empty() {
+        if version == Version::Tls13 && !list.run16()?.is_empty() {
             // Stapled responses and timestamps, which were not asked for.
             return Err(Error::Extension);
         }
@@ -745,7 +785,7 @@ impl<'a> Iterator for Certificates<'a> {
 
     fn next(&mut self) -> Option<&'a [u8]> {
         // `parse` has read every entry, so an error is only the end.
-        Self::entry(&mut self.0).ok()
+        Self::entry(&mut self.list, self.version).ok()
     }
 }
 

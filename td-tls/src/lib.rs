@@ -6,6 +6,7 @@
 //! mount this file as a module of their own.
 
 mod client;
+mod client_tls12;
 mod codec;
 mod connection;
 mod entropy;
@@ -13,7 +14,9 @@ mod error;
 mod exchange;
 mod joiner;
 mod message;
+mod message_tls12;
 mod peer;
+mod prf;
 mod proof;
 mod record;
 mod schedule;
@@ -33,4 +36,4 @@ pub use peer::{Established, Peer, Progress};
 pub use proof::Trust;
 pub use record::{frame, MAX_CONTENT, MAX_RECORD};
 pub use server::{Identity, ServerHandshake, Service, MAX_CHAIN, MAX_SERVER_FLIGHT};
-pub use suite::Suite;
+pub use suite::{Suite, Version};

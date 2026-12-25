@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod client;
+mod client_tls12;
 #[allow(dead_code)]
 #[path = "../../../td-x509/tests/mint/mod.rs"]
 mod mint;
@@ -13,7 +14,8 @@ mod server;
 mod sign;
 mod trace;
 
-use super::record::{self, Kind, Opener, Sealer, OVERHEAD};
+use super::connection::{Connection, Received};
+use super::record::{self, Kind, Opener, Sealer, OVERHEAD_TLS12};
 use super::suite::Suite;
 use super::Error;
 use mint::Cert;
@@ -185,14 +187,26 @@ fn records(mut bytes: &[u8]) -> Vec<Vec<u8>> {
 }
 
 fn seal(sealer: &mut Sealer, kind: Kind, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![0; content.len() + OVERHEAD];
-    sealer.seal(kind, content, &mut out).unwrap();
+    let mut out = vec![0; content.len() + OVERHEAD_TLS12];
+    let length = sealer.seal(kind, content, &mut out).unwrap();
+    out.truncate(length);
     out
 }
 
 fn open(opener: &mut Opener, record: &[u8]) -> (Kind, Vec<u8>) {
     let mut record = record.to_vec();
-    let (_, header, body) = record::split(&mut record).unwrap();
-    let (kind, content) = opener.open(&header, body).unwrap();
+    let (outer, header, body) = record::split(&mut record).unwrap();
+    let (kind, content) = opener.open(outer, &header, body).unwrap();
     (kind, content.to_vec())
+}
+
+/// Lend a connection one record, for its data if it has any.
+fn deliver(connection: &mut Connection, record: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    let mut record = record.to_vec();
+    match connection.receive(&mut record, &mut [0; 64]) {
+        Ok(Received::Data(data)) => Ok(Some(data.to_vec())),
+        Ok(Received::Nothing) => Ok(None),
+        Ok(Received::Closed) => Err(Error::Closed),
+        Err(failure) => Err(failure.error),
+    }
 }

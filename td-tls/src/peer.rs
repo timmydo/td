@@ -1,7 +1,7 @@
 //! What a handshake gives its caller.
 use super::connection::Connection;
 use super::message::{Certificates, Protocol, HEADER};
-use super::suite::Suite;
+use super::suite::{Suite, Version};
 use super::Error;
 
 /// What one record led to, and how much of the caller's output to send.
@@ -23,11 +23,23 @@ pub struct Established<S> {
 pub struct Peer<S> {
     storage: S,
     kept: usize,
+    version: Version,
+}
+
+/// What a message leads to.
+#[allow(clippy::large_enum_variant)] // As above.
+pub(crate) enum Next<T> {
+    State(T),
+    Done(Connection, Option<Protocol>, Suite),
 }
 
 impl<S: AsRef<[u8]>> Peer<S> {
-    pub(crate) fn new((storage, kept): (S, usize)) -> Self {
-        Self { storage, kept }
+    pub(crate) fn new((storage, kept): (S, usize), version: Version) -> Self {
+        Self {
+            storage,
+            kept,
+            version,
+        }
     }
 
     /// In DER, the leaf first, as presented. None is `None`: a client that was
@@ -37,7 +49,7 @@ impl<S: AsRef<[u8]>> Peer<S> {
             return Ok(None);
         }
         let body = self.storage.as_ref().get(HEADER..self.kept);
-        Certificates::parse(body.ok_or(Error::Decode)?).map(Some)
+        Certificates::parse(body.ok_or(Error::Decode)?, self.version).map(Some)
     }
 
     pub fn into_storage(self) -> S {

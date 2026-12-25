@@ -28,12 +28,13 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 use td_tls::{
     frame, Alpn, ClientHandshake, Connection, Entropy, Error as TlsError, Established, Failure,
-    Identity, Progress, Protocol, Received, ServerHandshake, Service, Suite, Trust, MAX_CONTENT,
-    MAX_FLIGHT, MAX_RECORD, MAX_SERVER_FLIGHT,
+    Identity, Progress, Protocol, Received, ServerHandshake, Service, Suite, Trust, Version,
+    MAX_CONTENT, MAX_FLIGHT, MAX_RECORD, MAX_SERVER_FLIGHT,
 };
 
 const OLDER: &[&rustls::SupportedProtocolVersion] = &[&TLS12];
 const NEWER: &[&rustls::SupportedProtocolVersion] = &[&TLS13];
+const BOTH: &[&rustls::SupportedProtocolVersion] = &[&TLS12, &TLS13];
 /// 2030-01-01.
 const NOW: u64 = 1_893_456_000;
 
@@ -146,6 +147,15 @@ type Done = (Established<Vec<u8>>, ServerConnection, Vec<u8>);
 
 /// Run a handshake for `name`; what is left is what the server sent after it.
 fn connect(server: Server, name: &str, alpn: Alpn) -> Result<Done, (Failure, rustls::Error)> {
+    connect_from(Version::Tls13, server, name, alpn)
+}
+
+fn connect_from(
+    oldest: Version,
+    server: Server,
+    name: &str,
+    alpn: Alpn,
+) -> Result<Done, (Failure, rustls::Error)> {
     let root = Cert::authority("root", 9, "root", 9).der();
     let anchors = [Anchor::from_certificate(&root).unwrap()];
     let trust = Trust {
@@ -156,6 +166,7 @@ fn connect(server: Server, name: &str, alpn: Alpn) -> Result<Done, (Failure, rus
     let mut out = [0; MAX_FLIGHT];
     let (mut handshake, length) = ClientHandshake::start(
         &ServerName::parse(name).unwrap(),
+        oldest,
         alpn,
         Entropy::system().unwrap(),
         vec![0; 1 << 16],
@@ -218,7 +229,8 @@ fn write<T: SideData>(
     heard
 }
 
-/// Data both ways, across key updates of either side, to an orderly close.
+/// Data both ways, across key updates of either side if the version has them,
+/// to an orderly close.
 fn converse<T: SideData>(mut connection: Connection, server: &mut ConnectionCommon<T>) {
     let long: Vec<u8> = (0..40_000u32).map(|n| (n % 251) as u8).collect();
     for round in 0..2 {
@@ -229,6 +241,9 @@ fn converse<T: SideData>(mut connection: Connection, server: &mut ConnectionComm
         }
         let said = drain(server);
         assert_eq!(read(&mut connection, said), long, "{round}");
+        if connection.version() == Version::Tls12 {
+            continue;
+        }
         // Asks for ours in return.
         server.refresh_traffic_keys().unwrap();
         let said = drain(server);
@@ -291,6 +306,85 @@ fn every_suite_and_group_carries_data() {
             converse(connection, &mut server);
         }
     }
+}
+
+/// With the ECDSA suites, as the mint has no RSA key; td-tls's own tests have
+/// the rest.
+#[test]
+fn an_older_server_in_every_group() {
+    for (suite, ours) in [
+        (
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            Suite::Aes256GcmSha384,
+        ),
+        (
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            Suite::Aes128GcmSha256,
+        ),
+        (
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            Suite::ChaCha20Poly1305Sha256,
+        ),
+    ] {
+        for group in [
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ] {
+            let server = Server {
+                suite: Some(suite),
+                group: Some(group),
+                asks: group == NamedGroup::secp256r1,
+                alpn: vec![b"h2".to_vec()],
+                versions: OLDER,
+            };
+            let alpn = Alpn::Http2OrHttp1;
+            let done = connect_from(Version::Tls12, server, "host.example", alpn);
+            let (established, mut server, said) = done.ok().unwrap();
+            assert!(said.is_empty());
+            assert_eq!(established.suite, ours);
+            assert_eq!(established.protocol, Some(Protocol::Http2));
+            assert_eq!(established.connection.version(), Version::Tls12);
+            assert_eq!(server.protocol_version(), Some(ProtocolVersion::TLSv1_2));
+            assert_eq!(server.negotiated_cipher_suite().unwrap().suite(), suite);
+            assert_eq!(server.server_name(), Some("host.example"));
+            assert!(server.peer_certificates().is_none());
+            let presented = established.peer.certificates().unwrap().unwrap();
+            assert!(presented.eq(chain().iter().map(|der| der.as_ref())));
+            converse(established.connection, &mut server);
+        }
+    }
+}
+
+#[test]
+fn a_client_that_takes_both_versions() {
+    // The newer where the server has it, by way of a retry or not.
+    for group in [NamedGroup::X25519, NamedGroup::secp384r1] {
+        let server = Server {
+            group: Some(group),
+            versions: BOTH,
+            ..Server::ANY
+        };
+        let done = connect_from(Version::Tls12, server, "host.example", Alpn::None);
+        let (established, mut server, said) = done.ok().unwrap();
+        assert_eq!(server.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        let mut connection = established.connection;
+        assert_eq!(connection.version(), Version::Tls13);
+        assert_eq!(read(&mut connection, said), b"");
+        converse(connection, &mut server);
+    }
+    // An older one of another name hears why it is refused.
+    let server = Server {
+        versions: OLDER,
+        ..Server::ANY
+    };
+    let refused = connect_from(Version::Tls12, server, "other.example", Alpn::None);
+    let (failure, theirs) = refused.err().unwrap();
+    assert_eq!(failure.error, TlsError::Certificate(Error::Name));
+    assert_eq!(
+        theirs,
+        rustls::Error::AlertReceived(AlertDescription::BadCertificate)
+    );
 }
 
 #[test]

@@ -4,9 +4,12 @@
 //!
 //! A server that asks its client for nothing says so by `unasked`, once.
 use super::message::{certificate_verify, Certificates};
+use super::message_tls12::ServerKeyExchange;
+use super::prf::MasterSecret;
 use super::record::Opener;
 use super::schedule::Digest;
 use super::signature::{self, Side};
+use super::suite::{Signer, Version};
 use super::Error;
 use td_primitives::ct;
 use td_x509::{Anchor, Chain, ServerName, VerifiedLeaf};
@@ -33,7 +36,7 @@ impl Authenticated {
         verify: &[u8],
         transcript: &Digest,
     ) -> Result<Self, Error> {
-        let chain = Chain::parse(Certificates::parse(certificate)?)?;
+        let chain = Chain::parse(Certificates::parse(certificate, Version::Tls13)?)?;
         let leaf = chain.verify_server(trust.anchors, name, trust.now)?;
         Self::signed(leaf, Side::Server, verify, transcript)
     }
@@ -45,7 +48,7 @@ impl Authenticated {
         verify: &[u8],
         transcript: &Digest,
     ) -> Result<Self, Error> {
-        let chain = Chain::parse(Certificates::parse(certificate)?)?;
+        let chain = Chain::parse(Certificates::parse(certificate, Version::Tls13)?)?;
         let leaf = chain.verify_client(trust.anchors, trust.now)?;
         Self::signed(leaf, Side::Client, verify, transcript)
     }
@@ -53,6 +56,22 @@ impl Authenticated {
     /// A client that nobody asked who it is.
     pub(crate) fn unasked() -> Self {
         Self(())
+    }
+
+    /// A TLS 1.2 server, which signs its share of the key exchange and both
+    /// randoms rather than a transcript. `signer` is its suite's.
+    pub(crate) fn exchanged(
+        trust: &Trust<'_>,
+        name: &ServerName<'_>,
+        certificate: &[u8],
+        signer: Signer,
+        randoms: [&[u8; 32]; 2],
+        exchange: &ServerKeyExchange<'_>,
+    ) -> Result<Self, Error> {
+        let chain = Chain::parse(Certificates::parse(certificate, Version::Tls12)?)?;
+        let leaf = chain.verify_server(trust.anchors, name, trust.now)?;
+        signature::verify_exchange(leaf.public_key(), signer, randoms, exchange)?;
+        Ok(Self(()))
     }
 
     fn signed(
@@ -80,10 +99,24 @@ impl Confirmed {
         transcript: &Digest,
         body: &[u8],
     ) -> Result<Self, Error> {
-        let expected = opener.finished(transcript)?;
-        if body.len() != expected.as_bytes().len() {
+        Self::equal(opener.finished(transcript)?.as_bytes(), body)
+    }
+
+    /// The same in TLS 1.2, where `side` is the peer's.
+    pub(crate) fn tls12(
+        _peer: Authenticated,
+        master: &MasterSecret,
+        side: Side,
+        transcript: &Digest,
+        body: &[u8],
+    ) -> Result<Self, Error> {
+        Self::equal(&master.finished(side, transcript), body)
+    }
+
+    fn equal(expected: &[u8], body: &[u8]) -> Result<Self, Error> {
+        if body.len() != expected.len() {
             Err(Error::Decode)
-        } else if ct::eq(expected.as_bytes(), body) {
+        } else if ct::eq(expected, body) {
             Ok(Self(()))
         } else {
             Err(Error::Finished)

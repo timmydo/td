@@ -56,11 +56,15 @@ td-acme and td-https could do without it. The gateway does: both its ends
 are td's, so a client certificate is asked for only in TLS 1.3, where it is
 encrypted and bound to the whole transcript.
 
+A client says the oldest version it takes, and offers TLS 1.3 whatever that
+is. What the peer chose is asked of the connection.
+
 TLS 1.2 is an ECDHE key exchange with an AEAD suite and the extended master
 secret (RFC 7627), or no connection. Renegotiation is refused, and
-`renegotiation_info` is sent and checked empty (RFC 5746). A client that
-offered TLS 1.3 refuses TLS 1.2 from a server whose random carries RFC 8446
-4.1.3's downgrade mark, and td's server sets that mark.
+`renegotiation_info` is sent and checked empty (RFC 5746); a server that
+does not answer with both extensions is refused. A client refuses TLS 1.2
+from a server whose random carries RFC 8446 4.1.3's downgrade mark, or that
+has already asked for another TLS 1.3 hello, and td's server sets that mark.
 
 ### Algorithms
 
@@ -69,7 +73,7 @@ offered TLS 1.3 refuses TLS 1.2 from a server whose random carries RFC 8446
 | TLS 1.3 suites | AES-256-GCM-SHA384, AES-128-GCM-SHA256, ChaCha20-Poly1305-SHA256 |
 | TLS 1.2 suites | ECDHE-ECDSA and ECDHE-RSA with each of the same three |
 | Groups | X25519, P-256, P-384 |
-| Handshake signatures | ECDSA P-256/SHA-256, P-384/SHA-384, P-521/SHA-512; Ed25519; RSA-PSS with SHA-256, 384, 512; in TLS 1.2 also RSA PKCS#1 with those hashes |
+| Handshake signatures | ECDSA P-256/SHA-256, P-384/SHA-384, P-521/SHA-512; Ed25519; RSA-PSS with SHA-256, 384, 512; in TLS 1.2 also a curve with another of those hashes, and RSA PKCS#1 with them |
 | Certificate signatures | ECDSA on the three curves with any of the three hashes, Ed25519, RSA-PSS, RSA PKCS#1; RSA keys as `td-primitives` takes them, 2048 bits and up |
 
 The client sends an X25519 share and answers a HelloRetryRequest for the
@@ -237,9 +241,9 @@ Two kinds of state are types, not flags:
 
 - Only `Connection` can seal or open application data, and only the function
   that checks the peer's Finished makes one.
-- That function needs an `Authenticated`, which only the function that
-  verifies CertificateVerify makes. It in turn needs td-x509's
-  `VerifiedLeaf`, which only path validation makes.
+- That function needs an `Authenticated`, which only the functions that
+  verify a CertificateVerify, or a TLS 1.2 ServerKeyExchange, make. They in
+  turn need td-x509's `VerifiedLeaf`, which only path validation makes.
 
 A missing or reordered Certificate, CertificateVerify or Finished is
 therefore a program that does not compile, not a check that could be
@@ -278,6 +282,16 @@ other is an unexpected message and ends it.
 - Empty handshake and alert records are refused. A handshake message split
   over records may have nothing between its parts, and one that changes keys
   must end its record.
+- In TLS 1.2 the peer's ChangeCipherSpec is what puts its key to use. It is
+  taken once: when this side has the key too, before
+  the Finished. Earlier, it would let another choose the keys
+  (CVE-2014-0224); once this side waits for it, nothing but an alert is read
+  in the clear.
+- A TLS 1.2 record sealed with AES-GCM carries this side's sequence number as
+  its part of the nonce. What the peer carries is taken as it is, since the
+  number that orders its records is sealed with them.
+- A message after which this side speaks, or the handshake is done, ends its
+  record too.
 - At most 32 records in a row may carry no application data: empty ones,
   tickets, KeyUpdates and warnings. No RFC sets a number, so this ends
   connections RFC 8446 allows; without one a peer could hold a connection,
@@ -291,7 +305,11 @@ other is an unexpected message and ends it.
 ### After the handshake
 
 KeyUpdate is taken and, if asked for, answered before the next application
-data, however many times it was asked. `close_notify` ends the reading side.
+data, however many times it was asked. TLS 1.2 has none, and any handshake
+message after its handshake ends the connection, a HelloRequest too. Its
+warnings are let by. A key that has sealed all it may there seals only the
+`close_notify`: `send` says so, for the caller to connect again.
+`close_notify` ends the reading side.
 A caller that reaches the end of its stream without one has a truncated
 connection and is told so by asking.
 
@@ -334,7 +352,9 @@ that adds one says which were seen to fail.
   records and message parsing. They use SHA-256 only, so the SHA-384 schedule
   rests on handshakes with Rustls. Their server key is 1024-bit
   RSA, which td refuses, so its authentication is not replayed. Signature
-  and cipher vectors stay with `td-primitives`.
+  and cipher vectors stay with `td-primitives`. TLS 1.2 has only the known
+  answer for its pseudorandom function; its labels and the order of its keys
+  rest on handshakes with Rustls.
 - **x509-limbo.** C2SP's 9,810 certificate paths, BetterTLS's among them, as
   a source pin (`TRUST.md`, "Pinned upstream data"). The `td-x509-test`
   recipe runs `td-x509-limbo` over them: td judges each as the corpus asks,

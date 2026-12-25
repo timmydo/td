@@ -1,4 +1,6 @@
-//! Records (RFC 8446 5): their framing, and sealing and opening them.
+//! Records (RFC 8446 5, RFC 5246 6): their framing, and sealing and opening
+//! them.
+use super::prf::Traffic;
 use super::schedule::{Digest, Secret};
 use super::suite::Suite;
 use super::Error;
@@ -9,8 +11,11 @@ pub(crate) const HEADER: usize = 5;
 pub(crate) const TAG: usize = 16;
 /// The most content one record carries.
 pub const MAX_CONTENT: usize = 1 << 14;
-/// What a protected record is longer than its content.
+/// What a TLS 1.3 record is longer than its content.
 pub(crate) const OVERHEAD: usize = HEADER + 1 + TAG;
+/// What a TLS 1.2 record is at most.
+#[cfg(test)]
+pub(crate) const OVERHEAD_TLS12: usize = HEADER + 8 + TAG;
 /// The longest record, header included: storage for one must hold this.
 pub const MAX_RECORD: usize = HEADER + MAX_CONTENT + 256;
 /// How many records one key seals; RFC 8446 5.5 allows AES-GCM 2^24.5.
@@ -120,8 +125,54 @@ impl Drop for Cipher {
     }
 }
 
+impl Cipher {
+    /// From the octets of `key` the suite has a use for.
+    fn new(suite: Suite, key: &[u8; 32]) -> Result<Self, Error> {
+        Ok(match suite {
+            Suite::Aes256GcmSha384 => Self::Aes(AesGcm::new_256(key)),
+            Suite::Aes128GcmSha256 => {
+                Self::Aes(AesGcm::new_128(key.first_chunk().ok_or(Error::Limit)?))
+            }
+            Suite::ChaCha20Poly1305Sha256 => Self::ChaCha(*key),
+        })
+    }
+
+    fn seal(&self, nonce: &[u8; 12], with: &[u8], data: &mut [u8]) -> Result<[u8; TAG], Error> {
+        match self {
+            Self::Aes(aes) => aes.seal(nonce, with, data),
+            Self::ChaCha(key) => chacha20_poly1305::seal(key, nonce, with, data),
+        }
+        .map_err(|_| Error::Record)
+    }
+
+    fn open(
+        &self,
+        nonce: &[u8; 12],
+        with: &[u8],
+        data: &mut [u8],
+        tag: &[u8; TAG],
+    ) -> Result<(), Error> {
+        match self {
+            Self::Aes(aes) => aes.open(nonce, with, data, tag),
+            Self::ChaCha(key) => chacha20_poly1305::open(key, nonce, with, data, tag),
+        }
+        .map_err(|_| Error::Record)
+    }
+}
+
+/// Where a key came from, and so how its records look.
+enum Epoch {
+    /// The secret it was made from, and the key after it will be.
+    Tls13(Secret),
+    /// From the master secret, for good. A record carries this much of its
+    /// nonce, at the nonce's end.
+    Tls12 { carried: usize },
+}
+
 /// One direction's key, and the count its nonces come from.
 struct Keys {
+    suite: Suite,
+    epoch: Epoch,
     cipher: Cipher,
     iv: [u8; 12],
     sequence: u64,
@@ -134,36 +185,42 @@ impl Drop for Keys {
 }
 
 impl Keys {
-    fn new(suite: Suite, secret: &Secret) -> Result<Self, Error> {
-        let mut keys = Self {
-            cipher: match suite {
-                Suite::Aes128GcmSha256 => {
-                    let mut key = [0; 16];
-                    secret.fill(b"key", &mut key)?;
-                    let cipher = AesGcm::new_128(&key);
-                    ct::zero(&mut key);
-                    Cipher::Aes(cipher)
-                }
-                Suite::Aes256GcmSha384 => {
-                    let mut key = [0; 32];
-                    secret.fill(b"key", &mut key)?;
-                    let cipher = AesGcm::new_256(&key);
-                    ct::zero(&mut key);
-                    Cipher::Aes(cipher)
-                }
-                Suite::ChaCha20Poly1305Sha256 => {
-                    let mut key = Cipher::ChaCha([0; 32]);
-                    if let Cipher::ChaCha(key) = &mut key {
-                        secret.fill(b"key", key)?;
-                    }
-                    key
-                }
-            },
-            iv: [0; 12],
+    fn new(suite: Suite, epoch: Epoch, traffic: &Traffic) -> Result<Self, Error> {
+        Ok(Self {
+            suite,
+            epoch,
+            cipher: Cipher::new(suite, &traffic.key)?,
+            iv: traffic.iv,
             sequence: 0,
-        };
-        secret.fill(b"iv", &mut keys.iv)?;
-        Ok(keys)
+        })
+    }
+
+    fn tls13(suite: Suite, secret: Secret) -> Result<Self, Error> {
+        let mut traffic = Traffic::blank();
+        let (length, _) = suite.lengths();
+        let key = traffic.key.get_mut(..length).ok_or(Error::Limit)?;
+        secret.fill(b"key", key)?;
+        secret.fill(b"iv", &mut traffic.iv)?;
+        Self::new(suite, Epoch::Tls13(secret), &traffic)
+    }
+
+    fn tls12(suite: Suite, traffic: &Traffic) -> Result<Self, Error> {
+        let (_, implicit) = suite.lengths();
+        let carried = traffic.iv.len() - implicit;
+        Self::new(suite, Epoch::Tls12 { carried }, traffic)
+    }
+
+    /// The secret of a TLS 1.3 key. No other has a use for one.
+    fn secret(&self) -> Result<&Secret, Error> {
+        match &self.epoch {
+            Epoch::Tls13(secret) => Ok(secret),
+            Epoch::Tls12 { .. } => Err(Error::Unexpected),
+        }
+    }
+
+    fn update(&mut self) -> Result<(), Error> {
+        *self = Self::tls13(self.suite, self.secret()?.update()?)?;
+        Ok(())
     }
 
     /// The next record's nonce. A count is used once: it moves on whether the
@@ -177,10 +234,20 @@ impl Keys {
         }
         Ok(nonce)
     }
+
+    /// What a TLS 1.2 record is sealed with beside its content: the count and
+    /// the header it would have in the clear (RFC 5246 6.2.3.3).
+    fn beside(&self, kind: Kind, length: usize) -> Result<[u8; 8 + HEADER], Error> {
+        let mut with = [0; 8 + HEADER];
+        let count = self.sequence.to_be_bytes();
+        let from = count.into_iter().chain(head(kind, 3, length)?);
+        with.iter_mut().zip(from).for_each(|(to, from)| *to = from);
+        Ok(with)
+    }
 }
 
 /// The dummy message middleboxes want before a protected flight (RFC 8446
-/// D.4).
+/// D.4), and in TLS 1.2 what says that this side's key is in use.
 pub(crate) const COMPATIBILITY: &[u8] = &[1];
 
 pub(crate) fn compatibility(out: &mut [u8]) -> Result<usize, Error> {
@@ -188,34 +255,36 @@ pub(crate) fn compatibility(out: &mut [u8]) -> Result<usize, Error> {
 }
 
 /// Protects what this side sends.
-pub(crate) struct Sealer {
-    suite: Suite,
-    secret: Secret,
-    keys: Keys,
-}
+pub(crate) struct Sealer(Keys);
 
 impl Sealer {
     pub(crate) fn new(suite: Suite, secret: Secret) -> Result<Self, Error> {
-        Ok(Self {
-            suite,
-            keys: Keys::new(suite, &secret)?,
-            secret,
-        })
+        Keys::tls13(suite, secret).map(Self)
     }
 
-    /// This side's Finished, whose key comes from its handshake secret.
+    pub(crate) fn tls12(suite: Suite, traffic: &Traffic) -> Result<Self, Error> {
+        Keys::tls12(suite, traffic).map(Self)
+    }
+
+    /// This side's Finished in TLS 1.3, whose key comes from its handshake
+    /// secret.
     pub(crate) fn finished(&self, transcript: &Digest) -> Result<Digest, Error> {
-        self.secret.finished(transcript)
+        self.0.secret()?.finished(transcript)
     }
 
-    /// Whether the key has sealed all it may but the KeyUpdate that replaces it.
+    /// Whether the key has sealed all it may but one record: the KeyUpdate
+    /// that replaces it, or in TLS 1.2 the close_notify.
     pub(crate) fn is_spent(&self) -> bool {
-        self.keys.sequence >= MAX_SEALED - 1
+        self.0.sequence >= MAX_SEALED - 1
+    }
+
+    /// Whether another key can take over from this one.
+    pub(crate) fn has_next(&self) -> bool {
+        matches!(self.0.epoch, Epoch::Tls13(_))
     }
 
     pub(crate) fn update(&mut self) -> Result<(), Error> {
-        *self = Self::new(self.suite, self.secret.update()?)?;
-        Ok(())
+        self.0.update()
     }
 
     /// One record of `content` in `out`, unpadded, and its length.
@@ -228,71 +297,93 @@ impl Sealer {
         if content.len() > MAX_CONTENT {
             return Err(Error::Overflow);
         }
-        if self.keys.sequence >= MAX_SEALED {
+        if self.0.sequence >= MAX_SEALED {
             return Err(Error::Limit);
         }
-        let whole = content.len() + OVERHEAD;
+        // Before the content, or behind it as TLS 1.3's hidden kind.
+        let (before, behind) = match self.0.epoch {
+            Epoch::Tls13(_) => (0, 1),
+            Epoch::Tls12 { carried } => (carried, 0),
+        };
+        let whole = HEADER + before + content.len() + behind + TAG;
         let (header, rest) = out
             .get_mut(..whole)
             .and_then(|out| out.split_first_chunk_mut::<HEADER>())
             .ok_or(Error::Buffer)?;
-        let (inner, tag) = rest.split_last_chunk_mut::<TAG>().ok_or(Error::Buffer)?;
-        *header = head(Kind::Application, 3, inner.len() + TAG)?;
-        let (last, body) = inner.split_last_mut().ok_or(Error::Buffer)?;
-        *last = kind.code();
-        for (to, from) in body.iter_mut().zip(content) {
+        let (rest, tag) = rest.split_last_chunk_mut::<TAG>().ok_or(Error::Buffer)?;
+        let (explicit, inner) = rest.split_at_mut_checked(before).ok_or(Error::Buffer)?;
+        let last = [kind.code()];
+        for (to, from) in inner.iter_mut().zip(content.iter().chain(&last)) {
             *to = *from;
         }
-        let nonce = self.keys.nonce()?;
-        *tag = match &self.keys.cipher {
-            Cipher::Aes(aes) => aes.seal(&nonce, header, inner),
-            Cipher::ChaCha(key) => chacha20_poly1305::seal(key, &nonce, header, inner),
-        }
-        .map_err(|_| Error::Record)?;
+        let length = whole - HEADER;
+        *tag = match self.0.epoch {
+            Epoch::Tls13(_) => {
+                *header = head(Kind::Application, 3, length)?;
+                let nonce = self.0.nonce()?;
+                self.0.cipher.seal(&nonce, header, inner)?
+            }
+            Epoch::Tls12 { .. } => {
+                *header = head(kind, 3, length)?;
+                let with = self.0.beside(kind, content.len())?;
+                let nonce = self.0.nonce()?;
+                for (to, from) in explicit.iter_mut().rev().zip(nonce.iter().rev()) {
+                    *to = *from;
+                }
+                self.0.cipher.seal(&nonce, &with, inner)?
+            }
+        };
         Ok(whole)
     }
 }
 
 /// Opens what the peer sends.
-pub(crate) struct Opener {
-    suite: Suite,
-    secret: Secret,
-    keys: Keys,
-}
+pub(crate) struct Opener(Keys);
 
 impl Opener {
     pub(crate) fn new(suite: Suite, secret: Secret) -> Result<Self, Error> {
-        Ok(Self {
-            suite,
-            keys: Keys::new(suite, &secret)?,
-            secret,
-        })
+        Keys::tls13(suite, secret).map(Self)
+    }
+
+    pub(crate) fn tls12(suite: Suite, traffic: &Traffic) -> Result<Self, Error> {
+        Keys::tls12(suite, traffic).map(Self)
     }
 
     pub(crate) fn update(&mut self) -> Result<(), Error> {
-        *self = Self::new(self.suite, self.secret.update()?)?;
-        Ok(())
+        self.0.update()
     }
 
-    /// The Finished the peer must send.
+    /// The Finished the peer must send in TLS 1.3.
     pub(crate) fn finished(&self, transcript: &Digest) -> Result<Digest, Error> {
-        self.secret.finished(transcript)
+        self.0.secret()?.finished(transcript)
     }
 
-    /// Open one protected record's body where it lies: its content, and the
-    /// kind that was sealed with it.
+    /// Open one protected record's body where it lies: its content, and its
+    /// kind, which TLS 1.3 seals with it and TLS 1.2 says outside.
     pub(crate) fn open<'r>(
+        &mut self,
+        outer: Kind,
+        header: &[u8; HEADER],
+        body: &'r mut [u8],
+    ) -> Result<(Kind, &'r mut [u8]), Error> {
+        match (&self.0.epoch, outer) {
+            (Epoch::Tls13(_), Kind::Application) => self.open_tls13(header, body),
+            (Epoch::Tls12 { carried }, Kind::Application | Kind::Handshake | Kind::Alert) => {
+                let carried = *carried;
+                self.open_tls12(outer, carried, body)
+            }
+            _ => Err(Error::Unexpected),
+        }
+    }
+
+    fn open_tls13<'r>(
         &mut self,
         header: &[u8; HEADER],
         body: &'r mut [u8],
     ) -> Result<(Kind, &'r mut [u8]), Error> {
         let (inner, tag) = body.split_last_chunk_mut::<TAG>().ok_or(Error::Record)?;
-        let nonce = self.keys.nonce()?;
-        match &self.keys.cipher {
-            Cipher::Aes(aes) => aes.open(&nonce, header, inner, tag),
-            Cipher::ChaCha(key) => chacha20_poly1305::open(key, &nonce, header, inner, tag),
-        }
-        .map_err(|_| Error::Record)?;
+        let nonce = self.0.nonce()?;
+        self.0.cipher.open(&nonce, header, inner, tag)?;
         if inner.len() > MAX_CONTENT + 1 {
             return Err(Error::Overflow);
         }
@@ -307,20 +398,41 @@ impl Opener {
             Some(kind) => Ok((kind?, content)),
         }
     }
+
+    fn open_tls12<'r>(
+        &mut self,
+        kind: Kind,
+        carried: usize,
+        body: &'r mut [u8],
+    ) -> Result<(Kind, &'r mut [u8]), Error> {
+        let (explicit, rest) = body.split_at_mut_checked(carried).ok_or(Error::Record)?;
+        let (content, tag) = rest.split_last_chunk_mut::<TAG>().ok_or(Error::Record)?;
+        if content.len() > MAX_CONTENT {
+            return Err(Error::Overflow);
+        }
+        let with = self.0.beside(kind, content.len())?;
+        // What the peer carries is its to choose; the count is sealed anyway.
+        let mut nonce = self.0.nonce()?;
+        for (to, from) in nonce.iter_mut().rev().zip(explicit.iter().rev()) {
+            *to = *from;
+        }
+        self.0.cipher.open(&nonce, &with, content, tag)?;
+        Ok((kind, content))
+    }
 }
 
 #[cfg(test)]
 impl Sealer {
     /// As if there were so many records left to seal.
     pub(crate) fn wear(&mut self, left: u64) {
-        self.keys.sequence = MAX_SEALED - left;
+        self.0.sequence = MAX_SEALED - left;
     }
 }
 
 #[cfg(test)]
 impl Opener {
-    pub(crate) fn wear(&mut self) {
-        self.keys.sequence = MAX_SEALED - 1;
+    pub(crate) fn wear(&mut self, left: u64) {
+        self.0.sequence = MAX_SEALED - left;
     }
 }
 
@@ -357,21 +469,18 @@ mod tests {
 
     fn opened(opener: &mut Opener, record: &[u8]) -> Result<(Kind, Vec<u8>), Error> {
         let mut record = record.to_vec();
-        let (_, header, body) = split(&mut record)?;
-        let (kind, content) = opener.open(&header, body)?;
+        let (outer, header, body) = split(&mut record)?;
+        let (kind, content) = opener.open(outer, &header, body)?;
         Ok((kind, content.to_vec()))
     }
 
     /// A record of this inner plaintext, padding and all.
     fn inner(suite: Suite, inner: &[u8]) -> Vec<u8> {
-        let mut keys = Keys::new(suite, &secret(suite)).unwrap();
+        let mut keys = Keys::tls13(suite, secret(suite)).unwrap();
         let header = head(Kind::Application, 3, inner.len() + TAG).unwrap();
         let mut body = inner.to_vec();
         let nonce = keys.nonce().unwrap();
-        let tag = match &keys.cipher {
-            Cipher::Aes(aes) => aes.seal(&nonce, &header, &mut body),
-            Cipher::ChaCha(key) => chacha20_poly1305::seal(key, &nonce, &header, &mut body),
-        };
+        let tag = keys.cipher.seal(&nonce, &header, &mut body);
         [&header[..], &body, &tag.unwrap()].concat()
     }
 
@@ -422,6 +531,109 @@ mod tests {
                 sealer.seal(Kind::Application, &[0; 3], &mut [0; 2 + OVERHEAD]),
                 Err(Error::Buffer)
             );
+        }
+    }
+
+    fn older(suite: Suite) -> (Sealer, Opener) {
+        let traffic = || Traffic {
+            key: [0x11; 32],
+            iv: [0x22; 12],
+        };
+        (
+            Sealer::tls12(suite, &traffic()).unwrap(),
+            Opener::tls12(suite, &traffic()).unwrap(),
+        )
+    }
+
+    /// The layout and nonce of RFC 5288 3 and of RFC 7905 2, and the rest of
+    /// RFC 5246 6.2.3.3, made from the ciphers alone.
+    #[test]
+    fn a_tls12_record_is_as_the_rfcs_have_it() {
+        for suite in Suite::ALL {
+            let (mut sealer, mut opener) = older(*suite);
+            for (sequence, kind) in [(0, Kind::Handshake), (1, Kind::Application)] {
+                let count = u64::to_be_bytes(sequence);
+                let mut nonce = [0x22; 12];
+                for (to, count) in nonce[4..].iter_mut().zip(count) {
+                    *to ^= count;
+                }
+                let with = [&count[..], &[kind.code(), 3, 3, 0, 5]].concat();
+                let mut data = *b"hello";
+                let short = [0x11; 16];
+                let (explicit, tag) = match suite {
+                    Suite::ChaCha20Poly1305Sha256 => {
+                        let tag = chacha20_poly1305::seal(&[0x11; 32], &nonce, &with, &mut data);
+                        (&[][..], tag.unwrap())
+                    }
+                    Suite::Aes256GcmSha384 => {
+                        let aes = AesGcm::new_256(&[0x11; 32]);
+                        (&nonce[4..], aes.seal(&nonce, &with, &mut data).unwrap())
+                    }
+                    Suite::Aes128GcmSha256 => {
+                        let aes = AesGcm::new_128(&short);
+                        (&nonce[4..], aes.seal(&nonce, &with, &mut data).unwrap())
+                    }
+                };
+                let body = [explicit, &data, &tag].concat();
+                let head = [kind.code(), 3, 3, 0, body.len() as u8];
+                let expected = [&head[..], &body].concat();
+                let mut out = [0; 64];
+                let length = sealer.seal(kind, b"hello", &mut out).unwrap();
+                assert_eq!(out[..length], expected);
+                assert_eq!(opened(&mut opener, &expected), Ok((kind, b"hello".into())));
+            }
+            assert!(!sealer.has_next());
+            assert_eq!(sealer.update(), Err(Error::Unexpected));
+        }
+    }
+
+    /// A peer may carry any nonce: what orders its records is sealed anyway.
+    #[test]
+    fn a_tls12_nonce_is_the_peers_to_choose() {
+        let (_, mut opener) = older(Suite::Aes128GcmSha256);
+        let aes = AesGcm::new_128(&[0x11; 16]);
+        let nonce = [0x22, 0x22, 0x22, 0x22, 9, 8, 7, 6, 5, 4, 3, 2];
+        let seal = |sequence: u8| {
+            let mut data = *b"hello";
+            let with = [0, 0, 0, 0, 0, 0, 0, sequence, 23, 3, 3, 0, 5];
+            let tag = aes.seal(&nonce, &with, &mut data).unwrap();
+            [&[23, 3, 3, 0, 29], &nonce[4..], &data, &tag].concat()
+        };
+        let (first, second, again) = (seal(0), seal(1), seal(1));
+        let hello = Ok((Kind::Application, b"hello".to_vec()));
+        assert_eq!(opened(&mut opener, &first), hello);
+        assert_eq!(opened(&mut opener, &second), hello);
+        assert_eq!(opened(&mut opener, &again), Err(Error::Record));
+    }
+
+    #[test]
+    fn a_changed_tls12_record_does_not_open() {
+        for suite in Suite::ALL {
+            let longest = vec![7; MAX_CONTENT];
+            let mut out = vec![0; MAX_CONTENT + 1 + OVERHEAD_TLS12];
+            let length = older(*suite).0.seal(Kind::Alert, b"content", &mut out);
+            let record = out[..length.unwrap()].to_vec();
+            assert!(opened(&mut older(*suite).1, &record).is_ok());
+            for at in 0..record.len() {
+                for bit in 0..8 {
+                    let mut changed = record.clone();
+                    changed[at] ^= 1 << bit;
+                    let result = opened(&mut older(*suite).1, &changed);
+                    // The version is sealed as it must be, whatever is said.
+                    assert!(result.is_err() || at == 2, "{at}");
+                }
+            }
+            for length in HEADER..record.len() {
+                let mut cut = record[..length].to_vec();
+                cut[4] = (length - HEADER) as u8;
+                assert!(opened(&mut older(*suite).1, &cut).is_err(), "{length}");
+            }
+            let mut sealer = older(*suite).0;
+            assert!(sealer.seal(Kind::Application, &longest, &mut out).is_ok());
+            let more = sealer.seal(Kind::Application, &[0; MAX_CONTENT + 1], &mut out);
+            assert_eq!(more, Err(Error::Overflow));
+            let small = sealer.seal(Kind::Application, b"abc", &mut [0; 3 + 20]);
+            assert_eq!(small, Err(Error::Buffer));
         }
     }
 
@@ -477,7 +689,7 @@ mod tests {
     fn a_key_wears_out() {
         let (mut sealer, _) = pair(Suite::Aes128GcmSha256);
         assert!(!sealer.is_spent());
-        sealer.keys.sequence = MAX_SEALED - 1;
+        sealer.0.sequence = MAX_SEALED - 1;
         assert!(sealer.is_spent());
         sealed(&mut sealer, Kind::Handshake, b"update");
         let mut out = [0; 64];
@@ -487,7 +699,7 @@ mod tests {
         );
         sealer.update().unwrap();
         sealed(&mut sealer, Kind::Application, b"");
-        sealer.keys.sequence = u64::MAX;
-        assert_eq!(sealer.keys.nonce(), Err(Error::Limit));
+        sealer.0.sequence = u64::MAX;
+        assert_eq!(sealer.0.nonce(), Err(Error::Limit));
     }
 }

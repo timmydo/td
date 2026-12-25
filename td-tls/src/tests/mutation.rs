@@ -1,7 +1,9 @@
 //! Every message parser over messages damaged at random, always the same way.
 //! The handshakes in `client` and `server` are given damaged ones too.
 use super::super::message::*;
+use super::super::message_tls12;
 use super::super::record;
+use super::super::suite::Version;
 use super::mutate::Mutator;
 use super::{chain, extension, message, rounds, run};
 use td_x509::DnsName;
@@ -57,11 +59,20 @@ fn read(which: usize, body: &[u8]) -> bool {
         1 | 2 => ServerHello::parse(body, &SESSION).is_ok(),
         3 => encrypted_extensions(body, true, both).is_ok(),
         4 => certificate_request(body).is_ok(),
-        5 => Certificates::parse(body).is_ok_and(|mut all| {
-            assert!(all.clone().count() > 0);
-            all.all(|der| !der.is_empty())
+        5 | 6 => {
+            let version = [Version::Tls13, Version::Tls12][which - 5];
+            Certificates::parse(body, version).is_ok_and(|mut all| {
+                assert!(all.clone().count() > 0);
+                all.all(|der| !der.is_empty())
+            })
+        }
+        7 => certificate_verify(body).is_ok(),
+        8 => message_tls12::ServerHello::parse(body, &[7; 32], true, both).is_ok(),
+        9 => message_tls12::ServerKeyExchange::parse(body).is_ok_and(|exchange| {
+            assert!(exchange.params.ends_with(exchange.share));
+            body.starts_with(exchange.params) && body.ends_with(exchange.signature)
         }),
-        _ => certificate_verify(body).is_ok(),
+        _ => message_tls12::certificate_request(body).is_ok(),
     }
 }
 
@@ -82,6 +93,13 @@ fn damaged_messages_are_survived() {
         .iter()
         .flat_map(|der| [run(3, der), vec![0, 0]].concat())
         .collect();
+    let older = [
+        extension(23, &[]),
+        extension(0xff01, &[0]),
+        extension(0, &[]),
+        extension(11, &[1, 0]),
+        extension(16, &run(2, &run(1, b"h2"))),
+    ];
     let whole = [
         client_hello(),
         answer(&[7; 32], &[version.clone(), share]),
@@ -104,10 +122,38 @@ fn damaged_messages_are_survived() {
         ),
         [&[0][..], &run(2, &extension(13, &run(2, &[4, 3])))].concat(),
         [run(1, &[]), run(3, &entries)].concat(),
+        run(
+            3,
+            &chain()
+                .iter()
+                .flat_map(|der| run(3, der))
+                .collect::<Vec<_>>(),
+        ),
         [&[4, 3][..], &run(2, &[1; 71])].concat(),
+        [
+            &[3, 3][..],
+            &[7; 32],
+            &run(1, &SESSION),
+            &[0xcc, 0xa9, 0],
+            &run(2, &older.concat()),
+        ]
+        .concat(),
+        [
+            &[3, 0, 29][..],
+            &run(1, &[9; 32]),
+            &[4, 3],
+            &run(2, &[1; 71]),
+        ]
+        .concat(),
+        [
+            run(1, &[64]),
+            run(2, &[4, 3, 8, 4]),
+            run(2, &run(2, &[0x30, 0])),
+        ]
+        .concat(),
     ];
     let mut mutator = Mutator::new(0x7d53_0001);
-    let mut parsed = [0; 7];
+    let mut parsed = [0; 11];
     let mut bytes = vec![];
     for (which, body) in whole.iter().enumerate() {
         assert!(read(which, body), "{which}");

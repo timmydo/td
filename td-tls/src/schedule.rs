@@ -51,11 +51,11 @@ impl Drop for Secret {
 }
 
 impl Secret {
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         self.bytes.get(..self.hash.len()).unwrap_or(&[])
     }
 
-    fn mac(hash: Hash, key: &[u8], parts: &[&[u8]]) -> Self {
+    pub(crate) fn mac(hash: Hash, key: &[u8], parts: &[&[u8]]) -> Self {
         let mut secret = Self { bytes: ZEROS, hash };
         match hash {
             Hash::Sha256 => {

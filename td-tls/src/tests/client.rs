@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 #![allow(clippy::type_complexity)] // Tables of closures.
 use super::super::client::{ClientHandshake, MAX_FLIGHT};
-use super::super::connection::{Connection, Failure, Received};
+use super::super::connection::{Connection, Failure};
 use super::super::entropy::Entropy;
 use super::super::exchange::{Group, KeyShare};
 use super::super::message::{Alpn, Protocol};
@@ -10,12 +10,12 @@ use super::super::peer;
 use super::super::proof::Trust;
 use super::super::record::{self, Kind, Opener, Sealer, MAX_CONTENT};
 use super::super::schedule::{HandshakeSecrets, Transcript};
-use super::super::suite::Suite;
+use super::super::suite::{Suite, Version};
 use super::super::Error;
 use super::mint::{self, Cert};
 use super::mutate::Mutator;
 use super::sign::{Hash, How, Key};
-use super::{chain, extension, message, open, records, root, rounds, run, seal};
+use super::{chain, deliver, extension, message, open, records, root, rounds, run, seal};
 use super::{chain_of, MISUSED, NOW, SESSION, SIGNATURES, SUITE};
 use td_x509::{Anchor, ServerName};
 
@@ -248,10 +248,21 @@ type Established = peer::Established<Vec<u8>>;
 type Outcome = Result<(Established, Vec<u8>), Error>;
 
 fn start(alpn: Alpn) -> (Handshake, Vec<u8>) {
+    start_from(Version::Tls13, alpn)
+}
+
+fn start_from(oldest: Version, alpn: Alpn) -> (Handshake, Vec<u8>) {
     let mut out = vec![0; MAX_FLIGHT];
     let name = ServerName::parse("host.example").unwrap();
-    let (handshake, length) =
-        ClientHandshake::start(&name, alpn, Entropy::fixed(3), vec![0; 1 << 16], &mut out).unwrap();
+    let (handshake, length) = ClientHandshake::start(
+        &name,
+        oldest,
+        alpn,
+        Entropy::fixed(3),
+        vec![0; 1 << 16],
+        &mut out,
+    )
+    .unwrap();
     out.truncate(length);
     (handshake, out)
 }
@@ -348,6 +359,12 @@ fn check_flight(server: &mut Server, flight: &[u8], compatible: bool, asked: boo
 
 #[test]
 fn every_suite_and_group_completes() {
+    for oldest in [Version::Tls13, Version::Tls12] {
+        every_suite_and_group_completes_from(oldest);
+    }
+}
+
+fn every_suite_and_group_completes_from(oldest: Version) {
     for suite in Suite::ALL {
         for (group, cookie) in [
             (None, &b""[..]),
@@ -355,7 +372,7 @@ fn every_suite_and_group_completes() {
             (Some(Group::P256), b""),
             (Some(Group::P384), &[9; 1024]),
         ] {
-            let (mut handshake, hello) = start(Alpn::Http2OrHttp1);
+            let (mut handshake, hello) = start_from(oldest, Alpn::Http2OrHttp1);
             let mut server = Server::new(*suite, &hello);
             let retried = group.is_some() || !cookie.is_empty();
             if retried {
@@ -528,6 +545,7 @@ fn a_server_of_another_name_is_refused() {
         let name = ServerName::parse(host).unwrap();
         let (handshake, length) = ClientHandshake::start(
             &name,
+            Version::Tls13,
             Alpn::None,
             Entropy::fixed(3),
             vec![0; 1 << 16],
@@ -951,6 +969,7 @@ fn storage_bounds_the_certificates() {
         let name = ServerName::parse("host.example").unwrap();
         let start = ClientHandshake::start(
             &name,
+            Version::Tls13,
             Alpn::None,
             Entropy::fixed(3),
             vec![0; storage],
@@ -978,16 +997,6 @@ fn connected() -> (Connection, Sealer, Opener) {
     let (server, outcome) = play(&flight());
     let (sealer, opener) = server.application.unwrap();
     (outcome.ok().unwrap().0.connection, sealer, opener)
-}
-
-fn deliver(connection: &mut Connection, record: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-    let mut record = record.to_vec();
-    match connection.receive(&mut record, &mut [0; 64]) {
-        Ok(Received::Data(data)) => Ok(Some(data.to_vec())),
-        Ok(Received::Nothing) => Ok(None),
-        Ok(Received::Closed) => Err(Error::Closed),
-        Err(failure) => Err(failure.error),
-    }
 }
 
 fn sent(connection: &mut Connection, data: &[u8]) -> Vec<Vec<u8>> {
@@ -1044,7 +1053,7 @@ fn a_worn_key_is_replaced() {
     let [update, record] = &sent(&mut connection, b"after")[..] else {
         panic!("not two records");
     };
-    opener.wear();
+    opener.wear(1);
     let answer = (Kind::Handshake, message(KEY_UPDATE, &[0]));
     assert_eq!(open(&mut opener, update), answer);
     opener.update().unwrap();
@@ -1216,15 +1225,18 @@ fn damaged_messages_are_survived() {
     let request = [run(1, &[]), run(2, &extension(13, &run(2, &[4, 3])))].concat();
     type Parser<'p> = &'p dyn Fn(&[u8]) -> bool;
     let both = Alpn::Http2OrHttp1;
+    // Cut before its extensions it is an older server's.
+    let is_tls13 =
+        |b: &[u8]| ServerHello::parse(b, &session).is_ok_and(|hello| hello != ServerHello::Older);
     let parsers: &[(&[u8], Parser<'_>)] = &[
-        (&greeting[4..], &|b| ServerHello::parse(b, &session).is_ok()),
-        (&retry[4..], &|b| ServerHello::parse(b, &session).is_ok()),
+        (&greeting[4..], &is_tls13),
+        (&retry[4..], &is_tls13),
         (&extensions[4..], &|b| {
             encrypted_extensions(b, true, both).is_ok()
         }),
         (&request, &|b| certificate_request(b).is_ok()),
         (&certificate[4..], &|b| {
-            Certificates::parse(b).is_ok_and(|all| all.count() > 0)
+            Certificates::parse(b, Version::Tls13).is_ok_and(|all| all.count() > 0)
         }),
         (&verify[4..], &|b| certificate_verify(b).is_ok()),
     ];
@@ -1265,7 +1277,7 @@ fn the_rfcs_messages() {
     let parsed = encrypted_extensions(&extensions[4..], true, Alpn::None);
     assert_eq!(parsed, Err(Error::Extension));
     let (certificate, rest) = rest.split_at(445);
-    let mut certificates = Certificates::parse(&certificate[4..]).unwrap();
+    let mut certificates = Certificates::parse(&certificate[4..], Version::Tls13).unwrap();
     let leaf = td_x509::Certificate::parse(certificates.next().unwrap()).unwrap();
     assert!(certificates.next().is_none());
     let key = leaf.public_key().unwrap();
@@ -1294,7 +1306,8 @@ fn a_hello_says_what_the_design_says() {
         let name = ServerName::parse(host).unwrap();
         let entropy = Entropy::fixed(1);
         let (_, length) =
-            ClientHandshake::start(&name, Alpn::None, entropy, [0; 9], &mut out).unwrap();
+            ClientHandshake::start(&name, Version::Tls13, Alpn::None, entropy, [0; 9], &mut out)
+                .unwrap();
         let sent = out[..length]
             .windows(host.len())
             .any(|part| part == host.as_bytes());
@@ -1302,7 +1315,14 @@ fn a_hello_says_what_the_design_says() {
     }
     let name = ServerName::parse("a.b").unwrap();
     let short = &mut out[1..];
-    let refused = ClientHandshake::start(&name, Alpn::None, Entropy::fixed(1), [0; 9], short);
+    let refused = ClientHandshake::start(
+        &name,
+        Version::Tls13,
+        Alpn::None,
+        Entropy::fixed(1),
+        [0; 9],
+        short,
+    );
     assert_eq!(refused.map(|_| ()).unwrap_err(), Error::Buffer);
 }
 
@@ -1312,7 +1332,8 @@ fn fixed_and_kernel_entropy() {
         let mut out = vec![0; MAX_FLIGHT];
         let name = ServerName::parse("a.b").unwrap();
         let (_, length) =
-            ClientHandshake::start(&name, Alpn::None, entropy, [0; 9], &mut out).unwrap();
+            ClientHandshake::start(&name, Version::Tls13, Alpn::None, entropy, [0; 9], &mut out)
+                .unwrap();
         out.truncate(length);
         out
     };

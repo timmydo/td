@@ -43,6 +43,8 @@ pub enum Error {
     Random,
     /// The caller's output buffer is too small.
     Buffer,
+    /// This side's key has sealed all it may, and TLS 1.2 has no next.
+    Worn,
 }
 
 pub(crate) const CLOSE_NOTIFY: u8 = 0;
@@ -65,7 +67,7 @@ impl Error {
             Self::Decode => 50,
             Self::Signature | Self::Finished => 51,
             Self::Version => 70,
-            Self::Limit | Self::Random | Self::Buffer => 80,
+            Self::Limit | Self::Random | Self::Buffer | Self::Worn => 80,
             Self::Missing => 109,
             Self::Extension => 110,
             Self::Host => 112,
@@ -98,6 +100,7 @@ impl core::fmt::Display for Error {
             Self::Limit => "TLS peer over a limit",
             Self::Random => "no randomness for TLS",
             Self::Buffer => "TLS buffer too small",
+            Self::Worn => "TLS connection has sent all it may",
         })
     }
 }

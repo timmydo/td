@@ -10,12 +10,12 @@ use super::message::{
     self, Alpn, Greeting, Protocol, CERTIFICATE, CERTIFICATE_VERIFY, CLIENT_HELLO, FINISHED,
     MAX_CERTIFICATES, MAX_MESSAGE, MAX_VERIFY,
 };
-use super::peer::{Established, Peer, Progress};
+use super::peer::{Established, Next, Peer, Progress};
 use super::proof::{Authenticated, Confirmed, Trust};
 use super::record::{self, Kind, Opener, Sealer};
 use super::schedule::{HandshakeSecrets, Secret, Transcript};
 use super::signature;
-use super::suite::Suite;
+use super::suite::{Suite, Version};
 use super::wire::Wire;
 use super::Error;
 use td_primitives::ec::p256::{uncompressed, SecretKey};
@@ -112,23 +112,12 @@ impl State {
             _ => Err(Error::Unexpected),
         }
     }
-
-    /// Whether the client must hear from this side, or change its keys, before
-    /// it says more.
-    fn ends_flight(&self) -> bool {
-        matches!(self, Self::ClientHello { .. } | Self::Finished { .. })
-    }
 }
 
 /// A handshake that waits for a client, or has not finished with one.
 pub struct ServerHandshake<S> {
     wire: Wire<S>,
     state: State,
-}
-
-enum Next {
-    State(State),
-    Done(Connection, Option<Protocol>, Suite),
 }
 
 impl<S: AsRef<[u8]> + AsMut<[u8]>> ServerHandshake<S> {
@@ -168,10 +157,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> ServerHandshake<S> {
             }
             Ok(Next::Done(connection, protocol, suite)) => Ok(Progress::Done(
                 Established {
+                    peer: Peer::new(wire.joiner.into_storage(), connection.version()),
                     connection,
                     protocol,
                     suite,
-                    peer: Peer::new(wire.joiner.into_storage()),
                 },
                 wire.written,
             )),
@@ -195,7 +184,7 @@ impl State {
         record: &mut [u8],
         service: &Service<'_>,
         out: &mut [u8],
-    ) -> Result<Next, Error> {
+    ) -> Result<Next<Self>, Error> {
         // The compatibility message has nothing to be compatible with yet.
         let first = matches!(self, Self::ClientHello { retried: None, .. });
         if first && record.first() == Some(&Kind::ChangeCipherSpec.code()) {
@@ -210,9 +199,7 @@ impl State {
             if !whole {
                 break;
             }
-            if self.ends_flight() && !content.is_empty() {
-                return Err(Error::Unexpected);
-            }
+            wire.last = content.is_empty();
             match self.step(wire, service, out)? {
                 Next::State(next) => self = next,
                 done => return Ok(done),
@@ -228,7 +215,7 @@ impl State {
         wire: &mut Wire<S>,
         service: &Service<'_>,
         out: &mut [u8],
-    ) -> Result<Next, Error> {
+    ) -> Result<Next<Self>, Error> {
         let next = match self {
             Self::ClientHello {
                 entropy,
@@ -264,11 +251,13 @@ impl State {
                 Self::Finished { agreed, client }
             }
             Self::Finished { agreed, client } => {
+                wire.must_end()?;
                 let opener = wire.opener.as_ref().ok_or(Error::Unexpected)?;
                 let before = agreed.transcript.digest()?;
                 let confirmed = Confirmed::new(client, opener, &before, wire.joiner.body())?;
                 let connection = Connection::new(
                     confirmed,
+                    Version::Tls13,
                     Opener::new(agreed.suite, agreed.client)?,
                     wire.sealer.take().ok_or(Error::Unexpected)?,
                     false,
@@ -291,6 +280,7 @@ fn greeted<S: AsRef<[u8]> + AsMut<[u8]>>(
     service: &Service<'_>,
     out: &mut [u8],
 ) -> Result<State, Error> {
+    wire.must_end()?;
     let hello = Greeting::parse(wire.joiner.body())?;
     if let Some((_, first)) = &retried {
         // So the suite is the first one's too, whose hash the transcript has.

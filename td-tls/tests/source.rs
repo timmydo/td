@@ -29,6 +29,8 @@ fn the_sources_use_core_alone_and_show_no_secret() {
     for secret in [
         "struct Secret",
         "struct Master",
+        "struct MasterSecret",
+        "struct Traffic",
         "struct HandshakeSecrets",
         "struct ApplicationSecrets",
         "struct Keys",
