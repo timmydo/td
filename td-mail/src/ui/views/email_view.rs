@@ -846,13 +846,12 @@ impl EmailView {
         } else if self.email_in_role("junk") {
             return self.move_to_folder("inbox", "Mark not-spam");
         }
-        self.status_message = Some(
-            format!(
-                "Trained as {}",
-                if is_spam { "spam" } else { "not-spam (ham)" }
-            )
-            .into(),
-        );
+        let marked = if is_spam {
+            "Marked as spam"
+        } else {
+            "Marked as not spam"
+        };
+        self.status_message = Some(marked.into());
         ViewAction::Continue
     }
 
