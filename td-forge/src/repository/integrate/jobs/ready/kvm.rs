@@ -288,7 +288,7 @@ fn success(cmd: &mut Command, what: &'static str) -> io::Result<()> {
 }
 
 // Trusted host tools reserve stdin for the lease, including after exec.
-fn lease(dir: &Path) -> io::Result<File> {
+pub(super) fn lease(dir: &Path) -> io::Result<File> {
     let guard = directory(dir.parent().ok_or_else(invalid)?)?;
     guard.lock_shared()?;
     Ok(guard)
@@ -492,6 +492,12 @@ fn stage(
         child_path(dir, "candidate.bundle", &mut [0; 4096])?,
         child_path(root, "candidate.bundle", &mut [0; 4096])?,
     )?;
+    for name in [pins::FILES, pins::NOTES] {
+        fs::rename(
+            child_path(dir, name, &mut [0; 4096])?,
+            child_path(root, name, &mut [0; 4096])?,
+        )?;
+    }
     File::create_new(child_path(root, "request", &mut [0; 4096])?)?
         .write_all(job.line.as_bytes())?;
     format_disk(dir, root, disk, INPUT)?;
@@ -570,7 +576,7 @@ fn finish_log(
     progress(TRUNCATED);
 }
 
-fn stop(child: &mut std::process::Child) -> io::Result<()> {
+pub(super) fn stop(child: &mut std::process::Child) -> io::Result<()> {
     let _ = child.kill();
     child.wait().map(|_| ())
 }
@@ -702,6 +708,14 @@ pub(super) fn check(
     let image = started.elapsed();
     let mut name = [0; 4096];
     let path = child_path(dir, "job.raw", &mut name)?;
+    let pins = pins::Stage {
+        sources: Path::new(&config.sources),
+        objects: Path::new(&config.objects),
+        scratch: Path::new(&config.scratch),
+        dir,
+        curl: "curl",
+    };
+    pins.run(admission, job, relay)?;
     stage(config, tool, job, dir, path)?;
     // A zero-padded empty initramfs leaves direct root mounting to Linux.
     File::create_new(child_path(dir, "empty.cpio", &mut [0; 4096])?)?.set_len(512)?;
@@ -896,7 +910,7 @@ pub(crate) fn init() -> Result<ExitCode, Failure> {
     Ok(ExitCode::FAILURE)
 }
 
-fn hash(path: &Path) -> io::Result<[u8; 32]> {
+pub(super) fn hash(path: &Path) -> io::Result<[u8; 32]> {
     let mut h = Sha256::new();
     drain(File::open(path)?, &mut h, |_| Ok(()))?;
     Ok(h.finalize())
@@ -955,12 +969,39 @@ pub(crate) fn guest() -> Result<ExitCode, Failure> {
     file.read_exact(line)?;
     let job = Request::parse(std::str::from_utf8(line).map_err(|_| invalid())?)?;
     let main = tool::read_id(Path::new("/input/builder-main"), job.format)?;
+    // The files go beside the snapshot's, which on this disk is a private
+    // copy, and in place of one whose pin moved. A recipe's vendored set goes
+    // whole: a crate its lock no longer names is refused.
+    let (mut new, mut old, mut buf) = ([0; 4096], [0; 4096], [0; 4096]);
+    let new = child_path(Path::new("/input/pinned"), pins::VENDOR, &mut new)?;
+    let old = child_path(Path::new("/sources"), pins::VENDOR, &mut old)?;
+    if new.try_exists()? {
+        for set in fs::read_dir(new)? {
+            let name = set?.file_name();
+            let name = name.to_str().ok_or_else(invalid)?;
+            tool::gone(fs::remove_dir_all(child_path(old, name, &mut buf)?))?;
+        }
+    }
+    success(
+        Command::new("/bin/cp").current_dir("/input/pinned").args([
+            "-R",
+            "-P",
+            "--remove-destination",
+            "--",
+            ".",
+            "/sources",
+        ]),
+        "adding the pinned files",
+    )?;
+    let mut notes = [0; pins::NOTE_BYTES + 1];
+    let notes = read_text(File::open("/input/pinned-notes")?, &mut notes)?;
     let inputs = Inputs {
         builder: Path::new("/input/td-builder"),
         objects: Path::new("/input/objects"),
         sources: Path::new("/sources"),
         tools: Path::new("/toolchain"),
         cache: None,
+        notes: notes.as_bytes(),
         main,
     };
     let builder = hash(inputs.builder)?;

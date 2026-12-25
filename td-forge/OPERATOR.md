@@ -789,9 +789,10 @@ restoring a repository. Never copy live session state into a restore.
 
 ### Run td ready on connected builders
 
-Use a dedicated suite with `split` or `candidate` policy. Include
-the trusted td-builder and td-forge binaries, Rust toolchain, runtime
-and check policy in its definition. Use the same trusted versions
+Use a dedicated suite with `split` or `candidate` policy. Its definition
+says where td-builder, td-forge, the Rust toolchain and the runtime come
+from, and the check policy; td's own is [`check-suite.txt`](check-suite.txt)
+("Enable a desktop worker"). Use the same trusted versions
 on each builder. On the forge configure the laptop's fixed command
 as follows. Substitute the enrolled name on each other endpoint.
 
@@ -855,9 +856,10 @@ The native Cargo preflights need the td-net and td-crypto vendor
 directories, even when td-https already has the same registry archives.
 Keep both vendor sets free of symbolic links.
 Stop if the builder fails to prepare or verify either set.
-Install the copy owned by the worker account. Refresh it for pin
-or lock changes before scheduling a check that needs new inputs.
-Jobs have no network and cannot repair incomplete vendor sets.
+Install the copy owned by the worker account. Jobs have no network. With
+`--kvm` the worker downloads what a branch pins and the copy lacks; in the
+host sandbox refresh the copy for pin or lock changes before scheduling a
+check that needs new inputs.
 
 ```sh
 "$builder" gate-crates warm-native &&
@@ -922,16 +924,28 @@ previous profile available to enable.
 
 The worker then builds td-builder from main by itself, once per main
 commit it checks against, so a landing that changes a check rule needs no
-new suite. Write that rule in the suite definition in place of a builder
-digest. Approving a landing is then what approves a changed check rule.
-Where the worker is the system image's own `/bin/td-forge`, on a td
-desktop or [devbox](#run-the-worker-and-the-reviewer-on-a-devbox), write
-the same rule for it: the worker is that of the system built from main,
-and updating the machine is what admits a new one. Nothing checks this;
-the rule holds as long as nobody runs another worker there. The guest
-kernel, monitor, runtime, toolchain and limits, and a worker built by
-hand, still need a new suite and `protect-main`. A pin or lock that main
-adds is not in the source snapshot: refresh it as below.
+new suite. With guests, a branch's new pin or crate needs nothing either:
+the worker downloads what the snapshot lacks, for which the machine needs
+HTTPS to the pinned servers. In the host sandbox a pin or lock that main
+adds is not in the snapshot: refresh it as below.
+
+For td's own checks the suite ID is the SHA-256 of
+[`check-suite.txt`](check-suite.txt) in main:
+
+```sh
+suite=$(sha256sum < td-forge/check-suite.txt | cut -c1-64)
+```
+
+The file states rules and names no digest. Approve it once with
+`protect-main` and give the same ID to every worker. After that an update
+of the kit, the toolchain, the worker or the snapshot keeps the suite, as
+long as all of them are built from main as the file says. Where the worker
+is the system image's own `/bin/td-forge`, on a td desktop or
+[devbox](#run-the-worker-and-the-reviewer-on-a-devbox), updating the
+machine is what admits a new one. Nothing checks this; the rule holds as
+long as nobody runs another worker there. Only a change of the file asks
+for a new `protect-main`. Another project writes a file of its own in the
+same way.
 
 Setup runs local Cargo and build scripts with your account's privileges.
 Never point it at a submission. It prepares the Rust toolchain through
@@ -1168,8 +1182,8 @@ beside every slot. The enrollment stores the size, and
 `td-forge worker status` prints it. Budget additional space to stage the
 runtime, toolchain, full Git object directory and sources. Both the
 full and record checks boot new guests. The monitor allows four hours
-for a full check and two hours for a record check. Include these time
-limits in the suite and allow additional time for staging and report
+for a full check and two hours for a record check, as the suite states.
+Allow additional time for downloads, staging and report
 delivery when setting external deadlines. A builder's size is not part
 of the suite, and changing it needs no new suite. This mode uses cold
 builds and cannot take `--build-cache`. Keep the worker under process group
@@ -1181,7 +1195,8 @@ The first job builds a read-only root image under `SCRATCH/guest-image`.
 Every job boots a writable clone and gets a separate sparse 64 GiB
 input disk plus a 512 KiB reply area. Only the used blocks take space.
 Neither the candidate nor its Git history enters the reusable image.
-Keep input trees immutable. Change the suite digest on every update.
+Keep input trees immutable and install an update as a new tree. The worker
+then builds a new image by itself.
 After draining and fencing all jobs, the operator can remove obsolete
 image directories or discard a damaged image to force a rebuild.
 The worker refuses a mismatched stamp. Worker stderr reports image
@@ -1210,13 +1225,13 @@ cp -R -P --reflink=auto -- /td/store "$kit/td/"
 
 Use real directories for the kit, bin, lib, td, td/store, toolchain, Git
 objects and sources. Verify the inputs and keep the kit immutable.
-Use a new suite digest that covers them, the time limits, the sizing
-rule and execution policy. Build the kit's `td-vmm` from the same
+The suite is that of `check-suite.txt` ("Enable a desktop worker").
+Build the kit's `td-vmm` from the same
 revision as the worker: a monitor without `td-vmm --limits` holds every
 guest to 8 vCPUs and 16 GiB. An update of the machine replaces a worker
 that comes from its image and leaves the kit alone: if the new worker
-asks more of the monitor, its checks fail until you prepare a new kit and
-suite. In the setup, manual enable or work-ready
+asks more of the monitor, its checks fail until you prepare a new kit. In
+the setup, manual enable or work-ready
 commands above put `--kvm "$kit"` immediately before `--connect`, or
 `--kvm "$kit" --vm-memory-mib MIB` to choose the memory. In Settings
 supply the same directory in **KVM kit**. A disabled setup profile keeps it through refresh.

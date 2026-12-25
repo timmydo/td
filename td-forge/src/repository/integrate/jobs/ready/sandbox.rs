@@ -48,6 +48,11 @@ fn seed_vendor() -> io::Result<()> {
         copy_seed(["/sources/crate-vendor"], "repo/.td-build-cache")?;
         writeln!(io::stderr().lock(), "td-forge: seeded private vendor sets")?;
     }
+    let mut buf = [0; 4096];
+    if child_path(Path::new("/sources"), pins::CRATES, &mut buf)?.try_exists()? {
+        // td-feed takes a lock's crates from here before any registry.
+        copy_seed(["/sources/crates"], "home/.td")?;
+    }
     Ok(())
 }
 
@@ -204,6 +209,10 @@ pub(super) fn check(
     };
     if let Some(built) = &config.main {
         add(tool::note(built, request.against, &mut [0; 256])?)?;
+    }
+    if !config.notes.is_empty() {
+        add(b"\n")?;
+        add(config.notes)?;
     }
     if verdict == "fail" {
         add(failures.summary(&manifest, &mut [0; failures::SUMMARY]))?;

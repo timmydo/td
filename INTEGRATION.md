@@ -515,8 +515,12 @@ TD_TEST_TRUSTED_ROOT=private-kvm TD_RUN_CAPPED_MIB=12288 \
 For a cold build, also prepare a dedicated, idle
 [source snapshot](td-forge/OPERATOR.md#run-td-ready-on-connected-builders)
 for the tested revision. Use absolute paths for both inputs.
-The guests have no network access and the source files must already
-include the pinned Rust, Debian build root and zlib archives.
+The guests have no network access, and neither has the worker in the
+private test root, so what the submission pins is not downloaded: the
+source files must already include the pinned Rust, Debian build root and
+zlib archives. To show that a guest does get what its commit pins, from a
+stand-in for `curl`, run `a_guest_has_the_files_its_commit_pins` in place
+of `qualify_td` in the first command above.
 
 ```sh
 TD_TEST_TRUSTED_ROOT=private-kvm TD_RUN_CAPPED_MIB=12288 \

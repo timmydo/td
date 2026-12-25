@@ -1,0 +1,26 @@
+td-forge check suite 1
+
+What a pass of td's own checks means. Its SHA-256 is the suite ID that
+protect-main records and every worker is given. It states rules, not
+digests, so an update that keeps to them needs no new suite. A change of
+this file is a new suite and asks for a new protect-main.
+
+- A check runs `td-builder ready --forge` on the exact commit that would
+  land, in a disposable KVM guest without a network. A result check adds
+  `--record-only` and needs a full pass of the same change.
+- td-builder is built from the main commit the check is against.
+- Of td's programs only those built from main run on the host: the worker,
+  which is also the adapter (td-forge), and the monitor (td-vmm).
+- The guest's kernel, programs and Rust toolchain are built by td's
+  recipes from main or from the branch that is checked. A branch fails if
+  its own guest does not build, does not start or does not complete.
+- Sources and crates are those the branch pins, by SHA-256.
+- A check may start from the disk of an earlier full check that passed and
+  whose tree main has or had, or from an empty one. It writes to a copy of
+  its own. The disk brings build outputs, never a verdict: every selected
+  check runs again.
+- Main itself may be checked from an empty disk at any time, and that disk
+  then takes the place of the earlier one.
+- A machine without room for a check gives no verdict.
+- A full check may run for four hours and a result check for two. A guest
+  has at least 8 GiB of memory; its size is otherwise the machine's.

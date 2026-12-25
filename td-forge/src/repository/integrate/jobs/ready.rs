@@ -7,6 +7,7 @@ mod manifest;
 pub(in crate::repository::integrate) use manifest::{
     entries as manifest_entries, totals as manifest_totals, Entry as ManifestEntry,
 };
+mod pins;
 mod progress;
 pub(super) use kvm::limit as monitor_limit;
 pub(super) use kvm::size as guest_size;
@@ -53,6 +54,8 @@ struct Inputs<'a> {
     sources: &'a Path,
     tools: &'a Path,
     cache: Option<&'a Path>,
+    /// What the worker says of the pinned files, for the output.
+    notes: &'a [u8],
     /// The main commit the builder was built from, when the worker built it.
     main: Option<Id>,
 }
@@ -65,6 +68,7 @@ impl Config {
             sources: Path::new(&self.sources),
             tools: Path::new(&self.tools),
             cache: self.cache.as_deref().map(Path::new),
+            notes: &[],
             main,
         }
     }
@@ -99,7 +103,8 @@ impl Config {
             managed::executable(child_path(Path::new(&self.tools), name, &mut [0; 4096])?)?;
         }
         td_fs::check_private_dir(Path::new(&self.scratch))?;
-        for name in ["cp", "git"] {
+        let curl = self.kvm.as_ref().map(|_| "curl");
+        for name in ["cp", "git"].into_iter().chain(curl) {
             td_fs::executable_on_path(name).ok_or(io::Error::from(io::ErrorKind::NotFound))?;
         }
         Ok(())

@@ -1736,4 +1736,22 @@ mod tests {
         // `every_foreign_name_is_a_pin_key` refuses at the roster instead.
         assert!(foreign_names_with(&["linux-headers"]).is_empty());
     }
+
+    /// The forge's worker reads the table as text, from a commit it does
+    /// not run (`td-forge/src/repository/integrate/jobs/ready/pins.rs`): an
+    /// entry it cannot read is a file its guests lack.
+    #[test]
+    fn every_pin_is_written_as_the_forge_worker_reads_it() {
+        let src = include_str!("source_pins.rs");
+        let (shipped, _) = src.split_once("\n#[cfg(test)]\nmod ").unwrap();
+        // The type's own declaration is the one more.
+        assert_eq!(shipped.matches("PinDef {").count(), PINS.len() + 1);
+        for pin in PINS {
+            let fields = format!(
+                "        url: \"{}\",\n        sha256: \"{}\",\n        file: \"{}\",\n",
+                pin.url, pin.sha256, pin.file
+            );
+            assert!(shipped.contains(&fields), "{}", pin.key);
+        }
+    }
 }

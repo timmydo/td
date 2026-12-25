@@ -6,7 +6,7 @@ const MAGIC: &str = "td-forge ready 2\n";
 /// Reports retained before the manifest, still read for priors and pages.
 const MAGIC_V1: &str = "td-forge ready 1\n";
 pub(super) const LOG: usize = 256 * 1024;
-/// The manifest section's bound (td-forge/WARM-CHECKS.md).
+/// The manifest section's bound (CHECKS.md, "Forge mode").
 pub(in crate::repository::integrate) const MANIFEST: usize = 64 * 1024;
 pub(super) const LIMIT: usize = LOG + 3072 + MANIFEST;
 const MANIFEST_MAGIC: &str = "td-ready-manifest 1\n";

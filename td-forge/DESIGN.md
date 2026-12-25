@@ -1484,8 +1484,9 @@ cache with the same private copy procedure as the build cache.
 Include the package metadata, vendor markers and locked archives.
 These markers let td-feed skip fetching the package from the registry
 to read its shipped lock. They confer no check verdict. td-builder
-still verifies recipe inputs against the committed lock. Refresh the
-snapshot when pins change. Record checks skip the copy.
+still verifies recipe inputs against the committed lock. A host sandbox
+lacks what a branch pins anew until the snapshot is refreshed; a guest
+[gets it](#pinned-files). Record checks skip the copy.
 Keep personal data, other jobs, shared daemons, transport authority
 and reports outside them. The reusable caches are immutable inputs.
 Each job gets fresh writable build and verdict state. Supervise the
@@ -1507,8 +1508,8 @@ ordinary shared build lock throughout ready so automatic collection
 defers until the disposable job exits. Keep explicit eviction off.
 A record check skips these mounts and copies. No scheduler decision depends on the cache.
 
-Only the inner helper uses Git. Initialize a clean checkout with
-the pinned base, verify and unbundle even an already known tip,
+Only the inner helper checks out a submitted commit. Initialize a clean
+checkout with the pinned base, verify and unbundle even an already known tip,
 require descent from the base and verify HEAD and its tree. Run the
 trusted builder's `ready --forge --base AGAINST` with
 `TD_CHECK_FORGE=1`, adding `--record-only` only for a record job with
@@ -1559,13 +1560,15 @@ went.
 
 Select `--kvm DIR` on a Linux worker with a dedicated
 [td runtime](OPERATOR.md#run-checks-in-disposable-td-guests). Use a
-distinct suite covering the guest kernel, monitor, runtime, worker,
-time limits, [guest sizing rule](#guest-size) and cold build policy.
-Nothing compares the worker with the suite: like the check tool, a
-worker from the system image may be stated by the rule that admits it
-([suite rule](OPERATOR.md#enable-a-desktop-worker)).
-Validate the local configuration
-before offering a slot. Never retry a failed VM job on the host.
+suite of its own. That of td's checks is the SHA-256 of
+[`check-suite.txt`](check-suite.txt), which states where the guest, the
+worker, the monitor and the inputs come from and the limits, and names no
+digest, so an update that keeps to it needs no new suite. A suite that
+pins these by digest changes with each of them. Nothing compares the worker
+with the suite: the operator who installs it vouches for it
+([suite rule](OPERATOR.md#enable-a-desktop-worker)). Validate the local
+configuration before offering a slot. Never retry a failed VM job on the
+host.
 
 The authenticated worker remains outside the guest. It verifies the
 claim and any prior report, hashes the trusted builder and received
@@ -1579,12 +1582,13 @@ The key covers the suite,
 worker hash, local input directory identities and worker
 ownership. The stamp checks the key, inode, length and change time.
 It detects accidental replacement under a trusted account. The operator
-must keep every input tree immutable and issue a new suite when any
-content changes. Nested files are not hashed on each use.
+must keep every input tree immutable and install changed content as a new
+tree. Nested files are not hashed on each use.
 
 Only a private writable reflink of the image is attached. A fresh
-second disk holds the trusted builder and Git objects, exact claim and opaque
-candidate bundle in a sparse 64 GiB filesystem. There is no writable
+second disk holds the trusted builder and Git objects, exact claim, opaque
+candidate bundle and [pinned files](#pinned-files) in a sparse 64 GiB
+filesystem. There is no writable
 host share, network adapter, SSH key, worker home, prior verdict or
 reusable build output. Use only inputs approved for release to the job.
 Protect scratch like the private repository.
@@ -1633,6 +1637,56 @@ before `--connect` on `worker setup` or `worker setup-new` to select
 disposable guests for both stages. Refresh preserves the directory and
 the guest memory. Re-enroll to switch modes, kits or sizes.
 
+#### Pinned files
+
+A guest has no network, so the worker gets it what its commit pins and the
+machine's source snapshot lacks. Before a full check it unpacks the bundle
+into a bare repository in the job's scratch, beside main's objects, and
+reads as text:
+
+- the `url`, `sha256` and `file` of each entry in
+  `recipes/src/source_pins.rs`;
+- the `layer` and `deb` rows of `recipes/src/debian-root.lock`;
+- the crates.io packages of each `Cargo.lock`, except of a lock whose
+  SHA-256 a complete vendored set of the snapshot names.
+
+It runs nothing of the commit and checks nothing out. A file counts as held
+only if the snapshot has it under that name with that SHA-256. Any other is
+taken from the worker's store, `SCRATCH/pinned`, where it lies under its
+SHA-256 and is hashed again at each use, or else downloaded with the `curl`
+on the worker's PATH, over HTTPS only: a source from the mirror by digest
+and then its own URL, a crate from static.crates.io. For the Debian layer
+on Docker Hub it first asks for the token the registry gives anyone. Only
+bytes with the pinned SHA-256 enter the store. A download no check has used
+for 30 days goes, by a job that finds no other slot using the store.
+
+The files travel on the job's disk, so a new pin leaves the system image as
+it is. The adapter copies them over the guest's private `/sources` before
+the job starts, and the job finds the crates in `$HOME/.td/crates`, where
+td-feed looks before any registry.
+
+A program from crates.io, such as uutils, has its lock in
+`recipes/locks/NAME`, and its recipe refuses a vendored set with a crate
+too few or too many. When the snapshot's set is of another lock, the worker
+lays out the whole of `crate-vendor/NAME` as td-feed leaves it: the crates,
+the package's archive, its lock and the mark that it is complete. The
+adapter puts it in place of the old set, and the kit's td-feed, which has
+no registry to ask, finds nothing to do. A set that would lack a file is
+not laid out, and a line in the output says so.
+
+The files are inputs of the commit's builds. The guest's own kernel,
+programs and Rust toolchain are still the kit's: a branch that moves the
+Rust release builds its recipes with the new one, and its Cargo tests run
+with the kit's until the kit is refreshed.
+
+What cannot be read or had does not end the check. It is a line in the
+live log and near the end of the report's output, naming the file, its
+SHA-256, the URL and the reason, and the check that needs the file fails.
+A mirror that does not answer is not asked again in that check, and once
+five other downloads got no answer, the rest is not tried. A download may take
+30 minutes and a file 4 GiB. If the forge ends the job meanwhile, the
+worker stops the download as it would the guest.
+
 ### Guest size
 
 Each guest gets every CPU the worker may run on, as Rust's
@@ -1665,8 +1719,8 @@ and 16 GiB for a monitor that predates the query. Worker stderr records
 each job's `cpus` and `memory_mib` beside its timings.
 
 The size is a resource, not part of what a check means. Neither the
-report nor its evidence records it. The suite covers the sizing rule,
-through the worker and monitor it names, not one builder's result, so
+report nor its evidence records it. The suite covers the sizing rule
+and the 8 GiB floor, not one builder's result, so
 one suite's pool can mix builders of different sizes and a changed
 override needs no new suite.
 

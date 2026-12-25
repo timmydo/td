@@ -239,7 +239,7 @@ fn commit_arg<'a>(id: &Id, buf: &'a mut [u8; 64]) -> io::Result<&'a str> {
 }
 
 /// Success also where there was nothing to remove.
-fn gone(result: io::Result<()>) -> io::Result<()> {
+pub(super) fn gone(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,

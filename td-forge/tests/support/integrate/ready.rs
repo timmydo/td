@@ -465,10 +465,21 @@ RUST
 }
 
 fn direct(f: &Fixture, args: &[String], line: &str, bundle: &[u8]) -> std::process::Output {
+    direct_with(f, args, line, bundle, &std::env::var_os("PATH").unwrap())
+}
+
+fn direct_with(
+    f: &Fixture,
+    args: &[String],
+    line: &str,
+    bundle: &[u8],
+    path: &std::ffi::OsStr,
+) -> std::process::Output {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = f
         .command(&["ready-runner", SUITE])
+        .env("PATH", path)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -542,7 +553,8 @@ fn reuse_ready_image() {
         (before.ino(), before.modified().unwrap()),
         (after.ino(), after.modified().unwrap())
     );
-    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 1);
+    // The images and the store of downloads.
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 2);
     fs::set_permissions(image(), fs::Permissions::from_mode(0o600)).unwrap();
     let bad = run(&line);
     assert!(!bad.status.success() && bad.stdout.is_empty());
@@ -550,6 +562,153 @@ fn reuse_ready_image() {
         String::from_utf8_lossy(&bad.stderr).contains("changed guest image"),
         "{bad:?}"
     );
+}
+
+/// The guest has no network and the snapshot nothing of what main pins.
+#[test]
+#[ignore = "requires td and a prepared guest kit"]
+fn a_guest_has_the_files_its_commit_pins() {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(kit) = std::env::var("TD_FORGE_KVM") else {
+        return;
+    };
+    let f = Fixture::new("sha1");
+    let root = f.scratch.path();
+    let sha = |text: &str| Sha256::digest(text.as_bytes());
+    let hex = |text: &str| {
+        sha(text)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let write = |name: &str, text: &str| {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write(
+        "recipes/src/debian-root.lock",
+        &format!(
+            "layer debian-root-layer layer.tar {} 5 https://up.test/layer.tar\n\
+             deb debian-root-held held.deb {} 4 https://up.test/held.deb 1\n\
+             deb debian-root-tool tool-cli-2.0.0.crate {} 4 https://up.test/tool-cli-2.0.0.crate 1\n\
+             deb debian-root-gone gone.deb {} 4 https://up.test/gone.deb 1\n",
+            hex("layer"),
+            hex("held"),
+            hex("tool"),
+            hex("gone")
+        ),
+    );
+    let lock = format!(
+        "version = 4\n\n[[package]]\nname = \"tool-cli\"\nversion = \"2.0.0\"\n\n\
+         [[package]]\nname = \"dep\"\nversion = \"1.0.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         checksum = \"{}\"\n",
+        hex("crate")
+    );
+    write("crate/Cargo.lock", &lock);
+    write("recipes/locks/tool/Cargo.lock", &lock);
+    let old = f.git(&["rev-parse", MAIN]);
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-m", "pins"]);
+    let base = f.git(&["rev-parse", MAIN]);
+    f.git(&["bundle", "create", "main.bundle", MAIN]);
+    f.run(&["update-refs", "repo", MAIN, &old, "main.bundle"]);
+    f.run(&["protect-main", "repo", &base, "0", "candidate", SUITE]);
+    f.run(&["fork-ref", "repo", MAIN, &base, TOPIC]);
+    f.git(&["checkout", "-b", "work"]);
+    let shell = [
+        "start",
+        "build-vm",
+        "build-iso",
+        "build-server-image",
+        "test-iso",
+        "publish",
+        "host-preflight.sh",
+        "install-fonts",
+        "install-apps",
+        "ci/check.sh",
+        "tests/host-run.sh",
+    ];
+    for path in shell {
+        write(path, "");
+    }
+    write(
+        "tests/start.sh",
+        "set -eu\n\
+         repo=$PWD set=.td-build-cache/crate-vendor/tool\n\
+         cd \"$HOME/.td\"\n\
+         test \"$(cat sources/layer.tar) $(cat sources/held.deb)\" = 'layer held'\n\
+         test \"$(cat crates/dep-1.0.0.crate)\" = crate\n\
+         test \"$(ls \"$repo/$set/vendor\")\" = dep-1.0.0.crate\n\
+         test \"$(cat \"$repo/$set/work/tool-cli-2.0.0.crate\")\" = tool\n\
+         TD_ROOT=$repo /bin/td-feed warm crate tool-cli 2.0.0 tool > feed 2>&1\n\
+         grep 'already warm' feed\n\
+         test ! -e sources/gone.deb\n\
+         if echo changed > sources/layer.tar; then exit 1; fi\n\
+         echo \"pinned files verified\"\n",
+    );
+    f.git(&["add", "tests", "ci"]);
+    f.git(&[&["add"], &shell[..]].concat());
+    f.git(&["commit", "-m", "exercise the start preflight\n\nReviewed-by: agy/gemini-4-neon-high\nReview-effort: high\nChecks: test fixture"]);
+    let tip = f.push();
+    let inbox = f.run(&["inbox", "repo"]);
+    let revision = inbox.split_whitespace().next().unwrap();
+    let plan = prepare(&f, &format!("{revision}:{tip}"), &base, &tip, "0");
+
+    let (_guard, mut args) = inputs(&f);
+    let scratch = Path::new(&args[4]).canonicalize().unwrap();
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+    args[4] = scratch.to_str().unwrap().to_owned();
+    // An older file under the pinned name, which the guest must not keep.
+    fs::write(Path::new(&args[2]).join("layer.tar"), "older").unwrap();
+    fs::write(Path::new(&args[2]).join("held.deb"), "held").unwrap();
+    let set = Path::new(&args[2]).join("crate-vendor/tool/vendor");
+    fs::create_dir_all(&set).unwrap();
+    fs::write(set.join("dep-0.9.0.crate"), "stale").unwrap();
+    fs::write(
+        set.join(".warm-complete"),
+        format!("{}\n1\n", hex("old lock")),
+    )
+    .unwrap();
+    let reports = Path::new(&args[5]).to_owned();
+    let mut args = Vec::from(args);
+    args.extend(["--kvm".to_owned(), kit]);
+    for (name, text) in [
+        ("layer.tar", "layer"),
+        ("dep-1.0.0.crate", "crate"),
+        ("tool-cli-2.0.0.crate", "tool"),
+    ] {
+        write(&format!("stub/web/{name}"), text);
+    }
+    write(
+        "stub/curl",
+        "#!/bin/sh\nwhile [ $# -gt 1 ]; do\n[ \"$1\" = -o ] && out=$2\nshift\ndone\n\
+         web=${0%/*}/web/${1##*/}\n\
+         [ -e \"$web\" ] || { echo 'no such file' >&2; exit 22; }\ncp \"$web\" \"$out\"\n",
+    );
+    let stub = root.join("stub");
+    fs::set_permissions(stub.join("curl"), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths([stub].into_iter().chain(std::env::split_paths(&path)));
+    let line = f.run(&["claim-check", "repo", SUITE]);
+    let bundle = f
+        .command(&["candidate-bundle", "repo", &plan.ticket])
+        .output()
+        .unwrap();
+    let result = direct_with(&f, &args, &line, &bundle.stdout, &path.unwrap());
+    let said = String::from_utf8_lossy(&result.stdout);
+    let evidence = said.split_whitespace().last().unwrap_or_default();
+    let report = fs::read(reports.join(evidence)).unwrap_or_default();
+    let report = String::from_utf8_lossy(&report);
+    assert!(said.contains(" pass "), "{result:?}\n{report}");
+    assert!(report.contains("pinned files verified"), "{report}");
+    let gone = format!(
+        "cannot get gone.deb (sha256 {}) from https://up.test/gone.deb: no such file",
+        hex("gone")
+    );
+    assert!(report.contains(&gone), "{report}");
+    assert!(report.contains("downloaded 3 pinned files"), "{report}");
 }
 
 #[test]
