@@ -142,7 +142,9 @@ being sent.
 
 A message goes to whichever smart host is set when its turn comes. So after a
 change of the smart host, the messages that still wait go to the new one,
-within an hour if they were tried before.
+within an hour if they were tried before. td-mail shows that a message was
+handed in, and not what became of it. A report in the Inbox says when it could
+not be delivered.
 
 Only the code of a smart host's answer counts. A character in its text that
 is not plain ASCII is kept as `?`, so an answer in another language is
