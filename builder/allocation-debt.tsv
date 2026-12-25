@@ -3925,6 +3925,7 @@ td-tls-provider/src/lib.rs	allocating-constructor	4
 td-tls-provider/src/lib.rs	allocation-macro	2
 td-tls-provider/src/lib.rs	heap-owner	15
 td-tls-provider/src/lib.rs	unchecked-growth-or-clone	12
+td-tls/src/schedule.rs	unchecked-growth-or-clone	1
 td-toml/src/lib.rs	allocating-constructor	1
 td-toml/src/lib.rs	allocating-conversion	11
 td-toml/src/lib.rs	allocation-macro	44

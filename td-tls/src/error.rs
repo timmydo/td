@@ -1,0 +1,95 @@
+//! Why a connection ended, and what the peer is told of it.
+
+/// Every one ends the connection. The peer learns only the alert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The peer ended it, with this alert.
+    Alert(u8),
+    /// The peer closed the connection before the handshake was done.
+    Closed,
+    /// A record or message that is not in the protocol's form.
+    Decode,
+    /// A record longer than the protocol allows.
+    Overflow,
+    /// A record or message out of its order.
+    Unexpected,
+    /// A well-formed value the peer had no right to choose.
+    Illegal,
+    /// An extension that was not offered.
+    Extension,
+    /// No version both sides take.
+    Version,
+    /// No suite, group or signature both sides take.
+    Negotiation,
+    /// A record that does not open.
+    Record,
+    /// A handshake signature that does not verify.
+    Signature,
+    /// A Finished that is not the handshake's.
+    Finished,
+    /// The peer's certificates.
+    Certificate(td_x509::Error),
+    /// More than the caller's storage or this crate's limits take.
+    Limit,
+    /// The kernel gave no randomness.
+    Random,
+    /// The caller's output buffer is too small.
+    Buffer,
+}
+
+pub(crate) const CLOSE_NOTIFY: u8 = 0;
+
+impl Error {
+    /// The alert to send for it; none answers the peer's own end.
+    pub(crate) fn alert(self) -> Option<u8> {
+        use td_x509::Error as X;
+        Some(match self {
+            Self::Alert(_) | Self::Closed => return None,
+            Self::Unexpected => 10,
+            Self::Record => 20,
+            Self::Overflow => 22,
+            Self::Negotiation => 40,
+            Self::Certificate(X::Unsupported) => 43,
+            Self::Certificate(X::Expired | X::NotYetValid) => 45,
+            Self::Certificate(X::Untrusted) => 48,
+            Self::Certificate(_) => 42,
+            Self::Illegal => 47,
+            Self::Decode => 50,
+            Self::Signature | Self::Finished => 51,
+            Self::Version => 70,
+            Self::Limit | Self::Random | Self::Buffer => 80,
+            Self::Extension => 110,
+        })
+    }
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Alert(alert) => return write!(f, "the peer ended TLS with alert {alert}"),
+            Self::Certificate(error) => return write!(f, "the peer's certificate: {error}"),
+            Self::Closed => "the peer closed during the TLS handshake",
+            Self::Decode => "malformed TLS message",
+            Self::Overflow => "TLS record too long",
+            Self::Unexpected => "TLS message out of order",
+            Self::Illegal => "TLS value the peer may not choose",
+            Self::Extension => "TLS extension that was not offered",
+            Self::Version => "no TLS version in common",
+            Self::Negotiation => "no TLS algorithms in common",
+            Self::Record => "TLS record does not authenticate",
+            Self::Signature => "bad TLS handshake signature",
+            Self::Finished => "bad TLS Finished",
+            Self::Limit => "TLS peer over a limit",
+            Self::Random => "no randomness for TLS",
+            Self::Buffer => "TLS buffer too small",
+        })
+    }
+}
+
+impl core::error::Error for Error {}
+
+impl From<td_x509::Error> for Error {
+    fn from(error: td_x509::Error) -> Self {
+        Self::Certificate(error)
+    }
+}
