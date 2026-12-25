@@ -42,6 +42,13 @@ const CREATE_LABELS: &[&str] = &["Create", "Cancel"];
 const CREATE_KEYS: &[Key] = &[Key::Enter, Key::Escape];
 const DELETE_LABELS: &[&str] = &["Delete", "Cancel"];
 const DELETE_KEYS: &[Key] = &[Key::Char('y'), Key::Escape];
+/// The question before the retention rules' mail is deleted for good, and
+/// the key that lists that mail instead.
+const EXPIRE_ASK: &str =
+    "Delete all mail older than your retention rules keep, for good? | y:delete n/Esc:keep x:list it first";
+const EXPIRE_NONE: &str = "No retention rule is set, so no mail is old enough to delete";
+const EXPIRE_LABELS: &[&str] = &["Delete for good", "List first", "Keep"];
+const EXPIRE_KEYS: &[Key] = &[Key::Char('y'), Key::Char('x'), Key::Escape];
 const SETUP_SCREEN_LABELS: &[&str] = &["Set up", "Reconnect", keys::BUTTON, "Quit"];
 const SETUP_SCREEN_KEYS: &[Key] = &[
     Key::Char('s'),
@@ -276,6 +283,8 @@ pub struct MailboxListView {
     create_mode: bool,
     create_input: String,
     delete_confirm_mode: bool,
+    /// The retention rules' mail is asked about, to be deleted for good.
+    expire_asked: bool,
     last_refreshed: Option<SystemTime>,
     sync_interval_secs: Option<u64>,
     email_cache: HashMap<String, CachedEmailListState>,
@@ -327,6 +336,7 @@ impl MailboxListView {
             create_mode: false,
             create_input: String::new(),
             delete_confirm_mode: false,
+            expire_asked: false,
             last_refreshed: None,
             sync_interval_secs,
             email_cache: HashMap::new(),
@@ -597,17 +607,17 @@ impl MailboxListView {
             format!("Not set up |{account_hint} ?:help q:quit")
         } else if self.loading {
             format!(
-                "Loading... | q:quit g:refresh c:compose D:drafts +:new-folder d:delete-folder u:read-all x:preview-expire X:expire{}",
+                "Loading... | q:quit g:refresh c:compose D:drafts +:new-folder d:delete-folder u:read-all x:list-old-mail X:delete-old-mail{}",
                 account_hint
             )
         } else if self.mailboxes.is_empty() {
             format!(
-                "q:quit g:refresh c:compose D:drafts +:new-folder x:preview-expire X:expire{}",
+                "q:quit g:refresh c:compose D:drafts +:new-folder x:list-old-mail X:delete-old-mail{}",
                 account_hint
             )
         } else {
             format!(
-                "{}/{} | q:quit n/p:navigate RET:open g:refresh c:compose D:drafts +:new-folder d:delete-folder u:read-all x:preview-expire X:expire ?:help{}",
+                "{}/{} | q:quit n/p:navigate RET:open g:refresh c:compose D:drafts +:new-folder d:delete-folder u:read-all x:list-old-mail X:delete-old-mail ?:help{}",
                 self.cursor + 1,
                 self.mailboxes.len(),
                 account_hint,
@@ -671,12 +681,14 @@ impl View for MailboxListView {
         self.create_mode = false;
         self.create_input.clear();
         self.delete_confirm_mode = false;
+        self.expire_asked = false;
         self.setup_step = None;
         Some(self.handle_key_in(admission, Key::Enter, 0))
     }
 
     fn desktop_view(&self) -> Option<&'static str> {
         (!self.delete_confirm_mode
+            && !self.expire_asked
             && !self.create_mode
             && self.setup_step.is_none()
             && self.screen() != Some(Screen::Placeholder))
@@ -711,6 +723,8 @@ impl View for MailboxListView {
             (CREATE_LABELS, CREATE_KEYS)
         } else if self.delete_confirm_mode {
             (DELETE_LABELS, DELETE_KEYS)
+        } else if self.expire_asked {
+            (EXPIRE_LABELS, EXPIRE_KEYS)
         } else if self.may_set_up() && self.screen() == Some(Screen::Placeholder) {
             (PLACEHOLDER_SETUP_LABELS, PLACEHOLDER_SETUP_KEYS)
         } else if self.may_set_up() {
@@ -739,15 +753,19 @@ impl View for MailboxListView {
                 }),
             },
             body,
-            status: self.status_line().into(),
+            status: if self.expire_asked {
+                std::borrow::Cow::Borrowed(EXPIRE_ASK)
+            } else {
+                self.status_line().into()
+            },
         }
     }
 
-    fn handle_key_in(&mut self, _admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
+    fn handle_key_in(&mut self, admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
         if let Some(step) = self.setup_step {
             return self.setup_key(step, key);
         }
-        if !self.create_mode && !self.delete_confirm_mode {
+        if !self.create_mode && !self.delete_confirm_mode && !self.expire_asked {
             if key == Key::Char('s') && self.may_set_up() {
                 self.open_setup();
                 return ViewAction::Continue;
@@ -815,6 +833,21 @@ impl View for MailboxListView {
             }
             return ViewAction::Continue;
         }
+
+        // `x` answers by listing the mail, as it does unasked.
+        if self.expire_asked && key != Key::Char('x') {
+            if let Some(yes) = super::deletes(key) {
+                self.expire_asked = false;
+                if yes {
+                    let _ = self.cmd_tx.send(BackendCommand::ExecuteRetentionExpiry {
+                        policies: self.retention_policies.clone(),
+                    });
+                    self.status_message = Some("Deleting old mail...".to_string());
+                }
+            }
+            return ViewAction::Continue;
+        }
+        self.expire_asked = false;
 
         match key {
             Key::Char('q') => ViewAction::Quit,
@@ -896,14 +929,14 @@ impl View for MailboxListView {
                 let _ = self.cmd_tx.send(BackendCommand::PreviewRetentionExpiry {
                     policies: self.retention_policies.clone(),
                 });
-                self.status_message = Some("Building retention preview...".to_string());
+                self.status_message = Some("Listing old mail...".to_string());
                 ViewAction::Continue
             }
             Key::Char('X') => {
-                let _ = self.cmd_tx.send(BackendCommand::ExecuteRetentionExpiry {
-                    policies: self.retention_policies.clone(),
-                });
-                self.status_message = Some("Expiring retained mail...".to_string());
+                self.expire_asked = !self.retention_policies.is_empty();
+                if !self.expire_asked {
+                    self.status_message = td_alloc::string_in(admission, EXPIRE_NONE).ok();
+                }
                 ViewAction::Continue
             }
             Key::Char('c') => {
@@ -1054,13 +1087,13 @@ impl View for MailboxListView {
                 match result {
                     Ok(preview) => {
                         self.status_message = Some(format!(
-                            "{} message(s) eligible for expiry",
+                            "{} old message(s) would be deleted",
                             preview.candidates.len()
                         ));
                         self.pending_retention_preview = Some(preview.candidates.clone());
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("Retention preview failed: {}", e));
+                        self.status_message = Some(format!("Listing old mail failed: {}", e));
                     }
                 }
                 true
@@ -1096,10 +1129,10 @@ impl View for MailboxListView {
                     Ok(exec) => {
                         if exec.failed_batches.is_empty() {
                             self.status_message =
-                                Some(format!("Expired {} message(s)", exec.deleted));
+                                Some(format!("Deleted {} old message(s)", exec.deleted));
                         } else {
                             self.status_message = Some(format!(
-                                "Expired {} message(s), {} batch(es) failed",
+                                "Deleted {} old message(s), {} batch(es) failed",
                                 exec.deleted,
                                 exec.failed_batches.len()
                             ));
@@ -1107,7 +1140,7 @@ impl View for MailboxListView {
                         self.request_refresh("mailbox_list.retention_executed");
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("Retention expiry failed: {}", e));
+                        self.status_message = Some(format!("Deleting old mail failed: {}", e));
                     }
                 }
                 true
@@ -1161,7 +1194,10 @@ impl View for MailboxListView {
     }
 
     fn accepts_folder_refresh(&self) -> bool {
-        !self.create_mode && !self.delete_confirm_mode && self.setup_step.is_none()
+        !self.create_mode
+            && !self.delete_confirm_mode
+            && !self.expire_asked
+            && self.setup_step.is_none()
     }
 
     fn on_reveal(&mut self) -> bool {
@@ -1210,6 +1246,52 @@ mod tests {
             None,
         );
         (view, cmd_rx)
+    }
+
+    /// `X` asks before it deletes the retention rules' mail, says that `x`
+    /// lists it first, and without a rule has nothing to ask.
+    #[test]
+    fn deleting_old_mail_asks_and_offers_the_list() {
+        let (mut view, cmd_rx) = make_view();
+        view.on_response(&folders());
+        while cmd_rx.try_recv().is_ok() {}
+        view.handle_key(Key::Char('X'), 10);
+        view.handle_key(Key::Char('y'), 10);
+        assert!(cmd_rx.try_recv().is_err());
+        assert!(view.scene().status.starts_with(EXPIRE_NONE));
+        view.retention_policies = vec![RetentionPolicyConfig {
+            name: "old".to_string(),
+            folder: "Archive".to_string(),
+            days: 30,
+            account: None,
+        }];
+        for refusal in [Key::Char('n'), Key::Escape] {
+            view.handle_key(Key::Char('X'), 10);
+            let scene = view.scene();
+            assert_eq!(scene.status, EXPIRE_ASK);
+            assert_eq!(scene.labels, EXPIRE_LABELS);
+            drop(scene);
+            assert!(!view.accepts_folder_refresh());
+            view.handle_key(Key::Down, 10);
+            view.handle_key(refusal, 10);
+            assert_eq!(view.scene().labels, LABELS);
+            assert!(cmd_rx.try_recv().is_err());
+        }
+        view.handle_key(Key::Char('X'), 10);
+        view.handle_key(Key::Char('x'), 10);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BackendCommand::PreviewRetentionExpiry { .. })
+        ));
+        view.handle_key(Key::Char('y'), 10);
+        assert!(cmd_rx.try_recv().is_err(), "the question is over");
+        view.handle_key(Key::Char('X'), 10);
+        view.handle_key(Key::Char('y'), 10);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(BackendCommand::ExecuteRetentionExpiry { policies }) if policies.len() == 1
+        ));
+        assert!(view.scene().status.starts_with("Deleting old mail..."));
     }
 
     /// The folders in the order the view sorts them: the inbox, the

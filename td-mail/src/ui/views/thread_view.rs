@@ -50,6 +50,8 @@ pub struct ThreadView {
     archive_folder: String,
     deleted_folder: String,
     can_expire_now: bool,
+    /// The message asked about, to be deleted for good.
+    destroying: Option<String>,
     /// If set, only show emails in this mailbox (same-folder mode).
     /// If None, show all emails across folders (cross-folder mode).
     filter_mailbox_id: Option<String>,
@@ -90,6 +92,7 @@ impl ThreadView {
             archive_folder,
             deleted_folder,
             can_expire_now,
+            destroying: None,
             filter_mailbox_id,
             browser,
         }
@@ -176,7 +179,12 @@ impl ThreadView {
         } else if self.emails.is_empty() {
             "q:back g:refresh".to_string()
         } else {
-            let expire_hint = if self.can_expire_now { " D:expire" } else { "" };
+            let selected = self.emails.get(self.cursor);
+            let expire_hint = if selected.is_some_and(|email| self.deletable(email)) {
+                " D:delete-for-good"
+            } else {
+                ""
+            };
             format!(
                 "{}/{} | q:back n/p:nav RET:read g:refresh a:archive d:delete{} f:flag u:unread",
                 self.cursor + 1,
@@ -322,7 +330,14 @@ impl ThreadView {
         }
     }
 
-    fn expire_selected_now(&mut self) {
+    /// Whether the message may be deleted for good: this thread was opened
+    /// from the deleted folder, and the message is in it, which one of a
+    /// thread over all folders may not be.
+    fn deletable(&self, email: &Email) -> bool {
+        self.can_expire_now && super::in_folder(email, &self.deleted_folder, &self.mailboxes)
+    }
+
+    fn destroy_selected(&mut self) {
         if self.cursor >= self.emails.len() {
             return;
         }
@@ -345,12 +360,18 @@ impl ThreadView {
             if let Some(op) = self.pending_write_ops.remove(&op_id) {
                 self.rollback_pending_write(op);
             }
-            self.status_message = Some(format!("Expire failed: {}", e));
+            self.status_message = Some(format!("Delete for good failed: {}", e));
         }
     }
 }
 
 impl View for ThreadView {
+    fn desktop_view(&self) -> Option<&'static str> {
+        self.destroying
+            .is_none()
+            .then_some(crate::keybindings::THREAD_VIEW.id)
+    }
+
     fn keys(&self) -> Option<&'static crate::keybindings::Table> {
         Some(&crate::keybindings::THREAD_VIEW)
     }
@@ -374,6 +395,11 @@ impl View for ThreadView {
                 row: Box::new(move |index| self.email_row(index)),
             }
         };
+        let (labels, keys) = if self.destroying.is_some() {
+            (super::DESTROY_LABELS, super::DESTROY_KEYS)
+        } else {
+            (LABELS, KEYS)
+        };
         Scene {
             title: format!(
                 "{}: {} ({} messages)",
@@ -381,15 +407,33 @@ impl View for ThreadView {
                 self.subject,
                 self.emails.len()
             ),
-            labels: LABELS,
-            keys: KEYS,
+            labels,
+            keys,
             entry: None,
             body,
-            status: self.status_line().into(),
+            status: match self.destroying {
+                Some(_) => std::borrow::Cow::Borrowed(super::DESTROY_ASK),
+                None => self.status_line().into(),
+            },
         }
     }
 
-    fn handle_key_in(&mut self, _admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
+    fn handle_key_in(&mut self, admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
+        if let Some(asked) = &self.destroying {
+            let selected = self.emails.get(self.cursor);
+            let unchanged = selected.is_some_and(|email| email.id == *asked);
+            let Some(yes) = super::deletes(key) else {
+                return ViewAction::Continue;
+            };
+            self.destroying = None;
+            if yes && unchanged {
+                self.destroy_selected();
+            } else if yes {
+                self.status_message = td_alloc::string_in(admission, super::DESTROY_CHANGED).ok();
+            }
+            return ViewAction::Continue;
+        }
+
         match key {
             Key::Char('q') => ViewAction::Pop,
             Key::Char('n') | Key::Char('j') | Key::Down => {
@@ -501,11 +545,12 @@ impl View for ThreadView {
                 ViewAction::Continue
             }
             Key::Char('D') => {
-                if self.can_expire_now {
-                    self.expire_selected_now();
+                let selected = self.emails.get(self.cursor);
+                if selected.is_none_or(|email| self.deletable(email)) {
+                    self.destroying =
+                        selected.and_then(|email| td_alloc::string_in(admission, &email.id).ok());
                 } else {
-                    self.status_message =
-                        Some("Expire is only available in the deleted folder".to_string());
+                    self.status_message = Some(super::DESTROY_ELSEWHERE.to_string());
                 }
                 ViewAction::Continue
             }
@@ -611,9 +656,9 @@ mod tests {
     use crate::jmap::types::EmailAddress;
 
     fn make_mailboxes() -> Vec<Mailbox> {
-        ["mbox-inbox", "mbox-archive"]
+        ["mbox-inbox", "mbox-archive", "mbox-trash"]
             .iter()
-            .zip(["Inbox", "Archive"])
+            .zip(["Inbox", "Archive", "Trash"])
             .map(|(id, name)| Mailbox {
                 id: (*id).to_string(),
                 name: name.to_string(),
@@ -712,6 +757,44 @@ mod tests {
         (view, cmd_rx)
     }
 
+    /// Opened from the deleted folder over all folders, a thread deletes
+    /// for good, once asked, only the message that is in that folder.
+    #[test]
+    fn deleting_for_good_asks_and_leaves_the_other_folders_messages() {
+        let (mut view, receiver) = make_view(None);
+        view.can_expire_now = true;
+        view.on_response(&messages("mbox-trash"));
+        // The keys shown name D only where it deletes.
+        assert!(!view.scene().status.contains("D:delete-for-good"));
+        let destroyed = || {
+            receiver
+                .try_iter()
+                .filter_map(|cmd| match cmd {
+                    BackendCommand::DestroyEmail { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        view.handle_key(Key::Char('D'), 24);
+        view.handle_key(Key::Char('y'), 24);
+        assert!(view
+            .scene()
+            .status
+            .starts_with("Only messages in the deleted folder"));
+        view.handle_key(Key::Down, 24);
+        assert!(view.scene().status.contains("D:delete-for-good"));
+        view.handle_key(Key::Char('D'), 24);
+        assert_eq!(view.scene().status, super::super::DESTROY_ASK);
+        assert_eq!(view.desktop_view(), None);
+        view.handle_key(Key::Char('n'), 24);
+        assert!(destroyed().is_empty());
+        assert_eq!(view.desktop_view(), Some("thread_view"));
+        view.handle_key(Key::Char('D'), 24);
+        view.handle_key(Key::Char('y'), 24);
+        assert_eq!(destroyed(), ["e2"]);
+        assert_eq!(view.emails.len(), 1);
+    }
+
     #[test]
     fn thread_move_rollback_uses_the_pending_message() {
         let (mut view, receiver) = make_view(None);
@@ -735,7 +818,7 @@ mod tests {
         assert!(view.on_response(&refusal("e1")));
         assert_eq!(view.emails.len(), 2);
         drop(receiver);
-        view.expire_selected_now();
+        view.destroy_selected();
         assert_eq!(view.emails.len(), 2);
         assert_eq!(view.emails.first().unwrap().id, "e1");
         assert!(view.pending_write_ops.is_empty());

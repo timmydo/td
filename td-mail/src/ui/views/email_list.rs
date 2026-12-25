@@ -78,6 +78,8 @@ pub struct EmailListView {
     pending_rules_preview: Option<(String, RulesDryRunResult)>,
     mailboxes: Vec<Mailbox>,
     move_source: Option<String>,
+    /// The message asked about, to be deleted for good.
+    destroying: Option<String>,
     move_cursor: usize,
     search_mode: bool,
     search_input: String,
@@ -131,6 +133,7 @@ impl EmailListView {
             pending_rules_preview: None,
             mailboxes,
             move_source: None,
+            destroying: None,
             move_cursor: 0,
             search_mode: false,
             search_input: String::new(),
@@ -398,7 +401,7 @@ impl EmailListView {
             };
             let load_more_hint = if self.can_load_more() { " l:more" } else { "" };
             let expire_hint = if self.is_in_deleted_folder() {
-                " D:expire"
+                " D:delete-for-good"
             } else {
                 ""
             };
@@ -659,7 +662,7 @@ impl EmailListView {
         }
     }
 
-    fn expire_selected_now(&mut self) {
+    fn destroy_selected(&mut self) {
         if self.cursor >= self.emails.len() {
             return;
         }
@@ -675,7 +678,7 @@ impl EmailListView {
             },
         );
         // Always destroy only this single email (not the whole thread) so that
-        // expire in the email list only affects the current folder.
+        // this only affects the current folder.
         let send_result = self.cmd_tx.send(BackendCommand::DestroyEmail { op_id, id });
         if self.cursor >= self.emails.len() && self.cursor > 0 {
             self.cursor -= 1;
@@ -684,7 +687,7 @@ impl EmailListView {
             *total = total.saturating_sub(1);
         }
         if let Err(e) = send_result {
-            self.record_send_failure(op_id, "Expire", e);
+            self.record_send_failure(op_id, "Delete for good", e);
         }
     }
 }
@@ -695,7 +698,7 @@ impl View for EmailListView {
     }
 
     fn desktop_filter(&mut self, query: String) -> bool {
-        if self.search_mode || self.move_source.is_some() {
+        if self.search_mode || self.move_source.is_some() || self.destroying.is_some() {
             return false;
         }
         self.active_search = Some(query);
@@ -704,7 +707,8 @@ impl View for EmailListView {
     }
 
     fn desktop_view(&self) -> Option<&'static str> {
-        self.move_source.is_none().then_some(if self.search_mode {
+        let list = self.move_source.is_none() && self.destroying.is_none();
+        list.then_some(if self.search_mode {
             "search"
         } else {
             crate::keybindings::EMAIL_LIST.id
@@ -720,6 +724,8 @@ impl View for EmailListView {
             (SEARCH_LABELS, SEARCH_KEYS)
         } else if self.move_source.is_some() {
             (MOVE_LABELS, MOVE_KEYS)
+        } else if self.destroying.is_some() {
+            (super::DESTROY_LABELS, super::DESTROY_KEYS)
         } else {
             (LIST_LABELS, LIST_KEYS)
         };
@@ -732,11 +738,29 @@ impl View for EmailListView {
                 text: &self.search_input,
             }),
             body: self.body(),
-            status: self.status().into(),
+            status: match self.destroying {
+                Some(_) => std::borrow::Cow::Borrowed(super::DESTROY_ASK),
+                None => self.status().into(),
+            },
         }
     }
 
     fn handle_key_in(&mut self, admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
+        if let Some(asked) = &self.destroying {
+            let selected = self.emails.get(self.cursor);
+            let unchanged = selected.is_some_and(|email| email.id == *asked);
+            let Some(yes) = super::deletes(key) else {
+                return ViewAction::Continue;
+            };
+            self.destroying = None;
+            if yes && unchanged {
+                self.destroy_selected();
+            } else if yes {
+                self.status_message = td_alloc::string_in(admission, super::DESTROY_CHANGED).ok();
+            }
+            return ViewAction::Continue;
+        }
+
         // Search mode: capture text input
         if self.search_mode {
             match key {
@@ -1060,10 +1084,12 @@ impl View for EmailListView {
             }
             Key::Char('D') => {
                 if self.is_in_deleted_folder() {
-                    self.expire_selected_now();
+                    self.destroying = self
+                        .emails
+                        .get(self.cursor)
+                        .and_then(|email| td_alloc::string_in(admission, &email.id).ok());
                 } else {
-                    self.status_message =
-                        Some("Expire is only available in the deleted folder".to_string());
+                    self.status_message = Some(super::DESTROY_ELSEWHERE.to_string());
                 }
                 ViewAction::Continue
             }
@@ -1413,6 +1439,7 @@ impl View for EmailListView {
     fn trigger_idle_sync(&mut self) -> bool {
         if self.loading
             || self.move_source.is_some()
+            || self.destroying.is_some()
             || self.search_mode
             || self.next_query_position > self.last_loaded_count
         {
@@ -1427,6 +1454,7 @@ impl View for EmailListView {
             || self.loading
             || self.search_mode
             || self.move_source.is_some()
+            || self.destroying.is_some()
             || self.next_query_position > self.last_loaded_count
         {
             return false;
@@ -1866,42 +1894,73 @@ mod tests {
             .any(|cmd| matches!(cmd, BackendCommand::MoveEmail { .. })));
     }
 
+    /// `D` in the deleted folder asks, and only `y` deletes, the message
+    /// asked about: a list refreshed under the question deletes nothing.
     #[test]
-    fn expire_destroys_the_selected_email() {
+    fn deleting_for_good_asks_and_takes_the_message_asked_about() {
         let (cmd_tx, cmd_rx) = mpsc::channel();
-        let mailboxes = make_mailboxes();
         let mut view = EmailListView::new(
             cmd_tx,
             "me@example.com".to_string(),
             "mbox-trash".to_string(),
             "Trash".to_string(),
             50,
-            mailboxes,
+            make_mailboxes(),
             "Archive".to_string(),
             "Trash".to_string(),
             None,
         );
         view.loading = false;
-
-        let e1 = make_email("email-1", "thread-A");
-        view.emails = vec![e1];
-        view.total = Some(1);
-        view.thread_counts.insert("thread-A".to_string(), (0, 3));
-        view.cursor = 0;
-
-        view.handle_key(Key::Char('D'), 24);
-
-        let mut found_destroy_email = false;
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            if let BackendCommand::DestroyEmail { id, .. } = cmd {
-                assert_eq!(id, "email-1");
-                found_destroy_email = true;
-            }
+        view.emails = vec![
+            make_email("email-1", "thread-A"),
+            make_email("email-2", "thread-B"),
+        ];
+        view.total = Some(2);
+        let destroyed = || {
+            cmd_rx
+                .try_iter()
+                .filter_map(|cmd| match cmd {
+                    BackendCommand::DestroyEmail { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for refusal in [Key::Char('n'), Key::Escape, Key::Enter] {
+            view.handle_key(Key::Char('D'), 24);
+            let scene = view.scene();
+            assert_eq!(scene.labels, super::super::DESTROY_LABELS);
+            assert_eq!(scene.status, super::super::DESTROY_ASK);
+            drop(scene);
+            // A key meant for the list is no answer, and moves nothing.
+            view.handle_key(Key::Char('j'), 24);
+            assert_eq!(view.cursor, 0);
+            assert!(view.desktop_view().is_none());
+            view.handle_key(refusal, 24);
+            assert_eq!(view.scene().labels, LIST_LABELS);
         }
-        assert!(
-            found_destroy_email,
-            "expected DestroyEmail command for expire"
-        );
+        assert!(destroyed().is_empty());
+        view.handle_key(Key::Char('D'), 24);
+        view.emails.rotate_left(1);
+        view.handle_key(Key::Char('y'), 24);
+        assert!(destroyed().is_empty());
+        assert!(view
+            .scene()
+            .status
+            .starts_with(super::super::DESTROY_CHANGED));
+        view.handle_key(Key::Char('D'), 24);
+        view.handle_key(Key::Char('y'), 24);
+        assert_eq!(destroyed(), ["email-2"]);
+        assert_eq!(view.emails.len(), 1);
+        // Elsewhere there is nothing to ask.
+        view.mailbox_id = "mbox-inbox".to_string();
+        view.mailbox_name = "Inbox".to_string();
+        view.handle_key(Key::Char('D'), 24);
+        view.handle_key(Key::Char('y'), 24);
+        assert!(destroyed().is_empty());
+        assert!(view
+            .scene()
+            .status
+            .starts_with("Only messages in the deleted folder"));
     }
 
     #[test]

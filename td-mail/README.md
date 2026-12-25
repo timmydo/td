@@ -290,6 +290,15 @@ page refused outright is said in the status row and not tried again
 until the message, the body or the scale changes. The CLI uses the text
 rendering.
 
+## Deleting for good
+
+d moves a message to the deleted folder. D, on a message in that folder,
+deletes it for good, and X on the folder list deletes at once all the mail
+the `[retention.NAME]` rules no longer keep. Neither can be undone, so each
+asks first: y deletes, and n, Escape or Return keeps the mail. x lists the
+mail that X would delete, also as the answer to its question. D elsewhere,
+and X without a rule, only say so.
+
 ## Local drafts
 
 Compose, reply and forward retain `.eml` drafts in

@@ -39,6 +39,38 @@ fn next_write_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A message in the deleted folder is deleted for good after this
+/// question, since nothing brings it back.
+const DESTROY_ASK: &str = "Delete this message for good? | y:delete n/Esc:keep it";
+const DESTROY_LABELS: &[&str] = &["Delete for good", "Keep"];
+const DESTROY_KEYS: &[Key] = &[Key::Char('y'), Key::Escape];
+const DESTROY_ELSEWHERE: &str = "Only messages in the deleted folder can be deleted for good";
+/// The row chosen is no longer the message the question was about.
+const DESTROY_CHANGED: &str = "Nothing was deleted: the list changed while it was asked";
+
+/// Whether the message is in the folder the settings name `folder`.
+fn in_folder(
+    email: &crate::jmap::types::Email,
+    folder: &str,
+    mailboxes: &[crate::jmap::types::Mailbox],
+) -> bool {
+    let holds = |id: &String| email.mailbox_ids.contains_key(id);
+    mailboxes
+        .iter()
+        .any(|mailbox| mailbox.name.eq_ignore_ascii_case(folder) && holds(&mailbox.id))
+        || crate::rules::resolve_mailbox_id(folder, mailboxes).is_some_and(|id| holds(&id))
+}
+
+/// What `key` answers a question that deletes: yes, no, or nothing yet,
+/// for a key meant for something else.
+fn deletes(key: Key) -> Option<bool> {
+    match key {
+        Key::Char('y' | 'Y') => Some(true),
+        Key::Escape | Key::Enter | Key::Char('n' | 'N' | 'q') => Some(false),
+        _ => None,
+    }
+}
+
 fn mutation_label(action: &crate::backend::EmailMutationAction) -> &'static str {
     use crate::backend::EmailMutationAction::*;
     match action {
@@ -46,7 +78,7 @@ fn mutation_label(action: &crate::backend::EmailMutationAction) -> &'static str 
         MarkUnread => "Mark unread",
         SetFlagged(_) => "Flag update",
         Move => "Move",
-        Destroy => "Expire",
+        Destroy => "Delete for good",
     }
 }
 

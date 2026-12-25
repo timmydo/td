@@ -146,6 +146,8 @@ pub struct EmailView {
     cmd_tx: mpsc::Sender<BackendCommand>,
     reply_from_address: String,
     can_expire_now: bool,
+    /// Whether the message is asked about, to be deleted for good.
+    destroying: bool,
     email_id: String,
     email: Option<Email>,
     /// The message's text, unwrapped: the pane's columns wrap it.
@@ -219,6 +221,7 @@ impl EmailView {
             cmd_tx,
             reply_from_address,
             can_expire_now,
+            destroying: false,
             email_id,
             email: None,
             text: String::new(),
@@ -853,12 +856,18 @@ impl EmailView {
         ViewAction::Continue
     }
 
-    fn expire_now(&mut self) -> ViewAction {
-        if !self.can_expire_now {
-            self.status_message = Some("Expire is only available in the deleted folder".into());
-            return ViewAction::Continue;
-        }
+    /// Whether the message shown may be deleted for good: it was opened
+    /// from the deleted folder, and is in it, which one of a thread over
+    /// all folders may not be.
+    fn deletable(&self) -> bool {
+        self.can_expire_now
+            && self
+                .email
+                .as_ref()
+                .is_some_and(|email| super::in_folder(email, &self.deleted_folder, &self.mailboxes))
+    }
 
+    fn destroy(&mut self) -> ViewAction {
         let op_id = super::next_write_id();
         let send_result = self.cmd_tx.send(BackendCommand::DestroyEmail {
             op_id,
@@ -868,7 +877,7 @@ impl EmailView {
         match send_result {
             Ok(()) => ViewAction::Pop,
             Err(e) => {
-                self.status_message = Some(format!("Expire failed: {}", e).into());
+                self.status_message = Some(format!("Delete for good failed: {}", e).into());
                 ViewAction::Continue
             }
         }
@@ -1009,7 +1018,11 @@ impl EmailView {
             } else {
                 ""
             };
-            let expire_hint = if self.can_expire_now { " D:expire" } else { "" };
+            let expire_hint = if self.deletable() {
+                " D:delete-for-good"
+            } else {
+                ""
+            };
             let url_hint = if !self.urls.is_empty() {
                 " b:links"
             } else {
@@ -1039,7 +1052,7 @@ impl EmailView {
 
 impl View for EmailView {
     fn desktop_view(&self) -> Option<&'static str> {
-        (!self.move_mode && !self.attachment_picking && !self.url_picking)
+        (!self.move_mode && !self.attachment_picking && !self.url_picking && !self.destroying)
             .then_some(crate::keybindings::EMAIL_VIEW.id)
     }
 
@@ -1048,7 +1061,9 @@ impl View for EmailView {
     }
 
     fn scene(&self) -> Scene<'_> {
-        let (labels, keys) = if self.url_picking {
+        let (labels, keys) = if self.destroying {
+            (super::DESTROY_LABELS, super::DESTROY_KEYS)
+        } else if self.url_picking {
             (URL_LABELS, URL_KEYS)
         } else if self.move_mode {
             (MOVE_LABELS, MOVE_KEYS)
@@ -1063,11 +1078,26 @@ impl View for EmailView {
             keys,
             entry: None,
             body: self.body(),
-            status: self.status().into(),
+            status: if self.destroying {
+                super::DESTROY_ASK.into()
+            } else {
+                self.status().into()
+            },
         }
     }
 
     fn handle_key_in(&mut self, _admission: &td_alloc::Alloc, key: Key, page: usize) -> ViewAction {
+        if self.destroying {
+            let Some(yes) = super::deletes(key) else {
+                return text_scroll(key).map_or(ViewAction::Continue, ViewAction::Scroll);
+            };
+            self.destroying = false;
+            return if yes {
+                self.destroy()
+            } else {
+                ViewAction::Continue
+            };
+        }
         if self.attachment_picking {
             let last = self.attachment_count().saturating_sub(1);
             self.attachment_cursor = self.attachment_cursor.min(last);
@@ -1323,7 +1353,13 @@ impl View for EmailView {
                 }
                 ViewAction::Continue
             }
-            Key::Char('D') => self.expire_now(),
+            Key::Char('D') => {
+                self.destroying = !self.loading && self.deletable();
+                if !self.loading && !self.destroying {
+                    self.status_message = Some(super::DESTROY_ELSEWHERE.into());
+                }
+                ViewAction::Continue
+            }
             Key::Char('a') => {
                 let target = self.archive_folder.clone();
                 self.move_to_folder(&target, "Archive")
@@ -1861,6 +1897,51 @@ mod tests {
             result: Box::new(Ok(make_email("e1", "Hello", preview))),
         });
         (view, cmd_rx)
+    }
+
+    /// `D` on an open message of the deleted folder asks; reading on is
+    /// no answer, and `y` deletes it and closes the view.
+    #[test]
+    fn deleting_an_open_message_for_good_asks() {
+        let (mut view, receiver) = loaded_view("text");
+        let destroyed = || {
+            receiver
+                .try_iter()
+                .any(|cmd| matches!(cmd, BackendCommand::DestroyEmail { id, .. } if id == "e1"))
+        };
+        view.can_expire_now = true;
+        view.mailboxes = vec![Mailbox {
+            id: "trash".to_string(),
+            name: "Trash".to_string(),
+            parent_id: None,
+            role: None,
+            total_emails: 0,
+            unread_emails: 0,
+            sort_order: 0,
+        }];
+        view.handle_key(Key::Char('D'), 24);
+        view.handle_key(Key::Char('y'), 24);
+        assert!(!destroyed(), "it is in no such folder");
+        let folders = &mut view.email.as_mut().unwrap().mailbox_ids;
+        folders.insert("trash".to_string(), true);
+        view.handle_key(Key::Char('D'), 24);
+        assert_eq!(view.scene().labels, super::super::DESTROY_LABELS);
+        assert!(matches!(
+            view.handle_key(Key::Char('j'), 24),
+            ViewAction::Scroll(_)
+        ));
+        assert!(matches!(
+            view.handle_key(Key::Char('n'), 24),
+            ViewAction::Continue
+        ));
+        assert_eq!(view.scene().labels, LABELS);
+        assert!(!destroyed());
+        view.handle_key(Key::Char('D'), 24);
+        assert!(matches!(
+            view.handle_key(Key::Char('y'), 24),
+            ViewAction::Pop
+        ));
+        assert!(destroyed());
     }
 
     /// A view on one message with a `plain` part and an `html` part,

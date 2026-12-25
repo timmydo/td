@@ -48,8 +48,16 @@ pub const MAILBOX_LIST: Table = Table {
             "mark_all_read",
             "Mark all mail in selected folder read",
         ),
-        ("x", "preview_retention", "Preview retention expiry list"),
-        ("X", "expire_retention", "Expire retained mail now"),
+        (
+            "x",
+            "preview_retention",
+            "List the mail the retention rules would delete",
+        ),
+        (
+            "X",
+            "expire_retention",
+            "Delete the mail the retention rules would, after asking",
+        ),
         ("PageDown", "page_down", "Page down"),
         ("PageUp", "page_up", "Page up"),
         ("Home", "jump_top", "Jump to top"),
@@ -81,7 +89,7 @@ pub const EMAIL_LIST: Table = Table {
         (
             "D",
             "destroy",
-            "Expire selected email now (deleted folder only)",
+            "Delete selected email for good, after asking (deleted folder only)",
         ),
         (
             "J",
@@ -125,7 +133,7 @@ pub const THREAD_VIEW: Table = Table {
         (
             "D",
             "destroy",
-            "Expire selected email now (deleted folder only)",
+            "Delete selected email for good, after asking (deleted folder only)",
         ),
         ("f", "toggle_flagged", "Toggle flagged"),
         ("u", "toggle_read", "Toggle read or unread"),
@@ -231,7 +239,7 @@ pub const EMAIL_VIEW: Table = Table {
             "show_spam_score",
             "Show this message's spam score and verdict",
         ),
-        ("D", "destroy", "Expire now (deleted folder only)"),
+        ("D", "destroy", "Delete for good, after asking (deleted folder only)"),
     ],
 };
 
