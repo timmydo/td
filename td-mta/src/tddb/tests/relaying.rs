@@ -991,7 +991,7 @@ impl Drop for Stop<'_> {
 }
 
 #[test]
-fn a_relay_at_work_sends_what_comes_until_it_is_told_to_stop() {
+fn a_relay_at_work_goes_round_the_accounts_until_it_is_told_to_stop() {
     let site = &Site::new();
     let control = &Control::default();
     let process = Process::new(1);
@@ -1008,16 +1008,22 @@ fn a_relay_at_work_sends_what_comes_until_it_is_told_to_stop() {
                 }
             }
         });
-        assert_eq!(
-            process.relay(site.service()).work(&mut host, control),
-            Ok(())
-        );
+        let relays = |service| {
+            let alices = process.relay(service);
+            let bobs = Outgoing {
+                account: BOB,
+                ..alices.clone()
+            };
+            [bobs, alices]
+        };
+        let work = Outgoing::work(&relays(site.service()), &mut host, control);
+        assert_eq!(work, Ok(()));
         sender.join().unwrap();
         assert_eq!(host.taken().len(), 2);
         // Another process has to begin with the new configuration.
         let service = site.service();
         select(site);
-        let work = process.relay(service).work(&mut host, &Control::default());
+        let work = Outgoing::work(&relays(service), &mut host, &Control::default());
         assert_eq!(work, Err(Error::Forbidden));
     });
 }

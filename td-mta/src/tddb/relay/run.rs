@@ -1,4 +1,4 @@
-//! The relay's process: turn after turn until it is told to stop.
+//! The relay's process: one account after another until it is told to stop.
 use super::{attempt::Smarthost, Host, Relay, Turn};
 use crate::{
     observability::{Kind, RelayStep},
@@ -15,45 +15,58 @@ const FAILED: Duration = Duration::from_secs(5);
 const RETAIN: Duration = Duration::from_secs(600);
 
 impl Relay<'_> {
-    /// Work on the queue until `control` is told to stop, or until another
-    /// configuration is selected, which is [`Error::Forbidden`].
-    pub fn run(&self, host: &mut Host<'_>, control: &Control) -> Result<(), Error> {
-        self.work(host, control)
+    /// Work on the queues of `relays`, one for each account, until `control`
+    /// is told to stop, or until another configuration is selected, which is
+    /// [`Error::Forbidden`].
+    pub fn run(relays: &[Self], host: &mut Host<'_>, control: &Control) -> Result<(), Error> {
+        Self::work(relays, host, control)
     }
 
     pub(in crate::tddb) fn work<H: Smarthost>(
-        &self,
+        relays: &[Self],
         host: &mut H,
         control: &Control,
     ) -> Result<(), Error> {
         let mut retained: Option<Instant> = None;
         while !control.stop_requested() {
-            let turn = self.step(host);
-            if let Some(failed) = host.failed() {
-                let kind = Kind::RelayConnectionFailed {
-                    stage: failed.stage,
-                    error: Some(failed.error),
-                };
-                control.log(kind, None, None);
-            }
-            let wait = match turn {
-                Ok(Turn::Done) => continue,
-                Ok(Turn::Idle | Turn::Busy) => POLL,
-                Err(Error::Forbidden) => return Err(Error::Forbidden),
-                Err(_) => FAILED,
-            };
-            if wait == POLL && retained.is_none_or(|at| at.elapsed() >= RETAIN) {
-                match self.retain() {
-                    Ok(Turn::Done) => continue,
-                    Ok(_) => retained = Some(Instant::now()),
-                    Err(_) => {
-                        let stage = RelayStep::Retention;
-                        control.log(Kind::RelayStepFailed { stage }, None, None);
-                        retained = Some(Instant::now());
-                    }
+            let (mut done, mut failed) = (false, false);
+            for relay in relays {
+                if control.stop_requested() {
+                    return Ok(());
+                }
+                // One thing each, so that an account with much to send does
+                // not keep the others waiting for all of it.
+                let turn = relay.step(host);
+                if let Some(failed) = host.failed() {
+                    let kind = Kind::RelayConnectionFailed {
+                        stage: failed.stage,
+                        error: Some(failed.error),
+                    };
+                    control.log(kind, None, None);
+                }
+                match turn {
+                    Ok(turn) => done |= turn == Turn::Done,
+                    Err(Error::Forbidden) => return Err(Error::Forbidden),
+                    Err(_) => failed = true,
                 }
             }
-            control.pause(wait);
+            if !done && retained.is_none_or(|at| at.elapsed() >= RETAIN) {
+                for relay in relays {
+                    match relay.retain() {
+                        Ok(turn) => done |= turn == Turn::Done,
+                        Err(_) => {
+                            let stage = RelayStep::Retention;
+                            control.log(Kind::RelayStepFailed { stage }, None, None);
+                        }
+                    }
+                }
+                if !done {
+                    retained = Some(Instant::now());
+                }
+            }
+            if !done {
+                control.pause(if failed { FAILED } else { POLL });
+            }
         }
         Ok(())
     }
