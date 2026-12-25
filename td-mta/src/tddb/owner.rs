@@ -1,0 +1,418 @@
+//! What operator commands do in the store. Each change is one transaction,
+//! and a command that is interrupted between two of them leaves a store that
+//! works and in which it can be repeated.
+use super::{
+    publish::{refusal, until, upload, Content, Stop},
+    service::{at_epoch, epoch, id, selection, Store},
+    settings::{parse, text, Kind, SECRET},
+    view::successor,
+    RoleSocket,
+};
+use crate::{
+    account_configuration::has,
+    config::material,
+    device_credentials::operation::{prepare_creation, prepare_revocation, Creation},
+    format::row::INITIAL_INBOX,
+    ids::{AccountId, DeviceId, MaterialVersion, StoreEpoch},
+    machine::Machine,
+    ports::Error,
+};
+use std::time::Instant;
+use td_alloc::{format_in, Buffer};
+use td_crypto::{Entropy, SystemEntropy};
+use td_db_client::wire::{AbortReason, Arg, CallIn};
+use td_db_types::Value;
+use td_mta_schema::{
+    abort,
+    snapshot::{self, Extent},
+    write::{Failure as Refused, Role, Writer},
+};
+
+/// What a configuration that names nothing yet consists of.
+const EMPTY: &[u8] = b"version = 1\n";
+/// What stands for the smart host, and for the first account, while the
+/// rest of a configuration is checked before there is one.
+const NO_HOST: &str = "\n[relay]\nhost = \"smart-host.invalid\"\nport = 465\n\
+username = \"none\"\npassword_file = \"/none\"\n";
+const NO_ACCOUNT: &str = "\n[account \"00000000000000000000000000000000\"]\nusername = \"none\"\n\
+[domain \"none.invalid\"]\n[alias \"none@none.invalid\"]\n\
+account = \"00000000000000000000000000000000\"\n\
+[identity \"00000000000000000000000000000000\"]\n\
+account = \"00000000000000000000000000000000\"\nemail = \"none@none.invalid\"\n";
+
+/// The text of the selected configuration, and its number: 0 if none is.
+pub struct Selected {
+    pub text: Buffer<u8>,
+    generation: u64,
+}
+
+#[derive(Debug)]
+pub enum Failure {
+    /// No service would accept the text, for this reason.
+    Text(String),
+    /// The secret is empty, or longer than any that is needed.
+    Secret,
+    /// Another command was faster. Nothing was changed.
+    Superseded,
+    /// It may have been changed; the store does not say.
+    Unknown,
+    Store(Error),
+}
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// One of an account's devices.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Device {
+    pub id: DeviceId,
+    pub label: String,
+    pub created: i64,
+    pub revoked: Option<i64>,
+}
+
+pub struct Owner<'a> {
+    store: Store<'a>,
+    db: Writer<'a, RoleSocket>,
+    entropy: SystemEntropy,
+    pub epoch: StoreEpoch,
+    end: Instant,
+}
+
+impl<'a> Owner<'a> {
+    /// Open the store for changes that end by `end`. A store that is still
+    /// empty is set up first.
+    pub fn open(store: Store<'a>, end: Instant) -> Result<Self, Failure> {
+        let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
+        let mut db = store.connect(Role::Owner, end, &mut entropy)?;
+        let known = epoch(&mut db)?;
+        let mut owner = Self {
+            store,
+            db,
+            entropy,
+            epoch: StoreEpoch::from_bytes([0; 16]),
+            end,
+        };
+        owner.epoch = match known {
+            Some(epoch) => epoch,
+            None => {
+                let new = owner.random()?;
+                match owner.change(&[("store_install", &[Arg::Value(Value::Bytes(&new))])]) {
+                    // Another process was faster.
+                    Ok(()) | Err(Failure::Superseded) => {}
+                    Err(error) => return Err(error),
+                }
+                epoch(&mut owner.db)?.ok_or(Error::Corrupt)?
+            }
+        };
+        Ok(owner)
+    }
+
+    fn random(&mut self) -> Result<[u8; 16], Error> {
+        let mut id = [0; 16];
+        self.entropy.fill(&mut id)?;
+        Ok(id)
+    }
+
+    pub fn selected(&mut self) -> Result<Selected, Error> {
+        let budget = self.store.budget;
+        let found = at_epoch(&mut self.db, self.epoch, |db| {
+            let Some(selection) = selection(db)? else {
+                return Ok(None);
+            };
+            let text = text(db, budget, &selection.version)?;
+            Ok(Some(Selected {
+                text,
+                generation: selection.generation,
+            }))
+        })?;
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        let mut text = Buffer::filled(budget, EMPTY.len(), 0).map_err(|_| Error::Capacity)?;
+        text.copy_from_slice(EMPTY);
+        Ok(Selected {
+            text,
+            generation: 0,
+        })
+    }
+
+    /// Store the password for the smart host. The answer is its name in a
+    /// configuration.
+    pub fn password(&mut self, password: &[u8]) -> Result<String, Failure> {
+        let mut scratch = [0; material::PASSWORD_SCRATCH_BYTES];
+        material::read(
+            material::Kind::RelayPassword,
+            &mut &password[..],
+            &mut scratch,
+        )
+        .map_err(|_| Failure::Secret)?;
+        self.secret(Kind::Password, password)
+    }
+
+    /// Store the certificates of who vouches for a smart host.
+    pub fn authority(&mut self, certificates: &[u8]) -> Result<String, Failure> {
+        self.secret(Kind::Authority, certificates)
+    }
+
+    fn secret(&mut self, kind: Kind, bytes: &[u8]) -> Result<String, Failure> {
+        if bytes.is_empty() || bytes.len() > kind.most() {
+            return Err(Failure::Secret);
+        }
+        let version = self.random()?;
+        let own = Content::of(bytes)?;
+        let content = upload(&mut self.db, (bytes, &own.digest), self.end, |_| Ok(()))?;
+        let epoch = self.epoch;
+        self.change(&[(
+            "material_add",
+            &[
+                Value::Bytes(&version),
+                Value::Uint(u64::from(kind as u8)),
+                Value::Uint(bytes.len() as u64),
+                Value::Bytes(&own.digest),
+                Value::Blob(&content),
+                Value::Bytes(epoch.as_bytes()),
+            ]
+            .map(Arg::Value),
+        )])?;
+        let version = MaterialVersion::from_bytes(version);
+        let name = format_in(self.store.budget, format_args!("{SECRET}{version}"));
+        Ok(name.map_err(|_| Error::Capacity)?)
+    }
+
+    /// Create an account with its Inbox. No mail reaches it before a
+    /// configuration names it.
+    pub fn create_account(&mut self) -> Result<AccountId, Failure> {
+        let (account, inbox) = (self.random()?, self.random()?);
+        let (epoch, first) = (self.epoch, INITIAL_INBOX);
+        self.change(&[(
+            "account_create",
+            &[
+                Value::Bytes(&account),
+                Value::Bytes(&inbox),
+                Value::Text(first.name),
+                Value::Null,
+                first.role.map_or(Value::Null, Value::Text),
+                Value::Uint(u64::from(first.sort_order)),
+                Value::Bool(first.subscribed),
+                Value::Bytes(epoch.as_bytes()),
+            ]
+            .map(Arg::Value),
+        )])?;
+        Ok(AccountId::from_bytes(account))
+    }
+
+    /// Check `text` as the services will read it, and select it instead of
+    /// `old`, with what each service may read for it.
+    pub fn select(
+        &mut self,
+        old: &Selected,
+        text: &[u8],
+        machine: &Machine,
+    ) -> Result<(), Failure> {
+        let budget = self.store.budget;
+        let mut filled = Vec::new();
+        let mut add = |part: &[u8]| {
+            td_alloc::extend_from_slice_in(budget, &mut filled, part).map_err(|_| Error::Capacity)
+        };
+        add(text)?;
+        let has = has(text).map_err(|_| Error::Invalid)?;
+        if !has.smart_host {
+            add(NO_HOST.as_bytes())?;
+        }
+        if !has.account {
+            add(NO_ACCOUNT.as_bytes())?;
+        }
+        let loaded = parse(budget, &filled, machine).map_err(|error| {
+            Failure::Text(format_in(budget, format_args!("{error}")).unwrap_or_default())
+        })?;
+        let relay = loaded.candidate().outbound().map_err(|_| Error::Corrupt)?;
+        let relay = relay.relay().map_err(|_| Error::Corrupt)?;
+        let mut secrets = [[0; 16]; 2];
+        let mut used = 0;
+        for path in [Some(relay.password_file), relay.ca_file]
+            .into_iter()
+            .flatten()
+        {
+            let Some(version) = path.strip_prefix(SECRET) else {
+                continue;
+            };
+            let version = MaterialVersion::parse(version).map_err(|_| Error::Invalid)?;
+            *secrets.get_mut(used).ok_or(Error::Capacity)? = *version.as_bytes();
+            used += 1;
+        }
+        let secrets = secrets.each_ref().map(|secret| Value::Bytes(secret));
+        let secrets = secrets.get(..used).ok_or(Error::Capacity)?;
+
+        let (version, operation) = (self.random()?, self.random()?);
+        let own = Content::of(text)?;
+        let content = upload(&mut self.db, (text, &own.digest), self.end, |_| Ok(()))?;
+        let epoch = self.epoch;
+        let (version, digest) = (Value::Bytes(&version), Value::Bytes(&own.digest));
+        let epoch = Value::Bytes(epoch.as_bytes());
+        self.change(&[(
+            "config_version_add",
+            &[
+                version,
+                Value::Uint(text.len() as u64),
+                digest,
+                Value::Blob(&content),
+                epoch,
+            ]
+            .map(Arg::Value),
+        )])?;
+        let new = Value::Uint(old.generation.checked_add(1).ok_or(Error::Capacity)?);
+        let certificate = [Value::Text(&machine.certificate)];
+        let shown = |login| {
+            [
+                Arg::Value(version),
+                Arg::Value(Value::Text(login)),
+                Arg::Array(&certificate),
+            ]
+        };
+        let old = Value::Uint(old.generation);
+        let publish = [
+            Value::Bytes(&operation),
+            digest,
+            old,
+            version,
+            digest,
+            epoch,
+        ];
+        let publish = publish.map(Arg::Value);
+        let clear = [new, version, epoch].map(Arg::Value);
+        let (web, receive) = (shown("td_mta_frontend"), shown("td_mta_receive"));
+        let sends = [
+            Arg::Value(version),
+            Arg::Value(Value::Text("td_mta_relay")),
+            Arg::Array(secrets),
+        ];
+        let calls: [(_, &[_]); 5] = [
+            ("selection_publish", &publish),
+            ("bindings_clear", &clear),
+            ("certificate_bindings_add", &web),
+            ("certificate_bindings_add", &receive),
+            ("material_bindings_add", &sends),
+        ];
+        // A call takes no empty list.
+        let count = if used == 0 { 4 } else { 5 };
+        self.change(calls.get(..count).unwrap_or_default())
+    }
+
+    /// Let a new device sign in to `account`. Its password is not stored.
+    pub fn create_device(&mut self, account: AccountId, label: &str) -> Result<Creation, Failure> {
+        let now = self.db.now().map_err(super::service::client_error)?;
+        let now = u64::try_from(now).map_err(|_| Error::Invalid)?;
+        let new = prepare_creation(self.epoch, account, label, now).map_err(|_| Error::Invalid)?;
+        self.change(&[(
+            "device_create",
+            &[
+                Value::Bytes(account.as_bytes()),
+                Value::Bytes(new.credential.id.as_bytes()),
+                Value::Bytes(&new.credential.salt),
+                Value::Bytes(&new.credential.verifier),
+                Value::Text(new.label.as_str()),
+                Value::Time(new.created),
+                Value::Bytes(&new.digest),
+                Value::Bytes(new.epoch.as_bytes()),
+            ]
+            .map(Arg::Value),
+        )])?;
+        Ok(new)
+    }
+
+    /// The devices of `account`, those that were revoked in the last thirty
+    /// days included.
+    pub fn devices(&mut self, account: AccountId) -> Result<Vec<Device>, Error> {
+        let budget = self.store.budget;
+        at_epoch(&mut self.db, self.epoch, |db| {
+            let mut devices = Vec::new();
+            let mut first = Some([0; 16]);
+            while let Some(from) = first.take() {
+                let args = [Value::Bytes(account.as_bytes()), Value::Bytes(&from)].map(Arg::Value);
+                let mut last = from;
+                let extent = snapshot::page(db, "device_list", &args, |row| {
+                    last = id(row, 0)?;
+                    let (Some(Value::Text(label)), Some(Value::Time(created))) =
+                        (row.get(1), row.get(2))
+                    else {
+                        return Err(snapshot::Error::Integrity);
+                    };
+                    let device = Device {
+                        id: DeviceId::from_bytes(last),
+                        label: td_alloc::string_in(budget, label)
+                            .map_err(super::service::capacity)?,
+                        created,
+                        revoked: match row.get(3) {
+                            Some(Value::Time(at)) => Some(at),
+                            _ => None,
+                        },
+                    };
+                    td_alloc::push_in(budget, &mut devices, device)
+                        .map_err(super::service::capacity)
+                })?;
+                if extent == Extent::Cut {
+                    first = successor(last);
+                }
+            }
+            Ok(devices)
+        })
+    }
+
+    /// Never let `device` sign in again. False says that it could not
+    /// before, or that there is no such device.
+    pub fn revoke_device(&mut self, account: AccountId, device: DeviceId) -> Result<bool, Failure> {
+        let known = self.devices(account)?;
+        if !known
+            .iter()
+            .any(|known| known.id == device && known.revoked.is_none())
+        {
+            return Ok(false);
+        }
+        let end = prepare_revocation(self.epoch, account, device, 0).map_err(|_| Error::Invalid)?;
+        self.change(&[(
+            "device_revoke",
+            &[
+                Value::Bytes(account.as_bytes()),
+                Value::Bytes(device.as_bytes()),
+                Value::Bytes(end.id.as_bytes()),
+                Value::Bytes(&end.digest),
+                Value::Bytes(end.epoch.as_bytes()),
+            ]
+            .map(Arg::Value),
+        )])?;
+        Ok(true)
+    }
+
+    /// Make one transaction of `calls`.
+    fn change(&mut self, calls: &[(&'static str, &[Arg<'_>])]) -> Result<(), Failure> {
+        let mut all = Vec::new();
+        for &(name, args) in calls {
+            let statement = self.db.statement(name).ok_or(Error::Corrupt)?;
+            td_alloc::push_in(self.store.budget, &mut all, CallIn { statement, args })
+                .map_err(|_| Error::Capacity)?;
+        }
+        match self.db.publish(&all, until(self.end), |_, _| ()) {
+            Ok(()) => Ok(()),
+            Err(Refused::Unknown { pending, .. }) => {
+                let settled = self.store.settle(&pending, self.end, &mut self.entropy);
+                self.db = self
+                    .store
+                    .connect(Role::Owner, self.end, &mut self.entropy)?;
+                match settled {
+                    Ok(()) => Ok(()),
+                    Err(Stop::Again) => Err(Error::Busy.into()),
+                    Err(Stop::Unknown) => Err(Failure::Unknown),
+                    Err(Stop::Refused(error)) => Err(error.into()),
+                }
+            }
+            Err(Refused::Aborted {
+                reason: AbortReason::Constraint(abort::STALE | abort::CONFLICT),
+                ..
+            }) => Err(Failure::Superseded),
+            Err(refused) => Err(refusal(refused).into()),
+        }
+    }
+}

@@ -33,7 +33,7 @@ impl Route {
         self.name != other.name || self.definition == other.definition
     }
     pub(crate) fn from_relay(
-        admission: &td_alloc::Alloc,
+        admission: &(impl td_alloc::Reservations + ?Sized),
         profile: &str,
         relay: Relay<'_>,
     ) -> Result<Self, Error> {

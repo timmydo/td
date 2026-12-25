@@ -282,6 +282,29 @@ Each service process plans its buffers against its own 512 MiB budget
 Give the machine 4 GiB. The units' `memory-max` values are set from a
 measured run before the first domain moves.
 
+### Configuration
+
+The store holds one text with the domains, the accounts, their addresses and
+the smart host. Only operator commands write it. Each reads the selected text,
+makes its change, checks the whole result as the services will read it, and
+selects it, all together or not at all. When another command was faster,
+nothing is changed and the command says so.
+
+Passwords and the certificates of a smart host's own authority are stored
+apart from the text, which names them by number, and certificate keys with the
+certificate. The schema gives the smart host's password to the relay only, and
+the certificate's key to the two services that show it.
+
+What belongs to the machine and not to the mail comes from the machine: the
+host name, the ACME contact and directory from the image's `mail` file, and
+the DNS servers from `/etc/resolv.conf`. Ports are fixed. Mail to `postmaster`
+at any served domain goes to the account that was created first.
+
+A service that finds no smart host, no account or no certificate waits for it
+and looks again every few seconds. Every 30 seconds each service looks for a
+newer configuration or certificate, finishes what it is doing, and goes on
+with that one. No command and no restart is needed for either.
+
 ### Certificates
 
 The certificate names the host name in `mail` and nothing else. All served
@@ -312,10 +335,6 @@ that `device-create` prints the new password once.
 | `status`, `logs` | health and the application log |
 | `backup-key-set` | set or replace the backup machine's Ed25519 public key, given on standard input |
 | `release-restored` | open a restored store |
-
-The versioned configuration, material and selection steps behind these
-commands remain internal. Each command validates and selects a complete
-configuration, and the services reload it by themselves.
 
 ### Backup and restore
 

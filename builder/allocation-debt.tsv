@@ -2991,6 +2991,8 @@ td-mta/src/tddb/relay/attempt.rs	unchecked-growth-or-clone	4
 td-mta/src/tddb/relay/host.rs	unchecked-growth-or-clone	2
 td-mta/src/tddb/relay/wire.rs	unchecked-growth-or-clone	2
 td-mta/src/tddb/sending.rs	unchecked-growth-or-clone	3
+td-mta/src/tddb/settings.rs	heap-owner	2
+td-mta/src/tddb/settings.rs	unchecked-growth-or-clone	1
 td-mta/src/tddb/update.rs	allocating-constructor	2
 td-mta/src/tddb/update.rs	unchecked-growth-or-clone	4
 td-mta/src/tddb/view.rs	unchecked-growth-or-clone	6

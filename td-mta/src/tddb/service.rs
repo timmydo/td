@@ -86,6 +86,14 @@ pub(super) fn at_epoch<T: Transport, V>(
     snapshot::service(db, SNAPSHOT_MS, epoch.as_bytes(), read).map_err(read_error)
 }
 
+/// What tells this store from every other, none before it is set up.
+pub(super) fn epoch<T: Transport>(db: &mut Writer<'_, T>) -> Result<Option<StoreEpoch>, Error> {
+    db.begin(SNAPSHOT_MS).map_err(client_error)?;
+    let epoch = singleton(db, "store_epoch", &[], |row| id(row, 0)).map_err(read_error)?;
+    db.end().map_err(client_error)?;
+    Ok(epoch.map(StoreEpoch::from_bytes))
+}
+
 /// The configuration selected by now, none if there never was one.
 pub(super) fn selection<T: Transport>(
     db: &mut Writer<'_, T>,

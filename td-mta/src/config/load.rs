@@ -28,6 +28,13 @@ impl Loaded {
     pub fn into_candidate(self) -> storage::Candidate {
         self.candidate
     }
+    /// For a process that takes only these roles on.
+    pub(crate) fn serving(self, roles: super::profile::Roles) -> PreparedProfile {
+        PreparedProfile {
+            loaded: self,
+            roles,
+        }
+    }
     pub fn into_storage(self) -> storage::Storage {
         self.candidate.into_storage()
     }

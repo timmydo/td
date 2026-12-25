@@ -71,6 +71,7 @@ mod relay;
 mod relaying;
 mod search;
 mod sending;
+mod settings;
 mod signin;
 mod store_server;
 use relay::{Cut, Relay};
@@ -110,6 +111,14 @@ fn sending() -> Sending<'static> {
 
 fn budget() -> Budget {
     Budget::new(512 << 20).unwrap()
+}
+
+/// The two locks of whoever loads configurations. The TLS tests take them in
+/// this order, so the other one ends in a deadlock.
+fn alone() -> [std::sync::MutexGuard<'static, ()>; 2] {
+    let generations = crate::generations::TEST_CONSTRUCTION_LOCK.lock();
+    let generations = generations.unwrap_or_else(std::sync::PoisonError::into_inner);
+    [generations, preimage::tests::lock()]
 }
 
 fn connect<'a>(

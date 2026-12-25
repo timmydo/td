@@ -1,0 +1,195 @@
+//! A store's way from empty to a configuration that its services load.
+use super::{
+    super::{Configuration, Failure as Unchanged, Owner, Store, Unready},
+    store_server::Store as Server,
+    *,
+};
+use crate::{
+    account_configuration::{self as edits, Edit, SmartHost},
+    machine::{Listening, Machine},
+    tls_test::{certificate, certificate_fixture::certificate_names, pem},
+};
+use td_crypto::P256_PKCS8_CAPACITY;
+
+const LINE: &str = "mx.example.test postmaster@example.test https://ca.example.test/directory";
+const RESOLVERS: &str = "# by DHCP\nnameserver 192.0.2.53\nnameserver 192.0.2.53\n";
+const SERVICES: [Role; 3] = [Role::Receive, Role::Frontend, Role::Relay];
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(300)
+}
+
+/// An authority, a certificate it gave `name`, and the key of that one.
+fn issued(name: &str) -> [Vec<u8>; 3] {
+    let mut keys = [[0; P256_PKCS8_CAPACITY]; 2];
+    let [root, leaf] = keys.each_mut().map(|key| {
+        let length = Provider.generate_p256(key).unwrap();
+        &key[..length]
+    });
+    let root = Provider.load_p256(root).unwrap();
+    let own = Provider.load_p256(leaf).unwrap();
+    let authority = pem("CERTIFICATE", &certificate(&root, &root, true));
+    let own = certificate_names(&own, &root, false, 2, &[name], false);
+    let chain = [pem("CERTIFICATE", &own), authority.clone()].concat();
+    [authority, chain, pem("PRIVATE KEY", leaf)]
+}
+
+/// Give the store a certificate, as the ACME service does.
+fn certify(store: Store<'_>, machine: &Machine, slot: Option<u64>, revision: Option<u64>) {
+    use Value::{Blob, Bytes, Null, Text, Uint};
+    let [_, chain, key] = issued(&machine.acme.names[0]);
+    let mut db = connect(store.schema, store.run, Role::Owner, store.budget);
+    let (name, own) = (Text(&machine.certificate), Bytes(&[8; 16]));
+    let settings = machine.acme.identity().unwrap();
+    let optional = |value: Option<u64>| value.map_or(Null, Uint);
+    let claim = [
+        name,
+        Bytes(&settings),
+        own,
+        Bytes(b"state"),
+        optional(slot),
+        optional(revision),
+    ];
+    call(&mut db, "acme_claim", &claim).unwrap();
+    let mut hash = Provider.sha256().unwrap();
+    hash.update(&chain).unwrap();
+    let sum = hash.finish().unwrap();
+    db.blob_begin(chain.len() as u64, &sum, 5000).unwrap();
+    db.blob_data(&chain).unwrap();
+    let chain = db.blob_end().unwrap();
+    let revision = revision.map_or(2, |old| old + 1);
+    let publish = [
+        name,
+        own,
+        Uint(revision),
+        Bytes(b"state"),
+        Blob(&chain),
+        Bytes(&key),
+    ];
+    call(&mut db, "acme_publish", &publish).unwrap();
+}
+
+#[test]
+fn an_empty_store_gets_a_configuration_step_by_step() {
+    let _alone = alone();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let run = server.run();
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    let machine = Machine::new(&budget, LINE, RESOLVERS, Listening::default()).unwrap();
+    let load = |role| Configuration::load(store, role, &machine, soon());
+    let unready = || SERVICES.map(|role| load(role).err());
+    let setup = [Some(Unready::Setup); 3];
+    assert_eq!(unready(), setup);
+
+    let mut owner = Owner::open(store, soon()).unwrap();
+    let mut second = Owner::open(store, soon()).unwrap();
+    assert_eq!(owner.epoch, second.epoch);
+    assert_eq!(unready(), setup);
+    let old = owner.selected().unwrap();
+    assert_eq!(&old.text[..], b"version = 1\n");
+
+    // A smart host, and then an account with its address and its domain.
+    assert!(matches!(owner.password(b""), Err(Unchanged::Secret)));
+    let password = owner.password(b"secret").unwrap();
+    let [authority, ..] = issued("smart-host.test");
+    let authority = owner.authority(&authority).unwrap();
+    let host = SmartHost {
+        host: "smart-host.test",
+        port: 587,
+        username: "example",
+        password: &password,
+        authority: Some(&authority),
+    };
+    let text = edits::smart_host(&old.text, &host).unwrap();
+    owner.select(&old, &text, &machine).unwrap();
+    assert_eq!(unready(), setup);
+    let faster = second.select(&old, &text, &machine);
+    assert!(matches!(faster, Err(Unchanged::Superseded)), "{faster:?}");
+
+    let account = owner.create_account().unwrap();
+    let old = owner.selected().unwrap();
+    assert_eq!(old.text[..], text);
+    let created = Edit::Create {
+        account,
+        identity: IDENTITY,
+        address: "alice@example.test",
+        name: "Alice",
+        username: "alice@example.test",
+    };
+    let text = edits::edit(&old.text, &created).unwrap();
+    // No domain has that address.
+    let refused = owner.select(&old, &text, &machine);
+    assert!(matches!(refused, Err(Unchanged::Text(_))), "{refused:?}");
+    let text = edits::domain(&text, "example.test").unwrap();
+    owner.select(&old, &text, &machine).unwrap();
+
+    let none = Some(Unready::Certificate);
+    assert_eq!(unready(), [none, none, None]);
+    certify(store, &machine, Some(0), None);
+    assert_eq!(unready(), [None; 3]);
+
+    let relay = load(Role::Relay).unwrap();
+    assert_eq!(relay.resolved().relay_password(), Ok("secret"));
+    let service = relay.service(store);
+    assert_eq!(service.selection.generation, 2);
+    let web = load(Role::Frontend).unwrap();
+    assert!(web.resolved().relay_password().is_err());
+
+    // Each service notices what concerns it.
+    let superseded =
+        |loaded: &Configuration, role| loaded.superseded(store, role, &machine, soon()).unwrap();
+    assert!(!superseded(&relay, Role::Relay));
+    assert!(!superseded(&web, Role::Frontend));
+    certify(store, &machine, None, Some(3));
+    assert!(!superseded(&relay, Role::Relay));
+    assert!(superseded(&web, Role::Frontend));
+    let old = owner.selected().unwrap();
+    owner.select(&old, &old.text, &machine).unwrap();
+    assert!(superseded(&relay, Role::Relay));
+
+    // Another name needs another certificate.
+    let line = LINE.replace("mx.", "mail.");
+    let moved = Machine::new(&budget, &line, RESOLVERS, Listening::default()).unwrap();
+    let loaded = Configuration::load(store, Role::Receive, &moved, soon());
+    assert_eq!(loaded.err(), Some(Unready::Certificate));
+
+    // The new device signs in until it is revoked.
+    let device = owner.create_device(account, "laptop").unwrap();
+    let accounts = [("alice@example.test", account)];
+    let clock = RuntimeClock::new();
+    let web = load(Role::Frontend).unwrap();
+    let signs_in = || {
+        let sign_in = super::super::SignIn {
+            service: web.service(store),
+            accounts: &accounts,
+            clock: &clock,
+        };
+        let end = Deadline::after(clock.sample().unwrap().monotonic, 5000).unwrap();
+        crate::http_auth::Authenticator::authenticate(
+            &sign_in,
+            accounts[0].0,
+            device.password(),
+            end,
+        )
+        .unwrap()
+        .is_some()
+    };
+    assert!(signs_in());
+    let known = owner.devices(account).unwrap();
+    assert_eq!(known.len(), 1);
+    assert_eq!(
+        (known[0].label.as_str(), known[0].revoked),
+        ("laptop", None)
+    );
+    assert!(owner.revoke_device(account, device.device_id()).unwrap());
+    assert!(!signs_in());
+    assert!(!owner.revoke_device(account, device.device_id()).unwrap());
+    assert!(owner.devices(account).unwrap()[0].revoked.is_some());
+}
