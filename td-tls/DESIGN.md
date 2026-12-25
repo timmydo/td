@@ -572,9 +572,24 @@ that adds one says which were seen to fail.
   must fail by td's alert: `src/suite.rs` names it. Resumption, tickets among it, a
   certificate of td's client and an RSA or Ed25519 key of its server are the
   large parts that td does not have, so the suite says nothing on them.
-- **Against others.** Before the cutover, a host-only run against public
-  servers and against the browsers and mail programs td serves. It is not
-  part of a build, which is offline.
+- **Chains of public sites.** `td-tls-provider/tests/site_chains.rs` has two
+  tests that no gate runs. `collect` makes one plain handshake with each
+  server it is given a name of, by Rustls and trusting nothing, and writes down
+  the chain. `judge` has td-x509 and `rustls-webpki` judge each, with the same
+  roots, by the name and at the time it was asked for, and then altered in
+  eight ways: another name or time, a part missing or damaged, another order.
+  It connects to nobody. The chains are not in the repository. Of 398 names on
+  2026-12-25, chosen for the variety of who issues and who runs them, 388
+  showed a chain, from issuers of 47 names in 22 countries, and name 62 of the
+  112 roots. Both take all 388, and agree on each altered one. 359 spoke TLS
+  1.3. Of the 29 that spoke TLS 1.2, seven have no extended master secret, so
+  td would refuse those, 1.8% of the 388: three certificate authorities' own
+  sites, three universities' and a research council's. One more server ended
+  the handshake with handshake_failure, and nine did not answer. This says
+  nothing of servers that are not public websites, mail's among them.
+- **Against others.** Before the cutover, a host-only run of td-tls's own
+  handshake against public servers and against the browsers and mail programs
+  td serves. It is not part of a build, which is offline.
 
 ## Adoption
 
@@ -717,10 +732,10 @@ TLS 1.3 and 1.2, both roles, and the root table are there, and:
 - **Outside answers.** x509-limbo and BetterTLS for paths and names, which
   `td-x509-test` holds, and Wycheproof for signatures, key exchange and AEAD.
 - **Real chains.** A corpus of chains that servers present, judged by td-x509
-  and by `rustls-webpki`, every difference explained. td refuses encodings
-  that others bear: a default written out, or one malformed alternative name
-  beside the right one. It stays so strict until this corpus says how many
-  servers that costs, and the decision is made with that number.
+  and by `rustls-webpki`, every difference explained: there is none ("Chains
+  of public sites"). td refuses encodings that others bear, a default written
+  out or one malformed alternative name beside the right one, and as none of
+  these servers has one, it stays so strict.
 - **Fuzzing led by coverage** of every parser and of both state machines, for
   a stated time without a finding.
 - **The limits of TLS 1.2** as "Versions" has them, each with a test:
