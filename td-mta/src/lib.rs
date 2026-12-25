@@ -10,6 +10,8 @@ const _: () = assert!(
 
 pub mod admission;
 pub use td_mime::body_charset;
+mod attempt_mutation;
+mod attempt_phase;
 pub mod blob_body_json;
 pub mod blob_body_lists;
 pub mod blob_body_value;
@@ -44,6 +46,7 @@ pub mod email_preview;
 pub mod email_properties;
 pub mod email_property;
 pub mod email_response;
+mod expiry_mutation;
 pub mod postgres_attempt_reclamation;
 pub mod postgres_queue_candidates;
 pub mod postgres_queue_expiry;

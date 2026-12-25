@@ -1,4 +1,5 @@
 //! Fenced settlement of interrupted or abandoned recipient attempts.
+use crate::attempt_phase;
 use crate::postgres_probe::Client;
 use crate::{
     ids::{AttemptId, AttemptRecoveryId},
@@ -13,7 +14,7 @@ use std::{
     },
     time::Instant,
 };
-use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
+use td_crypto::{Entropy, SystemEntropy};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -127,12 +128,6 @@ pub fn interrupted_with_rcpt(
         .positive_replies
         .try_reserve_exact(accepted.len())
         .map_err(|_| Error::Capacity)?;
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    hash.update(b"td-mta interrupted positive RCPT evidence v1")
-        .map_err(|_| Error::Crypto)?;
-    hash.update(&value.digest).map_err(|_| Error::Crypto)?;
-    hash.update(&(accepted.len() as u64).to_be_bytes())
-        .map_err(|_| Error::Crypto)?;
     for (ordinal, reply) in accepted {
         let ordinal = i64::from(*ordinal);
         if ordinal >= 1000
@@ -150,15 +145,10 @@ pub fn interrupted_with_rcpt(
             .try_reserve_exact(reply.len())
             .map_err(|_| Error::Capacity)?;
         retained.push_str(reply);
-        hash.update(&ordinal.to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(&(reply.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(reply.as_bytes()).map_err(|_| Error::Crypto)?;
         value.positive_ordinals.push(ordinal);
         value.positive_replies.push(retained);
     }
-    value.digest = hash.finish().map_err(|_| Error::Crypto)?;
+    value.digest = attempt_phase::interrupted_rcpt(&value.digest, accepted).ok_or(Error::Crypto)?;
     Ok(value)
 }
 /// Settle after fencing transport during Body publication. Prepared recipients
@@ -172,11 +162,7 @@ pub fn interrupted_with_body_rcpt(
     accepted: &[(u32, &str)],
 ) -> Result<Recovery, Error> {
     let mut value = interrupted_with_rcpt(claim, generation, attempt, accepted)?;
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    hash.update(b"td-mta interrupted Body RCPT evidence v1")
-        .map_err(|_| Error::Crypto)?;
-    hash.update(&value.digest).map_err(|_| Error::Crypto)?;
-    value.digest = hash.finish().map_err(|_| Error::Crypto)?;
+    value.digest = attempt_phase::interrupted_body(&value.digest).ok_or(Error::Crypto)?;
     value.body_evidence = true;
     Ok(value)
 }
@@ -195,31 +181,23 @@ fn prepare_mode(
         .fill(&mut operation)
         .map_err(|_| Error::Crypto)?;
     let binding = claim.binding();
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for field in [
-        if current {
-            b"td-mta attempt interruption v1".as_slice()
-        } else {
-            b"td-mta attempt recovery v1".as_slice()
-        },
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        claim.operation().as_bytes().as_slice(),
-        claim.boot().as_bytes().as_slice(),
-        &generation.to_be_bytes(),
-        attempt.as_bytes().as_slice(),
-        &operation,
-    ] {
-        hash.update(&(field.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(field).map_err(|_| Error::Crypto)?;
+    let operation = AttemptRecoveryId::from_bytes(operation);
+    let digest = attempt_phase::Key {
+        epoch: binding.epoch(),
+        account: binding.account(),
+        operation: claim.operation(),
+        boot: claim.boot(),
+        generation,
+        attempt,
     }
+    .recovery(operation, current)
+    .ok_or(Error::Crypto)?;
     Ok(Recovery {
         claim: claim.clone(),
         generation,
         attempt,
-        operation: AttemptRecoveryId::from_bytes(operation),
-        digest: hash.finish().map_err(|_| Error::Crypto)?,
+        operation,
+        digest,
         current,
         body_evidence: false,
         positive_ordinals: Vec::new(),

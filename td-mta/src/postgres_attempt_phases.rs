@@ -1,4 +1,5 @@
 //! Durable DATA phases and final replies under the current attempt fence.
+use crate::attempt_phase::{self, valid_reply};
 use crate::postgres_probe::Client;
 use crate::{
     ids::AttemptId,
@@ -14,7 +15,9 @@ use std::{
     },
     time::Instant,
 };
-use td_crypto::{Crypto, Digest, Provider, SystemEntropy};
+#[cfg(test)]
+use td_crypto::{Crypto, Provider};
+use td_crypto::{Digest, SystemEntropy};
 
 #[path = "postgres_phase_current.rs"]
 mod current;
@@ -251,11 +254,7 @@ fn fill_final_replies(
             return Err(Error::Capacity);
         }
         retained.push_str(reply);
-        hash.update(&ordinal.to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(&(reply.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(reply.as_bytes()).map_err(|_| Error::Crypto)?;
+        attempt_phase::push(&mut hash, *ordinal, reply).ok_or(Error::Crypto)?;
     }
     hash.finish().map_err(|_| Error::Crypto)
 }
@@ -307,9 +306,7 @@ fn reserve_command_reply(mut value: Change, phase: i64) -> Result<CommandReply, 
     }
     let negative = hash_prefix(&inner.claim, inner.generation, inner.attempt, phase)?;
     let rcpt = if phase == 8 {
-        let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-        hash.update(b"td-mta DATA-command RCPT evidence v1")
-            .map_err(|_| Error::Crypto)?;
+        let hash = attempt_phase::rcpt_prefix().ok_or(Error::Crypto)?;
         Some(hash)
     } else {
         None
@@ -455,15 +452,7 @@ impl RcptReplies {
             None
         } else {
             for (ordinal, reply) in inner.ordinals.iter().zip(&inner.replies) {
-                negative
-                    .update(&ordinal.to_be_bytes())
-                    .map_err(|_| Error::Crypto)?;
-                negative
-                    .update(&(reply.len() as u64).to_be_bytes())
-                    .map_err(|_| Error::Crypto)?;
-                negative
-                    .update(reply.as_bytes())
-                    .map_err(|_| Error::Crypto)?;
+                attempt_phase::push(&mut negative, *ordinal, reply).ok_or(Error::Crypto)?;
             }
             inner.digest = negative.finish().map_err(|_| Error::Crypto)?;
             Some(value)
@@ -526,9 +515,7 @@ pub fn refused_data_command(
         .rcpt_replies
         .try_reserve_exact(accepted.len())
         .map_err(|_| Error::Capacity)?;
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    hash.update(b"td-mta DATA-command RCPT evidence v1")
-        .map_err(|_| Error::Crypto)?;
+    let hash = attempt_phase::rcpt_prefix().ok_or(Error::Crypto)?;
     for (_, rcpt) in accepted {
         if !valid_reply(rcpt, false) {
             return Err(Error::Integrity);
@@ -544,19 +531,12 @@ pub fn refused_data_command(
     Ok(value)
 }
 fn bind_rcpt_replies(
-    mut hash: td_crypto::Sha256,
+    hash: td_crypto::Sha256,
     digest: &[u8; 32],
     replies: &[String],
 ) -> Result<[u8; 32], Error> {
-    hash.update(digest).map_err(|_| Error::Crypto)?;
-    for reply in replies {
-        hash.update(&(reply.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(reply.as_bytes()).map_err(|_| Error::Crypto)?;
-    }
-    hash.finish().map_err(|_| Error::Crypto)
+    attempt_phase::bind(hash, digest, replies.iter().map(String::as_str)).ok_or(Error::Crypto)
 }
-
 fn prepare<'a>(
     claim: &Claim,
     generation: u64,
@@ -590,11 +570,7 @@ fn prepare<'a>(
             .try_reserve_exact(reply.len())
             .map_err(|_| Error::Capacity)?;
         retained.push_str(reply);
-        hash.update(&ordinal.to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(&(reply.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(reply.as_bytes()).map_err(|_| Error::Crypto)?;
+        attempt_phase::push(&mut hash, ordinal, reply).ok_or(Error::Crypto)?;
         ordinals.push(ordinal);
         replies.push(retained);
     }
@@ -621,33 +597,16 @@ fn hash_prefix(
     phase: i64,
 ) -> Result<td_crypto::Sha256, Error> {
     let binding = claim.binding();
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for field in [
-        b"td-mta attempt phase v1".as_slice(),
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        claim.operation().as_bytes().as_slice(),
-        claim.boot().as_bytes().as_slice(),
-        &generation.to_be_bytes(),
-        attempt.as_bytes().as_slice(),
-        &phase.to_be_bytes(),
-    ] {
-        hash.update(&(field.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(field).map_err(|_| Error::Crypto)?;
+    attempt_phase::Key {
+        epoch: binding.epoch(),
+        account: binding.account(),
+        operation: claim.operation(),
+        boot: claim.boot(),
+        generation,
+        attempt,
     }
-    Ok(hash)
-}
-fn valid_reply(reply: &str, negative: bool) -> bool {
-    crate::format::row::smtp_reply_text(reply).is_ok()
-        && if negative {
-            matches!(
-                crate::recipient_sweep::reply_class(Some(reply)),
-                Some(4 | 5)
-            )
-        } else {
-            crate::recipient_sweep::reply_class(Some(reply)) == Some(2)
-        }
+    .prefix(phase)
+    .ok_or(Error::Crypto)
 }
 fn number(bytes: &[u8]) -> Result<u64, Error> {
     Ok(u64::from_be_bytes(

@@ -14,7 +14,7 @@ use std::{
     },
     time::Instant,
 };
-use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
+use td_crypto::{Entropy, SystemEntropy};
 
 /// An expiry receipt outlives the hour another route's settlement keeps
 /// (POSTGRES.md section 120); one Pending per relay process fences every
@@ -77,27 +77,24 @@ pub fn prepare(claim: &Claim, generation: u64, submission: SubmissionId) -> Resu
         .fill(&mut operation)
         .map_err(|_| Error::Crypto)?;
     let binding = claim.binding();
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for field in [
-        b"td-mta queue expiry v1".as_slice(),
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        claim.operation().as_bytes().as_slice(),
-        claim.boot().as_bytes().as_slice(),
-        &generation.to_be_bytes(),
-        submission.as_bytes().as_slice(),
-        &operation,
-    ] {
-        hash.update(&(field.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(field).map_err(|_| Error::Crypto)?;
+    let operation = SubmissionExpiryId::from_bytes(operation);
+    let digest = crate::expiry_mutation::Identity {
+        epoch: binding.epoch(),
+        account: binding.account(),
+        claim: claim.operation(),
+        boot: claim.boot(),
+        generation,
+        submission,
+        operation,
     }
+    .digest()
+    .ok_or(Error::Crypto)?;
     Ok(Expiry {
         claim: claim.clone(),
         generation,
         submission,
-        operation: SubmissionExpiryId::from_bytes(operation),
-        digest: hash.finish().map_err(|_| Error::Crypto)?,
+        operation,
+        digest,
     })
 }
 fn number(bytes: &[u8]) -> Result<u64, Error> {

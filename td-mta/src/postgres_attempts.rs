@@ -14,7 +14,7 @@ use std::{
     },
     time::Instant,
 };
-use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
+use td_crypto::{Entropy, SystemEntropy};
 
 #[path = "postgres_attempt_body.rs"]
 mod body;
@@ -172,31 +172,25 @@ fn prepare_mode(
         .fill(&mut attempt)
         .map_err(|_| Error::Crypto)?;
     let binding = claim.binding();
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for field in [
-        if retry {
-            b"td-mta retry dispatch v1".as_slice()
-        } else {
-            b"td-mta first dispatch v1".as_slice()
-        },
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        claim.operation().as_bytes().as_slice(),
-        claim.boot().as_bytes().as_slice(),
-        &generation.to_be_bytes(),
-        submission.as_bytes().as_slice(),
-        &attempt,
-    ] {
-        hash.update(&(field.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(field).map_err(|_| Error::Crypto)?;
+    let attempt = AttemptId::from_bytes(attempt);
+    let digest = crate::attempt_mutation::Identity {
+        epoch: binding.epoch(),
+        account: binding.account(),
+        operation: claim.operation(),
+        boot: claim.boot(),
+        generation,
+        submission,
+        attempt,
+        retry,
     }
+    .digest()
+    .ok_or(Error::Crypto)?;
     Ok(Dispatch {
         claim: claim.clone(),
         generation,
         submission,
-        attempt: AttemptId::from_bytes(attempt),
-        digest: hash.finish().map_err(|_| Error::Crypto)?,
+        attempt,
+        digest,
         retry,
     })
 }
