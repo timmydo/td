@@ -1085,7 +1085,7 @@ fn a_delivery_body_is_postgres_s() {
         let mut answers = vec![];
         for (generation, acct, sub, route, dest, maximum) in cases {
             let want = delivery_model(&w, &subs, generation, acct, sub, route, dest, maximum);
-            for role in [RELAY, "migadu", FRONTEND, OWNER] {
+            for role in [RELAY, FRONTEND, OWNER] {
                 let got = delivery_port(m, e, role, generation, acct, sub, route, dest, maximum);
                 assert_eq!(got, want, "{role} {sub:02x?} {route} {maximum}");
             }

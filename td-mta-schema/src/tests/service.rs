@@ -734,7 +734,6 @@ const LOGINS: &[(&str, &str)] = &[
     ("frontend", "td_mta_frontend"),
     ("receive", "td_mta_receive"),
     ("relay", "td_mta_relay"),
-    ("migadu", "td_mta_migadu"),
 ];
 const OLD_VERSION: u8 = 0x71;
 
@@ -929,7 +928,7 @@ fn bindings_are_replaced_as_publish_bindings_replaces_them() {
             let profiles: Vec<String> = (0..16).map(|n| format!("p{n}")).collect();
             bind_certificates(m, e, login, VERSION, &profiles);
         }
-        assert_eq!(m.all(e, OWNER, "d7_material_bindings", &[]).len(), 716);
+        assert_eq!(m.all(e, OWNER, "d7_material_bindings", &[]).len(), 537);
         let dumps = [
             ("d7_material_bindings", vec![]),
             ("d7_certificate_bindings", vec![]),
@@ -1001,7 +1000,7 @@ fn bindings_are_replaced_as_publish_bindings_replaces_them() {
             ),
         ];
         refusals(m, e, db, OWNER, &[], &dumps, cases);
-        // The whole replacement: 716 and 64 gone, the new set written.
+        // The whole replacement: 537 and 48 gone, the new set written.
         ok(m.txn(
             e,
             OWNER,
@@ -1095,9 +1094,9 @@ fn bindings_are_replaced_as_publish_bindings_replaces_them() {
             e,
             "x",
             VERSION,
-            A::Arr((0..715).map(|n| nid(n, 0x41)).collect()),
+            A::Arr((0..536).map(|n| nid(n, 0x41)).collect()),
         );
-        assert_eq!(m.all(e, OWNER, "d7_material_bindings", &[]).len(), 716);
+        assert_eq!(m.all(e, OWNER, "d7_material_bindings", &[]).len(), 537);
         ok(m.txn(e, OWNER, &[clear_call(2, OLD_VERSION)]));
         assert_eq!(
             m.all(e, OWNER, "d7_material_bindings", &[]),
@@ -1108,26 +1107,26 @@ fn bindings_are_replaced_as_publish_bindings_replaces_them() {
             e,
             "x",
             VERSION,
-            A::Arr((0..717).map(|n| nid(n, 0x41)).collect()),
+            A::Arr((0..538).map(|n| nid(n, 0x41)).collect()),
         );
         let cases = vec![(
-            "717 materials",
+            "538 materials",
             vec![clear_call(2, OLD_VERSION)],
             refused(m, 0, "integrity"),
         )];
         refusals(m, e, db, OWNER, &[], &dumps, cases);
         ok(m.txn(e, OWNER, &[("s7_unbind", vec![s("x")])]));
-        let profiles: Vec<String> = (0..64).map(|n| format!("q{n}")).collect();
+        let profiles: Vec<String> = (0..48).map(|n| format!("q{n}")).collect();
         bind_certificates(m, e, "x", VERSION, &profiles);
         ok(m.txn(e, OWNER, &[clear_call(2, OLD_VERSION)]));
         assert_eq!(
             m.all(e, OWNER, "d7_certificate_bindings", &[]),
             Vec::<Vec<V>>::new()
         );
-        let profiles: Vec<String> = (0..65).map(|n| format!("q{n}")).collect();
+        let profiles: Vec<String> = (0..49).map(|n| format!("q{n}")).collect();
         bind_certificates(m, e, "x", VERSION, &profiles);
         let cases = vec![(
-            "65 certificates",
+            "49 certificates",
             vec![clear_call(2, OLD_VERSION)],
             refused(m, 0, "integrity"),
         )];
@@ -1457,7 +1456,7 @@ fn log_appends_write_what_postgres_writes() {
             &mut st,
             &mut logs,
             LATER,
-            "migadu",
+            "relay",
             events(2, "d"),
             "suppressed",
         );
@@ -1720,7 +1719,7 @@ fn an_expired_ring_reads_in_one_page() {
 #[test]
 fn maintenance_entry_is_postgres_s() {
     with_world(32, |m, _db, e, _| {
-        for role in ["frontend", "receive", "relay", "migadu", "acme", "owner"] {
+        for role in ["frontend", "receive", "relay", "acme", "owner"] {
             assert_eq!(
                 m.query(e, role, "runtime_admission", &[]),
                 [vec![id(EPOCH), V::B(false)]],

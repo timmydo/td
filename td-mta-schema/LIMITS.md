@@ -237,7 +237,7 @@ with active devices, with no limit across pages.
 | `email_destroy_wide` | 16 / 16 / 256 / 1,024 / 1,000 / 3 / 3 | memberships, keywords including both flags and receipt recipients deleted per email | 2 | Capacity/JMAP for an oversized email. A leftover row blocks the delete on its foreign key ("Category 3") | Oversized imported data needs repair | `hard::a_destroy_counts_and_removes_all_keywords_after_both_flags` (1,024); `hard::destroy_fit_sizes_are_the_planner_s` (256, 1,024, 1,000); `hard::a_fitting_destroy_s_tree_operations_are_within_a_txn_s` (256, 1,024, 1,000); sustained: n/a |
 | `history_retire` | 16 / 256 | accounts whose floor is raised a call | 1 | recovery calls on from the last id raised | n/a | `hard::history_retire_raises_every_floor` (256) |
 | `material_bindings_add`, `certificate_bindings_add` | 16 / 64 / 16 / 179; 16 / 64 / 64 / 16 | a login's 179 materials (`inputs::MAX_SLOTS`); its 16 certificates | 1 | none: the configuration holds no more | n/a | none |
-| `bindings_clear` | 16 / 16 / 716 / 64 | material and certificate bindings deleted: four logins of 179 materials and 16 certificates; a row left is `integrity` | 1 | Capacity/owner: the configuration's publication fails while more bindings exist | n/a: bindings come only from publish_bindings within those bounds | `service::bindings_are_replaced_as_publish_bindings_replaces_them` (716, 64) |
+| `bindings_clear` | 16 / 16 / 537 / 48 | material and certificate bindings deleted: three logins of 179 materials and 16 certificates; a row left is `integrity` | 1 | Capacity/owner: the configuration's publication fails while more bindings exist | n/a: bindings come only from publish_bindings within those bounds | `service::bindings_are_replaced_as_publish_bindings_replaces_them` (537, 48) |
 | `acme_claim` | 64 / 32 / 16 / 32,768 / 180,000 / 180,000 | the ACME lease's length in ms, on insert and on a claim | - | refuses nothing: a lease lapsed past it may be claimed by another owner | n/a | `service::acme_claims_are_postgres_s` (180,000) |
 | `log_sweep` | 60,000 / 60,000 / 2,592,000,000 / 1,024 | the log's minute window in ms, for its restart and its count; retention in ms (30 days, `RETENTION_MS`); rows past it deleted a sweep | - | refuses nothing: the rest go at the next append | n/a | `service::log_appends_write_what_postgres_writes` (60,000); `service::log_retention_is_postgres_s` (1,024); sustained: `service::sustained_logs_cross_the_ring_and_drain` (60,000, 2,592,000,000, 1,024) |
 | `log_record` | 64 / 1,024 / 60,000 / 60,000 / 600 / 18,446,744,073,709,551,615 / 600 / 18,446,744,073,709,551,615 / 600 | the minute's window in ms twice; events stored a minute (`PER_MINUTE`); `evicted`'s saturation; the 600 again for `suppressed`, and its saturation; the 600 again for the result; `postgres_logs` | 2 | events past 600 a minute are counted in `suppressed`, not stored | the window restarts each minute | `service::log_appends_write_what_postgres_writes` (60,000, 600, 18,446,744,073,709,551,615); sustained: `service::sustained_logs_cross_the_ring_and_drain` (60,000, 600) |
@@ -458,8 +458,8 @@ not change. Sustained coverage refers to the td-db port.
   - `route_health_retire` (20,001), on 10,000 queued submissions.
 
   A capped delete with a check or a foreign key after it fails the
-  same way when rows pass its `limit`: `bindings_clear`'s 716 and 64
-  (on four logins' slots, `require none`); and the deletes before
+  same way when rows pass its `limit`: `bindings_clear`'s 537 and 48
+  (on three logins' slots, `require none`); and the deletes before
   `delete from emails` in `email_destroy_wide` (256 memberships,
   1,024 keywords, one anchor, 1,000 receipt recipients), whose
   leftovers keep the email's foreign

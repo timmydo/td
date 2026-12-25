@@ -1808,7 +1808,7 @@ fn a_delivery_s_guards_refuse_and_apply_nothing() {
         ));
         // receive_deliver is receive's and the owner's: no other login's
         // PostgreSQL grants cover smtp_receipt_recipients' INSERT.
-        for role in ["frontend", "relay", "migadu", "acme"] {
+        for role in ["frontend", "relay", "acme"] {
             assert!(!holds(m, role, "receive_deliver"), "{role}");
             assert!(!holds(m, role, "receive_signature"), "{role}");
         }
@@ -2587,7 +2587,7 @@ fn a_claim_s_guards_refuse_and_apply_nothing() {
         // lack submission_attempts' INSERT; it reads the due rows.
         assert!(!holds(m, "frontend", "attempt_claim"));
         assert!(!holds(m, "receive", "due_recipients"));
-        assert!(holds(m, "relay", "attempt_claim") && holds(m, "migadu", "attempt_claim"));
+        assert!(holds(m, "relay", "attempt_claim"));
     });
 }
 
@@ -4089,7 +4089,7 @@ fn the_change_log_reads_as_postgres_s() {
         // reads. change_rows follows a partial page's token all the
         // same, as td-mta must.
         assert_eq!(cut, 0);
-        for role in ["frontend", "relay", "migadu", "owner"] {
+        for role in ["frontend", "relay", "owner"] {
             assert!(holds(m, role, "change_page") && holds(m, role, "change_history"));
         }
         assert!(!holds(m, "receive", "change_page") && !holds(m, "acme", "change_history"));
@@ -4143,7 +4143,7 @@ fn history_retire_raises_every_floor() {
             "every floor at its sequence"
         );
         // Only the owner, as postgres_recovery runs as it.
-        for role in ["frontend", "receive", "relay", "migadu", "acme"] {
+        for role in ["frontend", "receive", "relay", "acme"] {
             assert!(!holds(m, role, "history_retire"), "{role}");
         }
     });
