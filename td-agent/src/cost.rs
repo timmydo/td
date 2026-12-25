@@ -117,13 +117,14 @@ impl Pricing {
         u64::try_from(total).unwrap_or(u64::MAX)
     }
 
-    /// The most completion tokens `reserve` prices within `left`: none when
-    /// the prompt alone costs more.
+    /// The most completion tokens `reserve` prices within `left`, asked once
+    /// a request was refused: none when the prompt alone costs more, or when
+    /// replies are free, so that a shorter one would cost as much.
     pub fn affords(&self, prompt: u64, left: u64) -> u64 {
         match left.checked_sub(Self::reserve(self, prompt, 0)) {
             Some(rest) => rest
                 .checked_div(self.completion.max(self.reasoning))
-                .unwrap_or(u64::MAX),
+                .unwrap_or(0),
             None => 0,
         }
     }
@@ -222,7 +223,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_prompt_past_what_is_left_affords_no_reply_even_a_free_one() {
+    fn a_refused_request_affords_nothing_that_would_not_help() {
         let mut pricing = Pricing {
             prompt: 2,
             completion: 0,
@@ -232,7 +233,8 @@ mod tests {
             cache_read: 0,
         };
         assert_eq!(pricing.affords(10, 24), 0);
-        assert_eq!(pricing.affords(10, 25), u64::MAX);
+        assert_eq!(pricing.affords(10, 25), 0);
+        assert_eq!(Pricing::default().affords(10, 0), 0);
         pricing.completion = 3;
         assert_eq!(pricing.affords(10, 24), 0);
         assert_eq!(pricing.affords(10, 31), 2);
