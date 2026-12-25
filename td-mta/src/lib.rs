@@ -319,6 +319,7 @@ mod smtp_ehlo;
 pub mod smtp_relay_auth;
 pub mod smtp_relay_body;
 pub mod smtp_relay_command;
+mod smtp_relay_connect;
 pub mod smtp_relay_ehlo;
 
 pub mod application_log;

@@ -2859,7 +2859,7 @@ td-mta/src/postgres_recovery.rs	heap-owner	1
 td-mta/src/postgres_recovery.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_relay_body_tests.rs	allocating-conversion	5
 td-mta/src/postgres_relay_body_tests.rs	unchecked-growth-or-clone	7
-td-mta/src/postgres_relay_connect.rs	unchecked-growth-or-clone	6
+td-mta/src/postgres_relay_connect.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_relay_data.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_relay_finish_tests.rs	allocating-conversion	2
 td-mta/src/postgres_relay_finish_tests.rs	heap-owner	1
@@ -2942,6 +2942,7 @@ td-mta/src/smtp_relay_command_tests.rs	allocating-conversion	2
 td-mta/src/smtp_relay_command_tests.rs	allocation-macro	1
 td-mta/src/smtp_relay_command_tests.rs	heap-owner	2
 td-mta/src/smtp_relay_command_tests.rs	unchecked-growth-or-clone	16
+td-mta/src/smtp_relay_connect.rs	unchecked-growth-or-clone	4
 td-mta/src/smtp_relay_ehlo_tests.rs	allocating-conversion	2
 td-mta/src/smtp_relay_ehlo_tests.rs	heap-owner	1
 td-mta/src/smtp_relay_ehlo_tests.rs	unchecked-growth-or-clone	6
