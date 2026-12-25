@@ -43,6 +43,7 @@ td-engine = { path = "../engine" }
 td-fs = { path = "../td-fs" }
 td-primitives = { path = "../td-primitives" }
 td-tls-provider = { path = "../td-tls-provider" }
+td-fetch-protocol = { path = "../td-fetch-protocol" }
 td-h1 = { path = "../td-h1" }
 td-h2 = { path = "../td-h2" }
 td-url = { path = "../td-url" }

@@ -24,6 +24,7 @@ pub fn recipe() -> Recipe {
             "td-dom",
             "td-encoding",
             "td-fetch-client",
+            "td-fetch-protocol",
             "td-fs",
             "td-html",
             "td-json",
@@ -112,6 +113,7 @@ mod tests {
                 "td-draw",
                 "td-encoding",
                 "td-fetch-client",
+                "td-fetch-protocol",
                 "td-font",
                 "td-fs",
                 "td-gif",
@@ -164,68 +166,5 @@ mod tests {
             assert!(manifest.contains(&format!("{sibling} = {{ path = \"../{sibling}\" }}")));
         }
         assert!(!manifest.contains("td-editor"));
-    }
-
-    /// The request-body ceiling the client applies before an upload is
-    /// the service's own: a change to one line without the other would
-    /// have td-mail refuse an attachment the service takes, or upload
-    /// one it refuses.
-    #[test]
-    fn the_client_request_body_ceiling_is_the_service_bound() {
-        let bound = |text: &str, prefix: &str| {
-            text.lines()
-                .find_map(|line| line.trim_start().strip_prefix(prefix))
-                .map(|rest| rest.trim_end_matches(';').trim().to_string())
-        };
-        let client = bound(
-            include_str!("../../../td-fetch-client/src/lib.rs"),
-            "pub const MAX_REQUEST_BODY: u64 =",
-        );
-        let service = bound(
-            include_str!("../../../net/src/fetchd.rs"),
-            "const MAX_REQUEST_BODY: u64 =",
-        );
-        assert_eq!(client.as_deref(), Some("32 * 1024 * 1024"));
-        assert_eq!(client, service);
-    }
-
-    /// Likewise the streamed frame's bound: a client holding a smaller one
-    /// would refuse the service's full frames as the protocol misread.
-    #[test]
-    fn the_client_frame_bound_is_the_service_bound() {
-        let bound = |text: &str| {
-            text.lines()
-                .find_map(|line| {
-                    line.trim_start()
-                        .trim_start_matches("pub ")
-                        .strip_prefix("const MAX_CHUNK: usize =")
-                })
-                .map(|rest| rest.trim_end_matches(';').trim().to_string())
-        };
-        let client = bound(include_str!("../../../td-fetch-client/src/reply.rs"));
-        let service = bound(include_str!("../../../net/src/fetchd.rs"));
-        assert_eq!(client.as_deref(), Some("64 * 1024"));
-        assert_eq!(client, service);
-    }
-
-    /// And the longest `deadline` a client asks for, the service's own
-    /// whole-exchange budget, past which it refuses the line.
-    #[test]
-    fn the_client_deadline_ceiling_is_the_service_budget() {
-        let bound = |text: &str, prefix: &str| {
-            text.lines()
-                .find_map(|line| line.trim_start().strip_prefix(prefix))
-                .map(|rest| rest.trim_end_matches(';').trim().to_string())
-        };
-        let client = bound(
-            include_str!("../../../td-fetch-client/src/protocol.rs"),
-            "pub const MAX_DEADLINE_MS: u128 =",
-        );
-        let service = bound(
-            include_str!("../../../net/src/fetchd.rs"),
-            "const ORIGIN_TIMEOUT: Duration =",
-        );
-        assert_eq!(client.as_deref(), Some("300_000"));
-        assert_eq!(service.as_deref(), Some("Duration::from_secs(300)"));
     }
 }

@@ -1,11 +1,71 @@
-//! Scope and syntax for the client half of the local fetch protocol.
+//! Shared wire limits, methods and borrowed request serialization.
 use core::{fmt, time::Duration};
-pub const PROTOCOL: &str = "td-fetch 1";
-/// The longest `deadline` the service takes, its own whole-exchange
-/// budget with the origin, in milliseconds.
-pub const MAX_DEADLINE_MS: u128 = 300_000;
 
+/// The first line of every head, both ways. A client speaking anything else
+/// gets `error malformed` and nothing more.
+pub const PROTOCOL: &str = "td-fetch 1";
+/// A head line, including its newline, in either direction. A URL or header
+/// past this is refused, not truncated.
+pub const MAX_LINE: usize = 8 * 1024;
+/// Bytes of PEM roots carried by one counted request.
 pub const MAX_TLS_CA: usize = 64 * 1024;
+/// Header lines a request may carry, and a reply.
+pub const MAX_HEADERS: usize = 64;
+/// The most a client may send as a body: a mail with attachments, not an
+/// upload service.
+pub const MAX_REQUEST_BODY: u64 = 32 * 1024 * 1024;
+/// The most the service reads back for a client that asked for no less; a
+/// feed, a mailbox page or an attachment, not an archive.
+pub const MAX_RESPONSE_BODY: u64 = 64 * 1024 * 1024;
+/// Redirects followed for GET, at most; a client may ask for as many or
+/// fewer with `redirects N`, to follow them itself, and more is refused
+/// whatever the method. POST follows none: a redirected body is a
+/// different request.
+pub const MAX_REDIRECTS: u32 = 5;
+
+pub const MIN_DEADLINE: Duration = Duration::from_millis(1);
+pub const MAX_DEADLINE: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Transcribe,
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+}
+
+impl Method {
+    pub fn parse(text: &str) -> Option<Self> {
+        const METHODS: &[Method] = &[
+            Method::Transcribe,
+            Method::Get,
+            Method::Head,
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+            Method::Options,
+        ];
+        METHODS.iter().copied().find(|m| m.as_str() == text)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Transcribe => "TRANSCRIBE",
+            Method::Get => "GET",
+            Method::Head => "HEAD",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
+            Method::Options => "OPTIONS",
+        }
+    }
+}
 
 pub struct Scope<'a> {
     pub unix_socket: Option<&'a str>,
@@ -30,24 +90,30 @@ impl Scope<'_> {
             stream,
             deadline,
         } = *self;
+        let method = Method::parse(method).ok_or("invalid method or request scope")?;
         let valid = match method {
-            "GET" => body.is_empty(),
-            "POST" => true,
-            "TRANSCRIBE" => stream,
-            "HEAD" | "PUT" | "DELETE" | "PATCH" | "OPTIONS" => {
+            Method::Get => body.is_empty(),
+            Method::Post => redirects.unwrap_or(0) == 0,
+            Method::Transcribe => stream,
+            Method::Head | Method::Put | Method::Delete | Method::Patch | Method::Options => {
                 public
                     && !stream
                     && deadline.is_some_and(|t| !t.is_zero())
                     && redirects == Some(0)
                     && script_https(url)
-                    && (method != "HEAD" || body.is_empty())
+                    && (method != Method::Head || body.is_empty())
             }
-            _ => false,
         };
         if !valid {
             return Err("invalid method or request scope");
         }
 
+        if redirects.is_some_and(|n| n > MAX_REDIRECTS) {
+            return Err("too many redirects");
+        }
+        if body.len() as u64 > MAX_REQUEST_BODY {
+            return Err("request body past the bound");
+        }
         if let Some(path) = unix_socket {
             if !path.starts_with('/')
                 || path.len() > 107
@@ -72,14 +138,21 @@ impl Scope<'_> {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Invalid<'a> {
     Url,
+    Bound,
     Name(&'a str),
     Value(&'a str),
 }
 pub fn check_head<'a>(url: &str, headers: &[(&'a str, &str)]) -> Result<(), Invalid<'a>> {
-    if url.bytes().any(|b| b.is_ascii_control()) {
+    if url.len() > MAX_LINE - "url \n".len() || headers.len() > MAX_HEADERS {
+        return Err(Invalid::Bound);
+    }
+    if url.is_empty() || url.bytes().any(|b| b.is_ascii_control()) {
         return Err(Invalid::Url);
     }
     for &(name, value) in headers {
+        if name.len().saturating_add(value.len()) > MAX_LINE - "header : \n".len() {
+            return Err(Invalid::Bound);
+        }
         if name
             .bytes()
             .any(|b| b.is_ascii_control() || b == b':' || b == b' ')
@@ -133,7 +206,9 @@ impl Scope<'_> {
             writeln!(
                 out,
                 "deadline {}",
-                deadline.as_millis().clamp(1, MAX_DEADLINE_MS)
+                deadline
+                    .as_millis()
+                    .clamp(MIN_DEADLINE.as_millis(), MAX_DEADLINE.as_millis())
             )?;
         }
         if let Some(ca) = self.tls_ca {
@@ -200,6 +275,21 @@ mod tests {
         s.tls_ca = Some(b"ca");
         assert!(s.validate("GET", "http://localhost/", b"").is_err());
     }
+    #[test]
+    fn wire_limits_include_the_entire_line() {
+        let url = "x".repeat(MAX_LINE - "url \n".len());
+        let value = "x".repeat(MAX_LINE - "header x: \n".len());
+        assert_eq!(check_head(&url, &[("x", &value)]), Ok(()));
+        assert_eq!(check_head(&format!("{url}x"), &[]), Err(Invalid::Bound));
+        assert_eq!(
+            check_head(&url, &[("x", &format!("{value}x"))]),
+            Err(Invalid::Bound)
+        );
+        assert_eq!(MAX_REQUEST_BODY, 32 << 20);
+        assert_eq!(MAX_DEADLINE, Duration::from_secs(300));
+        assert_eq!(crate::reply::MAX_CHUNK, 64 << 10);
+    }
+
     #[test]
     fn header_failures_only_borrow_names() {
         assert_eq!(check_head("a", &[("x:y", "")]), Err(Invalid::Name("x:y")));

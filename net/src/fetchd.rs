@@ -87,27 +87,13 @@ use std::time::{Duration, Instant};
 
 use crate::transport;
 
-/// The first line of every head, both ways. A client speaking anything else
-/// gets `error malformed` and nothing more.
-pub(crate) const PROTOCOL: &str = "td-fetch 1";
-/// A head line, including its newline, in either direction. A URL or header
-/// past this is refused, not truncated.
-const MAX_LINE: usize = 8 * 1024;
-/// Bytes of PEM roots carried by one counted request.
-const MAX_TLS_CA: usize = 64 * 1024;
-/// Header lines a request may carry, and a reply.
-const MAX_HEADERS: usize = 64;
-/// The most a client may send as a body: a mail with attachments, not an
-/// upload service.
-const MAX_REQUEST_BODY: u64 = 32 * 1024 * 1024;
-/// The most the service reads back for a client that asked for no less; a
-/// feed, a mailbox page or an attachment, not an archive.
-const MAX_RESPONSE_BODY: u64 = 64 * 1024 * 1024;
-/// Redirects followed for GET, at most; a client may ask for as many or
-/// fewer with `redirects N`, to follow them itself, and more is refused
-/// whatever the method. POST follows none: a redirected body is a
-/// different request.
-const MAX_REDIRECTS: u32 = 5;
+pub(crate) use td_fetch_protocol::protocol::PROTOCOL;
+use td_fetch_protocol::protocol::{
+    Method, MAX_DEADLINE, MAX_HEADERS, MAX_LINE, MAX_REDIRECTS, MAX_REQUEST_BODY,
+    MAX_RESPONSE_BODY, MAX_TLS_CA, MIN_DEADLINE,
+};
+use td_fetch_protocol::reply::MAX_CHUNK;
+
 /// Requests read and counted requests served at once; the rest wait in the
 /// listen queue. The request body is dropped before reading the response.
 /// This bounds counted requests' sockets and memory. Decoding may hold the compressed
@@ -134,10 +120,7 @@ const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// per-write timeout is set. A counted request's worker is held by an
 /// origin no longer than this plus a name lookup, which no deadline
 /// reaches; a lookup that returns past it ends the exchange there.
-const ORIGIN_TIMEOUT: Duration = Duration::from_secs(300);
-/// The shortest `deadline` a counted request may ask for in place of
-/// `ORIGIN_TIMEOUT`.
-const MIN_DEADLINE: Duration = Duration::from_millis(1);
+const ORIGIN_TIMEOUT: Duration = MAX_DEADLINE;
 /// A streamed exchange's longest wait on the origin: every read and write,
 /// from the handshake through the head to the last body byte, is given this
 /// by the socket itself, so a silent origin ends the stream within it. Twice
@@ -150,9 +133,6 @@ const STREAM_IDLE: Duration = Duration::from_secs(120);
 /// provider's rate, and still an end to an origin that keeps a stream alive
 /// a byte at a time. A client wanting less closes the connection.
 const STREAM_TOTAL: Duration = Duration::from_secs(30 * 60);
-/// The most body bytes one `chunk` frame carries, so a client reads each
-/// frame into a buffer it sized in advance.
-const MAX_CHUNK: usize = 64 * 1024;
 /// Frames read from the origin and not yet written to the client. A client
 /// slow to read holds the origin back rather than growing the service.
 const STREAM_QUEUE: usize = 4;
@@ -436,33 +416,6 @@ const LIMITS: Limits = Limits {
     total: STREAM_TOTAL,
     memory: STREAM_MEMORY,
 };
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Method {
-    Transcribe,
-    Get,
-    Head,
-    Post,
-    Put,
-    Patch,
-    Delete,
-    Options,
-}
-
-impl Method {
-    fn as_str(self) -> &'static str {
-        match self {
-            Method::Transcribe => "TRANSCRIBE",
-            Method::Get => "GET",
-            Method::Head => "HEAD",
-            Method::Post => "POST",
-            Method::Put => "PUT",
-            Method::Patch => "PATCH",
-            Method::Delete => "DELETE",
-            Method::Options => "OPTIONS",
-        }
-    }
-}
 
 #[derive(Debug)]
 struct Request {
@@ -869,17 +822,10 @@ fn http_request(first: Option<String>, reader: &mut impl BufRead) -> Result<Requ
         }
         match key {
             "method" => {
-                method = Some(match value {
-                    "TRANSCRIBE" => Method::Transcribe,
-                    "GET" => Method::Get,
-                    "HEAD" => Method::Head,
-                    "POST" => Method::Post,
-                    "PUT" => Method::Put,
-                    "PATCH" => Method::Patch,
-                    "DELETE" => Method::Delete,
-                    "OPTIONS" => Method::Options,
-                    other => return Err(Fault::Malformed(format!("method {other:?}"))),
-                })
+                method = Some(
+                    Method::parse(value)
+                        .ok_or_else(|| Fault::Malformed(format!("method {value:?}")))?,
+                )
             }
             "url" => {
                 if value.is_empty() {
@@ -2722,6 +2668,44 @@ mod tests {
 
     fn parse(bytes: &[u8]) -> Result<Request, String> {
         read_request(&mut BufReader::new(bytes)).map_err(|f| f.line())
+    }
+
+    #[test]
+    fn client_head_round_trips_at_the_wire_limits() {
+        use td_fetch_protocol::protocol::{check_head, Request as Head, Scope};
+        let scope = Scope {
+            unix_socket: None,
+            tls_ca: None,
+            redirects: Some(MAX_REDIRECTS),
+            public: false,
+            stream: false,
+            deadline: Some(Duration::MAX),
+        };
+        let url = "https://h/";
+        let value = "x".repeat(MAX_LINE - "header x: \n".len());
+        let headers = [("x", value.as_str()); MAX_HEADERS];
+        scope.validate("GET", url, &[]).unwrap();
+        check_head(url, &headers).unwrap();
+        let mut wire = String::new();
+        scope
+            .write_head(
+                Head {
+                    method: "GET",
+                    url,
+                    headers: &headers,
+                    limit: MAX_RESPONSE_BODY,
+                    body_len: 0,
+                },
+                &mut wire,
+            )
+            .unwrap();
+        let req = parse(wire.as_bytes()).unwrap();
+        assert_eq!(req.method, Method::Get);
+        assert_eq!(req.headers.len(), MAX_HEADERS);
+        assert!(req.headers.iter().all(|(k, v)| k == "x" && v == &value));
+        assert_eq!(req.deadline, Some(ORIGIN_TIMEOUT));
+        assert_eq!(req.redirects, Some(MAX_REDIRECTS));
+        assert_eq!(req.limit, MAX_RESPONSE_BODY);
     }
 
     #[test]

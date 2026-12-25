@@ -4,8 +4,7 @@
 //! directory rather than the socket inode, so a restarted service's fresh
 //! socket is at the same path. The service holds the TLS trust, the
 //! resolver, the timeouts and the body caps; this side holds a socket and
-//! the framing, in `std` alone: one crate td's applications depend on by
-//! path (AGENTS.md principle 2).
+//! the framing from `td-fetch-protocol`.
 //!
 //! One request per connection: a text head, a blank line, the body; back,
 //! a text head, a blank line, the body, or an `error` line the service
@@ -21,7 +20,7 @@
 
 #![forbid(unsafe_code)]
 
-mod socket_message;
+use td_fetch_protocol::{protocol, reply, socket_message};
 mod websocket;
 pub use websocket::{SocketMessage, WebSocket};
 
@@ -31,24 +30,11 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// Maximum PEM CA bundle carried by one request.
-pub use protocol::MAX_TLS_CA;
-mod protocol;
-use protocol::script_https;
-
-use protocol::PROTOCOL;
+use protocol::{script_https, MAX_LINE, MAX_RESPONSE_BODY as DEFAULT_LIMIT, PROTOCOL};
+pub use protocol::{MAX_REQUEST_BODY, MAX_TLS_CA};
+use reply::MAX_CHUNK;
 const SOCKET_DIRECTORY: &str = "td-fetch";
 const SOCKET_FILE: &str = "socket";
-/// A head line in either direction, the service's bound.
-const MAX_LINE: usize = 8 * 1024;
-/// The service's own ceiling, asked for when the caller names none.
-const DEFAULT_LIMIT: u64 = 64 * 1024 * 1024;
-/// The most a request body may carry: the service refuses one past it.
-#[allow(dead_code)]
-pub const MAX_REQUEST_BODY: u64 = 32 * 1024 * 1024;
-/// The service's bound on one streamed frame.
-#[allow(dead_code)]
-use reply::MAX_CHUNK;
 /// The service answers a counted request within its budgets (a minute for
 /// the head, five for the origin); this, the longest any one read or write
 /// here waits, bounds a service that has gone away mid-reply, and a stream
@@ -1037,7 +1023,8 @@ fn check_head(url: &str, headers: &[(&str, &str)]) -> Result<(), Error> {
     use protocol::Invalid;
     protocol::check_head(url, headers).map_err(|e| {
         Error::Malformed(match e {
-            Invalid::Url => "the url carries a control byte".into(),
+            Invalid::Url => "empty url or control byte in url".into(),
+            Invalid::Bound => "request head past the bound".into(),
             Invalid::Name(name) => {
                 format!("header name {name:?} carries a separator or a control byte")
             }
@@ -1069,7 +1056,6 @@ fn read_line<'a>(
     Err(Error::Io("a reply line past the bound".into()))
 }
 
-mod reply;
 use reply::Framing;
 
 struct Head {
@@ -1312,6 +1298,20 @@ mod tests {
                 Err(Error::Malformed(_))
             ));
         }
+    }
+
+    #[test]
+    fn past_wire_limits_fails_before_socket_lookup() {
+        let _env = env_lock();
+        let url = "https://h/";
+        assert!(matches!(
+            get(url, &[], None, Some(protocol::MAX_REDIRECTS + 1)),
+            Err(Error::Malformed(_))
+        ));
+        assert!(matches!(
+            get(url, &[("x", ""); protocol::MAX_HEADERS + 1], None, None),
+            Err(Error::Malformed(_))
+        ));
     }
 
     #[test]

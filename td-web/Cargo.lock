@@ -108,6 +108,13 @@ dependencies = [
 [[package]]
 name = "td-fetch-client"
 version = "0.1.0"
+dependencies = [
+ "td-fetch-protocol",
+]
+
+[[package]]
+name = "td-fetch-protocol"
+version = "0.1.0"
 
 [[package]]
 name = "td-fido"

@@ -2,15 +2,17 @@
 name = "td-fetch-client"
 version = "0.1.0"
 edition = "2021"
-description = "td's dependency-free client of the td fetch service: HTTP through its unix socket, whole or streamed"
+description = "td's client of the td fetch service: HTTP through its unix socket, whole or streamed"
 license = "MIT"
 
 # Own workspace root, so cargo behaves the same from the main checkout as from
 # a worktree nested under it (see the root Cargo.toml). A consumer names this
 # crate as `td-fetch-client = { path = "../td-fetch-client" }`, the one sibling-dependency
-# spelling the lock guard admits (AGENTS.md 'Rust code'); this crate itself
-# depends on nothing but `std`.
+# spelling the lock guard admits (AGENTS.md 'Rust code').
 [workspace]
+
+[dependencies]
+td-fetch-protocol = { path = "../td-fetch-protocol" }
 
 [package.metadata.td-gate]
 clippy-all-targets = true

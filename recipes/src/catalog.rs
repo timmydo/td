@@ -733,6 +733,7 @@ mod tests {
                 "td-fat",
                 "td-fat-format",
                 "td-fetch-client",
+                "td-fetch-protocol",
                 "td-fido",
                 "td-firstboot",
                 "td-font",

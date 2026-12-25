@@ -22,6 +22,7 @@ pub fn recipe() -> Recipe {
             "td-editor-model",
             "td-encoding",
             "td-fetch-client",
+            "td-fetch-protocol",
             "td-fs",
             "td-html",
             "td-jpeg",

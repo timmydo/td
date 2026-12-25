@@ -20,14 +20,13 @@ use td_primitives::{random, sha::sha1};
 use td_url::{Url, MAX_URL};
 
 const SLOTS: usize = 4;
-const MESSAGE: usize = 1 << 20;
+use td_fetch_protocol::socket_message::{MAX as MESSAGE, PARTIAL};
 const BUFFER_BUDGET: usize = 2 * MESSAGE + 4096;
 const HEAD: usize = 5;
 const TOTAL: Duration = Duration::from_secs(30 * 60);
 const OPEN: Duration = Duration::from_secs(15);
 const SEND: Duration = Duration::from_secs(2);
 const CLOSE: Duration = Duration::from_secs(5);
-const PARTIAL: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(8);
 const BAD: ErrorKind = ErrorKind::InvalidData;
 const STOP: ErrorKind = ErrorKind::ConnectionAborted;
