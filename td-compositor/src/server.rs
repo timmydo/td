@@ -98,6 +98,7 @@ const XDG_SURFACE_ERROR_NOT_CONSTRUCTED: u32 = 1;
 const XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED: u32 = 2;
 const XDG_SURFACE_ERROR_UNCONFIGURED_BUFFER: u32 = 3;
 const XDG_SURFACE_ERROR_INVALID_SIZE: u32 = 5;
+const XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE: u32 = 0;
 const XDG_TOPLEVEL_ERROR_INVALID_PARENT: u32 = 1;
 /// `invalid_input` is the positioner's own error and is raised ON the
 /// positioner, since that is the object the client got wrong. The six
@@ -8371,10 +8372,37 @@ impl Client {
                     }
                     self.reconfigure_toplevel(message.object)
                 }
-                4 | 5 | 6 => Err(format!(
-                    "interactive xdg_toplevel request {} is not supported",
-                    message.opcode
-                )),
+                // show_window_menu, move and resize: read, checked and
+                // ignored. The tiling layout owns the pointer, and this
+                // version of xdg_wm_base has no event to say so in advance.
+                4..=6 => {
+                    let seat = args.u32()?;
+                    args.u32()?;
+                    match message.opcode {
+                        4 => {
+                            args.i32()?;
+                            args.i32()?;
+                        }
+                        6 => {
+                            let edges = args.u32()?;
+                            if !matches!(edges, 0 | 1 | 2 | 4 | 5 | 6 | 8 | 9 | 10) {
+                                return self.fail_protocol(
+                                    XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE,
+                                    "xdg_toplevel.resize names no known edge",
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    args.finish()?;
+                    if !matches!(self.objects.get(&seat), Some(Object::Seat { .. })) {
+                        return Err(format!(
+                            "xdg_toplevel request {} references non-seat object {seat}",
+                            message.opcode
+                        ));
+                    }
+                    Ok(())
+                }
                 _ => Err(format!(
                     "unsupported xdg_toplevel request {}",
                     message.opcode
@@ -12957,6 +12985,56 @@ mod tests {
         assert_eq!(runtime.lock().unwrap().title(key), None);
 
         let _ = fs::remove_file(&framebuffer_path);
+    }
+
+    /// GTK sends these when its own title bar is dragged or right-clicked.
+    /// They change nothing here, but a malformed one is still an error.
+    #[test]
+    fn interactive_toplevel_requests_are_checked_and_ignored() {
+        let (mut client, mut peer, runtime, framebuffer_path) = toplevel_fixture("interactive");
+        client.insert(5_000, Object::Seat { version: 3 }).unwrap();
+        let before = runtime.lock().unwrap().control_snapshot();
+        let body = |words: &[u32]| {
+            let mut body = wire::Builder::new();
+            for word in words {
+                body.u32(*word);
+            }
+            body
+        };
+        let mut send = |opcode: u16, words: &[u32]| {
+            let result = client.dispatch(
+                request(10, opcode, body(words)).unwrap(),
+                &mut VecDeque::new(),
+            );
+            (result, client.protocol_error_code)
+        };
+        for (opcode, words) in [
+            (4, &[5_000, 1, 3, u32::MAX][..]),
+            (5, &[5_000, 1]),
+            (6, &[5_000, 1, 10]),
+        ] {
+            send(opcode, words).0.unwrap();
+            let short = words.get(..words.len() - 1).unwrap();
+            assert!(send(opcode, short).0.is_err(), "short request {opcode}");
+            let long = [words, &[0]].concat();
+            assert!(send(opcode, &long).0.is_err(), "long request {opcode}");
+            let mut stranger = words.to_vec();
+            *stranger.first_mut().unwrap() = 9;
+            assert!(send(opcode, &stranger).0.is_err(), "no seat in {opcode}");
+        }
+        for edges in [3, 7, 11, 16] {
+            let (result, code) = send(6, &[5_000, 1, edges]);
+            assert!(result.is_err());
+            assert_eq!(code, XDG_TOPLEVEL_ERROR_INVALID_RESIZE_EDGE);
+        }
+        assert_eq!(runtime.lock().unwrap().control_snapshot(), before);
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(
+            peer.read(&mut [0; 8]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "an ignored request was answered"
+        );
+        fs::remove_file(framebuffer_path).unwrap();
     }
 
     /// A client, its runtime, and a toplevel on a surface with no pixels — the

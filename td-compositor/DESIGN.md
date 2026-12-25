@@ -4564,9 +4564,12 @@ A client may ask for FULLSCREEN itself, with `xdg_toplevel.set_fullscreen`
   status bar's rows, the attention and lock screens refuse it, and
   `Super+Shift+f` always leaves.
 
-The interactive requests, `show_window_menu`, `move` and `resize`, remain
-protocol errors: they would hand a client the pointer grab the tiling
-layout owns.
+The interactive requests, `show_window_menu`, `move` and `resize`, are
+ignored: the seat, the edges and the message length are checked, a
+malformed request is a protocol error, and nothing else happens. The
+tiling layout keeps the pointer. A toolkit that draws its own title bar
+sends them on an ordinary drag or right click, and version 1 of
+`xdg_wm_base` has no event that would tell it not to.
 
 FULLSCREEN is undecorated: a window with a band across the top of it is not
 fullscreen, so a fullscreen leaf's band has zero height and its client area is
