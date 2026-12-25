@@ -9,6 +9,7 @@
 //! and so the font's bytes, go and keeps its atlas storage for the next.
 use super::{Bytes, PAGES, PAGE_KEYS};
 use crate::atlas::{Atlas, Slot, Style};
+use crate::coverage::Work;
 use crate::face::{Face, Scratch};
 use crate::raster::TextFamily;
 
@@ -61,6 +62,7 @@ impl Pages {
     /// the place of the page drawn from longest ago. None when the face is
     /// refused at the size or no storage is available. A page font that
     /// refuses the size is rejected before any place is taken.
+    /// A page font's glyph is covered within `work`; none once it is spent.
     pub(super) fn glyph(
         &mut self,
         bytes: Bytes<'_>,
@@ -68,6 +70,7 @@ impl Pages {
         pixels: u16,
         style: Style,
         scalar: char,
+        work: Option<&mut Work>,
     ) -> Option<(Slot, &Atlas)> {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
@@ -97,7 +100,12 @@ impl Pages {
             return None;
         };
         page.used = clock;
-        let slot = page.face.glyph_with(&mut self.scratch, style, scalar);
+        let slot = match work {
+            Some(work) => page
+                .face
+                .glyph_within(&mut self.scratch, work, style, scalar)?,
+            None => page.face.glyph_with(&mut self.scratch, style, scalar),
+        };
         Some((slot, page.face.atlas()))
     }
 

@@ -313,7 +313,11 @@ pub fn encode(glyph: &Glyph) -> Vec<u8> {
             let mut index = 0;
             while index < flags.len() {
                 let flag = flags[index];
-                let run = flags[index..].iter().take_while(|&&f| f == flag).count();
+                let run = flags[index..]
+                    .iter()
+                    .take(256)
+                    .take_while(|&&f| f == flag)
+                    .count();
                 if run > 1 {
                     out.push(flag | 0x08);
                     out.push((run - 1) as u8);

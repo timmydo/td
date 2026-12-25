@@ -45,6 +45,7 @@ use td_ui::prose::{
 };
 use td_ui::raster::{
     text_run, Composition, Draw, GlyphStyle, Primitive, Raster, Rect, Scale, Surface, TextFamily,
+    PAGE_FONT_WORK,
 };
 use td_ui::sfnt::Error;
 use td_ui::typeface::Typeface;
@@ -2380,4 +2381,105 @@ fn page_fonts_are_refused_by_their_bytes_and_their_count() {
     assert!(!page.maps(15, 'i'));
     assert!(!page.maps(16, 'm'));
     assert!(page.get(16).is_none());
+}
+
+/// Five letters of `MAX_POINTS` points alternating between the corners of
+/// a square 480 pixels on a side at 16 px/em: every edge crosses each row
+/// and column of its mask, 63 million units a glyph, and an atlas page
+/// holds four.
+fn hostile_font() -> Vec<u8> {
+    let corners: Vec<_> = (0..8192)
+        .map(|at| 30000 * (at % 2))
+        .map(|at| (at, at, true))
+        .collect();
+    let glyphs: Vec<_> = ('a'..='e')
+        .map(|scalar| (scalar, Glyph::Simple(vec![corners.clone()]), 500))
+        .collect();
+    encoded_reaching(&glyphs, 800, -200, (-200, 800))
+}
+
+/// Draws `letters` of `page`'s font cycling a to e, each 9 pixels right
+/// of the last, and gives the page font work left after each.
+fn cycled(surface: Surface, faces: &mut Faces, page: &PageFaces, letters: u8) -> Vec<u64> {
+    let font = pinned().unwrap();
+    let mut pixels = vec![GARBAGE; surface.width * surface.height * 4];
+    let mut raster = Raster::new(&mut pixels, &font, surface, surface.width * 4)
+        .unwrap()
+        .with_prose(Some(faces));
+    raster.set_page(page);
+    (0..letters)
+        .map(|at| {
+            raster.draw(glyph(
+                surface.bounds(),
+                (9 * i64::from(at), 480),
+                char::from(b'a' + at % 5),
+                style(TextFamily::Page(0)),
+            ));
+            raster.page_work_left()
+        })
+        .collect()
+}
+
+#[test]
+fn a_page_fonts_glyphs_share_one_rasters_work() {
+    let surface = Surface::new(600, 520, scale(1)).unwrap();
+    let mut faces = faces();
+    // An ordinary font's line costs it next to nothing.
+    let plain = one_page(shared(encoded(
+        &[('a', Glyph::Simple(vec![rectangle(0, 0, 500, 500)]), 500)],
+        800,
+        -200,
+    )));
+    let left = cycled(surface, &mut faces, &plain, 50);
+    assert!(PAGE_FONT_WORK - left[49] < 12_000, "{}", left[49]);
+    // One hostile glyph is covered and the next refused, and the work is
+    // then spent: 48 of 50 letters cost neither a cover nor a blend.
+    let page = one_page(shared(hostile_font()));
+    let left = cycled(surface, &mut faces, &page, 50);
+    assert!((1..PAGE_FONT_WORK / 8).contains(&left[0]), "{}", left[0]);
+    assert!(left[1..].iter().all(|&left| left == 0), "{left:?}");
+}
+
+#[test]
+fn a_page_fonts_glyph_past_the_work_is_the_bitmap_faces_until_the_next_raster() {
+    let surface = Surface::new(600, 520, scale(1)).unwrap();
+    let page = one_page(shared(hostile_font()));
+    let near = |x, scalar| {
+        let clip = Rect {
+            x,
+            y: 480,
+            width: 9,
+            height: 20,
+        };
+        glyph(clip, (x, 480), scalar, style(TextFamily::Page(0)))
+    };
+    let (first, second, third) = (near(0, 'a'), near(20, 'b'), near(40, 'c'));
+    let mut drawn = faces();
+    let whole = painted_page(surface, &mut drawn, &page, &[first, second, third]);
+    // A font refused at the size draws the bitmap face's.
+    let refused = one_page(shared(encoded_reaching(
+        &[
+            ('b', Glyph::Simple(vec![rectangle(0, 0, 500, 500)]), 500),
+            ('c', Glyph::Simple(vec![rectangle(0, 0, 500, 500)]), 500),
+        ],
+        32000,
+        -200,
+        (-200, 800),
+    )));
+    let bitmap = painted_page(surface, &mut faces(), &refused, &[second, third]);
+    let columns = |pixels: &[u8], range: std::ops::Range<usize>| -> Vec<u32> {
+        (480..500)
+            .flat_map(|y| range.clone().map(move |x| (x, y)))
+            .map(|at| pixel(pixels, surface, at))
+            .collect()
+    };
+    assert_eq!(columns(&whole, 20..49), columns(&bitmap, 20..49));
+    // The glyph was not recorded missing: another raster covers it.
+    let again = painted_page(surface, &mut drawn, &page, &[second]);
+    assert_ne!(columns(&again, 20..29), columns(&bitmap, 20..29));
+    assert_eq!(
+        again,
+        painted_page(surface, &mut faces(), &page, &[second]),
+        "as fresh faces draw it"
+    );
 }

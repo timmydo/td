@@ -10,8 +10,8 @@ use td_std::sync::Arc;
 use td_std::vec::Vec;
 
 use crate::atlas::{Atlas, Slot, Style};
-use crate::coverage::{Mask, Rasterizer, MAX_MASK_AXIS};
-use crate::sfnt::{Error, Font, Outline};
+use crate::coverage::{Mask, Rasterizer, Work, MAX_MASK_AXIS};
+use crate::sfnt::{Error, Font, Outline, MAX_POINTS};
 use crate::style::stand_in;
 
 pub use crate::sfnt::{Cell, FaceBytes, MAX_PIXELS_PER_EM, MIN_PIXELS_PER_EM};
@@ -63,6 +63,10 @@ fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+
+/// A miss's fixed cost in `Work`: the parses of the face and the glyph's
+/// composite components, which its points do not show.
+const MISS_WORK: u64 = 2048;
 
 static GLYPH_ADMISSION: crate::allocation::Alloc = crate::allocation::Alloc::UNLIMITED;
 
@@ -338,10 +342,27 @@ impl Face {
 
     /// `glyph`, covering in `scratch` rather than the face's own.
     pub fn glyph_with(&mut self, scratch: &mut Scratch, style: Style, scalar: char) -> Slot {
+        self.glyph_within(scratch, &mut Work::new(u64::MAX), style, scalar)
+            .unwrap_or(Slot::Missing)
+    }
+
+    /// `glyph_with` for a face whose outlines are not trusted: a miss is
+    /// charged to `work`, `MISS_WORK` and what its outline and its cover
+    /// cost, an outline refused as one of `MAX_POINTS`. None where `work`
+    /// has too little, with no other glyph tried and nothing recorded, so
+    /// a later lookup with work left covers the glyph.
+    pub fn glyph_within(
+        &mut self,
+        scratch: &mut Scratch,
+        work: &mut Work,
+        style: Style,
+        scalar: char,
+    ) -> Option<Slot> {
         let style = style.resolve(|style| self.source(style).is_some());
         if let Some(slot) = self.atlas.get(style, scalar) {
-            return slot;
+            return Some(slot);
         }
+        work.take(MISS_WORK).ok()?;
         let styled = self
             .source(style)
             .and_then(|(bytes, scale)| Some((Font::parse(bytes).ok()?, *scale)));
@@ -353,24 +374,37 @@ impl Face {
             outline,
             mask,
         } = scratch;
+        // A glyph refused for the work it takes, not one that takes the last.
+        let mut spent = false;
         let covered = style.find_glyph(scalar, stand_in(scalar), |candidate, wanted| {
+            if spent {
+                return None;
+            }
             let (font, scale) = if candidate == Style::Regular {
                 regular.as_ref()?
             } else {
                 styled.as_ref()?
             };
-            font.outline(font.glyph(wanted)?, outline).ok()?;
-            rasterizer
-                .rasterize(&GLYPH_ADMISSION, outline, fitted(outline, *scale), mask)
-                .ok()
+            let glyph = font.glyph(wanted)?;
+            if font.outline(glyph, outline).is_err() {
+                spent = work.take(MAX_POINTS as u64).is_err();
+                return None;
+            }
+            let scale = fitted(outline, *scale);
+            let covered = rasterizer.rasterize_within(&GLYPH_ADMISSION, outline, scale, work, mask);
+            spent = covered.is_err() && work.left() == 0;
+            covered.ok()
         });
-        match covered {
+        if spent {
+            return None;
+        }
+        Some(match covered {
             Some(()) => self.atlas.place(style, scalar, &scratch.mask),
             None => {
                 self.atlas.record(style, scalar, Slot::Missing);
                 Slot::Missing
             }
-        }
+        })
     }
 }
 

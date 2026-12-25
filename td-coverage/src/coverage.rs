@@ -28,6 +28,10 @@ const OVERSAMPLE: usize = 4;
 /// for the thirty-second bound on any curve whose points fit a mask (the
 /// largest second difference inside 512 pixels square is 1449 pixels).
 const MAX_CURVE_SEGMENTS: usize = 128;
+/// What a glyph's point, and each row and column an edge of it crosses,
+/// cost in `Work`, where a cell of its grid is one: a unit is then about a
+/// nanosecond.
+const GLYPH_UNIT_WORK: u64 = 8;
 /// Rows accumulated at once: the scratch is this many rows of the
 /// region's width (and two spare columns), whatever its height.
 pub const BAND_ROWS: usize = 16;
@@ -207,6 +211,21 @@ impl Work {
     fn charge(&mut self, units: u64) -> Result<(), FillError> {
         self.left = self.left.checked_sub(units).ok_or(FillError::Work)?;
         Ok(())
+    }
+
+    /// Takes `units` for a glyph. Fewer left, it is spent whole, so no
+    /// glyph after the refused one is started.
+    pub fn take(&mut self, units: u64) -> Result<(), Error> {
+        match self.left.checked_sub(units) {
+            Some(left) => {
+                self.left = left;
+                Ok(())
+            }
+            None => {
+                self.left = 0;
+                Err(Error::Limit("coverage work"))
+            }
+        }
     }
 }
 
@@ -577,9 +596,25 @@ impl Rasterizer {
         scale: f32,
         mask: &mut Mask,
     ) -> Result<(), Error> {
+        self.rasterize_within(admission, outline, scale, &mut Work::new(u64::MAX), mask)
+    }
+
+    /// `rasterize`, charged to `work` in units of about a nanosecond: 8 a
+    /// point, 8 for each row and column an edge crosses and two more, and
+    /// one a cell of the grid. Past it the glyph is refused and `work` is
+    /// spent, for the glyphs after it too.
+    pub fn rasterize_within(
+        &mut self,
+        admission: &dyn crate::allocation::Reservations,
+        outline: &Outline,
+        scale: f32,
+        work: &mut Work,
+        mask: &mut Mask,
+    ) -> Result<(), Error> {
         if !(scale.is_finite() && scale > 0.0) {
             return Err(Error::Malformed("coverage scale"));
         }
+        work.take(GLYPH_UNIT_WORK * outline.points().len() as u64)?;
         let mut bounds: Option<(f32, f32, f32, f32)> = None;
         for point in outline.points() {
             let (x, y) = (point.x * scale, point.y * scale);
@@ -618,6 +653,7 @@ impl Rasterizer {
                 1
             };
         let (columns, rows) = (width * factor, height * factor);
+        work.take((columns * rows) as u64)?;
         let refused = |_| Error::Limit("coverage");
         let short = (width * height).saturating_sub(mask.alpha.len());
         crate::allocation::reserve_vec(admission, &mut mask.alpha, short).map_err(refused)?;
@@ -636,7 +672,7 @@ impl Rasterizer {
             )
         };
         for contour in outline.contours() {
-            self.contour(contour, &place);
+            self.contour(contour, &place, work)?;
         }
         mask.clear();
         crate::allocation::resize_in(admission, &mut mask.alpha, width * height, 0)
@@ -1258,20 +1294,28 @@ impl Rasterizer {
 
     /// A glyph's edge in grid units, added as it is made to the one band
     /// that holds every row.
-    fn edge(&mut self, from: (f32, f32), to: (f32, f32)) {
+    fn edge(&mut self, from: (f32, f32), to: (f32, f32), work: &mut Work) -> Result<(), Error> {
+        let (rows, columns) = ((to.1 - from.1).abs(), (to.0 - from.0).abs());
+        work.take(GLYPH_UNIT_WORK * (rows as u64 + columns as u64 + 2))?;
         if let Some(edge) = Edge::new(from, to) {
             self.grid.accumulate::<false>(&edge, 0, self.grid.rows);
         }
+        Ok(())
     }
 
     /// TrueType's quadratic contour: consecutive off-curve points imply
     /// the on-curve midpoint between them, and the last point joins the
     /// first.
-    fn contour(&mut self, contour: &[Point], place: &impl Fn(&Point) -> (f32, f32)) {
+    fn contour(
+        &mut self,
+        contour: &[Point],
+        place: &impl Fn(&Point) -> (f32, f32),
+        work: &mut Work,
+    ) -> Result<(), Error> {
         let (Some((first, tail)), Some((last, head))) =
             (contour.split_first(), contour.split_last())
         else {
-            return;
+            return Ok(());
         };
         let (start, rest) = if first.on {
             (place(first), tail)
@@ -1286,28 +1330,34 @@ impl Rasterizer {
             let here = place(point);
             if point.on {
                 match control.take() {
-                    Some(control) => self.curve(pen, control, here),
-                    None => self.edge(pen, here),
+                    Some(control) => self.curve(pen, control, here, work)?,
+                    None => self.edge(pen, here, work)?,
                 }
                 pen = here;
             } else {
                 if let Some(control) = control {
                     let middle = midpoint(control, here);
-                    self.curve(pen, control, middle);
+                    self.curve(pen, control, middle, work)?;
                     pen = middle;
                 }
                 control = Some(here);
             }
         }
         match control {
-            Some(control) => self.curve(pen, control, start),
-            None => self.edge(pen, start),
+            Some(control) => self.curve(pen, control, start, work),
+            None => self.edge(pen, start, work),
         }
     }
 
     /// Flattened so the chords stray at most a thirty-second of a pixel: a
     /// quadratic's chords after `n` equal steps stray `|p0 - 2c + p1| / 4n²`.
-    fn curve(&mut self, from: (f32, f32), control: (f32, f32), to: (f32, f32)) {
+    fn curve(
+        &mut self,
+        from: (f32, f32),
+        control: (f32, f32),
+        to: (f32, f32),
+        work: &mut Work,
+    ) -> Result<(), Error> {
         let dx = from.0 - 2.0 * control.0 + to.0;
         let dy = from.1 - 2.0 * control.1 + to.1;
         let difference = crate::math::sqrt32(dx * dx + dy * dy);
@@ -1325,9 +1375,10 @@ impl Rasterizer {
                     u * u * from.1 + 2.0 * u * t * control.1 + t * t * to.1,
                 )
             };
-            self.edge(pen, next);
+            self.edge(pen, next, work)?;
             pen = next;
         }
+        Ok(())
     }
 }
 

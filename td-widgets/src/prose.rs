@@ -20,6 +20,7 @@ pub use td_draw::prose::{Items, Line, Piece, Placed, Run};
 use td_std::{sync::Arc, vec::Vec};
 
 use crate::atlas::{Atlas, Slot, Style, PAGE_HEIGHT, PAGE_WIDTH};
+use crate::coverage::Work;
 use crate::face::{Face, FaceBytes};
 use crate::raster::{Scale, TextFamily};
 use crate::sfnt::{Cell, Error};
@@ -235,13 +236,15 @@ impl AtSize {
     /// `scalar`'s slot in `style` from the face `source` names for a
     /// glyph of `family` at `pixels` per em, with the atlas it is on: the
     /// scale's own face at its prose size, else one on the pages of other
-    /// sizes, made when none holds it. None when there is no such face.
+    /// sizes, made when none holds it. A page font's is covered within
+    /// `work`. None when there is no such face, or `work` is spent.
     pub(crate) fn glyph(
         &mut self,
         (source, family): (Source, TextFamily),
         pixels: u16,
         style: Style,
         scalar: char,
+        work: &mut Work,
     ) -> Option<(Slot, &Atlas)> {
         // A page's font is drawn from the pages of other sizes at every
         // size; where it does not map the scalar, its glyph is Sans's.
@@ -249,9 +252,12 @@ impl AtSize {
             (Source::Page, TextFamily::Page(place)) => {
                 let bytes = self.metrics.data()?.page().get(place)?;
                 let bytes = Bytes::Page(bytes);
+                if work.left() == 0 {
+                    return None;
+                }
                 return self
                     .pages
-                    .glyph(bytes, family, pixels, Style::Regular, scalar);
+                    .glyph(bytes, family, pixels, Style::Regular, scalar, Some(work));
             }
             (_, TextFamily::Page(_)) => TextFamily::Sans,
             (_, family) => family,
@@ -274,7 +280,7 @@ impl AtSize {
             _ => return None,
         };
         self.pages
-            .glyph(Bytes::Family(styles), family, pixels, style, scalar)
+            .glyph(Bytes::Family(styles), family, pixels, style, scalar, None)
     }
 }
 

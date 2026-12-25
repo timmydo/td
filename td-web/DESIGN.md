@@ -5626,7 +5626,9 @@ most `MAX_UNORDERED` so and is cut past them. Pixels do not bound that:
 a glyph whose em square misses its clip, its pen within an em of it,
 charges none, and td-ui makes a glyph's page before it clips the
 glyph, so each of those could remake a page, about 65,500 × 47 µs, 3.1
-s, at worst.
+s, at worst. That is a pinned face's glyph: what a page's own fonts'
+glyphs cost to cover and blend is held to td-ui's `PAGE_FONT_WORK` a
+paint, about 70 ms (td-ui/DESIGN.md, "Page faces").
 
 On the cell (above, "Relayout") a paint of a whole 1920x1200 pane of a
 corpus page takes 66 to 157 µs and at most 1,651 draws, measured
@@ -5664,7 +5666,8 @@ of 20,000 scalars scrolled to their ends 7.6 and 35.6 ms; and a
 `pre` of 464-column lines at 3840x2160 and scale one, 95 lines in the
 pane, 41.6 ms, and scrolled 64 lines down 45.2 ms, whole, where
 before the lines of a run above the pane spent `MAX_PAINT` first. The
-worst paint is so about 90 ms at 3840x2160 and 40 ms at 1920x1200.
+worst paint is so about 90 ms at 3840x2160 and 40 ms at 1920x1200,
+and a page's own fonts may add `PAGE_FONT_WORK`'s to it.
 Nothing animates: a paint is a function of the page, its layout, the
 view and the damage, and no timer asks for one.
 

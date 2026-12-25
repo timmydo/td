@@ -241,8 +241,19 @@ takes `Segment`s in their own units, an `Affine` to device pixels, a
   work spent first. It is an op's budget, not a picture's: a painter
   drawing a picture's many fills and strokes keeps a budget across them,
   and an op's fixed cost (its region's row and accumulator) is not
-  charged. A glyph is not charged: its mask axis and outline bounds
-  already bound it, and none is refused for work.
+  charged.
+- A glyph's cost. Its mask axis and outline bounds hold a glyph to 8192
+  points whose edges may each cross the whole mask, some 60 ms, so a
+  glyph of an untrusted font is covered by `rasterize_within`, and looked
+  up by `Face::glyph_within`, in a `Work`: 8 units a point, 8 for each
+  row and column an edge crosses and two more, one a cell of its grid,
+  and a lookup that misses the atlas 2048 and, for an outline refused,
+  8192 more. Past it the glyph is refused with `Error::Limit("coverage
+  work")`, the `Work` is spent whole, so the glyphs after it are refused
+  at once, and the face tries no fallback for it and records nothing: a
+  later lookup given work covers it. A glyph costing just what is left is
+  covered. `rasterize`, `glyph` and `glyph_with` are the same with no
+  bound, for the pinned faces. `tests/work.rs` holds each cost and refusal.
 
 ## 3. Strokes
 

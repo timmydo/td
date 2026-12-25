@@ -257,7 +257,8 @@ to `PathBuf`, handles file I/O and owns the display connection.
   on td-draw for drawing commands, on td-pixels for pictures, and on td-alloc.
 - `coverage`, re-exported from td-coverage (td-coverage/DESIGN.md):
   `Rasterizer` (`new`, `rasterize` an outline at a scale in
-  pixels per font unit, `fill` a path and `fill_within` a clip
+  pixels per font unit and `rasterize_within` a `Work`, `fill` a path
+  and `fill_within` a clip
   rectangle too, `band_cells`, the accumulator's
   cells, `held_bytes`, the scratch it holds between covers,
   `with_edge_limit` and `edge_limit`, the edges a fill or stroke keeps,
@@ -269,7 +270,7 @@ to `PathBuf`, handles file I/O and owns the display connection.
   paths: `Segment` (`Move`, `Line`, `Quad`, `Cubic`, `Close`), `Affine`
   (SVG's matrix in f64, with `IDENTITY`), `Region` (device pixels,
   right and bottom exclusive), `Rule` (`NonZero`, `EvenOdd`), `Work`
-  (`new`, `left`), the sink `Spans` (`span`, `solid`), `ClipRect`
+  (`new`, `left`, `take`), the sink `Spans` (`span`, `solid`), `ClipRect`
   (fractional device pixels), `FillError` (`Work`, `Edges`, `Size`,
   `Alloc`), and `BAND_ROWS`, `MAX_BAND_WIDTH`, `MAX_FILL_EDGES`,
   `MAX_POINT` and `DEFAULT_FILL_WORK`.
@@ -296,8 +297,8 @@ to `PathBuf`, handles file I/O and owns the display connection.
   each `with_slant`, which a clone keeps; `cell`, `size` (unrounded),
   `pixels_per_em`, `atlas`, `take_dirty`, `style` (the style bold and
   italic ask for, as the face has it: bold italic falls to italic, then
-  bold, and any style to regular), `glyph`, and `glyph_with` covering
-  in a caller's `Scratch`; `sized_in`, `sized` in another face's atlas
+  bold, and any style to regular), `glyph`, `glyph_with` covering
+  in a caller's `Scratch`, and `glyph_within` a `Work` too; `sized_in`, `sized` in another face's atlas
   storage, reset, `page_in` for a single page font in that storage,
   and `into_atlas`, which gives it back), `Scratch` (the
   rasterizer, outline and mask a glyph is covered in), `Cell` (`width`,
@@ -5585,6 +5586,16 @@ there draw from the bitmap face, as a refused outline's do. A
 Without proportional faces (the cell) a page font is the cell's, as
 every prose family is.
 
+A page's fonts are not trusted, so what they cost a raster is bounded,
+where the pinned faces' glyphs are not charged: covering their glyphs
+(td-coverage/DESIGN.md, §2, "A glyph's cost") and blending them, two
+units a pixel inside the clip, share `PAGE_FONT_WORK`, 2²⁶ units of
+about a nanosecond, a raster, `Raster::page_work_left` what is left. An
+ordinary font's glyph costs a few thousand units once and its pixels
+after. Once it is spent the page's glyphs draw from the bitmap face, as
+a refused outline's do, until the next raster; those already in the
+atlas are not covered again, so a page whose fonts are merely heavy
+gains its glyphs over a few paints.
 `tests/prose.rs` holds a page font measured and drawn from where it maps
 a scalar, at the prose size and another, Sans's advance and pixels
 where it does not or no font is at the place, the cell's without faces,
@@ -5593,7 +5604,9 @@ returned with the last owner, new fonts replacing the old in what is
 measured and drawn at both sizes as fresh faces draw them, a tall font
 widening the reach, fonts replaced by none letting their bytes go from
 the faces, their pages' storage reused, a font refusing a size taking
-no page with every place held, and the refusals.
+no page with every place held, a font of the costliest outlines spending
+a raster's work on one glyph and drawing the rest from the bitmap face
+until the next raster, and the refusals.
 
 ### Not yet
 

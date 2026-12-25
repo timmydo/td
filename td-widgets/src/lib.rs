@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use td_alloc as allocation;
-use td_coverage::{atlas, face};
+use td_coverage::{atlas, coverage, face};
 use td_font::prose::{CELL_HEIGHT, CELL_WIDTH};
 use td_font::{psf2, sfnt, style};
 use td_pixels as picture;

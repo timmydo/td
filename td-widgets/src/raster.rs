@@ -10,6 +10,7 @@
 //! prose glyph (`TextFamily`) in its proportional face.
 
 use crate::atlas::{Entry, Slot, PAGE_WIDTH};
+use crate::coverage::Work;
 use crate::face::Face;
 use crate::font::Font;
 use crate::picture::Fitted;
@@ -129,6 +130,13 @@ pub fn cell_font(font: &Font) -> Result<td_font::cell::CellFont<'_, Vec<u32>>, E
 /// Private prefix for the mixed text frame accepted by td-gpu.
 pub const RAMP_BYTES: usize = 16 * 256 * 4;
 
+/// What covering a page's own fonts' glyphs and blending them may cost one
+/// raster, in `Work`'s units, about a nanosecond each. Past it their
+/// glyphs draw from the bitmap face.
+pub const PAGE_FONT_WORK: u64 = 1 << 26;
+/// What a pixel of such a glyph blended costs in them.
+const BLEND_WORK: u64 = 2;
+
 struct Ramps<'a> {
     table: &'a mut [u8],
     colors: [Option<(u32, u32)>; 16],
@@ -179,6 +187,8 @@ pub struct Raster<'pixels, 'font> {
     face: Option<&'font mut Face>,
     /// The prose faces at this raster's scale, when it was given them.
     prose: Option<&'font mut AtSize>,
+    /// What covering and blending page fonts' glyphs may still cost.
+    page_work: Work,
     /// The cell's metrics, lent when there are no prose faces.
     cell: Metrics,
     theme: &'static Theme,
@@ -201,6 +211,7 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
             font,
             face: None,
             prose: None,
+            page_work: Work::new(PAGE_FONT_WORK),
             cell: Metrics::new(None, surface.scale),
             theme: &SAND,
         })
@@ -288,6 +299,11 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         if let Some(prose) = self.prose.as_deref_mut() {
             prose.set_page(page);
         }
+    }
+
+    /// What is left of `PAGE_FONT_WORK`.
+    pub fn page_work_left(&self) -> u64 {
+        self.page_work.left()
     }
 
     /// The measurements of the faces this raster draws prose with, at its
@@ -446,8 +462,16 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
         };
         for &source in chain {
             let face = (source, style.family);
-            match prose.glyph(face, pixels, style.font_style, scalar) {
+            let work = &mut self.page_work;
+            match prose.glyph(face, pixels, style.font_style, scalar, work) {
                 Some((Slot::Placed(entry), atlas)) => {
+                    if source == Source::Page {
+                        let drawn = placed(entry, origin).intersection(clip);
+                        let pixels = drawn.map_or(0, |r| u64::from(r.width) * u64::from(r.height));
+                        if work.take(BLEND_WORK * pixels).is_err() {
+                            break;
+                        }
+                    }
                     let page = atlas.page();
                     return blend(
                         &mut self.buffer,
@@ -502,6 +526,16 @@ impl<'pixels, 'font> Raster<'pixels, 'font> {
     }
 }
 
+/// Where `entry` falls with the pen at `(x, y)`.
+fn placed(entry: Entry, (x, y): (i64, i64)) -> Rect {
+    Rect {
+        x: x.saturating_add(i64::from(entry.left)),
+        y: y.saturating_sub(i64::from(entry.top)),
+        width: u32::try_from(entry.width).unwrap_or(0),
+        height: u32::try_from(entry.height).unwrap_or(0),
+    }
+}
+
 /// Covers `entry` from the atlas page over the pen at `origin`, inside
 /// `clip`: each pixel's colour is the style's background moved toward its
 /// ink by the coverage, never a read of the buffer.
@@ -510,16 +544,11 @@ fn blend(
     (cache, ramps): (&mut Option<(u32, u32, GlyphRamp)>, Option<&mut Ramps<'_>>),
     page: &[u8],
     entry: Entry,
-    (x, y): (i64, i64),
+    origin: (i64, i64),
     clip: Rect,
     style: GlyphStyle,
 ) {
-    let rect = Rect {
-        x: x.saturating_add(i64::from(entry.left)),
-        y: y.saturating_sub(i64::from(entry.top)),
-        width: u32::try_from(entry.width).unwrap_or(0),
-        height: u32::try_from(entry.height).unwrap_or(0),
-    };
+    let rect = placed(entry, origin);
     let Some(area) = rect.intersection(clip) else {
         return;
     };
