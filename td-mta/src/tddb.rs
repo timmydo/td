@@ -5,7 +5,11 @@ use td_crypto::{Crypto, Digest, Provider};
 use td_db_client::schema::{ErrorKind, Schema};
 use td_mta_schema::SCHEMA;
 
+mod receive;
+mod service;
 mod socket;
+pub use receive::{Backend, Limits};
+pub use service::{Quotas, Selection, Service};
 pub use socket::{endpoint, ConnectError, RoleSocket, STEP};
 
 /// The schema every connection names in its hello, with the digest of the

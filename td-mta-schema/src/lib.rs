@@ -11,6 +11,16 @@ pub mod fit;
 pub mod snapshot;
 pub mod write;
 
+/// Codes of the schema's aborts, as a refused transaction returns them.
+pub mod abort {
+    /// The account changed since the caller read it.
+    pub const STALE: u16 = 1;
+    /// Another configuration is selected.
+    pub const POLICY: u16 = 2;
+    pub const CAPACITY: u16 = 6;
+    pub const QUOTA: u16 = 9;
+}
+
 /// Lifetime of a new mail transaction in milliseconds.
 pub const OPERATION_EXPIRY_MS: u64 = 180_000;
 

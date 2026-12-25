@@ -3789,3 +3789,17 @@ fn measure(
         position = next(out.last().unwrap());
     }
 }
+
+#[test]
+fn the_abort_codes_callers_act_on_are_the_schemas() {
+    let source = source();
+    for (name, code) in [
+        ("stale", crate::abort::STALE),
+        ("policy", crate::abort::POLICY),
+        ("capacity", crate::abort::CAPACITY),
+        ("quota", crate::abort::QUOTA),
+    ] {
+        let line = format!("abort {name} = {code};");
+        assert!(source.lines().any(|l| l == line), "{line}");
+    }
+}
