@@ -3591,8 +3591,8 @@ evidence that a cycle is reachable: it calls `commit_popup` directly, below
 the protocol, because that is the only way to hand the renderer one, and what
 it proves is the bound.
 
-One part is incomplete and three have landed, and each is a landing of its
-own. **Constraint adjustment** is acted on when the parent is visible and has
+Constraint adjustment, grabs and dismissal work as follows.
+**Constraint adjustment** is acted on when the parent is visible and has
 a placeable output: flip, slide and resize are applied in protocol order and
 independently on each axis, against the output below td's bar expressed in the
 parent's coordinates. A flip is retained only when it repairs that axis;
@@ -4226,8 +4226,8 @@ fails (the
 strip's LAUNCH cell above), and the card asks once per launch of an
 application; a launch of another application takes the cell. The image
 has no `/bin/<application>` route
-(`applications/architecture.md#the-launcher`), though no single-instance
-lock has landed. Direct `td-ui-demo` and `td-term` requests select their
+(`applications/architecture.md#the-launcher`), and there is no single-instance
+lock. Direct `td-ui-demo` and `td-term` requests select their
 program and take the same two run flags. The compositor derives a unique
 readiness-socket name beside the socket and passes both paths as literal
 argv values without a shell. It reaps exited native children before each
@@ -6423,10 +6423,10 @@ system oracle requires both markers and the first client's later
 ## 6. Required proof
 
 These are the compositor and client proofs. The td-term proof of
-[td-term/DESIGN.md](../td-term/DESIGN.md) §6 has landed and superseded the
+[td-term/DESIGN.md](../td-term/DESIGN.md) §6 supersedes the
 demo-specific `TD-UI-CLIENT-READY` requirement; the demo's protocol coverage
 remains host-side rather than an image-launcher claim. Where a bullet below
-says "the boot client" it now means td-term. The terminal takes a pointer for
+says "the boot client" it means td-term. The terminal takes a pointer for
 its wheel and consumes every framed event on it, but that is proved by
 td-term's host tests over a scripted peer, not by the boot oracle, which
 delivers the boot client no pointer input. Nothing about the terminal
@@ -8124,7 +8124,7 @@ device is given. A reader that ends performs its release, then its id leaves
 the seat's sets and its entry the roster; an end other than its device's
 loss (end of file or `ENODEV`, which is not reported as an error), and a
 loss whose release then fails, also retires the inode, for the poll "Input
-hotplug (target)" specifies; a lost node is gone, so retiring it costs
+hotplug" specifies; a lost node is gone, so retiring it costs
 nothing. The running compositor's hotplug poll admits each node root has
 assigned that no reader holds, so a keyboard or pointer attached later, a
 replacement included, is usable without a restart. The nonempty roster check
@@ -8167,8 +8167,7 @@ all client cursors. Scene::render and render_omitting exclude those private
 pixels; a screenshot/recording path must use that public rendering, as
 Print's `render_screenshot` does ("Screenshots").
 The application pixel-evidence oracle returns zero while attention is up,
-so it cannot attribute private screen pixels to an application. No pixel
-capture or synthetic-input portal is implemented by this increment. The
+so it cannot attribute private screen pixels to an application. The
 lock surface ("The lock surface" below) is a private screen in each of
 these respects.
 
@@ -8811,7 +8810,7 @@ issues them. They grant no live-media execution authority.
 
 ### Elevation consent
 
-Implemented and live for `deploy-rollback` and `set-hostname`: `B` and
+This holds for `deploy-rollback` and `set-hostname`: `B` and
 `H`, their menu rows, the confirmation below, root's refusals and the
 success screens; and for an update (`deploy-publish`), which `I`
 selects ("Physical installation confirmation" above).
@@ -9234,7 +9233,7 @@ nothing but cancelling.
 
 ### Storage operations
 
-Implemented: the storage screen; the selector update
+The parts are the storage screen; the selector update
 (`LoginSelection::SelectorUpdate`, polled as a login operation is, with
 its own end table; `td-install/encryption/protected-selector-update.md`);
 the disk proofs (`LoginSelection::Proven`) and the recovery-key profile;
@@ -9534,7 +9533,7 @@ does.
 
 Host tests drive a selector update's whole status sequence to each
 form's success and every end in the table (the upgrade's and the
-cancellation's, once implemented, each shape and count's whole
+cancellation's, each shape and count's whole
 sequence, the shape and count screens, every end where root can and
 cannot send it, and the tag 17 fallback at 1024x768 and 800x600),
 an Enter before presentation or inside the settle and a letter first,
@@ -9587,7 +9586,7 @@ compiler cannot: `Scene::lock` is the one write of `true`, `Scene::new`
 starts unlocked, nothing borrows the state mutably, and every other
 write of a `locked` field in any source writes `false`; `Scene::lock`
 has two callers, `first_paint` under that condition and the live
-`Runtime::lock_session` (C9), which needs the paired profile and any
+`Runtime::lock_session`, which needs the paired profile and any
 attention lifetime already draining; its one caller is the evdev
 target, with the adapter's origin witness, reached only from the evdev
 adapter's `lock_session`, which needs the paired profile and is reached
@@ -9717,7 +9716,7 @@ places and a 63-byte hostname's wrap at 1280x800, 800x600 and 320x200;
 the rows following later answers, never locking or unlocking; the
 chord on each unavailable cause, its rows and nothing sent, then its
 unlock once the state reads enrolled; a state turned unenrolled while
-locked; and the pin. Host tests of the live entries (C9) cover `Super+l`
+locked; and the pin. Host tests of the live entries cover `Super+l`
 on each state, with no answer, from either Super and in the direct
 profile; its precedence over the open sheet and launcher, through the
 device dispatcher, and that no client receives its `l`; the menu's `L`
@@ -9728,7 +9727,7 @@ once an operation is chosen; a lock before an unlock's commit, which
 cancels it, and after it with a key held, which drains under Escape's
 screen and leaves root's success unshown and the session locked; the
 adapter's entry refusing the direct profile; and the sheet's row in the
-paired profile alone. Host tests of a lid close and a resume (C10)
+paired profile alone. Host tests of a lid close and a resume
 replay `SW_LID` reports and clock gaps through the adapter: a close on
 each state and in the direct profile, an opened lid and another switch
 locking nothing; the lid's admission on the answer at connect and its
@@ -9749,28 +9748,21 @@ The desktop guest is increment 4's
 `login-desktop`; no oracle on the stock, unenrolled image reaches the
 locked path.
 
-### Session lock and login-key entry (target)
+### Session lock and login-key entry
 
-Partly implemented: items 1 to 4 are "Login-key operations" above, and
-item 5's lock surface and unlock are "The lock surface" above, and its
-`1a` requests, its connect-time lock, the rows and the chord's rule
-(TOKEN-LOGIN.md increment 4's C7), `Super+l`, `L` and a lock during an
-open lifetime (C9), a lid close and a resume (C10, items 6 and 7), and
-request 19's refusal text are implemented.
-[td-login/TOKEN-LOGIN.md](../td-login/TOKEN-LOGIN.md)
-owns the login-key tier, including when the session locks and what
-clients receive while locked ("Session lock"). The rules in this section
-change as follows; increment numbers are TOKEN-LOGIN.md's. A security key's
-own keyboard ("Physical secure attention") is already excluded, and stays
-excluded from every selection, confirmation and field below.
+[td-login/TOKEN-LOGIN.md](../td-login/TOKEN-LOGIN.md) owns the login-key
+tier, including when the session locks and what clients receive while it is
+locked ("Session lock"). "Login-key operations" and "The lock surface" above
+hold the screens; this section holds what enters them. A security key's own
+keyboard ("Physical secure attention") is excluded from every selection,
+confirmation and field below.
 
-1. **One operation per lifetime (3).** Implemented for the key-management
-   screen and the lock surface, whose chord opens a login unlock with no
-   selection at all. A disclosure's Enter ("Elevation consent")
-   confirms its operation at its first step (TOKEN-LOGIN.md increment
-   5's A4), implemented and live since that increment's A5.
-2. **The PIN field (3).** Implemented: "The PIN field" above.
-   "The screen accepts no credential bytes" gains
+1. **One operation per lifetime.** The key-management screen selects one,
+   and the lock surface's chord opens a login unlock with no selection at
+   all. A disclosure's Enter ("Elevation consent") confirms its operation
+   at its first step.
+2. **The PIN field** ("The PIN field" above).
+   "The screen accepts no credential bytes" has
    one exception. The field opens only after the current step has its
    presentation receipt and root has asked for that step's PIN. It reads
    only fresh physical evdev key presses from admitted devices that secure
@@ -9787,47 +9779,40 @@ excluded from every selection, confirmation and field below.
    finish, never complete one.
    The PIN reaches root through the paired client in a clearing owner and
    is never painted, logged or retained after sending.
-3. **Successors (3).** Implemented: "Unlock has no successor" holds for
+3. **Successors.** "Unlock has no successor" holds for
    the application-store unlock only ("Immutable prompt presentation").
-4. **Lifetime (3).** Implemented: a login operation's attention lifetime
+4. **Lifetime.** A login operation's attention lifetime
    is td-authd's ceiling for it, never renewed.
-5. **Lock state (4).** The compositor learns the login state as
+5. **Lock state.** The compositor learns the login state as
    td-authd/DESIGN.md's login-state amendment specifies. What a locked
    session shows and delivers, and what a lock does to an open
-   attention lifetime, are TOKEN-LOGIN.md's ("Session lock"); the lock
-   surface and its unlock are implemented ("The lock surface" above),
-   and a lock is complete only when its own paint has a presentation
-   receipt under the rules below. Its entry points, all in the paired
-   profile only, are implemented, a lid close and a resume (items 6
-   and 7) since C10:
+   attention lifetime, are TOKEN-LOGIN.md's ("Session lock"). A lock is
+   complete only when its own paint has a presentation receipt under the
+   rules below. Its entry points, all in the paired profile only:
    - **The state at connect.** `Launcher::connect` sends `1a` right
      after Prepare's answer, before the first repaint, and an enrolled
      or unavailable answer locks then. It sends `1a` again after every
      login operation's end and every 250 ms while the answer reads could
-     not be read or its revocation byte reads pending (`01`). The requests and their polling are implemented
-     (increment 4's C3): the authority worker asks after the secret
-     client reports a login operation's end, whatever the end, and
-     waits for work no longer than the next poll; the answer feeds `D`
-     and, since C7, the lock. It admits exactly `9a`'s shape
+     not be read or its revocation byte reads pending (`01`): the authority
+     worker asks after the secret client reports a login operation's end,
+     whatever the end, and waits for work no longer than the next poll. The
+     answer feeds `D`
+     and the lock. It admits exactly `9a`'s shape
      (`td-authd/DESIGN.md`, "Login-key operation supervision"), with
      the username under td-authd's `primary_account` rule and the
      hostname empty or under td-firstboot's `Hostname::parse`, both
      compiled from those files behind the `auth/` `cfg_attr` pair and
      kept for the rows; any other answer, a revocation byte past `03`,
      an admission byte past `01` or a `01` after the generation's first
-     answer included, ends the paired generation. Implemented in C7: the
-     generation's first paint is the production lock entry ("The lock
-     surface" above), and the source pin there names its one caller.
-     `Scene::lock` lost its test-only gate; the live entries above it
-     lost theirs with `Super+l` and `L` (C9), which the pin now names
-     beside the first paint, with a lid close and a resume (C10), and
-     no other. Every generation therefore
-     starts locked when the state
-     is enrolled or unavailable. A `1a` answer never locks an unlocked
+     answer included, ends the paired generation. `Scene::lock` has two
+     callers, which the source pin of "The lock surface" holds: the
+     generation's first paint, and `Runtime::lock_session`, which
+     `Super+l`, `L`, a lid close and a resume reach. Every generation
+     therefore starts locked when the state is enrolled or unavailable. A
+     `1a` answer never locks an unlocked
      session (TOKEN-LOGIN.md, "Session lock").
-   - **The revocation.** Implemented (TOKEN-LOGIN.md increment 5's
-     A3; `td-authd/DESIGN.md` amendment 7). The answer keeps its
-     revocation byte, `00` settled, `01` pending, `02` failed and
+   - **The revocation** (`td-authd/DESIGN.md` amendment 7). The answer
+     keeps its revocation byte, `00` settled, `01` pending, `02` failed and
      restarting, `03` held. `02` shows `A CONSOLE SESSION COULD
      NOT BE CLOSED: RESTARTING` and `03` `SESSION REVOCATION FAILED AFTER
      A RESTART`: on the lock surface as its last row, below the state's,
@@ -9847,7 +9832,7 @@ excluded from every selection, confirmation and field below.
      selection whose request reaches root after the failure still ends
      the generation, as amendment 7 states for any such request; the
      next generation's check repeats the cutover.
-   - **Rows.** Implemented (C7). Above the state's rows the lock surface
+   - **Rows.** Above the state's rows the lock surface
      draws the `1a` answer's hostname, then its username, both uppercase
      in the chrome font; with a one-row hostname, on 1280x800 the
      hostname is at 276, the username at 312, `LOCKED` at 348 and the
@@ -9857,8 +9842,8 @@ excluded from every selection, confirmation and field below.
      to break at (a 63-byte name on 800x600, 62 columns, is two rows
      from 176, and on 320x200, 45 columns, two rows from 0); every other
      row fits 45 columns whole. The attention screen's rows do not move.
-   - **`Super+l`.** Implemented (C9). It joins the binding list, and
-     the help sheet's row (`SUPER+L`, `LOCK SCREEN`, below the other
+   - **`Super+l`.** It is in the binding list, and
+     the help sheet has its row (`SUPER+L`, `LOCK SCREEN`, below the other
      chords), in the paired profile only. It is checked before the
      launcher's and help sheet's key capture, so it closes either and
      locks; always consumed, press and release, reaching no client, it
@@ -9870,9 +9855,8 @@ excluded from every selection, confirmation and field below.
      once the lifetime's operation is chosen it selects nothing. The
      direct development profile leaves `Super+l` unchanged, the
      client's, and its sheet does not list it.
-   - **`L`.** Implemented (C9). Only the attention menu grows: `L: LOCK
-     SCREEN` sits below `K`, and the menu's last row, `ESC TO RETURN`,
-     moves down one (on 1280x800 `L` at 528; `B`'s row, below it, at
+   - **`L`.** On the attention menu alone, `L: LOCK SCREEN` sits below
+     `K` (on 1280x800 `L` at 528; `B`'s row, below it, at
      564, `H`'s, below that, at 600, and `ESC TO RETURN` at 636,
      "Elevation consent"). Every other attention screen
      keeps its rows, its last at 528, and the rows the boot oracles read
@@ -9890,19 +9874,19 @@ excluded from every selection, confirmation and field below.
      KEYS ENROLLED`, sends nothing and selects nothing more.
    - **On the lock surface** the chord sends no `1b` unless the state
      is enrolled: unavailable shows its cause's rows, and unenrolled
-     `NO LOGIN KEYS ENROLLED`, until Escape. Implemented (C7).
+     `NO LOGIN KEYS ENROLLED`, until Escape.
    - **A lock during an open lifetime** is TOKEN-LOGIN.md's: a
      pre-commit cancellation (`15`), a drain without the result after a
-     commit, or Escape within a login unlock. Implemented (C9) in the
+     commit, or Escape within a login unlock. It is made in the
      evdev adapter's entry, which ends the lifetime through Escape's
      drain and locks whether or not that drain's paint succeeded ("The
      lock surface" above). `L` reaches it with no operation chosen, and
      `Super+l` while attention is up only as the menu's `L`; a lid close
-     and a resume (C10) are what reach it with one open, through the
+     and a resume are what reach it with one open, through the
      suspend entry, so an unlock, enrollment, addition or removal is
      cancelled before its commit and drains without its result after
      it.
-   - **Request 19's refusal.** Implemented (increment 4's C4): `99 01`,
+   - **Request 19's refusal.** `99 01`,
      answered to the installation review's `19` before any description,
      shows `UPDATE CANNOT READ LOGIN KEYS` on the attention screen, as
      `99 00` shows its no-installation notice, and presents nothing
@@ -9914,7 +9898,7 @@ excluded from every selection, confirmation and field below.
    On an unenrolled account a lid close or resume does nothing, since
    neither is read (items 6 and 7). The live medium's root answers
    unenrolled, so it never locks.
-6. **Lid switch (4).** Implemented (C10). When the connect-time `1a`
+6. **Lid switch.** When the connect-time `1a`
    state is enrolled or unavailable, the startup roster admits the ACPI
    lid switch's evdev node, a switch-only device reporting `SW_LID`; on
    an unenrolled account, with no answer and in the direct profile it is
@@ -9931,12 +9915,12 @@ excluded from every selection, confirmation and field below.
    its own reader acts on a close (`SW_LID` 1) and on nothing else; not
    admitted, it is not opened, but for a node that reads as one only
    after the hotplug poll opened it, which is closed at once ("Input
-   hotplug (target)" step 2). A lid switch that cannot be opened is
+   hotplug" step 2). A lid switch that cannot be opened is
    reported and left out. A close lost to a dropped batch is not
    recovered (the switch state is not re-queried, which would be a new
    ioctl); resume detection still sees the suspend it would have
    preceded.
-7. **Resume (4).** The kernel does not repeat an unchanged switch state, so
+7. **Resume.** The kernel does not repeat an unchanged switch state, so
    a lid close cannot be relied on to precede every suspend. The compositor
    detects resume itself, sampling only while the last `1a` state is
    enrolled or unavailable: it compares how far the boot-time clock in
@@ -9956,7 +9940,7 @@ excluded from every selection, confirmation and field below.
    reads are safe `std`, with no new syscall; `/proc/uptime` stays open
    and is read again from offset zero, so a check opens no descriptor.
 
-   Implemented (C10). The monitor checks at once and then every 500 ms,
+   The monitor checks at once and then every 500 ms,
    for the whole generation: it holds the input seat itself, so the lock
    is made even once every reader has ended, as a USB-only seat's may at
    a resume. The evdev adapter checks before routing each batch and
