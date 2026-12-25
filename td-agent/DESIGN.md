@@ -3829,7 +3829,7 @@ ones and read as false. Events:
 - `todo`: the whole list as written, marked `cleared` when the human
   cleared it.
 - `pause`: the human paused or resumed the conversation.
-- `mcp` (planned, §12, MCP servers): an MCP server's start, with its
+- `mcp` (§12, MCP servers): an MCP server's start, with its
   command, protocol version, tools as the prefix carries them and what
   was left out, or naming the last such listing it equals; or its
   failure, with its standard error's tail.
@@ -8819,7 +8819,7 @@ kind. td-agent's position on its features:
 | LSP diagnostics and formatters after edits | not adopted for now; opencode itself turned both off by default |
 | Custom commands | adopted, as the person's files beside the configuration (§15) |
 | Skills | adopted, as the person's files beside the configuration, read by `skill` (§12) |
-| MCP | stdio servers' tools, planned (§12, MCP servers) |
+| MCP | adopted: stdio servers' tools (§12, MCP servers) |
 
 ## 17. Testing
 
