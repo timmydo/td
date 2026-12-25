@@ -1905,13 +1905,16 @@ like `running`. The forge settles every job whose endpoint is gone,
 so an answer of `ended` is final and clearing on it reuses no evidence
 and skips no verdict.
 
-A ready daemon asks the same, every 60 seconds, about the job its guest
-runs. On `ended` it kills the guest and the slot goes on as above. Any
-other answer changes nothing, and neither does a request that fails or
-is unanswered after 60 seconds: only the assignment's own stream tells
-a lost connection. If that stream has broken by then, the `ended` counts
-as a broken assignment. The daemon stops asking when the guest exits, so a
-finished report always goes to the endpoint and gets its receipt.
+A ready daemon asks the same, every 60 seconds, about the job it checks,
+in a guest or in a sandbox. On `ended` it kills that and the slot goes on
+as above. Any other answer changes nothing, and neither does a request
+that fails or is unanswered after 60 seconds: only the assignment's own
+stream tells a lost connection. If that stream has broken by then, the
+`ended` counts as a broken assignment. The daemon stops asking when the
+check exits, so a finished report always goes to the endpoint and gets its
+receipt. The time before the check starts is not cut short: what is built
+then serves the next job on that main as well, and the first answer comes
+right after.
 
 A marker still reading `unknown` (an offer whose header never arrived)
 names no job to ask about. On restart such a slot stays stopped until

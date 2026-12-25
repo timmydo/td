@@ -5,7 +5,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const BUILDER: &str = "/tools/td-builder";
 const REJECTED: u8 = 20;
@@ -95,12 +95,62 @@ pub(super) struct Run {
     pub manifest: Vec<u8>,
 }
 
+/// Between two looks at whether a silent check is still wanted.
+const LOOK: Duration = Duration::from_millis(500);
+
+/// A check's output, cut off once `ended` says that nobody waits for it.
+struct Watched<'a> {
+    output: &'a mut UnixStream,
+    ended: &'a mut dyn FnMut() -> bool,
+    stopped: &'a mut bool,
+}
+
+impl Read for Watched<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let read = self.output.read(buf);
+            match &read {
+                // A check at its end is reported, wanted or not.
+                Ok(0) => return read,
+                Err(e)
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return read
+                }
+                _ => {}
+            }
+            if (self.ended)() {
+                *self.stopped = true;
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            if read.is_ok() {
+                return read;
+            }
+        }
+    }
+}
+
 pub(super) fn check(
     admission: &impl Reservations,
     config: Inputs<'_>,
     dir: &Path,
     request: &Request<'_>,
     progress: &mut dyn FnMut(&[u8]),
+) -> Result<Run, Failure> {
+    check_until(admission, config, dir, request, progress, &mut || false)
+}
+
+/// The same, stopped once `ended` says that the forge has ended the job.
+pub(super) fn check_until(
+    admission: &impl Reservations,
+    config: Inputs<'_>,
+    dir: &Path,
+    request: &Request<'_>,
+    progress: &mut dyn FnMut(&[u8]),
+    ended: &mut dyn FnMut() -> bool,
 ) -> Result<Run, Failure> {
     // Nested test roots must be able to bind the same /etc files again.
     // Keep their source names linked outside the writable job mount.
@@ -168,6 +218,7 @@ pub(super) fn check(
         .args(["--", "/tools/td-forge", "ready-child"]);
 
     let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_read_timeout(Some(LOOK))?;
     cmd.stdout(Stdio::from(OwnedFd::from(writer.try_clone()?)))
         .stderr(Stdio::from(OwnedFd::from(writer)));
     let start = Instant::now();
@@ -181,11 +232,17 @@ pub(super) fn check(
     // the manifest's bound never stalls the builder; the scope's end waits
     // for the reader.
     let mut kept = Err(io::Error::other("manifest reader did not run"));
+    let mut stopped = false;
     let (read, status) = std::thread::scope(|scope| {
         let manifest_thread = std::thread::Builder::new()
             .name("ready-manifest".into())
             .spawn_scoped(scope, || kept = fill(manifest_reader, &mut manifest));
-        let read = capture(admission, &mut reader, &mut hash, &mut |part| {
+        let output = Watched {
+            output: &mut reader,
+            ended,
+            stopped: &mut stopped,
+        };
+        let read = capture(admission, output, &mut hash, &mut |part| {
             failures.read(part);
             progress(part);
         });
@@ -195,6 +252,9 @@ pub(super) fn check(
         (read, child.wait())
     });
     let status = status?;
+    if stopped {
+        return Err(Failure::CheckEnded(request.id));
+    }
     let (mut length, mut log) = read?;
     manifest.truncate(kept?);
     let verdict = match status.code() {
@@ -483,5 +543,41 @@ mod tests {
                 && Some(log.as_slice()) == data.get(len.saturating_sub(record::LOG)..)));
             assert_eq!(hash.finalize(), Sha256::digest(&data));
         }
+    }
+
+    #[test]
+    fn output_is_cut_off_once_the_job_has_ended() -> io::Result<()> {
+        // Silent or not, a check that runs is stopped.
+        for chatty in [false, true] {
+            let (mut reader, mut writer) = UnixStream::pair()?;
+            reader.set_read_timeout(Some(Duration::from_millis(1)))?;
+            if chatty {
+                writer.write_all(b"output")?;
+            }
+            let (mut asked, mut stopped) = (0, false);
+            let result = Watched {
+                output: &mut reader,
+                ended: &mut || {
+                    asked += 1;
+                    asked == 3
+                },
+                stopped: &mut stopped,
+            }
+            .read_to_end(&mut Vec::new());
+            assert!(result.is_err() && stopped);
+            assert_eq!(asked, 3);
+        }
+        // One that is over is reported.
+        let (mut reader, writer) = UnixStream::pair()?;
+        drop(writer);
+        let mut stopped = false;
+        let read = Watched {
+            output: &mut reader,
+            ended: &mut || true,
+            stopped: &mut stopped,
+        }
+        .read(&mut [0; 8])?;
+        assert!(read == 0 && !stopped);
+        Ok(())
     }
 }

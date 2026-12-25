@@ -429,12 +429,13 @@ fn execute(
             relay,
         )?
     } else {
-        let run = sandbox::check(
+        let run = sandbox::check_until(
             admission,
             config.inputs(tool),
             scratch.path(),
             job,
             relay.progress,
+            relay.ended,
         )?;
         record::encode(admission, job, builder, bundle, &run)?
     };
