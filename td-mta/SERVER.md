@@ -29,10 +29,11 @@ to. Until `td-mta serve` runs on td-db:
   report what changed, search, mark, move and delete messages, make and
   remove folders, keep drafts, and hand messages in to be sent and take them
   back, and it takes uploads and serves downloads. It hands the messages in
-  the queue to a smart host and reports to the sender what was not delivered.
-  It gives up on a message after five days only once its clock is confirmed,
-  for which there is no command yet. It never empties the queue, and it does
-  not renew certificates or offer operator commands.
+  the queue to a smart host, reports to the sender what was not delivered,
+  and removes what the queue need not keep any longer. It gives up on a
+  message after five days, and removes one after thirty more, only once its
+  clock is confirmed, for which there is no command yet. It does not renew
+  certificates or offer operator commands.
   No process fills the search index yet, so a search reads messages
   themselves, and those that it has no allowance left for it cannot search;
 - where another document of this crate describes PostgreSQL, it describes
@@ -177,8 +178,8 @@ shell, except that `td-mta` has the operator commands as its shell.
 | `mta-acme` | `td-mta-acme` | `acme` | HTTP-01 on TCP 80, certificate renewal |
 | `mta-receive` | `td-mta-in` | `receive` | SMTP on TCP 25 |
 | `mta-web` | `td-mta-web` | `frontend` | JMAP over HTTPS on TCP 443 |
-| `mta-relay` | `td-mta-out` | `relay` | the queue, to every smart host |
-| `mta-upkeep` | `td-mta` | `owner` | search index, integrity scrub, retention |
+| `mta-relay` | `td-mta-out` | `relay` | the queue, to every smart host, and its retention |
+| `mta-upkeep` | `td-mta` | `owner` | search index, integrity scrub |
 
 Every unit uses `restart=always` and `stop=leaf`, logs under `/var/log/svc`
 and requires `mta-db`. There is one relay for all accounts. td-svc has no

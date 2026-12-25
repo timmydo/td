@@ -1,7 +1,7 @@
 //! Messages on their way from the queue to a smart host in this process.
 use super::{
     changes::{ask, emails},
-    sending::{cancel, drafted, hand_in, states},
+    sending::{cancel, drafted, hand_in, queue, states},
     *,
 };
 use crate::{
@@ -691,6 +691,38 @@ fn a_full_account_gets_a_short_report() {
     assert_eq!(reports.len(), 1);
     assert!(reports[0].contains("Failed: 2\n"), "{}", reports[0]);
     assert!(!reports[0].contains("550 no"), "{}", reports[0]);
+}
+
+#[test]
+fn what_was_sent_long_ago_is_forgotten() {
+    // It was over 31 days before it was.
+    let past = "update submissions set completed_at = $at - 2678400000,";
+    let site = Site::with(altered("update submissions set completed_at = $at,", past));
+    let process = Process::new(1);
+    let id = message(&site);
+    let relay = process.relay(site.service());
+    std::thread::scope(|scope| {
+        let mut host = SmartHost::new(scope, &polite);
+        assert_eq!(relay.retain(), Ok(Turn::Idle));
+        process.confirm();
+        // It is still under way.
+        assert_eq!(relay.retain(), Ok(Turn::Idle));
+        drain(&relay, &mut host);
+        assert_eq!(states(&site, &id), [4, 4]);
+    });
+    assert_eq!(queue(&site)[0], 1);
+    let [bytes, messages, ..] = holdings(&site);
+    assert_eq!(relay.retain(), Ok(Turn::Done));
+    assert_eq!(relay.retain(), Ok(Turn::Idle));
+    assert_eq!(queue(&site), [0, 0]);
+    let [fewer, less, ..] = holdings(&site);
+    assert!(fewer < bytes);
+    assert_eq!(less, messages - 1);
+    let args = json!({"ids": [id], "properties": ["id"]});
+    let found = ask(site.service(), &site.password, "EmailSubmission/get", args);
+    assert_eq!(found["notFound"], json!([id]));
+    // The draft it was made from stays.
+    assert_eq!(emails(&site).len(), 1);
 }
 
 /// Tells `control` to stop at the end, also of a test that fails.
