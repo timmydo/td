@@ -684,20 +684,34 @@ fn a_full_account_or_another_configuration_takes_no_mail() {
 }
 
 #[test]
-fn a_message_refused_for_a_full_account_arrives_once_when_sent_again() {
+fn a_full_account_is_told_of_mail_the_others_received() {
     let site = Site::new();
     let both = ["alice@example.test", "bob@example.test"];
     let mail = format!("{MESSAGE}{}\r\n", "x".repeat(900));
     let mut tight = site.service();
-    tight.quotas.body_bytes = 2 * mail.len() as u64;
-    deliver(tight, &both[1..], &mail);
-    // Bob has room for something, but not for this.
-    let reply = send(tight, &both, &mail, None, 30_000);
+    deliver(tight, &both[..1], &mail);
+    // Alice has no room for as much as the notice, which may go over.
+    tight.quotas.body_bytes = usage(&site)[0] + 100;
+    deliver(tight, &both, &mail);
+    assert_eq!((total(&site, ALICE), total(&site, BOB)), (2, 1));
+    let account = local(ALICE);
+    let (ids, _) = all(&site, EmailScope::All, false, 1);
+    let get = json!([["Email/get", {
+        "accountId": account,
+        "ids": [local(ids[0])],
+        "properties": ["subject", "keywords", "textBody", "bodyValues"],
+        "fetchTextBodyValues": true
+    }, "0"]]);
+    let notice = jmap(&site, get).remove(0)["list"][0].clone();
+    assert_eq!(notice["subject"], json!("Delivery status report"));
+    let part = notice["textBody"][0]["partId"].as_str().unwrap();
+    let text = notice["bodyValues"][part]["value"].as_str().unwrap();
+    assert!(text.contains("quota is full") && text.contains("carol@sender.test"));
+    assert!(!text.contains("bob"));
+    // If nobody has room, the sender keeps the message.
+    let reply = send(tight, &both[..1], &mail, None, 30_000);
     assert!(reply.starts_with("452 "), "{reply}");
-    assert_eq!((total(&site, ALICE), total(&site, BOB)), (0, 1));
-    // The sender tries again once Bob has room.
-    deliver(site.service(), &both, &mail);
-    assert_eq!((total(&site, ALICE), total(&site, BOB)), (1, 2));
+    assert_eq!(total(&site, ALICE), 2);
 }
 
 #[test]

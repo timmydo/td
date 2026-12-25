@@ -15,6 +15,7 @@ use crate::{
     ids::{AccountId, BlobId, EmailId, MailboxId, ThreadId},
     limits::MIB,
     ports::{Commit, CommitFailure, Deadline, Error},
+    quota_notice,
     receiving_data::{self, Content},
     receiving_input::Message,
     sender_authentication::Results,
@@ -331,7 +332,8 @@ fn targets<'a>(
     Ok(targets)
 }
 
-/// Where one account keeps the message, as one snapshot showed it.
+/// Where one account keeps the message, or the notice that it has no room for
+/// it, as one snapshot showed it.
 struct Place {
     old: u64,
     mailbox: MailboxId,
@@ -339,6 +341,15 @@ struct Place {
     junk: Option<String>,
     /// The thread it joins, or none to start one.
     thread: Option<ThreadId>,
+    full: bool,
+}
+
+/// What a full account gets in place of the message: the uploaded text.
+struct Notice {
+    message_id: String,
+    bytes: u64,
+    digest: [u8; 32],
+    body: [u8; 32],
 }
 
 /// One message, ready to be stored.
@@ -364,11 +375,17 @@ impl Delivery<'_> {
     fn attempt(&self, meter: &mut Meter, entropy: &mut SystemEntropy) -> Result<Commits, Stop> {
         let service = &self.backend.service;
         let mut db = service.connect(Role::Receive, self.job, entropy)?;
-        let body = self.upload(&mut db, meter)?;
+        let body = self.upload(&mut db, meter, (&self.content.bytes, &self.digest))?;
+        let mut notice = None;
         loop {
             let places = service.read(&mut db, |db| self.places(db))?;
-            let places = places.ok_or(Error::Quota)?;
-            match self.write(&mut db, &places, &body)? {
+            if places.iter().all(|place| place.full) {
+                return Err(Error::Quota.into());
+            }
+            if notice.is_none() && places.iter().any(|place| place.full) {
+                notice = Some(self.notice(&mut db, meter)?);
+            }
+            match self.write(&mut db, &places, &body, notice.as_ref())? {
                 Ok(()) => return self.commits(&places),
                 Err(Refused::Aborted {
                     reason: AbortReason::Constraint(abort::STALE),
@@ -385,26 +402,28 @@ impl Delivery<'_> {
     }
 
     fn commits(&self, places: &[Place]) -> Result<Commits, Stop> {
-        let commits = self.targets.iter().zip(places).map(|(target, place)| {
-            // The transaction required `old` to be below the last number.
-            let sequence = Sequence::from_u64(place.old.saturating_add(1));
-            Commit {
+        let commits = |full| {
+            let own = self.targets.iter().zip(places);
+            let own = own.filter(move |(_, place)| place.full == full);
+            own.map(|(target, place)| Commit {
                 account: target.account,
                 epoch: self.backend.service.epoch,
-                sequence,
-            }
-        });
-        Commits::new(commits).map_err(|_| Stop::Unknown)
+                // The transaction required `old` to be below the last number.
+                sequence: Sequence::from_u64(place.old.saturating_add(1)),
+            })
+        };
+        Commits::with_notices(commits(false), commits(true)).map_err(|_| Stop::Unknown)
     }
 
     fn upload<T: Transport>(
         &self,
         db: &mut Writer<'_, T>,
         meter: &mut Meter,
+        body: (&[u8], &[u8; 32]),
     ) -> Result<[u8; 32], Stop> {
-        let bytes = &self.content.bytes;
+        let (bytes, digest) = body;
         let timeout = left(self.job).clamp(1, UPLOAD_TIMEOUT_MAX_MS);
-        db.blob_begin(bytes.len() as u64, &self.digest, timeout)
+        db.blob_begin(bytes.len() as u64, digest, timeout)
             .map_err(client_error)?;
         for part in bytes.chunks(BLOB_DATA_MAX) {
             self.backend
@@ -418,20 +437,59 @@ impl Delivery<'_> {
         Ok(db.blob_end().map_err(client_error)?)
     }
 
-    /// None when an account has no room for the message.
-    fn places<T: Transport>(
+    /// Upload the notice. All full accounts share its text, as one connection
+    /// may hold only two uploads, so it names no recipient.
+    fn notice<T: Transport>(
         &self,
         db: &mut Writer<'_, T>,
-    ) -> Result<Option<Vec<Place>>, snapshot::Error> {
+        meter: &mut Meter,
+    ) -> Result<Notice, Stop> {
+        let (mut text, mut id) = ([0; quota_notice::COMPACT_TEXT], [0; 64]);
+        let sender = self.message.receipt.reverse_path;
+        let length = self.message.bytes.len() as u64;
+        let text = quota_notice::refused_text(&mut text, sender, std::iter::empty(), length)?;
+        let id = quota_notice::message_id(EmailId::from_bytes(self.email), &mut id)?;
+        let mut bytes = Vec::new();
+        quota_notice::render(
+            text,
+            id,
+            self.message.received_at,
+            quota_notice::COMPACT_MESSAGE,
+            self.backend.clock.as_ref(),
+            meter,
+            |part| {
+                td_alloc::extend_from_slice_in(self.admission, &mut bytes, part)
+                    .map_err(|_| Error::Capacity)
+            },
+        )?;
+        let mut hash = Provider.sha256().map_err(Error::from)?;
+        hash.update(&bytes).map_err(Error::from)?;
+        let digest = hash.finish().map_err(Error::from)?;
+        Ok(Notice {
+            message_id: td_alloc::string_in(self.admission, id)?,
+            bytes: bytes.len() as u64,
+            digest,
+            body: self.upload(db, meter, (&bytes, &digest))?,
+        })
+    }
+
+    fn places<T: Transport>(&self, db: &mut Writer<'_, T>) -> Result<Vec<Place>, snapshot::Error> {
         let capacity = |_| snapshot::Error::Capacity;
         let mut places =
             td_alloc::with_capacity_in(self.admission, self.targets.len()).map_err(capacity)?;
         for Target { account, .. } in &self.targets {
             let size = self.content.bytes.len() as u64;
-            if !room(db, &self.backend.service, *account, size)? {
-                return Ok(None);
-            }
             let (old, inbox) = inbox(db, *account)?;
+            if !room(db, &self.backend.service, *account, size)? {
+                places.push(Place {
+                    old,
+                    mailbox: inbox,
+                    junk: None,
+                    thread: None,
+                    full: true,
+                });
+                continue;
+            }
             let (mailbox, junk) = if self.results.is_some_and(|r| r.dmarc.junk()) {
                 self.junk(db, *account, old, inbox)?
             } else {
@@ -442,9 +500,10 @@ impl Delivery<'_> {
                 mailbox,
                 junk,
                 thread: self.thread(db, *account, old)?,
+                full: false,
             });
         }
-        Ok(Some(places))
+        Ok(places)
     }
 
     /// The Junk folder, or the name to create it under. An account that
@@ -508,6 +567,7 @@ impl Delivery<'_> {
         db: &mut Writer<'_, T>,
         places: &[Place],
         body: &[u8; 32],
+        notice: Option<&Notice>,
     ) -> Result<Result<(), Refused>, Stop> {
         use Value::{Blob, Bool, Bytes, Null, Text, Time, Uint};
         fn text(value: Option<&str>) -> Value<'_> {
@@ -532,8 +592,35 @@ impl Delivery<'_> {
 
         let mut accounts = td_alloc::with_capacity_in(self.admission, count)?;
         let mut deliver = td_alloc::with_capacity_in(self.admission, count)?;
+        let mut noticed = td_alloc::with_capacity_in(self.admission, count)?;
+        let quotas = service.quotas;
+        // A notice may go over the account's quota by its own size.
+        let over = quota_notice::margin(quotas.body_bytes, quotas.blob_count, 1);
         for (target, place) in self.targets.iter().zip(places) {
             let account = Bytes(target.account.as_bytes());
+            if place.full {
+                let notice = notice.ok_or(Error::Corrupt)?;
+                noticed.push(
+                    [
+                        account,
+                        Uint(place.old),
+                        Uint(service.selection.generation),
+                        Bytes(&service.selection.version),
+                        email,
+                        Bytes(self.thread.as_bytes()),
+                        Bytes(place.mailbox.as_bytes()),
+                        blob,
+                        Blob(&notice.body),
+                        Uint(notice.bytes),
+                        Bytes(&notice.digest),
+                        Text(&notice.message_id),
+                        Uint(over.0),
+                        Uint(over.1),
+                    ]
+                    .map(Arg::Value),
+                );
+                continue;
+            }
             accounts.push(account);
             deliver.push([
                 Arg::Value(account),
@@ -607,6 +694,11 @@ impl Delivery<'_> {
         for (name, args) in deliver
             .iter()
             .map(|args| ("receive_deliver", args.as_slice()))
+            .chain(
+                noticed
+                    .iter()
+                    .map(|args| ("receive_notice", args.as_slice())),
+            )
             .chain(
                 checked
                     .iter()

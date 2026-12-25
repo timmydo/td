@@ -29,12 +29,6 @@ to. Until `td-mta serve` runs on td-db:
   report what changed, mark, move and delete messages, and make and remove
   folders. It does not yet search text, keep drafts, take uploads, send,
   report submissions, renew certificates or offer operator commands;
-- a full account is refused when the sender names it, and the others still
-  receive the message. When an account turns out to be full only after the
-  message has arrived, the message is refused for all its accounts,
-  temporarily. Nothing is stored then, so no account gets it twice when the
-  sender tries again. This ends with the notice to a full account: it is told
-  that it missed a message, and the others receive theirs at once;
 - where another document of this crate describes PostgreSQL, it describes
   that service, and this document wins for anything new.
 
@@ -56,6 +50,14 @@ store what became of it and never sends it again blindly. When a transaction
 is refused because something else changed the account first, nothing was
 written: the process reads again and retries within its deadline, unless the
 client named the state it expected.
+
+A full account is refused when the sender names it, and the others still
+receive the message. When an account turns out to be full only after the
+message has arrived, the others receive theirs and the full account gets a
+short notice in its place, all in one transaction. The notice may go over the
+quota by its own size. When no account has room, or a full one not even for
+the notice, the message is refused for all its accounts, temporarily, and
+nothing is stored: no account gets it twice when the sender tries again.
 
 A job, such as one received message or one JMAP request, has its own deadline.
 Each request to the store and its answer have ten seconds of that, or what is
