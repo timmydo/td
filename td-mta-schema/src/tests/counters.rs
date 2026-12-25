@@ -254,14 +254,7 @@ fn publication(
     let next = old + 1;
     let mut out = vec![(
         "publish_begin",
-        vec![
-            acct(),
-            u(old),
-            a(V::B(true)),
-            u(1),
-            a(id(VERSION)),
-            a(id(DEVICE)),
-        ],
+        vec![acct(), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
     )];
     for (name, mut args) in calls {
         args.insert(1, u(next));

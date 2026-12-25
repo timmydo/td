@@ -129,18 +129,7 @@ fn account_seq(c: &mut Conn<'_>) -> Result<u64, Fail> {
 }
 
 fn begin_call(old: u64) -> Vec<A> {
-    vec![acct(), u(old), b(true), u(1), by(&VERSION), by(&DEVICE)]
-}
-
-fn receipt_call(sh: &Shared, next: u64, old: u64, n: usize) -> Vec<A> {
-    vec![
-        acct(),
-        u(next),
-        by(&sh.op()),
-        by(&[0x5a; 32]),
-        u(old),
-        by(&vec![1u8; n.min(256)]),
-    ]
+    vec![acct(), u(old), u(1), by(&VERSION), by(&DEVICE)]
 }
 
 /// The store's first rows, as td-mta's install and administration
@@ -238,18 +227,7 @@ pub fn setup(owner: &mut Conn<'_>, front: &mut Conn<'_>, sh: &Shared) -> Result<
                 ],
             );
         }
-        let created = MAILBOXES.len() - 1;
-        Ok(Some(txn.call(
-            "mailbox_receipt_add",
-            vec![
-                acct(),
-                u(next),
-                by(&sh.op()),
-                by(&[0x5b; 32]),
-                u(seq),
-                by(&vec![0u8; 17 * created]),
-            ],
-        )))
+        Ok(Some(txn))
     })?;
     Ok(())
 }
@@ -602,8 +580,7 @@ pub fn generate(
                                 u(chunk.len() as u64),
                                 ids(&[gen::mailbox(mbox)]),
                             ],
-                        )
-                        .call("flag_receipt_add", receipt_call(sh, next, seq, chunk.len())),
+                        ),
                 ))
             })?;
         }
@@ -629,7 +606,7 @@ pub fn generate(
                     c.begin()?;
                     let seq = account_seq(c)?;
                     c.end()?;
-                    Ok(Some(flag_txn(sh, seq, keyword, true, &emails, &mailboxes)))
+                    Ok(Some(flag_txn(seq, keyword, true, &emails, &mailboxes)))
                 })?;
             }
         }
@@ -638,7 +615,6 @@ pub fn generate(
 }
 
 fn flag_txn(
-    sh: &Shared,
     seq: u64,
     keyword: &str,
     add: bool,
@@ -660,10 +636,6 @@ fn flag_txn(
         .call(
             "mailboxes_touch",
             vec![acct(), u(next), u(emails.len() as u64), ids(mailboxes)],
-        )
-        .call(
-            "flag_receipt_add",
-            receipt_call(sh, next, seq, emails.len()),
         )
 }
 
@@ -1043,7 +1015,7 @@ pub fn flags(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Resul
             .flat_map(|(_, m)| m.iter().copied())
             .collect();
         let mailboxes: Vec<[u8; 16]> = mailboxes.into_iter().collect();
-        Ok(Some(flag_txn(sh, seq, keyword, add, &target, &mailboxes)))
+        Ok(Some(flag_txn(seq, keyword, add, &target, &mailboxes)))
     })?;
     Ok(())
 }
@@ -1051,7 +1023,7 @@ pub fn flags(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Resul
 /// One email's `$flagged` toggled, its Txn timed alone: commit latency
 /// as td-mta's smallest publication sees it. The email is one of the
 /// Inbox's newest 50, and every mailbox it is in is touched.
-pub fn flag_one(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Result<(), Fail> {
+pub fn flag_one(c: &mut Conn<'_>, r: &mut Rng, stats: &Stats) -> Result<(), Fail> {
     c.begin()?;
     let seq = account_seq(c)?;
     let page = email_query(c, gen::mailbox(0), 0, 50)?;
@@ -1068,7 +1040,7 @@ pub fn flag_one(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Re
         .flat_map(|(_, m)| m)
         .collect();
     c.end()?;
-    let txn = flag_txn(sh, seq, "$flagged", !have, &[email], &mailboxes);
+    let txn = flag_txn(seq, "$flagged", !have, &[email], &mailboxes);
     let start = Instant::now();
     let end = c.txn(&txn)?;
     stats.time("one flag", start.elapsed());
@@ -1120,8 +1092,7 @@ pub fn file(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Result
                         u(moved.len() as u64),
                         ids(&[archive, inbox]),
                     ],
-                )
-                .call("flag_receipt_add", receipt_call(sh, next, seq, moved.len())),
+                ),
         ))
     })?;
     Ok(())
@@ -1182,11 +1153,7 @@ pub fn destroy(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Res
                         ids(&threads),
                     ],
                 )
-                .call("blobs_retire", vec![acct(), u(next), ids(&blobs)])
-                .call(
-                    "flag_receipt_add",
-                    receipt_call(sh, next, seq, emails.len()),
-                ),
+                .call("blobs_retire", vec![acct(), u(next), ids(&blobs)]),
         ))
     })?;
     Ok(())
@@ -1633,12 +1600,11 @@ fn advance(
                     b(phase == 3),
                 ],
             );
+            if phase == 3 {
+                return Ok(Some(txn));
+            }
             Ok(Some(txn.call(
-                if phase == 3 {
-                    "attempt_phase_receipt_add"
-                } else {
-                    "attempt_acceptance_receipt_add"
-                },
+                "attempt_acceptance_receipt_add",
                 vec![
                     acct(),
                     u(next),
@@ -1659,8 +1625,8 @@ fn advance(
 
 /// Recovery of an attempt a superseded owner left active (its lease
 /// lapsed while the server was down): its reservation consumed, its
-/// recipients back to retry at once, the attempt inactive, and the
-/// recovery's receipt, under the current owner. False, as `advance`'s,
+/// recipients back to retry at once and the attempt inactive, under the
+/// current owner. False, as `advance`'s,
 /// once the route is no longer this incarnation's: nothing committed.
 #[allow(clippy::too_many_arguments)]
 fn recover(
@@ -1674,7 +1640,6 @@ fn recover(
     recips: &[Vec<V>],
 ) -> Result<bool, Fail> {
     let sub = row[1].id();
-    let operation = sh.op();
     let done = publish(c, stats, "relay recovery", |c| {
         if !still_own(c, sh, g)? {
             return Ok(None);
@@ -1735,18 +1700,7 @@ fn recover(
                 b(false),
             ],
         );
-        Ok(Some(txn.call(
-            "attempt_recovery_receipt_add",
-            vec![
-                acct(),
-                u(next),
-                by(&operation),
-                by(&[0x77; 32]),
-                by(&attempt),
-                u(recips.len() as u64),
-                u(seq),
-            ],
-        )))
+        Ok(Some(txn))
     })?;
     Ok(done.is_some())
 }

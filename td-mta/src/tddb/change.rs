@@ -235,7 +235,6 @@ impl Changes<'_> {
         let begin = [
             Value::Bytes(self.account.as_bytes()),
             Value::Uint(last),
-            Value::Bool(true),
             Value::Uint(selection.generation),
             Value::Bytes(&selection.version),
             Value::Bytes(self.device.as_bytes()),

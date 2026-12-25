@@ -1762,14 +1762,7 @@ const TTL: i64 = 86_400_000;
 fn begin_front(old: u64) -> Call {
     (
         "publish_begin",
-        vec![
-            acct(),
-            u(old),
-            a(V::B(true)),
-            u(1),
-            a(id(VERSION)),
-            a(id(DEVICE)),
-        ],
+        vec![acct(), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
     )
 }
 

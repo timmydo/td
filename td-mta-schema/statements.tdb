@@ -21,21 +21,13 @@
 -- publish_begin of the call's own Txn from an earlier one's, so td-db
 -- cannot hold it. td-mta's storage facade must begin every write Txn
 -- with publish_begin and pass its result, never a read sequence, as
--- `next`. After a publish_begin with `advance` false, whose result is
--- the old sequence, only flag_receipt_add may follow: a write call
--- there commits rows at an already published state. flag_receipt_add
--- alone, without publish_begin, commits a receipt with no policy or
--- device guard, which inspect_batch would answer; the facade sends it
--- only as a publication's last call. A marker publish_begin wrote
--- would outlive its Txn and pass a later one, so none of these is
--- held here (the commit's td-db gap 11).
+-- `next`. A marker publish_begin wrote would outlive its Txn and pass a
+-- later one, so this is not held here (the commit's td-db gap 11).
 --
--- td-mta writes no receipt of a flag publication or of a folder made or
--- removed. The operation is known only to the request that makes it,
--- which settles a lost answer by the engine's receipt (Resolve), and a
--- batch that changes nothing sends no Txn. So flag_receipts,
--- mailbox_create_receipts, their statements and `advance` false have no
--- caller, and fit.rs reserves flag_receipt_add's rows without need.
+-- The operation of a change is known only to the request that makes it,
+-- which settles a lost answer by the engine's receipt (Resolve). So no
+-- change of an account's mail writes a receipt of its own, and a batch
+-- that changes nothing sends no Txn.
 --
 -- A login td_mta_ROLE is the role ROLE; the owner login td_mta, which
 -- runs maintenance and every path of a single-login install, is owner.
@@ -191,13 +183,10 @@ query mailbox_rows(account bytes(16), ids [bytes(16); 256]) for frontend, owner 
 -- postgres_devices::authenticate's active test, the state compare
 -- (`change.expected`, here the snapshot's sequence) and
 -- postgres_sequence::next; returns the new sequence, which the rest of
--- the Txn's calls write as `next`. A batch that changes nothing passes
--- `advance` false and writes only its receipt, at `old`, as
--- PostgreSQL's next == old; no write call follows one, and it needs no
--- headroom. Not receive's:
+-- the Txn's calls write as `next`. Not receive's:
 -- its login reads no devices, and its deliveries' head comes with
 -- their statements.
-command publish_begin(account bytes(16), old u64, advance bool,
+command publish_begin(account bytes(16), old u64,
                       generation u64, version bytes(16), device bytes(16))
         for frontend, owner {
     require one config_selection
@@ -210,41 +199,12 @@ command publish_begin(account bytes(16), old u64, advance bool,
     require one accounts where id = $account and sequence = $old else stale;
     -- postgres_sequence::next's headroom (gap 19).
     require one accounts where id = $account
-            and (not $advance or sequence <= 18446744073709550590)
+            and sequence <= 18446744073709550590
         else capacity;
     let next = update accounts
-        set sequence = sequence + case when $advance then 1 else 0 end
+        set sequence = sequence + 1
         where id = $account returning sequence;
     return next;
-}
-
--- publish_record's receipt() lookup, and inspect_batch's: the Email/set
--- operation's stored outcome, read in the snapshot. td-mta compares
--- the digest (Conflict when it differs) and answers the results.
-query flag_receipt(account bytes(16), operation bytes(16)) for frontend, owner {
-    select request_digest, old_sequence, new_sequence, results
-    from flag_receipts where account = $account and operation = $operation
-}
-
--- All six HTTP receipt writers remove the oldest 64 expired rows
--- for this account per insert. Age indexes skip live rows. Keep the
--- strict 60 s cutoff even with a backlog and admit without a count.
--- flag_receipt_add ends every flag publication including a no-op.
--- results holds publish_record's byte per update.
-command flag_receipt_add(account bytes(16), next u64, operation bytes(16),
-                         digest bytes(32), old u64, results bytes(..256))
-        for frontend, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    -- receipt() reads any other pair as Integrity.
-    require one accounts where id = $account
-            and ($old = $next or $old + 1 = $next)
-        else integrity;
-    delete from flag_receipts using flag_receipts_age
-        where account = $account and created_at < now() - 60000
-        limit 64;
-    insert flag_receipts (account, operation, request_digest, old_sequence,
-            new_sequence, results, created_at)
-        values ($account, $operation, $digest, $old, $next, $results, now());
 }
 
 -- `UPDATE td_mta.emails SET changed=$3 WHERE account=$1 AND
@@ -370,10 +330,10 @@ command keywords_remove(account bytes(16), next u64, keyword text(255),
 -- call is what pairs a mailbox with its emails, as td-db cannot pair
 -- two arrays, so a flag publication takes one call a mailbox gained
 -- and one a mailbox left beside publish_begin, emails_touch,
--- mailboxes_touch, flag_receipt_add and its keyword calls: four of
--- those, one a keyword and direction, when no `$seen` call is split,
--- and then MAX_MAILBOXES 256 mailboxes each way make 520, a Txn's most
--- (td-db DESIGN.md 12). The whole batch publishes as one Txn: td-mta
+-- mailboxes_touch and its keyword calls: four of those, one a keyword
+-- and direction, when no `$seen` call is split, and then MAX_MAILBOXES
+-- 256 mailboxes each way make 519, under a Txn's 520 (td-db DESIGN.md
+-- 12). The whole batch publishes as one Txn: td-mta
 -- refuses Capacity a batch whose calls or row writes do not fit
 -- (fit.rs FlagBatch), never splitting it over Txns.
 command memberships_add(account bytes(16), next u64, mailbox bytes(16),
@@ -630,8 +590,7 @@ query account_usage(account bytes(16))
 -- the count of the recipient rows written before it (the foreign key
 -- is checked at commit), its route, its change row, and NOTIFY
 -- td_mta_relay, which a commit sends. `bytes` is the body's length.
--- The send time is the store clock. submission_receipts is not
--- written here: 4d decides it against what its inspect path reads.
+-- The send time is the store clock.
 command submission_publish(account bytes(16), next u64, submission bytes(16),
                            email bytes(16), thread bytes(16),
                            identity bytes(16), blob bytes(16), body blob,
@@ -1551,8 +1510,8 @@ command attempt_claim(account bytes(16), old u64, selection u64,
 -- last. Here: the queries below and 4a's email_memberships and
 -- mailbox_rows in the snapshot, then one Txn of publish_begin,
 -- email_destroy (16 a call; email_destroy_wide for an email past its
--- bounds), mailboxes_touch, threads_settle, blobs_retire and
--- flag_receipt_add. td-db's cascades are held where mail.tdb declares
+-- bounds), mailboxes_touch, threads_settle and blobs_retire.
+-- td-db's cascades are held where mail.tdb declares
 -- them; smtp_receipt_recipients' is explicit:
 -- the destroy statements delete those rows, and
 -- the foreign key's check at commit refuses a Txn that left any, as it
@@ -1657,7 +1616,7 @@ query destroy_blob_emails(account bytes(16), blobs [bytes(16); 256],
 -- Capacity before sending a destroy whose row writes, calls or blob
 -- changes do not fit (fit.rs DestroyBatch, which counts these rows
 -- from its snapshot and reserves the authentication and derived rows
--- the deletes cascade to and flag_receipt_add's expired receipts),
+-- the deletes cascade to),
 -- never splitting it over Txns.
 command email_destroy(account bytes(16), next u64, first u32,
                       emails [bytes(16); 16]) for frontend, owner {
@@ -2695,13 +2654,13 @@ query audit_imports(account bytes(16), instance bytes(16), kind u8,
 -- postgres_email_set/filing.rs (a single email's move and $draft
 -- removal) keep 4a's guarded-Txn model: td-mta reads the queries in a
 -- snapshot, decides as PostgreSQL decided under its locks, and sends one
--- Txn whose first call is publish_begin and whose last writes the
--- operation's receipt. Filing writes with no statement of its own: its
+-- Txn whose first call is publish_begin.
+-- Filing writes with no statement of its own: its
 -- reads are 4a's emails_changed, filing_keywords below, 4a's
 -- email_memberships and mailbox_rows, and its Txn is publish_begin,
 -- memberships_remove (the source), memberships_add (the destination,
 -- when absent), keywords_remove ($draft), emails_touch, mailboxes_touch
--- from ordinal 1 and flag_receipt_add, as publish_record's. td-mta has
+-- from ordinal 1, as publish_record's. td-mta has
 -- no Mailbox/set update. The upload publication and its lease
 -- reclamation, which the relay's retention shares, are 4d's.
 
@@ -2716,18 +2675,6 @@ query filing_keywords(account bytes(16), email bytes(16))
     where account = $account and email_id = $email
         and keyword in ('$draft', '$seen')
     limit 2
-}
-
--- postgres_mailbox_set::receipt: `SELECT request_digest,old_sequence,
--- new_sequence,results FROM td_mta.mailbox_create_receipts WHERE
--- account=$1 AND operation=$2`, a creation's or a deletion's. td-mta
--- answers Conflict on another digest and decodes the results as
--- receipt() does.
-query mailbox_receipt(account bytes(16), operation bytes(16))
-        for frontend, owner {
-    select request_digest, old_sequence, new_sequence, results
-    from mailbox_create_receipts
-    where account = $account and operation = $operation
 }
 
 -- apply_create's writes for one created folder, after publish_begin:
@@ -2778,39 +2725,6 @@ command mailbox_create(account bytes(16), next u64, ordinal u32,
         values ($account, $next, $ordinal, 1, 1, $mailbox);
 }
 
--- publish's last writes for a creation or a deletion:
--- sweep expired receipts as in flag_receipt_add and `INSERT INTO
--- td_mta.mailbox_create_receipts(..) VALUES(..)` at the store clock.
--- A batch that creates nothing runs publish_begin with `advance` false
--- and this at next == old, as PostgreSQL's next == old; receipt()
--- reads any other pair as Integrity. `results` is 17 bytes an entry,
--- 4,352 for MAX_CREATES 256; from 230 entries its row is past td-db's
--- inline limit, held in overflow pages (td-db DESIGN.md 8).
-command mailbox_receipt_add(account bytes(16), next u64,
-                            operation bytes(16), digest bytes(32), old u64,
-                            results bytes(..4352)) for frontend, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts where id = $account
-            and ($old = $next or $old + 1 = $next)
-        else integrity;
-    delete from mailbox_create_receipts using mailbox_create_receipts_age
-        where account = $account and created_at < now() - 60000
-        limit 64;
-    insert mailbox_create_receipts (account, operation, request_digest,
-            old_sequence, new_sequence, results, created_at)
-        values ($account, $operation, $digest, $old, $next, $results, now());
-}
-
--- postgres_drafts::receipt: `SELECT request_digest,email_id,blob_id,
--- thread_id,mailbox_id,length,created_at,old_sequence,new_sequence FROM
--- td_mta.draft_receipts WHERE account=$1 AND operation=$2 LIMIT 2`.
-query draft_receipt(account bytes(16), operation bytes(16))
-        for frontend, owner {
-    select request_digest, email_id, blob_id, thread_id, mailbox_id, length,
-        created_at, old_sequence, new_sequence
-    from draft_receipts where account = $account and operation = $operation
-}
-
 -- publish's attachment check, for each source blob: `SELECT b.length,
 -- b.digest,EXISTS(.. emails ..) OR EXISTS(.. submissions ..) OR
 -- EXISTS(.. td_mta.leases l .. l.device_id=$3 AND l.expires_at>(clock))
@@ -2852,9 +2766,9 @@ command draft_attachments(account bytes(16), next u64, device bytes(16),
 -- mailbox counts of a read email (mailbox_count_list), `$draft`
 -- and `$seen`, the anchor, the mailbox's changed and the three change
 -- rows `VALUES($1,$2,0,3,1,$3),($1,$2,1,2,$6,$4),($1,$2,2,1,2,$5)`. The
--- clock is the store's, one value a Txn, which draft_receipt_add stamps
--- too, as PostgreSQL's admission time stamped the email and the
--- receipt. Returns it. write_blob's summaries and interpretation are
+-- clock is the store's, one value a Txn, as PostgreSQL's admission time
+-- stamped the email. Returns it. write_blob's summaries and
+-- interpretation are
 -- 4a's receive_summaries and receive_interpretations, called after this
 -- with the one account; an interpretation whose chunk_hashes
 -- (bytes(..32768): 16,384 bytes for a 32 MiB draft) puts its row past
@@ -2934,27 +2848,6 @@ command draft_create(account bytes(16), next u64, email bytes(16),
     insert changes (account, sequence, operation, kind, action, object)
         values ($account, $next, 2, 1, 2, $mailbox);
     return now();
-}
-
--- Sweep as in flag_receipt_add, then finish the draft publication with
--- `INSERT INTO td_mta.draft_receipts VALUES(..)`, stamped with the
--- store clock draft_create's email took. A draft always advances the
--- sequence (receipt() refuses old + 1 != new as Integrity).
-command draft_receipt_add(account bytes(16), next u64, operation bytes(16),
-                          digest bytes(32), email bytes(16), blob bytes(16),
-                          thread bytes(16), mailbox bytes(16), length u32,
-                          old u64) for frontend, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts where id = $account and $old + 1 = $next
-        else integrity;
-    delete from draft_receipts using draft_receipts_age
-        where account = $account and created_at < now() - 60000
-        limit 64;
-    insert draft_receipts (account, operation, request_digest, email_id,
-            blob_id, thread_id, mailbox_id, length, created_at, old_sequence,
-            new_sequence)
-        values ($account, $operation, $digest, $email, $blob, $thread,
-            $mailbox, $length, now(), $old, $next);
 }
 
 -- ---- the outbound queue: attempts and route health (slice 4d) -------------
@@ -3137,57 +3030,18 @@ query attempt_body(account bytes(16), submission bytes(16), route text(64),
     where s.account = $account and s.id = $submission and s.completed_at is null
 }
 
--- postgres_attempt_phases::receipt, one query a receipt table: `SELECT
--- request_digest,recipient_count,old_sequence,new_sequence FROM
--- td_mta.attempt_{phase,rcpt,command,acceptance,refusal}_receipts WHERE
--- account=$1 AND attempt_id=$2 AND phase=$3`. A phase's receipt is its
--- own table row, inspected by attempt and phase, so it stays a table;
--- route_success's acceptance EXISTS and the reclamation read them too.
-query attempt_phase_receipt(account bytes(16), attempt bytes(16), phase u8)
-        for relay, owner {
-    select request_digest, recipient_count, old_sequence, new_sequence
-    from attempt_phase_receipts
-    where account = $account and attempt_id = $attempt and phase = $phase
-}
-
-query attempt_rcpt_receipt(account bytes(16), attempt bytes(16), phase u8)
-        for relay, owner {
-    select request_digest, recipient_count, old_sequence, new_sequence
-    from attempt_rcpt_receipts
-    where account = $account and attempt_id = $attempt and phase = $phase
-}
-
-query attempt_command_receipt(account bytes(16), attempt bytes(16), phase u8)
-        for relay, owner {
-    select request_digest, recipient_count, old_sequence, new_sequence
-    from attempt_command_receipts
-    where account = $account and attempt_id = $attempt and phase = $phase
-}
-
+-- postgres_attempt_phases::receipt for phase 4: `SELECT request_digest,
+-- recipient_count,old_sequence,new_sequence FROM
+-- td_mta.attempt_acceptance_receipts WHERE account=$1 AND attempt_id=$2
+-- AND phase=$3`. route_success's EXISTS and the reclamation read the
+-- rows too, so this receipt stays a table; what the other phases did is
+-- in the recipients and settled by the engine's receipt (Resolve).
 query attempt_acceptance_receipt(account bytes(16), attempt bytes(16),
                                  phase u8)
         for relay, owner {
     select request_digest, recipient_count, old_sequence, new_sequence
     from attempt_acceptance_receipts
     where account = $account and attempt_id = $attempt and phase = $phase
-}
-
-query attempt_refusal_receipt(account bytes(16), attempt bytes(16), phase u8)
-        for relay, owner {
-    select request_digest, recipient_count, old_sequence, new_sequence
-    from attempt_refusal_receipts
-    where account = $account and attempt_id = $attempt and phase = $phase
-}
-
--- postgres_attempt_recovery::receipt: `SELECT request_digest,
--- attempt_id,recipient_count,old_sequence,new_sequence FROM
--- td_mta.attempt_recovery_receipts WHERE account=$1 AND operation=$2`.
-query attempt_recovery_receipt(account bytes(16), operation bytes(16))
-        for relay, owner {
-    select request_digest, attempt_id, recipient_count, old_sequence,
-        new_sequence
-    from attempt_recovery_receipts
-    where account = $account and operation = $operation
 }
 
 -- postgres_final_capacity::check's and consume's `SELECT ordinals FROM
@@ -3205,16 +3059,16 @@ query attempt_reservation(account bytes(16), attempt bytes(16))
 -- postgres_attempt_recovery::publish become: relay_begin; for phase 3
 -- attempt_reserve; for phases 4 and 5 and a recovery attempt_consume;
 -- one recipient_settle a recipient (a recipient and its reply pair only
--- as a call, gap 3: at most 100, so 104 calls); attempt_settle; and the
--- phase's or recovery's receipt last. td-mta decides from the snapshot
--- (attempt_row, attempt_recipients, the receipts, attempt_reservation)
+-- as a call, gap 3: at most 100, so 103 calls); attempt_settle; and for
+-- phase 4 its receipt last. td-mta decides from the snapshot
+-- (attempt_row, attempt_recipients, attempt_reservation)
 -- as publish_inner decided under its locks: Missing, Conflict, the
 -- phase-7 count, the phase 2/8 exclusion, each recipient's prior phase
 -- and reply, and the new states, replies, reasons and retries.
 
 -- final_capacity::reserve, phase 3 (AcceptancePossible): admit_receipt
--- for Accepted, Refused and Recovery, each used + claims < 1024,
--- and sweep a page of expiry receipts older than an hour,
+-- for Accepted, used + claims < 1024, and sweep a page of expiry
+-- receipts older than an hour,
 -- then `INSERT INTO td_mta.attempt_final_reservations VALUES($1,$2,$3)`.
 -- `ordinals` are the reserved ordinals as attempt_claim's `encoded`:
 -- td-mta holds them sorted, distinct and the attempt's.
@@ -3226,14 +3080,8 @@ command attempt_reserve(account bytes(16), next u64, attempt bytes(16),
         where account = $account limit 1024;
     let accepted = select count(*) from attempt_acceptance_receipts
         where account = $account limit 1024;
-    let refused = select count(*) from attempt_refusal_receipts
-        where account = $account limit 1024;
-    let recovered = select count(*) from attempt_recovery_receipts
-        where account = $account limit 1024;
     require one accounts
-        where id = $account and accepted + claims < 1024
-            and refused + claims < 1024 and recovered + claims < 1024
-        else capacity;
+        where id = $account and accepted + claims < 1024 else capacity;
     delete from submission_expiry_receipts using submission_expiry_receipts_age
         where account = $account and published_at < now() - 3600000
         limit 64;
@@ -3364,59 +3212,7 @@ command attempt_settle(account bytes(16), next u64, submission bytes(16),
         values ($account, $next, 0, 5, 2, $submission);
 }
 
--- publish_inner's receipt, its last write: the receipt table's count
--- under its ceiling (`SELECT count(*) FROM (.. LIMIT 2048)` for phases
--- 2 and 3, 1,024 for 6 and for 7 and 8; Capacity) and `INSERT INTO
--- td_mta.attempt_{phase,rcpt,command}_receipts VALUES($1,..,$7)`. The
--- engine's receipt does not replace them (attempt_phase_receipt).
--- receipt() reads old + 1 != new as Integrity, so it is required here.
-command attempt_phase_receipt_add(account bytes(16), next u64,
-                                  attempt bytes(16), phase u8,
-                                  digest bytes(32), recipients u8, old u64)
-        for relay, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts where id = $account and $old + 1 = $next
-        else integrity;
-    let held = select count(*) from attempt_phase_receipts
-        where account = $account limit 2048;
-    require one accounts where id = $account and held < 2048
-        else capacity;
-    insert attempt_phase_receipts (account, attempt_id, phase, request_digest,
-            recipient_count, old_sequence, new_sequence)
-        values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
-}
-
-command attempt_rcpt_receipt_add(account bytes(16), next u64,
-                                 attempt bytes(16), phase u8,
-                                 digest bytes(32), recipients u8, old u64)
-        for relay, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts where id = $account and $old + 1 = $next
-        else integrity;
-    let used = select count(*) from attempt_rcpt_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and used < 1024 else capacity;
-    insert attempt_rcpt_receipts (account, attempt_id, phase, request_digest,
-            recipient_count, old_sequence, new_sequence)
-        values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
-}
-
-command attempt_command_receipt_add(account bytes(16), next u64,
-                                    attempt bytes(16), phase u8,
-                                    digest bytes(32), recipients u8, old u64)
-        for relay, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts where id = $account and $old + 1 = $next
-        else integrity;
-    let used = select count(*) from attempt_command_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and used < 1024 else capacity;
-    insert attempt_command_receipts (account, attempt_id, phase,
-            request_digest, recipient_count, old_sequence, new_sequence)
-        values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
-}
-
--- Phases 4 and 5: final_capacity::admit_receipt for Accepted or Refused
+-- Phase 4: final_capacity::admit_receipt for Accepted
 -- after attempt_consume (`used + claims >= 1024` Capacity, the claims
 -- counted with the consumed one gone) and the receipt's INSERT.
 command attempt_acceptance_receipt_add(account bytes(16), next u64,
@@ -3438,46 +3234,6 @@ command attempt_acceptance_receipt_add(account bytes(16), next u64,
         values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
 }
 
-command attempt_refusal_receipt_add(account bytes(16), next u64,
-                                    attempt bytes(16), phase u8,
-                                    digest bytes(32), recipients u8, old u64)
-        for relay, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts where id = $account and $old + 1 = $next
-        else integrity;
-    let claims = select count(*) from attempt_final_reservations
-        where account = $account limit 1024;
-    let used = select count(*) from attempt_refusal_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and used + claims < 1024
-        else capacity;
-    insert attempt_refusal_receipts (account, attempt_id, phase,
-            request_digest, recipient_count, old_sequence, new_sequence)
-        values ($account, $attempt, $phase, $digest, $recipients, $old, $next);
-}
-
--- Recovery's last writes: admit_receipt for Recovery and `INSERT INTO
--- td_mta.attempt_recovery_receipts VALUES($1,..,$7)`.
-command attempt_recovery_receipt_add(account bytes(16), next u64,
-                                     operation bytes(16), digest bytes(32),
-                                     attempt bytes(16), recipients u8,
-                                     old u64)
-        for relay, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts where id = $account and $old + 1 = $next
-        else integrity;
-    let claims = select count(*) from attempt_final_reservations
-        where account = $account limit 1024;
-    let used = select count(*) from attempt_recovery_receipts
-        where account = $account limit 1024;
-    require one accounts where id = $account and used + claims < 1024
-        else capacity;
-    insert attempt_recovery_receipts (account, operation, request_digest,
-            attempt_id, recipient_count, old_sequence, new_sequence)
-        values ($account, $operation, $digest, $attempt, $recipients, $old,
-            $next);
-}
-
 -- ---- reclamation -----------------------------------------------------------
 
 -- postgres_attempt_reclamation::reclaim's CTE, after relay_hold (or in
@@ -3488,11 +3244,8 @@ command attempt_recovery_receipt_add(account bytes(16), next u64,
 -- reservation and no pending route reset
 -- (postgres_pending_route_reset.sql: a phase-4 acceptance receipt, the
 -- attempt's owner still current, no action-3 health receipt for it),
--- then every receipt keyed by them (phase, rcpt, command, acceptance,
--- refusal, recovery, and health receipts of action 1 and 3) and the
--- attempts. Returns the attempts reclaimed. Each keyed receipt table
--- holds at most its phases' rows an attempt (two, or one), and a
--- recovery commits at most once an attempt, as it deactivates it.
+-- then every receipt keyed by them (acceptance, and health receipts of
+-- action 1 and 3) and the attempts. Returns the attempts reclaimed.
 -- Plan in a snapshot, following continuation tokens until the 64
 -- oldest eligible attempts or the end. Recheck the named rows under
 -- the writer. Two sweepers may race, so plan again from the start
@@ -3545,27 +3298,8 @@ command attempts_reclaim(account bytes(16), route text(64)?, ids [bytes(16); 64]
                 where f.account = $account and f.attempt_id = a.attempt_id)
         limit 64 scan 128;
     for r in reclaimed {
-        delete from attempt_phase_receipts
-            where account = $account and attempt_id = r.attempt_id and phase = 2;
-        delete from attempt_phase_receipts
-            where account = $account and attempt_id = r.attempt_id and phase = 3;
-        delete from attempt_rcpt_receipts
-            where account = $account and attempt_id = r.attempt_id and phase = 6;
-        delete from attempt_command_receipts
-            where account = $account and attempt_id = r.attempt_id and phase = 7;
-        delete from attempt_command_receipts
-            where account = $account and attempt_id = r.attempt_id and phase = 8;
         delete from attempt_acceptance_receipts
             where account = $account and attempt_id = r.attempt_id and phase = 4;
-        delete from attempt_refusal_receipts
-            where account = $account and attempt_id = r.attempt_id and phase = 5;
-        delete from attempt_recovery_receipts
-            using attempt_recovery_receipts_attempt
-            where account = $account and attempt_id = r.attempt_id limit 1;
-        require none attempt_recovery_receipts
-            using attempt_recovery_receipts_attempt
-            where account = $account and attempt_id = r.attempt_id
-            else integrity;
         delete from route_health_receipts
             where account = $account and operation = r.attempt_id
                 and action in (1, 3);
@@ -4081,16 +3815,6 @@ command route_health_retire(account bytes(16), route text(64),
 
 -- ---- uploads (postgres_uploads) --------------------------------------------
 
--- postgres_uploads::receipt: `SELECT request_digest,blob_id,length,
--- created_at,expires_at,old_sequence,new_sequence FROM
--- td_mta.upload_receipts WHERE account=$1 AND operation=$2 LIMIT 2`.
-query upload_receipt(account bytes(16), operation bytes(16))
-        for frontend, owner {
-    select request_digest, blob_id, length, created_at, expires_at,
-        old_sequence, new_sequence
-    from upload_receipts where account = $account and operation = $operation
-}
-
 -- reclaim's `SELECT l.blob_id,b.length FROM td_mta.leases l JOIN
 -- td_mta.blobs b .. WHERE l.account=$1 AND l.expires_at<=$2 ORDER BY
 -- l.expires_at,l.blob_id LIMIT $3`, RECLAIM_LEASES 64, by the new
@@ -4116,9 +3840,8 @@ query expired_leases(account bytes(16), at time)
 -- blob at a time: upload bytes fall before body bytes, so body less
 -- upload never falls and body less queue falls to the batch's value,
 -- and each step's test holds when the batch's does. No sequence:
--- retention calls it after relay_hold, the frontend's refused upload
--- after publish_begin with `advance` false (the quota's commit of the
--- reclaimed batch).
+-- retention calls it after relay_hold, the frontend beside the upload
+-- that needs the room.
 command lease_reclaim(account bytes(16), blobs [bytes(16); 16])
         for frontend, relay, owner {
     for blob in $blobs {
@@ -4195,75 +3918,6 @@ command upload_publish(account bytes(16), next u64, device bytes(16),
     insert leases (account, blob_id, device_id, expires_at, uses, changed)
         values ($account, $blob, $device, now() + $ttl, 3, $next);
     return now(), now() + $ttl;
-}
-
--- The last writes of an upload sweep as in flag_receipt_add
--- and `INSERT INTO td_mta.upload_receipts VALUES(..)`, created at the
--- store clock upload_publish's blob took and expiring with the lease it
--- wrote, which the call reads. An upload always advances the sequence
--- (receipt() refuses old + 1 != new as Integrity).
-command upload_receipt_add(account bytes(16), next u64, operation bytes(16),
-                           digest bytes(32), blob bytes(16), length u32,
-                           old u64)
-        for frontend, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts where id = $account and $old + 1 = $next
-        else integrity;
-    require one leases
-        where account = $account and blob_id = $blob and changed = $next
-        else integrity;
-    delete from upload_receipts using upload_receipts_age
-        where account = $account and created_at < now() - 60000
-        limit 64;
-    let ends = select expires_at from leases
-        where account = $account and blob_id = $blob;
-    insert upload_receipts (account, operation, request_digest, blob_id,
-            length, created_at, expires_at, old_sequence, new_sequence)
-        values ($account, $operation, $digest, $blob, $length, now(), ends,
-            $old, $next);
-}
-
--- ---- submission receipts (postgres_submissions) ----------------------------
-
--- postgres_submissions::receipt: `SELECT request_digest,submission_id,
--- blob_id,length,send_at,expires_at,old_sequence,new_sequence FROM
--- td_mta.submission_receipts WHERE account=$1 AND operation=$2 LIMIT 2`.
-query submission_receipt(account bytes(16), operation bytes(16))
-        for frontend, owner {
-    select request_digest, submission_id, blob_id, length, send_at,
-        expires_at, old_sequence, new_sequence
-    from submission_receipts
-    where account = $account and operation = $operation
-}
-
--- After submission_publish, sweep as in flag_receipt_add using
--- send_at as the receipt timestamp, then `INSERT
--- INTO td_mta.submission_receipts VALUES(..)` with the submission's
--- send and expiry times, which submission_publish wrote at the store
--- clock (admit's sample was sendAt) and the call reads, the submission
--- required as this Txn published it (its blob, changed `next`).
-command submission_receipt_add(account bytes(16), next u64,
-                               operation bytes(16), digest bytes(32),
-                               submission bytes(16), blob bytes(16),
-                               length u32, old u64)
-        for frontend, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts where id = $account and $old + 1 = $next
-        else integrity;
-    require one submissions
-        where account = $account and id = $submission
-            and transmitted_blob_id = $blob and changed = $next
-        else integrity;
-    delete from submission_receipts using submission_receipts_age
-        where account = $account and send_at < now() - 60000
-        limit 64;
-    let sent = select send_at, expires_at from submissions
-        where account = $account and id = $submission;
-    insert submission_receipts (account, operation, request_digest,
-            submission_id, blob_id, length, send_at, expires_at,
-            old_sequence, new_sequence)
-        values ($account, $operation, $digest, $submission, $blob, $length,
-            sent.send_at, sent.expires_at, $old, $next);
 }
 
 -- ---- queue expiry (postgres_queue_expiry) ----------------------------------
@@ -4586,18 +4240,6 @@ command expiry_batch_publish(account bytes(16), old u64, at time)
 
 -- ---- EmailSubmission/set's cancel (postgres_submission_cancel) -------------
 
--- receipt(): `SELECT request_digest,submission_id,recipient_count,
--- changed_count,completed_at,old_sequence,new_sequence FROM
--- td_mta.submission_cancel_receipts WHERE account=$1 AND operation=$2`.
--- relay selects only its account and submission_id.
-query cancel_receipt(account bytes(16), operation bytes(16))
-        for frontend, owner {
-    select request_digest, submission_id, recipient_count, changed_count,
-        completed_at, old_sequence, new_sequence
-    from submission_cancel_receipts
-    where account = $account and operation = $operation
-}
-
 -- publish_inner's `SELECT s.email_id,s.thread_id,s.identity_id,
 -- s.transmitted_blob_id,s.reverse_path,s.send_at,s.expires_at,
 -- s.recipient_count,s.completed_at,s.notification,
@@ -4634,8 +4276,7 @@ query cancel_recipients(account bytes(16), submission bytes(16))
 }
 
 -- publish_inner's writes when its plan changed a recipient, after
--- publish_begin (the frontend's) or relay_begin (a claim's, which only
--- the owner sends: relay lacks INSERT on submission_cancel_receipts).
+-- publish_begin (the frontend's) or relay_begin (a claim's).
 -- td-mta decided the plan from the snapshot (snapshot::reserve:
 -- CannotUnsend for a recipient Accepted, uncertain or at
 -- AcceptancePossible; `changed` a recipient not yet canceled); the
@@ -4709,8 +4350,7 @@ command submission_cancel(account bytes(16), next u64, submission bytes(16),
 -- changed=$3 WHERE account=$1 AND submission_id=$2`, 256 recipients a
 -- call from ordinal `first`, after submission_cancel: a statement of all
 -- 1,000 would plan past 4 MiB of log, at the table's widest row (gap 6).
--- cancel_receipt_add holds that every recipient was written (the row
--- count PostgreSQL required).
+-- submission_cancel holds how many there are, so td-mta's calls reach all.
 command recipients_cancel(account bytes(16), next u64, submission bytes(16),
                           first u32)
         for frontend, owner {
@@ -4721,52 +4361,6 @@ command recipients_cancel(account bytes(16), next u64, submission bytes(16),
         where account = $account and submission_id = $submission
             and ordinal >= $first
         limit 256;
-}
-
--- publish_inner's last writes, always (a cancel that changes nothing
--- runs publish_begin with `advance` false, or a claim's relay_hold, and
--- this at next == old): sweep as in flag_receipt_add
--- and `INSERT INTO td_mta.submission_cancel_receipts
--- VALUES($1,..,$10)`, completed_at the submission's completion or else
--- the clock (plan.completed_at). receipt()'s pairs are required:
--- `changed` 0 at next == old, or the whole count at old + 1, and old
--- above 0; a change, every recipient written at `next`; no change,
--- every recipient already canceled, as snapshot::reserve plans none
--- only then (Integrity). Returns the receipt's completed_at, the
--- Outcome's.
-command cancel_receipt_add(account bytes(16), next u64, operation bytes(16),
-                           digest bytes(32), submission bytes(16),
-                           recipients u16, changed u16, old u64)
-        for frontend, owner {
-    require one accounts where id = $account and sequence = $next else stale;
-    require one accounts
-        where id = $account and $old > 0
-            and (($changed = 0 and $old = $next)
-                or ($changed = $recipients and $old + 1 = $next))
-        else integrity;
-    require one submissions where account = $account and id = $submission
-        else missing;
-    require none recipients
-        where account = $account and submission_id = $submission
-            and changed != $next and $changed != 0
-        scan 1001
-        else integrity;
-    require none recipients
-        where account = $account and submission_id = $submission
-            and state != 6 and $changed = 0
-        scan 1001
-        else integrity;
-    delete from submission_cancel_receipts using submission_cancel_receipts_age
-        where account = $account and created_at < now() - 60000
-        limit 64;
-    let done = select coalesce(completed_at, now()) as at from submissions
-        where account = $account and id = $submission;
-    insert submission_cancel_receipts (account, operation, request_digest,
-            submission_id, recipient_count, changed_count, completed_at,
-            old_sequence, new_sequence, created_at)
-        values ($account, $operation, $digest, $submission, $recipients,
-            $changed, done, $old, $next, now());
-    return done;
 }
 
 -- ---- retention (postgres_submission_retention) -----------------------------
@@ -4848,8 +4442,7 @@ query submission_attempt_ids(account bytes(16), submission bytes(16))
 -- reservation's foreign key refuses its delete). One gone since the
 -- snapshot passes: attempts_reclaim runs after relay_hold, which does
 -- not advance the sequence, and takes the same inactive attempts; the
--- deletes then find nothing. Its phase, RCPT,
--- command, acceptance, refusal and recovery receipts and its health
+-- deletes then find nothing. Its acceptance receipt and its health
 -- receipts of action 1 and 3 deleted, then the attempt, as
 -- attempts_reclaim deletes one.
 command attempts_retire(account bytes(16), next u64,
@@ -4860,27 +4453,8 @@ command attempts_retire(account bytes(16), next u64,
         require none submission_attempts
             where account = $account and attempt_id = x and active
             else integrity;
-        delete from attempt_phase_receipts
-            where account = $account and attempt_id = x and phase = 2;
-        delete from attempt_phase_receipts
-            where account = $account and attempt_id = x and phase = 3;
-        delete from attempt_rcpt_receipts
-            where account = $account and attempt_id = x and phase = 6;
-        delete from attempt_command_receipts
-            where account = $account and attempt_id = x and phase = 7;
-        delete from attempt_command_receipts
-            where account = $account and attempt_id = x and phase = 8;
         delete from attempt_acceptance_receipts
             where account = $account and attempt_id = x and phase = 4;
-        delete from attempt_refusal_receipts
-            where account = $account and attempt_id = x and phase = 5;
-        delete from attempt_recovery_receipts
-            using attempt_recovery_receipts_attempt
-            where account = $account and attempt_id = x limit 1;
-        require none attempt_recovery_receipts
-            using attempt_recovery_receipts_attempt
-            where account = $account and attempt_id = x
-            else integrity;
         delete from route_health_receipts
             where account = $account and operation = x and action in (1, 3);
         delete from submission_attempts
@@ -4891,8 +4465,8 @@ command attempts_retire(account bytes(16), next u64,
 -- On capacity from submission_retire, commit a sweep separately.
 -- Relay callers start each such Txn with relay_hold. Another worker
 -- can retire the submission between sweeps, so absence is stale.
--- Each returned count is one if more expired rows of that kind remain.
--- Repeat while any remain, then retry retirement. If excess rows are
+-- Says whether more expired rows remain.
+-- Repeat while any do, then retry retirement. If excess rows are
 -- still live, defer until they age out. Isolate the refused call by
 -- index and replan the other submissions without it. No parent is
 -- removed here.
@@ -4904,22 +4478,6 @@ command submission_receipts_sweep(account bytes(16), submission bytes(16))
         where account = $account and id = $submission
             and completed_at is not null and notification != 1
         else integrity;
-    delete from submission_receipts
-            using submission_receipts_submission
-        where account = $account and submission_id = $submission
-            and send_at < now() - 60000 limit 64;
-    let sent = select count(*) from submission_receipts
-            using submission_receipts_submission
-        where account = $account and submission_id = $submission
-            and send_at < now() - 60000 limit 1;
-    delete from submission_cancel_receipts
-            using submission_cancel_receipts_submission
-        where account = $account and submission_id = $submission
-            and created_at < now() - 60000 limit 64;
-    let cancelled = select count(*) from submission_cancel_receipts
-            using submission_cancel_receipts_submission
-        where account = $account and submission_id = $submission
-            and created_at < now() - 60000 limit 1;
     delete from submission_expiry_receipts
             using submission_expiry_receipts_submission
         where account = $account and submission_id = $submission
@@ -4928,13 +4486,13 @@ command submission_receipts_sweep(account bytes(16), submission bytes(16))
             using submission_expiry_receipts_submission
         where account = $account and submission_id = $submission
             and published_at < now() - 3600000 limit 1;
-    return sent, cancelled, expired;
+    return expired = 1;
 }
 
 -- The rest of retire_locked for one submission td-mta's snapshot took
 -- (retention_candidates in order, the MAX_RECIPIENTS 2,048 and
 -- MAX_BYTES fit applied), after its attempts_retire calls: none of its
--- attempts left (Integrity); its submission, cancel and expiry receipts
+-- attempts left (Integrity); its expiry receipts
 -- (the statement's `DELETE .. submission_id=ANY($2)`s, by the new
 -- indexes); `WITH removed AS (DELETE FROM td_mta.recipients ..) DELETE
 -- FROM td_mta.submissions .. RETURNING transmitted_blob_id`
@@ -4971,20 +4529,6 @@ command submission_retire(account bytes(16), next u64, submission bytes(16),
     require none submission_attempts using submission_attempts_submission
         where account = $account and submission_id = $submission
         else integrity;
-    delete from submission_receipts
-            using submission_receipts_submission
-        where account = $account and submission_id = $submission limit 64;
-    require none submission_receipts
-            using submission_receipts_submission
-        where account = $account and submission_id = $submission
-        else capacity;
-    delete from submission_cancel_receipts
-            using submission_cancel_receipts_submission
-        where account = $account and submission_id = $submission limit 64;
-    require none submission_cancel_receipts
-            using submission_cancel_receipts_submission
-        where account = $account and submission_id = $submission
-        else capacity;
     delete from submission_expiry_receipts
             using submission_expiry_receipts_submission
         where account = $account and submission_id = $submission limit 64;
@@ -5968,7 +5512,7 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
 -- 7), so cap+1 still tells exhausted from over the cap; a swept table's
 -- live rows (postgres_receipt_expiry::live and its siblings: `.. AND
 -- created_at>=now-retention`) take the cutoff td-mta computes from the
--- store clock and the table's retention. HTTP and queue expiry ledgers seek
+-- store clock and the table's retention. The queue expiry ledger seeks
 -- the cutoff by index. A count cut by scan or storage reads continues
 -- by token with its running count. The route health tables use 4d's occupancy
 -- reads (route_health_keys, route_reserved, route_receipt_operations).
@@ -5982,46 +5526,6 @@ command recovery_release(epoch bytes(16), new_epoch bytes(16)) for owner {
 -- read of a null as well); a 17th row is td-mta's refusal.
 query capacity_accounts() for owner {
     select id from accounts order by key limit 17
-}
-
--- HTTP receipts retain the PostgreSQL diagnostic sample size.
--- A count of 1,025 means at least that many live rows. It gates no write.
-query capacity_upload_receipts(account bytes(16), cutoff time) for owner {
-    select count(*) from upload_receipts using upload_receipts_age
-    where account = $account and created_at >= $cutoff
-    limit 1025
-}
-
-query capacity_draft_receipts(account bytes(16), cutoff time) for owner {
-    select count(*) from draft_receipts using draft_receipts_age
-    where account = $account and created_at >= $cutoff
-    limit 1025
-}
-
-query capacity_submission_receipts(account bytes(16), cutoff time)
-        for owner {
-    select count(*) from submission_receipts using submission_receipts_age
-    where account = $account and send_at >= $cutoff
-    limit 1025
-}
-
-query capacity_flag_receipts(account bytes(16), cutoff time) for owner {
-    select count(*) from flag_receipts using flag_receipts_age
-    where account = $account and created_at >= $cutoff
-    limit 1025
-}
-
-query capacity_mailbox_create_receipts(account bytes(16), cutoff time)
-        for owner {
-    select count(*) from mailbox_create_receipts using mailbox_create_receipts_age
-    where account = $account and created_at >= $cutoff
-    limit 1025
-}
-
-query capacity_cancel_receipts(account bytes(16), cutoff time) for owner {
-    select count(*) from submission_cancel_receipts using submission_cancel_receipts_age
-    where account = $account and created_at >= $cutoff
-    limit 1025
 }
 
 -- MAX_MAILBOXES 256.
@@ -6051,34 +5555,8 @@ query capacity_reservations(account bytes(16)) for owner {
     where account = $account limit 1025
 }
 
--- postgres_attempt_phases refuses phases 2 and 3 at 2,048.
-query capacity_phase_receipts(account bytes(16)) for owner {
-    select count(*) from attempt_phase_receipts where account = $account
-    limit 2049
-}
-
-query capacity_rcpt_receipts(account bytes(16)) for owner {
-    select count(*) from attempt_rcpt_receipts where account = $account
-    limit 1025
-}
-
-query capacity_command_receipts(account bytes(16)) for owner {
-    select count(*) from attempt_command_receipts where account = $account
-    limit 1025
-}
-
 query capacity_acceptance_receipts(account bytes(16)) for owner {
     select count(*) from attempt_acceptance_receipts
-    where account = $account limit 1025
-}
-
-query capacity_refusal_receipts(account bytes(16)) for owner {
-    select count(*) from attempt_refusal_receipts where account = $account
-    limit 1025
-}
-
-query capacity_recovery_receipts(account bytes(16)) for owner {
-    select count(*) from attempt_recovery_receipts
     where account = $account limit 1025
 }
 

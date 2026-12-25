@@ -198,38 +198,6 @@ command s4_anchors(account bytes(16), email bytes(16),
             values ($account, x, $email, 2);
     }
 }
-command s4_mailbox_receipts(account bytes(16), at time, ops [bytes(16); 512])
-        for owner {
-    for op in $ops {
-        insert mailbox_create_receipts (account, operation, request_digest,
-                old_sequence, new_sequence, results, created_at)
-            values ($account, op,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, 2, x'', $at);
-    }
-}
-command s4_draft_receipts(account bytes(16), at time, ops [bytes(16); 512])
-        for owner {
-    for op in $ops {
-        insert draft_receipts (account, operation, request_digest, email_id,
-                blob_id, thread_id, mailbox_id, length, created_at,
-                old_sequence, new_sequence)
-            values ($account, op,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                op, op, op, op, 1, $at, 1, 2);
-    }
-}
-query d4_mailbox_receipts(account bytes(16)) for owner {
-    select operation, request_digest, old_sequence, new_sequence, results,
-        created_at
-    from mailbox_create_receipts where account = $account
-    order by key limit 2048
-}
-query d4_draft_receipts(account bytes(16)) for owner {
-    select operation, request_digest, email_id, blob_id, thread_id,
-        mailbox_id, length, created_at, old_sequence, new_sequence
-    from draft_receipts where account = $account order by key limit 2048
-}
 query d4_submissions(account bytes(16)) for owner {
     select id, email_id, thread_id, identity_id, transmitted_blob_id,
         reverse_path, send_at, expires_at, recipient_count, completed_at,
@@ -2199,17 +2167,10 @@ fn with_clock(
     });
 }
 
-fn begin(acct: u8, old: u64, advance: bool) -> (&'static str, Vec<A>) {
+fn begin(acct: u8, old: u64) -> (&'static str, Vec<A>) {
     (
         "publish_begin",
-        vec![
-            a(id(acct)),
-            u(old),
-            a(V::B(advance)),
-            u(1),
-            a(id(VERSION)),
-            a(id(DEVICE)),
-        ],
+        vec![a(id(acct)), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
     )
 }
 
@@ -2219,7 +2180,6 @@ const STATE: &[&str] = &[
     "d2_account",
     "d2_mailboxes",
     "dump_changes",
-    "d4_mailbox_receipts",
     "d2_emails",
     "d2_blobs",
     "d2_blob_ids",
@@ -2229,8 +2189,6 @@ const STATE: &[&str] = &[
     "d2_interpretations",
     "dump_memberships",
     "dump_keywords",
-    "d4_draft_receipts",
-    "dump_flag_receipts",
 ];
 
 type State = BTreeMap<&'static str, Vec<Vec<V>>>;
@@ -2311,28 +2269,6 @@ fn pg_create(boxes: &[(V, String, Option<V>)], entries: &[(String, V)]) -> Vec<M
         .collect()
 }
 
-/// publish's 17-byte result entries.
-fn encode(results: &[Made]) -> V {
-    let mut b = vec![];
-    for r in results {
-        match r {
-            Made::Created(x) => {
-                b.push(1);
-                b.extend_from_slice(x.by());
-            }
-            Made::Invalid => {
-                b.push(2);
-                b.extend_from_slice(&[0; 16]);
-            }
-            Made::Exists => {
-                b.push(3);
-                b.extend_from_slice(&[0; 16]);
-            }
-        }
-    }
-    V::By(b)
-}
-
 /// The account's mailboxes as mailbox_list reads them in the snapshot:
 /// (id, name, parent).
 fn listed(m: &mut Mta<'_>, e: &Eng<'_>, acct: u8) -> Vec<(V, String, Option<V>)> {
@@ -2352,12 +2288,11 @@ fn listed(m: &mut Mta<'_>, e: &Eng<'_>, acct: u8) -> Vec<(V, String, Option<V>)>
 
 /// td-mta's port of a creation: the sequence and mailbox_list in one
 /// snapshot decide the results as apply_create did; then the Txn of
-/// publish_begin, a mailbox_create a created folder and the receipt.
+/// publish_begin and a mailbox_create a created folder.
 fn plan_create(
     m: &mut Mta<'_>,
     e: &Eng<'_>,
     acct: u8,
-    op: &V,
     entries: &[(String, V)],
 ) -> (Vec<Made>, u64, Calls) {
     let old = m.query(e, FRONTEND, "account_state", &[a(id(acct))])[0][0].u();
@@ -2369,38 +2304,24 @@ fn plan_create(
         .map(|((name, x), _)| (name, x))
         .collect();
     let next = old + u64::from(!made.is_empty());
-    let mut calls = vec![begin(acct, old, !made.is_empty())];
+    let mut calls = if made.is_empty() {
+        vec![]
+    } else {
+        vec![begin(acct, old)]
+    };
     for (n, (name, x)) in made.iter().enumerate() {
         calls.push((
             "mailbox_create",
             vec![a(id(acct)), u(next), u(n as u64), a((*x).clone()), s(name)],
         ));
     }
-    calls.push((
-        "mailbox_receipt_add",
-        vec![
-            a(id(acct)),
-            u(next),
-            a(op.clone()),
-            a(bytes(0xD1, 32)),
-            u(old),
-            a(encode(&results)),
-        ],
-    ));
     (results, next, calls)
 }
 
 /// The model's state after PostgreSQL's publish of `results` at
 /// `next` from `before`.
-fn created_state(
-    before: &State,
-    entries: &[(String, V)],
-    results: &[Made],
-    op: &V,
-    next: u64,
-) -> State {
+fn created_state(before: &State, entries: &[(String, V)], results: &[Made], next: u64) -> State {
     let mut st = before.clone();
-    let old = sequence_of(before);
     let mut n = 0;
     for ((name, x), r) in entries.iter().zip(results) {
         if let Made::Created(_) = r {
@@ -2428,19 +2349,6 @@ fn created_state(
         }
     }
     st.get_mut("d2_account").unwrap()[0][0] = V::U(next);
-    add(
-        &mut st,
-        "d4_mailbox_receipts",
-        1,
-        vec![
-            op.clone(),
-            bytes(0xD1, 32),
-            V::U(old),
-            V::U(next),
-            encode(results),
-            V::T(NOW),
-        ],
-    );
     st
 }
 
@@ -2490,9 +2398,8 @@ fn folders_are_created_as_postgres_creates_them() {
             ("Child", id(0x65)),
             ("Archive2", id(0x66)),
         ]);
-        let op = id(0xC1);
         let before = state(m, e, ACCOUNT);
-        let (results, next, calls) = plan_create(m, e, ACCOUNT, &op, &batch);
+        let (results, next, calls) = plan_create(m, e, ACCOUNT, &batch);
         assert_eq!(
             results,
             [
@@ -2507,53 +2414,22 @@ fn folders_are_created_as_postgres_creates_them() {
         assert_eq!(ok(m.txn(e, FRONTEND, &calls)), [vec![V::U(11)]]);
         assert_eq!(
             state(m, e, ACCOUNT),
-            created_state(&before, &batch, &results, &op, next)
+            created_state(&before, &batch, &results, next)
         );
-        // The receipt answers the operation as receipt() reads it.
-        assert_eq!(
-            m.query(
-                e,
-                FRONTEND,
-                "mailbox_receipt",
-                &[a(id(ACCOUNT)), a(op.clone())]
-            ),
-            vec![vec![bytes(0xD1, 32), V::U(10), V::U(11), encode(&results)]]
-        );
-        // A batch that creates nothing: publish_begin keeps the sequence
-        // and the receipt is at next == old.
+        // A batch that creates nothing sends nothing.
         let none = entries(&[("", id(0x67)), ("Work", id(0x68))]);
-        let op2 = id(0xC2);
-        let before = state(m, e, ACCOUNT);
-        let (results, next, calls) = plan_create(m, e, ACCOUNT, &op2, &none);
+        let (results, next, calls) = plan_create(m, e, ACCOUNT, &none);
         assert_eq!(results, [Made::Invalid, Made::Exists]);
         assert_eq!(next, 11);
-        assert_eq!(ok(m.txn(e, FRONTEND, &calls)), [vec![V::U(11)]]);
-        assert_eq!(
-            state(m, e, ACCOUNT),
-            created_state(&before, &none, &results, &op2, 11)
-        );
-        // A deletion's Txn: 4a's mailbox_destroy and the receipt, result
-        // 4 and the id.
+        assert!(calls.is_empty());
+        // A deletion's Txn: 4a's mailbox_destroy.
         let before = state(m, e, ACCOUNT);
-        let mut destroyed = vec![4u8];
-        destroyed.extend_from_slice(id(EMPTY).by());
         ok(m.txn(
             e,
             FRONTEND,
             &[
-                begin(ACCOUNT, 11, true),
+                begin(ACCOUNT, 11),
                 ("mailbox_destroy", vec![a(id(ACCOUNT)), u(12), a(id(EMPTY))]),
-                (
-                    "mailbox_receipt_add",
-                    vec![
-                        a(id(ACCOUNT)),
-                        u(12),
-                        a(id(0xC3)),
-                        a(bytes(0xD2, 32)),
-                        u(11),
-                        a(V::By(destroyed.clone())),
-                    ],
-                ),
             ],
         ));
         let mut want = before.clone();
@@ -2567,19 +2443,6 @@ fn folders_are_created_as_postgres_creates_them() {
             vec![V::U(12), V::U(0), V::U(1), V::U(3), id(EMPTY)],
         );
         want.get_mut("d2_account").unwrap()[0][0] = V::U(12);
-        add(
-            &mut want,
-            "d4_mailbox_receipts",
-            1,
-            vec![
-                id(0xC3),
-                bytes(0xD2, 32),
-                V::U(11),
-                V::U(12),
-                V::By(destroyed),
-                V::T(NOW),
-            ],
-        );
         assert_eq!(state(m, e, ACCOUNT), want);
     });
 }
@@ -2593,20 +2456,6 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
                 vec![a(id(ACCOUNT)), u(next), u(n), a(x), s(name)],
             )
         };
-        let receipt = |next: u64, old: u64, results: V| {
-            (
-                "mailbox_receipt_add",
-                vec![
-                    a(id(ACCOUNT)),
-                    u(next),
-                    a(id(0xC9)),
-                    a(bytes(0xD1, 32)),
-                    u(old),
-                    a(results),
-                ],
-            )
-        };
-        let one = |x: &V| encode(&[Made::Created(x.clone())]);
         // A kind 1 tombstone and a kind 3 one, by s2_change.
         ok(m.txn(
             e,
@@ -2626,88 +2475,60 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
         let cases: Vec<(&str, Calls, End)> = vec![
             (
                 "a used mailbox id",
-                vec![
-                    begin(ACCOUNT, 10, true),
-                    create(11, 0, id(INBOX), "New"),
-                    receipt(11, 10, one(&id(INBOX))),
-                ],
+                vec![begin(ACCOUNT, 10), create(11, 0, id(INBOX), "New")],
                 refused_at(m, 1, "capacity"),
             ),
             (
                 "a destroyed mailbox's id",
-                vec![
-                    begin(ACCOUNT, 10, true),
-                    create(11, 0, id(0x6A), "New"),
-                    receipt(11, 10, one(&id(0x6A))),
-                ],
+                vec![begin(ACCOUNT, 10), create(11, 0, id(0x6A), "New")],
                 refused_at(m, 1, "capacity"),
             ),
             (
                 "an ordinal gap",
                 vec![
-                    begin(ACCOUNT, 10, true),
+                    begin(ACCOUNT, 10),
                     create(11, 0, id(0x70), "A"),
                     create(11, 2, id(0x71), "B"),
-                    receipt(11, 10, one(&id(0x70))),
                 ],
                 refused_at(m, 2, "integrity"),
             ),
             (
                 "a first ordinal past 0",
-                vec![
-                    begin(ACCOUNT, 10, true),
-                    create(11, 1, id(0x70), "A"),
-                    receipt(11, 10, one(&id(0x70))),
-                ],
+                vec![begin(ACCOUNT, 10), create(11, 1, id(0x70), "A")],
                 refused_at(m, 1, "integrity"),
             ),
             (
                 "another write's change as the predecessor",
                 vec![
-                    begin(ACCOUNT, 10, true),
+                    begin(ACCOUNT, 10),
                     ("mailbox_destroy", vec![a(id(ACCOUNT)), u(11), a(id(EMPTY))]),
                     create(11, 1, id(0x70), "A"),
-                    receipt(11, 10, one(&id(0x70))),
                 ],
                 refused_at(m, 2, "integrity"),
             ),
             (
                 "a repeated ordinal: the change key, undeclared (code 0)",
                 vec![
-                    begin(ACCOUNT, 10, true),
+                    begin(ACCOUNT, 10),
                     create(11, 0, id(0x70), "A"),
                     create(11, 0, id(0x71), "B"),
-                    receipt(11, 10, one(&id(0x70))),
                 ],
                 End::Refused(2, 0),
             ),
             (
                 "no publish_begin",
-                vec![
-                    create(11, 0, id(0x70), "A"),
-                    receipt(11, 10, one(&id(0x70))),
-                ],
+                vec![create(11, 0, id(0x70), "A")],
                 refused_at(m, 0, "stale"),
             ),
             (
                 "a later call's collision undoes the earlier",
                 vec![
-                    begin(ACCOUNT, 10, true),
+                    begin(ACCOUNT, 10),
                     create(11, 0, id(0x70), "A"),
                     create(11, 1, id(0x71), "B"),
                     create(11, 2, id(ARCHIVE), "C"),
-                    receipt(11, 10, one(&id(0x70))),
                 ],
                 refused_at(m, 3, "capacity"),
-            ),
-            (
-                "a receipt two past its old sequence",
-                vec![
-                    begin(ACCOUNT, 10, true),
-                    create(11, 0, id(0x70), "A"),
-                    receipt(11, 9, one(&id(0x70))),
-                ],
-                refused_at(m, 2, "integrity"),
             ),
         ];
         for (what, calls, want) in cases {
@@ -2718,11 +2539,7 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
         ok(m.txn(
             e,
             FRONTEND,
-            &[
-                begin(ACCOUNT, 10, true),
-                create(11, 0, id(0x6B), "Kept"),
-                receipt(11, 10, one(&id(0x6B))),
-            ],
+            &[begin(ACCOUNT, 10), create(11, 0, id(0x6B), "Kept")],
         ));
 
         // MAX_MAILBOXES: 250 mailboxes and six created commit; a seventh
@@ -2736,37 +2553,35 @@ fn a_folder_creation_s_guards_refuse_and_apply_nothing() {
                 .map(|n| (format!("new {n}"), nid(0x90 + acct, n)))
                 .collect()
         };
-        let (_, _, calls) = plan_create(m, e, 3, &id(0xC4), &batch(3, 6));
+        let (_, _, calls) = plan_create(m, e, 3, &batch(3, 6));
         ok(m.txn(e, FRONTEND, &calls));
         assert_eq!(listed(m, e, 3).len(), 256);
         let before = state(m, e, 3);
         let mut one_more = batch(3, 7);
         one_more.drain(..6);
-        let (_, _, calls) = plan_create(m, e, 3, &id(0xC5), &one_more);
+        let (_, _, calls) = plan_create(m, e, 3, &one_more);
         assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 1, "quota"));
         assert_eq!(state(m, e, 3), before);
         let before = state(m, e, 4);
-        let (_, _, calls) = plan_create(m, e, 4, &id(0xC6), &batch(4, 7));
+        let (_, _, calls) = plan_create(m, e, 4, &batch(4, 7));
         assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 7, "quota"));
         assert_eq!(state(m, e, 4), before);
         // A batch's creations split across calls are counted all the
         // same: at 255, two creations refuse at the second.
-        let (_, _, calls) = plan_create(m, e, 5, &id(0xC7), &batch(5, 5));
+        let (_, _, calls) = plan_create(m, e, 5, &batch(5, 5));
         ok(m.txn(e, FRONTEND, &calls));
         assert_eq!(listed(m, e, 5).len(), 255);
         let before = state(m, e, 5);
         let mut two = batch(5, 7);
         two.drain(..5);
-        let (_, _, calls) = plan_create(m, e, 5, &id(0xC8), &two);
+        let (_, _, calls) = plan_create(m, e, 5, &two);
         assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 2, "quota"));
         assert_eq!(state(m, e, 5), before);
     });
 }
 
 /// td-mta's largest creation, MAX_CREATES 256 folders, is one Txn of
-/// 258 calls, inside its call and visit bounds, its 4,352-byte receipt
-/// row in td-db's overflow pages; 229 and 230 entries, either side of
-/// the inline limit, commit as PostgreSQL's.
+/// 257 calls, inside its call and visit bounds.
 #[test]
 fn the_largest_folder_creation_is_one_txn() {
     with_clock(64, |m, _, e, _| {
@@ -2775,63 +2590,20 @@ fn the_largest_folder_creation_is_one_txn() {
                 .map(|n| (format!("folder {n}"), nid(0x90 + acct, n)))
                 .collect()
         };
-        for acct in [5, 6, 7] {
+        for acct in [5, 6] {
             folder_account(m, e, acct, 0);
         }
-        for (acct, op, k, len) in [
-            (5, 0xC7, 256, 4352),
-            (6, 0xC8, 229, 3893),
-            (7, 0xC9, 230, 3910),
-        ] {
+        for (acct, k) in [(5, 256), (6, 1)] {
             let before = state(m, e, acct);
-            let (results, next, calls) = plan_create(m, e, acct, &id(op), &batch(acct, k));
-            assert_eq!(calls.len(), usize::from(k) + 2);
-            assert_eq!(encode(&results).by().len(), len);
+            let (results, next, calls) = plan_create(m, e, acct, &batch(acct, k));
+            assert_eq!(calls.len(), usize::from(k) + 1);
             ok(m.txn(e, FRONTEND, &calls));
             assert_eq!(
                 state(m, e, acct),
-                created_state(&before, &batch(acct, k), &results, &id(op), next)
+                created_state(&before, &batch(acct, k), &results, next)
             );
             assert_eq!(listed(m, e, acct).len(), usize::from(k));
         }
-    });
-}
-
-#[test]
-fn folder_receipts_sweep_one_page() {
-    with_clock(64, |m, _, e, _| {
-        for (age, range) in [
-            (60_000, 0..512),
-            (60_000, 512..1024),
-            (60_001, 1024..1088),
-            (60_002, 1088..1089),
-        ] {
-            let ops = A::Arr(range.map(|n| nid(0xEE, n)).collect());
-            ok(m.txn(
-                e,
-                OWNER,
-                &[(
-                    "s4_mailbox_receipts",
-                    vec![a(id(ACCOUNT)), t(NOW - age), ops],
-                )],
-            ));
-        }
-        let batch = entries(&[("Fresh", id(0x77))]);
-        let (_, _, calls) = plan_create(m, e, ACCOUNT, &id(1), &batch);
-        ok(m.txn(e, FRONTEND, &calls));
-        let left = m.all(e, OWNER, "d4_mailbox_receipts", &[a(id(ACCOUNT))]);
-        assert_eq!(left.len(), 1026);
-        let at = |age| left.iter().filter(|r| r[5] == V::T(NOW - age)).count();
-        assert_eq!(at(60_000), 1024);
-        assert_eq!(at(60_001), 1);
-        assert_eq!(at(0), 1);
-        let batch = entries(&[("Another", id(0x78))]);
-        let (_, _, calls) = plan_create(m, e, ACCOUNT, &id(2), &batch);
-        ok(m.txn(e, FRONTEND, &calls));
-        let left = m.all(e, OWNER, "d4_mailbox_receipts", &[a(id(ACCOUNT))]);
-        let at = |age| left.iter().filter(|r| r[5] == V::T(NOW - age)).count();
-        assert_eq!(at(60_001), 0);
-        assert_eq!(at(60_000), 1024);
     });
 }
 
@@ -2840,7 +2612,6 @@ fn folder_receipts_sweep_one_page() {
 /// A draft as postgres_drafts::prepare leaves it.
 #[derive(Clone)]
 struct Draft {
-    op: V,
     email: V,
     blob: V,
     body: Vec<u8>,
@@ -2853,7 +2624,6 @@ struct Draft {
 
 fn draft(n: u8) -> Draft {
     Draft {
-        op: id(0xD0 + n),
         email: id(0x90 + n),
         blob: id(0xA0 + n),
         body: format!("Message-ID: <d{n}@x>\r\n\r\ndraft {n}").into_bytes(),
@@ -2871,8 +2641,7 @@ const BLOB_CAP: u64 = 100;
 /// td-mta's port of publish: select_thread by 4a's thread_anchor in
 /// the snapshot (the first requested Message-ID found), then the Txn of
 /// publish_begin, draft_attachments when there are sources,
-/// draft_create, the interpretation's receive_interpretations and the
-/// receipt.
+/// draft_create and the interpretation's receive_interpretations.
 fn plan_draft(
     m: &mut Mta<'_>,
     e: &Eng<'_>,
@@ -2891,7 +2660,7 @@ fn plan_draft(
     };
     let next = old + 1;
     let acct = || a(id(ACCOUNT));
-    let mut calls = vec![begin(ACCOUNT, old, true)];
+    let mut calls = vec![begin(ACCOUNT, old)];
     if !d.sources.is_empty() {
         calls.push((
             "draft_attachments",
@@ -2929,21 +2698,6 @@ fn plan_draft(
             a(blob(b"draft parts")),
             a(V::By(vec![9; 32])),
             a(bytes(0x7A, 32)),
-        ],
-    ));
-    calls.push((
-        "draft_receipt_add",
-        vec![
-            acct(),
-            u(next),
-            a(d.op.clone()),
-            a(bytes(0xDD, 32)),
-            a(d.email.clone()),
-            a(d.blob.clone()),
-            a(thread.clone()),
-            a(d.mailbox.clone()),
-            u(d.body.len() as u64),
-            u(old),
         ],
     ));
     (thread, fresh, calls)
@@ -3036,23 +2790,6 @@ fn drafted_state(before: &State, d: &Draft, thread: &V, fresh: bool) -> State {
             bytes(0x7A, 32),
         ],
     );
-    add(
-        &mut st,
-        "d4_draft_receipts",
-        1,
-        vec![
-            d.op.clone(),
-            bytes(0xDD, 32),
-            d.email.clone(),
-            d.blob.clone(),
-            thread.clone(),
-            d.mailbox.clone(),
-            V::U(len),
-            V::T(NOW),
-            V::U(old),
-            V::U(next),
-        ],
-    );
     st
 }
 
@@ -3105,26 +2842,6 @@ fn a_draft_is_created_as_postgres_creates_it() {
         assert_eq!(
             state(m, e, ACCOUNT),
             drafted_state(&before, &reply, &thread, false)
-        );
-        // Its receipt, as receipt() reads it.
-        assert_eq!(
-            m.query(
-                e,
-                FRONTEND,
-                "draft_receipt",
-                &[a(id(ACCOUNT)), a(reply.op.clone())]
-            ),
-            vec![vec![
-                bytes(0xDD, 32),
-                reply.email.clone(),
-                reply.blob.clone(),
-                id(50),
-                id(DRAFTS),
-                V::U(reply.body.len() as u64),
-                V::T(NOW),
-                V::U(10),
-                V::U(11),
-            ]]
         );
         // A new conversation: no anchor found, a new thread.
         let mut fresh_draft = draft(2);
@@ -3261,14 +2978,6 @@ fn a_draft_s_guards_refuse_and_apply_nothing() {
             send_draft(m, db, e, &draft(1), &calls),
             refused_at(m, 0, "stale")
         );
-        // A receipt not one past its old sequence.
-        let (_, _, mut calls) = plan_draft(m, e, &draft(1), (BODY_CAP, BLOB_CAP));
-        let last = calls.len() - 1;
-        calls[last].1[9] = u(11);
-        assert_eq!(
-            send_draft(m, db, e, &draft(1), &calls),
-            refused_at(m, last as u16, "integrity")
-        );
         assert_eq!(state(m, e, ACCOUNT), before);
         // The body quota reached exactly, and the blob count one under its
         // cap, commit.
@@ -3279,42 +2988,6 @@ fn a_draft_s_guards_refuse_and_apply_nothing() {
         empty.body = vec![];
         let (_, _, calls) = plan_draft(m, e, &empty, (0, BLOB_CAP));
         ok(send_draft(m, db, e, &empty, &calls));
-    });
-}
-
-#[test]
-fn draft_receipts_sweep_one_page() {
-    with_clock(64, |m, db, e, _| {
-        draft_world(m, e);
-        for (age, range) in [
-            (60_000, 0..512),
-            (60_000, 512..1024),
-            (60_001, 1024..1088),
-            (60_002, 1088..1089),
-        ] {
-            let ops = A::Arr(range.map(|n| nid(0xEE, n)).collect());
-            ok(m.txn(
-                e,
-                OWNER,
-                &[("s4_draft_receipts", vec![a(id(ACCOUNT)), t(NOW - age), ops])],
-            ));
-        }
-        let d = draft(1);
-        let (_, _, calls) = plan_draft(m, e, &d, (BODY_CAP, BLOB_CAP));
-        ok(send_draft(m, db, e, &d, &calls));
-        let left = m.all(e, OWNER, "d4_draft_receipts", &[a(id(ACCOUNT))]);
-        assert_eq!(left.len(), 1026);
-        let at = |age| left.iter().filter(|r| r[7] == V::T(NOW - age)).count();
-        assert_eq!(at(60_000), 1024);
-        assert_eq!(at(60_001), 1);
-        assert_eq!(at(0), 1);
-        let d = draft(2);
-        let (_, _, calls) = plan_draft(m, e, &d, (BODY_CAP, BLOB_CAP));
-        ok(send_draft(m, db, e, &d, &calls));
-        let left = m.all(e, OWNER, "d4_draft_receipts", &[a(id(ACCOUNT))]);
-        let at = |age| left.iter().filter(|r| r[7] == V::T(NOW - age)).count();
-        assert_eq!(at(60_001), 0);
-        assert_eq!(at(60_000), 1024);
     });
 }
 
@@ -3504,36 +3177,17 @@ fn pg_filing(st: &mut State, email: &V, movement: Option<(&V, &V)>) -> (u8, bool
 }
 
 /// td-mta's port: the reads in one snapshot decide as apply does,
-/// then one Txn of 4a's statements.
+/// then one Txn of 4a's statements when there is something to write.
 fn plan_filing(
     m: &mut Mta<'_>,
     e: &Eng<'_>,
-    op: &V,
     email: &V,
     movement: Option<(&V, &V)>,
 ) -> (u8, Vec<(&'static str, Vec<A>)>) {
     let acct = || a(id(ACCOUNT));
     let old = m.query(e, FRONTEND, "account_state", &[acct()])[0][0].u();
     let one = || arr(std::slice::from_ref(email));
-    let receipt = |next: u64, result: u8| {
-        (
-            "flag_receipt_add",
-            vec![
-                acct(),
-                u(next),
-                a(op.clone()),
-                a(bytes(0xF1, 32)),
-                u(old),
-                a(V::By(vec![result])),
-            ],
-        )
-    };
-    let quiet = |result: u8| {
-        (
-            result,
-            vec![begin(ACCOUNT, old, false), receipt(old, result)],
-        )
-    };
+    let quiet = |result: u8| (result, vec![]);
     if m.query(e, FRONTEND, "emails_changed", &[acct(), one()])
         .is_empty()
     {
@@ -3572,7 +3226,7 @@ fn plan_filing(
         return quiet(1);
     }
     let next = old + 1;
-    let mut calls = vec![begin(ACCOUNT, old, true)];
+    let mut calls = vec![begin(ACCOUNT, old)];
     if let Some((source, destination)) = movement {
         calls.push((
             "memberships_remove",
@@ -3596,7 +3250,7 @@ fn plan_filing(
             vec![acct(), u(next), u(1), arr(&touched)],
         ));
     }
-    calls.push(receipt(next, 1));
+
     (1, calls)
 }
 
@@ -3673,8 +3327,7 @@ fn filing_is_postgres_s_from_4a_s_statements() {
             ),
             ("nothing to do", id(1), None, 1, false),
         ];
-        for (n, (what, email, movement, result, advances)) in cases.into_iter().enumerate() {
-            let op = nid(0xF0, n as u16);
+        for (what, email, movement, result, advances) in cases {
             let before = state(m, e, ACCOUNT);
             let mut want = before.clone();
             assert_eq!(
@@ -3682,30 +3335,19 @@ fn filing_is_postgres_s_from_4a_s_statements() {
                 (result, advances),
                 "{what}"
             );
-            let old = sequence_of(&before);
             let next = sequence_of(&want);
-            add(
-                &mut want,
-                "dump_flag_receipts",
-                1,
-                vec![
-                    op.clone(),
-                    bytes(0xF1, 32),
-                    V::U(old),
-                    V::U(next),
-                    V::By(vec![result]),
-                    V::T(NOW),
-                ],
-            );
-            let (got, calls) = plan_filing(m, e, &op, &email, movement);
+            let (got, calls) = plan_filing(m, e, &email, movement);
             assert_eq!(got, result, "{what}");
-            assert_eq!(ok(m.txn(e, FRONTEND, &calls)), [vec![V::U(next)]], "{what}");
+            assert_eq!(calls.is_empty(), !advances, "{what}");
+            if advances {
+                assert_eq!(ok(m.txn(e, FRONTEND, &calls)), [vec![V::U(next)]], "{what}");
+            }
             assert_eq!(state(m, e, ACCOUNT), want, "{what}");
         }
         // A source membership gone since the snapshot: Integrity, the
         // Txn undone.
         let before = state(m, e, ACCOUNT);
-        let (_, mut calls) = plan_filing(m, e, &id(0xF9), &id(3), Some((&archive, &inbox)));
+        let (_, mut calls) = plan_filing(m, e, &id(3), Some((&archive, &inbox)));
         assert_eq!(calls[1].0, "memberships_remove");
         calls[1].1[2] = a(id(EMPTY));
         assert_eq!(m.txn(e, FRONTEND, &calls), refused_at(m, 1, "integrity"));

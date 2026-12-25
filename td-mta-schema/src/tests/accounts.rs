@@ -444,7 +444,7 @@ fn an_account_is_created_as_postgres_creates_it() {
             )]
         }));
         ok(m.txn(e, OWNER, &[publish_call(0x51, 0xD5, 0, 0x70, 0xC1)]));
-        let begin = vec![a(id(1)), u(1), a(V::B(true)), u(1), a(v), a(id(0x21))];
+        let begin = vec![a(id(1)), u(1), u(1), a(v), a(id(0x21))];
         assert_eq!(
             ok(m.txn(e, FRONTEND, &[("publish_begin", begin)])),
             [vec![V::U(2)]]
@@ -948,10 +948,10 @@ fn devices_are_revoked_as_postgres_revokes_them() {
         let begin = |dev: V| {
             (
                 "publish_begin",
-                vec![a(id(1)), u(1), a(V::B(false)), u(1), a(v.clone()), a(dev)],
+                vec![a(id(1)), u(1), u(1), a(v.clone()), a(dev)],
             )
         };
-        assert_eq!(ok(m.txn(e, FRONTEND, &[begin(did(3))])), [vec![V::U(1)]]);
+        assert_eq!(ok(m.txn(e, FRONTEND, &[begin(did(3))])), [vec![V::U(2)]]);
         assert_eq!(check(m, e, 1, &did(3), &op3, &d1), Dev::Recorded);
         assert_eq!(
             m.txn(e, FRONTEND, &[begin(did(3))]),

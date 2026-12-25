@@ -2615,14 +2615,7 @@ fn a_claim_s_guards_refuse_and_apply_nothing() {
 fn begin(old: u64) -> (&'static str, Vec<A>) {
     (
         "publish_begin",
-        vec![
-            a(id(ACCOUNT)),
-            u(old),
-            a(V::B(true)),
-            u(1),
-            a(id(VERSION)),
-            a(id(DEVICE)),
-        ],
+        vec![a(id(ACCOUNT)), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
     )
 }
 
@@ -3126,8 +3119,7 @@ struct DestroyPlan {
 /// email_memberships, email_keywords and email_anchors read; then
 /// publish_begin, email_destroy 16 narrow emails a call and
 /// email_destroy_wide a wide one, the change ordinals in call order,
-/// mailboxes_touch, threads_settle 64 a call, blobs_retire 16 a call
-/// and flag_receipt_add.
+/// mailboxes_touch, threads_settle 64 a call and blobs_retire 16 a call.
 fn plan_destroy(m: &mut Mta<'_>, e: &Eng<'_>, emails: &[V]) -> DestroyPlan {
     use crate::fit::{
         destroys_wide, DestroyBatch, RETIRE_CALL_BLOBS, SETTLE_CALL_THREADS, TOUCH_CALL_MAILBOXES,
@@ -3224,17 +3216,6 @@ fn plan_destroy(m: &mut Mta<'_>, e: &Eng<'_>, emails: &[V]) -> DestroyPlan {
     for chunk in blobs.chunks(RETIRE_CALL_BLOBS as usize) {
         calls.push(("blobs_retire", vec![acct(), u(next), arr(chunk)]));
     }
-    calls.push((
-        "flag_receipt_add",
-        vec![
-            acct(),
-            u(next),
-            a(id(0xD0)),
-            a(bytes(0xD1, 32)),
-            u(old),
-            a(V::By(vec![1; emails.len()])),
-        ],
-    ));
     assert_eq!(fit.calls(), Some(calls.len() as u64), "the fit's calls");
     DestroyPlan { calls, fit }
 }
@@ -3344,20 +3325,6 @@ fn seed_destroy(
     emails
 }
 
-/// 64 flag receipts past their 60 s, which flag_receipt_add deletes
-/// before its insert: the reserve fit.rs RECEIPT_ROWS holds.
-fn seed_expired_receipts(m: &mut Mta<'_>, e: &mut Eng<'_>) {
-    let ops: Vec<V> = (0..64u16).map(|n| nid(n, 0xEE)).collect();
-    ok(m.txn(
-        e,
-        OWNER,
-        &[(
-            "seed_flag_receipts",
-            vec![a(id(ACCOUNT)), t(NOW - 60_001), A::Arr(ops)],
-        )],
-    ));
-}
-
 #[test]
 fn a_destroy_detects_an_oversized_import_before_deletion() {
     with_world(48, |m, db, e, _| {
@@ -3419,8 +3386,8 @@ fn a_destroy_counts_and_removes_all_keywords_after_both_flags() {
 /// the fit, and as many by td-db, and commits: 256 emails of their own
 /// threads and blobs, each with its authentication's five rows and its
 /// blob's seven derived rows (1,024 blob changes, a Txn's most), one
-/// of them wide by its 978 keywords, holding 633 memberships over four
-/// mailboxes, 64 receipts expired. One keyword more is 8,193 by the
+/// of them wide by its 979 keywords, holding 649 memberships over four
+/// mailboxes. One keyword more is 8,193 by the
 /// fit, refused; sent anyway, td-db ends it Budget, nothing applied.
 #[test]
 fn the_largest_fitting_destroy_commits() {
@@ -3429,11 +3396,11 @@ fn the_largest_fitting_destroy_commits() {
         let boxes = [
             (id(INBOX), 0..256),
             (id(ARCHIVE), 0..256),
-            (id(DRAFTS), 0..120),
+            (id(DRAFTS), 0..136),
             (id(EMPTY), 0..1),
         ];
         let emails = seed_destroy(m, db, e, 256, &boxes, true);
-        let words: Vec<V> = (0..978).map(|n| txt(&format!("w{n:03}"))).collect();
+        let words: Vec<V> = (0..979).map(|n| txt(&format!("w{n:03}"))).collect();
         for chunk in words.chunks(300) {
             ok(m.txn(
                 e,
@@ -3452,14 +3419,13 @@ fn the_largest_fitting_destroy_commits() {
                 vec![acct(), a(emails[1].clone()), A::Arr(vec![txt("$flagged")])],
             )],
         ));
-        seed_expired_receipts(m, e);
         super::counters::assert_counted(m, e, &id(ACCOUNT), "seeded");
         let fit = crate::fit::DestroyBatch {
             emails: 256,
             wide: 1,
-            memberships: 633,
-            mailbox_threads: 633,
-            keywords: 979,
+            memberships: 649,
+            mailbox_threads: 649,
+            keywords: 980,
             mailboxes: 4,
             threads: 256,
             blobs: 256,
@@ -3469,7 +3435,7 @@ fn the_largest_fitting_destroy_commits() {
         assert_eq!(p.fit, fit);
         assert_eq!(
             (p.fit.rows(), p.fit.calls(), p.fit.blob_changes()),
-            (Some(8_193), Some(40), Some(1_024))
+            (Some(8_193), Some(39), Some(1_024))
         );
         assert!(!p.fit.fits(), "one row past");
         let before = state(m, e, ACCOUNT);
@@ -3507,16 +3473,15 @@ fn the_largest_fitting_destroy_commits() {
         assert!(dump(m, e, "d2_dkim", ACCOUNT).is_empty());
         assert!(dump(m, e, "d2_fields", ACCOUNT).is_empty());
         assert!(dump(m, e, "d2_search", ACCOUNT).is_empty());
-        assert_eq!(m.query(e, OWNER, "dump_flag_receipts", &[acct()]).len(), 1);
         super::counters::assert_counted(m, e, &id(ACCOUNT), "destroyed");
     });
 }
 
 /// The counters review's example: 256 emails of their own threads, each
-/// in seven mailboxes, with nothing else, are 11,856 rows by the fit,
-/// which reserves their cascades and expired receipts, and refuses
-/// them; sent anyway, their 8,720 rows end Budget, nothing applied. 176
-/// of them fit (8,176 rows) and commit.
+/// in seven mailboxes, with nothing else, are 11,791 rows by the fit,
+/// which reserves their cascades, and refuses
+/// them; sent anyway, their 8,719 rows end Budget, nothing applied. 177
+/// of them fit (8,157 rows) and commit.
 #[test]
 fn a_destroy_of_emails_in_seven_mailboxes_is_refused() {
     with_world(64, |m, db, e, _| {
@@ -3537,7 +3502,7 @@ fn a_destroy_of_emails_in_seven_mailboxes_is_refused() {
         let emails = seed_destroy(m, db, e, 256, &boxes, false);
         let p = plan_destroy(m, e, &emails);
         assert_eq!((p.fit.memberships, p.fit.mailbox_threads), (1_792, 1_792));
-        assert_eq!(p.fit.rows(), Some(11_856));
+        assert_eq!(p.fit.rows(), Some(11_791));
         assert!(!p.fit.fits());
         let before = state(m, e, ACCOUNT);
         let end = m.txn(e, FRONTEND, &p.calls);
@@ -3546,15 +3511,15 @@ fn a_destroy_of_emails_in_seven_mailboxes_is_refused() {
             "{end:?}"
         );
         assert_eq!(state(m, e, ACCOUNT), before);
-        let p = plan_destroy(m, e, &emails[..177]);
-        assert_eq!(p.fit.rows(), Some(8_222));
+        let p = plan_destroy(m, e, &emails[..178]);
+        assert_eq!(p.fit.rows(), Some(8_203));
         assert!(!p.fit.fits());
-        let p = plan_destroy(m, e, &emails[..176]);
-        assert_eq!(p.fit.rows(), Some(8_176));
+        let p = plan_destroy(m, e, &emails[..177]);
+        assert_eq!(p.fit.rows(), Some(8_157));
         assert!(p.fit.fits());
         ok(m.txn(e, FRONTEND, &p.calls));
-        assert_eq!(dump(m, e, "d2_emails", ACCOUNT).len(), 6 + 80);
-        super::counters::assert_counted(m, e, &id(ACCOUNT), "176 destroyed");
+        assert_eq!(dump(m, e, "d2_emails", ACCOUNT).len(), 6 + 79);
+        super::counters::assert_counted(m, e, &id(ACCOUNT), "177 destroyed");
     });
 }
 
@@ -3567,19 +3532,18 @@ fn a_destroy_of_emails_in_seven_mailboxes_is_refused() {
 fn destroy_fit_sizes_are_the_planner_s() {
     use crate::fit::{
         destroys_wide, DestroyBatch, BLOB_CHANGES, DESTROY_CALL_EMAILS, DESTROY_KEYWORDS,
-        DESTROY_MEMBERSHIPS, DESTROY_RECIPIENTS, RECEIPT_ROWS, RETIRE_CALL_BLOBS,
-        SETTLE_CALL_THREADS, TOUCH_CALL_MAILBOXES, TXN_BLOB_CHANGES, TXN_CALLS, TXN_ROW_WRITES,
+        DESTROY_MEMBERSHIPS, DESTROY_RECIPIENTS, RETIRE_CALL_BLOBS, SETTLE_CALL_THREADS,
+        TOUCH_CALL_MAILBOXES, TXN_BLOB_CHANGES, TXN_CALLS, TXN_ROW_WRITES,
     };
     assert_eq!(TXN_BLOB_CHANGES, td_db::blob::MAX_BLOB_CHANGES as u64);
     let src = source();
     let sch = schema(&src);
     let p = plans(&sch);
     let bound = |name: &str| p.statement(sch.statement(name).unwrap()).unwrap().bounds;
-    // A batch's rows beside publish_begin's and the receipt's reserve.
-    let own = |b: DestroyBatch| b.rows().unwrap() - 1 - RECEIPT_ROWS;
+    // A batch's rows beside publish_begin's.
+    let own = |b: DestroyBatch| b.rows().unwrap() - 1;
     assert_eq!(own(DestroyBatch::default()), 0);
     assert_eq!(bound("publish_begin").row_writes, 1);
-    assert_eq!(bound("flag_receipt_add").row_writes, RECEIPT_ROWS);
     // email_destroy: 16 emails at its bounds, a pair a membership.
     let n = DESTROY_CALL_EMAILS;
     let narrow = DestroyBatch {
@@ -3625,7 +3589,7 @@ fn destroy_fit_sizes_are_the_planner_s() {
     );
     assert_eq!(BLOB_CHANGES * 256, TXN_BLOB_CHANGES);
     // Calls never bind: 256 wide emails in 256 threads, mailboxes and
-    // blobs are 279.
+    // blobs are 278.
     let widest = DestroyBatch {
         emails: 256,
         wide: 256,
@@ -3634,7 +3598,7 @@ fn destroy_fit_sizes_are_the_planner_s() {
         blobs: 256,
         ..Default::default()
     };
-    assert_eq!(widest.calls(), Some(279));
+    assert_eq!(widest.calls(), Some(278));
     assert!(widest.calls().unwrap() <= TXN_CALLS);
     // `n` emails of their own threads and blobs, each in `k` of `k`
     // mailboxes and with `x` keyword, anchor or recipient rows.
@@ -3649,12 +3613,12 @@ fn destroy_fit_sizes_are_the_planner_s() {
         ..Default::default()
     };
     // One mailbox fits nine extra rows per email, two fit five.
-    assert_eq!(filed(256, 1, 9).rows(), Some(8_004));
+    assert_eq!(filed(256, 1, 9).rows(), Some(7_939));
     assert!(filed(256, 1, 9).fits() && !filed(256, 1, 10).fits());
-    assert_eq!(filed(256, 2, 5).rows(), Some(8_006));
+    assert_eq!(filed(256, 2, 5).rows(), Some(7_941));
     assert!(filed(256, 2, 5).fits() && !filed(256, 2, 6).fits());
-    assert_eq!(filed(238, 2, 8).rows(), Some(8_162));
-    assert!(filed(238, 2, 8).fits() && !filed(239, 2, 8).fits());
+    assert_eq!(filed(240, 2, 8).rows(), Some(8_165));
+    assert!(filed(240, 2, 8).fits() && !filed(241, 2, 8).fits());
     // Eight emails in 256 mailboxes fit if they share a thread.
     let eight = |threads: u64| DestroyBatch {
         emails: 8,
@@ -3668,7 +3632,7 @@ fn destroy_fit_sizes_are_the_planner_s() {
     };
     assert_eq!(
         (eight(8).rows(), eight(1).rows()),
-        (Some(8_914), Some(7_108))
+        (Some(8_849), Some(7_043))
     );
     assert!(!eight(8).fits() && eight(1).fits());
     // Nothing overflows, and more wide emails than emails is no fit.
@@ -3685,7 +3649,7 @@ fn destroy_fit_sizes_are_the_planner_s() {
     assert_eq!(odd.calls(), None);
     assert!(!odd.fits());
     assert!(DestroyBatch::default().fits());
-    assert_eq!(filed(0, 0, 0).rows(), Some(1 + RECEIPT_ROWS));
+    assert_eq!(filed(0, 0, 0).rows(), Some(1));
     assert!(filed(0, 0, 0).rows() < Some(TXN_ROW_WRITES));
     // Counts no snapshot reads are no fit: past td-mta's 256 emails or
     // mailboxes, or more threads, blobs or anchors than emails, or
@@ -3729,7 +3693,7 @@ fn destroy_fit_sizes_are_the_planner_s() {
 /// tree operations; then, given the row bound, the units td-mta caps
 /// at 256 (emails, their anchors, mailboxes, threads and blobs) at
 /// their caps and the rest at the highest operations a row of them,
-/// 32,725 at most. A schema change that costs a destroy more fails
+/// 32,682 at most. A schema change that costs a destroy more fails
 /// here. The planner's visits and log bytes cannot hold their margins
 /// (16 email_destroy calls alone plan 879,152 visits, each planned
 /// past its own deletes).
@@ -3737,8 +3701,8 @@ fn destroy_fit_sizes_are_the_planner_s() {
 fn a_fitting_destroy_s_tree_operations_are_within_a_txn_s() {
     use crate::fit::{
         DestroyBatch, DESTROY_CALL_EMAILS, DESTROY_EMAILS, DESTROY_KEYWORDS, DESTROY_MAILBOXES,
-        DESTROY_MEMBERSHIPS, DESTROY_RECIPIENTS, RECEIPT_ROWS, RETIRE_CALL_BLOBS,
-        SETTLE_CALL_THREADS, TOUCH_CALL_MAILBOXES, TXN_ROW_WRITES,
+        DESTROY_MEMBERSHIPS, DESTROY_RECIPIENTS, RETIRE_CALL_BLOBS, SETTLE_CALL_THREADS,
+        TOUCH_CALL_MAILBOXES, TXN_ROW_WRITES,
     };
     use td_db_client::schema::IndexKind;
     let src = source();
@@ -3768,7 +3732,7 @@ fn a_fitting_destroy_s_tree_operations_are_within_a_txn_s() {
     };
     let update = 1;
     // (tree operations, rows by the fit, cap) a unit.
-    let rows = |b: DestroyBatch| b.rows().unwrap() - 1 - RECEIPT_ROWS;
+    let rows = |b: DestroyBatch| b.rows().unwrap() - 1;
     let one = DestroyBatch::default();
     let membership = (
         put("memberships") + 2 * update,
@@ -3824,7 +3788,7 @@ fn a_fitting_destroy_s_tree_operations_are_within_a_txn_s() {
             + put("blob_search"),
         rows(DestroyBatch { blobs: 1, ..one }),
     );
-    let fixed = update + RECEIPT_ROWS * put("flag_receipts");
+    let fixed = update;
     // Each call at its most is its planned tree operations.
     let per_email = |m: u64, k: u64, r: u64| {
         m * (membership.0 + pair.0) + k * keyword.0 + anchor.0 + r * recipient.0 + email.0
@@ -3837,10 +3801,7 @@ fn a_fitting_destroy_s_tree_operations_are_within_a_txn_s() {
     assert_eq!(TOUCH_CALL_MAILBOXES * mailbox.0, planned("mailboxes_touch"));
     assert_eq!(SETTLE_CALL_THREADS * thread.0, planned("threads_settle"));
     assert_eq!(RETIRE_CALL_BLOBS * blob.0, planned("blobs_retire"));
-    assert_eq!(
-        fixed,
-        planned("publish_begin") + planned("flag_receipt_add")
-    );
+    assert_eq!(fixed, planned("publish_begin"));
     // The uncapped units' highest operations a row, n/d.
     let mut ratio = (0, 1);
     for (c, r) in [membership, pair, keyword, recipient] {
@@ -3849,7 +3810,7 @@ fn a_fitting_destroy_s_tree_operations_are_within_a_txn_s() {
         }
     }
     let (n, d) = ratio;
-    let room = TXN_ROW_WRITES - 1 - RECEIPT_ROWS;
+    let room = TXN_ROW_WRITES - 1;
     let capped = [
         (email, DESTROY_EMAILS),
         (anchor, DESTROY_EMAILS),
@@ -3866,7 +3827,7 @@ fn a_fitting_destroy_s_tree_operations_are_within_a_txn_s() {
         most <= td_db::engine::MAX_TXN_OPS as u64,
         "a fitting destroy takes {most} tree operations at most"
     );
-    assert_eq!((ratio, blob, most), ((4, 3), (81, 9), 32_725));
+    assert_eq!((ratio, blob, most), ((4, 3), (81, 9), 32_682));
 }
 
 #[test]

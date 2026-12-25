@@ -123,69 +123,6 @@ command s8_reservations(account bytes(16), ids [bytes(16); 1024]) for owner {
             values ($account, x, x'00000000');
     }
 }
-command s8_flag_receipts(account bytes(16), at time, ids [bytes(16); 1024])
-        for owner {
-    for x in $ids {
-        insert flag_receipts (account, operation, request_digest, old_sequence,
-                new_sequence, results, created_at)
-            values ($account, x,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, 2, x'01', $at);
-    }
-}
-command s8_upload_receipts(account bytes(16), at time, ids [bytes(16); 1024])
-        for owner {
-    for x in $ids {
-        insert upload_receipts (account, operation, request_digest, blob_id,
-                length, created_at, expires_at, old_sequence, new_sequence)
-            values ($account, x,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                x, 1, $at, $at, 1, 2);
-    }
-}
-command s8_draft_receipts(account bytes(16), at time, ids [bytes(16); 1024])
-        for owner {
-    for x in $ids {
-        insert draft_receipts (account, operation, request_digest, email_id,
-                blob_id, thread_id, mailbox_id, length, created_at,
-                old_sequence, new_sequence)
-            values ($account, x,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                x, x, x, x, 1, $at, 1, 2);
-    }
-}
-command s8_mailbox_receipts(account bytes(16), at time, ids [bytes(16); 512])
-        for owner {
-    for x in $ids {
-        insert mailbox_create_receipts (account, operation, request_digest,
-                old_sequence, new_sequence, results, created_at)
-            values ($account, x,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, 2, x'01', $at);
-    }
-}
-command s8_submission_receipts(account bytes(16), at time,
-                               ids [bytes(16); 1024]) for owner {
-    for x in $ids {
-        insert submission_receipts (account, operation, request_digest,
-                submission_id, blob_id, length, send_at, expires_at,
-                old_sequence, new_sequence)
-            values ($account, x,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                x, x, 1, $at, $at, 1, 2);
-    }
-}
-command s8_cancel_receipts(account bytes(16), at time, ids [bytes(16); 1024])
-        for owner {
-    for x in $ids {
-        insert submission_cancel_receipts (account, operation, request_digest,
-                submission_id, recipient_count, changed_count, completed_at,
-                old_sequence, new_sequence, created_at)
-            values ($account, x,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                x, 1, 0, 0, 1, 1, $at);
-    }
-}
 command s8_expiry_receipts(account bytes(16), at time, ids [bytes(16); 1024])
         for owner {
     for x in $ids {
@@ -195,16 +132,6 @@ command s8_expiry_receipts(account bytes(16), at time, ids [bytes(16); 1024])
             values ($account, x,
                 x'8888888888888888888888888888888888888888888888888888888888888888',
                 x, 1, 0, $at, 1, 2);
-    }
-}
-command s8_attempt_receipts(account bytes(16), phase u8,
-                            ids [bytes(16); 1024]) for owner {
-    for x in $ids {
-        insert attempt_phase_receipts (account, attempt_id, phase,
-                request_digest, recipient_count, old_sequence, new_sequence)
-            values ($account, x, case when $phase = 3 then 3 else 2 end,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, 1, 2);
     }
 }
 command s8_mailboxes(account bytes(16), ids [bytes(16); 1024]) for owner {
@@ -230,24 +157,6 @@ command s8_settle(account bytes(16), submission bytes(16)) for owner {
         where account = $account and submission_id = $submission
         limit 8;
 }
-command s8_rcpt_receipts(account bytes(16), ids [bytes(16); 1024]) for owner {
-    for x in $ids {
-        insert attempt_rcpt_receipts (account, attempt_id, phase, request_digest,
-                recipient_count, old_sequence, new_sequence)
-            values ($account, x, 6,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, 1, 2);
-    }
-}
-command s8_command_receipts(account bytes(16), ids [bytes(16); 1024]) for owner {
-    for x in $ids {
-        insert attempt_command_receipts (account, attempt_id, phase, request_digest,
-                recipient_count, old_sequence, new_sequence)
-            values ($account, x, 7,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, 1, 2);
-    }
-}
 command s8_acceptance_receipts(account bytes(16), ids [bytes(16); 1024]) for owner {
     for x in $ids {
         insert attempt_acceptance_receipts (account, attempt_id, phase, request_digest,
@@ -255,25 +164,6 @@ command s8_acceptance_receipts(account bytes(16), ids [bytes(16); 1024]) for own
             values ($account, x, 4,
                 x'8888888888888888888888888888888888888888888888888888888888888888',
                 1, 1, 2);
-    }
-}
-command s8_refusal_receipts(account bytes(16), ids [bytes(16); 1024]) for owner {
-    for x in $ids {
-        insert attempt_refusal_receipts (account, attempt_id, phase, request_digest,
-                recipient_count, old_sequence, new_sequence)
-            values ($account, x, 5,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, 1, 2);
-    }
-}
-command s8_recovery_receipts(account bytes(16), ids [bytes(16); 1024])
-        for owner {
-    for x in $ids {
-        insert attempt_recovery_receipts (account, operation, request_digest,
-                attempt_id, recipient_count, old_sequence, new_sequence)
-            values ($account, x,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                x, 1, 1, 2);
     }
 }
 query d8_expiry_scan(account bytes(16), cutoff time) for owner {
@@ -1395,48 +1285,27 @@ fn seed_ids(
 }
 
 #[test]
-fn the_ledgers_live_counts_are_postgres_s() {
+fn the_expiry_ledger_s_live_count_is_postgres_s() {
     with_world(64, |m, _db, e, _| {
         let acct = || a(id(ACCOUNT));
-        // Each swept ledger: three rows a millisecond past its cutoff
-        // never counted, then 1,024, 1,025 and 1,026 at the cutoff
-        // counted to the cap + 1 of 1,025.
-        for (seed, name) in [
-            ("s8_upload_receipts", "capacity_upload_receipts"),
-            ("s8_draft_receipts", "capacity_draft_receipts"),
-            ("s8_submission_receipts", "capacity_submission_receipts"),
-            ("s8_flag_receipts", "capacity_flag_receipts"),
-            ("s8_mailbox_receipts", "capacity_mailbox_create_receipts"),
-            ("s8_cancel_receipts", "capacity_cancel_receipts"),
-            ("s8_expiry_receipts", "capacity_expiry_receipts"),
-        ] {
-            seed_ids(m, e, 0, 3, 0xEE, |ids| {
-                (seed, vec![acct(), t(CUTOFF - 1), ids])
+        // Three rows a millisecond past the cutoff never counted, then
+        // 1,024, 1,025 and 1,026 at the cutoff counted to the cap + 1
+        // of 1,025.
+        seed_ids(m, e, 0, 3, 0xEE, |ids| {
+            ("s8_expiry_receipts", vec![acct(), t(CUTOFF - 1), ids])
+        });
+        let mut live = 0;
+        for n in [1024, 1, 1] {
+            seed_ids(m, e, live, n, 0x01, |ids| {
+                ("s8_expiry_receipts", vec![acct(), t(CUTOFF), ids])
             });
-            let mut live = 0;
-            for n in [1024, 1, 1] {
-                seed_ids(m, e, live, n, 0x01, |ids| {
-                    (seed, vec![acct(), t(CUTOFF), ids])
-                });
-                live += n;
-                let got = count(m, e, name, &[acct(), t(CUTOFF)]).0;
-                assert_eq!(got, bounded(u64::from(live), 1024), "{name} at {live}");
-            }
+            live += n;
+            let got = count(m, e, "capacity_expiry_receipts", &[acct(), t(CUTOFF)]).0;
+            assert_eq!(got, bounded(u64::from(live), 1024), "at {live}");
         }
-        // The age index skips 4,200 expired rows in front of 30 live ones.
+        // The age index skips 4,200 expired rows between live ones.
         let big = || a(id(OTHER));
         ok(m.txn(e, OWNER, &[("s8_accounts", vec![u(4), ids(&[OTHER])])]));
-        seed_ids(m, e, 0, 4200, 0x02, |ids| {
-            ("s8_upload_receipts", vec![big(), t(CUTOFF - 1), ids])
-        });
-        seed_ids(m, e, 4200, 30, 0x02, |ids| {
-            ("s8_upload_receipts", vec![big(), t(CUTOFF), ids])
-        });
-        let (got, cuts) = count(m, e, "capacity_upload_receipts", &[big(), t(CUTOFF)]);
-        assert_eq!(got, 30);
-        assert_eq!(cuts, 0);
-        // A residual count must still carry its partial result over
-        // scan cuts. Keep live rows on both sides of the expired run.
         for (start, n, at) in [(0, 10, CUTOFF), (10, 4200, CUTOFF - 1), (4210, 20, CUTOFF)] {
             seed_ids(m, e, start, n, 0x03, |ids| {
                 ("s8_expiry_receipts", vec![big(), t(at), ids])
@@ -1445,6 +1314,8 @@ fn the_ledgers_live_counts_are_postgres_s() {
         let (got, cuts) = count(m, e, "capacity_expiry_receipts", &[big(), t(CUTOFF)]);
         assert_eq!(got, 30);
         assert_eq!(cuts, 0);
+        // A residual count must still carry its partial result over
+        // scan cuts.
         let (scanned, cuts) = count(m, e, "d8_expiry_scan", &[big(), t(CUTOFF)]);
         assert_eq!(scanned, got);
         assert!(cuts > 0);
@@ -1459,15 +1330,11 @@ fn the_account_counts_are_postgres_s() {
         let plain: &[(&str, &str, u64)] = &[
             ("s8_mailboxes", "capacity_mailboxes", 256),
             ("s8_attempts_active", "capacity_attempts", 1024),
-            ("s8_rcpt_receipts", "capacity_rcpt_receipts", 1024),
-            ("s8_command_receipts", "capacity_command_receipts", 1024),
             (
                 "s8_acceptance_receipts",
                 "capacity_acceptance_receipts",
                 1024,
             ),
-            ("s8_refusal_receipts", "capacity_refusal_receipts", 1024),
-            ("s8_recovery_receipts", "capacity_recovery_receipts", 1024),
         ];
         // The fixture's four mailboxes count too.
         let mut have: BTreeMap<&str, u64> = BTreeMap::new();
@@ -1511,20 +1378,6 @@ fn the_account_counts_are_postgres_s() {
                 count(m, e, "capacity_route_owners", &[acct()]).0,
                 bounded(u64::from(n), 1024)
             );
-        }
-        // Phase receipts, phases 2 and 3 together, to 2,048 + 1.
-        seed_ids(m, e, 0, 1024, 0x04, |ids| {
-            ("s8_attempt_receipts", vec![acct(), u(2), ids])
-        });
-        seed_ids(m, e, 0, 1024, 0x04, |ids| {
-            ("s8_attempt_receipts", vec![acct(), u(3), ids])
-        });
-        assert_eq!(count(m, e, "capacity_phase_receipts", &[acct()]).0, 2048);
-        for (k, want) in [(1024u16, 2049), (1025, 2049)] {
-            seed_ids(m, e, k, 1, 0x04, |ids| {
-                ("s8_attempt_receipts", vec![acct(), u(2), ids])
-            });
-            assert_eq!(count(m, e, "capacity_phase_receipts", &[acct()]).0, want);
         }
     });
 }

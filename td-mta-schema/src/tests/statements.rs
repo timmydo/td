@@ -231,21 +231,6 @@ query tally_joined(account bytes(16), seq u64, after_email bytes(16),
         and (m.email_id, m.mailbox_id) >= ($after_email, $after_mailbox)
     order by key limit 4096
 }
-command seed_flag_receipts(account bytes(16), at time,
-                           ops [bytes(16); 1024]) for owner {
-    for op in $ops {
-        insert flag_receipts (account, operation, request_digest,
-                old_sequence, new_sequence, results, created_at)
-            values ($account, op,
-                x'8888888888888888888888888888888888888888888888888888888888888888',
-                1, 2, x'01', $at);
-    }
-}
-query dump_flag_receipts(account bytes(16)) for owner {
-    select operation, request_digest, old_sequence, new_sequence, results,
-        created_at
-    from flag_receipts where account = $account order by key limit 4096
-}
 query dump_changes(account bytes(16)) for owner {
     select sequence, operation, kind, action, object from changes
     where account = $account order by key limit 4096
@@ -746,43 +731,18 @@ type Update = (u8, Option<bool>, Option<bool>, Option<u8>);
 struct Planned {
     results: Vec<u8>,
     calls: Vec<(&'static str, Vec<A>)>,
-    /// The operation's flag_receipts row, when it has one: td-mta
-    /// answers from it and plans nothing.
-    receipt: Option<Vec<V>>,
-    digest: V,
     /// The publication's counts, which td-mta's fit holds to one Txn
     /// (else it refuses the batch Capacity).
     fit: crate::fit::FlagBatch,
 }
 
-/// The digest of a batch, as td-mta's request digest stands for it.
-fn batch_digest(updates: &[Update]) -> V {
-    let flag = |v: Option<bool>| v.map_or(0, |b| 1 + u8::from(b));
-    let bytes: Vec<u8> = updates
-        .iter()
-        .flat_map(|u| [u.0, flag(u.1), flag(u.2), u.3.unwrap_or(0)])
-        .collect();
-    V::By(td_db::checksum::sha256(&bytes).to_vec())
-}
-
 /// td-mta's port of publish_record's checks and plan, over one
 /// snapshot: the queries here stand for its unnest .. LEFT JOIN
 /// LATERAL query and its affected-mailbox query.
-fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Update]) -> Planned {
+fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, updates: &[Update]) -> Planned {
     let acct = || a(id(ACCOUNT));
     let state = m.query(e, FRONTEND, "account_state", &[acct()]);
     let old = state[0][0].u();
-    let digest = batch_digest(updates);
-    let receipt = m.query(e, FRONTEND, "flag_receipt", &[acct(), a(id(op))]);
-    if let Some(r) = receipt.into_iter().next() {
-        return Planned {
-            results: r[3].by().to_vec(),
-            calls: vec![],
-            receipt: Some(r),
-            digest,
-            fit: crate::fit::FlagBatch::default(),
-        };
-    }
     let sel = m.query(e, FRONTEND, "selection_state", &[]);
     let (generation, version) = (sel[0][0].u(), sel[0][1].clone());
     let cred = m.query(e, FRONTEND, "device_credential", &[acct(), a(id(device))]);
@@ -873,19 +833,13 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Updat
     }
     let advance = !changed.is_empty();
     let next = old + u64::from(advance);
-    let mut calls: Vec<(&'static str, Vec<A>)> = vec![(
-        "publish_begin",
-        vec![
-            acct(),
-            u(old),
-            a(V::B(advance)),
-            u(generation),
-            a(version),
-            a(id(device)),
-        ],
-    )];
+    let mut calls: Vec<(&'static str, Vec<A>)> = vec![];
     let mut fit = crate::fit::FlagBatch::default();
     if advance {
+        calls.push((
+            "publish_begin",
+            vec![acct(), u(old), u(generation), a(version), a(id(device))],
+        ));
         calls.push(("emails_touch", vec![acct(), u(next), ids(&changed)]));
         // The membership calls, then the keyword calls, as
         // publish_record orders its statements.
@@ -951,22 +905,9 @@ fn plan_flags(m: &mut Mta<'_>, e: &Eng<'_>, device: u8, op: u8, updates: &[Updat
             ));
         }
     }
-    calls.push((
-        "flag_receipt_add",
-        vec![
-            acct(),
-            u(next),
-            a(id(op)),
-            a(digest.clone()),
-            u(old),
-            a(V::By(results.clone())),
-        ],
-    ));
     Planned {
         results,
         calls,
-        receipt: None,
-        digest,
         fit,
     }
 }
@@ -993,14 +934,13 @@ fn dumps(m: &mut Mta<'_>, e: &Eng<'_>) -> Vec<Vec<Vec<V>>> {
         m.query(e, OWNER, "dump_keywords", &acct),
         m.query(e, OWNER, "dump_emails", &acct),
         m.query(e, OWNER, "mailbox_list", &acct),
-        m.query(e, OWNER, "dump_flag_receipts", &acct),
     ]
 }
 
 #[test]
 fn flag_publication_writes_what_postgres_writes() {
     with_fixture(|m, _, e, _| {
-        let p = plan_flags(m, e, DEVICE, 1, BATCH);
+        let p = plan_flags(m, e, DEVICE, BATCH);
         // publish_record's results bytes: Updated 1, NotFound 2,
         // InvalidMailbox 3.
         assert_eq!(p.results, [1, 1, 2, 1, 3, 1]);
@@ -1071,47 +1011,10 @@ fn flag_publication_writes_what_postgres_writes() {
             .collect();
         assert_eq!(changed, [V::U(11), V::U(11), V::U(11), V::U(11)]);
 
-        // Its receipt: receipt() and inspect_batch read the old and new
-        // sequence and the results by the operation.
-        let receipt = vec![
-            p.digest.clone(),
-            V::U(10),
-            V::U(11),
-            V::By(vec![1, 1, 2, 1, 3, 1]),
-        ];
-        let op = |n: u8| [a(id(ACCOUNT)), a(id(n))];
-        assert_eq!(
-            m.query(e, OWNER, "flag_receipt", &op(1)),
-            std::slice::from_ref(&receipt)
-        );
-        // The operation again is answered from it, whatever the role or
-        // op id of the Txn that wrote it; td-mta refuses another
-        // digest (Conflict).
-        let resent = plan_flags(m, e, DEVICE, 1, BATCH);
-        assert_eq!(resent.receipt, Some(receipt));
-        assert!(resent.calls.is_empty());
-        let other = plan_flags(m, e, DEVICE, 1, &BATCH[..1]);
-        assert_ne!(Some(&other.digest), other.receipt.as_ref().map(|r| &r[0]));
-        // The same batch under a new operation changes nothing: the
-        // sequence stays, and only its receipt is written, at
-        // PostgreSQL's next == old.
-        let before = dumps(m, e);
-        let again = plan_flags(m, e, DEVICE, 2, BATCH);
+        // The same batch again changes nothing, and nothing is sent.
+        let again = plan_flags(m, e, DEVICE, BATCH);
         assert_eq!(again.results, [1, 1, 2, 1, 3, 1]);
-        let names: Vec<&str> = again.calls.iter().map(|c| c.0).collect();
-        assert_eq!(names, ["publish_begin", "flag_receipt_add"]);
-        assert_eq!(ok(m.txn(e, FRONTEND, &again.calls)), [vec![V::U(11)]]);
-        let after = dumps(m, e);
-        assert_eq!(after[..6], before[..6]);
-        assert_eq!(
-            m.query(e, OWNER, "flag_receipt", &op(2)),
-            [vec![
-                again.digest,
-                V::U(11),
-                V::U(11),
-                V::By(vec![1, 1, 2, 1, 3, 1])
-            ]]
-        );
+        assert!(again.calls.is_empty());
     });
 }
 
@@ -1121,9 +1024,9 @@ fn flag_publication_writes_what_postgres_writes() {
 /// from one of 256 mailboxes to the next, so that every mailbox loses
 /// an email and gains one, and sets or clears `$seen` or `$flagged`.
 /// That is publish_begin, emails_touch, 256 memberships_remove and 256
-/// memberships_add calls, four keyword calls, mailboxes_touch and
-/// flag_receipt_add: 520 calls, td-db's most, and 3,394 rows by
-/// td-mta's fit (fit.rs). One call more is not a Txn a client sends.
+/// memberships_add calls, four keyword calls and mailboxes_touch: 519
+/// calls, one below td-db's most, and 3,329 rows by
+/// td-mta's fit (fit.rs). Two calls more are not a Txn a client sends.
 #[test]
 fn the_largest_flag_batch_is_one_txn() {
     with_fixture(|m, db, e, _| {
@@ -1190,7 +1093,6 @@ fn the_largest_flag_batch_is_one_txn() {
                 vec![
                     acct(),
                     u(old),
-                    a(V::B(true)),
                     u(sel[0][0].u()),
                     a(sel[0][1].clone()),
                     a(id(DEVICE)),
@@ -1240,18 +1142,7 @@ fn the_largest_flag_batch_is_one_txn() {
                 A::Arr((0..N).map(ring).collect()),
             ],
         ));
-        calls.push((
-            "flag_receipt_add",
-            vec![
-                acct(),
-                u(next),
-                a(id(1)),
-                a(bytes(0xD1, 32)),
-                u(old),
-                a(V::By(vec![1; N])),
-            ],
-        ));
-        assert_eq!(calls.len(), td_db_client::wire::CALLS_MAX);
+        assert_eq!(calls.len(), td_db_client::wire::CALLS_MAX - 1);
         // td-mta's fit: 256 emails moved, 128 of them turning read or
         // unread in their target, 256 keyword rows.
         let fit = crate::fit::FlagBatch {
@@ -1265,12 +1156,12 @@ fn the_largest_flag_batch_is_one_txn() {
             mailboxes_left: N as u64,
             mailboxes_gained: N as u64,
         };
-        assert_eq!((fit.rows(), fit.calls()), (Some(3_394), Some(520)));
+        assert_eq!((fit.rows(), fit.calls()), (Some(3_329), Some(519)));
         assert!(fit.fits());
 
         let before = dumps(m, e);
         let mut over = calls.clone();
-        over.push(calls[1].clone());
+        over.extend([calls[1].clone(), calls[1].clone()]);
         assert_eq!(
             m.txn(e, FRONTEND, &over),
             End::Other("NotSent(Range(\"calls\"))".into())
@@ -1317,22 +1208,13 @@ fn the_largest_flag_batch_is_one_txn() {
         }));
         assert_eq!(m.query(e, OWNER, "dump_changes", &acct1), want);
         super::counters::assert_counted(m, e, &id(ACCOUNT), "the largest batch");
-        assert_eq!(
-            m.query(e, OWNER, "flag_receipt", &[acct(), a(id(1))]),
-            [vec![
-                bytes(0xD1, 32),
-                V::U(old),
-                V::U(next),
-                V::By(vec![1; N])
-            ]]
-        );
     });
 }
 
 /// The mailbox counts make a flag batch's row writes depend on its
 /// emails' memberships, and td-mta's fit (fit.rs) holds a batch to one
-/// Txn: 16 unread emails holding 3,783 memberships over 256 mailboxes,
-/// `$seen` set on all of them, are 8,192 rows by the fit and commit,
+/// Txn: 16 unread emails holding 3,815 memberships over 256 mailboxes,
+/// `$seen` set on all of them, are 8,191 rows by the fit and commit,
 /// as does clearing it; one membership more is refused by the fit; and
 /// 16 emails in each of 256 mailboxes, which td-mta must refuse
 /// Capacity, end Budget when sent, their `$seen` calls split as the fit
@@ -1403,8 +1285,8 @@ fn a_flag_batch_fits_one_txn_by_its_memberships() {
                 ok(m.txn(e, OWNER, chunk));
             }
         };
-        // 3,783 memberships: seven emails in 237 mailboxes, nine in 236.
-        let fitting = |k: usize| if k < 7 { 237 } else { 236 };
+        // 3,815 memberships: seven emails in 239 mailboxes, nine in 238.
+        let fitting = |k: usize| if k < 7 { 239 } else { 238 };
         file(m, e, &|_| 1, &fitting);
         let seen = |on: bool| -> Vec<Update> {
             mails.iter().map(|&x| (x, Some(on), None, None)).collect()
@@ -1412,14 +1294,14 @@ fn a_flag_batch_fits_one_txn_by_its_memberships() {
         let fit = crate::fit::FlagBatch {
             changed: 16,
             keyword_rows: 16,
-            seen_memberships: 3_783,
+            seen_memberships: 3_815,
             mailboxes: 256,
             keyword_calls: 4,
             ..Default::default()
         };
-        assert_eq!((fit.rows(), fit.calls()), (Some(8_192), Some(8)));
-        for (op, on) in [(1, true), (2, false)] {
-            let p = plan_flags(m, e, DEVICE, op, &seen(on));
+        assert_eq!((fit.rows(), fit.calls()), (Some(8_191), Some(7)));
+        for on in [true, false] {
+            let p = plan_flags(m, e, DEVICE, &seen(on));
             assert_eq!(p.fit, fit, "the fit's counts, $seen {on}");
             assert!(p.fit.fits());
             let names: Vec<&str> = p.calls.iter().map(|c| c.0).collect();
@@ -1432,20 +1314,20 @@ fn a_flag_batch_fits_one_txn_by_its_memberships() {
             ok(m.txn(e, FRONTEND, &p.calls));
             super::counters::assert_counted(m, e, &id(ACCOUNT), "the fitting batch");
         }
-        // One membership more: 8,194 rows by the fit, refused Capacity.
+        // One membership more: 8,193 rows by the fit, refused Capacity.
         file(m, e, &fitting, &|k| fitting(k) + usize::from(k == 0));
-        let p = plan_flags(m, e, DEVICE, 3, &seen(true));
-        assert_eq!(p.fit.seen_memberships, 3_784);
-        assert_eq!(p.fit.rows(), Some(8_194));
+        let p = plan_flags(m, e, DEVICE, &seen(true));
+        assert_eq!(p.fit.seen_memberships, 3_816);
+        assert_eq!(p.fit.rows(), Some(8_193));
         assert!(!p.fit.fits());
         // Sixteen emails in each of 256 mailboxes: 4,096 memberships,
         // five `$seen` calls of three emails' 768 and a sixth of one
-        // email's 256, 8,818 rows by the fit. Sent anyway, the Txn ends
+        // email's 256, 8,753 rows by the fit. Sent anyway, the Txn ends
         // Budget, nothing applied.
         file(m, e, &|k| fitting(k) + usize::from(k == 0), &|_| 256);
-        let p = plan_flags(m, e, DEVICE, 3, &seen(true));
+        let p = plan_flags(m, e, DEVICE, &seen(true));
         assert_eq!(p.fit.seen_memberships, 4_096);
-        assert_eq!((p.fit.rows(), p.fit.keyword_calls), (Some(8_818), 6));
+        assert_eq!((p.fit.rows(), p.fit.keyword_calls), (Some(8_753), 6));
         assert!(!p.fit.fits());
         let before = dumps(m, e);
         let end = m.txn(e, FRONTEND, &p.calls);
@@ -1487,8 +1369,8 @@ fn queued_foreign_keys_fit_both_server_limits() {
     assert_eq!(
         flags.foreign_keys().unwrap(),
         ForeignKeys {
-            checks: 2817,
-            bytes: 436272
+            checks: 2816,
+            bytes: 436224
         }
     );
     assert!(flags.fits());
@@ -1502,8 +1384,8 @@ fn queued_foreign_keys_fit_both_server_limits() {
     assert_eq!(
         destroy.foreign_keys().unwrap(),
         ForeignKeys {
-            checks: 2817,
-            bytes: 164912
+            checks: 2816,
+            bytes: 164864
         }
     );
     assert!(destroy.fits());
@@ -1537,7 +1419,6 @@ fn foreign_key_estimates_match_the_schema() {
         ("keywords_add", 256 * 2),
         ("keywords_remove", 0),
         ("mailboxes_touch", 256),
-        ("flag_receipt_add", 1),
         ("email_destroy", 16 * 5),
         ("email_destroy_wide", 5),
         ("threads_settle", 64 * 3),
@@ -1592,7 +1473,6 @@ fn foreign_key_estimates_match_the_schema() {
         "mailbox_threads",
         "thread_anchors",
         "smtp_receipt_recipients",
-        "flag_receipts",
     ] {
         assert_eq!(delete(name).checks, 0, "{name}");
     }
@@ -1600,19 +1480,18 @@ fn foreign_key_estimates_match_the_schema() {
         checks: terms.iter().map(|(n, k)| n * k.checks).sum(),
         bytes: terms.iter().map(|(n, k)| n * k.bytes).sum(),
     };
-    let base = insert("flag_receipts");
     let change = insert("changes");
     let flags = FlagBatch::default();
     let destroy = DestroyBatch::default();
-    assert_eq!(flags.foreign_keys(), Some(base));
-    assert_eq!(destroy.foreign_keys(), Some(base));
+    assert_eq!(flags.foreign_keys(), Some(total(&[])));
+    assert_eq!(destroy.foreign_keys(), Some(total(&[])));
     assert_eq!(
         FlagBatch {
             keyword_rows: 1,
             ..flags
         }
         .foreign_keys(),
-        Some(total(&[(1, base), (1, insert("keywords"))]))
+        Some(total(&[(1, insert("keywords"))]))
     );
     assert_eq!(
         FlagBatch {
@@ -1623,7 +1502,6 @@ fn foreign_key_estimates_match_the_schema() {
         }
         .foreign_keys(),
         Some(total(&[
-            (1, base),
             (3, change),
             (1, insert("memberships")),
             (1, insert("mailbox_threads")),
@@ -1640,7 +1518,6 @@ fn foreign_key_estimates_match_the_schema() {
         }
         .foreign_keys(),
         Some(total(&[
-            (1, base),
             (9, change),
             (3, delete("emails")),
             (2, delete("threads")),
@@ -1668,18 +1545,7 @@ fn flag_fit_reserves_the_full_keyword_keys() {
                 vec![a(id(ACCOUNT)), u(10), s(&format!("{n:0255}")), ids(emails)],
             )
         };
-        let mut calls = vec![(
-            "flag_receipt_add",
-            vec![
-                a(id(ACCOUNT)),
-                u(10),
-                a(id(9)),
-                a(bytes(1, 32)),
-                u(10),
-                a(V::By(vec![])),
-            ],
-        )];
-        calls.extend((0..140).map(|i| add(i, &[1, 2, 3, 4, 5, 6])));
+        let mut calls: Vec<_> = (0..140).map(|i| add(i, &[1, 2, 3, 4, 5, 6])).collect();
         calls.push(add(140, &[1]));
         let before = dumps(m, e);
         let end = m.txn(e, FRONTEND, &calls);
@@ -1699,7 +1565,7 @@ fn flag_fit_sizes_are_fit_rs_s() {
     use crate::fit::{FlagBatch, TXN_CALLS, TXN_ROW_WRITES};
     assert_eq!(TXN_ROW_WRITES, td_db::txn::MAX_ROW_WRITES);
     assert_eq!(TXN_CALLS, td_db_client::wire::CALLS_MAX as u64);
-    // 256 emails' `$seen`, no moves: 3,423 memberships fit, 3,424 not.
+    // 256 emails' `$seen`, no moves: 3,455 memberships fit, 3,456 not.
     let flip = |held| FlagBatch {
         changed: 256,
         keyword_rows: 256,
@@ -1708,9 +1574,9 @@ fn flag_fit_sizes_are_fit_rs_s() {
         keyword_calls: 4,
         ..Default::default()
     };
-    assert!(flip(3_423).fits() && !flip(3_424).fits());
+    assert!(flip(3_455).fits() && !flip(3_456).fits());
     // 256 emails each moved out of two mailboxes into a third, both
-    // keywords changed: 4,930 rows.
+    // keywords changed: 4,865 rows.
     let moved = FlagBatch {
         changed: 256,
         keyword_rows: 512,
@@ -1722,16 +1588,16 @@ fn flag_fit_sizes_are_fit_rs_s() {
         mailboxes_left: 255,
         mailboxes_gained: 1,
     };
-    assert_eq!(moved.rows(), Some(4_930));
+    assert_eq!(moved.rows(), Some(4_865));
     assert!(moved.fits());
-    // Calls: four keyword and 512 membership calls fit, 513 not.
+    // Calls: four keyword and 513 membership calls fit, 514 not.
     let calls = |left| FlagBatch {
         keyword_calls: 4,
         mailboxes_left: left,
         mailboxes_gained: 256,
         ..Default::default()
     };
-    assert!(calls(256).fits() && !calls(257).fits());
+    assert!(calls(257).fits() && !calls(258).fits());
     // Nothing overflows.
     let huge = FlagBatch {
         removed: u64::MAX,
@@ -1739,123 +1605,6 @@ fn flag_fit_sizes_are_fit_rs_s() {
     };
     assert_eq!(huge.rows(), None);
     assert!(!huge.fits());
-}
-
-fn receipt_op(n: u16) -> V {
-    let mut v = vec![0xEE; 16];
-    v[..2].copy_from_slice(&n.to_be_bytes());
-    V::By(v)
-}
-
-#[test]
-fn flag_receipts_sweep_one_page() {
-    with_fixture(|m, _, e, _| {
-        for (age, range) in [
-            (60_000, 0..1024),
-            (60_001, 1024..1088),
-            (60_002, 1088..1089),
-        ] {
-            let ops = A::Arr(range.map(receipt_op).collect());
-            ok(m.txn(
-                e,
-                OWNER,
-                &[(
-                    "seed_flag_receipts",
-                    vec![a(id(ACCOUNT)), t(NOW - age), ops],
-                )],
-            ));
-        }
-        let p = plan_flags(m, e, DEVICE, 1, BATCH);
-        assert_eq!(ok(m.txn(e, FRONTEND, &p.calls)), [vec![V::U(11)]]);
-        let left = m.all(e, OWNER, "dump_flag_receipts", &[a(id(ACCOUNT))]);
-        assert_eq!(left.len(), 1026);
-        let at = |age| left.iter().filter(|r| r[5] == V::T(NOW - age)).count();
-        assert_eq!(at(60_000), 1024);
-        assert_eq!(at(60_001), 1);
-        assert_eq!(at(0), 1);
-        let p = plan_flags(m, e, DEVICE, 2, BATCH);
-        ok(m.txn(e, FRONTEND, &p.calls));
-        let left = m.all(e, OWNER, "dump_flag_receipts", &[a(id(ACCOUNT))]);
-        let at = |age| left.iter().filter(|r| r[5] == V::T(NOW - age)).count();
-        assert_eq!(at(60_001), 0);
-        assert_eq!(at(60_000), 1024);
-    });
-}
-
-#[test]
-fn sustained_flag_receipts_drain_tied_timestamps() {
-    with_fixture(|m, _, e, clock| {
-        let receipt = |n| {
-            (
-                "flag_receipt_add",
-                vec![
-                    a(id(ACCOUNT)),
-                    u(10),
-                    a(receipt_op(n)),
-                    a(bytes(0xD1, 32)),
-                    u(10),
-                    a(V::By(vec![1])),
-                ],
-            )
-        };
-        for start in (0..2048).step_by(32) {
-            let calls: Vec<_> = (start..start + 32).map(receipt).collect();
-            ok(m.txn(e, FRONTEND, &calls));
-        }
-        clock.advance_ms(60_000);
-        ok(m.txn(e, FRONTEND, &[receipt(2048)]));
-        assert_eq!(
-            m.all(e, OWNER, "dump_flag_receipts", &[a(id(ACCOUNT))])
-                .len(),
-            2049
-        );
-        clock.advance_ms(1);
-        for n in 2049..2081 {
-            ok(m.txn(e, FRONTEND, &[receipt(n)]));
-        }
-        let left = m.all(e, OWNER, "dump_flag_receipts", &[a(id(ACCOUNT))]);
-        assert_eq!(left.len(), 33);
-        assert!(left.iter().all(|r| r[5] != V::T(NOW)));
-    });
-}
-
-/// flag_receipt_add ties `old` to `next` as receipt() requires on read
-/// (new_sequence is old_sequence or one past it); another pair is
-/// refused integrity. Its boundary: alone, without publish_begin, it
-/// commits a receipt at the current sequence with no policy or device
-/// guard, which td-mta's facade must not send (gap 11).
-#[test]
-fn a_flag_receipt_s_sequences_are_tied() {
-    with_fixture(|m, _, e, _| {
-        let acct = || a(id(ACCOUNT));
-        let receipt = |op: u8, old: u64| {
-            (
-                "flag_receipt_add",
-                vec![
-                    acct(),
-                    u(10),
-                    a(id(op)),
-                    a(bytes(0xD1, 32)),
-                    u(old),
-                    a(V::By(vec![1])),
-                ],
-            )
-        };
-        let before = dumps(m, e);
-        for old in [3, 11] {
-            assert_eq!(
-                m.txn(e, FRONTEND, &[receipt(1, old)]),
-                End::Refused(0, m.code("integrity")),
-                "old {old}"
-            );
-        }
-        assert_eq!(dumps(m, e), before);
-        ok(m.txn(e, FRONTEND, &[receipt(1, 9)]));
-        ok(m.txn(e, FRONTEND, &[receipt(2, 10)]));
-        let rows = m.query(e, OWNER, "dump_flag_receipts", &[acct()]);
-        let pairs: Vec<(V, V)> = rows.iter().map(|r| (r[2].clone(), r[3].clone())).collect();
-        assert_eq!(pairs, [(V::U(9), V::U(10)), (V::U(10), V::U(10))]);
-    });
 }
 
 #[test]
@@ -1866,22 +1615,22 @@ fn a_publication_s_guards_refuse_and_apply_nothing() {
         // Two publishers read one snapshot; the first commits, the
         // second's sequence guard refuses it, PostgreSQL's FOR UPDATE
         // wait and state compare.
-        let first = plan_flags(m, e, DEVICE, 1, &[(1, Some(false), None, None)]);
-        let second = plan_flags(m, e, DEVICE, 2, BATCH);
+        let first = plan_flags(m, e, DEVICE, &[(1, Some(false), None, None)]);
+        let second = plan_flags(m, e, DEVICE, BATCH);
         ok(m.txn(e, FRONTEND, &first.calls));
         let after_first = dumps(m, e);
         assert_eq!(m.txn(e, FRONTEND, &second.calls), End::Refused(0, stale));
         assert_eq!(dumps(m, e), after_first);
         // From a fresh snapshot it commits at the next sequence.
-        let retry = plan_flags(m, e, DEVICE, 2, BATCH);
+        let retry = plan_flags(m, e, DEVICE, BATCH);
         assert_eq!(ok(m.txn(e, FRONTEND, &retry.calls)), [vec![V::U(12)]]);
         assert_ne!(dumps(m, e), before);
     });
     with_fixture(|m, _, e, _| {
         let before = dumps(m, e);
-        let p = plan_flags(m, e, DEVICE, 1, BATCH);
+        let p = plan_flags(m, e, DEVICE, BATCH);
         // A revoked device: postgres_devices::authenticate's active test.
-        let revoked = plan_flags(m, e, REVOKED, 1, BATCH);
+        let revoked = plan_flags(m, e, REVOKED, BATCH);
         assert_eq!(
             m.txn(e, FRONTEND, &revoked.calls),
             End::Refused(0, m.code("unauthenticated"))
@@ -1925,38 +1674,6 @@ fn a_publication_s_guards_refuse_and_apply_nothing() {
         let acct = || a(id(ACCOUNT));
         let touch = [("emails_touch", vec![acct(), u(10), ids(&[1])])];
         assert_eq!(m.txn(e, FRONTEND, &touch), End::Committed(vec![]));
-        assert_eq!(
-            m.query(e, OWNER, "account_state", &[acct()])[0][0],
-            V::U(10)
-        );
-        assert_eq!(
-            m.query(e, OWNER, "dump_changes", &[acct()]),
-            [vec![V::U(10), V::U(0), V::U(3), V::U(2), id(1)]]
-        );
-    });
-    // The same boundary behind a publish_begin that does not advance:
-    // only flag_receipt_add may follow one, and a write call that does
-    // commits at the old sequence.
-    with_fixture(|m, _, e, _| {
-        let acct = || a(id(ACCOUNT));
-        let calls = [
-            (
-                "publish_begin",
-                vec![
-                    acct(),
-                    u(10),
-                    a(V::B(false)),
-                    u(1),
-                    a(id(VERSION)),
-                    a(id(DEVICE)),
-                ],
-            ),
-            ("emails_touch", vec![acct(), u(10), ids(&[1])]),
-        ];
-        assert_eq!(
-            m.txn(e, FRONTEND, &calls),
-            End::Committed(vec![vec![V::U(10)]])
-        );
         assert_eq!(
             m.query(e, OWNER, "account_state", &[acct()])[0][0],
             V::U(10)
@@ -2055,6 +1772,11 @@ fn grant(generation: u64, at: i64) -> Vec<Vec<V>> {
     ]
 }
 
+fn receipt_op(n: u16) -> V {
+    let mut v = vec![0xEE; 16];
+    v[..2].copy_from_slice(&n.to_be_bytes());
+    V::By(v)
+}
 #[test]
 fn repeated_route_claims_need_no_mail_receipt_slots() {
     with_fixture(|m, _, e, _| {
@@ -2471,14 +2193,7 @@ fn submit(
     let next = old + 1;
     let mut calls = vec![(
         "publish_begin",
-        vec![
-            a(id(ACCOUNT)),
-            u(old),
-            a(V::B(true)),
-            u(1),
-            a(id(VERSION)),
-            a(id(DEVICE)),
-        ],
+        vec![a(id(ACCOUNT)), u(old), u(1), a(id(VERSION)), a(id(DEVICE))],
     )];
     for (i, chunk) in recipients.chunks(256).enumerate() {
         calls.push(recipients_call(next, submission, i as u64 * 256, chunk));
@@ -2663,14 +2378,7 @@ fn recipients_are_their_publication_s_and_counted() {
         let late = [
             (
                 "publish_begin",
-                vec![
-                    acct(),
-                    u(11),
-                    a(V::B(true)),
-                    u(1),
-                    a(id(VERSION)),
-                    a(id(DEVICE)),
-                ],
+                vec![acct(), u(11), u(1), a(id(VERSION)), a(id(DEVICE))],
             ),
             recipients_call(12, SUBMISSION, 300, &["late@x.org"]),
         ];
@@ -3249,8 +2957,6 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("email_memberships", "frontend owner"),
     ("mailbox_rows", "frontend owner"),
     ("publish_begin", "frontend owner"),
-    ("flag_receipt", "frontend owner"),
-    ("flag_receipt_add", "frontend owner"),
     ("emails_touch", "frontend owner"),
     ("keywords_add", "frontend owner"),
     ("keywords_remove", "frontend owner"),
@@ -3357,13 +3063,9 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("audit_leases", "frontend relay owner"),
     ("audit_imports", "owner"),
     ("filing_keywords", "frontend owner"),
-    ("mailbox_receipt", "frontend owner"),
     ("mailbox_create", "frontend owner"),
-    ("mailbox_receipt_add", "frontend owner"),
-    ("draft_receipt", "frontend owner"),
     ("draft_attachments", "frontend relay owner"),
     ("draft_create", "frontend owner"),
-    ("draft_receipt_add", "frontend owner"),
     // 4d: the outbound queue.
     ("relay_hold", "relay owner"),
     ("relay_begin", "relay owner"),
@@ -3371,23 +3073,13 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("envelope_submission", "frontend relay owner"),
     ("envelope_recipients", "frontend relay owner"),
     ("attempt_body", "frontend relay owner"),
-    ("attempt_phase_receipt", "relay owner"),
-    ("attempt_rcpt_receipt", "relay owner"),
-    ("attempt_command_receipt", "relay owner"),
     ("attempt_acceptance_receipt", "relay owner"),
-    ("attempt_refusal_receipt", "relay owner"),
-    ("attempt_recovery_receipt", "relay owner"),
     ("attempt_reservation", "relay owner"),
     ("attempt_reserve", "relay owner"),
     ("attempt_consume", "relay owner"),
     ("recipient_settle", "relay owner"),
     ("attempt_settle", "relay owner"),
-    ("attempt_phase_receipt_add", "relay owner"),
-    ("attempt_rcpt_receipt_add", "relay owner"),
-    ("attempt_command_receipt_add", "relay owner"),
     ("attempt_acceptance_receipt_add", "relay owner"),
-    ("attempt_refusal_receipt_add", "relay owner"),
-    ("attempt_recovery_receipt_add", "relay owner"),
     ("reclaim_candidates", "relay owner"),
     ("attempts_reclaim", "relay owner"),
     ("route_active_attempt", "frontend relay owner"),
@@ -3407,13 +3099,9 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("route_owner_page", "relay owner"),
     ("route_owners_retire", "relay owner"),
     ("route_health_retire", "relay owner"),
-    ("upload_receipt", "frontend owner"),
     ("expired_leases", "frontend relay owner"),
     ("lease_reclaim", "frontend relay owner"),
     ("upload_publish", "frontend owner"),
-    ("upload_receipt_add", "frontend owner"),
-    ("submission_receipt", "frontend owner"),
-    ("submission_receipt_add", "frontend owner"),
     ("expiry_candidates", "frontend relay owner"),
     ("expiry_candidates_tie", "frontend relay owner"),
     ("expiry_progress", "relay owner"),
@@ -3424,12 +3112,10 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("expiry_receipt", "relay owner"),
     ("expiry_receipt_stage", "relay owner"),
     ("expiry_batch_publish", "relay owner"),
-    ("cancel_receipt", "frontend owner"),
     ("cancel_submission", "frontend relay owner"),
     ("cancel_recipients", "frontend relay owner"),
     ("submission_cancel", "frontend owner"),
     ("recipients_cancel", "frontend owner"),
-    ("cancel_receipt_add", "frontend owner"),
     ("retention_candidates", "relay owner"),
     ("submission_attempt_ids", "frontend relay owner"),
     ("attempts_retire", "relay owner"),
@@ -3469,23 +3155,12 @@ const STATEMENTS: &[(&str, &str)] = &[
     ("recovery_account", "owner"),
     ("recovery_release", "owner"),
     ("capacity_accounts", "owner"),
-    ("capacity_upload_receipts", "owner"),
-    ("capacity_draft_receipts", "owner"),
-    ("capacity_submission_receipts", "owner"),
-    ("capacity_flag_receipts", "owner"),
-    ("capacity_mailbox_create_receipts", "owner"),
-    ("capacity_cancel_receipts", "owner"),
     ("capacity_mailboxes", "owner"),
     ("capacity_active_devices", "owner"),
     ("capacity_attempts", "owner"),
     ("capacity_route_owners", "owner"),
     ("capacity_reservations", "owner"),
-    ("capacity_phase_receipts", "owner"),
-    ("capacity_rcpt_receipts", "owner"),
-    ("capacity_command_receipts", "owner"),
     ("capacity_acceptance_receipts", "owner"),
-    ("capacity_refusal_receipts", "owner"),
-    ("capacity_recovery_receipts", "owner"),
     ("capacity_expiry_receipts", "owner"),
     ("capacity_selection_receipts", "owner"),
     ("capacity_log_slots", "owner"),

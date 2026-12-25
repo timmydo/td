@@ -12,9 +12,8 @@
 --
 -- td-db has no pattern, modulo or blob length check. td-mta holds these
 -- before it writes and refuses what it reads otherwise: profile and
--- route names match [a-z][a-z0-9_-]{0,63}; mailbox receipt results are
--- 17-byte entries, attempt and reserved ordinals 4-byte entries and
--- an active certificate chain is 1
+-- route names match [a-z][a-z0-9_-]{0,63}; attempt and reserved
+-- ordinals are 4-byte entries and an active certificate chain is 1
 -- to 65,536 bytes; an interpretation's part table is 56-byte records and
 -- its hashes one of 32 bytes for each 64 KiB of the body; search fields
 -- and candidate text stay within their maxima.
@@ -397,20 +396,6 @@ table config_selection_receipts {
     check (generation != 0),
 }
 
-table flag_receipts {
-    account bytes(16),
-    operation bytes(16),
-    request_digest bytes(32),
-    old_sequence u64,
-    new_sequence u64,
-    results bytes(..256),
-    created_at time,
-    primary key (account, operation),
-    foreign key (account) references accounts,
-    index flag_receipts_age (account, created_at),
-    check (new_sequence >= old_sequence),
-}
-
 table account_usage {
     account bytes(16),
     body_bytes u64,
@@ -422,78 +407,6 @@ table account_usage {
     foreign key (account) references accounts,
     check (upload_bytes <= body_bytes),
     check (queue_bytes <= body_bytes),
-}
-
-table upload_receipts {
-    account bytes(16),
-    operation bytes(16),
-    request_digest bytes(32),
-    blob_id bytes(16),
-    length u32,
-    created_at time,
-    expires_at time,
-    old_sequence u64,
-    new_sequence u64,
-    primary key (account, operation),
-    foreign key (account) references accounts,
-    index upload_receipts_age (account, created_at),
-    check (length <= 33554432),
-    check (expires_at >= created_at),
-    check (new_sequence > old_sequence),
-}
-
-table draft_receipts {
-    account bytes(16),
-    operation bytes(16),
-    request_digest bytes(32),
-    email_id bytes(16),
-    blob_id bytes(16),
-    thread_id bytes(16),
-    mailbox_id bytes(16),
-    length u32,
-    created_at time,
-    old_sequence u64,
-    new_sequence u64,
-    primary key (account, operation),
-    foreign key (account) references accounts,
-    index draft_receipts_age (account, created_at),
-    check (length <= 33554432),
-    check (new_sequence > old_sequence),
-}
-
-table mailbox_create_receipts {
-    account bytes(16),
-    operation bytes(16),
-    request_digest bytes(32),
-    old_sequence u64,
-    new_sequence u64,
-    results bytes(..4352),
-    created_at time,
-    primary key (account, operation),
-    foreign key (account) references accounts,
-    index mailbox_create_receipts_age (account, created_at),
-    check (new_sequence >= old_sequence),
-}
-
-table submission_receipts {
-    account bytes(16),
-    operation bytes(16),
-    request_digest bytes(32),
-    submission_id bytes(16),
-    blob_id bytes(16),
-    length u32,
-    send_at time,
-    expires_at time,
-    old_sequence u64,
-    new_sequence u64,
-    primary key (account, operation),
-    foreign key (account) references accounts,
-    index submission_receipts_age (account, send_at),
-    -- Retention deletes a retired submission's receipts by it.
-    index submission_receipts_submission (account, submission_id, send_at),
-    check (length <= 33554432),
-    check (expires_at >= send_at),
-    check (new_sequence > old_sequence),
 }
 
 table submission_routes {
@@ -559,37 +472,6 @@ table submission_attempts {
     check (new_sequence > old_sequence),
 }
 
-table attempt_recovery_receipts {
-    account bytes(16),
-    operation bytes(16),
-    request_digest bytes(32),
-    attempt_id bytes(16),
-    recipient_count u8,
-    old_sequence u64,
-    new_sequence u64,
-    primary key (account, operation),
-    foreign key (account) references accounts,
-    -- attempts_reclaim deletes an attempt's recovery receipts by it.
-    index attempt_recovery_receipts_attempt (account, attempt_id),
-    check (recipient_count >= 1 and recipient_count <= 100),
-    check (new_sequence > old_sequence),
-}
-
-table attempt_phase_receipts {
-    account bytes(16),
-    attempt_id bytes(16),
-    phase u8,
-    request_digest bytes(32),
-    recipient_count u8,
-    old_sequence u64,
-    new_sequence u64,
-    primary key (account, attempt_id, phase),
-    foreign key (account) references accounts,
-    check (phase in (2, 3)),
-    check (recipient_count >= 1 and recipient_count <= 100),
-    check (new_sequence > old_sequence),
-}
-
 table attempt_acceptance_receipts {
     account bytes(16),
     attempt_id bytes(16),
@@ -601,51 +483,6 @@ table attempt_acceptance_receipts {
     primary key (account, attempt_id, phase),
     foreign key (account) references accounts,
     check (phase = 4),
-    check (recipient_count >= 1 and recipient_count <= 100),
-    check (new_sequence > old_sequence),
-}
-
-table attempt_refusal_receipts {
-    account bytes(16),
-    attempt_id bytes(16),
-    phase u8,
-    request_digest bytes(32),
-    recipient_count u8,
-    old_sequence u64,
-    new_sequence u64,
-    primary key (account, attempt_id, phase),
-    foreign key (account) references accounts,
-    check (phase = 5),
-    check (recipient_count >= 1 and recipient_count <= 100),
-    check (new_sequence > old_sequence),
-}
-
-table attempt_rcpt_receipts {
-    account bytes(16),
-    attempt_id bytes(16),
-    phase u8,
-    request_digest bytes(32),
-    recipient_count u8,
-    old_sequence u64,
-    new_sequence u64,
-    primary key (account, attempt_id, phase),
-    foreign key (account) references accounts,
-    check (phase = 6),
-    check (recipient_count >= 1 and recipient_count <= 100),
-    check (new_sequence > old_sequence),
-}
-
-table attempt_command_receipts {
-    account bytes(16),
-    attempt_id bytes(16),
-    phase u8,
-    request_digest bytes(32),
-    recipient_count u8,
-    old_sequence u64,
-    new_sequence u64,
-    primary key (account, attempt_id, phase),
-    foreign key (account) references accounts,
-    check (phase in (7, 8)),
     check (recipient_count >= 1 and recipient_count <= 100),
     check (new_sequence > old_sequence),
 }
@@ -736,29 +573,6 @@ table route_health_receipts {
     check (failure_count = 0 or (next_at >= failed_at
         and next_at - failed_at >= 1000 and next_at - failed_at <= 3600000)),
     check (repair_generation is null or reason in (4, 5)),
-}
-
-table submission_cancel_receipts {
-    account bytes(16),
-    operation bytes(16),
-    request_digest bytes(32),
-    submission_id bytes(16),
-    recipient_count u16,
-    changed_count u16,
-    completed_at time,
-    old_sequence u64,
-    new_sequence u64,
-    created_at time,
-    primary key (account, operation),
-    foreign key (account) references accounts,
-    index submission_cancel_receipts_age (account, created_at),
-    -- Retention deletes a retired submission's receipts by it.
-    index submission_cancel_receipts_submission (account, submission_id, created_at),
-    check (recipient_count >= 1 and recipient_count <= 1000),
-    check (changed_count <= recipient_count),
-    check (old_sequence > 0),
-    check (new_sequence >= old_sequence),
-    check ((changed_count = 0) = (new_sequence = old_sequence)),
 }
 
 table attempt_final_reservations {

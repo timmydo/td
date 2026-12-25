@@ -271,7 +271,6 @@ fn store_folder(db: &mut Writer<'_, RoleSocket>, phone: DeviceId, id: [u8; 16], 
     let begin = [
         account,
         Value::Uint(last),
-        Value::Bool(true),
         Value::Uint(1),
         Value::Bytes(&VERSION),
         Value::Bytes(phone.as_bytes()),
@@ -813,7 +812,6 @@ fn emails_in_very_many_folders_are_marked_and_deleted() {
     let begin = [
         account,
         Arg::Value(Value::Uint(last)),
-        Arg::Value(Value::Bool(true)),
         Arg::Value(Value::Uint(1)),
         Arg::Value(Value::Bytes(&VERSION)),
         Arg::Value(Value::Bytes(device.as_bytes())),

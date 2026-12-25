@@ -507,7 +507,9 @@ fn every_limit_is_one_row_stating_its_value() {
     let mut missing = Vec::new();
     let sources = sources(&mut missing);
     assert!(sources.iter().any(|(l, _)| l.starts_with("fit::")));
-    assert!(sources.iter().any(|(l, _)| l == "flag_receipt_add"));
+    assert!(sources
+        .iter()
+        .any(|(l, _)| l == "attempt_acceptance_receipt_add"));
     missing.extend(stale(&rows(LIMITS), &sources));
     assert!(
         missing.is_empty(),
@@ -551,8 +553,11 @@ fn the_ratchet_reads_its_sources() {
         [("a".to_string(), vec![7]), ("b".to_string(), vec![1_024])]
     );
     let all = statements(STATEMENTS);
-    let flag = all.iter().find(|(n, _)| n == "flag_receipt_add").unwrap();
-    assert_eq!(flag.1, [16, 16, 32, 256, 60_000, 64]);
+    let receipt = all
+        .iter()
+        .find(|(n, _)| n == "attempt_acceptance_receipt_add")
+        .unwrap();
+    assert_eq!(receipt.1, [16, 16, 32, 1_024, 1_024, 1_024]);
     let config = "A {\n    x: 1,\n}\nB {\n    y: 2,\n}\n";
     assert_eq!(field(config, "A {", "x"), Ok(1));
     assert!(field(config, "A {", "y").is_err());
