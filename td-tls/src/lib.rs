@@ -21,6 +21,7 @@ mod proof;
 mod record;
 mod schedule;
 mod server;
+mod server_tls12;
 mod signature;
 mod suite;
 #[cfg(test)]

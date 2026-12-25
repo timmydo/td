@@ -10,6 +10,7 @@ mod mint;
 mod mutate;
 mod mutation;
 mod server;
+mod server_tls12;
 #[path = "../../../td-x509/tests/mint/sign.rs"]
 mod sign;
 mod trace;

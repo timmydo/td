@@ -537,6 +537,15 @@ type Served = (Established<Vec<u8>>, ClientConnection);
 
 /// Serve `client` as host.example, and tell how each side took it.
 fn accept(client: Client, alpn: Alpn, asks: bool) -> Result<Served, (Failure, rustls::Error)> {
+    accept_from(Version::Tls13, client, alpn, asks)
+}
+
+fn accept_from(
+    oldest: Version,
+    client: Client,
+    alpn: Alpn,
+    asks: bool,
+) -> Result<Served, (Failure, rustls::Error)> {
     let root = Cert::authority("root", 9, "root", 9).der();
     let anchors = [Anchor::from_certificate(&root).unwrap()];
     let certificates: Vec<u8> = chain().iter().flat_map(|der| der.to_vec()).collect();
@@ -548,6 +557,7 @@ fn accept(client: Client, alpn: Alpn, asks: bool) -> Result<Served, (Failure, ru
     mine.check().unwrap();
     let service = Service {
         identity: &|name| (name == Some("host.example")).then_some(mine),
+        oldest,
         alpn,
         clients: asks.then_some(Trust {
             anchors: &anchors,
@@ -570,7 +580,11 @@ fn accept(client: Client, alpn: Alpn, asks: bool) -> Result<Served, (Failure, ru
                 handshake = more;
             }
             Ok(Progress::Done(established, length)) => {
-                assert_eq!((length, said.len()), (0, 0));
+                // In TLS 1.2 the server's Finished comes last.
+                let last = established.connection.version() == Version::Tls12;
+                assert_eq!((length > 0, said.len()), (last, 0));
+                assert_eq!(client.is_handshaking(), last);
+                hear(&mut client, &out[..length]).unwrap();
                 assert!(!client.is_handshaking());
                 return Ok((established, client));
             }
@@ -629,6 +643,69 @@ fn every_suite_and_group_is_served() {
             converse(established.connection, &mut client);
         }
     }
+}
+
+#[test]
+fn an_older_client_is_served() {
+    for (suite, ours) in [
+        (
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            Suite::Aes256GcmSha384,
+        ),
+        (
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            Suite::Aes128GcmSha256,
+        ),
+        (
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            Suite::ChaCha20Poly1305Sha256,
+        ),
+    ] {
+        // No other, as td's key needs P-256 among the client's groups.
+        for (group, agreed) in [
+            (None, NamedGroup::X25519),
+            (Some(NamedGroup::secp256r1), NamedGroup::secp256r1),
+        ] {
+            let client = Client {
+                suite: Some(suite),
+                group,
+                alpn: vec![b"http/1.1".to_vec()],
+                versions: OLDER,
+                ..Client::ANY
+            };
+            let served = accept_from(Version::Tls12, client, Alpn::Http1, false);
+            let (established, mut client) = served.ok().unwrap();
+            assert_eq!(established.suite, ours);
+            assert_eq!(established.protocol, Some(Protocol::Http1));
+            assert_eq!(client.protocol_version(), Some(ProtocolVersion::TLSv1_2));
+            assert_eq!(client.negotiated_cipher_suite().unwrap().suite(), suite);
+            let group = client.negotiated_key_exchange_group().unwrap().name();
+            assert_eq!(group, agreed);
+            assert_eq!(client.peer_certificates().unwrap(), chain());
+            assert!(established.peer.certificates().unwrap().is_none());
+            converse(established.connection, &mut client);
+        }
+    }
+}
+
+/// The newer version where the client has it, and no client certificate in the
+/// older one.
+#[test]
+fn a_server_that_takes_both_versions() {
+    let served = accept_from(Version::Tls12, Client::ANY, Alpn::None, false);
+    let (established, mut client) = served.ok().unwrap();
+    assert_eq!(established.connection.version(), Version::Tls13);
+    converse(established.connection, &mut client);
+    let older = Client {
+        versions: OLDER,
+        certified: true,
+        ..Client::ANY
+    };
+    let refused = accept_from(Version::Tls12, older, Alpn::None, true);
+    let (failure, theirs) = refused.err().unwrap();
+    assert_eq!(failure.error, TlsError::Version);
+    let told = rustls::Error::AlertReceived(AlertDescription::ProtocolVersion);
+    assert_eq!(theirs, told);
 }
 
 #[test]
@@ -715,6 +792,7 @@ fn a_client_that_refuses_the_server_is_heard() {
     };
     let service = Service {
         identity: &|_| Some(mine),
+        oldest: Version::Tls13,
         alpn: Alpn::None,
         clients: None,
     };

@@ -14,6 +14,7 @@ use super::peer::{Established, Next, Peer, Progress};
 use super::proof::{Authenticated, Confirmed, Trust};
 use super::record::{self, Kind, Opener, Sealer};
 use super::schedule::{HandshakeSecrets, Secret, Transcript};
+use super::server_tls12;
 use super::signature;
 use super::suite::{Suite, Version};
 use super::wire::Wire;
@@ -68,11 +69,23 @@ pub struct Service<'a> {
     /// The identity for the DNS name the client asks for, if it names one.
     /// None ends the handshake.
     pub identity: &'a dyn Fn(Option<&str>) -> Option<Identity<'a>>,
+    /// The oldest version taken, from a client that has nothing newer.
+    pub oldest: Version,
     /// The application protocols taken, the preferred first. A client that
     /// offers only others is refused; one that offers none is not.
     pub alpn: Alpn,
-    /// Who must have certified a client. None asks it for nothing.
+    /// Who must have certified a client. None asks it for nothing. One that is
+    /// asked must have TLS 1.3, where its certificate is encrypted.
     pub clients: Option<Trust<'a>>,
+}
+
+impl Service<'_> {
+    fn oldest(&self) -> Version {
+        match self.clients {
+            Some(_) => Version::Tls13,
+            None => self.oldest,
+        }
+    }
 }
 
 /// What the server's flight settled.
@@ -99,12 +112,14 @@ enum State {
         agreed: Agreed,
         client: Authenticated,
     },
+    Tls12(server_tls12::State),
 }
 
 impl State {
     /// The longest body of a message of this type here; no other type may come.
     fn limit(&self, kind: u8) -> Result<usize, Error> {
         match (self, kind) {
+            (Self::Tls12(state), _) => state.limit(kind),
             (Self::ClientHello { .. }, CLIENT_HELLO) => Ok(MAX_MESSAGE),
             (Self::Certificate(_), CERTIFICATE) => Ok(MAX_CERTIFICATES),
             (Self::CertificateVerify(_), CERTIFICATE_VERIFY) => Ok(MAX_VERIFY),
@@ -217,6 +232,14 @@ impl State {
         out: &mut [u8],
     ) -> Result<Next<Self>, Error> {
         let next = match self {
+            Self::Tls12(state) => {
+                return Ok(match state.step(wire, out)? {
+                    Next::State(state) => Next::State(Self::Tls12(state)),
+                    Next::Done(connection, protocol, suite) => {
+                        Next::Done(connection, protocol, suite)
+                    }
+                });
+            }
             Self::ClientHello {
                 entropy,
                 transcript,
@@ -281,12 +304,16 @@ fn greeted<S: AsRef<[u8]> + AsMut<[u8]>>(
     out: &mut [u8],
 ) -> Result<State, Error> {
     wire.must_end()?;
-    let hello = Greeting::parse(wire.joiner.body())?;
+    let hello = Greeting::parse(wire.joiner.body(), service.oldest())?;
     if let Some((_, first)) = &retried {
         // So the suite is the first one's too, whose hash the transcript has.
         if hello.early || message::repeated(wire.joiner.body())? != *first {
             return Err(Error::Illegal);
         }
+    }
+    if hello.version == Version::Tls12 {
+        let state = server_tls12::State::new(wire, &entropy, transcript, service, out)?;
+        return Ok(State::Tls12(state));
     }
     transcript.update(wire.joiner.message());
     let suite = hello.suite()?;

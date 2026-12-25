@@ -262,8 +262,18 @@ other is an unexpected message and ends it.
   refused. One that offers none is served without.
 - A client asked for a certificate must have one, valid for a client and
   under the caller's anchors. Whose it is stays the caller's question, who
-  has the certificates presented. There is no asking without requiring.
-- The server speaks once. It sends no application data before the client's
+  has the certificates presented. There is no asking without requiring. A
+  service that asks takes TLS 1.3 only.
+- The caller says the oldest version it takes, and TLS 1.2 is for a client
+  that offers nothing newer. Such a client must have the extended master
+  secret, name its groups and signatures, and take P-256 signatures with
+  SHA-256 and P-256 among its groups, which in TLS 1.2 are the curves of keys
+  too; it is served by the ECDHE-ECDSA suites alone. One that sent no
+  `renegotiation_info` is served without, as there is nothing to renegotiate.
+- TLS 1.2's fallback signal (RFC 7507) is not looked at. The mark in the
+  random says the same, to every client of TLS 1.3.
+- The server speaks once, and in TLS 1.2 also its own Finished after the
+  client's. It sends no application data before the client's
   Finished: until then nothing shows who the client is, or that it is there.
 - A client may offer a ticket from the server that was there before. It is
   ignored, and the handshake is a full one, but its extension must be the last

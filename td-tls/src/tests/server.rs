@@ -21,17 +21,17 @@ use super::{chain, deliver, extension, message, open, records, root, rounds, run
 use super::{chain_of, MISUSED, NOW, SESSION, SIGNATURES, SUITE};
 use td_x509::{Anchor, ServerName};
 
-const NAME: u16 = 0;
-const GROUPS: u16 = 10;
-const SCHEMES: u16 = 13;
-const ALPN: u16 = 16;
+pub(super) const NAME: u16 = 0;
+pub(super) const GROUPS: u16 = 10;
+pub(super) const SCHEMES: u16 = 13;
+pub(super) const ALPN: u16 = 16;
 const PRE_SHARED_KEY: u16 = 41;
-const VERSIONS: u16 = 43;
-const SHARES: u16 = 51;
-const CCS: &[u8] = &[20, 3, 3, 0, 1, 1];
+pub(super) const VERSIONS: u16 = 43;
+pub(super) const SHARES: u16 = 51;
+pub(super) const CCS: &[u8] = &[20, 3, 3, 0, 1, 1];
 
 /// The client's side of the key exchange, always the same.
-fn key(group: Group) -> KeyShare {
+pub(super) fn key(group: Group) -> KeyShare {
     KeyShare::new(group, &[0x24; 48]).unwrap()
 }
 
@@ -46,28 +46,28 @@ fn shares(groups: &[Group]) -> Vec<u8> {
     run(2, &entries)
 }
 
-fn named(name: &[u8]) -> Vec<u8> {
+pub(super) fn named(name: &[u8]) -> Vec<u8> {
     run(2, &[&[0][..], &run(2, name)].concat())
 }
 
-fn protocols(names: &[&[u8]]) -> Vec<u8> {
+pub(super) fn protocols(names: &[&[u8]]) -> Vec<u8> {
     let names: Vec<u8> = names.iter().flat_map(|name| run(1, name)).collect();
     run(2, &names)
 }
 
 /// A ClientHello's parts, each free to be wrong.
 #[derive(Clone)]
-struct Hello {
-    legacy: [u8; 2],
-    session: Vec<u8>,
-    suites: Vec<u8>,
-    compression: Vec<u8>,
-    extensions: Vec<(u16, Vec<u8>)>,
-    tail: Vec<u8>,
+pub(super) struct Hello {
+    pub(super) legacy: [u8; 2],
+    pub(super) session: Vec<u8>,
+    pub(super) suites: Vec<u8>,
+    pub(super) compression: Vec<u8>,
+    pub(super) extensions: Vec<(u16, Vec<u8>)>,
+    pub(super) tail: Vec<u8>,
 }
 
 impl Hello {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             legacy: [3, 3],
             session: vec![6; 32],
@@ -84,7 +84,7 @@ impl Hello {
         }
     }
 
-    fn body(&self) -> Vec<u8> {
+    pub(super) fn body(&self) -> Vec<u8> {
         let extensions: Vec<u8> = self
             .extensions
             .iter()
@@ -102,32 +102,39 @@ impl Hello {
         .concat()
     }
 
-    fn set(&mut self, kind: u16, value: Vec<u8>) {
+    pub(super) fn set(&mut self, kind: u16, value: Vec<u8>) {
         self.remove(kind);
         self.extensions.push((kind, value));
     }
 
-    fn remove(&mut self, kind: u16) {
+    pub(super) fn remove(&mut self, kind: u16) {
         self.extensions.retain(|(other, _)| *other != kind);
     }
 
-    fn with(mut self, kind: u16, value: Vec<u8>) -> Self {
+    pub(super) fn with(mut self, kind: u16, value: Vec<u8>) -> Self {
         self.set(kind, value);
         self
     }
 }
 
-type Handshake = ServerHandshake<Vec<u8>>;
-type Progress = peer::Progress<Handshake, Vec<u8>>;
+pub(super) type Handshake = ServerHandshake<Vec<u8>>;
+pub(super) type Progress = peer::Progress<Handshake, Vec<u8>>;
 type Established = peer::Established<Vec<u8>>;
 
+fn serve(handshake: Handshake, record: &[u8], alpn: Alpn, asks: bool) -> Outcome {
+    serve_from(Version::Tls13, handshake, record, alpn, asks)
+}
+
+pub(super) type Outcome = Result<(Progress, Vec<u8>), (Failure, Vec<u8>)>;
+
 /// Lend the handshake one record, as a server of host.example.
-fn serve(
+pub(super) fn serve_from(
+    oldest: Version,
     handshake: Handshake,
     record: &[u8],
     alpn: Alpn,
     asks: bool,
-) -> Result<(Progress, Vec<u8>), (Failure, Vec<u8>)> {
+) -> Outcome {
     let root = root();
     let anchors = [Anchor::from_certificate(root).unwrap()];
     let (chain, key) = (chain().concat(), mint::key(1));
@@ -140,6 +147,7 @@ fn serve(
     };
     let service = Service {
         identity: &identity,
+        oldest,
         alpn,
         clients: asks.then_some(Trust {
             anchors: &anchors,
@@ -159,7 +167,7 @@ fn serve(
     Ok((progress, out))
 }
 
-fn fresh() -> Handshake {
+pub(super) fn fresh() -> Handshake {
     ServerHandshake::new(Entropy::fixed(3), vec![0; 1 << 16])
 }
 
@@ -711,7 +719,7 @@ fn hellos() {
 fn server_names() {
     let read = |value: Vec<u8>| {
         let body = Hello::new().with(NAME, value).body();
-        let greeting = Greeting::parse(&body)?;
+        let greeting = Greeting::parse(&body, Version::Tls13)?;
         Ok(greeting.host.map(String::from))
     };
     let taken = |name: &str| Ok(Some(name.to_string()));
@@ -752,7 +760,7 @@ fn server_names() {
 fn application_protocols() {
     let judge = |alpn, value: Vec<u8>| {
         let body = Hello::new().with(ALPN, value).body();
-        Greeting::parse(&body)?.protocol(alpn)
+        Greeting::parse(&body, Version::Tls13)?.protocol(alpn)
     };
     let (http1, both) = (Alpn::Http1, Alpn::Http2OrHttp1);
     let (one, two) = (Some(Protocol::Http1), Some(Protocol::Http2));
@@ -1092,6 +1100,7 @@ fn the_longest_flight_fits() {
     };
     let service = Service {
         identity: &identity,
+        oldest: Version::Tls13,
         alpn: Alpn::None,
         clients: Some(Trust {
             anchors: &[],

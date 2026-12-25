@@ -39,14 +39,39 @@ fn client_hello() -> Vec<u8> {
     .concat()
 }
 
+/// One of a client that has TLS 1.2 and no extension that says so.
+fn older_client_hello() -> Vec<u8> {
+    let extensions = [
+        extension(10, &run(2, &[0, 29, 0, 23])),
+        extension(13, &run(2, &[4, 3, 8, 4])),
+        extension(23, &[]),
+        extension(0xff01, &[0]),
+        extension(11, &[1, 0]),
+    ];
+    [
+        &[3, 3][..],
+        &[9; 32],
+        &[0],
+        &run(2, &[0xc0, 0x2b, 0xcc, 0xa9]),
+        &[1, 0],
+        &run(2, &extensions.concat()),
+    ]
+    .concat()
+}
+
 /// What one reader of a server's or a client's messages makes of a body.
 fn read(which: usize, body: &[u8]) -> bool {
     let both = Alpn::Http2OrHttp1;
     match which {
-        0 => {
-            let Ok(hello) = Greeting::parse(body) else {
+        0 | 11 => {
+            let Ok(hello) = Greeting::parse(body, Version::Tls12) else {
                 return false;
             };
+            if hello.version == Version::Tls12 {
+                let _ = (hello.is_sound(), hello.suite_tls12());
+                assert!(!matches!(hello.group(), Ok((_, Some(_)))));
+                let _ = hello.answered().named;
+            }
             assert!(hello.session.len() <= 32);
             assert!(hello.host.is_none_or(|host| DnsName::parse(host).is_ok()));
             let (_, _) = (hello.suite(), hello.takes(0x0403));
@@ -151,9 +176,10 @@ fn damaged_messages_are_survived() {
             run(2, &run(2, &[0x30, 0])),
         ]
         .concat(),
+        older_client_hello(),
     ];
     let mut mutator = Mutator::new(0x7d53_0001);
-    let mut parsed = [0; 11];
+    let mut parsed = [0; 12];
     let mut bytes = vec![];
     for (which, body) in whole.iter().enumerate() {
         assert!(read(which, body), "{which}");

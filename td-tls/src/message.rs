@@ -4,7 +4,7 @@ use super::codec::{Reader, Writer};
 use super::exchange::Group;
 use super::message_tls12;
 use super::signature::SCHEMES;
-use super::suite::{Suite, Version};
+use super::suite::{Signer, Suite, Version};
 use super::Error;
 use td_primitives::sha::{Digest, Sha256};
 use td_x509::ServerName;
@@ -250,6 +250,8 @@ impl<'a> Codes<'a> {
 /// A ClientHello as a server reads it. Codes it does not know are let by:
 /// clients put some in to see that they are.
 pub(crate) struct Greeting<'a> {
+    pub(crate) version: Version,
+    pub(crate) random: &'a [u8; 32],
     pub(crate) session: &'a [u8],
     /// The DNS name asked for. An address is no name (RFC 6066 3), so a client
     /// that sends one has asked for none.
@@ -262,14 +264,18 @@ pub(crate) struct Greeting<'a> {
     shares: &'a [u8],
     /// The names of application protocols, each behind its length.
     protocols: Option<&'a [u8]>,
+    /// What only a TLS 1.2 server looks at.
+    bound: Option<&'a [u8]>,
+    renegotiation: Option<&'a [u8]>,
+    points: Option<&'a [u8]>,
 }
 
 impl<'a> Greeting<'a> {
-    pub(crate) fn parse(body: &'a [u8]) -> Result<Self, Error> {
+    /// For a server that takes nothing before `oldest`.
+    pub(crate) fn parse(body: &'a [u8], oldest: Version) -> Result<Self, Error> {
         let mut body = Reader::new(body);
-        // Which means nothing beside `supported_versions` (4.1.2).
-        let _legacy = body.u16()?;
-        let _random = body.array::<32>()?;
+        let legacy = body.u16()?;
+        let random = body.array::<32>()?;
         let session = body.run8()?;
         if session.len() > 32 {
             return Err(Error::Decode);
@@ -282,6 +288,7 @@ impl<'a> Greeting<'a> {
         let (mut name, mut groups, mut schemes) = (None, None, None);
         let (mut protocols, mut versions, mut shares) = (None, None, None);
         let (mut early, mut resumes) = (false, false);
+        let (mut bound, mut renegotiation, mut points) = (None, None, None);
         extensions(list, |kind, value| {
             // It is ignored, but nothing may follow it: its binder is over what is
             // before it (4.2.11).
@@ -297,36 +304,78 @@ impl<'a> Greeting<'a> {
                 KEY_SHARE => shares = Some(value),
                 EARLY_DATA => early = true,
                 PRE_SHARED_KEY => resumes = true,
+                message_tls12::EXTENDED_MASTER_SECRET => bound = Some(value),
+                message_tls12::RENEGOTIATION => renegotiation = Some(value),
+                message_tls12::POINT_FORMATS => points = Some(value),
                 _ => {}
             }
             Ok(())
         })?;
-        let mut versions = Reader::new(versions.ok_or(Error::Version)?);
-        let offered = Codes::new(versions.run8()?)?;
-        versions.end()?;
-        if !offered.has(TLS13) {
+        let version = version(legacy, versions)?;
+        if version == Version::Tls12 && oldest == Version::Tls13 {
             return Err(Error::Version);
         }
-        if compression != [0] {
+        let plain = match version {
+            Version::Tls12 => compression.contains(&0),
+            Version::Tls13 => compression == [0],
+        };
+        if !plain {
             return Err(Error::Illegal);
         }
-        let mut shares = Reader::new(shares.ok_or(Error::Missing)?);
-        let list = shares.run16()?;
-        shares.end()?;
-        let (mut entries, mut seen) = (Reader::new(list), Seen::new());
-        while !entries.is_empty() {
-            seen.once(share(&mut entries)?.0)?;
-        }
+        let shares = match version {
+            Version::Tls12 => &[][..],
+            Version::Tls13 => entries(shares.ok_or(Error::Missing)?)?,
+        };
         Ok(Self {
+            version,
+            random,
             session,
             host: name.map(host).transpose()?.flatten(),
             early,
             suites,
             groups: Codes::whole(groups.ok_or(Error::Missing)?)?,
             schemes: Codes::whole(schemes.ok_or(Error::Missing)?)?,
-            shares: list,
+            shares,
             protocols: protocols.map(names).transpose()?,
+            bound,
+            renegotiation,
+            points,
         })
+    }
+
+    /// Whether a TLS 1.2 handshake may follow: its master secret would be
+    /// bound to it (RFC 7627), and it is a connection's first (RFC 5746).
+    pub(crate) fn is_sound(&self) -> Result<(), Error> {
+        if !self.bound.ok_or(Error::Negotiation)?.is_empty() {
+            return Err(Error::Decode);
+        }
+        if self.renegotiation.is_some_and(|value| *value != [0]) {
+            return Err(Error::Negotiation);
+        }
+        self.points.map_or(Ok(()), message_tls12::uncompressed)
+    }
+
+    /// What a TLS 1.2 server's hello answers of this one.
+    pub(crate) fn answered(&self) -> message_tls12::Answered {
+        let suite = message_tls12::RENEGOTIATION_SUITE;
+        message_tls12::Answered {
+            named: self.host.is_some(),
+            renegotiation: self.renegotiation.is_some() || self.suites.has(suite),
+            points: self.points.is_some(),
+        }
+    }
+
+    /// As `suite`, among TLS 1.2's for a server whose key is a P-256 one. The
+    /// client's groups are also the curves it takes such keys on (RFC 8422 5.1).
+    pub(crate) fn suite_tls12(&self) -> Result<(u16, Suite), Error> {
+        if !self.groups.has(Group::P256.code()) {
+            return Err(Error::Negotiation);
+        }
+        let mut known = self.suites.all().filter_map(|code| {
+            let (suite, signer) = Suite::from_tls12(code).ok()?;
+            (signer == Signer::Ecdsa).then_some((code, suite))
+        });
+        known.next().ok_or(Error::Negotiation)
     }
 
     /// The first the client lists of those td takes: it knows which its
@@ -417,6 +466,39 @@ pub(crate) fn repeated(body: &[u8]) -> Result<[u8; 32], Error> {
         Ok(())
     })?;
     Ok(hash.finalize())
+}
+
+/// The version a client's hello leads to: the newest that both have.
+fn version(legacy: u16, versions: Option<&[u8]>) -> Result<Version, Error> {
+    let Some(versions) = versions else {
+        // Whatever it says beyond TLS 1.2 it does not mean (4.2.1).
+        return match legacy {
+            LEGACY_VERSION.. => Ok(Version::Tls12),
+            _ => Err(Error::Version),
+        };
+    };
+    let mut versions = Reader::new(versions);
+    let offered = Codes::new(versions.run8()?)?;
+    versions.end()?;
+    if offered.has(TLS13) {
+        Ok(Version::Tls13)
+    } else if offered.has(LEGACY_VERSION) {
+        Ok(Version::Tls12)
+    } else {
+        Err(Error::Version)
+    }
+}
+
+/// The entries of a client's `key_share`, each whole and of its own group.
+fn entries(value: &[u8]) -> Result<&[u8], Error> {
+    let mut value = Reader::new(value);
+    let list = value.run16()?;
+    value.end()?;
+    let (mut entries, mut seen) = (Reader::new(list), Seen::new());
+    while !entries.is_empty() {
+        seen.once(share(&mut entries)?.0)?;
+    }
+    Ok(list)
 }
 
 /// One entry of a client's `key_share`.
@@ -518,19 +600,24 @@ pub(crate) fn server_extensions(
     protocol: Option<Protocol>,
 ) -> Result<(), Error> {
     w.bytes(&[ENCRYPTED_EXTENSIONS])?;
-    w.run24(|w| {
-        w.run16(|w| {
-            if named {
-                say_extension(w, SERVER_NAME, |_| Ok(()))?;
-            }
-            if let Some(protocol) = protocol {
-                say_extension(w, ALPN, |w| {
-                    w.run16(|w| w.run8(|w| w.bytes(protocol.name())))
-                })?;
-            }
-            Ok(())
-        })
-    })
+    w.run24(|w| w.run16(|w| settled(w, named, protocol)))
+}
+
+/// The extensions for those, in either version.
+pub(crate) fn settled(
+    w: &mut Writer<'_>,
+    named: bool,
+    protocol: Option<Protocol>,
+) -> Result<(), Error> {
+    if named {
+        say_extension(w, SERVER_NAME, |_| Ok(()))?;
+    }
+    if let Some(protocol) = protocol {
+        say_extension(w, ALPN, |w| {
+            w.run16(|w| w.run8(|w| w.bytes(protocol.name())))
+        })?;
+    }
+    Ok(())
 }
 
 /// A CertificateRequest. It does not say which authorities would do.
