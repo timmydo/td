@@ -46,60 +46,43 @@ pub fn build_compose_draft(from: &str) -> String {
     )
 }
 
-/// Build a reply draft from an existing email.
+/// Build a reply draft from an existing email. It goes to the message's
+/// Reply-To, else its sender; a reply to one's own message goes on to
+/// whom that was sent, when it names no Reply-To.
 pub fn build_reply_draft(email: &crate::jmap::types::Email, reply_all: bool, from: &str) -> String {
-    // Determine To: address
-    let to = if let Some(ref reply_to) = email.reply_to {
+    use crate::jmap::types::EmailAddress;
+    let me = extract_email_addr(from);
+    let is_me = |addr: &EmailAddress| match (&me, &addr.email) {
+        (Some(me), Some(addr)) => addr.eq_ignore_ascii_case(me),
+        _ => false,
+    };
+    let other = |addr: &&EmailAddress| addr.email.is_some() && !is_me(addr);
+    let sender = email.from.as_deref().unwrap_or_default();
+    let recipients = email.to.as_deref().unwrap_or_default();
+    let reply_to = email.reply_to.as_deref().unwrap_or_default();
+    let own = reply_to.is_empty()
+        && sender.first().is_some_and(is_me)
+        && recipients.iter().any(|addr| other(&addr));
+    let to = if own {
+        address_list(recipients.iter().filter(other))
+    } else if !reply_to.is_empty() {
         format_address_list(reply_to)
-    } else if let Some(ref email_from) = email.from {
-        format_address_list(email_from)
     } else {
-        String::new()
+        format_address_list(sender)
     };
 
-    // Determine Cc: for reply-all
+    // Reply-all: the original recipients that are not in To already.
     let cc = if reply_all {
-        let from_email_lower = extract_email_addr(from).map(|s| s.to_lowercase());
-        let mut cc_addrs = Vec::new();
-
-        // Add original To recipients (minus self)
-        if let Some(ref orig_to) = email.to {
-            for addr in orig_to {
-                if let Some(ref email_addr) = addr.email {
-                    if from_email_lower
-                        .as_ref()
-                        .map(|me| email_addr.to_lowercase() != *me)
-                        .unwrap_or(true)
-                    {
-                        cc_addrs.push(addr.header_form());
-                    }
-                }
-            }
-        }
-
-        // Add original Cc recipients (minus self)
-        if let Some(ref orig_cc) = email.cc {
-            for addr in orig_cc {
-                if let Some(ref email_addr) = addr.email {
-                    if from_email_lower
-                        .as_ref()
-                        .map(|me| email_addr.to_lowercase() != *me)
-                        .unwrap_or(true)
-                    {
-                        cc_addrs.push(addr.header_form());
-                    }
-                }
-            }
-        }
-
-        cc_addrs.join(", ")
+        let recipients: &[EmailAddress] = if own { &[] } else { recipients };
+        let copied = email.cc.as_deref().unwrap_or_default();
+        address_list(recipients.iter().chain(copied).filter(other))
     } else {
         String::new()
     };
 
     // Subject with Re: prefix
     let subject = match email.subject.as_deref().map(header_text) {
-        Some(s) if s.starts_with("Re: ") || s.starts_with("re: ") => s,
+        Some(s) if s.get(..3).is_some_and(|re| re.eq_ignore_ascii_case("re:")) => s,
         Some(s) => format!("Re: {}", s),
         None => "Re: ".to_string(),
     };
@@ -334,8 +317,11 @@ fn forward_attachment_filename(subject: &str) -> String {
 /// The addresses as a draft header, names quoted where they must be so
 /// the draft reads back as it was written (`submit::parse_draft`).
 fn format_address_list(addrs: &[crate::jmap::types::EmailAddress]) -> String {
+    address_list(addrs.iter())
+}
+
+fn address_list<'a>(addrs: impl Iterator<Item = &'a crate::jmap::types::EmailAddress>) -> String {
     addrs
-        .iter()
         .map(|a| a.header_form())
         .filter(|a| !a.is_empty())
         .collect::<Vec<_>>()
@@ -1492,6 +1478,63 @@ mod tests {
         let draft = build_reply_draft(&email, true, "Example User <user@example.com>");
         assert!(!draft.contains("Cc: Example User <user@example.com>"));
         assert!(draft.contains("Cc: Other <other@example.com>"));
+    }
+
+    /// A reply to a message one sent goes on to whom it went, not back to
+    /// oneself; a Reply-To or a note to oneself is answered as any
+    /// message is, and a subject takes one `Re:` whatever its case.
+    #[test]
+    fn a_reply_to_one_s_own_message_goes_to_its_recipients() {
+        use crate::jmap::types::{Email, EmailAddress};
+        let address = |email: &str| EmailAddress {
+            name: None,
+            email: Some(email.to_string()),
+        };
+        let message = |to: &[&str], reply_to: &[&str], subject: &str| Email {
+            id: "id".to_string(),
+            thread_id: None,
+            from: Some(vec![address("Me@example.com")]),
+            to: Some(to.iter().map(|to| address(to)).collect()),
+            cc: Some(vec![address("cy@example.com"), address("me@example.com")]),
+            reply_to: Some(reply_to.iter().map(|to| address(to)).collect()),
+            subject: Some(subject.to_string()),
+            received_at: None,
+            sent_at: None,
+            preview: None,
+            text_body: None,
+            html_body: None,
+            body_values: Default::default(),
+            keywords: Default::default(),
+            mailbox_ids: Default::default(),
+            message_id: None,
+            references: None,
+            attachments: None,
+            extra: Default::default(),
+        };
+        let head = |email: &Email, all: bool| {
+            let draft = build_reply_draft(email, all, "Me <me@example.com>");
+            let end = draft.find("--text").unwrap();
+            draft[..end].to_string()
+        };
+        let sent = message(&["bo@example.com", "me@example.com"], &[], "RE: a");
+        assert_eq!(
+            head(&sent, false),
+            "From: Me <me@example.com>\nTo: bo@example.com\nSubject: RE: a\n"
+        );
+        assert_eq!(
+            head(&sent, true),
+            "From: Me <me@example.com>\nTo: bo@example.com\nCc: cy@example.com\nSubject: RE: a\n"
+        );
+        let elsewhere = message(&["bo@example.com"], &["list@example.com"], "Re:a");
+        assert_eq!(
+            head(&elsewhere, false),
+            "From: Me <me@example.com>\nTo: list@example.com\nSubject: Re:a\n"
+        );
+        let note = message(&["me@example.com"], &[], "a");
+        assert_eq!(
+            head(&note, false),
+            "From: Me <me@example.com>\nTo: Me@example.com\nSubject: Re: a\n"
+        );
     }
 
     #[test]

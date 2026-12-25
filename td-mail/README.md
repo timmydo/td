@@ -526,6 +526,10 @@ retries the move alone, never the send, and Close puts the draft away.
 Nothing deletes a retired draft. The CLI's `send_draft` sends and
 retires the same way.
 
+A reply goes to the message's Reply-To, else to its sender. A reply to a
+message one sent oneself goes to whom that message went, unless it names a
+Reply-To or went to nobody else.
+
 A reply or forward is written so it reads back as the message it came
 from: a display name with a comma, quote or bracket is quoted in the
 header, a control character in a decoded subject or name is a space on

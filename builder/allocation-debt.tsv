@@ -2213,10 +2213,10 @@ td-mail/src/cli.rs	allocation-macro	21
 td-mail/src/cli.rs	heap-owner	6
 td-mail/src/cli.rs	unchecked-growth-or-clone	90
 td-mail/src/compose.rs	allocating-constructor	2
-td-mail/src/compose.rs	allocating-conversion	45
+td-mail/src/compose.rs	allocating-conversion	41
 td-mail/src/compose.rs	allocation-macro	38
 td-mail/src/compose.rs	heap-owner	2
-td-mail/src/compose.rs	unchecked-growth-or-clone	37
+td-mail/src/compose.rs	unchecked-growth-or-clone	35
 td-mail/src/config.rs	allocating-constructor	1
 td-mail/src/config.rs	allocating-conversion	24
 td-mail/src/config.rs	allocation-macro	31
