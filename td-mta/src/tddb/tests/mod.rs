@@ -50,6 +50,7 @@ use td_mta_schema::write::{Failure, Role, Writer};
 
 mod changes;
 mod relay;
+mod search;
 mod store_server;
 use relay::{Cut, Relay};
 use store_server::Store;

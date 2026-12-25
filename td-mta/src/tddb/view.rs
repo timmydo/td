@@ -166,7 +166,7 @@ fn word<T>(
 }
 
 /// The id after `id` in the store's order.
-fn successor(id: [u8; 16]) -> Option<[u8; 16]> {
+pub(super) fn successor(id: [u8; 16]) -> Option<[u8; 16]> {
     u128::from_be_bytes(id)
         .checked_add(1)
         .map(u128::to_be_bytes)

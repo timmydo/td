@@ -143,12 +143,12 @@ fn a_change_whose_answer_is_lost_is_made_once() {
 }
 
 /// Alice's emails in the order they came.
-fn emails(site: &Site) -> Vec<String> {
+pub(super) fn emails(site: &Site) -> Vec<String> {
     let (ids, _) = all(site, EmailScope::All, true, 1024);
     ids.into_iter().map(local).collect()
 }
 
-fn set(site: &Site, password: &DevicePassword, args: Json) -> Json {
+pub(super) fn set(site: &Site, password: &DevicePassword, args: Json) -> Json {
     ask(site.service(), password, "Email/set", args)
 }
 
@@ -175,7 +175,7 @@ fn counts(site: &Site, folder: &str) -> [u64; 4] {
     .map(|name| own[name].as_u64().unwrap())
 }
 
-const TO: &[&str] = &["alice@example.test"];
+pub(super) const TO: &[&str] = &["alice@example.test"];
 
 #[test]
 fn emails_are_marked_and_moved() {
