@@ -40,6 +40,22 @@ fn sockets() -> temp_dir::TempDir {
         .expect("sockets need a short path, so a directory in /tmp")
 }
 
+/// Installs the stand-in for td-mail, an example of this package: a whole
+/// `cargo test` builds it beside td-net, one narrowed to this file does not.
+fn install_mail_fixture(target: &Path) {
+    let fixture = Path::new(TD_NET)
+        .parent()
+        .unwrap()
+        .join("examples/mail-launcher-fixture");
+    if let Err(e) = std::fs::copy(&fixture, target) {
+        panic!(
+            "{}: {e}; `cargo test --test launch` alone does not build it: run \
+             `cargo build --manifest-path net/Cargo.toml --example mail-launcher-fixture` first",
+            fixture.display()
+        );
+    }
+}
+
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
@@ -479,11 +495,7 @@ fn installed_mail_reaches_local_accounts_but_public_content_stays_blocked() {
     std::fs::copy(TD_NET, lib.join("td-net")).unwrap();
     for name in ["td-mail", "td-news", "td-agent"] {
         if name == "td-mail" {
-            let fixture = Path::new(TD_NET)
-                .parent()
-                .unwrap()
-                .join("examples/mail-launcher-fixture");
-            std::fs::copy(fixture, lib.join(name)).unwrap();
+            install_mail_fixture(&lib.join(name));
         } else {
             std::fs::copy(std::env::current_exe().unwrap(), lib.join(name)).unwrap();
         }
@@ -591,11 +603,7 @@ fn installed_mail_grants_only_its_exported_unix_path() {
         std::fs::create_dir(dir).unwrap();
     }
     std::fs::copy(TD_NET, lib.join("td-net")).unwrap();
-    let fixture = Path::new(TD_NET)
-        .parent()
-        .unwrap()
-        .join("examples/mail-launcher-fixture");
-    std::fs::copy(fixture, lib.join("td-mail")).unwrap();
+    install_mail_fixture(&lib.join("td-mail"));
     std::os::unix::fs::symlink(lib.join("td-net"), bin.join("td-mail")).unwrap();
     let listener = UnixListener::bind(&endpoint).unwrap();
     std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
