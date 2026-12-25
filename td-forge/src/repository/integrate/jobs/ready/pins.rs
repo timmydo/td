@@ -805,7 +805,8 @@ impl Fetch<'_, '_, '_> {
             .current_dir(self.stage.dir)
             .env_clear()
             .envs(std::env::var_os("PATH").map(|v| ("PATH", v)))
-            .args(["-f", "-s", "-S", "-L", "--proto", "=https"])
+            // -g: brackets and braces in an address are no pattern.
+            .args(["-g", "-f", "-s", "-S", "-L", "--proto", "=https"])
             .args(["--connect-timeout", CONNECT, "-m", TRANSFER])
             .args(header.into_iter().flat_map(|header| ["-H", header]))
             .arg("-o")
@@ -1038,7 +1039,8 @@ mod tests {
             // reach a sibling test's child and fail the run with ETXTBSY.
             let script =
                 "#!/bin/sh\nwhile [ $# -gt 1 ]; do\n[ \"$1\" = -o ] && out=$2\n\
-                 [ \"$1\" = -H ] && auth=$2\nshift\ndone\n\
+                 [ \"$1\" = -H ] && auth=$2\n[ \"$1\" = -g ] && plain=1\nshift\ndone\n\
+                 case $1 in *[{[]*) [ \"$plain\" ] || { echo 'bad range' >&2; exit 3; };; esac\n\
                  web=${0%/*}/web\necho \"$1\" >> \"$web.log\"\n\
                  case $1 in https://releases.*) echo 'no mirror' >&2; exit 22;; esac\n\
                  [ -e \"$web/full\" ] && exit 23\n\
@@ -1416,6 +1418,17 @@ mod tests {
             notes,
             format!("td-forge: cannot read what {} pins\n", f.tip)
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires host Git"]
+    fn an_address_with_brackets_is_asked_for_as_it_is() -> io::Result<()> {
+        let name = "a{b,c}[1-2]";
+        let f = Fixture::new(&[(TABLE, &sources(&source(name, &hex(b"odd"))))])?;
+        fs::write(f.dir.join("web").join(name), "odd")?;
+        let (files, notes, _) = f.run()?;
+        assert_eq!(files, [format!("{name}=odd")], "{notes}");
         Ok(())
     }
 }

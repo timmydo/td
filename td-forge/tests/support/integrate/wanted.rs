@@ -551,3 +551,20 @@ fn a_review_stands_until_its_push_is_replaced_decided_on_or_landed() {
         assert!(!out.status.success() && out.stdout.is_empty(), "{bad}");
     }
 }
+
+/// The same commits are the same version, whatever was between them.
+#[test]
+#[ignore = "requires host Git"]
+fn a_review_counts_once_its_commits_are_pushed_again() {
+    let (f, ..) = unreviewed("branch");
+    let old = f.git(&["rev-parse", "HEAD"]);
+    let taken = line(&f, "approve");
+    edit(&f, "a/x.rs", lines("a/x.rs", 11));
+    ready(&f);
+    assert!(!posted(&f, "critic", &taken, ""));
+    f.git(&["reset", "--hard", &old]);
+    push(&f);
+    ready(&f);
+    assert_eq!(still(&f, TOPIC, &old).as_deref(), Some("running\n"));
+    assert!(posted(&f, "critic", &taken, ""));
+}
