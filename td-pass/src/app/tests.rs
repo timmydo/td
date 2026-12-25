@@ -2202,20 +2202,67 @@ fn an_operation_under_way_at_the_time_limit_is_answered_before_the_lock() {
     );
 }
 
+/// A turn hears the vault's answers before the host and the clock, or an
+/// answer comes the turn after: in both orders the save's answer counts,
+/// what was typed since is reported, and no entry is read.
 #[test]
-fn no_entry_is_read_past_the_time_limit() {
-    let mut board = Board::default();
-    let (mut app, limit) = unlocked_on_td(&mut board);
-    let op = saving(&mut app, &mut board);
-    app.deferred = Some(Then::Select(0));
-    app.tick(limit + 1);
-    app.reply(Reply::Committed {
-        op,
-        id: [1; 16],
-        revision: Some(2),
-    });
-    app.tick(limit + 2);
-    assert!(matches!(app.take_out()[..], [Out::Send(Command::Lock)]));
+fn a_turn_that_locks_reads_nothing_whichever_comes_first() {
+    for case in 0..8 {
+        let (by_limit, answer_first, later) = (case & 1 == 0, case & 2 == 0, case & 4 == 0);
+        let mut board = Board::default();
+        let (mut app, limit) = unlocked_on_td(&mut board);
+        let op = saving(&mut app, &mut board);
+        if later {
+            typed(&mut app, &mut board, "y");
+        }
+        // Another entry was chosen, to be opened once this one is saved.
+        app.deferred = Some(Then::Select(0));
+        app.tick(limit - 1);
+        let committed = |app: &mut App| {
+            app.reply(Reply::Committed {
+                op,
+                id: [1; 16],
+                revision: Some(2),
+            })
+        };
+        if answer_first {
+            committed(&mut app);
+        }
+        if by_limit {
+            app.tick(limit);
+        } else {
+            app.host(HostEvent::Lock);
+        }
+        if !answer_first {
+            committed(&mut app);
+            app.tick(limit + 1);
+        }
+        let stopped = !by_limit && !answer_first;
+        let out = app.take_out();
+        assert!(
+            match &out[..] {
+                [Out::Send(Command::Lock)] => !stopped,
+                [Out::Cancel, Out::Send(Command::Lock)] => stopped,
+                _ => false,
+            },
+            "{case}: {out:?}"
+        );
+        app.reply(Reply::Locked {
+            keys: primary_only(),
+        });
+        unlock_again(&mut app, &mut board);
+        assert_eq!(
+            app.status.strip_prefix("Unlocked: 1 entry"),
+            Some(match (by_limit, later, stopped) {
+                (_, false, false) => "",
+                (true, ..) => ". The time limit gave up unsaved edits",
+                (_, true, false) => ". The host's lock gave up unsaved edits",
+                (_, false, true) => ". The host's lock may have stopped a change",
+                (_, true, true) => ". The host's lock gave up edits and may have stopped a change",
+            }),
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -3498,10 +3545,13 @@ fn unsaved_edits_are_asked_about_and_a_replaced_open_entry_is_read_again() {
         kept: 0,
     });
     assert!(matches!(
-        app.take_out()[..],
+        app.out[..],
         [Out::Send(Command::Read { id })] if id == [1; 16]
     ));
     assert_eq!(app.status, "Imported: 0 new, 1 replaced");
+    // Not when the same turn locks.
+    app.host(HostEvent::Lock);
+    assert!(matches!(app.take_out()[..], [Out::Send(Command::Lock)]));
 }
 
 #[test]

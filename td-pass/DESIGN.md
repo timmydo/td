@@ -337,6 +337,8 @@ run standalone. No refusal falls back to another mode.
   unlock reports unsaved edits given up. The edits themselves are kept
   nowhere. An operation under way is not cut off: the lock follows its
   answer, while the service refuses what begins after its own deadline.
+  Nothing is read for the window in a turn that locks it. Standalone mode
+  has no such limit.
 - **Uncertain change.** td's vault service locks itself when it cannot
   tell whether a change reached the store. The window then locks too,
   says so on the locked view, and the next unlock asks to check the last

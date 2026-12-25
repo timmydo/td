@@ -1692,11 +1692,6 @@ impl App {
 
     /// Reads the entry at `index` in `entries` into the pane.
     fn read(&mut self, index: usize) {
-        // Past the limit the window locks at this turn's end, and the
-        // service may already have.
-        if self.countdown == Some(0) {
-            return;
-        }
         let Some(notebook) = self.notebook() else {
             return;
         };
@@ -2783,6 +2778,10 @@ impl App {
     }
 
     fn clear(&mut self) {
+        // Not sent yet, and a locked notebook would refuse it: a turn's
+        // replies are handled before its lock or time limit is known.
+        self.out
+            .retain(|out| !matches!(out, Out::Send(Command::Read { .. })));
         let _ = self.pane.dispatch(Event::Clear);
         self.history = History::default();
         self.busy = None;
