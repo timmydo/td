@@ -120,7 +120,7 @@ impl Plan for Upload<'_> {
             for blob in expired {
                 calls.id(blob)?;
             }
-            calls.add_unnumbered("lease_reclaim")?;
+            calls.add_unnumbered("lease_reclaim", &[])?;
         }
         let [body, count, uploads] = self.caps.map(Value::Uint);
         calls.add(

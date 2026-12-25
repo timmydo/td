@@ -25,7 +25,7 @@ use td_db_client::wire::{AbortReason, Arg, CallIn};
 use td_db_types::Value;
 use td_mta_schema::{
     abort, snapshot,
-    write::{Failure as Refused, Role, Writer},
+    write::{Attempt, Failure as Refused, Role, Writer},
 };
 
 pub(super) type Id = [u8; 16];
@@ -189,7 +189,7 @@ impl Changes<'_> {
             })??;
             let mut calls = Calls::new(service.budget, sent.as_ref())?;
             plan.calls(&mut calls)?;
-            let next = if calls.list.is_empty() {
+            let next = if calls.is_empty() {
                 Ok(last)
             } else {
                 match self.publish(&mut writer, last, &calls)? {
@@ -231,10 +231,9 @@ impl Changes<'_> {
         calls: &Calls<'_>,
     ) -> Result<Result<u64, Refused>, Error> {
         let next = last.checked_add(1).ok_or(Error::Capacity)?;
-        let account = Value::Bytes(self.account.as_bytes());
         let selection = &self.service.selection;
         let begin = [
-            account,
+            Value::Bytes(self.account.as_bytes()),
             Value::Uint(last),
             Value::Bool(true),
             Value::Uint(selection.generation),
@@ -242,41 +241,13 @@ impl Changes<'_> {
             Value::Bytes(self.device.as_bytes()),
         ]
         .map(Arg::Value);
-        let budget = self.service.budget;
-        let mut args = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
-        let mut arg = |arg| args.try_push(arg).map_err(|_| Error::Capacity);
-        for call in &calls.list {
-            let values = calls.values.get(call.values.clone());
-            let values = values.ok_or(Error::Corrupt)?.iter().copied();
-            let next = call.numbered.then_some(Value::Uint(next));
-            for value in std::iter::once(account).chain(next).chain(values) {
-                arg(Arg::Value(value))?;
-            }
-            if !call.items.is_empty() {
-                let items = calls.items.get(call.items.clone());
-                arg(Arg::Array(items.ok_or(Error::Corrupt)?))?;
-            }
-        }
-        let mut all = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
-        let mut add = |name, args| {
-            let statement = db.statement(name).ok_or(Error::Corrupt)?;
-            all.try_push(CallIn { statement, args })
-                .map_err(|_| Error::Capacity)
-        };
-        add("publish_begin", begin.as_slice())?;
-        let mut rest = args.as_slice();
-        for call in &calls.list {
-            let optional = [call.numbered, !call.items.is_empty()];
-            let used = 1 + call.values.len() + optional.map(usize::from).iter().sum::<usize>();
-            let (own, after) = rest.split_at_checked(used).ok_or(Error::Corrupt)?;
-            add(call.name, own)?;
-            rest = after;
-        }
-        Ok(db.publish(&all, until(self.job), |_, _| next))
+        let head = ("publish_begin", begin.as_slice());
+        let sent = calls.publish(db, self.account, next, head, until(self.job))?;
+        Ok(sent.map(|()| next))
     }
 }
 
-/// The calls of one transaction after `publish_begin`. Each takes the
+/// The calls of one transaction after its first. Each takes the
 /// account and, but for a few, the number of the change, then its own values,
 /// then its list if it has one.
 pub(super) struct Calls<'a> {
@@ -307,6 +278,54 @@ impl<'a> Calls<'a> {
         })
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Make the transaction of the call `head` and these, as change number
+    /// `next` of `account`.
+    pub(super) fn publish(
+        &self,
+        db: &mut Writer<'_, RoleSocket>,
+        account: AccountId,
+        next: u64,
+        head: (&str, &[Arg<'_>]),
+        permit: impl FnMut(Attempt) -> u32,
+    ) -> Result<Result<(), Refused>, Error> {
+        let budget = self.list.budget();
+        let mut args = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
+        let mut arg = |arg| args.try_push(arg).map_err(|_| Error::Capacity);
+        for call in &self.list {
+            let values = self.values.get(call.values.clone());
+            let values = values.ok_or(Error::Corrupt)?.iter().copied();
+            let next = call.numbered.then_some(Value::Uint(next));
+            let account = Value::Bytes(account.as_bytes());
+            for value in std::iter::once(account).chain(next).chain(values) {
+                arg(Arg::Value(value))?;
+            }
+            if !call.items.is_empty() {
+                let items = self.items.get(call.items.clone());
+                arg(Arg::Array(items.ok_or(Error::Corrupt)?))?;
+            }
+        }
+        let mut all = BudgetVec::new(budget).map_err(|_| Error::Capacity)?;
+        let mut add = |name, args| {
+            let statement = db.statement(name).ok_or(Error::Corrupt)?;
+            all.try_push(CallIn { statement, args })
+                .map_err(|_| Error::Capacity)
+        };
+        add(head.0, head.1)?;
+        let mut rest = args.as_slice();
+        for call in &self.list {
+            let optional = [call.numbered, !call.items.is_empty()];
+            let used = 1 + call.values.len() + optional.map(usize::from).iter().sum::<usize>();
+            let (own, after) = rest.split_at_checked(used).ok_or(Error::Corrupt)?;
+            add(call.name, own)?;
+            rest = after;
+        }
+        Ok(db.publish(&all, permit, |_, _| ()))
+    }
+
     /// The content of the change, as a value of the one call that stores it.
     pub(super) fn content(&self) -> Result<Value<'a>, Error> {
         self.content.map(Value::Blob).ok_or(Error::Corrupt)
@@ -326,8 +345,12 @@ impl<'a> Calls<'a> {
     }
 
     /// Add a call that does not take the number of the change.
-    pub(super) fn add_unnumbered(&mut self, name: &'static str) -> Result<(), Error> {
-        self.put(name, false, &[])
+    pub(super) fn add_unnumbered(
+        &mut self,
+        name: &'static str,
+        values: &[Value<'a>],
+    ) -> Result<(), Error> {
+        self.put(name, false, values)
     }
 
     fn put(
