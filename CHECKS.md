@@ -460,18 +460,25 @@ each running cargo has one job and takes the rest while it compiles, so
 a lane that is testing leaves its own to the others. A lane takes its
 jobs out before it returns its loan. While other lanes' builds hold them
 it keeps the loan: between groups it runs on without the renewal above,
-and at its end it waits for them. In a run without loans a finished lane
-leaves its job to the others. When the check targets finish before the
-preflights, the jobs their grant pays for join the shared ones and speed
-up a build already running. Without a jobserver each cargo keeps its
-lane's job count. An inherited one is never used.
+and at its end it waits for them. A finished lane leaves its job to the
+others when the run has no loans, and also in a Forge guest whose lanes
+run alone: nothing else can want its loan, which the run then keeps to
+its end and which pays for that job. When the check targets finish before
+the preflights, the jobs their grant pays for join the shared ones and
+speed up a build already running. Without a jobserver each cargo keeps
+its lane's job count. An inherited one is never used.
 
 Nothing polices a lane's memory but each test binary's cap
-(`TESTING.md`) and the host's emergency reserve. Groups start longest first, by each command's newest recorded
-wall time on this host (the journal's `durations` key, read and kept
-under the run's hold, which decides no verdict), a group holding a
-command with no record before every other and one a pass answers
-counting as free.
+(`TESTING.md`) and the host's emergency reserve.
+
+Groups start longest first, by each command's newest recorded wall time
+on this host (the journal's `durations` key, read and kept under the
+run's hold, which decides no verdict), a group holding a command with no
+record before every other and one a pass answers counting as free. Groups
+without a record, which in a Forge guest is all of them, start in the
+order `LONGEST_GROUPS` (`builder/src/affected.rs`) gives, the workspace
+first; the groups it does not name follow. Amend the list when a report's
+slowest checks no longer match it. A stale entry costs only time.
 
 The native compositor commands share one checkout-built tool within
 the preflight (`TESTING.md`, “Native compositor test platform”). Only

@@ -4181,7 +4181,8 @@ fn run_cargo_groups(
     cmds: &[CargoLeg],
     beside: Beside<'_>,
 ) -> i32 {
-    let borrow = match lanes_alone(crate::stage0::forge_mode(), beside.jobs) {
+    let alone = lanes_alone(crate::stage0::forge_mode(), beside.jobs);
+    let borrow = match alone {
         true => crate::check_memory::borrow_alone,
         false => crate::check_memory::borrow_spare,
     };
@@ -4197,6 +4198,7 @@ fn run_cargo_groups(
             cpus: crate::check_memory::nproc(),
             beside: beside.jobs,
             shared: beside.shared,
+            alone,
             borrow: &borrow,
         }),
     )
@@ -4319,13 +4321,46 @@ fn recorded_duration(lines: &[String], cmd: &str) -> Option<u64> {
     })
 }
 
+/// The crates whose groups run longest in a full check, longest first: how
+/// groups without a recorded time start, as all do in a check guest, whose
+/// home is new. The workspace, longest of all, goes before them. A stale
+/// entry costs only time.
+const LONGEST_GROUPS: &[&str] = &[
+    "td-db-server",
+    "td-forge",
+    "td-compositor",
+    "td-db",
+    "td-agent",
+    "td-js-web",
+    "td-mta",
+    "td-web",
+    "td-layout",
+    "td-mta-schema",
+    "td-js",
+    "td-protector",
+    "td-editor",
+    "td-luks",
+    "td-mail",
+    "td-secret",
+];
+
+/// Where a group stands in `LONGEST_GROUPS`, the workspace's first and an
+/// unlisted one last.
+fn long_group_rank(key: Option<&str>) -> usize {
+    let Some(key) = key else { return 0 };
+    LONGEST_GROUPS
+        .iter()
+        .position(|name| *name == key)
+        .map_or(usize::MAX, |at| at.saturating_add(1))
+}
+
 /// The order groups start in, as (expected seconds, group) pairs: longest
 /// first, a group holding a command with no recorded time before every
-/// other, ties in table order. A group is expected to take the sum of its
-/// commands' times.
-fn start_order<K, T>(
+/// other, ties by `long_group_rank` and then in table order. A group is
+/// expected to take the sum of its commands' times.
+fn start_order<K: AsRef<str>, T>(
     admission: &allocation::Alloc,
-    groups: &[(K, Vec<T>)],
+    groups: &[(Option<K>, Vec<T>)],
     took: &dyn Fn(&T) -> Option<u64>,
 ) -> Option<Vec<(u64, usize)>> {
     let mut order = allocation::with_capacity_in(admission, groups.len()).ok()?;
@@ -4335,7 +4370,14 @@ fn start_order<K, T>(
             .try_fold(0u64, |sum, cmd| Some(sum.saturating_add(took(cmd)?)));
         allocation::push_in(admission, &mut order, (total.unwrap_or(u64::MAX), i)).ok()?;
     }
-    order.sort_unstable_by_key(|&(total, i)| (std::cmp::Reverse(total), i));
+    let rank = |i: usize| {
+        long_group_rank(
+            groups
+                .get(i)
+                .and_then(|(key, _)| key.as_ref().map(K::as_ref)),
+        )
+    };
+    order.sort_unstable_by_key(|&(total, i)| (std::cmp::Reverse(total), rank(i), i));
     Some(order)
 }
 
@@ -4481,6 +4523,8 @@ struct CargoHost<'a> {
     cpus: usize,
     beside: usize,
     shared: Option<&'a shared_jobs::SharedJobs>,
+    /// `lanes_alone`: a loan not returned keeps nobody waiting.
+    alone: bool,
     borrow: &'a (dyn Fn(usize) -> Option<crate::check_memory::MemoryPermit> + Sync),
 }
 
@@ -4727,6 +4771,7 @@ fn run_cargo_groups_on(
         Default::default();
     let mut borrowed = 0;
     let mut renewal = None;
+    let alone = hosted.as_ref().is_some_and(|host| host.alone);
     let mut shared_jobs = None;
     let (width, jobs) = match hosted {
         Some(CargoHost {
@@ -4735,6 +4780,7 @@ fn run_cargo_groups_on(
             beside,
             shared,
             borrow,
+            ..
         }) => {
             shared_jobs = shared;
             let (lanes, jobs, tokens) = hosted_lanes(to_run.max(1), cpus, beside, base);
@@ -5028,11 +5074,15 @@ fn run_cargo_groups_on(
                 }
                 running.fetch_sub(1, Ordering::AcqRel);
                 // Without loans the run's own grant pays for this lane's one
-                // job to its end, so the others take it.
-                if borrowed == 0 {
+                // job to its end, and alone a loan nobody else can want does,
+                // so the others take it.
+                if borrowed == 0 || alone {
                     if let Some(shared) = shared_jobs {
                         shared.add(1);
                     }
+                }
+                if alone {
+                    return;
                 }
                 // Return one loan as soon as a sibling's build lets go of the
                 // jobs it pays for; the last lane's end returns them all.
@@ -5496,7 +5546,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "4085dc773404a0460c0a443dfb32046161ff8d82afffe2f052d45cef68c0e1c7";
+    "24f27b45f40d4bf1d598ade65c5471774f4e778b09115e59b898bbb89e186630";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -17376,6 +17426,7 @@ mod tests {
                 cpus: 16,
                 beside: 0,
                 shared: None,
+                alone: false,
                 borrow: &borrow,
             }),
         );
@@ -17445,6 +17496,7 @@ mod tests {
                         cpus: 14,
                         beside: 2,
                         shared: Some(&shared),
+                        alone: false,
                         borrow: &borrow,
                     }),
                 )
@@ -17476,48 +17528,67 @@ mod tests {
         assert!(shared.take(2) && !shared.take(1), "two loans took one each");
     }
 
-    /// Two lanes of one job on the base grant alone: the one that runs out
-    /// of groups leaves its job to the other's build.
+    /// Two lanes of one job: the one that runs out of groups leaves its job
+    /// to the other's build, whether the run's own grant pays for both or,
+    /// in a run nothing else can borrow beside, a loan it then keeps.
     #[test]
     fn a_finished_cargo_lane_leaves_its_job_to_the_others() {
-        let dir = crate::test_temp::TempDir::new("td-cargo-last").unwrap();
-        let shared = shared_jobs::SharedJobs::new(&allocation::Alloc::UNLIMITED).unwrap();
+        use crate::check_memory::{HostBudget, TokenPool, GIB};
         let waits = "test $CARGO_BUILD_JOBS = 1; head -c 1 \"${CARGO_MAKEFLAGS##*fifo:}\" > held; \
                      : --manifest-path a/Cargo.toml";
         let cmds = [
             waits.to_string(),
             ": --manifest-path b/Cargo.toml".to_string(),
         ];
-        let (gained, code) = std::thread::scope(|scope| {
-            let run = scope.spawn(|| {
-                run_cargo_groups_on(
-                    &allocation::Alloc::UNLIMITED,
-                    &dir,
-                    &fixture_legs(&cmds),
-                    false,
-                    None,
-                    None,
-                    Some(CargoHost {
-                        base: 4 << 30,
-                        cpus: 8,
-                        beside: 2,
-                        shared: Some(&shared),
-                        borrow: &|_| None,
-                    }),
-                )
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        let late = || std::time::Instant::now() > deadline;
+        for alone in [false, true] {
+            let dir = crate::test_temp::TempDir::new("td-cargo-last").unwrap();
+            let budget = HostBudget {
+                work_bytes: 3 * GIB,
+                reserve_bytes: 0,
+                token_count: 3,
+                base_tokens: 1,
+                gate_tokens: 2,
+            };
+            let pool = TokenPool::create(&dir.join("tokens"), &budget).unwrap();
+            let borrow = |tokens| alone.then(|| pool.acquire(tokens, 0, &late).unwrap());
+            let shared = shared_jobs::SharedJobs::new(&allocation::Alloc::UNLIMITED).unwrap();
+            let (gained, code) = std::thread::scope(|scope| {
+                let run = scope.spawn(|| {
+                    run_cargo_groups_on(
+                        &allocation::Alloc::UNLIMITED,
+                        &dir,
+                        &fixture_legs(&cmds),
+                        false,
+                        None,
+                        None,
+                        Some(CargoHost {
+                            base: if alone { 2 * GIB } else { 4 * GIB },
+                            cpus: if alone { 4 } else { 8 },
+                            beside: if alone { 0 } else { 2 },
+                            shared: Some(&shared),
+                            alone,
+                            borrow: &borrow,
+                        }),
+                    )
+                });
+                while !run.is_finished() && !late() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let gained = run.is_finished();
+                if !gained {
+                    shared.add(1);
+                }
+                (gained, run.join().unwrap())
             });
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            while !run.is_finished() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            let gained = run.is_finished();
-            if !gained {
-                shared.add(1);
-            }
-            (gained, run.join().unwrap())
-        });
-        assert!(gained, "the last lane never gained the finished lane's job");
-        assert_eq!(code, 0);
+            assert!(gained, "alone {alone}: the finished lane kept its job");
+            assert_eq!(code, 0);
+            assert!(
+                pool.acquire(3, 0, &|| true).is_ok(),
+                "a loan outlived the run"
+            );
+        }
     }
 
     #[test]
@@ -17577,10 +17648,37 @@ mod tests {
                 .collect();
         assert_eq!(order, vec![4, 2, 0, 1, 3, 5]);
         assert!(
-            start_order::<(), String>(&allocation::Alloc::new(0), &[], &|_| None)
+            start_order::<String, String>(&allocation::Alloc::new(0), &[], &|_| None)
                 .unwrap()
                 .is_empty()
         );
+        // Nothing recorded, as in a check guest: the workspace, the listed
+        // crates in their order, then the rest in table order. A record
+        // still puts what lacks one first.
+        let fresh = vec![
+            group("(format check)", &["fmt"]),
+            (None, vec!["ws-test".to_string()]),
+            group("td-alloc", &["alloc-test"]),
+            group("td-db", &["db-test"]),
+            group("td-db-server", &["db-server-test"]),
+            group("td-web", &["web-test"]),
+        ];
+        let order = |took: &dyn Fn(&str) -> Option<u64>| -> Vec<usize> {
+            start_order(&allocation::Alloc::UNLIMITED, &fresh, &|cmd| took(cmd))
+                .unwrap()
+                .into_iter()
+                .map(|(_, i)| i)
+                .collect()
+        };
+        assert_eq!(order(&|_| None), [1, 4, 3, 5, 0, 2]);
+        assert_eq!(
+            order(&|cmd| (cmd == "db-server-test").then_some(9)),
+            [1, 3, 5, 0, 2, 4]
+        );
+        let crates = discover_gate_crates(&repo_root()).unwrap();
+        for name in LONGEST_GROUPS {
+            assert!(crates.iter().any(|c| c.name == *name), "{name}");
+        }
         // Never a digest, so never a toolchain key's file.
         assert!(!git_object_name(DURATIONS_KEY));
     }
