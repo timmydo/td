@@ -290,6 +290,7 @@ fn rss_apply_text(
 /// Parse an Atom feed.
 fn parse_atom(xml: &str, feed_name: &str) -> Result<(String, Vec<Article>), String> {
     let mut reader = Reader::new(xml);
+    let broken = |error: &dyn std::fmt::Display| format!("XML parse error: {error}");
 
     let mut feed_title = String::new();
     let mut articles = Vec::new();
@@ -297,6 +298,9 @@ fn parse_atom(xml: &str, feed_name: &str) -> Result<(String, Vec<Article>), Stri
     let mut in_feed = false;
     let mut in_entry = false;
     let mut current_tag = String::new();
+    // Inside a construct of `type="xhtml"`, `current_tag`, the elements
+    // open under it.
+    let mut xhtml: Option<usize> = None;
 
     let mut entry_title = String::new();
     let mut entry_link = String::new();
@@ -305,8 +309,26 @@ fn parse_atom(xml: &str, feed_name: &str) -> Result<(String, Vec<Article>), Stri
     let mut entry_published = String::new();
 
     loop {
-        match reader.next() {
-            Ok(Event::Start(tag)) | Ok(Event::Empty(tag)) => {
+        let event = reader.next().map_err(|e| broken(&e))?;
+        if let Some(open) = xhtml {
+            let (text, markup) = match current_tag.as_str() {
+                "title" if in_entry => (&mut entry_title, false),
+                "title" => (&mut feed_title, false),
+                "summary" => (&mut entry_summary, true),
+                _ => (&mut entry_content, true),
+            };
+            xhtml = xhtml_event(text, event, open, markup).map_err(|e| broken(&e))?;
+            if xhtml.is_none() {
+                current_tag.clear();
+            }
+            continue;
+        }
+        if let Event::Start(tag) = &event {
+            let holds = tag.name == "title" || (in_entry && is_body(&tag.name));
+            xhtml = (holds && tag.attr("type") == Some("xhtml")).then_some(0);
+        }
+        match event {
+            Event::Start(tag) | Event::Empty(tag) => {
                 match tag.name.as_str() {
                     "feed" => in_feed = true,
                     "entry" => {
@@ -332,7 +354,7 @@ fn parse_atom(xml: &str, feed_name: &str) -> Result<(String, Vec<Article>), Stri
                     _ => current_tag = tag.name,
                 }
             }
-            Ok(Event::End(name)) => {
+            Event::End(name) => {
                 if name == "entry" {
                     let link = entry_link.trim().to_string();
                     let title = entry_title.trim().to_string();
@@ -353,7 +375,7 @@ fn parse_atom(xml: &str, feed_name: &str) -> Result<(String, Vec<Article>), Stri
                 }
                 current_tag.clear();
             }
-            Ok(Event::Text(text)) | Ok(Event::CData(text)) => {
+            Event::Text(text) | Event::CData(text) => {
                 atom_apply_text(
                     &text,
                     in_entry,
@@ -366,8 +388,7 @@ fn parse_atom(xml: &str, feed_name: &str) -> Result<(String, Vec<Article>), Stri
                     &mut feed_title,
                 );
             }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(format!("XML parse error: {}", e)),
+            Event::Eof => break,
         }
     }
 
@@ -376,6 +397,104 @@ fn parse_atom(xml: &str, feed_name: &str) -> Result<(String, Vec<Article>), Stri
     }
 
     Ok((feed_title, articles))
+}
+
+fn is_body(name: &str) -> bool {
+    matches!(name, "summary" | "content")
+}
+
+/// One event inside an `xhtml` construct with `open` elements open in it,
+/// written to `out` as the HTML the escaped constructs hold, or as text
+/// alone without `markup`; the elements open after it, none once the
+/// construct has ended.
+fn xhtml_event(
+    out: &mut String,
+    event: Event,
+    open: usize,
+    markup: bool,
+) -> Result<Option<usize>, td_alloc::Error> {
+    let mut push = |text: &str| td_alloc::push_str_in(&td_alloc::Alloc::UNLIMITED, out, text);
+    let (tag, empty) = match event {
+        Event::Text(text) | Event::CData(text) => {
+            if markup {
+                escape_html(&text, &mut push)?;
+            } else {
+                push(&text)?;
+            }
+            return Ok(Some(open));
+        }
+        Event::End(name) => {
+            let Some(open) = open.checked_sub(1) else {
+                return Ok(None);
+            };
+            if markup {
+                push("</")?;
+                push(html_name(&name))?;
+                push(">")?;
+            }
+            return Ok(Some(open));
+        }
+        Event::Eof => return Ok(None),
+        Event::Start(tag) => (tag, false),
+        Event::Empty(tag) => (tag, true),
+    };
+    if markup {
+        let name = html_name(&tag.name);
+        push("<")?;
+        push(name)?;
+        for (key, value) in tag
+            .attrs
+            .iter()
+            .filter(|(key, _)| !key.starts_with("xmlns"))
+        {
+            push(" ")?;
+            push(key)?;
+            push("=\"")?;
+            escape_html(value, &mut push)?;
+            push("\"")?;
+        }
+        push(">")?;
+        // To HTML `<a/>` is an open `<a>`.
+        if empty && !VOID.contains(&name) {
+            push("</")?;
+            push(name)?;
+            push(">")?;
+        }
+    }
+    Ok(Some(if empty { open } else { open.saturating_add(1) }))
+}
+
+/// HTML's elements without an end tag.
+const VOID: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "wbr",
+];
+
+/// An element's name without its namespace prefix: `xhtml:div` is HTML's `div`.
+fn html_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// Text the reader unescaped, as HTML that reads as that text.
+fn escape_html(
+    text: &str,
+    push: &mut impl FnMut(&str) -> Result<(), td_alloc::Error>,
+) -> Result<(), td_alloc::Error> {
+    const REFERENCES: &[(char, &str)] = &[
+        ('&', "&amp;"),
+        ('<', "&lt;"),
+        ('>', "&gt;"),
+        ('"', "&quot;"),
+    ];
+    for piece in text.split_inclusive(['&', '<', '>', '"']) {
+        let special = REFERENCES
+            .iter()
+            .find_map(|&(c, reference)| Some((piece.strip_suffix(c)?, reference)));
+        let (plain, reference) = special.unwrap_or((piece, ""));
+        push(plain)?;
+        push(reference)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -619,6 +738,49 @@ mod tests {
         assert_eq!(articles[0].description, "An atom summary");
         assert_eq!(articles[0].content, "Full content here");
         assert!(articles[0].published.is_some());
+    }
+
+    /// An `xhtml` construct is markup of the feed's own document: its
+    /// elements, whatever their names, are the article's HTML, with the
+    /// text escaped again, and a title's are its text.
+    #[test]
+    fn atom_xhtml_is_kept_as_the_article_s_html() {
+        let xml = r#"<feed xmlns="http://www.w3.org/2005/Atom" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <title type="xhtml"><div>The <b>Feed</b></div></title>
+  <entry>
+    <title type="xhtml"><xhtml:div>R&amp;D <xhtml:em>now</xhtml:em></xhtml:div></title>
+    <link href="https://example.com/x" />
+    <content type="xhtml">
+      <xhtml:div xmlns:xhtml="http://www.w3.org/1999/xhtml"><xhtml:p>If a &lt; b &amp;&amp; c</xhtml:p>
+      <title>A title</title><summary>within</summary><br/><a name="here"/><link href="/other"/>
+      <a href="/q?a=1&amp;b=&quot;2&quot;">A <![CDATA[<link>]]></a></xhtml:div>
+    </content>
+    <summary type="xhtml"><div>In <i>short</i></div></summary>
+    <updated>2024-01-01T00:00:00Z</updated>
+  </entry>
+  <entry><title>Next</title><content type="html">&lt;p&gt;Plain&lt;/p&gt;</content></entry>
+  <entry><title>Empty</title><content type="xhtml"/><summary>Kept</summary></entry>
+</feed>"#;
+        let (title, articles) = parse_feed(xml, "Test").unwrap();
+        assert_eq!(title, "The Feed");
+        assert_eq!(articles.len(), 3);
+        assert_eq!(articles[0].title, "R&D now");
+        assert_eq!(articles[0].link, "https://example.com/x");
+        assert_eq!(articles[0].description, "<div>In <i>short</i></div>");
+        assert!(articles[0].published.is_some());
+        let content = &articles[0].content;
+        for part in [
+            "<div><p>If a &lt; b &amp;&amp; c</p>",
+            "<title>A title</title><summary>within</summary><br><a name=\"here\"></a>",
+            "<a href=\"/q?a=1&amp;b=&quot;2&quot;\">A &lt;link&gt;</a></div>",
+        ] {
+            assert!(content.contains(part), "{content}");
+        }
+        let shown = td_html::to_text_within(content.as_bytes(), 80, td_html::Limits::DEFAULT);
+        assert!(shown.contains("If a < b && c"), "{shown}");
+        assert_eq!(articles[1].content, "<p>Plain</p>");
+        assert_eq!(articles[2].content, "");
+        assert_eq!(articles[2].description, "Kept");
     }
 
     #[test]
