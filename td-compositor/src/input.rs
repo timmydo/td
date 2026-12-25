@@ -1,3 +1,4 @@
+use crate::display::PaintRefused;
 use crate::help::HelpAction;
 use crate::keyboard::{
     KeyInput, KeyState, ModifierState, MOD_ALT, MOD_CAPS, MOD_CONTROL, MOD_LOGO, MOD_NUM, MOD_SHIFT,
@@ -2899,7 +2900,10 @@ impl AutomationSeat {
             &mut self.bindings,
             time,
         );
-        automation_outcome([keyboard, pointer, runtime.try_flush_paint()])
+        let painted = runtime
+            .try_flush_paint()
+            .map_err(PaintRefused::into_failure);
+        automation_outcome([keyboard, pointer, painted])
     }
 
     fn admit(runtime: &Runtime) -> Result<(), String> {
@@ -2986,7 +2990,9 @@ impl InputTarget for AutomationTarget<'_> {
     }
 
     fn flush(&mut self) -> Result<(), String> {
-        self.runtime.try_flush_paint()
+        self.runtime
+            .try_flush_paint()
+            .map_err(PaintRefused::into_failure)
     }
 }
 

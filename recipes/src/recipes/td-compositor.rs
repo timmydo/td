@@ -92,6 +92,10 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-desktop-protocol/src/wire.rs"),
     ),
     (
+        "display",
+        include_str!("../../../td-compositor/src/display.rs"),
+    ),
+    (
         "dmabuf",
         include_str!("../../../td-compositor/src/dmabuf.rs"),
     ),

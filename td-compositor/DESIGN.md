@@ -1595,16 +1595,21 @@ flip. `Queued` was named before any backend produced it, and that was the
 point: a caller written against a `paint` that returned `()` would have encoded
 "the frame is visible" as an assumption no type could correct, and widening
 the contract afterwards means auditing every caller instead of none.
-`Runtime` therefore keeps the answer in `last_submission` rather than
-discarding it, and `repaint`'s cleared debt is "the scene has been submitted",
-which is a claim it can make. A new repaint request invalidates the prior
-answer before either compound-commit deferral or backend I/O; explicitly
-deferred repaint does the same. A pending or failed request therefore leaves
-`last_submission` empty, and only that request's successful backend answer
-can fill it again. This is submission bookkeeping, not request-bound
-consent. Headless observers and public capture require `Presented`. The
-status sampler uses the last successful submission to recognize a retained
-frame. What reached the
+The compositor therefore keeps the answer rather than discarding it, and
+the debt a repaint clears is "the scene has been submitted", which is a
+claim it can make. `Display` (`display.rs`) holds that answer with the
+rest of what the display owes the scene: the owed paint and its damage,
+the frame in flight, a driver reset and display sleep. A paint the
+backend refuses is its own type, `PaintRefused`, which `?` does not turn
+into another error. The paint stays owed, and only a caller whose own
+answer is that paint reports it as its failure. A new repaint request
+invalidates the prior answer before either compound-commit deferral or
+backend I/O; explicitly deferred repaint does the same. A pending or
+failed request therefore leaves no answer, and only that request's
+successful backend answer can fill it again. This is submission
+bookkeeping, not request-bound consent. Headless observers and public
+capture require `Presented`. The status sampler uses the last successful
+submission to recognize a retained frame. What reached the
 screen is counted in paint EPOCHS: each successful paint is numbered, and
 the newest known to be on glass is recorded (at once for `Presented`, at the
 completion or the watchdog's recovery for `Queued`). Presentation evidence
@@ -1635,10 +1640,10 @@ A paint owed only by wl_shm refills, in-place dmabuf swaps and landed
 dmabuf copies redraws only their damage. A swap adds no damage until
 the copy lands. Each update maps its buffer damage
 through every layer its surface is drawn as onto the output
-(`Scene::damage_on_output`) and adds it to `Runtime::owed_clip`. Every
+(`Scene::damage_on_output`) and adds it to the owed clip. Every
 other request for a paint — `repaint`, `defer_repaint`, an ordinary
 settle, a status change, a launch cell changing (even inside the paint
-that ends it) — sets `owed_clip` to `None`, meaning the retained frame
+that ends it) — drops the clip, meaning the retained frame
 may differ anywhere; a failed paint and a refill read that failed part
 way do the same, and a successful paint leaves it empty. A clipped
 paint, like a status one, cannot begin a pointer-free run. The paint
@@ -1647,7 +1652,7 @@ rendered, which both backends' single composed frame does. Taking a paint
 already owed (`flush_paint` at a flip's completion, the watchdog) asks
 for nothing new; a wake from sleep paints whole, since it is what may
 begin a pointer-free run. When
-`owed_clip` holds a region, the damage is `Unknown` and the scene allows
+the clip holds a region, the damage is `Unknown` and the scene allows
 it — no overlay, private screen, drag hint, portal dialog or viewport —
 `OutputBackend::paint_clipped` renders each rectangle into the retained
 frame (`Scene::render_clipped`). A rectangle is first grown until it

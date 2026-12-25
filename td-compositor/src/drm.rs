@@ -5423,7 +5423,7 @@ mod tests {
             let size = stride * height;
             let mut frame = chain.frame().to_vec();
             // A failed paint is followed by one that names no region, as
-            // the runtime's `owed_clip` makes it.
+            // `Display::unclip` makes it.
             let mut failed = false;
             for step in 0..600 {
                 let kind = next(12);

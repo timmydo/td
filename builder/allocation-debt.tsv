@@ -1461,7 +1461,7 @@ td-compositor/src/pointer.rs	unchecked-growth-or-clone	16
 td-compositor/src/runtime.rs	allocating-conversion	38
 td-compositor/src/runtime.rs	allocation-macro	20
 td-compositor/src/runtime.rs	heap-owner	16
-td-compositor/src/runtime.rs	unchecked-growth-or-clone	78
+td-compositor/src/runtime.rs	unchecked-growth-or-clone	77
 td-compositor/src/scene.rs	allocating-constructor	1
 td-compositor/src/scene.rs	allocating-conversion	14
 td-compositor/src/scene.rs	allocation-macro	1

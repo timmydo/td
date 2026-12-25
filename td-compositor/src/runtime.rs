@@ -10,6 +10,7 @@ use crate::client_resources::{ClientResourceHighWater, ClientResourceSnapshot};
 use crate::commit::CommitStep;
 use crate::configure::ConfigureTracker;
 use crate::control::ControlSnapshot;
+use crate::display::{Completion, Display, InFlight, PaintRefused, MAX_FAILED_RECOVERIES};
 #[cfg(test)]
 use crate::framebuffer::Framebuffer;
 use crate::help::HelpAction;
@@ -178,19 +179,9 @@ const MAX_APPLICATION_SCAN_DIAGNOSTICS: usize = 8;
 /// flips are refused, each paint fails and stays owed, and the log says so.
 pub(crate) const FLIP_DEADLINE: Duration = Duration::from_secs(5);
 
-/// How many recovered frames are remembered exactly. One older than all of
-/// them is still accepted as late (`evicted`), so the bound costs precision
-/// about ancient frames, never a refusal of a real completion.
-const MAX_RECOVERED_FRAMES: usize = 8;
 /// How long the bar shows a screenshot's outcome before the status line
 /// takes it back, at the bar's next one-second tick past it.
 const NOTICE_TIME: Duration = Duration::from_secs(4);
-
-/// Consecutive failed recoveries of one frame after which the watchdog gives
-/// up and ends the process. One tick apart, though each attempt may itself
-/// block for the kernel's commit timeout, so this can be tens of seconds of
-/// a CRTC that refuses to be set.
-const MAX_FAILED_RECOVERIES: u32 = 3;
 
 /// How long a trusted prompt waits for its own frame to reach the screen.
 ///
@@ -201,15 +192,6 @@ const MAX_FAILED_RECOVERIES: u32 = 3;
 /// modeset commit is not counted, so a real stall can withdraw a prompt about to
 /// land: that fails closed.
 pub(crate) const ATTENTION_PRESENTATION_DEADLINE: Duration = Duration::from_secs(15);
-
-/// The one frame a backend has queued and not yet reported on glass, and the
-/// paint that rendered it.
-#[derive(Clone, Copy, Debug)]
-struct InFlight {
-    frame: FrameId,
-    since: Instant,
-    epoch: u64,
-}
 
 /// The newest paint known to be on glass.
 ///
@@ -859,47 +841,9 @@ pub struct Runtime {
     /// Scratch frame the readbacks re-render into, kept so a capture or an
     /// observation allocates it once rather than per call.
     comparison: Vec<u8>,
-    /// What the next paint will tell the backend about what changed. The
-    /// backend discovers ordinary damage itself, so this carries only the
-    /// case it cannot: pixels the compositor did not write and its shadow
-    /// copy therefore cannot see.
-    owed_damage: Damage,
-    /// Hold new submissions until the driver's reset has finished.
-    resetting: bool,
-    /// What the retained frame lacks: `None` when it may differ anywhere
-    /// from the scene, which every request but a refilled client commit
-    /// says; otherwise only the output damage refilled commits named since
-    /// the last successful paint. A paint may then redraw just that.
-    owed_clip: Option<DamageRegion>,
-    /// Paints that redrew only `owed_clip`.
+    /// Paints that redrew only the clip owed.
     #[cfg(test)]
     clipped_paints: usize,
-    /// The latest requested paint's answer, or None before a paint, while
-    /// pending, or after failure. No `Presented` default, so observing
-    /// `Presented` proves a paint answered it, which a default would make
-    /// unfalsifiable — fbdev has no other answer to give. A `Queued(frame)`
-    /// answer becomes `Presented` when that frame's completion arrives and
-    /// no later request has replaced it.
-    last_submission: Option<Submission>,
-    /// A backend that answers `Queued` takes one frame at a time: while this
-    /// is set a repaint is OWED rather than taken, and the completion that
-    /// clears it takes the owed one. That is what coalesces a burst of
-    /// commits into one frame per vblank instead of a queue of stale ones.
-    in_flight: Option<InFlight>,
-    /// Frames the watchdog put on glass by modeset, whose completions may
-    /// still arrive. Only these are accepted late: the kernel sends one
-    /// completion per flip, so any other that is not the frame in flight is
-    /// one this runtime cannot place.
-    recovered: VecDeque<FrameId>,
-    /// The newest recovered frame forgotten to keep `recovered` bounded. A
-    /// completion at or below it is late beyond memory, not unknown: a
-    /// guest paused across many stalls delivers exactly that burst.
-    evicted: Option<FrameId>,
-    /// Consecutive failed recoveries of the frame in flight.
-    failed_recoveries: u32,
-    /// Whether the watchdog's last attempt at an owed paint failed, so a
-    /// paint that keeps failing is reported once rather than every tick.
-    owed_paint_failing: bool,
     /// Successful paints so far: the epoch of the newest one.
     paints: u64,
     /// The newest paint known to be on glass. `presented` is the same number
@@ -1002,7 +946,6 @@ pub struct Runtime {
     /// else's relationship. Scene state carries placement; this map carries
     /// the manager generation which authorizes its lifetime.
     portal_dialogs: BTreeMap<SurfaceKey, PortalDialog>,
-    pending_paint: bool,
     /// A cursor refusal gave the pointer back to the frame since the last
     /// paint, which owes the paint that draws it.
     pointer_handed_back: bool,
@@ -1111,21 +1054,7 @@ pub struct Runtime {
     /// A press on the bar's audio field, for the adapter to start the
     /// sound panel as `launcher_button` asks it to open the launcher.
     mixer_button: bool,
-    display: DisplayPower,
-}
-
-/// Display sleep (td-compositor/DESIGN.md, "Display sleep").
-struct DisplayPower {
-    /// The backend's idle limit, `None` for never.
-    idle: Option<Duration>,
-    last_input: Instant,
-    /// The attention menu's `D`, taken once its screen has closed.
-    requested: bool,
-    /// The backend turned the display off; every paint is owed until input
-    /// wakes it.
-    asleep: bool,
-    /// Input requested a wake but no frame has reached glass yet.
-    waking: bool,
+    display: Display,
 }
 
 #[derive(Default)]
@@ -1280,13 +1209,7 @@ impl Drag {
 
 impl Runtime {
     pub fn new(backend: impl OutputBackend + Send + 'static) -> Runtime {
-        let display = DisplayPower {
-            idle: backend.idle_sleep(),
-            last_input: Instant::now(),
-            requested: false,
-            asleep: false,
-            waking: false,
-        };
+        let display = Display::new(backend.idle_sleep(), Instant::now());
         let mut scene = Scene::new();
         scene.set_cursor_plane(backend.cursor_plane());
         scene.bound_to_output(backend.dimensions());
@@ -1297,17 +1220,8 @@ impl Runtime {
             attention_enabled: false,
             backend: Box::new(backend),
             comparison: Vec::new(),
-            owed_damage: Damage::Unknown,
-            resetting: false,
-            owed_clip: None,
             #[cfg(test)]
             clipped_paints: 0,
-            last_submission: None,
-            in_flight: None,
-            recovered: VecDeque::new(),
-            evicted: None,
-            failed_recoveries: 0,
-            owed_paint_failing: false,
             paints: 0,
             on_glass: 0,
             last_flip_epoch: 0,
@@ -1353,7 +1267,6 @@ impl Runtime {
             foreign_imports: BTreeMap::new(),
             toplevel_parents: BTreeMap::new(),
             portal_dialogs: BTreeMap::new(),
-            pending_paint: false,
             pointer_handed_back: false,
             frame_clock: crate::frame_clock::FrameClock::new(Instant::now()),
             cursor_deadline: None,
@@ -3088,9 +3001,7 @@ impl Runtime {
         let stamp = self
             .headless_output
             .ok_or("not a headless automation runtime")?;
-        let current = !self.pending_paint
-            && self.compound_settle.is_none()
-            && self.last_submission == Some(Submission::Presented);
+        let current = self.compound_settle.is_none() && self.display.settled();
         Ok(format!(
             "td-output-v1 {} current={}\n",
             stamp.record(),
@@ -3151,10 +3062,7 @@ impl Runtime {
             .headless_commits
             .get(&key.client)
             .ok_or("client observation connection is gone")?;
-        let current = state.valid
-            && !self.pending_paint
-            && self.compound_settle.is_none()
-            && self.last_submission == Some(Submission::Presented);
+        let current = state.valid && self.compound_settle.is_none() && self.display.settled();
         Ok(format!(
             "td-client-v1 session={session:032x} window=@{window} client={} \
              commit={} output={} current={}\n",
@@ -3181,8 +3089,8 @@ impl Runtime {
         if self.compound_settle.is_some() {
             return Err("capture cannot interrupt a compound scene update".into());
         }
-        self.try_repaint()?;
-        if self.pending_paint || self.last_submission != Some(Submission::Presented) {
+        self.try_repaint().map_err(PaintRefused::into_failure)?;
+        if !self.display.settled() {
             return Err("capture requires completed output, not queued submission".into());
         }
         let stamp = self
@@ -3203,29 +3111,12 @@ impl Runtime {
     /// taken asks `try_repaint`.
     pub fn repaint(&mut self) {
         let painted = self.try_repaint();
-        self.owe_refused(painted);
+        self.display.owe_refused(painted);
     }
 
     fn repaint_with_damage(&mut self, damage: Damage) {
         let painted = self.try_repaint_with_damage(damage);
-        self.owe_refused(painted);
-    }
-
-    /// Report a paint the display refuses when that starts and when it
-    /// stops, however many paints are refused between.
-    fn owe_refused(&mut self, painted: Result<(), String>) {
-        match painted {
-            Err(error) if !self.owed_paint_failing => {
-                self.owed_paint_failing = true;
-                eprintln!("td-compositor: owed paint failing: {error}");
-            }
-            Err(_) => {}
-            Ok(()) if self.owed_paint_failing && !self.pending_paint => {
-                self.owed_paint_failing = false;
-                eprintln!("td-compositor: owed paint taken");
-            }
-            Ok(()) => {}
-        }
+        self.display.owe_refused(painted);
     }
 
     /// Pessimistic across the paint, as the framebuffer's shadow copy is across
@@ -3233,14 +3124,14 @@ impl Runtime {
     ///
     /// `paint` SUBMITS. The debt this clears is that the current scene has
     /// been handed to the backend, which is a claim it can make; whether the
-    /// pixels are on glass is `last_submission`'s to answer, and against a
+    /// pixels are on glass is the display's `answer` to give, and against a
     /// KMS backend the answer would be "not yet".
-    pub fn try_repaint(&mut self) -> Result<(), String> {
-        self.owed_clip = None;
-        self.try_repaint_with_damage(self.owed_damage)
+    pub fn try_repaint(&mut self) -> Result<(), PaintRefused> {
+        self.display.unclip();
+        self.try_repaint_with_damage(self.display.damage())
     }
 
-    fn try_repaint_with_damage(&mut self, damage: Damage) -> Result<(), String> {
+    fn try_repaint_with_damage(&mut self, damage: Damage) -> Result<(), PaintRefused> {
         // A window that maps repaints, and ends the launch waiting for it
         // in the same paint.
         if self.launch.is_some() && self.launch_mapped() {
@@ -3253,15 +3144,15 @@ impl Runtime {
         if self.compound_settle.is_none() {
             self.sync_cursor_plane();
         }
-        self.last_submission = None;
+        self.display.unanswer();
         if let Some(compound) = self.compound_settle.as_mut() {
             compound.paint = true;
             return Ok(());
         }
-        self.pending_paint = true;
+        self.display.owe();
         // One flip at a time. The scene is already current, so owing the
         // paint loses nothing: the completion takes it.
-        if self.in_flight.is_some() || self.resetting {
+        if self.display.busy() {
             return Ok(());
         }
         // A paint that could show a client waits while a suspend's lock is
@@ -3274,28 +3165,20 @@ impl Runtime {
         }
         // Asleep, nothing is on glass: the paint is owed until input wakes
         // the display, so no presentation is claimed that nobody saw.
-        if self.display.asleep {
+        if self.display.asleep() {
             return Ok(());
         }
-        if self.display.waking {
+        if self.display.waking() {
             self.poll_reset()?;
-            if self.resetting {
+            if self.display.resetting() {
                 return Ok(());
             }
         }
         if self.asking() {
             self.revalidate_prompt();
         }
-        let next_output = self
-            .headless_output
-            .map(|stamp| {
-                stamp
-                    .output
-                    .checked_add(1)
-                    .ok_or("headless output identity exhausted")
-            })
-            .transpose()?;
-        let epoch = self.paints.checked_add(1).ok_or("paint epochs exhausted")?;
+        let next_output = self.next_output()?;
+        let epoch = self.next_epoch()?;
         // The damage is cleared only on success, so a failed paint still owes
         // the whole output — which is what the backend's own shadow-copy
         // distrust did before this was the caller's to say.
@@ -3304,7 +3187,7 @@ impl Runtime {
         } else {
             damage
         };
-        let clip = match (damage, self.owed_clip) {
+        let clip = match (damage, self.display.clip()) {
             (Damage::Unknown, Some(region)) if self.scene.clip_allowed() => Some(region),
             _ => None,
         };
@@ -3320,8 +3203,7 @@ impl Runtime {
             None => self.backend.paint(&self.scene, damage),
         };
         // A paint that failed may have left its target half drawn.
-        let submission = submission.inspect_err(|_| self.owed_clip = None)?;
-        self.owed_clip = Some(DamageRegion::default());
+        let submission = submission.inspect_err(|_| self.display.unclip())?;
         self.resume_frames.submitted(seen);
         #[cfg(test)]
         if clip.is_some() {
@@ -3337,32 +3219,22 @@ impl Runtime {
             None if damage == Damage::StatusBar || clip.is_some() => None,
             None => Some(epoch),
         };
-        match submission {
-            Submission::Queued(frame) => {
-                self.in_flight = Some(InFlight {
-                    frame,
-                    since: Instant::now(),
-                    epoch,
-                });
-                // The frame's commit carries whatever cursor change was staged.
-                self.schedule_cursor(None);
-            }
-            Submission::Presented => {}
+        // The frame's commit carries whatever cursor change was staged.
+        if matches!(submission, Submission::Queued(_)) {
+            self.schedule_cursor(None);
         }
-        self.last_submission = Some(submission);
-        if self.last_submission == Some(Submission::Presented) {
+        self.display.taken(submission, epoch);
+        if submission == Submission::Presented {
             if let (Some(stamp), Some(next)) = (self.headless_output.as_mut(), next_output) {
                 stamp.output = next;
             }
         }
-        self.owed_damage = Damage::Unknown;
-        self.pending_paint = false;
         if self.backend.replacing_primary() {
-            return self.output_watchdog(Instant::now());
+            return Ok(self.output_watchdog(Instant::now())?);
         }
         if submission == Submission::Presented {
             // The blocking wake may have crossed a reset.
-            if self.display.waking && self.poll_reset()? != ResetState::Clear {
+            if self.display.waking() && self.poll_reset()? != ResetState::Clear {
                 return Ok(());
             }
             self.mark_on_glass(epoch);
@@ -3381,7 +3253,7 @@ impl Runtime {
         // once, so the paint taken here meets none.
         let handed_back = std::mem::take(&mut self.pointer_handed_back);
         if submission == Submission::Presented {
-            if handed_back && self.pending_paint {
+            if handed_back && self.display.owes() {
                 return self.try_flush_paint();
             }
             self.flush_cursor();
@@ -3389,10 +3261,24 @@ impl Runtime {
         Ok(())
     }
 
+    /// The epoch of the next paint taken.
+    fn next_epoch(&self) -> Result<u64, String> {
+        Ok(self.paints.checked_add(1).ok_or("paint epochs exhausted")?)
+    }
+
+    /// The number of the next headless output, on a headless runtime.
+    fn next_output(&self) -> Result<Option<u64>, String> {
+        let Some(stamp) = &self.headless_output else {
+            return Ok(None);
+        };
+        let next = stamp.output.checked_add(1);
+        Ok(Some(next.ok_or("headless output identity exhausted")?))
+    }
+
     /// The first paint that renders the scene as it stands now: the latest
     /// one, unless a paint is owed, in which case the next.
     fn current_epoch(&self) -> u64 {
-        if self.pending_paint || self.compound_settle.is_some() {
+        if self.display.owes() || self.compound_settle.is_some() {
             self.paints.saturating_add(1)
         } else {
             self.paints
@@ -3402,7 +3288,7 @@ impl Runtime {
     /// Paint `epoch` is on glass: tell whatever waits on it outside the lock,
     /// and publish evidence that was waiting for it.
     fn mark_on_glass(&mut self, epoch: u64) {
-        self.display.waking = false;
+        self.display.lit();
         self.on_glass = self.on_glass.max(epoch);
         // A pointer-free frame on glass is what the cursor plane waits for,
         // and before the evidence below, which may be the plane's.
@@ -3529,7 +3415,7 @@ impl Runtime {
     /// None supplies no completion evidence; it does not distinguish why.
     #[cfg(test)]
     pub(crate) fn last_submission(&self) -> Option<Submission> {
-        self.last_submission
+        self.display.answer()
     }
 
     #[cfg(test)]
@@ -3550,22 +3436,21 @@ impl Runtime {
     }
 
     fn poll_reset(&mut self) -> Result<ResetState, String> {
-        let result = self.backend.poll_reset(self.resetting);
+        let result = self.backend.poll_reset(self.display.resetting());
         // A failed wake check cannot publish a frame. Hold it for
         // the watchdog, which either confirms recovery or exits.
         let state = result.as_ref().copied().unwrap_or(ResetState::InProgress);
+        if self.display.follow_reset(state) {
+            eprintln!("td-compositor: GPU reset, repainting the whole output");
+        }
         if state != ResetState::Clear {
-            if !self.resetting {
-                eprintln!("td-compositor: GPU reset, repainting the whole output");
-            }
             self.frame_clock.reset();
             self.schedule_cursor(None);
             self.pointer_free_since = None;
             self.plane_shows = None;
-            self.owed_damage = Damage::Whole;
+            self.display.damage_all();
             self.defer_repaint();
         }
-        self.resetting = state == ResetState::InProgress;
         result
     }
 
@@ -3581,26 +3466,22 @@ impl Runtime {
         timing: Option<(crate::frame_clock::VblankStamp, Instant)>,
     ) -> Result<bool, String> {
         self.poll_reset()?;
-        let Some(in_flight) = self.in_flight.filter(|in_flight| in_flight.frame == frame) else {
-            if let Some(at) = self.recovered.iter().position(|seen| *seen == frame) {
-                self.recovered.remove(at);
-                return Ok(false);
+        let in_flight = match self.display.completion(frame) {
+            Completion::InFlight(in_flight) => in_flight,
+            Completion::Late => return Ok(false),
+            Completion::Unknown => {
+                return Err(format!(
+                    "a page-flip completion named frame {:#x}, which is neither in flight nor \
+                     recovered",
+                    frame.cookie()
+                ))
             }
-            if self.evicted.is_some_and(|evicted| frame <= evicted) {
-                return Ok(false);
-            }
-            return Err(format!(
-                "a page-flip completion named frame {:#x}, which is neither in flight nor \
-                 recovered",
-                frame.cookie()
-            ));
         };
         if self.backend.replacing_primary() {
             return Ok(false);
         }
         self.backend.frame_presented(in_flight.frame)?;
-        self.in_flight = None;
-        self.failed_recoveries = 0;
+        self.display.landed();
         Ok(self.frame_on_glass(in_flight, timing))
     }
 
@@ -3619,15 +3500,15 @@ impl Runtime {
     /// restart cannot revive the vblank either.
     pub(crate) fn output_watchdog(&mut self, now: Instant) -> Result<(), String> {
         self.poll_reset()?;
-        if self.resetting {
+        if self.display.resetting() {
             return Ok(());
         }
-        let Some(in_flight) = self.in_flight else {
-            if self.pending_paint && self.compound_settle.is_none() {
+        let Some(in_flight) = self.display.in_flight() else {
+            if self.display.owes() && self.compound_settle.is_none() {
                 self.flush_paint();
             } else {
                 // Another paint may have taken it: the episode is over.
-                self.owe_refused(Ok(()));
+                self.display.owe_refused(Ok(()));
             }
             self.flush_cursor();
             return Ok(());
@@ -3646,11 +3527,10 @@ impl Runtime {
             if self.poll_reset()? != ResetState::Clear {
                 return Ok(());
             }
-            self.failed_recoveries = self.failed_recoveries.saturating_add(1);
-            if self.failed_recoveries >= MAX_FAILED_RECOVERIES {
+            let failed = self.display.recovery_failed();
+            if failed >= MAX_FAILED_RECOVERIES {
                 return Err(format!(
-                    "{error}; {} recoveries of frame {:#x} failed in a row",
-                    self.failed_recoveries,
+                    "{error}; {failed} recoveries of frame {:#x} failed in a row",
                     in_flight.frame.cookie()
                 ));
             }
@@ -3658,20 +3538,13 @@ impl Runtime {
                 "td-compositor: recovering frame {:#x} failed ({} of {MAX_FAILED_RECOVERIES}): \
                  {error}",
                 in_flight.frame.cookie(),
-                self.failed_recoveries
+                failed
             );
             return Ok(());
         }
         // A blocking modeset can span a reset.
         self.poll_reset()?;
-        self.failed_recoveries = 0;
-        self.in_flight = None;
-        if self.recovered.len() >= MAX_RECOVERED_FRAMES {
-            if let Some(forgotten) = self.recovered.pop_front() {
-                self.evicted = Some(forgotten);
-            }
-        }
-        self.recovered.push_back(in_flight.frame);
+        self.display.recovered(in_flight.frame);
         self.frame_on_glass(in_flight, None);
         Ok(())
     }
@@ -3684,9 +3557,9 @@ impl Runtime {
     /// waking key press from reaching anything. Input after the trusted
     /// screen has closed also withdraws a `D` not yet taken.
     pub(crate) fn input_activity(&mut self, now: Instant) -> bool {
-        self.display.last_input = now;
+        self.display.restart_idle(now);
         if !self.scene.attention_visible() {
-            self.display.requested = false;
+            self.display.withdraw_sleep();
         }
         self.wake_display()
     }
@@ -3694,14 +3567,9 @@ impl Runtime {
     /// Light a sleeping display with its owed paint, answering whether it
     /// was asleep.
     fn wake_display(&mut self) -> bool {
-        if !self.display.asleep {
-            return self.display.waking;
+        if !self.display.wake() {
+            return self.display.waking();
         }
-        self.display.asleep = false;
-        self.display.waking = true;
-        self.pending_paint = true;
-        // Whole: the wake is what may begin a pointer-free run.
-        self.owed_clip = None;
         self.flush_paint();
         true
     }
@@ -3709,7 +3577,7 @@ impl Runtime {
     /// The attention menu's `D`: the display sleeps at the next idle tick
     /// once the trusted screen has closed, unless input comes first.
     pub(crate) fn request_display_sleep(&mut self) {
-        self.display.requested = true;
+        self.display.request_sleep();
     }
 
     /// Once a second, beside the output watchdog: turn the display off when
@@ -3742,25 +3610,17 @@ impl Runtime {
             }
         }
         if self.desktop.attached {
-            self.display.requested = false;
+            self.display.withdraw_sleep();
             return;
         }
-        let display = &self.display;
-        let idle = display
-            .idle
-            .is_some_and(|limit| now.saturating_duration_since(display.last_input) >= limit);
-        if display.asleep
-            || display.waking
-            || self.resetting
-            || !(display.requested || idle)
+        if !self.display.sleep_due(now)
             || self.scene.attention_visible()
             || self.scene.screenshot.memo.is_some()
-            || self.in_flight.is_some()
             || self.compound_settle.is_some()
         {
             return;
         }
-        self.display.requested = false;
+        self.display.withdraw_sleep();
         // The cursor plane first: asleep it shows nothing, and the off
         // commit clears it with the CRTC. It shows again only once the
         // frame that wakes the display is on glass, never onto a CRTC
@@ -3772,19 +3632,19 @@ impl Runtime {
         }
         match self.backend.sleep_display() {
             Ok(asleep) => {
-                self.display.asleep = asleep;
+                self.display.slept(asleep);
                 // The wake is a modeset onto a new phase.
                 if asleep {
                     self.frame_clock.reset();
                 }
             }
             Err(error) => {
-                self.display.last_input = now;
+                self.display.restart_idle(now);
                 eprintln!("td-compositor: turning the display off: {error}");
             }
         }
         // Still lit: the frame on glass is as pointer-free as it was.
-        if !self.display.asleep && self.scene.cursor_plane().is_some() {
+        if !self.display.asleep() && self.scene.cursor_plane().is_some() {
             self.pointer_free_since = pointer_free;
             self.sync_cursor_plane();
             self.flush_cursor();
@@ -3793,12 +3653,12 @@ impl Runtime {
 
     #[cfg(test)]
     pub(crate) fn set_idle_sleep(&mut self, idle: Option<Duration>) {
-        self.display.idle = idle;
+        self.display.set_idle(idle);
     }
 
     #[cfg(test)]
     pub(crate) fn display_asleep(&self) -> bool {
-        self.display.asleep
+        self.display.asleep()
     }
 
     /// A queued frame is on glass. If it is still the latest paint's answer,
@@ -3819,9 +3679,7 @@ impl Runtime {
             if let Some((stamp, read_at)) = timing {
                 self.frame_clock.observe(stamp, read_at);
             }
-            if self.last_submission == Some(Submission::Queued(shown.frame)) {
-                self.last_submission = Some(Submission::Presented);
-            }
+            self.display.shown(shown.frame);
             self.last_flip_epoch = shown.epoch;
             self.mark_on_glass(shown.epoch);
             self.republish_application_cursor();
@@ -3835,7 +3693,7 @@ impl Runtime {
 
     #[cfg(test)]
     pub(crate) fn frame_in_flight(&self) -> Option<FrameId> {
-        self.in_flight.map(|in_flight| in_flight.frame)
+        self.display.in_flight().map(|in_flight| in_flight.frame)
     }
 
     /// Hands each repaint, focus change and input delivery that could
@@ -3869,7 +3727,7 @@ impl Runtime {
         if self.scene.cursor_plane().is_none() {
             return;
         }
-        let ready = !self.display.asleep
+        let ready = !self.display.asleep()
             && !self.resume_withholds()
             && self
                 .pointer_free_since
@@ -3935,15 +3793,11 @@ impl Runtime {
     /// its own commit; with no phase known it goes at once. A clear always
     /// goes at once.
     fn flush_cursor(&mut self) {
-        if self.resetting
-            || self.in_flight.is_some()
-            || self.display.asleep
-            || self.compound_settle.is_some()
-        {
+        if self.display.held() || self.compound_settle.is_some() {
             return;
         }
         // An owed paint about to be taken carries the change with its frame.
-        if self.pending_paint && !self.resume_withholds() {
+        if self.display.owes() && !self.resume_withholds() {
             return;
         }
         match self.backend.staged_cursor() {
@@ -3980,14 +3834,10 @@ impl Runtime {
         // The completion, or the wake, asks again. A compound commit settles
         // under the one lock hold that began it, so none is seen here; and
         // the watchdog's idle `flush_cursor` backs every case within a tick.
-        if self.resetting
-            || self.in_flight.is_some()
-            || self.display.asleep
-            || self.compound_settle.is_some()
-        {
+        if self.display.held() || self.compound_settle.is_some() {
             return;
         }
-        if self.pending_paint && !self.resume_withholds() {
+        if self.display.owes() && !self.resume_withholds() {
             self.flush_paint();
             return;
         }
@@ -4016,11 +3866,7 @@ impl Runtime {
 
     fn commit_cursor_now(&mut self) {
         if let Some(frame) = self.backend.commit_cursor() {
-            self.in_flight = Some(InFlight {
-                frame,
-                since: Instant::now(),
-                epoch: self.paints,
-            });
+            self.display.fly(frame, self.paints);
         }
         if let Some(fault) = self.backend.take_cursor_fault() {
             self.cursor_plane_refused(fault);
@@ -4068,9 +3914,9 @@ impl Runtime {
     /// Owe a paint instead of taking one. The scene is already current, so any
     /// repaint before the flush settles the debt.
     pub fn defer_repaint(&mut self) {
-        self.owed_clip = None;
-        self.last_submission = None;
-        self.pending_paint = true;
+        self.display.unclip();
+        self.display.unanswer();
+        self.display.owe();
     }
 
     /// Take a paint already owed, which asks for nothing new: what it must
@@ -4078,19 +3924,19 @@ impl Runtime {
     /// Refused, it stays owed, as `repaint` leaves one.
     pub fn flush_paint(&mut self) {
         let painted = self.try_flush_paint();
-        self.owe_refused(painted);
+        self.display.owe_refused(painted);
     }
 
-    pub(crate) fn try_flush_paint(&mut self) -> Result<(), String> {
-        if self.pending_paint {
-            return self.try_repaint_with_damage(self.owed_damage);
+    pub(crate) fn try_flush_paint(&mut self) -> Result<(), PaintRefused> {
+        if self.display.owes() {
+            return self.try_repaint_with_damage(self.display.damage());
         }
         Ok(())
     }
 
     #[cfg(test)]
     pub fn paint_pending(&self) -> bool {
-        self.pending_paint
+        self.display.owes()
     }
 
     #[cfg(test)]
@@ -4192,7 +4038,7 @@ impl Runtime {
         let read = read(target);
         // A read that failed part way left pixels no damage names.
         if read.is_err() {
-            self.owed_clip = None;
+            self.display.unclip();
         }
         Some(read)
     }
@@ -4680,17 +4526,17 @@ impl Runtime {
         if layout_changed {
             layout_changed |= self.enforce_parent_layout();
         }
-        match (contents, self.owed_clip.as_mut()) {
+        match (contents, self.display.clip_mut()) {
             (Some((key, damage)), Some(owed)) => {
                 let crate::output::OutputDimensions { width, height } = self.backend.dimensions();
                 self.scene
                     .damage_on_output(key, damage, width, height, owed);
             }
             (Some(_), None) => {}
-            (None, _) => self.owed_clip = None,
+            (None, _) => self.display.unclip(),
         }
         if let Some(compound) = self.compound_settle.as_mut() {
-            self.last_submission = None;
+            self.display.unanswer();
             match contents {
                 Some(_) => compound.paint_contents = true,
                 None => compound.paint = true,
@@ -4700,7 +4546,7 @@ impl Runtime {
             return Ok(());
         }
         let mut failures = Vec::new();
-        self.repaint_with_damage(self.owed_damage);
+        self.repaint_with_damage(self.display.damage());
         if let Err(error) = self.refresh_focus() {
             failures.push(error);
         }
@@ -4734,7 +4580,7 @@ impl Runtime {
         if compound.paint {
             self.repaint();
         } else if compound.paint_contents {
-            self.repaint_with_damage(self.owed_damage);
+            self.repaint_with_damage(self.display.damage());
         }
         // After the paint is requested, so a buffer this transaction stopped
         // showing waits for the paint that renders the scene without it.
@@ -5474,7 +5320,7 @@ impl Runtime {
         if !self.attention_enabled || self.compound_settle.is_some() {
             return Err("trusted prompt cannot be presented in this runtime state".into());
         }
-        let epoch = self.paints.checked_add(1).ok_or("paint epochs exhausted")?;
+        let epoch = self.next_epoch()?;
         let size = self.backend.dimensions();
         self.scene.prepare_attention_request_with_time(
             &self.admission,
@@ -5484,12 +5330,12 @@ impl Runtime {
             self.backend.target_stride(),
             remaining,
         )?;
-        self.owed_damage = Damage::Whole;
+        self.display.damage_all();
         if let Err(error) = self.try_repaint() {
             self.scene.discard_attention_request();
-            self.owed_damage = Damage::Whole;
+            self.display.damage_all();
             self.defer_repaint();
-            return Err(error);
+            return Err(error.into_failure());
         }
         let request = self
             .scene
@@ -5562,7 +5408,7 @@ impl Runtime {
     ) {
         if self.scene.attention_request() == Some(request) {
             self.scene.discard_attention_request();
-            self.owed_damage = Damage::Whole;
+            self.display.damage_all();
             self.repaint();
         }
     }
@@ -5610,19 +5456,19 @@ impl Runtime {
         {
             return Err("the PIN field needs its presented step on the attention screen".into());
         }
-        let epoch = self.paints.checked_add(1).ok_or("paint epochs exhausted")?;
+        let epoch = self.next_epoch()?;
         self.paint_attention_field(field)?;
         Ok(self.presented.notice(epoch))
     }
 
     fn paint_attention_field(&mut self, field: crate::attention::Field) -> Result<(), String> {
         self.scene.set_attention_field(field)?;
-        self.owed_damage = Damage::Whole;
+        self.display.damage_all();
         let painted = self.try_repaint();
         if painted.is_err() {
             self.scene.clear_attention_field();
         }
-        painted
+        painted.map_err(PaintRefused::into_failure)
     }
 
     /// The open PIN field's masks after a key.
@@ -5667,9 +5513,9 @@ impl Runtime {
         {
             return Err("secret notice requires active physical attention".into());
         }
-        let epoch = self.paints.checked_add(1).ok_or("paint epochs exhausted")?;
+        let epoch = self.next_epoch()?;
         self.scene.set_attention_notice(notice);
-        self.owed_damage = Damage::Whole;
+        self.display.damage_all();
         self.repaint();
         Ok(self.presented.notice(epoch))
     }
@@ -5723,7 +5569,7 @@ impl Runtime {
             self.scene.lock();
             self.desktop.lock_epoch = self.paints.saturating_add(1);
         }
-        self.try_repaint()
+        self.try_repaint().map_err(PaintRefused::into_failure)
     }
 
     /// Root's latest `1a` answer: the lock surface's rows and the
@@ -5742,7 +5588,7 @@ impl Runtime {
             changed && self.scene.locked()
         };
         if shown {
-            self.owed_damage = Damage::Whole;
+            self.display.damage_all();
             self.repaint();
             return Ok(());
         }
@@ -5773,7 +5619,7 @@ impl Runtime {
         self.desktop.lock_epoch = self.paints.saturating_add(1);
         let released = self.release_desktop_input();
         self.clear_desktop_seat();
-        self.owed_damage = Damage::Whole;
+        self.display.damage_all();
         self.cancel_drag_under_overlay();
         let epoch = self.paints.checked_add(1).ok_or("paint epochs exhausted");
         let suspended = match self.keyboard.suspend() {
@@ -5797,9 +5643,9 @@ impl Runtime {
         if self.scene.attention_visible() {
             return Ok(None);
         }
-        let epoch = self.paints.checked_add(1).ok_or("paint epochs exhausted")?;
-        self.owed_damage = Damage::Whole;
-        self.try_repaint()?;
+        let epoch = self.next_epoch()?;
+        self.display.damage_all();
+        self.try_repaint().map_err(PaintRefused::into_failure)?;
         Ok(Some(self.presented.notice(epoch)))
     }
 
@@ -5825,7 +5671,7 @@ impl Runtime {
             return Err("secure attention is not active".to_string());
         }
         self.scene.drain_attention();
-        self.owed_damage = Damage::Whole;
+        self.display.damage_all();
         self.repaint();
         Ok(())
     }
@@ -5844,17 +5690,17 @@ impl Runtime {
             self.clear_desktop_seat();
         }
         self.scene.set_attention(visible);
-        self.owed_damage = Damage::Whole;
+        self.display.damage_all();
         self.cancel_drag_under_overlay();
         let result = (|| {
             let events = self.keyboard.suspend()?;
             self.publish_keyboard(events)?;
             if visible {
                 self.refresh_focus()?;
-                self.try_repaint()?;
+                self.try_repaint().map_err(PaintRefused::into_failure)?;
                 Ok(0)
             } else {
-                self.try_repaint()?;
+                self.try_repaint().map_err(PaintRefused::into_failure)?;
                 self.refresh_focus()?;
                 self.application_stored_surfaces(None)?;
                 crate::sys::monotonic_time()
@@ -5872,7 +5718,7 @@ impl Runtime {
                 if was_draining {
                     self.scene.drain_attention();
                 }
-                self.owed_damage = Damage::Whole;
+                self.display.damage_all();
                 let keyboard = self
                     .keyboard
                     .suspend()
@@ -5953,7 +5799,7 @@ impl Runtime {
         if !self.scene.set_client_fullscreen(key, wanted) {
             return Ok(false);
         }
-        self.owed_damage = Damage::Whole;
+        self.display.damage_all();
         self.settle(true)?;
         Ok(true)
     }
@@ -5966,7 +5812,7 @@ impl Runtime {
         // the caller knows about rather than by reaching into one backend's
         // shadow copy: a KMS backend has no shadow copy and the same request
         // still means the same thing to it.
-        self.owed_damage = Damage::Whole;
+        self.display.damage_all();
         self.settle(true)
     }
 
@@ -6146,7 +5992,7 @@ impl Runtime {
         // The bar changed, which no clip names.
         let changed = self.scene.set_launch(text);
         if changed {
-            self.owed_clip = None;
+            self.display.unclip();
         }
         changed
     }
@@ -6515,22 +6361,18 @@ impl Runtime {
         }
         // A coalesced or retried paint must also deliver the older scene changes.
         // Narrow only this submission; a deferral always flushes ordinary damage.
-        let damage = if self.owed_damage == Damage::Unknown
-            && self.last_submission.is_some()
-            && !self.pending_paint
-            && !launch
-        {
+        let damage = if self.display.up_to_date() && !launch {
             Damage::StatusBar
         } else {
-            self.owed_damage
+            self.display.damage()
         };
         // The bar changed, which no clip names.
-        self.owed_clip = None;
+        self.display.unclip();
         if let Err(error) = self.try_repaint_with_damage(damage) {
             if let Some(previous) = previous {
                 self.scene.set_status(previous);
             }
-            return Err(error);
+            return Err(error.into_failure());
         }
         Ok(())
     }
@@ -6696,9 +6538,7 @@ impl Runtime {
 
     fn memo_target(&self) -> Option<crate::commit::Target> {
         if !self.agent_capture_allowed()
-            || self.display.asleep
-            || self.display.waking
-            || self.display.requested
+            || !self.display.stays_lit()
             || self.desktop.attached
             || self.scene.portal_modal().is_some()
         {
@@ -7912,7 +7752,7 @@ impl Runtime {
         self.desktop.geometry_epoch = epoch;
         self.scene.viewport = viewport;
         self.scene.move_pointer(0, 0, size.width, size.height);
-        self.owed_damage = Damage::Whole;
+        self.display.damage_all();
         self.settle(true)
     }
 
@@ -10218,6 +10058,7 @@ pub(crate) fn watch_login(runtime: &Arc<Mutex<Runtime>>, login: &crate::authorit
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display::MAX_RECOVERED_FRAMES;
     use crate::keyboard::MOD_ALT as TEST_MOD_ALT;
     use crate::keyboard::{KeyState, KeyboardEvent, MOD_SHIFT};
     use crate::layout::{Direction, Presentation};
@@ -15825,7 +15666,7 @@ mod tests {
         // lock surface is the first frame the wake lights.
         runtime.commit(key, surface([9, 8, 7, 0])).unwrap();
         runtime.scene.lock();
-        runtime.owed_damage = Damage::Whole;
+        runtime.display.damage_all();
         runtime.try_repaint().unwrap();
         runtime.output_watchdog(idle).unwrap();
         assert_eq!(flips(&log), 1, "a paint reached a dark CRTC");
@@ -15900,12 +15741,12 @@ mod tests {
         runtime.set_title(window, "BUSY".to_string()).unwrap();
         assert!(runtime.pace_frame_callbacks(3, vec![50], start).is_empty());
         runtime.output_watchdog(start).unwrap();
-        assert!(runtime.owed_paint_failing && runtime.paint_pending());
+        assert!(runtime.display.refusing() && runtime.paint_pending());
         assert!(runtime.input_activity(start), "keys act at a dark screen");
 
         log.lock().unwrap().refuse_frames = false;
         runtime.output_watchdog(start).unwrap();
-        assert!(!runtime.owed_paint_failing && !runtime.paint_pending());
+        assert!(!runtime.display.refusing() && !runtime.paint_pending());
         assert!(!runtime.input_activity(start), "the screen is lit");
         assert_eq!(
             runtime
@@ -16570,7 +16411,7 @@ mod tests {
         let drawn = runtime.frame_in_flight().unwrap();
         // Whole damage flips even an unchanged frame, so the owed paint is
         // queued rather than answered on the spot.
-        runtime.owed_damage = Damage::Whole;
+        runtime.display.damage_all();
         runtime.defer_repaint();
         runtime.output_event(OutputEvent::Presented(drawn)).unwrap();
         assert!(runtime.frame_in_flight().is_some());
@@ -16647,7 +16488,7 @@ mod tests {
                 before + usize::from(during)
             );
             assert!(runtime.backend.completed().is_none());
-            assert!(runtime.paint_pending() && runtime.resetting);
+            assert!(runtime.paint_pending() && runtime.display.resetting());
             assert!(!runtime.presented.reached(due));
             log.lock().unwrap().reset = Repaint;
             runtime.output_watchdog(now).unwrap();
@@ -16679,9 +16520,9 @@ mod tests {
         }
         let due = Instant::now() + FLIP_DEADLINE;
         runtime.output_watchdog(due).unwrap();
-        assert!(runtime.resetting);
+        assert!(runtime.display.resetting());
         assert!(runtime.frame_in_flight().is_some());
-        assert_eq!(runtime.failed_recoveries, 0);
+        assert_eq!(*runtime.display.failed_recoveries(), 0);
         log.lock().unwrap().reset = ResetState::Repaint;
         runtime.output_watchdog(due).unwrap();
         assert!(log.lock().unwrap().calls.iter().any(|call| matches!(
@@ -16700,16 +16541,19 @@ mod tests {
         let (chain, log) = crate::drm::testing::chain(120, 80);
         let mut runtime = Runtime::new(chain);
         runtime.try_repaint().unwrap();
-        runtime.failed_recoveries = MAX_FAILED_RECOVERIES - 1;
+        *runtime.display.failed_recoveries() = MAX_FAILED_RECOVERIES - 1;
         log.lock().unwrap().fail_next_set = true;
         log.lock().unwrap().reset_on_set = Some(crate::output::ResetState::Repaint);
         let due = Instant::now() + FLIP_DEADLINE;
         runtime.output_watchdog(due).unwrap();
-        assert_eq!(runtime.failed_recoveries, MAX_FAILED_RECOVERIES - 1);
-        assert!(!runtime.resetting && runtime.paint_pending());
+        assert_eq!(
+            *runtime.display.failed_recoveries(),
+            MAX_FAILED_RECOVERIES - 1
+        );
+        assert!(!runtime.display.resetting() && runtime.paint_pending());
         runtime.output_watchdog(due).unwrap();
         land_frames(&mut runtime);
-        assert_eq!(runtime.failed_recoveries, 0);
+        assert_eq!(*runtime.display.failed_recoveries(), 0);
     }
 
     #[test]
@@ -18252,7 +18096,7 @@ mod tests {
                 .unwrap();
             let contents = rt.dmabuf_contents(key, &second, Some(&token), &damage);
             rt.apply_contents(key, Some(contents), None, None).unwrap();
-            assert_eq!(rt.owed_clip, Some(DamageRegion::default()));
+            assert_eq!(rt.display.clip(), Some(DamageRegion::default()));
             assert_eq!(rt.copy_pending(key), Some((damage, false)));
             assert!(rt.take_lease_releases(key.client).is_empty());
             rt.finish_compound_commit().unwrap();

@@ -127,6 +127,7 @@ mod copier;
     path = "../../td-dmabuf-copy/src/wire.rs"
 )]
 mod copy_wire;
+mod display;
 mod dmabuf;
 mod drm;
 mod fence;
@@ -1561,6 +1562,7 @@ mod confinement {
             "desktop_wire.rs",
             include_str!("../../td-desktop-protocol/src/wire.rs"),
         ),
+        ("display.rs", include_str!("display.rs")),
         ("dmabuf.rs", include_str!("dmabuf.rs")),
         ("drm.rs", include_str!("drm.rs")),
         ("fence.rs", include_str!("fence.rs")),
@@ -4143,7 +4145,7 @@ pub struct MappedRegion {
         assert!(first_paint.contains(
             "        let locks = connected.is_some_and(|answer| answer.locks() && !answer.admitted());\n        \
              if self.attention_enabled && locks {\n            \
-             self.scene.lock();\n            self.desktop.lock_epoch = self.paints.saturating_add(1);\n        }\n        self.try_repaint()"
+             self.scene.lock();\n            self.desktop.lock_epoch = self.paints.saturating_add(1);\n        }\n        self.try_repaint().map_err(PaintRefused::into_failure)"
         ));
         assert_eq!(occurrences(first_paint, "locks()"), 1);
         assert_eq!(occurrences(first_paint, "admitted()"), 1);
@@ -4404,7 +4406,7 @@ pub struct MappedRegion {
         assert_eq!(occurrences(runtime, "self.resume_frames.submitted("), 1);
         let repaint = runtime
             .split_once(
-                "    fn try_repaint_with_damage(&mut self, damage: Damage) -> Result<(), String> {\n",
+                "    fn try_repaint_with_damage(&mut self, damage: Damage) -> Result<(), PaintRefused> {\n",
             )
             .unwrap()
             .1
@@ -4421,12 +4423,18 @@ pub struct MappedRegion {
             seen,
             "self.backend.paint_clipped(",
             "self.backend.paint(",
-            "submission.inspect_err(|_| self.owed_clip = None)?;",
+            "submission.inspect_err(|_| self.display.unclip())?;",
             "self.resume_frames.submitted(seen);",
         ];
         for pair in order.windows(2) {
             assert!(at(pair[0]) < at(pair[1]), "{pair:?}");
         }
+        // A refused paint is nobody's failure until a caller says it is, so
+        // `?` cannot pass one on as text.
+        assert_eq!(
+            occurrences(production(include_str!("display.rs")), "From<PaintRefused>"),
+            0
+        );
         // Resume detection exists in the paired profile alone.
         assert_eq!(occurrences(input, "Resume::new("), 1);
         assert!(input.contains("    let resume = attention_enabled.then(|| {\n"));
