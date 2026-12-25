@@ -27,9 +27,9 @@ use rustls::{ServerConfig, ServerConnection};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use td_tls::{
-    frame, Alpn, Asked, ClientHandshake, Connection, Entropy, Error as TlsError, Established, Failure,
+    frame, room_for, Alpn, Asked, ClientHandshake, Connection, Entropy, Error as TlsError, Established, Failure,
     Identity, Progress, Protocol, Received, ServerHandshake, Service, Suite, Trust, Version,
-    MAX_CONTENT, MAX_FLIGHT, MAX_RECORD, MAX_SERVER_FLIGHT,
+    MAX_CONTENT, MAX_FLIGHT, MAX_RECORD,
 };
 
 const OLDER: &[&rustls::SupportedProtocolVersion] = &[&TLS12];
@@ -566,7 +566,7 @@ fn accept_from(
     };
     let mut client = client.start();
     let mut handshake = ServerHandshake::new(Entropy::system().unwrap(), vec![0; 1 << 16]);
-    let mut out = vec![0; MAX_SERVER_FLIGHT];
+    let mut out = vec![0; room_for(1 << 11)];
     let mut said = drain(&mut client);
     let mut refusal = None;
     loop {
@@ -796,7 +796,7 @@ fn a_client_that_refuses_the_server_is_heard() {
         alpn: Alpn::None,
         clients: None,
     };
-    let mut out = vec![0; MAX_SERVER_FLIGHT];
+    let mut out = vec![0; room_for(1 << 11)];
     let mut said = drain(&mut client);
     let mut handshake = ServerHandshake::new(Entropy::system().unwrap(), vec![0; 1 << 16]);
     let failure = loop {

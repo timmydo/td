@@ -9,9 +9,7 @@ use super::super::peer;
 use super::super::proof::Trust;
 use super::super::record::{self, Kind, Opener, Sealer};
 use super::super::schedule::{HandshakeSecrets, Transcript};
-use super::super::server::{
-    Identity, ServerHandshake, Service, MAX_CHAIN, MAX_SERVER_FLIGHT as ROOM,
-};
+use super::super::server::{room_for, Identity, ServerHandshake, Service, MAX_CHAIN};
 use super::super::suite::{Suite, Version};
 use super::super::Error;
 use super::mint::{self, Cert};
@@ -30,6 +28,7 @@ const PSK_MODES: u16 = 45;
 pub(super) const VERSIONS: u16 = 43;
 pub(super) const SHARES: u16 = 51;
 pub(super) const CCS: &[u8] = &[20, 3, 3, 0, 1, 1];
+const ROOM: usize = room_for(MAX_CHAIN);
 
 /// The client's side of the key exchange, always the same.
 pub(super) fn key(group: Group) -> KeyShare {
@@ -1235,46 +1234,150 @@ fn an_identity_belongs_together() {
     let tag = 2 + (point[64] & 1);
     assert_eq!(check(&compressed(tag).der(), 1), Ok(()));
     assert_eq!(check(&compressed(tag ^ 1).der(), 1), Err(unsupported));
-    let long = chain()[1].repeat(MAX_CHAIN / chain()[1].len() + 1);
-    let long = [chain().remove(0), long].concat();
-    assert_eq!(check(&long, 1), Err(Error::Limit));
+    let of = |count: usize| [chain().remove(0), chain()[1].repeat(count - 1)].concat();
+    assert_eq!(check(&of(8), 1), Ok(()));
+    assert_eq!(check(&of(9), 1), Err(Error::Limit));
+    let long = longest().concat();
+    assert_eq!(check(&long, 1), Ok(()));
+    let longer = [&long[..], &chain()[1]].concat();
+    assert_eq!(check(&longer, 1), Err(Error::Limit));
 }
 
-/// The longest chain an identity may have fits what a caller is told to lend.
-#[test]
-fn the_longest_flight_fits() {
-    let key = mint::key(1);
-    let mut long = chain().remove(0);
-    let next = chain().remove(1);
-    while long.len() + next.len() <= MAX_CHAIN {
-        long.extend(&next);
-    }
-    assert!(long.len() > MAX_CHAIN - next.len());
-    let identity = |_: Asked<'_>| {
-        Some(Identity {
-            chain: &long,
-            key: &key,
-        })
+/// Eight certificates, of which a path needs the first two, as long as a chain
+/// may be to a few bytes.
+fn longest() -> Vec<Vec<u8>> {
+    let filler = |length| {
+        let filling = mint::extension(0x63, false, &vec![0; length]);
+        Cert::authority("other", 7, "root", 9).with(filling).der()
     };
+    let mut long = chain();
+    long.extend(vec![filler(10_000); 5]);
+    let left = MAX_CHAIN - long.concat().len();
+    let around = filler(left).len() - left;
+    long.push(filler(left - around - 4));
+    assert!((MAX_CHAIN - 8..=MAX_CHAIN).contains(&long.concat().len()));
+    long
+}
+
+/// Lend a server of this chain one record and so much room.
+fn serve_chain(
+    chain: &[u8],
+    lent: usize,
+    handshake: Handshake,
+    record: &[u8],
+    asks: bool,
+) -> Result<(Progress, Vec<u8>), (Error, Vec<u8>)> {
+    let anchors = [Anchor::from_certificate(root()).unwrap()];
+    let key = mint::key(1);
+    let identity = |_: Asked<'_>| Some(Identity { chain, key: &key });
     let service = Service {
         identity: &identity,
-        oldest: Version::Tls13,
+        oldest: if asks { Version::Tls13 } else { Version::Tls12 },
         alpn: Alpn::None,
-        clients: Some(Trust {
-            anchors: &[],
+        clients: asks.then_some(Trust {
+            anchors: &anchors,
             now: NOW,
         }),
     };
-    let mut hello = Hello::new();
-    hello.set(SHARES, shares(&[Group::P384]));
-    let mut record = plain(&message(1, &hello.body()));
-    let mut out = vec![0; ROOM];
-    let handshake = ServerHandshake::new(Entropy::fixed(3), vec![0; 1 << 15]);
-    let short = ServerHandshake::new(Entropy::fixed(3), vec![0; 1 << 15]);
-    let done = handshake.receive(&mut record.clone(), &service, &mut out);
-    assert!(done.is_ok_and(|p| matches!(p, peer::Progress::More(_, n) if n > long.len())));
-    let refused = short.receive(&mut record, &service, &mut out[1..]);
-    assert_eq!(refused.err().unwrap().error, Error::Buffer);
+    let mut out = vec![0; lent];
+    match handshake.receive(&mut record.to_vec(), &service, &mut out) {
+        Ok(progress) => {
+            let (Progress::More(_, written) | Progress::Done(_, written)) = &progress;
+            out.truncate(*written);
+            Ok((progress, out))
+        }
+        Err(failure) => {
+            out.truncate(failure.written);
+            Err((failure.error, out))
+        }
+    }
+}
+
+/// The longest chain there may be, in the room a caller is told to lend.
+#[test]
+fn the_longest_chain_is_served() {
+    let long = longest().concat();
+    let room = room_for(long.len());
+    let fresh = |storage| ServerHandshake::new(Entropy::fixed(3), vec![0; storage]);
+    let newer = Hello::new().with(SHARES, shares(&[Group::P384]));
+    let mut older = Hello::new().with(23, vec![]);
+    older.suites = vec![0xcc, 0xa9];
+    older.remove(VERSIONS);
+    for (hello, asks) in [(newer, true), (older, false)] {
+        let hello = plain(&message(1, &hello.body()));
+        let judge = |storage, lent| serve_chain(&long, lent, fresh(storage), &hello, asks);
+        let answered = judge(room, room);
+        assert!(answered.is_ok_and(|(_, said)| said.len() > long.len()));
+        // With less, it fails and says so, if it can.
+        let failed = Some((Error::Buffer, vec![21, 3, 3, 0, 2, 2, 80]));
+        assert_eq!(judge(room, long.len()).err(), failed);
+        assert_eq!(judge(long.len(), room).err(), failed);
+        let mute = Some((Error::Buffer, vec![]));
+        assert_eq!(judge(room, room_for(0) - 1).err(), mute);
+    }
+}
+
+/// And taken, by a client and by a server.
+#[test]
+fn the_longest_chain_is_taken() {
+    let anchors = [Anchor::from_certificate(root()).unwrap()];
+    let trust = Trust {
+        anchors: &anchors,
+        now: NOW,
+    };
+    let long = longest().concat();
+    let room = room_for(long.len());
+    let name = ServerName::parse("host.example").unwrap();
+    let mut out = vec![0; MAX_FLIGHT];
+    let entropy = Entropy::fixed(8);
+    let storage = vec![0; room];
+    let started = ClientHandshake::start(
+        &name,
+        Version::Tls13,
+        Alpn::None,
+        entropy,
+        storage,
+        &mut out,
+    );
+    let (client, length) = started.unwrap();
+    let served = serve_chain(&long, room, fresh(), &out[..length], false);
+    // Its storage is of 64 KiB, less than it needs.
+    assert_eq!(served.err().unwrap().0, Error::Buffer);
+    let fresh = || ServerHandshake::new(Entropy::fixed(3), vec![0; room]);
+    let served = serve_chain(&long, room, fresh(), &out[..length], false);
+    let (_, said) = served.ok().unwrap();
+    let mut client = Some(client);
+    for mut record in records(&said) {
+        let taken = client
+            .take()
+            .unwrap()
+            .receive(&mut record, &trust, &mut out);
+        if let peer::Progress::More(next, _) = taken.ok().unwrap() {
+            client = Some(next);
+        }
+    }
+    assert!(client.is_none());
+
+    let mut client = Client::new();
+    let hello = client.say(&Hello::new());
+    let own = chain().concat();
+    let answered = serve_chain(&own, room, fresh(), &hello, true);
+    let Ok((Progress::More(server, _), said)) = answered else {
+        panic!("the hello was not answered");
+    };
+    client.hear(&said, false, &[6; 32]);
+    let mut server = Some(server);
+    for step in [Step::Certificate(longest()), VERIFY, FINISHED] {
+        let message = client.message(&step);
+        for part in message.chunks(1 << 14) {
+            let record = client.seal(Kind::Handshake, part);
+            let taken = serve_chain(&own, room, server.take().unwrap(), &record, true);
+            if let Progress::More(next, _) = taken.ok().unwrap().0 {
+                server = Some(next);
+            }
+        }
+    }
+    assert!(server.is_none());
 }
 
 /// td's client and td's server, each as its callers use it.

@@ -23,10 +23,13 @@ use td_primitives::ec::p256::{uncompressed, SecretKey};
 use td_x509::{Certificate, PublicKey, Reader};
 
 /// The longest chain a server presents, in all.
-pub const MAX_CHAIN: usize = 1 << 14;
-/// What `out` must hold in every call of a server's handshake: that chain and
-/// all else it says.
-pub const MAX_SERVER_FLIGHT: usize = MAX_CHAIN + 2048;
+pub const MAX_CHAIN: usize = 1 << 16;
+
+/// The room for a chain of this many bytes and all that goes with it: in the
+/// handshake's storage, whichever side presents it, and on a server in `out`.
+pub const fn room_for(chain: usize) -> usize {
+    chain.saturating_add(2048)
+}
 
 /// What a server proves itself with.
 #[derive(Clone, Copy)]
@@ -45,10 +48,15 @@ impl Identity<'_> {
             return Err(Error::Limit);
         }
         let mut chain = Reader::new(self.chain);
-        let mut leaf = None;
+        let (mut leaf, mut count) = (None, 0);
         while !chain.is_empty() {
             let certificate = Certificate::parse(chain.any()?.encoded)?;
             leaf = leaf.or(Some(certificate));
+            count += 1;
+        }
+        // A td client reads no more, and `room_for` counts on no more.
+        if count > td_x509::MAX_CERTIFICATES {
+            return Err(Error::Limit);
         }
         let own = self.key.public_key().map_err(|_| Error::Random)?;
         let certified = match leaf.ok_or(Error::Uncertified)?.public_key()? {
@@ -136,7 +144,8 @@ pub struct ServerHandshake<S> {
 
 impl<S: AsRef<[u8]> + AsMut<[u8]>> ServerHandshake<S> {
     /// `storage` is where messages are joined and made: it bounds the client's
-    /// hello and certificates, and this side's own.
+    /// hello and certificates, and this side's own. `room_for` says how much
+    /// a chain needs.
     pub fn new(entropy: Entropy, storage: S) -> Self {
         Self {
             wire: Wire::new(storage, Side::Server, None),
@@ -148,16 +157,16 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> ServerHandshake<S> {
         }
     }
 
-    /// Take one whole record, which is opened where it lies; `out` must hold
-    /// `MAX_SERVER_FLIGHT`. A handshake that fails is gone; `out` then holds
-    /// the alert to send for it.
+    /// Take one whole record, which is opened where it lies; `out` must have
+    /// `room_for` the chain of any identity it may choose. A handshake that
+    /// fails is gone; `out` then holds the alert to send for it.
     pub fn receive(
         self,
         record: &mut [u8],
         service: &Service<'_>,
         out: &mut [u8],
     ) -> Result<Progress<Self, S>, Failure> {
-        if out.len() < MAX_SERVER_FLIGHT {
+        if out.len() < room_for(0) {
             return Err(Failure {
                 error: Error::Buffer,
                 written: 0,

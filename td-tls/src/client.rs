@@ -161,8 +161,8 @@ impl<S> ClientHandshake<S> {
 impl<S: AsRef<[u8]> + AsMut<[u8]>> ClientHandshake<S> {
     /// Say hello to `name`, offering TLS 1.3 and what lies between it and
     /// `oldest`. `storage` is where the server's certificates are joined, and
-    /// bounds them; `out` must hold `MAX_FLIGHT`. Returns how much of `out` to
-    /// send.
+    /// bounds them (`room_for`); `out` must hold `MAX_FLIGHT`. Returns how much
+    /// of `out` to send.
     pub fn start(
         name: &ServerName<'_>,
         oldest: Version,

@@ -452,9 +452,14 @@ length of a record's padding shows in the time taken to strip it, as RFC
 
 ### Limits a caller sets
 
-Handshake storage bounds a peer's largest message. 64 KiB is what consumers
-lend; a message that does not fit is refused at its header. Messages other
-than Certificate have limits of their own, all below 17 KiB.
+Handshake storage bounds a peer's largest message; one that does not fit is
+refused at its header. Messages other than Certificate have limits of their
+own, all below 17 KiB. A server presents at most eight certificates and 64
+KiB, `MAX_CHAIN`. `room_for` a chain is that and 2 KiB for all that goes with
+it: what storage needs on either side, and a server's output. A server that
+lends less than its identity's chain needs fails that handshake with
+`internal_error`. A peer may have limits of its own: Rustls takes no
+certificates of more than 64 KiB with their framing.
 
 ## Proof
 
@@ -534,6 +539,7 @@ td-mta and td-transport name nothing of Rustls, so mail moves with
 | 1 to 16 identities, 512 exact names, a name required (HTTPS) or not (SMTP) | the routing the facade has, inside `Service::identity` |
 | a changed name after a retry refused | td-tls |
 | an address asked for, or a name with a trailing dot, refused | `Asked`, the name as it was sent, which `Service::identity` refuses |
+| an identity of eight certificates and 64 KiB, and as much from a peer | `MAX_CHAIN`, with `room_for` it lent |
 | a live change of certificate | a session keeps its `ServerConfig` and makes a `Service` of it for each record |
 | STARTTLS | a new handshake on the same stream; what was buffered before it is the caller's to refuse |
 | a clean close told from a cut | `Connection::is_peer_closed`, which `transport_eof` asks |
@@ -543,10 +549,6 @@ td-mta and td-transport name nothing of Rustls, so mail moves with
 
 Still missing, each before the cutover:
 
-- **Long chains.** The facade admits an identity's chain of up to 64 KiB;
-  `MAX_CHAIN` is 16 KiB. Either the facade's limit comes down, so that a
-  longer one is refused when it is loaded, or td-tls's goes up, and with it
-  the output every server handshake needs.
 - **Storage.** For its handshake a session needs room for the peer's
   certificates, 64 KiB as the facade has it, and for a server's flight. It
   should hold them only until then. Rustls allocates as it goes, so td-mta's

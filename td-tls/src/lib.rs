@@ -36,5 +36,5 @@ pub use message::{Alpn, Asked, Certificates, Protocol};
 pub use peer::{Established, Peer, Progress};
 pub use proof::Trust;
 pub use record::{frame, MAX_CONTENT, MAX_RECORD};
-pub use server::{Identity, ServerHandshake, Service, MAX_CHAIN, MAX_SERVER_FLIGHT};
+pub use server::{room_for, Identity, ServerHandshake, Service, MAX_CHAIN};
 pub use suite::{Suite, Version};
