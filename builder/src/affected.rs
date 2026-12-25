@@ -9547,9 +9547,28 @@ mod tests {
         super::render_cargo_test(&allocation::Alloc::UNLIMITED, cmds).unwrap()
     }
 
+    /// Reader graphs of the checkout under test, which no test changes: each
+    /// takes a scan of every crate's source. A call borrows one and puts it
+    /// back, so no more are built than calls run at once.
+    static READER_GRAPHS: std::sync::Mutex<Vec<ReaderGraphMemo>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn with_reader_graph<T>(root: &Path, run: impl FnOnce(Option<&mut ReaderGraphMemo>) -> T) -> T {
+        if root != repo_root() {
+            return run(None);
+        }
+        let kept = READER_GRAPHS.lock().unwrap().pop();
+        let mut memo = kept.unwrap_or_default();
+        let out = run(Some(&mut memo));
+        READER_GRAPHS.lock().unwrap().push(memo);
+        out
+    }
+
     fn preflight_cmd(root: &Path, name: &str, changed: &[String]) -> Option<String> {
-        super::preflight_cmd(&allocation::Alloc::UNLIMITED, None, root, name, changed)
-            .map(|s| s.into_owned())
+        with_reader_graph(root, |memo| {
+            super::preflight_cmd(&allocation::Alloc::UNLIMITED, memo, root, name, changed)
+                .map(|s| s.into_owned())
+        })
     }
 
     fn cargo_test_cmds_all(root: &Path) -> Result<Vec<String>, String> {
@@ -9557,11 +9576,15 @@ mod tests {
     }
 
     fn cargo_test_cmds(root: &Path, changed: &[String]) -> Result<Vec<String>, String> {
-        super::cargo_test_cmds(&allocation::Alloc::UNLIMITED, None, root, changed).map(lines)
+        with_reader_graph(root, |memo| {
+            super::cargo_test_cmds(&allocation::Alloc::UNLIMITED, memo, root, changed).map(lines)
+        })
     }
 
     fn path_output(root: &Path, path: &str) -> String {
-        super::path_output(&allocation::Alloc::UNLIMITED, None, root, path)
+        with_reader_graph(root, |memo| {
+            super::path_output(&allocation::Alloc::UNLIMITED, memo, root, path)
+        })
     }
 
     #[test]
