@@ -1593,6 +1593,17 @@ impl Records<'_> {
             return Ok(false);
         }
         let text = std::str::from_utf8(record).unwrap_or_default();
+        // Another writer's unfinished line hides a marker: show it.
+        if !record.starts_with(b"TD-")
+            && record
+                .windows(12)
+                .any(|part| part == b"TD-METADATA-" || part == b"TD-CLOUD-MET")
+        {
+            eprintln!(
+                "native-boot-server: a marker inside a line: {}",
+                record.escape_ascii()
+            );
+        }
         if record.starts_with(b"TD-METADATA-")
             || record.starts_with(b"TD-CLOUD-METADATA-")
             || (self
