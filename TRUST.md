@@ -341,31 +341,42 @@ Changing the root's packages is a reviewed lock change.
 ## Debian test peers
 
 A protocol td writes for itself is tested against a program of somebody
-else's. Such a peer is Debian's own binary package, run by one test recipe
-as the other end of a connection. OpenSSL's command, `td-tls-test`'s peer,
-is the only one. A peer is neither a tool nor data: what it says decides
-whether a test passes, and nothing else.
+else's, run by one test recipe as the other end of a connection. A peer is
+neither a tool nor data: what it says decides whether a test passes, and
+nothing else. There are two:
+
+- OpenSSL's command, `td-tls-test`'s peer, is Debian's own binary package.
+- The runner of BoringSSL's test suite, `td-tls-suite`'s peer, is compiled by
+  that recipe from the suite's Go source with Debian's Go. Go and the four
+  libraries the runner needs are Debian's binary packages. The source is a pin
+  of its own, a tag's archive from github.com, of which the recipe unpacks two
+  directories, `ssl/test/runner` and `util/testresult`: none of BoringSSL's C
+  or C++. Go runs without modules, so it looks for a library in Debian's
+  packages and nowhere else.
 
 `recipes/src/test-peers.lock` pins the packages by SHA-256 from
 snapshot.debian.org, resolved over the build root's own image layer as the
 root's are; what the layer has, OpenSSL's libraries among them, is used from
 there. They are not in the build root, which no change to a peer re-keys. The
-recipe unpacks the package into its scratch, runs no maintainer script, and
-runs the program there, in the build sandbox without a network. What holds
+recipe unpacks the packages into its scratch, runs no maintainer script, and
+runs the programs there, in the build sandbox without a network. BoringSSL's
+runner needs a loopback, so it is that recipe's output, and the check starts it
+in the check sandbox, whose only network is a loopback of its own. What holds
 this:
 
 - a test in `source_pins.rs` keeps the lock, the source pins that a build
   fetches and the build root's layer in agreement;
-- a test in `td-tls-test.rs` refuses any other recipe that names the peer's
-  pin, the program that drives it or the test itself. So no output is made
+- a test in `td-tls-test.rs` refuses any other recipe that names a peer's
+  pin, the program that drives it or a test itself. So no other output is made
   with a peer, no image can hold one, and the closure of what td ships
   has none;
-- the test recipe's output is a line of text.
+- `td-tls-test`'s output is a line of text. `td-tls-suite`'s is the runner,
+  the only output Debian's Go makes.
 
 The pins are unmarked: the foreign mark is for what td ships and confines.
 Another peer is an amendment here, signed off by the owner as an external
-dependency is. A peer that needs a compiler, or code fetched by a language's
-own package manager, is not of this class.
+dependency is. Code fetched by a language's own package manager is not of this
+class.
 
 ## Rust toolchain and dependencies
 

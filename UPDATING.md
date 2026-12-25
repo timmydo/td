@@ -23,7 +23,8 @@ will separate a bump's red from one already there.
 | The Rust toolchain (rustc, rust-std, Cargo, Clippy, rustfmt) | the five `rust-*-dist` source pins | [Rust toolchain](#rust-toolchain) |
 | fd, ripgrep and uutils' crate closures | `recipes/locks/*/Cargo.lock` | with their crate pin ([Crate pins](#crate-pins)) |
 | The Debian build root: every C build tool, and the glibc and gcc-runtime td imports from it | `recipes/src/debian-root.lock` | [Debian build root](#debian-build-root) |
-| Test peers: Debian's OpenSSL, which td-tls is tested against | `recipes/src/test-peers.lock` | [Debian build root](#debian-build-root) |
+| Test peers: Debian's OpenSSL, which td-tls is tested against, and Go, which compiles BoringSSL's test suite | `recipes/src/test-peers.lock` | [Debian build root](#debian-build-root) |
+| BoringSSL's test suite (`boringssl-suite-source`) | `recipes/src/source_pins.rs` | [Debian build root](#debian-build-root), step 4 |
 | td-net's crates | `net/Cargo.lock` | [Rust dependency closures](#rust-dependency-closures) |
 | td-crypto, its provider and consumers | their manifests and locks, pinned by `builder/src/crypto_policy.rs` | [Rust dependency closures](#rust-dependency-closures) |
 | EasyList and EasyPrivacy, the filter lists td-adblock pins | committed in `td-adblock/data`, pinned by its README and `td-adblock/tests/pinned.rs` | [Filter lists](#filter-lists) |
@@ -369,9 +370,16 @@ The lock's header comment is the authoritative procedure. In short:
    td-feed debian-root resolve recipes/src/test-peers.lock
    ```
 
-   `td-tls-test` is the check. OpenSSL is updated with the root, its `snapshot`
-   no older: the pin here is of its command, and `libssl` is the layer's. For a
-   new row of td's own, set the count in `td-tls-peers/src/main.rs`.
+   `td-tls-test` and `td-tls-suite` are the checks. For a new Go alone, do this
+   step alone, with a `snapshot` no older than the root's. OpenSSL is updated
+   with the root: the pin here is of its command, and `libssl` is the layer's.
+   For a new row of td's own, set the count in `td-tls-peers/src/main.rs`.
+
+   BoringSSL's test suite is pinned by a tag's commit, and Debian's Go must
+   compile it with the libraries it has. A newer suite has new tests: the check
+   prints those that fail and both counts. Fix td-tls where it is wrong; give a
+   new flag its feature in `td-tls-peers/src/features.rs`, or a test its reason
+   in `suite.json`; then set the counts in `src/suite.rs`.
 
 A new root rebuilds glibc and everything that links it, so this is the most
 expensive bump and lands as its own commit. Changing the `archive` lines to a

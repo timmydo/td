@@ -3,7 +3,7 @@ name = "td-tls-peers"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Runs td-tls against stock OpenSSL, each as client and as server, for td-tls-test"
+description = "Runs td-tls against stock OpenSSL and BoringSSL's test suite, for td-tls-test and td-tls-suite"
 
 [package.metadata.td-gate]
 clippy-all-targets = true

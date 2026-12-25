@@ -542,6 +542,7 @@ recipes/src/bin/td_recipe_eval/checks/rust_toolchain.rs	allocating-conversion	21
 recipes/src/bin/td_recipe_eval/checks/rust_toolchain.rs	allocation-macro	26
 recipes/src/bin/td_recipe_eval/checks/rust_toolchain.rs	unchecked-growth-or-clone	2
 recipes/src/bin/td_recipe_eval/checks/ssh_interop.rs	allocation-macro	5
+recipes/src/bin/td_recipe_eval/checks/tls_suite.rs	allocation-macro	4
 recipes/src/bin/td_recipe_eval/checks/tzdata.rs	allocating-conversion	11
 recipes/src/bin/td_recipe_eval/checks/tzdata.rs	allocation-macro	29
 recipes/src/bin/td_recipe_eval/checks/tzdata.rs	unchecked-growth-or-clone	1
@@ -733,6 +734,9 @@ recipes/src/recipes/td-svc.rs	unchecked-growth-or-clone	11
 recipes/src/recipes/td-taskmgr-test.rs	allocation-macro	4
 recipes/src/recipes/td-term-terminfo.rs	allocation-macro	3
 recipes/src/recipes/td-term-test.rs	allocation-macro	5
+recipes/src/recipes/td-tls-suite.rs	allocating-conversion	1
+recipes/src/recipes/td-tls-suite.rs	allocation-macro	7
+recipes/src/recipes/td-tls-suite.rs	unchecked-growth-or-clone	3
 recipes/src/recipes/td-tls-test.rs	allocation-macro	2
 recipes/src/recipes/td-txt-test.rs	allocation-macro	6
 recipes/src/recipes/td-txt-test.rs	unchecked-growth-or-clone	7
@@ -3874,9 +3878,10 @@ td-time/src/tests.rs	unchecked-growth-or-clone	1
 td-tls-peers/src/link.rs	allocating-conversion	2
 td-tls-peers/src/link.rs	allocation-macro	10
 td-tls-peers/src/link.rs	unchecked-growth-or-clone	4
+td-tls-peers/src/main.rs	allocating-conversion	2
 td-tls-peers/src/main.rs	allocation-macro	2
-td-tls-peers/src/material.rs	allocating-conversion	10
-td-tls-peers/src/material.rs	allocation-macro	16
+td-tls-peers/src/material.rs	allocating-conversion	12
+td-tls-peers/src/material.rs	allocation-macro	19
 td-tls-peers/src/material.rs	unchecked-growth-or-clone	16
 td-tls-peers/src/process.rs	allocating-conversion	5
 td-tls-peers/src/process.rs	allocation-macro	10
@@ -3886,6 +3891,12 @@ td-tls-peers/src/rows.rs	allocating-conversion	9
 td-tls-peers/src/rows.rs	allocation-macro	77
 td-tls-peers/src/rows.rs	heap-owner	3
 td-tls-peers/src/rows.rs	unchecked-growth-or-clone	63
+td-tls-peers/src/shim.rs	allocating-conversion	4
+td-tls-peers/src/shim.rs	allocation-macro	8
+td-tls-peers/src/shim.rs	heap-owner	1
+td-tls-peers/src/shim.rs	unchecked-growth-or-clone	4
+td-tls-peers/src/suite.rs	allocating-conversion	1
+td-tls-peers/src/suite.rs	allocation-macro	4
 td-tls-provider/src/lib.rs	allocating-constructor	4
 td-tls-provider/src/lib.rs	allocation-macro	2
 td-tls-provider/src/lib.rs	heap-owner	15

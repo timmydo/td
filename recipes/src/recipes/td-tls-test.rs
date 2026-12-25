@@ -30,6 +30,7 @@ pub fn recipe() -> Recipe {
                 "{root}/run",
                 &[
                     "{in:td-tls-peers}/bin/td-tls-peers",
+                    "openssl",
                     "{root}/peer/usr/bin/openssl",
                     ".",
                 ],
@@ -59,22 +60,31 @@ exec "$TD_RECIPE_EVAL" check-run td-tls-test 1
 mod tests {
     use super::*;
 
-    /// TRUST.md: a test peer is an input of its test alone, and neither that
-    /// test nor its program is an input of anything, so no output is made with
-    /// a peer and no image can hold one.
+    /// TRUST.md: a test peer is an input of its test alone, as BoringSSL's suite
+    /// is, and neither the tests nor their program is an input of anything else,
+    /// so no other output is made with a peer and no image can hold one.
     #[test]
     fn only_this_check_reads_the_peers() {
-        for pin in crate::source_pins::all() {
-            let peer = pin.key.starts_with("test-peer-");
-            assert!(!peer || pin.key == OPENSSL, "{} has no test", pin.key);
-        }
+        const SUITE: &str = "td-tls-suite";
+        let pins = crate::source_pins::all();
+        let peers = pins.iter().map(|pin| &pin.key[..]).filter_map(|key| {
+            let reader = match key {
+                OPENSSL => "td-tls-test",
+                "boringssl-suite-source" => SUITE,
+                _ if key.starts_with("test-peer-golang-") => SUITE,
+                _ if key.starts_with("test-peer-") => panic!("{key} has no test"),
+                _ => return None,
+            };
+            Some((key, vec![reader]))
+        });
+        let mut names: Vec<(&str, Vec<&str>)> = peers.collect();
+        assert_eq!(names.len(), 8);
+        names.push((PROGRAM, vec![PROGRAM, SUITE, "td-tls-test"]));
+        names.push(("td-tls-test", vec!["td-tls-test"]));
+        names.push((SUITE, vec![SUITE]));
         for (stem, recipe) in crate::catalog::all() {
             let text = recipe.to_json().to_canonical();
-            for (name, readers) in [
-                (OPENSSL, &["td-tls-test"][..]),
-                (PROGRAM, &["td-tls-peers", "td-tls-test"]),
-                ("td-tls-test", &["td-tls-test"]),
-            ] {
+            for (name, readers) in &names {
                 let named = text.contains(&format!("\"{name}\""));
                 assert_eq!(named, readers.contains(&stem), "{stem}: {name}");
             }

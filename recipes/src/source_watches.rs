@@ -75,15 +75,25 @@ const OVMF: Watch = Watch::Index {
     pattern: "refs/tags/v{}",
 };
 
+const TEST_PEER: Watch =
+    Watch::Held("resolved with test-peers.lock; do that again with the build root's");
+
 const WATCHES: &[(&str, Watch)] = &[
     (
         "x509-limbo-source",
         Watch::Held("x509-limbo makes no releases; take its newest commit when td-x509 changes"),
     ),
     (
-        "test-peer-openssl",
-        Watch::Held("resolved with test-peers.lock; do that again with the build root's"),
+        "boringssl-suite-source",
+        Watch::Held("take the newest tag that Debian's Go compiles when td-tls changes"),
     ),
+    ("test-peer-openssl", TEST_PEER),
+    ("test-peer-golang-1.27-go", TEST_PEER),
+    ("test-peer-golang-1.27-src", TEST_PEER),
+    ("test-peer-golang-golang-x-crypto-dev", TEST_PEER),
+    ("test-peer-golang-golang-x-sys-dev", TEST_PEER),
+    ("test-peer-golang-golang-x-term-dev", TEST_PEER),
+    ("test-peer-golang-golang-x-text-dev", TEST_PEER),
     ("ovmf-code-source", OVMF),
     // QEMU 11.1 is the last line that ships the i386 variable template.
     (

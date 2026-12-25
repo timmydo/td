@@ -554,6 +554,18 @@ that adds one says which were seen to fail.
   connection ends; and each refusal, by its reason here and the alert at the
   other end. `s_server` cannot send a cookie over a Unix socket, all a build
   has, nor be made to sign wrongly in TLS 1.3.
+- **BoringSSL's test suite.** The `td-tls-suite` recipe compiles the suite's
+  runner, a Go program that is a TLS client or server of its own and breaks the
+  rules one at a time, and runs it over the check's loopback with
+  `td-tls-peers` as the shim it asks for connections. Both sides and versions
+  are judged, by the alert and by td's own error. The tests that do not run
+  are named: `td-tls-peers/suite.json` switches off those that cannot pass,
+  each with its reason, grouped by what td has not or decided otherwise, and
+  `src/features.rs` says which feature a test's flags ask for that td has not.
+  Both counts, of tests that pass and of tests without their feature, are held,
+  so none stops running unseen. Resumption, tickets among it, a certificate of
+  td's client and an RSA or Ed25519 key of its server are the large parts that
+  td does not have, so the suite says nothing on them.
 - **Against others.** Before the cutover, a host-only run against public
   servers and against the browsers and mail programs td serves. It is not
   part of a build, which is offline.
@@ -689,13 +701,13 @@ TLS 1.3 and 1.2, both roles, and the root table are there, and:
   with a test that fails without the fix, or its refusal is a decision stated
   in this document.
 - **Other peers.** Whole handshakes, td as the client and as the server, with
-  OpenSSL, which `td-tls-test` holds, and with one of BoringSSL, NSS and Go:
-  every version, suite, group and kind of signature. Each peer brings its own
-  cryptography. The Rustls of td's tests does not: it runs on
-  `td-primitives`, through `td-tls-provider`, so a fault there could be on
-  both sides and cancel out.
-- **A public conformance suite.** BoringSSL's BoGo or tlsfuzzer, against both
-  roles, with a reason beside every case skipped.
+  OpenSSL, which `td-tls-test` holds, and with Go's TLS as BoringSSL's suite
+  changed it, which `td-tls-suite` holds: every version, suite, group and kind
+  of signature. Each peer brings its own cryptography. The Rustls of td's tests
+  does not: it runs on `td-primitives`, through `td-tls-provider`, so a fault
+  there could be on both sides and cancel out.
+- **A public conformance suite.** BoringSSL's, against both roles, with a
+  reason beside every case skipped, which `td-tls-suite` holds.
 - **Outside answers.** x509-limbo and BetterTLS for paths and names, which
   `td-x509-test` holds, and Wycheproof for signatures, key exchange and AEAD.
 - **Real chains.** A corpus of chains that servers present, judged by td-x509

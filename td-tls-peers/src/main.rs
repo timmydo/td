@@ -1,7 +1,10 @@
-//! td-tls against stock OpenSSL (td-tls/DESIGN.md, "Other peers"), each as
-//! client and as server, over a Unix socket: a recipe's sandbox has no network,
-//! nor needs one here. Every row is a connection of its own.
+//! td-tls against TLS that is not td's (td-tls/DESIGN.md, "Proof"). Against
+//! stock OpenSSL each is client and server, over a Unix socket: a recipe's
+//! sandbox has no network, nor needs one here. Every row is a connection of its
+//! own. BoringSSL's test suite speaks to its shim, which this program is too,
+//! over the loopback.
 
+mod features;
 mod link;
 mod material;
 #[path = "../../td-x509/tests/mint/mod.rs"]
@@ -9,6 +12,8 @@ mod material;
 mod mint;
 mod process;
 mod rows;
+mod shim;
+mod suite;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -36,16 +41,31 @@ fn run(openssl: &Path, dir: &Path) -> Result<usize, String> {
 }
 
 fn main() -> ExitCode {
+    // The suite's runner is told to say this with what it asks of a shim.
+    if std::env::args_os().any(|arg| arg == "-shim") {
+        let args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .filter(|arg| arg != "-shim")
+            .collect();
+        return shim::run(&args);
+    }
     let mut args = std::env::args_os().skip(1).map(PathBuf::from);
-    let (Some(openssl), Some(dir), None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: td-tls-peers /ABSOLUTE/OPENSSL EMPTY-DIR");
+    let (Some(what), Some(peer), Some(dir), None) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
+        eprintln!("usage: td-tls-peers openssl|suite /ABSOLUTE/PEER EMPTY-DIR");
         return ExitCode::from(2);
     };
-    match run(&openssl, &dir) {
-        Ok(count) => {
-            println!("td-tls-peers: {count} rows as they should be");
-            ExitCode::SUCCESS
+    let result = match what.to_str() {
+        Some("openssl") => {
+            run(&peer, &dir).map(|count| println!("td-tls-peers: {count} rows as they should be"))
         }
+        Some("suite") => suite::run(&peer, &dir),
+        _ => Err("neither `openssl' nor `suite'".into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             eprintln!("td-tls-peers: {why}");
             ExitCode::FAILURE

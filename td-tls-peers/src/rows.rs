@@ -129,6 +129,7 @@ impl Bench {
 
     fn host<'a>(&'a self, chain: &'a [u8]) -> Host<'a> {
         Host {
+            name: Some(NAME),
             chain,
             key: &self.key,
             oldest: Version::Tls12,

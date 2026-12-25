@@ -12,6 +12,7 @@ pub(crate) mod native_boot;
 pub(crate) mod run;
 mod rust_toolchain;
 mod ssh_interop;
+mod tls_suite;
 mod tzdata;
 
 pub(crate) fn run(
@@ -24,5 +25,6 @@ pub(crate) fn run(
         CheckRunner::RustToolchain => rust_toolchain::run(runner),
         CheckRunner::Tzdata => tzdata::run(runner),
         CheckRunner::SshInterop => ssh_interop::run(runner),
+        CheckRunner::TlsSuite => tls_suite::run(runner),
     }
 }

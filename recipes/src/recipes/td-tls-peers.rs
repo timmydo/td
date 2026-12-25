@@ -1,7 +1,7 @@
 use crate::types::Recipe;
 
-/// td-tls-test's program (td-tls-peers/src). Nothing else runs it, and no image
-/// holds it.
+/// The program of td-tls-test and td-tls-suite (td-tls-peers/src). Nothing else
+/// runs it, and no image holds it.
 pub fn recipe() -> Recipe {
     Recipe::rust("td-tls-peers", "0.1.0")
         .local_source("td-tls-peers")

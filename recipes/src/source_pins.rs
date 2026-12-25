@@ -1193,8 +1193,67 @@ const PINS: &[PinDef] = &[
         version: "2026-12-22",
     },
     PinDef {
-        // Debian's own build, a peer for td-tls-test alone (TRUST.md, "Debian
-        // test peers"): a row of test-peers.lock.
+        // BoringSSL's test suite, Apache-2.0: td-tls-suite alone reads two of
+        // its directories (TRUST.md, "Debian test peers"). The commit is tag
+        // 0.20261208.0.
+        key: "boringssl-suite-source",
+        aliases: &[],
+        url: "https://github.com/google/boringssl/archive/c7106ddc0d6b65b3bfbc82513f521ab7f53dbe94.tar.gz",
+        sha256: "e3ed4bc03507ba4108d366dcca8708285eae4bd803cfb5c7af6cf229d3c8f4b2",
+        file: "boringssl-0.20261208.0.tar.gz",
+        version: "0.20261208.0",
+    },
+    PinDef {
+        // Debian's own builds, for td-tls-test and td-tls-suite alone (TRUST.md,
+        // "Debian test peers"): the rows of test-peers.lock, in its order.
+        key: "test-peer-golang-1.27-go",
+        aliases: &[],
+        url: "https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-1.27/golang-1.27-go_1.27.5-1~bpo13+1_amd64.deb",
+        sha256: "256d725eb0622c0dfb2468c8367674185f21c43a8cd54c3bfcefa28093db8faa",
+        file: "golang-1.27-go_1.27.5-1~bpo13+1_amd64.deb",
+        version: "1.27.5-1~bpo13+1",
+    },
+    PinDef {
+        key: "test-peer-golang-1.27-src",
+        aliases: &[],
+        url: "https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-1.27/golang-1.27-src_1.27.5-1~bpo13+1_all.deb",
+        sha256: "e6066cf1a21e4382f1ae50fe96065357666c2a2cddc44323d2090bd58176c1d6",
+        file: "golang-1.27-src_1.27.5-1~bpo13+1_all.deb",
+        version: "1.27.5-1~bpo13+1",
+    },
+    PinDef {
+        key: "test-peer-golang-golang-x-crypto-dev",
+        aliases: &[],
+        url: "https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-go.crypto/golang-golang-x-crypto-dev_0.57.0-2~bpo13+1_all.deb",
+        sha256: "8528e8cf6bffc98fa8f377b497fd79592868dfa12281c79ae9a0e7863cc0e21f",
+        file: "golang-golang-x-crypto-dev_0.57.0-2~bpo13+1_all.deb",
+        version: "0.57.0-2~bpo13+1",
+    },
+    PinDef {
+        key: "test-peer-golang-golang-x-sys-dev",
+        aliases: &[],
+        url: "https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-golang-x-sys/golang-golang-x-sys-dev_0.50.0+dfsg-1~bpo13+1_all.deb",
+        sha256: "f791a52175a6a8387ac4a5490dabf283b5d3de657e9f9558efdbc6ea9679c79c",
+        file: "golang-golang-x-sys-dev_0.50.0+dfsg-1~bpo13+1_all.deb",
+        version: "0.50.0+dfsg-1~bpo13+1",
+    },
+    PinDef {
+        key: "test-peer-golang-golang-x-term-dev",
+        aliases: &[],
+        url: "https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-golang-x-term/golang-golang-x-term-dev_0.48.0-1~bpo13+1_all.deb",
+        sha256: "bd9c2354c1517f94f567bf00d80ec79820237ae60d20d34278475a098d637cc2",
+        file: "golang-golang-x-term-dev_0.48.0-1~bpo13+1_all.deb",
+        version: "0.48.0-1~bpo13+1",
+    },
+    PinDef {
+        key: "test-peer-golang-golang-x-text-dev",
+        aliases: &[],
+        url: "https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-golang-x-text/golang-golang-x-text-dev_0.44.0-1~bpo13+1_all.deb",
+        sha256: "bb0fd8e24219cf20ba4a3b88c322221492a1f86859e64234303491d5ad61a5d1",
+        file: "golang-golang-x-text-dev_0.44.0-1~bpo13+1_all.deb",
+        version: "0.44.0-1~bpo13+1",
+    },
+    PinDef {
         key: "test-peer-openssl",
         aliases: &[],
         url: "https://snapshot.debian.org/archive/debian-security/20261223T000000Z/pool/updates/main/o/openssl/openssl_3.5.10-1~deb13u1_amd64.deb",
@@ -1602,7 +1661,7 @@ mod tests {
 
     #[test]
     fn catalog_carries_all_legacy_source_locks() {
-        assert_eq!(all().len(), 148);
+        assert_eq!(all().len(), 155);
     }
 
     /// A roster keyed by NAME can name nothing, and this workstream has twice

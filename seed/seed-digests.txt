@@ -10,6 +10,7 @@
 # moving it into place. Hand-editing a row
 # is self-defeating: the runner
 # re-derives from the pins every run and reds on disagreement.
+boringssl-suite-source fhmk3zmmni9f4kyhwcam1aaj6jdxdb9s-boringssl-suite-source
 ca-certificates-source ll3aqh6crw7dqk9jnh5q304jrh4d9k6a-ca-certificates-source
 fd-source z7h84nl0xn3mmgibcvisby1kwaabnhg5-fd-source
 git-x86-64-source 2qjp9si44rmdvvc22pvwb9bp463bihi3-git-x86-64-source
@@ -153,6 +154,12 @@ rust-clippy-dist cdkjw29w4flbms2y57vgphah0ixyix4g-rust-clippy-dist
 rust-rustc-dist ga6fmjgjlm6d7cqkqjj4rin5gbqmydyn-rust-rustc-dist
 rust-rustfmt-dist 47bv383py88v6dsl8x992sdx1icjiyi2-rust-rustfmt-dist
 rust-std-dist g8i3al5bbrh8w95sal26gxgq3hrrzviq-rust-std-dist
+test-peer-golang-1.27-go wvi5xksv9jj77wby1y79ba22xbfdy2gb-test-peer-golang-1.27-go
+test-peer-golang-1.27-src 2ahhk9r3c7qdg7ywl40j18cr3caq61kp-test-peer-golang-1.27-src
+test-peer-golang-golang-x-crypto-dev b56gidhfns15qcqcl1cibdiz5nl5pklk-test-peer-golang-golang-x-crypto-dev
+test-peer-golang-golang-x-sys-dev 3cbxffha58j3dzhk2ljq88jhp73vslf8-test-peer-golang-golang-x-sys-dev
+test-peer-golang-golang-x-term-dev nmb9n73d4xcr4c1ga3j0lbd5bhgq3b17-test-peer-golang-golang-x-term-dev
+test-peer-golang-golang-x-text-dev i3byaky7g3avd7d2g511y008xhprfc9v-test-peer-golang-golang-x-text-dev
 test-peer-openssl y8r0f8ay7hn28vihsrldpawplfq4cvay-test-peer-openssl
 tzdata-source bq34q4np6if18wz4q1ma437fli4zg20p-tzdata-source
 uutils-source q96zrgyb2anlgd049ghj4aiiifh6pjaa-uutils-source

@@ -12,11 +12,20 @@ snapshot 20261223T000000Z
 archive debian trixie
 archive debian trixie-updates
 archive debian-security trixie-security
+archive debian trixie-backports
 want openssl
+want golang-1.27-go golang-golang-x-crypto-dev golang-golang-x-term-dev
 
 # resolved by `td-feed debian-root resolve`; review the diff
 over debian-root.lock 95e67d9a68c49a4851abf3fb57c4ce47e2062edebb16dd0a4bd711b40f37a13b
 inrelease debian trixie bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870
 inrelease debian trixie-updates 175483d128b776a8e7f9ca489311b632947d33ab3da506e323833562d05ad200
 inrelease debian-security trixie-security a0ed9376fa4d5797d2a1dc3ef34c02eb42221edad65fbc6f9879abebaa2bfcbc
+inrelease debian trixie-backports fda39628028dc6b85755785d51696cb382cd5afc868d572b2be3dbdf9534a73a
+deb test-peer-golang-1.27-go golang-1.27-go_1.27.5-1~bpo13+1_amd64.deb 256d725eb0622c0dfb2468c8367674185f21c43a8cd54c3bfcefa28093db8faa 22687584 https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-1.27/golang-1.27-go_1.27.5-1~bpo13+1_amd64.deb 1.27.5-1~bpo13+1
+deb test-peer-golang-1.27-src golang-1.27-src_1.27.5-1~bpo13+1_all.deb e6066cf1a21e4382f1ae50fe96065357666c2a2cddc44323d2090bd58176c1d6 25360048 https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-1.27/golang-1.27-src_1.27.5-1~bpo13+1_all.deb 1.27.5-1~bpo13+1
+deb test-peer-golang-golang-x-crypto-dev golang-golang-x-crypto-dev_0.57.0-2~bpo13+1_all.deb 8528e8cf6bffc98fa8f377b497fd79592868dfa12281c79ae9a0e7863cc0e21f 1928780 https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-go.crypto/golang-golang-x-crypto-dev_0.57.0-2~bpo13+1_all.deb 1:0.57.0-2~bpo13+1
+deb test-peer-golang-golang-x-sys-dev golang-golang-x-sys-dev_0.50.0+dfsg-1~bpo13+1_all.deb f791a52175a6a8387ac4a5490dabf283b5d3de657e9f9558efdbc6ea9679c79c 670076 https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-golang-x-sys/golang-golang-x-sys-dev_0.50.0+dfsg-1~bpo13+1_all.deb 0.50.0+dfsg-1~bpo13+1
+deb test-peer-golang-golang-x-term-dev golang-golang-x-term-dev_0.48.0-1~bpo13+1_all.deb bd9c2354c1517f94f567bf00d80ec79820237ae60d20d34278475a098d637cc2 17452 https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-golang-x-term/golang-golang-x-term-dev_0.48.0-1~bpo13+1_all.deb 0.48.0-1~bpo13+1
+deb test-peer-golang-golang-x-text-dev golang-golang-x-text-dev_0.44.0-1~bpo13+1_all.deb bb0fd8e24219cf20ba4a3b88c322221492a1f86859e64234303491d5ad61a5d1 3620136 https://snapshot.debian.org/archive/debian/20261223T000000Z/pool/main/g/golang-golang-x-text/golang-golang-x-text-dev_0.44.0-1~bpo13+1_all.deb 0.44.0-1~bpo13+1
 deb test-peer-openssl openssl_3.5.10-1~deb13u1_amd64.deb e525d011b6f9911b831260b9204e421c0fc1c3bf007b0070d4928ee7f7f4b890 1524276 https://snapshot.debian.org/archive/debian-security/20261223T000000Z/pool/updates/main/o/openssl/openssl_3.5.10-1~deb13u1_amd64.deb 3.5.10-1~deb13u1

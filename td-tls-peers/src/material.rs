@@ -30,14 +30,20 @@ pub fn pem(label: &str, der: &[u8]) -> String {
     out
 }
 
-fn from_pem(text: &str) -> Result<Vec<u8>, String> {
-    let body: String = text
-        .lines()
-        .skip_while(|line| !line.starts_with("-----BEGIN CERTIFICATE"))
-        .skip(1)
-        .take_while(|line| !line.starts_with("-----END"))
-        .collect();
-    td_encoding::from_base64(&body).ok_or_else(|| "OpenSSL's certificate is not PEM".into())
+/// Everything of this label, in order.
+pub fn from_pem(text: &str, label: &str) -> Result<Vec<Vec<u8>>, String> {
+    let begin = format!("-----BEGIN {label}-----");
+    let parts = text.split(&begin).skip(1).map(|part| {
+        let body: String = part
+            .lines()
+            .take_while(|line| !line.starts_with("-----END"))
+            .collect();
+        td_encoding::from_base64(&body).ok_or_else(|| format!("a {label} that is not PEM"))
+    });
+    match parts.collect::<Result<Vec<_>, _>>()? {
+        none if none.is_empty() => Err(format!("no {label}")),
+        found => Ok(found),
+    }
 }
 
 fn write(dir: &Path, name: &str, text: &str) -> Result<String, String> {
@@ -291,7 +297,7 @@ impl Kind {
             key,
             chain: None,
             root_file: root,
-            root: from_pem(&text)?,
+            root: from_pem(&text, "CERTIFICATE")?.concat(),
         })
     }
 }

@@ -44,6 +44,8 @@ pub struct Ask<'a> {
 /// How td's server answers.
 #[derive(Clone, Copy)]
 pub struct Host<'a> {
+    /// The name it answers to; none for any, or none asked for.
+    pub name: Option<&'a str>,
     /// Certificates in DER, end to end.
     pub chain: &'a [u8],
     pub key: &'a SecretKey,
@@ -64,6 +66,8 @@ pub struct Td {
     connection: Connection,
     pub suite: Suite,
     pub protocol: Option<Protocol>,
+    /// Whether the client had to try again with another group.
+    pub retried: bool,
     /// What the peer presented.
     pub certificates: Vec<Vec<u8>>,
     data: Vec<u8>,
@@ -121,18 +125,23 @@ impl Records {
         self.stream.write_all(bytes).map_err(broken)
     }
 
-    /// Send a failure's alert, which the peer may no longer be there to hear.
-    /// One that still writes reads it only afterwards, so what it has to say is
-    /// let by until it goes.
-    fn fail(&mut self, failure: Failure, out: &mut [u8]) -> End {
-        let _ = self.send(out.get_mut(..failure.written));
+    /// Wait for the peer to go. One that still writes reads what was last sent
+    /// to it only afterwards, so what it has to say is let by.
+    fn leave(&mut self) {
         let _ = self.stream.shutdown(Shutdown::Write);
         let mut part = [0; 4096];
         while let Ok(1..) = self.stream.read(&mut part) {}
+    }
+
+    /// Send a failure's alert, which the peer may no longer be there to hear.
+    fn fail(&mut self, failure: Failure, out: &mut [u8]) -> End {
+        let _ = self.send(out.get_mut(..failure.written));
+        self.leave();
         End::Tls(failure.error)
     }
 
-    fn done(self, established: Established<Vec<u8>>) -> Result<Td, End> {
+    /// `flights` were sent before the last of the handshake's.
+    fn done(self, established: Established<Vec<u8>>, flights: usize) -> Result<Td, End> {
         let certificates = established
             .peer
             .certificates()
@@ -143,6 +152,7 @@ impl Records {
             connection: established.connection,
             suite: established.suite,
             protocol: established.protocol,
+            retried: flights > 1,
             certificates: certificates.unwrap_or_default(),
             data: vec![],
         })
@@ -176,16 +186,19 @@ pub fn connect(stream: UnixStream, ask: &Ask<'_>) -> Result<Td, End> {
     )
     .map_err(End::Tls)?;
     records.send(out.get_mut(..length))?;
+    let mut flights = 1;
     loop {
         let mut record = records.next()?;
         match handshake.receive(&mut record, &trust, &mut out) {
             Ok(Progress::More(more, length)) => {
                 records.send(out.get_mut(..length))?;
+                flights += usize::from(length > 0);
                 handshake = more;
             }
             Ok(Progress::Done(established, length)) => {
                 records.send(out.get_mut(..length))?;
-                return records.done(established);
+                let tls13 = established.connection.version() == Version::Tls13;
+                return records.done(established, if tls13 { flights } else { 1 });
             }
             Err(failure) => return Err(records.fail(failure, &mut out)),
         }
@@ -203,7 +216,10 @@ pub fn serve(stream: UnixStream, host: &Host<'_>) -> Result<Td, End> {
         key: host.key,
     };
     let service = Service {
-        identity: &|asked| (asked == Asked::Name(NAME)).then_some(mine),
+        identity: &|asked| {
+            let meant = |name| asked == Asked::Name(name);
+            host.name.is_none_or(meant).then_some(mine)
+        },
         oldest: host.oldest,
         alpn: host.alpn,
         clients: match host.clients {
@@ -217,16 +233,18 @@ pub fn serve(stream: UnixStream, host: &Host<'_>) -> Result<Td, End> {
     let mut out = vec![0; room_for(host.chain.len())];
     let storage = vec![0; room_for(MAX_CHAIN).max(MAX_HELLO)];
     let mut handshake = ServerHandshake::new(Entropy::system().map_err(End::Tls)?, storage);
+    let mut flights = 0;
     loop {
         let mut record = records.next()?;
         match handshake.receive(&mut record, &service, &mut out) {
             Ok(Progress::More(more, length)) => {
                 records.send(out.get_mut(..length))?;
+                flights += usize::from(length > 0);
                 handshake = more;
             }
             Ok(Progress::Done(established, length)) => {
                 records.send(out.get_mut(..length))?;
-                return records.done(established);
+                return records.done(established, flights);
             }
             Err(failure) => return Err(records.fail(failure, &mut out)),
         }
@@ -258,6 +276,21 @@ impl Td {
             Err(failure) => return Err(self.records.fail(failure, &mut alert)),
         }
         Ok(true)
+    }
+
+    /// The next data, or none once the peer has closed.
+    pub fn next(&mut self) -> Result<Option<Vec<u8>>, End> {
+        while self.data.is_empty() {
+            if !self.receive()? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(std::mem::take(&mut self.data)))
+    }
+
+    /// Wait for the peer to end the stream.
+    pub fn leave(&mut self) {
+        self.records.leave();
     }
 
     /// The next `length` bytes of data.

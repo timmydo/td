@@ -522,6 +522,7 @@ pub enum CheckRunner {
     RustToolchain,
     Tzdata,
     SshInterop,
+    TlsSuite,
 }
 
 impl CheckRunner {
@@ -538,7 +539,10 @@ impl CheckRunner {
             CheckRunner::RustToolchain => {
                 &["ripgrep", "fd", "uutils", "td-sh", "td-util", "td-txt"]
             }
-            CheckRunner::BuildOnly | CheckRunner::Tzdata | CheckRunner::SshInterop => &[],
+            CheckRunner::BuildOnly
+            | CheckRunner::Tzdata
+            | CheckRunner::SshInterop
+            | CheckRunner::TlsSuite => &[],
         }
     }
 }

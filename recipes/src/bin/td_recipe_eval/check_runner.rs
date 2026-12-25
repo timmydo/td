@@ -4691,6 +4691,7 @@ impl<'a> RecipeCheckRunner<'a> {
                         Some(CheckRunner::RustToolchain) => b"rust-toolchain".as_slice(),
                         Some(CheckRunner::Tzdata) => b"tzdata".as_slice(),
                         Some(CheckRunner::SshInterop) => b"ssh-interop".as_slice(),
+                        Some(CheckRunner::TlsSuite) => b"tls-suite".as_slice(),
                         None => b"none".as_slice(),
                     },
                 );
