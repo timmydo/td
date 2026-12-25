@@ -320,11 +320,14 @@ fn clean_name(name: &str) -> String {
         .collect();
     let cleaned = cleaned.trim_matches(['.', ' ']);
     if cleaned.is_empty() {
-        "attachment".to_string()
+        UNNAMED.to_string()
     } else {
         cleaned.to_string()
     }
 }
+
+/// What a file whose name leaves nothing is called.
+pub(crate) const UNNAMED: &str = "attachment";
 
 /// The most names tried for one file before the directory is called full.
 pub(crate) const NAME_TRIES: usize = 1000;

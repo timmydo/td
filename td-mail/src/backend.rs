@@ -102,9 +102,10 @@ pub enum BackendCommand {
         blob_id: String,
         name: String,
         content_type: String,
-        /// A file of that name already holding the same bytes is the one
-        /// saved, as when the window opens an attachment again; else any
-        /// file of that name refuses the save, as the CLI promises.
+        /// A name that is taken: with this, as when the window opens an
+        /// attachment, a file of the same bytes under it is the one saved
+        /// before, and past any other the next numbered name is tried;
+        /// without it the save is refused, as the CLI promises.
         reopen: bool,
     },
     /// The bytes of a picture message `email_id` carries in its part
@@ -1074,12 +1075,20 @@ fn queue_offline(
 /// refused without `reopen`; with it, as when the window opens an
 /// attachment, a regular file of the same bytes there, as the same
 /// attachment opened before, is that file, and anything else leaves the
-/// name to it and the next is tried (`attach::numbered`).
+/// name to it and the next is tried (`attach::numbered`). A name of dots
+/// and spaces alone, which would be a folder or hidden, is `attachment`
+/// with `reopen`.
 fn save_download(dir: &Path, name: &str, bytes: &[u8], reopen: bool) -> Result<PathBuf, String> {
     let safe_name = name.replace(['/', '\\', '\0'], "_");
+    let unnamed = reopen && safe_name.trim_matches(['.', ' ']).is_empty();
+    let safe_name = if unnamed {
+        crate::attach::UNNAMED
+    } else {
+        safe_name.as_str()
+    };
     let mut n = 1;
     let (path, mut file) = loop {
-        let path = dir.join(crate::attach::numbered(&safe_name, n));
+        let path = dir.join(crate::attach::numbered(safe_name, n));
         let e = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -4403,6 +4412,11 @@ mod tests {
             assert_eq!(open("n.png", b"one"), last);
         }
         assert!(save_download(dir.path(), "n.png", b"two", true).is_err());
+        // A name that is none is not made one by a number.
+        for name in ["", ".", "..", " "] {
+            assert_eq!(open(name, b"one"), dir.path().join("attachment"));
+        }
+        assert!(save_download(dir.path(), "..", b"one", false).is_err());
     }
 
     #[test]

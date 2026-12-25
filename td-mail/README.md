@@ -55,11 +55,11 @@ beside td-mail (td-ui's `viewer`) and td-mail is not on a
 `WAYLAND_SOCKET` descriptor; should the viewer refuse it (an encrypted
 PDF) or not start, it goes to `$OPENER` after all. Clicking a row does
 the same.
-A file of that name is never
-replaced: one holding the same bytes, as when the same attachment is
-opened again, is opened as it is, and beside any other the attachment is
-saved as `name-2.pdf`, `-3` and so on. Escape, q or Cancel returns to the
-message.
+A file of that name is never replaced: one holding the same bytes, as
+when the same attachment is opened again, is opened as it is, and beside
+any other the attachment is saved as `name-2.pdf`, `-3` and so on. One
+whose name is only dots or spaces, or empty, is saved as `attachment`.
+Escape, q or Cancel returns to the message.
 Number keys do not open attachments. Attachments that are pictures are
 also shown in the message itself, and a click on one opens it the same
 way ("Attachment pictures").
