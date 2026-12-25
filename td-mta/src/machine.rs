@@ -1,0 +1,174 @@
+//! What a configuration takes from the machine and not from its operator:
+//! the server's name, how it gets its certificate, the ports it listens on
+//! and the DNS servers it asks (SERVER.md, "Configuration").
+use crate::{
+    acme::order::Settings,
+    config::{outbound::MAX_RESOLVERS, values},
+    ports::Error,
+};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use td_alloc::{push_in, string_in, write_fmt_in, Budget};
+
+/// Where the two listening services listen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Listening {
+    pub smtp: SocketAddr,
+    pub https: SocketAddr,
+}
+impl Default for Listening {
+    fn default() -> Self {
+        let every = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+        Self {
+            smtp: every(25),
+            https: every(443),
+        }
+    }
+}
+
+pub struct Machine {
+    /// Names the certificate that these settings ask for, so that another
+    /// name or authority gets another one.
+    pub certificate: String,
+    pub acme: Settings,
+    text: String,
+}
+
+impl Machine {
+    /// `line` holds the host name, the contact address and the directory
+    /// URL of the certificate authority. `resolvers` is a resolv.conf.
+    pub fn new(
+        budget: &Budget,
+        line: &str,
+        resolvers: &str,
+        listening: Listening,
+    ) -> Result<Self, Error> {
+        let mut words = line.split_ascii_whitespace();
+        let (Some(host), Some(contact), Some(directory), None) =
+            (words.next(), words.next(), words.next(), words.next())
+        else {
+            return Err(Error::Invalid);
+        };
+        values::certificate_name(host).map_err(|_| Error::Invalid)?;
+        let own = |text| string_in(budget, text).map_err(|_| Error::Capacity);
+        let mut names = Vec::new();
+        push_in(budget, &mut names, own(host)?).map_err(|_| Error::Capacity)?;
+        let acme = Settings {
+            directory: own(directory)?,
+            contact: own(contact)?,
+            names,
+        };
+        let identity = acme.identity().map_err(|_| Error::Invalid)?;
+        let mut text = String::new();
+        let write = |text: &mut String, part: std::fmt::Arguments<'_>| {
+            write_fmt_in(budget, text, part).map_err(|_| Error::Capacity)
+        };
+        let mut certificate = own("c")?;
+        for byte in identity.iter().take(16) {
+            write(&mut certificate, format_args!("{byte:02x}"))?;
+        }
+        let mut add = |part: std::fmt::Arguments<'_>| write(&mut text, part);
+        let Listening { smtp, https } = listening;
+        add(format_args!(
+            "[acme]\ndirectory = \"{directory}\"\ncontact = \"{contact}\"\n\
+             terms_accepted = true\n[certificate \"{certificate}\"]\nmode = \"acme\"\n\
+             [listener \"http01\"]\nkind = \"http01\"\nbind = \"0.0.0.0:80\"\n\
+             [listener \"smtp\"]\nkind = \"direct_smtp\"\nbind = \"{smtp}\"\n\
+             session_limit = 32\nper_peer_limit = 2\n\
+             server_name = \"{host}\"\ncertificate = \"{certificate}\"\n\
+             [listener \"https\"]\nkind = \"https\"\nbind = \"{https}\"\n\
+             certificate = \"{certificate}\"\n"
+        ))?;
+        let mut servers = [None; MAX_RESOLVERS];
+        for server in resolvers.lines().filter_map(nameserver) {
+            if servers.contains(&Some(server)) {
+                continue;
+            }
+            let free = servers
+                .iter_mut()
+                .enumerate()
+                .find(|(_, old)| old.is_none());
+            let Some((index, free)) = free else { break };
+            *free = Some(server);
+            let address = SocketAddr::new(server, 53);
+            add(format_args!(
+                "[resolver \"dns{index}\"]\naddress = \"{address}\"\n"
+            ))?;
+        }
+        if servers == [None; MAX_RESOLVERS] {
+            return Err(Error::NotFound);
+        }
+        // Last, since the accounts complete it.
+        add(format_args!(
+            "[server]\nhostname = \"{host}\"\njmap_origin = \"https://{host}"
+        ))?;
+        if https.port() != 443 {
+            add(format_args!(":{}", https.port()))?;
+        }
+        add(format_args!("\"\n"))?;
+        Ok(Self {
+            certificate,
+            acme,
+            text,
+        })
+    }
+
+    /// The part of a configuration that this is.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+fn nameserver(line: &str) -> Option<IpAddr> {
+    let mut words = line.split_ascii_whitespace();
+    (words.next() == Some("nameserver"))
+        .then(|| words.next()?.parse().ok())
+        .flatten()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const LINE: &str = "mail.example.test me@example.test https://ca.example.test/directory\n";
+
+    fn machine(line: &str, resolvers: &str) -> Result<Machine, Error> {
+        let budget = Budget::new(1 << 20).unwrap();
+        Machine::new(&budget, line, resolvers, Listening::default())
+    }
+
+    #[test]
+    fn a_certificate_is_named_after_what_it_is_asked_for() {
+        let resolvers = "nameserver 192.0.2.1\n";
+        let name = |line: &str| machine(line, resolvers).unwrap().certificate;
+        assert_eq!(name(LINE), name(LINE.trim()));
+        assert_ne!(name(LINE), name(&LINE.replace("mail.", "mx.")));
+        assert_ne!(name(LINE), name(&LINE.replace("ca.", "staging.")));
+        for line in [
+            "",
+            "mail.example.test me@example.test",
+            "mail.example.test me@example.test http://ca.example.test/directory",
+            "mail_example me@example.test https://ca.example.test/directory",
+            "mail.example.test me https://ca.example.test/directory",
+            &format!("{} more", LINE.trim()),
+        ] {
+            assert!(machine(line, resolvers).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_machines_dns_servers_are_asked_once_each() {
+        let count = |resolvers: &str| {
+            let machine = machine(LINE, resolvers).unwrap();
+            machine.text().matches("[resolver ").count()
+        };
+        assert_eq!(count("search test\nnameserver 192.0.2.1 # first\n"), 1);
+        assert_eq!(count("nameserver 192.0.2.1\nnameserver 192.0.2.1\n"), 1);
+        let many: String = (1..9)
+            .map(|n| format!("nameserver 2001:db8::{n}\n"))
+            .collect();
+        assert_eq!(count(&many), MAX_RESOLVERS);
+        let none = machine(LINE, "# nameserver 192.0.2.1\nnameserver fe80::1%eth0\n");
+        assert_eq!(none.err(), Some(Error::NotFound));
+    }
+}

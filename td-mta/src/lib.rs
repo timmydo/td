@@ -108,6 +108,7 @@ mod jmap_number;
 pub mod jmap_request;
 pub mod jmap_session;
 pub mod limits;
+pub mod machine;
 pub mod mailbox_filter;
 pub mod mailbox_order;
 pub mod mailbox_parents;
