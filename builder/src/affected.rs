@@ -2121,7 +2121,7 @@ pub(crate) fn net_test_cargo(
         "env.TD_TEST_TRUSTED_ROOT.force=true",
     ]);
     if native_td {
-        crate::check_loop::warm_td_crate_closure(root);
+        crate::check_loop::host_net_crates(root)?;
         crate::host_bin::configure_net_vendor(admission, root, &mut cargo)?;
     }
     Ok(cargo)
@@ -3858,19 +3858,10 @@ pub(crate) fn gate_crates_cli(
             Ok(code) => code,
             Err(e) => fail(&e),
         },
-        [op] if op == "warm-native" => {
-            // Bootstrapping td-feed can itself need the td-net archives.
-            crate::check_loop::warm_td_crate_closure(&root);
-            // A snapshot must stand on its own. Verify the archive bytes
-            // even when the completion markers were already current.
-            match crate::host_bin::prepare_native_vendor(&root)
-                .and_then(|_| crate::check_loop::warm_crypto_sources(&root))
-                .and_then(|()| crate::host_bin::prepare_crypto_vendor(&root))
-            {
-                Ok(_) => ExitCode::SUCCESS,
-                Err(e) => fail(&e),
-            }
-        }
+        [op] if op == "warm-native" => match crate::check_loop::warm_native(&root) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(&e),
+        },
         [op] if op == "allocation-inventory" => match crate::allocation_guard::render(&root) {
             Ok(text) => {
                 print!("{text}");
@@ -3994,7 +3985,7 @@ pub(crate) fn gate_crates_cli(
         }
         [op, flag, archives] if op == "crypto-portable-cross-build" && flag == "--archives" => {
             if let Err(e) = crate::crypto_build::validate(&root, "td-mta")
-                .and_then(|()| crate::check_loop::warm_crypto_sources(&root))
+                .and_then(|()| crate::check_loop::host_crypto_crates(&root))
             {
                 return fail(&e);
             }
@@ -4008,7 +3999,7 @@ pub(crate) fn gate_crates_cli(
         }
         [op, flag, archives] if op == "crypto-portable-build" && flag == "--archives" => {
             if let Err(e) = crate::crypto_build::validate(&root, "td-mta")
-                .and_then(|()| crate::check_loop::warm_crypto_sources(&root))
+                .and_then(|()| crate::check_loop::host_crypto_crates(&root))
             {
                 return fail(&e);
             }
@@ -9051,7 +9042,7 @@ pub(crate) fn run_preflight(
                 }
             };
             if cmds.iter().any(CargoLeg::crypto) {
-                if let Err(e) = crate::check_loop::warm_crypto_sources(root) {
+                if let Err(e) = crate::check_loop::host_crypto_crates(root) {
                     eprintln!("affected-checks: {e}");
                     return 1;
                 }

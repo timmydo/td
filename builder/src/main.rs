@@ -6611,6 +6611,18 @@ fn clear_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// The archive of a locked crate. The name and version are the lock's text, so
+/// only a plain filename is admitted: joined, it must not leave a directory.
+fn vendored_name(crate_name: &str, ver: &str) -> Result<String, String> {
+    let fname = format!("{crate_name}-{ver}.crate");
+    if Path::new(&fname).file_name() != Some(std::ffi::OsStr::new(fname.as_str())) {
+        return Err(format!(
+            "committed-lock crate `{crate_name}-{ver}' is not a plain filename — refusing a path-bearing crate identity"
+        ));
+    }
+    Ok(fname)
+}
+
 /// Stage the registry crates a recipe's COMMITTED Cargo.lock pins and the exact
 /// lock itself into a FRESH private tree,
 /// verifying as we go: every lock entry must be present in `vendor_dir` as
@@ -6647,16 +6659,7 @@ fn stage_verified_vendor(
     }
     let mut expected: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for (crate_name, ver, _sum) in &want {
-        let fname = format!("{crate_name}-{ver}.crate");
-        // The name/version come from the lock text; a `..`/separator in either would let
-        // `<dir>.join(fname)` below escape the vendor/staged trees. Admit only a plain
-        // filename (its own `file_name`), never a path with directory components.
-        if Path::new(&fname).file_name() != Some(std::ffi::OsStr::new(fname.as_str())) {
-            return Err(format!(
-                "committed-lock crate `{crate_name}-{ver}' is not a plain filename — refusing a path-bearing crate identity"
-            ));
-        }
-        expected.insert(fname);
+        expected.insert(vendored_name(crate_name, ver)?);
     }
     // Reject extras up front: a `.crate` the committed lock never pinned is a stale or
     // tampered cache and must fail loudly rather than be silently left behind.
@@ -6675,6 +6678,18 @@ fn stage_verified_vendor(
             }
         }
     }
+    stage_locked_crates(&[vendor_dir], lock_text, &want, staged_dir)
+}
+
+/// Stage the archives `want` names from `lock_text`, each verified against its
+/// checksum and taken from the first of `dirs` that has it. Nothing else those
+/// hold is copied. The verified crate count.
+pub(crate) fn stage_locked_crates(
+    dirs: &[&Path],
+    lock_text: &str,
+    want: &[(String, String, String)],
+    staged_dir: &Path,
+) -> Result<usize, String> {
     // Fail-closed clean: the staged tree is interned wholesale, so it must start empty —
     // a silently-ignored clean failure could leave an unverified leftover to be interned.
     clear_dir(staged_dir)?;
@@ -6683,9 +6698,13 @@ fn stage_verified_vendor(
     let staged_lock = staged_dir.join(build::STAGED_CARGO_LOCK);
     std::fs::write(&staged_lock, lock_text.as_bytes())
         .map_err(|e| format!("stage committed Cargo.lock {}: {e}", staged_lock.display()))?;
-    for (crate_name, ver, sum) in &want {
-        let fname = format!("{crate_name}-{ver}.crate");
-        let src = vendor_dir.join(&fname);
+    for (crate_name, ver, sum) in want {
+        let fname = vendored_name(crate_name, ver)?;
+        let src = dirs
+            .iter()
+            .map(|dir| dir.join(&fname))
+            .find(|src| src.exists())
+            .ok_or_else(|| format!("vendored crate {fname} is missing"))?;
         let dest = staged_dir.join(&fname);
         // Copy first, then hash the STAGED copy — the exact bytes that get interned — so
         // a concurrent rewrite of the cache file between hash and copy cannot slip

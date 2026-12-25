@@ -88,7 +88,7 @@ builder/src/gate_timing.rs	unchecked-growth-or-clone	10
 builder/src/gates.rs	allocating-conversion	59
 builder/src/gates.rs	allocation-macro	31
 builder/src/gates.rs	unchecked-growth-or-clone	52
-builder/src/host_bin.rs	allocating-conversion	31
+builder/src/host_bin.rs	allocating-conversion	28
 builder/src/host_bin.rs	allocation-macro	29
 builder/src/host_run.rs	allocating-conversion	5
 builder/src/host_run.rs	allocation-macro	5

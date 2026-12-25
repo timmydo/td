@@ -481,8 +481,49 @@ fn host_net_applet(root: &Path, applet: &str, deadline: Option<Instant>) -> Opti
     Some(link)
 }
 
+/// Ready the crates the host's own tests build with. None is fetched while
+/// the vendored set and the host's copies have each one `lock` names, also if
+/// that set was prepared for another lock.
+pub(crate) fn host_crates(
+    root: &Path,
+    dest: &str,
+    lock: &str,
+    warm: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let Err(missing) = crate::host_bin::crates_at_hand(root, dest, lock) else {
+        return Ok(());
+    };
+    eprintln!("td-builder: {missing}");
+    warm(root)
+}
+
+pub(crate) fn host_net_crates(root: &Path) -> Result<(), String> {
+    host_crates(root, "td-net", "net/Cargo.lock", |root| {
+        warm_td_crate_closure(root);
+        Ok(())
+    })
+}
+
+pub(crate) fn host_crypto_crates(root: &Path) -> Result<(), String> {
+    crate::crypto_build::validate(root, "td-crypto")?;
+    let lock = "td-crypto/Cargo.lock";
+    host_crates(root, "td-crypto", lock, warm_crypto_sources)
+}
+
+/// Prepare both vendored sets of a worker's snapshot. Each must stand on its
+/// own there, so its archive bytes are verified even when its completion mark
+/// was already current.
+pub(crate) fn warm_native(root: &Path) -> Result<(), String> {
+    use crate::host_bin::verify_vendored_set;
+    // Bootstrapping td-feed can itself need the td-net archives.
+    warm_td_crate_closure(root);
+    verify_vendored_set(root, "td-net", "net/Cargo.lock")?;
+    warm_crypto_sources(root)?;
+    verify_vendored_set(root, "td-crypto", "td-crypto/Cargo.lock")
+}
+
 /// Prepare the admitted crypto closure before offline host Cargo.
-pub(crate) fn warm_crypto_sources(root: &Path) -> Result<(), String> {
+fn warm_crypto_sources(root: &Path) -> Result<(), String> {
     crate::crypto_build::validate(root, "td-crypto")?;
     if vendor_is_complete(root, "td-crypto", Some("td-crypto/Cargo.lock")) {
         return Ok(());
@@ -514,7 +555,7 @@ pub(crate) fn warm_crypto_sources(root: &Path) -> Result<(), String> {
 /// On td, the deployed feed bootstraps a cold vendor even when a C compiler
 /// is present: building the host applet there already needs this vendor.
 /// Other hosts build the applet and warm within one best-effort budget.
-pub(crate) fn warm_td_crate_closure(root: &Path) {
+fn warm_td_crate_closure(root: &Path) {
     warm_td_crate_closure_resolving(root, |deadline| {
         if crate::stage0::HostFacts::read().native_td {
             Some(PathBuf::from("/bin/td-feed"))

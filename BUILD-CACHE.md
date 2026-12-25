@@ -168,6 +168,14 @@ it is published, and a clone is copy-on-write. Like `~/.td/sources` it
 has no override and is not collected (delete it to reclaim the space);
 unlike it, no sandbox binds it. Without a HOME nothing is shared.
 
+The host's own tests of td-net (`net-test`) and of the td-crypto crates,
+and the portable crypto builds, take each crate their lock names by its
+checksum, from the vendored set or else from `~/.td/crates`. So a set
+prepared for another state of the lock still serves. Only a crate that is
+in neither, or has another checksum, makes them run td-feed first.
+`gate-crates warm-native` prepares what a check worker gets without those
+copies, so it wants each set whole for its lock and with no other crate.
+
 # Compiled libraries
 
 Cargo names a path crate by its absolute path, so nothing it compiles in
