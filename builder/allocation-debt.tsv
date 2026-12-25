@@ -311,9 +311,9 @@ net/src/feed.rs	allocating-conversion	145
 net/src/feed.rs	allocation-macro	189
 net/src/feed.rs	heap-owner	6
 net/src/feed.rs	unchecked-growth-or-clone	33
-net/src/feed/debian.rs	allocating-conversion	35
+net/src/feed/debian.rs	allocating-conversion	34
 net/src/feed/debian.rs	allocation-macro	52
-net/src/feed/debian.rs	unchecked-growth-or-clone	38
+net/src/feed/debian.rs	unchecked-growth-or-clone	37
 net/src/feed/outdated.rs	allocating-conversion	34
 net/src/feed/outdated.rs	allocation-macro	25
 net/src/feed/outdated.rs	unchecked-growth-or-clone	14

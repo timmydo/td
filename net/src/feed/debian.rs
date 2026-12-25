@@ -9,13 +9,17 @@
 // satisfy. It is pin discovery: nothing fetched here is trusted until the
 // reviewed lock commits its sha256, and builds fetch only those pins.
 //
+// A lock with a `base` line in place of `image` (the test peers', TRUST.md)
+// takes its layer from the lock of that name beside it, as pinned there, and
+// asks no registry.
+//
 // InRelease's signature is not checked: the index hashes it lists only steer
 // discovery, and what a build trusts is the reviewed lock diff.
 use super::{download_verified, sources_dir, write_atomic};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const REGISTRY: &str = "registry-1.docker.io";
 const SNAPSHOT: &str = "https://snapshot.debian.org/archive";
@@ -31,12 +35,32 @@ const LAYER_MEDIA_TYPES: &[&str] = &[
     "application/vnd.docker.image.rootfs.diff.tar.gzip",
 ];
 const STATUS_PATH: &str = "var/lib/dpkg/status";
+/// The rows a re-resolve replaces.
+const RESOLVED: &[&str] = &[
+    "index",
+    "manifest",
+    "layer",
+    "over",
+    "inrelease",
+    "deb",
+    "tree",
+];
+
+/// Where the layer that the packages go over comes from.
+#[derive(Debug, PartialEq)]
+enum Over<'a> {
+    Image {
+        repository: &'a str,
+        tag: &'a str,
+    },
+    /// Another lock's file name.
+    Base(&'a str),
+}
 
 /// The lock's input lines: what to resolve.
 #[derive(Debug, PartialEq)]
-struct Spec {
-    repository: String,
-    tag: String,
+struct Spec<'a> {
+    over: Over<'a>,
     snapshot: String,
     archives: Vec<(String, String)>,
     want: Vec<String>,
@@ -60,11 +84,11 @@ fn is_snapshot_stamp(stamp: &str) -> bool {
             .all(|(i, b)| matches!(i, 8 | 15) || b.is_ascii_digit())
 }
 
-/// Parse the input lines; resolved lines (`index`, `manifest`, `layer`,
+/// Parse the input lines; resolved lines (`index`, `manifest`, `layer`, `over`,
 /// `inrelease`, `deb`, and `td-builder build-root pin`'s `tree`) are ignored
 /// here, and a re-resolve drops `tree` until the root is pinned again.
-fn parse_spec(text: &str) -> Result<Spec, String> {
-    let (mut image, mut snapshot, mut archives, mut want) = (None, None, Vec::new(), Vec::new());
+fn parse_spec(text: &str) -> Result<Spec<'_>, String> {
+    let (mut over, mut snapshot, mut archives, mut want) = (None, None, Vec::new(), Vec::new());
     for (n, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -80,6 +104,14 @@ fn parse_spec(text: &str) -> Result<Spec, String> {
             )
         };
         match (keyword, rest.as_slice()) {
+            ("image" | "base", _) if over.is_some() => return Err(bad()),
+            ("base", [name])
+                if name
+                    .strip_suffix(".lock")
+                    .is_some_and(|stem| is_debian_word(stem) && !stem.starts_with('.')) =>
+            {
+                over = Some(Over::Base(name));
+            }
             ("image", [reference]) => {
                 let (repository, tag) = reference
                     .rsplit_once(':')
@@ -88,7 +120,7 @@ fn parse_spec(text: &str) -> Result<Spec, String> {
                             && crate::http::tag_is_valid(tag)
                     })
                     .ok_or_else(bad)?;
-                image = Some((repository.to_string(), tag.to_string()));
+                over = Some(Over::Image { repository, tag });
             }
             ("snapshot", [stamp]) if is_snapshot_stamp(stamp) => snapshot = Some(stamp.to_string()),
             ("archive", [archive, suite]) if is_debian_word(archive) && is_debian_word(suite) => {
@@ -97,17 +129,16 @@ fn parse_spec(text: &str) -> Result<Spec, String> {
             ("want", names) if !names.is_empty() && names.iter().all(|n| is_debian_word(n)) => {
                 want.extend(names.iter().map(|n| n.to_string()));
             }
-            ("index" | "manifest" | "layer" | "inrelease" | "deb" | "tree", _) => {}
+            (word, _) if RESOLVED.contains(&word) => {}
             _ => return Err(bad()),
         }
     }
-    let (repository, tag) = image.ok_or("debian-root lock names no `image'")?;
+    let over = over.ok_or("debian-root lock names no `image' or `base'")?;
     if archives.is_empty() || want.is_empty() {
         return Err("debian-root lock needs at least one `archive' and one `want'".into());
     }
     Ok(Spec {
-        repository,
-        tag,
+        over,
         snapshot: snapshot.ok_or("debian-root lock names no `snapshot'")?,
         archives,
         want,
@@ -813,16 +844,14 @@ fn single_gzip_layer(manifest: &td_engine::json::Json) -> Result<(String, u64), 
 
 /// Everything the resolver writes back below the input lines.
 struct Resolved {
-    index: String,
-    manifest: String,
-    layer_hex: String,
-    layer_size: u64,
+    /// The rows that say which layer the packages were resolved over.
+    layer: String,
     inreleases: Vec<(String, String, String)>,
     packages: Vec<Package>,
 }
 
-fn layer_file(spec: &Spec) -> String {
-    format!("debian-{}-amd64-layer.tar.gz", spec.tag)
+fn layer_file(tag: &str) -> String {
+    format!("debian-{tag}-amd64-layer.tar.gz")
 }
 
 /// The pool basename, which becomes a flat `~/.td/sources` file name.
@@ -854,11 +883,7 @@ fn render(spec_text: &str, spec: &Spec, resolved: &Resolved) -> Result<String, S
     let mut out = String::new();
     for line in spec_text.lines() {
         let keyword = line.split_whitespace().next().unwrap_or_default();
-        if !matches!(
-            keyword,
-            "index" | "manifest" | "layer" | "inrelease" | "deb" | "tree"
-        ) && !line.starts_with("# resolved")
-        {
+        if !RESOLVED.contains(&keyword) && !line.starts_with("# resolved") {
             out.push_str(line);
             out.push('\n');
         }
@@ -867,24 +892,17 @@ fn render(spec_text: &str, spec: &Spec, resolved: &Resolved) -> Result<String, S
         out.pop();
     }
     out.push_str("\n# resolved by `td-feed debian-root resolve`; review the diff\n");
-    out.push_str(&format!(
-        "index {}\nmanifest {}\n",
-        resolved.index, resolved.manifest
-    ));
-    out.push_str(&format!(
-        "layer debian-root-layer {} {} {} https://{REGISTRY}/v2/{}/blobs/sha256:{}\n",
-        layer_file(spec),
-        resolved.layer_hex,
-        resolved.layer_size,
-        spec.repository,
-        resolved.layer_hex
-    ));
+    out.push_str(&resolved.layer);
+    let class = match spec.over {
+        Over::Image { .. } => "debian-root",
+        Over::Base(_) => "test-peer",
+    };
     for (archive, suite, hex) in &resolved.inreleases {
         out.push_str(&format!("inrelease {archive} {suite} {hex}\n"));
     }
     for package in &resolved.packages {
         out.push_str(&format!(
-            "deb debian-root-{} {} {} {} {SNAPSHOT}/{}/{}/{} {}\n",
+            "deb {class}-{} {} {} {} {SNAPSHOT}/{}/{}/{} {}\n",
             package.name,
             deb_file(package)?,
             package.sha256,
@@ -906,13 +924,24 @@ fn fetch_verified(url: &str, want_hex: &str, want_size: u64) -> Result<Vec<u8>, 
     Ok(body)
 }
 
-fn resolve_lock(path: &Path) -> Result<(), String> {
-    let spec_text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let spec = parse_spec(&spec_text)?;
+fn read_lock(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))
+}
 
-    let manifests = format!("https://{REGISTRY}/v2/{}/manifests", spec.repository);
-    let index_body = crate::http::get_registry_manifest(&format!("{manifests}/{}", spec.tag))?;
+/// The layer `base` pins, cached, and the row that names it.
+fn base_layer(lock: &Path, base: &str) -> Result<(String, PathBuf), String> {
+    let text = read_lock(&lock.with_file_name(base))?;
+    let pins = td_engine::debian_root::parse(&text)?.pins;
+    let layer = pins.first().ok_or("the base lock pins no layer")?;
+    let cached = sources_dir().join(&layer.file);
+    download_verified(&layer.url, &cached, &layer.sha256)?;
+    Ok((format!("over {base} {}\n", layer.sha256), cached))
+}
+
+/// The one gzip layer the tag names today, cached, and the rows that pin it.
+fn image_layer(spec_text: &str, repository: &str, tag: &str) -> Result<(String, PathBuf), String> {
+    let manifests = format!("https://{REGISTRY}/v2/{repository}/manifests");
+    let index_body = crate::http::get_registry_manifest(&format!("{manifests}/{tag}"))?;
     let index_text = std::str::from_utf8(&index_body).map_err(|_| "index is not UTF-8")?;
     let index_json = td_engine::json::parse(index_text)?;
     let index = format!("sha256:{}", sha256_hex(&index_body));
@@ -922,9 +951,9 @@ fn resolve_lock(path: &Path) -> Result<(), String> {
         .map(str::trim);
     if recorded.is_some_and(|old| old != index) {
         eprintln!(
-            ">> debian-root: WARNING: {}:{} now names index {index}, not the recorded one; \
-             if the image line is unchanged the tag was re-pushed, so review the layer diff",
-            spec.repository, spec.tag
+            ">> debian-root: WARNING: {repository}:{tag} now names index {index}, not the \
+             recorded one; if the image line is unchanged the tag was re-pushed, so review \
+             the layer diff"
         );
     }
     let (manifest, manifest_json) = match amd64_manifest_digest(&index_json)? {
@@ -937,24 +966,32 @@ fn resolve_lock(path: &Path) -> Result<(), String> {
     };
     let (layer_digest, layer_size) = single_gzip_layer(&manifest_json)?;
     let layer_hex = digest_hex(&layer_digest)?.to_string();
-    let layer_path = sources_dir().join(layer_file(&spec));
-    download_verified(
-        &format!(
-            "https://{REGISTRY}/v2/{}/blobs/{layer_digest}",
-            spec.repository
-        ),
-        &layer_path,
-        &layer_hex,
-    )?;
+    let file = layer_file(tag);
+    let cached = sources_dir().join(&file);
+    let url = format!("https://{REGISTRY}/v2/{repository}/blobs/{layer_digest}");
+    download_verified(&url, &cached, &layer_hex)?;
+    let rows = format!(
+        "index {index}\nmanifest {manifest}\n\
+         layer debian-root-layer {file} {layer_hex} {layer_size} {url}\n"
+    );
+    Ok((rows, cached))
+}
+
+fn resolve_lock(path: &Path) -> Result<(), String> {
+    let spec_text = read_lock(path)?;
+    let spec = parse_spec(&spec_text)?;
+    let (layer, layer_path) = match spec.over {
+        Over::Image { repository, tag } => image_layer(&spec_text, repository, tag)?,
+        Over::Base(base) => base_layer(path, base)?,
+    };
     let admission = td_engine::allocation::Alloc::UNLIMITED;
     let tar = td_engine::gzip_file::decompress_file(&admission, &layer_path)?;
     let status = tar_member(&tar, STATUS_PATH)
         .ok_or_else(|| format!("the image layer has no {STATUS_PATH}"))?;
     let installed = parse_status(std::str::from_utf8(status).map_err(|_| "status is not UTF-8")?)?;
     eprintln!(
-        ">> debian-root: {} {} -> layer {layer_digest}, {} packages installed",
-        spec.repository,
-        spec.tag,
+        ">> debian-root: {} has {} packages installed",
+        layer_path.display(),
         installed.len()
     );
 
@@ -979,10 +1016,7 @@ fn resolve_lock(path: &Path) -> Result<(), String> {
     let packages = resolve(&universe, &installed, &spec.want)?;
     let total: u64 = packages.iter().map(|p| p.size).sum();
     let resolved = Resolved {
-        index,
-        manifest,
-        layer_hex,
-        layer_size,
+        layer,
         inreleases,
         packages,
     };
@@ -1617,8 +1651,11 @@ mod tests {
     #[test]
     fn the_spec_reads_input_lines_and_ignores_resolved_ones() {
         let spec = parse_spec(SPEC).unwrap();
-        assert_eq!(spec.repository, "library/debian");
-        assert_eq!(spec.tag, "trixie-20261005-slim");
+        let image = Over::Image {
+            repository: "library/debian",
+            tag: "trixie-20261005-slim",
+        };
+        assert_eq!(spec.over, image);
         assert_eq!(spec.snapshot, "20261005T000000Z");
         assert_eq!(spec.archives.len(), 2);
         assert_eq!(spec.want, ["gcc", "make"]);
@@ -1626,10 +1663,41 @@ mod tests {
             SPEC.replace("snapshot 20261005T000000Z", "snapshot yesterday"),
             SPEC.replace("want gcc make", "want gcc Make"),
             SPEC.replace("image library/debian:trixie-20261005-slim", "image debian"),
+            SPEC.replace("image library/debian:trixie-20261005-slim\n", ""),
             format!("{SPEC}mystery line\n"),
+            format!("{SPEC}base debian-root.lock\n"),
+            based("../debian-root.lock"),
+            based(".lock"),
+            based("debian-root.lock other.lock"),
         ] {
             assert!(parse_spec(&broken).is_err(), "{broken}");
         }
+    }
+
+    fn based(on: &str) -> String {
+        let image = "image library/debian:trixie-20261005-slim";
+        SPEC.replace(image, &format!("base {on}"))
+    }
+
+    #[test]
+    fn packages_over_another_lock_pin_no_layer_of_their_own() {
+        let text = based("debian-root.lock");
+        let spec = parse_spec(&text).unwrap();
+        assert_eq!(spec.over, Over::Base("debian-root.lock"));
+        let mut universe = Universe::default();
+        universe
+            .add_index("debian", &package("openssl", "3.5", "", ""))
+            .unwrap();
+        let resolved = Resolved {
+            layer: "over debian-root.lock aa\n".into(),
+            inreleases: vec![],
+            packages: universe.packages.into_values().collect(),
+        };
+        let text = render(&text, &spec, &resolved).unwrap();
+        assert!(text.contains("\nover debian-root.lock aa\ndeb test-peer-openssl openssl_3.5"));
+        assert!(!text.contains("debian-root-"));
+        assert_eq!(parse_spec(&text).unwrap(), spec);
+        assert_eq!(render(&text, &spec, &resolved).unwrap(), text);
     }
 
     #[test]
@@ -1640,10 +1708,8 @@ mod tests {
             .add_index("debian", &package("gcc", "14.2", "", ""))
             .unwrap();
         let resolved = Resolved {
-            index: "sha256:i".into(),
-            manifest: "sha256:m".into(),
-            layer_hex: "a".repeat(64),
-            layer_size: 7,
+            layer: "index sha256:i\nmanifest sha256:m\nlayer debian-root-layer l.tar.gz aa 7 u\n"
+                .into(),
             inreleases: vec![("debian".into(), "trixie".into(), "f".repeat(64))],
             packages: universe.packages.into_values().collect(),
         };
@@ -1655,9 +1721,7 @@ mod tests {
             "a re-resolve unpins the tree"
         );
         assert_eq!(text.matches("# resolved by").count(), 1);
-        assert!(
-            text.contains("layer debian-root-layer debian-trixie-20261005-slim-amd64-layer.tar.gz")
-        );
+        assert!(text.contains("\nlayer debian-root-layer l.tar.gz aa 7 u\ninrelease debian"));
         assert!(text.contains(&format!(
             "deb debian-root-gcc gcc_14.2_amd64.deb {} 10 \
              https://snapshot.debian.org/archive/debian/20261005T000000Z/\
