@@ -8904,8 +8904,15 @@ fn crate_cargo_command(krate: &GateCrate, action: &str) -> Result<String, String
         ))
     } else {
         Ok(format!(
-            "cargo {action} --frozen --manifest-path {}/Cargo.toml",
-            krate.name
+            "cargo {action} --frozen --manifest-path {}/Cargo.toml{}",
+            krate.name,
+            match (krate.name.as_str(), action) {
+                // Its Wycheproof sets run some 40 times slower unoptimised.
+                // Here and not in its manifest, which `crypto_policy` pins.
+                // `dev`'s debug and overflow assertions stay on.
+                ("td-primitives", "test") => " --config profile.test.opt-level=2",
+                _ => "",
+            }
         ))
     }
 }
@@ -17932,6 +17939,26 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn the_vector_suites_command_optimises_its_tests() {
+        let command = |name: &str| {
+            crate_test_command(&GateCrate {
+                name: name.into(),
+                ..GateCrate::default()
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            command("td-primitives"),
+            "cargo test --frozen --manifest-path td-primitives/Cargo.toml \
+             --config profile.test.opt-level=2"
+        );
+        assert_eq!(
+            command("td-fs"),
+            "cargo test --frozen --manifest-path td-fs/Cargo.toml"
+        );
     }
 
     #[test]

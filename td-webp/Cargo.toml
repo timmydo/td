@@ -22,3 +22,9 @@ indexing_slicing = "deny"
 [dependencies]
 td-alloc = { path = "../td-alloc" }
 td-std = { path = "../td-std" }
+
+# Tests only: decoding every truncated and mutated picture costs some eight
+# times as much unoptimised, far more than optimising the crate does. `dev`'s
+# debug and overflow assertions stay on.
+[profile.test]
+opt-level = 1
