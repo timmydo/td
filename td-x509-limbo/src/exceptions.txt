@@ -100,7 +100,7 @@ refused Constraint: a constraint on a kind of name td does not compare refuses e
   rfc5280::nc::nc-permits-email-literal-mid-asterisk
   rfc5280::nc::permitted-dn-match
 
-refused Limit: more certificates than td takes from a peer.
+refused Untrusted: the path needs a certificate after the eighth, which td does not look at.
   bettertls::pathbuilding::tc61
   bettertls::pathbuilding::tc62
   bettertls::pathbuilding::tc63
@@ -109,7 +109,6 @@ refused Limit: more certificates than td takes from a peer.
   bettertls::pathbuilding::tc66
   bettertls::pathbuilding::tc67
   bettertls::pathbuilding::tc68
-  cve::cve-2024-0567
 
 refused Unsupported: td-tls offers no ML-DSA certificates.
   rfc9881::ml-dsa-44

@@ -64,10 +64,14 @@ fn certificates_are_counted() {
     chain.resize(MAX_CERTIFICATES, vec![0]);
     let anchors = [cases::root().der()];
     let judge = |chain: &[Vec<u8>]| verify(chain, &anchors, Some("host.example"), NOW).map(|_| ());
-    // Those that do not parse are only absent.
+    // Those that do not parse are only absent, and so are those too many.
     assert_eq!(judge(&chain), Ok(()));
     chain.push(vec![0]);
-    assert_eq!(judge(&chain), Err(Error::Limit));
+    assert_eq!(judge(&chain), Ok(()));
+    chain.swap(1, MAX_CERTIFICATES - 1);
+    assert_eq!(judge(&chain), Ok(()));
+    chain.swap(MAX_CERTIFICATES - 1, MAX_CERTIFICATES);
+    assert_eq!(judge(&chain), Err(Error::Untrusted));
     assert_eq!(judge(&[]), Err(Error::Untrusted));
     assert_eq!(judge(&[vec![0]]), Err(Error::Encoding));
 }

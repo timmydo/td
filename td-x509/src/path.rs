@@ -5,7 +5,8 @@ use super::certificate::{split_key, Certificate, ExtendedUsage, Purpose};
 use super::constraints::{Constraints, Work};
 use super::{Error, PublicKey, ServerName};
 
-/// The most certificates a peer may present, its leaf included.
+/// How many of the certificates a peer presents are looked at, its leaf
+/// included.
 pub const MAX_CERTIFICATES: usize = 8;
 
 /// What one validation may cost, since the peer chooses its certificates:
@@ -81,7 +82,8 @@ impl<'a> Anchor<'a> {
     }
 }
 
-/// The certificates a peer presented, leaf first and the rest in any order.
+/// The certificates a peer presented, leaf first and the rest in any order:
+/// the first `MAX_CERTIFICATES` of them.
 #[derive(Clone, Copy, Debug)]
 pub struct Chain<'a> {
     leaf: Certificate<'a>,
@@ -108,9 +110,8 @@ impl<'a> Chain<'a> {
         let mut certificates = certificates.into_iter();
         let leaf = Certificate::parse(certificates.next().ok_or(Error::Untrusted)?)?;
         let mut others = [None; MAX_CERTIFICATES - 1];
-        let mut slots = others.iter_mut();
-        for der in certificates {
-            *slots.next().ok_or(Error::Limit)? = Certificate::parse(der).ok();
+        for (slot, der) in others.iter_mut().zip(certificates) {
+            *slot = Certificate::parse(der).ok();
         }
         Ok(Self { leaf, others })
     }

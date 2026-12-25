@@ -146,10 +146,10 @@ among those: none is evaluated.
 
 ### A path
 
-A peer presents at most eight certificates, its leaf first and the others in
-any order. One of the others that does not parse is left out of the search,
-since servers send certificates no path needs. A leaf that does not parse is
-refused.
+A peer presents its leaf first and the others in any order. Those after the
+eighth are ignored, and one of the others that does not parse is left out of
+the search, since servers send certificates no path needs. A leaf that does
+not parse is refused.
 
 A path runs from the leaf by equal, byte-for-byte issuer and subject names
 to an anchor. On it:

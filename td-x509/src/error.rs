@@ -20,7 +20,7 @@ pub enum Error {
     Expired,
     /// The leaf does not name the server asked for.
     Name,
-    /// More certificates, bytes or work than the caller's peer is allowed.
+    /// More bytes or work than the caller's peer is allowed.
     Limit,
 }
 
