@@ -2139,6 +2139,8 @@ Window-close discard approvals are deferred: no tab is removed and no dirty
 state is cleared while further decisions remain. Cancel drops the approvals
 and retains every tab, its text, selection, view and history. When all dirty
 tabs have been saved or explicitly approved for discard, the window exits.
+Closing the active tab shows the one after it in the strip, or the one
+before it when it was the last.
 A tab-close request removes only its own tab after its decision resolves,
 exiting if it was the last tab. Completed saves stay saved if later choices
 are cancelled or another save fails; all tabs remain open on such a failed

@@ -3,7 +3,7 @@
 
 use crate::editor_error::{Error, Result};
 use crate::{editor_fill as fill, editor_text as text};
-use core::ops::Range;
+use core::ops::{Bound, Range};
 use td_std::collections::{BTreeMap, VecDeque};
 use td_std::sync::Arc;
 use td_std::{
@@ -500,10 +500,17 @@ impl Editor {
         Ok(())
     }
 
+    /// Closing the active tab shows the one after it, else the one before.
     fn remove_tab(&mut self, id: TabId) {
         self.tabs.remove(&id);
         if self.active == Some(id) {
-            self.active = self.tabs.keys().next().copied();
+            let after = (Bound::Excluded(id), Bound::Unbounded);
+            self.active = self
+                .tabs
+                .range(after)
+                .next()
+                .or_else(|| self.tabs.range(..id).next_back())
+                .map(|(&next, _)| next);
         }
     }
 
@@ -1036,6 +1043,27 @@ fn destination(text: &str, at: usize, motion: Motion) -> Result<usize> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_the_active_tab_shows_its_neighbour() {
+        let mut editor = Editor::default();
+        let [first, second, third, last] = [(); 4].map(|()| editor.new_tab().unwrap());
+        let mut close = |tab: TabId| {
+            editor.close_tab(tab, 0).unwrap();
+            editor.active()
+        };
+        // The last tab, active as it was opened last, has none after it.
+        assert_eq!(close(last), Some(third));
+        // Another than the active one leaves that where it is.
+        assert_eq!(close(first), Some(third));
+        assert_eq!(close(third), Some(second));
+        let next = editor.new_tab().unwrap();
+        editor.select_tab(second).unwrap();
+        editor.close_tab(second, 0).unwrap();
+        assert_eq!(editor.active(), Some(next));
+        editor.close_tab(next, 0).unwrap();
+        assert_eq!(editor.active(), None);
+    }
 
     #[test]
     fn admitted_reload_preserves_identity_preferences_and_other_tabs() {
