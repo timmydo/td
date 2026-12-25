@@ -1025,8 +1025,13 @@ effective policy requests quarantine or rejection. td-mta sends no DMARC
 aggregate or failure reports, and leaves outbound DKIM signing to the smart
 host. SMTP accepts custody and the recipient can recover the message. A
 sender cannot avoid this by exceeding a DKIM limit or by a slow signing
-domain. Other results follow ordinary Inbox
-delivery. JMAP clients that negotiate td's sender-authentication
+domain. The price is that a few genuine messages can go to Junk as well:
+those whose SPF does not align and whose only aligned signature is beyond
+what the receiver checks. It checks four signatures, those closest to the
+author's domain first, and takes no signature with more than 64 tags or 128
+signed fields, no oversized key record, and no message with more than 1,024
+header fields. Other results follow ordinary Inbox delivery. JMAP clients
+that negotiate td's sender-authentication
 capability read the rows as the read-only Email property
 `senderAuthentication`. POSTGRES.md, [Direct-MX sender authentication results](POSTGRES.md#direct-mx-sender-authentication-results),
 gives the field, row and property formats and the inspection queries.
