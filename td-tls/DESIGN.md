@@ -118,8 +118,12 @@ SSL 3.0's or older, which is refused (D.5).
   record size limits, post-handshake authentication, finite-field groups,
   CBC and static-RSA suites.
 - Revocation: CRLs, OCSP and stapling. No consumer checks it with Rustls.
-- Client certificates in TLS 1.2, and a client that has one. td-crypto's
-  gateway allows TLS 1.2 today; no peer of it needs that.
+- Client certificates in TLS 1.2, and a client that has one in any version.
+  td-crypto admits a mandatory one in TLS 1.2, for td-mta's gateway listener.
+  `serve` refuses that listener, and a gateway is the operator's own, so it
+  can speak TLS 1.3. No other program asks a client for a certificate, and
+  none has one to give. TLS 1.2 would send it in the clear, and would need
+  one more signed message and its own proof of the client.
 - Hybrid post-quantum key exchange. `td-primitives` has ML-KEM-768, and
   X25519MLKEM768 would be one more group: an addition after the cutover, not
   part of it.
@@ -560,8 +564,6 @@ Still missing, each before the cutover:
   should hold them only until then. Rustls allocates as it goes, so td-mta's
   memory and stack probes have to be run again; handshake states are moved
   by value and are large.
-- **Client certificates in TLS 1.2.** A listener that demands one takes TLS
-  1.3 only. That is the gateway's case, which mail gives up.
 - **The facade itself**, and its tests, the interoperability peer of td-mta
   among them, run over td-tls. None of that is written.
 
