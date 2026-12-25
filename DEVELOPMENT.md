@@ -583,8 +583,10 @@ profiles for the active compiler's native Linux target. Only `core`,
 a normal dependency that uses `std` under a Linux or release-only `cfg`.
 Build scripts run with the full host toolchain. Test code is outside
 the production graph. A pass applies to the target and default features
-checked. Each declared library's Cargo group runs the same check in
-branch `ready` and the full host Cargo preflight.
+checked. Branch `ready` and the full host Cargo preflight run the same
+check for each declared library they select, all with one set of
+artifacts that the run creates and removes (`CHECKS.md`, "Preflight
+lanes").
 
 # Code review
 

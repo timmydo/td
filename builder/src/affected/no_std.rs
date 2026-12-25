@@ -1,5 +1,6 @@
 //! Report standalone library promises and compile their native production graphs
 //! with only core, alloc and compiler_builtins available to target crates.
+use crate::host_bin::BuildJobs;
 use std::fmt;
 use std::fs;
 use std::io::Write;
@@ -497,9 +498,15 @@ impl Probe {
         })
     }
 
-    fn check(&self, admission: &Alloc, root: &Path, name: &str) -> Result<()> {
+    fn check(
+        &self,
+        admission: &Alloc,
+        root: &Path,
+        name: &str,
+        jobs: Option<BuildJobs<'_>>,
+    ) -> Result<()> {
         for profile in ["dev", "release"] {
-            self.check_profile(admission, root, name, profile)?;
+            self.check_profile(admission, root, name, profile, jobs)?;
         }
         Ok(())
     }
@@ -510,12 +517,16 @@ impl Probe {
         root: &Path,
         name: &str,
         profile: &str,
+        jobs: Option<BuildJobs<'_>>,
     ) -> Result<()> {
         let manifest = path(admission, root, format_args!("{name}/Cargo.toml"))?;
+        let mut cmd = Command::new("cargo");
+        if let Some(jobs) = jobs {
+            crate::host_bin::preflight_environment(&mut cmd, jobs);
+        }
         let result = output(
             admission,
-            Command::new("cargo")
-                .current_dir(root)
+            cmd.current_dir(root)
                 .args([
                     "check",
                     "--profile",
@@ -612,14 +623,44 @@ fn needs_std(code: Option<&str>, text: &str) -> bool {
     }
 }
 
+/// One probe for every library a run checks: a dependency is compiled for
+/// the first that needs it, and its artifacts go when the run does. The
+/// first check makes it, in a directory that did not exist.
+#[derive(Default)]
+pub(super) struct Shared(std::sync::OnceLock<Result<Probe>>);
+
+impl Shared {
+    fn probe(&self, admission: &Alloc, root: &Path) -> Result<&Probe> {
+        self.0
+            .get_or_init(|| Probe::new(admission, root))
+            .as_ref()
+            .map_err(|e| message(admission, format_args!("{e}")))
+    }
+}
+
 pub(super) fn run(admission: &Alloc, root: &Path, selected: Option<&str>) -> Result<()> {
-    inventory(admission, root, selected, &mut std::io::stdout().lock())
+    let report = &mut std::io::stdout().lock();
+    inventory(admission, root, selected, &Shared::default(), None, report)
+}
+
+/// One preflight command: check `name` with the run's probe and jobs.
+pub(super) fn preflight(
+    admission: &Alloc,
+    root: &Path,
+    name: &str,
+    shared: &Shared,
+    jobs: BuildJobs<'_>,
+    report: &mut impl Write,
+) -> Result<()> {
+    inventory(admission, root, Some(name), shared, Some(jobs), report)
 }
 
 fn inventory(
     admission: &Alloc,
     root: &Path,
     selected: Option<&str>,
+    shared: &Shared,
+    jobs: Option<BuildJobs<'_>>,
     report: &mut impl Write,
 ) -> Result<()> {
     let crates = super::discover_gate_crates(root)?;
@@ -642,7 +683,7 @@ fn inventory(
     } else {
         None
     };
-    let probe = Probe::new(admission, root)?;
+    let probe = shared.probe(admission, root)?;
     let io = |e| message(admission, format_args!("write no-std inventory: {e}"));
     writeln!(
         report,
@@ -669,7 +710,7 @@ fn inventory(
                 .map_err(io)?;
                 failed = true;
             }
-            Some(Library::NoStd) => match probe.check(admission, root, name) {
+            Some(Library::NoStd) => match probe.check(admission, root, name, jobs) {
                 Ok(()) => writeln!(report, "{name}\tno_std\tPASS").map_err(io)?,
                 Err(e) => {
                     writeln!(
@@ -789,12 +830,13 @@ mod tests {
         let root = crate::test_temp::TempDir::new("td-no-std-report").unwrap();
         let policy = &Alloc::UNLIMITED;
         krate(&root, "td-host", "", "pub fn hello() {}\n");
+        let shared = Shared::default();
         let mut buffer = Vec::new();
         for (name, reason) in [
             ("td-missing", "unknown roster"),
             ("td-host", "no declared no_std"),
         ] {
-            let red = inventory(policy, &root, Some(name), &mut buffer).unwrap_err();
+            let red = inventory(policy, &root, Some(name), &shared, None, &mut buffer).unwrap_err();
             assert!(red.contains(reason), "{red}");
             assert!(buffer.is_empty());
             assert!(!root.join("target").exists());
@@ -809,10 +851,12 @@ mod tests {
             .write(true)
             .open("/dev/full")
             .unwrap();
-        assert!(inventory(policy, &root, Some("td-macro"), &mut full)
-            .unwrap_err()
-            .contains("write no-std inventory"));
-        assert!(inventory(policy, &root, None, &mut buffer).is_err());
+        assert!(
+            inventory(policy, &root, Some("td-macro"), &shared, None, &mut full)
+                .unwrap_err()
+                .contains("write no-std inventory")
+        );
+        assert!(inventory(policy, &root, None, &shared, None, &mut buffer).is_err());
         let report = std::str::from_utf8(&buffer).unwrap();
         assert!(report.contains("td-host\tstd\t—"));
         assert!(report.contains("td-macro\tno_std\tFAIL host-only"));
@@ -831,7 +875,7 @@ mod tests {
         krate(&root, "td-host", "", "pub use std::fs::File;");
         krate(&root,"td-app","[dependencies]\ntd-leaf = { path = \"../td-leaf\" }\n[dev-dependencies]\ntd-host = { path = \"../td-host\" }\n","#![cfg_attr(not(test), no_std)]\npub use td_leaf::Vec;");
         let probe = Probe::new(admission, &root).unwrap();
-        let check = || probe.check(admission, &root, "td-app");
+        let check = || probe.check(admission, &root, "td-app", None);
         let app = root.join("td-app");
         fs::write(app.join("build.rs"),r#"fn main() { println!("cargo:rustc-env=CHECKED_BUILD_RS={}", std::env::var("PROFILE").unwrap()); }"#).unwrap();
         fs::write(app.join("src/lib.rs"),"#![no_std]\npub use td_leaf::Vec;\npub const HOST_PROFILE: &str = env!(\"CHECKED_BUILD_RS\");").unwrap();
@@ -880,5 +924,87 @@ mod tests {
             fs::read_to_string(app.join("Cargo.lock")).unwrap(),
             "version = 4\n"
         );
+    }
+
+    /// A run's `no-std` commands check through one probe, so a dependency
+    /// two libraries share is compiled once for each profile, and each
+    /// still answers for its own library: one that needs std fails alone.
+    #[test]
+    fn preflight_checks_share_one_probe_and_fail_apart() {
+        use crate::affected as runner;
+        let root = crate::test_temp::TempDir::new("td-no-std-shared").unwrap();
+        krate(&root, "td-leaf", "", "#![no_std]\npub fn leaf() {}\n");
+        let leaf = "[dependencies]\ntd-leaf = { path = \"../td-leaf\" }\n";
+        for (name, source) in [
+            ("td-bad", "#![no_std]\npub use std::fs::File;\n"),
+            ("td-good", "#![no_std]\npub use td_leaf::leaf;\n"),
+            ("td-more", "#![no_std]\npub use td_leaf::leaf;\n"),
+        ] {
+            krate(&root, name, leaf, source);
+            fs::write(
+                root.join(name).join("build.rs"),
+                "fn main() { std::fs::write(\"ran\", \"\").unwrap(); }",
+            )
+            .unwrap();
+            assert!(Command::new("cargo")
+                .current_dir(root.join(name))
+                .args(["generate-lockfile", "--offline"])
+                .status()
+                .unwrap()
+                .success());
+        }
+        let tools = runner::SharedTools::default();
+        let jobs = BuildJobs {
+            count: "1",
+            makeflags: None,
+        };
+        for (name, code, answer) in [
+            ("td-bad", 1, "td-bad\tno_std\tFAIL requires std (dev): "),
+            ("td-good", 0, "td-good\tno_std\tPASS\n"),
+            ("td-more", 0, "td-more\tno_std\tPASS\n"),
+        ] {
+            let line = format!("td-builder no-std --manifest-path {name}/Cargo.toml");
+            let leg =
+                runner::CargoLeg::member(&Alloc::UNLIMITED, name, runner::CargoAction::NoStd, line)
+                    .unwrap();
+            let (got, output) = runner::run_cargo_captured(
+                &Alloc::UNLIMITED,
+                &root,
+                &leg,
+                jobs,
+                &tools,
+                &mut crate::native_tests::NativeTimes::default(),
+            );
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(got, code, "{output}");
+            assert!(output.contains(answer), "{output}");
+        }
+        fn metadata(dir: &Path, count: &mut usize) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let name = entry.file_name();
+                let name = name.to_str().unwrap();
+                *count += usize::from(name.starts_with("libtd_leaf-") && name.ends_with(".rmeta"));
+                if entry.file_type().unwrap().is_dir() {
+                    metadata(&entry.path(), count);
+                }
+            }
+        }
+        let probes = || fs::read_dir(root.join("target")).unwrap().count();
+        assert_eq!(probes(), 1);
+        let mut compiled = 0;
+        metadata(&root.join("target"), &mut compiled);
+        assert_eq!(compiled, 2, "once for each profile");
+        drop(tools);
+        assert_eq!(probes(), 0, "the run's artifacts outlived it");
+
+        // The runner goes on to the libraries after one that fails.
+        for name in ["td-bad", "td-good", "td-more"] {
+            fs::remove_file(root.join(name).join("ran")).unwrap();
+        }
+        let lines = ["td-bad", "td-good", "td-more"]
+            .map(|name| format!("td-builder no-std --manifest-path {name}/Cargo.toml"));
+        assert_eq!(runner::run_cargo_groups_with(&root, &lines, false, None), 1);
+        assert!(root.join("td-more/ran").exists());
+        assert_eq!(probes(), 0);
     }
 }

@@ -4144,16 +4144,18 @@ fn run_shell(root: &Path, script: &str) -> i32 {
 }
 
 /// Run the cargo commands as one group per manifest — the workspace's and
-/// each crate's — several groups at a time. The commands were one serial
-/// list, and each cargo run left most of the machine idle: a crate's suite
-/// builds one crate and runs a few hundred tests, and there are nineteen of
-/// them after the workspace's. The groups are independent, each with its own
-/// target directory except the crypto-cargo groups, which share one: Cargo's
+/// each crate's — and one of every `no-std` check, several groups at a
+/// time. The commands were one serial list, and each cargo run left most of
+/// the machine idle: a crate's suite builds one crate and runs a few
+/// hundred tests, and there are nineteen of them after the workspace's. The
+/// groups are independent, each with its own target directory except the
+/// crypto-cargo groups, which share one: Cargo's
 /// build lock serializes their builds, and crypto_build.rs keeps what they
 /// build identical. So they run beside each other; within a group the order
 /// holds and the first failure ends it, since clippy after a failed test is
 /// noise, while every group runs to its end so one red crate does not hide
-/// another. The exit code is the first non-zero one in table order.
+/// another. The `no-std` checks stand alone, so none ends their group. The
+/// exit code is the first non-zero one in table order.
 ///
 /// Except in Forge's live log, output is printed whole as each finishes, on
 /// stdout under a lock, so four builds cannot interleave line by line and a
@@ -4321,7 +4323,7 @@ fn recorded_duration(lines: &[String], cmd: &str) -> Option<u64> {
     })
 }
 
-/// The crates whose groups run longest in a full check, longest first: how
+/// The groups that run longest in a full check by key, longest first: how
 /// groups without a recorded time start, as all do in a check guest, whose
 /// home is new. The workspace, longest of all, goes before them. A stale
 /// entry costs only time.
@@ -4338,6 +4340,7 @@ const LONGEST_GROUPS: &[&str] = &[
     "td-mta-schema",
     "td-js",
     "td-protector",
+    "(no-std)",
     "td-editor",
     "td-luks",
     "td-mail",
@@ -4860,7 +4863,7 @@ fn run_cargo_groups_on(
     // it is, so the lanes still running hold what they need beyond the base.
     let lane_grants = Mutex::new(lane_grants);
     let db = Mutex::new(DbTimes::default());
-    let compositor = crate::native_tests::Compositor::default();
+    let tools = SharedTools::default();
     drop(setup);
     let workers = start(Phase::CargoWorkers);
     let epoch = std::time::Instant::now();
@@ -4872,7 +4875,7 @@ fn run_cargo_groups_on(
                 (&host, &tree, &vouchers, &reused, &canon, &mark);
             let (order, timings, lane_grants) = (&order, &timings, &lane_grants);
             let (db, journal) = (&db, journal.as_ref());
-            let compositor = &compositor;
+            let tools = &tools;
             scope.spawn(move || {
                 while let Some(&(_, i)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Some((_, list)) = groups.get(i) else {
@@ -4927,7 +4930,7 @@ fn run_cargo_groups_on(
                                     root,
                                     leg,
                                     jobs,
-                                    compositor,
+                                    tools,
                                     &mut native,
                                 );
                                 (offset, result)
@@ -4999,7 +5002,13 @@ fn run_cargo_groups_on(
                                 leg,
                                 &red_lines(tree.as_deref(), vouching.unwrap_or_default(), &line),
                             );
-                            code = got;
+                            if code == 0 {
+                                code = got;
+                            }
+                            // One library's probe says nothing of the next.
+                            if leg.action == CargoAction::NoStd {
+                                continue;
+                            }
                             break;
                         }
                         if let Some(journal) = timings {
@@ -5546,7 +5555,7 @@ impl Vouchers {
 /// engine-keyed digest takes it, so a change to that code re-keys every
 /// engine-keyed pass as an engine change does.
 pub(crate) const PREFLIGHT_RECORDER_DIGEST: &str =
-    "24f27b45f40d4bf1d598ade65c5471774f4e778b09115e59b898bbb89e186630";
+    "35d08dc8a6c9963c995461b2924a82e4028c8dec29b92be67760abbe66b933ea";
 
 /// The two host digests a preflight verdict is journaled under: `full`
 /// binds both builders' loaded bytes, `engine` only their engine
@@ -5939,6 +5948,13 @@ fn cargo_group_plan(groups: usize, cpus: usize, caller_jobs: Option<usize>) -> (
     (width, (total / width).max(1))
 }
 
+/// What a run's commands build once between them.
+#[derive(Default)]
+struct SharedTools {
+    compositor: crate::native_tests::Compositor,
+    no_std: no_std::Shared,
+}
+
 // Dispatch the canonical native command here so no caller can supply a
 // prebuilt tool through the environment or the public command line.
 fn run_cargo_captured(
@@ -5946,9 +5962,26 @@ fn run_cargo_captured(
     root: &Path,
     leg: &CargoLeg,
     jobs: crate::host_bin::BuildJobs<'_>,
-    compositor: &crate::native_tests::Compositor,
+    shared: &SharedTools,
     times: &mut crate::native_tests::NativeTimes,
 ) -> (i32, Vec<u8>) {
+    if leg.action == CargoAction::NoStd {
+        use std::io::Write;
+        let Some(name) = leg.member_name() else {
+            eprintln!("affected-checks: no-std leg requires a crate");
+            return (1, Vec::new());
+        };
+        let mut output = Vec::new();
+        let result = no_std::preflight(admission, root, name, &shared.no_std, jobs, &mut output);
+        if let Err(error) = &result {
+            let reason = crate::install_mta::error_text(error);
+            let _ = writeln!(output, "td-builder no-std: {reason}");
+        }
+        if crate::host_bin::forge_live_log() {
+            let _ = std::io::stdout().write_all(&output);
+        }
+        return (i32::from(result.is_err()), output);
+    }
     if leg.action != CargoAction::Native {
         return crate::host_bin::run_preflight_line(
             admission,
@@ -5971,7 +6004,7 @@ fn run_cargo_captured(
         admission,
         root,
         &manifest,
-        compositor,
+        &shared.compositor,
         Some(crate::native_tests::Preflight {
             jobs,
             output: &mut output,
@@ -8530,11 +8563,15 @@ impl CargoLeg {
         }
     }
 
+    /// The group a leg runs in: its crate's, the workspace's (None), the
+    /// format check's own, so a drift anywhere fails the preflight without
+    /// stopping the workspace suites queued behind it, or the one every
+    /// no_std check shares a probe in.
     fn group_key(&self) -> Option<&str> {
-        if self.action == CargoAction::Format {
-            Some("(format check)")
-        } else {
-            self.member_name()
+        match self.action {
+            CargoAction::Format => Some("(format check)"),
+            CargoAction::NoStd => Some("(no-std)"),
+            _ => self.member_name(),
         }
     }
 
@@ -9492,7 +9529,7 @@ mod tests {
                 name: cmd_manifest_crate(line).map(str::to_string),
                 action: if is_format_check(line) {
                     CargoAction::Format
-                } else if line.contains("' no-std --manifest-path ") {
+                } else if line.contains(" no-std --manifest-path ") {
                     CargoAction::NoStd
                 } else if native_command(line) {
                     CargoAction::Native
@@ -13054,6 +13091,12 @@ mod tests {
             .iter()
             .any(|c| c.group_key().is_none() && c.line == crate::host_bin::WORKSPACE_TESTS));
         assert!(cmds.iter().any(|c| c.group_key() == Some("td-sh")));
+        // Every no_std check runs in one group, with one probe.
+        let no_std = |c: &&CargoLeg| c.action == CargoAction::NoStd;
+        assert!(cmds.iter().filter(no_std).count() > 1);
+        assert!(cmds
+            .iter()
+            .all(|c| (c.group_key() == Some("(no-std)")) == no_std(&c)));
     }
 
     #[test]
@@ -13620,7 +13663,7 @@ mod tests {
             &tmp,
             &native,
             jobs,
-            &crate::native_tests::Compositor::default(),
+            &SharedTools::default(),
             &mut crate::native_tests::NativeTimes::default(),
         );
         assert_eq!(code, 1);
@@ -17684,7 +17727,8 @@ mod tests {
         );
         let crates = discover_gate_crates(&repo_root()).unwrap();
         for name in LONGEST_GROUPS {
-            assert!(crates.iter().any(|c| c.name == *name), "{name}");
+            let known = *name == "(no-std)" || crates.iter().any(|c| c.name == *name);
+            assert!(known, "{name}");
         }
         // Never a digest, so never a toolchain key's file.
         assert!(!git_object_name(DURATIONS_KEY));

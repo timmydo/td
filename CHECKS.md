@@ -428,13 +428,19 @@ flag for gate output to arrive incrementally.
 
 ## Preflight lanes
 
-The preflights run as cargo groups, one per crate and one for the
-workspace, up to a quarter of the CPUs (at most four) at a time. Hosted,
-the request's base grant, or the twin of it the preflights run on beside
-the check targets, pays for one lane, with as many build jobs as it pays
-for at 2 GiB a job (and no more than the CPUs the targets' jobs leave,
-over the lanes). When that is one job, the lanes may number half the
-CPUs the targets leave, still at most four.
+The preflights run as cargo groups, one per crate, one for the
+workspace and one for every `no-std` check (`DEVELOPMENT.md`, "Which
+libraries build without std"), up to a quarter of the CPUs (at most four)
+at a time. The `no-std` checks share one probe, so a dependency is
+checked once a profile rather than once for each library above it, and
+each still has its own verdict; a failure does not stop the ones after
+it, as it does in the other groups.
+
+Hosted, the request's base grant, or the twin of it the preflights run on
+beside the check targets, pays for one lane, with as many build jobs as
+it pays for at 2 GiB a job (and no more than the CPUs the targets' jobs
+leave, over the lanes). When that is one job, the lanes may number half
+the CPUs the targets leave, still at most four.
 Each further lane borrows that lane's tokens, all or none and without
 waiting, from those no request holds beyond one base and one gate grant,
 and none under memory pressure. A Forge guest serves one request, so
