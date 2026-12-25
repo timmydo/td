@@ -377,9 +377,10 @@ The lock's header comment is the authoritative procedure. In short:
 
    BoringSSL's test suite is pinned by a tag's commit, and Debian's Go must
    compile it with the libraries it has. A newer suite has new tests: the check
-   prints those that fail and both counts. Fix td-tls where it is wrong; give a
+   prints those that fail and the counts. Fix td-tls where it is wrong; give a
    new flag its feature in `td-tls-peers/src/features.rs`, or a test its reason
-   in `suite.json`; then set the counts in `src/suite.rs`.
+   in `suite.json`. If more are switched off, read which: a pattern there may
+   fit a new test that td-tls should pass. Then set the counts in `src/suite.rs`.
 
 A new root rebuilds glibc and everything that links it, so this is the most
 expensive bump and lands as its own commit. Changing the `archive` lines to a

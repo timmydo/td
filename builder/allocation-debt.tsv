@@ -3895,8 +3895,9 @@ td-tls-peers/src/shim.rs	allocating-conversion	4
 td-tls-peers/src/shim.rs	allocation-macro	8
 td-tls-peers/src/shim.rs	heap-owner	1
 td-tls-peers/src/shim.rs	unchecked-growth-or-clone	4
-td-tls-peers/src/suite.rs	allocating-conversion	1
-td-tls-peers/src/suite.rs	allocation-macro	4
+td-tls-peers/src/suite.rs	allocating-conversion	6
+td-tls-peers/src/suite.rs	allocation-macro	8
+td-tls-peers/src/suite.rs	unchecked-growth-or-clone	1
 td-tls-provider/src/lib.rs	allocating-constructor	4
 td-tls-provider/src/lib.rs	allocation-macro	2
 td-tls-provider/src/lib.rs	heap-owner	15

@@ -118,7 +118,7 @@
     "SendUserCanceledAlerts-TooMany-TLS13": "BoringSSL's choice: it takes 4 in a row, td 32",
     "AlternateEmptyRecordsAndWarningAlerts": "BoringSSL's choice: it counts each kind by itself, td both",
 
-    "DuplicateExtension*": "Another alert, as right: illegal_parameter for an extension that comes twice",
+    "DuplicateExtension*": "Another alert, as right: illegal_parameter for an extension that comes twice, or unsupported_extension",
     "EncryptedExtensionsWithKeyShare-TLS13": "Another alert, as right: illegal_parameter for an extension of another message",
     "GarbageCertificate-*": "Another alert, as right: bad_certificate for one that cannot be read",
     "Renegotiate-*-Forbidden*": "Another alert, as right: unexpected_message, and the connection ends",

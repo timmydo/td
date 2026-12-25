@@ -6,8 +6,9 @@ use super::rust_toolchain::path_basename;
 use crate::check_runner::{RecipeCheckRunner, TD_STORE_DIR};
 
 const STEM: &str = "td-tls-suite";
-/// td-tls-peers says it when as many tests passed, and as many were of features
-/// td-tls does not have, as its source says there are.
+/// td-tls-peers says it when as many tests passed, were of features td-tls does
+/// not have and are switched off as its source says there are, and those that
+/// want another alert than td's failed by td's.
 const MARKER: &str = "TD-TLS-SUITE-OK ";
 
 pub(super) fn run(runner: &RecipeCheckRunner) -> Result<(), String> {

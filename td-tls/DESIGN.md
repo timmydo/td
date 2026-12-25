@@ -562,10 +562,13 @@ that adds one says which were seen to fail.
   are named: `td-tls-peers/suite.json` switches off those that cannot pass,
   each with its reason, grouped by what td has not or decided otherwise, and
   `src/features.rs` says which feature a test's flags ask for that td has not.
-  Both counts, of tests that pass and of tests without their feature, are held,
-  so none stops running unseen. Resumption, tickets among it, a certificate of
-  td's client and an RSA or Ed25519 key of its server are the large parts that
-  td does not have, so the suite says nothing on them.
+  The counts of tests that pass, that lack their feature and that are switched
+  off are held, so none stops running unseen and no new one is switched off by
+  a pattern that happens to fit it. Where td ends a connection as the suite
+  asks, but by another alert that is as right, the test runs all the same and
+  must fail by td's alert: `src/suite.rs` names it. Resumption, tickets among it, a
+  certificate of td's client and an RSA or Ed25519 key of its server are the
+  large parts that td does not have, so the suite says nothing on them.
 - **Against others.** Before the cutover, a host-only run against public
   servers and against the browsers and mail programs td serves. It is not
   part of a build, which is offline.
