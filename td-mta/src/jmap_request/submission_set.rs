@@ -16,6 +16,27 @@ use crate::{
 };
 use std::ops::Range;
 
+/// What a created submission reports to the client: only what a store can still
+/// tell after the answer to its commit was lost.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubmissionCreated {
+    pub submission: crate::ids::SubmissionId,
+    pub email: crate::ids::EmailId,
+    pub old_sequence: u64,
+    pub new_sequence: u64,
+}
+
+impl From<submissions::Outcome> for SubmissionCreated {
+    fn from(done: submissions::Outcome) -> Self {
+        Self {
+            submission: done.submission,
+            email: done.email,
+            old_sequence: done.old_sequence,
+            new_sequence: done.new_sequence,
+        }
+    }
+}
+
 /// Trusted fixed-worker adapter. Publication and preparation spend the supplied
 /// original meter; an indeterminate result must retain its operation fence.
 pub trait SubmissionCreator {
@@ -24,7 +45,7 @@ pub trait SubmissionCreator {
         &self,
         input: sending::Input,
         meter: &mut Meter,
-    ) -> Result<submissions::Outcome, sending::Error>;
+    ) -> Result<SubmissionCreated, sending::Error>;
 }
 impl SubmissionCreator for sending::Submissions<'_> {
     fn recipient_maximum(&self) -> usize {
@@ -34,8 +55,8 @@ impl SubmissionCreator for sending::Submissions<'_> {
         &self,
         input: sending::Input,
         meter: &mut Meter,
-    ) -> Result<submissions::Outcome, sending::Error> {
-        sending::Submissions::create(self, input, meter)
+    ) -> Result<SubmissionCreated, sending::Error> {
+        sending::Submissions::create(self, input, meter).map(SubmissionCreated::from)
     }
 }
 pub trait SubmissionFiler {

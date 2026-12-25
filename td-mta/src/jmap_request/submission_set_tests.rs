@@ -4,7 +4,10 @@ use crate::{
     admission::{logical::Cell, DiskLimits, ViewMode, WorkLimits},
     email_mutation::UpdateResult,
     ids::{AccountId, BlobId, EmailId, IdentityId, StoreEpoch, SubmissionId, ThreadId},
-    jmap_request::{dispatch, response, CORE, MAIL, SUBMISSION},
+    jmap_request::{
+        dispatch::{self, SubmissionCanceled},
+        response, CORE, MAIL, SUBMISSION,
+    },
     limits::Limits,
     ownership::SlotState,
     ports::{Deadline, Tick, Time},
@@ -79,7 +82,7 @@ impl SubmissionCreator for Service {
         &self,
         input: sending::Input,
         meter: &mut Meter,
-    ) -> Result<submissions::Outcome, sending::Error> {
+    ) -> Result<SubmissionCreated, sending::Error> {
         assert_eq!(input.account, ACCOUNT);
         assert_eq!(input.device, DEVICE);
         assert_eq!(input.email, EMAIL);
@@ -160,14 +163,9 @@ impl SubmissionCreator for Service {
             }
             _ => (),
         }
-        Ok(submissions::Outcome {
+        Ok(SubmissionCreated {
             submission: SUBMITTED,
             email: EMAIL,
-            thread: ThreadId::from_bytes([8; 16]),
-            blob: BlobId::from_bytes([9; 16]),
-            length: 123,
-            send_at: 1,
-            expires_at: 2,
             old_sequence: 1 + self.drafts.load(Ordering::Relaxed) as u64,
             new_sequence: 2 + self.drafts.load(Ordering::Relaxed) as u64,
         })
@@ -798,8 +796,7 @@ impl crate::jmap_request::dispatch::SubmissionCanceler for Service {
         &self,
         input: crate::storage::http_cancellations::Input,
         meter: &mut Meter,
-    ) -> Result<crate::storage::submission_cancel::Outcome, crate::storage::http_cancellations::Error>
-    {
+    ) -> Result<SubmissionCanceled, crate::storage::http_cancellations::Error> {
         use crate::{
             storage::http_cancellations::Error as Http, storage::submission_cancel as cancel,
         };
@@ -832,7 +829,7 @@ impl crate::jmap_request::dispatch::SubmissionCanceler for Service {
         if self.cancel_mode == 3 {
             self.clock.0.store(95, Ordering::Relaxed);
         }
-        Ok(cancel::Outcome {
+        Ok(SubmissionCanceled {
             submission: SUBMITTED,
             recipients: 1000,
             changed: match self.cancel_mode {
@@ -840,7 +837,6 @@ impl crate::jmap_request::dispatch::SubmissionCanceler for Service {
                 11 => 0,
                 _ => 1000,
             },
-            completed_at: 0,
             old_sequence: 1,
             new_sequence: if self.cancel_mode == 11 { 1 } else { 2 },
         })

@@ -8,14 +8,35 @@ use crate::{
 use std::{ops::Range, sync::Arc, time::Instant};
 use td_json::arena::Value;
 
-/// Trusted adapter to the current relay owner and its local transport fence.
-/// Unknown COMMIT must retain the operation and refuse further cancellation.
+/// What a canceled submission reports to the client, for all its recipients.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubmissionCanceled {
+    pub submission: crate::ids::SubmissionId,
+    pub recipients: u32,
+    pub changed: u32,
+    pub old_sequence: u64,
+    pub new_sequence: u64,
+}
+impl From<changes::Outcome> for SubmissionCanceled {
+    fn from(done: changes::Outcome) -> Self {
+        Self {
+            submission: done.submission,
+            recipients: done.recipients,
+            changed: done.changed,
+            old_sequence: done.old_sequence,
+            new_sequence: done.new_sequence,
+        }
+    }
+}
+
+/// Trusted adapter to the store. A cancellation whose outcome is unknown must
+/// be retained, and refuse the next one, until it is settled.
 pub trait SubmissionCanceler {
     fn cancel(
         &self,
         input: canceling::Input,
         meter: &mut Meter,
-    ) -> Result<changes::Outcome, canceling::Error>;
+    ) -> Result<SubmissionCanceled, canceling::Error>;
 }
 /// Bind the authenticated fixed worker to a trusted relay owner. The local
 /// abort callback is idempotent and obeys the cancellation publisher contract.
@@ -30,12 +51,13 @@ impl SubmissionCanceler for RouteCancellation<'_> {
         &self,
         input: canceling::Input,
         meter: &mut Meter,
-    ) -> Result<changes::Outcome, canceling::Error> {
+    ) -> Result<SubmissionCanceled, canceling::Error> {
         let close = self.close.clone();
         self.worker
             .cancel(input, self.claim, self.generation, meter, move |until| {
                 close(until)
             })
+            .map(SubmissionCanceled::from)
     }
 }
 impl Worker<'_, '_, '_, '_, '_> {

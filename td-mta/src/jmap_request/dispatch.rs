@@ -5,10 +5,10 @@ use std::{cmp::Ordering, ops::Range};
 use td_json::{arena, arena_emit::BorrowedEmitter};
 #[path = "submission_set.rs"]
 mod submission_set;
-pub use submission_set::{SubmissionAccess, SubmissionCreator, SubmissionFiler};
+pub use submission_set::{SubmissionAccess, SubmissionCreated, SubmissionCreator, SubmissionFiler};
 #[path = "submission_cancel.rs"]
 mod submission_cancel;
-pub use submission_cancel::{RouteCancellation, SubmissionCanceler};
+pub use submission_cancel::{RouteCancellation, SubmissionCanceled, SubmissionCanceler};
 #[path = "email_set.rs"]
 mod email_set;
 pub use email_set::EmailMutator;

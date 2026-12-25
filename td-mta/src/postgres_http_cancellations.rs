@@ -222,7 +222,11 @@ fn phase(clock: &RuntimeClock, until: Deadline) -> Result<Instant, ports::Error>
     Ok(deadline)
 }
 impl crate::jmap_request::dispatch::SubmissionCanceler for Cancellations<'_> {
-    fn cancel(&self, input: Input, meter: &mut Meter) -> Result<changes::Outcome, Error> {
-        self.cancel_frontend(input, meter)
+    fn cancel(
+        &self,
+        input: Input,
+        meter: &mut Meter,
+    ) -> Result<crate::jmap_request::dispatch::SubmissionCanceled, Error> {
+        self.cancel_frontend(input, meter).map(Into::into)
     }
 }
