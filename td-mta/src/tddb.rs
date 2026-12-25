@@ -7,11 +7,13 @@ use td_mta_schema::SCHEMA;
 
 mod api;
 pub(crate) mod change;
+mod emails;
 mod folders;
 mod publish;
 mod receive;
 mod service;
 mod socket;
+mod update;
 pub(crate) mod view;
 pub use api::Api;
 pub use receive::{Backend, Limits};

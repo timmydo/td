@@ -2975,8 +2975,11 @@ td-mta/src/submission_envelope_tests.rs	unchecked-growth-or-clone	5
 td-mta/src/sync/query_tests.rs	allocating-conversion	9
 td-mta/src/sync/query_tests.rs	allocation-macro	4
 td-mta/src/tddb/change.rs	unchecked-growth-or-clone	3
+td-mta/src/tddb/emails.rs	unchecked-growth-or-clone	1
 td-mta/src/tddb/folders.rs	unchecked-growth-or-clone	2
 td-mta/src/tddb/receive.rs	unchecked-growth-or-clone	7
+td-mta/src/tddb/update.rs	allocating-constructor	2
+td-mta/src/tddb/update.rs	unchecked-growth-or-clone	4
 td-mta/src/tddb/view.rs	unchecked-growth-or-clone	5
 td-mta/src/tls_admission.rs	heap-owner	1
 td-mta/src/tls_gateway_process_tests.rs	allocating-conversion	9

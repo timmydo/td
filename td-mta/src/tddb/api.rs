@@ -1,4 +1,4 @@
-//! JMAP requests for one account. A batch that only changes its
+//! JMAP requests for one account. A batch that only changes its emails or its
 //! folders makes that change; every other one is answered from one snapshot.
 use super::service::Service;
 use crate::{
@@ -74,7 +74,7 @@ impl Api<'_, '_, '_> {
         let end = self.clock.deadline_instant(execution)?;
         let mut entropy = SystemEntropy::try_new().map_err(Error::from)?;
         let batch = plan.request().map_err(|_| Error::Invalid)?;
-        let complete = if let Some(Mutation::Mailbox) = batch.mutation() {
+        let complete = if let Some(Mutation::Email | Mutation::Mailbox) = batch.mutation() {
             let changes = self
                 .service
                 .changes(self.account, &device, self.clock, end, entropy)?;

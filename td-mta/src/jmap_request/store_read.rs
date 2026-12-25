@@ -30,6 +30,7 @@ pub(crate) fn run<'state, 'c, 's, 'sr, 'a>(
         account,
         Profile {
             read: Some(view),
+            email_updates: true,
             ..Profile::default()
         },
     )
@@ -44,7 +45,10 @@ pub(crate) fn run_set<'state, 'c, 's, 'sr, 'a>(
     changes: &Changes<'_>,
 ) -> Result<Completed<'state, 'c, 's, 'sr, 'a>, Error> {
     let request = plan.request().map_err(|_| Error::State)?;
-    if !matches!(request.mutation(), Some(Mutation::Mailbox)) {
+    if !matches!(
+        request.mutation(),
+        Some(Mutation::Email | Mutation::Mailbox)
+    ) {
         return Err(Error::InvalidArguments);
     }
     run_inner(
@@ -53,6 +57,7 @@ pub(crate) fn run_set<'state, 'c, 's, 'sr, 'a>(
         execution,
         changes.account,
         Profile {
+            flags: Some((changes, changes.device)),
             mailboxes: Some((changes, changes.device)),
             ..Profile::default()
         },

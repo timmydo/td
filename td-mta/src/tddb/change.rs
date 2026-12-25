@@ -234,6 +234,11 @@ impl<'a> Calls<'a> {
         }
     }
 
+    /// Give the next call to be added this id too.
+    pub(super) fn id(&mut self, id: &'a Id) -> Result<(), Error> {
+        td_alloc::push_in(self.budget, &mut self.ids, Value::Bytes(id)).map_err(|_| Error::Capacity)
+    }
+
     pub(super) fn add(
         &mut self,
         name: &'static str,
@@ -246,5 +251,19 @@ impl<'a> Calls<'a> {
             ids: start..self.ids.len(),
         };
         td_alloc::push_in(self.budget, &mut self.list, call).map_err(|_| Error::Capacity)
+    }
+
+    /// Add a call for the ids given since the last one, if there are any.
+    pub(super) fn add_ids(
+        &mut self,
+        name: &'static str,
+        value: Option<Value<'a>>,
+    ) -> Result<bool, Error> {
+        let start = self.list.last().map_or(0, |call| call.ids.end);
+        let some = start < self.ids.len();
+        if some {
+            self.add(name, [value, None, None])?;
+        }
+        Ok(some)
     }
 }
