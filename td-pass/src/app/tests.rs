@@ -2178,6 +2178,47 @@ fn an_operation_under_way_at_the_time_limit_is_answered_before_the_lock() {
 }
 
 #[test]
+fn an_uncertain_save_on_td_locks_the_window_with_the_service() {
+    for later in [false, true] {
+        let mut board = Board::default();
+        let (mut app, _) = unlocked_on_td(&mut board);
+        let op = saving(&mut app, &mut board);
+        if later {
+            typed(&mut app, &mut board, "y");
+        }
+        app.reply(Reply::Failed {
+            op,
+            failure: Failure {
+                text: String::new(),
+                stale: false,
+                uncertain: true,
+                cancelled: false,
+            },
+        });
+        // The operation is over: a cancel would meet the next one.
+        assert!(matches!(app.take_out()[..], [Out::Send(Command::Lock)]));
+        assert!(matches!(app.phase, Phase::Locking));
+        app.reply(Reply::Locked {
+            keys: primary_only(),
+        });
+        assert_eq!(
+            app.status,
+            "Locked, as the last change may not be saved: choose a key and press Unlock"
+        );
+        unlock_again(&mut app, &mut board);
+        assert_eq!(
+            app.status,
+            if later {
+                "Unlocked: 1 entry. Later edits were given up, and the last change may not have \
+                 been saved"
+            } else {
+                "Unlocked: 1 entry. The last change may not have been saved: check it"
+            }
+        );
+    }
+}
+
+#[test]
 fn only_td_has_a_time_limit_and_its_locked_view_names_it() {
     let mut board = Board::default();
     let mut app = unlocked(&mut board, Vec::new());

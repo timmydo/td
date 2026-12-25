@@ -337,6 +337,11 @@ run standalone. No refusal falls back to another mode.
   given up. The edits themselves are kept nowhere. An operation under way
   is not cut off: the lock follows its answer, while the service refuses
   what begins after its own deadline. Standalone mode has no such limit.
+- **Uncertain change.** td's vault service locks itself when it cannot
+  tell whether a change reached the store. The window then locks too,
+  says so on the locked view, and the next unlock asks to check the last
+  change. In standalone mode the window stays unlocked and asks for a
+  lock and an unlock.
 - **Frames.** td-ui keeps each frame in a file in the directory it is
   given. The window gives it `$XDG_RUNTIME_DIR` or `/dev/shm`, whichever
   `/proc/self/mountinfo` shows on tmpfs or ramfs first, and refuses to

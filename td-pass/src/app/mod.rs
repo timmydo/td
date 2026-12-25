@@ -217,6 +217,9 @@ enum HostCause {
     Lost,
     /// The vault service's session limit on td is about to pass.
     Limit,
+    /// td's vault service locked itself, not knowing whether the last
+    /// change was kept.
+    Uncertain,
 }
 
 impl HostCause {
@@ -226,6 +229,7 @@ impl HostCause {
             Self::Sleep => "Locking for sleep",
             Self::Lost => "Locking: the host's events stopped",
             Self::Limit => "Locking at the time limit",
+            Self::Uncertain => "Locking: the last change may not be saved",
         }
     }
 
@@ -235,6 +239,7 @@ impl HostCause {
             Self::Sleep => "Locked for sleep",
             Self::Lost => "Locked as the host's events stopped",
             Self::Limit => "Locked at the time limit",
+            Self::Uncertain => "Locked, as the last change may not be saved",
         }
     }
 }
@@ -254,6 +259,12 @@ impl Interrupted {
     /// What the next unlock appends to its status.
     fn report(self) -> &'static str {
         match (self.by, self.edits, self.write) {
+            (Some(HostCause::Uncertain), false, _) => {
+                ". The last change may not have been saved: check it"
+            }
+            (Some(HostCause::Uncertain), true, _) => {
+                ". Later edits were given up, and the last change may not have been saved"
+            }
             (_, false, false) => "",
             // The limit waits for a change under way, so it stops none.
             (Some(HostCause::Limit), ..) => ". The time limit gave up unsaved edits",
@@ -1007,12 +1018,14 @@ impl App {
                     | Busy::ImportStore(_)
             )
         );
-        if edits || write {
+        let uncertain = matches!(cause, HostCause::Uncertain);
+        if edits || write || uncertain {
             self.interrupted.edits |= edits;
             self.interrupted.write |= write;
             self.interrupted.by = Some(cause);
         }
-        if self.busy.is_some() {
+        // An operation that failed uncertain has been answered.
+        if self.busy.is_some() && !uncertain {
             self.out.push(Out::Cancel);
         }
         self.out.push(Out::Send(Command::Lock));
@@ -1084,6 +1097,11 @@ impl App {
     fn failed(&mut self, op: Op, failure: &Failure) {
         if self.busy.as_ref().map(Busy::op) != Some(op) {
             return;
+        }
+        // td's service has locked itself; root would end a window that
+        // still thinks otherwise, and with it this report.
+        if self.on_td && failure.uncertain && matches!(self.phase, Phase::Unlocked(_)) {
+            return self.host_lock(HostCause::Uncertain);
         }
         let keys = matches!(self.busy, Some(Busy::Keys { .. }));
         self.busy = None;
