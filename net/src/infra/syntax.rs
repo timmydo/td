@@ -96,3 +96,16 @@ pub fn timestamp(s: &str) -> bool {
             }
         })
 }
+
+/// Every Azure resource group td-infra may write to starts with this.
+pub const AZURE_GROUP: &str = "td-infra-";
+
+/// A lowercase identifier as Azure writes subscriptions and accounts.
+pub fn guid(s: &str) -> bool {
+    let shape = b"########-####-####-####-############";
+    s.len() == shape.len()
+        && s.bytes().zip(shape).all(|(b, &c)| match c {
+            b'#' => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+            _ => b == c,
+        })
+}

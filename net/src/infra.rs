@@ -10,6 +10,7 @@
     clippy::indexing_slicing
 )]
 
+mod azure;
 mod google;
 mod operator;
 mod syntax;
@@ -50,6 +51,7 @@ enum Route<'a> {
     Permissions,
     Metadata,
     Cloudflare,
+    Azure,
     Upload { bucket: &'a str, object: &'a str },
 }
 
@@ -322,6 +324,9 @@ fn echoes(v: &Json, token: &str) -> bool {
 }
 
 fn missing(route: Route<'_>, body: &Json) -> bool {
+    if route == Route::Azure {
+        return azure::absent(body);
+    }
     let Some(error) = body.get("error") else {
         return false;
     };
@@ -624,6 +629,7 @@ pub(super) fn run(args: &[String]) {
         }
     }
     let result = match args {
+        [provider, rest @ ..] if provider == "azure" => azure::run(rest),
         [provider, action] if provider == "google" => google::run(action),
         _ => Call::parse(args).and_then(|call| {
             if matches!(call.credential, Credential::Operator)
@@ -637,7 +643,7 @@ pub(super) fn run(args: &[String]) {
     if let Err(why) = result {
         // Neither a transport diagnostic nor a provider error is public.
         eprintln!("td-net infra: {why}");
-        if matches!(args, [provider, _, _] if provider == "operator") {
+        if matches!(args, [provider, ..] if matches!(provider.as_str(), "operator" | "azure")) {
             if let Some(&(code, _, _)) = syntax::OPERATOR_FAILURES
                 .iter()
                 .find(|&&(_, _, label)| label == why)

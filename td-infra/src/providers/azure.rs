@@ -2,6 +2,7 @@
 mod budget;
 mod resource;
 
+use crate::google::syntax::guid;
 use crate::profile::{dns, exact, field, name, network, Result};
 use resource::{Step, Storage};
 use std::io::Write;
@@ -23,16 +24,6 @@ pub struct Profile<'a> {
     /// Validated: one to eight distinct aligned IPv4 ranges.
     ssh: Value<'a>,
     login_key: &'a str,
-}
-
-/// A lowercase identifier as Azure writes subscriptions and accounts.
-fn guid(s: &str) -> bool {
-    let shape = b"########-####-####-####-############";
-    s.len() == shape.len()
-        && s.bytes().zip(shape).all(|(b, &c)| match c {
-            b'#' => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
-            _ => b == c,
-        })
 }
 
 fn ssh_sources(value: Value<'_>) -> Option<()> {

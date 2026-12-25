@@ -3,13 +3,13 @@
 use super::syntax::{desktop_client, timestamp, unreserved};
 use super::{
     account_project, bounded, client, compact_object, object, token_syntax, Client, Duration,
-    Instant, Json, Payload, Request, Response, Result, Timing, Url, MAX_TOKEN,
+    Instant, Json, Payload, Request, Result, Timing, Url, MAX_TOKEN,
 };
 use std::io::{self, IsTerminal, Read, Write};
 
 const MAX: usize = 16 * 1024;
-const REFUSED: &str = "invalid Google login request";
-const FAILED: &str = "Google login failed";
+const REFUSED: &str = "invalid login request";
+const FAILED: &str = "login failed";
 const EXCHANGE: &str = "https://oauth2.googleapis.com/token";
 const GRANT: &[u8] =
     br#"{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"3600s"}"#;
@@ -27,12 +27,96 @@ pub(super) fn run(action: &str) -> Result<()> {
     post.send(&client()?, &mut io::stdout().lock())
 }
 
-fn read_input(reader: impl Read) -> Result<Json> {
+pub(super) fn read_input(reader: impl Read) -> Result<Json> {
     let mut raw = [0; MAX + 2];
     let bytes = bounded(reader, &mut raw, REFUSED)?;
     let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let mut scratch = [0; MAX];
     compact_object(bytes, &mut scratch, REFUSED)
+}
+
+/// What a browser sign-in brings back to its loopback listener.
+pub(super) struct Proof<'a> {
+    pub code: &'a str,
+    pub verifier: &'a str,
+    pub port: &'a str,
+}
+
+impl<'a> Proof<'a> {
+    pub fn read(input: &'a Json) -> Result<Self> {
+        let text = |key| input.get(key).and_then(Json::as_str).ok_or(REFUSED);
+        let code = text("code")?;
+        let verifier = text("code_verifier")?;
+        let Some(Json::Num(port)) = input.get("port") else {
+            return Err(REFUSED);
+        };
+        if !(1..=4096).contains(&code.len())
+            || !code
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+            || !(43..=128).contains(&verifier.len())
+            || !verifier.bytes().all(unreserved)
+            || !matches!(port.parse::<u16>(), Ok(1024..))
+        {
+            return Err(REFUSED);
+        }
+        Ok(Self {
+            code,
+            verifier,
+            port,
+        })
+    }
+}
+
+/// One POST to a token endpoint and its bounded JSON object. A bearer goes
+/// with a JSON body, no bearer with a form.
+pub(super) fn fetch(client: &Client, url: &Url, token: Option<&str>, body: &[u8]) -> Result<Json> {
+    let mut auth = [0; MAX_TOKEN + 7];
+    let fields: &[(&str, &str)] = if let Some(token) = token {
+        let header = td_alloc::format_into(&mut auth, format_args!("Bearer {token}"))
+            .map_err(|_| REFUSED)?;
+        &[
+            ("authorization", header),
+            ("content-type", "application/json"),
+            ("accept", "application/json"),
+        ]
+    } else {
+        &[
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("accept", "application/json"),
+        ]
+    };
+    let timing = Timing {
+        deadline: Some(Instant::now() + Duration::from_secs(45)),
+        ..Timing::default()
+    };
+    let response = client
+        .send(
+            Request {
+                method: "POST",
+                url,
+                fields,
+                body: Some(Payload::Bytes(body)),
+            },
+            timing,
+        )
+        .map_err(|_| FAILED)?;
+    if response.status != 200
+        || !response.delimited()
+        || response
+            .header_values("content-encoding")
+            .any(|s| !s.eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(FAILED);
+    }
+    let mut raw = [0; MAX + 1];
+    let bytes = bounded(response.into_body(), &mut raw, FAILED)?;
+    let mut compact = [0; MAX];
+    let (body, _) = object(bytes, &mut compact, FAILED)?;
+    if body.get("error").is_some() || body.get("errors").is_some() {
+        return Err(FAILED);
+    }
+    Ok(body)
 }
 
 struct Post<'a> {
@@ -51,20 +135,12 @@ impl<'a> Post<'a> {
             ("exchange", 5) => {
                 let id = text("client_id")?;
                 let secret = text("client_secret")?;
-                let code = text("code")?;
-                let verifier = text("code_verifier")?;
-                let Some(Json::Num(port)) = input.get("port") else {
-                    return Err(REFUSED);
-                };
-                if !desktop_client(id, secret)
-                    || !(1..=4096).contains(&code.len())
-                    || !code
-                        .bytes()
-                        .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
-                    || !(43..=128).contains(&verifier.len())
-                    || !verifier.bytes().all(unreserved)
-                    || !matches!(port.parse::<u16>(), Ok(1024..))
-                {
+                let Proof {
+                    code,
+                    verifier,
+                    port,
+                } = Proof::read(input)?;
+                if !desktop_client(id, secret) {
                     return Err(REFUSED);
                 }
                 let mut redirect = [0; 32];
@@ -114,55 +190,7 @@ impl<'a> Post<'a> {
     }
 
     fn send(&self, client: &Client, out: &mut impl Write) -> Result<()> {
-        let mut auth = [0; MAX_TOKEN + 7];
-        let fields: &[(&str, &str)] = if let Some(token) = self.token {
-            let header = td_alloc::format_into(&mut auth, format_args!("Bearer {token}"))
-                .map_err(|_| REFUSED)?;
-            &[
-                ("authorization", header),
-                ("content-type", "application/json"),
-                ("accept", "application/json"),
-            ]
-        } else {
-            &[
-                ("content-type", "application/x-www-form-urlencoded"),
-                ("accept", "application/json"),
-            ]
-        };
-        let timing = Timing {
-            deadline: Some(Instant::now() + Duration::from_secs(45)),
-            ..Timing::default()
-        };
-        let response = client
-            .send(
-                Request {
-                    method: "POST",
-                    url: &self.url,
-                    fields,
-                    body: Some(Payload::Bytes(self.body)),
-                },
-                timing,
-            )
-            .map_err(|_| FAILED)?;
-        self.reply(response, out)
-    }
-
-    fn reply(&self, response: Response, out: &mut impl Write) -> Result<()> {
-        if response.status != 200
-            || !response.delimited()
-            || response
-                .header_values("content-encoding")
-                .any(|s| !s.eq_ignore_ascii_case(b"identity"))
-        {
-            return Err(FAILED);
-        }
-        let mut raw = [0; MAX + 1];
-        let bytes = bounded(response.into_body(), &mut raw, FAILED)?;
-        let mut compact = [0; MAX];
-        let (body, _) = object(bytes, &mut compact, FAILED)?;
-        if body.get("error").is_some() || body.get("errors").is_some() {
-            return Err(FAILED);
-        }
+        let body = fetch(client, &self.url, self.token, self.body)?;
         let text = |k| body.get(k).and_then(Json::as_str).ok_or(FAILED);
         if let Some(user) = self.token {
             let token = text("accessToken")?;

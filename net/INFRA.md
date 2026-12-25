@@ -170,3 +170,77 @@ This communicates common HTTP statuses and a few fixed Google 403
 categories to td-infra. A rejected 404 cannot establish absence.
 No failure code authorizes using stdout or retrying a request. Keep
 provider messages and helper streams private.
+
+## Azure
+
+The [mail server on Azure](../td-infra/MAIL.md) has a transport of its own.
+
+```text
+td-net infra azure exchange
+td-net infra azure operator METHOD URL
+td-net infra azure TOKEN_FILE METHOD URL
+td-net infra azure TOKEN_FILE UPLOAD DISK_URL REGION IMAGE.vhd
+```
+
+Two hosts are fixed: `login.microsoftonline.com` for `exchange` and
+`management.azure.com` for everything that carries a token. Each address
+is matched literally against one table before it is parsed, API version
+included. A redirect is an error.
+
+`exchange` redeems an
+[authorization code](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow)
+under the rules of the Google sign-in above. Its input is `tenant`,
+`client_id`, `code`, `code_verifier` and `port`; there is no client secret.
+The helper builds the form, with the redirect address
+`http://localhost:PORT` and the management endpoint's default scope. The
+receipt holds `access_token` and the number `expires_in`. A refresh token
+is discarded.
+
+`operator` reads the administrator's token from standard input, as the
+Google operator transport does. It may
+
+* list the subscription's resource groups and read the registration of
+  `Microsoft.Compute` and `Microsoft.Network`;
+* read and create a resource group, its `NAME-data` disk, that disk's lock
+  `keep` and a role assignment on the group.
+
+The `TOKEN_FILE` form is the daily account's. The file is absolute and has
+the protections above. It may
+
+* read the `NAME-data` disk and a machine's `IMAGE-os` disk;
+* read, create, delete and fill an `IMAGE-upload` disk, and end its grant;
+* read and create an image, a security group, a virtual network, a public
+  address and a network interface;
+* read, create and delete a virtual machine. Its creation carries
+  `If-None-Match: *`, so that it cannot change an existing machine.
+
+Both forms refuse a resource group whose name does not start with
+`td-infra-`. Neither can delete a group, a data disk, an image or an
+address, export a disk, or start, stop or enter a machine.
+
+A write takes one compact JSON object of at most 4096 bytes. Its reply is
+the status alone, `{"status":201,"body":{}}`: read the resource to learn
+its state, since Azure finishes most writes later. A read answers under the
+bounds above. Only a 404 whose error code names a missing resource, group,
+lock or role assignment yields `{"status":404,"body":{}}`. Failures use the
+operator exit codes.
+
+`UPLOAD` fills one temporary disk in `REGION` from a private fixed VHD. The
+helper asks that disk for a write grant. If Azure answers 202, the helper
+polls the `Location` it names, which must be a disk operation of the same
+subscription and region:
+`/subscriptions/ID/providers/Microsoft.Compute/locations/REGION/DiskOperations/ID`
+with `monitor=true`, the grant's own `api-version` and no other fields than
+`p` and the signature `t`, `c`, `s` and `h`. It is the only address that the
+helper follows from a reply to a management request; operations of other
+writes are not followed. The helper then writes the pages and ends the
+grant, also after a failure. The storage address comes from that grant and
+from nowhere else: the caller cannot name one. It must be HTTPS to a managed
+disk's host, `md-NAME` with at most one label more, under
+`blob.core.windows.net` or `blob.storage.azure.net`, and one signed blob.
+Only [page writes](https://learn.microsoft.com/en-us/rest/api/storageservices/put-page)
+go there, and the bearer token never does. The signed address is a secret:
+it appears in no argument, output, error or file. Ranges of 4 MiB that hold
+only zeros are not sent, except the last. A lost page write is repeated at
+most twice. The whole takes at most 40 minutes. The receipt counts `bytes`
+and those `written`.

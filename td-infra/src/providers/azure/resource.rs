@@ -1,6 +1,7 @@
 //! Every Azure resource, in dependency order, which is also the restart
 //! order. All addresses come from the validated profile, never from a reply.
 use super::{Profile, Result};
+pub use crate::google::syntax::AZURE_GROUP as GROUP;
 use crate::providers::Resource;
 use core::fmt;
 use td_alloc::format_into;
@@ -8,9 +9,6 @@ use td_json::arena::Value;
 use td_primitives::sha::{Digest, Sha256};
 
 pub const API: &str = "https://management.azure.com";
-/// Every resource group td-infra writes to has this prefix; td-net refuses
-/// a write to any other.
-pub const GROUP: &str = "td-infra-";
 const CONTRIBUTOR: &str = "b24988ac-6180-42a0-ab88-20f7382dd24c";
 const SPACE: &str = "resource exceeds buffer";
 /// Azure demands an administrator name; td ignores it.
