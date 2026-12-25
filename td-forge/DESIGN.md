@@ -1702,10 +1702,11 @@ tree that was checked, with the time at which its line of disks began with
 an empty one. Before a full check it asks Git for the trees of the job's
 main and its first parents, 64 commits in all. The disk of the nearest one
 is what the job gets a reflink copy of. Kept disks of trees further back
-go. Those of other trees wait for main to have them, at most four, which
-holds before a disk is stored and before one is copied, and the
-oldest goes first. Without a disk that fits the job starts from an empty
-one. The rules that keep a disk correct:
+go. The others wait for main to have their trees, at most four, and the
+oldest goes first. A disk whose tree is on the job's main or on the newest
+main the worker's mirror knows is none of them. A check that starts adds
+none either: only one more that waits takes a place. Without a disk that
+fits the job starts from an empty one. The rules that keep a disk correct:
 
 - A disk is kept only from a full check that passed. A failed, stopped or
   result check keeps nothing, so nothing starts from what a check that did
@@ -1747,7 +1748,8 @@ before each connection and about once a minute while idle. First it removes
 what it can make again, one thing at a time and only until 32 GiB are free:
 system images that the enrollment's guests do not start from, then the
 downloaded files unused for 30 days, which also go after each job, then the
-kept disks that wait for main, the oldest first, then the landed one.
+kept disks that wait for main, the oldest first, then the landed one. If the
+worker's objects are no mirror of main, no kept disk counts as landed.
 Something that cannot be removed is logged and the next kind is tried. A
 machine that cannot tell its free space takes no job either; only its log
 says so.

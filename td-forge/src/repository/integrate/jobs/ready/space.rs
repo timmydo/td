@@ -126,11 +126,7 @@ impl Config {
             || {
                 let removed = gone_or_noted(kvm::remove_unused_image(self, Path::new(kit)))
                     || gone_or_noted(pins::expire(scratch))
-                    || gone_or_noted(
-                        self.mirror()
-                            .map_err(|_| invalid())
-                            .and_then(|mirror| landed::remove_one(scratch, mirror)),
-                    );
+                    || gone_or_noted(landed::remove_one(scratch, self.mirror().ok()));
                 if removed {
                     commit(scratch)?;
                 }

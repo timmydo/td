@@ -50,6 +50,14 @@ fn trees<'a>(dir: &Path, rev: &str, buf: &'a mut [u8; TREES]) -> io::Result<&'a 
     std::str::from_utf8(buf.get(..len).ok_or_else(invalid)?).map_err(|_| invalid())
 }
 
+/// The trees of main in the worker's repository, none without one.
+fn landed<'a>(mirror: Option<&Path>, buf: &'a mut [u8; TREES]) -> io::Result<&'a str> {
+    match mirror {
+        Some(mirror) => trees(mirror, MAIN, buf),
+        None => Ok(""),
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -146,16 +154,28 @@ impl<'a> Store<'a> {
         Ok((count, oldest.map(|(_, path)| path)))
     }
 
-    /// Leaves a place for one more disk that waits for main.
-    fn trim(&self, trees: &[&str]) -> io::Result<()> {
-        while let (WAITING.., Some(oldest)) = self.waiting(trees)? {
-            remove(&oldest)?;
+    /// The kept disk a check starts from whose own main has `trees`. Those
+    /// that no later check needs go, but not one of `main`, the newest main's
+    /// trees. The check's own disk is no waiting one yet.
+    fn pick<'t>(&self, trees: &'t str, main: &str, now: u64) -> io::Result<Option<&'t str>> {
+        self.sweep(now)?;
+        let found = self.nearest(trees)?;
+        self.trim(&[trees, main], WAITING)?;
+        Ok(found)
+    }
+
+    /// Drops the oldest disks that wait for main until `most` are left.
+    fn trim(&self, trees: &[&str], most: usize) -> io::Result<()> {
+        loop {
+            match self.waiting(trees)? {
+                (count, Some(oldest)) if count > most => remove(&oldest)?,
+                _ => return Ok(()),
+            }
         }
-        Ok(())
     }
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(super) fn remove(path: &Path) -> io::Result<()> {
     if path.symlink_metadata()?.is_dir() {
         fs::remove_dir_all(path)
     } else {
@@ -185,30 +205,31 @@ impl Start {
 
     /// Puts the job's own disk into its `dir`: a copy of the kept one that is
     /// nearest to `job`'s main, or else an empty one. Git knows that main in
-    /// `repository`.
+    /// `repository`. `mirror` may know a later one, whose disk stays.
     pub(super) fn new(
         scratch: &Path,
         dir: &Path,
         repository: &Path,
         job: &Request<'_>,
+        mirror: Option<&Path>,
     ) -> Result<Self, Failure> {
         let mut buf = [0; TREES];
-        let trees = trees(repository, job.against, &mut buf)?;
-        Ok(Self::choose(scratch, dir, trees, job.format, now())?)
+        let mut b = [0; TREES];
+        let own = trees(repository, job.against, &mut buf)?;
+        let main = landed(mirror, &mut b)?;
+        Ok(Self::choose(scratch, dir, [own, main], job.format, now())?)
     }
 
     fn choose(
         scratch: &Path,
         dir: &Path,
-        trees: &str,
+        [trees, main]: [&str; 2],
         format: Format,
         now: u64,
     ) -> io::Result<Self> {
         let (mut a, mut b, mut c, mut d) = ([0; 4096], [0; 4096], [0; 4096], [0; 4096]);
         let store = Store::open(scratch, &mut a)?;
-        store.sweep(now)?;
-        let found = store.nearest(trees)?;
-        store.trim(&[trees])?;
+        let found = store.pick(trees, main, now)?;
         let disk = child_path(dir, DISK, &mut b)?;
         let Some(tree) = found else {
             let root = child_path(dir, "empty", &mut c)?;
@@ -240,10 +261,7 @@ impl Start {
         let (mut buf, mut a, mut b) = ([0; 4096], [0; TREES], [0; TREES]);
         let repository = child_path(dir, pins::REPOSITORY, &mut buf)?;
         let own = trees(repository, job.against, &mut a)?;
-        let main = match mirror {
-            Some(mirror) => trees(mirror, MAIN, &mut b)?,
-            None => "",
-        };
+        let main = landed(mirror, &mut b)?;
         self.store(scratch, dir, job.tree, &[own, main])
     }
 
@@ -271,8 +289,9 @@ impl Start {
             // Goes with the job's directory.
             fs::rename(dest, child_path(dir, "replaced", &mut [0; 4096])?)?;
         }
-        // Slots that chose their disks together left one place for all.
-        store.trim(landed)?;
+        // Only a disk that waits itself takes a place.
+        let landed_already = landed.iter().any(|trees| trees.lines().any(|t| t == tree));
+        store.trim(landed, WAITING - usize::from(!landed_already))?;
         fs::rename(new, dest)?;
         directory(store.dir)?.sync_all()
     }
@@ -291,14 +310,15 @@ impl Start {
 
 /// Removes one kept disk for the room it takes: first those waiting for main,
 /// the oldest first, then the landed ones, the furthest back first. Whether
-/// there was one. `mirror` is the worker's repository.
-pub(super) fn remove_one(scratch: &Path, mirror: &Path) -> io::Result<bool> {
+/// there was one. `mirror` is the worker's repository. Without it none is known
+/// to have landed, and the oldest goes first.
+pub(super) fn remove_one(scratch: &Path, mirror: Option<&Path>) -> io::Result<bool> {
     // Opening the store makes it, for which a full disk has no room.
     if !child_path(scratch, STORE, &mut [0; 4096])?.try_exists()? {
         return Ok(false);
     }
     let mut buf = [0; TREES];
-    let trees = trees(mirror, MAIN, &mut buf)?;
+    let trees = landed(mirror, &mut buf)?;
     let mut a = [0; 4096];
     let store = Store::open(scratch, &mut a)?;
     if let (_, Some(oldest)) = store.waiting(&[trees])? {
@@ -502,14 +522,78 @@ mod tests {
         }
         for gone in [B, A, &empty, &full] {
             assert!(stored(dir.path())?.iter().any(|name| name == gone));
-            assert!(remove_one(dir.path(), &repo)?);
+            assert!(remove_one(dir.path(), Some(&repo))?);
             assert!(!stored(dir.path())?.iter().any(|name| name == gone));
         }
-        assert!(!remove_one(dir.path(), &repo)?);
+        assert!(!remove_one(dir.path(), Some(&repo))?);
         // A new worker has no store yet, and a full disk no room for one.
         fs::remove_dir(dir.join(STORE))?;
-        assert!(!remove_one(dir.path(), &repo)?);
+        assert!(!remove_one(dir.path(), Some(&repo))?);
         assert!(!dir.join(STORE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_waiting_disk_goes_only_for_another_that_waits() -> io::Result<()> {
+        let dir = scratch()?;
+        let now = LINE.as_secs();
+        for (tree, kept) in [(A, 1), (B, 2), (C, 3), (D, 4)] {
+            plant(dir.path(), tree, now, kept)?;
+        }
+        let landed = "e".repeat(40);
+        plant(dir.path(), &landed, now, 9)?;
+        // A check that starts adds none yet.
+        let job = dir.join("job");
+        fs::create_dir(&job)?;
+        let trees = format!("{landed}\n");
+        let pick = || {
+            let mut buf = [0; 4096];
+            Store::open(dir.path(), &mut buf)?.pick(&trees, "", now)
+        };
+        assert_eq!(pick()?, Some(landed.as_str()));
+        assert_eq!(stored(dir.path())?, [A, B, C, D, &landed]);
+        // Nor does one that passed on a tree main has.
+        File::create(job.join(DISK))?.set_len(SIZE)?;
+        let start = Start {
+            since: now,
+            from: None,
+        };
+        start.store(dir.path(), &job, &landed, &["", &trees])?;
+        assert_eq!(stored(dir.path())?, [A, B, C, D, &landed]);
+        // More than may wait, as after main went back, go at the start.
+        let fifth = "f".repeat(40);
+        plant(dir.path(), &fifth, now, 5)?;
+        pick()?;
+        assert_eq!(stored(dir.path())?, [B, C, D, &landed, &fifth]);
+        Ok(())
+    }
+
+    #[test]
+    fn room_is_made_without_a_mirror_the_oldest_first() -> io::Result<()> {
+        let dir = scratch()?;
+        for (tree, kept) in [(A, 2), (B, 1)] {
+            plant(dir.path(), tree, 1, kept)?;
+        }
+        assert!(remove_one(dir.path(), None)?);
+        assert_eq!(stored(dir.path())?, [A]);
+        assert!(remove_one(dir.path(), None)?);
+        assert!(!remove_one(dir.path(), None)?);
+        Ok(())
+    }
+
+    /// A check prepared on an older main starts while four disks wait.
+    #[test]
+    fn the_landed_disk_of_a_later_main_does_not_wait() -> io::Result<()> {
+        let dir = scratch()?;
+        let now = LINE.as_secs();
+        let (old, new) = ("e".repeat(40), "f".repeat(40));
+        for (tree, kept) in [(&*new, 1), (A, 2), (B, 3), (C, 4), (D, 5)] {
+            plant(dir.path(), tree, now, kept)?;
+        }
+        let mut buf = [0; 4096];
+        let store = Store::open(dir.path(), &mut buf)?;
+        assert_eq!(store.pick(&old, &format!("{new}\n{old}\n"), now)?, None);
+        assert_eq!(stored(dir.path())?, [A, B, C, D, &new]);
         Ok(())
     }
 }

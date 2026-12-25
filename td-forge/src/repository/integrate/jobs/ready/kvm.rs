@@ -485,10 +485,15 @@ pub(super) fn remove_unused_image(config: &Config, kit: &Path) -> io::Result<boo
     let key = image_key(config, kit).map_err(|_| invalid())?;
     let mut name = [0; 80];
     let used = format_into(&mut name, format_args!("{key}")).map_err(|_| invalid())?;
+    remove_other(cache, used)
+}
+
+/// Removes one thing in `cache` that is not named `used`, of whatever kind.
+fn remove_other(cache: &Path, used: &str) -> io::Result<bool> {
     for entry in fs::read_dir(cache)? {
         let entry = entry?;
         if entry.file_name() != used {
-            fs::remove_dir_all(entry.path())?;
+            landed::remove(&entry.path())?;
             return Ok(true);
         }
     }
@@ -840,7 +845,8 @@ fn boot(
     let start = if job.prior.is_none() && data_disk(kit)? {
         let mut buf = [0; 4096];
         let repository = child_path(dir, pins::REPOSITORY, &mut buf)?;
-        Some(landed::Start::new(scratch, dir, repository, job)?)
+        let mirror = config.mirror().ok();
+        Some(landed::Start::new(scratch, dir, repository, job, mirror)?)
     } else {
         None
     };
@@ -1806,6 +1812,23 @@ mod tests {
         file.seek(SeekFrom::Start(INPUT))?;
         file.write_all(&u32::MAX.to_be_bytes())?;
         assert!(read().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn whatever_lies_beside_the_used_image_goes() -> io::Result<()> {
+        let dir = td_fs::TempDir::new("forge-images")?;
+        for name in ["used", "old"] {
+            fs::create_dir(dir.join(name))?;
+            fs::write(dir.join(name).join("system.raw"), "")?;
+        }
+        fs::write(dir.join("stray"), "")?;
+        std::os::unix::fs::symlink("used", dir.join("link"))?;
+        for _ in 0..3 {
+            assert!(remove_other(dir.path(), "used")?);
+        }
+        assert!(!remove_other(dir.path(), "used")?);
+        assert!(dir.join("used").join("system.raw").exists());
         Ok(())
     }
 }
