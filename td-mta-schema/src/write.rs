@@ -20,6 +20,7 @@ pub enum Role {
     Frontend,
     Receive,
     Relay,
+    Acme,
     Owner,
 }
 
@@ -29,6 +30,7 @@ impl Role {
             Self::Frontend => "frontend",
             Self::Receive => "receive",
             Self::Relay => "relay",
+            Self::Acme => "acme",
             Self::Owner => "owner",
         }
     }

@@ -11,12 +11,17 @@ use crate::{
 };
 use td_crypto::P256_PKCS8_CAPACITY;
 
-const LINE: &str = "mx.example.test postmaster@example.test https://ca.example.test/directory";
+const LINE: &str = "postmaster@example.test https://ca.example.test/directory";
 const RESOLVERS: &str = "# by DHCP\nnameserver 192.0.2.53\nnameserver 192.0.2.53\n";
 const SERVICES: [Role; 3] = [Role::Receive, Role::Frontend, Role::Relay];
 
-fn soon() -> Instant {
+pub(super) fn soon() -> Instant {
     Instant::now() + Duration::from_secs(300)
+}
+
+pub(super) fn machine(budget: &Budget, name: &str) -> Machine {
+    let line = format!("{name} {LINE}");
+    Machine::new(budget, &line, RESOLVERS, Listening::default()).unwrap()
 }
 
 /// An authority, a certificate it gave `name`, and the key of that one.
@@ -82,7 +87,7 @@ fn an_empty_store_gets_a_configuration_step_by_step() {
         run: &run,
         budget: &budget,
     };
-    let machine = Machine::new(&budget, LINE, RESOLVERS, Listening::default()).unwrap();
+    let machine = machine(&budget, "mx.example.test");
     let load = |role| Configuration::load(store, role, &machine, soon());
     let unready = || SERVICES.map(|role| load(role).err());
     let setup = [Some(Unready::Setup); 3];
@@ -155,8 +160,7 @@ fn an_empty_store_gets_a_configuration_step_by_step() {
     assert!(superseded(&relay, Role::Relay));
 
     // Another name needs another certificate.
-    let line = LINE.replace("mx.", "mail.");
-    let moved = Machine::new(&budget, &line, RESOLVERS, Listening::default()).unwrap();
+    let moved = self::machine(&budget, "mail.example.test");
     let loaded = Configuration::load(store, Role::Receive, &moved, soon());
     assert_eq!(loaded.err(), Some(Unready::Certificate));
 

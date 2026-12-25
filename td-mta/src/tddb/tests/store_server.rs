@@ -32,7 +32,13 @@ impl Store {
             .unwrap();
         fs::write(store.file("mail.tdb"), schema).unwrap();
         let group = fs::metadata("/proc/self").unwrap().gid();
-        let roles = [Role::Frontend, Role::Receive, Role::Relay, Role::Owner];
+        let roles = [
+            Role::Frontend,
+            Role::Receive,
+            Role::Relay,
+            Role::Acme,
+            Role::Owner,
+        ];
         let config: String = roles
             .iter()
             .map(|role| {

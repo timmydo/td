@@ -75,7 +75,7 @@ pub struct Device {
 
 pub struct Owner<'a> {
     store: Store<'a>,
-    db: Writer<'a, RoleSocket>,
+    pub(super) db: Writer<'a, RoleSocket>,
     entropy: SystemEntropy,
     pub epoch: StoreEpoch,
     end: Instant,
@@ -387,7 +387,7 @@ impl<'a> Owner<'a> {
     }
 
     /// Make one transaction of `calls`.
-    fn change(&mut self, calls: &[(&'static str, &[Arg<'_>])]) -> Result<(), Failure> {
+    pub(super) fn change(&mut self, calls: &[(&'static str, &[Arg<'_>])]) -> Result<(), Failure> {
         let mut all = Vec::new();
         for &(name, args) in calls {
             let statement = self.db.statement(name).ok_or(Error::Corrupt)?;

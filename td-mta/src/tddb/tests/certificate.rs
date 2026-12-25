@@ -1,0 +1,242 @@
+//! A certificate from an authority in this process.
+use super::{
+    super::{Issuance, Owner, Step},
+    settings::{machine, soon},
+    store_server::Store as Server,
+    *,
+};
+use crate::{
+    acme::{
+        self,
+        challenge::Current,
+        http::{Exchange, Response},
+        order::State,
+    },
+    machine::Machine,
+    tls_test::{certificate, certificate_fixture::certificate_names, pem},
+};
+use std::sync::RwLock;
+use td_crypto::P256_PKCS8_CAPACITY;
+use td_json::{Json, ObjectBuilder};
+use td_mta_schema::snapshot::rows;
+
+const HERE: &str = "https://ca.example.test";
+const TOKEN: &str = "a-token-of-the-certificate-authority";
+
+/// An authority that checks nothing but what it reads on port 80. It learns
+/// the certificate's key from the store, which must have it by then.
+struct Authority<'a> {
+    store: Store<'a>,
+    machine: &'a Machine,
+    challenge: &'a RwLock<Current>,
+    status: &'static str,
+    orders: u32,
+    /// Answer the next exchange with this status, and an hour to wait.
+    busy: Option<u16>,
+}
+
+impl Authority<'_> {
+    fn state(&self) -> State {
+        let Store {
+            schema,
+            run,
+            budget,
+        } = self.store;
+        let mut db = connect(schema, run, Role::Acme, budget);
+        let mut state = None;
+        let name = [Arg::Value(Value::Text(&self.machine.certificate))];
+        rows(&mut db, "acme_profile", &name, |row| {
+            let Some(Value::Bytes(bytes)) = row.get(5) else {
+                panic!("a state");
+            };
+            state = Some(State::decode(bytes).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        state.unwrap()
+    }
+
+    fn chain(&self) -> Vec<u8> {
+        let mut document = [0; P256_PKCS8_CAPACITY];
+        let length = Provider.generate_p256(&mut document).unwrap();
+        let root = Provider.load_p256(&document[..length]).unwrap();
+        let key = self.state().certificate_key.clone();
+        let key = Provider.load_p256_pem(key.as_bytes()).unwrap();
+        let names = [self.machine.acme.names[0].as_str()];
+        let own = certificate_names(&key, &root, false, 2, &names, false);
+        let root = certificate(&root, &root, true);
+        [pem("CERTIFICATE", &own), pem("CERTIFICATE", &root)].concat()
+    }
+
+    fn order(&self) -> Json {
+        let name = ObjectBuilder::new()
+            .set("type", "dns")
+            .set("value", self.machine.acme.names[0].as_str());
+        ObjectBuilder::new()
+            .set("status", self.status)
+            .set("identifiers", Json::Arr(vec![name.build()]))
+            .set(
+                "authorizations",
+                Json::Arr(vec![Json::Str(format!("{HERE}/authorization"))]),
+            )
+            .set("finalize", format!("{HERE}/finalize").as_str())
+            .set("certificate", format!("{HERE}/certificate").as_str())
+            .build()
+    }
+}
+
+impl Exchange for Authority<'_> {
+    fn exchange(&mut self, _: &str, url: &str, _: &[u8]) -> Result<Response, acme::Error> {
+        let mut answer = Response {
+            status: 200,
+            nonce: Some("nonce".into()),
+            location: None,
+            retry_after: Some("1".into()),
+            content_type: None,
+            body: Vec::new(),
+        };
+        if let Some(status) = self.busy.take() {
+            answer.status = status;
+            answer.retry_after = Some("3600".into());
+            return Ok(answer);
+        }
+        let json = match url.strip_prefix(HERE).unwrap() {
+            "/directory" => ["newNonce", "newAccount", "newOrder"]
+                .into_iter()
+                .fold(ObjectBuilder::new(), |all, name| {
+                    all.set(name, format!("{HERE}/{name}").as_str())
+                })
+                .build(),
+            "/newNonce" => return Ok(answer),
+            "/newAccount" => {
+                answer.location = Some(format!("{HERE}/account"));
+                ObjectBuilder::new().build()
+            }
+            "/newOrder" => {
+                self.orders += 1;
+                self.status = "pending";
+                answer.status = 201;
+                answer.location = Some(format!("{HERE}/order"));
+                self.order()
+            }
+            "/authorization" => {
+                let names = self.order();
+                let name = names.get("identifiers").unwrap().as_arr().unwrap()[0].clone();
+                let challenge = ObjectBuilder::new()
+                    .set("type", "http-01")
+                    .set("token", TOKEN)
+                    .set("url", format!("{HERE}/challenge").as_str())
+                    .set("status", "pending");
+                ObjectBuilder::new()
+                    .set("status", "pending")
+                    .set("identifier", name)
+                    .set("challenges", Json::Arr(vec![challenge.build()]))
+                    .build()
+            }
+            "/challenge" => {
+                let current = self.challenge.read().unwrap();
+                assert!(current.expires > Instant::now());
+                assert_eq!(current.token, TOKEN);
+                assert_eq!(current.authorization, self.state().key_authorization);
+                self.status = "ready";
+                ObjectBuilder::new().build()
+            }
+            "/order" => self.order(),
+            "/finalize" => {
+                self.status = "valid";
+                self.order()
+            }
+            "/certificate" => {
+                answer.content_type = Some("application/pem-certificate-chain".into());
+                answer.body = self.chain();
+                return Ok(answer);
+            }
+            other => panic!("{other}"),
+        };
+        answer.body = json.to_vec();
+        Ok(answer)
+    }
+}
+
+#[test]
+fn a_certificate_is_asked_for_once_its_terms_are_accepted() {
+    let _configuration = crate::config::preimage::tests::lock();
+    let budget = budget();
+    let mail = MailSchema::load(&budget).unwrap();
+    let mut server = Server::create(td_mta_schema::SCHEMA);
+    server.start();
+    let run = server.run();
+    let store = Store {
+        schema: &mail,
+        run: &run,
+        budget: &budget,
+    };
+    let machine = machine(&budget, "mx.example.test");
+    let challenge = RwLock::new(Current {
+        names: machine.acme.names.clone(),
+        token: String::new(),
+        authorization: String::new(),
+        expires: Instant::now(),
+    });
+    let work = Issuance {
+        store,
+        machine: &machine,
+        challenge: &challenge,
+    };
+    let mut authority = Authority {
+        store,
+        machine: &machine,
+        challenge: &challenge,
+        status: "",
+        orders: 0,
+        busy: None,
+    };
+    // The empty store, and then the one that nobody agreed in.
+    assert_eq!(work.step(&mut authority), Ok(Step::Terms));
+    let mut owner = Owner::open(store, soon()).unwrap();
+    assert_eq!(work.step(&mut authority), Ok(Step::Terms));
+    assert_eq!(owner.certificate(&machine), Ok(None));
+
+    owner.accept_terms(&machine).unwrap();
+    owner.accept_terms(&machine).unwrap();
+    let mut known = owner.certificate(&machine).unwrap().unwrap();
+    assert_eq!((known.generation, known.failures), (0, 0));
+
+    // The account, the order, the answer on port 80, the certificate.
+    let until = Instant::now() + Duration::from_secs(300);
+    loop {
+        match work.step(&mut authority).unwrap() {
+            Step::Certified => break,
+            Step::Progress => {}
+            Step::Wait => std::thread::sleep(Duration::from_millis(200)),
+            step => panic!("{step:?}"),
+        }
+        assert!(Instant::now() < until, "no certificate");
+    }
+    known = owner.certificate(&machine).unwrap().unwrap();
+    assert_eq!((known.generation, known.failures), (1, 0));
+    let now = RuntimeClock::new().sample().unwrap().utc_ms;
+    assert!(now < known.next_ms && known.next_ms < known.expires_ms);
+    assert_eq!(authority.orders, 1);
+    assert_eq!(work.step(&mut authority), Ok(Step::Wait));
+
+    // An authority that refuses is asked again when it says, not before.
+    let other = super::settings::machine(&budget, "mail.example.test");
+    let work = Issuance {
+        machine: &other,
+        ..work
+    };
+    authority.machine = &other;
+    owner.accept_terms(&other).unwrap();
+    authority.busy = Some(429);
+    let refused = work.step(&mut authority).unwrap();
+    assert!(
+        matches!(refused, Step::Failed(acme::Error::RetryAt(_))),
+        "{refused:?}"
+    );
+    let known = owner.certificate(&other).unwrap().unwrap();
+    assert_eq!((known.generation, known.failures), (0, 1));
+    assert!(known.next_ms > now + 3_500_000);
+    assert_eq!(work.step(&mut authority), Ok(Step::Wait));
+    assert_eq!(authority.orders, 1);
+}

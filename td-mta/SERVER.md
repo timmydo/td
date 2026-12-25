@@ -32,7 +32,7 @@ to. Until `td-mta serve` runs on td-db:
   tells an open td-mail what changed. It hands the messages in
   the queue to a smart host, reports to the sender what was not delivered,
   and removes what the queue need not keep any longer. It fills the search
-  index. It does not renew certificates, check the store or offer operator
+  index, and gets and renews the certificate. It does not offer operator
   commands;
 - where another document of this crate describes PostgreSQL, it describes
   that service, and this document wins for anything new.
@@ -312,9 +312,17 @@ domains name that one host in their MX records, and clients use it in the
 JMAP address, so moving a domain in needs no new certificate.
 
 The server contacts no certificate authority until the operator accepts its
-terms once with `accept-terms`. It accepts no mail and serves no client
-before it has a certificate. A failed renewal keeps the current certificate
-and shows in `status`. After expiry the server refuses mail temporarily.
+terms once with `accept-terms`, and again if the host name, the contact or the
+authority changes. `mta-acme` then asks for the certificate. It keeps what it
+does in the store before it does it, so a restart goes on where it ended and
+asks for nothing twice. It renews about halfway through the certificate's life
+and tries again after a failure, at first after a minute and later after up to
+six hours, or when the authority says. The other services use a new certificate
+within 30 seconds.
+
+The server accepts no mail and serves no client before it has a certificate. A
+failed renewal keeps the current certificate and shows in `status`. After
+expiry the server refuses mail temporarily.
 
 ### Operator commands
 

@@ -64,6 +64,7 @@ use td_mta_schema::write::{Failure, Role, Writer};
 
 mod answering;
 mod blobs;
+mod certificate;
 mod changes;
 mod drafts;
 mod lasting;
