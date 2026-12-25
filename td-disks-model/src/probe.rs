@@ -1,7 +1,8 @@
 //! Identify filesystems from caller-supplied bytes and check membership.
 use crate::setting::{Kind, Uuid};
-use td_btrfs_format::format::{self, SUPER_MAGIC};
+use td_btrfs_format::format;
 pub use td_btrfs_format::format::{SUPER_OFFSET as BTRFS_OFFSET, SUPER_SIZE as BTRFS_SUPER};
+use td_btrfs_format::identity::Header;
 pub use td_btrfs_format::Error;
 
 pub const EXT4_OFFSET: u64 = 1024;
@@ -38,24 +39,19 @@ pub fn ext4(block: &[u8]) -> Option<Uuid> {
 /// crc32c checksum and the device item's filesystem, never td-btrfs's
 /// mkfs geometry or feature set, since whether it mounts is the kernel's.
 pub fn btrfs(block: &[u8]) -> Result<Option<(Uuid, u64, u64)>, Error> {
-    if block.len() != BTRFS_SUPER || block.get(64..72) != Some(SUPER_MAGIC.as_slice()) {
+    let Some(header) = Header::read(block) else {
         return Ok(None);
-    }
-    if format::get64(block, 48)? != BTRFS_OFFSET {
+    };
+    if header.offset != BTRFS_OFFSET {
         return Err(Error::Invalid("Btrfs superblock records another offset"));
     }
-    let csum_type = format::get16(block, 196)?;
-    if csum_type != 0 {
-        return Err(Error::ChecksumType(csum_type));
+    if header.checksum_type != 0 {
+        return Err(Error::ChecksumType(header.checksum_type));
     }
-    let stored = format::get32(block, 0)?;
-    let body = block
-        .get(32..)
-        .ok_or(Error::Invalid("short Btrfs superblock"))?;
-    if stored != td_btrfs_format::crc32c::checksum(body) {
+    if !header.checksum_valid() {
         return Err(Error::Invalid("Btrfs superblock fails its checksum"));
     }
-    let fsid = format::bytes::<16>(block, 32)?;
+    let fsid = header.fsid;
     let incompat = format::get64(block, 188)?;
     // With METADATA_UUID the device items carry the metadata UUID, while
     // fsid stays the UUID the filesystem is known and mounted by.
@@ -67,7 +63,7 @@ pub fn btrfs(block: &[u8]) -> Result<Option<(Uuid, u64, u64)>, Error> {
     if fsid == [0; 16] || format::bytes::<16>(block, 283)? != owner {
         return Err(Error::Invalid("Btrfs device item names another filesystem"));
     }
-    let count = format::get64(block, 136)?;
+    let count = header.devices;
     let devid = format::get64(block, 201)?;
     // devid 0 is a running replace's target, not a member.
     if count == 0 || devid == 0 {
@@ -79,37 +75,10 @@ pub fn btrfs(block: &[u8]) -> Result<Option<(Uuid, u64, u64)>, Error> {
 /// A filesystem UUID, its kind and, for Btrfs, `(devid, device count)`.
 pub type Identity = (Uuid, Kind, Option<(u64, u64)>);
 
-/// Whole disks and partitions of the kinds td installs to and reads
-/// from; never device-mapper, loop, RAM or optical nodes.
-pub fn supported_name(name: &str) -> bool {
-    if let Some(rest) = name.strip_prefix("vd").or_else(|| name.strip_prefix("sd")) {
-        let letters = rest.bytes().take_while(u8::is_ascii_lowercase).count();
-        return letters > 0
-            && rest
-                .get(letters..)
-                .is_some_and(|tail| tail.bytes().all(|b| b.is_ascii_digit()));
-    }
-    let Some(rest) = name.strip_prefix("nvme") else {
-        return false;
-    };
-    let Some((controller, rest)) = rest.split_once('n') else {
-        return false;
-    };
-    let (namespace, partition) = rest
-        .split_once('p')
-        .map_or((rest, None), |(n, p)| (n, Some(p)));
-    let number = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    number(controller) && number(namespace) && partition.is_none_or(number)
-}
+pub use crate::disk_name::supported_name;
 
 pub fn device_number(text: &str) -> Option<(u64, u64)> {
-    let (major, minor) = text.split_once(':')?;
-    let parse = |part: &str| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse().ok())
-            .flatten()
-    };
-    Some((parse(major)?, parse(minor)?))
+    crate::disk_name::device_number(text).ok()
 }
 
 pub fn matching<P>(found: &[Found<P>], uuid: Uuid, kind: Kind) -> impl Iterator<Item = &Found<P>> {

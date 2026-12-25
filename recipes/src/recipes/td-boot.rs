@@ -301,6 +301,27 @@ pub fn recipe() -> Recipe {
             content: SELECTOR_UPDATE_RS.into(),
             exec: false,
         },
+        Step::MkDir {
+            path: "{src}/td-btrfs-format/src".into(),
+        },
+        Step::MkDir {
+            path: "{src}/td-disks-model/src".into(),
+        },
+        Step::WriteFile {
+            path: "{src}/td-btrfs-format/src/identity.rs".into(),
+            content: include_str!("../../../td-btrfs-format/src/identity.rs").into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{src}/td-btrfs-format/src/crc32c.rs".into(),
+            content: include_str!("../../../td-btrfs-format/src/crc32c.rs").into(),
+            exec: false,
+        },
+        Step::WriteFile {
+            path: "{src}/td-disks-model/src/disk_name.rs".into(),
+            content: include_str!("../../../td-disks-model/src/disk_name.rs").into(),
+            exec: false,
+        },
         Step::WriteFile {
             path: "{src}/td-boot/src/volume.rs".into(),
             content: VOLUME_RS.into(),

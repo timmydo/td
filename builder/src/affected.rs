@@ -2443,6 +2443,7 @@ const BOOT_CRATES: &[&str] = &[
 /// Beyond the boot crates: the kernel and system recipes, the oracles'
 /// own code, and the tier's runner. A name ending `/` is a directory.
 const BOOT_FILES: &[&str] = &[
+    "td-disks-model/src/disk_name.rs",
     "recipes/src/recipes/linux-x86-64.rs",
     "recipes/src/recipes/linux-x86-64.config",
     "recipes/src/recipes/kernel-probe-initramfs.rs",

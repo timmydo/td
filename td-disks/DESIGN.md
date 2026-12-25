@@ -19,8 +19,9 @@ mount table buffer. Each escape is decoded once.
 The same model identifies ext4 and Btrfs from bytes, filters devices
 and checks membership using caller scratch for up to 4096 IDs. Only
 the IDs are sorted, so mount arguments keep discovery order. The
-model uses td-btrfs-format for field reads and CRC32C. The formatter
-itself is a test dependency.
+model uses td-btrfs-format for the shared superblock header, field
+reads and CRC32C. The formatter itself is a test dependency. Boot
+shares the model's disk name parser and separately admits RAM disks.
 
 ## What a volume is
 

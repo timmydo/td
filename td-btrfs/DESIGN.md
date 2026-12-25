@@ -10,6 +10,10 @@ dump-tree`.
 The `no_std` library `td-btrfs-format` owns disk fields and items,
 superblock parsing, CRC32C, chunk and stripe bounds, inode grouping,
 tree encoding, block copy and identity checks and extent coverage.
+Boot and disk discovery share the borrowed superblock header and CRC32C
+with the full parser. Discovery checks the label or member identity
+under its own rules before admitting a device. Only the full parser
+interprets the system chunk array.
 For new filesystems it streams checksum items over adjacent data
 extents, splitting at chunk boundaries and the leaf item size limit.
 It validates the parent generation and item bounds, visits borrowed

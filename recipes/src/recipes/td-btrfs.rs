@@ -20,6 +20,10 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../../../td-btrfs-format/src/format.rs"),
     ),
     (
+        "{src}/td-btrfs-format/src/identity.rs",
+        include_str!("../../../td-btrfs-format/src/identity.rs"),
+    ),
+    (
         "{src}/td-btrfs-format/src/fstree.rs",
         include_str!("../../../td-btrfs-format/src/fstree.rs"),
     ),

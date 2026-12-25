@@ -8,9 +8,7 @@ use td_std::prelude::*;
 pub const NODESIZE: u32 = 16384;
 pub const SECTORSIZE: u32 = 4096;
 pub const STRIPE_LEN: u64 = 65536;
-pub const SUPER_OFFSET: u64 = 65536;
-pub const SUPER_SIZE: usize = 4096;
-pub const SUPER_MAGIC: &[u8; 8] = b"_BHRfS_M";
+pub use crate::identity::{SUPER_MAGIC, SUPER_OFFSET, SUPER_SIZE};
 pub const MIB: u64 = 1 << 20;
 /// Superblock copies, each written where the device holds it whole.
 pub const SUPER_MIRRORS: &[u64] = &[SUPER_OFFSET, 64 * MIB, 256 << 30];

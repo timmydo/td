@@ -65,6 +65,15 @@ mod selector_update;
 mod unlock;
 #[path = "volume.rs"]
 mod volume;
+
+#[path = "../../td-btrfs-format/src/identity.rs"]
+mod btrfs_header;
+#[path = "../../td-btrfs-format/src/crc32c.rs"]
+#[allow(dead_code, reason = "the volume probe needs no Btrfs tree hashing")]
+mod crc32c;
+#[path = "../../td-disks-model/src/disk_name.rs"]
+mod disk_name;
+
 // The real-regular-bounded file rule, td-fs's, shared with `td-install` for
 // `protocol.rs`'s reason. It lives outside this crate, so the `#[path]` is
 // required, and the recipe stages it at `{src}/td-fs/src/real_file.rs`: it

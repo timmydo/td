@@ -1,6 +1,6 @@
 //! The fixed superblock and system chunk array.
-use crate::crc32c;
 use crate::format::*;
+use crate::identity::Header;
 use crate::{Error, Result};
 use td_std::vec::Vec;
 
@@ -51,18 +51,15 @@ impl Super {
         if raw.len() != SUPER_SIZE {
             return Err(invalid("short superblock"));
         }
-        if bytes::<8>(raw, 64)? != *SUPER_MAGIC {
-            return Err(Error::Magic(offset));
-        }
-        let csum_type = get16(raw, 196)?;
+        let header = Header::read(raw).ok_or(Error::Magic(offset))?;
+        let csum_type = header.checksum_type;
         if csum_type != 0 {
             return Err(Error::ChecksumType(csum_type));
         }
-        if get32(raw, 0)? != crc32c::checksum(slice(raw, 32, SUPER_SIZE - 32)?) {
+        if !header.checksum_valid() {
             return Err(Error::Checksum(offset));
         }
-        let label = slice(raw, 299, 256)?;
-        let label = label.split(|byte| *byte == 0).next().unwrap_or_default();
+        let label = header.label;
         let sys_size = get32(raw, 160)? as usize;
         if sys_size > 2048 {
             return Err(invalid("system chunk array overflows the superblock"));
@@ -80,9 +77,9 @@ impl Super {
             at += 17 + len;
         }
         let sb = Self {
-            fsid: bytes(raw, 32)?,
-            bytenr: get64(raw, 48)?,
-            flags: get64(raw, 56)?,
+            fsid: header.fsid,
+            bytenr: header.offset,
+            flags: header.flags,
             generation: get64(raw, 72)?,
             root: get64(raw, 80)?,
             chunk_root: get64(raw, 88)?,
@@ -90,7 +87,7 @@ impl Super {
             total_bytes: get64(raw, 112)?,
             bytes_used: get64(raw, 120)?,
             root_dir: get64(raw, 128)?,
-            num_devices: get64(raw, 136)?,
+            num_devices: header.devices,
             sectorsize: get32(raw, 144)?,
             nodesize: get32(raw, 148)?,
             chunk_root_generation: get64(raw, 164)?,

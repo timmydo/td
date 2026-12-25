@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use td_protector::luks2;
 
+use crate::btrfs_header::{Header, SUPER_OFFSET, SUPER_SIZE as SUPER_BYTES};
+#[cfg(test)]
+use crate::crc32c::checksum as crc32c;
 use crate::{invalid, protocol};
 
-const SUPER_OFFSET: u64 = 65536;
-const SUPER_BYTES: usize = 4096;
 const MAX_DEVICES: usize = 4096;
 const OPEN_FLAGS: i32 = 0o400000 | 0o4000; // x86-64 Linux O_NOFOLLOW | O_NONBLOCK.
 const CLASS_BLOCK: &str = "/sys/class/block";
@@ -97,57 +98,31 @@ impl std::fmt::Display for Uuid {
     }
 }
 
-fn field<const N: usize>(bytes: &[u8], offset: usize) -> io::Result<[u8; N]> {
-    bytes
-        .get(offset..offset.saturating_add(N))
-        .and_then(|value| value.try_into().ok())
-        .ok_or_else(|| invalid("truncated Btrfs superblock"))
-}
-
-fn crc32c(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0x82f63b78 & 0u32.wrapping_sub(crc & 1));
-        }
-    }
-    !crc
-}
-
-// The Btrfs superblock (td-btrfs-format/src/format.rs; the kernel's btrfs_super_block).
 fn identify(bytes: &[u8]) -> io::Result<Option<Uuid>> {
     if bytes.len() != SUPER_BYTES {
         return Err(invalid("truncated Btrfs superblock"));
     }
-    if field::<8>(bytes, 64)? != *b"_BHRfS_M" {
+    let Some(header) = Header::read(bytes) else {
+        return Ok(None);
+    };
+    if header.label != protocol::VOLUME_LABEL.as_bytes() {
         return Ok(None);
     }
-    let label = field::<256>(bytes, 299)?;
-    let label = label.split(|byte| *byte == 0).next().unwrap_or_default();
-    if label != protocol::VOLUME_LABEL.as_bytes() {
-        return Ok(None);
-    }
-    let payload = bytes.get(32..).ok_or_else(|| invalid("short superblock"))?;
-    if u16::from_le_bytes(field(bytes, 196)?) != 0
-        || u32::from_le_bytes(field(bytes, 0)?) != crc32c(payload)
-    {
+    if !header.checksum_valid() {
         return Err(invalid(
             "td volume superblock checksum is unsupported or invalid",
         ));
     }
-    if u64::from_le_bytes(field(bytes, 48)?) != SUPER_OFFSET
-        || u64::from_le_bytes(field(bytes, 136)?) != 1
-    {
+    if header.offset != SUPER_OFFSET || header.devices != 1 {
         return Err(invalid(
             "td volume requires a primary single-device superblock",
         ));
     }
     // Seed/metadump/UUID-changing filesystems cannot serve this boot profile.
-    if u64::from_le_bytes(field(bytes, 56)?) & !1 != 0 {
+    if header.flags & !1 != 0 {
         return Err(invalid("unsupported td volume superblock flags"));
     }
-    Ok(Some(Uuid::from_bytes(field(bytes, 32)?)?))
+    Ok(Some(Uuid::from_bytes(header.fsid)?))
 }
 
 /// Which td volume a device carries.
@@ -267,24 +242,7 @@ fn supported_name(name: &str) -> bool {
     if let Some(number) = name.strip_prefix("ram") {
         return !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
     }
-    if let Some(rest) = name.strip_prefix("vd").or_else(|| name.strip_prefix("sd")) {
-        let letters = rest.bytes().take_while(u8::is_ascii_lowercase).count();
-        return letters > 0
-            && rest
-                .get(letters..)
-                .is_some_and(|tail| tail.bytes().all(|b| b.is_ascii_digit()));
-    }
-    let Some(rest) = name.strip_prefix("nvme") else {
-        return false;
-    };
-    let Some((controller, rest)) = rest.split_once('n') else {
-        return false;
-    };
-    let (namespace, partition) = rest
-        .split_once('p')
-        .map_or((rest, None), |(n, p)| (n, Some(p)));
-    let number = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    number(controller) && number(namespace) && partition.is_none_or(number)
+    crate::disk_name::supported_name(name)
 }
 
 fn text(path: &Path) -> io::Result<String> {
@@ -305,17 +263,7 @@ fn text_bounded(path: &Path, max: usize) -> io::Result<String> {
 
 fn device_number(value: &str) -> io::Result<(u64, u64)> {
     let value = value.strip_suffix('\n').unwrap_or(value);
-    let Some((major, minor)) = value.split_once(':') else {
-        return Err(invalid("invalid sysfs device number"));
-    };
-    let parse = |part: &str| -> io::Result<u64> {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(invalid("invalid sysfs device number"));
-        }
-        part.parse()
-            .map_err(|_| invalid("oversized sysfs device number"))
-    };
-    Ok((parse(major)?, parse(minor)?))
+    crate::disk_name::device_number(value).map_err(invalid)
 }
 
 fn rdev_numbers(meta: &fs::Metadata) -> (u64, u64) {

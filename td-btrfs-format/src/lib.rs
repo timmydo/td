@@ -5,6 +5,7 @@
 pub mod crc32c;
 pub mod format;
 pub mod fstree;
+pub mod identity;
 pub mod layout;
 pub mod ranges;
 pub mod superblock;
