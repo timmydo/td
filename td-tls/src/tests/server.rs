@@ -638,6 +638,7 @@ fn hellos() {
     let taken: &[Tweak<'_>] = &[
         &|_| {},
         &|h| h.legacy = [3, 1],
+        &|h| h.legacy = [9, 9],
         &|h| h.session.clear(),
         &|h| h.suites = [&[0x0a, 0x0a, 0xc0, 0x2f], &h.suites[..], &[0, 0xff]].concat(),
         &|h| h.extensions.insert(0, (0x2a2a, vec![])),
@@ -660,6 +661,8 @@ fn hellos() {
         assert_eq!(judge(tweak), Ok(()), "case {at}");
     }
     let refused: &[(Tweak<'_>, Error)] = &[
+        (&|h| h.legacy = [3, 0], Error::Version),
+        (&|h| h.legacy = [2, 0], Error::Version),
         (&|h| h.extensions.clear(), Error::Version),
         (&|h| h.remove(VERSIONS), Error::Version),
         (&|h| h.set(VERSIONS, run(1, &[3, 3])), Error::Version),

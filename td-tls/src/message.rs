@@ -48,6 +48,7 @@ const MAX_EXTENSIONS: usize = 64;
 /// TLS 1.2's, which TLS 1.3 gives where that had it.
 pub(crate) const LEGACY_VERSION: u16 = 0x0303;
 const TLS13: u16 = 0x0304;
+const SSL3: u16 = 0x0300;
 
 /// The longest HelloRetryRequest cookie sent back.
 const MAX_COOKIE: usize = 1024;
@@ -481,6 +482,10 @@ pub(crate) fn repeated(body: &[u8]) -> Result<[u8; 32], Error> {
 
 /// The version a client's hello leads to: the newest that both have.
 fn version(legacy: u16, versions: Option<&[u8]>) -> Result<Version, Error> {
+    // Whatever else it says (D.5).
+    if legacy <= SSL3 {
+        return Err(Error::Version);
+    }
     let Some(versions) = versions else {
         // Whatever it says beyond TLS 1.2 it does not mean (4.2.1).
         return match legacy {
@@ -717,7 +722,12 @@ impl<'a> ServerHello<'a> {
         })?;
         // The version first: under another, the rest means something else.
         let Some(version) = version else {
-            return Ok(Self::Older);
+            // That random is TLS 1.3's alone (4.1.3).
+            return if retry {
+                Err(Error::Missing)
+            } else {
+                Ok(Self::Older)
+            };
         };
         let mut version = Reader::new(version);
         let chosen = version.u16()?;

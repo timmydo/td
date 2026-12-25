@@ -67,7 +67,8 @@ pub enum Received<'r> {
     Data(&'r [u8]),
     /// Something for the connection alone.
     Nothing,
-    /// The peer will send no more. This side may.
+    /// The peer will send no more. In TLS 1.3 this side still may. In TLS 1.2
+    /// its one answer is its own `close` (RFC 5246 7.2.1).
     Closed,
 }
 
@@ -131,6 +132,12 @@ impl Connection {
     /// true was cut short, and so was one that failed.
     pub fn is_peer_closed(&self) -> bool {
         self.closed
+    }
+
+    /// Whether this side's key has sealed all the data it may and has no next:
+    /// the one record left to it is `close`'s.
+    pub fn is_worn(&self) -> bool {
+        self.sealer.is_spent() && !self.sealer.has_next()
     }
 
     /// Open one whole record where it lies. `out` takes the alert of a failure,
@@ -231,10 +238,10 @@ impl Connection {
 
     /// Seal `data`, at most `MAX_CONTENT`, into `out`, which must have `ROOM`
     /// more, and return how much of `out` to send. A `Buffer` or `Overflow`
-    /// error is the caller's, and changes nothing. A `Worn` one says that the
-    /// connection has sent all it may, and is only to be closed.
+    /// error is the caller's, and changes nothing. After a `Worn` one, or a
+    /// `Closed` one because a TLS 1.2 peer has closed, it can only `close`.
     pub fn send(&mut self, data: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        if !self.writing {
+        if !self.writing || self.closed && self.version == Version::Tls12 {
             return Err(Error::Closed);
         }
         if data.len() > MAX_CONTENT {
@@ -243,7 +250,7 @@ impl Connection {
         if out.len() < data.len() + Self::ROOM {
             return Err(Error::Buffer);
         }
-        if self.sealer.is_spent() && !self.sealer.has_next() {
+        if self.is_worn() {
             return Err(Error::Worn);
         }
         let sealed = self.seal(Kind::Application, data, out);

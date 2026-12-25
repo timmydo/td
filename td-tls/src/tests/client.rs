@@ -782,6 +782,14 @@ fn one_retry_that_changes_something() {
         more(handshake, &record).map(|_| ())
     };
     assert_eq!(retry(&[group(Group::P256)]), Ok(()));
+    // Without its version it is not one of an older version.
+    let (handshake, hello) = start(Alpn::None);
+    let mut server = Server::new(SUITE, &hello);
+    let mut unversioned = server.hello().retry(&[group(Group::P256)]);
+    unversioned.extensions.remove(0);
+    let record = server.plain(&unversioned.message());
+    let refused = more(handshake, &record).map(|_| ());
+    assert_eq!(refused, Err(Error::Missing));
     for (extensions, refused) in [
         (vec![], Error::Illegal),
         (vec![group(Group::X25519)], Error::Illegal),

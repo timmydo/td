@@ -989,13 +989,47 @@ fn what_an_established_connection_takes_and_refuses() {
     );
 }
 
+/// TLS 1.2 has no half of a connection: the answer to a close is another.
+#[test]
+fn a_close_is_only_answered() {
+    let mut played = connected();
+    let record = seal(&mut played.sealer, Kind::Alert, &[1, 0]);
+    assert_eq!(deliver(&mut played.connection, &record), Err(Error::Closed));
+    assert!(played.connection.is_peer_closed());
+    let mut out = [0; 99];
+    assert_eq!(
+        played.connection.send(b"late", &mut out),
+        Err(Error::Closed)
+    );
+    let length = played.connection.close(&mut out).unwrap();
+    let close = open(&mut played.opener, &out[..length]);
+    assert_eq!(close, (Kind::Alert, vec![1, 0]));
+    assert_eq!(played.connection.close(&mut out), Err(Error::Closed));
+}
+
+/// A random that says "hello again" is TLS 1.3's, which says its version too.
+#[test]
+fn a_retry_is_not_of_tls12() {
+    let retry = [
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8,
+        0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8,
+        0x33, 0x9c,
+    ];
+    assert_eq!(hello(|s| s.random = retry), Err(Error::Missing));
+    let mut other = retry;
+    other[31] ^= 1;
+    assert_eq!(hello(|s| s.random = other), Ok(None));
+}
+
 #[test]
 fn a_worn_key_only_says_goodbye() {
     let mut played = connected();
     played.connection.wear(2);
     played.opener.wear(2);
+    assert!(!played.connection.is_worn());
     let mut out = [0; 99];
     let length = played.connection.send(b"last", &mut out).unwrap();
+    assert!(played.connection.is_worn());
     let heard = open(&mut played.opener, &out[..length]);
     assert_eq!(heard, (Kind::Application, b"last".to_vec()));
     assert_eq!(played.connection.send(b"data", &mut out), Err(Error::Worn));

@@ -95,6 +95,12 @@ client refuses an extension it did not offer. A server ignores one it does
 not know. A repeated extension is refused, known or not, and a message has
 at most 64. The same holds for the groups of a client's key shares.
 
+`certificate_authorities`, which may say whose certificates a peer takes, is
+not one td knows. So its value is not read and a malformed one is passed over,
+as RFC 8446 4.1.2 and 4.3.2 ask for what a side does not recognise. A hello's
+`legacy_version` is not looked at beside `supported_versions`, unless it is
+SSL 3.0's or older, which is refused (D.5).
+
 ### Left out
 
 - Session resumption, tickets, pre-shared keys and early data. A client
@@ -292,16 +298,24 @@ other is an unexpected message and ends it.
   SHA-256 and P-256 among its groups, which in TLS 1.2 are the curves of keys
   too; it is served by the ECDHE-ECDSA suites alone. One that sent no
   `renegotiation_info` is served without, as there is nothing to renegotiate.
-- TLS 1.2's fallback signal (RFC 7507) is not looked at. The mark in the
-  random says the same, to every client of TLS 1.3.
+- TLS 1.2's fallback signal (RFC 7507) is not looked at. RFC 9325 3.1.3 has
+  no client need it, as none may fall back to what is older than TLS 1.2. One
+  that has TLS 1.3 and says hello without it sees the mark in the random, and
+  must refuse it (RFC 8446 4.1.3).
 - The server speaks once, and in TLS 1.2 also its own Finished after the
   client's. It sends no application data before the client's
   Finished: until then nothing shows who the client is, or that it is there.
 - A client may offer a ticket from the server that was there before. It is
   ignored, and the handshake is a full one, but its extension must be the last
-  (RFC 8446 4.2.11), with `psk_key_exchange_modes` beside it (4.2.9). Early data
-  sent with it is not skipped but refused; no server of td's has ever taken any,
-  so no client has reason to send it.
+  (RFC 8446 4.2.11), with `psk_key_exchange_modes` beside it (4.2.9).
+- Early data ends the connection, where RFC 8446 4.2.10 has a server skip it.
+  To skip it is to let records that do not open pass for a while, where every
+  such record is final now. A client sends it only with a ticket that allows
+  it, and no server of td's has ever given one. The exception is a name that
+  moved here from another server: its clients may hold that server's tickets,
+  for seven days at most (4.6.1). So before td-https serves a name, look
+  whether its last server took early data, and if so have that turned off
+  there seven days before the move.
 
 ### Records
 
@@ -330,6 +344,9 @@ other is an unexpected message and ends it.
   number that orders its records is sealed with them.
 - A message after which this side speaks, or the handshake is done, ends its
   record too.
+- A client sends back a HelloRetryRequest's cookie of up to 1,024 bytes. A
+  longer one, which RFC 8446 4.2.2 allows, ends the handshake with
+  `internal_error`: it would have to go into the output a caller lends.
 - At most 32 records in a row may carry no application data: empty ones,
   tickets, KeyUpdates and warnings. No RFC sets a number, so this ends
   connections RFC 8446 allows; without one a peer could hold a connection,
@@ -344,10 +361,13 @@ other is an unexpected message and ends it.
 
 KeyUpdate is taken and, if asked for, answered before the next application
 data, however many times it was asked. TLS 1.2 has none, and any handshake
-message after its handshake ends the connection, a HelloRequest too. Its
+message after its handshake ends the connection, a HelloRequest too. One
+during the handshake ends that, where RFC 5246 7.4.1.1 has the client ignore
+it: a server asks so for a handshake that is already under way. Its
 warnings are let by. A key that has sealed all it may there seals only the
-`close_notify`: `send` says so, for the caller to connect again.
-`close_notify` ends the reading side.
+`close_notify`: `is_worn` and `send` say so, for the caller to connect again.
+`close_notify` ends the reading side. In TLS 1.2 it ends this side's data too:
+`send` refuses, and `close` is the answer (RFC 5246 7.2.1).
 A caller that reaches the end of its stream without one has a truncated
 connection and is told so by asking.
 
