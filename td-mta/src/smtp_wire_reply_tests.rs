@@ -121,8 +121,8 @@ fn incomplete_malformed_and_mismatched_replies_are_sticky_refusals() {
         b"250-first\r\n550 final\r\n".as_slice(),
         b"250 ok\n",
         b"250 ok\rX",
-        b"250 \xff\r\n",
         b"250\tbad\r\n",
+        b"250\xffbad\r\n",
     ] {
         let mut line = [0; LINE_BYTES];
         let mut output = [0; MAX_SMTP_REPLY];
@@ -223,4 +223,19 @@ fn normalized_tabs_round_trip_through_recipient_rows_only() {
     })
     .encoded_len()
     .is_err());
+}
+
+#[test]
+fn text_in_another_alphabet_leaves_the_code_readable() {
+    for (wire, expected) in [
+        ("250 accept\u{e9}\r\n".as_bytes(), "250 accept??"),
+        (b"250-\xff\r\n250 \0ok\x1b\x7f\r\n", "250 ? ok??"),
+    ] {
+        let mut line = [0; LINE_BYTES];
+        let mut output = [0; MAX_SMTP_REPLY];
+        let mut reader = NormalizedReplyReader::new(&mut line, &mut output).unwrap();
+        assert!(reader.feed(wire).unwrap().complete);
+        assert_eq!(reader.code(), Some(250));
+        assert_eq!(reader.finish().unwrap(), expected);
+    }
 }

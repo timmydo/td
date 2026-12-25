@@ -78,8 +78,8 @@ impl Smarthost for SmartHost<'_, '_> {
         match session {
             Ok(session) => Ok(Connected { session, end }),
             Err(failure) => {
-                let why = stages.failed(failure);
-                Err(why.0)
+                let refused = stages.failed(failure).0;
+                Err(refused)
             }
         }
     }
@@ -247,8 +247,12 @@ fn a_message_reaches_the_smart_host_once() {
     let site = Site::new();
     let process = Process::new(1);
     let id = message(&site);
+    let answer = |heard: Heard<'_>| match heard {
+        Heard::Message(_) => Some("250 accept\u{e9}".to_owned()),
+        heard => polite(heard),
+    };
     std::thread::scope(|scope| {
-        let mut host = SmartHost::new(scope, &polite);
+        let mut host = SmartHost::new(scope, &answer);
         let relay = process.relay(site.service());
         assert_eq!(relay.step(&mut host), Ok(Turn::Done));
         assert_eq!(states(&site, &id), [4, 4]);

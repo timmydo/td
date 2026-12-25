@@ -139,6 +139,10 @@ A message goes to whichever smart host is set when its turn comes. So after a
 change of the smart host, the messages that still wait go to the new one,
 within an hour if they were tried before.
 
+Only the code of a smart host's answer counts. A character in its text that
+is not plain ASCII is kept as `?`, so an answer in another language is
+understood like any other.
+
 A message is tried again for five days. Then the relay gives up on it and
 reports that to the sender. A clock that is wrong must not make it do so too
 early, so it does it only while the time service has heard the time from the

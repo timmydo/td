@@ -203,12 +203,11 @@ fn multiline_replies_require_one_code_and_leave_the_next_reply_unread() {
     assert_eq!(reader.feed(b"250 end\r\n"), Err(Error::Invalid));
     let mut storage = [0; LINE_BYTES];
     let mut reader = ReplyReader::new(&mut storage).unwrap();
-    assert_eq!(
-        reader.feed("550 5.1.1 café unknown\r\n".as_bytes()),
-        Err(Error::Invalid)
-    );
-    assert_eq!(reader.line(), None);
-    assert!(!reader.complete());
+    let reply = "550 5.1.1 café unknown\r\n".as_bytes();
+    assert!(reader.feed(reply).unwrap().complete);
+    let line = reader.line().unwrap();
+    assert_eq!((line.code, line.text), (550, &b"5.1.1 caf?? unknown"[..]));
+    assert!(reader.complete());
 }
 
 #[test]

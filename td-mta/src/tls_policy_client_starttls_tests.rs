@@ -203,7 +203,6 @@ pub(super) fn client_starttls_refuses_bad_replies_and_accepts_fragmented_220() {
         (b"354 continue\r\n", Error::Tls),
         (b"220-first\r\n250 last\r\n", Error::Invalid),
         (b"220 bad\n", Error::Invalid),
-        (b"220 caf\xc3\xa9\r\n", Error::Invalid),
         (b"220 ready\r\nNOOP\r\n", Error::Invalid),
         (b"220 ready\r\n\x16\x03\x03", Error::Invalid),
         (oversized.as_slice(), Error::Capacity),
@@ -284,7 +283,11 @@ pub(super) fn client_starttls_refuses_bad_replies_and_accepts_fragmented_220() {
     }
     assert!(ended);
     assert_eq!(pool.available(), 1);
-    for response in [b"220\r\n".as_slice(), b"220-first\r\n220 ready\r\n"] {
+    for response in [
+        b"220\r\n".as_slice(),
+        b"220 caf\xc3\xa9\r\n",
+        b"220-first\r\n220 ready\r\n",
+    ] {
         let (plain, mut peer) = sockets();
         let mut input = [0; LINE_BYTES];
         let mut reply = [0; LINE_BYTES];

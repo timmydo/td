@@ -31,6 +31,7 @@ pub struct LineReader<'a> {
     used: usize,
     cr: bool,
     complete: bool,
+    any_text: bool,
     failure: Option<Error>,
 }
 impl<'a> LineReader<'a> {
@@ -41,7 +42,17 @@ impl<'a> LineReader<'a> {
             used: 0,
             cr: false,
             complete: false,
+            any_text: false,
             failure: None,
+        })
+    }
+
+    /// For a reply, whose text counts for nothing: a byte that may not stand in
+    /// a line becomes `?`, so that the code before it can still be read.
+    fn of_reply(storage: &'a mut [u8]) -> Result<Self, Error> {
+        Ok(Self {
+            any_text: true,
+            ..Self::new(storage)?
         })
     }
 
@@ -86,9 +97,14 @@ impl<'a> LineReader<'a> {
             self.cr = true;
             return Ok(());
         }
-        if byte == b'\n' || !(byte == b'\t' || (32..=126).contains(&byte)) {
+        let plain = byte == b'\t' || (32..=126).contains(&byte);
+        let byte = if plain {
+            byte
+        } else if self.any_text && byte != b'\n' {
+            b'?'
+        } else {
             return Err(Error::Invalid);
-        }
+        };
         if self.used >= LINE_BYTES - 2 {
             return Err(Error::Capacity);
         }
@@ -167,7 +183,7 @@ pub struct ReplyReader<'a> {
 impl<'a> ReplyReader<'a> {
     pub fn new(storage: &'a mut [u8]) -> Result<Self, Error> {
         Ok(Self {
-            line: LineReader::new(storage)?,
+            line: LineReader::of_reply(storage)?,
             code: None,
             bytes: 0,
             lines: 0,
