@@ -459,8 +459,9 @@ impl Dom {
             Err(td_css::Error::InvalidSelector) => return Ok(Reply::Undefined),
             result => result.map_err(css_error)?,
         };
-        // Slot initialization, template check, traversal and root search.
-        call.charge((4 * slots + slots.min(td_html::html5::MAX_DEPTH)) as u32);
+        // Slot initialization, template check, traversal, placing and
+        // root search.
+        call.charge((6 * slots + slots.min(td_html::html5::MAX_DEPTH)) as u32);
         let mut stopped = None;
         let tree = HtmlTree::for_query_with_state(&self.tree, id, &self.controls, &mut || {
             stopped = check(host).err();

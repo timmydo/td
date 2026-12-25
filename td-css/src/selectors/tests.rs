@@ -327,8 +327,8 @@ fn matching_budgets_bound_cycles_and_large_attributes() {
     for input in [
         ".missing html",
         ".missing ~ html",
-        ":nth-child(1)",
-        ":nth-last-child(1)",
+        ":nth-child(n+1)",
+        ":nth-last-child(2n+1)",
     ] {
         assert_eq!(
             SelectorList::parse(input)
@@ -337,6 +337,20 @@ fn matching_budgets_bound_cycles_and_large_attributes() {
             Err(Error::Limit("MAX_MATCH_STEPS")),
             "{input}"
         );
+    }
+    // A walk goes no further than the place asked for: a step for the
+    // compound, its test and each sibling, and an of-type name's bytes.
+    for (input, most) in [
+        (":first-child", 3),
+        (":last-of-type", 12),
+        (":only-child", 3),
+        (":nth-child(-n+20)", 22),
+        (":nth-last-child(20)", 22),
+    ] {
+        let mut budget = MatchBudget::default();
+        let list = SelectorList::parse(input).unwrap();
+        assert!(list.test(&root, &mut budget).is_ok(), "{input}");
+        assert!(budget.used() <= most, "{input}: {}", budget.used());
     }
     nodes[3].attrs.push(("huge", "x".repeat(MAX_ELEMENT_BYTES)));
     let node = Handle {

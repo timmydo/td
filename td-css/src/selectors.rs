@@ -51,6 +51,12 @@ pub trait Element: Copy {
     }
     fn previous_sibling(&self) -> Option<Self>;
     fn next_sibling(&self) -> Option<Self>;
+    /// Its place among its siblings, itself included and counted from
+    /// one: from the last with `reverse`, among those of its type alone
+    /// with `of_type`. None, the default, has the sibling links walked.
+    fn place(&self, _reverse: bool, _of_type: bool) -> Option<u32> {
+        None
+    }
     fn first_child(&self) -> Option<Self>;
     /// Any nonempty text child (including whitespace); comments do not count.
     fn has_text(&self) -> bool;
@@ -236,7 +242,7 @@ pub(crate) const ATTRIBUTES_PER_STEP: usize = 4;
 /// the byte charge every inspected string takes.
 pub(crate) const FOLDED_SEARCH_BYTES_PER_STEP: usize = 4;
 
-/// Share one match limit across all elements of a DOM query.
+/// One element's match limit.
 pub struct MatchBudget {
     remaining: usize,
     bytes: usize,
@@ -1047,12 +1053,19 @@ fn matches_complex<E: Element>(
     }
 }
 
+/// `Element::place`, walked where the caller's tree does not know it. A
+/// walk stops once past `most`, whose places the test cannot tell apart.
 fn position<E: Element>(
     element: &E,
     reverse: bool,
     of_type: bool,
+    most: i64,
     budget: &mut MatchBudget,
 ) -> Result<i64, Error> {
+    if let Some(place) = element.place(reverse, of_type) {
+        budget.step()?;
+        return Ok(i64::from(place));
+    }
     let tag = if of_type {
         Some(checked(element.tag_name(), budget)?)
     } else {
@@ -1075,11 +1088,13 @@ fn position<E: Element>(
             None => true,
         } {
             count += 1;
+            if count > most {
+                return Ok(count);
+            }
         }
         current = next;
     }
 }
-
 fn matches_simple<E: Element>(
     simple: &Simple,
     element: &E,
@@ -1136,7 +1151,9 @@ fn matches_simple<E: Element>(
             reverse,
             of_type,
         } => {
-            let index = position(element, *reverse, *of_type, budget)?;
+            // Only a positive step reaches a place past `b`.
+            let most = if *a > 0 { i64::MAX } else { *b };
+            let index = position(element, *reverse, *of_type, most, budget)?;
             let delta = index - b;
             if *a == 0 {
                 delta == 0
@@ -1145,8 +1162,8 @@ fn matches_simple<E: Element>(
             }
         }
         Simple::Only { of_type } => {
-            position(element, false, *of_type, budget)? == 1
-                && position(element, true, *of_type, budget)? == 1
+            position(element, false, *of_type, 1, budget)? == 1
+                && position(element, true, *of_type, 1, budget)? == 1
         }
     })
 }

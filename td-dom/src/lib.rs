@@ -6,7 +6,10 @@ use td_css::selectors::{Element, State};
 use td_html::document::mutable::MutableDocument;
 use td_html::document::{AttributeNamespace, Document, Namespace, NodeId, NodeKind};
 pub const MAX_INDEX_NODES: usize = td_html::html5::MAX_NODES;
-pub const MAX_INDEX_WORK: usize = MAX_INDEX_NODES * 2;
+pub const MAX_INDEX_WORK: usize = MAX_INDEX_NODES * 4;
+/// Element types one parent's children are placed among. Children of any
+/// others have no known place among their type.
+const MAX_PLACED_TYPES: usize = 16;
 /// Maximum index payload, excluding allocator metadata and the borrowed tree.
 pub const MAX_INDEX_BYTES: usize =
     MAX_INDEX_NODES * (core::mem::size_of::<Links>() + core::mem::size_of::<NodeId>());
@@ -62,6 +65,11 @@ struct Links {
     next: Option<NodeId>,
     first: Option<NodeId>,
     last: Option<NodeId>,
+    /// Its place among its siblings, and among those of its type from the
+    /// first and from the last, or zero, not known.
+    place: u32,
+    typed: u32,
+    typed_back: u32,
     eligible: bool,
     text: bool,
     /// A drawing, a leaf, holds an element: not `:empty`.
@@ -96,6 +104,8 @@ pub struct HtmlTree<'d> {
     document: &'d Document,
     links: BudgetVec<Links>,
     order: BudgetVec<NodeId>,
+    /// The last element without a projected parent.
+    last_top: Option<NodeId>,
     state: &'d dyn StateProvider,
     scope: Option<NodeId>,
     descendants: core::ops::Range<usize>,
@@ -163,6 +173,7 @@ impl<'d> HtmlTree<'d> {
             document,
             links: BudgetVec::filled(budget, document.len(), Links::default())?,
             order: td_alloc::BudgetVec::with_capacity(budget, document.len())?,
+            last_top: None,
             state,
             scope,
             descendants: 0..0,
@@ -190,7 +201,6 @@ impl<'d> HtmlTree<'d> {
             }
             _ => return Err(Error::InvalidTree),
         };
-        let mut last_top = None;
         while let Some(id) = next {
             work.step()?;
             let n = document.node(id).ok_or(Error::InvalidTree)?;
@@ -206,9 +216,7 @@ impl<'d> HtmlTree<'d> {
                     let previous = if let Some(parent) = parent {
                         tree.links.get(parent.index()).and_then(|l| l.last)
                     } else {
-                        let previous = last_top;
-                        last_top = Some(id);
-                        previous
+                        core::mem::replace(&mut tree.last_top, Some(id))
                     };
                     let link = tree.links.get_mut(id.index()).ok_or(Error::InvalidTree)?;
                     link.eligible = true;
@@ -296,7 +304,59 @@ impl<'d> HtmlTree<'d> {
         if scope.is_none() {
             tree.descendants.end = tree.order.len();
         }
+        tree.place(&mut work)?;
         Ok(tree)
+    }
+    /// Places every element among its siblings.
+    fn place(&mut self, work: &mut Work<'_>) -> Result<(), Error> {
+        self.place_siblings(self.order.first().copied(), work)?;
+        for at in 0..self.order.len() {
+            let parent = self.order.get(at).ok_or(Error::InvalidTree)?.index();
+            let first = self.links.get(parent).ok_or(Error::InvalidTree)?.first;
+            self.place_siblings(first, work)?;
+        }
+        Ok(())
+    }
+    /// Places `first` and the siblings after it, visiting each twice: a
+    /// place from the last needs the count of its type.
+    fn place_siblings(&mut self, first: Option<NodeId>, work: &mut Work<'_>) -> Result<(), Error> {
+        let mut types = [("", 0u32); MAX_PLACED_TYPES];
+        let mut place = 0;
+        let mut next = first;
+        let document = self.document;
+        while let Some(id) = next {
+            work.step()?;
+            place += 1;
+            let element = document.node(id).and_then(|n| n.element());
+            let tag = element.ok_or(Error::InvalidTree)?.name.as_str();
+            let known = types
+                .iter_mut()
+                .enumerate()
+                .find(|(_, (name, count))| *count == 0 || name.eq_ignore_ascii_case(tag));
+            let link = self.links.get_mut(id.index()).ok_or(Error::InvalidTree)?;
+            link.place = place;
+            if let Some((at, (name, count))) = known {
+                *name = tag;
+                *count += 1;
+                link.typed = *count;
+                // Which type, until its count is known.
+                link.typed_back = at as u32;
+            }
+            next = link.next;
+        }
+        next = first;
+        while let Some(id) = next {
+            work.step()?;
+            let link = self.links.get_mut(id.index()).ok_or(Error::InvalidTree)?;
+            if link.typed != 0 {
+                let (_, count) = types
+                    .get(link.typed_back as usize)
+                    .ok_or(Error::InvalidTree)?;
+                link.typed_back = count - link.typed + 1;
+            }
+            next = link.next;
+        }
+        Ok(())
     }
     /// Projected strict descendants of the query receiver in tree order.
     pub fn candidates(&self) -> impl Iterator<Item = ElementRef<'_, 'd>> {
@@ -404,6 +464,23 @@ impl<'t, 'd> Element for ElementRef<'t, 'd> {
     fn next_sibling(&self) -> Option<Self> {
         self.tree
             .element(self.tree.links.get(self.id.index())?.next?)
+    }
+    fn place(&self, reverse: bool, of_type: bool) -> Option<u32> {
+        let links = &self.tree.links;
+        let link = links.get(self.id.index())?;
+        let place = match (of_type, reverse) {
+            (false, false) => link.place,
+            (false, true) => {
+                let last = match link.parent {
+                    Some(parent) => links.get(parent.index())?.last?,
+                    None => self.tree.last_top?,
+                };
+                links.get(last.index())?.place.checked_sub(link.place)? + 1
+            }
+            (true, false) => link.typed,
+            (true, true) => link.typed_back,
+        };
+        (place != 0).then_some(place)
     }
     fn first_child(&self) -> Option<Self> {
         self.tree

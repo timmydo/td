@@ -76,7 +76,10 @@ from the document API.
 
 `ElementRef` implements `td_css::selectors::Element`. Parent, previous/next
 sibling and first-child queries are element-only, excluding text and
-comments. `has_text` observes nonempty direct text children, including
+comments. `place` answers an element's place among its siblings from
+either end, and among those of its type where its parent's children are
+of at most `MAX_PLACED_TYPES`, 16, types; children of any type past the
+first 16 td-css counts by walking. `has_text` observes nonempty direct text children, including
 whitespace; comments do not count. HTML names and unnamespaced attributes
 come from the parser. `attribute` finds an HTML element's attribute by
 its name ASCII case-insensitively, td-html's names for one being
@@ -114,19 +117,21 @@ comment, text, fragment and detached nodes. Membership/link storage has
 one fixed entry per arena node, and a second preallocated vector holds
 HTML element IDs in document order. These arrays are admitted before
 allocation. `MAX_INDEX_BYTES` is the sum of their maximum payloads:
-7 MiB on the current target (24-byte link entry plus a 4-byte NodeId),
+10 MiB on the current target (36-byte link entry plus a 4-byte NodeId),
 excluding allocator metadata, the index object and the borrowed document.
 `index_bytes()` reports the actual allocated array capacity cost.
 
-Construction walks the ordinary document links once and charges each
-visited node and ancestor ascent to `MAX_INDEX_WORK`, twice
+Construction walks the ordinary document links once, then visits each
+element twice to place it among its siblings, its name compared with at
+most `MAX_PLACED_TYPES` others, and charges each visited node, ancestor
+ascent and element placed to `MAX_INDEX_WORK`, four times
 `MAX_INDEX_NODES`. Refusal returns `Error::{Nodes, Work, InvalidTree}` or `Error::Memory`
 with td-alloc's limit/overflow/allocator error and
 no partial index. The immutable Document API cannot construct invalid or
 cyclic links, but index lookups still validate IDs. No recursion, unsafe
 code, unchecked indexing or production panic is used.
 
-Selector navigation and text-presence callbacks are constant-time. They
+Selector navigation, place and text-presence callbacks are constant-time. They
 never scan arbitrarily many comments or text nodes between elements.
 Attribute lookup visits at most td-html's `MAX_ATTRIBUTES_PER_TAG` (256)
 entries; that bound also applies after repeated html/body tags merge

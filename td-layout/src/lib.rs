@@ -94,7 +94,10 @@ impl From<td_css::Error> for Error {
 }
 impl From<td_dom::Error> for Error {
     fn from(value: td_dom::Error) -> Self {
-        Self::Tree(value)
+        match value {
+            td_dom::Error::Memory(e) => Self::Memory(e),
+            value => Self::Tree(value),
+        }
     }
 }
 #[derive(Clone, Copy, Debug)]

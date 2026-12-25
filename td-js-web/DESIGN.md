@@ -1162,7 +1162,7 @@ corresponding wrappers.
 Invalid or unsupported selectors outside forgiving lists throw
 SyntaxError. A td-css resource limit throws RangeError and allocation
 failure terminates the task. Each query charges input conversion and
-parsing by string length, four steps per document slot to cover
+parsing by string length, six steps per document slot to cover
 initialization, template exclusion and index construction, one more
 per slot up to MAX_DEPTH for the root walk, and the steps each
 candidate's test used. Each candidate has a td-css MAX_MATCH_STEPS

@@ -7,6 +7,7 @@
 use super::*;
 use td_css::cascade::{Origin, StyleSet, HTML_UA_CSS};
 use td_css::values::{Color, ComputedStyle, ComputedValue as V, Length, Property};
+use td_html::document::mutable::Fuel;
 fn subject<'t, 'd>(tree: &'t HtmlTree<'d>, id: &str) -> ElementRef<'t, 'd> {
     tree.elements()
         .find(|e| e.attribute("id") == Some(id))
@@ -360,7 +361,6 @@ fn page_budget_keeps_overlapping_indexes_admitted() {
 
 #[test]
 fn live_queries_keep_scope_separate_from_the_document_root() {
-    use td_html::document::mutable::Fuel;
     let doc =
         td_html::document::parse("<main id=m><i></i><div id=d><b></b><p></p></div><a></a></main>")
             .unwrap();
@@ -444,7 +444,7 @@ fn ordinary_fragment_siblings_and_cancellation() {
     let i = subject(&tree, "i").node_id();
     drop(tree);
     let mut live = MutableDocument::new(doc, Default::default()).unwrap();
-    let mut fuel = td_html::document::mutable::Fuel::new(5000);
+    let mut fuel = Fuel::new(5000);
     let f = live.create_fragment(&mut fuel).unwrap();
     live.append_child(f, b, &mut fuel).unwrap();
     live.append_child(f, i, &mut fuel).unwrap();
@@ -464,3 +464,5 @@ fn ordinary_fragment_siblings_and_cancellation() {
     assert!(second.is_scope() && !second.is_root());
     assert_eq!(query.candidates().count(), 1);
 }
+
+mod places;

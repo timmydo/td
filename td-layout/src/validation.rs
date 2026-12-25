@@ -390,9 +390,7 @@ mod tests {
                 assert!(
                     matches!(
                         error,
-                        Error::Memory(Allocation)
-                            | Error::Tree(td_dom::Error::Memory(Allocation))
-                            | Error::Css(td_css::Error::Memory(Allocation))
+                        Error::Memory(Allocation) | Error::Css(td_css::Error::Memory(Allocation))
                     ),
                     "{error:?}"
                 );
