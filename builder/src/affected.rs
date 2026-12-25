@@ -17509,30 +17509,42 @@ mod tests {
             gate_tokens: 2,
         };
         let pool = TokenPool::create(&dir.join("tokens"), &budget).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let late = || std::time::Instant::now() > deadline;
+        // Each wait has its own minute, which only a broken run uses up.
+        let within = || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            move || std::time::Instant::now() > deadline
+        };
         let wait = |ready: &dyn Fn() -> bool| {
+            let late = within();
             while !ready() && !late() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             ready()
         };
+        // The last refusal, for the failure message.
+        let refusal = std::sync::Mutex::new(String::new());
+        let ask = |tokens, late: &dyn Fn() -> bool| {
+            let permit = pool.acquire(tokens, 0, late);
+            permit.map_err(|why| *refusal.lock().unwrap() = why).ok()
+        };
         let loans = AtomicUsize::new(0);
         let borrow = |tokens| {
             assert_eq!(tokens, 4);
             loans.fetch_add(1, Ordering::Relaxed);
-            pool.acquire(1, 0, &late).ok()
+            ask(1, &within())
         };
         let shared = shared_jobs::SharedJobs::new(&allocation::Alloc::UNLIMITED).unwrap();
         let hold = "path=${CARGO_MAKEFLAGS##*fifo:}; test $CARGO_BUILD_JOBS = 2; \
-                    head -c 4 \"$path\" > held; touch took; \
+                    head -c 3 \"$path\" > held; touch three; \
+                    until [ -e more ]; do sleep 0.01; done; \
+                    head -c 1 \"$path\" >> held; touch took; \
                     until [ -e give ]; do sleep 0.01; done; cat held > \"$path\"; \
                     until [ -e end ]; do sleep 0.01; done; : --manifest-path a/Cargo.toml";
         let mut cmds = vec![hold.to_string()];
         cmds.extend((0..4).map(|i| {
             format!("until [ -e took ]; do sleep 0.01; done; touch ran-{i}; : --manifest-path b{i}/Cargo.toml")
         }));
-        let (three_early, took, ran, kept, returned, code) = std::thread::scope(|scope| {
+        let (three, fourth, took, ran, kept, returned, code) = std::thread::scope(|scope| {
             let run = scope.spawn(|| {
                 run_cargo_groups_on(
                     &allocation::Alloc::UNLIMITED,
@@ -17551,9 +17563,11 @@ mod tests {
                     }),
                 )
             });
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let three_early = dir.join("took").exists();
+            // With three jobs in the command's hands, none is left to share.
+            let three = wait(&|| dir.join("three").exists());
+            let fourth = shared.take(1);
             shared.add(1);
+            std::fs::write(dir.join("more"), b"").unwrap();
             let took = wait(&|| dir.join("took").exists());
             if !took {
                 // Let the commands end, so the test fails rather than hangs.
@@ -17561,19 +17575,28 @@ mod tests {
                 std::fs::write(dir.join("took"), b"").unwrap();
             }
             let ran = wait(&|| (0..4).all(|i| dir.join(format!("ran-{i}")).exists()));
+            // Time for the other lanes to return a loan wrongly; too little
+            // on a slow host passes.
             std::thread::sleep(LOAN_POLL * 2);
             let kept = pool.acquire(2, 0, &|| true).is_err();
             std::fs::write(dir.join("give"), b"").unwrap();
-            let returned = wait(&|| pool.acquire(3, 0, &|| true).is_ok());
+            let returned = wait(&|| ask(3, &|| true).is_some());
             std::fs::write(dir.join("end"), b"").unwrap();
-            (three_early, took, ran, kept, returned, run.join().unwrap())
+            let code = run.join().unwrap();
+            (three, fourth, took, ran, kept, returned, code)
         });
-        assert!(!three_early, "three jobs are not four");
+        let why = refusal.into_inner().unwrap();
+        assert!(three, "the lanes did not share three jobs: {why:?}");
+        assert!(!fourth, "the lanes shared a fourth job");
         assert!(took, "the command never had four jobs");
         assert!(ran, "the other lanes stopped");
         assert!(kept, "a loan was returned while its job was in use");
-        assert_eq!(loans.load(Ordering::Relaxed), 2, "a loan was renewed");
-        assert!(returned, "a loan outlived its job");
+        assert_eq!(
+            loans.load(Ordering::Relaxed),
+            2,
+            "loans asked for; last refusal: {why:?}"
+        );
+        assert!(returned, "a loan outlived its job: {why}");
         assert_eq!(code, 0);
         assert!(shared.take(2) && !shared.take(1), "two loans took one each");
     }
@@ -17602,7 +17625,7 @@ mod tests {
                 gate_tokens: 2,
             };
             let pool = TokenPool::create(&dir.join("tokens"), &budget).unwrap();
-            // Refused by count, so memory pressure here only delays a loan.
+            // Refused by count, never by a wait for tokens.
             let left = std::sync::atomic::AtomicUsize::new(if alone { tokens } else { 0 });
             let borrow = |tokens| {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -17641,10 +17664,8 @@ mod tests {
             });
             assert!(gained, "alone {alone}, {tokens} tokens: no job to share");
             assert_eq!(code, 0);
-            assert!(
-                pool.acquire(tokens, 0, &late).is_ok(),
-                "a loan outlived the run"
-            );
+            let back = pool.acquire(tokens, 0, &late);
+            assert!(back.is_ok(), "a loan outlived the run: {back:?}");
         }
     }
 

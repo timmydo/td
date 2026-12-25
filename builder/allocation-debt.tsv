@@ -37,7 +37,7 @@ builder/src/check_loop.rs	allocating-conversion	49
 builder/src/check_loop.rs	allocation-macro	23
 builder/src/check_loop.rs	unchecked-growth-or-clone	29
 builder/src/check_memory.rs	allocating-constructor	2
-builder/src/check_memory.rs	allocating-conversion	35
+builder/src/check_memory.rs	allocating-conversion	34
 builder/src/check_memory.rs	allocation-macro	34
 builder/src/check_memory.rs	unchecked-growth-or-clone	17
 builder/src/crypto_api.rs	allocating-conversion	36

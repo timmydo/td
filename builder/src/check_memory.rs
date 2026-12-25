@@ -147,6 +147,8 @@ pub struct TokenPool {
     dir: PathBuf,
     count: usize,
     reserve_bytes: u64,
+    /// What the host lends now beyond a reserve (`lendable_bytes`).
+    lendable: fn(u64) -> u64,
 }
 
 impl TokenPool {
@@ -189,6 +191,12 @@ impl TokenPool {
             dir: dir.to_path_buf(),
             count: budget.token_count,
             reserve_bytes: budget.reserve_bytes,
+            // A test holds who gets the tokens, not whether the tests
+            // beside it leave this host memory to back them.
+            lendable: match cfg!(test) {
+                true => |_| u64::MAX,
+                false => lendable_bytes,
+            },
         })
     }
 
@@ -211,6 +219,7 @@ impl TokenPool {
             dir,
             count,
             reserve_bytes,
+            lendable: lendable_bytes,
         })
     }
 
@@ -235,10 +244,31 @@ impl TokenPool {
                 return Ok(permit);
             }
             if aborted() {
-                return Err("memory grant cancelled before admission".to_string());
+                return Err(self.refusal(minimum));
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// Why `tokens` were just refused, as far as the host still says.
+    fn refusal(&self, tokens: usize) -> String {
+        use td_engine::allocation::{format_in, Alloc};
+        let lent = (self.lendable)(self.reserve_bytes) / TOKEN_BYTES;
+        let refused = "memory grant cancelled before admission";
+        let any = Alloc::UNLIMITED;
+        match lent < tokens as u64 {
+            true => format_in(
+                &any,
+                format_args!(
+                    "{refused}: the host's memory pays for {lent} of {tokens} token(s) now"
+                ),
+            ),
+            false => format_in(
+                &any,
+                format_args!("{refused}: fewer than {tokens} token(s) are free"),
+            ),
+        }
+        .unwrap_or_default()
     }
 
     /// One admission: `minimum` to `tokens` tokens, leaving `leave_free`,
@@ -287,7 +317,9 @@ impl TokenPool {
                 Ok(false) => {
                     drop(admission);
                     if aborted() {
-                        return Err("memory grant cancelled before admission".to_string());
+                        return Err(
+                            "memory grant cancelled before admission: the pool is busy".to_string()
+                        );
                     }
                     std::thread::sleep(Duration::from_millis(20));
                     continue;
@@ -310,9 +342,8 @@ impl TokenPool {
                 }
             }
             let available = self.count.saturating_sub(locked_elsewhere + leave_free);
-            let memory_tokens = memory_admission_bytes(self.reserve_bytes)
-                .map(|bytes| usize::try_from(bytes / TOKEN_BYTES).unwrap_or(usize::MAX))
-                .unwrap_or(0);
+            let memory_tokens = (self.lendable)(self.reserve_bytes) / TOKEN_BYTES;
+            let memory_tokens = usize::try_from(memory_tokens).unwrap_or(usize::MAX);
             let width = if compiler_base == 0 {
                 available.min(memory_tokens)
             } else {
@@ -320,10 +351,7 @@ impl TokenPool {
             };
             held.truncate(width);
             let requested_bytes = (held.len() as u64).saturating_mul(TOKEN_BYTES);
-            let pressure_ok = memory_psi_some_avg10()
-                .map(|pressure| pressure < MEMORY_PSI_LIMIT)
-                .unwrap_or(true);
-            if held.len() >= minimum && pressure_ok {
+            if held.len() >= minimum {
                 drop(admission);
                 return Ok(Some(MemoryPermit {
                     _files: held,
@@ -667,6 +695,17 @@ pub fn emergency_memory_available(global_emergency: u64) -> Option<bool> {
     Some(true)
 }
 
+/// What the host can lend now beyond `reserve`: nothing under pressure.
+fn lendable_bytes(reserve: u64) -> u64 {
+    let calm = memory_psi_some_avg10()
+        .map(|pressure| pressure < MEMORY_PSI_LIMIT)
+        .unwrap_or(true);
+    match calm {
+        true => memory_admission_bytes(reserve).unwrap_or(0),
+        false => 0,
+    }
+}
+
 fn memory_admission_bytes(global_reserve: u64) -> Option<u64> {
     let mut available = meminfo_value_bytes("MemAvailable:")?.saturating_sub(global_reserve);
     if let Some(nodes) = current_cgroup_ancestors() {
@@ -995,7 +1034,6 @@ mod tests {
             let (count, base) = (budget.token_count, budget.base_tokens);
             assert_eq!((count, base, budget.gate_tokens), pool);
             let temp = crate::test_temp::TempDir::new("td-guest-pool").unwrap();
-            // This machine need not have a guest's memory free.
             budget.reserve_bytes = 0;
             let pool = TokenPool::create(&temp, &budget).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -1027,6 +1065,40 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_is_no_wider_than_what_the_host_lends_beyond_the_reserve() {
+        let temp = crate::test_temp::TempDir::new("td-lendable").unwrap();
+        let budget = HostBudget {
+            work_bytes: 6 * TOKEN_BYTES,
+            reserve_bytes: 3 * TOKEN_BYTES,
+            token_count: 6,
+            base_tokens: 1,
+            gate_tokens: 2,
+        };
+        let mut pool = TokenPool::create(&temp, &budget).unwrap();
+        // A sibling test's forked child can hold copies of the locks, so a
+        // grant shorter than expected is asked again.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let late = || std::time::Instant::now() > deadline;
+        pool.lendable = |reserve| {
+            assert_eq!(reserve, 3 * TOKEN_BYTES);
+            3 * TOKEN_BYTES - 1
+        };
+        assert!(pool.admit(3, 3, 0, &late).unwrap().is_none());
+        let grant = loop {
+            match pool.admit(1, 6, 0, &late).unwrap() {
+                Some(grant) if grant.bytes() == 2 * TOKEN_BYTES => break grant,
+                shorter => assert!(!late(), "{shorter:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(grant);
+        pool.lendable = |_| 0;
+        assert!(pool.admit(1, 1, 0, &late).unwrap().is_none());
+        let refused = pool.acquire(1, 0, &|| true).unwrap_err();
+        assert!(refused.contains("pays for 0 of 1 token"), "{refused}");
+    }
+
+    #[test]
     fn large_pool_admits_and_releases_tokens_past_the_old_limit() {
         let temp = crate::test_temp::TempDir::new("td-large-pool").unwrap();
         let mut budget = HostBudget::from_observed(128 * GIB, &[]).unwrap();
@@ -1034,7 +1106,6 @@ mod tests {
         let pool = TokenPool::create(&temp, &budget).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let late = || std::time::Instant::now() > deadline;
-        // Only one token needs real memory headroom on the test machine.
         let last = pool.dir.join("token-95");
         let lock = File::open(last).unwrap();
         assert!(crate::sys::flock_try_exclusive(lock.as_raw_fd()).unwrap());
