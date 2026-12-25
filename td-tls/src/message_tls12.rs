@@ -140,6 +140,10 @@ impl<'a> ServerKeyExchange<'a> {
         let share = rest.run8()?;
         let length = body.len() - rest.rest().len();
         let params = body.get(..length).ok_or(Error::Decode)?;
+        // No group has a share so long.
+        if params.len() > MAX_PARAMS {
+            return Err(Error::Illegal);
+        }
         let scheme = rest.u16()?;
         let signature = rest.run16()?;
         rest.end()?;

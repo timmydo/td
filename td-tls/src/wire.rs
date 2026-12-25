@@ -1,7 +1,7 @@
 //! What a handshake holds apart from its state, so that a state can be spent
 //! while an error still finds the keys its alert goes out under.
 use super::codec::Writer;
-use super::connection::{alert, MAX_QUIET};
+use super::connection::{alert, Failure, MAX_QUIET};
 use super::joiner::Joiner;
 use super::message::FINISHED;
 use super::prf::MasterSecret;
@@ -19,6 +19,12 @@ pub(crate) struct Wire<S> {
     /// What opens the peer's records from its ChangeCipherSpec on.
     pub(crate) next: Option<Opener>,
     pub(crate) sealer: Option<Sealer>,
+    /// Whether the ChangeCipherSpec that goes before a TLS 1.3 client's first
+    /// protected record is still to be sent.
+    pub(crate) unannounced: bool,
+    /// Whether this is a client that would take a TLS 1.2 server and does not
+    /// know yet if it has one.
+    pub(crate) undecided: bool,
     /// Whether the peer may yet send an alert in the clear though this side
     /// has keys: a client that refuses the ServerHello has none.
     hears_plain: bool,
@@ -39,6 +45,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
             opener: None,
             next: None,
             sealer: None,
+            unannounced: false,
+            undecided: false,
             hears_plain,
             quiet: 0,
             last: false,
@@ -46,6 +54,19 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
             #[cfg(test)]
             fail_after: None,
         }
+    }
+
+    /// The failure that ends the handshake. Its alert can be the first record
+    /// this side protects, which a middlebox lets by no more than another.
+    pub(crate) fn failure(&mut self, error: Error, out: &mut [u8]) -> Failure {
+        let before = match self.unannounced && error.alert().is_some() {
+            true => record::compatibility(out).unwrap_or(0),
+            false => 0,
+        };
+        let rest = out.get_mut(before..).unwrap_or_default();
+        let mut failure = Failure::new(error, self.sealer.as_mut(), rest);
+        failure.written += before;
+        failure
     }
 
     /// Asked of a message after which the keys change or this side speaks: no
@@ -85,9 +106,13 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Wire<S> {
         if !self.joiner.is_idle() {
             return Err(Error::Unexpected);
         }
+        let version = match self.undecided {
+            true => Version::Tls12,
+            false => self.version,
+        };
         match kind {
             Kind::ChangeCipherSpec if *content == *COMPATIBILITY => {}
-            Kind::Alert if alert(content, self.version)? => return Err(Error::Closed),
+            Kind::Alert if alert(content, version)? => return Err(Error::Closed),
             Kind::Alert => {}
             _ => return Err(Error::Unexpected),
         }

@@ -534,7 +534,12 @@ fn a_retry_settles_the_version() {
     .unwrap();
     let length = w.len();
     let retry = &retry[..length];
-    let (handshake, second) = feed(handshake, &[plain(Kind::Handshake, retry)]).unwrap();
+    let retry = plain(Kind::Handshake, retry);
+    let (warned, _) = feed(handshake, std::slice::from_ref(&retry)).unwrap();
+    let warned = feed(warned.ok().unwrap(), &[plain(Kind::Alert, &[1, 112])]);
+    assert_eq!(warned.map(|_| ()).unwrap_err().0, Error::Alert(112));
+    let (handshake, _) = start("host.example", Version::Tls12, Alpn::None);
+    let (handshake, second) = feed(handshake, &[retry]).unwrap();
     let second = records(&second.unwrap()).remove(1);
     let refused = Script::new().play_from(handshake.ok().unwrap(), &second);
     assert_eq!(refused.map(|_| ()).unwrap_err().0, Error::Illegal);
@@ -620,6 +625,8 @@ fn an_exchange_is_judged_whole() {
     assert_eq!(exchange(|p| drop(p.splice(3.., [31; 32]))), Error::Illegal);
     assert_eq!(exchange(|p| drop(p.splice(3.., [33; 34]))), Error::Illegal);
     assert_eq!(exchange(|p| drop(p.splice(3.., [0]))), Error::Illegal);
+    // Longer than any group's.
+    assert_eq!(exchange(|p| drop(p.splice(3.., [98; 99]))), Error::Illegal);
     assert_eq!(exchange(|p| p[4..].fill(0)), Error::Illegal);
     let compressed = Script {
         group: Group::P256,
@@ -678,7 +685,7 @@ fn every_message_in_its_order() {
         assert_eq!(flight(*change), Error::Unexpected, "{at}");
     }
     assert_eq!(flight(|m| drop(m.pop())), Error::Closed);
-    assert_eq!(flight(|m| m[3] = message(14, &[0])), Error::Limit);
+    assert_eq!(flight(|m| m[3] = message(14, &[0])), Error::Decode);
     assert_eq!(flight(|m| m[1] = message(11, &run(3, &[]))), Error::Decode);
     // TLS 1.3's form of the same list.
     let newer = |m: &mut Messages| m[1] = message(11, &[&[0], &m[1][4..]].concat());
@@ -720,6 +727,30 @@ fn a_certificate_asked_for_is_refused_politely() {
         };
         assert_eq!(script.error(), Error::Decode, "{at}");
     }
+}
+
+/// Servers without a name for the client's say so with a warning, some before
+/// their hello (RFC 6066 3). What a TLS 1.3 server warns of ends it.
+#[test]
+fn a_warning_before_the_hello_is_let_by() {
+    let warned = |oldest, content: &[u8], count| {
+        let (handshake, hello) = start("host.example", oldest, Alpn::None);
+        let mut script = Script::new();
+        let mut records = vec![plain(Kind::Alert, content); count];
+        let flight = script.messages(&hello).concat();
+        records.push(plain(Kind::Handshake, &flight));
+        feed(handshake, &records)
+            .map(|_| ())
+            .map_err(|(error, _)| error)
+    };
+    let unnamed = [1, 112];
+    assert_eq!(warned(Version::Tls12, &unnamed, 1), Ok(()));
+    assert_eq!(warned(Version::Tls12, &unnamed, 32), Ok(()));
+    assert_eq!(warned(Version::Tls12, &unnamed, 33), Err(Error::Limit));
+    let fatal = warned(Version::Tls12, &[2, 112], 1);
+    assert_eq!(fatal, Err(Error::Alert(112)));
+    let newer = warned(Version::Tls13, &unnamed, 1);
+    assert_eq!(newer, Err(Error::Alert(112)));
 }
 
 #[test]

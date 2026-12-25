@@ -97,8 +97,6 @@ struct Agreed {
     transcript: Transcript,
     host: Host,
     alpn: Alpn,
-    /// Whether the compatibility message has gone out.
-    compatible: bool,
 }
 
 /// Named by the message each waits for.
@@ -184,8 +182,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> ClientHandshake<S> {
             entropy,
         };
         let written = offer.write(&[], 1, out)?;
+        let mut wire = Wire::new(storage, false);
+        wire.undecided = oldest == Version::Tls12;
         let handshake = Self {
-            wire: Wire::new(storage, false),
+            wire,
             state: State::ServerHello {
                 offer,
                 retried: None,
@@ -223,7 +223,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> ClientHandshake<S> {
                 },
                 wire.written,
             )),
-            Err(error) => Err(Failure::new(error, wire.sealer.as_mut(), out)),
+            Err(error) => Err(wire.failure(error, out)),
         }
     }
 }
@@ -358,6 +358,7 @@ impl Offer {
         if hello != ServerHello::Older {
             wire.must_end()?;
         }
+        wire.undecided = false;
         match hello {
             ServerHello::Older if self.oldest == Version::Tls13 => Err(Error::Version),
             // It has asked for a TLS 1.3 hello already.
@@ -404,13 +405,13 @@ impl Offer {
                 } = HandshakeSecrets::new(suite, shared.as_bytes(), &transcript.digest()?)?;
                 wire.opener = Some(Opener::new(suite, server)?);
                 wire.sealer = Some(Sealer::new(suite, client)?);
+                wire.unannounced = retried.is_none();
                 Ok(State::EncryptedExtensions(Agreed {
                     suite,
                     master,
                     transcript,
                     host: self.host,
                     alpn: self.alpn,
-                    compatible: retried.is_some(),
                 }))
             }
         }
@@ -433,7 +434,7 @@ impl Agreed {
         self.transcript.update(wire.joiner.message());
         let application = self.master.application(&self.transcript.digest()?)?;
 
-        if !self.compatible {
+        if wire.unannounced {
             wire.emit(out, record::compatibility)?;
         }
         if asked {

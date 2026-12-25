@@ -39,8 +39,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Joiner<S> {
         };
         let [kind, high, middle, low] = *header;
         let length = Reader::new(&[high, middle, low]).u24()?;
-        if length > limit(kind)? {
-            return Err(Error::Limit);
+        match limit(kind)? {
+            // It has none in any form, so this is no matter of size.
+            0 if length > 0 => return Err(Error::Decode),
+            limit if length > limit => return Err(Error::Limit),
+            _ => {}
         }
         self.fill(input, HEADER + length)?;
         Ok(self.have == HEADER + length)

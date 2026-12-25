@@ -14,6 +14,7 @@ use super::super::suite::{Suite, Version};
 use super::super::Error;
 use super::mint::{self, Cert};
 use super::mutate::Mutator;
+use super::server::CCS;
 use super::sign::{Hash, How, Key};
 use super::{chain, deliver, extension, message, open, records, root, rounds, run, seal};
 use super::{chain_of, MISUSED, NOW, SESSION, SIGNATURES, SUITE};
@@ -902,8 +903,7 @@ fn other_records_during_the_handshake() {
 
 #[test]
 fn an_error_is_told_under_the_keys_in_force() {
-    let (handshake, hello) = start(Alpn::None);
-    let mut server = Server::new(SUITE, &hello);
+    let (handshake, _) = start(Alpn::None);
     let root = [];
     let trust = Trust {
         anchors: &root,
@@ -915,17 +915,31 @@ fn an_error_is_told_under_the_keys_in_force() {
     assert_eq!(failure.error, Error::Unexpected);
     assert_eq!(out[..failure.written], [21, 3, 3, 0, 2, 2, 10]);
 
-    let (handshake, _) = start(Alpn::None);
-    let (handshake, _) = more(handshake, &server.greet()).unwrap();
-    let message = server.message(&FINISHED);
-    let mut record = server.seal(Kind::Handshake, &message);
-    let failure = handshake
-        .receive(&mut record, &trust, &mut out)
-        .err()
-        .unwrap();
-    let opener = server.opener.as_mut().unwrap();
-    let told = open(opener, &out[..failure.written]);
-    assert_eq!(told, (Kind::Alert, vec![2, 10]));
+    // The ChangeCipherSpec goes before the first record under them, once.
+    for retried in [false, true] {
+        let (mut handshake, hello) = start(Alpn::None);
+        let mut server = Server::new(SUITE, &hello);
+        if retried {
+            let retry = server.retry(Some(Group::P256), &[]);
+            let (next, answer) = more(handshake, &retry).unwrap();
+            assert_eq!(answer[..CCS.len()], *CCS);
+            server.hear(&answer[CCS.len()..]);
+            handshake = next;
+        }
+        let (handshake, _) = more(handshake, &server.greet()).unwrap();
+        let message = server.message(&FINISHED);
+        let mut record = server.seal(Kind::Handshake, &message);
+        let failure = handshake
+            .receive(&mut record, &trust, &mut out)
+            .err()
+            .unwrap();
+        let mut told = &out[..failure.written];
+        if !retried {
+            told = told.strip_prefix(CCS).unwrap();
+        }
+        let told = open(server.opener.as_mut().unwrap(), told);
+        assert_eq!(told, (Kind::Alert, vec![2, 10]));
+    }
 
     let (handshake, _) = start(Alpn::None);
     let failure = receive(handshake, &[21, 3, 3, 0, 2, 2, 40]).err().unwrap();

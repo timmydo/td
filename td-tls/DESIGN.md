@@ -312,6 +312,11 @@ other is an unexpected message and ends it.
   client's first protected record: a client that refuses the ServerHello has
   no keys to say so with. It only ends the handshake, as closing the socket
   would.
+- A warning from a server that has not yet said hello, and may turn out to
+  speak TLS 1.2, is let by: some send one for a name they do not know
+  (RFC 6066 3).
+- A client's own ChangeCipherSpec goes before the first record it protects,
+  an alert too: a middlebox may let neither by without it.
 - Empty handshake and alert records are refused. A handshake message split
   over records may have nothing between its parts, and one that changes keys
   must end its record.
