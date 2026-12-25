@@ -295,24 +295,9 @@ impl<'s, 'sr, 'a> Service<'s, 'sr, 'a> {
         )
         .map_err(Failure::Before)?;
         sender.maintenance = Some(&maintenance);
-        let result = self.execute(&request, &mut sender, cache, headers);
-        let result = if self.responses.admission_stopped() {
-            Err(Error::WriterStopped)
-        } else {
-            match result {
-                Ok(()) => Ok(()),
-                Err(ApiError::Request(error)) => https_api::problem(&mut sender, error),
-                Err(ApiError::Io(error)) => Err(error),
-            }
-        };
-        result.map_err(|error| {
-            if sender.started {
-                Failure::Started(error)
-            } else {
-                Failure::Before(error)
-            }
-        })?;
-        Ok(sender.completion)
+        https_api::answer(sender, self.responses, |sender| {
+            self.execute(&request, sender, cache, headers)
+        })
     }
     fn send_download(
         &self,

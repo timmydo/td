@@ -52,6 +52,22 @@ impl Mailbox {
             subscribed: self.subscribed,
         }
     }
+    /// Whether this row can stand in a list that shows `identity`.
+    pub(crate) fn check(&self, identity: ViewIdentity) -> Result<(), Error> {
+        Row::Mailbox(self.row())
+            .validate_key(Key::Mailbox(self.id))
+            .map_err(|_| Error::Integrity)?;
+        let counts = &self.counts;
+        if self.changed > identity.committed_sequence.number()
+            || counts.unread_emails > counts.total_emails
+            || counts.total_threads > counts.total_emails
+            || counts.unread_threads > counts.total_threads
+            || counts.unread_threads > counts.unread_emails
+        {
+            return Err(Error::Integrity);
+        }
+        Ok(())
+    }
 }
 
 /// Detached results from one closed snapshot. Neither the device ID nor this
@@ -188,19 +204,9 @@ fn decode(row: &crate::postgres_probe::Row, identity: ViewIdentity) -> Result<Ma
     if !matches!(subscribed, 0 | 1) {
         return Err(Error::Integrity);
     }
-    let borrowed = MailboxRow {
-        name,
-        parent,
-        role,
-        sort_order: u32::try_from(order).map_err(|_| Error::Integrity)?,
-        subscribed: subscribed == 1,
-    };
-    Row::Mailbox(borrowed)
-        .validate_key(Key::Mailbox(id))
-        .map_err(|_| Error::Integrity)?;
     let changed = sequence_from_row(row, 6)?;
     let valid: bool = row.try_get(11).map_err(|_| Error::Integrity)?;
-    if changed > identity.committed_sequence.number() || !valid {
+    if !valid {
         return Err(Error::Integrity);
     }
     let count = |column| -> Result<u64, Error> {
@@ -215,26 +221,21 @@ fn decode(row: &crate::postgres_probe::Row, identity: ViewIdentity) -> Result<Ma
         total_threads: count(9usize)?,
         unread_threads: count(10usize)?,
     };
-    if counts.unread_emails > counts.total_emails
-        || counts.total_threads > counts.total_emails
-        || counts.unread_threads > counts.total_threads
-        || counts.unread_threads > counts.unread_emails
-    {
-        return Err(Error::Integrity);
-    }
-    Ok(Mailbox {
+    let mailbox = Mailbox {
         id,
         name: text(name)?,
         parent,
         role: role.map(text).transpose()?,
-        sort_order: borrowed.sort_order,
-        subscribed: borrowed.subscribed,
+        sort_order: u32::try_from(order).map_err(|_| Error::Integrity)?,
+        subscribed: subscribed == 1,
         changed,
         counts,
-    })
+    };
+    mailbox.check(identity)?;
+    Ok(mailbox)
 }
 
-fn hierarchy(mailboxes: &[Mailbox]) -> Result<(), Error> {
+pub(crate) fn hierarchy(mailboxes: &[Mailbox]) -> Result<(), Error> {
     let ids: Vec<_> = mailboxes.iter().map(|m| (m.id, m.parent)).collect();
     hierarchy_ids(&ids)
 }

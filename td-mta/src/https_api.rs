@@ -3,6 +3,7 @@ use crate::{
     admission::timers::{self, TimeoutPlan},
     bounded::TextBuffer,
     http_request::{self, BodyReader, Framing, QUANTUM},
+    https_download::Failure,
     https_exchange::Sender,
     ids::DeviceId,
     jmap_request::{self, dispatch, response},
@@ -287,6 +288,31 @@ impl<'a> Exchange<'a> {
         sender.check()?;
         Ok((plan.finish().map_err(|_| Error::Capacity)?, execution))
     }
+}
+/// Run one API request and answer what is wrong with it.
+pub(crate) fn answer<'io>(
+    mut sender: Sender<'io>,
+    responses: &crate::store_fs::ResponseCoordinator<'_, '_>,
+    execute: impl FnOnce(&mut Sender<'io>) -> Result<(), ApiError>,
+) -> Result<Completion, Failure> {
+    let result = execute(&mut sender);
+    let result = if responses.admission_stopped() {
+        Err(Error::WriterStopped)
+    } else {
+        match result {
+            Ok(()) => Ok(()),
+            Err(ApiError::Request(error)) => problem(&mut sender, error),
+            Err(ApiError::Io(error)) => Err(error),
+        }
+    };
+    result.map_err(|error| {
+        if sender.started {
+            Failure::Started(error)
+        } else {
+            Failure::Before(error)
+        }
+    })?;
+    Ok(sender.completion)
 }
 pub(crate) fn send_response(
     mut complete: dispatch::Completed<'_, '_, '_, '_, '_>,

@@ -500,7 +500,7 @@ impl MailRead for crate::storage::read::Snapshot<'_> {
     fn email_body(
         &mut self,
         email: crate::ids::EmailId,
-        projection: email_get::BodyProjection<'_>,
+        mut projection: email_get::BodyProjection<'_>,
         output: &mut dyn EmailOutput,
     ) -> Result<(), Error> {
         let metadata = self
@@ -609,21 +609,7 @@ impl MailRead for crate::storage::read::Snapshot<'_> {
             if metadata.body.length > crate::storage::body::MAX_BODY_BYTES {
                 return Err(Error::StorageCapacity);
             }
-            let turns = metadata.body.length.div_ceil(4096);
-            for _ in 0..turns {
-                output.admit()?;
-            }
-            projection
-                .work
-                .charge(
-                    projection.clock.monotonic().map_err(Error::Storage)?,
-                    crate::admission::work::Charge {
-                        io_bytes: turns.checked_mul(4096).ok_or(Error::StorageCapacity)?,
-                        records: turns,
-                        ..Default::default()
-                    },
-                )
-                .map_err(projection_stop)?;
+            admit_body(metadata.body.length, &mut projection, output)?;
             let mut capture = if projection.selection.headers_only() {
                 cache
                     .as_deref_mut()
@@ -672,6 +658,28 @@ impl MailRead for crate::storage::read::Snapshot<'_> {
         self.header_cache = cache;
         result
     }
+}
+/// Charge the work of reading a body of `length` bytes.
+fn admit_body(
+    length: u64,
+    projection: &mut email_get::BodyProjection<'_>,
+    output: &mut dyn EmailOutput,
+) -> Result<(), Error> {
+    let turns = length.div_ceil(4096);
+    for _ in 0..turns {
+        output.admit()?;
+    }
+    projection
+        .work
+        .charge(
+            projection.clock.monotonic().map_err(Error::Storage)?,
+            crate::admission::work::Charge {
+                io_bytes: turns.checked_mul(4096).ok_or(Error::StorageCapacity)?,
+                records: turns,
+                ..Default::default()
+            },
+        )
+        .map_err(projection_stop)
 }
 fn projection_stop(stop: crate::admission::work::Stop) -> Error {
     match stop {
