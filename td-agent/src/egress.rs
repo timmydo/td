@@ -1300,9 +1300,14 @@ mod tests {
             written += 1;
             assert!(written < 10_000, "the pipe never filled");
         }
-        let began = std::time::Instant::now();
-        assert!(pipe.frame(b"x").is_err());
-        assert!(began.elapsed() < Duration::from_millis(50));
+        // Another write holds the turn: one that waited for it would not
+        // end before this test does.
+        let turn = pipe.writer.lock().unwrap();
+        let (refused, answer) = mpsc::channel();
+        let late = Arc::clone(&pipe);
+        std::thread::spawn(move || refused.send(late.frame(b"x").is_err()));
+        assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(true));
+        drop(turn);
     }
 
     /// A tool host that reads a little now and then never stretches a

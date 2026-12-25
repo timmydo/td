@@ -144,9 +144,16 @@ mod tests {
             Err(StreamError::TimedOut)
         );
         assert!(started.elapsed() >= Duration::from_millis(50));
-        let polled = Instant::now();
-        assert_eq!(socket.read(&mut byte, polled), Err(StreamError::TimedOut));
-        assert!(polled.elapsed() < Duration::from_millis(50));
+        // With no timeout on the socket and nothing sent, a poll that
+        // waited would never answer.
+        socket.0.set_read_timeout(None).unwrap();
+        let (answer, polled) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = socket.read(&mut [0], Instant::now());
+            let _ = answer.send((result, socket));
+        });
+        let (result, mut socket) = polled.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(result, Err(StreamError::TimedOut));
         (&far).write_all(b"x").unwrap();
         assert_eq!(socket.read(&mut byte, Instant::now()), Ok(1));
         assert_eq!(&byte, b"x");

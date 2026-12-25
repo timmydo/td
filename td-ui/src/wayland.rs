@@ -627,11 +627,12 @@ mod tests {
         connection.read_more().unwrap();
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(connection.take().unwrap().is_none());
-        // A zero wait with a waker is a probe, not a sleep.
+        // A zero wait with a waker is a probe: it keeps nothing of the ten
+        // seconds set before.
         connection.set_wait(Duration::ZERO);
         let start = Instant::now();
         connection.read_more().unwrap();
-        assert!(start.elapsed() < Duration::from_millis(50));
+        assert!(start.elapsed() < Duration::from_secs(5));
         // Drained: the next wait lasts until a thread wakes it.
         connection.set_wait(Duration::from_millis(50));
         let start = Instant::now();

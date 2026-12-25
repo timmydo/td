@@ -454,10 +454,10 @@ mod tests {
         f.worker.submit(Command::Prepare(intent())).unwrap();
         f.entered.recv_timeout(Duration::from_secs(3)).unwrap();
         let shared = Arc::clone(&f.worker.shared);
-        let now = Instant::now();
         drop(f.worker);
-        assert!(now.elapsed() < Duration::from_millis(100));
         assert_eq!(shared.active.load(Ordering::Acquire), 0);
+        // The worker is still there to take this: a drop that waited for
+        // it would have returned only once the stall had failed it.
         f.release.send(()).unwrap();
         let until = Instant::now() + Duration::from_secs(3);
         while Arc::strong_count(&shared) > 1 {

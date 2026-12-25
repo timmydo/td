@@ -237,10 +237,15 @@ mod tests {
             Err(io::ErrorKind::Interrupted.into())
         })
         .unwrap();
-        wait.recv_timeout(Duration::from_secs(2)).unwrap();
-        let start = Instant::now();
-        drop(worker);
-        assert!(start.elapsed() < Duration::from_millis(200));
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Only this test ends the stall, after the drop: a drop that waited
+        // for the collector would never return.
+        let (dropped, closed) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(worker);
+            dropped.send(()).unwrap();
+        });
+        closed.recv_timeout(Duration::from_secs(10)).unwrap();
         release.send(()).unwrap();
     }
     #[test]

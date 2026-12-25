@@ -1574,6 +1574,9 @@ mod tests {
         let mail = super::super::Mail::new();
         let (held, writer_holds) = std::sync::mpsc::channel();
         let mut own = None;
+        let (frames, first) = std::sync::mpsc::channel();
+        let limit = Some(Duration::from_secs(10));
+        peer.set_read_timeout(limit).unwrap();
         std::thread::scope(|sc| {
             let mut take = || {
                 Some(Own {
@@ -1584,17 +1587,21 @@ mod tests {
                 })
             };
             // Queued, the writer takes the slot at once, before this
-            // thread runs again, and holds it through its checkpoint,
-            // then posts its answer.
+            // thread runs again, and holds it until two keepalives have
+            // reached the peer, then posts its answer.
             let mut enqueue = || {
                 let held = held.clone();
                 let mail = &mail;
-                let slot = &slot;
+                let (slot, peer, frames) = (&slot, &peer, frames.clone());
                 sc.spawn(move || {
                     let _g = slot.lock().unwrap();
                     held.send(()).unwrap();
-                    std::thread::sleep(Duration::from_millis(450));
+                    let mut two = vec![0; 2 * keepalive_frame().len()];
+                    let mut peer = peer;
+                    let read = peer.read_exact(&mut two);
                     mail.post();
+                    read.unwrap();
+                    frames.send(two).unwrap();
                 });
                 writer_holds.recv().unwrap();
                 true
@@ -1617,12 +1624,11 @@ mod tests {
         let mut s = own.stream.take().unwrap();
         s.write_all(b"answer").unwrap();
         drop(s);
-        let mut got = Vec::new();
+        let mut got = first.recv().unwrap();
         peer.read_to_end(&mut got).unwrap();
         let k = keepalive_frame();
         let (frames, answer) = got.split_at(got.len() - 6);
         assert_eq!(answer, b"answer");
-        assert!(frames.len() >= 2 * k.len(), "{} bytes", frames.len());
         for f in frames.chunks(k.len()) {
             assert_eq!(f, &k[..]);
         }
@@ -1646,24 +1652,29 @@ mod tests {
         let mail = super::super::Mail::new();
         mail.arm();
         let asked = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
         std::thread::scope(|sc| {
-            let writer = sc.spawn(|| {
+            sc.spawn(|| {
                 while !asked.load(Ordering::SeqCst) {
                     std::thread::yield_now();
                 }
-                let t = Instant::now();
                 mail.post();
-                t.elapsed()
+                done.store(true, Ordering::SeqCst);
             });
-            // A keepalive's write to a slow reader, up to its limit.
+            // A keepalive's write to a slow reader: it ends only once the
+            // post has, which a post it held up never would.
+            let mut within = false;
             let posted = mail.wait(&mut || {
                 asked.store(true, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(400));
+                let t = Instant::now();
+                while !done.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(10) {
+                    std::thread::yield_now();
+                }
+                within = done.load(Ordering::SeqCst);
                 false
             });
             assert!(posted);
-            let took = writer.join().unwrap();
-            assert!(took < Duration::from_millis(200), "the post took {took:?}");
+            assert!(within, "the post waited for the keepalive");
         });
     }
 

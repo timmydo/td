@@ -746,6 +746,9 @@ pub(crate) struct ExecGate<'p, T> {
     pool: &'p [Mutex<T>],
     size: u32,
     roles: usize,
+    /// [`EXEC_WAIT`], but where a test lengthens it so that a wait ends
+    /// only by what it checks.
+    wait: Duration,
     /// Each role's cap and reserve.
     cap: [u32; ROLES_MAX],
     reserve: [u32; ROLES_MAX],
@@ -845,6 +848,7 @@ impl<'p, T> ExecGate<'p, T> {
             pool,
             size,
             roles: roles.len(),
+            wait: EXEC_WAIT,
             cap,
             reserve,
             state: Mutex::new(ExecState::default()),
@@ -915,7 +919,7 @@ impl<'p, T> ExecGate<'p, T> {
         // executor given back takes it, and a reading is a system call
         // on some clock sources (section 20).
         drop(st);
-        let cap = u64::try_from(EXEC_WAIT.as_nanos()).unwrap_or(u64::MAX);
+        let cap = u64::try_from(self.wait.as_nanos()).unwrap_or(u64::MAX);
         let mut now = now_ns();
         let until = deadline_ns.min(now.saturating_add(cap));
         st = lock(&self.state);
@@ -1302,6 +1306,16 @@ mod tests {
     /// it fails.
     const STALLED: Duration = Duration::from_secs(10);
 
+    /// A gate whose queries wait three times `STALLED`, not `EXEC_WAIT`:
+    /// a wake that never comes fails its test, where the end of a
+    /// shorter wait would find the executor free and hide it, and a
+    /// host holding a thread up fails none.
+    fn patient<'p, T>(c: &Config, pool: &'p [Mutex<T>]) -> ExecGate<'p, T> {
+        let mut gate = ExecGate::new(c.roles(), pool).unwrap();
+        gate.wait = 3 * STALLED;
+        gate
+    }
+
     /// Wait until `n` of role `r`'s queries wait; fail past `STALLED`.
     fn waiting<T>(gate: &ExecGate<'_, T>, r: usize, n: u32) {
         let t = Instant::now();
@@ -1339,38 +1353,44 @@ mod tests {
     fn a_query_waits_for_an_executor_within_its_deadline_and_the_cap() {
         let c = Config::parse("executors 1\nrole a group 1\n").unwrap();
         let pool = [Mutex::new(0u32)];
+        let real = clock(Instant::now());
+        // A far deadline: the cap ends the wait before it.
         let gate = ExecGate::new(c.roles(), &pool).unwrap();
-        let now = clock(Instant::now());
-        let held = gate.lease(0, &now, 0).unwrap();
-        // None free, the deadline passed: no wait.
-        let t = Instant::now();
-        assert!(gate.lease(0, &now, 0).is_none());
-        assert!(t.elapsed() < Duration::from_millis(20));
-        // A deadline 50 ms on ends it then.
-        let t = Instant::now();
-        assert!(gate.lease(0, &now, now() + 50_000_000).is_none());
-        let waited = t.elapsed();
-        assert!(
-            waited >= Duration::from_millis(50) && waited < EXEC_WAIT,
-            "{waited:?}"
-        );
-        // A far one: the cap ends it.
-        let t = Instant::now();
-        assert!(gate.lease(0, &now, u64::MAX).is_none());
-        let waited = t.elapsed();
-        assert!(waited >= EXEC_WAIT && waited < 5 * EXEC_WAIT, "{waited:?}");
-        // Given back while one waits: it is woken for it, by a clock
-        // standing still so that no stall of the host ends its wait.
+        std::thread::scope(|s| {
+            // Given back however this ends, so a wait the cap did not end
+            // cannot hold the scope.
+            let _held = gate.lease(0, &real, 0).unwrap();
+            let t = Instant::now();
+            assert!(answered(
+                s.spawn(|| gate.lease(0, &real, u64::MAX).is_none())
+            ));
+            assert!(t.elapsed() >= EXEC_WAIT);
+        });
+        let gate = patient(&c, &pool);
         let still = AtomicU64::new(0);
         let now = || still.load(Ordering::SeqCst);
+        let held = gate.lease(0, now, 0).unwrap();
+        // None free, the deadline passed: no wait, which by a clock
+        // standing still would not end.
+        std::thread::scope(|s| {
+            let _expire = Expire(&still);
+            assert!(answered(s.spawn(|| gate.lease(0, now, 0).is_none())));
+        });
+        // A deadline 50 ms on ends it then, long before the cap would.
+        let t = Instant::now();
+        let until = real() + 50_000_000;
+        std::thread::scope(|s| {
+            assert!(answered(s.spawn(|| gate.lease(0, &real, until).is_none())));
+            assert!(t.elapsed() >= Duration::from_millis(50));
+        });
+        // Given back while one waits: it is woken for it.
+        still.store(0, Ordering::SeqCst);
         std::thread::scope(|s| {
             let _expire = Expire(&still);
             let w = s.spawn(|| gate.with_executor(0, now, u64::MAX, |e| *e += 1));
             waiting(&gate, 0, 1);
-            let t = Instant::now();
             drop(held);
             assert_eq!(answered(w), Some(()));
-            assert!(t.elapsed() < EXEC_WAIT / 2, "{:?}", t.elapsed());
         });
         assert_eq!(*lock(&pool[0]), 1);
         let st = lock(&gate.state);
@@ -1384,7 +1404,7 @@ mod tests {
     fn a_waiting_query_takes_only_what_its_share_admits() {
         let c = Config::parse("executors 2\nrole a group 1 executors 1\nrole b group 1\n").unwrap();
         let pool = [Mutex::new(()), Mutex::new(())];
-        let gate = ExecGate::new(c.roles(), &pool).unwrap();
+        let gate = patient(&c, &pool);
         let still = AtomicU64::new(0);
         let now = || still.load(Ordering::SeqCst);
         let a = gate.lease(0, now, 0).unwrap();
@@ -1398,10 +1418,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             assert!(!w.is_finished());
             drop(gate.lease(1, now, 0).unwrap());
-            let t = Instant::now();
             drop(a);
             assert_eq!(answered(w), Some(()));
-            assert!(t.elapsed() < EXEC_WAIT / 2, "{:?}", t.elapsed());
         });
     }
 
@@ -1413,7 +1431,7 @@ mod tests {
         // Each role reserves one and may hold three of the four.
         let c = Config::parse("executors 4\nrole frontend group 1\nrole relay group 1\n").unwrap();
         let pool: Vec<Mutex<()>> = (0..4).map(|_| Mutex::new(())).collect();
-        let gate = ExecGate::new(c.roles(), &pool).unwrap();
+        let gate = patient(&c, &pool);
         for _ in 0..5 {
             let still = AtomicU64::new(0);
             let now = || still.load(Ordering::SeqCst);
@@ -1423,10 +1441,7 @@ mod tests {
             std::thread::scope(|s| {
                 let _expire = Expire(&still);
                 let answer = SetOnDrop(&done);
-                let front = s.spawn(|| {
-                    let l = gate.lease(0, now, u64::MAX);
-                    (l.is_some(), Instant::now())
-                });
+                let front = s.spawn(|| gate.lease(0, now, u64::MAX).is_some());
                 let relay = s.spawn(|| {
                     let l = gate.lease(1, now, u64::MAX);
                     // Held, its role at its cap, until the other is
@@ -1439,12 +1454,9 @@ mod tests {
                 waiting(&gate, 0, 1);
                 waiting(&gate, 1, 1);
                 // The give-back's wake alone, once both wait.
-                let t = Instant::now();
                 drop(f);
-                let (got, at) = answered(front);
-                let waited = at.saturating_duration_since(t);
+                assert!(answered(front));
                 drop(answer);
-                assert!(got && waited < EXEC_WAIT / 2, "{got} after {waited:?}");
                 assert!(answered(relay));
             });
             drop(r);
@@ -1651,7 +1663,7 @@ mod tests {
     /// queries, and none with more waiting than woken has a share that
     /// admits one more executor, the woken counted as holding one
     /// within their role's cap. And
-    /// every query gets an executor within its `EXEC_WAIT`, so each wake
+    /// every query gets an executor within its wait, so each wake
     /// reaches one, and no role holds past its share.
     #[test]
     fn bursts_of_queries_never_wait_beside_a_free_executor() {
@@ -1662,7 +1674,7 @@ mod tests {
         .unwrap();
         let roles = c.roles();
         let pool: Vec<Mutex<()>> = (0..4).map(|_| Mutex::new(())).collect();
-        let gate = ExecGate::new(roles, &pool).unwrap();
+        let gate = patient(&c, &pool);
         let now = clock(Instant::now());
         const EACH: usize = 6;
         const ROUNDS: usize = 25;
