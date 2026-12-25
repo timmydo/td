@@ -189,6 +189,11 @@ length and extended key usage, as its own certificate states them. One whose
 usage names neither servers nor clients is refused, and one whose key td takes
 no signature from. That certificate's dates and signature mean nothing: being
 in the caller's list is what trusts it.
+A program lends a list of anchors, or, for roots of its own, their
+certificates end to end, `Anchors::Certificates`, since nothing can keep an
+anchor beside the bytes it borrows. Those are read again at each step of a
+search, so the bounds below hold that work too. A program asks `check` when
+it loads them: a search ends at none that is refused, and does not say so.
 
 The peer chooses what the search costs, so it is bounded: 128 issuers tried,
 24 signatures checked and 100,000 comparisons of a name with a constraint in
@@ -543,6 +548,7 @@ td-mta and td-transport name nothing of Rustls, so mail moves with
 | a live change of certificate | a session keeps its `ServerConfig` and makes a `Service` of it for each record |
 | STARTTLS | a new handshake on the same stream; what was buffered before it is the caller's to refuse |
 | a clean close told from a cut | `Connection::is_peer_closed`, which `transport_eof` asks |
+| public roots, or private ones in their place | a list of `public_roots` made once, or `Anchors::Certificates` |
 | the clock, and one that fails | the facade reads it for each call, and `Trust::now` takes it |
 | version and peer, for a Received header | `Connection::version`, `Peer::certificates` |
 | no failed session used again | handshakes are taken by value; a `Connection` refuses |
@@ -554,9 +560,6 @@ Still missing, each before the cutover:
   should hold them only until then. Rustls allocates as it goes, so td-mta's
   memory and stack probes have to be run again; handshake states are moved
   by value and are large.
-- **Private roots.** An `Anchor` borrows from its certificate, so a
-  `TrustStore` keeps certificates and makes the anchors again for the call
-  that judges a chain.
 - **Client certificates in TLS 1.2.** A listener that demands one takes TLS
   1.3 only. That is the gateway's case, which mail gives up.
 - **The facade itself**, and its tests, the interoperability peer of td-mta

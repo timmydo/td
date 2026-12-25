@@ -9,7 +9,8 @@ use cases::NOW;
 use mint::*;
 use std::collections::BTreeSet;
 use td_x509::{
-    public_roots, Anchor, Chain, Error, PublicKey, ServerName, VerifiedLeaf, MAX_CERTIFICATES,
+    public_roots, Anchor, Anchors, Chain, Error, PublicKey, ServerName, VerifiedLeaf,
+    MAX_CERTIFICATES,
 };
 
 /// AWS-LC's paths, valid from 2025 to 2035.
@@ -21,15 +22,49 @@ fn verify<'a>(
     server: Option<&str>,
     now: u64,
 ) -> Result<VerifiedLeaf<'a>, Error> {
+    let kept = anchors.concat();
     let anchors: Vec<_> = anchors
         .iter()
         .map(|der| Anchor::from_certificate(der).unwrap())
         .collect();
     let chain = Chain::parse(chain.iter().map(Vec::as_slice))?;
-    match server {
-        Some(name) => chain.verify_server(&anchors, &ServerName::parse(name)?, now),
-        None => chain.verify_client(&anchors, now),
-    }
+    let judge = |anchors| match server {
+        Some(name) => chain.verify_server(anchors, &ServerName::parse(name)?, now),
+        None => chain.verify_client(anchors, now),
+    };
+    let judged = judge(Anchors::Listed(&anchors));
+    // Kept as certificates, they are the same anchors.
+    let again = judge(Anchors::Certificates(&kept));
+    assert_eq!(
+        again.map(|_| ()),
+        judged.as_ref().map(|_| ()).map_err(|e| *e)
+    );
+    judged
+}
+
+/// Those that cannot be used are passed over by a search and told by `check`.
+#[test]
+fn kept_anchors() {
+    let root = cases::root().der();
+    let leaf = Cert::leaf("root", 9).der();
+    let judge = |kept: &[&[u8]]| {
+        let kept = kept.concat();
+        let anchors = Anchors::Certificates(&kept);
+        let name = ServerName::parse("host.example").unwrap();
+        let judged = Chain::parse([&leaf[..]]).unwrap();
+        let judged = judged.verify_server(anchors, &name, NOW).map(|_| ());
+        (anchors.check(), judged)
+    };
+    let other = Cert::authority("other", 7, "other", 7).der();
+    assert_eq!(judge(&[&root]), (Ok(()), Ok(())));
+    assert_eq!(judge(&[&other, &root]), (Ok(()), Ok(())));
+    assert_eq!(judge(&[&other]), (Ok(()), Err(Error::Untrusted)));
+    assert_eq!(judge(&[]), (Ok(()), Err(Error::Untrusted)));
+    assert_eq!(judge(&[&leaf, &root]), (Err(Error::Usage), Ok(())));
+    assert_eq!(judge(&[&root, &[0x30, 9]]), (Err(Error::Encoding), Ok(())));
+    let lost = (Err(Error::Encoding), Err(Error::Untrusted));
+    assert_eq!(judge(&[&[0x30, 0x80], &root]), lost);
+    assert_eq!(judge(&[&root[..root.len() - 1]]), lost);
 }
 
 #[test]
@@ -153,7 +188,9 @@ fn an_anchor_from_parts_is_the_same_anchor() {
     let name = ServerName::parse("host.example").unwrap();
     let judge_chain = |chain: &[Vec<u8>], anchor| {
         let parsed = Chain::parse(chain.iter().map(Vec::as_slice)).unwrap();
-        parsed.verify_server(&[anchor], &name, NOW).map(|_| ())
+        parsed
+            .verify_server(Anchors::Listed(&[anchor]), &name, NOW)
+            .map(|_| ())
     };
     let judge = |anchor| judge_chain(&[Cert::leaf("root", 9).der()], anchor);
     assert_eq!(judge(parts(None).unwrap()), Ok(()));
@@ -199,7 +236,7 @@ fn an_anchor_distrusted_after_a_day() {
         let name = ServerName::parse("host.example").unwrap();
         Chain::parse([&leaf[..]])
             .unwrap()
-            .verify_server(&[root.distrusted_after(last)], &name, now)
+            .verify_server(Anchors::Listed(&[root.distrusted_after(last)]), &name, now)
             .map(|_| ())
     };
     let untrusted = Err(Error::Untrusted);
@@ -229,7 +266,9 @@ fn a_constrained_public_root() {
         let leaf = leaf.der();
         let chain = Chain::parse([&leaf[..]]).unwrap();
         let name = ServerName::parse(name).unwrap();
-        chain.verify_server(&[root], &name, NOW).map(|_| ())
+        chain
+            .verify_server(Anchors::Listed(&[root]), &name, NOW)
+            .map(|_| ())
     };
     let refused = Err(Error::Constraint);
     assert_eq!(judge("a.example.tr", dns("a.example.tr")), Ok(()));
@@ -285,6 +324,7 @@ fn an_anchor_has_a_key_of_use() {
         let der = cert.der();
         let refused = |judged: Result<(), Error>| assert_eq!(judged, Err(Error::Unsupported));
         refused(Anchor::from_certificate(&der).map(|_| ()));
+        refused(Anchors::Certificates(&der).check());
         refused(Anchor::from_parts(&cert.subject, &public, None, None).map(|_| ()));
     }
 }
@@ -310,7 +350,9 @@ fn every_algorithm_verifies_and_a_changed_signature_does_not() {
         let anchors = [Anchor::from_certificate(&root).unwrap()];
         let judge = |leaf: &[u8]| {
             let chain = Chain::parse([leaf])?;
-            chain.verify_server(&anchors, &name, NOW).map(|_| ())
+            chain
+                .verify_server(Anchors::Listed(&anchors), &name, NOW)
+                .map(|_| ())
         };
         assert_eq!(judge(&leaf), Ok(()), "{about}");
         *leaf.last_mut().unwrap() ^= 1;

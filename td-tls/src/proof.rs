@@ -12,12 +12,12 @@ use super::signature::{self, Side};
 use super::suite::{Signer, Version};
 use super::Error;
 use td_primitives::ct;
-use td_x509::{Anchor, Chain, ServerName, VerifiedLeaf};
+use td_x509::{Anchors, Chain, ServerName, VerifiedLeaf};
 
 /// What a peer's certificates are judged by.
 #[derive(Clone, Copy)]
 pub struct Trust<'a> {
-    pub anchors: &'a [Anchor<'a>],
+    pub anchors: Anchors<'a>,
     /// Seconds since 1970.
     pub now: u64,
 }

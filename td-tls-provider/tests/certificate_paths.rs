@@ -54,10 +54,14 @@ fn td(case: &Case) -> Result<(), Error> {
         .collect();
     let chain = Chain::parse(case.chain.iter().map(Vec::as_slice))?;
     if case.client {
-        return chain.verify_client(&anchors, case.now).map(|_| ());
+        return chain
+            .verify_client(Anchors::Listed(&anchors), case.now)
+            .map(|_| ());
     }
     let name = ServerName::parse(case.server)?;
-    chain.verify_server(&anchors, &name, case.now).map(|_| ())
+    chain
+        .verify_server(Anchors::Listed(&anchors), &name, case.now)
+        .map(|_| ())
 }
 
 #[test]

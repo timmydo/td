@@ -18,7 +18,7 @@ use super::server::CCS;
 use super::sign::{Hash, How, Key};
 use super::{chain, deliver, extension, message, open, records, root, rounds, run, seal};
 use super::{chain_of, MISUSED, NOW, SESSION, SIGNATURES, SUITE};
-use td_x509::{Anchor, ServerName};
+use td_x509::{Anchor, Anchors, ServerName};
 
 const VERSION: &[u8] = b"\0\x2b\0\x02\x03\x04";
 
@@ -273,7 +273,7 @@ fn receive(handshake: Handshake, record: &[u8]) -> Result<(Progress, Vec<u8>), F
     let root = root();
     let anchors = [Anchor::from_certificate(root).unwrap()];
     let trust = Trust {
-        anchors: &anchors,
+        anchors: Anchors::Listed(&anchors),
         now: NOW,
     };
     let mut out = vec![0; MAX_FLIGHT];
@@ -917,7 +917,7 @@ fn an_error_is_told_under_the_keys_in_force() {
     let (handshake, _) = start(Alpn::None);
     let root = [];
     let trust = Trust {
-        anchors: &root,
+        anchors: Anchors::Listed(&root),
         now: NOW,
     };
     let mut out = vec![0; MAX_FLIGHT];
@@ -970,7 +970,7 @@ fn a_header_refused_is_answered() {
         assert_eq!(record::frame(header), Err(error));
         let mut out = vec![0; MAX_FLIGHT];
         let trust = Trust {
-            anchors: &[],
+            anchors: Anchors::Listed(&[]),
             now: NOW,
         };
         let (handshake, _) = start(Alpn::None);

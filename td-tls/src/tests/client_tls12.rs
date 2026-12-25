@@ -18,7 +18,7 @@ use super::mutate::Mutator;
 use super::sign::{Hash, How, Key};
 use super::{chain, chain_of, deliver, extension, message, open, records, root, rounds, run, seal};
 use super::{NOW, SESSION, SIGNATURES};
-use td_x509::{Anchor, ServerName};
+use td_x509::{Anchor, Anchors, ServerName};
 
 const ECDSA_CHACHA: u16 = 0xcca9;
 const RSA_CHACHA: u16 = 0xcca8;
@@ -278,7 +278,7 @@ type Fed = (Result<Handshake, Established>, Option<Vec<u8>>);
 fn feed(handshake: Handshake, records: &[Vec<u8>]) -> Result<Fed, (Error, Vec<u8>)> {
     let anchors = [Anchor::from_certificate(root()).unwrap()];
     let trust = Trust {
-        anchors: &anchors,
+        anchors: Anchors::Listed(&anchors),
         now: NOW,
     };
     let mut handshake = handshake;

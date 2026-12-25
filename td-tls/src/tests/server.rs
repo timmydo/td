@@ -17,7 +17,7 @@ use super::mutate::Mutator;
 use super::sign::{Hash, How, Key};
 use super::{chain, deliver, extension, message, open, records, root, rounds, run, seal};
 use super::{chain_of, MISUSED, NOW, SESSION, SIGNATURES, SUITE};
-use td_x509::{Anchor, ServerName};
+use td_x509::{Anchor, Anchors, ServerName};
 
 pub(super) const NAME: u16 = 0;
 pub(super) const GROUPS: u16 = 10;
@@ -164,7 +164,7 @@ pub(super) fn serve_from(
         oldest,
         alpn,
         clients: asks.then_some(Trust {
-            anchors: &anchors,
+            anchors: Anchors::Listed(&anchors),
             now: NOW,
         }),
     };
@@ -1275,7 +1275,7 @@ fn serve_chain(
         oldest: if asks { Version::Tls13 } else { Version::Tls12 },
         alpn: Alpn::None,
         clients: asks.then_some(Trust {
-            anchors: &anchors,
+            anchors: Anchors::Listed(&anchors),
             now: NOW,
         }),
     };
@@ -1322,7 +1322,7 @@ fn the_longest_chain_is_served() {
 fn the_longest_chain_is_taken() {
     let anchors = [Anchor::from_certificate(root()).unwrap()];
     let trust = Trust {
-        anchors: &anchors,
+        anchors: Anchors::Listed(&anchors),
         now: NOW,
     };
     let long = longest().concat();
@@ -1383,10 +1383,9 @@ fn the_longest_chain_is_taken() {
 /// td's client and td's server, each as its callers use it.
 #[test]
 fn td_speaks_to_itself() {
-    let root = root();
-    let anchors = [Anchor::from_certificate(root).unwrap()];
     let trust = Trust {
-        anchors: &anchors,
+        // As a program keeps a private root.
+        anchors: Anchors::Certificates(root()),
         now: NOW,
     };
     let name = ServerName::parse("host.example").unwrap();

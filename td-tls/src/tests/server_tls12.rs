@@ -18,7 +18,7 @@ use super::server::{
     VERSIONS,
 };
 use super::{chain, deliver, extension, message, open, records, root, rounds, run, seal, NOW};
-use td_x509::{Anchor, ServerName};
+use td_x509::{Anchor, Anchors, ServerName};
 
 const POINTS: u16 = 11;
 const BOUND: u16 = 23;
@@ -585,7 +585,7 @@ fn after_the_handshake() {
 fn td_speaks_to_itself() {
     let anchors = [Anchor::from_certificate(root()).unwrap()];
     let trust = Trust {
-        anchors: &anchors,
+        anchors: Anchors::Listed(&anchors),
         now: NOW,
     };
     let name = ServerName::parse("host.example").unwrap();

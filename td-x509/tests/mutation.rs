@@ -8,7 +8,7 @@ mod mint;
 mod mutate;
 
 use mutate::Mutator;
-use td_x509::{Anchor, Certificate, Chain, Element, Error, Purpose, Reader, ServerName};
+use td_x509::{Anchor, Anchors, Certificate, Chain, Element, Error, Purpose, Reader, ServerName};
 
 /// Each some seconds with overflow checks on.
 const CERTIFICATES: usize = 400_000;
@@ -89,8 +89,11 @@ fn damaged_chains_prove_nothing_new() {
             .map(|der| Anchor::from_certificate(der).unwrap())
             .collect();
         let name = ServerName::parse(case.server).unwrap();
-        let judged = Chain::parse(chain.iter().map(Vec::as_slice))
-            .and_then(|chain| chain.verify_server(&anchors, &name, case.now).map(|_| ()));
+        let judged = Chain::parse(chain.iter().map(Vec::as_slice)).and_then(|chain| {
+            chain
+                .verify_server(Anchors::Listed(&anchors), &name, case.now)
+                .map(|_| ())
+        });
         match judged {
             Err(error) => {
                 assert_ne!(error, Error::Limit);

@@ -4,7 +4,7 @@
 use super::certificate::{split_key, Certificate, ExtendedUsage, Purpose};
 use super::constraints::{Constraints, Work};
 use super::roots::ROOTS;
-use super::{Error, PublicKey, ServerName};
+use super::{Error, PublicKey, Reader, ServerName};
 
 /// How many of the certificates a peer presents are looked at, its leaf
 /// included.
@@ -36,8 +36,16 @@ impl<'a> Anchor<'a> {
     /// neither servers nor clients is refused, as is one whose key td takes no
     /// signature from; one for either alone anchors only those.
     pub fn from_certificate(der: &'a [u8]) -> Result<Self, Error> {
+        let anchor = Self::read(der)?;
+        anchor.public_key()?.check()?;
+        Ok(anchor)
+    }
+
+    /// The same but for that check of its key, too dear for every step of a
+    /// search. There a bad key verifies nothing.
+    fn read(der: &'a [u8]) -> Result<Self, Error> {
         let certificate = Certificate::parse(der)?;
-        certificate.public_key()?.check()?;
+        certificate.public_key()?;
         certificate
             .check_authority_usage(Purpose::Server)
             .or_else(|_| certificate.check_authority_usage(Purpose::Client))?;
@@ -125,6 +133,44 @@ impl<'a> Anchor<'a> {
     }
 }
 
+/// The authorities a path may end at.
+#[derive(Clone, Copy, Debug)]
+pub enum Anchors<'a> {
+    Listed(&'a [Anchor<'a>]),
+    /// Their own certificates in DER, end to end, for a program that keeps
+    /// them: an `Anchor` borrows, so none can be kept beside its certificate.
+    /// They are read again at each step of a search. One that
+    /// `Anchor::from_certificate` refuses anchors no path, and what is no DER
+    /// ends the list; `check` tells of both.
+    Certificates(&'a [u8]),
+}
+
+impl<'a> Anchors<'a> {
+    /// Whether every one of them can be used, for a program to ask when it
+    /// loads them.
+    pub fn check(self) -> Result<(), Error> {
+        let Self::Certificates(der) = self else {
+            return Ok(());
+        };
+        let mut der = Reader::new(der);
+        while !der.is_empty() {
+            Anchor::from_certificate(der.any()?.encoded)?;
+        }
+        Ok(())
+    }
+
+    fn iter(self) -> impl Iterator<Item = Anchor<'a>> {
+        let (listed, der) = match self {
+            Self::Listed(listed) => (listed, &[][..]),
+            Self::Certificates(der) => (&[][..], der),
+        };
+        let mut der = Reader::new(der);
+        let read = core::iter::from_fn(move || der.any().ok());
+        let read = read.filter_map(|der| Anchor::read(der.encoded).ok());
+        listed.iter().copied().chain(read)
+    }
+}
+
 /// What `Anchor::from_parts` takes, in the table of public roots.
 pub(super) struct Root {
     pub(super) subject: &'static [u8],
@@ -188,7 +234,7 @@ impl<'a> Chain<'a> {
     /// Validate the leaf as the server `name` at `now`, seconds since 1970.
     pub fn verify_server(
         &self,
-        anchors: &[Anchor<'_>],
+        anchors: Anchors<'_>,
         name: &ServerName<'_>,
         now: u64,
     ) -> Result<VerifiedLeaf<'a>, Error> {
@@ -196,17 +242,13 @@ impl<'a> Chain<'a> {
     }
 
     /// Validate the leaf as a client; whose it is stays the caller's question.
-    pub fn verify_client(
-        &self,
-        anchors: &[Anchor<'_>],
-        now: u64,
-    ) -> Result<VerifiedLeaf<'a>, Error> {
+    pub fn verify_client(&self, anchors: Anchors<'_>, now: u64) -> Result<VerifiedLeaf<'a>, Error> {
         self.verify(anchors, Purpose::Client, None, now)
     }
 
     fn verify(
         &self,
-        anchors: &[Anchor<'_>],
+        anchors: Anchors<'_>,
         purpose: Purpose,
         name: Option<&ServerName<'_>>,
         now: u64,
@@ -248,7 +290,7 @@ struct Path {
 
 struct Search<'s, 'a> {
     chain: &'s Chain<'a>,
-    anchors: &'s [Anchor<'s>],
+    anchors: Anchors<'s>,
     purpose: Purpose,
     now: u64,
     issuers: u32,
@@ -272,7 +314,7 @@ impl<'a> Search<'_, 'a> {
             let taken = ExtendedUsage::check(anchor.extended_usage, self.purpose)
                 .and_then(|()| anchor.check_issue(&self.chain.leaf, self.now))
                 .and_then(|()| self.check_above(path, anchor.path_length, anchor.constraints))
-                .and_then(|()| self.check_signatures(path, anchor));
+                .and_then(|()| self.check_signatures(path, &anchor));
             if self.took(taken)? {
                 return Ok(true);
             }

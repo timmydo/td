@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 use td_json::arena::{self, Document, ParseLimits, Token, Value};
-use td_x509::{Anchor, Chain, ServerName};
+use td_x509::{Anchor, Anchors, Chain, ServerName};
 
 const EXCEPTIONS: &str = include_str!("exceptions.txt");
 /// How many cases the pinned corpus holds, so that a cut one does not pass.
@@ -171,8 +171,10 @@ fn verify(presented: &[Vec<u8>], trusted: &[Vec<u8>], name: Option<&str>, now: u
         .collect();
     let chain = Chain::parse(presented.iter().map(Vec::as_slice))?;
     match name {
-        Some(name) => chain.verify_server(&anchors, &ServerName::parse(name)?, now)?,
-        None => chain.verify_client(&anchors, now)?,
+        Some(name) => {
+            chain.verify_server(Anchors::Listed(&anchors), &ServerName::parse(name)?, now)?
+        }
+        None => chain.verify_client(Anchors::Listed(&anchors), now)?,
     };
     Ok(())
 }

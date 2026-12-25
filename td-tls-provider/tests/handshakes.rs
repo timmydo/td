@@ -27,9 +27,9 @@ use rustls::{ServerConfig, ServerConnection};
 use std::io::{Read, Write};
 use std::sync::Arc;
 use td_tls::{
-    frame, room_for, Alpn, Asked, ClientHandshake, Connection, Entropy, Error as TlsError, Established, Failure,
-    Identity, Progress, Protocol, Received, ServerHandshake, Service, Suite, Trust, Version,
-    MAX_CONTENT, MAX_FLIGHT, MAX_RECORD,
+    frame, room_for, Alpn, Asked, ClientHandshake, Connection, Entropy, Error as TlsError,
+    Established, Failure, Identity, Progress, Protocol, Received, ServerHandshake, Service, Suite,
+    Trust, Version, MAX_CONTENT, MAX_FLIGHT, MAX_RECORD,
 };
 
 const OLDER: &[&rustls::SupportedProtocolVersion] = &[&TLS12];
@@ -159,7 +159,7 @@ fn connect_from(
     let root = Cert::authority("root", 9, "root", 9).der();
     let anchors = [Anchor::from_certificate(&root).unwrap()];
     let trust = Trust {
-        anchors: &anchors,
+        anchors: Anchors::Listed(&anchors),
         now: NOW,
     };
     let mut server = server.start();
@@ -560,7 +560,7 @@ fn accept_from(
         oldest,
         alpn,
         clients: asks.then_some(Trust {
-            anchors: &anchors,
+            anchors: Anchors::Listed(&anchors),
             now: NOW,
         }),
     };

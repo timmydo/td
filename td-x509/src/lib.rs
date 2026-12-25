@@ -20,5 +20,5 @@ pub use der::{Element, Reader};
 pub use error::Error;
 pub use key::{Algorithm, PublicKey};
 pub use name::{DnsName, ServerName};
-pub use path::{public_roots, Anchor, Chain, VerifiedLeaf, MAX_CERTIFICATES};
+pub use path::{public_roots, Anchor, Anchors, Chain, VerifiedLeaf, MAX_CERTIFICATES};
 pub use roots::BUNDLE;
