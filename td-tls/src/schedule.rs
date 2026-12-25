@@ -16,7 +16,7 @@ pub(crate) struct Digest {
 }
 
 impl Digest {
-    fn new(output: &[u8]) -> Self {
+    pub(crate) fn new(output: &[u8]) -> Self {
         let mut bytes = [0; MAX_HASH];
         let mut len = 0;
         for (to, from) in bytes.iter_mut().zip(output) {

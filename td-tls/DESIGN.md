@@ -498,9 +498,19 @@ that adds one says which were seen to fail.
   records and message parsing. They use SHA-256 only, so the SHA-384 schedule
   rests on handshakes with Rustls. Their server key is 1024-bit
   RSA, which td refuses, so its authentication is not replayed. Signature
-  and cipher vectors stay with `td-primitives`. TLS 1.2 has only the known
-  answer for its pseudorandom function; its labels and the order of its keys
-  rest on handshakes with Rustls.
+  and cipher vectors stay with `td-primitives`. TLS 1.2's key derivation is
+  held to NIST's answers, the first of each hash with a 1024-bit key block.
+  The pseudorandom function, "key expansion" and the order of the keys:
+  `tls.rsp` of CAVP's component testing, `800-135testvectors/tls.zip` at
+  csrc.nist.gov (SHA-256
+  `5944b3affa6bfccd1fc4b2876ab273526910447aa754effae0db9fe7c8412793`). The
+  extended master secret, and the key block made from it: ACVP-Server's
+  `TLS-v1.2-KDF-RFC7627` `internalProjection.json` (SHA-256
+  `1e07e391505f5ffd8ae3a2f533f56ba516e5a73ee39f8fcc51b7b408fe88a016`), tcId
+  61 and 81. Neither has a Finished, so its answers are derived, not
+  published: made by a program that shares no code with td-tls and gives
+  CAVP's answers too. A TLS 1.2 record's
+  nonce and header are held to the RFCs' layout by tests that build it.
 - **x509-limbo.** C2SP's 9,810 certificate paths, BetterTLS's among them, as
   a source pin (`TRUST.md`, "Pinned upstream data"). The `td-x509-test`
   recipe runs `td-x509-limbo` over them: td judges each as the corpus asks,
