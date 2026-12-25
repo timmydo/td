@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     ids::BootId,
-    queue_clock::{Guard, RetryFloor},
+    queue_clock::RetryFloor,
     route_health::Failure,
     smtp_receiving::Control,
     smtp_relay_auth::{PLAIN_BYTES, RESPONSE_BYTES},
@@ -113,7 +113,6 @@ impl Smarthost for Replaced<'_> {
 
 /// What a relay process keeps between its turns.
 struct Process {
-    guard: Mutex<Guard>,
     clock: Arc<RuntimeClock>,
     boot: BootId,
 }
@@ -121,10 +120,7 @@ struct Process {
 impl Process {
     fn new(boot: u8) -> Self {
         let clock = Arc::new(RuntimeClock::new());
-        let floor = RetryFloor::from_seconds(FLOOR.as_secs()).unwrap();
-        let guard = Guard::with_retry_floor(clock.sample().unwrap(), floor).unwrap();
         Self {
-            guard: Mutex::new(guard),
             clock,
             boot: BootId::from_bytes([boot; 16]),
         }
@@ -137,18 +133,20 @@ impl Process {
             route: "smarthost",
             boot: self.boot,
             clock: self.clock.clone(),
-            guard: &self.guard,
+            network: &|| None,
             retry: RetryFloor::from_seconds(FLOOR.as_secs()).unwrap(),
             patience: Patience::default(),
         }
     }
+}
 
-    /// Say that the store's clock is right.
-    fn confirm(&self) {
-        std::thread::sleep(FLOOR);
-        let now = self.clock.sample().unwrap();
-        self.guard.lock().unwrap().confirm(now).unwrap();
-    }
+/// The network says the same time as this machine.
+fn same() -> Option<i64> {
+    Some(RuntimeClock::new().sample().unwrap().utc_ms)
+}
+/// It says that it is an hour earlier.
+fn earlier() -> Option<i64> {
+    Some(same()? - 3_600_000)
 }
 
 /// Take turns until there is nothing to do right now.
@@ -790,15 +788,18 @@ fn a_message_nobody_took_in_time_is_given_up_and_reported() {
     let email = emails(&site).remove(0);
     let sent = hand_in(site.service(), &site.password, &email, json!({}));
     let id = sent["created"]["s"]["id"].as_str().unwrap();
-    let relay = process.relay(site.service());
+    let mut relay = process.relay(site.service());
     let mut nobody = Closed(Failure::Network);
     drain(&relay, &mut nobody);
     std::thread::sleep(Duration::from_secs(4));
-    drain(&relay, &mut nobody);
     // The store's clock may be wrong, for all the relay knows.
     let waiting = |states: &[u64]| states.iter().filter(|state| [1, 3].contains(state)).count();
-    assert_eq!(waiting(&states(&site, id)), 150);
-    process.confirm();
+    for network in [&|| None, &earlier as &(dyn Fn() -> Option<i64> + Sync)] {
+        relay.network = network;
+        drain(&relay, &mut nobody);
+        assert_eq!(waiting(&states(&site, id)), 150);
+    }
+    relay.network = &same;
     until(&site, &relay, &mut nobody, id, |states| {
         waiting(states) == 0
     });
@@ -824,12 +825,12 @@ fn a_store_that_is_slow_once_does_not_keep_a_message_from_being_given_up() {
         None
     });
     std::thread::sleep(Duration::from_secs(4));
-    process.confirm();
     let service = Service {
         run: &slow.run(),
         ..site.service()
     };
-    let relay = process.relay(service);
+    let mut relay = process.relay(service);
+    relay.network = &same;
     let mut nobody = Closed(Failure::Network);
     until(&site, &relay, &mut nobody, &id, |states| states == [5, 5]);
 }
@@ -865,8 +866,6 @@ fn what_was_sent_long_ago_is_forgotten() {
     let relay = process.relay(site.service());
     std::thread::scope(|scope| {
         let mut host = SmartHost::new(scope, &polite);
-        assert_eq!(relay.retain(), Ok(Turn::Idle));
-        process.confirm();
         // It is still under way.
         assert_eq!(relay.retain(), Ok(Turn::Idle));
         drain(&relay, &mut host);
@@ -944,7 +943,6 @@ fn a_message_tried_very_often_is_forgotten_on_a_store_nobody_writes_to() {
     std::thread::scope(|scope| {
         drain(&relay, &mut SmartHost::new(scope, &polite));
     });
-    process.confirm();
     // They are an hour old two seconds from now, and nothing changes the
     // store until then.
     tried(&site, &id, 3_600_000 - 2000);
@@ -971,7 +969,6 @@ fn a_message_that_has_to_stay_holds_up_no_other() {
         });
         id
     });
-    process.confirm();
     tried(&site, &ids[0], 0);
     while relay.retain().unwrap() == Turn::Done {}
     assert_eq!(kept(&site, &[&ids[0], &ids[1]]), [true, false]);

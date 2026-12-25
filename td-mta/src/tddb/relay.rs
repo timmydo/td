@@ -25,13 +25,14 @@ use super::{
 use crate::{
     clock::RuntimeClock,
     ids::{AccountId, BootId, RouteClaimId},
+    network_time,
     ports::Error,
-    queue_clock::{Guard, RetryFloor},
+    queue_clock::RetryFloor,
     route_health::State,
     route_lease::{Owner, Refusal, LEASE_MS},
 };
 use std::{
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use td_crypto::{Entropy, SystemEntropy};
@@ -88,10 +89,17 @@ pub struct Relay<'a> {
     /// What tells this process from every other.
     pub boot: BootId,
     pub clock: Arc<RuntimeClock>,
-    /// Watches the store's clock for this process.
-    pub guard: &'a Mutex<Guard>,
+    /// The time by the network, if it is known.
+    pub network: &'a (dyn Fn() -> Option<i64> + Sync),
     pub retry: RetryFloor,
     pub patience: Patience,
+}
+impl Relay<'_> {
+    /// Whether the store's clock, which said `at` just now, tells the age of
+    /// a message. Only then may it be given up on.
+    fn may_age(&self, at: i64) -> bool {
+        network_time::agrees((self.network)(), at)
+    }
 }
 
 /// What one turn found.

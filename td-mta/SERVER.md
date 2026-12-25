@@ -30,9 +30,7 @@ to. Until `td-mta serve` runs on td-db:
   remove folders, keep drafts, and hand messages in to be sent and take them
   back, and it takes uploads and serves downloads. It hands the messages in
   the queue to a smart host, reports to the sender what was not delivered,
-  and removes what the queue need not keep any longer. It gives up on a
-  message after five days, and removes one after thirty more, only once its
-  clock is confirmed, for which there is no command yet. It fills the search
+  and removes what the queue need not keep any longer. It fills the search
   index. It does not renew certificates, check the store or offer operator
   commands;
 - where another document of this crate describes PostgreSQL, it describes
@@ -118,6 +116,19 @@ messages until `route-repair` or another configuration releases it.
 A message goes to whichever smart host is set when its turn comes. So after a
 change of the smart host, the messages that still wait go to the new one,
 within an hour if they were tried before.
+
+A message is tried again for five days. Then the relay gives up on it and
+reports that to the sender. A clock that is wrong must not make it do so too
+early, so it does it only while the time service has heard the time from the
+network since the machine started, and the store's clock is within five
+minutes of that time. Nobody has to confirm anything after a restart. Where
+the time service gets no answer, mail comes and goes as always, and what could
+not be sent for five days only waits longer.
+
+Thirty days after the end the store forgets that it sent the message, or that
+it gave up. It goes by its own clock for that, right or wrong: the sender's
+copy stays, and what is over must never fill the account that new mail comes
+to.
 
 ## Not supported
 

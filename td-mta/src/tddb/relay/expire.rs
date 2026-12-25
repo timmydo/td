@@ -5,7 +5,6 @@ use crate::{
     expiry_mutation::Identity,
     ids::{RouteClaimId, SubmissionExpiryId, SubmissionId},
     ports::Error,
-    queue_clock,
     tddb::{
         change::{Calls, Id, Plan},
         service::{capacity, id, sequence_within, uint, DESTINATION},
@@ -66,9 +65,9 @@ impl Plan for Expired<'_> {
 }
 
 impl Worker<'_, '_> {
-    /// Give up on some recipients of `submission`, whose time was over at
-    /// `at`. No attempt is under way on the route.
-    pub(super) fn expire(&mut self, submission: Id, at: i64) -> Result<Turn, Error> {
+    /// Give up on some recipients of `submission`, whose time is over. No
+    /// attempt is under way on the route.
+    pub(super) fn expire(&mut self, submission: Id) -> Result<Turn, Error> {
         let relay = self.relay;
         let budget = self.service.budget;
         let lease = self.lease.ok_or(Error::Conflict)?;
@@ -83,18 +82,6 @@ impl Worker<'_, '_> {
             operation: SubmissionExpiryId::from_bytes(operation),
         };
         let digest = identity.digest().ok_or(Error::Crypto)?;
-        let sample = relay.sample(at)?;
-        let mut guard = relay.guard.lock().map_err(|_| Error::Invalid)?;
-        // One batch a second passes, whatever becomes of it.
-        let admitted = guard.admit_expiry(sample);
-        drop(guard);
-        match admitted {
-            Ok(_) => {}
-            Err(queue_clock::Error::RateLimited | queue_clock::Error::Unstable) => {
-                return Ok(Turn::Idle)
-            }
-            Err(_) => return Err(Error::Invalid),
-        }
         let done = self.commit(None, |db, now| {
             let args = [relay.account.as_bytes(), &submission];
             let args = args.map(|id| Arg::Value(Value::Bytes(id)));
@@ -118,7 +105,7 @@ impl Worker<'_, '_> {
         });
         match done {
             Ok(_) => Ok(Turn::Done),
-            // Another account's batch came first.
+            // The store takes one batch a second.
             Err(Halt::Aborted(abort::RATE_LIMITED | abort::NOT_DUE)) => Ok(Turn::Idle),
             Err(halt) => Err(halt.into()),
         }

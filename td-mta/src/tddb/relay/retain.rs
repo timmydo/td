@@ -70,25 +70,13 @@ impl Plan for Old<'_> {
 
 impl Relay<'_> {
     /// Remove some of what the account need not keep any longer.
-    /// [`Turn::Done`] says that there may be more.
+    /// [`Turn::Done`] says that there may be more. The store's clock is
+    /// enough for it: none of this is mail, and what is over must not fill
+    /// the account that mail comes to.
     pub fn retain(&self) -> Result<Turn, Error> {
         let mut worker = Worker::new(self)?;
         let budget = self.service.budget;
-        let at = worker.read(|_, now| Ok(now.at))?;
-        self.status(at)?;
-        // An unproven clock may be fast, so it removes nothing.
-        let Some(cutoff) = self
-            .guard
-            .lock()
-            .map_err(|_| Error::Invalid)?
-            .retention_time()
-        else {
-            return Ok(Turn::Idle);
-        };
-        let cutoff = cutoff.cutoff;
-        let old = |db: &mut Writer<'_, RoleSocket>, now: &Now| {
-            oldest(db, self, budget, now.at.min(cutoff))
-        };
+        let old = |db: &mut Writer<'_, RoleSocket>, now: &Now| oldest(db, self, budget, now.at);
         if matches!(worker.read(|db, now| old(db, &now))?, Old::Nothing) {
             return Ok(Turn::Idle);
         }

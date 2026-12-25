@@ -8,8 +8,7 @@ use super::{
 };
 use crate::{
     ids::{RouteClaimId, RouteRepairId},
-    ports::{Clock, Error, Time},
-    queue_clock::Status,
+    ports::Error,
     route_health::{Action, Failure, Key, State},
     tddb::{
         change::{Calls, Id, Plan},
@@ -67,26 +66,11 @@ impl Relay<'_> {
             Some((Work::Settle(attempt), _)) => worker.recover(&attempt),
             Some((Work::Repair(state), _)) => worker.repair(state),
             Some((Work::Send(due), _)) => worker.send(due, host),
-            Some((Work::Expire(submission), at)) => worker.expire(submission, at),
+            Some((Work::Expire(submission), _)) => worker.expire(submission),
             Some((Work::Notify(owed), at)) => worker.notify(&owed, at),
         });
         worker.release();
         done
-    }
-
-    /// The store's clock, which said `at` just now.
-    pub(super) fn sample(&self, at: i64) -> Result<Time, Error> {
-        Ok(Time {
-            utc_ms: at,
-            monotonic: self.clock.sample()?.monotonic,
-        })
-    }
-
-    /// What may be done by the store's clock, which said `at` just now.
-    pub(super) fn status(&self, at: i64) -> Result<Status, Error> {
-        let sample = self.sample(at)?;
-        let mut guard = self.guard.lock().map_err(|_| Error::Invalid)?;
-        guard.observe(sample).map_err(|_| Error::Invalid)
     }
 }
 
@@ -96,8 +80,6 @@ impl Worker<'_, '_> {
         let relay = self.relay;
         let selected = self.service.selection.generation;
         let from = self.random()?;
-        let at = self.read(|_, now| Ok(now.at))?;
-        let status = relay.status(at)?;
         self.read(|db, now| {
             let work = if let Some(attempt) = left(db, relay)? {
                 Some(Work::Settle(attempt))
@@ -113,14 +95,14 @@ impl Worker<'_, '_> {
                 }
                 let open = health.is_none_or(|health| health.admit(now.at).is_ok());
                 let mut due = None;
-                for (again, may) in [(false, status.fresh_dispatch), (true, status.retry)] {
-                    if open && may {
+                if open {
+                    for again in [false, true] {
                         let found = first_due(db, relay, now.at, again)?;
                         due = due.into_iter().chain(found).min_by_key(|due: &Due| due.at);
                     }
                 }
                 let mut work = due.map(Work::Send);
-                if work.is_none() && status.expiry {
+                if work.is_none() && relay.may_age(now.at) {
                     work = expire::first(db, relay, now.at)?.map(Work::Expire);
                 }
                 match work {
