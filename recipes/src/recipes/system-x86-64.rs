@@ -192,6 +192,49 @@ impl std::fmt::Display for QuotedLines {
     }
 }
 
+/// What an application's evidence unit runs on an oracle's boot: td-jail,
+/// asked as the application's account, must find its program in its jail
+/// instance and its stage 2 holding `filter`, and again
+/// `APPLICATION_SETTLE_SECS` later, before `marker` is printed. Either
+/// answer is asked for again a second apart, a bounded number of times: a
+/// loaded machine is late with it, and a program that ended stays ended,
+/// since its unit restarts never. The marker starts a line of its own,
+/// whatever another writer left unended on the console.
+struct ApplicationEvidence {
+    name: &'static str,
+    uid: u32,
+    program: &'static str,
+    filter: &'static str,
+    marker: &'static str,
+}
+
+impl std::fmt::Display for ApplicationEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            name,
+            uid,
+            program,
+            filter,
+            marker,
+        } = self;
+        write!(
+            f,
+            "/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {AUTOTEST_CMDLINE_TOKEN} \"*) :;; *) exit 0;; esac; \
+             seen=; while :; do n=0; while :; do \
+             if said=$(/bin/td-login exec-service-as tda{uid} -- /bin/td-jail --probe-process-token {name} {program} 2>&1); then \
+             if held=$(/bin/td-login exec-service-as tda{uid} -- /bin/td-jail --probe-application-filter {name} {filter} 2>&1); then break; fi; \
+             what=\"ran without the filter {filter}\"; said=$held; else what=\"was not running\"; fi; \
+             n=$((n+1)); [ \"$n\" -lt {APPLICATION_EVIDENCE_ATTEMPTS} ] || {{ \
+             /bin/td-util printf \"\\n{name}-evidence: {program} %s %s: %s\\n\" \"$what\" \
+             \"${{seen:-though its window was up}}\" \"$(set -f; /bin/echo $said)\"; exit 1; }}; \
+             /bin/td-util sleep 1; done; [ -z \"$seen\" ] || break; \
+             seen=\"{APPLICATION_SETTLE_SECS} seconds after it was seen\"; \
+             /bin/td-util sleep {APPLICATION_SETTLE_SECS}; done; \
+             /bin/td-util printf \"\\n%s\\n%s\\n%s\\n\" \"$said\" \"$held\" {marker}'"
+        )
+    }
+}
+
 /// One application selected into this immutable deployment. The package is a
 /// data input: image composition may copy and read its authenticated export,
 /// but no recipe command receives its path.
@@ -502,10 +545,17 @@ const FIREFOX_ORACLES_WAIT_ITERATIONS: u16 = FIREFOX_INPUT_PRE_SOAK_WAIT_ITERATI
 // The greeter's allowance: every application oracle is Firefox's.
 const APPLICATION_GREETER_WAIT_ITERATIONS: u16 = FIREFOX_ORACLES_WAIT_ITERATIONS;
 
-/// Seconds a terminal application's window must stay up after td-term
-/// reported it ready before the evidence unit reads its jail instance: long
-/// enough for a program that exits on its configuration to have done so.
+/// Seconds an application's program must have lasted once its evidence unit
+/// has seen it in its jail instance: long enough for one that exits on its
+/// configuration to have done so.
 const APPLICATION_SETTLE_SECS: u32 = 5;
+/// How often an application's evidence unit asks for the program, a second
+/// apart, first until it is seen and then, after the settle, until it is
+/// seen again.
+const APPLICATION_EVIDENCE_ATTEMPTS: u32 = 20;
+/// An application's window maps while the others start and first-boot
+/// probes run, as the wizard's does.
+const APPLICATION_READY_TIMEOUT_SECS: u16 = SETUP_READY_TIMEOUT_SECS;
 
 /// The workspace the applications' windows map on: the control
 /// channel makes it active before they start. Not the first: that one is the
@@ -1907,8 +1957,12 @@ mod svc_timeouts {
     /// identity in the slow VM; ECDSA keys take milliseconds, the rest is
     /// headroom.
     pub const FIREFOX_TLS_SETUP: u32 = 120;
-    /// One bounded sleep, then one cgroup read through td-jail's probe.
-    pub const APPLICATION_EVIDENCE: u32 = 60;
+    /// An application evidence unit's bounded attempts at its two td-jail
+    /// probes, a second apart, before and after the settle (pinned beside
+    /// the units' test).
+    pub const APPLICATION_EVIDENCE: u32 = 260;
+    /// One request to the fetch service that its policy refuses.
+    pub const FETCH_EVIDENCE: u32 = 60;
     /// One control-channel request: a line in, and a line or a short report out.
     pub const APPLICATION_PLACE: u32 = 30;
     /// web-link-evidence's bounded attempts: td-open's, each within its own
@@ -2717,7 +2771,7 @@ fn build_desktop_td_svc_conf() -> String {
          exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; /bin/td-login exec-primary -- /bin/td-fetchd probe /run/user/{ui_uid}/td-fetch/socket && /bin/echo {fetch_marker}'\n\
          after=fetchd,firefox-tls-setup\n\
          requires=fetchd\n\
-         timeout={application_evidence}\n\
+         timeout={fetch_evidence}\n\
          \n\
          # Root prepares one read-only mapped Downloads view for the portal while\n\
          # Firefox's account holds the grant of it; each Firefox launch repeats it.\n\
@@ -2871,13 +2925,15 @@ fn build_desktop_td_svc_conf() -> String {
          after=busd,portal,mail-fetch,applications-workspace,firefox-tls-setup\n\
          requires=wayland,busd,mail-fetch,td-firstboot\n\
          ready=/bin/sh -c 'layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{mail_program} title=\"'\n\
-         ready-timeout=30\n\
+         ready-timeout={application_ready_timeout}\n\
          restart=never\n\
          \n\
          # Boot evidence under the autotest token only: the client itself, by\n\
          # the program its entry runs as, is still in the jail instance\n\
-         # {application_settle} seconds after the window reported ready, so it started on\n\
-         # the configuration td-firstboot provisioned and did not exit on it.\n\
+         # once its window reported ready and again a few seconds later, so it\n\
+         # started on the configuration td-firstboot provisioned and did not\n\
+         # exit on it. Each time it is asked for a second apart, a bounded\n\
+         # number of times, and the unit says which answer never came.\n\
          # requires= keeps a window whose readiness failed from being probed\n\
          # at all. The marker is one exact console line, so the probe waits for\n\
          # TLS setup as the portal evidence does, so that one-shot's\n\
@@ -2886,7 +2942,7 @@ fn build_desktop_td_svc_conf() -> String {
          [mail-evidence]\n\
          type=oneshot\n\
          unless-exists={live_medium}\n\
-         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; /bin/td-util sleep {application_settle}; /bin/td-login exec-service-as tda{mail_uid} -- /bin/td-jail --probe-process-token {mail_name} {mail_program} && /bin/td-login exec-service-as tda{mail_uid} -- /bin/td-jail --probe-application-filter {mail_name} {mail_name} && /bin/echo {mail_marker}'\n\
+         exec={mail_evidence}\n\
          after=mail,firefox-tls-setup\n\
          requires=mail\n\
          timeout={application_evidence}\n\
@@ -2904,14 +2960,14 @@ fn build_desktop_td_svc_conf() -> String {
          after=busd,news-fetch,applications-workspace\n\
          requires=wayland,busd,news-fetch,td-firstboot\n\
          ready=/bin/sh -c 'layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{news_program} title=\"'\n\
-         ready-timeout=30\n\
+         ready-timeout={application_ready_timeout}\n\
          restart=never\n\
          \n\
          # As mail-evidence, for news.\n\
          [news-evidence]\n\
          type=oneshot\n\
          unless-exists={live_medium}\n\
-         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; /bin/td-util sleep {application_settle}; /bin/td-login exec-service-as tda{news_uid} -- /bin/td-jail --probe-process-token {news_name} {news_program} && /bin/td-login exec-service-as tda{news_uid} -- /bin/td-jail --probe-application-filter {news_name} {news_name} && /bin/echo {news_marker}'\n\
+         exec={news_evidence}\n\
          after=news,firefox-tls-setup\n\
          requires=news\n\
          timeout={application_evidence}\n\
@@ -2929,7 +2985,7 @@ fn build_desktop_td_svc_conf() -> String {
          after=busd,web-fetch,applications-workspace\n\
          requires=wayland,busd,web-fetch,td-firstboot\n\
          ready=/bin/sh -c 'layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{web_program} title=\"'\n\
-         ready-timeout=30\n\
+         ready-timeout={application_ready_timeout}\n\
          restart=never\n\
          \n\
          # As news-evidence, for web, but asked as td-web's own account: its\n\
@@ -2940,7 +2996,7 @@ fn build_desktop_td_svc_conf() -> String {
          [web-evidence]\n\
          type=oneshot\n\
          unless-exists={live_medium}\n\
-         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; /bin/td-util sleep {application_settle}; /bin/td-login exec-service-as tda{web_uid} -- /bin/td-jail --probe-process-token {web_name} {web_program} && /bin/td-login exec-service-as tda{web_uid} -- /bin/td-jail --probe-application-filter {web_name} {web_name} && /bin/echo {web_marker}'\n\
+         exec={web_evidence}\n\
          after=web,firefox-tls-setup\n\
          requires=web\n\
          timeout={application_evidence}\n\
@@ -2958,7 +3014,7 @@ fn build_desktop_td_svc_conf() -> String {
          [web-link-evidence]\n\
          type=oneshot\n\
          unless-exists={applications_on_demand}\n\
-         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; package=$(/bin/rg -o -r \"\\$1\" \"^{news_name}\\t(.+)$\" /etc/td-applications.tsv) || {{ /bin/td-util printf \"web-link-evidence: no {news_name} package\\n\"; exit 1; }}; n=0; while :; do if said=$(/bin/td-login exec-primary -- /bin/env DBUS_SESSION_BUS_ADDRESS=unix:path={bus_socket} \"$package/files/bin/td-open\" --with web {web_link} 2>&1); then break; fi; n=$((n+1)); [ \"$n\" -lt {web_link_open_attempts} ] || {{ /bin/td-util printf \"web-link-evidence: the portal did not hand td-web the link: %s\\n\" \"$said\"; exit 1; }}; /bin/td-util sleep 1; done; n=0; while :; do layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{web_program} title={web_link} - td-web\" && break; n=$((n+1)); [ \"$n\" -lt {web_link_attempts} ] || {{ /bin/td-util printf \"web-link-evidence: td-web did not show the link: %s\\n\" \"$layout\"; exit 1; }}; /bin/td-util sleep 1; done; n=0; while :; do /bin/rg -qF \"TD-PORTAL-OPEN-URI app=- scheme=https handler=web response=0 outcome=opened\" {portal_service_log} && break; n=$((n+1)); [ \"$n\" -lt {web_link_attempts} ] || {{ /bin/td-util printf \"web-link-evidence: the portal did not record the opening\\n\"; exit 1; }}; /bin/td-util sleep 1; done; /bin/echo {web_link_marker}'\n\
+         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; package=$(/bin/rg -o -r \"\\$1\" \"^{news_name}\\t(.+)$\" /etc/td-applications.tsv) || {{ /bin/td-util printf \"\\nweb-link-evidence: no {news_name} package\\n\"; exit 1; }}; n=0; while :; do if said=$(/bin/td-login exec-primary -- /bin/env DBUS_SESSION_BUS_ADDRESS=unix:path={bus_socket} \"$package/files/bin/td-open\" --with web {web_link} 2>&1); then break; fi; n=$((n+1)); [ \"$n\" -lt {web_link_open_attempts} ] || {{ /bin/td-util printf \"\\nweb-link-evidence: the portal did not hand td-web the link: %s\\n\" \"$(set -f; /bin/echo $said)\"; exit 1; }}; /bin/td-util sleep 1; done; n=0; while :; do layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout 2>&1) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{web_program} title={web_link} - td-web\" && break; n=$((n+1)); [ \"$n\" -lt {web_link_attempts} ] || {{ /bin/td-util printf \"\\nweb-link-evidence: td-web did not show the link: %s\\n\" \"$(set -f; /bin/echo $layout)\"; exit 1; }}; /bin/td-util sleep 1; done; n=0; while :; do /bin/rg -qF \"TD-PORTAL-OPEN-URI app=- scheme=https handler=web response=0 outcome=opened\" {portal_service_log} && break; n=$((n+1)); [ \"$n\" -lt {web_link_attempts} ] || {{ /bin/td-util printf \"\\nweb-link-evidence: the portal did not record the opening\\n\"; exit 1; }}; /bin/td-util sleep 1; done; /bin/echo {web_link_marker}'\n\
          after=web-evidence,portal,firefox-tls-setup\n\
          requires=web,portal\n\
          timeout={web_link_evidence}\n\
@@ -2978,7 +3034,7 @@ fn build_desktop_td_svc_conf() -> String {
          after=busd,firefox-handoff,applications-workspace\n\
          requires=wayland,busd,td-firstboot\n\
          ready=/bin/sh -c 'layout=$(/bin/td-login exec-primary -- /bin/td-ctl --socket {control_socket} layout) && /bin/echo \"$layout\" | /bin/grep -q \"{window_record}{pdf_program} title=\"'\n\
-         ready-timeout=30\n\
+         ready-timeout={application_ready_timeout}\n\
          restart=never\n\
          \n\
          # As web-evidence, for pdf, asked as td-pdf-view's own account; its\n\
@@ -2987,7 +3043,7 @@ fn build_desktop_td_svc_conf() -> String {
          [pdf-evidence]\n\
          type=oneshot\n\
          unless-exists={live_medium}\n\
-         exec=/bin/sh -c 'case \" $(/bin/cat /proc/cmdline) \" in *\" {autotest_cmdline_token} \"*) :;; *) exit 0;; esac; /bin/td-util sleep {application_settle}; /bin/td-login exec-service-as tda{pdf_uid} -- /bin/td-jail --probe-process-token {pdf_name} {pdf_program} && /bin/td-login exec-service-as tda{pdf_uid} -- /bin/td-jail --probe-application-filter {pdf_name} standard && /bin/echo {pdf_marker}'\n\
+         exec={pdf_evidence}\n\
          after=pdf,firefox-tls-setup\n\
          requires=pdf\n\
          timeout={application_evidence}\n\
@@ -3386,7 +3442,6 @@ fn build_desktop_td_svc_conf() -> String {
         web_uid = WEB_UID,
         pdf_name = TD_PDF_NAME,
         pdf_program = entry_program(TD_PDF_ENTRY),
-        pdf_uid = PDF_UID,
         window_record = WINDOW_RECORD,
         focused_record = FOCUSED_WINDOW_RECORD,
         live_cmdline_token = td_boot_protocol::LIVE_CMDLINE_TOKEN,
@@ -3400,10 +3455,37 @@ fn build_desktop_td_svc_conf() -> String {
         live_medium = LIVE_MEDIUM,
         applications_on_demand = APPLICATIONS_ON_DEMAND,
         application_fetch = svc_timeouts::APPLICATION_FETCH,
-        mail_marker = TD_MAIL_BOOT_MARKER,
-        news_marker = TD_NEWS_BOOT_MARKER,
-        web_marker = TD_WEB_BOOT_MARKER,
-        pdf_marker = TD_PDF_BOOT_MARKER,
+        mail_evidence = ApplicationEvidence {
+            name: TD_MAIL_NAME,
+            uid: MAIL_UID,
+            program: entry_program(TD_MAIL_ENTRY),
+            filter: TD_MAIL_NAME,
+            marker: TD_MAIL_BOOT_MARKER,
+        },
+        news_evidence = ApplicationEvidence {
+            name: TD_NEWS_NAME,
+            uid: NEWS_UID,
+            program: entry_program(TD_NEWS_ENTRY),
+            filter: TD_NEWS_NAME,
+            marker: TD_NEWS_BOOT_MARKER,
+        },
+        web_evidence = ApplicationEvidence {
+            name: TD_WEB_NAME,
+            uid: WEB_UID,
+            program: entry_program(TD_WEB_ENTRY),
+            filter: TD_WEB_NAME,
+            marker: TD_WEB_BOOT_MARKER,
+        },
+        // No allowlist has been derived from its binary yet.
+        pdf_evidence = ApplicationEvidence {
+            name: TD_PDF_NAME,
+            uid: PDF_UID,
+            program: entry_program(TD_PDF_ENTRY),
+            filter: "standard",
+            marker: TD_PDF_BOOT_MARKER,
+        },
+        application_ready_timeout = APPLICATION_READY_TIMEOUT_SECS,
+        fetch_evidence = svc_timeouts::FETCH_EVIDENCE,
         pdf_card_marker = TD_PDF_CARD_READY_MARKER,
         pdf_opened_marker = TD_PDF_OPENED_MARKER,
         pdf_open_token = PDF_OPEN_CMDLINE_TOKEN,
@@ -3421,7 +3503,6 @@ fn build_desktop_td_svc_conf() -> String {
         web_link_open_attempts = WEB_LINK_OPEN_ATTEMPTS,
         web_link_evidence = svc_timeouts::WEB_LINK_EVIDENCE,
         fetch_marker = TD_FETCH_BOOT_MARKER,
-        application_settle = APPLICATION_SETTLE_SECS,
         application_workspace = TERMINAL_APPLICATION_WORKSPACE,
         application_evidence = svc_timeouts::APPLICATION_EVIDENCE,
         application_place = svc_timeouts::APPLICATION_PLACE,
@@ -8407,6 +8488,173 @@ mod tests {
             })
     }
 
+    /// An application's evidence unit asks as the account whose delegated
+    /// cgroup holds the jail, for its program and its stage 2's filter.
+    fn assert_asks_for(
+        unit: &str,
+        uid: u32,
+        name: &str,
+        program: &str,
+        filter: &str,
+        marker: &str,
+    ) {
+        let exec = unit_key(unit, "exec").unwrap_or_default();
+        for part in [
+            format!("*\" {AUTOTEST_CMDLINE_TOKEN} \"*) :;; *) exit 0;; esac;"),
+            format!("said=$(/bin/td-login exec-service-as tda{uid} -- /bin/td-jail --probe-process-token {name} {program} 2>&1)"),
+            format!("held=$(/bin/td-login exec-service-as tda{uid} -- /bin/td-jail --probe-application-filter {name} {filter} 2>&1)"),
+            format!("\"$held\" {marker}'"),
+        ] {
+            assert!(exec.contains(&part), "{part}: {exec}");
+        }
+        assert!(!exec.contains("exec-primary"), "{exec}");
+        let application = unit.strip_suffix("-evidence").unwrap();
+        assert_eq!(
+            unit_key(application, "ready-timeout"),
+            Some(APPLICATION_READY_TIMEOUT_SECS.to_string())
+        );
+    }
+
+    /// A unit's own script with td's programs as the shell functions of
+    /// `programs`, run after another writer left a console line unended.
+    /// Returns whether it succeeded, what it printed, and what it slept.
+    fn run_evidence(unit: &str, programs: &str, answers: &str) -> (bool, String, String) {
+        let exec = unit_key(unit, "exec").unwrap();
+        let script = exec
+            .strip_prefix("/bin/sh -c '")
+            .and_then(|script| script.strip_suffix('\''))
+            .unwrap()
+            .replace(
+                "$(/bin/cat /proc/cmdline)",
+                &format!("quiet {AUTOTEST_CMDLINE_TOKEN}"),
+            )
+            .replace("/bin/td-util", "td_util")
+            .replace("/bin/td-login", "td_login")
+            .replace("/bin/rg", "rg")
+            .replace("/bin/grep", "grep")
+            .replace("/bin/echo", "echo");
+        let console = r#"
+td_util() {
+    if [ "$1" = sleep ]; then echo "$2" >> slept; else shift; printf "$@"; fi
+}
+printf "half a line"
+"#;
+        let scratch = crate::test_temp::TempDir::new("td-boot-evidence").unwrap();
+        std::fs::write(scratch.path().join("asked"), "0\n").unwrap();
+        std::fs::write(scratch.path().join("slept"), "").unwrap();
+        let run = std::process::Command::new("sh")
+            .args(["-c", &format!("{programs}{console}{script}")])
+            .env("answers", answers)
+            .current_dir(scratch.path())
+            .output()
+            .unwrap();
+        assert!(run.stderr.is_empty(), "{run:?}");
+        (
+            run.status.success(),
+            String::from_utf8(run.stdout).unwrap(),
+            std::fs::read_to_string(scratch.path().join("slept"))
+                .unwrap()
+                .replace('\n', " "),
+        )
+    }
+
+    /// The digits of `answers` say what td-jail answers in turn, the last
+    /// for good: 0 finds no program, 1 finds both, 2 the program alone.
+    fn ask_for_an_application(answers: &str) -> (bool, String, String) {
+        let programs = r#"
+td_login() {
+    if [ "$5" = --probe-application-filter ]; then
+        read answer < answer
+        if [ "$answer" = 1 ]; then echo filter-held; return 0; fi
+        printf "no-filter *\nin its stage 2\n" >&2
+        return 1
+    fi
+    read asked < asked
+    echo "$((asked+1))" > asked
+    set -- $answers
+    while [ "$asked" -gt 0 ] && [ "$#" -gt 1 ]; do shift; asked=$((asked-1)); done
+    echo "$1" > answer
+    if [ "$1" != 0 ]; then echo program-seen; else echo no-program >&2; return 1; fi
+}
+"#;
+        run_evidence("web-evidence", programs, answers)
+    }
+
+    #[test]
+    fn application_evidence_waits_for_the_program_and_then_that_it_lasts() {
+        // Seen at once, late at first in either answer, or late after the
+        // settle: all print the marker, as a line of its own.
+        for (answers, slept) in [("1", "5 "), ("0 2 1", "1 1 5 "), ("1 0 2 1", "5 1 1 ")] {
+            let (passed, said, sleeps) = ask_for_an_application(answers);
+            assert!(passed, "{answers}: {said}");
+            assert_eq!(
+                said,
+                format!("half a line\nprogram-seen\nfilter-held\n{TD_WEB_BOOT_MARKER}\n")
+            );
+            assert_eq!(sleeps, slept, "{answers}");
+        }
+        // Never seen, without its filter, or gone after it was seen: no
+        // marker, and one line says which, with td-jail's last answer.
+        let polls = "1 ".repeat(APPLICATION_EVIDENCE_ATTEMPTS as usize - 1);
+        let no_filter = format!("ran without the filter {TD_WEB_NAME}");
+        for (answers, what, slept) in [
+            (
+                "0",
+                "was not running though its window was up: no-program".to_string(),
+                polls.clone(),
+            ),
+            (
+                "2",
+                format!("{no_filter} though its window was up: no-filter * in its stage 2"),
+                polls.clone(),
+            ),
+            (
+                "1 0",
+                "was not running 5 seconds after it was seen: no-program".to_string(),
+                format!("5 {polls}"),
+            ),
+            (
+                "1 2",
+                format!("{no_filter} 5 seconds after it was seen: no-filter * in its stage 2"),
+                format!("5 {polls}"),
+            ),
+        ] {
+            let (passed, said, sleeps) = ask_for_an_application(answers);
+            assert!(!passed, "{answers}: {said}");
+            assert_eq!(said, format!("half a line\nweb-evidence: td-web {what}\n"));
+            assert_eq!(sleeps, slept, "{answers}");
+        }
+    }
+
+    /// The host shows only lines a unit begins, so the layout and td-open's
+    /// words, of several lines each, are joined to the unit's one.
+    #[test]
+    fn web_link_evidence_says_what_failed_in_one_line() {
+        let programs = r#"
+rg() { echo /package; }
+td_login() {
+    case "$*" in
+        *td-open*) printf "td-open\nsaid *\n"; [ "$answers" != no-open ];;
+        *td-ctl*) printf "workspace active=2\nwindow id=1 *\n";;
+    esac
+}
+"#;
+        for (answers, line) in [
+            (
+                "no-open",
+                "the portal did not hand td-web the link: td-open said *",
+            ),
+            (
+                "",
+                "td-web did not show the link: workspace active=2 window id=1 *",
+            ),
+        ] {
+            let (passed, said, _) = run_evidence("web-link-evidence", programs, answers);
+            assert!(!passed, "{said}");
+            assert_eq!(said, format!("half a line\nweb-link-evidence: {line}\n"));
+        }
+    }
+
     /// The console transition restarts only the unit owning the serial line.
     #[test]
     fn the_revocation_hands_back_the_greeters_line_and_restarts_only_the_greeter() {
@@ -9838,22 +10086,11 @@ mod tests {
             );
             let uid = if name == "mail" { MAIL_UID } else { NEWS_UID };
             let evidence = format!("{unit}-evidence");
-            let exec = unit_key(&evidence, "exec").unwrap_or_default();
-            assert!(exec.contains(AUTOTEST_CMDLINE_TOKEN), "{exec}");
-            assert!(
-                exec.contains(&format!(
-                    "/bin/td-jail --probe-process-token {name} {program} && /bin/td-login exec-service-as tda{uid} -- /bin/td-jail --probe-application-filter {name} {name} && /bin/echo {marker}'"
-                )),
-                "{exec}"
-            );
+            assert_asks_for(&evidence, uid, name, program, name, marker);
             assert_eq!(
                 unit_key(&evidence, "requires").as_deref(),
                 Some(unit),
                 "{evidence}"
-            );
-            assert!(
-                exec.contains(&format!("/bin/td-util sleep {APPLICATION_SETTLE_SECS};")),
-                "{exec}"
             );
             assert_eq!(
                 unit_key(&evidence, "type").as_deref(),
@@ -9945,15 +10182,14 @@ mod tests {
         );
         // Its evidence is news's, but td-jail is asked as the account whose
         // delegated cgroup holds the jail, not as the login user.
-        let exec = unit_key("web-evidence", "exec").unwrap_or_default();
-        assert!(exec.contains(AUTOTEST_CMDLINE_TOKEN), "{exec}");
-        assert!(
-            exec.contains(&format!(
-                "/bin/td-util sleep {APPLICATION_SETTLE_SECS}; /bin/td-login exec-service-as tda{WEB_UID} -- /bin/td-jail --probe-process-token {TD_WEB_NAME} td-web && /bin/td-login exec-service-as tda{WEB_UID} -- /bin/td-jail --probe-application-filter {TD_WEB_NAME} {TD_WEB_NAME} && /bin/echo {TD_WEB_BOOT_MARKER}'"
-            )),
-            "{exec}"
+        assert_asks_for(
+            "web-evidence",
+            WEB_UID,
+            TD_WEB_NAME,
+            "td-web",
+            TD_WEB_NAME,
+            TD_WEB_BOOT_MARKER,
         );
-        assert!(!exec.contains("exec-primary"), "{exec}");
         for (key, value) in [
             ("type", "oneshot".to_string()),
             ("requires", TD_WEB_NAME.into()),
@@ -10636,7 +10872,7 @@ mod tests {
         // Verified red at NETUP=31 — which cleared the old raw 26s and still failed here.
         const HEADROOM: u32 = 2;
         // (value, worst case in seconds, what that worst case is)
-        let floors: [(u32, u32, &str); 9] = [
+        let floors: &[(u32, u32, &str)] = &[
             (
                 svc_timeouts::HOSTNAME,
                 1,
@@ -10682,12 +10918,19 @@ mod tests {
                 "one control-channel request, a line in and a report out",
             ),
             (
+                svc_timeouts::FETCH_EVIDENCE,
+                5,
+                "one request to the fetch service and its refusal",
+            ),
+            (
                 svc_timeouts::APPLICATION_EVIDENCE,
-                APPLICATION_SETTLE_SECS.saturating_add(5),
-                "the settle sleep, then one cgroup read through td-jail's probe",
+                APPLICATION_EVIDENCE_ATTEMPTS
+                    .saturating_mul(2 * 3)
+                    .saturating_add(APPLICATION_SETTLE_SECS),
+                "td-jail's two probes and a second between, bounded before and after the settle",
             ),
         ];
-        for (value, worst, why) in floors {
+        for &(value, worst, why) in floors {
             let floor = worst.saturating_mul(HEADROOM);
             assert!(
                 value >= floor,
@@ -11746,12 +11989,13 @@ mod tests {
                 .uid_of(td_engine::workload_accounts::Kind::Application, TD_PDF_NAME),
             Some(PDF_UID)
         );
-        let exec = unit_key("pdf-evidence", "exec").unwrap_or_default();
-        assert!(
-            exec.contains(&format!(
-                "/bin/td-util sleep {APPLICATION_SETTLE_SECS}; /bin/td-login exec-service-as tda{PDF_UID} -- /bin/td-jail --probe-process-token {TD_PDF_NAME} td-pdf-view && /bin/td-login exec-service-as tda{PDF_UID} -- /bin/td-jail --probe-application-filter {TD_PDF_NAME} standard && /bin/echo {TD_PDF_BOOT_MARKER}'"
-            )),
-            "{exec}"
+        assert_asks_for(
+            "pdf-evidence",
+            PDF_UID,
+            TD_PDF_NAME,
+            "td-pdf-view",
+            "standard",
+            TD_PDF_BOOT_MARKER,
         );
         assert_eq!(
             unit_after("pdf-evidence"),

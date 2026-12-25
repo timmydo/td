@@ -131,15 +131,17 @@ direct --`, ready once the compositor reports its window. Like the
 other applications' units it starts at boot only on an oracle's (it
 names `/run/td-applications-on-demand`), on the applications'
 workspace. There, under the autotest token, `[web-evidence]` requires
-it and, a few seconds after its window reported ready, asks td-jail as
-`tda65540`, whose delegated cgroup holds the jail, for td-web itself
-still in its instance under the installed sandbox and for its stage 2
-holding its allowlist's name; only then does it print `TD-WEB-RUNNING`,
-which main's system boot requires. So a launch the workload ledger, the
-jail or the account's fetch directory broke reds there. "web" and
-"browser" are Firefox's search terms too, so they list both cards,
-Firefox's first by label: Firefox stays the browser a bare search opens.
-Its permissions keyfile grants:
+it and, once its window reported ready, asks td-jail as `tda65540`,
+whose delegated cgroup holds the jail, for td-web itself in its
+instance under the installed sandbox and for its stage 2 holding its
+allowlist's name. It asks a second apart, a bounded number of times,
+and a few seconds after both held it asks in the same way again, so a
+loaded machine may be late but a td-web that ended fails; only then
+does it print `TD-WEB-RUNNING`, which main's system boot requires. So a
+launch the workload ledger, the jail or the account's fetch directory
+broke reds there. "web" and "browser" are Firefox's search terms too,
+so they list both cards, Firefox's first by label: Firefox stays the
+browser a bare search opens. Its permissions keyfile grants:
 
 ```text
 [Context]

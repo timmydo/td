@@ -2720,10 +2720,10 @@ fn validate_system_boot(
             "the terminal became ready, but a terminal application's running marker was \
              absent ({TD_MAIL_BOOT_MARKER:?} {}, {TD_NEWS_BOOT_MARKER:?} {}) — the /bin \
              launcher, the static package on its data-only runtime, the fresh-terminal grant, \
-             td-firstboot's provisioned configuration, or the program itself failed within \
-             the settle window, its td-term window never reported ready, or its stage 2 did \
-             not hold its allowlist's name (--probe-application-filter). \
-             Last serial output:\n{}",
+             td-firstboot's provisioned configuration, or the program itself failed: its \
+             window never reported ready, its evidence unit never saw it running or saw it \
+             gone a few seconds later, or its stage 2 did not hold its allowlist's name \
+             (--probe-application-filter). Their units said:\n{}\nLast serial output:\n{}",
             if result.evidence.td_mail_running {
                 "seen"
             } else {
@@ -2733,6 +2733,10 @@ fn validate_system_boot(
                 "seen"
             } else {
                 "absent"
+            },
+            UnitLines {
+                console: &result.console,
+                units: &["mail", "mail-evidence", "news", "news-evidence"],
             },
             tail(&result.console, 80)
         ));
@@ -2744,17 +2748,22 @@ fn validate_system_boot(
              link marker {TD_WEB_LINK_MARKER:?} {}. Without the first, its \
              launch as its own account (its workload ledger row, td-firstboot's home \
              and runtime directory for it), \
-             its own fetch service's directory, its jail, or the program itself failed \
-             within the settle window, its window never reported ready, or its stage 2 \
-             did not hold its allowlist's name (--probe-application-filter). Without \
+             its own fetch service's directory, its jail, or the program itself failed: its \
+             window never reported ready, web-evidence never saw it running or saw it gone \
+             a few seconds later, or its stage 2 did not hold its allowlist's name \
+             (--probe-application-filter). Without \
              the second, the portal did not hand td-web the link td-open asked td-web \
              for (td-web took no `org.td.web.*` name, the broker did not place its \
              owner in the web application, or td-web refused the portal's call), \
              td-web's window never showed it, or the portal's log did not record it \
-             opened for td-web; web-link-evidence's own line says which. \
+             opened for td-web. Their units said:\n{}\n\
              Last serial output:\n{}",
             said(result.evidence.td_web_running),
             said(result.evidence.td_web_link_opened),
+            UnitLines {
+                console: &result.console,
+                units: &["web", "web-evidence", "web-link-evidence"],
+            },
             tail(&result.console, 80)
         ));
     }
@@ -2765,10 +2774,15 @@ fn validate_system_boot(
                 "td-pdf-view's running marker {TD_PDF_BOOT_MARKER:?} was absent: its \
                  launch as its own account (its workload ledger row, td-firstboot's \
                  home and runtime directory for it), the handoff view root prepares \
-                 for it, its jail, or the program itself failed within the settle \
-                 window, its waiting window never reported ready, or its stage 2 did \
-                 not hold the standard program (--probe-application-filter). \
+                 for it, its jail, or the program itself failed: its waiting window never \
+                 reported ready, pdf-evidence never saw it running or saw it gone a few \
+                 seconds later, or its stage 2 did not hold the standard program \
+                 (--probe-application-filter). Their units said:\n{}\n\
                  Last serial output:\n{}",
+                UnitLines {
+                    console: &result.console,
+                    units: &["pdf", "pdf-evidence"],
+                },
                 ConsoleLines(last_lines(&result.console, 80))
             ),
         )
@@ -8951,6 +8965,43 @@ impl std::fmt::Display for ConsoleLines<'_> {
     }
 }
 
+/// What the console holds of these units, the last `UNIT_LINES`: their own
+/// lines and td-svc's of them. They come long before a console's last lines.
+struct UnitLines<'a> {
+    console: &'a str,
+    units: &'a [&'a str],
+}
+
+const UNIT_LINES: usize = 20;
+
+impl UnitLines<'_> {
+    fn names(&self, line: &str) -> bool {
+        let line = line.trim_start();
+        let line = line.strip_prefix("td-svc: ").unwrap_or(line);
+        self.units.iter().any(|unit| {
+            line.strip_prefix(unit)
+                .is_some_and(|rest| rest.starts_with(": "))
+        })
+    }
+}
+
+impl std::fmt::Display for UnitLines<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lines = || self.console.lines().filter(|line| self.names(line));
+        let count = lines().count();
+        if count == 0 {
+            return f.write_str("nothing of them on the console");
+        }
+        for (i, line) in lines().skip(count.saturating_sub(UNIT_LINES)).enumerate() {
+            if i > 0 {
+                f.write_str("\n")?;
+            }
+            f.write_str(line)?;
+        }
+        Ok(())
+    }
+}
+
 fn tail(text: &str, n: usize) -> String {
     let lines: Vec<&str> = last_lines(text, n).lines().collect();
     lines.join("\n")
@@ -12800,6 +12851,65 @@ mod tests {
         )
         .err()
         .unwrap_or_default()
+    }
+
+    /// A marker's absence shows what its units and td-svc said, though more
+    /// than the last lines came after it.
+    #[test]
+    fn a_missing_application_marker_shows_what_its_units_said() {
+        let later = "later\n".repeat(200);
+        let console = [
+            "td-svc: mail: readiness probe did not succeed in time; not ready\n",
+            "news-evidence: td-news was not running 5 seconds after it was seen: gone\n",
+            "mailer: another's line\n",
+            &later,
+        ]
+        .concat();
+        let units = |units| UnitLines {
+            console: &console,
+            units,
+        };
+        assert_eq!(
+            units(&["mail", "news-evidence"]).to_string(),
+            "td-svc: mail: readiness probe did not succeed in time; not ready\n\
+             news-evidence: td-news was not running 5 seconds after it was seen: gone"
+        );
+        assert_eq!(
+            units(&["web"]).to_string(),
+            "nothing of them on the console"
+        );
+        let many = "web: a line\n".repeat(UNIT_LINES + 5);
+        let shown = UnitLines {
+            console: &many,
+            units: &["web"],
+        };
+        assert_eq!(shown.to_string().lines().count(), UNIT_LINES);
+
+        let mut evidence = healthy_evidence();
+        evidence.td_mail_running = false;
+        let result = BootResult {
+            evidence,
+            console,
+            exited_clean: true,
+            marker_killed: false,
+            reason: String::new(),
+            elapsed: Duration::from_secs(1),
+            firefox_audio: FirefoxAudioCapture::NotRequested,
+        };
+        let complaint = validate_system_boot(
+            &TEST_ADMISSION,
+            "virtio_gpu",
+            &result,
+            PersistencePhase::None,
+            IdentityPhase::Fresh,
+            "first",
+            SelectionExpectation::Current,
+        )
+        .expect_err("a boot missing the mail marker must be rejected");
+        assert!(
+            complaint.contains("said:\ntd-svc: mail: readiness probe did not succeed"),
+            "{complaint}"
+        );
     }
 
     /// The three terminal-application rows reject a boot missing any marker
