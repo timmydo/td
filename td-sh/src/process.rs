@@ -3094,6 +3094,34 @@ mod thread_state {
     }
 }
 
+/// Whether this process is `test`'s own; where it is not, `test` has been run in
+/// one that is. For what a process has one of and the tests beside this one
+/// move: a shell that waits for a program ignores SIGINT and SIGQUIT meanwhile,
+/// and whatever is started then inherits that.
+#[cfg(test)]
+pub(crate) fn alone<T>(_test: T) -> bool {
+    use crate::sys;
+    const ALONE: &str = "TD_SH_TEST_ALONE";
+    let (_, test) = std::any::type_name::<T>().split_once("::").unwrap();
+    if std::env::var_os(ALONE).is_some_and(|it| it == test) {
+        for signo in 1..=64 {
+            // SIGPIPE is ignored by Rust's runtime, not by what started this.
+            if signo != 13 && sys::signal_get(signo) == Ok(Some(sys::Disposition::Ignore)) {
+                sys::signal_set(signo, sys::Disposition::Default).unwrap();
+            }
+        }
+        return true;
+    }
+    let run = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(ALONE, test)
+        .output()
+        .unwrap();
+    let ran = String::from_utf8_lossy(&run.stdout).contains("1 passed");
+    assert!(run.status.success() && ran, "{run:?}");
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::{exec, OpenKind, EEXIST, ENOENT, ENOTDIR};

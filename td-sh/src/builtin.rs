@@ -7671,39 +7671,6 @@ mod tests {
         }
     }
 
-    /// `trap ''` installs a REAL `SIG_IGN`, and a disposition is PROCESS-global.
-    /// A test that leaves one behind both races its neighbours on cargo's thread
-    /// pool and hands the rest of the run a test binary that ignores the signal
-    /// -- a `cargo test` no longer answering Ctrl-C, say. This serialises the
-    /// tests that touch one and puts back what it found. (`sys.rs`'s own tests
-    /// hold a different lock, which is why they reserve signals 63/64: nothing
-    /// here may name those.)
-    static DISPOSITIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct Dispositions {
-        _lock: std::sync::MutexGuard<'static, ()>,
-        saved: Vec<(u8, crate::sys::Disposition)>,
-    }
-
-    impl Dispositions {
-        fn held(signals: &[u8]) -> Self {
-            let _lock = DISPOSITIONS.lock().unwrap_or_else(|e| e.into_inner());
-            let saved = signals
-                .iter()
-                .filter_map(|s| crate::sys::signal_get(*s).ok().flatten().map(|d| (*s, d)))
-                .collect();
-            Self { _lock, saved }
-        }
-    }
-
-    impl Drop for Dispositions {
-        fn drop(&mut self) {
-            for (signo, disp) in &self.saved {
-                let _ = crate::sys::signal_set(*signo, *disp);
-            }
-        }
-    }
-
     /// A nested guard does not hand the disposition back when the INNER one ends.
     ///
     /// This is a property of the reference count itself, not of a failure any
@@ -7714,7 +7681,9 @@ mod tests {
     /// is kept rather than reduced to a bool.
     #[test]
     fn a_nested_guard_does_not_hand_the_terminal_back_early() {
-        let _held = Dispositions::held(&[2, 3]);
+        if !crate::process::alone(a_nested_guard_does_not_hand_the_terminal_back_early) {
+            return;
+        }
         let mut sh = crate::exec::Shell::new();
         for sig in [2u8, 3u8] {
             let _ = crate::sys::signal_set(sig, crate::sys::Disposition::Default);
@@ -7752,16 +7721,16 @@ mod tests {
     /// The guard the shell holds while a foreground child runs really does ignore
     /// BOTH the terminal's signals, and really does put both back.
     ///
-    /// Held under the same lock as the other disposition tests, because this is
-    /// process-global state and `trap` tests name signal 2 too. What a child
-    /// running under the guard SEES is asserted end-to-end over the built binary
-    /// instead (conformance's
+    /// What a child running under the guard SEES is asserted end-to-end over the
+    /// built binary instead (conformance's
     /// `the_shell_stops_listening_to_the_terminal_while_a_child_runs`, which
     /// reads both processes' masks out of `/proc`); what this pins is the
     /// mechanism that rests on.
     #[test]
     fn the_shell_stops_listening_to_the_terminal_while_a_child_runs() {
-        let _held = Dispositions::held(&[2, 3]);
+        if !crate::process::alone(the_shell_stops_listening_to_the_terminal_while_a_child_runs) {
+            return;
+        }
         let mut sh = crate::exec::Shell::new();
         for sig in [2u8, 3u8] {
             // Start from the default, which is the state `may_set_signal` admits.
@@ -7801,7 +7770,9 @@ mod tests {
     /// process that STARTED that way can show.
     #[test]
     fn a_signal_ignored_on_entry_is_not_the_guard_s_to_move() {
-        let _held = Dispositions::held(&[2, 3]);
+        if !crate::process::alone(a_signal_ignored_on_entry_is_not_the_guard_s_to_move) {
+            return;
+        }
         // Ignored BEFORE the shell exists, so `may_set_signal`'s one question --
         // asked on first touch and cached, because after a change the process can
         // no longer be asked what it started with -- answers no.
@@ -7831,7 +7802,9 @@ mod tests {
 
     #[test]
     fn trap_prints_what_is_in_force() {
-        let _held = Dispositions::held(&[2, 10, 15]);
+        if !crate::process::alone(trap_prints_what_is_in_force) {
+            return;
+        }
         // dash's format, in signal-number order, with the action single-quoted.
         assert_eq!(
             run_capturing("trap 'echo test' TERM 2 EXIT\ntrap").1,
@@ -7849,10 +7822,9 @@ mod tests {
 
     #[test]
     fn trap_conditions_follow_dashs_decoding() {
-        // HUP and INT: this one RESETS rather than ignores, but a reset is a
-        // write too, and the guard is what serialises it against the tests that
-        // assert a disposition. KILL/STOP below never reach the kernel.
-        let _held = Dispositions::held(&[1, 2]);
+        if !crate::process::alone(trap_conditions_follow_dashs_decoding) {
+            return;
+        }
         // A `SIG` prefix is not accepted, the bare name is, and the comparison is
         // case-insensitive -- so `trap - int` clears INT.
         let (_, out, _) = run_capturing("trap - SIGINT\necho $?\ntrap - INT\necho $?");
@@ -7933,7 +7905,11 @@ mod tests {
 
     #[test]
     fn an_ignore_trap_reaches_the_kernel_and_a_catcher_asks_for_the_default() {
-        let _held = Dispositions::held(&[2]);
+        if !crate::process::alone(
+            an_ignore_trap_reaches_the_kernel_and_a_catcher_asks_for_the_default,
+        ) {
+            return;
+        }
 
         reset(2);
         assert_eq!(run_capturing("trap '' INT").0, 0);
@@ -7987,7 +7963,9 @@ mod tests {
         // `trap` decodes with -- and they have to agree, or the exclusion guards
         // a signal nobody can name.
         assert_eq!(super::decode_signal("CHLD"), Some(super::SIGCHLD));
-        let _held = Dispositions::held(&[super::SIGCHLD]);
+        if !crate::process::alone(sigchld_is_recorded_but_never_handed_to_the_kernel) {
+            return;
+        }
         assert_eq!(run_capturing("trap '' CHLD\ntrap").1, "trap -- '' CHLD\n");
         assert!(
             defaulted(super::SIGCHLD),
@@ -8003,7 +7981,9 @@ mod tests {
     /// with. The trap is still RECORDED, as dash records it.
     #[test]
     fn a_signal_ignored_on_entry_is_not_the_shells_to_reset() {
-        let _held = Dispositions::held(&[15]);
+        if !crate::process::alone(a_signal_ignored_on_entry_is_not_the_shells_to_reset) {
+            return;
+        }
         // Standing in for the parent that ignored it before handing over.
         let prev = crate::sys::signal_set(15, crate::sys::Disposition::Ignore);
         assert_eq!(prev, Ok(Some(crate::sys::Disposition::Default)));
@@ -8024,7 +8004,9 @@ mod tests {
     fn a_disposition_does_not_change_under_another_thread_s_spawn() {
         use crate::process::Subshell;
         use crate::sys;
-        let _held = Dispositions::held(&[2]);
+        if !crate::process::alone(a_disposition_does_not_change_under_another_thread_s_spawn) {
+            return;
+        }
         let during = |change: Box<dyn FnOnce() -> Option<Subshell> + Send>| {
             let (go, started) = std::sync::mpsc::channel();
             let (done, changed) = std::sync::mpsc::channel();
@@ -8036,8 +8018,7 @@ mod tests {
             });
             crate::process::in_a_spawns_window(2, sys::Disposition::Default, || {
                 let _ = go.send(());
-                // Time for a change that does not wait, and no more: every
-                // spawn of the tests beside this one waits as well.
+                // Time for a change that does not wait.
                 let _ = changed.recv_timeout(std::time::Duration::from_millis(5));
             });
             thread.join().expect("changed")
@@ -8078,7 +8059,9 @@ mod tests {
     /// which is why it is asserted against the kernel.
     #[test]
     fn a_subshell_hands_back_the_dispositions_it_changed() {
-        let _held = Dispositions::held(&[2]);
+        if !crate::process::alone(a_subshell_hands_back_the_dispositions_it_changed) {
+            return;
+        }
 
         for src in [
             "( trap '' INT )",
@@ -8107,7 +8090,9 @@ mod tests {
 
     #[test]
     fn a_subshell_starts_with_no_inherited_traps() {
-        let _held = Dispositions::held(&[2]);
+        if !crate::process::alone(a_subshell_starts_with_no_inherited_traps) {
+            return;
+        }
         // POSIX 2.12: the parent's EXIT trap must not fire when a subshell, command
         // substitution or pipeline stage ends -- only once, for the shell itself.
         assert_eq!(

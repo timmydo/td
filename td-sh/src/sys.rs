@@ -838,10 +838,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    /// The mask and the dispositions are both PROCESS-global and cargo runs
-    /// these on parallel threads, so without this they would read each other's
-    /// writes. Not a property of the code under test -- a property of what is
-    /// being tested.
+    /// The mask is PROCESS-global and cargo runs these on parallel threads, so
+    /// without this they would read each other's writes. Not a property of the
+    /// code under test -- a property of what is being tested.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -1062,16 +1061,12 @@ mod tests {
 
     /// A disposition is really ISSUED, and `/proc` sees it move both ways.
     ///
-    /// 63 and 64 deliberately, and they are RESERVED for this test. Dispositions
-    /// are process-global, and the shell-level tests beside this one run real
-    /// `trap` commands on parallel threads, so a signal both could name is a
-    /// race no mutex in this module can settle. These two have no name in
-    /// `builtin.rs`'s table at all, so reaching them from a script means writing
-    /// the number -- and 64 is `SIG_MAX`, so the top of the range is exercised
-    /// with it.
+    /// 64 is `SIG_MAX`, so the top of the range is exercised.
     #[test]
     fn a_disposition_is_issued_and_proc_agrees() {
-        let _serial = serial();
+        if !crate::process::alone(a_disposition_is_issued_and_proc_agrees) {
+            return;
+        }
         for signo in [63u8, 64] {
             assert_eq!(signal_get(signo).unwrap(), Some(Disposition::Default));
             if let Some(seen) = proc_ignored(signo) {
@@ -1099,13 +1094,14 @@ mod tests {
     }
 
     /// `record` runs, returns through `restore` and leaves the thread as it was,
-    /// and only SIGINT counts. A child is the one process a test may signal, so
-    /// this one is the test itself, run again. It also answers for `execve`: the
-    /// recorder is not inherited, so a program under it dies of the signal.
+    /// and only SIGINT counts. It also answers for `execve`: the recorder is not
+    /// inherited, so a program under it dies of the signal.
     #[test]
     fn a_recorded_signal_is_counted_and_survived() {
         use std::os::unix::process::ExitStatusExt as _;
-        const CHILD: &str = "TD_SH_RECORD_SIGNALS";
+        if !crate::process::alone(a_recorded_signal_is_counted_and_survived) {
+            return;
+        }
         let kill = |signal: &str, pid: u32| {
             let sent = std::process::Command::new("/bin/sh")
                 .args(["-c", "kill -\"$1\" \"$2\"", "sh", signal])
@@ -1114,37 +1110,26 @@ mod tests {
                 .unwrap();
             assert!(sent.success(), "kill -{signal}");
         };
-        if std::env::var_os(CHILD).is_some() {
-            for signo in [2, 3] {
-                assert_eq!(
-                    signal_set(signo, Disposition::Record).unwrap(),
-                    Some(Disposition::Default)
-                );
-                assert_eq!(signal_get(signo).unwrap(), Some(Disposition::Record));
-            }
-            let before = interrupts();
-            kill("QUIT", std::process::id());
-            kill("INT", std::process::id());
-            while interrupts() == before {
-                std::thread::yield_now();
-            }
-            assert_eq!(interrupts(), before.wrapping_add(1));
-            let mut reader = std::process::Command::new("cat")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            kill("INT", reader.id());
-            assert_eq!(reader.wait().unwrap().signal(), Some(2));
-            return;
+        for signo in [2, 3] {
+            assert_eq!(
+                signal_set(signo, Disposition::Record).unwrap(),
+                Some(Disposition::Default)
+            );
+            assert_eq!(signal_get(signo).unwrap(), Some(Disposition::Record));
         }
-        let (_, module) = module_path!().split_once("::").unwrap();
-        let name = format!("{module}::a_recorded_signal_is_counted_and_survived");
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name])
-            .env(CHILD, "1")
-            .output()
+        let before = interrupts();
+        kill("QUIT", std::process::id());
+        kill("INT", std::process::id());
+        while interrupts() == before {
+            std::thread::yield_now();
+        }
+        assert_eq!(interrupts(), before.wrapping_add(1));
+        let mut reader = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
-        assert!(run.status.success(), "{run:?}");
+        kill("INT", reader.id());
+        assert_eq!(reader.wait().unwrap().signal(), Some(2));
     }
 
     /// The handler is word ZERO. A layout slip that wrote it as `sa_flags` would
@@ -1196,7 +1181,9 @@ mod tests {
     /// turn `trap - PIPE` into a shell that dies on `yes | head`.
     #[test]
     fn the_runtime_ignores_sigpipe_before_main() {
-        let _serial = serial();
+        if !crate::process::alone(the_runtime_ignores_sigpipe_before_main) {
+            return;
+        }
         assert_eq!(signal_get(13).unwrap(), Some(Disposition::Ignore));
     }
 }
