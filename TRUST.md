@@ -487,10 +487,9 @@ reproducibility rules are specified in `td-profiler/DESIGN.md`; profiler
 output reports every boundary explicitly. The image's object index leaves the
 toolchain out, so its frames report as unresolved symbol coverage.
 
-The first `td-profiler/DESIGN.md` implementation increment enforces the
-producer side in compiler flags, per-output runtime/debug pair checks, size
-ceilings, and reproducibility oracles. The image-integration increment adds
-the whole-deployment coverage walk: the image build indexes each runtime ELF
+Compiler flags, per-output runtime/debug pair checks, size
+ceilings, and reproducibility oracles enforce the producer side. The
+whole-deployment coverage walk is the image build's: it indexes each runtime ELF
 in the deployment root, apart from the glibc, gcc-runtime and device-firmware
 outputs and the marked foreign application roots it excludes, and fails on one without a
 build-ID-matched companion (`td-profiler/DESIGN.md` §4).

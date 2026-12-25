@@ -64,7 +64,7 @@ Debian's prebuilt runtime. The existing `assembly-boundary=1` wire token is
 conservative: it covers prebuilt code as well as hand-written assembly.
 No frame-pointer or complete-symbol guarantee is made for those bytes.
 
-Implementation increment 1 makes this a checked current claim.
+The build-path tests and the image build check this claim (§8).
 
 The compiler policy applies to compiler-generated code. Hand-written assembly
 which changes the frame chain must either preserve the architecture's frame
@@ -193,7 +193,7 @@ semantics: every debug-splitting derivation carries the compiled
 `symbols-v2` policy token, including the imported Debian runtime boundaries.
 A global splitter transform requires changing that version token;
 `symbols-v1` replaced `line-tables-v2` when companions dropped their line
-programs. The double-build check remains the oracle. Increment 1 copies
+programs. The double-build check remains the oracle. It copies
 the same `td-boot`
 source below two different source and build roots, canonicalizes each with the
 shared direct-rustc policy, and performs two independent links and companion
@@ -807,66 +807,56 @@ outer system-wide perf boundary, with coverage and loss stated. It does not
 mean every instruction is traced or that foreign bytes acquire metadata td
 did not build.
 
-## 8. Landing sequence and acceptance
+## 8. Acceptance
 
-The implementation lands in three independently green increments after this
-design:
+- **Build paths.** Every shipped source-built user-mode build path applies
+  the frame-pointer and deterministic debug-companion policy. Tests pin
+  flags, path remaps, GNU build IDs, companion layout and pair verification,
+  assembly exceptions, and double-build identity. A literal debug-size
+  ceiling is reviewed outside the measuring code, and the shipped image
+  reports against it.
+- **The collector.** Unit tests cover CPU-set parsing, perf record
+  decoding, startup fences, cross-CPU ordering, mapping generations, loss
+  propagation, raw format compatibility, symbol aggregation, and hostile
+  lengths without requiring host perf permission.
+- **The image.** Account-roster tests pin `profiler`, the members-capable
+  `profiler-read` group, setgid directory modes, and the
+  `perf_event_paranoid` value. They also pin SMP and CPU-hotplug support,
+  exercise one- and two-CPU boots and a real CPU offline/online transition,
+  require collector restart and capture loss evidence, prove the indexed store is the read-only EROFS
+  deployment mount, and prove indexed companions remain readable after the
+  credential drop. Tests distinguish whole-baseline startup loss from a
+  per-task snapshot failure and pin the three-attempt nonzero failure path.
+  The system test proves the daemon produces a complete manifest and
+  AI-readable summaries for a known CPU workload. On the exact VM autotest
+  kernel token, the trusted evidence process may spend each bounded wait
+  iteration in a no-inline named function, alternating equal work and rest
+  slices until the report is published or the token-only 900-second ceiling
+  expires. Ordinary evidence retains a 300-second image wait and does not run
+  the synthetic workload. The proof reads the persisted `lines.jsonl` and
+  emits a distinct host marker only after a row attributes samples to that
+  function's symbol and states its source line unresolved (`line_resolved`
+  false, a null line): companions carry no line program, so a resolved
+  location there would be fabricated. Rejected completed captures are
+  immutable and scanned only once. Normal boots do not run the synthetic
+  workload and retain the generic complete-capture evidence path. Both
+  evidence paths require zero lost and corrupt perf records, zero omitted
+  diagnostics, and no analysis diagnostics. Fully recorded, bounded
+  symbolization diagnostics, each object's unavailable-line diagnostic
+  among them, remain report data rather than invalidating an otherwise
+  complete capture; the td-vmm path independently requires the exact named
+  function attribution it exists to prove. The host recognizes that result
+  as the exact
+  `profiler-evidence: TD-PROFILER-ATTRIBUTION-OK` console line emitted through
+  td-svc's service-name prefix, a kernel record on its end aside, not as an
+  unframed marker substring. A host
+  where collection cannot be exercised instead requires a precise
+  unsupported-permission diagnostic.
 
-1. Apply the target-wide frame-pointer and deterministic debug-companion policy
-   to every shipped source-built user-mode build path. Tests pin flags, path
-   remaps, GNU build IDs, companion layout and pair verification, assembly
-   exceptions, and double-build identity. A literal debug-size ceiling is
-   reviewed outside the measuring code, and the shipped image reports
-   against it.
-2. Add the dependency-free `td-profiler` collector and offline report command.
-   Amend `UNSAFE.md`, confine the syscall roster, and register the standalone
-   lock and affected checks. Unit tests cover CPU-set parsing, perf record
-   decoding, startup fences, cross-CPU ordering, mapping generations, loss
-   propagation, raw format compatibility, symbol aggregation, and hostile
-   lengths without requiring host perf permission.
-3. Add the recipe, kernel requirements, dedicated account, service, persistent
-   capture directory, rotation policy, deployment object index, and boot/image
-   assertions. Account-roster tests pin `profiler`, the members-capable
-   `profiler-read` group, setgid directory modes, and the
-   `perf_event_paranoid` value. They also pin SMP and CPU-hotplug support,
-   exercise one- and two-CPU boots and a real CPU offline/online transition,
-   require collector restart and capture loss evidence, prove the indexed store is the read-only EROFS
-   deployment mount, and prove indexed companions remain readable after the
-   credential drop. Tests distinguish whole-baseline startup loss from a
-   per-task snapshot failure and pin the three-attempt nonzero failure path.
-   The system test proves the daemon produces a complete manifest and
-   AI-readable summaries for a known CPU workload. On the exact VM autotest
-   kernel token, the trusted evidence process may spend each bounded wait
-   iteration in a no-inline named function, alternating equal work and rest
-   slices until the report is published or the token-only 900-second ceiling
-   expires. Ordinary evidence retains a 300-second image wait and does not run
-   the synthetic workload. The proof reads the persisted `lines.jsonl` and
-   emits a distinct host marker only after a row attributes samples to that
-   function's symbol and states its source line unresolved (`line_resolved`
-   false, a null line): companions carry no line program, so a resolved
-   location there would be fabricated. Rejected completed captures are
-   immutable and scanned only once. Normal boots do not run the synthetic
-   workload and retain the generic complete-capture evidence path. Both
-   evidence paths require zero lost and corrupt perf records, zero omitted
-   diagnostics, and no analysis diagnostics. Fully recorded, bounded
-   symbolization diagnostics, each object's unavailable-line diagnostic
-   among them, remain report data rather than invalidating an otherwise
-   complete capture; the td-vmm path independently requires the exact named
-   function attribution it exists to prove. The host recognizes that result
-   as the exact
-   `profiler-evidence: TD-PROFILER-ATTRIBUTION-OK` console line emitted through
-   td-svc's service-name prefix, a kernel record on its end aside, not as an
-   unframed marker substring. A host
-   where collection cannot be exercised instead requires a precise
-   unsupported-permission diagnostic.
-
-The source-line reporting increment added a dependency-free bounded DWARF
-reader, deterministic `lines.jsonl`, and the same source location on
-structured frames, without changing the sampling or raw-capture schema.
-Companions have since dropped their line programs (§2). The reader and report
-schema remain: shipped frames report their lines unresolved, and a capture
-regenerated offline against an index whose companions do carry line programs
-still gains line attribution.
+Shipped frames report their lines unresolved, since companions carry no line
+programs (§2). The bounded DWARF reader and the report schema remain, so a
+capture regenerated offline against an index whose companions do carry line
+programs still gains line attribution.
 
 A release is conforming only when the built kernel exposes the required perf
 event ABI, the collector remains outside jails, every shipped source-built
