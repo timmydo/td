@@ -19,6 +19,8 @@ pub(in crate::repository::integrate) use log::{
 };
 mod record;
 mod sandbox;
+mod space;
+pub(super) use space::{gib, NEEDED_GIB};
 mod tool;
 mod transfer;
 pub(in crate::repository::integrate) use record::Record;
@@ -103,8 +105,12 @@ impl Config {
             managed::executable(child_path(Path::new(&self.tools), name, &mut [0; 4096])?)?;
         }
         td_fs::check_private_dir(Path::new(&self.scratch))?;
-        let curl = self.kvm.as_ref().map(|_| "curl");
-        for name in ["cp", "git"].into_iter().chain(curl) {
+        let guest: &[&str] = if self.kvm.is_some() {
+            &["curl", "stat", "sync"]
+        } else {
+            &[]
+        };
+        for name in ["cp", "git"].iter().chain(guest) {
             td_fs::executable_on_path(name).ok_or(io::Error::from(io::ErrorKind::NotFound))?;
         }
         Ok(())

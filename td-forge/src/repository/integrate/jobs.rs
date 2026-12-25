@@ -626,11 +626,17 @@ pub(super) fn run(
             return Err(Failure::Usage);
         }
         let request = pull::accept(&suite, if ready { pull::READY } else { pull::LIVE })?;
-        if let pull::Request::Reconcile(job) = request {
-            if retry.is_some() {
-                return Err(Failure::Usage);
+        if retry.is_some() && !matches!(request, pull::Request::Work) {
+            return Err(Failure::Usage);
+        }
+        match request {
+            pull::Request::Work => {}
+            pull::Request::Reconcile(job) => {
+                return pull::standing(path, arg(&first)?, &job, out);
             }
-            return pull::standing(path, arg(&first)?, &job, out);
+            pull::Request::Full { free, needed } => {
+                return pool::full(path, arg(&first)?, &suite, free, needed);
+            }
         }
         let slot = pool::Slot::open(path, arg(&first)?, &suite, retry.is_some())?;
         let mut out = out;

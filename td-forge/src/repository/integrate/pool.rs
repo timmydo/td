@@ -81,6 +81,71 @@ fn preparing(root: &File, ordinal: u64, index: u64) -> io::Result<bool> {
     Ok(!acquired(file.try_lock())?)
 }
 
+/// The note of a builder without room for a check, by its name.
+const FULL: &str = "builder-full-";
+/// A worker repeats its note twice a minute.
+const FULL_FRESH: Duration = Duration::from_secs(90);
+
+/// Notes that builder `name` takes no checks for want of disk space.
+pub(super) fn full(
+    path: &Path,
+    name: &str,
+    suite: &[u8; 32],
+    free: u16,
+    needed: u16,
+) -> Result<(), Failure> {
+    mirror::check_name(name)?;
+    builders::locked(path, |db, root| {
+        check_suite(db, suite)?;
+        let mut known = false;
+        db.query("builders", &[], |r| {
+            known |= text(&r, 0)? == name;
+            Ok(())
+        })?;
+        if !known {
+            return Err(refs::Error::Stale.into());
+        }
+        let mut note = [0; 96];
+        let note = format_into(&mut note, format_args!("{FULL}{name}")).map_err(|_| invalid())?;
+        let mut text = [0; 16];
+        let text =
+            format_into(&mut text, format_args!("{free} {needed}\n")).map_err(|_| invalid())?;
+        Ok(td_fs::replace_cache(root, note.as_ref(), text.as_bytes())?)
+    })
+}
+
+/// Visits each builder that lately said so, with its free and needed GiB.
+pub(super) fn short_of_room(
+    path: &Path,
+    mut visit: impl FnMut(&str, u16, u16) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some(name) = file.to_str().and_then(|file| file.strip_prefix(FULL)) else {
+            continue;
+        };
+        let fresh = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| time.elapsed().unwrap_or_default() <= FULL_FRESH);
+        if !fresh || mirror::check_name(name).is_err() {
+            continue;
+        }
+        let Ok(text) = td_fs::read_bounded_real_file(&entry.path(), "builder note", 16) else {
+            continue;
+        };
+        let sizes = std::str::from_utf8(&text)
+            .ok()
+            .and_then(|text| text.strip_suffix('\n')?.split_once(' '))
+            .and_then(|(free, needed)| Some((free.parse().ok()?, needed.parse().ok()?)));
+        if let Some((free, needed)) = sizes {
+            visit(name, free, needed)?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Activity {
     pub idle: u64,

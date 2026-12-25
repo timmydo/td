@@ -71,7 +71,7 @@ impl Size {
     }
 }
 
-fn read_text(mut input: impl Read, buf: &mut [u8]) -> io::Result<&str> {
+pub(super) fn read_text(mut input: impl Read, buf: &mut [u8]) -> io::Result<&str> {
     let mut n = 0;
     loop {
         if n == buf.len() {
@@ -429,6 +429,34 @@ fn verify(dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Remove one system image that this enrollment's guests do not start from.
+/// Whether there was one; none while another slot is at the images.
+pub(super) fn remove_unused_image(config: &Config, kit: &Path) -> io::Result<bool> {
+    let mut buf = [0; 4096];
+    let cache = child_path(Path::new(&config.scratch), "guest-image", &mut buf)?;
+    let lock = match File::open(cache) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(false),
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    let _lock = td_fs::HeldLock::new(lock);
+    let key = image_key(config, kit).map_err(|_| invalid())?;
+    let mut name = [0; 80];
+    let used = format_into(&mut name, format_args!("{key}")).map_err(|_| invalid())?;
+    for entry in fs::read_dir(cache)? {
+        let entry = entry?;
+        if entry.file_name() != used {
+            fs::remove_dir_all(entry.path())?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn prepare(config: &Config, dir: &Path, kit: &Path) -> Result<bool, Failure> {
     let mut buf = [0; 4096];
     let cache = child_path(Path::new(&config.scratch), "guest-image", &mut buf)?;
@@ -695,6 +723,19 @@ fn read_result(admission: &impl Reservations, mut file: File) -> Result<Vec<u8>,
 }
 
 pub(super) fn check(
+    admission: &impl Reservations,
+    config: &Config,
+    tool: (&Path, Option<Id>),
+    dir: &Path,
+    job: &Request<'_>,
+    guest: (&Path, Size),
+    relay: &mut Relay<'_>,
+) -> Result<Vec<u8>, Failure> {
+    let result = boot(admission, config, tool, dir, job, guest, relay);
+    space::settle(Path::new(&config.scratch), result)
+}
+
+fn boot(
     admission: &impl Reservations,
     config: &Config,
     tool: (&Path, Option<Id>),

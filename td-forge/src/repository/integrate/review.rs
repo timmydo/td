@@ -727,6 +727,9 @@ fn inbox(page: &mut Page<'_, impl Reservations>, path: &Path, paired: bool) -> R
         page.text(r#"<a href="?devboxes">Devboxes</a><a href="?keys">Keys</a>"#)?;
     }
     page.text(r#"<a href="?builders">Builders</a><a href="?mirrors=">Publication status</a><a href="?">Refresh</a></nav></div>"#)?;
+    pool::short_of_room(path, |name, free, needed| {
+        capacity::full(page, name, free, needed)
+    })?;
     if queue.items.is_empty() {
         page.text("<p>No submissions.</p>")?;
     }

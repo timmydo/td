@@ -1205,6 +1205,11 @@ The VM time includes the sandbox. To measure a cold and warm pair,
 run the [KVM qualification command](../INTEGRATION.md#ssh-and-recovery)
 with `reuse_ready_image --nocapture` in place of `qualify_td`.
 
+The worker takes no check with less than 32 GiB free on the scratch's file
+system. It removes unused system images first. If the queue page then says
+that the machine takes no checks, free space on it; the worker goes on by
+itself within half a minute.
+
 On a clean td system with only public runtime inputs in `/td/store`,
 prepare a private directory outside the checkout and worker inputs.
 Use the td kernel from a trusted x86-64 server deployment for

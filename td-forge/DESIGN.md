@@ -1687,6 +1687,32 @@ five other downloads got no answer, the rest is not tried. A download may take
 30 minutes and a file 4 GiB. If the forge ends the job meanwhile, the
 worker stops the download as it would the guest.
 
+#### Room on the disk
+
+A check that fills the machine's disk could not tell a broken branch from a
+full machine. So a managed worker with guests takes no job with less than
+32 GiB free on the scratch's file system, as `stat -f` states it. It looks
+before each connection and about once a minute while idle. First it removes
+what it can make again, one thing at a time and only until 32 GiB are free:
+system images that the enrollment's guests do not start from, then the
+downloaded files unused for 30 days, which also go after each job. Something
+that cannot be removed is logged and the next kind is tried. A machine that
+cannot tell its free space takes no job either; only its log says so.
+
+If that is not enough, the slot sends the forge `td-forge check 6` and LF
+over its transport, the 32 suite bytes, and the free and needed GiB as two
+big-endian 16-bit numbers, then closes and looks again after 30 seconds.
+`serve-ready` keeps the numbers in the file `builder-full-NAME` beside the
+slot markers. The queue and the builders page show them, "td-devbox2 takes
+no checks: 9 GB free, 32 needed.", until they are 90 seconds old. A forge
+from before this request refuses it, which the worker logs; it waits all
+the same.
+
+A check that ends with less than 2 GiB free, in an error or as a `fail`,
+has no verdict. The worker breaks the assignment's transport, the forge
+takes the job for lost and gives it out again, and the slot reconciles
+("Desktop worker"). A pass stands.
+
 ### Guest size
 
 Each guest gets every CPU the worker may run on, as Rust's

@@ -15,6 +15,11 @@ pub(super) const READY: &[u8] = b"td-forge check 4\n";
 pub(super) const LIVE: &[u8] = b"td-forge check 2\n";
 // A ready worker asking where a job its slot marks stands.
 const RECONCILE: &[u8] = b"td-forge check 5\n";
+// A ready worker saying that its machine has no room for a check.
+const FULL: &[u8] = b"td-forge check 6\n";
+// Seconds between looks for room, and heartbeats between them in an idle slot.
+const ROOM_WAIT: u64 = 30;
+const ROOM_BEATS: u32 = 60;
 // Seconds between reconcile requests while the forge holds the job.
 const RECONCILE_WAIT: u64 = 15;
 // Assignments in a row a slot reconciles before it stops.
@@ -42,21 +47,34 @@ pub(super) enum Request {
     Work,
     /// The forge's standing for a job the worker's slot still marks.
     Reconcile([u8; 32]),
+    /// Nothing: the machine has too little disk space, in GiB.
+    Full {
+        free: u16,
+        needed: u16,
+    },
 }
 
 pub(super) fn accept(suite: &[u8; 32], protocol: &[u8]) -> Result<Request, Failure> {
     let mut input = io::stdin().lock();
     let requested = receive::<{ MAGIC.len() }>(&mut input)?;
     let reconcile = protocol == READY && requested == RECONCILE;
+    let full = protocol == READY && requested == FULL;
     // Existing workers can still return a single report during a server-first rollout.
     if requested != protocol
         && !reconcile
+        && !full
         && !(protocol == READY && requested == *b"td-forge check 3\n")
     {
         return Err(invalid().into());
     }
     if receive::<32>(&mut input)? != *suite {
         return Err(refs::Error::Stale.into());
+    }
+    if full {
+        let free = u16::from_be_bytes(receive(&mut input)?);
+        let needed = u16::from_be_bytes(receive(&mut input)?);
+        crate::require_eof(input)?;
+        return Ok(Request::Full { free, needed });
     }
     if reconcile {
         let job = receive::<32>(&mut input)?;
@@ -145,6 +163,31 @@ pub(super) fn standing(
 
 /// Sends a reconcile request for `job` over a fresh transport.
 fn ask(suite: &[u8; 32], transport: &[OsString], job: Id, answer: Stdio) -> Result<Child, Failure> {
+    request(suite, transport, RECONCILE, &[job.as_bytes()], answer)
+}
+
+/// Tells the forge that this machine has too little room for a check. A
+/// forge from before the request refuses it, and nothing depends on it.
+fn tell_full(suite: &[u8; 32], transport: &[OsString], free: u64) {
+    let sizes = [ready::gib(free), ready::NEEDED_GIB].map(u16::to_be_bytes);
+    let [free, needed] = &sizes;
+    let told = request(suite, transport, FULL, &[free, needed], Stdio::null())
+        .and_then(|mut child| Ok(child.wait()?));
+    if !told.is_ok_and(|status| status.success()) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "td-forge: could not tell the forge that this machine is full"
+        );
+    }
+}
+
+fn request(
+    suite: &[u8; 32],
+    transport: &[OsString],
+    kind: &[u8],
+    fields: &[&[u8]],
+    answer: Stdio,
+) -> Result<Child, Failure> {
     let (bin, args) = transport.split_first().ok_or(Failure::Usage)?;
     let mut child = Command::new(bin)
         .args(args)
@@ -153,9 +196,11 @@ fn ask(suite: &[u8; 32], transport: &[OsString], job: Id, answer: Stdio) -> Resu
         .stderr(Stdio::null())
         .spawn()?;
     let sent = child.stdin.take().ok_or_else(invalid).and_then(|mut out| {
-        out.write_all(RECONCILE)?;
+        out.write_all(kind)?;
         out.write_all(suite)?;
-        out.write_all(job.as_bytes())?;
+        for field in fields {
+            out.write_all(field)?;
+        }
         out.flush()
     });
     if let Err(e) = sent {
@@ -508,6 +553,7 @@ fn exchange(
     })?;
     output.write_all(suite)?;
     output.flush()?;
+    let mut beats = 0u32;
     let n = loop {
         hello(&mut input)?;
         let n = usize::from(u16::from_be_bytes(receive(&mut input)?));
@@ -524,6 +570,13 @@ fn exchange(
         connection.backoff = 1;
         if !connection.mode.enabled()? {
             return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
+        }
+        beats = beats.wrapping_add(1);
+        if beats.is_multiple_of(ROOM_BEATS)
+            && matches!(runner, Runner::Ready(config) if connection.daemon && config.is_short())
+        {
+            let why = "this machine has too little disk space for a check";
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, why).into());
         }
         output.write_all(b"+")?;
         output.flush()?;
@@ -837,6 +890,36 @@ pub(crate) fn worker(
                         std::thread::sleep(std::time::Duration::from_secs(1));
                     }
                 }
+            }
+            continue;
+        }
+        // A check that then fills the disk has no verdict.
+        let room = match &runner {
+            Runner::Ready(config) if daemon => config.short(),
+            _ => Ok(None),
+        };
+        if !matches!(room, Ok(None)) {
+            control.event(Event::Blocked("local"));
+            let _ = match &room {
+                Err(e) => writeln!(
+                    io::stderr().lock(),
+                    "td-forge: no check, as the free disk space is unknown ({e}); looking again in {ROOM_WAIT}s"
+                ),
+                Ok(free) => writeln!(
+                    io::stderr().lock(),
+                    "td-forge: no room for a check: {} GiB free, {} needed; looking again in {ROOM_WAIT}s",
+                    ready::gib(free.unwrap_or(0)),
+                    ready::NEEDED_GIB
+                ),
+            };
+            if let Ok(Some(free)) = room {
+                tell_full(&suite, &transport, free);
+            }
+            for _ in 0..ROOM_WAIT {
+                if !control.enabled()? {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
             continue;
         }

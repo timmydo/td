@@ -23,6 +23,7 @@ pub(super) fn show(
         Running checks finish normally when a machine drains.</p>",
     )?;
     let mut any = false;
+    pool::short_of_room(path, |name, free, needed| full(page, name, free, needed))?;
     builders::locked(path, |db, root| {
         db.snapshot(|db| {
             if !protected(db)? {
@@ -48,6 +49,19 @@ pub(super) fn show(
     if !any {
         page.text("<p>No builders enrolled. Use <code>set-builder</code> on the forge.</p>")?;
     }
+    Ok(())
+}
+
+/// Why a builder without room on its disk is idle.
+pub(super) fn full(
+    page: &mut Page<'_, impl Reservations>,
+    name: &str,
+    free: u16,
+    needed: u16,
+) -> Result<(), Failure> {
+    page.markup(format_args!(
+        "<p>{name} takes no checks: {free} GB free, {needed} needed.</p>"
+    ))?;
     Ok(())
 }
 

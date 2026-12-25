@@ -1795,6 +1795,128 @@ fn managed_guest_crash_reclaims_only_after_fencing() {
 
 #[test]
 #[ignore = "requires host Git"]
+fn the_queue_names_a_builder_without_room_until_its_word_is_old() {
+    use std::io::Write;
+    let (f, _) = start("sha1", "candidate");
+    f.run(&["set-builder", "repo", "test", "0", "10", "1"]);
+    let tell = |name: &str, suite: u8, sizes: &[u8]| {
+        let mut ask = f
+            .command(&[
+                "serve-ready",
+                "repo",
+                name,
+                "Scheduler <s@example.test>",
+                SUITE,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut request = b"td-forge check 6\n".to_vec();
+        request.extend_from_slice(&[suite; 32]);
+        request.extend_from_slice(sizes);
+        ask.stdin.take().unwrap().write_all(&request).unwrap();
+        ask.wait().unwrap().success()
+    };
+    let page = |query: &str| review::get(&mut review::request(&f, query), 200);
+    // Another suite, another name, a word too few and one too many.
+    assert!(!tell("test", 0xab, &[0, 9, 0, 32]));
+    assert!(!tell("other", 0xaa, &[0, 9, 0, 32]));
+    assert!(!tell("test", 0xaa, &[0, 9]));
+    assert!(!tell("test", 0xaa, &[0, 9, 0, 32, 0]));
+    assert!(!page("").contains("takes no checks"));
+    assert!(tell("test", 0xaa, &[0, 9, 0, 32]));
+    let said = "test takes no checks: 9 GB free, 32 needed.";
+    assert!(page("").contains(said) && page("builders").contains(said));
+    let note = f.scratch.join("repo/builder-full-test");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    File::options()
+        .write(true)
+        .open(note)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert!(!page("").contains("takes no checks"));
+}
+
+#[test]
+#[ignore = "requires TD_FORGE_KVM, host Git and a private KVM test root"]
+fn a_full_machine_frees_what_it_can_and_then_takes_no_check() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(kit) = std::env::var_os("TD_FORGE_KVM") else {
+        return;
+    };
+    let (f, guard) = enroll_guest(Some(&kit));
+    let images = guard.join("jobs".repeat(32)).join("guest-image");
+    td_fs::private_dir(&images).unwrap();
+    for old in ["a", "b"] {
+        fs::create_dir(images.join(old)).unwrap();
+        fs::write(images.join(old).join("system.raw"), "old").unwrap();
+    }
+    let pinned = guard.join("jobs".repeat(32)).join("pinned");
+    td_fs::private_dir(&pinned).unwrap();
+    let month = std::time::Duration::from_secs(31 * 24 * 60 * 60);
+    fs::File::create(pinned.join("0"))
+        .and_then(|f| f.set_modified(std::time::SystemTime::now() - month))
+        .unwrap();
+    // 31 GiB with both old images, 32 with one.
+    let stub = f.scratch.join("stub");
+    fs::create_dir(&stub).unwrap();
+    let write = |name: &str, body: &str| {
+        let path = stub.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let count = format!(
+        "set -- {}/*; echo $((33 - $#)) 1073741824",
+        images.display()
+    );
+    write("stat", &count);
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(
+        [stub.clone()]
+            .into_iter()
+            .chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let serve = || {
+        let mut cmd = managed(&f, "serve");
+        cmd.env("PATH", &path);
+        schedule::Service(cmd.spawn().unwrap())
+    };
+    let worker = serve();
+    wait_for(|| health(&f).starts_with("idle "));
+    assert_eq!(fs::read_dir(&images).unwrap().count(), 1);
+    assert!(pinned.join("0").exists());
+    assert!(managed(&f, "disable").status().unwrap().success());
+    expect_off(worker);
+    // Nothing helps any more: the queue and the builders say why it idles.
+    write("stat", "echo 9 1073741824");
+    assert!(managed(&f, "enable").status().unwrap().success());
+    let worker = serve();
+    let said = "laptop takes no checks: 9 GB free, 32 needed.";
+    wait_for(|| review::get(&mut review::request(&f, ""), 200).contains(said));
+    assert!(review::get(&mut review::request(&f, "builders"), 200).contains(said));
+    assert_eq!(fs::read_dir(&images).unwrap().count(), 0);
+    assert!(!pinned.join("0").exists());
+    assert_eq!(f.run(&["builder-status", "repo"]), "laptop 0 0\n");
+    assert!(managed(&f, "disable").status().unwrap().success());
+    expect_off(worker);
+    // It takes none either where it cannot tell.
+    write("stat", "exit 1");
+    assert!(managed(&f, "enable").status().unwrap().success());
+    let worker = serve();
+    wait_for(|| {
+        let health = health(&f);
+        assert!(!health.starts_with("idle "), "{health}");
+        health.contains(" local ")
+    });
+    assert!(managed(&f, "disable").status().unwrap().success());
+    expect_off(worker);
+}
+
+#[test]
+#[ignore = "requires host Git"]
 fn interrupted_assignment_acknowledgment_matches_the_reviewed_snapshot() {
     let (f, _guard) = enrolled();
     let state = f.scratch.join(".td-forge-worker");

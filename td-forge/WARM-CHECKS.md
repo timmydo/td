@@ -163,8 +163,9 @@ Each lands with its tests and amends the sections of `DESIGN.md` and
 
 1. **Pinned files and the suite rule.** Ends the machine setup for new pins.
    The guest, with the Rust that runs Cargo, stays the kit's.
-2. **Space.** The removals, the minimum, and the machine's state on the
-   queue page.
+2. **Space.** Done: the removals, the minimum, and the machine's state on
+   the queue page. The images of guests from a branch follow with
+   increment 4.
 3. **The landed disk.** td-vmm's third disk, then recipe outputs, then
    Cargo targets, which stay only if a measurement shows the gain.
 4. **The guest from the branch.** `check-guest`, the second boot and the
