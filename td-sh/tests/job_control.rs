@@ -364,6 +364,51 @@ fn a_launched_command_is_the_one_asked_for() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+/// A directory that no path leads to is still where a job starts, whatever
+/// descriptors it is given: one below a directory nobody may enter, which
+/// holds a program, and one that was removed. Root enters the first by its
+/// path.
+#[test]
+fn a_job_starts_in_a_directory_out_of_reach() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let shut = shell.directory.path().join("shut");
+    std::fs::create_dir_all(shut.join("inside"))?;
+    executable(
+        &shell,
+        "shut/inside/tool",
+        b"#!/bin/sh\necho \"in $0 $#\"\n",
+        0o755,
+    )?;
+    shell.say("mkdir gone; at=$PWD; cd shut/inside; chmod 0 ../../shut; echo sh''ut=$?")?;
+    shell.transcript.until(b"shut=0\r\n");
+    let numbered = "3< \"$at\" 4< \"$at\" 5< \"$at\" 6< \"$at\"";
+    for given in ["", numbered] {
+        for (command, shown) in [
+            (format!("./tool a {given}"), "in ./tool 1\r\n"),
+            (format!("./tool {given} | cat"), "in ./tool 0\r\n"),
+            (format!("./tool {given} & wait $!"), "in ./tool 0\r\n"),
+        ] {
+            writeln!(shell.terminal.master(), "{command}; echo status=$?")?;
+            shell.transcript.until(shown.as_bytes());
+            shell.transcript.until(b"status=0\r\n");
+        }
+    }
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755))?;
+    shell.say("cd \"$at/gone\"; rmdir \"$at/gone\"; echo go''ne=$?")?;
+    shell.transcript.until(b"gone=0\r\n");
+    for given in ["", numbered] {
+        for after in ["", "| cat", "& wait $!"] {
+            writeln!(
+                shell.terminal.master(),
+                "readlink /proc/self/cwd {given} {after}; echo status=$?"
+            )?;
+            shell.transcript.until(b"/gone (deleted)\r\n");
+            shell.transcript.until(b"status=0\r\n");
+        }
+    }
+    Ok(())
+}
+
 /// A job starts with the stop signals at default, though the shell was started
 /// with them ignored, except those `trap ''` has it ignore. The first setup
 /// leaves the shell whatever this test inherited. The bits of the ignore
