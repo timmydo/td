@@ -245,6 +245,31 @@ fn composed_click_finds_the_light_submit_button() {
 }
 
 #[test]
+fn a_submit_click_on_a_large_page_reaches_its_handler() {
+    let mut clock = Clock::default();
+    let mut page = load(
+        &format!(
+            r#"<p id=x>.</p>{}<form id=f><button id=b>send</button></form>
+            <script>document.getElementById("f").onsubmit=e=>{{
+                document.getElementById("x").textContent+="!";
+                e.preventDefault();
+            }};</script>"#,
+            "<br>".repeat(20_000)
+        ),
+        &mut clock,
+    )
+    .unwrap()
+    .unwrap();
+    let tree = page.snapshot(&Budget::new(32 << 20).unwrap()).unwrap();
+    for _ in 0..2 {
+        assert!(page.click(&mut clock, by_id(&tree, "b")).unwrap());
+    }
+    let tree = page.snapshot(&Budget::new(32 << 20).unwrap()).unwrap();
+    assert_eq!(first(&tree, by_id(&tree, "x")), ".!!");
+    assert_eq!(page.errors(), 0);
+}
+
+#[test]
 fn submit_inputs_can_block_submission_with_a_custom_error() {
     let mut p = page("<form><input type=submit id=go></form>", false);
     run(

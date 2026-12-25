@@ -471,11 +471,12 @@ impl Dom {
             _ => stopped.unwrap_or(Termination::Fault(Fault::Corrupt)),
         })?;
         check(host)?;
-        let mut work = MatchBudget::default();
+        // A budget an element: how many a document has is its node
+        // limit's to bound, and the deadline, read between them, the time.
         let mut matches = |element| {
-            let before = work.used();
+            let mut work = MatchBudget::default();
             let result = selector.test(&element, &mut work);
-            call.charge((work.used() - before) as u32);
+            call.charge(work.used() as u32);
             check(host)?;
             result.map_err(css_error)
         };

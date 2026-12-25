@@ -981,7 +981,6 @@ fn query_limits_and_large_node_ids() {
             try {f()} catch(e){if(e instanceof RangeError) return}
             throw 2;
         }
-        refused(()=>document.querySelectorAll(":nth-child(1)"));
         refused(()=>document.body.matches("i,".repeat(257)+"b"));
         if(document.querySelector("b")!==found[0]) throw 3;
     "#,
@@ -1892,3 +1891,4 @@ fn document_titles_distinguish_html_from_svg() {
 }
 
 mod isolate;
+mod lookup;

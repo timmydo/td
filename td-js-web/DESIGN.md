@@ -1164,9 +1164,11 @@ SyntaxError. A td-css resource limit throws RangeError and allocation
 failure terminates the task. Each query charges input conversion and
 parsing by string length, four steps per document slot to cover
 initialization, template exclusion and index construction, one more
-per slot up to MAX_DEPTH for the root walk, and the steps
-actually used from one td-css MAX_MATCH_STEPS allowance shared by
-all candidates. A native query checks for cancellation during input
+per slot up to MAX_DEPTH for the root walk, and the steps each
+candidate's test used. Each candidate has a td-css MAX_MATCH_STEPS
+allowance of its own, as each element styled does, so a query's result
+does not depend on how many elements the document holds. A native
+query checks for cancellation and the deadline during input
 conversion, after parsing, during indexing and between matches.
 Suspension happens at the engine boundary.
 

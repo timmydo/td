@@ -1327,8 +1327,8 @@ declarations, discard partial output on refusal.
 `matching_specificity` return a parsed list and `Result<Option<Specificity>>`,
 and `matching_pseudo_specificity` that for a `selectors::PseudoElement`
 ("Pseudo-elements"). For a DOM query, `SelectorList::test` stops at
-the first matching member. A shared `MatchBudget::default()` bounds
-the whole query to MAX_MATCH_STEPS, including one step per skipped
+the first matching member. Its `MatchBudget::default()` bounds the
+element's test to MAX_MATCH_STEPS, including one step per skipped
 pseudo-element member. `used()` reports the consumed steps.
 `StyleSet::new` compiles ordered `(Origin, &str)` sheets, and
 `from_sheets` ordered `Sheet`s (`Sheet::new(origin, text)`, then
