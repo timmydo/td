@@ -32,7 +32,7 @@ use crate::line_edit::{
 };
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::num::NonZeroUsize;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -1400,6 +1400,11 @@ fn pick_sink(candidates: [std::os::fd::BorrowedFd<'_>; 2]) -> Option<std::fs::Fi
 /// script never reaches here at all — `main`'s parser pulls from
 /// `read_script_line` directly.
 fn read_cooked(prompt: &str, interruptible: bool) -> Input {
+    let who = if interruptible {
+        Interrupts::listening()
+    } else {
+        Interrupts::Fatal
+    };
     // stderr, as POSIX requires of PS1/PS2 and as ash writes it (`out2`,
     // ash.c:2712): this path is reached with no terminal to draw on, where a
     // prompt on stdout is data in whatever the operator redirected it to.
@@ -1408,16 +1413,11 @@ fn read_cooked(prompt: &str, interruptible: bool) -> Input {
     let mut err = std::io::stderr();
     let _ = write!(err, "{prompt}");
     let _ = err.flush();
-    // Asked once: a console is readable only when it holds a whole line.
-    if interruptible {
-        if let Err(e) = Interrupts::listening().before_read(0) {
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                let _ = writeln!(err);
-                return Input::Interrupted;
-            }
+    match read_script_line(who) {
+        ScriptLine::Interrupted => {
+            let _ = writeln!(err);
+            Input::Interrupted
         }
-    }
-    match read_script_line() {
         // The terminator is not part of what the operator typed, and a console
         // may end a line CRLF. Stripped HERE rather than in the reader, because
         // in a SCRIPT those same bytes are the script's own: whether the last
@@ -1444,6 +1444,9 @@ pub enum ScriptLine {
     /// Reported rather than folded into `Eof`, because a script that stopped
     /// because its input FAILED is not a script that ended.
     Failed(String),
+    /// The caller answers interrupts, and one came first. What had been read of
+    /// the line is dropped with it.
+    Interrupted,
 }
 
 /// Bytes taken per read once stdin is known to be seekable. Big enough that an
@@ -1471,7 +1474,7 @@ static STDIN_REWINDABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 ///
 /// A script given as a FILE OPERAND is still read whole (`Start::Script`);
 /// everything else reaching stdin comes through here, `sh < script` included.
-pub fn read_script_line() -> ScriptLine {
+pub fn read_script_line(who: Interrupts) -> ScriptLine {
     let handle = match crate::process::stdin_raw() {
         Ok(handle) => handle,
         Err(e) => return ScriptLine::Failed(crate::exec::strerror(&e)),
@@ -1490,7 +1493,10 @@ pub fn read_script_line() -> ScriptLine {
     let read = if seekable {
         read_line_block(&handle)
     } else {
-        read_line_bytewise(&handle)
+        match read_line_bytewise(&handle, who) {
+            Ok(None) => return ScriptLine::Interrupted,
+            read => read.map(Option::unwrap_or_default),
+        }
     };
     let bytes = match read {
         Ok(bytes) => bytes,
@@ -1512,17 +1518,24 @@ pub fn read_script_line() -> ScriptLine {
 
 /// A line at one syscall per byte: the only way to read a descriptor that cannot
 /// be rewound, since anything over-read is taken from the script's own commands.
-fn read_line_bytewise(handle: &std::fs::File) -> Result<Vec<u8>, String> {
+/// `None` where an interrupt that `who` answers comes before the end of it.
+pub(crate) fn read_line_bytewise(
+    handle: &std::fs::File,
+    who: Interrupts,
+) -> Result<Option<Vec<u8>>, String> {
     let mut src: &std::fs::File = handle;
     let mut bytes: Vec<u8> = Vec::new();
     let mut one = [0u8; 1];
     loop {
+        if who.before_read(handle.as_raw_fd()).is_err() {
+            return Ok(None);
+        }
         match src.read(&mut one) {
             // `read_line`, which this replaces, retried an interrupted read;
             // treating it as end of input would truncate a script that has more.
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(crate::exec::strerror(&e)),
-            Ok(0) => return Ok(bytes),
+            Ok(0) => return Ok(Some(bytes)),
             Ok(_) => {
                 // Unreachable from a conforming `Read`, and an ERROR rather
                 // than the bytes so far: a script line quietly cut short is a
@@ -1532,7 +1545,7 @@ fn read_line_bytewise(handle: &std::fs::File) -> Result<Vec<u8>, String> {
                 };
                 bytes.push(byte);
                 if byte == b'\n' {
-                    return Ok(bytes);
+                    return Ok(Some(bytes));
                 }
             }
         }

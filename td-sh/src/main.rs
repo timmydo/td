@@ -594,11 +594,12 @@ fn refused_profile(sh: &mut Shell) -> Option<i32> {
 
 /// Read one line from the script's shared input descriptor.
 fn next_stdin_line() -> parser::More {
-    match line::read_script_line() {
+    match line::read_script_line(interrupt::Interrupts::Fatal) {
         // Verbatim, terminator included: whether the last line ended in a
         // newline is what decides whether a trailing `\` continues it.
         line::ScriptLine::Line(text) => parser::More::Line(text),
-        line::ScriptLine::Eof => parser::More::Eof,
+        // A script answers no interrupt.
+        line::ScriptLine::Eof | line::ScriptLine::Interrupted => parser::More::Eof,
         line::ScriptLine::Failed(e) => parser::More::Failed(e),
     }
 }

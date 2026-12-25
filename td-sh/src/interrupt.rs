@@ -228,6 +228,41 @@ mod tests {
         assert_eq!(script, Interrupts::Fatal);
     }
 
+    /// An interrupt ends the read of a line that has only partly come.
+    #[test]
+    fn an_interrupt_ends_a_line_read_by_the_byte() {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        use std::process::{Command, Stdio};
+        if !crate::process::alone(an_interrupt_ends_a_line_read_by_the_byte) {
+            return;
+        }
+        sys::signal_set(2, sys::Disposition::Record).unwrap();
+        let (source, mut sink) = std::io::pipe().unwrap();
+        let source = std::fs::File::from(std::os::fd::OwnedFd::from(source));
+        let watched = source.try_clone().unwrap();
+        sink.write_all(b"part").unwrap();
+        let who = Interrupts::listening();
+        let (send, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(crate::line::read_line_bytewise(&source, who)));
+        while sys::poll_readable(watched.as_raw_fd(), 0).unwrap() {
+            std::thread::yield_now();
+        }
+        let sent = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "kill -INT \"$1\"",
+                "sh",
+                &std::process::id().to_string(),
+            ])
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let read = read.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(read, Ok(Ok(None)));
+    }
+
     #[test]
     fn only_a_foreground_shell_gives_up_a_wait() {
         let (hold, held) = std::sync::mpsc::channel::<()>();
