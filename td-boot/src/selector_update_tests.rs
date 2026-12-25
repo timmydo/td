@@ -708,6 +708,7 @@ fn a_manifest_digest_is_exactly_64_lowercase_digits() {
 
 #[test]
 fn the_device_number_splits_as_glibc_makedev_does() {
+    assert_eq!(major_minor(1 << 44), (0x1000, 0));
     assert_eq!(major_minor(0x0000_0000_0000_fd02), (0xfd, 0x02));
     assert_eq!(major_minor(0x1_0001_0300), (0x103, 0x10_0000));
 }

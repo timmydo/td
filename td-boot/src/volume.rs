@@ -267,10 +267,7 @@ fn device_number(value: &str) -> io::Result<(u64, u64)> {
 }
 
 fn rdev_numbers(meta: &fs::Metadata) -> (u64, u64) {
-    let dev = meta.rdev();
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000);
-    let minor = (dev & 0xff) | ((dev >> 12) & 0xffffff00);
-    (major, minor)
+    crate::device::device_numbers(meta.rdev())
 }
 
 fn matches_device(meta: &fs::Metadata, expected: (u64, u64)) -> bool {

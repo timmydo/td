@@ -86,6 +86,8 @@ mod desktop_viewport;
     path = "../../td-desktop-protocol/src/wire.rs"
 )]
 mod desktop_wire;
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-fs/src/device.rs")]
+mod device;
 #[cfg(test)]
 #[allow(dead_code)]
 #[cfg_attr(
@@ -1497,6 +1499,7 @@ mod confinement {
         "sha256.rs",
         "deflate.rs",
         "face.rs",
+        "device.rs",
         "face_file.rs",
         "font_search.rs",
         "filter.rs",
@@ -1623,6 +1626,7 @@ mod confinement {
         ("sfnt.rs", include_str!("../../td-font/src/sfnt.rs")),
         ("socket.rs", include_str!("socket.rs")),
         ("style.rs", include_str!("../../td-font/src/style.rs")),
+        ("device.rs", include_str!("../../td-fs/src/device.rs")),
         ("temp_dir.rs", include_str!("../../td-fs/src/temp_dir.rs")),
         ("text.rs", include_str!("text.rs")),
         ("timezone.rs", include_str!("../../td-civil/src/tzif.rs")),

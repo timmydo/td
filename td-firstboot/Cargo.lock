@@ -53,6 +53,9 @@ dependencies = [
 [[package]]
 name = "td-kvm-node"
 version = "0.1.0"
+dependencies = [
+ "td-fs",
+]
 
 [[package]]
 name = "td-primitives"

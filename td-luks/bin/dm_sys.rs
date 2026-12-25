@@ -4,6 +4,9 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
+#[path = "../../td-fs/src/device.rs"]
+mod device;
+
 const SYS_IOCTL: usize = 16;
 const DM_VERSION: usize = 0xc138_fd00;
 const DM_DEV_CREATE: usize = 0xc138_fd03;
@@ -43,10 +46,8 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
 }
 pub fn device_number(raw: u64) -> (u32, u32) {
-    (
-        (((raw >> 8) & 0xfff) | ((raw >> 32) & 0xfffff000)) as u32,
-        ((raw & 0xff) | ((raw >> 12) & 0xffffff00)) as u32,
-    )
+    let (major, minor) = device::device_numbers(raw);
+    (major as u32, minor as u32)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -743,5 +744,6 @@ mod tests {
         }
         assert_eq!(device_number(0xfd00), (253, 0));
         assert_eq!(device_number(0x10301), (259, 1));
+        assert_eq!(device_number(1 << 44), (4096, 0));
     }
 }

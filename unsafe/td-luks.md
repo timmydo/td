@@ -8,7 +8,10 @@ uses `deny` with one function-scoped allowance in `bin/dm_sys.rs`:
 `syscall3` emits one syscall instruction. Its sole caller borrows the
 opened `/dev/mapper/control` File and a live, eight-byte-aligned owned
 64 KiB packet. Open uses O_NOFOLLOW and checks a character device with
-major/minor 10:236. There is no descriptor adoption, mapping, FFI,
+major/minor 10:236. The module mounts td-fs's safe `device.rs` for that
+split, also used by the lock names and guest fixtures. The confinement
+test pins both source files in full.
+There is no descriptor adoption, mapping, FFI,
 pre-exec hook or owned pointer dereference.
 
 The only syscall is ioctl(16). Its private request enum selects exactly

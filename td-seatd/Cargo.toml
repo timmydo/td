@@ -14,13 +14,11 @@ name = "td-seatd"
 path = "src/main.rs"
 
 [dependencies]
+td-fs = { path = "../td-fs" }
 td-backlight = { path = "../td-backlight" }
 td-kvm-node = { path = "../td-kvm-node" }
 td-power = { path = "../td-power" }
 td-std = { path = "../td-std" }
-
-[dev-dependencies]
-td-fs = { path = "../td-fs" }
 
 [workspace]
 

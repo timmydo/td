@@ -166,6 +166,11 @@ as their test-only ES256 oracle (td-crypto/PORTABLE.md). These files
 therefore reach siblings only through `super::` names those crates also
 provide.
 
+The hidraw transport reads Linux device numbers through
+`td-fs/src/device.rs`. Direct builds stage that file alongside the
+td-fido tree. The same decoder serves the security key checks in
+td-authd and td-jail.
+
 The td-secret recipe builds td-fido's rlib twice, with the shipped
 profile and for the test harness, links td-secret and td-tpm against
 them, and runs td-fido's and td-tpm's own tests. The td-boot, td-install

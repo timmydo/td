@@ -72,10 +72,3 @@ pub fn descriptor(mut bytes: &[u8]) -> Result<(), &'static str> {
     }
     Ok(())
 }
-
-pub fn device_numbers(value: u64) -> (u64, u64) {
-    (
-        ((value >> 8) & 0xfff) | ((value >> 32) & 0xfffff000),
-        (value & 0xff) | ((value >> 12) & 0xffffff00),
-    )
-}

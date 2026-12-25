@@ -1,35 +1,5 @@
-//! The crate's ONE `dev_t` packing, both directions.
-//!
-//! Three modules need it — `losetup` decodes an `rdev` to reach a device's
-//! sysfs node, `zramswap` decodes one to match `/dev/zram0` to sysfs's
-//! `zram0`, `mknod` encodes a pair to create one — and two copies that could
-//! disagree is exactly the failure this packing invites: every wrong answer is a
-//! well-formed device number naming a DIFFERENT device, which the kernel then
-//! serves without complaint.
-//!
-//! The two directions use deliberately different formulas, which is not a
-//! mismatch. `mknod(2)` takes the KERNEL's `new_encode_dev` — 32 bits, major in
-//! 12, minor in 20. `rdev` read back through `std` arrives in glibc's 64-bit
-//! packing, because `statx` reports major and minor separately and `std`
-//! recombines them with `makedev`. The two agree on every value the 32-bit form
-//! can represent, so the asymmetry only shows up at majors above 0xfff — which
-//! `encode` refuses rather than truncates.
-
-/// glibc's `gnu_dev_major`. Spelled out because getting it wrong reads a
-/// DIFFERENT device and answers confidently.
-pub fn major(rdev: u64) -> u64 {
-    ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff)
-}
-
-/// glibc's `gnu_dev_minor`. The `0xffff_ff00` is `~0xff` in THIRTY-TWO bits, which
-/// is what the C macro computes: it casts `dev >> 12` to `unsigned int` first, so
-/// bits from 44 up are dropped rather than folded into the minor. Writing Rust's
-/// 64-bit `!0xff` here instead would leak a major's high bits into the answer.
-/// Unreachable while majors are 12 bits — but this module exists to be the one
-/// packing that is simply right.
-pub fn minor(rdev: u64) -> u64 {
-    (rdev & 0xff) | ((rdev >> 12) & 0xffff_ff00)
-}
+//! The kernel's 32-bit mknod encoding has narrower limits than the
+//! 64-bit device numbers decoded by td-fs. On valid inputs they agree.
 
 /// The kernel's `new_encode_dev`, which is what `mknod(2)` reads: minor's low 8
 /// bits, then major, then minor's high bits above it.
@@ -49,6 +19,7 @@ pub fn encode(major: u32, minor: u32) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use td_fs::device_numbers;
 
     /// A major's high bits must not leak into the minor.
     ///
@@ -60,7 +31,7 @@ mod tests {
         // kernel can represent, and exactly what the wrong mask would fold in.
         let rdev: u64 = 1 << 44;
         assert_eq!(
-            minor(rdev),
+            device_numbers(rdev).1,
             0,
             "the minor must not absorb the major's high bits"
         );
@@ -70,12 +41,12 @@ mod tests {
     #[test]
     fn device_numbers_are_unpacked_the_way_the_kernel_packs_them() {
         // loop0 is 7:0, loop9 is 7:9.
-        assert_eq!((major(0x0700), minor(0x0700)), (7, 0));
-        assert_eq!((major(0x0709), minor(0x0709)), (7, 9));
+        assert_eq!(device_numbers(0x0700), (7, 0));
+        assert_eq!(device_numbers(0x0709), (7, 9));
         // A minor above 255 spills into the high bits; a naive `rdev & 0xff`
         // would report 0 for 7:256 and read loop0's flag instead.
         let big = (7u64 << 8) | ((256u64 & !0xff) << 12);
-        assert_eq!((major(big), minor(big)), (7, 256));
+        assert_eq!(device_numbers(big), (7, 256));
     }
 
     /// Encoding, against values checkable by hand.
@@ -95,7 +66,7 @@ mod tests {
         for (ma, mi) in [(7, 0), (1, 3), (8, 16), (259, 1024), (0xfff, 0xf_ffff)] {
             let d = encode(ma, mi).unwrap_or_default() as u64;
             assert_eq!(
-                (major(d), minor(d)),
+                device_numbers(d),
                 (u64::from(ma), u64::from(mi)),
                 "{ma}:{mi}"
             );
@@ -128,7 +99,7 @@ mod tests {
                 continue;
             };
             let rdev = meta.rdev();
-            assert_eq!((major(rdev), minor(rdev)), want, "{path}");
+            assert_eq!(device_numbers(rdev), want, "{path}");
             checked += 1;
         }
         assert!(

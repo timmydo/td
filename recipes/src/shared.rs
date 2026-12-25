@@ -33,7 +33,13 @@ pub fn direct_td_power(rustc: &str, source: &str) -> [Step; 2] {
         "td_power",
         "{src}/td_power.rs",
         "{src}/libtd_power.rlib",
+        None,
     )
+}
+
+/// Stage the pure device decoder alone. td-firstboot also mounts it in td-fido.
+pub fn direct_device_numbers(rustc: &str, source: &str, path: &str) -> [Step; 2] {
+    direct_library(rustc, source, "td_fs", path, "{src}/libtd_fs.rlib", None)
 }
 
 /// The KVM node grant for directly compiled consumers.
@@ -44,41 +50,54 @@ pub fn direct_td_kvm_node(rustc: &str, source: &str) -> [Step; 2] {
         "td_kvm_node",
         "{src}/td_kvm_node.rs",
         "{src}/libtd_kvm_node.rlib",
+        Some("td_fs={src}/libtd_fs.rlib"),
     )
 }
 
 /// A one-file std library, written at `path` and compiled to `library`.
-fn direct_library(rustc: &str, source: &str, name: &str, path: &str, library: &str) -> [Step; 2] {
+fn direct_library(
+    rustc: &str,
+    source: &str,
+    name: &str,
+    path: &str,
+    library: &str,
+    dependency: Option<&str>,
+) -> [Step; 2] {
+    let args = [
+        "--extern",
+        dependency.unwrap_or_default(),
+        "-Funsafe-code",
+        "--edition",
+        "2021",
+        "--crate-type",
+        "rlib",
+        "--crate-name",
+        name,
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "-C",
+        "opt-level=s",
+        "-C",
+        "target-feature=+crt-static",
+        "-C",
+        "relocation-model=static",
+        "-o",
+        library,
+        path,
+    ];
+    let [_, _, standalone @ ..] = &args;
+    let args = if dependency.is_some() {
+        args.as_slice()
+    } else {
+        standalone.as_slice()
+    };
     [
         Step::WriteFile {
             path: path.into(),
             content: source.into(),
             exec: false,
         },
-        target_rustc(
-            "{src}",
-            rustc,
-            &[
-                "--edition",
-                "2021",
-                "--crate-type",
-                "rlib",
-                "--crate-name",
-                name,
-                "--target",
-                "x86_64-unknown-linux-gnu",
-                "-C",
-                "opt-level=s",
-                "-C",
-                "target-feature=+crt-static",
-                "-C",
-                "relocation-model=static",
-                "-o",
-                library,
-                path,
-            ],
-        )
-        .env("SOURCE_DATE_EPOCH", "1"),
+        target_rustc("{src}", rustc, args).env("SOURCE_DATE_EPOCH", "1"),
     ]
 }
 

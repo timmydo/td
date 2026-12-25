@@ -1763,6 +1763,13 @@ fn the_production_source_and_raw_boundary_are_closed() {
         "td-fs held_lock.rs changed"
     );
     assert!(!held_lock.contains("unsafe"));
+    let device = include_str!("../../td-fs/src/device.rs");
+    assert_eq!(
+        fingerprint(device),
+        DEVICE_FINGERPRINT,
+        "td-fs device.rs changed"
+    );
+    assert!(!device.contains("unsafe"));
     // A workspace's views come from its running instances' plans, under
     // its account's lock, and never from the grant table; every view is
     // admitted for its account's kind, td-agent's own trees for a
@@ -2011,6 +2018,7 @@ fn the_production_source_and_raw_boundary_are_closed() {
 const RAW_FINGERPRINT: u64 = 0x586a2f9a37d9bcee;
 const GRANT_REQUESTS_FINGERPRINT: u64 = 0x0a84daa75dd3b10d;
 const GRANT_VIEWS_FINGERPRINT: u64 = 0x0c6cc0d41586ab6f;
+const DEVICE_FINGERPRINT: u64 = 0x7c010afb6e61c450;
 const HELD_LOCK_FINGERPRINT: u64 = 0x7dd04e869b68ccb7;
 const WORKSPACE_FINGERPRINT: u64 = 0xb8110cb77dfe1271;
 const APPLICATION_FINGERPRINT: u64 = 0xf1ef5409a3eb641d;
@@ -2028,7 +2036,7 @@ const SHARED_HOSTNAME_FINGERPRINT: u64 = 0x49026f28c1db76ec;
 const CACHE_FINGERPRINT: u64 = 0x9088d4cbbbc3ec2d;
 const SOFTWARE_FINGERPRINT: u64 = 0xd11a11dc2d125b1b;
 const LAUNCH_FINGERPRINT: u64 = 0xf1b6e53d4d61c587;
-const MAIN_FINGERPRINT: u64 = 0xecec3fb75d2c6837;
+const MAIN_FINGERPRINT: u64 = 0xcdf9ae6d2174985e;
 const STDERR_TAIL_FINGERPRINT: u64 = 0xbdb65e9deb0791c8;
 const SESSION_FINGERPRINT: u64 = 0x8f74dabd5278612c;
 

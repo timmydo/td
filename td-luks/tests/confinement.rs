@@ -68,13 +68,23 @@ fn device_mapper_is_the_only_program_syscall_surface() {
     assert!(metadata_oracle.contains("#![deny(unsafe_code)]"));
     assert_eq!(metadata_oracle.matches("unsafe_code").count(), 1);
     assert!(metadata_oracle.contains("#[path = \"../bin/dm_sys.rs\"]"));
-    let source = include_bytes!("../bin/dm_sys.rs");
-    let hash: String = td_fido::digest(source)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert_eq!(
-        hash, "c16ec8147d985a611795c36c2783d0b1bdf16e46e21c80616733158f4e57c32e",
-        "review the complete syscall surface and amend UNSAFE.md before changing this pin"
-    );
+    for (source, expected) in [
+        (
+            include_bytes!("../bin/dm_sys.rs").as_slice(),
+            "5690e4f36800bbb61d7503c92bc97c00a4e9c6705e7d5a64ae7e1898e0798a0a",
+        ),
+        (
+            include_bytes!("../../td-fs/src/device.rs").as_slice(),
+            "e16ae63cc649fd322fd834a8ea59019dd91d20be9ed7ee8777c14216b6eb88b7",
+        ),
+    ] {
+        let hash: String = td_fido::digest(source)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hash, expected,
+            "review the complete syscall surface and amend UNSAFE.md before changing this pin"
+        );
+    }
 }

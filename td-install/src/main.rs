@@ -21,9 +21,12 @@ mod server_access;
 // reimplemented here — DESIGN §10 item 10b. A rule spelled in both crates is
 // one they can come to disagree about, and this one did, three ways, on the
 // day the second copy was written.
+#[path = "../../td-fs/src/device.rs"]
+mod device;
 #[path = "../../td-fs/src/real_file.rs"]
 #[allow(dead_code)]
 mod td_fs;
+use device::device_numbers;
 // `gpt.rs` reaches its checksum as `crate::crc32`, the spelling that resolves
 // identically inside the engine lib and here, so the two are declared as a PAIR.
 #[path = "../../engine/src/cpio.rs"]
@@ -2570,25 +2573,6 @@ fn destination_bytes(file: &mut File) -> io::Result<u64> {
     let size = file.seek(SeekFrom::End(0))?;
     file.rewind()?;
     Ok(size)
-}
-
-/// Split a 64-bit `st_rdev` into its major and minor numbers.
-///
-/// glibc's `gnu_dev_major`/`gnu_dev_minor` in `<sys/sysmacros.h>`, which is the
-/// encoding the kernel writes and `/sys/dev/block/<major>:<minor>/` is named
-/// for: minor is bits 0..=7 and 20..=43, major is bits 8..=19 and 44..=63, so
-/// the two INTERLEAVE and neither is a contiguous field.
-///
-/// Each half is masked to its own width rather than by clearing the other's low
-/// bits, which is the mistake this had: shifting the extended minor down puts
-/// the extended MAJOR just above it, and a mask that only clears the bottom
-/// leaves it there. Dormant while block majors stay under 4096 — they all do
-/// today — and a sysfs path naming a device that does not exist when one does
-/// not, which reads as "cannot read", not as a wrong sector size.
-fn device_numbers(rdev: u64) -> (u64, u64) {
-    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & 0xffff_f000);
-    let minor = (rdev & 0xff) | ((rdev >> 12) & 0xffff_ff00);
-    (major, minor)
 }
 
 /// The destination's logical sector size.
@@ -8230,6 +8214,11 @@ mod tests {
 
     const COMPILED_FILES: &[Compiled] = &[
         ("main.rs", include_str!("main.rs"), MAIN_CHOKE),
+        (
+            "device.rs",
+            include_str!("../../td-fs/src/device.rs"),
+            [].as_slice(),
+        ),
         (
             "real_file.rs",
             include_str!("../../td-fs/src/real_file.rs"),

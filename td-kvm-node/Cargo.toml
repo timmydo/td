@@ -10,7 +10,7 @@ clippy-all-targets = true
 
 [workspace]
 
-[dev-dependencies]
+[dependencies]
 td-fs = { path = "../td-fs" }
 
 [lints.clippy]

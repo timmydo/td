@@ -17,6 +17,7 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-jail/src/authority.rs"),
     ),
     ("bus", include_str!("../../../td-jail/src/bus.rs")),
+    ("device", include_str!("../../../td-fs/src/device.rs")),
     ("cgroup", include_str!("../../../td-jail/src/cgroup.rs")),
     ("firefox", include_str!("../../../td-jail/src/firefox.rs")),
     (

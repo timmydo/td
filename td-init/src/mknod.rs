@@ -115,7 +115,7 @@ fn verify(path: &str, major: u32, minor: u32) -> Result<(), String> {
         return Err(format!("mknod: {path}: created but is not a block device"));
     }
     let rdev = meta.rdev();
-    let got = (devt::major(rdev), devt::minor(rdev));
+    let got = td_fs::device_numbers(rdev);
     if got != (u64::from(major), u64::from(minor)) {
         return Err(format!(
             "mknod: {path}: asked for {major}:{minor}, kernel reports {}:{} — the dev \
@@ -200,7 +200,8 @@ mod tests {
             eprintln!("note: /dev has no block device here; the matching branches are unexercised");
             return;
         };
-        let (ma, mi) = (devt::major(rdev) as u32, devt::minor(rdev) as u32);
+        let (ma, mi) = td_fs::device_numbers(rdev);
+        let (ma, mi) = (ma as u32, mi as u32);
         assert!(
             verify(&path, ma, mi).is_ok(),
             "{path}: the true numbers must pass"

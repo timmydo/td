@@ -19,6 +19,10 @@ fn sources() -> Vec<(String, String)> {
         let name = entry.file_name().into_string().unwrap();
         files.push((name, fs::read_to_string(entry.path()).unwrap()));
     }
+    files.push((
+        "device.rs".into(),
+        include_str!("../../td-fs/src/device.rs").into(),
+    ));
     files
 }
 
@@ -33,6 +37,7 @@ fn only_sys_holds_unsafe_code() {
         },
         [
             "conn.rs",
+            "device.rs",
             "fail.rs",
             "main.rs",
             "report.rs",
@@ -43,7 +48,12 @@ fn only_sys_holds_unsafe_code() {
     );
     for (name, source) in &files {
         let compact = compact(source);
-        for escape in ["#[path", "include!(", "cfg_attr(", "asm!(", "global_asm!("] {
+        let is_main = name == "main.rs";
+        assert_eq!(compact.matches("#[path").count(), usize::from(is_main));
+        if is_main {
+            assert!(compact.contains("#[path=\"../../td-fs/src/device.rs\"]moddevice;"));
+        }
+        for escape in ["include!(", "cfg_attr(", "asm!(", "global_asm!("] {
             assert!(!compact.contains(escape), "{name}: {escape}");
         }
         if name == "sys.rs" {

@@ -180,8 +180,7 @@ fn resource_at_mode(path: PathBuf, mode: Mode, blocking: bool) -> io::Result<Loc
 
 /// `L_<major>:<minor>`, glibc's split of a Linux device number.
 pub fn resource_name(rdev: u64) -> String {
-    let major = ((rdev >> 8) & 0x0000_0fff) | ((rdev >> 32) & 0xffff_f000);
-    let minor = (rdev & 0x0000_00ff) | ((rdev >> 12) & 0xffff_ff00);
+    let (major, minor) = crate::dm_sys::device_number(rdev);
     format!("L_{major}:{minor}")
 }
 

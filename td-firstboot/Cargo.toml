@@ -29,13 +29,13 @@ path = "src/main.rs"
 # expiry.
 [dependencies]
 td-civil = { path = "../td-civil" }
+td-fs = { path = "../td-fs" }
 td-json = { path = "../td-json" }
 td-kvm-node = { path = "../td-kvm-node" }
 td-std = { path = "../td-std" }
 td-tpm = { path = "../td-tpm" }
 
 [dev-dependencies]
-td-fs = { path = "../td-fs" }
 # td's own TPM, which td-secret's TPM oracles, compiled here by #[path],
 # run against in process.
 td-vtpm = { path = "../td-vtpm" }

@@ -103,14 +103,21 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let mut steps = Vec::new();
-    steps.push(Step::MkDir {
-        path: "{out}/bin".into(),
-    });
-    steps.push(Step::WriteFile {
-        path: "{src}/main.rs".into(),
-        content: MAIN_RS.into(),
-        exec: false,
-    });
+    steps.extend(crate::shared::direct_device_numbers(
+        rustc,
+        include_str!("../../../td-fs/src/device.rs"),
+        "{src}/device.rs",
+    ));
+    steps.extend([
+        Step::MkDir {
+            path: "{out}/bin".into(),
+        },
+        Step::WriteFile {
+            path: "{src}/main.rs".into(),
+            content: MAIN_RS.into(),
+            exec: false,
+        },
+    ]);
     // Every module `main.rs` declares must sit beside it so `rustc src/main.rs`
     // can resolve `mod NAME;` from the filesystem.
     for (name, source) in MODULES {
@@ -125,6 +132,8 @@ pub fn recipe() -> Recipe {
             "{src}",
             rustc,
             &[
+                "--extern",
+                "td_fs={src}/libtd_fs.rlib",
                 "--edition",
                 "2021",
                 "-C",

@@ -335,22 +335,13 @@ fn device(conn: &mut Conn, ids: &Ids, render: u64, name: &str) -> Res<()> {
             main_device,
         ));
     }
-    println!(
-        "TD-DMABUF-DEVICE main_device={}:{} vgem={name}",
-        major(main_device),
-        minor(main_device)
-    );
+    let (major, minor) = device::device_numbers(main_device);
+    println!("TD-DMABUF-DEVICE main_device={major}:{minor} vgem={name}");
     Ok(())
 }
 
-/// glibc's `major` and `minor`.
-fn major(device: u64) -> u64 {
-    ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0xfff)
-}
-
-fn minor(device: u64) -> u64 {
-    ((device >> 12) & 0xffff_ff00) | (device & 0xff)
-}
+#[path = "../../td-fs/src/device.rs"]
+mod device;
 
 /// A mapped xdg toplevel's surface.
 #[derive(Clone, Copy)]

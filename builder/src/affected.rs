@@ -413,6 +413,10 @@ const TARGET_STATIC_RECIPES: &[(&str, &str)] = &[
     ("td-std/src", "recipes/src/recipes/td-btrfs.rs"),
     ("td-busd/src", "recipes/src/recipes/td-busd.rs"),
     ("td-compositor/src", "recipes/src/recipes/td-compositor.rs"),
+    (
+        "td-dmabuf-probe/src",
+        "recipes/src/recipes/td-dmabuf-probe.rs",
+    ),
     ("td-firstboot/src", "recipes/src/recipes/td-firstboot.rs"),
     ("td-init/src", "recipes/src/recipes/td-init.rs"),
     ("td-install/src", "recipes/src/recipes/td-install.rs"),

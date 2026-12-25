@@ -57,11 +57,7 @@ fn sysfs(path: &Path) -> io::Result<String> {
 }
 
 fn numbers(meta: &fs::Metadata) -> (u64, u64) {
-    let dev = meta.rdev();
-    (
-        ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000),
-        (dev & 0xff) | ((dev >> 12) & 0xffff_ff00),
-    )
+    td_fs::device_numbers(meta.rdev())
 }
 
 /// Whether `meta` is a block device numbered `expected`.

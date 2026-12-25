@@ -202,6 +202,7 @@ const MODULES: &[(&str, &str)] = &[
         include_str!("../../../td-compositor/src/socket.rs"),
     ),
     ("sys", include_str!("../../../td-compositor/src/sys.rs")),
+    ("device", include_str!("../../../td-fs/src/device.rs")),
     ("temp_dir", include_str!("../../../td-fs/src/temp_dir.rs")),
     ("text", include_str!("../../../td-compositor/src/text.rs")),
     (

@@ -356,6 +356,9 @@ Activation, deactivation, status and reencryption's devices go through
 `/dev/mapper/control` ioctls. This is td-luks's one `unsafe` surface, and
 `unsafe/td-luks.md` records its boundary:
 
+- The control node check, dependency checks and lock names split Linux
+  device numbers through `td-fs/src/device.rs`. The syscall module and
+  that safe helper are both pinned by the confinement test.
 - **Requests:** `DM_VERSION`, `DM_DEV_CREATE`, `DM_TABLE_LOAD`,
   `DM_TABLE_CLEAR`, `DM_DEV_SUSPEND` (suspend and resume),
   `DM_DEV_REMOVE`, `DM_DEV_STATUS`, `DM_TABLE_STATUS` and

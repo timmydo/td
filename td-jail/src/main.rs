@@ -20,6 +20,8 @@ mod app_policy;
 mod authority;
 mod bus;
 mod cgroup;
+#[cfg_attr(not(feature = "target-recipe"), path = "../../td-fs/src/device.rs")]
+mod device;
 mod firefox;
 mod flathub;
 #[allow(dead_code, reason = "td-app's half of the shared cache contract")]
@@ -28,6 +30,7 @@ mod flathub;
     path = "../../engine/src/flathub_app.rs"
 )]
 mod flathub_app;
+
 #[cfg_attr(
     not(feature = "target-recipe"),
     path = "../../td-fido/src/hid_descriptor.rs"
@@ -512,6 +515,7 @@ mod confinement {
         assert!(!WORKSPACE.contains("sys::"));
         // Shared readers and parsers run no programs. Include each once.
         for (name, shared) in [
+            ("device.rs", include_str!("../../td-fs/src/device.rs")),
             (
                 "app_policy.rs",
                 include_str!("../../td-busd/src/app_policy.rs"),
@@ -535,6 +539,15 @@ mod confinement {
         ] {
             for forbidden in ["unsafe", "Command", "std::process", "#[path", "include!"] {
                 assert!(!shared.contains(forbidden), "{name}: {forbidden}");
+            }
+            if name == "device.rs" {
+                assert_eq!(
+                    shipped_main
+                        .matches("path = \"../../td-fs/src/device.rs\")]\nmod device;")
+                        .count(),
+                    1
+                );
+                continue;
             }
             assert_eq!(
                 shipped_main

@@ -1,11 +1,12 @@
 //! td's shared file helpers, std-only, one file per helper.
 //!
 //! A crate cargo builds depends on td-fs by path and calls these through
-//! the crate. The direct-rustc td-util recipe links the publication module as an rlib.
-//! Single-helper direct-rustc recipes include by
-//! `#[path]` only the file of the helper it uses, so a helper it does not
-//! use, and that helper's file-system calls, never reach it. td-boot
-//! and td-install include `real_file.rs` alone, td-net includes
+//! the crate. Direct builds link the publication helper or device decoder
+//! alone as an rlib when needed.
+//! Other direct builds mount only the files they need by path. The
+//! device decoder is mounted in td-authd, td-boot, td-compositor,
+//! td-dmabuf-probe, td-fido, td-install, td-jail and td-luks.
+//! td-boot and td-install also use `real_file.rs`. td-net includes
 //! `real_file.rs` and `replace.rs`, td-update and td-vm-guest
 //! include `private_dir.rs` alone, and td-authd includes `held_lock.rs`
 //! (and `temp_dir.rs` for its tests). The recipe library includes
@@ -22,6 +23,7 @@ pub use publication::{replace, replace_with};
 pub use publication::{replace_cache, replace_stream, replace_stream_strict, SyncTimes};
 
 mod bounded;
+mod device;
 mod held_lock;
 mod on_path;
 mod private_dir;
@@ -31,6 +33,7 @@ pub mod sparse;
 mod unix_connect;
 
 pub use bounded::read_bounded;
+pub use device::device_numbers;
 pub use held_lock::HeldLock;
 pub use on_path::{executable_in, executable_on_path};
 pub use private_dir::{check_private_dir, private_dir};
@@ -46,6 +49,14 @@ pub use unix_connect::{
 
 mod temp_dir;
 pub use temp_dir::{remove as remove_owned_tree, TempDir};
+
+#[test]
+fn device_fields_are_disjoint() {
+    assert_eq!(device_numbers(0x103), (1, 3));
+    assert_eq!(device_numbers(1 << 20), (0, 256));
+    assert_eq!(device_numbers(1 << 44), (4096, 0));
+    assert_eq!(device_numbers(u64::MAX), (0xffff_ffff, 0xffff_ffff));
+}
 
 #[cfg(test)]
 mod sparse_tests {

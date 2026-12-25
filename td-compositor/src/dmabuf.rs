@@ -139,18 +139,7 @@ fn makedev(major: u64, minor: u64) -> u64 {
         | (minor & 0xff)
 }
 
-fn major(device: u64) -> u64 {
-    ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0xfff)
-}
-
-fn minor(device: u64) -> u64 {
-    ((device >> 12) & 0xffff_ff00) | (device & 0xff)
-}
-
-/// A `dev_t` as the major and minor a log line names.
-pub(crate) fn major_minor(device: u64) -> (u64, u64) {
-    (major(device), minor(device))
-}
+pub(crate) use crate::device::device_numbers as major_minor;
 
 fn is_render_name(name: &str) -> bool {
     name.strip_prefix("renderD")
@@ -165,7 +154,7 @@ fn render_device(node: &Path) -> Option<u64> {
         .ok()?;
     let (major_text, minor_text) = text.trim_end().split_once(':')?;
     let device = makedev(major_text.parse().ok()?, minor_text.parse().ok()?);
-    (major(device) == DRM_MAJOR).then_some(device)
+    (major_minor(device).0 == DRM_MAJOR).then_some(device)
 }
 
 /// The render node of the card td drives: the one render minor listed
@@ -182,12 +171,13 @@ pub(crate) fn card_render_node(sys: &Path, card: &Path) -> Option<u64> {
 
 /// The render minor beside the card minor `card` (a `dev_t`).
 fn render_node_beside(sys: &Path, card: u64) -> Option<u64> {
-    if major(card) != DRM_MAJOR {
+    let (major, minor) = major_minor(card);
+    if major != DRM_MAJOR {
         return None;
     }
     let drm = sys
         .join("dev/char")
-        .join(format!("{}:{}", major(card), minor(card)))
+        .join(format!("{major}:{minor}"))
         .join("device/drm");
     let mut found = None;
     for (index, entry) in fs::read_dir(drm).ok()?.enumerate() {

@@ -26,7 +26,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-use crate::{devt, sys};
+use crate::sys;
 
 const DEVICE: &str = "/dev/zram0";
 const DEVICE_C: &CStr = c"/dev/zram0";
@@ -131,7 +131,7 @@ fn open_device() -> Result<File, String> {
     let metadata = device.metadata().map_err(|e| format!("{DEVICE}: {e}"))?;
     let expected = device_number(&read(DEV)?)?;
     let rdev = metadata.rdev();
-    let found = (devt::major(rdev), devt::minor(rdev));
+    let found = td_fs::device_numbers(rdev);
     if !metadata.file_type().is_block_device() || found != expected {
         return Err(format!(
             "{DEVICE} is not the block device {}:{} that {DEV} names",

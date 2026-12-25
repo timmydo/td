@@ -1,9 +1,12 @@
 //! Root-owned USB hidraw transport. Public discovery hints are never token identity.
 
 use crate::fido_hid as hid;
+#[path = "../../td-fs/src/device.rs"]
+mod device;
+use device::device_numbers;
 #[path = "hid_descriptor.rs"]
 mod hid_descriptor;
-use hid_descriptor::{descriptor, device_numbers, key_mode, MAX_DESCRIPTOR};
+use hid_descriptor::{descriptor, key_mode, MAX_DESCRIPTOR};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::marker::PhantomData;

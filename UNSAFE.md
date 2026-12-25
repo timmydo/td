@@ -81,7 +81,8 @@ Per crate:
   portal and adopts none.
 - [`td-luks`](unsafe/td-luks.md) keeps its library safe and confines
   device-mapper activation to one function-scoped ioctl instruction in
-  its binary.
+  its binary. The control node check uses the pinned safe device
+  number decoder from td-fs.
 - [`td-time`](unsafe/td-time.md) confines system and RTC clock writes to one
   function-scoped instruction in its binary.
 - [`td-primitives`](unsafe/td-primitives.md) makes no syscall of its

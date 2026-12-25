@@ -245,6 +245,11 @@ pub fn recipe() -> Recipe {
     steps.extend(
         crate::shared::direct_td_std(rustc)
             .into_iter()
+            .chain(crate::shared::direct_device_numbers(
+                rustc,
+                include_str!("../../../td-fs/src/device.rs"),
+                "{src}/td-fs/src/device.rs",
+            ))
             .chain(kvm_node),
     );
     for directory in [
@@ -488,6 +493,10 @@ pub fn recipe() -> Recipe {
                 "td_civil={root}/libtd_civil.rlib",
                 "--extern",
                 "td_json={root}/libtd_json.rlib",
+                "--extern",
+                "td_fs={src}/libtd_fs.rlib",
+                "-L",
+                "dependency={src}",
                 // The libraries' own dependencies are found here.
                 "-L",
                 "dependency={root}",
@@ -686,6 +695,8 @@ mod tests {
             ("--extern", "td_kvm_node={src}/libtd_kvm_node.rlib"),
             ("--extern", "td_civil={root}/libtd_civil.rlib"),
             ("--extern", "td_json={root}/libtd_json.rlib"),
+            ("--extern", "td_fs={src}/libtd_fs.rlib"),
+            ("-L", "dependency={src}"),
             ("-L", "dependency={root}"),
         ] {
             let at = mine

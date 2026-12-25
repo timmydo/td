@@ -557,7 +557,8 @@ fn load_index(path: &Path) -> Result<Symbolizer, String> {
             continue;
         }
         let device = metadata.dev();
-        let key = (linux_major(device), linux_minor(device), metadata.ino(), 0);
+        let (major, minor) = td_fs::device_numbers(device);
+        let key = (major as u32, minor as u32, metadata.ino(), 0);
         if let Some(existing) = objects.get(&key) {
             if existing.build_id != build_id || existing.provenance != provenance {
                 return Err(format!(
@@ -784,14 +785,6 @@ fn align4(value: u64) -> Result<u64, String> {
         .checked_add(3)
         .map(|value| value & !3)
         .ok_or_else(|| "ELF note alignment overflow".into())
-}
-
-fn linux_major(device: u64) -> u32 {
-    (((device >> 8) & 0x0fff) | ((device >> 32) & 0xffff_f000)) as u32
-}
-
-fn linux_minor(device: u64) -> u32 {
-    ((device & 0x00ff) | ((device >> 12) & 0xffff_ff00)) as u32
 }
 
 fn decode_hex(text: &str) -> Result<Vec<u8>, String> {

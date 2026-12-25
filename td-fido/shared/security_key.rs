@@ -41,7 +41,7 @@ pub(crate) fn open(index: u8) -> io::Result<Option<Attachment>> {
     let Ok(expected) = fs::symlink_metadata(path) else {
         return Ok(None);
     };
-    let (major, minor) = crate::hid_descriptor::device_numbers(expected.rdev());
+    let (major, minor) = crate::device::device_numbers(expected.rdev());
     if !expected.file_type().is_char_device()
         || expected.uid() != 0
         || expected.nlink() != 1

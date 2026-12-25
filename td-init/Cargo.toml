@@ -12,6 +12,9 @@ clippy-all-targets = true
 name = "td-init"
 path = "src/main.rs"
 
+[dependencies]
+td-fs = { path = "../td-fs" }
+
 # The confinement tests read src/ through td-source-scan's shared scans;
 # secret-line's and the boot menu's terminal tests open PTYs through
 # td-pty's pinned surface (unsafe/td-pty.md), since td-init's own roster has
@@ -19,7 +22,6 @@ path = "src/main.rs"
 # Dev-only: the recipe compiles src/main.rs with a direct rustc and no
 # `--test`, so the shipped binary never sees it.
 [dev-dependencies]
-td-fs = { path = "../td-fs" }
 td-pty = { path = "../td-pty" }
 td-source-scan = { path = "../td-source-scan" }
 

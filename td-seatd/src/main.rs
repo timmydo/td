@@ -515,16 +515,6 @@ fn assign_path(path: &Path, account: Account, require_char: bool) -> Result<(), 
     verify_owner_mode(path, account, 0o600)
 }
 
-/// A device number's major and minor, as glibc's `gnu_dev_major` and
-/// `gnu_dev_minor` split it.
-fn device_major(device: u64) -> u64 {
-    ((device >> 8) & 0xfff) | ((device >> 32) & !0xfff)
-}
-
-fn device_minor(device: u64) -> u64 {
-    (device & 0xff) | ((device >> 12) & 0xffff_ff00)
-}
-
 #[derive(Debug)]
 enum RenderError {
     Node(&'static str),
@@ -606,7 +596,7 @@ fn kvm_gid(args: &[String]) -> Option<u32> {
 /// tests' regular-file seam, and the only path that skips the major check.
 fn class_node(path: &Path, class: NodeClass, require_char: bool) -> Result<Metadata, String> {
     let metadata = checked_metadata(path, require_char)?;
-    let major = device_major(metadata.rdev());
+    let major = td_fs::device_numbers(metadata.rdev()).0;
     if require_char && major != class.major {
         return Err(format!(
             "{} is character major {major}, not {}",
@@ -640,7 +630,7 @@ fn assigned_node(
 ) -> bool {
     let kind = metadata.file_type();
     let node = if require_char {
-        kind.is_char_device() && device_major(metadata.rdev()) == class.major
+        kind.is_char_device() && td_fs::device_numbers(metadata.rdev()).0 == class.major
     } else {
         kind.is_file()
     };
@@ -738,11 +728,10 @@ impl NodeWatch {
             match assign_node(&path, class, account, require_char) {
                 Ok(node) => {
                     if self.assigned.insert(inode) {
+                        let (major, minor) = td_fs::device_numbers(node.rdev());
                         assigned.push(format!(
-                            "assigned {}, device {}:{}, inode {}",
+                            "assigned {}, device {major}:{minor}, inode {}",
                             path.display(),
-                            device_major(node.rdev()),
-                            device_minor(node.rdev()),
                             node.ino()
                         ));
                     }
@@ -2244,14 +2233,13 @@ mod tests {
         assert!(refused.contains("major 1, not a sound device"), "{refused}");
         // The kernel's numbers: `INPUT_MAJOR` and `CONFIG_SND_MAJOR`.
         assert_eq!((INPUT_NODES.major, PLAYBACK_NODES.major), (13, 116));
-        assert_eq!(device_major(0x0d40), 13);
-        assert_eq!(device_minor(0x0d40), 64);
+        assert_eq!(td_fs::device_numbers(0x0d40), (13, 64));
         assert_eq!(
-            device_major((0x0012_3000 << 32) | (0xabc << 8)),
+            td_fs::device_numbers((0x0012_3000 << 32) | (0xabc << 8)).0,
             0x0012_3abc
         );
         assert_eq!(
-            device_minor((0x0012_3000 << 32) | (0x0456_7000 << 12) | 0x89),
+            td_fs::device_numbers((0x0012_3000 << 32) | (0x0456_7000 << 12) | 0x89).1,
             0x0456_7089
         );
         let source = include_str!("main.rs");

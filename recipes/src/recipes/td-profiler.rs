@@ -52,9 +52,16 @@ fn declared_modules() -> Vec<&'static str> {
 pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
+    let [device_source, device_library] = crate::shared::direct_device_numbers(
+        rustc,
+        include_str!("../../../td-fs/src/device.rs"),
+        "{src}/device.rs",
+    );
     let [power_source, power_library] =
         crate::shared::direct_td_power(rustc, include_str!("../../../td-power/src/lib.rs"));
     let mut steps = vec![
+        device_source,
+        device_library,
         power_source,
         power_library,
         Step::MkDir {
@@ -78,6 +85,8 @@ pub fn recipe() -> Recipe {
             "{src}",
             rustc,
             &[
+                "--extern",
+                "td_fs={src}/libtd_fs.rlib",
                 "--extern",
                 "td_power={src}/libtd_power.rlib",
                 "--edition",

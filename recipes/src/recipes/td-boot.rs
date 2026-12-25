@@ -107,6 +107,10 @@ const TPM_AND_FIDO: &[(&str, &str)] = &[
         include_str!("../../../td-fido/src/hid_descriptor.rs"),
     ),
     (
+        "{src}/td-fs/src/device.rs",
+        include_str!("../../../td-fs/src/device.rs"),
+    ),
+    (
         "{src}/td-fido/src/fido_disk.rs",
         include_str!("../../../td-fido/src/fido_disk.rs"),
     ),

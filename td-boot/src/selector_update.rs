@@ -25,6 +25,7 @@ use td_protector::release::{Runner, Tpm};
 use td_protector::update_retry;
 use td_protector::upgrade;
 
+use crate::device::device_numbers as major_minor;
 use crate::eventlog::{self, Chain, Pcrs};
 use crate::sha256::Sha256;
 use crate::{authenticode, gpt, protocol, selector_appendix, td_fs, volume};
@@ -512,14 +513,6 @@ pub(crate) struct Selector<'a> {
     pub(crate) partition: &'a volume::Pinned,
     /// The volume UUID this selector boots, as its archive names it.
     pub(crate) uuid: String,
-}
-
-/// glibc's `makedev` split of a device number.
-fn major_minor(rdev: u64) -> (u64, u64) {
-    (
-        ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff),
-        (rdev & 0xff) | ((rdev >> 12) & !0xff),
-    )
 }
 
 fn sysfs(path: &Path) -> Result<String, String> {

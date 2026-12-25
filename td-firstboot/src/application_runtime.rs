@@ -100,8 +100,7 @@ fn require_controllers(text: &str) -> io::Result<()> {
 }
 
 fn require_mount(text: &str, device: u64) -> io::Result<()> {
-    let major = ((device >> 8) & 0xfff) | ((device >> 32) & 0xfffff000);
-    let minor = (device & 0xff) | ((device >> 12) & 0xffffff00);
+    let (major, minor) = td_fs::device_numbers(device);
     let expected_device = format!("{major}:{minor}");
     let mut matched = false;
     for line in text.lines() {

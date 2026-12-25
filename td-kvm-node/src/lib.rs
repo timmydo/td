@@ -38,9 +38,7 @@ fn grant(path: &Path, owner: u32, gid: u32) -> io::Result<()> {
 
 /// Whether `device`, in Linux's encoding, is 10:232.
 fn is_kvm(device: u64) -> bool {
-    let major = ((device >> 8) & 0xfff) | ((device >> 32) & !0xfff);
-    let minor = (device & 0xff) | ((device >> 12) & 0xffff_ff00);
-    (major, minor) == (MAJOR, MINOR)
+    td_fs::device_numbers(device) == (MAJOR, MINOR)
 }
 
 #[cfg(test)]

@@ -3,7 +3,9 @@ use crate::{
         self, decode_mountinfo_path, mount_identity_for_path, path_is_same_or_child, paths_overlap,
         FilesystemGrant, FilesystemSourceKind, LaunchPlan, ResolvedFile, ResolvedResourceLimits,
     },
-    cgroup, firefox, seccomp, sys,
+    cgroup,
+    device::device_numbers,
+    firefox, seccomp, sys,
     workload_accounts::{builder_join_mount, BUILDER_JOIN, KVM_DEVICE, KVM_RDEV},
     workspace::{self, WorkspacePlan},
 };
@@ -3811,12 +3813,6 @@ fn require_mode(path: &str, expected: u32) -> io::Result<()> {
         )));
     }
     Ok(())
-}
-
-fn device_numbers(raw: u64) -> (u64, u64) {
-    let major = ((raw >> 8) & 0xfff) | ((raw >> 32) & 0xffff_f000);
-    let minor = (raw & 0xff) | ((raw >> 12) & 0xffff_ff00);
-    (major, minor)
 }
 
 #[derive(Clone, Copy)]

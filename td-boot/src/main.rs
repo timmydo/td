@@ -78,8 +78,11 @@ mod disk_name;
 // `protocol.rs`'s reason. It lives outside this crate, so the `#[path]` is
 // required, and the recipe stages it at `{src}/td-fs/src/real_file.rs`: it
 // is in the target binary.
+#[path = "../../td-fs/src/device.rs"]
+mod device;
 #[path = "../../td-fs/src/real_file.rs"]
 mod td_fs;
+
 // td-fs's fixture guard, for this crate's tests only.
 #[cfg(test)]
 #[path = "../../td-fs/src/temp_dir.rs"]

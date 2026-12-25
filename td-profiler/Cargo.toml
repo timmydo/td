@@ -16,10 +16,8 @@ name = "td-profiler"
 path = "src/main.rs"
 
 [dependencies]
-td-power = { path = "../td-power" }
-
-[dev-dependencies]
 td-fs = { path = "../td-fs" }
+td-power = { path = "../td-power" }
 
 [lints.clippy]
 unwrap_used = "deny"

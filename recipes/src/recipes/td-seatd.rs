@@ -7,11 +7,18 @@ pub fn recipe() -> Recipe {
     let rustc = "{in:rust-toolchain}/bin/rustc";
 
     let [directory, facade, compile_facade] = crate::shared::direct_td_std(rustc);
+    let [device_source, device_library] = crate::shared::direct_device_numbers(
+        rustc,
+        include_str!("../../../td-fs/src/device.rs"),
+        "{src}/device.rs",
+    );
     let [power_source, power_library] =
         crate::shared::direct_td_power(rustc, include_str!("../../../td-power/src/lib.rs"));
     let [kvm_source, kvm_library] =
         crate::shared::direct_td_kvm_node(rustc, include_str!("../../../td-kvm-node/src/lib.rs"));
     let steps = vec![
+        device_source,
+        device_library,
         kvm_source,
         kvm_library,
         power_source,
@@ -81,6 +88,10 @@ pub fn recipe() -> Recipe {
             rustc,
             &[
                 "--extern",
+                "td_fs={src}/libtd_fs.rlib",
+                "-L",
+                "dependency={src}",
+                "--extern",
                 "td_backlight={src}/libtd_backlight.rlib",
                 "--extern",
                 "td_kvm_node={src}/libtd_kvm_node.rlib",
@@ -145,6 +156,8 @@ mod tests {
         assert!(steps.iter().any(|step| matches!(step, Step::Run { argv, .. }
             if argv.iter().any(|arg| arg == "{out}/bin/td-seatd")
                 && argv.windows(2).any(|pair| pair == ["--extern", "td_kvm_node={src}/libtd_kvm_node.rlib"])
+                && argv.windows(2).any(|pair| pair == ["--extern", "td_fs={src}/libtd_fs.rlib"])
+                && argv.windows(2).any(|pair| pair == ["-L", "dependency={src}"])
                 && argv.windows(2).any(|pair| pair == ["--extern", "td_power={src}/libtd_power.rlib"])
                 && argv.windows(2).any(|pair| pair == ["--extern", "td_std={root}/libtd_std.rlib"])
                 && argv.windows(2).any(|pair| pair == ["--cfg", "feature=\"target-recipe\""])
