@@ -26,6 +26,9 @@ pub enum Cut {
     After,
 }
 
+/// What to do with a transaction, given how many there were before it.
+type Fate = dyn Fn(usize) -> Option<Cut> + Send + Sync;
+
 pub struct Relay {
     dir: TempDir,
     /// How many transactions still lose their connection.
@@ -34,9 +37,26 @@ pub struct Relay {
 
 impl Relay {
     pub fn new(run: &Path, role: Role, cut: Cut, cuts: usize) -> Self {
+        let cuts = Arc::new(AtomicUsize::new(cuts));
+        let left = cuts.clone();
+        let mut relay = Self::with(run, role, move |_| {
+            let count = |n: usize| n.checked_sub(1);
+            let lost = left.try_update(Ordering::SeqCst, Ordering::SeqCst, count);
+            lost.is_ok().then_some(cut)
+        });
+        relay.cuts = cuts;
+        relay
+    }
+
+    /// `fate` is asked about each transaction, and may take its time.
+    pub fn with(
+        run: &Path,
+        role: Role,
+        fate: impl Fn(usize) -> Option<Cut> + Send + Sync + 'static,
+    ) -> Self {
         let relay = Self {
             dir: TempDir::new("store-relay").unwrap(),
-            cuts: Arc::new(AtomicUsize::new(cuts)),
+            cuts: Arc::default(),
         };
         let name = Path::new(role.name());
         let own = relay.run().join(name);
@@ -45,13 +65,13 @@ impl Relay {
         let listener = UnixListener::bind(&socket).unwrap();
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
         let store = run.join(name).join("socket");
-        let left = relay.cuts.clone();
+        let fate: Arc<(AtomicUsize, Box<Fate>)> = Arc::new((AtomicUsize::new(0), Box::new(fate)));
         // Ends with the test's process.
         std::thread::spawn(move || {
             for client in listener.incoming() {
-                let (client, left) = (client.unwrap(), left.clone());
+                let (client, fate) = (client.unwrap(), fate.clone());
                 let store = UnixStream::connect(&store).unwrap();
-                std::thread::spawn(move || serve(client, store, cut, &left));
+                std::thread::spawn(move || serve(client, store, &fate));
             }
         });
         relay
@@ -62,7 +82,7 @@ impl Relay {
     }
 }
 
-fn serve(client: UnixStream, store: UnixStream, cut: Cut, left: &AtomicUsize) {
+fn serve(client: UnixStream, store: UnixStream, (count, fate): &(AtomicUsize, Box<Fate>)) {
     let lost = Arc::new(AtomicBool::new(false));
     let (from, to) = (store.try_clone().unwrap(), client.try_clone().unwrap());
     let answers = {
@@ -79,13 +99,14 @@ fn serve(client: UnixStream, store: UnixStream, cut: Cut, left: &AtomicUsize) {
     };
     let (mut from, mut to) = (client, store);
     while let Ok((kind, frame)) = frame(&mut from) {
-        let now = kind == Kind::Txn
-            && left
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok();
-        if now && cut == Cut::Before {
+        let cut = match kind {
+            Kind::Txn => fate(count.fetch_add(1, Ordering::SeqCst)),
+            _ => None,
+        };
+        if cut == Some(Cut::Before) {
             break;
         }
+        let now = cut.is_some();
         if now {
             lost.store(true, Ordering::SeqCst);
         }

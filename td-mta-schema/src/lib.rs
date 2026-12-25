@@ -17,6 +17,8 @@ pub mod abort {
     pub const STALE: u16 = 1;
     /// Another configuration is selected.
     pub const POLICY: u16 = 2;
+    /// The device or its password is no longer valid.
+    pub const UNAUTHENTICATED: u16 = 3;
     pub const CAPACITY: u16 = 6;
     pub const QUOTA: u16 = 9;
 }

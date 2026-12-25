@@ -3795,6 +3795,7 @@ fn the_abort_codes_callers_act_on_are_the_schemas() {
     let source = source();
     for (name, code) in [
         ("stale", crate::abort::STALE),
+        ("unauthenticated", crate::abort::UNAUTHENTICATED),
         ("policy", crate::abort::POLICY),
         ("capacity", crate::abort::CAPACITY),
         ("quota", crate::abort::QUOTA),

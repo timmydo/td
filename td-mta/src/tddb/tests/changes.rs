@@ -147,6 +147,42 @@ fn a_change_whose_answer_is_lost_is_made_once() {
     }
 }
 
+#[test]
+fn a_device_revoked_meanwhile_changes_nothing() {
+    let mut site = Site::new();
+    deliver(site.service(), &["alice@example.test"], MESSAGE);
+    let email = emails(&site).remove(0);
+    let run = site.run.clone();
+    let device = *Presented::parse(site.password.expose())
+        .unwrap()
+        .id()
+        .as_bytes();
+    let relay = {
+        let run = run.clone();
+        // After the request has read the account, and before it changes it.
+        Relay::with(&run.clone(), Role::Frontend, move |_| {
+            let budget = budget();
+            let mail = MailSchema::load(&budget).unwrap();
+            let mut db = connect(&mail, &run, Role::Owner, &budget);
+            let revoke = [
+                Value::Bytes(ALICE.as_bytes()),
+                Value::Bytes(&device),
+                Value::Bytes(&[3; 16]),
+                Value::Bytes(&[4; 32]),
+                Value::Bytes(&EPOCH),
+            ];
+            call(&mut db, "device_revoke", &revoke).unwrap();
+            None
+        })
+    };
+    site.run = relay.run();
+    let flag = json!({"update": {email.as_str(): {"keywords/$flagged": true}}});
+    let answer = set(&site, &site.password, flag);
+    assert_eq!(answer, json!({"type": "forbidden"}));
+    site.run = run;
+    assert_eq!(seen(&site, &email).1, json!({}));
+}
+
 /// Alice's emails in the order they came.
 pub(super) fn emails(site: &Site) -> Vec<String> {
     let (ids, _) = all(site, EmailScope::All, true, 1024);
