@@ -277,7 +277,10 @@ other is an unexpected message and ends it.
 - Empty handshake and alert records are refused. A handshake message split
   over records may have nothing between its parts, and one that changes keys
   must end its record.
-- At most 32 records in a row may carry no application data.
+- At most 32 records in a row may carry no application data: empty ones,
+  tickets, KeyUpdates and warnings. No RFC sets a number, so this ends
+  connections RFC 8446 allows; without one a peer could hold a connection,
+  and spend this side's time, and never say a thing.
 - A sequence number never wraps. A key seals at most 2^23 records, below the
   2^24.5 of full size that RFC 8446 5.5 allows AES-GCM. At that count
   TLS 1.3 updates its key and TLS 1.2 closes.

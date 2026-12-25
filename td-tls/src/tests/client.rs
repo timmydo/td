@@ -1022,24 +1022,32 @@ fn a_failed_seal_ends_this_side() {
 
 #[test]
 fn tickets_are_dropped_however_they_are_cut() {
-    let ticket = message(TICKET, &[7; 300]);
-    let three = [&ticket[..], &ticket, &ticket].concat();
-    for cut in [1, 2, 3, 4, 5, 100, 304, 912] {
+    let tickets = |sizes: &[usize]| -> Vec<u8> {
+        let ticket = |size| message(TICKET, &vec![7; size]);
+        sizes.iter().flat_map(|size| ticket(*size)).collect()
+    };
+    let dropped = |tickets: &[u8], cut: usize| {
         let (mut connection, mut sealer, _) = connected();
-        let parts = three.chunks(cut.max(30));
-        for part in parts {
+        for part in tickets.chunks(cut) {
             let record = seal(&mut sealer, Kind::Handshake, part);
-            assert_eq!(deliver(&mut connection, &record), Ok(None));
+            assert_eq!(deliver(&mut connection, &record), Ok(None), "{cut}");
         }
         let record = seal(&mut sealer, Kind::Application, b"data");
-        assert!(deliver(&mut connection, &record).is_ok());
+        let data = deliver(&mut connection, &record);
+        assert_eq!(data, Ok(Some(b"data".to_vec())), "{cut}");
+    };
+    // As many bytes as there may be records without data.
+    let small = tickets(&[5, 0, 15]);
+    assert_eq!(small.len(), 32);
+    for cut in 1..=small.len() {
+        dropped(&small, cut);
     }
-    // A ticket's header a byte at a time.
-    let (mut connection, mut sealer, _) = connected();
-    for part in message(TICKET, &[7; 9]).chunks(1) {
-        let record = seal(&mut sealer, Kind::Handshake, part);
-        assert_eq!(deliver(&mut connection, &record), Ok(None));
+    let large = tickets(&[300, 300, 300]);
+    for cut in [30, 100, 303, 304, 305, 912] {
+        dropped(&large, cut);
     }
+    // The longest there can be.
+    dropped(&tickets(&[131_337]), MAX_CONTENT);
 }
 
 #[test]
@@ -1067,6 +1075,7 @@ fn what_an_established_connection_refuses() {
         ([update(&[0]), update(&[0])].concat(), Error::Unexpected),
         (vec![], Error::Unexpected),
         (vec![TICKET, 0xff, 0xff, 0xff], Error::Limit),
+        (vec![TICKET, 2, 1, 10], Error::Limit),
         (message(20, &[0; 32]), Error::Unexpected),
         // A certificate asked for after the handshake.
         (message(13, &[0; 9]), Error::Unexpected),

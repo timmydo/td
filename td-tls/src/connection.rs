@@ -9,8 +9,9 @@ use super::Error;
 const USER_CANCELED: u8 = 90;
 /// How many records in a row may carry no data.
 pub(crate) const MAX_QUIET: u8 = 32;
-/// A server's ticket: two runs of 16-bit length and some integers.
-const MAX_TICKET: usize = 1 << 17;
+/// The longest ticket a server can write (RFC 8446 4.6.1): two integers, then
+/// a nonce, the ticket and its extensions, each behind its length.
+const MAX_TICKET: usize = 4 + 4 + (1 + 0xff) + (2 + 0xffff) + (2 + 0xfffe);
 const FATAL: u8 = 2;
 const WARNING: u8 = 1;
 
