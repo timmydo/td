@@ -2375,6 +2375,55 @@ fn the_binary_writes_the_default_look_from_the_window() {
     assert!(err.contains("look gone"), "{err}");
 }
 
+/// Settings and a default look that cannot be written are said in the
+/// status row, without the user's folder, until the next key.
+#[test]
+fn the_status_row_says_why_the_users_files_were_not_written() {
+    let temp = Temp::new("not-written");
+    let roll = temp.0.join("roll");
+    fs::create_dir_all(&roll).unwrap();
+    fs::write(roll.join("DSC_0001.NEF"), b"not really a nef").unwrap();
+    let config = temp.0.join("config");
+    let own = config.join("td-photo");
+    fs::create_dir_all(&own).unwrap();
+    for name in ["export.tmp", "default-look.tmp"] {
+        fs::write(own.join(name), "left over").unwrap();
+    }
+    let env: [(&str, &Path); 1] = [("XDG_CONFIG_HOME", config.as_path())];
+    let mut session = Replay::start_with_env(&["--size", "1600x400", roll.to_str().unwrap()], &env);
+    let replies = session.send(&[
+        request(1, &["action", "quality", "80"]),
+        request(2, &["text"]),
+        request(3, &["action", "develop"]),
+        request(4, &["action", "look", "mono"]),
+        request(5, &["key", &hex(b"D")]),
+        request(6, &["text"]),
+        request(7, &["key", &hex(b"F12")]),
+        request(8, &["text"]),
+    ]);
+    let row = |reply: &[String]| -> String {
+        let text =
+            String::from_utf8(td_ui::control::unhex(reply.last().unwrap()).unwrap()).unwrap();
+        text.lines().last().unwrap().trim().to_string()
+    };
+    assert_eq!(replies[0][1..3], ["error", "refused"]);
+    let line = row(&replies[1]);
+    assert!(
+        line.starts_with("Settings not saved: export.tmp: File exists"),
+        "{line}"
+    );
+    assert_eq!(replies[4][1..3], ["error", "refused"]);
+    let line = row(&replies[5]);
+    assert!(
+        line.starts_with("Default look not changed: default-look.tmp: File exists"),
+        "{line}"
+    );
+    assert!(row(&replies[7]).starts_with("roll | "), "{replies:?}");
+    let (ok, _, err) = session.finish();
+    assert!(ok, "{err}");
+    assert_eq!(names(&own), ["default-look.tmp", "export.tmp"]);
+}
+
 #[test]
 fn replay_readback_after_shrinking_matches_a_fresh_session() {
     let read = [
@@ -2557,9 +2606,11 @@ fn the_binary_replays_the_cull_over_a_roll_and_writes_through_the_sidecar() {
         ["ok", "cull", &roll_hex, "3", "3", "0", "all", "grid"]
     );
     // The flag the file already holds is the adapter's `ignored`, and the
-    // model, settled to a file it matched, keeps its generation.
+    // model, settled to a file it matched, keeps its generation: the one
+    // step is the status row's, which said why the roll was refused.
     assert_eq!(reply(21), ["ok", "ignored"]);
-    assert_eq!(reply(22)[15], reply(20)[15]);
+    let generation = |id| reply(id)[15].parse::<u64>().unwrap();
+    assert_eq!(generation(22), generation(20) + 1);
     assert!(err.contains("missing"), "{err}");
     // The pick went through the sidecar; the refused one was left alone;
     // nothing else was written or unlinked.

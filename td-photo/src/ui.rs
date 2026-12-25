@@ -1759,8 +1759,8 @@ pub struct Controller {
     /// different note bumps the generation, since the row repaints; absent
     /// from `state`, and cleared when a roll opens.
     export: Option<String>,
-    /// Why the last edit was not saved, as the adapter last set it: the
-    /// status row leads with it until the next key, press or action, or a
+    /// What was refused last and why, as the adapter set it: the status
+    /// row leads with it until the next key, press or action, or a
     /// roll opens. Like `export`, a fact that bumps the generation and is
     /// absent from `state`.
     refusal: Option<String>,
@@ -2309,7 +2309,7 @@ impl Controller {
         }
     }
 
-    /// Why an edit was not saved, for the status row; `None` takes it
+    /// What was refused and why, for the status row; `None` takes it
     /// away. A new generation when it differs, as `set_export`.
     pub fn set_refusal(&mut self, why: Option<String>) {
         if self.refusal != why {
@@ -3290,8 +3290,7 @@ impl Controller {
             }
             (Action::Open, [path]) => {
                 // The change is the adapter's to make: `open` bumps when the
-                // roll is installed, and a folder that cannot be read leaves
-                // the generation alone.
+                // roll is installed, and the status row when it is refused.
                 effects.push(Effect::Open(control::unhex(path)?));
                 return Ok((Outcome::Changed, effects));
             }
@@ -5482,15 +5481,17 @@ impl Scene<'_> {
                     Escape cancel; type to filter"
                 .to_string();
         }
-        let Some(roll) = &model.roll else {
-            return "No roll open".to_string();
-        };
-        let shown = model.shown();
         // First, since the row is cut at its end.
         let (refusal, bar) = model
             .refusal
             .as_deref()
             .map_or(("", ""), |why| (why, " | "));
+        let Some(roll) = &model.roll else {
+            let admission = td_alloc::Alloc::UNLIMITED;
+            return td_alloc::format_in(&admission, format_args!("{refusal}{bar}No roll open"))
+                .unwrap_or_default();
+        };
+        let shown = model.shown();
         let mut line = format!(
             "{}{}{} | {} photos, {} shown | {}",
             refusal,

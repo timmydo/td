@@ -3191,7 +3191,7 @@ td-photo/src/main.rs	allocation-macro	184
 td-photo/src/main.rs	heap-owner	2
 td-photo/src/main.rs	unchecked-growth-or-clone	54
 td-photo/src/ui.rs	allocating-constructor	2
-td-photo/src/ui.rs	allocating-conversion	20
+td-photo/src/ui.rs	allocating-conversion	19
 td-photo/src/ui.rs	allocation-macro	17
 td-photo/src/ui.rs	unchecked-growth-or-clone	39
 td-photo/src/window.rs	allocating-constructor	1

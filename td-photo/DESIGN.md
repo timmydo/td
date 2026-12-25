@@ -613,7 +613,8 @@ window, all speaking the toolkit's one vocabulary.
   whole settings, the adapter writes them to the user's file (Files,
   Settings) and settles the model through `set_settings`, a change and
   a bump when they differ from those held, and a file that cannot be
-  written is `refused` with the reason on stderr, the model as it was.
+  written is `refused` with the reason on stderr and in the status row,
+  the model as it was.
   The view (`Layout::export_panel`, down the area a cell in from each
   side) is a text row counting the picks and naming where they go, a
   row naming the format, the format strip (`Format::ALL`: JPEG, AVIF,
@@ -668,7 +669,8 @@ window, all speaking the toolkit's one vocabulary.
   as a filter that hides it does. The reply is `changed` when any moved,
   `ignored` when the files hold no reject, and `refused`, each reason on stderr,
   when one was kept or moved without its sidecar, the ones that moved taken out
-  all the same, so the model holds what the roll lists. The window keeps a moved
+  all the same, so the model holds what the roll lists; the status row says the
+  first reason and how many there are. The window keeps a moved
   name's thumbnail and cached level 0 until they are evicted, as it does
   for a file replaced in place.
 - **The roll chooser is the finder.** `choose` (`o`) opens td-ui's shared
@@ -718,7 +720,8 @@ window, all speaking the toolkit's one vocabulary.
   is, since the frame changes when the adapter installs the listing or
   notes the refusal; opening the folder in view is the same `Open` effect
   the `open` action makes, so the roll opens as it always does, or is
-  refused as it always is, the chooser gone either way; a roll opening
+  refused as it always is, said in the status row, the chooser gone either
+  way (an `open` action refused over it is said in its own row); a roll opening
   closes it too, and a resize lays it out again over the new area, closing
   it when the area can no longer hold it. `state` reports the listed
   folder's path in hex (`-` when closed): the chooser's own selection and
@@ -843,8 +846,9 @@ window, all speaking the toolkit's one vocabulary.
   `no-photo`, `bad-argument`, `refused`, and the transport's `protocol` and
   `limit`); a refusal's reason goes to stderr, since the line carries the code,
   and that of an edit not saved (a flag, a develop setting, a step turned off,
-  on or taken out, an undo, a reset) to the status row as well (The window),
-  which moves the generation as it comes and goes.
+  on or taken out, an undo, a reset), of settings or a default look not
+  written, of rejects not moved and of a roll not opened to the status row as
+  well (The window), which moves the generation as it comes and goes.
   `action quit` answers `quit` and the runner keeps answering; the window closes
   on it.
 - **`--control-socket PATH`: the same vocabulary on the live window,** served
@@ -1143,7 +1147,7 @@ The library is folders of originals; there is no database.
   previews of every photo without a look and the exports the window asks
   for from then on take it; a stem no look answers to (a sidecar naming
   a removed look) or a file that cannot be written is `refused` with why
-  on stderr, the default in force kept. The status row says `default
+  on stderr and in the status row, the default in force kept. The status row says `default
   look STEM` or `default look cleared`, the one sign on screen, since
   the photo it was asked on already shows that look. The look is the
   model's, the one the window shows, not the file's read again, and
@@ -2034,9 +2038,13 @@ the cursor with its flag, `(saved edits cannot be used)` when its sidecar was
 refused, `single` in that view, `develop` in develop mode). An edit that could
 not be saved leads the row, which is cut at its end: `Not saved:` and the
 reason with the file it names in the roll, such as a `NAME.edit.tmp` an
-interrupted write left, which td-photo reports and never removes. It stays
-until the next key, press or `action`, or a roll that opens, and is drawn
-though no photo changed.
+interrupted write left, which td-photo reports and never removes. So do
+`Settings not saved:`, `Default look not changed:`, `Rejects not moved:`,
+`Rejects not all moved:` (with `(first of N)` when there are more) and
+`Not opened:`, before `No roll open` too, each naming its file without the
+folder it is about. It stays until the next key, press or `action`, or a roll
+that opens, and is drawn though no photo changed. A roll named on the command
+line that does not open ends the start instead, with the reason on stderr.
 A grid cell is `CELL_W` by `CELL_H` (176 by
 152) reference pixels at the surface's scale: a 160 by 120 thumbnail box under
 `CELL_PAD` (8) of padding, a `P` or `X` badge at its corner

@@ -3727,16 +3727,21 @@ impl Session {
 
     /// Opens the roll at `path`: its originals, sorted, each with its
     /// sidecar as found, under the model's sidecar budget. A folder that
-    /// cannot be read, or one past the budget, is `refused`.
+    /// cannot be read, or one past the budget, is `refused`, the status row
+    /// saying why over the roll that stays.
     fn open(&mut self, path: &[u8]) -> Result<(), ui::Error> {
         let roll = PathBuf::from(OsString::from_vec(path.to_vec()));
-        let names = match read_roll(&roll) {
-            Ok(names) => names,
-            Err(why) => {
-                note(&why);
-                return Err(ui::Error::Refused);
-            }
-        };
+        self.open_roll(&roll, path).map_err(|why| {
+            // A chooser still open has the row.
+            self.ui.note_listing(&why);
+            self.refused("Not opened", roll.parent(), &why);
+            ui::Error::Refused
+        })
+    }
+
+    /// `open`, or why not.
+    fn open_roll(&mut self, roll: &Path, path: &[u8]) -> Result<(), String> {
+        let names = read_roll(roll)?;
         let mut photos = Vec::with_capacity(names.len());
         let mut bytes = 0usize;
         for name in names {
@@ -3744,12 +3749,11 @@ impl Session {
             let photo = photo(name, loaded);
             bytes = bytes.saturating_add(photo.bytes());
             if bytes > ui::MAX_SIDECAR_TOTAL {
-                note(&format!(
+                return Err(format!(
                     "{}: sidecars over {} bytes between them",
                     roll.display(),
                     ui::MAX_SIDECAR_TOTAL
                 ));
-                return Err(ui::Error::Refused);
             }
             photos.push(photo);
         }
@@ -3760,13 +3764,9 @@ impl Session {
         );
         // The budget was held while loading, so what is left to refuse is
         // the count; it says so, as every refusal does.
-        self.ui.open(&label, path, photos).inspect_err(|_| {
-            note(&format!(
-                "{}: more than {} photos",
-                roll.display(),
-                ui::MAX_PHOTOS
-            ));
-        })
+        self.ui
+            .open(&label, path, photos)
+            .map_err(|_| format!("{}: more than {} photos", roll.display(), ui::MAX_PHOTOS))
     }
 
     /// Carries out what a dispatch asked for, in order, and says what came
@@ -4262,10 +4262,12 @@ impl Session {
 
     /// Writes the export settings the dispatch asked for to the user's
     /// file and settles the model on them: `refused` with the reason on
-    /// stderr when the file cannot be written, the model as it was.
+    /// stderr and in the status row when the file cannot be written, the
+    /// model as it was.
     fn save_settings(&mut self, settings: Settings) -> Result<Outcome, ui::Error> {
         if let Err(why) = write_settings(&settings) {
-            note(&why);
+            let dir = config_dir().ok();
+            self.refused("Settings not saved", dir.as_deref(), &why);
             return Err(ui::Error::Refused);
         }
         Ok(self.ui.set_settings(settings))
@@ -4343,13 +4345,15 @@ impl Session {
     /// the `default-look` verb does, and settles the model: the window's
     /// previews and exports of a photo without a look take it from here
     /// on. A stem no look answers to, or a file that cannot be written,
-    /// is `refused` with why on stderr, the default in force kept. The
-    /// status row names the default set, or says it was cleared.
+    /// is `refused` with why on stderr and in the status row, the default
+    /// in force kept. The status row names the default set, or says it was
+    /// cleared.
     fn save_default_look(&mut self, stem: Option<String>) -> Result<Outcome, ui::Error> {
         let written =
             default_look_path().and_then(|path| write_default_look(&path, stem.as_deref()));
         if let Err(why) = written {
-            note(&why);
+            let dir = config_dir().ok();
+            self.refused("Default look not changed", dir.as_deref(), &why);
             return Err(ui::Error::Refused);
         }
         // The photo it was asked on already shows the look, so the row
@@ -4367,25 +4371,31 @@ impl Session {
     /// too, though the model never held it), `ignored` when the files hold
     /// no reject, and `refused`, with each reason on stderr, when one was
     /// kept or moved without its sidecar, the ones that moved taken out
-    /// all the same.
+    /// all the same. The status row says the first reason and how many
+    /// more there are.
     fn delete_rejected(&mut self) -> Result<Outcome, ui::Error> {
         let roll = self.ui.roll().ok_or(ui::Error::NoRoll)?;
         let roll = PathBuf::from(OsStr::from_bytes(roll));
         let report = match move_rejects(&roll) {
             Ok(report) => report,
             Err(why) => {
-                note(&why);
+                self.refused("Rejects not moved", Some(&roll), &why);
                 return Err(ui::Error::Refused);
             }
         };
         let mut moved = Vec::new();
-        let mut failed = false;
+        let mut first = None;
+        let mut more = 0usize;
         for rejected in report {
             // The verb's own line, so a kept photo, still whole in the
             // roll, is told apart from one split across the two folders.
             if !matches!(rejected.result, Move::Whole) {
-                note(&rejected.result.line(&rejected.name));
-                failed = true;
+                let line = rejected.result.line(&rejected.name);
+                note(&line);
+                match first {
+                    None => first = Some(line),
+                    Some(_) => more += 1,
+                }
             }
             if rejected.result.moved() {
                 moved.push(rejected.name);
@@ -4393,7 +4403,17 @@ impl Session {
         }
         let changed = !moved.is_empty();
         self.ui.remove(&moved);
-        if failed {
+        if let Some(first) = first {
+            let (before, after) = within(Some(&roll), &first);
+            // The count first, since the row is cut at its end.
+            if more == 0 {
+                self.say(format_args!("Rejects not all moved: {before}{after}"));
+            } else {
+                self.say(format_args!(
+                    "Rejects not all moved (first of {}): {before}{after}",
+                    more + 1
+                ));
+            }
             return Err(ui::Error::Refused);
         }
         Ok(if changed {
@@ -4469,20 +4489,37 @@ impl Session {
         Ok(Outcome::Changed)
     }
 
-    /// Says why an edit of `original` was refused, on stderr and in the
-    /// status row, which leaves out the roll's folder: the row is short.
+    /// Says why an edit of `original` was refused, as `refused` does.
     fn not_saved(&mut self, original: &Path, why: &str) {
+        self.refused("Not saved", original.parent(), why);
+    }
+
+    /// Says what was refused and why, on stderr and in the status row,
+    /// which leaves out the folder it is about: the row is short.
+    fn refused(&mut self, what: &str, folder: Option<&Path>, why: &str) {
         note(why);
-        let shown = original
-            .parent()
-            .and_then(Path::to_str)
-            .and_then(|roll| why.strip_prefix(roll))
-            .map_or(why, |rest| rest.trim_start_matches('/'));
+        let (before, after) = within(folder, why);
+        self.say(format_args!("{what}: {before}{after}"));
+    }
+
+    /// Leads the status row with a refusal.
+    fn say(&mut self, line: std::fmt::Arguments<'_>) {
         let admission = td_alloc::Alloc::UNLIMITED;
         // A line there is no memory for has been said on stderr.
-        let line = td_alloc::format_in(&admission, format_args!("Not saved: {shown}")).ok();
-        self.ui.set_refusal(line);
+        self.ui
+            .set_refusal(td_alloc::format_in(&admission, line).ok());
     }
+}
+
+/// `why` with the first path in it given from inside `folder`, as what
+/// comes before that path and the rest.
+fn within<'a>(folder: Option<&Path>, why: &'a str) -> (&'a str, &'a str) {
+    folder
+        .and_then(Path::to_str)
+        .filter(|folder| !folder.is_empty())
+        .and_then(|folder| why.split_once(folder))
+        .and_then(|(before, after)| Some((before, after.strip_prefix('/')?)))
+        .unwrap_or(("", why))
 }
 
 impl driven::Controller for Session {
@@ -4836,6 +4873,90 @@ mod tests {
             line.starts_with("Not saved: DSC_0001.NEF.edit.tmp: Permission denied"),
             "{line}"
         );
+    }
+
+    /// A roll that does not open is said with none open, over the roll
+    /// that stays, and in a chooser left open; the next key or a roll that
+    /// opens takes it away.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_roll_that_does_not_open_is_said_in_the_status_row() {
+        use driven::Controller;
+        let temp = td_fs::TempDir::new("td-photo-not-opened").unwrap();
+        let hex = |name: &str| {
+            let path = temp.path().join(name);
+            td_ui::control::hex(path.as_os_str().as_bytes())
+        };
+        let said = "Not opened: gone: No such file or directory";
+        let mut session = Session::new(Surface::new(800, 600, Scale::default()).unwrap());
+        assert_eq!(
+            session.action("open", &[&hex("gone")]),
+            Err(ui::Error::Refused)
+        );
+        let line = session.ui.scene().status_line();
+        assert!(line.starts_with(said), "{line}");
+        assert!(line.ends_with(" | No roll open"), "{line}");
+        session.input(Input::Key { chord: "F12" }).unwrap();
+        assert_eq!(session.ui.scene().status_line(), "No roll open");
+
+        fs::create_dir(temp.path().join("roll")).unwrap();
+        session.action("open", &[&hex("roll")]).unwrap();
+        let plain = session.ui.scene().status_line();
+        let before = session.ui.generation();
+        assert!(session.action("open", &[&hex("gone")]).is_err());
+        assert!(session.ui.generation() > before);
+        let line = session.ui.scene().status_line();
+        assert!(line.starts_with(said) && line.ends_with(&plain), "{line}");
+        session.action("open", &[&hex("roll")]).unwrap();
+        assert_eq!(session.ui.scene().status_line(), plain);
+
+        session.action("choose", &[]).unwrap();
+        assert!(session.action("open", &[&hex("gone")]).is_err());
+        let (_, _, text) = driven::text(&session.ui.scene()).unwrap();
+        assert!(text.contains("gone: No such file or directory"), "{text}");
+    }
+
+    /// The first reject that stays, or moves without its sidecar, is said
+    /// with how many there are; the ones that moved are gone all the same.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn rejects_that_stay_are_said_in_the_status_row() {
+        use driven::Controller;
+        let temp = td_fs::TempDir::new("td-photo-rejects-stay").unwrap();
+        let rejected = temp.path().join("rejected");
+        fs::create_dir(&rejected).unwrap();
+        for n in 1..=3 {
+            let name = format!("DSC_000{n}.NEF");
+            fs::write(temp.path().join(&name), "nef").unwrap();
+            let sidecar = temp.path().join(library::sidecar_name(&name));
+            fs::write(sidecar, "td-photo edit 1\nflag reject\n").unwrap();
+            if n != 2 {
+                fs::write(rejected.join(&name), "taken").unwrap();
+            }
+        }
+        let mut session = Session::new(Surface::new(800, 600, Scale::default()).unwrap());
+        session.open(temp.path().as_os_str().as_bytes()).unwrap();
+        let key = Input::Key { chord: "Delete" };
+        assert_eq!(session.input(key), Err(ui::Error::Refused));
+        assert_eq!(session.ui.photos().len(), 2);
+        let line = session.ui.scene().status_line();
+        let kept = "kept DSC_0001.NEF: rejected/DSC_0001.NEF: already exists | ";
+        let said = format!("Rejects not all moved (first of 2): {kept}");
+        assert!(line.starts_with(&said), "{line}");
+        fs::remove_file(rejected.join("DSC_0003.NEF")).unwrap();
+        let key = Input::Key { chord: "Delete" };
+        assert_eq!(session.input(key), Err(ui::Error::Refused));
+        let line = session.ui.scene().status_line();
+        let said = format!("Rejects not all moved: {kept}");
+        assert!(line.starts_with(&said), "{line}");
+
+        // Nowhere to move them to.
+        fs::remove_dir_all(&rejected).unwrap();
+        fs::write(&rejected, "a file").unwrap();
+        let key = Input::Key { chord: "Delete" };
+        assert_eq!(session.input(key), Err(ui::Error::Refused));
+        let line = session.ui.scene().status_line();
+        assert!(line.starts_with("Rejects not moved: rejected"), "{line}");
     }
 
     /// The batch's note names the pick being written while any is
