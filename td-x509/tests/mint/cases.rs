@@ -114,6 +114,7 @@ fn paths(all: &mut Vec<Case>) {
         signer: 6,
         ..leaf()
     };
+    let elsewhere = root().with(constraints(&[dns("test")], &[]));
     all.extend([
         case("through one CA", &[&leaf(), &middle()], Ok(())),
         case("straight from the root", &[&Cert::leaf("root", 9)], Ok(())),
@@ -141,6 +142,18 @@ fn paths(all: &mut Vec<Case>) {
             Err(Error::Signature),
         )
         .anchors(&[&Cert::authority("root", 5, "root", 5)]),
+        case(
+            "two failures, the more telling first",
+            &[&leaf(), &middle()],
+            Err(Error::Signature),
+        )
+        .anchors(&[&Cert::authority("root", 5, "root", 5), &elsewhere]),
+        case(
+            "two failures, the more telling last",
+            &[&leaf(), &middle()],
+            Err(Error::Signature),
+        )
+        .anchors(&[&elsewhere, &Cert::authority("root", 5, "root", 5)]),
         case(
             "signed by a key the CA does not hold",
             &[&forged, &middle()],
@@ -174,6 +187,17 @@ fn paths(all: &mut Vec<Case>) {
                 &middle(),
             ],
             Err(Error::Expired),
+        ),
+        case(
+            "the leaf's first second",
+            &[
+                &Cert {
+                    not_before: (0x17, "300101000000Z"),
+                    ..leaf()
+                },
+                &middle(),
+            ],
+            Ok(()),
         ),
         case(
             "leaf not yet valid",

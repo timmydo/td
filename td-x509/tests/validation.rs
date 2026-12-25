@@ -76,6 +76,23 @@ fn certificates_are_counted() {
     assert_eq!(judge(&[vec![0]]), Err(Error::Encoding));
 }
 
+/// 256, whose last octet is 0. rustls-webpki reads no such length.
+#[test]
+fn a_path_length_of_two_octets() {
+    let long = tlv(0x30, &[b"\x01\x01\xff\x02\x02\x01\0"]);
+    let chain = [
+        Cert::leaf("inner", 7).der(),
+        Cert::authority("inner", 7, "middle", 8).der(),
+        Cert {
+            extensions: vec![extension(0x13, true, &long)],
+            ..Cert::authority("middle", 8, "root", 9)
+        }
+        .der(),
+    ];
+    let judged = verify(&chain, &[cases::root().der()], Some("host.example"), NOW);
+    assert_eq!(judged.map(|_| ()), Ok(()));
+}
+
 /// Seven CAs of one name that all vouch for each other: 7! orders.
 #[test]
 fn a_search_ends() {

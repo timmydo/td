@@ -117,11 +117,16 @@ fn extensions() {
         (0x11, b"\x30\0"),
         (0x11, b"\x30\x05\x87\x03\x01\x02\x03"),
         // Name constraints: empty in each way, a minimum, a mask cut short,
-        // and three that are not ones and then zeros.
+        // eight octets with their mask, and three masks that are not ones and
+        // then zeros.
         (0x1e, b"\x30\0"),
         (0x1e, b"\x30\x02\xa0\0"),
         (0x1e, b"\x30\x0a\xa0\x08\x30\x06\x82\x01a\x80\x01\x01"),
         (0x1e, b"\x30\x0a\xa0\x08\x30\x06\x87\x04\x0a\0\0\0"),
+        (
+            0x1e,
+            b"\x30\x16\xa1\x14\x30\x12\x87\x10\x0a\0\0\0\0\0\0\0\xff\0\0\0\0\0\0\0",
+        ),
         (
             0x1e,
             b"\x30\x0e\xa0\x0c\x30\x0a\x87\x08\x0a\0\0\0\xff\0\xff\0",
@@ -136,8 +141,13 @@ fn extensions() {
         ),
         (0x1e, b"\x30\x07\xa0\x05\x30\x03\x82\x01*"),
     ] {
+        // A CA's for name constraints, which a leaf may not have at all.
+        let mut extensions = vec![extension(id, false, value)];
+        if id == 0x1e {
+            extensions.push(authority(None));
+        }
         let bare = Cert {
-            extensions: vec![extension(id, false, value)],
+            extensions,
             ..leaf()
         };
         assert_eq!(parse(&bare), encoding, "{id:x} {value:x?}");
