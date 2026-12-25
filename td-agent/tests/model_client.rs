@@ -53,6 +53,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 enum Day {
     Grant,
     Refuse(String),
+    /// Grants no request more than this.
+    Within(u64),
 }
 
 /// A conversation process, its state, and the fetch service it talks to.
@@ -206,6 +208,7 @@ impl Harness {
                 let refusal = match &self.day {
                     Day::Grant => None,
                     Day::Refuse(why) => Some(why.clone()),
+                    Day::Within(most) => (amount > most).then(|| "max_cost_per_day is past".into()),
                 };
                 self.down(&Down::Reservation { id: *id, refusal });
             }
@@ -5100,6 +5103,65 @@ fn a_reply_that_runs_out_of_room_is_asked_again_with_more() {
     assert_eq!(first["max_tokens"], "16384");
     assert_eq!(again["max_tokens"], "64000", "the model's largest");
     assert!(!requests[1].text().contains("Hmm"));
+}
+
+/// Where a spending limit has no room for the largest limit, a request
+/// asked again gets what there is room for: no less than ran out, unless
+/// the limit has room for less.
+#[test]
+fn a_request_asked_again_gets_what_the_spending_limits_afford() {
+    // Sonnet's output rate, and what the prompt may cost beside it.
+    let (rate, prompt) = (ONE * 15 / 1_000_000, ONE / 10);
+    for (tag, turn, day, step, less) in [
+        ("again-turn", Some(ONE * 8 / 10), None, 1, false),
+        ("again-day", None, Some(ONE * 8 / 10), 1024, false),
+        ("again-less", None, Some(ONE / 2), 1024, true),
+    ] {
+        let mut h = Harness::new(
+            tag,
+            Role::Orchestrator,
+            vec![
+                ran_out(r#""content":"","reasoning":"Hmm""#),
+                Reply::sse("stream-sonnet.sse"),
+            ],
+        );
+        h.setup(Client {
+            reasoning_effort: "high".into(),
+            limits: Limits {
+                turn,
+                conversation: None,
+                day: None,
+            },
+            ..Client::default()
+        });
+        h.say("hello");
+        let (_, outcome, retry) = h.turn();
+        assert!(
+            retry && outcome.contains("limit of 40960 tokens"),
+            "{outcome}"
+        );
+        h.day = day.map_or(Day::Grant, Day::Within);
+        h.reserved.clear();
+        h.spent.clear();
+        h.down(&Down::Retry);
+        let (_, outcome, _) = h.turn();
+        assert_eq!(outcome, "replied", "{tag}: {}", h.said());
+        let asked: u64 = flat(&h.mock.requests()[1].text())["max_tokens"]
+            .parse()
+            .unwrap();
+        assert_eq!(asked < 40_960, less, "{tag}: {asked}");
+        // All there is room for, and never past it.
+        let room = turn.or(day).unwrap();
+        let (sent, amount) = *h.reserved.last().unwrap();
+        assert!(amount <= room, "{tag}: {amount}");
+        assert!(room - amount < (step + 1) * rate, "{tag}: {amount}");
+        assert!(amount - asked * rate < prompt, "{tag}: {amount}");
+        // What was only asked about was given back.
+        for (id, _) in h.reserved.iter().filter(|(_, amount)| *amount <= room) {
+            let given_back = h.spent.contains(&(*id, 0));
+            assert_eq!(given_back, *id != sent, "{tag}: {:?}", h.spent);
+        }
+    }
 }
 
 /// An answer cut off at the limit is kept, and said to be cut.

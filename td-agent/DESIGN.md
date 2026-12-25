@@ -1043,11 +1043,13 @@ model answers with, which the compositor checks and executes. The broker
 supplies the instruction for a voice request only when it receives the
 marker with an audio clip.
 
-A desktop text answer needs a nonblank reply with a stop finish.
+A desktop text answer needs a nonblank reply that finished, or that was
+cut off at its output limit, which is shown after a note that it was cut.
 The prompt's wire field holds 512 characters. It shows the start of a
 longer answer and says that td-agent has all of it, and the log keeps
-the whole answer as the model wrote it. On truncation, filtering, interruption or an empty reply the broker
-returns a diagnostic. A task then waits for input. Do not expose
+the whole answer as the model wrote it. On filtering, interruption or an
+empty reply, one that spent its limit before it answered included, the
+broker returns a diagnostic. A task then waits for input. Do not expose
 private reasoning or automatically repeat earlier actions.
 
 The broker subscribes to the compositor's final result on wake.
@@ -3147,10 +3149,12 @@ A reply that ends at the limit (`length`) is read one way. With text and
 no calls it stands, and is said to be cut. With neither, it is no reply:
 it is logged incomplete, which no later request sends, the turn says the
 limit was used up before an answer and offers `C-r`, and the next turn
-request asks for the largest limit any may. Of its tool calls, one whose
-arguments are empty or do not parse may have been cut, so it is answered
-as not run, told to send less in one reply, and the others run. A cut
-summary does not stand (§14).
+request asks for the largest limit any may. Where a spending limit has no
+room for that, it asks for what there is room for, within 1,024 tokens
+for the day's, down to the limit it never asks below. Of its tool calls,
+one whose arguments are empty or do not parse may have been cut, so it is
+answered as not run, told to send less in one reply, and the others run.
+A cut summary does not stand (§14).
 
 **Spending limits.** Cost is known only after a response, so limits are
 enforced by reservation. Before every request (acting, classifier,

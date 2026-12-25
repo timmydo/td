@@ -1677,6 +1677,33 @@ impl Session {
         }
     }
 
+    /// The most completion tokens, within 1,024, that the day has room
+    /// for beside a prompt of `estimate`: at least `least`, and less than
+    /// `refused`. Only the window knows the day, so it is asked by halves,
+    /// each grant given back.
+    fn day_affords(
+        &mut self,
+        pricing: cost::Pricing,
+        estimate: u64,
+        least: u64,
+        refused: u64,
+    ) -> u64 {
+        let (mut fits, mut past) = (least, refused);
+        while past - fits > 1024 {
+            let half = fits + (past - fits) / 2;
+            let amount = cost::Pricing::reserve(&pricing, estimate, half);
+            match Self::reserve(self, amount) {
+                Ok(id) => {
+                    self.spent(id, 0);
+                    fits = half;
+                }
+                Err(why) if over_day(&why) => past = half,
+                Err(_) => break,
+            }
+        }
+        fits
+    }
+
     /// A fresh id for something asked of the window.
     fn ask_id(&mut self) -> u64 {
         self.next_reservation = self.next_reservation.wrapping_add(1);
@@ -1957,13 +1984,15 @@ impl Session {
             .as_ref()
             .is_none_or(|m| m.supports("reasoning"))
             .then_some(reasoning_effort.as_str());
+        let again = wrap.is_none() && ran_out(self.conversation.events());
         let limit = match wrap {
             Some(_) => limit::WRAP.limit(model.as_ref(), effort),
-            None if ran_out(self.conversation.events()) => limit::TURN.again(model.as_ref()),
+            None if again => limit::TURN.again(model.as_ref()),
             None => limit::TURN.limit(model.as_ref(), effort),
         };
         // The most a request here asks for: `limit.least` once more than
-        // that is past a spending limit.
+        // that is past a spending limit, or asked `again` what the limit
+        // has room for, which may be no less than ran out.
         let mut most = limit.most;
         // Where `tool_choice` cannot be sent, `require_parameters` routing
         // to no endpoint of a model that does not list it, or of one not
@@ -2117,7 +2146,18 @@ impl Session {
                 )
             }) {
                 if max_tokens > limit.least {
-                    most = limit.least;
+                    let left = [
+                        (client.limits.turn, accounts::turn_spent(events, turn)),
+                        (client.limits.conversation, accounts::spent(events)),
+                    ]
+                    .into_iter()
+                    .filter_map(|(limit, spent)| limit.map(|limit| limit.saturating_sub(spent)))
+                    .min();
+                    most = pricing
+                        .zip(left)
+                        .filter(|_| again)
+                        .map_or(0, |(p, left)| p.affords(estimate, left))
+                        .clamp(limit.least, max_tokens - 1);
                     continue;
                 }
                 return Ok(if wrap.is_some() {
@@ -2172,7 +2212,10 @@ impl Session {
                 Ok(id) => id,
                 // The day's limit, which the window holds, as the others.
                 Err(why) if max_tokens > limit.least && over_day(&why) => {
-                    most = limit.least;
+                    most = match pricing.filter(|_| again) {
+                        Some(p) => self.day_affords(p, estimate, limit.least, max_tokens),
+                        None => limit.least,
+                    };
                     continue;
                 }
                 Err(why) if wrap.is_none() && over_day(&why) => {

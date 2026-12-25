@@ -117,6 +117,13 @@ impl Pricing {
         u64::try_from(total).unwrap_or(u64::MAX)
     }
 
+    /// The most completion tokens `reserve` prices within `left`.
+    pub fn affords(&self, prompt: u64, left: u64) -> u64 {
+        left.saturating_sub(Self::reserve(self, prompt, 0))
+            .checked_div(self.completion.max(self.reasoning))
+            .unwrap_or(u64::MAX)
+    }
+
     /// What a request cost by its token counts, where the response named
     /// no cost: cached prompt tokens at the cache-read rate when the list
     /// gives one, written ones at the cache-write rate, the rest at the
