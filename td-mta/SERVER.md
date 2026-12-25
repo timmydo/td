@@ -187,6 +187,7 @@ that `device-create` prints the new password once.
 | `route-repair` | resume a route held for a refused password or certificate |
 | `account-copy` | move an account in |
 | `status`, `logs` | health and the application log |
+| `backup-key-set` | set or replace the backup machine's Ed25519 public key, given on standard input |
 | `release-restored` | open a restored store |
 
 The versioned configuration, material and selection steps behind these
@@ -195,8 +196,14 @@ configuration, and the services reload it by themselves.
 
 ### Backup and restore
 
-A key with the `backup` role may only stream a verified online backup of the
-store. A machine elsewhere pulls it once a day and keeps the last seven. The
+One key has the `backup` role. It may run exactly two commands: `backup`, which
+streams a verified online backup of the store, and `status`. It gets no shell,
+and every other command and any argument is refused. The operator sets the key
+with `backup-key-set`, which replaces the one before it: a machine that no
+longer pulls backups loses its access that way. The image carries no backup
+key, and until one is set `status` reports that there is no backup.
+
+A machine elsewhere pulls a backup once a day and keeps the last seven. The
 backup contains all mail and all credentials, so that machine is trusted as
 the server is. A provider's daily disk snapshot is a second copy, not a
 replacement.

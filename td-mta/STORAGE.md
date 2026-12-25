@@ -81,7 +81,7 @@ mutex waiting, not an interruptible wait or a host-scheduler deadline guarantee.
 
 Protocol-only tests use bounded memory sources or disposable response files.
 No embedded-database dependency or its allocation/backup probes remain.
-[CONFORMANCE.md](CONFORMANCE.md) states the scope of the PostgreSQL evidence.
+[CONFORMANCE.md](CONFORMANCE.md) states what is tested without a database.
 
 Backup, restore and server resource management use PostgreSQL facilities;
 there is no td-mta local-store backup or SQLite import command. Startup is

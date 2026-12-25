@@ -47,7 +47,7 @@ The current contract is organized by responsibility:
 | Durable state, SQL authorization and concurrency | [POSTGRES.md](POSTGRES.md) |
 | Local scratch and retained response ownership | [STORAGE.md](STORAGE.md) |
 | Configuration and hard resource limits | [CONFIG.md](CONFIG.md) |
-| Supported flows, test evidence and performance measurement | [CONFORMANCE.md](CONFORMANCE.md) |
+| Supported flows and test evidence | [CONFORMANCE.md](CONFORMANCE.md) |
 | Native certificate issuance and renewal | [ACME.md](ACME.md) |
 | Local read-only account replicas and recovery boundaries | [REPLICATION.md](REPLICATION.md) |
 | Logs and diagnostic counters | [OBSERVABILITY.md](OBSERVABILITY.md) |
@@ -1800,8 +1800,8 @@ itself during serving.
 files. No local mail database, body directory, backup command or migration
 interface remains. Operators use PostgreSQL backup and restore facilities;
 restore/epoch and uncertain external delivery requirements remain governed by
-POSTGRES.md. Tests exercise real database and process failures, but do not
-claim full power-loss, managed-provider or whole-service resource qualification.
+POSTGRES.md. No test runs against a database, so none claims power-loss,
+managed-provider or whole-service resource qualification.
 
 ## 9. SMTP receiving and message representation
 
@@ -2091,7 +2091,7 @@ downloadable; raw storage does not depend on rendering success. Pathological
 messages hitting processing limits expose a typed error without killing the
 service or hiding an accepted raw message. POLICY.md defines decoding,
 charsets, opaque-message access and property behavior; CASES.md names their
-independent fixtures. CONFORMANCE.md records the qualified td-mail subset.
+independent fixtures. CONFORMANCE.md names the supported td-mail subset.
 
 ### 9.1 MIME interpretation primitives
 
@@ -2414,7 +2414,7 @@ and same-view batch counts. API.md owns its snapshot, provisional-output and
 fixed-buffer contract. The retained dispatcher implements Mailbox/get,
 including result references, bounded enumeration and same-view counts. The
 live HTTPS capability preflight admits the capabilities the Session advertises
-(section 10.4) for the td-mail flows qualified in CONFORMANCE.md.
+(section 10.4) for the td-mail flows described in CONFORMANCE.md.
 
 The retained Mailbox/changes dispatcher validates scoped state and exact
 UnsignedInt limits, consumes one retained change-page cursor and encodes
@@ -2435,7 +2435,7 @@ The storage reader itself performs no method dispatch.
 Retained Thread/get handles explicit IDs or bounded all-thread enumeration
 and streams received-date member
 windows from one original snapshot. Its argument, projection and rollback
-contract is in API.md; CONFORMANCE.md qualifies its live td-mail read path.
+contract is in API.md.
 
 Retained Thread/changes shares the checked changes encoder with Mailbox,
 selecting Thread state and wire IDs and omitting Mailbox-only fields.
@@ -2526,7 +2526,7 @@ owns the request-spool lock and cold cleanup. Mail reads, read/star
 assignments, mailbox moves, Email creation and deletion, and root-folder
 creation and empty-folder deletion are exposed for td-mail. The account permits those writes; POLICY.md
 specifies its Mailbox rights.
-CONFORMANCE.md records the client/TLS evidence. For an EventSource stream the
+For an EventSource stream the
 authentication worker observes the authorized account's state in a bounded
 database transaction. The network thread sends a passive snapshot. Idle
 streams hold a connection slot and release the database view between samples.

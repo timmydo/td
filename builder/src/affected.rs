@@ -13930,11 +13930,11 @@ mod tests {
         // td-crypto's test-only P-256 oracle is td-fido's, which reads no
         // compositor source, so td-crypto is not a reader here.
         // td-authd, td-install, td-open, td-ssh, td-ssh-interop, td-update,
-        // td-vm, td-vm-guest and td-mta-schema embed named
-        // files of readers, none of which reaches this one, so they are not
-        // here. td-sandbox, td-init and td-sh take their PTY from td-pty,
-        // not the toolkit, so neither they nor td-boot and td-kexec, which
-        // read td-init's console identity, are readers here.
+        // td-vm and td-vm-guest embed named files of readers, none of which
+        // reaches this one, so they are not here. td-sandbox, td-init and
+        // td-sh take their PTY from td-pty, not the toolkit, so neither they
+        // nor td-boot and td-kexec, which read td-init's console identity,
+        // are readers here.
         // td-review also tests --bins.
         // The format check rides with the workspace.
         // td-mixer reads the toolkit for its panel, td-desktop for its viewer and
@@ -15584,9 +15584,8 @@ mod tests {
         if !roster.iter().any(|c| c.name == "td-mta") {
             return;
         }
-        // td-mta-schema reads only the migrations it names, so a source or
-        // integration-test change elsewhere still selects just its crate
-        // alongside the workspace checks.
+        // No other crate reads td-mta, so its changes select only its own
+        // commands and the workspace checks.
         for path in [
             "td-mta/src/main.rs",
             "td-mta/src/format/mod.rs",
@@ -15674,16 +15673,6 @@ mod tests {
             std::fs::write(base.join("Cargo.toml"), manifest).unwrap();
             std::fs::write(base.join("src/lib.rs"), "").unwrap();
         }
-        std::fs::write(
-            root.join("td-mta/src/schema_test.rs"),
-            "const SCHEMA: &str = include_str!(\"../../td-mta-schema/mail.tdb\");\n",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("td-mta/src/lib.rs"),
-            "const CLIENT: &str = \"td-mail/Cargo.toml\";\n",
-        )
-        .unwrap();
         let changed = ["td-mta/src/lib.rs".to_string()];
         let all = cargo_test_cmds_all(&root).unwrap();
         let narrow = cargo_test_cmds(&root, &changed).unwrap();
@@ -15692,7 +15681,7 @@ mod tests {
         // A diagnostic string also counts as an edge in the conservative graph.
         std::fs::write(
             root.join("td-mta/src/lib.rs"),
-            "const DOMAIN: &[u8] = b\"td-authd/credential/v1\\0\";\nconst CLIENT: &str = \"td-mail/Cargo.toml\";\n",
+            "const DOMAIN: &[u8] = b\"td-authd/credential/v1\\0\";\n",
         )
         .unwrap();
         assert_eq!(cargo_test_cmds(&root, &changed).unwrap(), all);

@@ -2809,9 +2809,9 @@ buffer and retains one additional File inside LockedRoot. No per-request
 lock-file open or descriptor cloning is permitted. Cooperative
 process locking does not alter the request pool or worker ledger.
 
-PostgreSQL body streaming, server budgets and native qualification are
-specified in POSTGRES.md. Removed embedded-database observations are not
-PostgreSQL evidence. The bounded client I/O chunk is 64 KiB.
+PostgreSQL body streaming and server budgets are specified in POSTGRES.md.
+Removed embedded-database observations are not PostgreSQL evidence. The
+bounded client I/O chunk is 64 KiB.
 
 M04a1's `bounded.rs` supplies borrowed byte arenas, explicit-compaction wire
 buffers and atomic text formatting. They neither allocate backing storage nor
@@ -3962,15 +3962,7 @@ one Part and header View per admitted part, a 6 KiB input buffer, a 4 KiB
 counting window and the existing HTTP output window. Locator matching produces
 one temporary candidate at a time. No whole body or decoded attachment is
 retained. Parsing, matching, counting and replay share one foreground meter;
-the pinned native reader retains its independent storage work bound. Native
-HTTPS coverage includes a 120,000-byte encoded part near the fixture admission maximum,
-quoted-printable, empty parts and forged ranges/encoding/container requests.
-
-The native td-mail read fixture exercises these workers serially through the
-real fetch transport with four small messages, including an interpretation
-refusal. It is functional evidence only. It does not qualify the bounded
-body-worker pool or change authentication ceilings; this fixture makes no
-latency, concurrent-reader or whole-service RSS qualification claim.
+the pinned native reader retains its independent storage work bound.
 
 Shared-worker pressure returns 429 with Retry-After: 1, including at the
 boundary between API reads and downloads while a previous exchange retires.
@@ -4452,7 +4444,7 @@ completed flushes, allow immediate bounded continuation. Each advance resets
 the hint, so Pending operations still wait. Parsing retains its 512-byte/
 one-TLS-operation turn and original meter/deadline checks. Fresh database
 authority checks before writes/flushes and their finite prepaid turn counts
-are unchanged. The configured retained-envelope fixture below covers the
+are unchanged. The configured retained-envelope budget below covers the
 combined path; final DATA terminator pacing remains unchanged.
 
 
@@ -4463,8 +4455,7 @@ refill. Each check reuses the standalone bounded envelope parser and returns
 at most 100 recipient observations. The original deadline only tightens;
 any validation, protocol, cleanup or expiry failure permanently drops the
 backend. The owner remains thread-bound and supplies no connection permit
-or work budget itself. Native fixtures verify the aggregate limits and
-lock release. Configured SMTP admission is accounted for below.
+or work budget itself. Configured SMTP admission is accounted for below.
 
 
 Configured MAIL entry prepays retained envelope checks for 2*(N+2)+8 turns,

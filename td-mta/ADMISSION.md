@@ -555,11 +555,11 @@ separate mechanisms and both need exact retention.
 
 ## 5. Qualification
 
-Real PostgreSQL fixtures cover transaction publication, uncertainty, snapshots,
-body integrity and client/service flows. They do not establish maximum server
-resource usage or complete filesystem/power-loss qualification. Pure Rust/MIME
-allocation evidence does not measure database-server memory. CONFORMANCE.md
-and POSTGRES.md identify the scope of each retained fixture.
+No test runs these limits against a database
+([CONFORMANCE.md](CONFORMANCE.md#flows-proved-against-a-store)). The tests
+do not establish maximum server resource usage or behavior on a full
+filesystem or after power loss. Pure Rust/MIME allocation evidence does not
+measure database-server memory.
 
 ### Prepared Core Session metadata
 

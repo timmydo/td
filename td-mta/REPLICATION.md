@@ -850,9 +850,9 @@ status exits nonzero. Every report retains `copy_complete:false` and
 or recovery certificate. td-mail synchronization-status presentation remains
 separate work.
 
-Fresh setup emits `td-mta-replica-sync` for both systemd and Shepherd. It uses
-the publisher connection and its own private status directory; the independent
-JMAP service uses the reader connection. Both depend on PostgreSQL. A failed
-copy round or unavailable source does not stop local reads. Start only one
-supervisor and stop its sync worker before running a manual copy batch. Setup
-still leaves every service stopped until explicitly started.
+An installation made by the retired installer runs it as
+`td-mta-replica-sync` under systemd or Shepherd. It uses the publisher
+connection and its own private status directory; the independent JMAP service
+uses the reader connection. Both depend on PostgreSQL. A failed copy round or
+unavailable source does not stop local reads. Start only one supervisor and
+stop its sync worker before running a manual copy batch.

@@ -140,8 +140,6 @@ The offline protocol fixture exercises badNonce, exact request signing inputs,
 HTTP-01 publication before acknowledgment, finalization, certificate validation,
 restart at every retained checkpoint and uncertain newOrder pacing. A local CA
 fixture runs the complete issuance flow over verified TLS and fetches the actual
-HTTP-01 endpoint. Native PostgreSQL tests cover upgrade, ownership conflicts,
-stale revisions, lease takeover, invalid-pair refusal, asynchronous role defaults
-and the sixteen-row cap. Recovery fixtures cover uncertain publication, delayed
+HTTP-01 endpoint. Recovery fixtures cover uncertain publication, delayed
 authorization across multiple names and late retrieval of completed orders.
 Live staging/public-CA acceptance is deployment validation, not part of the gate.

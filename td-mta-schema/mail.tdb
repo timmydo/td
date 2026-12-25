@@ -155,8 +155,7 @@ table smtp_receipt_recipients {
     -- PostgreSQL cascades from emails. Planned at 1,000 rows an
     -- email, a cascade would cap a destroy at two emails a call; the
     -- statements that delete an email delete these first, by bounds of
-    -- their own, and the foreign key's check refuses one that left any
-    --.
+    -- their own, and the foreign key's check refuses one that left any.
     foreign key (account, email_id) references emails,
     check (ordinal <= 999),
     check (len(address) >= 1),

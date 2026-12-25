@@ -378,23 +378,13 @@ A restored credential/config snapshot may resurrect revocations or old keys;
 validate/rotate them before opening service. Never run old and restored stores
 as independent writable authorities for the same deployment.
 
-The first release must demonstrate two real instances sharing a local
-PostgreSQL fixture: receive on one, read/download/flag on the other with
-real td-mail; concurrent mutation/state/quotas; revocation across instances;
-worker death/takeover and stale phase/result refusal; lost COMMIT receipts;
-database restart/connection interruption; orderly one-instance shutdown;
-restore with epoch and delivery quarantine. Local protocol fixtures remain
-offline. Never silently use a live mailbox or claim qualification from a
-local mock.
-
 ## 7. Backend boundary
 
 PostgreSQL is the only backend. The SQLite backend, its dependencies and
 pins, private device files, exclusive-store assumptions and SQLite
 qualification are removed. There is no selectable dual backend and no
-conversion of SQLite data. Do not claim automatic delivery takeover beyond
-the integration evidence section 6 and [CONFORMANCE.md](CONFORMANCE.md)
-name.
+conversion of SQLite data. No test proves automatic delivery takeover; the
+flows a service must prove are in [CONFORMANCE.md](CONFORMANCE.md).
 
 ## References
 
@@ -592,15 +582,6 @@ Provider diagnostics and credentials never enter the fixed error enum;
 the client drops asynchronous notices and server message text unread. The
 framing boundary follows the
 [PostgreSQL message formats](https://www.postgresql.org/docs/17/protocol-message-formats.html).
-
-Native PostgreSQL fixtures use only a new private disposable cluster built
-from the first `initdb` on `PATH` (PostgreSQL 17, with `postgres`, `pg_ctl`
-and `psql` in the same directory) and never connect to an operator's
-existing database. Each cluster listens only on a socket in its own
-private temporary directory, so that directory's path must leave the
-socket within the 107-byte limit; the builder's
-`TD_TEST_TRUSTED_ROOT=private` mode provides a short private `/tmp`.
-They are host qualification, not a shipped server package.
 
 ### Runtime database logins
 
@@ -4716,8 +4697,7 @@ active envelope; after RSET it upgrades and requires a fresh EHLO before
 MAIL. A committed message's receipt retains the negotiated TLS version and
 the post-upgrade EHLO and reverse path; a plaintext delivery records Plain.
 The upgrade changes no production trust, client authentication or gateway
-policy. Native fixtures run the production worker and adapter over both
-transports; they are not a deployment or provider qualification.
+policy.
 
 ## 46. Atomic inbound SMTP publication
 

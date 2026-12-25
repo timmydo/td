@@ -6765,7 +6765,7 @@ method envelopes and retained response ownership remain separate.
 
 The retained dispatcher accepts Mailbox/get only when the validated request
 opts into Mail. The live HTTPS preflight and Session expose the read-only
-td-mail profile qualified in CONFORMANCE.md.
+td-mail profile described in CONFORMANCE.md.
 Arguments are accountId, ids and properties. The account must be the sole
 configured personal account. Unknown arguments, invalid shapes and unknown
 properties return invalidArguments; a well-formed unavailable account returns
@@ -7209,14 +7209,13 @@ updatedProperties member. Original snapshot freshness precedes publication.
 This adds a reader, not new writers or live Mail advertisement. Before Mail
 activation, every enabled Email membership/keyword/create/destroy path must
 prove that it writes the corresponding Email history in the same transaction;
-Thread membership history remains a separate obligation. Native fixture
-transactions explicitly provide both Email and affected Thread journal rows.
+Thread membership history remains a separate obligation.
 
 A transaction larger than the requested (or server-selected) Email change
 page cap forces a full client resync from that boundary. Future bulk writers
 must account for that cost; the reader does not split a transaction or claim
-an unlimited default page. The fixture tests journal reading, not complete
-writer invariants such as each Email retaining a mailbox membership.
+an unlimited default page. It does not check writer invariants such as each
+Email retaining a mailbox membership.
 
 ## Retained Mailbox/queryChanges refusal
 
@@ -8313,8 +8312,6 @@ Email/parse download surface is added.
 The mailbox-access Session advertises Core and Mail, names the sole Mail
 primary account and marks it read-only. HTTPS envelope admission accepts
 those two capabilities; Submission and unimplemented methods remain explicit
-errors. The native real-client fixture in CONFORMANCE.md qualifies the
-request-driven read flow. The advertised EventSource URL also serves
-account-scoped state changes. Clients retrieve changed objects through the
-ordinary JMAP methods.
+errors. The advertised EventSource URL also serves account-scoped state
+changes. Clients retrieve changed objects through the ordinary JMAP methods.
 No generic-client or complete RFC Mail claim follows from this activation.

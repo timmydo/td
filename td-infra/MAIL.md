@@ -260,8 +260,9 @@ The machine that pulls the daily backup is outside this subscription and
 belongs to the operator; the mail server's own contract describes both
 sides. td-infra provides what it needs to connect: its address in
 `ssh_sources`, a stable name and address to pull from, and the host key
-above. The key with the `backup` role is added on the mail server. That
-machine also runs the mail server's `status` and raises the alert.
+above. The operator sets the key with the `backup` role on the mail server
+with `backup-key-set`. That machine also runs the mail server's `status` and
+raises the alert.
 
 td-infra makes no disk snapshots of a mail server. The lock keeps the data
 disk from being deleted by mistake; it does not protect the data in it.

@@ -104,8 +104,8 @@ pub(crate) fn run(root: &Path, action: &str, manifest: &str) -> Result<()> {
         .map_err(|e| format!("crypto vendor path: {e}"))?;
     let vendor = vendor.to_str().ok_or("crypto vendor path must be UTF-8")?;
     let quoted = td_engine::json::Json::Str(vendor.into()).to_json_string();
-    // Concurrent legs share this directory: every build into it uses the crypto
-    // vendor directory, and a build from another vendor takes a subdirectory.
+    // Concurrent legs share this directory, so every build into it uses the
+    // crypto vendor directory.
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .unwrap_or_else(|| root.join(".td-build-cache/crypto-target").into_os_string());
     let command = |verb: &str, manifest: &str| {

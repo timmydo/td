@@ -108,13 +108,6 @@ The wrapper verifies private archive copies, reconstructs
 and rehashes extracted sources before cache reuse, uses a fresh Cargo home,
 forces offline/frozen source replacement, and checks Cargo's selected graph.
 A missing, stale or tampered vendor fails; Cargo never fetches a substitute.
-The native td-mta test leg additionally builds td-mail and a td-net test
-helper for the real-client read fixture. These host-only helpers follow their
-existing roster/locked-source policies, not the private crypto active-graph
-allowlist. The td-net archives are prepared only for native mail tests;
-portable crypto/mail builds and crypto-only qualification do not require them.
-TESTING.md owns helper selection and test-runner bounds; td-mta's
-CONFORMANCE.md owns the fixture's evidence and limits.
 The wrapper qualifies the provisioned host Rust toolchain, with the
 provisioned `cc` (td-link on a td host) as its linker driver only: no
 admitted crate compiles C, and the wrapper sets no C compiler or archiver
@@ -122,10 +115,7 @@ for build scripts. Host invocations
 share `.td-build-cache/crypto-target` unless CARGO_TARGET_DIR is supplied.
 Every build into it uses td-crypto's locked vendor directory. The same registry
 crate from another vendor directory has the same artifact name and would be
-rebuilt in place under a concurrent leg reading it, so td-mta's td-net fetch
-fixture, built from td-net's vendor directory, builds in its `net-fixture`
-subdirectory.
-Verified archive extraction and tree hashing repeat for each invocation; a
+rebuilt in place under a concurrent leg reading it.
 persisted digest alone cannot authenticate changed source bytes. Its build is
 not the portable artifact: M03b2 separately pins all portable inputs and
 proves the clean musl build (PORTABLE.md).

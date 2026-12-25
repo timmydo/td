@@ -711,7 +711,7 @@ username = "mail@example.com"
 password_command = "cat /home/me/.config/td-mail/replica.password"
 ```
 
-Use the socket path emitted by the replica installer. It must be an absolute,
+Use the path of the replica's JMAP socket. It must be an absolute,
 canonical path of at most 107 bytes, with no control characters. The socket
 must belong to your user with mode 0600 in a mode-0700 directory. Parent
 components must be physical directories owned by root or your user; a

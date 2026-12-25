@@ -294,6 +294,4 @@ thread assignment, cache, SMTP receipt, or export time enters this digest.
 
 format_operations and format_rows exercise literal application values and
 rejections; inline scalar/key tests pin numeric and primary-key encodings.
-Actual PostgreSQL transaction and immutable body-chunk tests exercise persistence
-separately.
 A row codec does not establish PostgreSQL integrity, authorization or durability.
