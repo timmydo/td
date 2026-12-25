@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::feed::{datetime_sort_key, Article, ArticleHead, FeedMeta};
@@ -32,7 +33,31 @@ type Droppable = (Option<i64>, usize, usize);
 const CACHE_FILE: &str = "cache.tdkv";
 
 pub struct Cache {
-    store: Arc<Store>,
+    store: Arc<Held>,
+}
+
+/// The store, and whether `finish` wrote the last marks to it.
+struct Held {
+    store: Store,
+    /// Read and set under the store's writer.
+    finished: AtomicBool,
+}
+
+impl From<Store> for Held {
+    fn from(store: Store) -> Self {
+        Self {
+            store,
+            finished: AtomicBool::new(false),
+        }
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
 }
 
 /// Why a trim dropped nothing.
@@ -110,7 +135,7 @@ impl Cache {
             ));
         }
         Ok(Cache {
-            store: Arc::new(store),
+            store: Arc::new(store.into()),
         })
     }
 
@@ -412,6 +437,9 @@ impl Cache {
         read: bool,
     ) -> Result<usize, String> {
         let mut txn = self.store.write();
+        if self.store.finished.load(Ordering::Relaxed) {
+            return Err("td-news is closing".into());
+        }
         let mut changed = 0;
         for hash in hashes {
             let hash = hash.as_ref();
@@ -433,6 +461,28 @@ impl Cache {
         }
         txn.commit().map_err(|error| format!("{error}"))?;
         Ok(changed)
+    }
+
+    /// Writes the marks that still wait for the worker as the reader
+    /// closes, each article's own, since the process ends without waiting
+    /// for a fetch the worker may be in. The worker then marks nothing
+    /// more: what it has queued is older. An article no longer stored is
+    /// passed over.
+    pub fn finish<'a>(
+        &self,
+        marks: impl Iterator<Item = (&'a str, bool)>,
+    ) -> Result<(), td_kv::Error> {
+        let mut txn = self.store.write();
+        self.store.finished.store(true, Ordering::Relaxed);
+        for (hash, read) in marks {
+            let kept = txn.get(ARTICLES, &Key::from_str(hash));
+            let Some(article) = kept.and_then(parse_article).filter(|a| a.read != read) else {
+                continue;
+            };
+            let marked = Article { read, ..article };
+            insert_json(&mut txn, ARTICLES, hash, &marked.to_json());
+        }
+        txn.commit()
     }
 
     pub fn list_feed_urls(&self) -> Vec<String> {
@@ -633,7 +683,7 @@ mod tests {
         let (store, replaced) = open_store(&path).expect("open");
         assert!(replaced.is_some(), "the unreadable file was read");
         let cache = Cache {
-            store: Arc::new(store),
+            store: Arc::new(store.into()),
         };
         assert!(cache.list_feed_urls().is_empty());
         assert!(path.is_file());

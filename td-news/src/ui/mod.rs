@@ -27,7 +27,7 @@ use td_ui::keys::{self, Section};
 use td_ui::raster::{Composition, Draw, Primitive, Raster, Rect, Surface, PAPER};
 use td_ui::window::{Clipboard, Input, PointerPhase};
 
-use crate::backend::{BackendCommand, BackendResponse, FeedRefreshReport};
+use crate::backend::{ArticleSelection, BackendCommand, BackendResponse, FeedRefreshReport};
 use crate::cache::{Cache, NOT_KEPT};
 use crate::config::Config;
 use crate::feed::{datetime_sort_key, normalize_datetime_to_local, Article, ArticleHead};
@@ -39,6 +39,9 @@ pub use window::run;
 /// The rows a page key moves a list's selection or a pane's window by
 /// when the layout has none to say: the terminal's fifteen.
 const PAGE_ROWS: usize = 15;
+
+/// The status row once the worker's thread has ended.
+const WORKER_GONE: &str = "td-news can no longer save or refresh. Close it and open it again.";
 
 /// What one rendering of an article's HTML, and the scan for its links,
 /// may read and build: at their worst, with the pane's copy, some 33 MB
@@ -263,7 +266,11 @@ struct App {
     url_cursor: usize,
     url_first: usize,
     next_mutation: u64,
+    /// Each article's latest own mark the worker has not answered.
     pending_read_mutations: HashMap<String, (u64, bool)>,
+    /// The feeds marked read the worker has not answered, numbered with
+    /// the articles' own marks.
+    pending_feed_marks: Vec<(u64, ArticleSelection)>,
     /// The document pane, read-only: an article or a log window.
     pane: Controller,
     pane_tab: Option<TabId>,
@@ -363,6 +370,7 @@ impl App {
             url_first: 0,
             next_mutation: 0,
             pending_read_mutations: HashMap::new(),
+            pending_feed_marks: Vec::new(),
             pane,
             pane_tab: None,
             pane_text: PaneText::None,
@@ -485,7 +493,8 @@ impl App {
                 }
                 self.pending_redraw = true;
             }
-            BackendResponse::FeedMarkedRead { result } => {
+            BackendResponse::FeedMarkedRead { id, result } => {
+                self.pending_feed_marks.retain(|(mark, _)| *mark != id);
                 self.recount_displayed_unread(cache);
                 self.reload_articles(cache);
                 self.status = match result {
@@ -507,6 +516,31 @@ impl App {
             crate::log::info(format!("quitting: {why}"));
         }
         self.quitting = true;
+    }
+
+    /// Saves the marks the worker has not answered, as the window closes.
+    /// One it wrote without the answer read yet is written again, the same.
+    fn finish(&self, cache: &Cache) -> Result<(), td_kv::Error> {
+        if self.pending_read_mutations.is_empty() && self.pending_feed_marks.is_empty() {
+            return Ok(());
+        }
+        // An article marked since its feed was keeps its own mark.
+        let feeds = self.pending_feed_marks.iter().flat_map(|(feed, hashes)| {
+            hashes
+                .iter()
+                .filter(|hash| {
+                    self.pending_read_mutations
+                        .get(*hash)
+                        .is_none_or(|(own, _)| own < feed)
+                })
+                .map(|hash| (hash, true))
+        });
+        cache.finish(
+            self.pending_read_mutations
+                .iter()
+                .map(|(hash, &(_, read))| (hash.as_str(), read))
+                .chain(feeds),
+        )
     }
 
     /// One input from the window; whether the reader is quitting.
@@ -743,31 +777,50 @@ impl App {
                 self.pending_redraw = true;
             }
             Key::Char('u') if self.selected_feed != self.log_row_index() => {
-                let Ok(hashes) = self.selected_hashes(&self.admission) else {
-                    self.status = "Selection too large".into();
-                    self.pending_redraw = true;
-                    return;
-                };
-                self.status = if cmd_tx.send(BackendCommand::MarkFeedRead { hashes }).is_ok() {
-                    "Marking read...".into()
-                } else {
-                    "News worker disconnected".into()
-                };
+                self.status = self.mark_feed_read(cmd_tx).into();
                 self.pending_redraw = true;
             }
             _ => {}
         }
     }
 
+    /// Marks the selected feed's articles read, those its row counts;
+    /// what the status row says of it.
+    fn mark_feed_read(&mut self, commands: &mpsc::Sender<BackendCommand>) -> &'static str {
+        const FULL: &str = "Selection too large";
+        // The worker's, and one to save if the window closes before that
+        // is done.
+        let copied = (
+            self.selected_hashes(&self.admission),
+            self.selected_hashes(&self.admission),
+        );
+        let (Ok(hashes), Ok(kept)) = copied else {
+            return FULL;
+        };
+        self.next_mutation = self.next_mutation.wrapping_add(1);
+        let id = self.next_mutation;
+        if td_alloc::push_in(&self.admission, &mut self.pending_feed_marks, (id, kept)).is_err() {
+            return FULL;
+        }
+        if commands
+            .send(BackendCommand::MarkFeedRead { hashes, id })
+            .is_err()
+        {
+            self.pending_feed_marks.pop();
+            return WORKER_GONE;
+        }
+        "Marking read..."
+    }
+
     fn selected_hashes(
         &self,
         admission: &(impl td_alloc::Reservations + ?Sized),
-    ) -> Result<crate::backend::ArticleSelection, td_alloc::Error> {
+    ) -> Result<ArticleSelection, td_alloc::Error> {
         let selected = self
             .selected_feed
             .checked_sub(2)
             .and_then(|i| self.feeds.get(i));
-        crate::backend::ArticleSelection::copy(admission, || {
+        ArticleSelection::copy(admission, || {
             self.feeds
                 .iter()
                 .filter(|feed| selected.is_none_or(|row| row.url == feed.url))
@@ -1806,7 +1859,7 @@ impl App {
             }
             self.pending_read_mutations.insert(hash, (id, read));
         } else {
-            self.status = "News worker disconnected".into();
+            self.status = WORKER_GONE.into();
         }
         self.pending_redraw = true;
     }
@@ -2991,7 +3044,7 @@ pub(super) mod tests {
         let mut app = App::new(&test_config(), &cache, true).unwrap();
         let (send, receive) = mpsc::channel();
         app.handle_key(Key::Char('u'), "u", &cache, &send);
-        let BackendCommand::MarkFeedRead { hashes } = receive.try_recv().unwrap() else {
+        let BackendCommand::MarkFeedRead { hashes, .. } = receive.try_recv().unwrap() else {
             panic!("expected a mark-read command")
         };
         assert!(hashes.iter().eq([ARTICLE_HASH]));
@@ -3009,17 +3062,20 @@ pub(super) mod tests {
                 3 => &["other"],
                 _ => &[ARTICLE_HASH, "other", "duplicate"],
             };
-            for attempts in 0..=2 {
+            // The worker's copy and the reader's own, two each, and room
+            // to keep the latter.
+            for attempts in 0..=5 {
                 app.admission = td_alloc::Alloc::new(attempts);
+                app.pending_feed_marks = Vec::new();
                 app.status = "".into();
                 app.pending_redraw = false;
                 app.handle_key(Key::Char('u'), "u", &cache, &send);
                 assert!(app.pending_redraw);
-                if attempts < 2 {
+                if attempts < 5 {
                     assert_eq!(app.status, "Selection too large");
                     assert!(receive.try_recv().is_err());
                 } else {
-                    let BackendCommand::MarkFeedRead { hashes } = receive.try_recv().unwrap()
+                    let BackendCommand::MarkFeedRead { hashes, .. } = receive.try_recv().unwrap()
                     else {
                         panic!("expected a mark-read command")
                     };
@@ -3028,6 +3084,63 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// Marks the worker has not got to, behind a slow fetch, are saved as
+    /// the window closes, each article's latest, and the worker's own
+    /// late write of an older one is refused.
+    #[test]
+    fn marks_that_wait_for_the_worker_are_saved_at_the_close() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("news.tdkv");
+        let cache = Cache::open_at(path.clone()).unwrap();
+        seed_two_unread_articles(&cache);
+        let mut app = App::new(&test_config(), &cache, true).unwrap();
+        let (send, receive) = mpsc::channel();
+        let mut press = |chords: &[&str]| {
+            for chord in chords {
+                let input = Input::Key {
+                    chord,
+                    repeat: false,
+                };
+                app.input(input, &cache, &send);
+            }
+        };
+        // The feed read, then one of its articles, still shown as unread,
+        // read and unread again.
+        press(&["Down", "Down", "u", "Return", "Return", "u"]);
+        let own = app.open_article.as_ref().unwrap().hash.clone();
+        assert!(cache.list_unread_articles().len() == 2, "nothing is saved");
+        app.finish(&cache).unwrap();
+        let unread = |cache: &Cache| -> Vec<String> {
+            let unread = cache.list_unread_articles();
+            unread.into_iter().map(|article| article.hash).collect()
+        };
+        assert_eq!(unread(&cache), [own.as_str()]);
+        let mut late = 0;
+        while let Ok(command) = receive.try_recv() {
+            let refused = match command {
+                BackendCommand::MarkFeedRead { hashes, .. } => cache.mark_read(hashes.iter(), true),
+                BackendCommand::MarkRead { hash, read, .. } => cache.mark_read([hash], read),
+                _ => continue,
+            };
+            assert!(refused.is_err());
+            late += 1;
+        }
+        assert_eq!(late, 3);
+        drop((app, cache));
+        assert_eq!(unread(&Cache::open_at(path).unwrap()), [own.as_str()]);
+
+        // A feed marked after its article was marked unread is read whole.
+        let cache = Cache::open_at(dir.path().join("other.tdkv")).unwrap();
+        seed_two_unread_articles(&cache);
+        let mut app = App::new(&test_config(), &cache, true).unwrap();
+        app.selected_feed_scope = Some(FeedScope::All);
+        app.queue_read(ARTICLE_HASH.into(), false, &send);
+        app.selected_feed = 2;
+        assert_eq!(app.mark_feed_read(&send), "Marking read...");
+        app.finish(&cache).unwrap();
+        assert!(unread(&cache).is_empty());
     }
 
     #[test]

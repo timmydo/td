@@ -119,6 +119,10 @@ the key. Articles arriving during a refresh stay unread. Individual toggles
 appear immediately. If the cache write fails, the reader shows the error and
 restores the saved state. The CLI acknowledges a mark after its transaction
 commits, including a whole folder marked in one operation.
+A mark waits its turn behind a fetch. Closing the window does not wait
+for the fetch: it saves every mark still waiting first, each article's
+latest, and says on standard error, ending with a failure, when it could
+not.
 
 ## Memory
 
@@ -180,7 +184,8 @@ marking old ones read makes room.
 
 A bulk mark-read command snapshots the displayed selection before the
 worker writes to the cache. It stores the hashes in one string with an
-end offset per entry, preserving their order across feed refreshes.
+end offset per entry, preserving their order across feed refreshes, and
+keeps a second copy until the worker answers, for a window closed before.
 
 ## Cache
 

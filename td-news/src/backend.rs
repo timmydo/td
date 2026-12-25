@@ -46,7 +46,7 @@ pub enum BackendCommand {
     FetchAllFeeds,
     FetchFeed { url: String },
     MarkRead { hash: String, read: bool, id: u64 },
-    MarkFeedRead { hashes: ArticleSelection },
+    MarkFeedRead { hashes: ArticleSelection, id: u64 },
     Shutdown,
 }
 
@@ -61,6 +61,7 @@ pub enum BackendResponse {
         result: Result<(), String>,
     },
     FeedMarkedRead {
+        id: u64,
         result: Result<(), String>,
     },
 }
@@ -141,9 +142,9 @@ fn backend_loop(
                     let result = cache.mark_read([hash.as_str()], read).map(|_| ());
                     let _ = resp_tx.send(BackendResponse::ArticleMutation { hash, id, result });
                 }
-                BackendCommand::MarkFeedRead { hashes } => {
+                BackendCommand::MarkFeedRead { hashes, id } => {
                     let result = cache.mark_read(hashes.iter(), true).map(|_| ());
-                    let _ = resp_tx.send(BackendResponse::FeedMarkedRead { result });
+                    let _ = resp_tx.send(BackendResponse::FeedMarkedRead { id, result });
                 }
                 BackendCommand::Shutdown => break,
             },

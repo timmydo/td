@@ -399,7 +399,8 @@ mod tests {
 }
 
 /// Runs the reader in a window on the compositor the environment names,
-/// until the window closes or the app quits.
+/// until the window closes or the app quits, however it does; the marks
+/// that still wait for the worker are saved then.
 pub fn run(
     config: &Config,
     cache: &Cache,
@@ -423,5 +424,13 @@ pub fn run(
         "td-news",
         std::env::var_os(td_ui::pinned_face::SETTING).as_deref(),
     );
-    td_ui::window::run(&mut session, stream, std::env::temp_dir(), typeface)
+    let ended = td_ui::window::run(&mut session, stream, std::env::temp_dir(), typeface);
+    let saved = session.app.finish(cache).map_err(|error| {
+        td_alloc::format_in(
+            &session.app.admission,
+            format_args!("the last articles marked read or unread were not saved: {error}"),
+        )
+        .unwrap_or_default()
+    });
+    ended.and(saved)
 }
