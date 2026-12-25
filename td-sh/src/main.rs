@@ -695,20 +695,20 @@ fn repl(sh: &mut Shell) -> i32 {
             ReadResult::Unit(Ok(list)) if !list.items.is_empty() => {
                 match exec::run_interactive_unit(sh, &list) {
                     exec::Next::Exit(code) => return code,
-                    exec::Next::PromptAfresh => editor.discard_paste(),
+                    exec::Next::PromptAfresh => drop_paste(sh, &mut editor),
                     exec::Next::Prompt => {}
                 }
             }
             ReadResult::Unit(Err(error)) => {
                 // The lines after a broken `if` or function are its body, and
                 // not commands to run by themselves.
-                editor.discard_paste();
                 if error.is_out_of_memory() {
                     sh.set_status(1);
                 } else {
                     let _ = exec::diag(sh, error.text());
                     sh.set_status(2);
                 }
+                drop_paste(sh, &mut editor);
             }
             ReadResult::Unit(Ok(_)) => {}
         }
@@ -717,6 +717,19 @@ fn repl(sh: &mut Shell) -> i32 {
         }
     }
     sh.status
+}
+
+/// What a paste still held was written to follow the unit that failed. Leaving
+/// it out is said, or it would look as if it had run.
+fn drop_paste(sh: &Shell, editor: &mut line::Editor) {
+    let left = editor.discard_paste();
+    if left > 0 {
+        let lines = if left == 1 { "line" } else { "lines" };
+        let args = format_args!("{left} pasted {lines} not run\n");
+        if let Ok(text) = crate::allocation::format_in(&sh.allowance, args) {
+            sh.say(&text);
+        }
+    }
 }
 
 /// What one read at the prompt ended with.

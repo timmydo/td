@@ -853,3 +853,47 @@ fn an_interrupt_ends_a_shell_that_is_leaving() -> Result<(), Box<dyn std::error:
     assert_eq!(shell.session.0.wait()?.signal(), Some(2));
     Ok(())
 }
+
+impl Fixture {
+    /// Type `key`, and return what is shown up to the next prompt.
+    fn key(&mut self, key: &[u8]) -> std::io::Result<String> {
+        self.terminal.master().write_all(key)?;
+        Ok(self.prompt())
+    }
+
+    /// Type `line`, and return what is shown up to the next prompt.
+    fn shown(&mut self, line: &str) -> std::io::Result<String> {
+        self.key(format!("{line}\n").as_bytes())
+    }
+
+    /// What is shown up to the next prompt, without the line typed at the last:
+    /// the editor turns the paste marks on for each prompt and off at its end,
+    /// and draws the prompt again for each key.
+    fn prompt(&mut self) -> String {
+        let shown = self.transcript.through(PASTE_MARKS_ON);
+        let from = position(&shown, PASTE_MARKS_OFF).map_or(0, |at| at + PASTE_MARKS_OFF.len());
+        let end = shown.len() - PASTE_MARKS_ON.len();
+        String::from_utf8_lossy(&shown[from..end]).into_owned()
+    }
+}
+
+/// The lines of a paste that a key or an error kept from running are counted.
+#[test]
+fn the_lines_a_paste_lost_are_told() -> Result<(), Box<dyn std::error::Error>> {
+    let mut shell = interactive(":")?;
+    let ask = "./child -c 'echo REA\"\"DY; read a'";
+    for (lines, told) in [
+        ("echo one\n\necho two\n", "2 pasted lines not run\r\n"),
+        ("echo one\n", "1 pasted line not run\r\n"),
+    ] {
+        write!(shell.terminal.master(), "\x1b[200~{ask}\n{lines}\x1b[201~")?;
+        shell.transcript.until(b"READY\r\n");
+        let shown = shell.key(INTERRUPT)?;
+        assert!(shown.contains(told), "{shown:?}");
+    }
+    // After the error that is the reason.
+    let shown = shell.shown("\x1b[200~if true; then ) fi\necho one\n\x1b[201~")?;
+    let at = |text: &str| shown.find(text).ok_or(format!("no {text:?} in {shown:?}"));
+    assert!(at("syntax error")? < at("1 pasted line not run")?);
+    Ok(())
+}

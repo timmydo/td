@@ -583,6 +583,11 @@ impl Shell {
         change(&mut self.traps)
     }
 
+    /// Say something of a prompt's own, which no command is to blame for.
+    pub fn say(&self, text: &str) {
+        let _ = process::write_fd(self, 2, text.as_bytes());
+    }
+
     /// What this clone, having run its commands, leaves its parent to answer.
     pub fn answered(&self) -> Interrupts {
         let mut answered = self.interrupts;

@@ -201,9 +201,12 @@ impl Editor {
         };
     }
 
-    /// Forget the lines of a paste that have not run yet.
-    pub fn discard_paste(&mut self) {
-        self.paste = Paste::default();
+    /// Forget the lines of a paste that have not run yet, and say how many
+    /// commands they held.
+    pub fn discard_paste(&mut self) -> usize {
+        let paste = std::mem::take(&mut self.paste);
+        let rest = paste.text.get(paste.at..).unwrap_or_default();
+        rest.lines().filter(|line| !line.trim().is_empty()).count()
     }
 
     /// Take the session's history file: load what is in it, and append every
@@ -2453,7 +2456,8 @@ mod tests {
         let mut ed = Editor::new();
         let keys = b"\x1b[200~one\ntwo\nthree\x1b[201~";
         assert_eq!(submitted(&mut ed, keys), "one");
-        ed.discard_paste();
+        assert_eq!(ed.discard_paste(), 2);
+        assert_eq!(ed.discard_paste(), 0);
         assert_eq!(submitted(&mut ed, b"typed\r"), "typed");
     }
 
