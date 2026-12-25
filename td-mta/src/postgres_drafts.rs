@@ -5,6 +5,7 @@ use crate::{
     clock::RuntimeClock,
     compose_text::{self, Message},
     device_credentials::Presented,
+    draft_compose,
     ids::{BlobId, DeviceId, DraftOperationId, EmailId, MailboxId, ThreadId},
     ports::{self, Clock, Deadline},
     postgres_devices,
@@ -12,6 +13,7 @@ use crate::{
     postgres_publication as publication, postgres_receipt_expiry as expiry,
     postgres_runtime_profile::Binding,
     postgres_schema,
+    receiving_data::Content,
 };
 use std::{
     sync::{
@@ -20,6 +22,7 @@ use std::{
     },
     time::Instant,
 };
+use td_alloc::Alloc;
 use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
 
 pub const MAX_RECEIPTS: i64 = 1024;
@@ -105,15 +108,6 @@ impl Draft {
     pub fn length(&self) -> u64 {
         self.bytes.len() as u64
     }
-}
-
-fn copy(value: &str) -> Result<String, Error> {
-    let mut result = String::new();
-    result
-        .try_reserve_exact(value.len())
-        .map_err(|_| Error::Capacity)?;
-    result.push_str(value);
-    Ok(result)
 }
 
 /// Compose outside the database transaction, using the existing td-mail
@@ -249,55 +243,16 @@ pub fn prepare_with_attachments(
         sources.push(attachment.source);
         parts.push(attachment.part);
     }
-    let mut random = [0; 16];
-    SystemEntropy::try_new()
-        .map_err(|_| Error::Crypto)?
-        .fill(&mut random)
-        .map_err(|_| Error::Crypto)?;
-    let boundary = format!("=_td_mta_{}", BlobId::from_bytes(random));
-    let mut bytes = Vec::new();
-    let length = compose_text::compose_attachments(
-        message,
-        &parts,
-        &boundary,
-        maximum as u64,
-        &clock,
-        meter,
-        |part| {
-            bytes
-                .try_reserve(part.len())
-                .map_err(|_| ports::Error::Capacity)?;
-            bytes.extend_from_slice(part);
-            Ok(())
-        },
-    )
-    .map_err(Error::Compose)?;
-    if length != bytes.len() as u64 {
-        return Err(Error::Integrity);
-    }
-    let mut digest = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for chunk in bytes.chunks(publication::CHUNK) {
-        charge(&clock, meter, chunk.len())?;
-        if Instant::now() >= deadline {
-            return Err(Error::Connection(postgres_probe::Error::Deadline));
-        }
-        digest.update(chunk).map_err(|_| Error::Crypto)?;
-    }
-    let body_digest = digest.finish().map_err(|_| Error::Crypto)?;
-    let mut anchors = Vec::new();
-    anchors.try_reserve_exact(65).map_err(|_| Error::Capacity)?;
-    for id in message
-        .references
-        .iter()
-        .rev()
-        .take(32)
-        .chain(message.in_reply_to.iter().rev().take(32))
-        .copied()
-        .chain(std::iter::once(message.message_id))
-    {
-        charge(&clock, meter, id.len())?;
-        anchors.push(copy(id)?);
-    }
+    let admission = Alloc::UNLIMITED;
+    let (content, body_digest) =
+        draft_compose::compose(&admission, message, &parts, maximum as u64, &clock, meter)
+            .map_err(Error::Compose)?;
+    let Content {
+        bytes,
+        anchors,
+        message_id,
+    } = content;
+    let length = bytes.len() as u64;
     let mut ids = [[0; 16]; 4];
     let mut entropy = SystemEntropy::try_new().map_err(|_| Error::Crypto)?;
     for id in &mut ids {
@@ -347,7 +302,7 @@ pub fn prepare_with_attachments(
         body_digest,
         interpretation,
         request_digest,
-        message_id: copy(message.message_id)?,
+        message_id,
         anchors,
         sources,
     })

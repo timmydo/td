@@ -2759,10 +2759,9 @@ td-mta/src/postgres_dispatch.rs	unchecked-growth-or-clone	27
 td-mta/src/postgres_dispatch_expiry.rs	heap-owner	1
 td-mta/src/postgres_dispatch_expiry.rs	unchecked-growth-or-clone	2
 td-mta/src/postgres_dispatch_routes.rs	heap-owner	1
-td-mta/src/postgres_drafts.rs	allocation-macro	1
-td-mta/src/postgres_drafts.rs	direct-reservation	5
+td-mta/src/postgres_drafts.rs	direct-reservation	2
 td-mta/src/postgres_drafts.rs	heap-owner	3
-td-mta/src/postgres_drafts.rs	unchecked-growth-or-clone	9
+td-mta/src/postgres_drafts.rs	unchecked-growth-or-clone	6
 td-mta/src/postgres_email_set.rs	direct-reservation	12
 td-mta/src/postgres_email_set.rs	heap-owner	1
 td-mta/src/postgres_email_set.rs	unchecked-growth-or-clone	19

@@ -42,6 +42,7 @@ pub mod dns_owner;
 pub mod dns_reply;
 pub mod dns_transport;
 pub mod dns_wire;
+mod draft_compose;
 pub mod draft_input;
 mod draft_mutation;
 pub mod email_mutation;
