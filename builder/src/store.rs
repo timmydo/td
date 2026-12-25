@@ -10,7 +10,7 @@ use crate::sha256::{self, Sha256};
 
 /// td's native default store prefix, used when `TD_STORE_DIR` is unset. The prefix
 /// is part of every content hash, so this is a distinct store from guix's
-/// `/gnu/store`; a `TD_STORE_DIR=/td/store` build is the native build (AGENTS.md),
+/// `/gnu/store`; a `TD_STORE_DIR=/td/store` build is the native build (TRUST.md),
 /// and it is now also the default when the var is absent.
 pub const DEFAULT_STORE_DIR: &str = "/td/store";
 

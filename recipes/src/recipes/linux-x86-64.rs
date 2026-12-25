@@ -472,7 +472,7 @@ fn config_script() -> String {
 }
 
 // linux-x86-64 (Linux 7.3.11): the latest STABLE mainline kernel (not a
-// longterm/LTS line), built in the Debian build root (AGENTS.md "Debian build
+// longterm/LTS line), built in the Debian build root (TRUST.md "Debian build
 // root"): Debian's gcc 14.2 as CC and HOSTCC, its binutils, make, flex, bison,
 // bc, perl, libelf and gzip, all at /usr/bin. Nothing of the root ships: vmlinux
 // and bzImage are freestanding (`-nostdinc`, linked by `ld`, no interpreter),
@@ -877,7 +877,7 @@ pub fn recipe() -> Recipe {
     //    QCOM_QMI_HELPERS, and FW_LOADER prompts only under EXPERT, so those
     //    are guarded. Built in, ath11k probes before any root is mounted,
     //    so linux-firmware's files come from the device-firmware recipe
-    //    (AGENTS.md "Device firmware"), and the chip's hw2.1 revision is pointed
+    //    (TRUST.md "Device firmware"), and the chip's hw2.1 revision is pointed
     //    at hw2.0's files, which linux-firmware links it to, so each is carried
     //    once. RFKILL stays off. No
     //    regulatory.db is carried: cfg80211 starts from the world domain
@@ -1085,7 +1085,7 @@ pub fn recipe() -> Recipe {
     //    guarded with the rest. Those that need CPU microcode (IBPB, IBRS, STIBP, VERW
     //    buffer clearing, SRBDS, GDS, SRSO's IBPB forms) take effect only
     //    where the microcode has them: td's deployment initramfs offers the
-    //    vendors' current set (AGENTS.md "CPU microcode"), and a selector runs
+    //    vendors' current set (TRUST.md "CPU microcode"), and a selector runs
     //    on what platform firmware supplied.
     //    Unasked: RETPOLINE selects OBJTOOL, already built for x86_64;
     //    CALL_DEPTH_TRACKING selects CALL_THUNKS, whose call padding brings

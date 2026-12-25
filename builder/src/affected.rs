@@ -9479,7 +9479,7 @@ fn targets_outcome(sel: &Selection, code: i32) -> u8 {
     // and the exit code must say so (PR review); the caller decides what
     // PARTIAL means for its tier. The loop prints its own reason before it
     // exits 69, so this line points at that rather than restating it; the
-    // preflights above (cargo test, on the AGENTS.md rust-toolchain control
+    // preflights above (cargo test, on the TRUST.md rust-toolchain control
     // plane) are then the per-PR validation.
     if code == crate::check_loop::EXIT_UNPROVISIONED {
         println!(

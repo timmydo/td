@@ -3,7 +3,7 @@ use crate::types::{CheckRunner, Recipe, RecipeCheck};
 // rust-toolchain is the recipe build input for Rust 1.101.0 toolchain: upstream's prebuilt
 // x86_64-unknown-linux-gnu rustc, rust-std, Cargo, Clippy and rustfmt release
 // components, pinned by their channel-manifest SHA-256. It is a declared
-// build-tool trust root (AGENTS.md "Rust toolchain"), not a source build.
+// build-tool trust root (TRUST.md "Rust toolchain"), not a source build.
 //
 // The engine-native `rust-dist` transform assembles the components, links
 // td glibc, gcc-runtime's libgcc_s and td zlib into the tree's lib/ (which

@@ -56,7 +56,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "jetbrains-mono-nerd-font-source",
         aliases: &[],
-        // Pinned upstream data (AGENTS.md): the Nerd Fonts release archive of
+        // Pinned upstream data (TRUST.md): the Nerd Fonts release archive of
         // JetBrains Mono, compiled TrueType faces td-ui parses and never runs.
         url: "https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1/JetBrainsMono.tar.xz",
         sha256: "04d5e8f903693f9dd13e16f867e994834e681eb3c72c0d337a770dcda09010cf",
@@ -141,7 +141,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "noto-sans-regular-source",
         aliases: &[],
-        // Pinned upstream data (AGENTS.md): Noto Sans and Noto Serif 2.015,
+        // Pinned upstream data (TRUST.md): Noto Sans and Noto Serif 2.015,
         // the static unhinted TrueType faces of Noto's distribution
         // repository at its commit, which td-ui parses and never runs;
         // noto-fonts copies them and builds nothing.
@@ -516,7 +516,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-ath11k-wcn6855-amss-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"): linux-firmware's
+        // Device firmware (TRUST.md "Device firmware"): linux-firmware's
         // files for the Qualcomm WCN6855 Wi-Fi at its 20261124 tag, which the
         // device-firmware recipe carries unmodified for ath11k to hand to the
         // device.
@@ -560,7 +560,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "intel-microcode-source",
         aliases: &[],
-        // CPU microcode (AGENTS.md "CPU microcode"): Intel's release tree at its
+        // CPU microcode (TRUST.md "CPU microcode"): Intel's release tree at its
         // tag. Only the licence and intel-ucode/ are read, not with-caveats/.
         url: "https://github.com/intel/Intel-Linux-Processor-Microcode-Data-Files/archive/refs/tags/microcode-20261110.tar.gz",
         sha256: "989a5cd345808babee491da69ed80ae5741697bc87743a71d0ba611f3fd6afa5",
@@ -570,7 +570,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-amd-ucode-source",
         aliases: &[],
-        // CPU microcode (AGENTS.md "CPU microcode"), at linux-firmware's tag.
+        // CPU microcode (TRUST.md "CPU microcode"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amd-ucode/microcode_amd.bin",
         sha256: "8a9d9e8b788e31e61cddc03cb1eeab5db99e0f667128943ff0780e6437d2e43e",
         file: "linux-firmware-20261124-amd-ucode-microcode_amd.bin",
@@ -579,7 +579,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-amd-ucode-fam15h-source",
         aliases: &[],
-        // CPU microcode (AGENTS.md "CPU microcode"), at linux-firmware's tag.
+        // CPU microcode (TRUST.md "CPU microcode"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amd-ucode/microcode_amd_fam15h.bin",
         sha256: "9d4a668410e72a4bdb86dc23e4261eca04daa83456ada02504115223f356981a",
         file: "linux-firmware-20261124-amd-ucode-microcode_amd_fam15h.bin",
@@ -588,7 +588,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-amd-ucode-fam16h-source",
         aliases: &[],
-        // CPU microcode (AGENTS.md "CPU microcode"), at linux-firmware's tag.
+        // CPU microcode (TRUST.md "CPU microcode"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amd-ucode/microcode_amd_fam16h.bin",
         sha256: "e02ad653b39c975d6c52674b50f23727bb6706bab7b4e5b391a4ce229e7ff121",
         file: "linux-firmware-20261124-amd-ucode-microcode_amd_fam16h.bin",
@@ -597,7 +597,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-amd-ucode-fam17h-source",
         aliases: &[],
-        // CPU microcode (AGENTS.md "CPU microcode"), at linux-firmware's tag.
+        // CPU microcode (TRUST.md "CPU microcode"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amd-ucode/microcode_amd_fam17h.bin",
         sha256: "966e4b796ec689c618868d08f8a37f347b0e7bfce4ae9df793e08471d363b7d0",
         file: "linux-firmware-20261124-amd-ucode-microcode_amd_fam17h.bin",
@@ -606,7 +606,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-amd-ucode-fam19h-source",
         aliases: &[],
-        // CPU microcode (AGENTS.md "CPU microcode"), at linux-firmware's tag.
+        // CPU microcode (TRUST.md "CPU microcode"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amd-ucode/microcode_amd_fam19h.bin",
         sha256: "c614d6db8056c5c67a9189b225124127d56990a190305bcb3927d50e132de7dd",
         file: "linux-firmware-20261124-amd-ucode-microcode_amd_fam19h.bin",
@@ -615,7 +615,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-amd-ucode-fam1ah-source",
         aliases: &[],
-        // CPU microcode (AGENTS.md "CPU microcode"), at linux-firmware's tag.
+        // CPU microcode (TRUST.md "CPU microcode"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/amd-ucode/microcode_amd_fam1ah.bin",
         sha256: "a6b22566f5aac770bdeae5610d417ee35ffd4af13eeaa624a2995f57e2d5b274",
         file: "linux-firmware-20261124-amd-ucode-microcode_amd_fam1ah.bin",
@@ -633,7 +633,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-6000g2a-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-6000g2a-6.ucode",
         sha256: "9c435c7f413ff2ff1320604c68beb6e8239bb93522dc4b7c02c8cc94a393d88a",
         file: "linux-firmware-20261124-iwlwifi-6000g2a-6.ucode",
@@ -642,7 +642,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-7260-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-7260-17.ucode",
         sha256: "5d81a6003df0228a497ad27f916ba2c979614b4c439b0f45a5f2873dc0607fe8",
         file: "linux-firmware-20261124-iwlwifi-7260-17.ucode",
@@ -651,7 +651,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-7265-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-7265-17.ucode",
         sha256: "91f699308f102a9ed90217d813bfdb355464ece958a4f8ac96bba5e9d77fe870",
         file: "linux-firmware-20261124-iwlwifi-7265-17.ucode",
@@ -660,7 +660,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-7265d-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-7265D-29.ucode",
         sha256: "c52bcaa0595f64d5fb32b7db3dd4b832ea7bf78f1037bcafc19d9c0f5c5c617e",
         file: "linux-firmware-20261124-iwlwifi-7265D-29.ucode",
@@ -669,7 +669,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-3160-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-3160-17.ucode",
         sha256: "0e893c1ed74c3186047508e93442b2d71a07dd5fac00d9dbdb68f34407d7be14",
         file: "linux-firmware-20261124-iwlwifi-3160-17.ucode",
@@ -678,7 +678,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-3168-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-3168-29.ucode",
         sha256: "3afae7bf4bb5fbb83a895ec7ad097b9fd20b7d8794f405c2823cbea5284e65c3",
         file: "linux-firmware-20261124-iwlwifi-3168-29.ucode",
@@ -687,7 +687,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-8000c-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-8000C-36.ucode",
         sha256: "479931721f5e168d69d67c297c11738acd75da390adb94f96030a1055f4cf57a",
         file: "linux-firmware-20261124-iwlwifi-8000C-36.ucode",
@@ -696,7 +696,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-8265-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-8265-36.ucode",
         sha256: "1336afcd028ed094d1fe33893c84c273bb5711be52970040344a75a12f276d56",
         file: "linux-firmware-20261124-iwlwifi-8265-36.ucode",
@@ -705,7 +705,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-9000-pu-b0-jf-b0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-9000-pu-b0-jf-b0-46.ucode",
         sha256: "9a0c5d938646942f9798e6212579c25771e4bb44301cd409b82abe361ca2c3e0",
         file: "linux-firmware-20261124-iwlwifi-9000-pu-b0-jf-b0-46.ucode",
@@ -714,7 +714,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-9260-th-b0-jf-b0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-9260-th-b0-jf-b0-46.ucode",
         sha256: "05f4c12514fddfd56fea660b3d2eb6b6e6f4a87a324d5d40464050312ddca911",
         file: "linux-firmware-20261124-iwlwifi-9260-th-b0-jf-b0-46.ucode",
@@ -723,7 +723,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-cc-a0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-cc-a0-77.ucode",
         sha256: "19db22bb74427b2be3490ea3dcd19f1a4f1821233c9bfdec822be5a10cf8d335",
         file: "linux-firmware-20261124-iwlwifi-cc-a0-77.ucode",
@@ -732,7 +732,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-qu-b0-hr-b0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-Qu-b0-hr-b0-77.ucode",
         sha256: "5e53c77a19f0cfabe039541bad814f90f47a6fec75ca6e3274610167c25897de",
         file: "linux-firmware-20261124-iwlwifi-Qu-b0-hr-b0-77.ucode",
@@ -741,7 +741,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-qu-c0-hr-b0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-Qu-c0-hr-b0-77.ucode",
         sha256: "71bfd1f64299dcc32a6b3ff068a3b7c189f56a78d9d90add4b79cd463506700e",
         file: "linux-firmware-20261124-iwlwifi-Qu-c0-hr-b0-77.ucode",
@@ -750,7 +750,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-quz-a0-hr-b0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-QuZ-a0-hr-b0-77.ucode",
         sha256: "8f1b9bb98739a402d8414b7855b2c42256550ede329d06947d0f431f538dde77",
         file: "linux-firmware-20261124-iwlwifi-QuZ-a0-hr-b0-77.ucode",
@@ -759,7 +759,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-qu-b0-jf-b0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-Qu-b0-jf-b0-77.ucode",
         sha256: "c7fb1927e212139f866caeea7994b6ca201c28f70164b37add9072a0ba1be131",
         file: "linux-firmware-20261124-iwlwifi-Qu-b0-jf-b0-77.ucode",
@@ -768,7 +768,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-qu-c0-jf-b0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-Qu-c0-jf-b0-77.ucode",
         sha256: "e4a8cd2e56a522187ee151c1ced152a5e705fd9a138423ad202ff75ba4062b43",
         file: "linux-firmware-20261124-iwlwifi-Qu-c0-jf-b0-77.ucode",
@@ -777,7 +777,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-quz-a0-jf-b0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-QuZ-a0-jf-b0-77.ucode",
         sha256: "6b9013d1c9987042ad6a62e28a8e142c8a1f0348d783176a290be549d8902262",
         file: "linux-firmware-20261124-iwlwifi-QuZ-a0-jf-b0-77.ucode",
@@ -786,7 +786,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-ty-a0-gf-a0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-ty-a0-gf-a0-89.ucode",
         sha256: "ecea9a005669b81279eef906bfdd62cd8a0356e73dfa01901a16b3aae4356dc8",
         file: "linux-firmware-20261124-iwlwifi-ty-a0-gf-a0-89.ucode",
@@ -795,7 +795,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-so-a0-gf-a0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-so-a0-gf-a0-89.ucode",
         sha256: "fb3025e8033cd3e5a2872f3edbd475dc7d8a046041def6aae01e8db8cc6f3795",
         file: "linux-firmware-20261124-iwlwifi-so-a0-gf-a0-89.ucode",
@@ -804,7 +804,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-so-a0-hr-b0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-so-a0-hr-b0-89.ucode",
         sha256: "fc1e02f1e7e30775cd2d2d09638657c2a4ce66ffb0b44c2c6a5c87c55daacea4",
         file: "linux-firmware-20261124-iwlwifi-so-a0-hr-b0-89.ucode",
@@ -813,7 +813,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-ma-b0-gf-a0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-ma-b0-gf-a0-89.ucode",
         sha256: "fd745741f4b9d722cfdc313747f04b4375c1e30370b97de59e2e9712e151822e",
         file: "linux-firmware-20261124-iwlwifi-ma-b0-gf-a0-89.ucode",
@@ -822,7 +822,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-ma-b0-gf4-a0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-ma-b0-gf4-a0-89.ucode",
         sha256: "f1e9c41b3d193b5eaf197f372ab0c031d962b6be59047c456cf4651d7f1aad20",
         file: "linux-firmware-20261124-iwlwifi-ma-b0-gf4-a0-89.ucode",
@@ -831,7 +831,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-ma-b0-hr-b0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-ma-b0-hr-b0-89.ucode",
         sha256: "50e64cc84d5e993745e12014b8842aed2d7dd22f5b01631e3672169fc81a1090",
         file: "linux-firmware-20261124-iwlwifi-ma-b0-hr-b0-89.ucode",
@@ -840,7 +840,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-gl-c0-fm-c0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-gl-c0-fm-c0-c107.ucode",
         sha256: "cb33a383c65f3bc3bb19db319f50eedcae07c2ea2e53bfb4c88173d0b51144ed",
         file: "linux-firmware-20261124-iwlwifi-gl-c0-fm-c0-c107.ucode",
@@ -849,7 +849,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-bz-b0-fm-c0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-bz-b0-fm-c0-c107.ucode",
         sha256: "75117e1bc7139e1aae3aff8af24a1118ad3f286e9473b547bedfde29868044d1",
         file: "linux-firmware-20261124-iwlwifi-bz-b0-fm-c0-c107.ucode",
@@ -858,7 +858,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-sc-a0-fm-c0-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-sc-a0-fm-c0-c107.ucode",
         sha256: "57ba546820b2ebb7f9ab2e6949855b42fddad9ae002bed38192c6651de1013a6",
         file: "linux-firmware-20261124-iwlwifi-sc-a0-fm-c0-c107.ucode",
@@ -867,7 +867,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-ty-a0-gf-a0-pnvm-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-ty-a0-gf-a0.pnvm",
         sha256: "9ec7f36114c68d518f6c34212c3e7959ff60be0d1fae8e774a70cf6d9b7159fd",
         file: "linux-firmware-20261124-iwlwifi-ty-a0-gf-a0.pnvm",
@@ -876,7 +876,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-so-a0-gf-a0-pnvm-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-so-a0-gf-a0.pnvm",
         sha256: "1597d11ad821a8e0c313c8bcac6201522407b10f60c78740bc057fac7f148d62",
         file: "linux-firmware-20261124-iwlwifi-so-a0-gf-a0.pnvm",
@@ -885,7 +885,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-ma-b0-gf-a0-pnvm-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-ma-b0-gf-a0.pnvm",
         sha256: "9d540dde17b8fce6bc08d39ac7745bafa724b6d49825c745aeb5650223424d98",
         file: "linux-firmware-20261124-iwlwifi-ma-b0-gf-a0.pnvm",
@@ -894,7 +894,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-iwlwifi-ma-b0-gf4-a0-pnvm-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/intel/iwlwifi/iwlwifi-ma-b0-gf4-a0.pnvm",
         sha256: "f67a4dafc74d0b2dda9df866b65288834cc11a9a278be3ef585b3b57089db1c7",
         file: "linux-firmware-20261124-iwlwifi-ma-b0-gf4-a0.pnvm",
@@ -903,7 +903,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-mt76-mt7921-wm-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/mediatek/WIFI_RAM_CODE_MT7961_1.bin",
         sha256: "b94217a951518a9c14095765f367bc5dd7698f2dc033941d6f18fc2ebd6a2ab9",
         file: "linux-firmware-20261124-mediatek-WIFI_RAM_CODE_MT7961_1.bin",
@@ -912,7 +912,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-mt76-mt7921-rom-patch-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin",
         sha256: "a276c06c2b772adb50b86639d33c82824ff4c21d617feb78caea74c040b873f6",
         file: "linux-firmware-20261124-mediatek-WIFI_MT7961_patch_mcu_1_2_hdr.bin",
@@ -921,7 +921,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-mt76-mt7922-wm-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/mediatek/WIFI_RAM_CODE_MT7922_1.bin",
         sha256: "ae4dab06cc1849682e254fe97183ed093c51382baca9b3f8a00fd6809ab71884",
         file: "linux-firmware-20261124-mediatek-WIFI_RAM_CODE_MT7922_1.bin",
@@ -930,7 +930,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-mt76-mt7922-rom-patch-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin",
         sha256: "5356256c3a361ce6a06165f67cb01b55aecaac0e2f8d2d9cbde6312c4cf1a91c",
         file: "linux-firmware-20261124-mediatek-WIFI_MT7922_patch_mcu_1_1_hdr.bin",
@@ -939,7 +939,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-mt76-mt7925-wm-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin",
         sha256: "329c0e27f780550789e4eba47452731b1723f69f9e67f525d0e50bf3cd2978ac",
         file: "linux-firmware-20261124-mediatek-mt7925-WIFI_RAM_CODE_MT7925_1_1.bin",
@@ -948,7 +948,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-mt76-mt7925-rom-patch-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin",
         sha256: "67ff85f1a39d1a100a51abd8e2a26edd2f198d7052514b6b8981948b231e5016",
         file: "linux-firmware-20261124-mediatek-mt7925-WIFI_MT7925_PATCH_MCU_1_1_hdr.bin",
@@ -957,7 +957,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-mt76-mt7920-wm-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/mediatek/WIFI_RAM_CODE_MT7961_1a.bin",
         sha256: "3edec74ffe341b917e7fa4ddb2b68851411f2416555f10619a5900fa4b141e6c",
         file: "linux-firmware-20261124-mediatek-WIFI_RAM_CODE_MT7961_1a.bin",
@@ -966,7 +966,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-mt76-mt7920-rom-patch-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin",
         sha256: "a766c4e39815e554c80ce5b1596095ff283a60db93356679fecd6494f71cee23",
         file: "linux-firmware-20261124-mediatek-WIFI_MT7961_patch_mcu_1a_2_hdr.bin",
@@ -975,7 +975,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-mt76-mt7902-wm-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/mediatek/WIFI_RAM_CODE_MT7902_1.bin",
         sha256: "b5958ac72c71fb8405e080f52d378d02b484812b9f1010c8843727056bbfc998",
         file: "linux-firmware-20261124-mediatek-WIFI_RAM_CODE_MT7902_1.bin",
@@ -984,7 +984,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-mt76-mt7902-rom-patch-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/mediatek/WIFI_MT7902_patch_mcu_1_1_hdr.bin",
         sha256: "d73ba9e982f781221a2b9f10c42031f20a9dce046929fc0d55c791a417efe30a",
         file: "linux-firmware-20261124-mediatek-WIFI_MT7902_patch_mcu_1_1_hdr.bin",
@@ -993,7 +993,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-rtw88-rtw8822c-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/rtw88/rtw8822c_fw.bin",
         sha256: "3deecb31210986d98cdbfb000391e08d602a6eee4ffc883969faa2b907ab03ba",
         file: "linux-firmware-20261124-rtw88-rtw8822c_fw.bin",
@@ -1002,7 +1002,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-rtw88-rtw8822c-wow-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/rtw88/rtw8822c_wow_fw.bin",
         sha256: "6717fc6ff426a74571ac4f04cd9698fb2f356012c05c58aa64cf21ceb6b958a2",
         file: "linux-firmware-20261124-rtw88-rtw8822c_wow_fw.bin",
@@ -1011,7 +1011,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-rtw88-rtw8821c-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/rtw88/rtw8821c_fw.bin",
         sha256: "2ef409bc418549fcf294061dd0cae1fc22fd9da79b60524950b25de18732f3f0",
         file: "linux-firmware-20261124-rtw88-rtw8821c_fw.bin",
@@ -1020,7 +1020,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-rtw88-rtw8822b-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/rtw88/rtw8822b_fw.bin",
         sha256: "a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418",
         file: "linux-firmware-20261124-rtw88-rtw8822b_fw.bin",
@@ -1029,7 +1029,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-rtw89-rtw8852a-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/rtw89/rtw8852a_fw-1.bin",
         sha256: "fdb5513cf7372440d7980a61aa4b753b192b056734a978458ae4a4ef7f4b2c1e",
         file: "linux-firmware-20261124-rtw89-rtw8852a_fw-1.bin",
@@ -1038,7 +1038,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-rtw89-rtw8852b-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/rtw89/rtw8852b_fw-2.bin",
         sha256: "0b8b054e2e4ac0a5643bb13ad4618d0f1f369a02720602afb9ff0c8ec987aaba",
         file: "linux-firmware-20261124-rtw89-rtw8852b_fw-2.bin",
@@ -1047,7 +1047,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-rtw89-rtw8852c-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/rtw89/rtw8852c_fw-2.bin",
         sha256: "b370e235c09816cde0ef466729a2c7b89fd8056a2a3fad8d1c1261026a57425f",
         file: "linux-firmware-20261124-rtw89-rtw8852c_fw-2.bin",
@@ -1056,7 +1056,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-ath10k-qca6174-firmware-6-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/ath10k/QCA6174/hw3.0/firmware-6.bin",
         sha256: "04d3bad5efa3f9fbe3ba53fd3e25fa9b0585ed227eea8111303b4e08861f979d",
         file: "linux-firmware-20261124-ath10k-QCA6174-hw3.0-firmware-6.bin",
@@ -1065,7 +1065,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-ath10k-qca6174-board-2-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/ath10k/QCA6174/hw3.0/board-2.bin",
         sha256: "66e83dde1c9af535df1fcd17c72971a96a263357300e921b358d35a353227d60",
         file: "linux-firmware-20261124-ath10k-QCA6174-hw3.0-board-2.bin",
@@ -1074,7 +1074,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-ath10k-qca6174-board-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/ath10k/QCA6174/hw3.0/board.bin",
         sha256: "1a8d225818b46986fc4f615594fbe448fa820618590d6902c8f844bb37cda667",
         file: "linux-firmware-20261124-ath10k-QCA6174-hw3.0-board.bin",
@@ -1083,7 +1083,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-ath12k-wcn7850-amss-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/ath12k/WCN7850/hw2.0/amss.bin",
         sha256: "43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68",
         file: "linux-firmware-20261124-ath12k-WCN7850-hw2.0-amss.bin",
@@ -1092,7 +1092,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-ath12k-wcn7850-m3-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/ath12k/WCN7850/hw2.0/m3.bin",
         sha256: "0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055",
         file: "linux-firmware-20261124-ath12k-WCN7850-hw2.0-m3.bin",
@@ -1101,7 +1101,7 @@ const PINS: &[PinDef] = &[
     PinDef {
         key: "linux-firmware-ath12k-wcn7850-board-2-source",
         aliases: &[],
-        // Device firmware (AGENTS.md "Device firmware"), at linux-firmware's tag.
+        // Device firmware (TRUST.md "Device firmware"), at linux-firmware's tag.
         url: "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124/ath12k/WCN7850/hw2.0/board-2.bin",
         sha256: "6a98237c743d864773a547e81e23f0c6dc721dcd7331926bee7381e2152e00fd",
         file: "linux-firmware-20261124-ath12k-WCN7850-hw2.0-board-2.bin",
@@ -1319,11 +1319,11 @@ const PINS: &[PinDef] = &[
 /// is_a_pin_key` closes it, and requires a KEY rather than an alias, since
 /// marking an alias would leave the canonical key unmarked.
 ///
-/// Adding an entry is a reviewed pin; adding a CLASS of foreign output is an
-/// AGENTS.md amendment.
+/// Adding an entry is a reviewed pin; adding a CLASS of foreign output is a
+/// TRUST.md amendment.
 const FOREIGN: &[&str] = &["ripgrep-seed-source"];
 
-/// The pins AGENTS.md "CPU microcode" admits: the code a host CPU itself loads,
+/// The pins TRUST.md "CPU microcode" admits: the code a host CPU itself loads,
 /// signed by its vendor. Unmarked, as device firmware is; the closure query names
 /// each. Adding an entry is a reviewed pin.
 pub const CPU_MICROCODE: &[&str] = &[
@@ -1336,7 +1336,7 @@ pub const CPU_MICROCODE: &[&str] = &[
     "linux-firmware-amd-ucode-fam1ah-source",
 ];
 
-/// The pins AGENTS.md "Device firmware" admits: linux-firmware files a
+/// The pins TRUST.md "Device firmware" admits: linux-firmware files a
 /// peripheral runs or reads, which `device-firmware` carries unmodified and
 /// the host never executes. Unmarked, so no channel refuses them; the closure query
 /// names each. Adding an entry is a reviewed pin; firmware the host CPU runs
@@ -1497,7 +1497,7 @@ fn materialize_with(pin: &PinDef, key: &str, foreign: &[&str]) -> SourcePin {
     }
 }
 
-/// The Debian build root's lock (AGENTS.md, "Debian build root"): an image layer and the
+/// The Debian build root's lock (TRUST.md, "Debian build root"): an image layer and the
 /// .debs unpacked over it, resolved by `td-feed debian-root resolve`. These
 /// pins are a class of their own: `by_key` and `all` never return one, so no
 /// recipe input or seed can name it, and `source-pins` omits them, so no

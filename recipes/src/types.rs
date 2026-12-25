@@ -439,7 +439,7 @@ pub struct Recipe {
     /// carries that concession and what closing it would cost, and this doc deliberately claims no
     /// more than the two properties above.
     pub payload_inputs: Option<Vec<String>>,
-    /// Build inside the Debian build root (AGENTS.md, "Debian build root"): the pinned
+    /// Build inside the Debian build root (TRUST.md, "Debian build root"): the pinned
     /// root is the sandbox's read-only `/`, so steps may run its C tools.
     /// It is not an input: no `{in:...}` names it and no output may
     /// reference it or carry its interpreter.

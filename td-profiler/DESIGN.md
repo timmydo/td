@@ -44,7 +44,7 @@ build-only intermediates which cannot execute in the shipped system, the
 kernel and firmware are separate contracts. Marked foreign application payloads cannot
 acquire frame pointers after the fact; §7 defines their explicit fallback.
 
-The Rust toolchain td fetches on demand is upstream's prebuilt release (AGENTS.md "Rust
+The Rust toolchain td fetches on demand is upstream's prebuilt release (TRUST.md "Rust
 toolchain"), not a source build. Its rustc, Cargo, Clippy, rust-lld and LLVM
 carry no debug companions. The toolchain is absent from the image; its
 account-owned cache is outside the deployment's object index, so samples in them keep their raw addresses and report as unresolved

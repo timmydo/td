@@ -38,7 +38,7 @@ pub const NOTICES: &[(&str, &str)] = &[
 /// The release archive's pin.
 const SOURCE: &str = "jetbrains-mono-nerd-font-source";
 
-// Pinned upstream data (AGENTS.md): compiled TrueType bytes td parses with
+// Pinned upstream data (TRUST.md): compiled TrueType bytes td parses with
 // td-ui's bounded reader and never executes, and the notices beside them.
 // The recipe copies the pinned files and builds nothing.
 pub fn recipe() -> Recipe {

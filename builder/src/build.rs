@@ -7167,7 +7167,7 @@ mod tests {
 
     /// The other direction, which the inputs-only reference gate got WRONG: it
     /// applied to every walked item, so a payload could not reach its own store
-    /// path or a second declared payload. AGENTS.md has an application NAME its
+    /// path or a second declared payload. TRUST.md has an application NAME its
     /// runtime through this channel, and an absolute RUNPATH into its own path
     /// is the ordinary shape of a self-contained payload — so both errored on
     /// the exact arrangement

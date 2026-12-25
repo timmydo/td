@@ -1,7 +1,7 @@
 use crate::shared::{BUILD_ROOT_PATH as PATH, BUILD_ROOT_SH as SH};
 use crate::types::{Recipe, Step};
 
-// The vendors' CPU microcode (AGENTS.md "CPU microcode"), one file per vendor at
+// The vendors' CPU microcode (TRUST.md "CPU microcode"), one file per vendor at
 // the names the kernel's early loader looks for in an initramfs. The CPU checks
 // each vendor's signature; td only carries the bytes.
 

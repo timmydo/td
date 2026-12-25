@@ -500,8 +500,8 @@ replaced by a unique name under the std temporary directory.
 **The fetch service.** The one thing std cannot do is TLS. AGENTS.md
 principle 2 lets td write the primitives under it (`td-primitives`); the
 protocol engine stays rustls's for now, as a choice rather than a rule.
-AGENTS.md foresees the control-plane programs rebuilt as
-target recipes once the target toolchain exists, and the td-net tier is
+td-net is one of the control-plane programs td rebuilds as target
+recipes (`TRUST.md`, "Control plane"), and the td-net tier is
 the one tier with an external closure; it already carries a bounded
 HTTPS client, `net/src/http.rs` over td-net's own transport (td-h1,
 td-h2, td-url, rustls over `td-primitives`, webpki-roots), plus

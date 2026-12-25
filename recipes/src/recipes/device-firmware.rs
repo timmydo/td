@@ -1,7 +1,7 @@
 use crate::types::{Recipe, Step};
 
 // The device firmware drivers ask the kernel's loader for, unmodified, with the
-// notices and licences its licences ask a distribution to carry (AGENTS.md
+// notices and licences its licences ask a distribution to carry (TRUST.md
 // "Device firmware"). A desktop image holds this in its store, links it at
 // /lib/firmware and copies the files into its deployment initramfs.
 

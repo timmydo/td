@@ -25,7 +25,7 @@ pub const FILES: &[(&str, &str)] = &[
 /// name it ships as beside the faces.
 pub const NOTICE: (&str, &str) = ("noto-fonts-license-source", "OFL.txt");
 
-// Pinned upstream data (AGENTS.md): compiled TrueType bytes td parses with
+// Pinned upstream data (TRUST.md): compiled TrueType bytes td parses with
 // td-ui's bounded reader and never executes, and their licence beside them.
 // The recipe copies the pinned files and builds nothing.
 pub fn recipe() -> Recipe {

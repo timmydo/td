@@ -1680,8 +1680,8 @@ leaving an operator to wonder which happened.
 rather than inventing one: per-app uids with each payload readable only
 to its own, or a payload subtree bound `noexec` that td's own binaries do
 not live under. Both are real mechanisms and neither is here. Until one
-is, **`AGENTS.md` says "applications are RUN behind td's boundaries",
-never "can only run" behind them.**
+is, **say that td's supported run path puts applications behind its
+boundaries, never that they "can only run" behind them.**
 
 Deliberately **not** done: retargeting a payload's interpreter into the
 store the way the upstream Rust toolchain's is. That would make the

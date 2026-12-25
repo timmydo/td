@@ -7,8 +7,6 @@ this document before changing recipe inputs, source pins, the Debian build
 root, the Rust toolchain, target compiler flags, what an image ships, or
 how a foreign payload enters or runs. Adding a class of foreign output, of
 upstream data or of code td does not build is an amendment to this file.
-Each section keeps the name it had when it lived in `AGENTS.md`, so a
-citation of `AGENTS.md` by one of these names means the section here.
 
 td has two build graphs. Do not confuse the host control plane with the
 target distribution artifact graph.

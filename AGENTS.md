@@ -68,12 +68,7 @@ it in the same landing.
 
 # Build and trust model
 
-`TRUST.md` is normative for the build graphs and every trust class. Its
-sections (Trust zones, Control plane, Target artifact graph, Foreign
-application payloads, Pinned upstream data, Device firmware, CPU microcode,
-Debian build root, Rust toolchain and dependencies, Target user-mode
-profiling contract) once lived here; a citation of `AGENTS.md` by one of
-those names means the `TRUST.md` section.
+`TRUST.md` is normative for the build graphs and every trust class.
 
 ## Trust zones
 

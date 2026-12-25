@@ -5843,7 +5843,7 @@ pub(crate) struct PayloadClosure {
     /// Reported because the count above it must not be read as "nothing
     /// prebuilt is in here": `rust-toolchain` is the upstream Rust release
     /// and a member of this very closure, and the Debian build root builds
-    /// most of it. Both are td's declared trust roots, which AGENTS.md's claim names as
+    /// most of it. Both are td's declared trust roots, which TRUST.md's claim names as
     /// its exception; applications/packages.md#the-sandboxed-application-marker's mark is about
     /// APPLICATION payloads and says nothing about them.
     pub(crate) seeds: usize,
@@ -5854,7 +5854,7 @@ pub(crate) struct PayloadClosure {
     /// a pin is bytes rather than a recipe — so they are counted apart from the
     /// number the claim divides.
     pub(crate) pins: Vec<String>,
-    /// Members built in the Debian build root (AGENTS.md "Debian build
+    /// Members built in the Debian build root (TRUST.md "Debian build
     /// root"), sorted: source-built or imported from the declared root.
     /// The claim names the root for each and identifies runtime imports below.
     pub(crate) build_root_members: Vec<String>,
@@ -5863,11 +5863,11 @@ pub(crate) struct PayloadClosure {
     pub(crate) upstream_rust_members: Vec<String>,
     /// Members imported from Debian by a reviewed typed runtime transform.
     pub(crate) debian_runtime_members: Vec<String>,
-    /// Device firmware pins (AGENTS.md "Device firmware") a member stages,
+    /// Device firmware pins (TRUST.md "Device firmware") a member stages,
     /// sorted: unmarked and counted among the seeds, but code a peripheral
     /// runs, so named.
     pub(crate) device_firmware: Vec<String>,
-    /// CPU_MICROCODE pins a closure's recipes name (AGENTS.md "CPU microcode").
+    /// CPU_MICROCODE pins a closure's recipes name (TRUST.md "CPU microcode").
     pub(crate) cpu_microcode: Vec<String>,
 }
 

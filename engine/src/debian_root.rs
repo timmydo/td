@@ -1,4 +1,4 @@
-//! The Debian build root's lock (`recipes/src/debian-root.lock`, AGENTS.md
+//! The Debian build root's lock (`recipes/src/debian-root.lock`, TRUST.md
 //! "Debian build root"): its pinned image layer and .debs, in unpack order,
 //! and the NAR hash of the tree they assemble into. Shared by td-recipe-eval,
 //! which lists the pins for caching, and td-builder, which assembles and

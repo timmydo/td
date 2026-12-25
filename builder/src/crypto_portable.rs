@@ -118,7 +118,7 @@ pub(crate) fn publish_tree(
     Ok(destination)
 }
 
-/// The pinned Debian build root (AGENTS.md, "Debian build root"): the
+/// The pinned Debian build root (TRUST.md, "Debian build root"): the
 /// portable compile's C toolchain and the host runtime its upstream Rust
 /// tools and build scripts run on.
 pub(crate) struct BuildRoot {

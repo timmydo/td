@@ -1,4 +1,4 @@
-//! build_root — the Debian build root (AGENTS.md, "Debian build root").
+//! build_root — the Debian build root (TRUST.md, "Debian build root").
 //!
 //! A C build environment and the source of the reviewed Debian runtime exports: the lock's pinned
 //! Debian image layer with its .debs unpacked over it in lock order,
@@ -518,7 +518,7 @@ fn pin(sources: &Path, lock_file: &Path, work_dir: &Path) -> Result<String, Stri
 /// path outside the store (the root's `/lib64/ld-linux-x86-64.so.2`, its
 /// `/usr/lib`), or an absolute symlink out of the store. A debug companion
 /// is judged by its runtime (`companion`). It cannot see a static object of
-/// the root's linked into an output; AGENTS.md says so.
+/// the root's linked into an output; TRUST.md says so.
 pub(crate) fn check_output(
     root: &str,
     output: &str,
