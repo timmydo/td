@@ -1406,11 +1406,12 @@ pub(crate) struct InterruptibleChild {
 /// handler-bearing signal is the second half of that: Rust's own SEGV/BUS
 /// handlers cannot be replaced by this loop even briefly.
 ///
-/// The shell is briefly exposed while this window is open, which is the same
+/// A script is briefly exposed while this window is open, which is the same
 /// exposure the guard already documents between commands rather than a new one.
 ///
-/// An interactive shell's `Record` is as good as the default, since `execve`
-/// makes it one, so its foreground children open no window. What its background
+/// An interactive shell is not: `execve` makes its `Record` the default, so that
+/// is what stands in this window, also where a stage has reset what the shell
+/// ignores. A foreground child mostly opens none. What its background
 /// jobs start ignores SIGINT and SIGQUIT, as POSIX has it for an asynchronous
 /// list without job control: the job shares the terminal's foreground group, and
 /// the operator's interrupt is for something else. An interrupt that arrives in
@@ -1453,7 +1454,7 @@ fn spawn_uninherited(
             if spared || sh.traps.get(&sig).is_some_and(String::is_empty) {
                 (sig, crate::sys::Disposition::Ignore)
             } else {
-                (sig, crate::sys::Disposition::Default)
+                (sig, sh.interrupts.unignored(sig))
             },
         );
     }
@@ -1466,8 +1467,6 @@ fn spawn_uninherited(
     let mut saved = Vec::with_capacity(want.len());
     for (sig, want) in &want {
         match crate::sys::signal_get(*sig) {
-            Ok(Some(crate::sys::Disposition::Record))
-                if *want == crate::sys::Disposition::Default => {}
             Ok(Some(now)) if now != *want && crate::sys::signal_set(*sig, *want).is_ok() => {
                 saved.push((*sig, now));
             }
@@ -3163,6 +3162,48 @@ mod tests {
                 assert_eq!(sh.status, 130);
             }
         }
+    }
+
+    /// A child of a prompt gets SIGINT at its default without the prompt being
+    /// there itself, where the key would end the session.
+    #[test]
+    fn a_prompt_never_dies_of_an_interrupt_during_a_spawn() {
+        use crate::sys;
+        if !super::alone(a_prompt_never_dies_of_an_interrupt_during_a_spawn) {
+            return;
+        }
+        let mut sh = crate::exec::Shell::new_for_test();
+        sh.interrupts = crate::interrupt::Interrupts::listening();
+        // As under `trap '' INT; : | { trap - INT; program; }`, in a shell that
+        // did not start with the ignore.
+        assert!(crate::builtin::may_set_signal(&mut sh, super::SIGINT));
+        sys::signal_set(super::SIGINT, sys::Disposition::Ignore).unwrap();
+        let seen = std::thread::scope(|scope| {
+            let spawns = scope.spawn(|| {
+                for _ in 0..100 {
+                    let mut command = std::process::Command::new("/bin/sh");
+                    command.args(["-c", ":"]);
+                    super::spawn_uninherited(&mut sh, &mut command, false, None)
+                        .unwrap()
+                        .wait()
+                        .unwrap();
+                }
+            });
+            let (mut recorded, mut exposed) = (false, false);
+            while !spawns.is_finished() {
+                match sys::signal_get(super::SIGINT).unwrap() {
+                    Some(sys::Disposition::Record) => recorded = true,
+                    Some(sys::Disposition::Default) => exposed = true,
+                    _ => {}
+                }
+            }
+            (recorded, exposed)
+        });
+        assert_eq!(seen, (true, false));
+        assert_eq!(
+            sys::signal_get(super::SIGINT),
+            Ok(Some(sys::Disposition::Ignore))
+        );
     }
 
     /// A launcher the kernel has no memory for is not the shell's allowance
