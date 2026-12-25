@@ -377,13 +377,34 @@ impl Pane {
     }
 
     /// A chord to the shown document: what the pane made of it, a
-    /// request being the host's to serve.
+    /// request being the host's to serve. A draft's headers are not
+    /// wrapped as its text is: a line broken there is no header, and the
+    /// draft could not be sent.
     pub fn chord(&mut self, chord: &str) -> Outcome {
         let Some((tab, revision)) = self.target() else {
             return Outcome::Ignored;
         };
         if chord.is_empty() {
             return Outcome::Ignored;
+        }
+        if let Ok(document) = self.controller.editor().document(tab) {
+            if !document.read_only() {
+                let text = document.text();
+                let caret = document.selection().caret;
+                let body = body_start(text);
+                if chord == "M-q" && !fills_body(text, caret, document.fill_column(), body) {
+                    return Outcome::Ignored;
+                }
+                // What a key replaces begins where the selection does.
+                let fill = document.selection().range().start >= body;
+                if document.auto_fill() != fill {
+                    self.event(Event::Edit {
+                        tab,
+                        revision,
+                        command: Command::AutoFill(fill),
+                    });
+                }
+            }
         }
         self.event(Event::Key {
             tab,
@@ -865,6 +886,40 @@ fn line_at(text: &str, caret: usize, separator: &str) -> usize {
     at
 }
 
+/// How far into a draft its headers' end is looked for, at each key.
+const HEADER_BYTES: usize = 65_536;
+
+/// Where a draft's text begins: after its separator line, or without one
+/// after the first empty line; past the end when it has neither.
+fn body_start(text: &str) -> usize {
+    let mut at = 0;
+    let mut empty = None;
+    for line in text.split_inclusive('\n') {
+        if at > HEADER_BYTES {
+            return empty.unwrap_or(at);
+        }
+        let row = line.trim_end();
+        at += line.len();
+        if row == crate::submit::SEPARATOR {
+            // Without its line end, no text follows it yet.
+            return if line.ends_with('\n') { at } else { at + 1 };
+        }
+        if row.is_empty() && empty.is_none() {
+            empty = Some(at);
+        }
+    }
+    empty.unwrap_or(text.len().saturating_add(1))
+}
+
+/// Whether the paragraph at `caret`, which a fill would join into one, is
+/// all of the draft's text: the text's first line may follow the headers
+/// with no empty line between.
+fn fills_body(text: &str, caret: usize, column: usize, body: usize) -> bool {
+    caret >= body
+        && td_ui::editor_fill::paragraph(text, caret, caret, column)
+            .is_ok_and(|edit| edit.range.start >= body)
+}
+
 /// `text` as the pane admits it: a leading byte order mark dropped, CRLF
 /// one newline, a control scalar other than newline and tab (which the
 /// editor refuses) the replacement character, and at most the editor's
@@ -1129,27 +1184,28 @@ mod tests {
         );
         let mut draft = None;
         pane.edit(&mut draft, "shortcuts", || {
-            "alpha bravo\ncharlie delta\n\none\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten"
+            "\nalpha bravo\ncharlie delta\n\none\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten"
                 .to_string()
         });
         let tab = pane.tab().unwrap();
+        assert_eq!(pane.chord("Down"), Outcome::Changed);
         assert_eq!(pane.chord("M-q"), Outcome::Changed);
         assert!(pane
             .editor()
             .document(tab)
             .unwrap()
             .text()
-            .starts_with("alpha bravo charlie delta"));
+            .starts_with("\nalpha bravo charlie delta"));
         assert_eq!(pane.chord("C-Home"), Outcome::Changed);
-        for _ in 0..7 {
+        for _ in 0..8 {
             assert_eq!(pane.chord("Down"), Outcome::Changed);
         }
         let before = pane.first_row().unwrap();
         let selection = pane.editor().document(tab).unwrap().selection();
         let revision = pane.editor().document(tab).unwrap().revision();
         assert_eq!(pane.chord("C-l"), Outcome::Changed);
-        assert_eq!(pane.first_row(), Some(5));
-        assert_ne!(before, 5);
+        assert_eq!(pane.first_row(), Some(6));
+        assert_ne!(before, 6);
         assert_eq!(pane.editor().document(tab).unwrap().selection(), selection);
         assert_eq!(pane.editor().document(tab).unwrap().revision(), revision);
     }
@@ -1166,7 +1222,7 @@ mod tests {
             },
             Surface::new(240, 64, Default::default()).unwrap(),
         );
-        let quote = "On Monday, A wrote:\n\
+        let quote = "\nOn Monday, A wrote:\n\
                      > the quoted mail runs on for a while\n\
                      > and wraps here\n\
                      > \n\
@@ -1181,10 +1237,11 @@ mod tests {
         assert_eq!(text(&pane), format!("{quote}my answer is typed under it"));
         assert_eq!(pane.chord("C-Home"), Outcome::Changed);
         assert_eq!(pane.chord("Down"), Outcome::Changed);
+        assert_eq!(pane.chord("Down"), Outcome::Changed);
         assert_eq!(pane.chord("M-q"), Outcome::Changed);
         assert_eq!(
             text(&pane),
-            "On Monday, A wrote:\n\
+            "\nOn Monday, A wrote:\n\
              > the quoted mail runs on for a while and wraps here\n\
              > \n\
              > a second quoted paragraph\n\
@@ -1231,6 +1288,109 @@ mod tests {
             "first\nsecond\n"
         );
         assert_eq!(pane.editor().document(tab).unwrap().selection(), before);
+    }
+
+    /// A long Subject or To stays one line, which `parse_draft` reads,
+    /// while the text under the separator is wrapped as it is typed, its
+    /// first line included; a fill asked for never joins the headers.
+    #[test]
+    fn a_draft_s_headers_are_not_wrapped_and_its_text_is() {
+        let mut pane = Pane::new().unwrap();
+        pane.place(
+            Rect {
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 64,
+            },
+            Surface::new(400, 64, Default::default()).unwrap(),
+        );
+        let mut draft = None;
+        let head = "From: me@example.com\nTo: you@example.com\nSubject:";
+        pane.edit(&mut draft, "d", || {
+            format!("{head}\n{}\n\n", crate::submit::SEPARATOR)
+        });
+        let tab = pane.tab().unwrap();
+        let text = |pane: &Pane| pane.editor().document(tab).unwrap().text().to_string();
+        let caret = |pane: &mut Pane, at: usize| {
+            pane.select(
+                tab,
+                Selection {
+                    anchor: at,
+                    caret: at,
+                },
+            );
+        };
+        let words = |pane: &mut Pane| {
+            for _ in 0..30 {
+                for chord in ["Space", "w", "o", "r", "d"] {
+                    assert_eq!(pane.chord(chord), Outcome::Changed);
+                }
+            }
+        };
+        caret(&mut pane, head.len());
+        words(&mut pane);
+        let subject = " word".repeat(30);
+        let body = format!("{head}{subject}\n{}\n", crate::submit::SEPARATOR).len();
+        assert_eq!(
+            text(&pane),
+            format!("{head}{subject}\n{}\n\n", crate::submit::SEPARATOR)
+        );
+        assert_eq!(pane.chord("M-q"), Outcome::Ignored);
+        // The first line of text, straight after the separator.
+        caret(&mut pane, body);
+        assert_eq!(pane.chord("x"), Outcome::Changed);
+        words(&mut pane);
+        let written = text(&pane);
+        let (headers, typed) = written.split_at(body);
+        assert!(headers.ends_with("--\n"), "{headers}");
+        assert!(typed.trim_end().lines().count() > 1, "{typed}");
+        assert!(typed.lines().all(|line| line.len() <= 72), "{typed}");
+        let sent = crate::submit::parse_draft(&written).unwrap();
+        assert_eq!(sent.subject, subject.trim());
+        // Filled as one paragraph with the headers over it, all of them
+        // would be: nothing is.
+        assert_eq!(pane.chord("M-q"), Outcome::Ignored);
+        caret(&mut pane, body);
+        assert_eq!(pane.chord("Return"), Outcome::Changed);
+        assert_eq!(pane.chord("M-q"), Outcome::Changed);
+        assert!(text(&pane).starts_with(headers));
+        // Back in the headers they are left alone again.
+        caret(&mut pane, head.len());
+        words(&mut pane);
+        assert_eq!(
+            crate::submit::parse_draft(&text(&pane)).unwrap().subject,
+            " word".repeat(60).trim()
+        );
+        // Nor is a header wrapped by a key typed over a selection that
+        // starts in it and ends in the text.
+        let written = text(&pane);
+        let subject = written.find("\n--").unwrap();
+        let end = body_start(&written) + 1;
+        pane.select(
+            tab,
+            Selection {
+                anchor: subject,
+                caret: end,
+            },
+        );
+        assert_eq!(pane.chord("Space"), Outcome::Changed);
+        assert_eq!(
+            text(&pane),
+            format!("{} {}", &written[..subject], &written[end..])
+        );
+    }
+
+    #[test]
+    fn a_draft_s_text_begins_after_the_separator_or_the_first_empty_line() {
+        let sep = crate::submit::SEPARATOR;
+        assert_eq!(body_start(&format!("To: a\n\n{sep}\nhi")), 8 + sep.len());
+        assert_eq!(body_start(&format!("To: a\n{sep}")), 7 + sep.len());
+        assert_eq!(body_start("To: a\n\nhi\n\nho"), 7);
+        assert_eq!(body_start("To: a"), 6);
+        assert_eq!(body_start(""), 1);
+        let long = "x\n".repeat(HEADER_BYTES);
+        assert!(body_start(&long) <= HEADER_BYTES + 2);
     }
 
     /// A draft is loaded once for its key, editable and auto-filled; the

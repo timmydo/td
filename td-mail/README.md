@@ -301,7 +301,10 @@ already be private and must not itself be a symlink. Files are mode 0600.
 These checks are not protection against a hostile ancestor-directory owner.
 
 The retained file is then opened in the window, in td-ui's editor
-pane, editable, with paragraphs filled as they are typed: C-s writes
+pane, editable, with paragraphs filled as they are typed below the
+`--text follows this line--` line (M-q fills one again; the headers above
+it are never wrapped, so a long Subject or To stays one line, and M-q does
+nothing there or in text with no empty line between): C-s writes
 what is in the window over the file, whole or not at all (a private
 sibling is written and renamed over the draft, so a write that fails
 leaves the draft as it was, and a symlink put at the path is replaced

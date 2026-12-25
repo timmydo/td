@@ -219,11 +219,11 @@ fn unfold_headers(lines: &[&str]) -> Result<Vec<(String, String, usize)>, DraftE
             continue;
         }
         let Some((name, value)) = line.split_once(':') else {
-            return refuse(format!("line {number}: not a header: {}", line.trim()));
+            return refuse(format!("line {number} is above the message text but does not begin with To:, Cc:, Subject: or another header: {}", line.trim()));
         };
         let name = name.trim();
         if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return refuse(format!("line {number}: not a header: {}", line.trim()));
+            return refuse(format!("line {number} is above the message text but does not begin with To:, Cc:, Subject: or another header: {}", line.trim()));
         }
         headers.push((name.to_string(), value.trim().to_string(), number));
     }
@@ -803,7 +803,7 @@ mod tests {
         );
         assert_eq!(
             refused(&format!("{head}not a header\n{sep}")),
-            "line 3: not a header: not a header"
+            "line 3 is above the message text but does not begin with To:, Cc:, Subject: or another header: not a header"
         );
     }
 
