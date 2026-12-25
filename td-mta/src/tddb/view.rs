@@ -10,7 +10,7 @@ use crate::{
     format::{row::BlobRow, Sequence},
     ids::{AccountId, BlobId, EmailId, MailboxId, ThreadId},
     mailbox_response::MailboxCounts,
-    ports::{BlobReader, Error, ViewIdentity},
+    ports::{BlobReader, Error, ThreadEmail, ThreadEmails, ViewIdentity},
     sender_authentication::{stored, trace_name, Results},
     storage::{
         mailboxes::{self, Mailbox, MAX_MAILBOXES},
@@ -28,6 +28,8 @@ use td_mta_schema::{
     snapshot::{self, rows, singleton},
     write::{Role, Writer},
 };
+
+mod history;
 
 /// The most emails one query for their stored values takes.
 const EMAILS: usize = 16;
@@ -519,6 +521,59 @@ impl View<'_, '_> {
 
     pub(crate) fn email(&mut self, email: EmailId) -> Result<Option<EmailMetadata>, Error> {
         Ok(self.stored(email)?.map(|stored| stored.email))
+    }
+
+    /// The emails of a conversation after `after`, the oldest first.
+    pub(crate) fn thread_emails(
+        &mut self,
+        thread: ThreadId,
+        after: Option<ThreadEmail>,
+        maximum: usize,
+    ) -> Result<Option<ThreadEmails>, Error> {
+        self.keep(|view| {
+            let (identity, last) = (view.identity, view.last());
+            let account = Value::Bytes(identity.account.as_bytes());
+            let key = Value::Bytes(thread.as_bytes());
+            let known = singleton(
+                view.db,
+                "thread_state",
+                &[account, key].map(Arg::Value),
+                |row| sequence_within(row, 0, last),
+            )?;
+            if known.is_none() {
+                return Ok(None);
+            }
+            let mut list = ThreadEmails {
+                identity,
+                thread,
+                emails: td_alloc::with_capacity_in(view.budget, maximum).map_err(capacity)?,
+                has_more: false,
+            };
+            let mut range = Range {
+                lower: i64::MIN,
+                upper: i64::MAX,
+            };
+            let from = match after {
+                None => Some([0; 16]),
+                Some(after) => range.resume((after.received_at, *after.email.as_bytes())),
+            };
+            let Some(from) = from else {
+                return Ok(Some(list));
+            };
+            let args = [account, key, Value::Time(range.lower), Value::Bytes(&from)];
+            rows(view.db, "thread_emails", &args.map(Arg::Value), |row| {
+                sequence_within(row, 2, last)?;
+                list.has_more = list.emails.len() == maximum;
+                if !list.has_more {
+                    list.emails.push(ThreadEmail {
+                        received_at: time(row, 1)?,
+                        email: EmailId::from_bytes(id(row, 0)?),
+                    });
+                }
+                Ok(())
+            })?;
+            Ok(Some(list))
+        })
     }
 
     /// The folders of `email` after `after`, and whether there are more.

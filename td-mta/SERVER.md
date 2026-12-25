@@ -25,10 +25,10 @@ to. Until `td-mta serve` runs on td-db:
   from the last main commit that holds that service with its deploy tool,
   or from the revision the server runs;
 - the code for td-db is not called by `td-mta serve`. It receives messages
-  and answers JMAP requests that read folders and messages, mark, move and
-  delete messages, and make and remove folders. It does not yet search text,
-  report changes, threads or submissions, keep drafts, take uploads, send,
-  renew certificates or offer operator commands;
+  and answers JMAP requests that read folders, messages and conversations,
+  report what changed, mark, move and delete messages, and make and remove
+  folders. It does not yet search text, keep drafts, take uploads, send,
+  report submissions, renew certificates or offer operator commands;
 - a full account is refused when the sender names it, and the others still
   receive the message. When an account turns out to be full only after the
   message has arrived, the message is refused for all its accounts,

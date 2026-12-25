@@ -381,6 +381,71 @@ fn a_move_and_a_deletion_at_once_never_delete_a_moved_email() {
 }
 
 #[test]
+fn another_device_learns_what_changed() {
+    let site = Site::new();
+    for _ in 0..3 {
+        deliver(site.service(), TO, MESSAGE);
+    }
+    let (inbox, mail) = (inbox(), emails(&site));
+    let states = ["Mailbox", "Email", "Thread"].map(|kind| {
+        let get = format!("{kind}/get");
+        let answer = ask(site.service(), &site.phone, &get, json!({"ids": []}));
+        (kind, answer["state"].clone())
+    });
+    let changes = |index: usize, most: u32| {
+        let (kind, state) = &states[index];
+        let args = json!({"sinceState": state, "maxChanges": most});
+        ask(
+            site.service(),
+            &site.phone,
+            &format!("{kind}/changes"),
+            args,
+        )
+    };
+    for index in 0..3 {
+        let none = changes(index, 10);
+        assert_eq!(none["oldState"], none["newState"], "{none}");
+    }
+    let friends = folder(&site, "Friends");
+    let update = |patch| set(&site, &site.password, json!({"update": {&mail[0]: patch}}));
+    update(json!({"keywords/$seen": true}));
+    update(json!({"mailboxIds": {friends.as_str(): true}}));
+    set(&site, &site.password, json!({"destroy": [&mail[1]]}));
+
+    let found = changes(1, 10);
+    assert_eq!(found["created"], json!([]));
+    assert_eq!(found["updated"], json!([&mail[0]]));
+    assert_eq!(found["destroyed"], json!([&mail[1]]));
+    assert_eq!(found["hasMoreChanges"], json!(false));
+    let folders = changes(0, 10);
+    assert_eq!(folders["created"], json!([friends]));
+    assert_eq!(folders["updated"], json!([inbox]));
+    assert_eq!(changes(2, 10)["updated"].as_array().unwrap().len(), 1);
+
+    // One at a time ends in the same state.
+    let first = changes(1, 1);
+    assert_eq!(first["hasMoreChanges"], json!(true));
+    let args = json!({"sinceState": first["newState"], "maxChanges": 1});
+    let rest = ask(site.service(), &site.phone, "Email/changes", args);
+    assert_eq!(rest["destroyed"], json!([&mail[1]]));
+    assert_eq!(rest["newState"], found["newState"]);
+}
+
+#[test]
+fn changes_are_read_past_one_page_of_them() {
+    const MANY: usize = 150;
+    let site = Site::new();
+    let since = ask(site.service(), &site.phone, "Email/get", json!({"ids": []}));
+    for _ in 0..MANY {
+        deliver(site.service(), TO, MESSAGE);
+    }
+    let args = json!({"sinceState": since["state"]});
+    let found = ask(site.service(), &site.phone, "Email/changes", args);
+    assert_eq!(found["created"].as_array().unwrap().len(), MANY, "{found}");
+    assert_eq!(found["hasMoreChanges"], json!(false));
+}
+
+#[test]
 fn emails_in_very_many_folders_are_marked_and_deleted() {
     const FOLDERS: usize = 250;
     let site = Site::new();

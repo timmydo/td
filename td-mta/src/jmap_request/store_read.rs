@@ -1,8 +1,8 @@
-//! JMAP methods over the td-db store. Searching text, changes, threads and
-//! submissions are not served from it yet.
+//! JMAP methods over the td-db store. Searching text and submissions are not
+//! served from it yet.
 use super::{
-    admit_body, email_get, mailbox_get::storage, response, run_inner, Completed, EmailOutput,
-    Error, MailRead, Profile, ResponseRetention,
+    admit_body, email_get, mailbox_get::storage, object_changes, response, run_inner, Completed,
+    EmailOutput, Error, MailRead, Profile, ResponseRetention,
 };
 use crate::{
     email_response::{EmailMetadata, EmailValues, Source, Stored},
@@ -162,20 +162,20 @@ impl MailRead for View<'_, '_> {
     }
     fn changes(
         &mut self,
-        _: DataType,
-        _: DataState,
-        _: usize,
-        _: &mut dyn FnMut() -> Result<(), ports::Error>,
+        kind: DataType,
+        since: DataState,
+        maximum: usize,
+        before_poll: &mut dyn FnMut() -> Result<(), ports::Error>,
     ) -> Result<crate::jmap_changes::Page, Error> {
-        Err(Error::CannotCalculateChanges)
+        View::changes(self, kind, since, maximum, before_poll).map_err(object_changes::changes)
     }
     fn thread_emails(
         &mut self,
-        _: ThreadId,
-        _: Option<ports::ThreadEmail>,
-        _: usize,
+        thread: ThreadId,
+        after: Option<ports::ThreadEmail>,
+        maximum: usize,
     ) -> Result<Option<ports::ThreadEmails>, Error> {
-        Err(Error::UnknownMethod)
+        View::thread_emails(self, thread, after, maximum).map_err(storage)
     }
     fn email_body(
         &mut self,

@@ -586,16 +586,22 @@ fn a_message_received_by_smtp_is_read_by_jmap() {
     assert_eq!(second["subject"], json!("Re: Lunch"));
     assert_eq!(second["threadId"], first["threadId"]);
 
-    // What td-db cannot answer yet says so, and the rest still answers.
+    let (state, second) = (emails["state"].clone(), second["id"].clone());
+    let thread = first["threadId"].clone();
+    deliver(site.service(), &["alice@example.test"], MESSAGE);
     let answers = jmap(
         &site,
         json!([
-            ["Email/changes", {"accountId": account, "sinceState": emails["state"]}, "0"],
-            ["Mailbox/get", {"accountId": account, "ids": []}, "1"]
+            ["Email/changes", {"accountId": account, "sinceState": state}, "0"],
+            ["Mailbox/get", {"accountId": account, "ids": []}, "1"],
+            ["Thread/get", {"accountId": account, "ids": [thread]}, "2"],
         ]),
     );
-    assert_eq!(answers[0]["type"], json!("cannotCalculateChanges"));
+    let created = answers[0]["created"].as_array().unwrap();
+    assert_eq!((created.len(), &answers[0]["updated"]), (1, &json!([])));
     assert_eq!(answers[1]["list"], json!([]));
+    let together = answers[2]["list"][0]["emailIds"].as_array().unwrap();
+    assert_eq!(together[1..], [second, created[0].clone()]);
 }
 
 #[test]
