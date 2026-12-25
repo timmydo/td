@@ -2,9 +2,9 @@
 use crate::postgres_probe::Client;
 use crate::{
     device_credentials::{
-        self, Credential, DevicePassword, Presented, DEVICE_CAPACITY, DEVICE_RECORDS,
+        self, operation, DeviceError, Presented, DEVICE_CAPACITY, DEVICE_RECORDS,
     },
-    ids::{AccountId, DeviceId, DeviceOperationId, StoreEpoch},
+    ids::{AccountId, DeviceId, StoreEpoch},
     postgres_probe::{self, Request},
     postgres_schema,
 };
@@ -13,9 +13,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant, SystemTime},
+    time::Instant,
 };
-use td_crypto::{Crypto, Digest, Entropy, Provider, SystemEntropy};
 
 #[path = "postgres_device_list.rs"]
 mod listing;
@@ -41,149 +40,38 @@ pub enum Error {
 /// A revoked device row is deleted once its revocation, stamped by the database
 /// clock, is older than this; no record then holds its credential.
 pub const REVOKED_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
-/// A Creation without a stored receipt is refused once this old. A retired row
-/// was revoked after it was inserted, so its Creation is over 30 days old and
-/// can never be published again.
-pub const CREATION_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+pub use operation::{Creation, Revocation, RevocationOutcome, CREATION_LIFETIME};
 
-/// When a Creation was prepared, on two clocks: the monotonic one misses
-/// suspend and snapshot-restore, which the wall clock counts.
-#[derive(Clone, Copy)]
-struct Clocks {
-    monotonic: Instant,
-    wall: SystemTime,
-}
-impl Clocks {
-    fn now() -> Self {
-        Self {
-            monotonic: Instant::now(),
-            wall: SystemTime::now(),
-        }
+fn preparation(error: DeviceError) -> Error {
+    match error {
+        DeviceError::Invalid => Error::Invalid,
+        DeviceError::Unavailable => Error::Crypto,
     }
 }
 
-/// Past `CREATION_LIFETIME` on either clock. A wall clock set backwards
-/// leaves the monotonic bound.
-fn stale(prepared: Clocks, now: Clocks) -> bool {
-    now.monotonic.saturating_duration_since(prepared.monotonic) > CREATION_LIFETIME
-        || now
-            .wall
-            .duration_since(prepared.wall)
-            .is_ok_and(|age| age > CREATION_LIFETIME)
-}
-
-/// Retain before publication, including after an uncertain response. The
-/// password is intentionally neither Debug nor Clone and is never sent to SQL.
-pub struct Creation {
-    epoch: StoreEpoch,
-    account: AccountId,
-    credential: Credential,
-    password: DevicePassword,
-    label: String,
-    created: i64,
-    digest: [u8; 32],
-    prepared: Clocks,
-}
-impl Creation {
-    pub fn device_id(&self) -> DeviceId {
-        self.credential.id
-    }
-    pub fn password(&self) -> &[u8] {
-        self.password.expose()
-    }
-}
-
-/// Prepare once; retaining the same value preserves the creation identity and
-/// request digest across uncertainty. Preparation does not contact a database.
 pub fn prepare_creation(
     epoch: StoreEpoch,
     account: AccountId,
     label: &str,
     created_ms: u64,
 ) -> Result<Creation, Error> {
-    device_credentials::valid_label(label).map_err(|_| Error::Invalid)?;
-    let created = i64::try_from(created_ms).map_err(|_| Error::Invalid)?;
-    let mut entropy = SystemEntropy::try_new().map_err(|_| Error::Crypto)?;
-    let (credential, password) =
-        device_credentials::generate(account, &mut entropy).map_err(|_| Error::Crypto)?;
-    let digest = hash(&[
-        b"td-mta PostgreSQL device creation v1\0",
-        epoch.as_bytes(),
-        account.as_bytes(),
-        credential.id.as_bytes(),
-        &credential.salt,
-        &credential.verifier,
-        &created.to_be_bytes(),
-        label.as_bytes(),
-    ])?;
-    Ok(Creation {
-        epoch,
-        account,
-        credential,
-        password,
-        label: label.into(),
-        created,
-        digest,
-        prepared: Clocks::now(),
-    })
+    operation::prepare_creation(epoch, account, label, created_ms).map_err(preparation)
 }
 
-/// Contains only public operation metadata and its request digest.
-#[derive(Clone, Copy)]
-pub struct Revocation {
-    epoch: StoreEpoch,
-    account: AccountId,
-    device: DeviceId,
-    id: DeviceOperationId,
-    digest: [u8; 32],
-}
-impl Revocation {
-    pub fn operation_id(&self) -> DeviceOperationId {
-        self.id
-    }
-}
 pub fn prepare_revocation(
     epoch: StoreEpoch,
     account: AccountId,
     device: DeviceId,
     revoked_ms: u64,
 ) -> Result<Revocation, Error> {
-    let revoked = i64::try_from(revoked_ms).map_err(|_| Error::Invalid)?;
-    let mut id = [0; 16];
-    SystemEntropy::try_new()
-        .and_then(|mut entropy| entropy.fill(&mut id))
-        .map_err(|_| Error::Crypto)?;
-    let id = DeviceOperationId::from_bytes(id);
-    let digest = hash(&[
-        b"td-mta PostgreSQL device revocation v1\0",
-        epoch.as_bytes(),
-        account.as_bytes(),
-        device.as_bytes(),
-        id.as_bytes(),
-        &revoked.to_be_bytes(),
-    ])?;
-    Ok(Revocation {
-        epoch,
-        account,
-        device,
-        id,
-        digest,
-    })
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RevocationOutcome {
-    /// This exact retained operation has a durable receipt.
-    Recorded,
-    /// Another operation already revoked this device. This call wrote nothing.
-    AlreadyRevoked,
+    operation::prepare_revocation(epoch, account, device, revoked_ms).map_err(preparation)
 }
 
 struct CreationRow {
     id: DeviceId,
     salt: [u8; 32],
     verifier: [u8; 32],
-    label: String,
+    label: operation::Label,
     created: i64,
     digest: [u8; 32],
     stale: bool,
@@ -206,10 +94,10 @@ pub fn publish_creation(
         id: creation.credential.id,
         salt: creation.credential.salt,
         verifier: creation.credential.verifier,
-        label: creation.label.clone(),
+        label: creation.label,
         created: creation.created,
         digest: creation.digest,
-        stale: stale(creation.prepared, Clocks::now()),
+        stale: creation.stale(),
     };
     mutate(
         request,
@@ -331,7 +219,7 @@ fn create(client: &Client, account: AccountId, row: CreationRow) -> Result<Chang
     }
     let written = client.execute("INSERT INTO td_mta.devices (account,id,salt,verifier,label,created_at,creation_digest) VALUES ($1,$2,$3,$4,$5,$6,$7)",
         &[&account.as_bytes().as_slice(), &row.id.as_bytes().as_slice(), &row.salt.as_slice(),
-        &row.verifier.as_slice(), &row.label, &row.created, &row.digest.as_slice()]).map_err(|_| Error::Database)?;
+        &row.verifier.as_slice(), &row.label.as_str(), &row.created, &row.digest.as_slice()]).map_err(|_| Error::Database)?;
     if written != 1 {
         return Err(Error::Invalid);
     }
@@ -422,25 +310,8 @@ pub(crate) fn event_stamp(
     principal: crate::http_auth::Principal,
     credential: crate::http_auth::EventCredential<Presented>,
 ) -> Result<Option<[u8; 32]>, Error> {
-    use crate::http_auth::EventCredential;
-    let (salt, verifier, active) = credential_row(client, principal.account, principal.device)?;
-    let stamp = hash(&[
-        b"td-mta event credential v1",
-        principal.account.as_bytes(),
-        principal.device.as_bytes(),
-        &salt,
-        &verifier,
-    ])?;
-    let matched = match credential {
-        EventCredential::Password(presented) => {
-            presented.id() == principal.device
-                && presented
-                    .matches(principal.account, &salt, &verifier)
-                    .map_err(|_| Error::Crypto)?
-        }
-        EventCredential::Continued(expected) => Provider.equal_digest(&stamp, &expected),
-    };
-    Ok((active && matched).then_some(stamp))
+    let row = credential_row(client, principal.account, principal.device)?;
+    operation::event_stamp(principal, credential, row).map_err(preparation)
 }
 fn credential_row(
     client: &Client,
@@ -464,42 +335,4 @@ fn credential_row(
     } else {
         ([0; 32], [0; 32], false)
     })
-}
-
-fn hash(parts: &[&[u8]]) -> Result<[u8; 32], Error> {
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for part in parts {
-        hash.update(part).map_err(|_| Error::Crypto)?;
-    }
-    hash.finish().map_err(|_| Error::Crypto)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn creations_go_stale_after_their_lifetime_on_either_clock() {
-        let prepared = Clocks::now();
-        let after = |monotonic: Duration, wall: Duration| Clocks {
-            monotonic: prepared.monotonic + monotonic,
-            wall: prepared.wall + wall,
-        };
-        let over = CREATION_LIFETIME + Duration::from_millis(1);
-        let zero = Duration::ZERO;
-        assert!(!stale(prepared, prepared));
-        assert!(!stale(
-            prepared,
-            after(CREATION_LIFETIME, CREATION_LIFETIME)
-        ));
-        assert!(stale(prepared, after(over, zero)));
-        // Suspend or snapshot-restore: only the wall clock moved on.
-        assert!(stale(prepared, after(zero, over)));
-        // A wall clock set backwards, or an earlier sample, stays fresh.
-        let earlier = Clocks {
-            monotonic: prepared.monotonic,
-            wall: prepared.wall - Duration::from_secs(3600),
-        };
-        assert!(!stale(prepared, earlier));
-        assert!(!stale(after(Duration::from_secs(1), zero), prepared));
-    }
 }

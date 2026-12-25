@@ -2752,7 +2752,7 @@ td-mta/src/postgres_configuration_store.rs	heap-owner	1
 td-mta/src/postgres_configuration_store.rs	unchecked-growth-or-clone	4
 td-mta/src/postgres_delivery_body.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_devices.rs	heap-owner	1
-td-mta/src/postgres_devices.rs	unchecked-growth-or-clone	2
+td-mta/src/postgres_devices.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_dispatch.rs	direct-reservation	1
 td-mta/src/postgres_dispatch.rs	heap-owner	4
 td-mta/src/postgres_dispatch.rs	unchecked-growth-or-clone	27

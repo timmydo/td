@@ -1,4 +1,5 @@
 //! Storage-neutral high-entropy app-password encoding and salted verifiers.
+pub(crate) mod operation;
 use crate::ids::{AccountId, DeviceId};
 use std::io;
 use td_crypto::{Crypto, Digest, Entropy, Provider};
