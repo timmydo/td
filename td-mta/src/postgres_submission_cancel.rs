@@ -219,26 +219,14 @@ pub fn prepare_frontend(
         .map_err(|_| Error::Crypto)?
         .fill(&mut operation)
         .map_err(|_| Error::Crypto)?;
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
-    for field in [
-        b"td-mta frontend cancel v1".as_slice(),
-        input.binding.epoch().as_bytes().as_slice(),
-        input.binding.account().as_bytes().as_slice(),
-        input.binding.profile().as_bytes(),
-        input.binding.selection().version.as_bytes().as_slice(),
-        &input.binding.selection().generation.to_be_bytes(),
-        input.device.as_bytes().as_slice(),
-        submission.as_bytes().as_slice(),
-        &operation,
-    ] {
-        hash.update(&(field.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(field).map_err(|_| Error::Crypto)?;
-    }
-    if let Some((_, sequence)) = input.expected {
-        hash.update(&sequence.to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-    }
+    let operation = SubmissionCancelId::from_bytes(operation);
+    let digest = crate::cancel_mutation::digest(
+        &input.binding.mutation_context(input.device),
+        submission,
+        operation,
+        input.expected.map(|(_, n)| n),
+    )
+    .map_err(|_| Error::Crypto)?;
     Ok(Cancellation {
         claim: None,
         binding: input.binding.clone(),
@@ -249,8 +237,8 @@ pub fn prepare_frontend(
             binding: input.binding.clone(),
             device: input.device,
         }),
-        operation: SubmissionCancelId::from_bytes(operation),
-        digest: hash.finish().map_err(|_| Error::Crypto)?,
+        operation,
+        digest,
     })
 }
 fn begin(

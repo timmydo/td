@@ -126,56 +126,36 @@ pub fn prepare_with_meter(
         hash.update(chunk).map_err(|_| Error::Crypto)?;
     }
     let body_digest = hash.finish().map_err(|_| Error::Crypto)?;
-    let mut hash = Provider.sha256().map_err(|_| Error::Crypto)?;
     let binding = input.binding();
-    let selection = binding.selection();
     let source = input.source();
-    for bytes in [
-        b"td-mta PostgreSQL submission v2".as_slice(),
-        binding.epoch().as_bytes().as_slice(),
-        binding.account().as_bytes().as_slice(),
-        &selection.generation.to_be_bytes(),
-        selection.version.as_bytes().as_slice(),
-        input.device().as_bytes().as_slice(),
-        input.identity().as_bytes().as_slice(),
-        source.email.as_bytes().as_slice(),
-        source.blob.as_bytes().as_slice(),
-        source.thread.as_bytes().as_slice(),
-        &source.body.length.to_be_bytes(),
-        &source.body.digest,
-        &source.identity.committed_sequence.number().to_be_bytes(),
-        &operation,
-        &id,
-        &blob,
-        &(input.bytes().len() as u64).to_be_bytes(),
-        &body_digest,
-        binding.submission_route().destination(),
-        &[u8::from(input.expected().is_some())],
-        &input.expected().unwrap_or(0).to_be_bytes(),
-        &(input.recipients().len() as u64).to_be_bytes(),
-    ] {
-        charge(clock, meter, deadline, bytes.len())?;
-        hash.update(bytes).map_err(|_| Error::Crypto)?;
-    }
-    for text in [
-        binding.profile(),
-        binding.submission_route().name(),
-        input.reverse_path(),
-    ]
-    .into_iter()
-    .chain(input.recipients())
-    {
-        charge(
-            clock,
-            meter,
-            deadline,
-            text.len().checked_add(8).ok_or(Error::Capacity)?,
-        )?;
-        hash.update(&(text.len() as u64).to_be_bytes())
-            .map_err(|_| Error::Crypto)?;
-        hash.update(text.as_bytes()).map_err(|_| Error::Crypto)?;
-    }
-    let request_digest = hash.finish().map_err(|_| Error::Crypto)?;
+    let identity = crate::submission_mutation::Identity {
+        identity: input.identity(),
+        email: source.email,
+        source_blob: source.blob,
+        thread: source.thread,
+        source_length: source.body.length,
+        source_digest: source.body.digest,
+        source_sequence: source.identity.committed_sequence.number(),
+        operation: SubmissionOperationId::from_bytes(operation),
+        submission: SubmissionId::from_bytes(id),
+        blob: BlobId::from_bytes(blob),
+        length: input.bytes().len() as u64,
+        body_digest,
+        expected: input.expected(),
+    };
+    let envelope = crate::submission_mutation::Envelope {
+        destination: binding.submission_route().destination(),
+        route: binding.submission_route().name(),
+        reverse_path: input.reverse_path(),
+    };
+    let request_digest = identity.digest(
+        &binding.mutation_context(input.device()),
+        envelope,
+        input.recipients(),
+        |n| charge(clock, meter, deadline, n),
+        Error::Crypto,
+        Error::Capacity,
+    )?;
     charge(clock, meter, deadline, 0)?;
     let interpretation = crate::postgres_mime_evidence::prepare_metered(
         input.bytes(),
