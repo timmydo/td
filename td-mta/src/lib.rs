@@ -96,6 +96,7 @@ pub mod https_api_storage;
 pub mod https_download;
 mod https_exchange;
 pub mod https_upload;
+mod https_upload_body;
 pub mod identity_catalog;
 pub mod ids;
 pub use td_mime::json_string;

@@ -2786,8 +2786,6 @@ td-mta/src/postgres_http_mailboxes.rs	direct-reservation	2
 td-mta/src/postgres_http_mailboxes.rs	unchecked-growth-or-clone	2
 td-mta/src/postgres_http_updates.rs	direct-reservation	4
 td-mta/src/postgres_http_updates.rs	unchecked-growth-or-clone	4
-td-mta/src/postgres_http_upload_receive.rs	direct-reservation	1
-td-mta/src/postgres_http_upload_receive.rs	unchecked-growth-or-clone	1
 td-mta/src/postgres_imports.rs	allocating-constructor	1
 td-mta/src/postgres_imports.rs	allocating-conversion	1
 td-mta/src/postgres_imports.rs	unchecked-growth-or-clone	6
