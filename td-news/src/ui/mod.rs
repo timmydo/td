@@ -43,6 +43,9 @@ const PAGE_ROWS: usize = 15;
 /// The status row once the worker's thread has ended.
 const WORKER_GONE: &str = "td-news can no longer save or refresh. Close it and open it again.";
 
+/// The status row for a refresh asked for under `--offline`.
+const OFFLINE: &str = "Offline: nothing is fetched. Start td-news without --offline to refresh.";
+
 /// What one rendering of an article's HTML, and the scan for its links,
 /// may read and build: at their worst, with the pane's copy, some 33 MB
 /// beyond the article itself, under the 128 MiB jail beside td-news's own
@@ -217,6 +220,8 @@ struct Current<'a> {
 
 struct App {
     view: View,
+    /// Under `--offline`, where no refresh is asked of the worker.
+    offline: bool,
     /// Whether `?` asked the window to show its key list.
     show_keys: bool,
     feeds: Vec<FeedRow>,
@@ -322,6 +327,7 @@ impl App {
         let pane = Controller::pane().map_err(|e| format!("document pane: {e}"))?;
         Ok(Self {
             view: View::FeedList,
+            offline,
             show_keys: false,
             feeds,
             selected_feed: 0,
@@ -750,30 +756,12 @@ impl App {
             Key::Enter => self.open_feed(cache),
             Key::Char('g') => {
                 self.reload_feeds_from_cache(cache);
-                match self.scope_for_selected_feed() {
-                    FeedScope::Feed(url) => {
-                        let feed_name = self
-                            .feeds
-                            .iter()
-                            .find(|f| f.url == url)
-                            .map(|f| f.name.as_str())
-                            .unwrap_or("feed");
-
-                        let _ = cmd_tx.send(BackendCommand::FetchFeed { url });
-                        self.status = format!("Refreshing {}...", feed_name).into();
-                    }
-                    FeedScope::All | FeedScope::Unread => {
-                        let _ = cmd_tx.send(BackendCommand::FetchAllFeeds);
-                        self.status = "Refreshing feeds...".into();
-                    }
-                }
+                self.status = self.refresh(&self.scope_for_selected_feed(), cmd_tx);
                 self.pending_redraw = true;
             }
             Key::Char('G') => {
                 self.reload_feeds_from_cache(cache);
-
-                let _ = cmd_tx.send(BackendCommand::FetchAllFeeds);
-                self.status = "Refreshing feeds...".into();
+                self.status = self.refresh(&FeedScope::All, cmd_tx);
                 self.pending_redraw = true;
             }
             Key::Char('u') if self.selected_feed != self.log_row_index() => {
@@ -781,6 +769,38 @@ impl App {
                 self.pending_redraw = true;
             }
             _ => {}
+        }
+    }
+
+    /// Asks the worker to fetch the scope's feeds, unless td-news is
+    /// offline; what the status row says of it.
+    fn refresh(
+        &self,
+        scope: &FeedScope,
+        commands: &mpsc::Sender<BackendCommand>,
+    ) -> std::borrow::Cow<'static, str> {
+        if self.offline {
+            return OFFLINE.into();
+        }
+        let (command, status) = match scope {
+            FeedScope::Feed(url) => {
+                let name = self
+                    .feeds
+                    .iter()
+                    .find(|feed| &feed.url == url)
+                    .map_or("feed", |feed| feed.name.as_str());
+                (
+                    BackendCommand::FetchFeed { url: url.clone() },
+                    format!("Refreshing {name}...").into(),
+                )
+            }
+            FeedScope::All | FeedScope::Unread => {
+                (BackendCommand::FetchAllFeeds, "Refreshing feeds...".into())
+            }
+        };
+        match commands.send(command) {
+            Ok(()) => status,
+            Err(_) => WORKER_GONE.into(),
         }
     }
 
@@ -887,25 +907,14 @@ impl App {
                 self.reload_feeds_from_cache(cache);
                 self.reload_articles(cache);
                 if let Some(scope) = self.selected_feed_scope.as_ref() {
-                    match scope {
-                        FeedScope::Feed(url) => {
-                            let _ = cmd_tx.send(BackendCommand::FetchFeed { url: url.clone() });
-                            self.status = "Refreshing feed...".into();
-                        }
-                        FeedScope::All | FeedScope::Unread => {
-                            let _ = cmd_tx.send(BackendCommand::FetchAllFeeds);
-                            self.status = "Refreshing feeds...".into();
-                        }
-                    }
+                    self.status = self.refresh(scope, cmd_tx);
                     self.pending_redraw = true;
                 }
             }
             Key::Char('G') => {
                 self.reload_feeds_from_cache(cache);
                 self.reload_articles(cache);
-
-                let _ = cmd_tx.send(BackendCommand::FetchAllFeeds);
-                self.status = "Refreshing feeds...".into();
+                self.status = self.refresh(&FeedScope::All, cmd_tx);
                 self.pending_redraw = true;
             }
             Key::Char('u') => {
@@ -3288,7 +3297,7 @@ pub(super) mod tests {
         let config = test_config();
         let mut app = App::new(&config, &cache, false).unwrap();
         app.selected_feed = 2;
-        let (tx, rx) = crate::backend::spawn(&config, cache.clone());
+        let (tx, rx) = crate::backend::spawn(&config, cache.clone(), false);
         let wait = Duration::from_secs(5);
         let mut automatic = accepted.recv_timeout(wait).unwrap();
         app.handle_key(Key::Char('g'), "g", &cache, &tx);
@@ -3319,6 +3328,40 @@ pub(super) mod tests {
             rx.recv_timeout(wait),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    /// Under `--offline` a refresh asks nothing of the worker and says so,
+    /// in both lists; without it a worker that is gone is said too.
+    #[test]
+    fn a_refresh_offline_or_without_a_worker_says_so() {
+        let dir = tempdir().unwrap();
+        let cache = Cache::open_at(dir.join("news.tdkv")).unwrap();
+        seed_cache(&cache, false);
+        for offline in [true, false] {
+            let mut app = App::new(&test_config(), &cache, offline).unwrap();
+            let (send, receive) = mpsc::channel();
+            for (chord, online) in [
+                ("g", "Refreshing feeds..."),
+                ("G", "Refreshing feeds..."),
+                ("Down", "Refreshing feeds..."),
+                ("Down", "Refreshing feeds..."),
+                ("g", "Refreshing Example Feed..."),
+                ("Return", "Refreshing Example Feed..."),
+                ("g", "Refreshing Example Feed..."),
+                ("G", "Refreshing feeds..."),
+            ] {
+                let input = Input::Key {
+                    chord,
+                    repeat: false,
+                };
+                app.input(input, &cache, &send);
+                assert_eq!(app.status, if offline { OFFLINE } else { online });
+            }
+            assert_eq!(receive.try_iter().count(), if offline { 0 } else { 5 });
+            drop(receive);
+            app.handle_key(Key::Char('g'), "g", &cache, &send);
+            assert_eq!(app.status, if offline { OFFLINE } else { WORKER_GONE });
+        }
     }
 
     /// A press on a list row selects it, the action bar's labels stand

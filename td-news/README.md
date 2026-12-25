@@ -88,6 +88,9 @@ shows and draw in the toolkit's palette.
 ## Usage
 
 - CLI executable: `td-news`
+- `--offline` fetches nothing, neither on the schedule nor when asked:
+  `g` shows what is stored and says so. Marks are saved as ever, and
+  `--fetch-and-quit` fetches all the same.
 
 - Main feed list includes virtual views:
 - `[All]` for all feeds combined

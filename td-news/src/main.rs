@@ -151,7 +151,7 @@ fn run() -> io::Result<()> {
 
     if opts.fetch_and_quit {
         let mut report_output = output(io::stderr())?;
-        let (cmd_tx, resp_rx) = backend::spawn(&config, cache.clone());
+        let (cmd_tx, resp_rx) = backend::spawn(&config, cache.clone(), false);
         if let Err(e) = cmd_tx.send(backend::BackendCommand::FetchAllFeeds) {
             log::error(format!("failed to request fetch-all: {}", e));
             let _ = writeln!(io::stderr().lock(), "Failed to start fetch: {}", e);
@@ -208,7 +208,7 @@ fn run() -> io::Result<()> {
     }
 
     let offline = opts.offline;
-    let (cmd_tx, resp_rx) = backend::spawn(&config, cache.clone());
+    let (cmd_tx, resp_rx) = backend::spawn(&config, cache.clone(), offline);
     let window_failed = match ui::run(&config, &cache, &cmd_tx, &resp_rx, offline) {
         Ok(()) => false,
         Err(e) => {

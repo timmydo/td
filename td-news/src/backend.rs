@@ -76,9 +76,13 @@ pub struct FeedRefreshReport {
     pub error: Option<String>,
 }
 
+/// Starts the worker: it saves marks and fetches, on its schedule and as
+/// asked, or under `offline` knows no feed, so that nothing makes it
+/// fetch one.
 pub fn spawn(
     config: &Config,
     cache: Cache,
+    offline: bool,
 ) -> (
     mpsc::Sender<BackendCommand>,
     mpsc::Receiver<BackendResponse>,
@@ -86,7 +90,11 @@ pub fn spawn(
     let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCommand>();
     let (resp_tx, resp_rx) = mpsc::channel::<BackendResponse>();
 
-    let feeds = config.feeds.clone();
+    let feeds = if offline {
+        Vec::new()
+    } else {
+        config.feeds.clone()
+    };
     let sync_interval = Duration::from_secs(config.ui.sync_interval_secs);
 
     std::thread::spawn(move || {
