@@ -2,8 +2,8 @@
 //! into the graphical session, opens the installer wizard, and a person's
 //! keys carry it through the destination and settings pages to the
 //! installation service's review, back, to a second review, and through
-//! the compositor's consent to an installed disk (td-install/INSTALLER.md
-//! increment 6, and increment 7's firmware boot of the medium).
+//! the compositor's consent to an installed disk (td-install/INSTALLER.md,
+//! "Evidence").
 //!
 //! The native run boots the same hybrid image as build-iso through the
 //! optical drive. A private EFI boot entry carries the autotest and setup

@@ -613,7 +613,7 @@ zeroed on drop and neither `Debug`, `Display` nor `Clone`.
 `td/disk-protector/pin/v1`, a zero byte and the PIN, returned whole in
 `AuthValue`, a zeroing owner that is neither `Debug`, `Display` nor
 `Clone`. Removing an authValue's trailing zero bytes where TPM 2.0 does
-is td-tpm's (td-tpm/DESIGN.md, "HMAC policy sessions"), not the
+is td-tpm's (td-tpm/DESIGN.md, "Salted and PIN-authorized sessions"), not the
 derivation's. The HMAC is td-fido's `hmac_sha256`, through td-tpm; this
 crate's other HMACs use its `hmac.rs` compiled by path at the crate
 root beside a mount of the engine's

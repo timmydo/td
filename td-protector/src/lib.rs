@@ -1,7 +1,7 @@
 //! td's device-bound disk protector policy over the shared td-tpm client:
 //! the first-boot and observed PCR policies, the protector secret, sealing
 //! and unsealing it, the PCR 12 release cap, the recovery key and the td
-//! LUKS2 tokens with their bounded header reader, the cryptsetup runner,
+//! LUKS2 tokens with their bounded header reader, the td-luks runner,
 //! the transition planner and the selector's release orchestration
 //! (DESIGN.md, td-install/ENCRYPTION.md "Device-bound default"); and the
 //! protected tier's PIN primitives, token codecs, lockout token

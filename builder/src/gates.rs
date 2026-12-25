@@ -2552,9 +2552,7 @@ mod tests {
         // including the guix td-builder package build (unlike the old
         // repo-tree-reading parser tests, which had to skip there).
         let set = load().unwrap();
-        // The cheap serial-first tier is currently EMPTY: its only members were the
-        // guix-oracle gates (eval/guix-dependence/guix-surface), retired under the
-        // keep/retire rule (AGENTS.md "Test the feature, not the possibility"). The
+        // The cheap serial-first tier is empty; the
         // scheduler handles an empty cheap pool — last_cheap is None, so heavy gates
         // carry no serial-barrier dep and start subject to the slot pool. A future
         // cheap gate may be added without touching this file.

@@ -3101,8 +3101,8 @@ mod tests {
         assert!(fixture.runtime_names(DEPLOY).is_empty());
     }
 
-    /// An application follows the runtime store's `current` (D2 in
-    /// WORKLOADS.md's landing): once the runtime moves, the generation no
+    /// An application follows the runtime store's `current`
+    /// (WORKLOADS.md, "Runtimes"): once the runtime moves, the generation no
     /// longer serves, and an offline revalidation against the new
     /// `current`, holding it while it validates, publishes the same
     /// application on it; a refusal is recorded and the launch has nothing.

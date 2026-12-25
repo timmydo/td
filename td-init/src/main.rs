@@ -1021,8 +1021,8 @@ mod confinement {
         );
     }
 
-    /// AGENTS.md confines `ioctl` by FLAG, not just by number: "restricted to
-    /// TIOCSCTTY" is one constant, and editing it keeps every name and number in
+    /// unsafe/td-init.md confines `ioctl` by FLAG, not just by number:
+    /// TIOCSCTTY is one constant, and editing it keeps every name and number in
     /// the roster intact — 0x540e to 0x5412 turns the terminal claim into
     /// TIOCSTI, which injects input into another session's terminal. The reboot
     /// magics are pinned for the same reason: a wrong magic is a reboot that

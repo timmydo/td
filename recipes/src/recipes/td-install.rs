@@ -8,7 +8,7 @@ use crate::types::{Recipe, Step};
 // build does not link. `sha256.rs` is the live installation's check of the ESP
 // kernel against the authenticated manifest. The device-bound service's TPM
 // probe and formatting run over the sibling crates td-protector, whose
-// cryptsetup runner formatting uses, and td-tpm (td-protector reaches
+// td-luks runner formatting uses, and td-tpm (td-protector reaches
 // td-json and td-luks, td-luks and td-tpm td-fido), each compiled first
 // as an rlib with the binary's profile and passed by `--extern`, as
 // td-boot passes td-tpm;

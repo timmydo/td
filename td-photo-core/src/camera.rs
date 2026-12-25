@@ -1,7 +1,7 @@
 //! The supported bodies: one entry per exact `Make` and `Model`, with the
 //! Adobe colour matrix from XYZ (D65) to camera space over 10000, the white
 //! level and the default black level. An unknown body is refused by name
-//! rather than developed with another body's colour (DESIGN.md, "Camera
+//! rather than developed with another body's colour (td-photo/DESIGN.md, "Camera
 //! table"). Adding one is a reviewed table entry with its source.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

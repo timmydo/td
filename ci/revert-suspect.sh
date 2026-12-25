@@ -7,7 +7,7 @@
 # agent sees a gate red on main, it runs this to revert the suspect onto a
 # heal/revert-<sha> branch, pushed to origin and landed as usual.
 #
-# A landing REPLAYS a branch's commits (AGENTS.md "Parallel work"), so it can put
+# A landing REPLAYS a branch's commits (DEVELOPMENT.md "Landing"), so it can put
 # several on main and HEAD is not automatically the suspect: name it with --ref
 # once `git log` says which increment broke the gate. The default stays HEAD
 # because the last commit is the common case, not because a landing is one

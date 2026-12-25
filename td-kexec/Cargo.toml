@@ -31,8 +31,8 @@ path = "src/main.rs"
 # the same source is an independently `cargo clippy`/`cargo test`-able crate.
 
 # unsafe is confined in SOURCE, not here: src/main.rs `#![deny(unsafe_code)]`s the
-# whole crate and scopes a `#[allow]` to `syscall5` — the ONLY unsafe in td outside
-# builder/src/sys.rs (a recorded AGENTS.md amendment). Compiler-enforced, so an
+# whole crate and scopes a `#[allow]` to `syscall5`, recorded in
+# unsafe/td-kexec.md. Compiler-enforced, so an
 # `unsafe` added anywhere else reds the build; no crate-wide allow to override it.
 
 [lints.clippy]

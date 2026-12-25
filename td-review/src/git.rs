@@ -35,7 +35,7 @@ pub const NO_PUSH: &str = "no_push";
 pub const SKIP_PUSH_ALL: &str = "skipPushAll";
 
 /// The suffix marking a workstream branch that outlives its own landings
-/// (AGENTS.md, "Parallel work"). Landing one does not finish it: the agent
+/// (DEVELOPMENT.md, "Choose the branch lifetime"). Landing one does not finish it: the agent
 /// rebases onto the new base and keeps going, so the automatic post-push sweep
 /// must leave it alone even though its commits are provably published.
 pub const ROLLING: &str = "-rolling";
@@ -722,7 +722,7 @@ impl Git {
     /// same empty input as every other one, and `--cherry-pick` drops the
     /// branch's against ANY empty commit the base happens to carry — a
     /// different commit, with a different message, that is no copy of it. td's
-    /// own workflow parks a handover in exactly such a commit (AGENTS.md's
+    /// own workflow parks a handover in exactly such a commit (DEVELOPMENT.md's
     /// `Next:` block, which lives in a commit message because nothing untracked
     /// survives a fresh worktree), and this repo's main already carries an empty
     /// commit to collide with. So a patch id cannot vouch for one, and the

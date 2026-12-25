@@ -1,7 +1,7 @@
 //! Terminal mode and size — the only module that knows what a `termios` byte means.
 //!
 //! `sys.rs` hands the kernel opaque buffers; the field offsets live HERE, next to
-//! the read-back that checks them, for the reason AGENTS.md gives for preferring
+//! the read-back that checks them, for the reason unsafe/td-init.md gives for preferring
 //! `LOOP_SET_FD` over `LOOP_CONFIGURE`: a field at the wrong offset is a kernel
 //! operation invisible at the call site.
 //!

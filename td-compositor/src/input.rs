@@ -16563,7 +16563,7 @@ mod tests {
         [&[0x9a][..], state, b"\x06tester\x09td-laptop\x00\x00\x00"].concat()
     }
 
-    /// TOKEN-LOGIN.md's D13: on a lock surface whose state is unavailable
+    /// TOKEN-LOGIN.md, "Session lock": on a lock surface whose state is unavailable
     /// the chord opens attention on the cause's rows and sends no `1b`,
     /// for every cause; the lifetime selects nothing more, and Escape
     /// returns to the lock surface. A state that could not be read
@@ -16615,7 +16615,7 @@ mod tests {
         }
     }
 
-    /// TOKEN-LOGIN.md's D14: a locked session whose state becomes
+    /// TOKEN-LOGIN.md, "Session lock": a locked session whose state becomes
     /// unenrolled stays locked for the rest of its generation. Its rows
     /// say `NO LOGIN KEYS ENROLLED`, and so does the chord, which sends no
     /// `1b`, so nothing on the lock surface can unlock it.
@@ -16759,7 +16759,7 @@ mod tests {
         }
     }
 
-    /// TOKEN-LOGIN.md's D10: the direct development profile leaves
+    /// TOKEN-LOGIN.md, "Session lock": the direct development profile leaves
     /// `Super+l` as it was, the client's, whatever an answer says.
     #[test]
     fn super_l_is_the_clients_in_the_direct_profile() {
@@ -16979,7 +16979,7 @@ mod tests {
         assert!(seat.glass() == seat.lock_surface());
     }
 
-    /// TOKEN-LOGIN.md's D12: a lock while a lifetime is open ends it first,
+    /// TOKEN-LOGIN.md, "Session lock": a lock while a lifetime is open ends it first,
     /// as Escape does. Before the commit the operation is cancelled; after
     /// it the screen drains and root's result is never shown; in a login
     /// unlock's lifetime even a committed unlock leaves the session locked.
@@ -18180,7 +18180,7 @@ mod tests {
         assert!(seat.glass() == seat.lock_surface());
     }
 
-    /// TOKEN-LOGIN.md's D12 through a lid close and a resume: a lock while
+    /// TOKEN-LOGIN.md, "Session lock", through a lid close and a resume: a lock while
     /// a lifetime is open ends it as Escape does. Before an unlock's commit
     /// it is cancelled with `15`; after it, with a key held, the screen
     /// drains, root's `06` unlocks nothing and its result is never shown.
@@ -18630,7 +18630,7 @@ mod tests {
         (client, root)
     }
 
-    /// D12 for a key-management lifetime, which C9 left to the lid and
+    /// The same for a key-management lifetime at a lid close and a
     /// resume: a removal open when either comes is cancelled with `15`
     /// before its commit; after its commit the screen drains under
     /// Escape's screen, root's success is never shown, and the session

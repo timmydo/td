@@ -42,8 +42,8 @@ td-source-scan = { path = "../td-source-scan" }
 # unsafe is confined in SOURCE, not here: src/main.rs `#![deny(unsafe_code)]`s the
 # whole crate and src/sys.rs scopes a `#[allow]` to `syscall5` — the one raw
 # syscall body, through which the twelve amended syscalls go. This is the THIRD
-# target-side unsafe surface after td-kexec and td-netd (a recorded AGENTS.md
-# amendment). The `deny` reds an added `unsafe`, but a module can demote that
+# target-side unsafe surface after td-kexec and td-netd (recorded in
+# unsafe/td-init.md). The `deny` reds an added `unsafe`, but a module can demote that
 # lint without using `unsafe` at all, so `main.rs`'s confinement tests are the
 # real enforcement: they pin the syscall roster, every call site, the one asm
 # body, and the lint's own level — none of which the compiler checks.

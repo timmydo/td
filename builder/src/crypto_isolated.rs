@@ -499,7 +499,7 @@ fn split_mail_debug_architecture(receipt: &mut String, architecture: Architectur
 }
 
 /// td-primitives routines whose compiled form must hold no conditional
-/// branch at all, by demangled name (td-crypto/DESIGN.md, "Compiled
+/// branch at all, by demangled name (td-crypto/PORTABLE.md, "Compiled
 /// constant-time form"). Each is `#[inline(never)]` in td-primitives, so its
 /// symbol is the body that runs, and must be a symbol of the receiver: a
 /// rename, or an inlining that leaves no symbol, fails rather than shrinking
