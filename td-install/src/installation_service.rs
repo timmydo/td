@@ -551,7 +551,7 @@ impl<H: Host, E: Execute<H::Claim>> Service<H, E> {
         let review = match consent_review(plan) {
             Ok(review) => review,
             Err(error) => {
-                let _ = writeln!(io::stderr(), "td-install serve: consent: {error}");
+                crate::tell(format_args!("td-install serve: consent: {error}"));
                 return Reply::Refused(Refusal::ConsentUnavailable);
             }
         };
@@ -823,7 +823,7 @@ where
                 service.consent = true;
             }
             Err(error) => {
-                let _ = writeln!(io::stderr(), "td-install serve: consent: {error}");
+                crate::tell(format_args!("td-install serve: consent: {error}"));
                 let _ = opened.shutdown(Shutdown::Both);
             }
         }
@@ -883,14 +883,14 @@ where
                     } else {
                         let done = events.clone();
                         if let Err(error) = spawn("execution", move || run(start, &done)) {
-                            let _ = writeln!(io::stderr(), "td-install serve: execution: {error}");
+                            crate::tell(format_args!("td-install serve: execution: {error}"));
                             service.finished(Err(Failure::WriteFailed));
                         }
                     }
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = writeln!(io::stderr(), "td-install serve: consent: {error}");
+                    crate::tell(format_args!("td-install serve: consent: {error}"));
                     end_consent(&mut service, &mut channel);
                 }
             },
@@ -1089,7 +1089,7 @@ fn read_consent(mut channel: UnixStream, events: &mpsc::Sender<Event>) {
             // td-authd closed between frames.
             Ok(None) => break,
             Err(error) => {
-                let _ = writeln!(io::stderr(), "td-install serve: consent: {error}");
+                crate::tell(format_args!("td-install serve: consent: {error}"));
                 break;
             }
         }

@@ -1033,11 +1033,27 @@ impl LiveHost {
     }
 }
 
+/// One line of serve's on standard error, the console in live media.
+fn tell(text: std::fmt::Arguments<'_>) {
+    let _ = write_line(&mut io::stderr(), text);
+}
+
+/// `text` and its line end in one write, cut at the buffer's length: a
+/// line written in pieces lets another program's line into its middle.
+fn write_line(out: &mut impl Write, text: std::fmt::Arguments<'_>) -> io::Result<()> {
+    let mut line = [b'\n'; 1024];
+    let left = line.split_last_mut().map_or(0, |(_, mut room)| {
+        let _ = room.write_fmt(text);
+        room.len()
+    });
+    out.write_all(line.get(..line.len() - left).unwrap_or(&line))
+}
+
 fn refuse(
     refusal: installation_protocol::Refusal,
     cause: impl std::fmt::Display,
 ) -> installation_protocol::Refusal {
-    let _ = writeln!(io::stderr(), "td-install serve: {refusal:?}: {cause}");
+    tell(format_args!("td-install serve: {refusal:?}: {cause}"));
     refusal
 }
 
@@ -1902,10 +1918,9 @@ impl LiveExecution {
         // A convenience, so a file td-netd cannot have written stays behind
         // rather than failing the installation.
         let wifi = read_wifi_networks(&self.root, WIFI_OWNERS).unwrap_or_else(|error| {
-            let _ = writeln!(
-                io::stderr(),
+            tell(format_args!(
                 "td-install serve: saved Wi-Fi networks not carried: {error}"
-            );
+            ));
             None
         });
         let mkfs = self.root.join("bin").join(protocol::MKFS_BTRFS);
@@ -2101,7 +2116,7 @@ impl installation_service::Execute<reinstall::Claim> for LiveExecution {
         recovery: &mut dyn FnMut(installation_protocol::RecoveryDigits) -> Acknowledgement,
     ) -> Result<(), installation_protocol::Failure> {
         let report = |(failure, error): Stopped| {
-            let _ = writeln!(io::stderr(), "td-install serve: {failure:?}: {error}");
+            tell(format_args!("td-install serve: {failure:?}: {error}"));
             failure
         };
         // Nothing is written yet; a workspace that cannot be made is space,
@@ -2118,7 +2133,7 @@ impl installation_service::Execute<reinstall::Claim> for LiveExecution {
         };
         // Before the acknowledgement: nothing after verifying boot needs it.
         if let Err(error) = workspace.remove() {
-            let _ = writeln!(io::stderr(), "td-install serve: workspace: {error}");
+            tell(format_args!("td-install serve: workspace: {error}"));
         }
         match outcome.map_err(report)? {
             None => Ok(()),
@@ -2520,20 +2535,18 @@ fn run_serve(mut host: LiveHost, server: bool) -> io::Result<()> {
     let tpm = match probe_within(TPM_PROBE_DEADLINE, || probe_tpm(td_tpm::Device::open)) {
         Ok(()) => true,
         Err(error) => {
-            let _ = writeln!(
-                io::stderr(),
+            tell(format_args!(
                 "td-install serve: TPM probe: no usable TPM 2.0: {error}"
-            );
+            ));
             false
         }
     };
     let console = match keyboard_console::probe(Path::new("/sys")) {
         Ok(()) => true,
         Err(error) => {
-            let _ = writeln!(
-                io::stderr(),
+            tell(format_args!(
                 "td-install serve: keyboard-console probe: {error}"
-            );
+            ));
             false
         }
     };
@@ -5806,6 +5819,30 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("claimed destination changed"));
         assert!(report.is_empty());
+    }
+
+    #[test]
+    fn a_line_of_serve_is_one_write_however_long() {
+        struct Writes(Vec<Vec<u8>>);
+        impl io::Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut out = Writes(Vec::new());
+        let error = io::Error::from_raw_os_error(2);
+        write_line(&mut out, format_args!("probe: {}: {error}", "TPM")).unwrap();
+        write_line(&mut out, format_args!("{}{}", "a", "b".repeat(2000))).unwrap();
+        let [short, long] = out.0.as_slice() else {
+            panic!("{} writes", out.0.len());
+        };
+        assert_eq!(*short, format!("probe: TPM: {error}\n").as_bytes());
+        assert_eq!(long.len(), 1024);
+        assert_eq!(long.iter().position(|b| *b == b'\n'), Some(1023));
     }
 
     #[test]
