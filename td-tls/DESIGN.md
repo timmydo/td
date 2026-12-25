@@ -97,8 +97,8 @@ not know. A repeated extension is refused, known or not, and a message has
 at most 64. The same holds for the groups of a client's key shares.
 
 What a hello has that td knows is read whole, though this version or this
-server has no use for it: a client's tickets and how they may be used, TLS
-1.3's shares in a TLS 1.2 hello, and point formats in a TLS 1.3 one.
+server has no use for it: a client's cookie, its tickets and how they may be
+used, TLS 1.3's shares in a TLS 1.2 hello, and point formats in a TLS 1.3 one.
 
 `certificate_authorities`, which may say whose certificates a peer takes, is
 not one td knows. So its value is not read and a malformed one is passed over,
@@ -398,8 +398,8 @@ The first of these that holds, for a field as for a whole message:
 | It is longer than a limit of td's | `Limit` | `internal_error` |
 | It cannot be read: a length that does not fit, bytes left over, or nothing where the RFC has something at least | `Decode` | `decode_error` |
 | It comes twice in a list that may have it once | `Illegal` | `illegal_parameter` |
-| An extension td knows, in a TLS 1.3 message it is not for | `Illegal` | `illegal_parameter` |
-| An extension that was not offered | `Extension` | `unsupported_extension` |
+| An extension td knows, in a TLS 1.3 message that RFC 8446 4.2's table does not have it in | `Illegal` | `illegal_parameter` |
+| Any other that was not offered, in its right message or not known | `Extension` | `unsupported_extension` |
 | An extension TLS 1.3 requires, not there | `Missing` | `missing_extension` |
 | One td requires in TLS 1.2, not there, or an earlier handshake's `renegotiation_info` | `Negotiation` | `handshake_failure` |
 | A choice that was not offered, a share that is no key of its group, or any value the RFC forbids | `Illegal` | `illegal_parameter` |

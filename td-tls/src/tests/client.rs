@@ -720,7 +720,7 @@ fn encrypted_extensions_answer_only_the_offer() {
         (both, vec![http1(), http1()], Error::Illegal),
         (both, vec![extension(0, b"\0")], Error::Decode),
         (both, vec![VERSION.to_vec()], Error::Illegal),
-        (both, vec![extension(42, &[])], Error::Illegal),
+        (both, vec![extension(42, &[])], Error::Extension),
         (both, vec![vec![0, 16, 0]], Error::Decode),
     ] {
         assert_eq!(judge(offer, &extensions), Err(refused), "{extensions:x?}");

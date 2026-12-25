@@ -11,8 +11,33 @@ const SESSION: [u8; 32] = [6; 32];
 const VERSION: (u16, &[u8]) = (43, &[3, 4]);
 /// All that td knows, whichever message they are of.
 const KNOWN: &[u16] = &[0, 10, 11, 13, 16, 23, 41, 42, 43, 44, 45, 51, 0xff01];
-/// A stapled status, timestamps, a ticket, a record's limit and one nobody has.
-const UNKNOWN: &[u16] = &[5, 18, 35, 28, 0x4a4a];
+/// The table of RFC 8446 4.2, row by row.
+const TABLE: &[(u16, &str)] = &[
+    (0, "CH, EE"),
+    (1, "CH, EE"),
+    (5, "CH, CR, CT"),
+    (10, "CH, EE"),
+    (13, "CH, CR"),
+    (14, "CH, EE"),
+    (15, "CH, EE"),
+    (16, "CH, EE"),
+    (18, "CH, CR, CT"),
+    (19, "CH, EE"),
+    (20, "CH, EE"),
+    (21, "CH"),
+    (51, "CH, SH, HRR"),
+    (41, "CH, SH"),
+    (45, "CH"),
+    (42, "CH, EE, NST"),
+    (44, "CH, HRR"),
+    (43, "CH, SH, HRR"),
+    (47, "CH, CR"),
+    (48, "CR"),
+    (49, "CH"),
+    (50, "CH, CR"),
+];
+/// TLS 1.2's, a record's limit and one nobody has: in no message of TLS 1.3's.
+const NOWHERE: &[u16] = &[11, 23, 0xff01, 35, 28, 0x4a4a];
 
 fn list(extensions: Extensions<'_>) -> Vec<u8> {
     let each = extensions.iter();
@@ -121,37 +146,43 @@ fn a_servers_malformed_extensions() {
     }
 }
 
-/// An extension of another message is `Illegal`, one td never offers is
-/// `Extension`, and in TLS 1.2, which has no such rule, both are the latter.
+/// One td knows is `Illegal` where the table does not have it. Where it does,
+/// and wherever td does not know it, it was not offered: `Extension`. In
+/// TLS 1.2, which has no such rule, all are the latter.
 #[test]
 fn a_servers_extensions_in_another_place() {
     let share = share();
     let hello = [VERSION, (51, &share)];
     let asked: [(u16, &[u8]); 2] = [VERSION, (51, &[0, 23])];
-    let messages: &[(Read, Extensions<'_>, &[u16])] = &[
-        (hello_tls13, &hello, &[43, 51]),
-        (retry, &asked, &[43, 51, 44]),
-        (encrypted, &[], &[0, 10, 16]),
-        (request, &[(13, &[0, 2, 4, 3])], &[13]),
-        (certificate, &[], &[]),
+    // With what td reads there: it asked for that, or bears it.
+    let messages: &[(&str, Read, Extensions<'_>, &[u16])] = &[
+        ("SH", hello_tls13, &hello, &[43, 51]),
+        ("HRR", retry, &asked, &[43, 51, 44]),
+        ("EE", encrypted, &[], &[0, 10, 16]),
+        ("CR", request, &[(13, &[0, 2, 4, 3])], &[13]),
+        ("CT", certificate, &[], &[]),
     ];
-    for (message, (read, extensions, own)) in messages.iter().enumerate() {
-        let with = |kind| read(&[*extensions, &[(kind, &[])]].concat());
-        for kind in KNOWN.iter().filter(|kind| !own.contains(kind)) {
-            assert_eq!(with(*kind), Err(Error::Illegal), "{message} {kind}");
-        }
-        for kind in UNKNOWN {
-            // Nothing answers a request's, so an unknown one is let by.
-            let expected = match message {
-                3 => Ok(()),
+    let rows = || {
+        let nowhere = NOWHERE.iter().map(|kind| (*kind, ""));
+        TABLE.iter().copied().chain(nowhere)
+    };
+    assert!(KNOWN.iter().all(|kind| rows().any(|row| row.0 == *kind)));
+    for (message, read, extensions, own) in messages {
+        for (kind, places) in rows().filter(|row| !own.contains(&row.0)) {
+            let here = places.split(", ").any(|place| place == *message);
+            let expected = match KNOWN.contains(&kind) {
+                true if !here => Err(Error::Illegal),
+                // Nothing answers a request's, so an unknown one is let by.
+                false if *message == "CR" => Ok(()),
                 _ => Err(Error::Extension),
             };
-            assert_eq!(with(*kind), expected, "{message} {kind}");
+            let answer = read(&[*extensions, &[(kind, &[])]].concat());
+            assert_eq!(answer, expected, "{message} {kind}");
         }
     }
-    for kind in KNOWN.iter().chain(UNKNOWN) {
-        if ![0, 10, 11, 16, 23, 0xff01].contains(kind) {
-            let refused = hello_tls12(&[(23, &[]), (0xff01, &[0]), (*kind, &[])]);
+    for (kind, _) in rows() {
+        if ![0, 10, 11, 16, 23, 0xff01].contains(&kind) {
+            let refused = hello_tls12(&[(23, &[]), (0xff01, &[0]), (kind, &[])]);
             assert_eq!(refused, Err(Error::Extension), "{kind}");
         }
     }
@@ -200,6 +231,7 @@ fn a_clients_malformed_extensions() {
         (11, vec![1, 0]),
         (23, vec![]),
         (42, vec![]),
+        (44, vec![0, 1, 7]),
         (45, vec![1, 1]),
         (0xff01, vec![0]),
         (server::SHARES, run(2, &share())),
@@ -209,7 +241,12 @@ fn a_clients_malformed_extensions() {
     for versions in [&[3, 4, 3, 3][..], &[3, 3]] {
         let mut hello = Hello::new();
         hello.extensions = extensions.to_vec();
-        hello.extensions[10].1 = run(1, versions);
+        let at = extensions.iter().position(|e| e.0 == server::VERSIONS);
+        hello.extensions[at.unwrap()].1 = run(1, versions);
+        // Each that td knows, so that none is passed over unread.
+        assert!(KNOWN
+            .iter()
+            .all(|kind| extensions.iter().any(|e| e.0 == *kind)));
         let read = |hello: &Hello| Greeting::parse(&hello.body(), Version::Tls12).map(|_| ());
         assert_eq!(read(&hello), Ok(()));
         for at in 0..extensions.len() {

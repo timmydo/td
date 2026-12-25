@@ -59,7 +59,7 @@ pub(crate) enum Alert {
 }
 
 /// What a peer's alert means, in a version that may not be known yet:
-/// DESIGN.md, "Alerts", has it as a table.
+/// DESIGN.md, "A peer's alerts", has it as a table.
 pub(crate) fn alert(content: &[u8], version: Option<Version>) -> Result<Alert, Error> {
     let (level, code) = match *content {
         [level @ (WARNING | FATAL), code] => (level, code),

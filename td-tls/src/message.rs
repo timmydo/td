@@ -201,27 +201,40 @@ pub(crate) fn extensions<'a>(
     Ok(())
 }
 
-/// Why an extension may not be in the message it is in: td knows it, so it is
-/// of another message, or it does not, so it was not offered (RFC 8446 4.2).
-pub(crate) fn misplaced(kind: u16) -> Error {
-    const KNOWN: &[u16] = &[
-        SERVER_NAME,
-        SUPPORTED_GROUPS,
-        SIGNATURE_ALGORITHMS,
-        ALPN,
-        message_tls12::POINT_FORMATS,
-        message_tls12::EXTENDED_MASTER_SECRET,
-        PRE_SHARED_KEY,
-        EARLY_DATA,
-        SUPPORTED_VERSIONS,
-        COOKIE,
-        PSK_KEY_EXCHANGE_MODES,
-        KEY_SHARE,
-        message_tls12::RENEGOTIATION,
-    ];
-    match KNOWN.contains(&kind) {
-        true => Error::Illegal,
-        false => Error::Extension,
+/// A TLS 1.3 server's messages that carry extensions td reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Hello,
+    Retry,
+    Encrypted,
+    Request,
+    Certificate,
+}
+
+/// The extensions td knows, each with the messages of `Place` it may be in
+/// (RFC 8446 4.2). Those with none are a client's alone, or TLS 1.2's.
+const PLACES: &[(u16, &[Place])] = &[
+    (SERVER_NAME, &[Place::Encrypted]),
+    (SUPPORTED_GROUPS, &[Place::Encrypted]),
+    (SIGNATURE_ALGORITHMS, &[Place::Request]),
+    (ALPN, &[Place::Encrypted]),
+    (KEY_SHARE, &[Place::Hello, Place::Retry]),
+    (PRE_SHARED_KEY, &[Place::Hello]),
+    (PSK_KEY_EXCHANGE_MODES, &[]),
+    (EARLY_DATA, &[Place::Encrypted]),
+    (COOKIE, &[Place::Retry]),
+    (SUPPORTED_VERSIONS, &[Place::Hello, Place::Retry]),
+    (message_tls12::POINT_FORMATS, &[]),
+    (message_tls12::EXTENDED_MASTER_SECRET, &[]),
+    (message_tls12::RENEGOTIATION, &[]),
+];
+
+/// What is wrong with an extension nothing asked for: td knows it and it is
+/// not for this message, or it is only that it was not offered.
+fn unasked(kind: u16, place: Place) -> Error {
+    match PLACES.iter().find(|(known, _)| *known == kind) {
+        Some((_, places)) if !places.contains(&place) => Error::Illegal,
+        _ => Error::Extension,
     }
 }
 
@@ -344,6 +357,9 @@ impl<'a> Greeting<'a> {
                 message_tls12::EXTENDED_MASTER_SECRET => bound = true,
                 message_tls12::RENEGOTIATION => renegotiation = Some(earlier(value)?),
                 message_tls12::POINT_FORMATS => points = Some(octets(value)?),
+                COOKIE => {
+                    cookie(value)?;
+                }
                 _ => {}
             }
             Ok(())
@@ -538,6 +554,17 @@ pub(crate) fn earlier(value: &[u8]) -> Result<&[u8], Error> {
     let list = value.run8()?;
     value.end()?;
     Ok(list)
+}
+
+/// A cookie, which is a server's and may come back to one.
+fn cookie(value: &[u8]) -> Result<&[u8], Error> {
+    let mut value = Reader::new(value);
+    let bytes = value.run16()?;
+    value.end()?;
+    if bytes.is_empty() {
+        return Err(Error::Decode);
+    }
+    Ok(bytes)
 }
 
 /// A client's `pre_shared_key`, for its form alone: tickets, each with its age,
@@ -791,13 +818,14 @@ impl<'a> ServerHello<'a> {
         // An older server may end here.
         let list = if body.is_empty() { &[] } else { body.run16()? };
         body.end()?;
-        let (mut version, mut share, mut cookie, mut foreign) = (None, None, None, None);
+        let (mut version, mut share, mut returned, mut foreign) = (None, None, None, None);
+        let place = if retry { Place::Retry } else { Place::Hello };
         extensions(list, |kind, value| {
             match kind {
                 SUPPORTED_VERSIONS => version = Some(value),
                 KEY_SHARE => share = Some(value),
-                COOKIE if retry => cookie = Some(value),
-                _ => foreign = foreign.or(Some(misplaced(kind))),
+                COOKIE if retry => returned = Some(value),
+                _ => foreign = foreign.or(Some(unasked(kind, place))),
             }
             Ok(())
         })?;
@@ -833,21 +861,10 @@ impl<'a> ServerHello<'a> {
                 }
                 None => None,
             };
-            let cookie = match cookie {
-                Some(cookie) => {
-                    let mut cookie = Reader::new(cookie);
-                    let bytes = cookie.run16()?;
-                    cookie.end()?;
-                    if bytes.is_empty() {
-                        return Err(Error::Decode);
-                    }
-                    if bytes.len() > MAX_COOKIE {
-                        return Err(Error::Limit);
-                    }
-                    bytes
-                }
-                None => &[],
-            };
+            let cookie = returned.map(cookie).transpose()?.unwrap_or_default();
+            if cookie.len() > MAX_COOKIE {
+                return Err(Error::Limit);
+            }
             if group.is_none() && cookie.is_empty() {
                 // The same hello would be the answer.
                 return Err(Error::Illegal);
@@ -889,9 +906,7 @@ pub(crate) fn encrypted_extensions(
             protocol = Some(chosen_protocol(value, alpn)?);
             Ok(())
         }
-        // Not offered.
-        SERVER_NAME | ALPN => Err(Error::Extension),
-        _ => Err(misplaced(kind)),
+        _ => Err(unasked(kind, Place::Encrypted)),
     })?;
     Ok(protocol)
 }
@@ -924,7 +939,7 @@ pub(crate) fn certificate_request(body: &[u8]) -> Result<(), Error> {
             return Ok(());
         }
         // One that is not known is let by, as nothing answers it (4.3.2).
-        match misplaced(kind) {
+        match unasked(kind, Place::Request) {
             Error::Extension => Ok(()),
             error => Err(error),
         }
@@ -979,7 +994,9 @@ impl<'a> Certificates<'a> {
         }
         if version == Version::Tls13 {
             // Stapled responses and timestamps, which were not asked for.
-            extensions(list.run16()?, |kind, _| Err(misplaced(kind)))?;
+            extensions(list.run16()?, |kind, _| {
+                Err(unasked(kind, Place::Certificate))
+            })?;
         }
         Ok(certificate)
     }
