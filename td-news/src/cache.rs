@@ -369,7 +369,8 @@ impl Cache {
         }
 
         let now = td_civil_std::now_unix().max(0).to_be_bytes();
-        let mut dropped = 0usize;
+        // In the order they went.
+        let mut gone: Vec<Vec<u8>> = Vec::new();
         while total > target {
             let Some((_, hashes, held, read)) = feeds
                 .iter_mut()
@@ -389,10 +390,10 @@ impl Cache {
             if txn.get(ARTICLES, &key).is_some() {
                 total = total.saturating_sub(bytes);
                 txn.remove(ARTICLES, &key);
-                txn.insert(DROPPED, &key, &now);
-                dropped += 1;
+                td_alloc::push_in(&admission, &mut gone, key)?;
             }
         }
+        let dropped = gone.len();
         if dropped == 0 {
             return Ok(0);
         }
@@ -403,10 +404,13 @@ impl Cache {
                 insert_json(&mut txn, FEED_INDEX, url, &hashes_to_json(hashes));
             }
         }
+        // One trim may drop more than are remembered: the last to go are.
+        let latest = dropped.saturating_sub(remembered);
+        let gone = gone.get(latest..).unwrap_or_default();
         if let Some(table) = stored.table(DROPPED) {
             let excess = table
                 .len()
-                .saturating_add(dropped)
+                .saturating_add(gone.len())
                 .saturating_sub(remembered);
             let mut known: Vec<(&[u8], &[u8])> = Vec::new();
             for (key, when) in table.iter().filter(|_| excess > 0) {
@@ -416,6 +420,9 @@ impl Cache {
             for (_, key) in known.iter().take(excess) {
                 txn.remove(DROPPED, key);
             }
+        }
+        for key in gone {
+            txn.insert(DROPPED, key, &now);
         }
         drop(feeds);
         drop(stored);
@@ -858,6 +865,36 @@ mod tests {
             .filter_map(|(key, _)| Key::as_str(key))
             .collect();
         assert_eq!(known, ["gone1", "gone2", "now"]);
+    }
+
+    /// One trim that drops more than are remembered keeps to that too, on
+    /// a store that has remembered none and on one that has.
+    #[test]
+    fn one_trim_remembers_no_more_than_the_latest_it_dropped() {
+        for before in [0, 2] {
+            let dir = tempdir().unwrap();
+            let cache = Cache::open_at(dir.join("cache.tdkv")).unwrap();
+            let mut txn = cache.store.write();
+            for n in 0..before {
+                let key = Key::from_str(&format!("before{n}"));
+                txn.insert(DROPPED, &key, &1i64.to_be_bytes());
+            }
+            txn.commit().unwrap();
+            let read = (1..=5).map(|day| sized(&format!("day{day}"), true, day, 10));
+            cache
+                .apply_refresh_batch(&[refresh(FEED_URL, read.collect())])
+                .unwrap();
+            assert_eq!(cache.trim_to(1 << 10, 3).unwrap(), 5);
+            assert!(hashes(&cache, FEED_URL).is_empty());
+            let stored = cache.store.read();
+            let known: Vec<_> = stored
+                .table(DROPPED)
+                .unwrap()
+                .iter()
+                .filter_map(|(key, _)| Key::as_str(key))
+                .collect();
+            assert_eq!(known, ["day3", "day4", "day5"], "{before} before");
+        }
     }
 
     /// A refresh trims by itself, to the limit the README states.
