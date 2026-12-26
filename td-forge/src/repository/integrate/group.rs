@@ -514,7 +514,7 @@ fn leaves(db: &mut Db<'_>, ticket: &[u8; 32], tree: &Name) -> Result<bool, Failu
 
 /// Whether the group's branches can still land on its check, main being
 /// where the group is: each unlanded one is the same push under the same
-/// approval, not on hold, and its review asks for no fix.
+/// approval, not on hold, and its review allows it.
 fn holds(
     admission: &impl Reservations,
     db: &mut Db<'_>,
@@ -537,8 +537,7 @@ fn holds(
         };
         if mark.consent.held
             || mark.consent.revision != member.revision
-            || mark.gate.wait
-            || (mark.gate.missing() && !mark.reviewing())
+            || mark.gate.holds()
             || matches!(mark.state, "approved" | "overridden")
         {
             return Ok(false);

@@ -658,7 +658,7 @@ impl Request<'_> {
                 return Err(refs::Error::Stale.into());
             }
         }
-        let (base, id, tree, named, clean) = pair.inspect(admission, |topic, target| {
+        let (base, id, tree, named) = pair.inspect(admission, |topic, target| {
             let mut commits = Vec::new();
             let base = topic.landing_series(target, last, who, &mut commits)?;
             let rev = commits.last().ok_or_else(invalid)?;
@@ -667,7 +667,7 @@ impl Request<'_> {
             for rev in &commits {
                 named.commit(rev.id, &rev.body);
             }
-            Ok((base, rev.id, commit.tree, named, !topic.merged_text()))
+            Ok((base, rev.id, commit.tree, named))
         })?;
         let mut hash = Sha256::new();
         hash.update(b"td-forge suite v1\0");
@@ -711,7 +711,6 @@ impl Request<'_> {
                 Arg::Value(Bytes(&context)),
                 Arg::Value(Text(source)),
                 Arg::Value(Uint(checks::timestamp_ms())),
-                Arg::Value(Value::Bool(clean)),
                 Arg::Value(
                     below
                         .as_ref()

@@ -1,4 +1,4 @@
-store forge version 19;
+store forge version 20;
 
 role forge;
 abort moved = 1;
@@ -230,8 +230,7 @@ table candidates {
     scope text(9),
     suite bytes(32),
     context bytes(32),
-    -- The replay onto `against` merged no file by lines; false also for a
-    -- candidate from before version 13 recorded it.
+    -- Unused: a migration cannot drop a column.
     clean bool default false,
     -- The candidate below, on whose result this one goes; null on main.
     -- It stays once that one has landed: `current` in `eligibility` tells.
@@ -656,6 +655,7 @@ table agent_reviews {
     epoch bytes(16),
     through text(64),
     source_base text(64),
+    -- Unused, as the candidate's.
     clean bool,
     model text(128),
     effort text(16),
@@ -818,7 +818,7 @@ command post_review(ticket bytes(32), epoch bytes(16), reviewer text(64), previo
                     model text(128), effort text(16), verdict text(7), digest bytes(32), size u64,
                     at_ms u64) for forge {
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch else stale;
-    let c = select topic, tip, revision, through, source_base, clean
+    let c = select topic, tip, revision, through, source_base
         from candidates using by_ticket where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and disposition = 'pending' else stale;
@@ -840,7 +840,7 @@ command post_review(ticket bytes(32), epoch bytes(16), reviewer text(64), previo
     insert agent_reviews (revision, reviewer, ordinal, ticket, epoch, through, source_base, clean,
         model, effort, verdict, digest, size, at_ms)
         values (c.revision, $reviewer, $previous + 1, $ticket, $epoch, c.through, c.source_base,
-            c.clean, $model, $effort, $verdict,
+            true, $model, $effort, $verdict,
             case when $size > 0 then $digest else null end, $size, $at_ms);
     update review_requests set open = false, spent = false, tries = 0 where revision = c.revision;
     update reviewers set revision = 0, until_ms = 0, ticket = null, main = null
@@ -859,16 +859,16 @@ query newest_push(topic text(211)) for forge {
 }
 
 -- What agents' reviews say of a candidate: whether one of its push asks to
--- wait, and whether one allows it. That one is of this very candidate, or
--- of another with the same commits where neither replay merged lines.
+-- wait, and whether one allows it: of this candidate, or of another with the
+-- same commits, wherever and however they were replayed.
 query review_gate(ticket bytes(32)) for forge {
     select c.ticket, c.revision,
         exists(select r.reviewer from agent_reviews as r using current
             where r.revision = c.revision and r.latest = true and r.verdict = 'wait' scan 130),
         exists(select r.reviewer from agent_reviews as r using current
             where r.revision = c.revision and r.latest = true and r.verdict != 'wait'
-                and r.epoch = c.epoch and (r.ticket = c.ticket or (r.clean = true and c.clean = true
-                    and r.through = c.through and r.source_base = c.source_base)) scan 130)
+                and r.epoch = c.epoch and r.through = c.through
+                and r.source_base = c.source_base scan 130)
     from candidates as c using by_ticket where c.ticket = $ticket
 }
 
@@ -879,8 +879,8 @@ query review_gates() for forge {
             where r.revision = c.revision and r.latest = true and r.verdict = 'wait' scan 130),
         exists(select r.reviewer from agent_reviews as r using current
             where r.revision = c.revision and r.latest = true and r.verdict != 'wait'
-                and r.epoch = c.epoch and (r.ticket = c.ticket or (r.clean = true and c.clean = true
-                    and r.through = c.through and r.source_base = c.source_base)) scan 130)
+                and r.epoch = c.epoch and r.through = c.through
+                and r.source_base = c.source_base scan 130)
     from branches as b join candidates as c on c.revision = b.submission and c.sequence = b.prepared
     where b.submission > 0 order by key limit 1025 scan 128
 }
@@ -1777,7 +1777,7 @@ command prepare(name text(211), revision u64, tip text(64), previous u64,
                 ticket bytes(32), epoch bytes(16), through text(64), against text(64),
                 result text(64), tree text(64), who bytes(..1024), decision u64,
                 policy u64, context bytes(32), source_base text(64), prepared_ms u64,
-                clean bool, below bytes(32)?, carried bytes(32)?) for forge {
+                below bytes(32)?, carried bytes(32)?) for forge {
     require one branches where name = $name and submission = $revision and tip = $tip
         and $revision > 0 and prepared = $previous and decision = $decision and disposition = 'pending' else stale;
     require none unlisted where revision < $revision else stale;
@@ -1792,10 +1792,10 @@ command prepare(name text(211), revision u64, tip text(64), previous u64,
     require one protection where singleton = 1 and version = $policy else stale;
     let p = select scope, suite from protection where singleton = 1;
     insert candidates (revision, sequence, ticket, epoch, topic, tip, through, against,
-        result, tree, who, decision, policy, scope, suite, context, source_base, prepared_ms, clean, below, carried)
+        result, tree, who, decision, policy, scope, suite, context, source_base, prepared_ms, below, carried)
         values ($revision, $previous + 1, $ticket, $epoch, $name, $tip, $through, $against,
             $result, $tree, $who, $decision, $policy, p.scope, p.suite, $context, $source_base, $prepared_ms,
-            $clean, $below, $carried);
+            $below, $carried);
     update branches set prepared = $previous + 1 where name = $name;
     -- A new push: the forge asks for its review.
     let first = select singleton from repository where singleton = 1 and $previous = 0
@@ -2034,7 +2034,7 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch
         and result = $result else stale;
     let c = select topic, tip, revision, sequence, through, result, against, decision, policy, context,
-            source_base, clean, tree
+            source_base, tree
         from candidates using by_ticket where ticket = $ticket;
     require one branches where name = c.topic and submission = c.revision and tip = c.tip
         and prepared = c.sequence and decision = c.decision and disposition = 'pending' else stale;
@@ -2124,8 +2124,7 @@ command land(ticket bytes(32), epoch bytes(16), result text(64), attempt u64, ev
     }
     let allowed = select reviewer from agent_reviews using current
         where revision = c.revision and latest = true and verdict != 'wait' and epoch = $epoch
-            and (ticket = $ticket or (clean = true and c.clean = true
-                and through = c.through and source_base = c.source_base)) limit 1 scan 130;
+            and through = c.through and source_base = c.source_base limit 1 scan 130;
     for r in allowed {
         update landings set review = 'passed' where ticket = $ticket;
     }
@@ -2447,15 +2446,15 @@ command land_standing(consent bytes(32), ticket bytes(32), epoch bytes(16), at_m
                       context bytes(32), tested u64, origin bytes(32)) for forge {
     require none landing_pause where singleton = 1 and paused = true else stale;
     require one candidates using by_ticket where ticket = $ticket and epoch = $epoch else stale;
-    let c = select topic, revision, against, tree, through, source_base, clean
+    let c = select topic, revision, against, tree, through, source_base
         from candidates using by_ticket where ticket = $ticket;
     require none agent_reviews using current where revision = c.revision and latest = true
         and verdict = 'wait' scan 130 else stale;
     require one repository where singleton = 1 and
         exists(select r.reviewer from agent_reviews as r using current
             where r.revision = c.revision and r.latest = true and r.verdict != 'wait'
-                and r.epoch = $epoch and (r.ticket = $ticket or (r.clean = true and c.clean = true
-                    and r.through = c.through and r.source_base = c.source_base)) scan 130) else stale;
+                and r.epoch = $epoch and r.through = c.through
+                and r.source_base = c.source_base scan 130) else stale;
     require one candidates using by_ticket where ticket = $ticket
         and ($tested > 0 or scope = 'candidate' or sequence = 1
             or (exists(select g.key from check_groups as g

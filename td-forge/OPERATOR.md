@@ -2024,7 +2024,8 @@ a disposable repository first.
    changed other lines of the same files, the forge combines both and
    the page says so. If its checks passed before that, it lands only
    with **Land when ready**, after the full checks pass on the
-   combined result, or after a rebase onto main. The suite ID
+   combined result, or after a rebase onto main. A review of the push
+   still counts: no agent reads the combined text again. The suite ID
    identifies which tools, inputs and rules produced the checks.
 
    A PR on top of another open one is listed under **On another PR** with

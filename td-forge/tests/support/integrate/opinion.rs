@@ -266,30 +266,36 @@ fn a_wait_holds_until_that_reviewer_or_a_push_ends_it() {
 /// Main moves under a reviewed candidate.
 #[test]
 #[ignore = "requires host Git"]
-fn a_review_covers_only_a_clean_replay_of_its_commits() {
+fn a_review_covers_every_replay_of_its_commits() {
     let (f, base, p) = unreviewed("candidate");
     review(&f, "approve", "");
     land_other(&f, &base, "b/y.rs", "other\n");
     assert_ne!(ready(&f).ticket, p.ticket);
     assert!(outcome(&f));
     assert_eq!(recorded(&f), "reviewed");
-    // Merged by lines, before or after the review, it covers nothing else.
+    // Merged by lines, before or after the review, it is the same push. It
+    // lands on a check of the merged result alone.
     let theirs = MERGED.to_owned() + &lines("a/x.rs", 9);
     drop(f);
     let (f, base, _) = unreviewed("candidate");
     review(&f, "approve", "");
     land_other(&f, &base, "a/x.rs", &theirs);
-    assert!(!outcome(&f));
-    assert_eq!(awaits(&f), "await-review");
-    let p = schedule::latest(&f, &pin(&f));
+    let p = ready(&f);
+    assert_eq!(awaits(&f), "unchecked");
+    assert!(!lands(&f));
     let page = pr(&f, &p);
-    assert!(page.contains("It does not count for this one"), "{page}");
-    review(&f, "approve", "");
+    assert!(!page.contains("does not count for this"), "{page}");
     let onto = main_id(&f);
     land_other(&f, &onto, "b/y.rs", "other\n");
-    assert!(!outcome(&f));
-    review(&f, "comment", "Still good.");
-    assert!(lands(&f));
+    assert!(outcome(&f));
+    assert_eq!(recorded(&f), "reviewed");
+    drop(f);
+    let (f, base, _) = unreviewed("candidate");
+    let onto = land_other(&f, &base, "a/x.rs", &theirs);
+    ready(&f);
+    review(&f, "comment", "The merge, too.");
+    land_other(&f, &onto, "b/y.rs", "other\n");
+    assert!(outcome(&f));
     // The same commits pushed again after a rebase are a new version.
     drop(f);
     let (f, base, _) = unreviewed("candidate");
@@ -532,40 +538,32 @@ fn what_was_there_before_reviews_counts_as_unreviewed() {
     write(&f.db, BEFORE, &[("protect", &protect)]);
     // One preparation of a push, and its landing without checks.
     let epoch = ready.store_epoch;
-    let prepare = |db: &Database,
-                   schema: &[u8],
-                   name,
-                   g,
-                   tip,
-                   ticket: &[u8; 32],
-                   previous,
-                   onto,
-                   clean: bool| {
-        let args = [
-            Text(name),
-            Uint(g),
-            Text(tip),
-            Uint(previous),
-            Bytes(ticket),
-            Bytes(&epoch),
-            Text(tip),
-            Text(onto),
-            Text(tip),
-            Text(tip),
-            Bytes(b"who"),
-            Uint(0),
-            Uint(1),
-            Bytes(&suite),
-            Text(&main),
-            Uint(1),
-            Bool(true),
-            Null,
-            Null,
-        ];
-        // An older store's command does not take the last three.
-        let count = args.len() - if clean { 0 } else { 3 };
-        write(db, schema, &[("prepare", args.get(..count).unwrap())]);
-    };
+    let prepare =
+        |db: &Database, schema: &[u8], name, g, tip, ticket: &[u8; 32], previous, onto| {
+            let args = [
+                Text(name),
+                Uint(g),
+                Text(tip),
+                Uint(previous),
+                Bytes(ticket),
+                Bytes(&epoch),
+                Text(tip),
+                Text(onto),
+                Text(tip),
+                Text(tip),
+                Bytes(b"who"),
+                Uint(0),
+                Uint(1),
+                Bytes(&suite),
+                Text(&main),
+                Uint(1),
+                Null,
+                Null,
+            ];
+            // An older store's command does not take the last two.
+            let count = args.len() - if schema == BEFORE { 2 } else { 0 };
+            write(db, schema, &[("prepare", args.get(..count).unwrap())]);
+        };
     let land = |db: &Database, schema: &[u8], ticket: &[u8; 32], tip, g, root: &[u8; 32]| {
         let what = [Bytes(ticket), Bytes(&epoch), Text(tip)];
         let [t, e, r] = what;
@@ -605,9 +603,9 @@ fn what_was_there_before_reviews_counts_as_unreviewed() {
         );
     };
     let (landed, open, again) = ([10; 32], [11; 32], [12; 32]);
-    prepare(&f.db, BEFORE, TOPIC, 2, &one, &landed, 0, &main, false);
+    prepare(&f.db, BEFORE, TOPIC, 2, &one, &landed, 0, &main);
     land(&f.db, BEFORE, &landed, &one, 4, &[1; 32]);
-    prepare(&f.db, BEFORE, OTHER, 3, &two, &open, 0, &one, false);
+    prepare(&f.db, BEFORE, OTHER, 3, &two, &open, 0, &one);
     let steps = support::migration_steps(12, &[]);
     assert_eq!(f.db.migrate(&[]), steps);
 
@@ -625,15 +623,15 @@ fn what_was_there_before_reviews_counts_as_unreviewed() {
         "{keys}"
     );
     f.run(&["remove-key", "repo", print]);
-    // A review of the old candidate covers no later one, however clean.
+    // A review of the old candidate covers a later one of the same commits.
     let mut post = vec![Bytes(&open), Bytes(&epoch), Text("critic"), Uint(0)];
     post.extend([Text("m"), Text("high"), Text("approve"), Bytes(&none)]);
     post.extend([Uint(0), Uint(1)]);
     let now = support::SCHEMA;
     write(&f.db, now, &[("post_review", &post)]);
-    prepare(&f.db, now, OTHER, 3, &two, &again, 1, &one, true);
+    prepare(&f.db, now, OTHER, 3, &two, &again, 1, &one);
     land(&f.db, now, &again, &two, 5, &[14; 32]);
-    assert_eq!(recorded(&f), "unreviewed");
+    assert_eq!(recorded(&f), "reviewed");
 }
 
 #[test]

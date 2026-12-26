@@ -643,11 +643,9 @@ fn two_changes_to_one_file_land_as_they_were_checked_merged() {
         }
         assert_eq!(opinion::wanted::take(&line.f, "critic"), None);
         assert_eq!(line.check("pass").get(BRANCH).unwrap(), OTHER);
-        // The merge is another result, which wants a review of its own;
-        // the group waits for it.
-        assert_eq!(line.land(), [TOPIC]);
-        opinion::review_on(&line.f, OTHER, "approve", "");
-        assert_eq!(line.land(), [OTHER]);
+        // The merge was checked in the group, and needs no other review.
+        assert_eq!(line.land(), [TOPIC, OTHER]);
+        assert_eq!(opinion::wanted::take(&line.f, "critic"), None);
         assert!(line.check("pass").is_empty());
         ssh::git_ssh(&line.f, &["fetch", "host:td.git", MAIN], true);
         let want = MERGED.to_owned() + &lines("b/y.rs", 10);

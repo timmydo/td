@@ -342,10 +342,16 @@ const CHANGES: &[(&str, Change)] = &[
 #[test]
 #[ignore = "requires host Git"]
 fn one_approval_lands_whatever_is_pushed_after_it() {
-    for (name, change) in CHANGES {
+    for &(name, change) in CHANGES {
         let (f, base, first) = approved("candidate");
         let id = standing(&f).first().unwrap().clone();
         change(&f, &base);
+        // No new push: the review of this one still counts.
+        if name == "the forge's own merge" {
+            assert!(outcome(&f), "{name}");
+            assert!(standing(&f).is_empty(), "{name}");
+            continue;
+        }
         // Its checks pass, and only an agent's review is missing.
         assert!(!outcome(&f), "{name}");
         let now = standing(&f);
@@ -1091,18 +1097,18 @@ fn an_approval_covers_the_forge_s_own_merge_once_checked() {
     for scope in ["split", "branch", "candidate"] {
         let (f, base) = merging(scope, RULES);
         stand(&f, &ready(&f));
+        allow(&f);
         let theirs = MERGED.to_owned() + &lines("a/key", 9);
         let onto = land_other(&f, &base, "a/key", &theirs);
         let p = ready(&f);
-        // The review read the change without what main brought to it.
+        // The review counts, and no check from before does.
         assert_eq!(f.run(LAND), "");
         let waits = match scope {
-            "branch" => "await-review",
             "split" => "await-record",
+            "branch" => "await-main",
             _ => "unchecked",
         };
         assert_eq!(state(&f), waits);
-        allow(&f);
         let page = view(&f, &format!("pr={}", p.ticket));
         assert!(page.contains("id=\"merged\""), "{page}");
         assert!(

@@ -60,7 +60,7 @@ impl Ask {
     }
 
     /// Whether it still needs a review: none came since it was asked for,
-    /// or the one that did covers another result only.
+    /// or the push holds commits since that the one that did never saw.
     fn due(&self, gate: Gate) -> bool {
         self.open || !(gate.allowed || gate.wait)
     }

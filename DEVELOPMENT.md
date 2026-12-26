@@ -384,7 +384,9 @@ another branch. If the review asks for a fix, the checks fail or main
 conflicts, push the fix: nobody has to approve again, but each push needs
 its own review and checks. A push to a pull request that is being checked
 with others starts that check over for all of them, so if the pull request
-can land without a fix, push the fix on a new branch once it has. Landing
+can land without a fix, push the fix on a new branch once it has. A move
+of main needs new checks and no new review, also where the forge merged
+lines of both; if you doubt such a merge, rebase and push. Landing
 rebases the branch's commits onto the current main, keeping each commit's
 author and message; a branch that already contains main's tip lands with
 its commit IDs unchanged. The owner lands a whole branch; to land only its

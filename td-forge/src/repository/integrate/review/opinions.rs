@@ -150,7 +150,7 @@ pub(super) fn show(
     }
     let latest = || list.iter().filter(|r| r.latest);
     if !gate.allowed && latest().any(|r| r.verdict != Verdict::Wait) {
-        page.text("<p>An approval below was for another result of this push. It does not count for this one, which needs a review of its own.</p>")?;
+        page.text("<p>An approval below was for other commits of this push. It does not count for this result, which needs a review of its own.</p>")?;
     }
     let mut room = PR_ROOM;
     for review in latest() {

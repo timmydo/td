@@ -401,7 +401,7 @@ fn a_review_that_main_overtook_still_counts() {
     assert!(outcome(&f));
     assert_eq!(recorded(&f), "reviewed");
     drop(f);
-    // Merged by lines, the result is another and is asked for again.
+    // Merged by lines, the result asks for no other.
     let (f, base) = world("candidate", RULES);
     f.run(AUTO);
     change(&f);
@@ -409,13 +409,11 @@ fn a_review_that_main_overtook_still_counts() {
     take(&f, "critic").unwrap();
     let old = line(&f, "approve");
     let theirs = MERGED.to_owned() + &lines("a/x.rs", 9);
-    let onto = land_other(&f, &base, "a/x.rs", &theirs);
+    land_other(&f, &base, "a/x.rs", &theirs);
     ready(&f);
     assert!(posted(&f, "critic", &old, ""));
-    assert_eq!(stands(&f), "wanted");
-    assert_eq!(take(&f, "critic").unwrap()[2], onto);
-    review(&f, "wait", "The merge is wrong.");
     assert_eq!((take(&f, "critic"), &*stands(&f)), (None, "none"));
+    assert!(outcome(&f));
 }
 
 #[test]

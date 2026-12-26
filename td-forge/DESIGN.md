@@ -2680,10 +2680,9 @@ newer ones wait for the next group. Of several callers that put one
 together at once, one gets it and the others leave the line alone.
 Branches outside the line are checked as ever.
 
-What a branch's review allowed was the branch on main. Where a group's
-branch lands on another one and that merged a file by lines, the result
-wants a [review](#agents-reviews) of its own. The group waits for it while
-a reviewer is connected, and ends otherwise.
+What a branch's review allowed was its commits, so it covers them on top of
+the group's other branches too, merged by lines or not
+([Agents' reviews](#agents-reviews)). The group's check covers the result.
 
 Each landing pass first looks at the open group. It stays open while main
 is where the group started, or has since taken the group's next branches
@@ -2961,14 +2960,20 @@ is by now. A reviewer that took none names as MAIN what the candidate goes
 on, for a PR [on another](#stacks) the result of that one.
 
 A replay of the same commits is no new version for the agent. A review
-that allows a candidate also covers another of the same push, with the same
-selection and source base, if neither replay merged a file by lines
-([Merging by lines](#merging-by-lines)). `candidates` records whether its
-replay did. A candidate from before store version 13 counts as merged,
+that allows a candidate covers every other one of the same push with the
+same selection and source base, also where main or another branch changed
+the same files and the forge [merged them by lines](#merging-by-lines). An
+author can still get another review by pushing, and the owner by asking.
+
+What this gives up: nobody reads the combined text before it lands. Two
+edits that are each right and contradict each other in different places are
+left to the checks, which a merged result needs of its own, on the main it
+lands on or in its [group](#a-group). Edits that overlap or adjoin are a
+conflict and go back to the author.
 
 A `wait` is about the commits, so it holds every candidate of its push,
-merged or not, until the branch is pushed again or that reviewer reviews
-it again. Another reviewer's approval does not lift it. It never ends a
+until the branch is pushed again or that reviewer reviews it again.
+Another reviewer's approval does not lift it. It never ends a
 standing approval, however many pushes in a row are sent back.
 
 Landing by itself, under a [standing approval](#standing-approval), needs
@@ -3019,9 +3024,10 @@ is `0 off - 0` until the operator changes it.
 
 Only a branch's current push is reviewed, so a push withdraws the request
 for the one before, and so does the owner's decision to defer it, reject
-it or send it back. A posted review ends the request, unless it covers
-another candidate only: when main's move had the forge merge lines, the
-request stands for the new candidate. A clean replay needs no other.
+it or send it back. A posted review ends the request, unless the PR holds
+commits by then that it did not cover: those of a closed PR
+[below](#stacks). The request then stands for them. A replay needs no
+other review.
 
 Landing by itself always needs a review, so each landing pass asks for one
 of every branch with a [standing approval](#standing-approval) whose push

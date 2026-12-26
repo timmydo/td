@@ -337,7 +337,7 @@ fn a_conflict_with_the_pr_below_names_it() {
 /// Store a candidate on main for all of a branch's push, as if the replay had
 /// once given this result.
 fn pretend(pile: &Pile, topic: &str, result: &str) {
-    use td_db_types::Value::{Bool, Bytes, Null, Text, Uint};
+    use td_db_types::Value::{Bytes, Null, Text, Uint};
     let f = &pile.f;
     let queue = f.run(&["queue", "repo"]);
     let line = queue.lines().find(|l| l.starts_with(topic)).unwrap();
@@ -368,7 +368,6 @@ fn pretend(pile: &Pile, topic: &str, result: &str) {
         Bytes(&[7; 32]),
         Text(&pile.base),
         Uint(1),
-        Bool(true),
         Null,
         Null,
     ];
@@ -1256,7 +1255,7 @@ fn a_landing_below_while_a_review_is_offered_refuses_it() {
 #[test]
 #[ignore = "requires host Git"]
 fn a_request_that_cannot_be_served_keeps_back_no_other() {
-    use td_db_types::Value::{Bool, Bytes, Null, Text, Uint};
+    use td_db_types::Value::{Bytes, Null, Text, Uint};
     let pile = Pile::new("branch");
     let f = &pile.f;
     for (topic, file) in [(LOWER, "a/lower.rs"), (UPPER, "a/upper.rs")] {
@@ -1291,7 +1290,6 @@ fn a_request_that_cannot_be_served_keeps_back_no_other() {
         Bytes(&[7; 32]),
         Text(&main),
         Uint(1),
-        Bool(true),
         Null,
         Null,
     ];
