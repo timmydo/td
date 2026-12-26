@@ -211,7 +211,12 @@ const DECORATION_CONFIGURE: u16 = 0;
 
 const MAX_CLIENT_BUFFER: usize = 256 * 1024;
 const MAX_PENDING_FDS: usize = 64;
-const MAX_OBJECTS: usize = 512;
+/// Objects one client may have. The resource is td's own table of them, some
+/// 700 bytes each, so 12 to 20 MiB at this many and nothing before they are
+/// made; pictures and descriptors have budgets of their own. A browser window
+/// has some ten a surface it draws, menus and tiles included, so this is
+/// hundreds of windows.
+const MAX_OBJECTS: usize = 16_384;
 /// Clients served at once, each three threads and some 200 KiB. What a machine has
 /// room for before that is `limits::Descriptors::client`'s to say.
 pub(crate) const MAX_PUBLIC_CLIENTS: usize = 254;
@@ -1098,6 +1103,8 @@ struct Client {
     dmabuf: Option<Arc<crate::dmabuf::Feedback>>,
     /// Descriptors the client made td hold (`limits.rs`).
     descriptors: Arc<ClientDescriptors>,
+    /// It ends for asking for one object past `MAX_OBJECTS`.
+    too_many_objects: bool,
     /// Imports take a regular file for a dma-buf: no host descriptor is
     /// one, and every other check still runs.
     #[cfg(test)]
@@ -2720,6 +2727,7 @@ impl Client {
             test_fences: VecDeque::new(),
             dmabuf,
             descriptors,
+            too_many_objects: false,
             #[cfg(test)]
             test_dmabuf_files: false,
             subsurface_stacks: BTreeMap::new(),
@@ -4564,6 +4572,8 @@ impl Client {
     /// whichever side named it.
     fn admit(&mut self, id: u32, object: Object) -> Result<(), String> {
         if self.objects.len() >= MAX_OBJECTS {
+            // Said on the bar as it ends: the runtime's lock may be held here.
+            self.too_many_objects = true;
             return Err(format!("client exceeded the {MAX_OBJECTS}-object limit"));
         }
         let serial = match &object {
@@ -8441,6 +8451,9 @@ fn serve_client_with_access(
         Ok(mut runtime) => {
             let selection = runtime.clear_client_selection(id);
             let cleanup = runtime.remove_client(id);
+            if client.too_many_objects {
+                let _ = runtime.input_notice("PROGRAM ENDED: TOO MANY WINDOW PARTS");
+            }
             runtime.unsubscribe(id);
             runtime.unsubscribe_keyboard(id);
             runtime.unregister_popups(id);
@@ -27594,6 +27607,60 @@ mod tests {
     }
 
     #[test]
+    fn a_client_has_objects_to_the_limit_and_ends_past_it() {
+        let (mut client, _peer, _runtime, path) = toplevel_fixture("td-object-limit");
+        let mut id = 100_000;
+        while client.objects.len() < MAX_OBJECTS {
+            client.insert(id, Object::Callback).unwrap();
+            id += 1;
+        }
+        assert!(!client.too_many_objects);
+        let error = client.insert(id, Object::Callback).unwrap_err();
+        assert_eq!(error, "client exceeded the 16384-object limit");
+        assert!(client.too_many_objects);
+        fs::remove_file(path).unwrap();
+    }
+
+    /// The program itself: what it sends past the limit ends it, and the bar
+    /// says why its windows went.
+    #[test]
+    fn a_program_past_its_objects_is_said_on_the_bar() {
+        let (client, _peer, runtime, path) = toplevel_fixture("td-object-notice");
+        drop(client);
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let thread_runtime = Arc::clone(&runtime);
+        let worker = thread::spawn(move || serve_client(server, 89, thread_runtime, test_keymap()));
+        let mut drained = peer.try_clone().unwrap();
+        let reader = thread::spawn(move || std::io::copy(&mut drained, &mut std::io::sink()));
+        let mut registry = wire::Builder::new();
+        registry.u32(2);
+        let mut bytes = registry.message(1, 1).unwrap();
+        let mut bind = wire::Builder::new();
+        bind.u32(GLOBAL_COMPOSITOR);
+        bind.string("wl_compositor").unwrap();
+        bind.u32(4);
+        bind.u32(3);
+        bytes.extend(bind.message(2, 0).unwrap());
+        // Regions: objects that make nothing else and are told nothing.
+        for id in 4..=MAX_OBJECTS as u32 + 1 {
+            let mut region = wire::Builder::new();
+            region.u32(id);
+            bytes.extend(region.message(3, 1).unwrap());
+        }
+        // Its end may come before the last of these is read.
+        let _ = peer.write_all(&bytes);
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.contains("16384-object limit"), "{error}");
+        assert_eq!(
+            runtime.lock().unwrap().take_notice().as_deref(),
+            Some("PROGRAM ENDED: TOO MANY WINDOW PARTS")
+        );
+        drop(peer);
+        let _ = reader.join().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn connection_limits_fail_closed_and_a_replaced_buffer_counts_once() {
         // Replacing a surface's buffer leaves ONE holding, not two. The four
         // commit paths all subtract the prior charge before adding the new
@@ -27612,6 +27679,8 @@ mod tests {
             public.push(ClientPermit::acquire(ClientAccess::Public).unwrap());
         }
         assert!(ClientPermit::acquire(ClientAccess::Public).is_err());
+        let table = MAX_OBJECTS * std::mem::size_of::<(u32, Object)>();
+        assert!(table < 12 << 20, "{table}");
         let mut portal = Vec::new();
         for _ in 0..MAX_PORTAL_CLIENTS {
             portal.push(ClientPermit::acquire(ClientAccess::Portal).unwrap());

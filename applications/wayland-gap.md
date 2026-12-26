@@ -172,7 +172,7 @@ runtime rebases Mesa and GTK.
 
 ## Budgets
 
-The browser-scale compositor boundary retains the 512-object cap. One client
+The browser-scale compositor boundary lets one client have 16,384 objects. One client
 may retain at most 256 shm pools, params planes and GPU buffers, each a
 descriptor td keeps open, and all clients together what the process's limit
 of open files leaves (td-compositor/DESIGN.md, "Descriptors"). A pool's

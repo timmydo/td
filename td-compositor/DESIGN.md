@@ -2173,7 +2173,7 @@ removes manager relationships derived from that exact handle and queues
 suppress a queued revocation after a newer association or dismissal, and
 manager destruction removes its relationships.
 The client retains at most one revision per client-owned surface object and
-retires it with that object, beneath the 512-object ceiling. Delivery is
+retires it with that object, beneath the 16,384-object ceiling. Delivery is
 bounded and performs no socket I/O under the Runtime lock. If unmapping drops
 a portal relationship instead of reparenting it to a mapped ancestor, the
 same revision receives `standalone`.
@@ -2610,7 +2610,7 @@ the importing client's delivery thread, so a queued revocation cannot reach a
 destroyed and reused object id.
 
 Foreign object and relationship counts need no independent unbounded
-allocator: every export and import consumes one of the client's 512 objects,
+allocator: every export and import consumes one of the client's 16,384 objects,
 there are at most 256 clients, generated handles have fixed size, and rejected
 handles are not retained. One revocation batches all invalidated generations
 per importing client into one item on its bounded seat queue and
@@ -3246,7 +3246,7 @@ passes.
   map refuses a server id past about 15.7 million first. A known bound,
   far beyond any client's life.
 - **Bounds.** Params and feedback objects and dmabuf buffers count under
-  the client's 512 objects, and each params object or buffer holds one
+  the client's 16,384 objects, and each params object or buffer holds one
   descriptor of the client's count ("Descriptors"). What an attached
   dmabuf costs is its lease's (below).
 
@@ -5708,7 +5708,7 @@ event naming that surface is serialized.
 
 Resource ceilings are part of the protocol boundary: at most 256 clients run
 at once, and fewer where descriptors run out ("Descriptors"), each has at most
-512 objects, 256 shm pools, params
+16,384 objects, 12 to 20 MiB of td's own table of them, 256 shm pools, params
 planes and dmabufs, 64 queued descriptors, one pending layout
 wakeup, 256 pending seat deliveries, 128 unapplied synchronized-subsurface
 commits, and 256 pending frame callbacks. Retained surface pixels are bounded

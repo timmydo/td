@@ -521,7 +521,7 @@ generation. Per-dialog revisions suppress a queued revocation after a newer
 association or dismissal, object-id reuse cannot
 receive an old event, and manager destruction removes its relationships.
 Bookkeeping retains at most one revision per client-owned surface object and
-retires it with that object, beneath the client's 512-object ceiling. The
+retires it with that object, beneath the client's 16,384-object ceiling. The
 bounded per-client delivery path performs no socket I/O under the shared
 runtime lock. If unmapping discards a portal relationship rather than
 reparenting it to a mapped ancestor, the same exact revision receives a

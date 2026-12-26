@@ -98,9 +98,9 @@ copy's middle pixel. The probe reads state; it never looks at the screen.
 - Flooding: forty commits behind one held fence never hold more than two,
   none of their frame callbacks is answered while held, and all forty are
   answered once it signals. Then the object bound: a connection holds six
-  objects once bound, 505 params objects and a round trip's callback make
-  512, which is admitted, and one more params object leaves the next
-  round trip's callback the 513th, which ends the client.
+  objects once bound, 16,377 params objects and a round trip's callback make
+  16,384, which is admitted, and one more params object leaves the next
+  round trip's callback the 16,385th, which ends the client.
 - A well-behaved client, started before the first hostile client,
   commits frame after frame through every hostile variant; its longest
   wait for a frame callback and the control socket's slowest answer

@@ -102,7 +102,7 @@ const FLOOD_COMMITS: u32 = 40;
 /// The compositor's bound on one client's objects, and how many a
 /// connection holds once open and bound: the display, the registry and
 /// four globals.
-const MAX_OBJECTS: u32 = 512;
+const MAX_OBJECTS: u32 = 16_384;
 const BOUND_OBJECTS: u32 = 6;
 const CALLBACK_DONE: u16 = 0;
 
@@ -976,7 +976,7 @@ fn rewrite(probe: &Probe<'_>) -> Res<()> {
 /// A client that commits far faster than its fence: at most two of its
 /// commits are held, it is not ended for it, and every commit applies once
 /// the fence signals, each frame callback answered. Then the object bound:
-/// a client reaches exactly 512 objects and is ended at the 513th.
+/// a client reaches exactly `MAX_OBJECTS` and is ended at the next.
 fn flood(probe: &Probe<'_>) -> Res<()> {
     let app = "td-dmabuf-probe-flood";
     let mut conn = Conn::open(probe.wayland, secs(10)?)?;
@@ -1065,9 +1065,9 @@ fn flood(probe: &Probe<'_>) -> Res<()> {
     expect_got(conn.sync(secs(5)?)?)?;
 
     // The bound: the display, the registry and four globals are six
-    // objects; 505 params make 511, and the round trip's callback the
-    // 512th, which is admitted. One more params makes 512 held, and the
-    // next round trip's callback, the 513th, ends the client.
+    // objects; params fill all but one place, and the round trip's callback
+    // takes the last, which is admitted. One more params fills it, and the
+    // next round trip's callback ends the client.
     let mut objects = Conn::open(probe.wayland, secs(10)?)?;
     let ids = Ids::bind(&mut objects)?;
     let room = MAX_OBJECTS - BOUND_OBJECTS - 1;

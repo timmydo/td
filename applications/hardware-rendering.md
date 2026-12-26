@@ -1241,8 +1241,8 @@ td-vmm exposes a framebuffer. Its tests cannot establish GPU acceleration.
     committed buffer stalls the copy helper, the 1 s copy bound kills it,
     and three such failures end the client;
   - flooding: at most two commits held on a fence, every frame callback
-    answered once it signals; a client holds exactly 512 objects and the
-    513th ends it.
+    answered once it signals; a client holds exactly 16,384 objects and
+    the next ends it.
 
   Trusted drawing itself is not observed. That nothing hostile leaves the
   compositor unresponsive is inferred: a well-behaved client keeps
