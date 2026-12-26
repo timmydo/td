@@ -187,16 +187,24 @@ fn remaining(start: Instant, limit: Duration) -> io::Result<Duration> {
         .ok_or(io::ErrorKind::TimedOut.into())
 }
 
+/// `limit` is for the whole exchange from `start`, or without one for each
+/// single wait.
 pub(super) struct ReplyStream {
     socket: UnixStream,
-    start: Instant,
+    start: Option<Instant>,
     limit: Duration,
+}
+
+impl ReplyStream {
+    fn left(&self) -> io::Result<Duration> {
+        self.start
+            .map_or(Ok(self.limit), |start| remaining(start, self.limit))
+    }
 }
 
 impl Read for ReplyStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket
-            .set_read_timeout(Some(remaining(self.start, self.limit)?))?;
+        self.socket.set_read_timeout(Some(self.left()?))?;
         match self.socket.read(buf) {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::ErrorKind::TimedOut.into()),
             other => other,
@@ -206,8 +214,7 @@ impl Read for ReplyStream {
 
 impl Write for ReplyStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket
-            .set_write_timeout(Some(remaining(self.start, self.limit)?))?;
+        self.socket.set_write_timeout(Some(self.left()?))?;
         self.socket.write(buf)
     }
 
@@ -246,7 +253,7 @@ pub(super) fn exchange_with_input(
     limit: Duration,
     buf: &mut [u8],
 ) -> io::Result<(ExitStatus, usize)> {
-    streamed(cmd, input, limit, |stream| {
+    streamed(cmd, input, limit, true, |stream| {
         let mut size = 0;
         loop {
             let space = buf
@@ -263,6 +270,8 @@ pub(super) fn exchange_with_input(
     })
 }
 
+/// A transfer as long as its data takes, that ends when neither side has
+/// moved a byte for `limit`.
 pub(super) fn duplex<T>(
     host: &str,
     words: &[&str],
@@ -274,13 +283,13 @@ pub(super) fn duplex<T>(
         ssh_command(host, None, words, true),
         Stdio::from(OwnedFd::from(input)),
         limit,
+        false,
         |reader| {
-            let start = reader.start;
             receive(
                 reader,
                 ReplyStream {
                     socket,
-                    start,
+                    start: None,
                     limit,
                 },
             )
@@ -292,6 +301,7 @@ fn streamed<T>(
     mut cmd: Command,
     input: Stdio,
     limit: Duration,
+    whole: bool,
     receive: impl FnOnce(&mut ReplyStream) -> io::Result<T>,
 ) -> io::Result<(ExitStatus, T)> {
     let (reader, writer) = UnixStream::pair()?;
@@ -301,13 +311,14 @@ fn streamed<T>(
         .stderr(Stdio::null())
         .spawn()?;
     drop(cmd);
-    let start = Instant::now();
+    let start = whole.then(Instant::now);
     let mut reply = ReplyStream {
         socket: reader,
         start,
         limit,
     };
-    let result = receive(&mut reply).and_then(|out| wait_for_exit(&mut child, start, limit, out));
+    let result = receive(&mut reply)
+        .and_then(|out| wait_for_exit(&mut child, start.unwrap_or_else(Instant::now), limit, out));
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
@@ -494,6 +505,36 @@ mod tests {
             exchange(child("--list"), Duration::ZERO, &mut buf)
                 .unwrap_err()
                 .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn a_transfer_is_bounded_by_its_pauses_and_not_its_length() {
+        let (socket, mut other) = UnixStream::pair().unwrap();
+        let limit = Duration::from_millis(400);
+        let mut whole = ReplyStream {
+            socket: socket.try_clone().unwrap(),
+            start: Some(Instant::now()),
+            limit,
+        };
+        let mut paused = ReplyStream {
+            socket,
+            start: None,
+            limit,
+        };
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(100));
+            other.write_all(b"x").unwrap();
+            assert_eq!(paused.read(&mut [0; 1]).unwrap(), 1);
+        }
+        assert_eq!(
+            paused.read(&mut [0; 1]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        other.write_all(b"x").unwrap();
+        assert_eq!(
+            whole.read(&mut [0; 1]).unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
     }

@@ -92,7 +92,8 @@ td-infra backup --apply DB ssh:forge-export STORE VAULT --every 86400 --prune
 Schedule the second command hourly on the vault machine. It applies
 the local interval and retention policy. A recent copy skips
 the connection. A due run uses one noninteractive SSH connection
-with a one-hour deadline. Use matching forge and vault releases with
+and may take as long as its data needs. An hour in which neither side
+moves a byte ends it. Use matching forge and vault releases with
 [backup protocol 2](../td-forge/DESIGN.md#remote-logical-export).
 The vault must be able to send requests on SSH stdin. Leave
 `StdinNull` off. An incompatible endpoint fails the backup.
@@ -103,8 +104,11 @@ of those names are present in its latest verified copy and requests
 only missing bodies. A damaged latest copy stops the job. Each
 published copy has its own files and restores independently after
 retention. Server staging and verification still read all objects.
-Budget for up to 256 GiB of metadata and objects including reuse,
-1,048,576 object files and a complete additional copy on each host.
+Budget for the metadata and all objects, including reuse, in a complete
+additional copy on each host. The vault gives a pull what `df` says its
+file system has free as the pull starts, less a sixteenth for its other
+users, and counts at least 4 KiB a file. A pull that needs more stops,
+says so, removes its stage and leaves the earlier copies.
 
 SSH publication receipts report `object_bytes_received` over SSH
 and `object_bytes_reused` from the vault. These count object bodies

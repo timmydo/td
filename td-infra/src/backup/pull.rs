@@ -4,13 +4,19 @@ use crate::admin;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const MAGIC: &[u8] = b"td-forge backup 2\n";
 const BATCH: usize = 256;
 const FAILED: &str = "failed to receive complete SSH backup, check origin, store and storage";
-const LIMIT: u64 = 256 << 30;
-const OBJECTS: u64 = 1 << 20;
+const FULL: &str =
+    "the vault has too little free space for this copy; free some and run again, earlier copies stay";
+/// The least a file takes of the file system, which bounds their number.
+const BLOCK: u64 = 4096;
+/// How long neither side may move a byte: the server reads all it holds
+/// before it sends, and the vault copies what it has between two requests.
+const PAUSE: Duration = Duration::from_secs(3600);
 
 fn field<const N: usize>(input: &mut dyn Read) -> io::Result<[u8; N]> {
     let mut buf = [0; N];
@@ -18,8 +24,32 @@ fn field<const N: usize>(input: &mut dyn Read) -> io::Result<[u8; N]> {
     Ok(buf)
 }
 
+/// What the vault's file system has to give a copy: all that is free but a
+/// sixteenth, kept for whoever else uses it.
+fn free(dir: &str) -> io::Result<u64> {
+    let out = Command::new("df")
+        .args(["-k", "--output=avail", dir])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    std::str::from_utf8(&out.stdout)
+        .ok()
+        .filter(|_| out.status.success())
+        .and_then(space)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+fn space(df: &str) -> Option<u64> {
+    let kib: i64 = df.lines().nth(1)?.trim().parse().ok()?;
+    // Below nothing once the reserve for root is in use: full.
+    let bytes = u64::try_from(kib).unwrap_or(0).saturating_mul(1024);
+    Some(bytes - bytes / 16)
+}
+
 fn file(input: &mut dyn Read, path: &str, bytes: u64, left: &mut u64) -> io::Result<()> {
-    *left = left.checked_sub(bytes).ok_or(io::ErrorKind::InvalidData)?;
+    *left = left
+        .checked_sub(bytes.max(BLOCK))
+        .ok_or(io::ErrorKind::StorageFull)?;
     let mut file = File::options()
         .write(true)
         .create_new(true)
@@ -44,6 +74,7 @@ fn receive(
     metadata: &str,
     objects: &str,
     prior: Option<&str>,
+    mut left: u64,
 ) -> io::Result<([u8; 64], Transfer)> {
     let bad = io::ErrorKind::InvalidData;
     if field::<{ MAGIC.len() }>(input)? != MAGIC || field::<32>(input)? != store.as_bytes() {
@@ -51,13 +82,9 @@ fn receive(
     }
     let bytes = field::<64>(input)?;
     let digest = digest_bytes(std::str::from_utf8(&bytes).map_err(|_| bad)?).map_err(|_| bad)?;
-    let mut left = LIMIT;
     let bytes = u64::from_be_bytes(field(input)?);
     file(input, metadata, bytes, &mut left)?;
     let mut count = u64::from_be_bytes(field(input)?);
-    if count > OBJECTS {
-        return Err(bad.into());
-    }
     let mut stats = Transfer::default();
     let mut keys = [[0; 64]; BATCH];
     let mut flags = [0; BATCH];
@@ -120,13 +147,14 @@ pub(super) fn run(
     prior: Option<&str>,
 ) -> Result<([u8; 64], Transfer)> {
     td_fs::private_dir(Path::new(objects)).map_err(|_| IO)?;
-    let (status, digest) = admin::duplex(
-        host,
-        &["backup"],
-        Duration::from_secs(3600),
-        |reader, writer| receive(reader, writer, store, metadata, objects, prior),
-    )
-    .map_err(|_| FAILED)?;
+    let left = free(objects).map_err(|_| "cannot read the vault's free space with df")?;
+    let (status, digest) = admin::duplex(host, &["backup"], PAUSE, |reader, writer| {
+        receive(reader, writer, store, metadata, objects, prior, left)
+    })
+    .map_err(|e| match e.kind() {
+        io::ErrorKind::StorageFull => FULL,
+        _ => FAILED,
+    })?;
     if !status.success() {
         return Err(FAILED);
     }
@@ -165,6 +193,7 @@ mod tests {
                 dir.join("metadata").to_str().unwrap(),
                 dir.to_str().unwrap(),
                 None,
+                u64::MAX,
             )
         };
         assert_eq!(check(&data).unwrap().0, [b'b'; 64]);
@@ -233,6 +262,7 @@ mod tests {
             dest.join("metadata").to_str().unwrap(),
             dest.to_str().unwrap(),
             Some(old.to_str().unwrap()),
+            u64::MAX,
         )?;
         assert_eq!(requests[..BATCH], [0; BATCH]);
         assert_eq!(requests[BATCH..], [1]);
@@ -240,5 +270,41 @@ mod tests {
         assert_eq!(stats.received, 3);
         assert_eq!(std::fs::read(dest.join("f".repeat(64)))?, b"new");
         Ok(())
+    }
+
+    #[test]
+    fn a_copy_takes_what_the_vault_has_free_and_no_more() {
+        assert_eq!(space("  Avail\n 16384\n"), Some(15 << 20));
+        assert_eq!(space("  Avail\n    0\n"), Some(0));
+        assert_eq!(space("  Avail\n -512\n"), Some(0));
+        assert_eq!(space("  Avail\n"), None);
+        assert!(free("/").is_ok());
+        let id = "a".repeat(32);
+        let mut data = MAGIC.to_vec();
+        data.extend_from_slice(id.as_bytes());
+        data.extend_from_slice(&[b'b'; 64]);
+        data.extend_from_slice(&5000u64.to_be_bytes());
+        data.extend_from_slice(&[1; 5000]);
+        data.extend_from_slice(&1u64.to_be_bytes());
+        data.extend_from_slice(&[b'c'; 64]);
+        data.extend_from_slice(&1u64.to_be_bytes());
+        data.push(1);
+        data.extend_from_slice(b"done\n");
+        let check = |left| {
+            let dir = td_fs::TempDir::new("backup-space").unwrap();
+            receive(
+                &mut data.as_slice(),
+                io::sink(),
+                &id,
+                dir.join("metadata").to_str().unwrap(),
+                dir.to_str().unwrap(),
+                None,
+                left,
+            )
+            .map(|_| ())
+            .map_err(|e| e.kind())
+        };
+        assert_eq!(check(5000 + BLOCK), Ok(()));
+        assert_eq!(check(5000 + BLOCK - 1), Err(io::ErrorKind::StorageFull));
     }
 }
