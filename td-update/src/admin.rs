@@ -16,7 +16,7 @@ use std::time::Duration;
 mod recovery;
 #[path = "restart.rs"]
 mod restart;
-use restart::{Phase, Told};
+use restart::{Phase, Told, STOPPED};
 
 pub(crate) const ADMIN_UID: u32 = 986;
 pub(crate) const BUILD_UID: u32 = 985;
@@ -311,9 +311,20 @@ fn record(shared: &Shared, phase: &str, detail: &str) -> Result<()> {
         &text,
     )?;
     publish(Path::new(STATUS), &text)?;
+    tell_forge(job.id, &text);
     job.text = text;
     job.follow(phase);
     Ok(())
+}
+
+/// Tell the forge how far this job is. Not hearing of it withholds nothing.
+fn tell_forge(job: u64, status: &str) {
+    if forge() {
+        let path = Path::new(restart::UPDATE);
+        if let Err(error) = restart::show(path, job, status, restart::FORGE) {
+            eprintln!("td-admin: tell the forge of the update: {error}");
+        }
+    }
 }
 
 fn cancelled(shared: &Shared) -> Result<()> {
@@ -1110,6 +1121,7 @@ fn request(shared: &Shared, request: Request) -> Result<String> {
     let text = format!("job {id}: queued {operation}\nreboot {restart}\n");
     publish(&jobs.join(format!("{id}.status")), &text)?;
     publish(Path::new(STATUS), &text)?;
+    tell_forge(id, &text);
     *job = Job {
         active: true,
         id,
@@ -1257,11 +1269,11 @@ fn recovered_status(id: u64, previous: &str) -> String {
     if previous
         .lines()
         .next()
-        .is_some_and(|line| line == format!("job {id}: not running after service restart"))
+        .is_some_and(|line| line == format!("job {id}: {STOPPED}"))
     {
         return previous.into();
     }
-    format!("job {id}: not running after service restart\nInspect the previous report before retrying.\n{previous}")
+    format!("job {id}: {STOPPED}\nInspect the previous report before retrying.\n{previous}")
 }
 
 fn serve() -> Result<()> {
@@ -1329,6 +1341,7 @@ fn serve() -> Result<()> {
             &text,
         )?;
         publish(status, &text)?;
+        tell_forge(id, &text);
         text
     } else {
         "No update has been requested.\n".into()

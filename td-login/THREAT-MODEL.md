@@ -34,7 +34,9 @@ The primary account has no implicit forge authority. UID/GID 981 is
 service-only and owns the outbound SSH keys. While an update that the
 administrator installed waits for the checks to end, the Git account's word
 moves its restart within a limit of two hours; it can neither cause nor
-prevent one (`../td-update/ADMIN.md`, "Restart when idle"). The Git account can
+prevent one (`../td-update/ADMIN.md`, "Restart when idle"). Root also tells
+that account how far each update is: its number, a fixed word and the commit,
+and no error, address or log. The Git account can
 request publication to the fixed peers and must be trusted with that
 authority. When the operator configures
 [devbox consoles](../td-forge/DEVBOXES.md#browser-console), the Git

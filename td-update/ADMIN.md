@@ -513,6 +513,29 @@ none starts, the forge ignores the file ten minutes after its time. What
 the forge does with the file says td-forge/DESIGN.md, "A restart for an
 update".
 
+Root also shows the forge how far the last update is, for the agents and
+people who ask it (td-forge/DESIGN.md, "What an agent may read"):
+
+- `/run/td-restart/update`, of the same owner, group and mode as `state`,
+  holds `JOB WORD COMMIT` and a line feed. COMMIT is the full object id of
+  the commit that the job builds or installs, or `-` while or where it has
+  none. WORD is one of these:
+  - `queued`, `fetching`, `building`, `installing`, `rolling-back`;
+  - `installed` and `rolled-back`: the system is in place, and runs now or
+    from the next boot;
+  - `waiting`: it is installed and waits for the running check, as above;
+  - `restarting`: a reboot was requested;
+  - `failed`: nothing was installed, or it is uncertain;
+  - `restart-failed`: the system is installed, and what came after that
+    failed;
+  - `interrupted`: the service ended before the installation did;
+  - `unknown`: a status that root has no word for.
+
+Root writes it whole at each step of a job and when the service starts. It
+holds no error, address, path or log: these stay with `status` and `logs`.
+Failing to write it is said in the service's log and withholds nothing.
+A machine that is no forge has neither file.
+
 The wait does not hold the enrollment lease. When its end finds another
 administrative step holding it, the restart waits up to five minutes for
 that and then fails with the system installed.
