@@ -4,8 +4,7 @@ One surface record of `UNSAFE.md`, which holds the rule and the
 roster; read it first.
 
 The library forbids `unsafe_code`. Mail uses the bounded borrowed-socket
-waits recorded in [td-transport](td-transport.md). PostgreSQL connections
-do not use this readiness path.
+waits recorded in [td-transport](td-transport.md).
 
 The binary denies unsafe code, with one
 function-scoped allowance in `signal_sys.rs`.

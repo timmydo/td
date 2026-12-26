@@ -314,45 +314,32 @@ composition and the selection retained across a list refresh.
 
 ## Mailbox query availability
 
-The PostgreSQL dispatcher currently returns unknownMethod for Mailbox/query
-and Mailbox/queryChanges. The removed local-store query tests do not qualify
-this backend. Mailbox/get supplies the mailbox discovery used by td-mail.
+Mailbox/query and Mailbox/queryChanges answer unknownMethod.
+Mailbox/get supplies the mailbox discovery used by td-mail.
 
 ## Flows proved against a store
 
-No test in the tree runs the service against a database: the PostgreSQL
-service is not a supported deployment ([SERVER.md](SERVER.md), "Status")
-and has none. Its commands' argument refusals, the protocol sessions, the
-encoders and the statements' text are tested without one. The service on
-td-db is qualified by its own process, a private smart host, a private
-resolver and the checkout's td-mail and fetch executables proving at least:
+Every test in `src/tddb/tests` serves a fresh store with the checkout's
+`td-db-server`. One of them, `whole.rs`, runs the whole server: every service
+as its own process, the operator commands, the checkout's td-mail, and a
+private smart host, resolver and certificate authority. It receives a
+message, answers it, restarts the services in between, and takes a backup and
+restores it. The others test one part each against its store:
 
-- Reading: discovery, folder list, message list and text, threads, part and
-  raw downloads; an arrival, a flag change and a move seen through the event
-  stream, and a reconnect with an old event ID.
-- Writing: flags, moves, folder creation, rename and deletion with every
-  refusal, permanent deletion, uploads, drafts with text, binary and
-  forwarded attachments whose octets come back exactly.
-- Sending: one submission for a repeated send, a temporary refusal retried
-  after the retry floor, 8BITMIME, partial recipient acceptance, permanent
-  refusal, expiry, cancellation while queued and while active, and exactly
-  one Inbox notice for each failure, not recreated after its deletion.
-- Receiving: plain and STARTTLS sessions with external, forged-local and
-  null senders. External, unconfigured, percent, bang and source-routed
-  recipients refuse before DATA. Forged header fields create no recipient,
-  submission or route, and the local `Authentication-Results` field replaces
-  every one that claims this server's name. The stored SPF, DKIM and DMARC
-  results equal the field's, and a DMARC failure under `p=reject` files the
-  message in Junk.
-- Loss of an answer: a commit whose answer is lost is settled once, for a
-  delivery, each JMAP write and each step of a relay attempt; a process
-  killed during a relay attempt is recovered without a second dispatch.
-- Isolation: 16 accounts share one service. No account reads or changes
-  another's, and a revoked device's connections and event streams end.
-- Search: Unicode, literal wildcard characters, phrases, date and folder
-  scope, missing evidence, and a partial result that names what it skipped.
-- Damage: a missing, changed or corrupt body chunk refuses the read that
-  needs it and no other, and the scrub reports it.
+- Reading: a received message by JMAP, only with the device's own password;
+  changes of another device; an event stream that ends with its device;
+  search by index and by whole message.
+- Writing: flags, moves, folder creation and removal, permanent deletion,
+  uploads and their expiry, drafts with attachments, and what each refuses.
+- Sending: a draft sent and filed, a message taken back, a temporary
+  refusal, partial acceptance, a smart host without 8BITMIME, expiry, and
+  one Inbox notice for each failure.
+- Receiving: several accounts at once, a full account, another
+  configuration, and a message that the sender's policy disowns filed in Junk.
+- Loss of an answer: a delivery, each JMAP write and each step of a relay
+  attempt is made once; a relay killed at any step neither loses a message
+  nor repeats one that the smart host answered for.
+- A restored store sends nothing that waited in it.
 
 An assertion checks the outcome, never the elapsed time.
 

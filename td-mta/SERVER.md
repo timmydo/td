@@ -18,18 +18,14 @@ the image carries it and how an account moves in from another server. The
 SMTP, serves td-mail, hands outgoing mail to the smart host and reports what
 was not delivered, fills the search index, and gets and renews the
 certificate. The operator commands set it up, back it up and restore it.
-Until the server can be used:
 
-- the crate still holds the code and the `postgres` commands of the server
-  before this one, which nothing serves any longer. The change that finishes
-  this server deletes them;
-- main gives a server that already runs the PostgreSQL release no update,
-  and cannot convert it in place. The revision that stands for such a server
-  is `f1e6bf3872899ffb0c745863176fd8b0145018b6`, the last of main that holds
-  that service together with its deploy tool. An urgent fix for it is made on
-  a branch from there;
-- where another document of this crate describes PostgreSQL, it describes
-  that service, and this document wins for anything new.
+A server that still runs the release before this one keeps its mail in
+PostgreSQL. No release updates it or converts it in place: its accounts are
+copied ([Moving an account in](#moving-an-account-in)). The revision that
+stands for such a server
+is `f1e6bf3872899ffb0c745863176fd8b0145018b6`, the last of main that holds
+that service together with its deploy tool. An urgent fix for it is made on
+a branch from there.
 
 ## What the server is
 
@@ -206,7 +202,7 @@ again what they could not deliver.
 - Filters, forwarding, catch-all addresses and vacation replies.
 - A gateway in front of the server, and MTA-STS.
 - Deleting an account.
-- PostgreSQL, and conversion of a PostgreSQL store.
+- Converting the store of the release before this one.
 
 ## The image
 

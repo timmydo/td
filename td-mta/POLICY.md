@@ -617,12 +617,11 @@ threads. unreadEmails excludes both `$seen` and `$draft`; unreadThreads
 counts threads with at least one such unread member in this mailbox. This
 uses RFC 8621's permitted mailbox-local definition, including for Trash.
 A thread's unread members elsewhere do not change this mailbox's counts.
-POSTGRES.md, "Mailbox listings and counts", owns snapshot consistency and
-count resource/failure behavior.
+One snapshot supplies every count of an answer.
 
 ### 4.2. Queries and state
 
-The active td-mail PostgreSQL query profile accepts one `text` operand with
+The td-mail query profile accepts one `text` operand with
 mailbox and received-date conditions. It searches all root From/To/Cc/Bcc/
 Subject occurrences, MIME filenames and text parts, including text attachments;
 address names and mailbox strings are separate searchable fields, decoded
@@ -694,12 +693,8 @@ URLs or extract binary documents. Exhaustion of a required nested parse is a
 method error, never a nonmatch. Attachment filenames are included in text
 search, not body search. Unknown charsets use section 2's fallback, never
 silently skip their bytes. An unparseable body needed by a filter is a method
-failure, not a nonmatch. The explicit partial-search capability in POSTGRES.md
-may instead return known matches with a skipped-message count and no exact
-total. It never labels the refused message a proven nonmatch or relaxes parsing,
-body integrity, storage, deadline or work limits. Without capability opt-in,
-the whole method still fails.
-
+failure, not a nonmatch. A client may allow a partial answer instead: see
+"Partial-search results".
 Email preview retains at most 256 Unicode scalars of projected plaintext.
 Collapse SP, HT, CR, LF, VT, FF, U+00A0, NEL, LINE SEPARATOR and PARAGRAPH
 SEPARATOR runs to one SP, removing leading and trailing runs. Preserve other
@@ -803,7 +798,7 @@ cannotCalculateChanges.
 
 ## 5. Immutable thread assignment
 
-Use the stored thread anchors (POSTGRES.md), never a body rescan or search index as
+Use the stored thread anchors, never a body rescan or search index as
 the source of existing assignments. Scan Message-ID fields in wire order. For
 each field require a complete valid MessageIds list; skip a malformed field
 entirely. Select the first valid nonempty field and its first ID, then check
@@ -941,5 +936,174 @@ a foreign format and absent local IDs produce per-object notFound. Invalid ID
 syntax refuses the method before effects. Output uses the original IDs and Email states;
 only a known commit returns destroyed IDs. No role or Trash membership is
 required: td-mail's explicit permanent-delete command chooses the target.
-Mailbox removal rights already cover this operation. POSTGRES.md, "Email deletion", owns
-relationship, last-body-owner and quota handling.
+Mailbox removal rights already cover this operation. A message whose last
+place goes is removed with its body and gives its bytes back to the quota.
+
+## Partial-search results
+
+The session advertises `https://timmydouglas.com/ns/mail-search-partial`
+globally and for its account. A request must name it in `using` to permit
+Email/query text search to continue past a per-message
+`messageInterpretation` refusal. Without that opt-in, the same refusal
+fails the whole method. This changes neither parser acceptance nor stored
+search evidence, and the message's original body remains available.
+
+An opted-in Email/query response includes unsigned `searchSkipped`: the
+number of unsearchable candidate messages encountered while computing
+that page, including the matched prefix preceding its requested position.
+Counts on later pages overlap and must not be added together. A positive
+count makes the returned IDs explicitly incomplete; omit `total` even
+when calculateTotal was requested. Position and ordering apply to known
+matches. A page that ends before examining the remaining candidates
+cannot certify those later messages as searchable, even when its own
+count is zero. Non-search queries report zero.
+
+Only the refusal of one message is skippable. Body integrity,
+storage, deadline and the method's own work and output bounds still fail
+the request. The original authenticated snapshot and method meter remain
+in force; skipping a message renews neither. No unsearchable message
+becomes an empty successful search row, a proven nonmatch or an
+index-completeness receipt. The capability is an explicit query-mode
+distinction; successful matching, ordering and immutable interpretation
+versions are unchanged.
+
+Each message that the index lacks is read under an allowance of its own,
+taken from a larger one of the method; a message that exhausts only its own
+is skippable like an interpretation refusal and is a `storageWorkLimit`
+without the opt-in. The index holds a row for every message: one that cannot
+be read to its end within its allowance keeps the fields collected so far,
+marked incomplete. A search that matches those fields has found the message.
+One that does not match counts it as skipped, or fails as `messageInterpretation`
+without the opt-in; such a row is never a proven nonmatch. A match found
+before a read ended is a match in the same way.
+
+The td-mail client opts in only for text queries on an advertising
+
+## Direct-MX sender authentication results
+
+Direct MX records its SPF, DKIM and DMARC observations twice from one
+validated value, in the same publication transaction: as one RFC 8601
+`Authentication-Results` field naming the receiver's configured hostname as
+its authserv-id, and as rows of the tables `email_authentication` and
+`email_dkim_signatures`. Each account's copy has its
+own rows. Gateway, imported, JMAP
+and failure-notice Emails have none.
+During publication a validated direct-MX DMARC failure under an effective
+quarantine or reject policy files the Email in the mailbox with role `junk`.
+So does a `permerror` without an author, which says that From names no single
+domain that can be read.
+Every other result follows ordinary Inbox delivery. The receiver uses its
+own result for the current transaction. SMTP success and quota checks apply
+to both destinations.
+
+The first such delivery to an account creates a subscribed
+root Junk mailbox if the role is absent and records its creation in the
+same change sequence as the Email. A conflicting root name is preserved:
+the receiver chooses the first available name Junk (2), Junk (3), and so
+on. An existing Junk role works under any name or parent. An account at
+its mailbox-count limit with no Junk role receives the message in Inbox.
+
+The field sits between the receiver's Return-Path and Received fields:
+
+```text
+Authentication-Results: mx.example.net;
+	spf=pass smtp.mailfrom=example.org;
+	dkim=pass (2048-bit key) header.d=example.org header.s=s1 header.a=rsa-sha256;
+	dmarc=pass (policy=reject aspf=r adkim=r aligned=dkim policy-domain=example.org) header.from=example.org
+```
+
+SMTP reserves space for the longest possible trace. Stored message size and
+mailbox quota include only the bytes written. Receiving
+removes every supplied `Authentication-Results` field whose authserv-id
+equals the receiver's hostname, ignoring ASCII case, or cannot be read
+(RFC 8601 section 5); fields naming other servers stay below the local
+trace. The receiver writes no `Received-SPF` field: RFC 7208 section 9
+permits recording the result in Authentication-Results instead, and the
+client address, HELO and envelope sender it would repeat are already in
+the receiver's Received and Return-Path fields. Every `Received-SPF` in a
+stored message was therefore supplied by the peer, even one naming this
+receiver, and is untrusted; receiving keeps it below the local trace like
+any other supplied trace field.
+
+`email_authentication` has one row per direct-MX Email. `spf_result` is the
+RFC 7208 result and `spf_domain` the MAIL FROM domain evaluated, or the
+HELO domain for a null reverse path, when `spf_helo` is true and the field
+names it `smtp.helo`; `none` means no applicable policy or
+usable sender domain, and `temperror` includes DNS and local timeouts.
+`dkim_complete` is false when the verifier could not examine every
+signature within its work and time limits; the field then adds
+`dkim=temperror (verification incomplete)`. A signature or key record that
+exceeds a limit is `permerror`. Such a limit is the sender's choice, so it
+never makes DMARC temporary: what was not verified does not authenticate.
+Only a local or DNS failure on a signature that could align with the author
+does. `dmarc_result` is the DMARC
+outcome, `dmarc_author` the visible From domain and `dmarc_policy_domain`
+the domain that published the governing policy. `dmarc_policy` is the
+published disposition for the author. Subdomains inherit `sp` or `p`;
+a distinct `np` applies when an author-domain lookup returns NXDOMAIN.
+An inconclusive existence lookup yields a temporary result. Test mode
+(`t=y`) lowers reject to quarantine and quarantine to none for filing.
+The stored disposition retains its published value. The alignment modes are in
+`dmarc_strict_spf` and `dmarc_strict_dkim`. `dmarc_aligned` names the
+identifier, `spf` or `dkim`, whose alignment produced `pass`.
+
+`email_dkim_signatures` holds up to four rows per Email in the order
+examined: the author's own domain first, then the others from the one that
+shares the most trailing labels with it, each in field order:
+`result`, `algorithm`, signing `domain`, `selector` and `key_bits`, the
+exact RSA modulus or Ed25519 key size. A valid 1,024-bit RSA signature
+records `pass` and 1024. A DKIM domain or selector, or a DMARC domain, that
+the field cannot state withdraws that whole observation: DKIM becomes an
+incomplete report without signatures, and DMARC `temperror`; a DMARC pass
+through DKIM alignment is withdrawn with the DKIM it rests on. The field's
+DMARC comment states the requested disposition as `policy=`. A peer cannot
+add rows, and rows go with their Email.
+
+The receiver accepts DNS A-labels in From. A raw Unicode domain would need
+IDNA conversion, which this SMTP profile lacks, and yields `permerror`.
+Multiple mailboxes with the same domain can supply one author. Distinct
+domains or multiple From fields are ambiguous and yield `permerror`, as do
+a missing or malformed From and one that exceeds a limit: that too is the
+sender's choice. These have no `dmarc_author`; a `permerror` with one is an
+error in the policy that domain published. A
+DMARC `pass` means an authenticated SPF or DKIM identifier aligned with the
+author; `fail` means a policy was found and the evidence established
+alignment failure; an absent policy yields `none`. For a missing or invalid
+`p`, or an invalid `sp` or `np`, the receiver follows RFC 9989 section
+4.10.1: with a valid reporting URI in `rua` it evaluates alignment under
+the monitoring policy and records `dmarc_policy` as `none`; otherwise it
+records a policy error. Reporting URIs are checked locally. The difference
+between the RFC's two descriptions of a missing `p` is recorded in
+[RFC erratum 9236](https://mailarchive.ietf.org/arch/msg/dmarc/PLyfRTXCYKRgss8WQonFqif0OkM/).
+
+### Reading sender authentication over JMAP
+
+The session advertises
+`https://timmydouglas.com/ns/td-mta/sender-authentication` globally and for
+its account, with no members. A request that names it in
+`using` may select the read-only Email property `senderAuthentication`;
+selecting it without the capability is `invalidArguments` (RFC 8620
+section 1.8). The property is not a default. It is `null` for an Email
+without a row, and otherwise states the rows of this section:
+
+```json
+{"spf": {"result": "pass", "identity": "mailfrom", "domain": "example.org"},
+ "dkim": {"complete": true, "signatures": [
+   {"result": "pass", "algorithm": "rsa-sha256", "keyBits": 2048,
+    "domain": "example.org", "selector": "s1"}]},
+ "dmarc": {"result": "pass", "author": "example.org",
+  "policyDomain": "example.org",
+  "policy": {"disposition": "reject", "strictSpf": false, "strictDkim": false},
+  "aligned": "dkim"}}
+```
+
+Members mirror the row, in row order; an absent value is
+`null`, `identity` is `helo` when `spf_helo` is true, and `policy` is
+`null` when no policy governed. The property reads the Email's own
+snapshot. A value the
+schema should have refused, such as a name outside the field's alphabet or
+a gap in signature ordinals, fails the request as storage corruption
+rather than reaching the JSON writer or returning part of a result.
+Email/set accepts no change to it. `Authentication-Results` remains
+readable as an ordinary header property; clients should prefer this
+property, which names only the receiver's own results.

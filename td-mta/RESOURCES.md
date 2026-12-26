@@ -11,7 +11,6 @@ current enforced behavior. Historical milestone observations remain scoped
 to their fixtures. New evidence follows section 5's stopping rule; whole-service
 performance is evaluated after integration in M23.
 
-
 M01 and M02c3a implement `Limits::plan` in [src/limits.rs](src/limits.rs).
 It validates
 counts, individual ceilings, relationships and checked arithmetic before
@@ -20,16 +19,13 @@ returning a fixed-size ledger. It allocates no pools and starts no workers.
 format. Local IDs are distinct 16-byte types with canonical lowercase hex;
 they convey no authorization. Derived MIME-part wire IDs belong to M02.
 
-
 Each HTTPS or direct SMTP network owner has its own private Unix stream pair
 for worker completion and stop notifications. Each bounded poll array holds
 the read end, up to 16 listeners and 96 connections. Polling borrows the original sockets, and
 worker-owned connections stay outside the wait. The array uses 904 bytes on
 the supported 64-bit targets.
 
-Each live PostgreSQL connection uses one descriptor, its connected Unix
-socket. This applies to each admitted fresh connection and each retained connection,
-including while idle. POSTGRES.md describes readiness and retirement.
+Each live connection to the store uses one descriptor.
 
 ## Default reservation
 
@@ -116,18 +112,11 @@ connections; the pool stays at 16, since ordinary connections are
 authenticated clients served by at most three body workers. Eight streams
 serve four td-mail processes at two each. Four peer keys at the default two
 sessions each hold 8 of the 32 SMTP slots, and filling the pool takes 16.
-`Limits::plan` refuses only a plan above the budget. The headroom rule is
-enforced where a configuration is derived from the defaults: `postgres
-config-converge` refuses a converged profile whose plan leaves less than
-one 32-MiB message buffer unassigned (POSTGRES.md, "Configuration
-convergence command"), while `config-import` accepts any plan within the
-budget.
+`Limits::plan` refuses only a plan above the budget.
 
 The compiled maxima are 64 SMTP sessions, 64 ordinary HTTPS connections
 and 32 event streams. With every other default, 64 SMTP sessions plan
-528030976 bytes and 32 streams 514129152, inside the default budget but
-short of the one unassigned message buffer, so a converged profile needs
-a larger `memory_budget_bytes` for either.
+528030976 bytes and 32 streams 514129152, inside the default budget.
 Sixty-four HTTPS connections plan 606141696 bytes: an operator raises
 `memory_budget_bytes` to that or shrinks the request arena (256 KiB of JSON
 and 4096 tokens plan 526449920 bytes). The maxima size the fixed readiness
@@ -324,8 +313,7 @@ encoded-header adapters or combined service RSS.
   decode/metadata/output scratch.
   Nested parsing and transfer decoding share that reservation.
 - Read view: 420 KiB caller-owned key/value/cursor scratch and one cold
-  PostgreSQL snapshot. Database-client bounds are specified in POSTGRES.md;
-  the process planning entry is not a database-server heap reservation.
+  snapshot of the store.
 
 Message size bounds resident SMTP and upload buffers as well as admission.
 The ledger scales seven body-sized buffers with `message_bytes`: four DATA
@@ -339,7 +327,7 @@ The per-upload byte ceiling is `message_bytes`, at most 32 MiB; M13 publishes
 that value as `maxSizeUpload` and enforces it even for attachment uploads.
 `upload_disk_bytes` is the separate aggregate quota for bodies retained by
 upload leases. A lease counts until `upload_expiry_seconds` passes and the
-account's next upload or relay retention reclaims it (POSTGRES.md, [Expired upload lease reclamation](POSTGRES.md#expired-upload-lease-reclamation)), not for life.
+account's next upload reclaims it, not for life.
 
 The compiled maxima and checked default values live in `limits.rs`; this table
 records the default byte ledger only. Transaction/WAL limits are fixed to the
@@ -608,16 +596,6 @@ explicitly under DESIGN section 5 without a speculative ledger proof.
 | Log, 128 KiB | 384 queued fixed event cells of at most 256 bytes (96 KiB); 16 KiB encoder/output; 16 KiB rotation/drop counters and emergency status |
 | Cold reload, 2 MiB | Two immutable configuration snapshots of at most 1 MiB each, including referenced credential data; reject a third live generation |
 
-The PostgreSQL metadata prefetch window retains at most sixteen requested IDs
-and optional metadata rows plus the existing single-row cache. A compile-time
-size check keeps those retained cells within the 5 KiB selected-metadata
-partition. Temporary query rows, decoded metadata and replacement storage are
-bounded by the same sixteen-row window (seventeen-row refusal sentinel) and
-use the typed-row/native-bookkeeping partition. A separate 128 KiB planning
-reservation covers the membership/keyword prefix cache and query/replacement
-copies: sixteen IDs, at most nine retained values per selected set,
-aggregated into one protocol row per ID, with keyword length capped at 255 bytes. Larger
-sets continue after the cached tail through the paginated reader. No body bytes enter either cache;
 existing protocol caps and body reservations remain unchanged.
 
 The resolver's 128 KiB includes 128 cache entries of at most 384 bytes
@@ -2793,9 +2771,9 @@ whole-process memory usage or execution-time enforcement.
 
 Logical reservation records and grouped quota checks use fixed caller-owned
 cells and linear effect tickets. Each cell plus slot fits within 128 bytes;
-there is no physical-filesystem binding or free-space probe. PostgreSQL owns
-durable body/metadata transactions. The active local ledger charges response
-files only; database quotas are transaction-bound as POSTGRES.md specifies.
+there is no physical-filesystem binding or free-space probe. The active local
+ledger charges response files only; the store checks an account's quota in the
+transaction that spends it.
 
 The std directory adapter owns a File and a 383-byte path buffer per retained
 directory. Complete operational paths are bounded at 383 bytes and data roots
@@ -2811,9 +2789,7 @@ buffer and retains one additional File inside LockedRoot. No per-request
 lock-file open or descriptor cloning is permitted. Cooperative
 process locking does not alter the request pool or worker ledger.
 
-PostgreSQL body streaming and server budgets are specified in POSTGRES.md.
-Removed embedded-database observations are not PostgreSQL evidence. The
-bounded client I/O chunk is 64 KiB.
+A stored body is read in chunks of at most 256 KiB.
 
 M04a1's `bounded.rs` supplies borrowed byte arenas, explicit-compaction wire
 buffers and atomic text formatting. They neither allocate backing storage nor
@@ -3899,7 +3875,6 @@ mailbox-size promise. An indexed mailbox/date read is follow-up work before
 large-mailbox qualification. A zero limit without a total skips source rows;
 it still acquires the ordinary bounded view/sort reservation.
 
-
 ## td-mail Email/get composition
 
 The body-job ledger now reserves configured header_bytes plus 512 bytes per
@@ -3995,7 +3970,6 @@ they add no decoded copy or secret allocation. The owner is cleared as soon
 as the synchronous backend call returns, before closing or draining the
 connection. Initial lookup is still only an observation: storage authorization
 and publication fencing remain the backend's responsibility.
-
 
 The prepared relay greeting/EHLO owner retains its TLS connection inline.
 With the standard boxed TLS wire reservations, its pending/ready progress
@@ -4135,558 +4109,6 @@ per-address collection and hands success to the existing TcpTransport owner;
 refusal drops any opened socket. Only the admitted sole outbound slot may
 occupy a handshake worker for this blocking operation.
 
-The prepared relay publication worker retains at most one uncertain operation
-across attempt preparation and phase/result writes. A phase request retains
-at most 100 ordinals and its existing bounded reply vectors; DATA-command
-refusal may retain both RCPT and DATA replies, each capped at 4096 bytes per
-recipient. It adds no second pending queue or connection pool. Phase work
-conservatively prepays three MiB plus 128 KiB of protocol I/O and 4096 records
-for receipt inspection plus batch publication; settlement uses the same
-allowance without renewing the original job/meter deadline. The native phase
-routine shares the immutable request through Arc; bounded SQL rows remain
-charged separately from that retained request. This is process work admission,
-not a database disk/WAL reservation or the final-outcome capacity for SMTP handoff.
-
-PostgreSQL final-result claims retain at most 1024 account rows, each holding
-one attempt key and at most 400 ordinal bytes. Under the account lock they
-preserve one sequence credit and a slot in each of four alternative receipt
-quotas. Allocation/consumption uses bounded counts and at most one selected
-100-recipient subset; expiry decodes at most 400 bytes into 100 ordinals.
-The phase/recovery/expiry transactions retain their existing connection byte,
-frame, reply and deadline bounds. These durable logical claims do not reserve
-physical database disk/WAL or the relay's future local connection, work and
-reply storage. Those local reservations remain required before SMTP handoff.
-
-The prepared FinalWork owner retains one ordinary publication ReadPermit and
-prepays the existing 3 MiB plus 128 KiB phase I/O ceiling and 4096 records.
-Its original deadline is fixed at admission, including the ten-second native
-operation cap. The owner contains references, one attempt ID, one Instant and
-one permit; it allocates no queue or reply storage. Concurrent retained owners
-are bounded by the existing slot pool. Consumption neither reacquires a slot
-nor charges again; drop returns only the slot. The selected phase request and
-SQL rows retain their separate memory bounds;
-native receipt/publication owners share that immutable request through Arc.
-This is only the connection/work part of local final-outcome capacity.
-
-FinalReply preallocates at most 100 reply strings of 4096-byte capacity
-(409600 bytes), alongside the existing 100-entry ordinal/string vectors and
-bounded claim metadata. It retains two inline SHA-256 prefix states. Finishing
-fills only those retained buffers and moves the already allocated immutable
-request owner; native phase/receipt copies share its Arc. The sole admitted
-outbound job owns this storage separately from its fixed SMTP/TLS buffers and
-FinalWork connection/record/I/O allowance. No extra pending queue is added.
-
-The pending operation owner boxes its existing bounded Dispatch during cold
-attempt preparation; a phase variant holds only the shared Change owner.
-
-CommandReply reserves the same at-most-100 4096-byte negative reply cells
-before MAIL or DATA-command transmission. DATA additionally retains at most
-100 positive RCPT replies of at most 4096 bytes each: 819200 reply bytes
-across both vectors, plus bounded ordinal/string vectors, claim metadata and
-two inline hash states. MAIL fills one reply vector and initializes only the phase hash state.
-Finishing fills retained cells and moves the existing Change owner; it does
-not allocate new reply storage. The sole outbound job owns this allowance
-separately from SMTP/TLS buffers and native database work. This passive
-reservation holds no connection permit and creates no additional pending
-queue or publication deadline.
-
-DataPlan retains both alternative DATA-command requests before transmission:
-the Body request's positive RCPT vector beside CommandReply's positive RCPT
-and reserved negative vectors. At 100 recipients with 4096-byte replies this
-is at most 1228800 reply bytes, plus bounded vectors, claim/envelope metadata
-and inline hash states. Consuming either result drops the unused alternative;
-no new reply-vector allocation is needed after actual 354 or refusal. Native
-database allocations and work admission remain separate.
-
-RcptReplies allocates at most 100 reply cells of 4096 bytes before any RCPT
-command, or 409600 reply bytes total. Recording moves cells from unused to
-positive or negative vectors; these three sets partition the original cells.
-Bounded ordinal and result vectors, claim metadata and one retained hash
-context are additional. Finish drops unused cells and creates no reply copies.
-The resulting refusal uses the existing phase publisher's separate database
-memory and admission bounds; positive evidence is passive retained text.
-
-Current-owner interruption may retain 100 positive RCPT replies of 4096 bytes,
-or 409600 reply bytes plus ordered ordinals and operation metadata. Recovery
-clones this bounded request for one native operation; the caller and operation
-can therefore retain two such vectors concurrently. Its existing batch client
-admits one MiB of output for the parameter arrays and protocol overhead, with
-the unchanged one-MiB/1088-frame input budget and ten-second job deadline.
-
-Recovery publication uses the existing PHASE_IO allowance (3 MiB + 128 KiB)
-and 4096 records before acquiring one ordinary connection slot. Unknown
-COMMIT retains one boxed Recovery in the worker's existing Pending owner;
-settlement uses independently provisioned slots and the same conservative
-work allowance. At the maximum positive-RCPT subset, a caller retry copy,
-Pending request and native operation clone can hold three 409600-byte reply
-vectors concurrently, plus bounded metadata and existing protocol buffers.
-No second queue, wait list or transport owner is created.
-
-RcptPlan retains the existing envelope and at most 409600 RCPT reply bytes.
-Planning DATA temporarily retains that collection beside the new Body and
-CommandReply alternatives: at most four 100-by-4096 vectors, or 1638400 reply
-bytes. The source positive cells drop on successful handoff; the resulting
-DATA/negative-RCPT requests contain at most 1228800 reply bytes. Interruption
-planning temporarily retains the source cells and a copied positive subset,
-at most 819200 reply bytes; its resulting refusal/recovery requests together
-contain at most 409600 reply bytes. Bounded borrowed-reply vectors, envelope,
-claim and hash metadata are additional. Planning failures drop incomplete
-alternatives and retain the original collection. Native publication copies
-and protocol buffers retain their separately documented bounds.
-
-Mixed negative-DATA settlement retains at most the DATA CommandReply's two
-100-by-4096 vectors and the disjoint negative-RCPT cells, bounded by 819200
-reply bytes. Capturing the actual DATA reply drops the unused Body alternative;
-retained failures and Pending phase references share immutable Change storage.
-The envelope box was reserved before RCPT, and no new reply vector is allocated
-between capture and database admission. Metadata and native protocol copies
-retain their separate bounds. Each attempted publication charges PHASE_IO and
-4096 records; successful preceding RCPT work is not repeated on a known retry.
-
-Passive command-evidence extraction moves existing Change references without
-allocating or copying reply cells. It drops the retained worker/deadline owner;
-the shared Pending operation, if present, remains separately owned. New
-settlement uses ordinary PHASE_IO/4096-record admission and connection slots
-for each publication; it retains no SMTP slot or transport authority.
-
-Body-aware interrupted RCPT evidence uses the existing at-most-100 positive
-cells and 409600-byte request bound. Its mode and domain-separated digest add
-constant metadata only. Publication counts Prepared updates separately and
-verifies Body cells in the existing bounded locked-row batch; it adds no query,
-reply vector, connection slot or transport owner.
-
-Bound positive-DATA publication retains the existing boxed DATA alternatives
-and optional negative-RCPT Change. The box is allocated before DATA and failures
-move it without post-reply allocation. Fenced interruption planning may overlap
-the three DATA reply vectors, disjoint negative-RCPT cells, and one copied
-positive recovery vector, at most 1638400 reply bytes plus existing bounded
-metadata and borrowed references. Successful conversion drops DATA alternatives;
-negative/recovery requests together retain at most 409600 reply bytes. Native
-publication copies and protocol buffers keep their separate bounds.
-
-Final evidence extraction moves the existing Change without new reply storage
-and releases its local ReadPermit. Pending may retain a shared reference to the
-same immutable request. Fresh passive publication charges PHASE_IO/4096 records
-and uses an ordinary slot; independent uncertain-COMMIT settlement retains its
-separate slot budget. The durable final-result capacity claim is unchanged by
-extraction and remains charged until its existing terminal transaction consumes it.
-
-The native MAIL adapter owns its existing MailPlan and inline TLS exchange,
-borrowing command input/line/reply/output cells and both work meters. It adds no
-reply-vector copy, per-turn wrapper allocation, connection reservation or
-background queue. Live observation retains its existing native allocation
-bounds. Each write/flush observation charges ATTEMPT_IO/4096 records and acquires
-an ordinary slot only for the database operation. Negative publication retains
-the existing preallocated MAIL evidence and PHASE_IO charge; all known and
-uncertain failure custody follows the existing CommandFailure/Pending bounds.
-
-The ordered RCPT adapter adds no reply copy to RcptPlan's preallocated maximum
-batch cells. A command owns inline TLS/parser state and borrowed scratch/meters;
-its non-borrowing Cursor/Completed handoff releases scratch for the next command.
-No extra command queue, connection reservation or per-turn wrapper allocation is
-introduced. Existing envelope observations retain their native allocation and
-ATTEMPT_IO/4096-record charges. Finishing moves cells into existing RcptResult;
-passive negative/recovery planning and publication retain their established
-reply-vector bounds and fresh admission charges.
-
-The bound DATA adapter owns the existing boxed RcptDataPlan and inline TLS
-command exchange, borrowing parser cells and both work meters. It introduces no
-reply-vector copy, queue, per-turn wrapper allocation or connection reservation.
-Fencing a negative reply aborts TLS while retaining already-normalized parser
-storage; the existing TLS buffers and policy slot remain owned until returned
-after bounded publication. Pre-output checks retain ATTEMPT_IO/4096 charges;
-ordered result publication retains PHASE_IO and existing mixed-RCPT/Body failure
-reply-vector bounds. Refusals move existing passive ownership into a typed enum.
-
-A command refusal after complete parsing may keep a code and borrowed view
-of the existing normalized reply cell alongside closed TLS buffers. Its
-standard boxed-TLS representation is compile-time capped at 128 bytes. It makes no
-reply copy, reserves no additional cell and cannot return a session. The cells
-remain borrowed until refusal custody is consumed; callers capture evidence
-before extracting buffers. Adapter publication uses its already reserved reply
-storage and original meters. Partial or malformed input retains no result.
-
-The bound DATA-to-body handoff moves its existing BodyResult, Dispatch, inline
-session and MAIL mode into BodyReady after existing final-capacity reservation.
-It adds no reply copy, protocol buffer, heap allocation or connection. Its
-BodyPlan retains the existing final-result ReadPermit; live checks need their
-ordinary additional slot. Reservation failure closes transport and releases
-local custody, while existing durable phase/recovery rules remain in force.
-Immutable source verification and replay retain their separate bounds.
-
-Live Body validation sends at most 100 32-byte RCPT reply witnesses plus bounded
-row metadata, instead of retaining up to 100 full RCPT and DATA strings in
-native result rows. Each local expected digest uses the existing SHA-256
-provider and one transient 32-byte result; no digest vector survives the check.
-The fresh connection retains 1 MiB input and 1088 frames, with 64 KiB output,
-including authentication and runtime qualification. Body-check admission
-charges 1 MiB plus 128 KiB and 4096 records, preserving a 64 KiB margin over
-the protocol byte ceilings. Publication, Possible validation and final-capacity
-reservation keep their existing charges; all slot and shrinking-deadline
-rules are unchanged.
-
-The standalone BodyChecks connection retains its 1 MiB input, 1088-frame and
-64 KiB output ceilings over every validation turn. It shares the existing
-immutable Change through Arc and owns one worker plus clock/guard handles;
-no per-turn reply vector is retained. Its thread-bound owner closes on any
-refusal, deadline or cleanup failure. Each successful turn acknowledges
-rollback of transaction-scoped migration and row locks before returning.
-Standalone dispatch checks charge one fresh connection per Body check;
-retaining the low-level validator supplies no slot or work admission.
-
-The bound Body transport prepays source-sized validation work before opening
-one retained ordinary connection. For actual verified length L <= 32 MiB,
-E = L + floor(L/3) bounds encoded output. The check count is 2 * ceil(E/16384)
-plus one flush and eight extra partial/Pending I/O attempts. Each cell
-reserves acceptance and a TLS-record tail drain under the 16 KiB socket cap. Each check
-prepays 1 MiB plus 128 KiB I/O and 4096 records; checked arithmetic derives
-cumulative 1 MiB input, 64 KiB output and 1088 frames per admitted check.
-At 32 MiB this is 5471 checks, 6154.875 MiB I/O, 22409216 records, 5471 MiB
-input, 341.9375 MiB output and 5952448 frames. These are work counters, not
-memory allocations, and make no maximum-message throughput guarantee.
-
-Each turn independently permits at most 1 MiB input, 64 KiB output and 1088
-frames. Authentication consumes the first window; available idle traffic
-consumes the preceding window. Only acknowledged rollback permits a later
-window. Its finite grant count matches the source-derived check count;
-protocol failure permanently refuses further grants. Aggregate counters
-continue decreasing across all windows. The separate dispatch credit counter
-also consumes Pending writes and flushes. No aggregate counter, credit or
-meter is replenished. Every turn checks Pending and the original shrinking
-deadline and performs full qualification plus live validation. Earliest
-limits carry into Possible and final custody. Connection closure precedes
-ReadPermit release, including before Possible needs the second slot.
-
-Bound immutable-source admission prepays 131 MiB I/O and 32768 records before
-opening the snapshot or either fresh attempt admission. This covers their
-130.625 MiB combined protocol ceilings with 384 KiB margin and does not reserve
-that much memory. The existing 512 KiB verified-body cache and frame bounds
-remain unchanged. Two permits from an independent source pool cover the
-snapshot/second-admission overlap; aliasing the ordinary pool refuses.
-Both connections close before source permits return. The original ordinary
-two-slot pool separately covers retained validation and final custody.
-The callback-scoped owner adds no body copy or protocol buffer; it retains
-the existing DATA owner, verified-reader borrow and private completion-sink
-borrow. Scoped progress exposes no final authority. Its callback result and
-private completion stay outside the snapshot's final check so failure can
-close Completed explicitly and preserve an existing transfer refusal. The earliest source admission
-limit carries through Body and final custody without extension.
-
-A prepared native relay Binding retains one optional TlsPolicyId from its
-same cold-loaded TLS generation. Inspecting the unpublished generation exposes
-only its ID and borrowed payload; the Binding owns no lease, credential copy
-or extra TLS allocation. Claim/Dispatch clones retain this fixed passive identity. MAIL
-compares it before command construction without I/O, allocation or new work
-admission. Existing live database and wire checks retain their original cost.
-
-FailedPrepared retains bounded passive custody for one Prepared attempt.
-Cold preparation derives one health change and one empty-positive-reply
-Recovery from the retained Dispatch. Its health stage holds both immutable
-requests, with the health change boxed once during preparation; its recovery stage retains only Recovery and the fixed health
-outcome. Unknown publication additionally owns one boxed request in the
-existing Pending slot; native inspection/publication may clone that bounded
-request. It allocates no message-sized body or reply collection.
-Each publication and inspection prepays PHASE_IO (3 MiB + 128 KiB) and 4096
-records before connecting, using the supplied/meter deadline and ten-second
-cap. Publication acquires one ordinary slot; inspection acquires one slot
-from a separate settlement pool. No slot survives a step. Historical
-reinspection does not renew SMTP work or bypass an outstanding Pending
-operation. Completed outcomes are fixed-size and return without I/O.
-
-
-The inert native relay connector reuses MailPlan's envelope/reply reservation,
-retains one private passive Dispatch and one same-load PublishedProfile lease,
-and borrows five 512-byte control cells, the existing AUTH plain/encoded cells,
-and one resolver packet. A 255-byte local hostname cell crosses the temporary
-configuration graph view; addresses use the fixed sixteen-address DNS array.
-ConnectedPrepared has an 8 KiB compiled ceiling with boxed TLS wire arrays;
-its passive Closed result has a 2 KiB ceiling. Cold publication returns the
-original preparation inline on refusal; setup failures retain passive owners
-inline rather than allocating failure boxes. No body storage is added.
-
-Each unmetered plaintext greeting/EHLO/STARTTLS turn prepays one record and
-512 I/O bytes. Each TLS handshake or encrypted EHLO turn prepays one record
-and twice TLS_WIRE_BYTES, covering one inbound and one outbound record attempt.
-These are conservative work reservations, not measured traffic. Pending
-consumes its reservation; the same wire meter survives all setup transitions.
-AUTH retains its own per-turn/protocol accounting without a second outer
-charge. Pending polling sleeps for at most five milliseconds or the remaining
-cap, then checks the cap again. Work exhaustion remains local Capacity.
-Configured DNS keeps its existing separate per-cache-miss 64 MiB I/O,
-four-million-record and 1 MiB output allowance under that same time cap.
-Numeric dialing retains its two-record/address charge and two-second/address
-ceiling. Fresh native envelope checks keep their existing ATTEMPT_IO and
-4096-record precharge; no slot survives into socket work. The connector runs
-on the caller's admitted worker and creates no thread or queue.
-
-
-The inert single-attempt driver retains one bounded passive Dispatch clone
-before consuming ConnectedPrepared. Its terminal enum owns the existing
-phase-specific evidence inline and has a 16 KiB compiled ceiling with boxed
-TLS wire arrays. It introduces no body copy or per-command reply allocation;
-existing envelope, reply, source and final reservations remain responsible
-for their storage. Command/body scratch is borrowed and reused only after
-the preceding owner releases it.
-
-Wire and database meters span the entire attempt without replenishment.
-Immutable source work and two independent source slots remain explicit.
-Existing advances charge their work; the driver adds no second charge.
-Pending commands and repeated body Write/Flush turns wait at most five
-milliseconds under the retained upper cap. Source reads and codec turns
-with runnable work proceed without that polling delay. The phase hint
-borrows existing state and adds no storage. Each advance still checks its
-possibly tighter deadline before work.
-This bounded driver does not qualify maximum-body throughput or arbitrary
-backpressure. Source-sized Body admission still refuses on finite credit,
-work or original deadline exhaustion.
-
-MAIL/RCPT/DATA command owners carry one private per-turn transport-progress
-boolean. Validated positive-length command writes or reply reads, and
-completed flushes, allow immediate bounded continuation. Each advance resets
-the hint, so Pending operations still wait. Parsing retains its 512-byte/
-one-TLS-operation turn and original meter/deadline checks. Fresh database
-authority checks before writes/flushes and their finite prepaid turn counts
-are unchanged. The configured retained-envelope budget below covers the
-combined path; final DATA terminator pacing remains unchanged.
-
-
-Standalone passive EnvelopeChecks::open uses the existing fixed
-1 MiB input, 1088-frame and 64 KiB output connection profile. All counters
-span authentication and successive fresh validation transactions without
-refill. Each check reuses the standalone bounded envelope parser and returns
-at most 100 recipient observations. The original deadline only tightens;
-any validation, protocol, cleanup or expiry failure permanently drops the
-backend. The owner remains thread-bound and supplies no connection permit
-or work budget itself. Configured SMTP admission is accounted for below.
-
-
-Configured MAIL entry prepays retained envelope checks for 2*(N+2)+8 turns,
-where N is the admitted 1..=100 recipient subset. The shared validation budget
-charges each turn 1 MiB+128 KiB I/O and 4096 records and limits its PostgreSQL
-protocol to 1 MiB input, 64 KiB output and 1088 frames. Authentication shares
-the first window; idle messages consume the preceding window. At 100
-recipients, 212 turns charge 238.5 MiB I/O and 868352 records, with aggregate
-212 MiB input, 13.25 MiB output and 230656 frames. These counters do not
-allocate those byte totals. No turn, counter, deadline or meter replenishes.
-
-One ordinary ReadPermit covers the thread-bound envelope validator through
-configured MAIL/RCPT/DATA. Its inline custody has a compiled 1 KiB ceiling;
-protocol/provider allocations remain separately bounded. Every fresh
-transaction acknowledges rollback
-before transport; only the connection survives. Its connection closes before
-permit release and before negative/positive DATA publication, Body/source
-admission or passive evidence handoff. Original Pending, identity, policy,
-ownership, clock and deadline checks remain mandatory on every output turn.
-Direct low-level envelope observations retain their existing per-call profile.
-
-
-Route-candidate pages through Dispatches prepay 1 MiB+128 KiB I/O and 4096
-records and hold one ordinary read slot for the bounded query. The existing
-mailbox protocol profile bounds input to 1 MiB, output to 64 KiB and Runtime
-frames to 1024; at most 64 returned hints survive. Original input/meter and
-ten-second operation caps apply, with no waiting queue or retained connection.
-The shared Pending guard excludes another dispatch operation for that read;
-receipt settlement remains on independently admitted capacity. Candidate
-observations do not change queue-clock admission or grant SMTP permission.
-
-
-The foreground relay's idle absence reader retains one of its existing ordinary
-read permits across empty account turns; it is shared by every account in that
-worker. Its connection closes before active work, repair, settlement or permit
-release. The common retained-read profile admits at most 64 ten-second jobs
-within one immutable sixty-second TLS lifetime. Each job has a one-MiB input,
-1088-frame and 64-KiB output window; cold qualification shares the first window.
-Cumulative limits remain 64 MiB input, 69632 frames and 4 MiB output. These are
-work bounds, not resident allocations. Reuse adds no worker, connection slot,
-queue, account-specific session or message-sized buffer. Every successful job
-acknowledges rollback; only the shared migration lock survives until close.
-
-
-Worker route acquisition prepays 2 MiB+192 KiB I/O and 4096 records across
-one receipt connection and at most one mutation connection, using one ordinary
-slot sequentially. Their existing protocol ceilings remain 1 MiB input per
-connection, 64/128 KiB output and Runtime 1024/1088 frames respectively.
-The shared Pending enum retains one bounded Claim only after admission; its
-identity distinguishes attempt, route-claim and expiry operations. Settlement
-prepays the same conservative work bound on independently supplied slots,
-performs receipt inspection only, retains the claim on error and releases it
-on a found receipt or proven absence (POSTGRES.md, [Unknown-COMMIT settlement and proof of absence](POSTGRES.md#unknown-commit-settlement-and-proof-of-absence)).
-No waiting queue, connection retention or transport authority is added.
-
-The admitted queue-expiry worker uses the same two-connection conservative
-prepayment as route acquisition: two MiB input plus 192 KiB output and 4096
-records. Receipt inspection and possible publication run sequentially under
-one ordinary permit and the original deadline capped at ten seconds. Their
-Runtime frame ceilings remain 1024 and 1088. The exact bounded Expiry occupies
-one shared Pending slot after admission; unknown COMMIT retains it until
-inspect-only settlement finds its receipt or proves it absent. Settlement
-uses independently reserved capacity, conservatively prepays the same work
-and never renews the original publication or SMTP budget. An expiry outcome
-is historical only.
-The existing confirmed clock guard, spacing and 100-recipient transaction
-limit remain mandatory; this admission layer neither confirms the clock nor
-allocates an unbounded queue of expiry operations.
-
-Administrative PostgreSQL device listing fetches at most 321 rows and returns
-at most the 320-record account ceiling, including revoked records awaiting
-retirement. Its connection spends about 100 frames on setup, one per
-schema migration among them, and one per row, so a full listing leaves
-about 90 of the 512-frame bound below. Only ID, label and two timestamps
-are selected; the 128-byte label bound makes the command's complete
-escaped JSON output less than 128 KiB. Overflow and
-invalid metadata return no partial listing. One mailbox-profile connection
-caps input at one MiB, output at 64 KiB and frames at 512 in Preparation mode
-(1024 in Runtime mode). The original deadline remains capped at ten seconds,
-connection included.
-A successful snapshot acknowledges rollback; every connection closes before
-command output. No
-connection pool, response spool, retained credential or serving authority is
-created by enumeration.
-
-### PostgreSQL usage-counter audit
-
-The explicit historical account usage audit uses the ordinary owner-side
-probe: one connection, a ten-second absolute deadline, 128 inbound frames,
-one MiB total plaintext input and 64 KiB output. Queries return at most two
-account/usage rows and one aggregate row; no body or metadata collection is
-materialized by the client. Five fixed counters and one view identity form
-the result. Server statement timeouts bound the aggregate scans;
-numeric overflow and any deadline or query failure refuse rather than return
-a partial report. Read-only snapshot rollback and the final clock check must
-finish before success. No runtime pool reservation or full semantic-check
-coverage is claimed by this administrative preparation operation.
-
-## PostgreSQL single-body audit
-
-The cold administrative `postgres_blob_audit` component reuses the bounded
-body worker and verifier: at most 32 MiB of body data per invocation, read in
-batches of up to eight 64-KiB chunks under one original finite connection
-budget and deadline. Manifest selection returns at most two rows. It retains
-one chunk batch, digest state and public metadata; no complete message buffer
-or body bytes escape. Success follows acknowledged snapshot rollback and a
-final deadline check. This is historical single-body verification, not whole
-store verification, resource admission or restore authority.
-
-## PostgreSQL canonical metadata audit
-
-The owner-side metadata sweep uses one existing body worker: 128 MiB total
-plaintext input, 8192 inbound frames, 512 KiB output and the original deadline
-capped at ten seconds. No limit renews between lookups. One keyset/exact query
-retains at most one canonical SQL row. An Email lookup also retains at most
-1001 receipt rows (at most 254 address bytes each); shared receipt encoding
-refuses beyond 1000 recipients or 32768 encoded bytes. The client additionally
-holds one shared MAX_VALUE_BYTES buffer, a MAX_KEY_BYTES buffer, fixed sweep
-state and a 32768-byte receipt encoding buffer. Parameter/key strings are
-bounded by canonical key limits. No account-sized collection is retained.
-
-Caller row bounds apply independently to each shared pass; parent reads have
-one separate bound. SQL statements retain their finite server timeout. Wire
-and deadline exhaustion can refuse before logical limits; success requires
-all shared passes, acknowledged rollback and the final deadline check. The
-report covers canonical field/reference, mailbox-chain and recipient-coverage
-checks only, with the exclusions in POSTGRES.md, [Historical canonical metadata audit](POSTGRES.md#historical-canonical-metadata-audit).
-
-## PostgreSQL composed account audit
-
-The combined account audit shares one existing body-worker connection across
-metadata, counter aggregation and body enumeration. Its 128-MiB input,
-8192-frame, 512-KiB output and original ten-second deadline limits do not
-reset between components or blobs. Metadata memory is as specified above;
-after that pass releases its buffers, one manifest and one eight-chunk body
-batch are retained at a time. Caller aggregate count/byte bounds are checked
-before each body's verification; each body still has the 32-MiB maximum.
-Counters, captured identity and historical totals are constant-size state.
-Mailbox-role uniqueness adds one account-scoped aggregate returning one
-boolean within this same snapshot and original protocol/deadline budget.
-The existing statement timeout bounds server grouping; the client retains no
-role list or account-sized collection.
-
-The explicit limits can be larger than the finite worker can finish. Such an
-account refuses without a partial report. Every pass, body digest, aggregate
-comparison, acknowledged rollback and final deadline check must complete;
-there is no continuation or maintenance-time extension in this increment.
-
-## PostgreSQL runtime maintenance refusal
-
-Common runtime qualification adds one query returning at most two rows of two
-booleans. The same connection input/frame/output and original deadline limits
-cover it; no budget is renewed. It retains no barrier cache or permit. Missing,
-blocked or unreadable state refuses qualification; existing finite operations
-and external network fencing remain separate, as specified in POSTGRES 205.
-
-## PostgreSQL owner maintenance entry
-
-Owner inspection and entry use the existing schema worker's one-MiB input,
-1024-frame and 64-KiB output limits with the original ten-second maximum
-deadline. The bounded migration ledger, one owner-check row and at most two
-barrier rows are the only materialized results. No budget resets, queues,
-background tasks or barrier permits are introduced. Entry uses a nonwaiting
-exclusive advisory lock and one synchronous commit. The transaction's idle
-timeout remains ten seconds; existing statement and transport bounds apply.
-Inspection acknowledges read-only rollback and checks the final deadline.
-Mutation uncertainty and the same-epoch retry contract are in POSTGRES 206.
-
-## PostgreSQL retained-history audit
-
-The inert canonical history audit retains at most 128 native change rows,
-one cursor and scalar counts. It uses the existing body-worker 128-MiB input,
-8192-frame and 512-KiB output ceilings and original ten-second deadline,
-including account capture, all keyset reads and acknowledged rollback.
-Each accepted row spends the explicit total row allowance; failure returns
-no partial report. Retired rows count against that allowance. No full history
-vector, live-object index, body buffer or new worker budget is introduced.
-
-
-## Active PostgreSQL relay worker
-
-A relay role adds one SMTP thread and one lease-renewal thread, independently
-of the fixed receiving/HTTPS workers. The relay owns two reusable TLS wire
-buffers, fixed command/reply/body/DNS scratch, one bounded candidate page,
-one active attempt and at most one retained failure continuation. It reserves
-two ordinary PostgreSQL read slots, two independent body-source slots and
-one separate settlement slot. Renewal
-uses a separate bounded database call and cannot consume a body-source slot.
-POSTGRES.md, [Relay worker lifecycle and resources](POSTGRES.md#relay-worker-lifecycle-and-resources) owns the work-meter ceilings and lifecycle. These
-explicit active-worker reservations are additional to the planned resource
-ledger; whole-process RSS and maximum-body throughput remain unqualified.
-
-
-The relay's local-notice turn additionally retains at most 10 MiB of report
-text, 16 MiB of encoded MIME and one 100-recipient SQL page. It runs serially
-with SMTP attempts using one ordinary slot, with a five-second deadline and
-at most one turn every five seconds. POSTGRES.md, [Failure-notice work bounds](POSTGRES.md#failure-notice-work-bounds) records its
-separate aggregate database framing and composition work ceilings. The
-shared account body/blob quotas include generated notices; compact notices
-(at most 16 KiB each) may pass them by up to 16 KiB and one blob per
-configured `queue_submissions` and one more (POSTGRES.md, [Compact failure notices and the quota margin](POSTGRES.md#compact-failure-notices-and-the-quota-margin)). Failure retains only the database Pending marker; no unbounded
-local retry queue is added.
-
-
-## PostgreSQL attachment composition
-
-The single HTTP draft owner additionally retains at most 64 source
-manifests/descriptors and an aggregate 32 MiB of verified raw attachments,
-bounded further by the profile's message ceiling. Composition retains at
-most another 32 MiB of message bytes; the existing growable composed buffer
-may reserve capacity above its current length. Raw sources are released
-before database publication or uncertain-draft retention. Each source read
-reserves two ordinary database slots for its verified snapshot and fresh
-primary authorization; the existing bounded body cache/protocol buffers
-remain additional. No new thread, unbounded queue or connection pool is added.
-
-All reads share the original request meter and ten-second-or-shorter deadline.
-Before each source the owner prepays 192 KiB plus three times
-the remaining aggregate source allowance in I/O, and 1024 plus three times
-ceil(remaining/4096) records. This conservative charge covers verification,
-replay and framing. Composition and source/body digests
-charge the same meter separately. Refusal discards provisional bytes; the
-existing pending owner retains only the prepared message/manifests after an
-unknown COMMIT, within the account and time limits for subsequent writes
-(POSTGRES.md, [Uncertain HTTP writes and inline settlement](POSTGRES.md#uncertain-http-writes-and-inline-settlement) and [Settlement of retained HTTPS writes](POSTGRES.md#settlement-of-retained-https-writes)). Filename, media type and description limits are
-255, 127 and 1024 bytes per part; composition uses fixed encoder/header
-scratch. This is a finite memory/work bound, not maximum-size throughput
-qualification.
-
 ## Multiple-account startup metadata
 
 A profile prepares at most sixteen account bindings and one 32-KiB Session
@@ -4705,7 +4127,6 @@ most 64 bytes per route name; these fit the existing binding metadata allowance.
 Account count does not multiply HTTP workers, connection slots, read slots,
 body-operation admission, response retention or authentication rate budgets.
 
-
 ## SMTP fanout metadata
 
 Each of at most four admitted receiving jobs retains at most sixteen per-account
@@ -4720,7 +4141,7 @@ worker, outgoing transport or read pool is multiplied by account count. The
 original meter prepays publication I/O for every target, so a large fanout may
 refuse within the fixed work allowance even when each mailbox has quota.
 
-The PostgreSQL SMTP adapter separately admits at most four resident incoming
+The receiver separately admits at most four resident incoming
 DATA buffers, at most two per SMTP peer key (DESIGN.md section 9). Each
 reserves the configured message ceiling minus the trace allowance. A paused
 sender retains its buffer and permit but no database
@@ -4741,7 +4162,7 @@ incoming capacities total at most 128 MiB and filtered payload at most another
 32 MiB. Preparation requests one exact reservation for the received length plus
 the bounded trace allowance, including the possible header/body separator.
 Filtered output stays within that reservation without amortized buffer growth;
-allocator overhead and native database/protocol allocations remain additional.
+allocator overhead and what the store's client allocates remain additional.
 These five body buffers are included in the planning ledger above. Active
 attachment and relay allocations still require integrated qualification. The four-job bound prevents connection-count amplification
 but does not qualify the provisional 128-MiB workload RSS goal. Saturation waits
@@ -4750,14 +4171,9 @@ or third same-peer body. Four peer labels are retained beside the atomic
 permits. Admission uses a nonblocking mutex acquisition; permit release is
 only an atomic store, including network-loop disposal. Stale labels in free
 slots do not count toward a peer limit.
-The same fixed storage worker retains at most one qualified PostgreSQL session
-and one read-slot permit across jobs. The connection's finite wire windows are
-work allowances, not body allocations. Startup and independent unknown-outcome
-settlement use their existing one-shot capacity; retained admission/publication
-does not reserve an additional read slot per message. No transaction is retained
-while a sender supplies DATA, and worker shutdown closes the connection before
-releasing its permit.
-
+The same fixed storage worker opens one connection to the store for each job
+and closes it with the job. No transaction is open
+while a sender supplies DATA.
 The accepted-mail rate table (DESIGN.md section 9) is a fixed array of 256
 keys, about 8 KiB, owned by the network loop and created once per receiving
 run. It never allocates, takes no lock and is not multiplied by listeners,
@@ -4765,91 +4181,12 @@ sessions or accounts. Every network turn of every session scans it once to
 decide the next MAIL; charging an acceptance scans it up to three more times
 (known key, reusable entry, eviction choice). Each scan is 256 comparisons.
 
+## Relay state
 
-## Relay account registry
-
-The existing renewal thread retains at most one database session across jobs.
-Its per-job wire allowance remains 1 MiB input, 128 KiB output and 1088 frames;
-sixteen turns and sixty seconds bound cumulative traffic. These are processing
-limits, not preallocated buffers, and no read permit is borrowed from foreground
-work. Initial renewal and final release remain one-shot; shutdown retires the
-thread-owned session. This reduces idle handshakes, not the five-second lease
-transaction cadence or account-lock contention.
-
-A 128-KiB subreservation inside the 20-MiB account metadata row covers
-sixteen persistent claim slots, per-account scheduling state and bounded claim
-copies for renewal snapshots, SQL and foreground custody. Static assertions
-include bounded profile/route names and keep both cold catalog overlap and
-Session preparation within that row. Multiple origins increase only cold
-metadata; worker counts and shared admission remain unchanged.
-One renewal thread, foreground worker, pending owner, body source pool and TLS
-buffer pair serve all accounts. Cumulative database work remains bounded by
-the existing transaction deadlines and driver limits.
-
-
-## Retained download check connection
-
-A fixed HTTPS body worker alternates between its API reader and download
-sessions; switching drops the former cache. Each active download reserves
-two read permits. Its body reader and authorization checker can both remain
-idle between requests. If the shared pool is full when the response completes,
-the worker retires the checker before accepting another job. The next request
-must reserve and qualify a replacement before verification. The 30-second
-body allowance is unchanged; POSTGRES specifies the check session's finite
-wire windows, ten-second transactions and output-time retirement.
-
-## Concurrent large-message memory measurement
-
-An isolated release glibc fixture on Linux 7.0.14 used two service processes,
-four SMTP DATA jobs across IPv4 and IPv6 peers, messages just below 32 MiB,
-two download readers, API queries and one near-32-MiB upload held for 15 seconds
-before its final byte. Sampling `/proc` RSS every 20 ms observed receive peak
-177280 KiB, frontend peak 84640 KiB, and simultaneous combined peak 261920 KiB.
-After draining, RSS was 45428 KiB and 19732 KiB respectively. The fixture used
-a 1-GiB data limit and completed in 127.81 seconds. PostgreSQL and page cache
-are excluded; these samples are not cgroup peaks or a worst-case proof.
-
-All SMTP publications completed without deferral, duplicate or ambiguous
-commit. Eighty downloads and 105 API queries completed; downloads encountered
-39 temporary 429 capacity responses, API queries none, and no HTTP 503 occurred.
-The upload completed in 24.87 seconds including its deliberate hold. One of
-240 frontend database-close observations failed; there were no abandoned
-sessions. These measurements do not establish a latency target or error-free
-phase counters. Concurrent host checks may affect timings.
-
-The corrected ledger adds 224 MiB of previously omitted resident buffers.
-Its approximately 345.42-MiB total plus unassigned headroom motivates a
-provisional 512-MiB planning default. The plan includes both roles even for a
-split process and does not preallocate its entries. Before choosing a hard OS
-memory limit or a smaller role-specific default, measure cgroup current/peak,
-page cache, combined-role operation, repeated saturation, slow clients, TLS
-reload and uncertain-publication retention. Other feature allocations and
-allocator transients still require integrated measurement.
-
-
-### Persistent summary scratch
-
-A read view reserves an additional 1152 KiB for at most sixteen 64-KiB
-summary payloads, row descriptors and one decoded four-field result. Windows
-are released before replacement and no account-sized collection is retained.
-Publication temporarily retains at most four 16-KiB values plus the existing
-shared parser scratch; it borrows the original message prefix. The owner
-backfill additionally retains at most 256 KiB plus two bytes of header input
-and the ordinary eight-chunk verification cache, one message at a time.
-Derived disk payload is at most 64 KiB per live blob, bounded in count by the
-account blob quota, and is not counted as original body bytes. PostgreSQL row,
-index and WAL overhead remains database capacity planning. These are planning
-estimates, not an allocation or measured RSS guarantee.
-
-### Persistent MIME evidence scratch
-
-Each read view adds 256 KiB for one encoded interpretation row, its decoded
-1024-part table and temporary checksum inputs. SMTP prepared-body and the two
-upload/retained-body reservations each add 256 KiB for the resident parser,
-encoded table and chunk digest vector. These additions total 2304 KiB at
-default counts. The stored table is at most 57344 bytes, chunk digests at most
-32768 bytes, plus a 32-byte manifest digest and fixed metadata per live blob;
-database row/index/WAL overhead is additional. Owner streaming backfill uses
-one 257-KiB header arena, 1024 parts and header views, a 64-KiB chunk buffer
-and the ordinary body verification cache. It is a separate administrative
-process, not another resident service pool. No whole-body copy is added.
+The relay is one foreground worker and one thread that renews its leases.
+It keeps bounded scheduling state for each of at most sixteen accounts, one
+message of at most the message ceiling, and its fixed TLS, command, reply and
+DNS buffers. A report to a sender is built one at a time, from the replies of
+at most 100 recipients. Memory of the whole server under several large
+messages at once has not been measured on td-db; SERVER.md, "Storage and
+memory", says when it has to be.

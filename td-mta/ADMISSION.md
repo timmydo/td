@@ -1,16 +1,13 @@
 # Disk admission, bounded work and request retention
 
-PostgreSQL owns durable mail quotas, transaction serialization, snapshot
-lifetimes and commit outcomes as specified in [POSTGRES.md](POSTGRES.md).
-The removed embedded-store coordinator and its physical page/WAL quotas are
-not service alternatives. [STORAGE.md](STORAGE.md) owns local runtime and
-request-file custody.
+The store owns durable mail quotas, transactions, snapshots
+and commit outcomes ([SERVER.md](SERVER.md), "What the server is").
+[STORAGE.md](STORAGE.md) owns local request-file custody.
 
 `admission.rs` validates an immutable plan without inspecting free space.
 Generic fixed logical leases, effect tickets and work meters remain shared
 primitives. The active `ResponseCoordinator` uses them for process-local
-response retention only; they are not a second database quota ledger.
-PostgreSQL server disk and memory limits require server administration.
+response retention only; they are not a second quota ledger.
 
 ## 1. Disk accounting
 
@@ -21,13 +18,12 @@ claim reusable capacity. These logical reservations do not reserve physical
 filesystem space or guarantee successful writes.
 
 The configuration retains body, blob, queue, response, cache and work settings
-shared by request planning. PostgreSQL adapters enforce their own transaction
-and account limits under the original operation deadline. See POSTGRES.md
-for exact enforcement and uncertainty boundaries.
+shared by request planning. The store enforces its own transaction
+and account limits under the original operation deadline.
 
 ## 2. Mutation publication
 
-Durable body bytes and metadata commit together in PostgreSQL. Authentication,
+Durable body bytes and metadata commit together in one transaction. Authentication,
 configuration selection and publication checks remain transaction-bound.
 A confirmed response requires a known durable result. Unknown commit outcomes
 remain uncertain and must not be blindly repeated. Local response retention
@@ -38,8 +34,8 @@ reserves complete output before mutation and preserves that distinction.
 The shared WorkLimits plan supplies bounded foreground, change, request,
 commit, maintenance and admission intervals. Its conservative final-commit
 timer includes the retained checkpoint scheduling allowance; this is a
-process timeout budget, not a PostgreSQL checkpoint setting. Database work
-limits and cancellation are defined in POSTGRES.md. Neither retry nor chunk
+process timeout budget. td-mta-schema bounds each statement
+([LIMITS.md](../td-mta-schema/LIMITS.md)). Neither retry nor chunk
 boundaries can renew an operation's original deadline. MIME and response
 meters separately charge bytes, records, scheduling turns and output.
 
@@ -143,17 +139,14 @@ connection/work slots and global, listener and per-peer admission; its
 retained slot reserves completion capacity before dispatch. Finalization
 captures the configured commit deadline once, before queueing, and retries
 keep it. Begin-DATA ticket contention may retry only before admission,
-under the original queued admission cap. The PostgreSQL adapter admits four
+under the original queued admission cap. The receiver admits four
 resident DATA jobs across all listeners and accounts, at most two per
 peer key. Session limits, DATA admission and the accepted-mail rate use the
 socket peer's IPv4 address (including IPv4-mapped addresses) or IPv6 /64.
 The fixed storage worker serializes publication and RCPT account checks,
 at most one check per configured account per MAIL, within the existing
 100-MAIL connection and per-peer session limits. A check needs no DATA
-admission or accepted-mail rate, and each spends one of the retained
-database session's sixteen transactions (POSTGRES.md), so a peer that
-repeats MAIL/RCPT/RSET makes the worker renew that session once per
-sixteen checks. On rate exhaustion, the
+admission or accepted-mail rate. On rate exhaustion, the
 receiver replies to MAIL with 421 4.7.0 and closes (DESIGN.md section 9).
 A paused DATA sender consumes one permit, and exhaustion waits before 354
 without allocating another incoming body, for 15 seconds or the configured

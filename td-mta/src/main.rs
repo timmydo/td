@@ -1,4 +1,4 @@
-//! The mail server: its services, and the commands of the one it replaces.
+//! The mail server: its services, its operator's commands, and the copy of an account.
 #![deny(unsafe_code)]
 use std::{
     ffi::OsStr,

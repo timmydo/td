@@ -1,84 +1,41 @@
 # Native certificate issuance and renewal
 
 [td-https](../td-https/DESIGN.md) uses the same protocol engine and
-HTTP-01 responder with a local checkpoint for each SCGI origin.
-The database and deployment commands below apply to the mail service.
+HTTP-01 responder with a local checkpoint for each SCGI origin. This
+document is about the mail server's use of them;
+[SERVER.md](SERVER.md), "Certificates", says what the operator sees of it.
 
-The `td-mta acme` command is a dedicated native worker in the td-mta executable.
-It uses the existing crypto provider and PostgreSQL; Certbot, OpenSSL, a shell,
-and additional Rust dependencies are not runtime requirements. The first
-supported deployment is one HTTP-01 worker owning one public endpoint and one
-certificate profile. It can request up to 32 exact DNS names. DNS-01, wildcard
-identifiers, external account binding, private CA directories and distributed
-HTTP-01 routing are not supported by this command.
+`td-mta serve acme` is the one worker that gets and renews the certificate,
+for the one host name of the machine. It uses td's own protocol engine and
+crypto provider; no shell or other program takes part. It takes the listener
+on port 80 from its launcher and answers only HTTP-01 challenges on it. DNS-01,
+wildcard identifiers, external account binding, private CA directories and
+distributed HTTP-01 routing are not supported.
 
-Start the worker before importing a managed mail configuration:
+The worker begins once the operator has accepted the authority's terms. It
+establishes its own account and certificate key in the store before
+requesting issuance, and needs no mail configuration for it. There is no
+self-signed fallback: the other services wait until there is a certificate.
 
-```text
-td-mta acme --connection-file /private/runtime-connection \
-  --certificate-profile public \
-  --directory https://acme-v02.api.letsencrypt.org/directory \
-  --contact operator@example.org --name mx.example.org \
-  --bind 0.0.0.0:80 --accept-terms
-```
-
-The connection file is the protected runtime specification. Run under the
-service UID, with permission to bind port 80. Supervise this command like the
-mail service; it stays running between renewals. Only its HTTP-01 responder
-binds port 80. The names must resolve to this endpoint and public port 80 must
-reach it. Do not run a second challenge service on that address. Different
-certificate profiles require independently reachable listener addresses.
-
-The worker establishes its own account and certificate key in PostgreSQL before
-requesting issuance. Initial issuance does not require an existing certificate
-or selected mail configuration. Mail remains unavailable until a valid managed
-pair can be loaded. There is no self-signed fallback. Once issuance succeeds,
-import/select the mail profiles with `mode = "acme"` and the same certificate
-profile label, directory, contact and exact DNS-name set. Name order is ignored
-when matching this identity. An HTTP-01 listener declaration remains required
-in those profiles; the separate native worker owns that listener. Explicit
-operator-provisioned certificate material remains supported as `mode = "files"`.
-
-Inspect the worker without exposing keys, order URLs or challenge tokens:
-
-```text
-td-mta acme-status --connection-file /private/runtime-connection \
-  --certificate-profile public
-```
-
-Status reports pending, ready, degraded or expired, the selected certificate
-generation, expiry, next attempt, failure count and whether an owner lease is
-live. Ready is a database observation, not an external reachability test.
-By default a successful status query exits zero even when the worker is not
-ready. Add `--require-ready` for supervisor health checks: it exits one unless
-the status is ready. `--minimum-validity-seconds N` additionally reports
-`expiring` when the active certificate has less than N seconds remaining;
-N is 0 through 31536000, default zero. Combine both options to fail a check
-before expiry, for example `--require-ready --minimum-validity-seconds 2592000`
-for a 30-day margin. A live lease and no recorded renewal failures are also
-required for ready status. These checks do not trigger issuance or renewal.
-
-Certificate success/failure events use the bounded application-log tables.
-Database outages can prevent both persistence and logging; the HTTP-01 cache
-expires and the worker retries ownership acquisition. No peer diagnostics or
-private keys enter logs. SIGINT/SIGTERM stop the worker after its bounded active
-turn and close the challenge listener.
+`status` reports the certificate's remaining days and names a failed renewal.
+No private key, order URL or challenge token is printed or logged, nor any
+text of the authority. The
+worker ends in order on SIGTERM after its bounded active
+step and closes the challenge listener.
 
 ## Bounds and recovery
 
-Schema 30 adds at most sixteen profile rows. Each contains at most 32 KiB of
-private pending state, 64 KiB of active chain and 1 KiB of active key. The state
+The store keeps one certificate state: at most 32 KiB of
+private pending state, 64 KiB of active chain and 1 KiB of active key. The
+pending state
 includes account and certificate keys, account/order URLs, one current challenge,
-retry time, issuance-attempt time and certificate expiry. These bounds describe
-live data; PostgreSQL WAL, MVCC and whole-volume headroom remain operational
-responsibilities.
+retry time, issuance-attempt time and certificate expiry.
 
-Every ownership claim and state update checks the store epoch and forces
-synchronous commit regardless of the database role default. Claims use a
-180-second database lease, a random process owner and an increasing revision.
-Each network turn is capped at 100 seconds, with per-exchange 15-second caps,
-shorter DNS/connect caps and bounded database operations. No SQL transaction
-remains open during network I/O. A stale worker cannot save or select a pair.
+The worker claims the state before each step, with an increasing revision,
+and a save under another revision is refused.
+Each network step is capped at 100 seconds, with per-exchange 15-second caps
+and shorter DNS/connect caps. The worker holds no connection to the store
+during network I/O. A stale worker cannot save or select a pair.
 Every turn reloads durable state, including after an uncertain publication.
 Failure backoff is saved only after reclaiming and reading that durable outcome.
 Account registration reuses the stored account key. Interrupted orders reuse
@@ -117,22 +74,13 @@ still valid and scheduled for immediate renewal if already due; an expired
 completed order is retired so a new order can proceed. Expired certificates do not authorize new
 protected mail service.
 
-Managed mail instances check their certificate revisions every thirty seconds.
-On a change, the watcher prepares the selected profile's inbound TLS policies
-with the same identity, key, validity and hostname checks as startup. All
-loaded managed pairs must match the observed revisions and the database
-selection must still match the running profile. A single publication makes
-the new certificates available to fresh HTTPS and SMTP STARTTLS handshakes.
-The listeners stay bound and established connections finish on their original
-TLS sessions. Device revocation checks continue on established JMAP streams.
-
-The profile has room for its current serving certificates and one candidate
-or retired generation. When a session still pins a retired generation, the
-watcher retries on the next observation. A failed refresh retains the
-current certificates subject to their original validity checks. A serving
-process emits `certificate_renewal_failed` when a changed revision fails
-activation. Capacity waits and superseded observations are retried quietly. A general
-configuration selection change still causes a bounded drain and reload.
+The receiver and the web service look for a newer certificate every thirty
+seconds. When there is one, a service ends its work as it does for a newer
+configuration, checks identity, key, validity and hostname of the new pair as
+at its start, and begins again with it. The listening socket stays open
+meanwhile, so a sender or a device waits or connects again. If the new pair
+does not pass, the service says so and waits, and looks again every few
+seconds.
 
 ## Qualification
 

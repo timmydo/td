@@ -1,10 +1,7 @@
 # td-mta configuration
 
-The selected-profile structural loader is specified in [POSTGRES.md,
-Instance roles and role-aware profile
-loading](POSTGRES.md#instance-roles-and-role-aware-profile-loading). Its
-role-aware listener and local-MX rules apply only to PreparedProfile; the
-source parser retains its structural requirements.
+Operator commands write this text and the store holds it
+([SERVER.md](SERVER.md), "Configuration").
 
 ## Scope
 
@@ -15,9 +12,7 @@ additionally builds checked resource plans. [SCHEMA.md](SCHEMA.md) specifies
 the complete operator schema and snapshot partitions. `config::load::read`
 owns whole-reader structural loading, with the portable stack qualification
 below. `config::material` decodes bounded signature and relay-password bytes.
-`operator_files` remains the protected-file library. PostgreSQL configuration
-import/check composes database profiles and versioned materials as specified
-in POSTGRES.md.
+`operator_files` remains the protected-file library.
 A syntactically accepted statement is not a valid service configuration.
 DESIGN.md §6 owns the administration contract; RESOURCES.md owns the aggregate
 memory budget.
@@ -199,9 +194,7 @@ Stable syntax codes are `config_capacity`, `config_invalid_state`,
 `config_invalid_integer`, `config_invalid_escape`,
 `config_unterminated_string`, `config_string_too_long`,
 `config_expected_bracket`, `config_expected_space`, and
-`config_trailing_data`. They are library diagnostics; `postgres config-import`
-and `config-check` print JSON and report a refused source as
-`source-or-material-validation`, not by these codes.
+`config_trailing_data`. They are library diagnostics, which no command prints.
 
 Display/debug diagnostics never include source bytes. `Statement` and `Value`
 implement redacted `Debug`, including names, labels, integers and booleans.
@@ -263,8 +256,8 @@ The process ledger includes one allowance per HTTPS body worker.
 bytes, up to the platform's `usize` range. The provisional default is
 536870912 (512 MiB); it is not a compiled maximum. Choose a budget after
 measuring peak RSS and cgroup memory under the intended concurrent workload,
-including large SMTP messages and body downloads. PostgreSQL server memory,
-WAL, page cache and other services need their own headroom. A larger budget
+including large SMTP messages and body downloads. The store's server,
+page cache and other services need their own headroom. A larger budget
 alone allocates no memory and changes no connection, queue, message or
 individual allocation limit. Those bounds and checked ledger arithmetic
 remain enforced. A plan exceeding the configured budget is refused.
@@ -276,25 +269,21 @@ default plan is 499186944 bytes (about 476.06 MiB), including the
 connections reserve 39458816 bytes (about 37.63 MiB) more than eight of each,
 and eight event-stream slots of their own another 4980736 bytes;
 RESOURCES.md derives them, and a tightly sized explicit budget must allow
-them. A listener's explicit `session_limit` still bounds its own sessions;
-`postgres config-converge` sets a profile's one SMTP listener to the pool
-and also requires the plan to leave one 32-MiB message buffer unassigned
-(POSTGRES.md, "Configuration convergence command").
+them. A listener's explicit `session_limit` still bounds its own sessions.
 Bounded folder/keyword prefix prefetch adds 128 KiB per read
 view (768 KiB at the default six views); tightly sized budgets must allow
 this additional scratch reservation. It does not raise protocol limits.
 
-Schema-35 search-field reuse adds 20 MiB of planning scratch per body job
-(60 MiB at the default three jobs). This covers bounded PostgreSQL result,
-encoded field and decoded field overlap; it is allocated only when needed.
-Explicit budgets close to the previous plan must be raised before upgrading.
+Search fields add 20 MiB of planning scratch per body job
+(60 MiB at the default three jobs). This covers the overlap of the
+encoded and the decoded fields; it is allocated only when needed.
 Direct MX reserves 2 MiB for each of its three SPF workers and 4 MiB for
 each of its three DKIM and DMARC workers. Each reservation includes its
 stack and evaluation scratch. The two pools reserve 12582912 bytes (12 MiB)
 more than one worker of each; a tightly sized explicit budget must allow
 them.
 DMARC adds 1 KiB per SMTP slot for the retained result and its domains.
-The default remains 512 MiB. Owner search backfill runs separately and needs
+The default remains 512 MiB. `mta-upkeep` needs
 headroom for one complete bounded interpretation and its encoded copy.
 Persistent HTTP responses add a bounded 16-KiB pipelined-tail copy per body
 job (48 KiB for the default three jobs); tight budgets must include it.
@@ -914,8 +903,7 @@ account usernames; the limit is 254 bytes. Transport is either implicit TLS
 or required STARTTLS. `Transport::name` supplies the canonical schema spelling.
 No plaintext/downgrade option exists. Optional `route` names use the same
 lowercase ASCII identifier grammar and 64-byte ceiling as profile names.
-They are passive metadata in the existing single-process backend;
-POSTGRES.md owns shared route selection and takeover semantics.
+They name the route whose lease the relay takes.
 
 Resolver and relay cells are inline in their records, with a compile-time
 1 KiB ceiling charged to global settings/headroom. The builder has a separate
@@ -1072,7 +1060,7 @@ them.
 The local listener requires an existing current-user mode-0700 parent
 with trusted physical ancestors, holds that directory's private `LOCK` for
 its lifetime, and creates a mode-0600 socket. Give each listener a dedicated
-directory, separate from PostgreSQL and control sockets. Only after locking
+directory. Only after locking
 may it remove an owned stale socket; other existing objects refuse startup.
 Cleanup unlinks only its own socket inode. Each local listener retains one
 socket descriptor plus directory and lock descriptors (at most 16 listeners);
@@ -1096,10 +1084,8 @@ exceed the listener session limit. Checked integer conversion prevents
 truncation. Finalization checks each against the supplied checked
 ResourcePlan and sums all SMTP session limits within the global pool. The
 file-configuration `finish` path requires at least one SMTP and one HTTPS
-listener. The role-aware `finish_for_roles` path, which every PostgreSQL
-profile load uses, follows POSTGRES.md, [Instance roles and role-aware profile
-loading](POSTGRES.md#instance-roles-and-role-aware-profile-loading)'s exact
-selected-role requirements. A sum overrun reports SessionLimit and the first
+listener. The role-aware `finish_for_roles` path, which every service
+uses, requires what the selected roles need. A sum overrun reports SessionLimit and the first
 listener whose addition exceeded the pool. The explicit loopback fixture
 counts toward both the SMTP role requirement and the shared pool; SMTP plus
 HTTP-01 still fails the HTTPS requirement. Non-SMTP roles cannot carry those
@@ -1854,80 +1840,6 @@ are not atomic against a hostile namespace writer, std does not verify the
 process UID, and bounded reading, not metadata length, enforces each raw
 limit.
 
-The local `config check --config` command is removed. Use `postgres
-config-import` and `postgres config-check` for database-backed configuration
-and material validation; POSTGRES.md specifies their protected input files,
-version identifiers, deadlines and redacted errors.
-
-## Foreground PostgreSQL service
-
-`td-mta serve --connection-file PATH --profile NAME --runtime PATH --scratch
-PATH` starts the named database profile. Each of those options is required
-once. The
-optional `--minimum-retry-seconds N`, at most once with N a decimal in
-1..300 (default 300), sets the relay's minimum retry interval (QUEUE.md
-section 4, POSTGRES.md, [Minimum retry interval (schema
-42)](POSTGRES.md#minimum-retry-interval-schema-42)); a profile without the
-relay role ignores it. It exists so fixtures need not wait five real
-minutes; a shorter production interval retries more often and shortens the
-clock observation before retries, confirmation and retention. The old
-`--config`, `--smtp-only` and `--mailbox-access` serving forms are removed.
-POSTGRES.md owns connection-file protection, primary/schema qualification
-and profile selection. Serving uses a dedicated non-owner runtime login and
-refuses the owner credential, maintenance barriers, unsupported schemas,
-unavailable databases and invalid profiles before opening listeners. It
-never creates or upgrades the schema.
-
-Receive and JMAP roles use the PostgreSQL SMTP, authentication, read and
-mutation adapters. A JMAP-only instance needs no SMTP listener and advertises
-Submission; it can queue mail for a separate relay instance. A relay role
-starts one route worker, including in a listener-free profile. Concurrent
-instances wait for the database route lease. A changed selection fences old
-operations, and a serving process notices within about 30 seconds and drains
-and reloads itself, with a brief listener gap. If it cannot serve the new
-configuration, or the database is unreachable just then, the process exits.
-For managed certificate renewal under the same selection, existing sessions
-and listeners stay open while fresh handshakes use the newly verified
-certificate generation (ACME.md).
-
-`queue-clock-status --runtime PATH` reports `held` during startup. A clean
-restart with matching clock evidence reports `confirmed` after the minimum
-retry interval of stable database UTC/monotonic progress. First activation,
-a missing checkpoint, a crash, or an ambiguous clock requires the operator
-to verify database UTC and use `queue-clock-confirm --runtime PATH`.
-Preserve the relay's private runtime directory between service restarts.
-POSTGRES.md, [Queue clock checkpoint and
-confirmation](POSTGRES.md#queue-clock-checkpoint-and-confirmation) specifies
-the clock evidence. A request before a stable interval returns `refused`. An
-admitted request reports `requested` until the worker samples database UTC
-again. Check clock status for its outcome. The interval defaults to five
-minutes and follows `--minimum-retry-seconds`.
-
-`queue-route-repair --runtime PATH` explicitly requests release of a TLS or
-authentication pause after selecting a newer repaired configuration and
-restarting the relay. It does not bypass the database's newer-generation or
-minimum-backoff requirements. `queue-route-status --runtime PATH` reports the
-last local repair request as `idle`, `requested`, `repaired` or `refused`.
-An acknowledgment of `requested` is not a successful repair. Unknown COMMIT
-holds that exact operation for receipt inspection before further scheduling.
-
-Runtime and scratch are explicit host-local paths, owned by the service
-user with mode 0700. Each instance has its own paths. The runtime control
-socket and, for JMAP, disposable request/response spool retain their own
-local locks. There is no database-directory lock, SQLite open, ingress
-file spool or private device registry in the serving path. PostgreSQL owns
-mail, credentials and configuration; SMTP stages bounded DATA in memory.
-The shared fixed workers retain their existing limits and deadlines.
-
-`status --json [--require-ready] --runtime PATH` observes the instance;
-`stop --runtime PATH` and SIGTERM/SIGINT request orderly drain. Control
-socket device operations are unavailable; use the PostgreSQL device
-commands, whose changes are checked by fresh authentication and mutations.
-Readiness follows startup of all selected network workers; it does not
-prove outbound delivery or database integrity. Relay scheduling and its
-receipt-based restart recovery follow QUEUE.md and POSTGRES.md. Full restore
-activation remains separate from starting a service profile.
-
 ### Response retention admission
 
 The Core API response owner reserves the entire configured response_bytes cap
@@ -2004,8 +1916,8 @@ allowed request origin. Aggregate connection,
 request, upload, event and work admission limits remain process-wide.
 Receiving profiles accept the configured local accounts and commit each DATA
 transaction to every distinct recipient account together; an account whose
-quota refuses the message after RCPT takes a local notice in that commit
-(POSTGRES.md). Relay profiles rotate
+quota refuses the message after RCPT takes a local notice in that
+transaction. The relay rotates
 through all configured accounts with one delivery worker. A busy account lease
 or paused route does not prevent other accounts from being selected. Persistent
 leases, retry selection and failure notices remain account-scoped; transport,
@@ -2041,9 +1953,8 @@ origin pair. No account, mailbox, sending identity or relay permission follows
 from selecting a hostname. Origin aliases add HTTP endpoints; SMTP recipient
 routing and MX configuration remain explicit and unchanged.
 
-The configuration source is stored with its immutable PostgreSQL version;
-adding aliases uses the existing import/check/select and service-restart
-workflow. Operators still provision certificates and DNS independently.
+An origin alias is part of the stored text and takes effect like any other
+change of it. Operators still provision certificates and DNS independently.
 
 ## Multiple MX names on one direct SMTP listener
 
@@ -2062,38 +1973,3 @@ Aliases do not create recipient addresses, authorize forwarding, trust a
 gateway or add HTTPS endpoints. Domain routing and JMAP origins remain
 explicit. Stored configuration and TLS binding equality retain the alias
 list across generation preparation and publication.
-
-## Local performance diagnostics
-
-`td-mta performance-status --runtime PATH` returns a bounded current snapshot
-through the same private control socket as `logging-status`. Its schema-1 JSON
-has a logger boot ID, a nullable process ID that changes only when the counters
-restart, configuration generation, nullable UTC milliseconds and fixed phase
-counters. It is read-only, requires no database connection, and
-never resets counters or changes service readiness. See OBSERVABILITY.md for
-phase meanings, nesting, saturation and null observations. Compare snapshots
-before and after a slow operation; hourly database summaries retain history
-without one log row per request. The endpoint keeps the existing private root,
-mode-0600 socket and two-second exchange policy, with a 16-KiB response cap.
-
-
-Persistent common-header summaries add 1152 KiB of planned scratch per storage
-read view (6912 KiB at the default six views). Configurations with tightly sized
-`memory_budget_bytes` must allow this increase. The default remains 512 MiB;
-connection, message and allocation ceilings do not increase.
-
-Persistent MIME evidence adds another 256 KiB per storage read view and 256 KiB
-per prepared SMTP/upload body reservation: 2304 KiB at default counts. A
-tightly sized memory budget must allow this additional increase. The 512-MiB
-default and protocol concurrency limits remain the same. Configurations using
-different header, MIME-part or nesting limits use verified parsing rather than
-the fixed-version persisted interpretation.
-
-
-Schema-40 indexed search leaves serving memory reservations unchanged. The
-owner-only `summary-backfill --search` connection allows 24 MiB of output
-framing instead of 16 MiB, and its aggregate derived-output page cap is
-17,301,504 bytes for encoded fields plus candidate text. Candidate construction
-retains encoded fields and at most one equally bounded text buffer after
-releasing decoded fields. Stored candidate text and its GIN index consume
-additional database space; these are not additions to account body quotas.

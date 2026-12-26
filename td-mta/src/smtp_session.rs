@@ -625,7 +625,7 @@ impl<'a> Session<'a> {
                 self.respond("452 4.2.2 Recipient mailbox full\r\n", Next::Command);
             }
             // An uncertain publication is temporary too: the sender's retry
-            // may duplicate one that committed (POSTGRES.md section 46).
+            // may duplicate one that committed.
             Err(CommitFailure::Rejected(_) | CommitFailure::Indeterminate(_)) => {
                 self.reset();
                 self.respond(

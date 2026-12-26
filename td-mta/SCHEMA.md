@@ -1,14 +1,8 @@
 # Complete configuration schema
 
-The selected-profile structural loader is specified in [POSTGRES.md,
-Instance roles and role-aware profile
-loading](POSTGRES.md#instance-roles-and-role-aware-profile-loading). Its
-role-aware listener and local-MX rules apply only to PreparedProfile; the
-legacy file loader and serving contracts below retain their requirements.
-
-[POSTGRES.md](POSTGRES.md) owns active PostgreSQL storage and configuration.
-Receive, JMAP and relay serving are implemented; there is no alternative
-local database backend.
+This is the grammar of the one text that holds the server's configuration.
+Operator commands write it ([SERVER.md](SERVER.md), "Configuration"), and
+nobody edits it by hand.
 
 ## Status and ownership
 
@@ -20,8 +14,7 @@ receiving profile. CONFIG.md
 owns physical syntax, resource fields, local routing and stream completion.
 API.md owns visible identity encoding. This document owns the remaining fields, cross-references
 and candidate construction. M04b3a implements bounded signature/password
-content decoding. `postgres config-check` (POSTGRES.md) checks a stored
-configuration.
+content decoding.
 
 No ordinary configuration load contacts DNS, a relay, a CA or a listening
 socket. Structural acceptance does not prove file permissions, certificate
@@ -170,8 +163,7 @@ Fields are:
 | `name` | Text, empty | At most 4096 UTF-8 bytes; configured account display name |
 | `outbound_profile` | Optional text | Profile-name syntax, at most 64 bytes; selects a configured relay-capable profile for new submissions. Absent uses the submitting profile’s route. |
 
-Device application-password records are PostgreSQL rows (POSTGRES.md,
-"App-password credentials").
+Device passwords are records of the store, made by operator commands.
 There are no password/token/verifier fields in the account stanza. Changing
 the account ID is an offline migration/reinitialization operation, not a
 reload or a way to reinterpret an existing account's files.
@@ -296,13 +288,13 @@ required server-selected default identity.
 
 Exactly one unlabelled `[relay]` section is required. Optional `route` is a
 profile-name identifier (at most 64 lowercase ASCII letters, digits, `_` or
-`-`, starting with a letter). PostgreSQL profiles default it to their own
-name; its distributed meaning is specified in POSTGRES.md. There is no
+`-`, starting with a letter). It defaults to the profile's
+name. There is no
 recipient-MX fallback or plaintext mode.
 
 | Field | Type/default | Constraint |
 | --- | --- | --- |
-| `route` | Profile name, absent | Stable named route; defaults to PostgreSQL profile name |
+| `route` | Profile name, absent | Stable named route; defaults to the name of the profile |
 | `host` | DNS text, required | TLS verification name and DNS resolution target |
 | `port` | Integer, required | 1..65535 |
 | `transport` | Text, `implicit_tls` | `implicit_tls` or `required_starttls` |
@@ -504,11 +496,9 @@ Gateway TLS identity. It still obeys local-recipient and resource limits.
 Require 1..16 `[listener "NAME"]` stanzas with required `kind` and `bind`.
 Kinds are `direct_smtp`, `gateway_smtp`, `https`, `http01`,
 `loopback_smtp_fixture` and `local_jmap`. At least one SMTP role and one
-HTTPS listener are required by this file schema. POSTGRES.md, [Instance
-roles and role-aware profile
-loading](POSTGRES.md#instance-roles-and-role-aware-profile-loading)
-states the role-selected requirements every PostgreSQL profile load
-applies; no file stanza selects roles. No SMTP submission, implicit inbound submission,
+HTTPS listener are required by this file schema. Each service loads the part
+that its role needs, and the operator commands check the text for all of them.
+No SMTP submission, implicit inbound submission,
 IMAP or POP role exists in this schema.
 
 | Field | Applicability |

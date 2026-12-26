@@ -1,8 +1,6 @@
 # Submission and relay contract
 
-[POSTGRES.md](POSTGRES.md) owns active PostgreSQL storage and configuration.
-Receive/JMAP serving and foreground relay scheduling are implemented; there
-is no alternative local database backend.
+[SERVER.md](SERVER.md) says how the relay uses the store and the smart host.
 
 This document is normative for M16/M17 and administration. FORMAT.md owns
 bytes; this document owns allowed states and transitions. It does not enable
@@ -111,13 +109,11 @@ final-view consistency check: retained replies do not establish transition
 history, worker identity or a valid fence. Those remain transaction/dispatcher
 obligations. Queue errors identify the submission and optional recipient ordinal.
 
-PostgreSQL publication reuses that state validator for every submission affected by
-submission or recipient PUT/DELETE, checking exact final ordinal coverage
-with indexed reads before COMMIT. A group inconsistency rolls back the entire
+A change of a submission or its recipients is checked as a whole before it is
+committed, with the exact set of ordinals. An inconsistent group refuses the entire
 transaction. The core also preserves existing immutable
 submission/envelope identity, the uncertainty latch, retained attempt history
-and one-way failure-notice state, plus an already-present completedAt, as
-specified in POSTGRES.md. For an existing submission, None cannot advance
+and one-way failure-notice state, plus an already-present completedAt. For an existing submission, None cannot advance
 directly to Stored: Pending must commit first. An already completed
 submission with None must retain None. With an initially consistent group,
 first cancellation cannot introduce Pending: a final Canceled recipient
@@ -270,18 +266,8 @@ If these reservations cannot be obtained, abort before handing off terminator
 bytes; do not create an uncertain outcome merely because admission is full.
 Sync/I/O failure after handoff remains inherently uncertain despite capacity.
 
-The relay publisher's durable logical final-result reservation is
-specified in POSTGRES.md, [Durable final-result reservations (schema
-27)](POSTGRES.md#durable-final-result-reservations-schema-27).
-AcceptancePossible reserves the selected DATA subset's sequence and
-alternative receipt capacity against every competing writer. Recovery or
-expiry consumes the same durable claim atomically with its outcome. The
-final DATA handoff also needs the local connection/work allowance and
-preallocated reply evidence specified in POSTGRES.md, [Final-result capacity
-reservation](POSTGRES.md#final-result-capacity-reservation).
-
-If PostgreSQL COMMIT has an indeterminate result, retain the pending
-operation and settle its durable receipt before retry, as POSTGRES.md specifies;
+When the answer to a transaction is lost, ask the store for its outcome before
+any retry;
 the worker must not append an alternative result or continue transmitting
 after losing its durable phase fence. A crash between remote acceptance and
 local durability is inherently ambiguous. Retries use identical transmitted
@@ -289,9 +275,7 @@ bytes/Message-ID, without assuming provider deduplication.
 
 ## 4. Retry, cancellation and retention
 
-The minimum retry interval F is 300000 milliseconds unless the serving
-process is started with `--minimum-retry-seconds` 1..300, which sets it
-for that process alone. After failed attempt n (n starts at 1), nominal
+The minimum retry interval F is 300000 milliseconds. After failed attempt n (n starts at 1), nominal
 delay is min(F * 2^(min(n-1, 4)), 3600000) milliseconds. Sample uniformly
 from the integer interval [max(F, nominal * 9 / 10),
 min(3600000, nominal * 11 / 10)] using Entropy; rejection sampling has a
@@ -314,26 +298,18 @@ attempt, since no password is sent before the certificate is verified.
 Reconstruct a conservative
 route delay from retained attempt/retry rows during the bounded startup
 scan; configuration repair releases the pause but not the minimum interval.
-After restart or a wall-clock discontinuity, require F monotonic
-milliseconds before redispatching an attempted recipient. Newly queued messages may be
+The interval is measured by the store's clock, also across a restart. Newly queued messages may be
 sent immediately on a healthy route. Evaluate expiry before dispatch; once
 expired, a clock moving backward cannot revive a terminal row. M02c3 owns
 scan/scheduler work ceilings. Persisting/rebuilding an index cannot itself
 change these authoritative times.
 
-A UTC discontinuity exceeding five minutes, whatever F, relative to
-monotonic elapsed time pauses new dispatch and expiry before any more
-terminal transitions. At startup terminal expiry waits for F of stable
-samples and continuity with a clean relay checkpoint (POSTGRES.md, [Queue
-clock checkpoint and
-confirmation](POSTGRES.md#queue-clock-checkpoint-and-confirmation)). If the
-clock cannot be established across restarts, verify database UTC and request
-`queue-clock-confirm` after F. A detected discontinuity in a running relay
-needs the same explicit confirmation. Every new process observes F again
-before retrying attempted deliveries or publishing expiry. Process at most
-one 100-recipient expiry batch per monotonic second, yielding to interactive
-work; expiry is not one unbounded catch-up sweep.
-
+Nothing expires and nothing is forgotten unless the time service has heard
+the time from the network since the machine started and the store's clock is
+within five minutes of it. A service does not write at all under a clock that
+is ahead by more than that ([SERVER.md](SERVER.md), "What the server is").
+Nobody confirms a clock. Expiry takes one batch of recipients in a
+transaction and yields to other work; it is not one unbounded catch-up sweep.
 Manual retry may move an eligible pending recipient earlier only after the
 route and recipient minimum intervals; it cannot resend Accepted, bypass
 expiry, resume a permanent refusal, or erase uncertainty. A new deliberate
@@ -342,10 +318,9 @@ keeps its duplicate risk visible until ordinary retention retires it 30 days
 after completion; it is not silently retried after expiry.
 
 Cancellation is submission-wide and atomic. Serialize against the worker
-through the PostgreSQL account/attempt fence and retire every Prepared/Body
-attempt before committing cancellation. The route-owner API closes its local
-transport before commit. A separate JMAP process uses the durable fence:
-the relay closes on its next refused admission and cannot acquire
+through the store's fence on the account and the attempt, and retire every Prepared/Body
+attempt in the same transaction. The JMAP service is another process:
+the relay closes on its next refused step and cannot acquire
 AcceptancePossible after cancellation. Already buffered partial body bytes
 cannot complete SMTP delivery without that terminator authority.
 Refuse if any recipient is Accepted, has uncertainty, or is currently in
@@ -377,17 +352,12 @@ Once present, preserve that exact timestamp in every subsequent submission
 update, including cancellation and failure-notice updates. Retain completed
 submission records and their blobs for at least 30 days after completion by
 default, whatever their recipients' outcomes; the relay then retires them,
-with their attempts and receipts (POSTGRES.md, [Retention of settled
-submissions](POSTGRES.md#retention-of-settled-submissions)). A submission
-counts against its account's 1,000 submission slots and 256 MiB of distinct
-transmitted blobs until it is completed and no failure notice is owed for
-it; while it is only retained it counts for neither. (The PostgreSQL store
-counts it until it is retired.) The first exhausted limit blocks new
-submissions until one of them is completed.
-Retired delivery attempts and their receipts of any
-submission are reclaimed sooner, at a later attempt publication
-(POSTGRES.md, [Reclamation of retired
-attempts](POSTGRES.md#reclamation-of-retired-attempts)); each recipient
+with their attempts. A submission counts against its account's 1,000
+submission slots and 256 MiB of distinct transmitted blobs until it is
+completed and no failure notice is owed for it; while it is only retained
+it counts for neither. The first exhausted limit blocks new submissions
+until one of them is completed. Retired delivery attempts of any
+submission are reclaimed sooner, by the relay's next cleaning; each recipient
 keeps its own attempt count, replies and uncertainty. Failed and terminal
 OutcomeUnknown records retire once their failure notice is stored, so an
 outcome-unknown record's evidence is kept for that window only. Ordinary
@@ -401,15 +371,12 @@ set notification Pending in the same transaction. A local account-only
 failure email and notification Stored + notificationEmail are committed in
 one later transaction; retry Pending on local storage failure. Its Email ID
 is historical after user deletion, so a deleted notice is not generated
-again. The foreground PostgreSQL publisher implements these notices as
-unread Inbox mail, with bounded publication and restart semantics in
-POSTGRES.md, [Local terminal-delivery
-notices](POSTGRES.md#local-terminal-delivery-notices). It never schedules a
+again. The relay writes these notices as
+unread Inbox mail. It never schedules a
 notice for SMTP delivery. Never notify an external inbound reverse path.
 Retention retires a Failed or OutcomeUnknown record only after its notice is
 stored. A full account still stores it as a compact report, charged within a
-fixed margin past the quota (POSTGRES.md, [Compact failure notices and the
-quota margin](POSTGRES.md#compact-failure-notices-and-the-quota-margin)), so
+fixed margin past the quota, so
 while that margin lasts the notice does not hold the record and its quota
 back.
 

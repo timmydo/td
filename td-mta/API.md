@@ -1,8 +1,8 @@
 # Store and runtime boundaries
 
-POSTGRES.md owns active database serving, snapshots, mutations and
-administration. STORAGE.md owns process-local response scratch. Shared codecs,
-MIME readers and passive result types below grant no database authority.
+[SERVER.md](SERVER.md) says how the services use the store and STORAGE.md owns
+process-local response scratch. Shared codecs,
+MIME readers and passive result types below grant no authority.
 
 This normative M02c2 contract accompanies the compiling interfaces in
 src/ports.rs and the state codecs in src/sync.rs. Interfaces do not supply a
@@ -6535,14 +6535,12 @@ publication, native allocation and stack/RSS remain unqualified.
 
 ## 2. Read views and change history
 
-`postgres_read::Snapshot` retains the account, epoch, selected configuration,
-original deadline and one immutable database snapshot. Reads and change pages
-remain subject to the original connection/work budget; failures are sticky.
+`tddb::view` retains the account, epoch, selected configuration,
+original deadline and one immutable snapshot of the store. Reads and change pages
+remain subject to the original work budget; failures are sticky.
 `jmap_changes::History` provides bounded transaction-aligned change windows.
-POSTGRES.md specifies read slots, reference authorization and final publication
-checks. No local database view or process-wide mail-store lock remains.
 
-`store_fs::PinnedBlob` borrows a fully verified immutable PostgreSQL body.
+`store_fs::PinnedBlob` borrows a fully verified immutable body.
 Its length, digest and identity are passive facts; the retained source owns
 the live snapshot and deadline. MIME consumers keep that borrow until their
 owners are dropped. Failure retires the pin even if a callback swallows it.
@@ -6550,12 +6548,12 @@ The shared body-reader interface does not construct or reopen storage.
 
 ## 3. Reserve, stage, commit
 
-PostgreSQL adapters own account quota reservations, current authorization,
-operation identity, durable receipts and commit settlement. Their prepared
-inputs grant no publication authority. A known commit remains known even if
-local response cleanup fails. An uncertain commit remains uncertain until its
-receipt is settled; it cannot be retried blindly or reported as success.
-POSTGRES.md specifies each mutation's exact checks and ownership transitions.
+A change reads what it needs in one snapshot and is then one guarded
+transaction, which refuses if what it read has changed, if the account has no
+room, or if the device may no longer make it. The answer that reports it
+grants nothing. A known outcome remains known even if
+local response cleanup fails. When its answer is lost, the store is asked for
+the outcome; it cannot be retried blindly or reported as success.
 
 `ResponseCoordinator` owns process-local `RequestSpool` retention only.
 The dispatcher reserves complete response capacity before mutation and keeps
@@ -6709,7 +6707,7 @@ without a suitable standard SetError uses serverPartialFail and requires
 resync; never replace known effects with method-level serverUnavailable or
 serverFail. RFC 8620 §5.3 does not enumerate those generic method failures
 as SetErrors. ADMISSION.md specifies the exact retained-response behavior.
-Reserve response capacity before mutation. An indeterminate PostgreSQL commit outcome
+Reserve response capacity before mutation. An unknown outcome of a transaction
 follows section 3, never a guessed result.
 
 SMTP rejects unavailable admission with temporary status before DATA and
@@ -6726,7 +6724,7 @@ and [JMAP Mail, RFC 8621](https://www.rfc-editor.org/rfc/rfc8621.html).
 ## Bounded Mailbox object projection
 
 `mailbox_response::encode_object` accepts one caller-supplied Mailbox row
-and emits its selected object properties into caller storage. The PostgreSQL
+and emits its selected object properties into caller storage. The store
 adapter owns the retained snapshot and checks it around encoding.
 Projection::all selects all eleven standard properties; id_only selects
 just id. include accepts only exact standard property names, makes duplicate
@@ -6800,7 +6798,7 @@ All scans and repeated comparisons retain the enclosing work/time checks.
 ## Retained change-page cursor
 
 jmap_changes::Cursor folds history for one explicitly selected data type
-through its History interface, implemented by the PostgreSQL read view. The supplied DataState must match account,
+through its History interface, implemented by the read view of the store. The supplied DataState must match account,
 epoch and requested type, be at or above the retained history floor, and
 not exceed the captured endpoint. Invalid scope/history and an atomic first
 transaction too large for the requested page return CannotCalculateChanges.
@@ -6875,7 +6873,7 @@ outer retention failures remain terminal.
 
 ## Retained thread member windows
 
-The PostgreSQL read view's thread_emails returns an optional ThreadEmails window for a
+The read view's thread_emails returns an optional ThreadEmails window for a
 typed Thread ID in the original account snapshot. An absent thread returns
 None; an existing empty thread returns an empty window. This is a storage
 row-existence distinction, not a claim that an empty thread is a visible
@@ -6893,8 +6891,7 @@ and windows are passive metadata, not authorization or view pins.
 
 The same view must remain alive across windows and be checked before
 response publication. Allocation refusal and expired/lost views never
-become empty successful windows. POSTGRES.md owns the selection algorithm
-and cumulative work cost. The storage reader itself does not dispatch
+become empty successful windows. The storage reader itself does not dispatch
 methods or advertise Mail.
 
 ## Retained Thread/get dispatch
@@ -6916,7 +6913,7 @@ threads and stored rows without members return notFound, including when
 only id is requested.
 
 One original view supplies the Thread state and every object. emailIds streams
-received-date windows from the storage reader in POSTGRES.md into bounded
+received-date windows from the storage reader into bounded
 response retention; it does not collect the whole thread in memory. Every
 window and emitted ID consumes the enclosing request's original work and
 execution allowance. The view stays alive and is checked before publication.
@@ -6931,7 +6928,7 @@ does not impose a matching Thread/get member cap. A larger thread may
 therefore be persistently unreturnable even though its individual Emails
 remain stored. No maximum-thread conformance qualification is claimed.
 The id-only existence check currently scans the thread using a one-member
-window; POSTGRES.md's repeated-scan work cost applies to that projection too.
+window, so that projection costs repeated scans too.
 Worker::check charges through ResponseRetention::admit_before and its
 admit_work_turn before testing execution-phase expiry.
 
@@ -6980,188 +6977,10 @@ with current trusted metadata and the compiled interpretation version, but
 still does not compare query arguments or establish authority. Consumer
 admission tests must cover each
 mismatch before a delta-producing consumer is enabled. The current
-PostgreSQL dispatcher has no Mailbox/queryChanges handler and returns
+dispatcher has no Mailbox/queryChanges handler and returns
 unknownMethod. Query inputs must obey the
 stable-result and interpretation-version contract in POLICY.md section 4.2;
 this token cannot enforce visibility, index or time-dependent semantics.
-
-## Passive Mailbox comparator plans
-
-mailbox_order::Plan implements POLICY.md section 4.2's flat/sibling Mailbox
-sort comparisons, with the default comparator list for an empty plan and
-at most MAX_COMPARATORS supplied entries. Comparator accepts only the named
-supported properties and collations. Numeric sortOrder ignores any supplied
-string collation; JSON shape validation remains the method decoder's job.
-
-Borrowed keys bound name bytes and sortOrder to their stored-field ceilings,
-but do not validate complete rows, normalize names, pin views or authorize
-reads. Comparison allocates nothing, applies at most the bounded comparator
-count to bounded names, and always breaks final ties by ascending local ID.
-The caller charges these CPU comparisons and checks its original deadline;
-this helper owns no work meter. Pinned Unicode lookup failure is an error,
-not an arbitrary comparison result. The sorting algorithm must propagate
-comparison failures; a std sort callback cannot replace an error with Equal
-or another Ordering. One comparison performs at most
-2 * MAX_COMPARATORS * MAX_MAILBOX_NAME pinned scalar lookups; octet modes
-inspect no more name bytes than that bound.
-
-This is not a sort implementation or query dispatcher. Tree ancestor order,
-filtering, bounded external sorting, paging and retained-view publication
-remain caller work. The helper activates no capability or query method.
-
-## Passive Mailbox filter conditions
-
-mailbox_filter::Condition applies the standard parentId, name, role,
-hasAnyRole and isSubscribed condition fields conjunctively. An empty
-condition matches every bounded row. Parent::Any and Role::Any represent
-omitted fields; Parent::Root and Role::Exact(None) require null. A valid
-foreign-format or wrong-kind parent ID becomes Parent::NoLocal and matches
-no local parent. Parent::exact takes a present ID; explicit null uses Root. Role
-matching is exact and case sensitive; hasAnyRole compares role presence.
-
-NamePattern compiles at most 4096 UTF-8 bytes into caller-owned lowercase
-scalar and prefix-fallback buffers. It uses pinned Unicode simple lowercase
-and linear substring matching, with no phrase syntax, case folding,
-normalization or locale. Empty text matches every bounded name. Compilation
-and matching allocate nothing; at most one scalar and one usize scratch
-entry per input scalar are retained. Compilation errors may change scratch
-but expose no partial pattern. Callers reserve and charge all scratch and
-CPU work, and check their original deadline around each bounded operation.
-
-Conditions bound row name and role bytes to their storage ceilings but do
-not validate full rows, authorize access or pin a read view. JSON shapes,
-aggregate text-operand limits, AND/OR/NOT composition, tree eligibility and
-query scans/publication remain caller responsibilities. Role operands are
-borrowed; their syntax and method admission are also caller responsibilities.
-This helper does not enable a method or advertise Mail.
-
-NamePattern::scratch_len checks the operand byte ceiling and returns the
-exact entry count for both scratch slices. Supplying one entry per UTF-8
-byte is also a safe upper bound. Scratch errors describe short caller
-buffers; Invariant describes defensive internal index-check failures.
-Pinned simple_lowercase has an identity mapping for every unmapped Rust
-char, including unassigned scalars and emoji. Unicode errors indicate a
-bad compiled table, not an unsupported input character. Evaluation may
-stop at a decisive prefix; it does not validate the complete Unicode table.
-
-POLICY.md section 4.2 binds these results to the query interpretation
-version. Any changed matching semantics, including a Unicode table change
-that alters results, requires the policy's version/cache treatment before
-activation. Simple lowercase is not case folding: final sigma and sigma
-remain distinct, as do canonically equivalent operands when their lowered
-scalar sequences differ. For example, precomposed j-caron does not match
-capital J plus combining caron here. Decoders must not silently introduce
-normalization or folding that changes the specified matching policy.
-
-## Streaming filter logic
-
-filter_logic::Evaluation combines every condition result through bounded
-AND, OR and NOT frames without retaining the filter tree. begin/condition/end
-consume a well-nested traversal, and finish consumes the evaluator after
-exactly one complete root. NOT means none of its children match, not merely
-negation of the first child. Empty AND and NOT are true; empty OR is false.
-
-The caller supplies the admitted logical-node and depth limits, with at most
-64 logical levels (and thus at most 64 active operator frames). A condition
-also counts as one depth level and one
-node; ending an operator does not count again. These are logical tree bounds,
-not a replacement for admission of JSON tokens and container depth. Each feed
-step performs constant work and allocates nothing. Any shape or limit error
-retires the evaluator and prevents a successful partial result.
-
-The query decoder must still validate every child even after a parent's
-truth value is determined. This evaluator never reports a short-circuit hint
-or authorizes skipping malformed, unsupported or over-limit conditions.
-Parsing, condition matching, original work/deadline charging, row validation
-and retained-view publication remain with the caller. No method is enabled.
-
-The configured JSON depth/token admission precedes this helper. Each logical
-operator consumes an object and its conditions array in JSON, so using the
-same admitted ceilings here does not tighten the already admitted JSON tree.
-A chain of 64 operators can end in an empty operator, but a condition below
-that chain would require 65 logical levels and is intentionally refused.
-A null filter bypasses evaluation and matches every row. The activating query
-decoder owns protocol error mapping: malformed JSON/filter shapes and logical
-admission failures must be classified before evaluation; an invalid event
-stream from an otherwise valid decoder is an internal failure. Error Display
-is diagnostic text, not a JMAP response description.
-
-## Incremental external sorting
-
-external_sort::Sorter sorts fixed records in caller-owned buffers and two
-exclusive scratch files. Records are 1..2048 bytes; initial runs contain
-1..256 records, and each merge combines at most eight runs. Run boundaries
-are derived from record counts, so no account-sized run directory is kept.
-The two files alternate across passes; an output is reset only after all
-references to its old contents have been retired. Both files retain their
-whole quota reservations simultaneously until cleanup.
-
-Each poll performs at most one comparison or one backend operation, and
-first charges the original cumulative job meter and checks the original
-deadline through Job::admit. Fixed-record I/O is at most 2048 bytes. Initial
-runs use incremental in-place heap sorting; each sift poll performs at most
-one comparison and one fixed-record swap. Run generation costs O(R log R)
-comparisons for R records, with R at most 256. Merges select among
-at most eight resident heads. Comparisons must implement a consistent total
-order, including the query's final ID tie, and have independently bounded
-work. The caller must schedule polls fairly; there is no internal worker or
-renewed budget. Errors retire the sorter; no successful partial output is
-returned. Completion performs a fresh admission check after sealing and
-checking the exact final byte count.
-
-The maximum caller record buffers total 528 KiB, plus constant sorter
-metadata and bounded fixed-record swap temporaries. They must be
-admitted under the existing global sort-buffer reservation. Job is a trusted
-adapter contract: its source scan, two SortRetention files, cumulative job
-meter, authorization and retained read view remain caller-owned. Source
-reads and comparator work need their own byte/CPU accounting where they
-exceed the fixed-record charge. Per-file retention meters alone do not
-satisfy this contract. This increment supplies the algorithm, not that
-native query adapter or global concurrent-buffer admission. Complete denotes
-only sorted scratch; the caller must freshly validate authorization and
-its retained view before publishing any query result. No method is enabled.
-
-A source step returns Record, Skipped or Complete. Skipped yields after an
-excluded candidate without consuming a run slot or ending input, so filtering
-does not require an unbounded scan inside one backend call. Only Complete
-ends input; admission/deadline refusal remains an error even after any number
-of skipped candidates.
-
-Polling after Complete returns the distinct Completed error without touching
-storage or invalidating the returned Output. Debug prints only scalar state,
-never record contents. The engine charges fixed-record bytes for actual
-scratch reads/writes and one potential source record before each source step
-(including its end/skip result); additional source I/O is adapter-owned.
-Control-only transitions charge work but no scratch I/O bytes.
-
-
-## Mailbox query paths
-
-mailbox_tree::Walk retains the query policy's at most 32 mailbox IDs while
-reusing ParentWalk's one-lookup row/sequence/view validation. Each advance
-performs at most one lookup and retains no mailbox names or account-sized
-hierarchy. A path over the depth limit fails with ReadLimit before a 33rd
-lookup; incomplete or failed walks cannot return a truncated successful Path.
-
-Path::from_root yields the root-to-self chain. Path::relation requires the
-same captured view identity. Ancestors sort before descendants independently
-of comparator direction; otherwise it identifies the nearest two ancestors
-sharing a parent, including distinct roots whose parent is null. The query
-then compares those mailboxes with mailbox_order::Plan, preserving its final
-ID tie. Ancestor filtering can traverse the same bounded IDs. These passive
-paths retain no storage pin or authorization; the query owns original work,
-deadline and fresh view/authorization checks. No query method is activated.
-
-Tree relations order ancestors before descendants regardless of comparator
-direction; apply direction only through the sibling comparator. A query must
-charge any sibling-key re-reads (at most two rows per comparison) and ancestor
-filter re-reads (at most 32 rows per candidate), yielding between bounded
-steps. Paths are transient candidate/scratch metadata, never an in-memory
-account-wide directory. The 32-node depth includes the mailbox itself; future
-create/move methods must enforce it for the whole affected subtree before
-activation. API.md does not claim those currently disabled writers enforce it.
-Walk errors, including Busy, are terminal; do not renew its deadline or resume
-a failed walk. Completed advances still validate the supplied view identity.
 
 ## Incremental retained argument children
 
@@ -7191,10 +7010,9 @@ subtree ranges at each depth; bounded polls do not imply linear whole-filter
 work. Impossible scanner no-progress or simultaneous item/completion states
 fail internally instead of spinning or discarding an item.
 
-## Retained Mailbox/query dispatch
+## Mailbox/query and Mailbox/queryChanges
 
-The PostgreSQL dispatcher currently returns unknownMethod for this method.
-The former local-store implementation has been removed. Mailbox/get remains
+Both answer unknownMethod. Mailbox/get remains
 available for mailbox discovery; no query or query-delta support is claimed.
 
 ## Retained Email/changes dispatch
@@ -7217,12 +7035,6 @@ page cap forces a full client resync from that boundary. Future bulk writers
 must account for that cost; the reader does not split a transaction or claim
 an unlimited default page. It does not check writer invariants such as each
 Email retaining a mailbox membership.
-
-## Retained Mailbox/queryChanges refusal
-
-The PostgreSQL dispatcher currently returns unknownMethod for this method.
-The former local-store implementation has been removed. Mailbox/get remains
-available for mailbox discovery; no query or query-delta support is claimed.
 
 ## Passive Email property recognition
 
@@ -7637,43 +7449,6 @@ meter, never renewed admission. Both owners fit 160 bytes by compile-time
 bounds. No source identity, part descriptor or publication authority follows
 from delimiter offsets. Native reads, short-source refusal and complete
 streaming tree traversal remain separate service composition.
-
-## Native blob delimiter reads
-
-mime_delimiter::Scanner is the shared composable form with an owned
-boundary and an original-Meter owner label. new(base, length, boundary,
-now, work) checks the range/length bound, checks admission and acquires
-the owner label before funding one bounded boundary copy: one record and
-boundary.len() I/O bytes, at most 70. The first poll
-still performs charged grammar validation. poll(input, now, work),
-check_deadline and consuming finish reject replacement meters, even with
-matching limits or after Complete, and retain sticky refusal. Moving the
-original Meter preserves its identity. Scanner has a 192-byte compiled
-ceiling; it provides no native-source or account authority.
-
-blob_delimiters::Cursor retains one verified PinnedBlob, the original
-Meter, that scanner and caller-provided reusable input backing. new takes
-an already-authorized raw extent within the pinned blob, a selected boundary,
-backing and real current Tick. Nonempty extents require nonempty backing;
-empty extents need none. The boundary is copied under original admission.
-Each poll does one native read of at most 4096 bytes or one shared scanner
-turn of at most 128 body bytes. It never combines a read with scanning.
-Read turns fund the requested I/O bytes and one record before native I/O;
-short reads advance only by actual bytes, and zero/oversized reads refuse.
-Scanner turns retain the existing two-visit-per-body-byte cost. No source
-bytes outside the extent are read, and consumed input backing is reused.
-
-Every poll freshly checks the retained native snapshot/clock and original
-work before and after the operation, including cached Complete. Post-turn
-admission failure takes precedence, withholds that turn's event and retires
-the cursor. All prior events remain provisional. finish freshly checks both
-domains and requires complete extent scanning; it grants no descriptor or
-publication authority. Callers supply the actual current Tick and retain
-the original snapshot through enclosing traversal/publication. Adjacent
-child extents still need the delimiter preceding_end clamp. The inline
-native owner fits 512 bytes; its caller backing and native connection remain
-separate reservations. Complete MIME traversal and Email/get integration
-remain separate; this path adds no whole-body buffering.
 
 ## Clipped entity header input
 
@@ -8254,13 +8029,7 @@ all MIME phases under the original execution deadline. The original
 retention meter separately charges response work/I/O, once per staged output
 chunk; MIME turns observe its deadline without double-billing its record
 grant. Every body is verified and pinned under the same account view before
-interpretation. Header-only PostgreSQL Email/get may instead reuse a
-worker-local serialized projection from a previously fully verified
-identical immutable blob. Fresh authority and current metadata are still
-required; POSTGRES.md, [Worker-local verified header
-projections](POSTGRES.md#worker-local-verified-header-projections), defines
-the exact key, bounds and historical-verification limitation. Body-derived
-properties never use this cache. Per-message HeaderBudget, metadata buffers
+interpretation. Per-message HeaderBudget, metadata buffers
 and short reborrows allow sequential part interpretation; there is no new
 meter per part, decoder or preview. Four-KiB output staging avoids
 scalar-sized file writes. Both snapshot and execution admission precede

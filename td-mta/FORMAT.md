@@ -1,11 +1,10 @@
 # Store application format registry
 
-This is the normative application-byte companion to [POSTGRES.md](POSTGRES.md).
-PostgreSQL owns physical pages, WAL, transactions and recovery. The allocation-free
-scalar, key, row and operation codecs define only bounded transient application
-values. The physical schema persists explicit SQL columns, never encoded row
-payloads or canonical-key shadow blobs. POSTGRES.md owns that physical schema.
-No custom FORMAT/CURRENT/table/manifest/journal container is emitted.
+This is the normative registry of the application values that td-mta encodes for
+itself. td-db owns pages, transactions and recovery, and td-mta-schema the
+tables and their columns: no encoded row payload is stored. The allocation-free
+scalar, key and row codecs define only bounded transient application
+values.
 
 ## 1. Conventions
 
@@ -13,7 +12,7 @@ Offsets are zero-based decimal byte offsets, never native Rust layouts.
 `u16`, `u32`, `u64`, `i64` mean fixed-width little-endian integers. `be32`
 means big-endian u32. `ID` is 16 opaque bytes. `H` is a 32-byte SHA-256
 digest. Hash input is exactly the stated bytes, without implicit domain text,
-alignment, terminators or padding. PostgreSQL identifies its own physical containers. No digest is a credential or protection against a store writer.
+alignment, terminators or padding. No digest is a credential or protection against a store writer.
 
 `bytes(N)` is `u32 length` followed by that many bytes, at most N. `text(N)`
 also requires UTF-8; N counts bytes, not Unicode characters. A presence or
@@ -27,8 +26,7 @@ unsupported versions, nonzero reserved flags and malformed lengths are errors.
 There are no skippable unknown fields or implicit default values. Row fields
 are positional within application schema 2, with field numbers for
 documentation; they are not an extensible TLV protocol. A changed layout
-needs a new application schema and atomic caller cutover. Physical-store
-version refusal is specified in POSTGRES.md. Reuse of a retired numeric tag
+needs a new application schema and atomic caller cutover. Reuse of a retired numeric tag
 is forbidden.
 
 All times are signed i64 UTC milliseconds since the Unix epoch. Protocol date
@@ -80,7 +78,7 @@ Mailbox and Email namespaces must remain different mappings. Invalid source
 IDs are reported, never silently truncated or replaced with a digest.
 
 Keyword raw bytes are capped at 255. A shorter nonempty keyword key is another
-well-formed key, not evidence of a truncated record; the PostgreSQL record extent supplies that evidence. Header-ID keys use the parsed bytes specified
+well-formed key, not evidence of a truncated record. Header-ID keys use the parsed bytes specified
 in POLICY.md section 5; framing does not implement the header parser. Length
 prefixes remain little-endian even in keys. Their byte order is canonical
 serialization, independent of the logical field ordering used by store
@@ -113,7 +111,7 @@ value bytes. PUT is (1,0), DELETE (2,0), CHANGE (3,1..3) for created,
 updated and destroyed. DELETE/CHANGE have no value; CHANGE has a 16-byte
 object ID. Table and object tags use their separate fixed registries.
 The store refuses Identity changes. Local decoding grants no authorization
-or live-reference proof. SQL transaction validation checks final rows,
+or live-reference proof. The store checks final rows,
 owning references, parent cycles and change-action existence.
 
 At most 4096 operations and 1048576 encoded bytes form one caller batch.
@@ -164,7 +162,7 @@ rcptReply/dataReply fields, where SMTP normalization preserves it. Addresses are
 at most 254 bytes; reverse-path may be empty, recipient addresses may not.
 SMTP grammar and configured identity permission are additional checks, not
 properties inferred from this framing codec. No input is silently truncated.
-Blob length is u64 in the adapter and a bounded SQL INTEGER on disk;
+Blob length is u64 in the adapter and a bounded integer in the store;
 configured admission limits apply to new bodies,
 not to the ability to read previously accepted bodies after limits decrease.
 
@@ -258,7 +256,7 @@ JSON spelling. Import's source kind, instance/account/object IDs stay in its
 key; compare key and digest together to resume an identical object.
 
 Owner-side metadata reconciliation may advance an Email receipt's source
-digest and PostgreSQL `changed` sequence together with its keyword/membership
+digest and `changed` sequence together with its keyword/membership
 update. Its source key, local object and historical blob stay fixed. A retained
 plan compares both the old digest and sequence, so returning to an earlier
 digest does not revive an old transition. The latest receipt is not a journal
@@ -294,4 +292,4 @@ thread assignment, cache, SMTP receipt, or export time enters this digest.
 
 format_operations and format_rows exercise literal application values and
 rejections; inline scalar/key tests pin numeric and primary-key encodings.
-A row codec does not establish PostgreSQL integrity, authorization or durability.
+A row codec does not establish the integrity of a store, authorization or durability.

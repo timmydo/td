@@ -1,53 +1,41 @@
 # td-mta storage
 
-[POSTGRES.md](POSTGRES.md) owns durable storage, configuration, credentials,
-transaction authorization, database concurrency and recovery. PostgreSQL is
-the sole mail authority. There is no embedded database, database-directory
-lock, permanent body-file tree, local device registry or alternative backend.
-[FORMAT.md](FORMAT.md) defines transient application keys and row values;
-those encodings do not define a second on-disk database format.
+One td-db store holds all durable state: messages, folders, the queue,
+accounts, configuration, credentials, certificates and the application log.
+[SERVER.md](SERVER.md) says how the services use it, td-mta-schema declares
+its tables and statements, and [td-db](../td-db/DESIGN.md) owns transactions,
+snapshots and recovery. There is no other database, body directory or local
+registry. This document owns what one process keeps for itself: the custody
+of a verified message body, and the response scratch directory.
 
-## Durable values and snapshots
+## Verified bodies
 
-PostgreSQL stores immutable message, upload and transmitted-copy bytes with
-metadata and SHA-256 digests. It also stores mailboxes, memberships, keywords,
-threading, submissions, recipients, leases and retained changes. The private
-runtime role and schema-qualified queries enforce the authority boundaries
-specified in POSTGRES.md. Owner administration uses separate credentials.
+An admitted read keeps its original account, store epoch, configuration,
+deadline and snapshot. `VerifiedSource` is granted only after the complete
+length and SHA-256 digest of a stored body have been checked, and
+`PinnedBlob` lends it to the readers of the message. The pin retains the
+original snapshot, sticky failures and deadline; MIME processing cannot
+extend that lifetime or combine snapshots. Shared MIME code opens no
+connection and grants no storage authority.
 
-An admitted read retains its original account, store epoch, configuration
-selection, deadline and database snapshot. Ordinary body access verifies the
-complete length and digest through `VerifiedSource` before granting a
-`PinnedBlob`. Body-bearing Email/get may instead qualify the versioned MIME
-manifest and use `VerifiedChunkSource`, which checks each requested chunk's
-length, ordinal and SHA-256 before exposing any bytes. Unrequested chunks need
-not be read or verified; raw downloads and integrity audits still verify the
-whole body. POSTGRES.md specifies qualification and fallback. Both private
-pin constructors retain the original snapshot, sticky failures and deadline.
-MIME processing cannot extend that lifetime or combine snapshots. Shared MIME
-code does not open a database or grant storage authority.
+The search index answers a search without a body pin. Its fields are bound
+to the digest of the body they were taken from and do not prove that body's
+current integrity. A message without fields is read whole and verified,
+under the same method work budget.
 
-Qualified derived search fields, like stored header summaries, may answer
-metadata searches without opening a body pin. Their body identity and field
-checksum bind them to the authenticated snapshot; they do not prove the
-current integrity of unread body chunks. Missing or invalid evidence falls
-back to verified body interpretation under the same method work budget.
+Passive request and result structures in `store_fs::mutations`
+convey no authentication or mutation authority. A change whose answer was
+lost must not be reported as made, nor blindly repeated.
 
-Device authentication and publication checks belong to the PostgreSQL
-transaction paths. Passive request/result structures in `store_fs::mutations`
-convey no authentication or mutation authority. PostgreSQL commit uncertainty
-must not be reported as a confirmed successful mutation or blindly replayed.
+## Response scratch
 
-## Local runtime and response scratch
-
-`serve` uses separate operator-provisioned `--runtime` and `--scratch` roots.
-The runtime root holds its cooperative process lock and control endpoint.
-The scratch root holds disposable request files, never authoritative mail.
-Different processes use different roots while sharing the database.
+`serve web` takes a private directory with `--scratch`. It holds disposable
+files of answers that a device fetches slowly, never authoritative mail. Only
+one process uses it.
 
 The safe std filesystem adapter requires an operator-controlled stable
 namespace, caller-owned private directories and regular private files with
-one hard link. It retains the cooperative lock and checks file identity.
+one hard link. It retains a cooperative lock and checks file identity.
 It does not defend against another process with the same filesystem authority
 replacing paths. Symlinks, unexpected entries, wrong ownership or permissions
 refuse admission. No new syscall or unsafe surface is needed.
@@ -65,8 +53,8 @@ process-local response-byte ledger. Occupied or retired slots refuse
 construction. Response retention preserves the original work and deadline,
 reserves the whole file allowance, and accounts for prepaid response output
 and auxiliary request indexes. It conveys no durable-mail quota or device
-authority. There are no native database-view or external-sort hooks on this
-owner. [ADMISSION.md](ADMISSION.md) owns generic work and retention rules.
+authority.
+[ADMISSION.md](ADMISSION.md) owns generic work and retention rules.
 
 Storage workers serialize the short in-memory response-ledger section on its
 mutex instead of treating momentary contention as exhausted capacity. No
@@ -75,14 +63,3 @@ acquiring it. Admission freshly checks the original deadline after acquisition
 and before reserving space. Poisoned accounting refuses; actual quota and cell
 exhaustion still refuse without starting a method. This is ordinary worker
 mutex waiting, not an interruptible wait or a host-scheduler deadline guarantee.
-
-
-## Qualification and operations
-
-Protocol-only tests use bounded memory sources or disposable response files.
-No embedded-database dependency or its allocation/backup probes remain.
-[CONFORMANCE.md](CONFORMANCE.md) states what is tested without a database.
-
-Backup, restore and server resource management use PostgreSQL facilities;
-there is no td-mta local-store backup or SQLite import command. Startup is
-documented in [CONFIG.md](CONFIG.md). Database transactions remain atomic.

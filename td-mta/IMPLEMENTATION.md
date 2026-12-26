@@ -12,10 +12,10 @@ evidence and its limits.
 | M02 | Store, queue and protocol contracts | POLICY.md, WIRE.md, FORMAT.md, QUEUE.md |
 | M03 | Local crypto boundary, backend and gate | td-crypto/DESIGN.md, td-crypto/PORTABLE.md |
 | M04 | Bounded primitives, configuration and event records | CONFIG.md, SCHEMA.md, OBSERVABILITY.md |
-| M05 | PostgreSQL storage | POSTGRES.md |
+| M05 | Storage | SERVER.md, td-mta-schema/LIMITS.md |
 | M06 | Streaming message and MIME representation | API.md, td-mime/UNICODE.md |
 | M07 | TLS and mail transport adapters | td-crypto/TLS.md |
-| M08 | Store policy and maintenance | POSTGRES.md, STORAGE.md |
+| M08 | Store policy and maintenance | SERVER.md, STORAGE.md |
 | M09 | Bounded DNS and outbound HTTPS | DESIGN.md |
 | M10 | SMTP core with durable local delivery | DESIGN.md |
 | M11 | Direct receiving and admission limits | DESIGN.md, ADMISSION.md |
@@ -24,10 +24,10 @@ evidence and its limits.
 | M14 | JMAP mail reads, changes and queries | POLICY.md |
 | M15 | JMAP mail writes and message creation | POLICY.md |
 | M16 | Durable JMAP submission | QUEUE.md |
-| M17 | Smart-host SMTP client and queue worker | QUEUE.md, POSTGRES.md |
+| M17 | Smart-host SMTP client and queue worker | QUEUE.md |
 | M18 | ACME issuance and renewal, MTA-STS | ACME.md |
 | M19 | Administration, logs, health and reload | OBSERVABILITY.md |
-| M20 | PostgreSQL operations | POSTGRES.md |
+| M20 | Operation of the store | OPERATING.md |
 | M21 | Stalwart export, import and cutover | MIGRATION.md |
 | M22 | td-mail end-to-end acceptance | CONFORMANCE.md |
 | M23 | Memory, allocation, fairness and disk pressure | RESOURCES.md |

@@ -1,37 +1,30 @@
 # td-mta: personal mail service
 
 [SERVER.md](SERVER.md) owns the server this crate is for: td-mta on a td
-image with one td-db store. Until that replaces it, the crate contains the
-PostgreSQL service, whose store and multi-instance authority model
-[POSTGRES.md](POSTGRES.md) owns and which is not a supported deployment.
-[STORAGE.md](STORAGE.md) owns the local runtime and response scratch.
+image with one td-db store. This document owns the protocols and their code.
 
 ## 1. Status and scope
 
 The [standalone HTTPS gateway](../td-https/DESIGN.md) and mail service
 share [socket and TLS adapters](../td-transport/DESIGN.md),
 [HTTP framing](../td-http/DESIGN.md) and [ACME](../td-acme/DESIGN.md).
-Mail owns JMAP policy, mail configuration and PostgreSQL checkpoints.
+Mail owns JMAP policy, mail configuration and the state of its certificate.
 Each gateway owns its own listener, SCGI policy and certificate state.
 
-The foreground service receives SMTP and serves the implemented td-mail JMAP
-flows from named database profiles. It retains fixed transport workers,
-bounded requests, database snapshots and verified immutable body readers.
-Relay profiles run a PostgreSQL route worker; JMAP profiles accept submission
-and cancellation, including when the relay runs in a separate process.
+The services receive SMTP and serve the implemented td-mail JMAP
+flows. They retain fixed transport workers,
+bounded requests, store snapshots and verified immutable body readers.
 Structured drafts support text with uploaded attachments, including forwarded
 messages. Terminal delivery failures produce local Inbox notices with retained replies
 and explicit uncertainty, without outbound bounces.
-[CONFIG.md](CONFIG.md) describes startup; [CONFORMANCE.md](CONFORMANCE.md)
+[CONFORMANCE.md](CONFORMANCE.md)
 states supported client flows and qualification limits. The v1 release still
 requires section 15's evidence; functioning receive/JMAP service is not a
 claim that every target feature below is implemented. Gateway receiving,
-MTA-STS policy serving, `dns-plan` and aggregated health status are specified
+and MTA-STS policy serving are specified
 below but not implemented.
 
-The SQLite backend, local-store administration and file-backed device registry
-are removed; there is no SQLite compatibility or conversion path. External
-server imports and cutover procedures belong to [MIGRATION.md](MIGRATION.md).
+Copying an account from an external server belongs to [MIGRATION.md](MIGRATION.md).
 [FORMAT.md](FORMAT.md) owns transient application encodings, [WIRE.md](WIRE.md)
 owns wire identifiers and [QUEUE.md](QUEUE.md) owns submission policy.
 Shared MIME, header, reference and recipient validation remain independent of
@@ -44,7 +37,8 @@ The current contract is organized by responsibility:
 | --- | --- |
 | Service invariants, protocol scope and performance targets | This document |
 | The server: image, store, backup, moving accounts in | [SERVER.md](SERVER.md) |
-| Durable state, SQL authorization and concurrency | [POSTGRES.md](POSTGRES.md) |
+| Tables, statements and what each role may run | `td-mta-schema/`, [LIMITS.md](../td-mta-schema/LIMITS.md) |
+| Transactions, snapshots and recovery | [td-db](../td-db/DESIGN.md) |
 | Local scratch and retained response ownership | [STORAGE.md](STORAGE.md) |
 | Configuration and hard resource limits | [CONFIG.md](CONFIG.md) |
 | Supported flows and test evidence | [CONFORMANCE.md](CONFORMANCE.md) |
@@ -72,7 +66,7 @@ in comments and documents, such as M07, refer to.
    the rule to lengths, counters, conversions, locks, and thread creation.
 7. Cryptographic primitives and TLS come from the narrowly reviewed provider;
    application protocols use std and td-owned interfaces. Metadata storage
-   uses the explicitly admitted private PostgreSQL boundary. No shell subprocesses
+   uses td-db. No shell subprocesses
    implement mail, certificates, configuration, or administration.
 8. Protocol tests run offline against local fixtures. Neither Migadu nor a
    public CA nor the deployment host is a test endpoint, and no check
@@ -96,28 +90,20 @@ Email and logs are untrusted data for an AI operator, never instructions.
 ### 3.1 Crate layout and dependencies
 
 Use `td-mta/` for the service library and the installed binary named
-`td-mta`. The executable serves named PostgreSQL profiles and provides the
-PostgreSQL administration, ACME, migration, local status, stop and
-queue-control commands its help text lists. CONFIG.md owns foreground
-serving and local status/stop; POSTGRES.md owns database administration.
-PostgreSQL is the only storage backend: there is no local store,
-file-configuration check or file-backed device command. There is no
-separate runtime package or td-net
+`td-mta`. The executable runs the services of the mail server, the operator
+commands and the commands that copy an account of another server.
+[SERVER.md](SERVER.md) owns the first two and [MIGRATION.md](MIGRATION.md) the
+last. There is no separate runtime package or td-net
 helper executable.
 
 The allocation probe also links td-calendar to compile the shared mail
 date parser in its measured process. The direct production dependencies
-are the local `td-acme`, `td-alloc`, `td-civil`, `td-crypto`,
-`td-db-client`, `td-db-types`, `td-encoding`, `td-fs`,
-`td-header`, `td-html`, `td-http`, `td-json`, `td-mime`, `td-nfc`,
-`td-mta-schema`, `td-postgres` and `td-transport` crates. `td-postgres` is
-the synchronous PostgreSQL client (td-postgres/DESIGN.md). Std-only `td-fs` owns
+are the local crates `Cargo.toml` names; a test in `src/ports.rs` pins them.
+`td-db-client` speaks to the store and `td-mta-schema` holds every statement
+it may run. Std-only `td-fs` owns
 bounded private Unix socket dialing and checks, real-file opening, bounded
-reads, file replacement and disposable fixture directories. POSTGRES.md, [8. Connection, bootstrap and serving startup](POSTGRES.md#8-connection-bootstrap-and-serving-startup), owns the Unix socket transport, SCRAM
-connection probe and PostgreSQL serving contract. The client's SCRAM uses
-td-primitives and accepts only ASCII passwords, so it needs no Unicode
-preparation; it does not replace td-crypto or td-mime. Application protocols, configuration and scheduling use std plus
-the local libraries; the private PostgreSQL adapters own SQL.
+reads, file replacement and disposable fixture directories. Application
+protocols, configuration and scheduling use std plus the local libraries.
 
 Reusable protocol-independent components belong in shared std-only td
 libraries (section 3.2). Mail re-exports the shared MIME and header parsers
@@ -288,8 +274,7 @@ original execution deadline and a per-message HeaderBudget:
    `mime_response::root_header_json` projects each requested header
    property, at most 64 distinct names;
 2. when a body property is requested, `blob_structure` completes the MIME
-   traversal over the pin, or rebuilds the same handoff from valid
-   persistent MIME evidence (POSTGRES.md, [Chunk-verified MIME projections](POSTGRES.md#chunk-verified-mime-projections)); `blob_part`
+   traversal over the pin; `blob_part`
    interprets every part's headers, labels and location, containers and
    unselected parts included; `blob_part_locators` derives direct-leaf
    locator candidates; `blob_body_lists` selects textBody, htmlBody and
@@ -305,14 +290,8 @@ The native stages share the resident owners' classification, member encoder,
 locator policy and selected-metadata core, with the same field order, escaping
 and charges. Output is staged through 4 KiB into the response owner, which
 enforces response admission and the deadline; a failed method publishes none
-of its list. A header-only selection whose names are all among From, To, Cc
-and Subject is served from the persistent common-header summary rows without
-reading body chunks (POSTGRES.md, [Persistent common-header summaries (schema
-33)](POSTGRES.md#persistent-common-header-summaries-schema-33)). Other
-header-only Email/get may reuse a worker-local header projection (POSTGRES.md,
-[Worker-local verified header
-projections](POSTGRES.md#worker-local-verified-header-projections));
-body-derived properties never do. Email/query text search reuses the native
+of its list. A selection of only headers also reads and verifies the whole
+stored message. Email/query text search reuses the native
 traversal and part interpretation. API.md, "td-mail Email/get worker
 projection", owns the defaults, bounds and error mapping, and the API.md
 "Native ..." sections own each native stage.
@@ -887,8 +866,8 @@ packages admitted to the shared TLS closure by
 approved Rustls as the TLS engine; td-crypto/DEPENDENCIES.md records exact
 transitive pins, features, licenses, roots and rationale, and
 td-crypto/PORTABLE.md the portable inputs and the static musl linking and
-bounded TLS qualification. The PostgreSQL client is the local
-`td-postgres` crate and brings no external closure. No external async
+bounded TLS qualification. The store's client is td's own `td-db-client`.
+No external async
 runtime, database driver, web framework, mail parser, serialization or
 ACME framework rides along. Exact versions belong in the locks and their
 review.
@@ -1007,7 +986,7 @@ requested policy and the aligned identifier.
 The receiver records all three observations once, as an RFC 8601
 `Authentication-Results` field naming its configured hostname as the
 authserv-id between its Return-Path and Received fields, and as per-Email
-rows in PostgreSQL written in the same publication transaction, for each
+rows in the store written in the same publication transaction, for each
 delivered account copy; a local quota notice in its place records neither.
 Both derive from one validated value. It removes
 supplied `Authentication-Results` fields that claim its authserv-id or
@@ -1032,8 +1011,7 @@ signed fields, no oversized key record, and no message with more than 1,024
 header fields. Other results follow ordinary Inbox delivery. JMAP clients
 that negotiate td's sender-authentication
 capability read the rows as the read-only Email property
-`senderAuthentication`. POSTGRES.md, [Direct-MX sender authentication results](POSTGRES.md#direct-mx-sender-authentication-results),
-gives the field, row and property formats and the inspection queries.
+`senderAuthentication`; POLICY.md gives its format.
 
 Port 443 serves JMAP HTTPS. Port 80 serves only ACME HTTP-01 challenges,
 from the native ACME worker (ACME.md); other requests receive 404. It
@@ -1041,12 +1019,11 @@ never accepts credentials or JMAP writes. URLs in JMAP discovery are generated
 from configured origins, never an untrusted Host header.
 
 Support serving a static MTA-STS policy from the configured
-`mta-sts.DOMAIN` HTTPS names. `dns-plan` emits the necessary MX, address, and
-`_mta-sts` TXT records and policy text; it does not edit DNS. Start in testing
+`mta-sts.DOMAIN` HTTPS names, with its `_mta-sts` TXT record. Start in testing
 mode, then allow the operator to select enforcement after certificate/DNS
 validation. This is policy publication for senders that support MTA-STS,
 not outbound MX lookup or a claim that all inbound sessions use TLS.
-Neither the policy route nor `dns-plan` is implemented; the HTTPS listener
+The policy route is not implemented; the HTTPS listener
 only presents a configured `mta-sts.DOMAIN` certificate identity.
 
 One direct SMTP listener may serve additional explicit MX hostnames through
@@ -1155,10 +1132,10 @@ current-generation admission or successful remote authentication. Credential
 rotation changes new policies; old sessions continue to identify their old
 snapshot until the runtime retires them. The AUTH owner performs this check
 before writing any AUTH command; the runtime must still enforce live
-queue/route fences. The native PostgreSQL MAIL adapter additionally
+queue/route fences. The driver additionally
 requires the authenticated session's process-local policy ID to match the
-TLS generation created with the attempt's selected-profile Binding. That ID
-is passive provenance, never persisted queue authority. POSTGRES.md, [TLS policy provenance before MAIL](POSTGRES.md#tls-policy-provenance-before-mail), owns this bound-path check.
+TLS generation of the configuration that the attempt was claimed under. That ID
+is passive provenance, never persisted queue authority.
 
 The AUTH exchange consumes that fresh-EHLO session and borrows the
 original work meter and credential strings. Prefer advertised PLAIN; select
@@ -1192,7 +1169,7 @@ numeric dialing, implicit TLS or required STARTTLS, fresh EHLO and AUTH.
 It binds same-load profile provenance before network work and rechecks native
 authority before dialing and before credentials, retaining an opaque
 same-session MAIL handoff.
-POSTGRES.md, [Configured relay connection setup](POSTGRES.md#configured-relay-connection-setup) and [Connection setup failures](POSTGRES.md#connection-setup-failures), own its custody and failure contract. AUTH refusals
+AUTH refusals
 may expose an isolated complete peer rejection code; partial, multiline,
 malformed or current-cell-tailed input supplies no such classification.
 Only actual 535 selects this connector's Auth repair continuation.
@@ -1200,9 +1177,8 @@ The single-attempt driver consumes that opaque connector and composes
 bound MAIL, ordered RCPT, DATA, verified-source Body and final publication.
 It retains closed phase-specific evidence and passive interruption custody
 on failure; callers settle actual replies and unknown Pending before any
-recovery. The driver selects no job and schedules no retry; the route worker
-does both (POSTGRES.md, [Relay scheduling turn](POSTGRES.md#relay-scheduling-turn)). POSTGRES.md, [Settlement of a stopped attempt](POSTGRES.md#settlement-of-a-stopped-attempt) and [Bound body transfer](POSTGRES.md#bound-body-transfer), specify the
-handoff and its bounded qualification.
+recovery. The driver selects no job and schedules no retry; the relay's turn
+does both.
 
 Credential cells and caller strings must not enter logs; no secure-erasure
 claim is made for caller scratch or native TLS buffers.
@@ -1269,7 +1245,7 @@ drops. Recovered parser buffers retain their own charges. This cap counts
 requested live layout bytes, including growth overlap, not RSS.
 
 Search and draft composition working memory, cached worker ownership, TLS,
-PostgreSQL adapters and response files remain separate
+the store's client and response files remain separate
 contracts and allocation debt. No whole-request heap guarantee is implied.
 The HTTP Date formatter writes fixed scalar state into caller storage, including
 refusal replies. Source guards forbid standard heap collection owners in the
@@ -1299,8 +1275,8 @@ Limits::plan checks the ledger against an operator-configurable positive
 memory budget while retaining individual connection, queue, message and
 allocation bounds. The provisional 512-MiB default incorporates the resident
 ingress ledger and concurrent measurements recorded in RESOURCES.md; it is
-a planning limit, not a measured RSS guarantee. PostgreSQL owns server
-heap, WAL and page resources; the process ledger does not bound that server. Maintenance must share bounded capacity with
+a planning limit, not a measured RSS guarantee. The store's server has a
+memory limit of its own. Maintenance must share bounded capacity with
 live work and preserve foreground progress.
 
 Event-source streams hold connection slots but no storage read view between
@@ -1385,8 +1361,8 @@ limits; do not hide uninterruptible resolver work in unbounded threads.
 Outbound HTTPS clients, the native ACME worker
 and the migration source, are a separate cold-path exception: they resolve
 their fixed origin through the [System-resolver helper](#system-resolver-helper).
-The database needs no lookup: it is reached only over its Unix socket
-(POSTGRES.md). Mail-routing DNS uses its own Resolver port.
+The store needs no lookup: it is reached only over its Unix socket.
+Mail-routing DNS uses its own Resolver port.
 
 Never perform recipient-MX lookups for outbound mail. Saturation produces SMTP
 temporary failure, HTTP/JMAP limit responses, or bounded retry, as appropriate.
@@ -1599,20 +1575,14 @@ includes, environment expansion, shell evaluation, arbitrary hooks, or
 network-loaded configuration. [CONFIG.md](CONFIG.md) specifies the
 implemented bounded syntax and resource stanzas, typed local routing, reader
 completion and identity preimage helpers. [SCHEMA.md](SCHEMA.md) specifies
-the operator schema and snapshot partitions. `postgres config-import`
-validates every profile of a complete candidate and stores one immutable
-source version in PostgreSQL; `config-check` revalidates a stored version,
-`config-converge` derives one from the selected version, this release's
-defaults and a reviewed override policy, and the selection commands
-activate one (POSTGRES.md, [Configuration import, check and snapshot commands](POSTGRES.md#configuration-import-check-and-snapshot-commands) and [Configuration selection (schema 7)](POSTGRES.md#configuration-selection-schema-7)).
+the grammar of the text. The store holds one selected text; operator commands
+make each change to it, check the whole result as the services will read it
+and select it in one transaction ([SERVER.md](SERVER.md), "Configuration").
 
-PostgreSQL holds configuration, mail, credentials, certificates and logs.
-Besides owner tools' explicit state directories, the local filesystem holds
-only the protected connection file, operator source and material files read
-by the import commands, and each instance's private `--runtime` and
-`--scratch` directories. Every path is an explicit command-line argument, so
-any distribution layout can be used.
-Secret values come from protected files, not command-line arguments or logs.
+The store holds configuration, mail, credentials, certificates and logs.
+The local filesystem holds only the frontend's private scratch directory and
+the image's settings.
+Secret values come from standard input, not command-line arguments or logs.
 Check file type, ownership, permissions, and trusted ancestors before use;
 the service does not support a data root with an untrusted concurrent writer.
 Create secret/mail files as 0600 and private directories as 0700, without a
@@ -1624,52 +1594,19 @@ transactions own durable publication. The service
 uses logical quotas and handles disk-full/write/sync failures; it does not
 measure or promise physical free space before admission.
 
-Current commands use stable JSON output and exit codes:
+[SERVER.md](SERVER.md) lists the operator commands, which are the only
+administration there is: no public HTTP API for it exists, and a service has
+no control socket, since it takes changes from the store. A command prints
+one JSON line and exits with 0 only if it did what it was asked. Readiness
+does not contact the smart host or a CA. Configuration errors do not echo
+supplied secrets.
 
-| Command | Contract |
-| --- | --- |
-| `postgres config-import`, `postgres config-check`, `postgres config-converge`, `postgres config-select` | Validate, store, converge to the defaults and select database configuration |
-| `serve ROLE` | One service of the mail server on td-db ([SERVER.md](SERVER.md)) |
-| `postgres device-create`, `postgres device-revoke`, `postgres device-list` | Database credential administration |
-| `postgres schema-init`, `postgres schema-inspect`, `postgres schema-plan`, `postgres schema-upgrade` | Explicit database schema administration |
-| `postgres account-init`, `postgres account-inspect` | Account initialization and inspection |
+Every 30 seconds each service looks for a newer configuration or managed
+certificate, finishes what it is doing if there is one, and starts again with
+it (ACME.md). A failed look retains the current ones. Log records carry the
+effective configuration generation.
 
-The owner-side `postgres account-create`, `account-update`, `account-alias-add`
-and `account-alias-remove` commands edit the selected immutable source set,
-validate every profile and retain an operation file before database writes.
-Creation provisions the Inbox, receiving address and one sending identity;
-alias edits change receiving only. The first account remains the implicit
-postmaster when a second is added. `account-apply` resumes the same operation;
-`account-operation-inspect` resolves its historical selection receipt
-within the latest 64 selections and reports it expired after.
-Concurrent edits conflict rather than overwriting a newer generation.
-`account-list` reports selected account, alias and identity configuration.
-`account-identity-add`, `account-identity-update` and `account-identity-remove`
-use the same retained workflow for account-owned sending identities. Updates
-preserve omitted fields and identity IDs; removal also deletes its address-list
-entries, but never receiving aliases or already accepted outgoing messages.
-None of these commands starts or restarts a service or provisions a device
-password. POSTGRES.md owns their retention and partial-completion contract.
-
-POSTGRES.md specifies arguments and the remaining database commands. There is
-no public administration HTTP API, and a service has no control socket: it
-takes changes from the store.
-Physical backup and recovery use PostgreSQL tooling. Readiness does not
-contact Migadu or a CA. Configuration errors do not echo supplied secrets.
-
-Command-line paths, the runtime and scratch directories, require restart. A
-newly selected configuration, with its listeners, pool sizing, accounts, aliases
-and sending identities, requires a bounded drain and reload. A managed
-certificate renewal updates the running profile's inbound TLS policies in
-place as specified in ACME.md.
-A serving process observes the selected configuration generation, and the
-managed certificate revisions, in a 30-second certificate watcher, so
-activation does not depend on client
-traffic. A definite selection change requests a bounded drain and reload; a
-failed observation retains the current selection. A reload drains the old
-generation before loading the new one, with a brief listener gap, and log
-records carry the effective configuration generation.
-Device revocations are observed from PostgreSQL. Revocation
+Device revocations are observed in the store. Revocation
 is rechecked before a mutation commits; a connection is not permanent authority.
 
 Cold profile preparation retains one bounded binding, private identity
@@ -1692,9 +1629,8 @@ v1 does not accept operator-chosen weak passwords. A device record binds an
 account, label, stable ID, creation/revocation state, and verifier. Labels are
 untrusted display strings. Bound authentication work globally and by peer.
 
-Device creation, listing and revocation use the PostgreSQL commands in
-POSTGRES.md. Every serving instance observes the same database registry;
-no local credential files or control-socket credential commands are active.
+Device creation, listing and revocation are operator commands on the store,
+which every service observes. There are no local credential files.
 
 Accept HTTP Basic authentication only over verified server HTTPS from clients;
 td-mta presents the certificate and the client verifies it. Credentials do not
@@ -1720,8 +1656,7 @@ MTA-STS policy hostnames, not automatically every alias. ACME-managed gateway
 names require reachable HTTP-01 validation; private names use provisioned
 certificates rather than starting an order that cannot be validated.
 
-Persist the ACME account key and resumable order state privately in
-PostgreSQL. Bound
+Persist the ACME account key and resumable order state privately in the store. Bound
 directory/nonces/order responses and certificate chain sizes. Validate nonce,
 URL, challenge, CSR, key, identifier set, and returned chain. JWS/CSR encoding
 is bounded std code; signing/key generation is provider code. CA endpoints
@@ -1746,52 +1681,22 @@ reviewed artifact update. A test trust override must not disable verification.
 
 ## 8. Durable storage and crash consistency
 
-[POSTGRES.md](POSTGRES.md) owns schema, transactions, snapshot custody,
-commit uncertainty, recovery and database administration. Immutable bodies and
-metadata are published together. Full length and digest verification grants
-body custody only within the original live snapshot. Passive historical audit
-reports grant neither current freshness nor body-read authority.
-Persisted common-header summaries and worker-local header projections permit
-a narrow exception: a previously fully
-verified immutable blob may supply cached serialized headers after fresh
-snapshot authentication and exact account/epoch/blob/length/digest matching.
-Mutable Email fields always come from the new snapshot. This historical
-header evidence does not detect later corruption in an unrequested body tail
-and grants no body pin. Qualified stored search fields likewise answer
-searches without current body verification, under the digest/version and
-fallback contract in POSTGRES.md. Body projections, previews and downloads
-retain their documented current-byte verification. POSTGRES.md, [Worker-local verified header projections](POSTGRES.md#worker-local-verified-header-projections), owns cache admission and lifetime; its persistent summary section owns
-digest/version binding, publication and rebuilding.
+[SERVER.md](SERVER.md) owns what the store holds and how it is backed up and
+restored, td-mta-schema the tables, the statements and what each role may run,
+and [td-db](../td-db/DESIGN.md) transactions, snapshots, recovery and the
+integrity of stored pages.
 
-PostgreSQL body verification uses td-crypto's opaque `BulkSha256` operation
-to accelerate complete-body hashing on the storage worker. It retains one
-native digest context per active verification and updates it with each existing
-64 KiB chunk. Full length, ordinal and digest checks precede ordinary verified pins;
-qualified selective projections use the separate chunk-verifying pin below.
-The allocation-free digest factory remains available to other operations.
-POSTGRES.md owns the snapshot and deadline contract.
-
-Persistent MIME interpretation reuses publication-derived tree descriptors,
-as specified in POSTGRES.md, with current entity-header rechecks. Qualified
-body-bearing Email/get verifies only requested chunks against the manifest
-before exposing their bytes; it does not claim integrity of unrequested
-chunks. The private chunk-verified pin is distinct from the full-body path
-used by raw downloads and audits. Publication and
-owner backfill use the shared MIME parser under fixed versioned limits; absent
-or incompatible evidence retains the existing verified traversal. Original
-message bytes and mutable authorization remain authoritative.
-
-Owner-side periodic integrity scrubbing verifies complete bodies in bounded
-read-only pages, separately from interactive reads. POSTGRES.md owns its
-snapshot, progress and failure contract. It never repairs mail or enables
-itself during serving.
+A message's body and metadata are published together. Reading a body verifies
+its full length and digest before any of it is used, and grants custody only
+within that snapshot. Hashing uses td-crypto's opaque `BulkSha256` operation
+on the storage worker, with one native digest context per active
+verification. The allocation-free digest factory remains available to other
+operations. Search fields in the index answer a search without reading the
+body: they are bound to its digest and say nothing about its current
+integrity.
 
 [STORAGE.md](STORAGE.md) owns process-local locks and disposable response
-files. No local mail database, body directory, backup command or migration
-interface remains. Operators use PostgreSQL backup and restore facilities;
-restore/epoch and uncertain external delivery requirements remain governed by
-POSTGRES.md. No test runs against a database, so none claims power-loss,
-managed-provider or whole-service resource qualification.
+files.
 
 ## 9. SMTP receiving and message representation
 
@@ -1799,23 +1704,20 @@ The current `smtp_session` engine consumes one command or at most 1000 DATA byte
 per turn. Pending replies require an explicit flush acknowledgement; RCPT
 account checks, reservation, body writes and publication require separate
 trusted driver results before input resumes. A final DATA 250 follows only a successful commit result for
-the routed account. An indeterminate result gets the temporary 451 of a
-refused one; the sender's retry may duplicate a delivery that committed.
-A supplied result alone is not durability proof. PostgreSQL receiving
+the routed account. When the answer to the transaction is lost, the store is
+asked for its outcome; only an outcome that stays unknown gets the temporary
+451 of a refused one, and the sender's retry may then duplicate the delivery.
+A supplied result alone is not durability proof. Publication
 stages bounded ingress, replaces Return-Path, adds the direct-MX SPF and DKIM
 observations and generates Received from trusted connection facts. It resolves
 immutable threads and publishes one Inbox email with its body, envelope and history in one
-transaction. A delivery job owns its connection authorization adapter,
-so a worker can construct it and transfer the job without borrowing that
-worker's stack. Borrowed adapters remain supported through the same
-interface. Publication still acquires a fresh policy guard; retaining
-the adapter does not retain permission.
+transaction, which requires the policy it was accepted under.
 The direct receiving runtime described below
 connects these adapters with fixed workers on caller-bound listeners.
-The `serve` command activates direct receiving for receive profiles. The engine binds
+`serve receive` runs it. The engine binds
 routing for its lifetime, accepts only configured recipients, retains accepted
 envelope spellings with resolved account IDs, and publishes every distinct local
-recipient account in one PostgreSQL transaction. It
+recipient account in one transaction. It
 advertises SIZE, 8BITMIME and
 enhanced status codes; optional STARTTLS hands the original command to
 the transport owner without generating 220. Only successful TLS
@@ -1863,9 +1765,8 @@ including listener limits, greeting/trace compatibility and ingress spool
 capacity, and checks the account's single Inbox before readiness. It serves
 only direct SMTP listeners; the `https` driver serves HTTPS in the same
 process (section 10), and gateway listeners are refused (section 4.2). A
-newly selected configuration drains this runtime and starts a new one
-(section 6); a managed certificate renewal replaces its TLS policies in
-place (ACME.md). A connection-specific direct
+newly selected configuration or a newer certificate drains this runtime and
+starts a new one (section 6). A connection-specific direct
 adapter binds the real socket peer and actual negotiated TLS version;
 plaintext and TLS direct SMTP grant no remote identity authentication.
 The runtime checks each bound direct certificate chain's admitted UTC
@@ -1900,13 +1801,10 @@ queue. Main uses try_lock and skips slots owned by workers. Known native
 results are applied to the retained protocol owner before releasing the
 slot, including when ancillary accounting stops further admission.
 
-The PostgreSQL adapter retains one finite session on the fixed storage worker
-for fresh RCPT check, admission and publication transactions. Startup readiness remains
-one-shot before that worker starts. The network and TLS workers never own or
-retire the cached session. Idle maintenance and a shutdown guard release it on
-its owning worker; Busy maintenance defers without stopping service. No database
-transaction spans peer input. POSTGRES specifies its independent connection,
-per-job authority, wire allowances and durable-outcome retirement rules.
+Each RCPT check and each publication connects to the store for itself, on the
+fixed storage worker, in the role of the receiver. The network and TLS workers
+never talk to the store. No database
+transaction spans peer input.
 
 Session admission (across listeners and within each listener), DATA admission
 and the accepted-mail rate use the same socket peer key: the exact IPv4 address
@@ -1945,7 +1843,7 @@ processes multiply the budget. There is no per-account aggregate rate,
 which any distributed sender could use to block one account's mail. A
 future gateway listener, whose socket peer is not the sender (section
 4.2), must exempt or re-key this limit. The bounds are fixed, not
-configuration; `postgres capacity-inspect` reports them.
+configuration.
 
 Global, per-listener and per-peer counts include queued, handshaking,
 closing and retiring connections. Saturation attempts one bounded 421
@@ -2033,8 +1931,7 @@ configured total-message and aggregate header limits, original deadlines and
 work budgets still apply; SMTP commands and outbound line limits are unchanged.
 
 Reject unknown/nonlocal recipients at RCPT, and refuse there, for that
-recipient alone, one whose account is full or has no single Inbox
-(POSTGRES.md, "Transactional incoming delivery across accounts"). Resolve
+recipient alone, one whose account is full or has no single Inbox. Resolve
 accepted aliases to stable account IDs and deduplicate delivery to the same account within one transaction;
 retain the accepted envelope recipients for inspection. Delivery decisions are
 pinned for that transaction rather than changing halfway through a reload.
@@ -2046,7 +1943,7 @@ Each account receives one filing in Inbox or, under the direct-MX DMARC
 rule, Junk, including when several accepted aliases match. Aliases select accounts, not folders; alias
 names remain envelope metadata. Provision exactly one Inbox before receipt
 and forbid its deletion or role reassignment while receiving is enabled.
-Final DATA success requires one PostgreSQL transaction covering every distinct
+Final DATA success requires one transaction covering every distinct
 accepted recipient account. Each receives the message, or, when its quota
 refuses the message after its RCPT, a local Inbox notice instead; at least
 one must receive it, and no notice goes to the reverse path. This is a
@@ -2147,8 +2044,8 @@ traversal for JMAP reads, search and part downloads similarly groups at most
 its original work meter on every turn. Header collection and source reads
 retain their own native checks. Completion and errors receive a native
 postcheck; a failed batch retires the cursor. Single-turn interfaces remain
-unchanged. This avoids polling PostgreSQL for each scalar or parser turn.
-JMAP interpretation of verified PostgreSQL body pins shares a budget of at
+unchanged. This avoids polling the connection for each scalar or parser turn.
+JMAP interpretation of verified body pins shares a budget of at
 most 64 checkpoints across resident-cursor checks and cached body reads
 between connection-health polls. Each checkpoint still enforces the original
 native deadline and sticky failures. Cache misses, verification and final
@@ -2414,8 +2311,8 @@ completion contract. Wire argument handling and changes-method dispatch are
 separate from this passive cursor.
 
 The passive thread member reader returns bounded received-date windows
-from one retained snapshot without an SQL sort or account-sized collection.
-API.md and POSTGRES.md own the fixed-memory and repeated-scan tradeoff.
+from one retained snapshot without a sort or account-sized collection.
+API.md owns the fixed-memory and repeated-scan tradeoff.
 The storage reader itself performs no method dispatch.
 
 Retained Thread/get handles explicit IDs or bounded all-thread enumeration
@@ -2453,20 +2350,20 @@ later methods fail. Thread assignment is deterministic and persisted using
 Message-ID, References and In-Reply-To; duplicate or cyclic headers cannot
 merge accounts or cause unbounded work. An existing Email's threadId is
 immutable. New arrivals may join one existing thread, but never merge or
-renumber existing Email threadIds. POSTGRES.md owns authoritative anchor
-lookup and deterministic conflict rules; FORMAT.md fixes their encodings.
+renumber existing Email threadIds. The store looks anchors up in one snapshot,
+newest message first.
 
 ### 10.3 Search
 
 Text search streams decoded searchable data with bounded working memory and
-uses SQL indexes for candidate selection where available. Queries have stable
+uses the store's index for candidate selection. Queries have stable
 ordering with an ID tie-break and a committed snapshot. Do not silently truncate
 results or report an exact total before computing it. Exhausted work/time
 budgets return the appropriate explicit error; attachment binary contents are
 not decoded as documents. Index build, rebuild and query must obey section 5.
-Clients may explicitly negotiate partial-search results as specified in
-POSTGRES.md. Only per-message interpretation refusals, and messages whose own
-work allowance in the td-db store ran out, may then be skipped,
+Clients may explicitly negotiate partial-search results.
+Only per-message interpretation refusals, and messages whose own work
+allowance in the td-db store ran out, may then be skipped,
 with an explicit skipped count and no exact total; ordinary search remains
 strict. Corruption, storage failures and an exhausted method budget still fail the
 method. The parser and stored search evidence retain their original rules.
@@ -2476,11 +2373,11 @@ migration inventory. Positive minimum sizes remain unsupported filters;
 negative sizes are invalid arguments. This does not change query ordering,
 account isolation, snapshot state or work limits.
 
-The active PostgreSQL search walks date/mailbox-filtered candidates in windows
-of 32 within one authenticated snapshot. One method work budget and deadline
+Search walks date/mailbox-filtered candidates in windows
+within one snapshot. One method work budget and deadline
 cover all candidate verification, header decoding, MIME traversal and matching;
 neither a page nor a message renews them. Only the result page and bounded
-decoded headers are retained by the uncached path, with streamed text bodies and fixed HTML
+decoded headers are retained for a message that is not in the index, with streamed text bodies and fixed HTML
 extraction state. Matching uses at most 64 substring automata over a 4096-byte
 operand, with field-local phrase progress and simple Unicode lowercase.
 Identity-encoded message/rfc822 attachments use an iterative worklist of
@@ -2488,18 +2385,14 @@ separate message contexts, retaining one context's parsing buffers at a time.
 The six-boundary nesting limit, aggregate part/header ceilings, original
 work meter and header budget apply across the traversal. POLICY.md owns
 supported sources and explicit refusal of other embedded-message encodings.
-Schema 35 optionally retains complete normalized search fields per blob. A
-compatible, digest-bound row replaces repeated interpretation and body reads;
-only the uncached fallback verifies its full original body. Collection uses the same
-parser and completes every supported source before publishing evidence;
-partial traversal cannot become an empty result. Matching preserves field
+
+The index keeps the complete normalized search fields of each stored
+message, bound to its digest. `mta-upkeep` fills it with the same
+parser, and completes every supported source before it stores anything:
+partial traversal cannot become an empty result. A trigram index over
+those fields chooses candidates, and the field matcher decides on each.
+A message without fields is read whole and verified. Matching preserves field
 boundaries and charges bounded batches against the original method meter.
-POSTGRES.md owns the cache, owner rebuilding and fallback rules. New arrivals
-use uncached interpretation until explicit or scheduled owner preparation.
-Schema 40 can narrow that scan using pg_trgm over a stored candidate
-projection, followed by the same field matcher. Missing indexed evidence
-retains bounded fallback. POSTGRES.md owns index qualification, negative
-metadata trust, extension setup and upgrade/restore requirements.
 
 ### 10.4 Session and mail writes
 
@@ -2521,19 +2414,19 @@ Authenticated HTTPS Email/set accepts td-mail keyword patches for `$seen`
 and `$flagged` and single-destination mailbox replacement, with matching
 Session and Mailbox rights. Memberships, flags and corresponding
 Email/Mailbox history commit together in one bounded, device-authorized
-PostgreSQL transaction, and known commit outcomes survive later accounting
+transaction, and known commit outcomes survive later accounting
 refusal. Pure Email/set destruction removes messages and last-owner bodies.
 Structured Email creation follows section 10.5.
 
 Authenticated Mailbox/set accepts the root-folder name-only create objects
-td-mail emits. The PostgreSQL creation transaction (POSTGRES.md, [Root-folder creation](POSTGRES.md#root-folder-creation))
+td-mail emits. The creation transaction
 owns validation, uniqueness, IDs, authorization and commit outcomes. The
 adapter prepays the entire response before calling it, preserves
 per-object refusals and exposes mayCreateTopLevelMailbox.
 When the batch would exceed 256 mailboxes, report
 `overQuota` in `notCreated` for each otherwise valid creation. Keep
-the old state and all name errors. Singleton deletion uses the same transaction family
-(POSTGRES.md, [Empty folder deletion](POSTGRES.md#empty-folder-deletion)) and deletes only empty roleless
+the old state and all name errors. Singleton deletion uses the same kind of
+transaction and deletes only empty roleless
 leaves, with one Mailbox tombstone and sequence increment. Role, child and
 membership refusals leave state unchanged. The endpoint advertises
 mayDelete for roleless folders and confirms only known commits. Hierarchy
@@ -2543,8 +2436,8 @@ restrictions.
 ### 10.5 Structured draft creation
 
 Authenticated Mail dispatch accepts td-mail's singleton literal Email/set
-creation shape through `draft_input`, `compose_text` and PostgreSQL draft
-publication (POSTGRES.md, [Plain-text draft creation](POSTGRES.md#plain-text-draft-creation) and [Draft attachments](POSTGRES.md#draft-attachments)). It refuses nonempty
+creation shape through `draft_input`, `compose_text` and draft
+publication. It refuses nonempty
 mixed create/update/destroy calls, multiple creations and resolved
 `#create` arguments in this profile. Existing flag, move and destruction
 calls retain their own paths. Account and scoped ifInState checks precede
@@ -2580,8 +2473,8 @@ one continuation line and is limited to 995 bytes; address and identifier
 lists have a 1000-item ceiling. Caller-supplied Date and Message-ID are not
 regenerated. Date is whole-second UTC in the supported 1900..9999 range.
 The stored copy retains Bcc. With attachments the composer emits
-multipart/mixed around the text part; POSTGRES.md, [Draft attachments](POSTGRES.md#draft-attachments), owns attachment
-encoding and source rules. The composer prepares no relay copy, authorizes
+multipart/mixed around the text part; CONFORMANCE.md, "Structured Email
+creation", owns attachment encoding and source rules. The composer prepares no relay copy, authorizes
 no account and creates no Email.
 
 Text preserves its UTF-8 bytes, canonicalizing CRLF, bare CR and bare LF to
@@ -2595,7 +2488,7 @@ renews the meter. A caller-supplied total encoded-byte ceiling is enforced
 before each sink write. Any failure leaves only provisional bytes: the
 caller must discard its output and publish nothing. Success requires a
 fresh final budget/deadline check. Durable quota admission and the
-PostgreSQL transaction belong to draft publication.
+transaction belong to draft publication.
 
 Draft publication composes outside the database transaction into one
 buffer of at most the selected message ceiling (32 MiB), under the original
@@ -2612,14 +2505,10 @@ precondition and mailbox. References, In-Reply-To and the supplied Message-ID
 select an existing immutable thread using the existing last-32 nearest-first
 rule; otherwise entropy supplies a new thread. Supplied visible metadata is
 validated by composition before it becomes an anchor. Bcc stays in the stored
-copy. Known commit outcomes are preserved; an unknown COMMIT retains the exact
-draft receipt for inspection, and failure before commit rolls back bodies,
-metadata, usage and receipt together. The API caller must reserve its full
-response before entry. One draft owner per process admits a draft without
-waiting: owner contention, an unsettled uncertain draft, exhausted read slots
-and account quota refuse as Busy, and a retained uncertain COMMIT blocks the
-next draft until inline settlement (POSTGRES.md, [Uncertain HTTP writes and
-inline settlement](POSTGRES.md#uncertain-http-writes-and-inline-settlement)).
+copy. The whole change is one transaction: failure before it leaves nothing,
+and when its answer is lost the store is asked for its outcome. The API caller
+must reserve its full
+response before entry.
 
 New draft Email and Thread IDs must be absent from live rows and retained
 change history. The format-compatible history check walks the existing
@@ -2681,43 +2570,18 @@ storage, for the request's later fresh body/method authorization. Ordinary
 responses and EventSource clear them with the original credential head
 before output; other client retirement also clears them. A successful
 device ID is only the initial observation; mutations and body admission keep
-their existing fresh authorization boundaries. The PostgreSQL verifier owns
-the database-backed device check. The backend contract requires bounded
-completion under the supplied deadline. Service shutdown joins the verifier
-along with the existing workers; database lookup must never run on the
-network reactor. The fixed PostgreSQL verifier retains one finite session
-across jobs. It qualifies the complete schema and runtime role once at
-connection admission, holding the shared migration lock until that session
-closes. Schema and role administration stops serving instances first. Each
-job checks epoch, maintenance, configuration and device in a fresh
-transaction, and acknowledges rollback before returning success or a
-wrong-password refusal. Idle sessions retain no transaction or account
-authority. PostgreSQL still enforces each statement's privileges.
-POSTGRES.md owns the session's lifetime, cumulative protocol allowances,
-thread ownership, retirement and pre-submission recovery. The same
-authentication worker runs throttled local idle maintenance outside
-client-slot locks and closes retained resources before thread exit,
-including early failure paths. Neither hook performs authentication queries
-or starts a new task. Maintenance Busy defers cleanup to the next throttled
-turn without stopping HTTPS; other maintenance errors still stop serving.
-Clean completed sessions have a separate bounded termination allowance;
-request deadlines, TLS lifetime and failed-job bounds are unchanged.
+their existing fresh authorization boundaries. The verifier asks the store
+about the device, under the supplied deadline and with a connection that ends
+with the answer. Service shutdown joins the verifier
+along with the existing workers; a lookup must never run on the
+network reactor.
 
-Each bounded HTTPS body worker may retain one worker-local backend cache
-for its last account and origin. API reads and download authorization use
-alternative cache variants; changing account or origin, or handling an
-upload, discards that context on the owning thread. It never lives on the
-network reactor or in an account-sized cache. The native PostgreSQL context
-owns one existing read permit, establishes fresh authority in a new
-transaction for every job, and rolls back before response output. Download
-body verification and replay keep one fresh snapshot, while a retained
-connection performs fresh authorization in a separate transaction after
-verification and before response bytes. Bounded HTTP input/output turns
-also retire expired idle sessions locally, without SQL or a background task.
-POSTGRES.md, [Retained HTTPS API read sessions](POSTGRES.md#retained-https-api-read-sessions), owns its finite session, protocol and cleanup bounds;
-POSTGRES.md owns the download authority and retirement rules and
-RESOURCES.md the active connection count. Mutations retain their existing
-separate publication and uncertain-COMMIT paths.
+Each API request, upload and download connects to the store for itself, in the
+role of the frontend, and signs its device in again there. A request that
+only reads is answered from one snapshot; one that changes something is a
+snapshot read followed by one guarded transaction, whose outcome is asked for
+when its answer is lost. A download verifies the whole stored message before
+its first byte leaves, and streams the same verified bytes.
 
 ### 10.8 Private Unix JMAP
 
@@ -2782,13 +2646,12 @@ diagnostics; no DNS response by itself permanently fails a recipient. Pending
 mail remains queued subject to its normal expiry. Manual retry cannot bypass
 the route's concurrency or minimum retry interval.
 
-Default automatic retry starts at the minimum retry interval, five minutes
-unless `serve --minimum-retry-seconds` shortens it (QUEUE.md section 4),
+Default automatic retry starts at five minutes (QUEUE.md section 4),
 doubles at most four times, capped hourly, with
 jitter, and expires after five days. V1 ignores free-text server retry hints.
 Persist UTC scheduling data; use monotonic time within a running attempt and
 bound catch-up after clock changes/restart. No sleeping thread per queue item.
-Read due work through PostgreSQL due-time order in bounded 64-candidate pages,
+Read due work in due-time order in bounded pages,
 not an in-memory full queue.
 
 A disconnect after the DATA terminator, or a crash after remote acceptance but
@@ -2816,11 +2679,11 @@ EmailSubmission/set accepts either one creation or a cancellation update,
 never both. A creation names an existing Email or resolves a `#key` creation
 reference through the request-local overlay or the supplied `createdIds`
 (section 10.6). An optional onSuccessUpdateEmail patch must have exactly one
-key, `#` followed by that creation's key. PostgreSQL submission admission,
-source verification, transmitted-copy publication and durable receipt
-settlement are specified in POSTGRES.md. The shared header and envelope
-algorithms below do not grant publication authority. The foreground route
-worker schedules these durable submissions.
+key, `#` followed by that creation's key. One transaction stores the
+submission with its transmitted copy, and a lost answer is settled by asking
+the store for its outcome. The shared header and envelope
+algorithms below do not grant publication authority. The relay sends these
+durable submissions.
 
 ### 11.2 Sending identities
 
@@ -2854,7 +2717,7 @@ result-reference handling.
 
 ### 11.3 Submission input and transmitted copies
 
-Submission admission (POSTGRES.md, [Submission input preparation](POSTGRES.md#submission-input-preparation)) freezes td-mail's implicit
+Submission admission freezes td-mail's implicit
 envelope and outgoing copy from one authenticated, verified Email snapshot
 under one original deadline and work meter. Shared MIME scanning locates the
 bounded root header section; `submission_envelope` derives the envelope
@@ -2940,10 +2803,10 @@ copy and all queue rows still require separate admission and atomic publication.
 
 ## 12. Logs and observability
 
-[OBSERVABILITY.md](OBSERVABILITY.md) specifies the event and explicit
-inspection encoders, fixed event queue/loss counters, bounded health
-snapshots, the PostgreSQL service sink (schema 29) and independent local
-logging status. `status` does not aggregate the health snapshot.
+[OBSERVABILITY.md](OBSERVABILITY.md) specifies the event encoder, the fixed
+event queue and loss counters, and the sink in the store. The operator's
+`status` command reports what needs a person ([SERVER.md](SERVER.md),
+"Monitoring").
 
 Emit versioned JSON Lines with bounded event sizes, fixed event codes, severity,
 UTC time, process boot ID, config generation, connection/request ID, transaction
@@ -2960,29 +2823,17 @@ four accepted RCPT TO addresses, each bounded to 96 bytes, with total recipient
 count and explicit truncation. OBSERVABILITY.md owns correlation, sampling,
 loss and privacy limits. No message header or body is logged.
 
-Service writers retain up to 30 days in PostgreSQL, bounded by a 65,536-row
-ring, 1,024-byte events, a shared ingestion rate and a 96 MiB relation-size
-stop threshold. Fixed per-kind suppression and bounded nonblocking queues keep
-peer floods off the storage path. Capacity can evict records before 30 days.
-`postgres logs` reports retention, loss and capacity eviction; `logging-status`
-reads boot-local losses and write failures even when PostgreSQL is unavailable.
-No file sink or stderr fallback is used by this writer. PostgreSQL WAL and
-cluster disk budgeting remain operational responsibilities. Logs are diagnostic
+The services keep their events in the store: the last 65,536 of the last
+thirty days, each at most 1,024 bytes, up to 600 a minute from all services
+together. Fixed per-kind suppression and bounded nonblocking queues keep
+peer floods off the storage path. `logs` prints them. There is no file sink
+and no fallback to standard error; an event that the store does not take is
+counted as lost. Logs are diagnostic
 evidence, not metadata authority or an acceptance condition. See
-OBSERVABILITY.md for exact bounds and implemented event coverage. Fixed
-process-local performance counters summarize HTTP completion/refusals, database
-connection/qualification/driver/cleanup work and body verification/replay into
-hourly events, after one initial minute snapshot. A private local
-`performance-status` command exposes current counters immediately without
-PostgreSQL. Recording never waits or performs I/O; nested phase timings are not
-additive. The same retention and loss limits apply.
+OBSERVABILITY.md for exact bounds and implemented event coverage.
 
-Relay notifications are scheduling hints only. A fully empty account rotation
-may wait up to thirty seconds for a committed submission notification; socket
-disconnect, session retirement and local control requests interrupt the wait.
-Nonempty queues retain periodic retry/expiry scheduling, and lease renewal
-remains independent. Every wake rechecks current database authority. POSTGRES.md
-specifies subscription ordering, bounded coalescing and lost-hint recovery.
+A relay with nothing to do looks for due work every few seconds. Every turn
+rechecks the store's current authority, and lease renewal is independent of it.
 
 SMTP receiving emits bounded refusal observations through the existing
 nonblocking application-log producer. OBSERVABILITY.md owns their numeric
@@ -3014,12 +2865,8 @@ raw blob downloads, not by reverse-engineering its database. Preserve raw
 message bytes, folder names/hierarchy, membership, and received dates;
 preserve ordinary keywords/read state when available at little extra cost.
 Stable remote IDs are recorded for resumability, not reused as local
-pathnames. The provisional export/verify commands and their archive bounds
-are specified in `MIGRATION.md`, including its resumable insert-only
-PostgreSQL importer and retained plans for existing-message
-keyword/membership and folder metadata reconciliation, and explicit
-only-unmapped import with same-transaction folder checks; they do not grant
-final-cutover authority. No identities, rules, contacts, calendars, account
+pathnames. `MIGRATION.md` specifies the export and verify commands and their
+archive bounds. No identities, rules, contacts, calendars, account
 passwords, or server configuration are migrated.
 
 Stream a paginated export into an archive containing raw files and a versioned
@@ -3052,19 +2899,14 @@ SIGTERM and SIGINT request the same orderly drain as
 `stop` through the confined signal surface recorded in UNSAFE.md; drain and
 abrupt-death recovery both need tests. Persistent state is outside the
 executable's directory.
-
-A deployment can assign a separate Linux UID and
-PostgreSQL login to the HTTPS frontend, SMTP receiver, each relay and ACME.
-The owner derives access to selected input material and active listener
-certificates when it publishes configuration. A receiving process can insert
-mail and use its listener key. It has no database access to relay passwords,
-ACME account state or stored message bodies. Relay workers share queue
-authority and can read the credentials of their own selected route. Their
-database login can read the primary body store used for outbound delivery,
-including bodies outside their queue. The
-frontend retains the mail and device authority required by JMAP. PostgreSQL,
-owner administration and backup remain trusted. POSTGRES.md documents the
-role contract. Single-user
+Each service runs as an account of its own and reaches the store through the
+socket of its own role ([SERVER.md](SERVER.md), "Accounts and units"). The
+schema grants each role only the statements that its service runs. The
+receiver can store mail and use its listener's key, and cannot read the smart
+host's password, the ACME account or a stored message. The relay can read
+every stored message, because it sends them. The frontend has the mail and
+device authority that JMAP needs. The store, the owner role and the backups
+are trusted.
 installations can serve the same profiles with the shared runtime login.
 
 [SERVER.md](SERVER.md) says how a td image carries the service. A host musl
