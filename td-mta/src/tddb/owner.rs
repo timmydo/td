@@ -171,7 +171,7 @@ impl<'a> Owner<'a> {
         outcome
     }
 
-    fn random(&mut self) -> Result<[u8; 16], Error> {
+    pub(super) fn random(&mut self) -> Result<[u8; 16], Error> {
         let mut id = [0; 16];
         self.entropy.fill(&mut id)?;
         Ok(id)

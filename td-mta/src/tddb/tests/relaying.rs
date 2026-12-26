@@ -20,7 +20,7 @@ use crate::{
         wire::{unlimited, Hold},
         Patience, Relay as Outgoing, Turn, Unrecorded,
     },
-    tddb::{Owner, Queue},
+    tddb::{Owner, Queue, Released},
     tls_io::TLS_WIRE_BYTES,
     tls_policy::tests::smart_host::{polite, Heard, SmartHost, Taken},
 };
@@ -218,7 +218,7 @@ fn phase(site: &Site, submission: &str) -> u64 {
 fn lapse(site: &Site) {
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let route = [Value::Bytes(ALICE.as_bytes()), Value::Text("smarthost")];
-    let owner = td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
+    let owner = td_mta_schema::snapshot::service(&mut db, 5000, &site.epoch, |db| {
         td_mta_schema::snapshot::singleton(db, "route_owner", &route.map(Arg::Value), |row| {
             let id = |column| match row.get(column) {
                 Some(Value::Bytes(bytes)) => Some(bytes.to_vec()),
@@ -535,6 +535,49 @@ fn a_message_under_way_when_the_smart_host_changes_goes_to_the_new_one() {
             assert_eq!(copies, [usize::from(step == 4), 2], "{step}");
         });
         assert_eq!(reports(&site), [""; 0]);
+    }
+}
+
+#[test]
+fn a_restored_store_sends_nothing_that_waited() {
+    // The backup is from any moment of an attempt: before the route was
+    // claimed, up to the moment before the answer is recorded.
+    for step in 0..5 {
+        let mut site = Site::new();
+        let id = message(&site);
+        let run = site.run.clone();
+        let cut = Relay::later(&run, Role::Relay, Cut::Before, step, usize::MAX);
+        std::thread::scope(|scope| {
+            let mut host = SmartHost::new(scope, &polite);
+            site.run = cut.run();
+            let first = Process::new(1);
+            let mut relay = first.relay(site.service());
+            relay.patience = Patience {
+                change: Duration::from_millis(300),
+                answer: Duration::from_secs(1),
+                ..Patience::default()
+            };
+            assert!(relay.step(&mut host).is_err(), "{step}");
+            let sent = host.taken().len();
+            site.run.clone_from(&run);
+
+            let mut owner = Owner::open(site.service().store, soon()).unwrap();
+            let undecided = Released {
+                devices: 3,
+                undecided: 2,
+            };
+            assert_eq!(owner.release().unwrap(), undecided, "{step}");
+            let epoch = *owner.epoch.as_bytes();
+            let old = std::mem::replace(&mut site.epoch, epoch);
+            assert_ne!(site.epoch, old);
+            assert_eq!(states(&site, &id), [7, 7], "{step}");
+            let second = Process::new(2);
+            drain(&second.relay(site.service()), &mut host);
+            assert_eq!(host.taken().len(), sent, "{step}");
+            // The relay of the lost server has no say any more.
+            assert!(first.relay(site.service_at(old)).step(&mut host).is_err());
+            assert_eq!(states(&site, &id), [7, 7], "{step}");
+        });
     }
 }
 

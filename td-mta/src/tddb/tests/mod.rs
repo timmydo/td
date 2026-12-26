@@ -174,6 +174,7 @@ struct Site {
     bobs: DevicePassword,
     /// The number of the selected configuration.
     selected: AtomicU64,
+    epoch: [u8; 16],
 }
 
 impl Site {
@@ -253,17 +254,22 @@ impl Site {
             phone,
             bobs,
             selected: AtomicU64::new(1),
+            epoch: EPOCH,
         }
     }
 
     fn service(&self) -> Service<'_> {
+        self.service_at(self.epoch)
+    }
+
+    fn service_at(&self, epoch: [u8; 16]) -> Service<'_> {
         Service {
             store: Store {
                 schema: &self.mail,
                 run: &self.run,
                 budget: &self.budget,
             },
-            epoch: StoreEpoch::from_bytes(EPOCH),
+            epoch: StoreEpoch::from_bytes(epoch),
             selection: Selection {
                 generation: self.selected.load(Ordering::SeqCst),
                 version: VERSION,

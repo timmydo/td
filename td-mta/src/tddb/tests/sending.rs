@@ -25,7 +25,7 @@ pub(super) fn recipients(site: &Site, submission: &str) -> Vec<(String, u64)> {
     let ids = both(submission);
     let args = [&ids[0], &ids[1]].map(|id| Arg::Value(Value::Bytes(id)));
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
-    td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
+    td_mta_schema::snapshot::service(&mut db, 5000, &site.epoch, |db| {
         let mut found = Vec::new();
         td_mta_schema::snapshot::rows(db, "cancel_recipients", &args, |row| {
             assert_eq!(row.get(0), Some(Value::Uint(found.len() as u64)));
@@ -46,7 +46,7 @@ fn queued(site: &Site, submission: &str) -> Queued {
     let ids = both(submission);
     let args = [&ids[0], &ids[1]].map(|id| Arg::Value(Value::Bytes(id)));
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
-    let (blob, from, count) = td_mta_schema::snapshot::service(&mut db, 5000, &EPOCH, |db| {
+    let (blob, from, count) = td_mta_schema::snapshot::service(&mut db, 5000, &site.epoch, |db| {
         td_mta_schema::snapshot::singleton(db, "cancel_submission", &args, |row| {
             match (row.get(3), row.get(4), row.get(7), row.get(12), row.get(13)) {
                 (
