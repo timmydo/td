@@ -86,8 +86,8 @@ pub const MAX_OUTGOING_FDS: usize = 64;
 
 /// Descriptor attachments one admission key may hold queued across every
 /// connection it has, and separately may hold as unclaimed freight: the
-/// same as one connection's ceiling, so a key with sixteen connections
-/// holds what one holds, and a quarter of the bus's budget for each count,
+/// same as one connection's ceiling, so a key with many connections holds
+/// what one holds, and a quarter of the bus's budget for each count,
 /// so one key's two counts reach half the ceiling and cannot fill it. The
 /// transport's `MAX_QUEUED_FDS_PER_INSTANCE` is this number, and a
 /// compile-time assertion there pins the quarter.
@@ -348,9 +348,9 @@ impl Queue {
 
 /// One connection's pending writes, and the socket they go to.
 pub struct Outbox {
-    /// A clone of the connection's socket. The reader thread keeps the
-    /// original; this half is written by the writer thread and shut down by
-    /// whichever notices the connection is over.
+    /// The connection's socket, its one descriptor: read by the reader
+    /// thread, written by the writer thread and shut down by whichever
+    /// notices the connection is over.
     stream: UnixStream,
     queue: Mutex<Queue>,
     /// Woken when there is something to write, or nothing ever will be.
@@ -479,7 +479,7 @@ impl Outbox {
         }
         // The recipient KEY's descriptor share, with no empty-queue exception
         // either: every connection of a key holds nothing at some moment, so
-        // the exception applied here would be a multiplier of sixteen. A key
+        // the exception applied here would multiply it by them. A key
         // at its share is refused the attachment as one connection at its own
         // ceiling is, and the SENDER is told; nothing is disconnected for it.
         let share = if fds == 0 {

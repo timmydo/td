@@ -181,10 +181,11 @@ first thing a fresh implementation gets wrong.
 Bounds, each a named constant with a refusal test: 64 KiB header fields,
 16 MiB body, nesting 32, signature 255, 64 descriptors per message, 64
 queued descriptor attachments per recipient, 256 match rules and 64 KiB
-of rule text per connection, 128 pending replies, 64 connections — the
+of rule text per connection, 128 pending replies, 512 connections, 128 of
+them one instance's — the
 last **per instance as well as globally**, since every other bound in
 that list is per-connection and a single global one is a denial of
-service any jailed app can perform by opening 64: the portal, the
+service any jailed app can perform by opening 512: the portal, the
 compositor's own clients and every other application are then locked off
 the bus by an application that did nothing but connect.
 
@@ -579,7 +580,11 @@ it says nothing about whether index 7 exists when three arrived, and a
 parser that checks only the count will happily hand a caller the wrong
 descriptor from an adjacent message.
 
-**What enforces the 64-connection bound.** The global half is exact and cheap:
+**What enforces the connection bound.** The process may hold 1,024
+descriptors: 512 connections of one each, 256 queued attachments, and a
+quarter left for the listener, identification and receives in flight. The
+reader and the writer of a connection share its one descriptor. The global
+half is exact and cheap:
 the listener reserves one place using `SO_PEERCRED` before it starts a lineage
 walk. That reservation bounds the identification workers as well as live
 connections, so a deep ancestry cannot serialize the listener or create an
@@ -591,15 +596,15 @@ new shares. A proved unconfined process uses its process as a fallback key.
 All peers whose lineage is unknown and therefore receive no instance
 authority share one fail-closed key: rotating an already-reaped connecting pid
 cannot mint shares for sockets it left behind. On a kernel that cannot answer
-`SO_PEERPIDFD` at all, those peers collectively stop at one 16-connection
+`SO_PEERPIDFD` at all, those peers collectively stop at one 128-connection
 share; policy already makes every one unusable there. The per-key number is a
 quarter of the global ceiling.
 
 **A second bound the list above does not state, and needs.** "64
 descriptors per message" is per message; a broker also has to bound what
 is queued and unclaimed. Per connection that is 64, since one legal
-message may carry that many — but 64 connections at 64 descriptors is
-4096, past a 1024 `RLIMIT_NOFILE`, so a per-connection cap alone produces
+message may carry that many — but 512 connections at 64 descriptors is
+far past a 1024 `RLIMIT_NOFILE`, so a per-connection cap alone produces
 exactly the `EMFILE` it was added to prevent. The queue is therefore
 charged against a BUS-wide budget of four messages' worth, which leaves
 the connection sockets, the listener and stdio their room.

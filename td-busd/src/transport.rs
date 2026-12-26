@@ -87,7 +87,14 @@ pub const MAX_MESSAGE: usize = (message::HEADER_LEN + message::MAX_HEADER_FIELDS
 /// applications/bus.md's connection ceiling. A bus that accepted without bound would hand one
 /// silent client a thread and a descriptor apiece until it had neither left
 /// for the portal, the compositor or anything else.
-pub const MAX_CONNECTIONS: usize = 64;
+///
+/// The resource is the process's 1024 descriptors: a connection is one, the
+/// bus's queued attachments at most `MAX_QUEUED_FDS_TOTAL`, and a quarter is
+/// left for the listener, identification and receives in flight. A program
+/// holds one or two connections, so this is a few hundred open programs. An
+/// idle connection costs two threads and its read chunk, some 30 KiB.
+pub const MAX_CONNECTIONS: usize = 512;
+const _: () = assert!(MAX_CONNECTIONS + MAX_QUEUED_FDS_TOTAL + 256 <= 1024);
 
 /// The same ceiling's other half. applications/bus.md asks for one share per jail instance as
 /// well as a global cap, and says why in terms: a global cap alone is the
@@ -106,7 +113,7 @@ pub const MAX_CONNECTIONS_PER_INSTANCE: usize = MAX_CONNECTIONS / 4;
 ///
 /// A per-connection cap alone does not do what it was added for. `MAX_FDS` is
 /// 64 because one legal message may carry that many, and `MAX_CONNECTIONS` is
-/// 64, so the product is 4096 descriptors — well past a 1024 `RLIMIT_NOFILE`,
+/// 512, so the product is far past a 1024 `RLIMIT_NOFILE`,
 /// and reachable by one client with one descriptor to resend. The refusal that
 /// was meant to keep this "a disconnect rather than an `EMFILE` somewhere
 /// unrelated" would have produced exactly that `EMFILE`. Four messages' worth
@@ -490,7 +497,7 @@ impl Reservation {
             .filter(|entry| entry.key.as_ref() == Some(&key))
             .count();
         if mine >= MAX_CONNECTIONS_PER_INSTANCE {
-            let why = format!("{key} already holds {mine}");
+            let why = format!("{key} already holds {mine} connections, its share");
             drop(live);
             return Err(why);
         }
@@ -524,7 +531,10 @@ impl Quota {
             .lock()
             .map_err(|_| "the connection table is poisoned".to_string())?;
         if live.len() >= MAX_CONNECTIONS {
-            return Err(format!("already serving {}", live.len()));
+            return Err(format!(
+                "already serving {} connections, the bus's limit",
+                live.len()
+            ));
         }
         let mine = live.iter().filter(|entry| entry.pid == pid).count();
         if mine >= MAX_CONNECTIONS_PER_INSTANCE {
@@ -744,7 +754,6 @@ pub fn guid_text() -> io::Result<String> {
 
 /// What a connection is doing with a peer.
 pub struct Connection<'a> {
-    stream: UnixStream,
     shake: Handshake<'a>,
     /// The GUID this bus advertised, kept for `GetId`: a client that asks must
     /// be told the same one the handshake agreed, not a fresh one.
@@ -770,7 +779,8 @@ pub struct Connection<'a> {
     /// same key admission charged, derived once from the identity above.
     key: AdmissionKey,
     /// Where this connection's outgoing frames go. Written by a thread of its
-    /// own, so a peer that will not read cannot stall whoever sent to it.
+    /// own, so a peer that will not read cannot stall whoever sent to it. It
+    /// owns the socket the reader reads too: one descriptor a connection.
     outbox: Arc<Outbox>,
     /// This connection's unique name, once it has said `Hello`. applications/bus.md: anything
     /// before `Hello` disconnects, so `None` here is a peer that has not
@@ -997,16 +1007,12 @@ impl<'a> Connection<'a> {
         identified: IdentifiedPeer,
     ) -> io::Result<Self> {
         let guid_text = guid.as_str();
-        // The writer's half of the socket. Cloned here rather than later
-        // because a connection without an outbox has no way to be answered,
-        // and the failure to make one belongs at accept where it can be seen.
         let key = identified.admission_key();
         // The key's two counters, looked up once: the outbox draws on the
         // queued count and every read on the freight count.
         let shares = quota.share_of(&key);
-        let outbox = bus.outbox_for(stream.try_clone()?, Arc::clone(&shares.queued));
+        let outbox = bus.outbox_for(stream, Arc::clone(&shares.queued));
         Ok(Connection {
-            stream,
             shake: Handshake::new(identified.authentication, guid),
             guid: guid_text,
             credential: identified.credential,
@@ -1085,7 +1091,7 @@ impl<'a> Connection<'a> {
     /// return its NUMBER to this process's descriptor table, and the second
     /// read could then be of something else entirely.
     fn caller_process(&self, procfs: &dyn Procfs) -> Option<(Caller, Stat, OwnedFd)> {
-        let pidfd = sys::peer_pidfd(&self.stream).ok()?;
+        let pidfd = sys::peer_pidfd(self.outbox.stream()).ok()?;
         let Named::Pid(pid) = procfs.named_by(pidfd.as_raw_fd()) else {
             return None;
         };
@@ -1274,7 +1280,7 @@ impl<'a> Connection<'a> {
             .clamp(1, chunk.len())
         };
         let read = match chunk.get_mut(..limit) {
-            Some(window) => sys::receive(&self.stream, window),
+            Some(window) => sys::receive(self.outbox.stream(), window),
             None => Err(io::Error::other("the receive window exceeds its buffer")),
         };
         self.chunk = chunk;
@@ -12779,7 +12785,7 @@ mod tests {
 
     /// applications/bus.md's ceiling has two halves and the second is the one that matters:
     /// a global cap alone is the denial of service, because one app reaches
-    /// it by opening 64 sockets and every other application is then locked
+    /// it by opening every socket and every other application is then locked
     /// off the bus. Both halves are checked here, since a quota that enforced
     /// only the global one would pass a test that only counted.
     #[test]
@@ -12826,6 +12832,25 @@ mod tests {
         drop(mine.pop());
         assert_eq!(quota.live_count(), MAX_CONNECTIONS - 2);
         admit(4242, process(4242)).expect("room after two left");
+    }
+
+    /// A long session: a hundred programs of two connections each, and one
+    /// application of many processes beside them.
+    #[test]
+    fn a_hundred_programs_and_a_large_one_fit() {
+        let quota = std::sync::Arc::new(Quota::new());
+        let mut held = Vec::new();
+        for pid in 1..=100 {
+            for _ in 0..2 {
+                let place = quota.try_reserve(pid).unwrap();
+                held.push(place.admit(AdmissionKey::Process(pid)).unwrap());
+            }
+        }
+        for pid in 1000..1100 {
+            let key = AdmissionKey::Instance("large".to_string());
+            held.push(quota.try_reserve(pid).unwrap().admit(key).unwrap());
+        }
+        assert_eq!(quota.live_count(), 300);
     }
 
     #[test]
@@ -12906,7 +12931,7 @@ mod tests {
     }
 
     /// The descriptor budget is the BUS's, not a connection's. A per-connection
-    /// cap of 64 across 64 connections is 4096 descriptors — past a 1024
+    /// cap of 64 across 512 connections is far past a 1024
     /// `RLIMIT_NOFILE`, and so exactly the `EMFILE` the per-connection cap was
     /// added to prevent. Four keys at their shares fill it, and a fifth is
     /// refused by the bus with nothing charged to it.
@@ -13272,7 +13297,8 @@ mod tests {
         // Bounded: a mutation that stopped the refusal under test would
         // otherwise leave the next pump in a read the peer never satisfies.
         connection
-            .stream
+            .outbox
+            .stream()
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .expect("read timeout");
         // Said Hello first: a call before it ends the connection for that
@@ -13334,7 +13360,8 @@ mod tests {
         // Bounded: a mutation that stopped the refusal under test would
         // otherwise leave the next pump in a read the peer never satisfies.
         connection
-            .stream
+            .outbox
+            .stream()
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .expect("read timeout");
         let mut holders = Vec::new();
@@ -13436,7 +13463,8 @@ mod tests {
             Connection::accept(server, guid, &quota, &bus, &instances).expect("accept");
         begin_fd_handshake(&mut connection, &mut client);
         connection
-            .stream
+            .outbox
+            .stream()
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .expect("read timeout");
         client
@@ -13575,7 +13603,8 @@ mod tests {
             Connection::accept(server, guid, &quota, &bus, &instances).expect("accept");
         begin_fd_handshake(&mut connection, &mut client);
         connection
-            .stream
+            .outbox
+            .stream()
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .expect("read timeout");
         client
@@ -13659,7 +13688,8 @@ mod tests {
             Connection::accept(server, guid, &quota, &bus, &instances).expect("accept");
         begin_fd_handshake(&mut connection, &mut client);
         connection
-            .stream
+            .outbox
+            .stream()
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .expect("read timeout");
         client

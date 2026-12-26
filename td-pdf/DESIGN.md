@@ -1161,7 +1161,7 @@ compile in, each with the intake the portal calls: `firefox`, for any
 file, and `pdf`, td-pdf-view's application, for PDFs. A caller is the
 application the broker authenticates (`td.AppId`), or, with none, the
 session's one uid, so every caller without one is one caller; never a
-bus connection, of which one application may hold 16; every
+bus connection, of which one application may hold 128; every
 per-caller bound below is keyed on it.
 
 1. **The request.** An application calls `OpenFile` with a descriptor,
