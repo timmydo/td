@@ -465,8 +465,7 @@ fn unhosted_build_reason(
 }
 
 // `pub(crate)` because `run_record::long_run_verb` DERIVES from this: what a
-// `stop` can name is what this forwards, less `daemon-request`, which is a
-// control message rather than a run. The hosted-state parameter is why the
+// `stop` can name is what this forwards. The hosted-state parameter is why the
 // inner form is the one exposed — `run_record` answers "should this process
 // record" separately, and must ask this question with that already settled.
 pub(crate) fn should_forward_with_host_state(args: &[String], already_hosted: bool) -> bool {
@@ -493,9 +492,6 @@ pub(crate) fn should_forward_with_host_state(args: &[String], already_hosted: bo
             )
         }),
         Some("build-with-budget") => args.len() >= 2,
-        Some("daemon-request") => {
-            args.len() == 3 && args.get(2).is_some_and(|request| request != "SHUTDOWN")
-        }
         _ => false,
     }
 }
@@ -4136,16 +4132,6 @@ mod tests {
         assert!(forwards(&["affected-checks", "--run"]));
         assert!(forwards(&["gate-run", "check-engine"]));
         assert!(!forwards(&["gate-run", "--list"]));
-        assert!(forwards(&[
-            "daemon-request",
-            "/tmp/daemon.sock",
-            "/td/store/build.drv"
-        ]));
-        assert!(!forwards(&[
-            "daemon-request",
-            "/tmp/daemon.sock",
-            "SHUTDOWN"
-        ]));
         assert!(!forwards(&["ready", "--record-only"]));
         assert!(!forwards(&["affected-checks"]));
         assert!(!forwards(&["build", "x"]));

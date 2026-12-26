@@ -961,6 +961,22 @@ fn bootstrap_stage0(
     Ok((dest, how))
 }
 
+/// The shared build area (the ladder's outputs, lineage records):
+/// `TD_DAEMON_DIR` or `$HOME/.td/build-daemon`. The stage0 lineage record
+/// RE-DERIVES its path here rather than trusting an argv (re #469 round-8).
+/// Engine-side, since a build sandbox binds it (see `engine_set`); the check
+/// loop imports it.
+pub(crate) fn daemon_runtime_dir() -> Result<PathBuf, String> {
+    match std::env::var("TD_DAEMON_DIR") {
+        Ok(v) if !v.trim().is_empty() => Ok(PathBuf::from(v)),
+        _ => {
+            let home =
+                std::env::var("HOME").map_err(|_| "no HOME for TD_DAEMON_DIR".to_string())?;
+            Ok(Path::new(&home).join(".td/build-daemon"))
+        }
+    }
+}
+
 /// The DERIVED builder-lineage registry dir (re #469 round-10 P0 #2): one
 /// record per NAR hash of a builder tree that `stage0_place` ITSELF compiled
 /// from this repo's builder/ source and placed. `ControlPlaneBuilder` typing
@@ -971,9 +987,9 @@ fn bootstrap_stage0(
 /// code path that actually produced the builder. Derived like the blessed
 /// seed-closure db (no argv/env-of-the-moment selects it per request), and in
 /// the same trust domain: a same-user writer can forge a record at the derived
-/// location; the daemon-owned provenance db is the #472 follow-on.
+/// location; a provenance db another account owns is the #472 follow-on.
 pub(crate) fn builder_lineage_dir() -> Result<PathBuf, String> {
-    Ok(crate::build_daemon::daemon_runtime_dir()?.join("builder-lineage"))
+    Ok(daemon_runtime_dir()?.join("builder-lineage"))
 }
 
 /// The registry filename for a `sha256:<hex>` NAR hash — validated so a db-

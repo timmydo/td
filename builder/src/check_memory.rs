@@ -1,7 +1,7 @@
 //! Rootless memory scheduling shared by one user's hosted checks.
 //!
 //! The per-user host creates a fixed set of 1 GiB token files. Hosted check
-//! requests, heavy gates, and persistent-daemon builds hold exclusive locks on
+//! requests and heavy gates hold exclusive locks on
 //! those same files while they run. Kernel release of `flock` on process death
 //! makes grants crash-safe without a privileged coordinator or caller knobs.
 
@@ -36,8 +36,6 @@ pub const BASE_TOKENS_ENV: &str = "TD_CHECK_HOST_BASE_TOKENS";
 pub const GATE_TOKENS_ENV: &str = "TD_CHECK_HOST_GATE_TOKENS";
 pub const RESERVE_BYTES_ENV: &str = "TD_CHECK_HOST_RESERVE_BYTES";
 pub const JOB_BUDGET_ENV: &str = "TD_CHECK_JOB_BUDGET_BYTES";
-pub const GATE_GRANT_HELD_ENV: &str = "TD_CHECK_HOST_GATE_GRANT_HELD";
-pub const GATE_REQUEST_LOCK_ENV: &str = "TD_CHECK_HOST_GATE_REQUEST_LOCK";
 /// The file a gate body publishes the bytes it holds beyond its own grant
 /// in (`borrow_permit`); gate-run's tree watchdog adds them to the gate's
 /// budget. A body without it borrows nothing.
@@ -375,15 +373,6 @@ pub fn base_permit(
     pool.acquire(budget.base_tokens, budget.gate_tokens, aborted)
 }
 
-pub fn gate_permit(aborted: &dyn Fn() -> bool) -> Result<MemoryPermit, String> {
-    let pool = TokenPool::from_env()?;
-    pool.acquire(parse_env_usize(GATE_TOKENS_ENV)?, 0, aborted)
-}
-
-pub fn build_permit(aborted: &dyn Fn() -> bool) -> Result<MemoryPermit, String> {
-    gate_permit(aborted)
-}
-
 /// The host holds the base for the whole request. The wrapper holds the
 /// extra permit until the image child exits.
 pub struct PlanGrant {
@@ -562,53 +551,6 @@ fn valid_token_count(count: usize, physical: u64) -> bool {
 /// The most the host pool issues in all, when this is a hosted run.
 pub fn pool_bytes() -> Option<u64> {
     Some(hosted_token_count().ok()? as u64 * TOKEN_BYTES)
-}
-
-/// A standalone daemon has no inherited pool. Bound its clients by the
-/// largest whole-token grant this machine could issue.
-pub fn daemon_budget_limit() -> Option<u64> {
-    if std::env::var_os(HOST_CHILD_ENV).is_some() {
-        return pool_bytes();
-    }
-    HostBudget::from_observed(physical_memory().ok()?, &[])
-        .ok()
-        .map(|budget| budget.work_bytes)
-}
-
-pub fn create_gate_request_lock() -> Result<PathBuf, String> {
-    let pool = TokenPool::from_env()?;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = pool
-        .dir
-        .join(format!("gate-request-{}-{serial}.lock", std::process::id()));
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("create gate daemon-request lock {}: {e}", path.display()))?;
-    Ok(path)
-}
-
-pub fn lock_gate_request() -> Result<File, String> {
-    let pool = TokenPool::from_env()?;
-    let path = std::env::var_os(GATE_REQUEST_LOCK_ENV)
-        .map(PathBuf::from)
-        .ok_or_else(|| format!("granted gate is missing {GATE_REQUEST_LOCK_ENV}"))?;
-    if path.parent() != Some(pool.dir.as_path()) {
-        return Err(format!(
-            "gate daemon-request lock {} is outside the hosted token directory",
-            path.display()
-        ));
-    }
-    let file = OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .map_err(|e| format!("open gate daemon-request lock {}: {e}", path.display()))?;
-    crate::sys::flock_exclusive(file.as_raw_fd())
-        .map_err(|e| format!("lock gate daemon requests {}: {e}", path.display()))?;
-    Ok(file)
 }
 
 pub fn hosted_gate_capacity() -> usize {

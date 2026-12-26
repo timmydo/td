@@ -48,7 +48,6 @@ const NATIVE: &[&str] = &[
     "sandbox-hardening",
     "build-recipes",
     "stage0-cold-start",
-    "daemon-budget",
 ];
 
 use td_engine::exit::UNPROVISIONED_TAG;
@@ -78,7 +77,6 @@ pub fn cli(name: &str) -> ExitCode {
         "sandbox-hardening" => sandbox_hardening(&root),
         "build-recipes" => build_recipes(&root),
         "stage0-cold-start" => stage0_cold_start(&root),
-        "daemon-budget" => daemon_budget(&root),
         other => Err(format!("gate-body: unknown native gate `{other}`")),
     };
     match res {
@@ -368,7 +366,7 @@ fn fresh_scratch(root: &Path, name: &str) -> Result<PathBuf, String> {
 /// names the canonical placement `cb`, giving TB = `<BASE>/store/<cb>/bin/
 /// td-builder` and the builder-of-record triple TD_BUILDER_PATH=`cb`,
 /// TD_BUILDER_STORE=`<BASE>/store`, TD_BUILDER_DB=`<BASE>/builder.db`. Reading
-/// the memo PER GATE (as the old shell gates' `load_stage0` did) keeps the daemon's
+/// the memo PER GATE (as the old shell gates' `load_stage0` did) keeps the
 /// builder-of-record consistent with builder.db even when a concurrent
 /// re-provision replaced the placement mid-run (the #309 staleness).
 struct Stage0 {
@@ -3509,11 +3507,10 @@ fn sandbox_hardening(_root: &Path) -> Result<(), String> {
 // --- the former shell gates and the build-recipes prelude ----------------------
 
 /// The stage0 td-builder placed as the shell gates' `load_stage0` placed it,
-/// with the builder-of-record triple its children read.
+/// with its store path and database.
 struct PlacedStage0 {
     tb: PathBuf,
     path: String,
-    store: String,
     db: String,
 }
 
@@ -3534,18 +3531,8 @@ impl PlacedStage0 {
         Ok(Self {
             tb,
             path,
-            store: path_str(&base.join("store"))?,
             db: path_str(&base.join("builder.db"))?,
         })
-    }
-
-    fn command(&self) -> Command {
-        let mut command = Command::new(&self.tb);
-        command
-            .env("TD_BUILDER_PATH", &self.path)
-            .env("TD_BUILDER_STORE", &self.store)
-            .env("TD_BUILDER_DB", &self.db);
-        command
     }
 }
 
@@ -3581,126 +3568,6 @@ fn build_recipes(root: &Path) -> Result<(), String> {
     println!(
         "PASS: build-recipes — guix-free prelude: stage0 td-builder placed (env rust) + \
          td-recipe-eval built; the store primitives build their subjects in-gate."
-    );
-    Ok(())
-}
-
-/// The daemon under test and its scratch, stopped and removed however the
-/// gate ends.
-struct BudgetDaemon {
-    child: std::process::Child,
-    scratch: PathBuf,
-}
-
-impl Drop for BudgetDaemon {
-    fn drop(&mut self) {
-        // A SHUTDOWN request ends a healthy daemon; give it a moment so the kill
-        // (and its audit record) is only for one that did not stop.
-        for _ in 0..25 {
-            if !matches!(self.child.try_wait(), Ok(None)) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-        if !matches!(self.child.try_wait(), Ok(None)) {
-            let _ = std::fs::remove_dir_all(&self.scratch);
-            return;
-        }
-        let _ = crate::sys::kill_child_recorded(
-            &mut self.child,
-            "daemon-budget: stop the daemon under test",
-        );
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.scratch);
-    }
-}
-
-fn daemon_budget(root: &Path) -> Result<(), String> {
-    use std::os::unix::fs::FileTypeExt;
-    println!(
-        ">> daemon-budget: the shared build daemon caps concurrent workers across independent \
-         submitters"
-    );
-    let s0 = PlacedStage0::prepared(root)?;
-    let scratch = fresh_scratch(root, ".daemon-budget-scratch")?;
-    let d = scratch.join("d");
-    mkdirp(&d)?;
-    let sock = scratch.join("sock");
-    let sock_s = path_str(&sock)?;
-    let log = scratch.join("daemon.log");
-    let log_s = path_str(&log)?;
-    let budget = "2";
-    let out = std::fs::File::create(&log).map_err(|e| format!("FAIL: create {log_s}: {e}"))?;
-    let err = out
-        .try_clone()
-        .map_err(|e| format!("FAIL: clone {log_s}: {e}"))?;
-    let mut command = s0.command();
-    command
-        .arg("daemon")
-        .arg(&sock)
-        .arg(scratch.join("unused-store-db"))
-        .arg(&d)
-        .env("TD_DAEMON_TEST_BUDGET", budget)
-        .env("TD_DAEMON_TEST_SLEEP_MS", "400")
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err);
-    let child = crate::spawn::past_a_busy_program(|| command.spawn())
-        .map_err(|e| format!("FAIL: cannot spawn the daemon: {e}"))?;
-    let daemon = BudgetDaemon {
-        child,
-        scratch: scratch.clone(),
-    };
-    let daemon_log = || std::fs::read_to_string(&log).unwrap_or_default();
-    let is_socket = || {
-        std::fs::symlink_metadata(&sock)
-            .map(|m| m.file_type().is_socket())
-            .unwrap_or(false)
-    };
-    for _ in 0..50 {
-        if is_socket() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-    if !is_socket() {
-        return Err(format!(
-            "FAIL: daemon socket never appeared\n{}",
-            daemon_log()
-        ));
-    }
-    let mut probes = Vec::new();
-    for i in 1..=6 {
-        let mut probe = s0.command();
-        probe
-            .args(["daemon-budget-probe", &sock_s, &i.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(child) = crate::spawn::past_a_busy_program(|| probe.spawn()) {
-            probes.push(child);
-        }
-    }
-    for mut probe in probes {
-        let _ = probe.wait();
-    }
-    let stats = tb_out(
-        &s0.tb,
-        &["daemon-budget-check", &log_s, budget],
-        "daemon-budget-check",
-    )
-    .map_err(|_| {
-        format!(
-            "FAIL: daemon did not honor its test worker budget {budget}\n{}",
-            daemon_log()
-        )
-    })?;
-    println!("  [DURABLE behavioral] {stats} — the cap holds across submitters");
-    let _ = tb_ok(&s0.tb, &["daemon-request", &sock_s, "SHUTDOWN"]);
-    drop(daemon);
-    println!(
-        "PASS: daemon-budget — the shared build daemon caps concurrent workers at {budget} across \
-         independent submitters."
     );
     Ok(())
 }

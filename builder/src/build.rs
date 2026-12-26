@@ -2064,8 +2064,7 @@ fn assembled_or_keeps_frame_pointers(object: &Path, source: &str) -> Result<bool
 /// a source tarball) -> `cargo build --release --offline --frozen` (no network,
 /// Cargo.lock honored) -> install the named bins to $out/bin.
 ///
-/// Determinism (the durable repro oracle is `td-builder check`'s double-build):
-/// SOURCE_DATE_EPOCH=1 plus `--remap-path-prefix` strip the (varying) build-dir
+/// Determinism: SOURCE_DATE_EPOCH=1 plus `--remap-path-prefix` strip the (varying) build-dir
 /// and CARGO_HOME absolute paths so the binary does not embed them; td-link
 /// supplies the loader and run path of every link.
 ///
@@ -2566,8 +2565,7 @@ pub fn run_rust_dist() -> Result<(), String> {
 
 /// Determinism: the configure pins CMAKE_BUILD_TYPE=Release and the build dir is a
 /// fixed relative path, and SOURCE_DATE_EPOCH=1 / HOME=/homeless-shelter mirror the
-/// autotools path — so `td-builder check`'s double-build (the durable repro oracle)
-/// gets the same output both times.
+/// autotools path, so a second build gives the same output.
 pub fn run_cmake() -> Result<(), String> {
     let out = env::var("out").map_err(|_| "out not set".to_string())?;
     let src = env::var("TD_SRC").map_err(|_| "TD_SRC not set".to_string())?;
@@ -4557,8 +4555,7 @@ fn decode_steps(
 /// its argv directly with the EXACT env given (cleared otherwise — the ladder's
 /// `env -i` + `MAKEFLAGS=` scrubbing as engine policy); configure scripts run
 /// because their argv names the declared bash input. `{jobs}` is the available
-/// parallelism (execution-time, not baked into the drv — the double-build repro
-/// oracle guards it).
+/// parallelism (execution-time, not baked into the drv).
 pub fn run_mesboot() -> Result<(), std::borrow::Cow<'static, str>> {
     let out = env::var("out").map_err(|_| "out not set".to_string())?;
     let recipe_name =

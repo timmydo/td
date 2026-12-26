@@ -2969,7 +2969,7 @@ pub(crate) struct RecipeCheckRunner<'a> {
     db: PathBuf,
     recipes: PathBuf,
     scratch: PathBuf,
-    /// The REAL daemon runtime dir (`TD_DAEMON_DIR` or the OUTER
+    /// The REAL shared build area (`TD_DAEMON_DIR` or the OUTER
     /// `$HOME/.td/build-daemon`), forwarded to spawned td-builders whose HOME
     /// is re-pointed at the ladder work dir — the derived blessed-seed-db
     /// lookup (re #469 round-8) keys on this dir, and without the forward it
@@ -6404,7 +6404,7 @@ fn dir_size_capped(path: &Path, cap: u64) -> u64 {
 /// the explicit `clear-store`, and a rare over-cap
 /// eviction is opt-in for operators who want bounded auto-reclaim (an implicit default-cap
 /// eviction would itself be a surprise cold-climb). The `TD_CHECK_` prefix is load-bearing —
-/// the `td-builder check` sandbox forwards only `TD_CHECK_*` / `TD_DAEMON_*`,
+/// the `td-builder check` sandbox forwards only `TD_CHECK_*` and `TD_DAEMON_DIR`,
 /// so a bare `TD_LADDER_…` name would be stripped before it reached the in-sandbox runner.
 fn explicit_ladder_cache_cap() -> Option<u64> {
     parse_cache_cap(env::var("TD_CHECK_LADDER_CACHE_CAP_BYTES").ok().as_deref())

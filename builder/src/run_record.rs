@@ -364,14 +364,10 @@ fn should_record(args: &[String], hosted: bool) -> Option<&str> {
 /// `hosted` is passed as false deliberately: whether THIS process should be
 /// the one recording is `should_record`'s question, already answered above.
 ///
-/// The exclusions below are the whole difference, and they are about KIND
-/// rather than duration: a control message is not a run, so `stop` must not
-/// claim to have stopped one.
+/// Only a run may be forwarded: `stop` must not claim to have stopped a
+/// control message.
 fn long_run_verb(args: &[String]) -> Option<&str> {
     let verb = args.first().map(String::as_str)?;
-    if matches!(verb, "daemon-request") {
-        return None;
-    }
     crate::check_host::should_forward_with_host_state(args, false).then_some(verb)
 }
 
@@ -1451,18 +1447,6 @@ mod tests {
                 "the derivation disagrees with its source about {case:?}"
             );
         }
-        // The whole of the difference. `daemon-request` IS forwarded, so
-        // deriving without excluding it would let `stop` signal a control
-        // client and report it as a stopped run.
-        let control = argv(&["daemon-request", "sock", "PING"]);
-        assert!(crate::check_host::should_forward_with_host_state(
-            &control, false
-        ));
-        assert_eq!(
-            long_run_verb(&control),
-            None,
-            "a control message counted as a run"
-        );
     }
 
     #[test]
@@ -1581,9 +1565,8 @@ mod tests {
         // `long_run_verb` derives from the forwarding predicate, which fixes
         // one direction of drift and opens the other: a verb added there
         // becomes stoppable with no thought given to whether it should be. If
-        // it is another control message, `stop` will signal it and report it
-        // stopped — the `daemon-request` mistake, made automatic. Pin the
-        // roster so adding one has to come past this.
+        // it is a control message, `stop` would signal it and report it
+        // stopped. Pin the roster so adding one has to come past this.
         let source = include_str!("check_host.rs");
         let start = source
             .find("fn should_forward_with_host_state")
@@ -1607,7 +1590,6 @@ mod tests {
                 "affected-checks",
                 "build-with-budget",
                 "check",
-                "daemon-request",
                 "gate-run",
                 "ready"
             ],
@@ -1650,13 +1632,6 @@ mod tests {
         assert_eq!(
             long_run_verb(&argv(&["affected-checks", "--run"])),
             Some("affected-checks")
-        );
-        // A control message is not a run. `daemon-request` is forwarded to the
-        // check host exactly as `ready` is, so keying off forwarding would
-        // have let `stop` claim to have stopped one.
-        assert_eq!(
-            long_run_verb(&argv(&["daemon-request", "sock", "PING"])),
-            None
         );
         assert_eq!(
             long_run_verb(&argv(&["stop"])),

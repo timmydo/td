@@ -19,7 +19,6 @@
 mod affected;
 mod allocation_guard;
 mod build;
-mod build_daemon;
 mod build_root;
 mod cargo_lock;
 mod check_host;
@@ -449,64 +448,6 @@ fn lock_cli(args: &[String]) -> ExitCode {
     }
 }
 
-fn parse_u64_prefix(s: &str) -> Option<(u64, &str)> {
-    let n = s.chars().take_while(|c| c.is_ascii_digit()).count();
-    if n == 0 {
-        return None;
-    }
-    let num = s.get(..n)?.parse::<u64>().ok()?;
-    let rest = s.get(n..)?;
-    Some((num, rest))
-}
-
-fn daemon_budget_stats(text: &str, budget: u64) -> Result<(u64, u64), String> {
-    let budget_msg = format!("budget {budget} concurrent builds");
-    if !text.contains(&budget_msg) {
-        return Err(format!("daemon log does not contain `{budget_msg}`"));
-    }
-    let mut peak = 0u64;
-    let mut starts = 0u64;
-    for line in text.lines() {
-        if line.contains("daemon build START") {
-            starts = starts.saturating_add(1);
-        }
-        let Some(rest) = line.split_once("START (").map(|(_, r)| r) else {
-            continue;
-        };
-        let Some((active, rest)) = parse_u64_prefix(rest) else {
-            continue;
-        };
-        let Some(rest) = rest.strip_prefix('/') else {
-            continue;
-        };
-        let Some((seen_budget, _)) = parse_u64_prefix(rest) else {
-            continue;
-        };
-        if seen_budget == budget {
-            peak = peak.max(active);
-        }
-    }
-    Ok((peak, starts))
-}
-
-fn daemon_budget_check(log_file: &str, budget: &str) -> Result<(u64, u64), String> {
-    let budget = budget
-        .parse::<u64>()
-        .map_err(|e| format!("parse budget `{budget}`: {e}"))?;
-    let text = std::fs::read_to_string(log_file).map_err(|e| format!("read {log_file}: {e}"))?;
-    let (peak, starts) = daemon_budget_stats(&text, budget)?;
-    if peak != budget {
-        return Err(format!("peak active builds = {peak}, expected {budget}"));
-    }
-    let min_starts = budget.saturating_add(1);
-    if starts < min_starts {
-        return Err(format!(
-            "only {starts} build starts observed, expected at least {min_starts}"
-        ));
-    }
-    Ok((peak, starts))
-}
-
 /// The basename (`<hash>-name`) of a store path.
 fn store_basename(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or(p)
@@ -846,10 +787,7 @@ fn sweep_host_sandbox_scratch(parent: &Path) -> sandbox::ScratchSweep {
         swept = swept.saturating_add(1);
         let run = entry.path();
         make_host_scratch_run_accessible(&run);
-        // A run with no `.live` at all crashed before it published one, so
-        // here a missing lease is the crash rather than an older builder.
-        let outcome =
-            sandbox::reclaim_leased_tree(&run.join(".live"), &run, sandbox::MissingLease::Reclaim);
+        let outcome = sandbox::reclaim_leased_tree(&run.join(".live"), &run);
         report.record(&run, outcome);
     }
     report
@@ -2632,7 +2570,7 @@ fn parse_registration_blocks(text: &str) -> Vec<OutputReg> {
 /// Honest limit, stated: receipts live in the same
 /// user-writable cache as the outputs, so an attacker who can rewrite both and
 /// can read the current plan can still forge a hit — closing THAT requires a
-/// daemon-owned provenance database (or no reuse at all), which is follow-on
+/// provenance database another account owns (or no reuse at all), which is follow-on
 /// work, not this increment.
 #[derive(Clone)]
 struct ReceiptExpect {
@@ -2667,11 +2605,11 @@ fn manifest_digest(m: &sandbox::StageManifest) -> String {
 fn drv_declared_inputs(parsed: &drv::Derivation) -> Result<Vec<String>, String> {
     let mut roots: Vec<String> = parsed.input_srcs.clone();
     for (idrv, outnames) in &parsed.input_drvs {
-        // The input `.drv` path is a LOCAL store file: td's daemon is local per-worktree
-        // and each input drv was written (assemble) before this drv could reference it, so
+        // The input `.drv` path is a LOCAL store file:
+        // each input drv was written (assemble) before this drv could reference it, so
         // it is on disk at every reuse-key read site as well as at realize. (td-assembled
         // RECIPE drvs carry no input-drvs — input-srcs only — so this loop is a no-op there;
-        // it exists for a general drv the daemon may realize.) A missing file reds here.
+        // it exists for a general drv.) A missing file reds here.
         let ib = std::fs::read(idrv).map_err(|e| format!("read input drv {idrv}: {e}"))?;
         let ip = drv::parse(&ib).map_err(|e| format!("parse input drv {idrv}: {e}"))?;
         for on in outnames {
@@ -2716,7 +2654,7 @@ fn drv_declared_inputs(parsed: &drv::Derivation) -> Result<Vec<String>, String> 
 /// BOTH the identity and the output path. This covers the CHECK-LADDER, whose `build_recipe`
 /// reuse cache is ONLY ever reached with a builder override (`TD_BUILDER_PATH`) — the reuse
 /// cache that used to bust on every recompile. SCOPE NOTE: the in-process / SELF_TREE case (a
-/// daemon started with no `TD_BUILDER_*` serving a bare drv) is NOT
+/// build with no `TD_BUILDER_*`) is NOT
 /// stabilized by this — there the builder is `self_store_path()`, content-scanned and vouched as
 /// `AuditedSeed`, NOT `ControlPlaneBuilder`, so the origin gate does not
 /// exclude it and an in-process recompile still moves the key, exactly as before this change.
@@ -2901,10 +2839,9 @@ fn receipt_outputs(
 /// A registration without a matching receipt is a MISS: a record beside the
 /// bytes is not its own authority. Re-hashing the cached output (cheap vs a
 /// rebuild) guards a corrupted / partially-deleted entry. Consulted only by
-/// `build-plan` and the daemon build verb — AFTER manifest assembly, so the
+/// `build_recipe` — AFTER manifest assembly, so the
 /// reuse decision is bound to the same typed authority a fresh build would
-/// stage from; the reproducibility `check` force-rebuilds, so reuse here never
-/// weakens the repro proof.
+/// stage from.
 fn cached_realization(
     parsed: &drv::Derivation,
     scratch: &Path,
@@ -2982,110 +2919,6 @@ struct BuilderOverride {
     db: String,
 }
 
-/// Compiler-process concurrency inside the persistent daemon. Memory admission
-/// is shared with gates by the per-user host's token pool.
-fn daemon_budget() -> usize {
-    if std::env::var_os("TD_DAEMON_TEST_SLEEP_MS").is_some() {
-        if let Ok(value) = std::env::var("TD_DAEMON_TEST_BUDGET") {
-            if let Ok(budget) = value.parse::<usize>() {
-                return budget.max(1);
-            }
-        }
-    }
-    crate::check_memory::hosted_gate_capacity()
-}
-
-/// Recognize the synthetic no-build request used by the daemon semaphore gate.
-/// It exists only on an explicitly test-configured daemon, so the gate can fill
-/// the daemon worker pool without borrowing more memory grants or accidentally
-/// turning the probe into a real derivation build.
-fn daemon_budget_probe(req: &str, enabled: bool) -> Result<Option<String>, String> {
-    let Some(raw) = req.strip_prefix("PROBE ") else {
-        return Ok(None);
-    };
-    if !enabled {
-        return Err("daemon budget probe requires TD_DAEMON_TEST_SLEEP_MS".to_string());
-    }
-    let id = raw
-        .parse::<u32>()
-        .ok()
-        .filter(|id| *id > 0 && *id <= 1_000_000)
-        .ok_or_else(|| "daemon budget probe has an invalid id".to_string())?;
-    Ok(Some(format!("probe {id}")))
-}
-
-const DAEMON_STDOUT_TAIL_BYTES: usize = 64 * 1024;
-const MAX_DERIVATION_BYTES: u64 = 16 * 1024 * 1024;
-
-fn read_daemon_stdout_tail(mut reader: impl std::io::Read) -> Result<(Vec<u8>, bool), String> {
-    let mut tail = std::collections::VecDeque::with_capacity(DAEMON_STDOUT_TAIL_BYTES);
-    let mut chunk = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        let count = reader
-            .read(&mut chunk)
-            .map_err(|e| format!("read daemon child stdout: {e}"))?;
-        if count == 0 {
-            break;
-        }
-        let bytes = chunk
-            .get(..count)
-            .ok_or_else(|| "daemon stdout read escaped its fixed buffer".to_string())?;
-        let overflow = tail
-            .len()
-            .saturating_add(bytes.len())
-            .saturating_sub(DAEMON_STDOUT_TAIL_BYTES);
-        if overflow > 0 {
-            truncated = true;
-            for _ in 0..overflow.min(tail.len()) {
-                let _ = tail.pop_front();
-            }
-        }
-        let keep_from = bytes.len().saturating_sub(DAEMON_STDOUT_TAIL_BYTES);
-        tail.extend(bytes.get(keep_from..).unwrap_or(&[]));
-    }
-    Ok((tail.into_iter().collect(), truncated))
-}
-
-fn daemon_ok_line(tail: &[u8], truncated: bool) -> Option<String> {
-    let safe = if truncated {
-        let start = tail
-            .iter()
-            .position(|byte| *byte == b'\n')?
-            .saturating_add(1);
-        tail.get(start..)?
-    } else {
-        tail
-    };
-    let text = String::from_utf8_lossy(safe);
-    text.lines()
-        .rev()
-        .find(|line| line.starts_with("OK "))
-        .map(str::to_string)
-}
-
-type DaemonKeyMap = std::sync::Arc<
-    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
->;
-
-struct DaemonKeyUse {
-    map: DaemonKeyMap,
-    key: String,
-    lock: std::sync::Arc<std::sync::Mutex<()>>,
-}
-
-impl Drop for DaemonKeyUse {
-    fn drop(&mut self) {
-        let mut map = self
-            .map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if std::sync::Arc::strong_count(&self.lock) == 2 {
-            map.remove(&self.key);
-        }
-    }
-}
-
 /// LINEAGE-verify a builder override before it can carry `ControlPlaneBuilder`
 /// authority (re #469 round-10 P0 #2): `store-add-builder` + TD_BUILDER_* could
 /// register ANY self-content-addressed tree as the control-plane builder —
@@ -3119,245 +2952,6 @@ fn verify_builder_lineage(ov: &BuilderOverride) -> Result<(), String> {
         ov.canonical,
         dir.display()
     ))
-}
-
-/// The optional td-owned builder override from TD_BUILDER_PATH/STORE/DB (all three set
-/// together, or none) — the stage0 td-builder that a corpus drv names as its builder.
-/// Shared by the daemon and its spawned per-build children (which re-read the same env).
-/// The override is LINEAGE-verified here at intake (`verify_builder_lineage`): a
-/// self-content-addressed tree that `stage0-place` never produced cannot become
-/// the drv's builder, whatever env a daemon request carries.
-fn builder_override_from_env() -> Result<Option<BuilderOverride>, String> {
-    let bp = std::env::var("TD_BUILDER_PATH").ok();
-    let bs = std::env::var("TD_BUILDER_STORE").ok();
-    let bd = std::env::var("TD_BUILDER_DB").ok();
-    match (&bp, &bs, &bd) {
-        (Some(canonical), Some(store_dir), Some(db)) => {
-            let base = canonical.rsplit('/').next().unwrap_or(canonical);
-            let ov = BuilderOverride {
-                canonical: canonical.clone(),
-                on_disk: format!("{store_dir}/{base}"),
-                db: db.clone(),
-            };
-            verify_builder_lineage(&ov)?;
-            Ok(Some(ov))
-        }
-        (None, None, None) => Ok(None),
-        _ => Err("TD_BUILDER_PATH/TD_BUILDER_STORE/TD_BUILDER_DB must be set together".to_string()),
-    }
-}
-
-/// The content-addressed first-output basename of `drv` — the STABLE per-drv scratch/dedup
-/// key (the same drv always keys the same dir, so a valid prior realization is a cache hit).
-fn drv_scratch_key(drv: &str) -> Result<String, String> {
-    use std::io::Read;
-    let file = std::fs::File::open(drv).map_err(|e| format!("open {drv}: {e}"))?;
-    let mut content = Vec::new();
-    file.take(MAX_DERIVATION_BYTES.saturating_add(1))
-        .read_to_end(&mut content)
-        .map_err(|e| format!("read {drv}: {e}"))?;
-    if u64::try_from(content.len()).unwrap_or(u64::MAX) > MAX_DERIVATION_BYTES {
-        return Err(format!(
-            "{drv}: derivation exceeds the {MAX_DERIVATION_BYTES}-byte daemon limit"
-        ));
-    }
-    let parsed = drv::parse(&content).map_err(|e| format!("parse drv {drv}: {e}"))?;
-    let first = parsed
-        .outputs
-        .first()
-        .ok_or_else(|| format!("{drv}: derivation has no outputs"))?;
-    first
-        .path
-        .rsplit('/')
-        .next()
-        .map(str::to_string)
-        .ok_or_else(|| format!("{}: not a store path", first.path))
-}
-
-/// Host path of `canon`'s output tree under a keyed scratch dir (`<scr>/newstore/<base>`).
-/// The prefix stripped is the ACTIVE store (`store::store_dir()`), not a hardcoded
-/// `/gnu/store/` — under `TD_STORE_DIR=/td/store` the daemon's canonical output
-/// paths are `/td/store/...` and a hardcoded strip would reject every one of them.
-fn daemon_host_path(scr: &Path, canon: &str) -> Result<String, String> {
-    let prefix = format!("{}/", store::store_dir());
-    let base = canon
-        .strip_prefix(&prefix)
-        .ok_or_else(|| format!("{canon}: not a store path (active store: {prefix})"))?;
-    Ok(scr
-        .join("newstore")
-        .join(base)
-        .to_string_lossy()
-        .into_owned())
-}
-
-/// Is every one of `canons`' output trees present under `dir` (a keyed build scratch)?
-/// The daemon's CHECK verb uses this to decide whether it can reuse a prior build as one
-/// of the two independent reproducibility builds (all present ⇒ reuse, one rebuild) or
-/// must do a second fresh build (any missing ⇒ the bare-CHECK fallback). Empty ⇒ false, so
-/// a drv with no outputs never spuriously "reuses" a vacuous baseline.
-fn output_trees_present(dir: &Path, canons: &[String]) -> bool {
-    !canons.is_empty()
-        && canons.iter().all(|canon| {
-            daemon_host_path(dir, canon)
-                .map(|p| Path::new(&p).exists())
-                .unwrap_or(false)
-        })
-}
-
-/// Realize ONE drv into a content-addressed keyed scratch under `scratch_base`, with
-/// guix-daemon-parity cache reuse (a valid prior output is not rebuilt). Returns
-/// (canonical store path, host output path). Run in a child process by `daemon-build`.
-fn daemon_realize_one(
-    drv: &str,
-    seed_dir: &str,
-    scratch_base: &Path,
-) -> Result<(String, String, bool), String> {
-    let ov = builder_override_from_env()?;
-    let content = std::fs::read(drv).map_err(|e| format!("read {drv}: {e}"))?;
-    let parsed = drv::parse(&content).map_err(|e| format!("parse drv {drv}: {e}"))?;
-    let key = drv_scratch_key(drv)?;
-    let scr = scratch_base.join(&key);
-    let mk = |regs: &[OutputReg]| -> Result<(String, String), String> {
-        let first = regs
-            .first()
-            .ok_or_else(|| "realize produced no outputs".to_string())?;
-        let canon = first.store_path.clone();
-        let host = daemon_host_path(&scr, &canon)?;
-        Ok((canon, host))
-    };
-    // The daemon scans the live store dir: entries are canonical where they sit.
-    // Strict manifests are unconditional (re #469): every staged item must be
-    // vouched by a typed td-owned db (a prior step's td.db, a source/builder
-    // placement db) — no seed-store bytes carry manifest authority now that the
-    // guix seed and its bless db are retired.
-    let extra_dbs: Vec<(String, sandbox::InputOrigin)> = Vec::new();
-    // The reuse identity comes BEFORE the cache read (re #469 round-7): the typed
-    // manifest is assembled first and the prior realization must carry a receipt
-    // matching it — the daemon's pre-manifest cache hit is gone. The reuse-key digest
-    // is CLOSURE-SCOPED to this drv's own transitive input closure (reuse_key_manifest_digest),
-    // computed by the SAME shared routine realize uses (stage_input_closure) with the SAME
-    // args realize_drv is called with below, so the daemon's read key matches the write; the
-    // full manifest remains what realize_drv enforces.
-    let manifest_now = assemble_input_manifest(&extra_dbs, &[], ov.as_ref())?;
-    let seed_dirs = [seed_dir.to_string()];
-    let ic = stage_input_closure(
-        &parsed,
-        &seed_dirs,
-        &store::store_dir(),
-        &extra_dbs,
-        &[],
-        ov.as_ref(),
-        None,
-    )?;
-    let expect = ReceiptExpect {
-        drv_sha256: sha256_hex(&content),
-        // The reuse key folds the drv's DECLARED ABI builder identity (parsed.builder) and
-        // EXCLUDES the builder's own content row (ic.real_builder_cb), NOT the resolved builder
-        // ELF (ic.builder_exec, which drives enforcement) — an output-neutral builder recompile
-        // must not move the key (see reuse_key_manifest_digest).
-        manifest_sha256: reuse_key_manifest_digest(
-            &ic.closure,
-            &manifest_now,
-            &parsed.builder,
-            ic.real_builder_cb.as_deref(),
-        ),
-        builder: parsed.builder.clone(),
-    };
-    if let Some(regs) = cached_realization(&parsed, &scr, &expect)? {
-        eprintln!(
-            "td-builder: daemon CACHE HIT for {drv} — output already valid under {}, not rebuilding",
-            scr.display()
-        );
-        let (c, h) = mk(&regs)?;
-        return Ok((c, h, true));
-    }
-    eprintln!("td-builder: daemon CACHE MISS for {drv} — realizing");
-    let regs = realize_drv(
-        drv,
-        &seed_dirs,
-        &store::store_dir(),
-        &extra_dbs,
-        &scr,
-        &[],
-        ov.as_ref(),
-        None,
-    )?;
-    let (c, h) = mk(&regs)?;
-    Ok((c, h, false))
-}
-
-/// Reproducibility check of ONE drv (the daemon's `CHECK` verb): compare two INDEPENDENT
-/// realizations of the drv by per-output NAR hash. Returns the first output's (canonical,
-/// host) on success, an Err naming the divergence otherwise. Run in a child process by
-/// `daemon-check` so the repro rebuild ALSO counts against the budget.
-///
-/// The proof needs two independent builds; it does NOT need two *fresh* ones. The `daemon-build`
-/// verb already realized this drv into `scratch_base/<key>` — the artifact the client consumes —
-/// so this reuses THAT as the first build and rebuilds only ONCE here: two genuine builds total,
-/// not three (this verb used to discard the built artifact and realize twice more, tripling the
-/// single-threaded build cost that dominates `build-recipes`). In the loop substitutes are off,
-/// so the build verb's output is a real local build; comparing a fresh rebuild against it is a
-/// full two-independent-build reproducibility test (and additionally catches cross-run drift).
-/// When no prior build output is present (a bare `CHECK` issued with no preceding build), it
-/// falls back to a second fresh build, so the verb stays correct on its own.
-fn daemon_check_one(
-    drv: &str,
-    seed_dir: &str,
-    scratch_base: &Path,
-) -> Result<(String, String), String> {
-    let ov = builder_override_from_env()?;
-    let seed_dirs = [seed_dir.to_string()];
-    let key = drv_scratch_key(drv)?;
-    let scr = scratch_base.join(format!("{key}-chk"));
-    let _ = std::fs::remove_dir_all(&scr); // the rebuild here must be fresh, never a cache reuse
-    let r1 = scr.join("r1");
-    // No seed-store bytes carry manifest authority (the guix bless db is retired).
-    let extra_dbs: Vec<(String, sandbox::InputOrigin)> = Vec::new();
-    let regs1 = realize_drv(
-        drv,
-        &seed_dirs,
-        &store::store_dir(),
-        &extra_dbs,
-        &r1,
-        &[],
-        ov.as_ref(),
-        None,
-    )?;
-    // Baseline for the comparison: the build verb's already-realized output at
-    // scratch_base/<key> when every output tree is present there (the loop's normal path,
-    // ⇒ 2 builds total), else a SECOND fresh build (bare-CHECK fallback ⇒ the original 3).
-    let built = scratch_base.join(&key);
-    let canons: Vec<String> = regs1.iter().map(|r| r.store_path.clone()).collect();
-    let base_dir = if output_trees_present(&built, &canons) {
-        built
-    } else {
-        let r2 = scr.join("r2");
-        let _ = realize_drv(
-            drv,
-            &seed_dirs,
-            &store::store_dir(),
-            &extra_dbs,
-            &r2,
-            &[],
-            ov.as_ref(),
-            None,
-        )?;
-        r2
-    };
-    for reg in &regs1 {
-        let canon = &reg.store_path;
-        let h1 = nar_hash(&daemon_host_path(&r1, canon)?).map_err(|e| e.to_string())?;
-        let h2 = nar_hash(&daemon_host_path(&base_dir, canon)?).map_err(|e| e.to_string())?;
-        if h1 != h2 {
-            return Err(format!("NON-REPRODUCIBLE {canon}: {h1} != {h2}"));
-        }
-    }
-    let first = regs1
-        .first()
-        .ok_or_else(|| "realize produced no outputs".to_string())?;
-    let canon = first.store_path.clone();
-    let host = daemon_host_path(&r1, &canon)?;
-    Ok((canon, host))
 }
 
 /// Build the content-scan candidate index over one or more on-disk store DIRECTORIES —
@@ -3767,7 +3361,7 @@ fn manifest_from_typed_dbs(
 /// is not stopped, though `verify_staged_item` still re-hashes the ITEM bytes
 /// at the bind boundary, so a swap can at most re-point rows at other
 /// already-CA-valid items. Closing the window means one read feeding both
-/// authentication and assembly from a daemon-owned db — the #472 follow-on.
+/// authentication and assembly from a db another account owns — the #472 follow-on.
 fn authenticate_ca_db(dbp: &str, items_dir: &Path, label: &str) -> Result<(), String> {
     use std::sync::{Mutex, OnceLock};
     static VERIFIED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
@@ -3875,9 +3469,9 @@ fn assemble_input_manifest(
 
 /// The staging-boundary input policy (re #469 round-10 — the host-tool
 /// mandate): the builder accepts NO host tools. Enforced HERE at the one
-/// choke point every realize path goes through (build-plan, the
-/// daemon children) — not in any planner, because the daemon realizes drvs a
-/// planner never saw (a crafted drv could name host bash as its builder).
+/// choke point every realize path goes through, not in any planner, because it
+/// may be handed a drv a planner never saw (a crafted drv could name host bash
+/// as its builder).
 ///
 /// Two rules over the typed manifest:
 ///   1. every closure item is vouched by a typed td-owned db;
@@ -3986,7 +3580,7 @@ fn manifest_with_builder_alias(
 /// reuse-key digest and `realize_drv`'s staging need that is a pure function of the
 /// drv and its declared input authority (NOT of the build's OUTPUT). Computed by
 /// `stage_input_closure` so the WRITE site (`realize_drv`) and the reuse-key READ
-/// sites (`build_recipe`, `daemon_realize_one`) derive the IDENTICAL closure from
+/// site (`build_recipe`) derives the IDENTICAL closure from
 /// the same routine — any asymmetry reintroduces the very cache miss the
 /// closure-scoped reuse key exists to remove.
 struct InputClosure {
@@ -4037,8 +3631,8 @@ fn stage_input_closure(
     //
     // Guard against ABI SKEW: the drv's `builder` line is `<identity>/bin/td-builder`, and
     // that identity MUST be this realize's ABI token path — assemble and realize must agree
-    // on BUILDER_ABI/TD_BUILDER_ABI. A stale on-disk drv, or the daemon's separate assemble
-    // and realize processes disagreeing on the env override, would otherwise leave the
+    // on BUILDER_ABI/TD_BUILDER_ABI. A stale on-disk drv, or assemble and realize
+    // disagreeing on the env override, would otherwise leave the
     // unresolved token path to be content-scanned, not found, and fail deep in staging with
     // a confusing "No such file". Catch it CLEARLY here. A drv whose builder is NOT a
     // td-builder identity (a non-td/guix drv) leaves real_builder_cb None — the roots
@@ -4272,7 +3866,7 @@ fn stage_input_closure(
 /// CONTENT-SCANNING the seed store dir(s) (the daemon's scanForReferences / `guix gc -R`,
 /// gate 290) — no `/var/guix/db` read — build it in the userns sandbox (build_and_register),
 /// and register the output(s) into a td store-db at SCRATCH/td.db. Returns the per-output
-/// records. Shared by `build-plan` and the build daemon. SRC_OVERRIDE, when set,
+/// records. SRC_OVERRIDE, when set,
 /// supplies the recipe source from a td-owned store instead of the daemon store (no `guix
 /// repl` interning). SEED_STORE_DIRS is the set of store DIRECTORIES the seed/toolchain
 /// closure is content-scanned over (`/gnu/store`, or the unpacked seed store); EXTRA_DBS is
@@ -4690,9 +4284,8 @@ fn build_recipe(
     let realize = || {
         eprintln!("td-builder: build-plan: assembled {drv_path}");
         // A miss builds from its declared inputs alone. The build namespace mounts
-        // all of SCRATCH/newstore, and a SCRATCH used before
-        // still holds the realization this one replaces, which would be
-        // there to use undeclared.
+        // all of SCRATCH/newstore, and a SCRATCH used before still holds the
+        // realization this one replaces, which would be there to use undeclared.
         // Through the scratch remover: a build may leave a directory without
         // owner write, which a plain recursive remove cannot empty.
         crate::sandbox::remove_scratch_tree(&scratch.join("newstore"))
@@ -8011,49 +7604,11 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // The runner execs this for every gate; see builder/src/gate_bodies.rs.
         Some("gate-body") if args.len() == 3 => gate_bodies::cli(&args[2]),
         // check [GOAL...] — the loop's HOST PRELUDE (the old shell check.sh,
-        // ported): guards, stage0 + toolchain provisioning, warms, the shared
-        // daemon, then the sandboxed gate-run. (The drv reproducibility
-        // double-build that used to share this verb is `check-drv` now — no
-        // argument sniffing.)
+        // ported): guards, stage0 + toolchain provisioning, warms, then the sandboxed
+        // gate-run.
         Some("check") => check_loop::cli(&admission, args.get(2..).unwrap_or(&[])),
         Some("gate-crates") => affected::gate_crates_cli(&admission, args.get(2..).unwrap_or(&[])),
         Some("lock") => lock_cli(args.get(2..).unwrap_or(&[])),
-        Some("daemon-budget-check") => match (args.get(2), args.get(3), args.get(4)) {
-            (Some(log), Some(budget), None) => match daemon_budget_check(log, budget) {
-                Ok((peak, starts)) => {
-                    println!("peak={peak} starts={starts}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: daemon-budget-check: {e}");
-                    ExitCode::FAILURE
-                }
-            },
-            _ => {
-                eprintln!("usage: td-builder daemon-budget-check LOG BUDGET");
-                ExitCode::from(2)
-            }
-        },
-        // Test-only raw client for daemon-budget. Unlike `daemon-request`, it
-        // deliberately does not enter the rootless host or acquire another
-        // memory grant: the only request it can spell is the daemon's
-        // explicitly enabled, no-build PROBE grammar below.
-        Some("daemon-budget-probe") if args.len() == 4 => {
-            let request = format!("PROBE {}", args[3]);
-            match daemon_budget_probe(&request, true)
-                .and_then(|_| build_daemon::request(&args[2], &request, None))
-            {
-                Ok(response) if response.starts_with("OK probe ") => ExitCode::SUCCESS,
-                Ok(response) => {
-                    eprintln!("td-builder: daemon-budget-probe: {response}");
-                    ExitCode::FAILURE
-                }
-                Err(e) => {
-                    eprintln!("td-builder: daemon-budget-probe: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         Some("worktree-gc") => worktree_gc::cli(args.get(2..).unwrap_or(&[])),
         Some("sync-main") => worktree_gc::sync_main_cli(args.get(2..).unwrap_or(&[])),
         Some("nar-hash") if args.len() == 3 => match nar_hash(&args[2]) {
@@ -9200,39 +8755,8 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // arms are DELETED (re #469 typed origins): both took their entire staging
         // manifest from the caller-writable TD_EXTRA_DBS env — self-issued authority
         // the reviewer's finding named — and no gate, test, or tool invoked either.
-        // Every production realize path is a TYPED planner site now: `build-plan
-        // --auto` (compiled-digest-gated seed db + step td.dbs), and the daemon children (no
-        // seed-store manifest authority — every closure item vouched by a typed
-        // td-owned db, the guix seed bless db retired).
-        // td-builder daemon — td's OWN persistent build daemon: a long-running
-        // process that realizes derivations served over a Unix socket, instead of
-        // guix-daemon (own-builder-daemon track). Each request realizes via the
-        // exact `realize_drv` path (same sandbox/NEWPID, daemon-free) into a
-        // CONTENT-ADDRESSED per-drv scratch dir under SCRATCH-BASE — keyed by the
-        // drv's (content-addressed) output basename, so a repeat request for the
-        // SAME drv reuses + NAR-verifies a valid prior realization (cached_realization)
-        // instead of rebuilding (guix-daemon parity: a valid path is not rebuilt).
-        // The response carries the realized output's canonical store path + its
-        // host-side path under that scratch.
-        //
-        // Optional td-OWNED builder (same convention as build-plan, bootstrap brick 2):
-        // with TD_BUILDER_PATH/TD_BUILDER_STORE/TD_BUILDER_DB set together, a drv whose
-        // builder is td's stage0 td-builder (a binary guix never produced) is realized by
-        // staging that builder from TD_BUILDER_STORE with its direct refs from
-        // TD_BUILDER_DB — so the daemon builds with td's OWN builder, not the guix-built
-        // one, and needs no new `guix build -e' packager site. The override is matched by
-        // PATH (only the drv root equal to its canonical is re-keyed), so it is a harmless
-        // no-op for a drv that does not name the stage0 (e.g. the guile probes of gate 358).
-        // The triple is LINEAGE-verified at intake (re #469 round-10): a per-request
-        // TD_BUILDER_* naming a tree `stage0-place` never produced fails closed, and
-        // the children's realize enforces the staging-boundary host-tool policy
-        // (enforce_realize_input_policy) — an arbitrary drv over the socket can no
-        // longer select blessed host tools as inputs or name one as its builder.
-        // Usage:  daemon SOCKET STORE-DIR SCRATCH-BASE
-        // No seed db is an argument: build children realize with NO seed-store
-        // manifest authority (daemon_realize_one's extra_dbs is empty) — every
-        // input-closure item is vouched by a typed td-owned db instead, the guix
-        // seed bless db retired (re #469 origin authentication).
+        // The one production realize path is a TYPED planner site: `build-plan
+        // --auto` (compiled-digest-gated seed db + step td.dbs).
         // td-builder stage0-place — compile + place the guix-free stage0 td-builder
         // under BASEDIR and print its canonical store path (the one entry point every
         // stage0 consumer goes through; the Rust port of tests/stage0-builder.sh —
@@ -9363,314 +8887,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // in release mode with the host's cargo and installed in
         // ~/.local/bin; ./install-apps execs this (install_apps.rs).
         Some("install-apps") => install_apps::run(args.get(2..).unwrap_or(&[])),
-        Some("daemon") if args.len() == 5 => {
-            let (socket, seed_dir, scratch) = (args[2].clone(), args[3].clone(), args[4].clone());
-            // Fail fast on a half-set builder override (the children re-read the same env).
-            if let Err(e) = builder_override_from_env() {
-                eprintln!("td-builder: daemon: {e}");
-                return ExitCode::FAILURE;
-            }
-            let _ = std::fs::create_dir_all(&scratch);
-            let budget = daemon_budget();
-            let grant_limit = crate::check_memory::daemon_budget_limit().unwrap_or(0);
-            let exe = match std::env::current_exe() {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("td-builder: daemon: current_exe: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            // Per-key dedup: concurrent requests for the SAME output serialize on one lock,
-            // so the drv builds once (the 2nd cache-hits) and two builds never race the same
-            // content-addressed scratch — the guix-daemon "a valid path is built once"
-            // property, preserved across concurrency and across agents (one shared daemon).
-            let keymap: DaemonKeyMap =
-                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-            let handle = move |req: &str,
-                               cancelled: &std::sync::atomic::AtomicBool|
-                  -> Result<String, String> {
-                let (request_budget, req) = match req.strip_prefix("BUDGET ") {
-                    Some(rest) => {
-                        let (raw, request) = rest
-                            .split_once(' ')
-                            .ok_or_else(|| "BUDGET request is missing its build".to_string())?;
-                        let bytes = raw
-                            .parse::<u64>()
-                            .ok()
-                            .filter(|bytes| *bytes > 0 && *bytes <= grant_limit)
-                            .ok_or_else(|| {
-                                "BUDGET request has an invalid byte grant".to_string()
-                            })?;
-                        (Some(bytes), request)
-                    }
-                    None => (None, req),
-                };
-                if let Some(response) =
-                    daemon_budget_probe(req, std::env::var_os("TD_DAEMON_TEST_SLEEP_MS").is_some())?
-                {
-                    return Ok(response);
-                }
-                // Request grammar: "<drv> [SEED-DIR BP BS BD]" (build) or "CHECK <drv> [SEED-DIR
-                // BP BS BD]" (reproducibility). The optional trailing fields are the SEED store
-                // DIR (content-scanned for the input closure — #267 retired the /var/guix/db read)
-                // and the td-owned builder override (TD_BUILDER_PATH/STORE/DB). Both are carried
-                // PER REQUEST because ONE shared daemon serves many worktrees: each declares the
-                // seed store dir its inputs come from and the stage0 builder its drv names (bound
-                // at identical absolute paths in every sandbox, so the daemon on the host opens
-                // exactly what the submitter names). Absent → the child uses the daemon's own
-                // start-time seed dir + inherited env (gates 358/359 pass a bare drv).
-                let mut toks = req.split_whitespace();
-                let first = toks.next().ok_or_else(|| "empty request".to_string())?;
-                let (sub, drv) = if first == "CHECK" {
-                    (
-                        "daemon-check",
-                        toks.next()
-                            .ok_or_else(|| "CHECK: missing drv".to_string())?,
-                    )
-                } else {
-                    ("daemon-build", first)
-                };
-                let rest: Vec<&str> = toks.collect();
-                let (seed_dir_req, override_env): (String, Vec<(&str, &str)>) = match rest.as_slice() {
-                    [sdb, bp, bs, bd] => (
-                        (*sdb).to_string(),
-                        vec![
-                            ("TD_BUILDER_PATH", *bp),
-                            ("TD_BUILDER_STORE", *bs),
-                            ("TD_BUILDER_DB", *bd),
-                        ],
-                    ),
-                    [] => (seed_dir.clone(), Vec::new()),
-                    _ => {
-                        return Err(format!(
-                            "malformed request (expected DRV [SEED-DIR BUILDER_PATH BUILDER_STORE BUILDER_DB]): {req}"
-                        ))
-                    }
-                };
-                let key = drv_scratch_key(drv)?;
-                let key_use = {
-                    let mut map = keymap
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let lock = map
-                        .entry(key.clone())
-                        .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
-                        .clone();
-                    DaemonKeyUse {
-                        map: keymap.clone(),
-                        key,
-                        lock,
-                    }
-                };
-                let _kg = key_use
-                    .lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(
-                        "daemon requester disconnected before its build started".to_string()
-                    );
-                }
-                let swept = crate::sandbox::sweep_abandoned_build_temps(Path::new(&scratch));
-                if swept.incomplete() {
-                    // A tree this sweep could not reclaim is left for the next
-                    // one rather than failing this request — but the reason is
-                    // reported, since a `build-tmp` still on disk cannot say
-                    // whether a builder holds its lease or removal failed.
-                    eprintln!("td-builder: incomplete build scratch sweep in {scratch}: {swept:?}");
-                }
-                // Each build runs in its OWN child td-builder process (Command = the safe
-                // fork+exec): an in-process fork on a daemon thread is unsound (sandbox::build
-                // mutates the process CWD + forks with heavy pre-exec work). The child's stderr
-                // is inherited so the daemon log keeps the CACHE HIT/MISS lines (gate
-                // daemon-recipe greps them).
-                let mut cmd = Command::new(&exe);
-                cmd.arg(sub)
-                    .arg(drv)
-                    .arg(&seed_dir_req)
-                    .arg(&scratch)
-                    .stderr(std::process::Stdio::inherit());
-                // No bless-db argument: the child derives the blessed
-                // seed-closure db's location itself (re #469 round-8).
-                for (k, v) in &override_env {
-                    cmd.env(k, v);
-                }
-                if let Some(bytes) = request_budget {
-                    cmd.env(crate::check_memory::JOB_BUDGET_ENV, bytes.to_string());
-                    cmd.env(
-                        "CARGO_BUILD_JOBS",
-                        crate::check_memory::jobs_for_budget(bytes, crate::check_memory::nproc())
-                            .to_string(),
-                    );
-                }
-                cmd.stdout(std::process::Stdio::piped()).process_group(0);
-                // The request worker waits below, but the persistent daemon
-                // itself can still be killed. Arm the child against that
-                // parent-thread death before spawning so its requester cannot
-                // observe EOF, release the memory grant, and leave an
-                // unattributed build running.
-                crate::sandbox::die_with_parent(&mut cmd);
-                let mut child = crate::spawn::past_a_busy_program(|| cmd.spawn())
-                    .map_err(|e| format!("spawn {sub} for {drv}: {e}"))?;
-                let stdout = child.stdout.take().ok_or_else(|| {
-                    let _ = crate::sys::kill_child_recorded(
-                        &mut child,
-                        &format!("{sub} for {drv} has no stdout pipe (build daemon)"),
-                    );
-                    let _ = child.wait();
-                    format!("capture bounded stdout from {sub} for {drv}")
-                })?;
-                let reader = std::thread::Builder::new()
-                    .name("td-build-daemon-stdout".to_string())
-                    .stack_size(512 * 1024)
-                    .spawn(move || read_daemon_stdout_tail(stdout))
-                    .map_err(|e| {
-                        let _ = crate::sys::kill_recorded(
-                            crate::sys::KillTarget::Group(child.id()),
-                            crate::sys::SIGKILL,
-                            &format!(
-                                "the stdout reader for {sub} for {drv} could not start: {e} \
-                                 (build daemon)"
-                            ),
-                        );
-                        let _ = child.wait();
-                        format!("spawn bounded stdout reader for {sub} for {drv}: {e}")
-                    })?;
-                let status = loop {
-                    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                        let why = format!(
-                            "the daemon requester disconnected; cancelling {sub} for {drv} \
-                             (build daemon)"
-                        );
-                        let _ = crate::sys::kill_all_recorded(
-                            &[
-                                (crate::sys::KillTarget::Group(child.id()), why.clone()),
-                                (crate::sys::KillTarget::Pid(i64::from(child.id())), why),
-                            ],
-                            crate::sys::SIGKILL,
-                        );
-                        let _ = child.wait();
-                        let _ = reader.join();
-                        return Err(format!(
-                            "daemon requester disconnected; cancelled {sub} for {drv}"
-                        ));
-                    }
-                    match child.try_wait() {
-                        Ok(Some(status)) => break status,
-                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                        Err(e) => {
-                            let _ = crate::sys::kill_recorded(
-                                crate::sys::KillTarget::Group(child.id()),
-                                crate::sys::SIGKILL,
-                                &format!("waiting for {sub} for {drv} failed: {e} (build daemon)"),
-                            );
-                            let _ = child.wait();
-                            let _ = reader.join();
-                            return Err(format!("wait for {sub} for {drv}: {e}"));
-                        }
-                    }
-                };
-                let (tail, truncated) = reader
-                    .join()
-                    .map_err(|_| format!("bounded stdout reader panicked for {sub} for {drv}"))??;
-                if !status.success() {
-                    return Err(format!("{sub} failed for {drv} (see daemon log)"));
-                }
-                daemon_ok_line(&tail, truncated)
-                    .and_then(|line| line.strip_prefix("OK ").map(str::to_string))
-                    .ok_or_else(|| format!("{sub}: no OK line for {drv}"))
-            };
-            match build_daemon::serve(&socket, budget, handle) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("td-builder: daemon: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        // td-builder daemon-build / daemon-check — the per-build CHILD processes the daemon
-        // spawns (one build per process = safe fork + full isolation). daemon-build realizes
-        // one drv into a content-addressed keyed scratch (guix-daemon-parity cache reuse) and
-        // prints `OK <canonical> <host>`; daemon-check reproducibility-double-builds it and
-        // prints `OK repro <canonical> <host>`. Both read the td-owned builder from
-        // TD_BUILDER_* (inherited from the daemon). No seed-store bytes carry manifest
-        // authority — staging is vouched only by typed td-owned dbs.
-        // Usage: daemon-build|daemon-check DRV SEED-DIR SCRATCH-BASE
-        Some("daemon-build") if args.len() == 5 => {
-            match daemon_realize_one(&args[2], &args[3], Path::new(&args[4])) {
-                Ok((canon, host, hit)) => {
-                    println!("OK {canon} {host} {}", if hit { "hit" } else { "built" });
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: daemon-build {}: {e}", args[2]);
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        Some("daemon-check") if args.len() == 5 => {
-            match daemon_check_one(&args[2], &args[3], Path::new(&args[4])) {
-                Ok((canon, host)) => {
-                    println!("OK repro {canon} {host}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("td-builder: daemon-check {}: {e}", args[2]);
-                    ExitCode::FAILURE
-                }
-            }
-        }
-        // td-builder daemon-request — the in-process client for `daemon` (so a
-        // caller needs no nc/socat): connect to SOCKET, send REQUEST, print the daemon's
-        // single-line response and exit 0 only on "OK …". REQUEST is a drv path (build),
-        // "CHECK <drv>" (reproducibility double-build), or "SHUTDOWN". Usage:
-        //   daemon-request SOCKET REQUEST
-        Some("daemon-request") if args.len() == 4 => {
-            let (socket, drv) = (&args[2], &args[3]);
-            let held_by_gate = std::env::var_os(crate::check_memory::GATE_GRANT_HELD_ENV).is_some();
-            let _gate_request = if held_by_gate && drv != "SHUTDOWN" {
-                match crate::check_memory::lock_gate_request() {
-                    Ok(lock) => Some(lock),
-                    Err(e) => {
-                        eprintln!(
-                            "td-builder: daemon-request: cannot borrow the gate memory grant: {e}"
-                        );
-                        return ExitCode::FAILURE;
-                    }
-                }
-            } else {
-                None
-            };
-            let permit = if drv == "SHUTDOWN" || held_by_gate {
-                None
-            } else {
-                match crate::check_memory::build_permit(&|| false) {
-                    Ok(permit) => Some(permit),
-                    Err(e) => {
-                        eprintln!("td-builder: daemon-request: memory admission failed: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            };
-            let request_budget = permit
-                .as_ref()
-                .map(crate::check_memory::MemoryPermit::bytes)
-                .or_else(crate::check_memory::request_job_budget);
-            match build_daemon::request(socket, drv, request_budget) {
-                Ok(resp) => {
-                    println!("{resp}");
-                    if resp.starts_with("OK ") {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::FAILURE
-                    }
-                }
-                Err(e) => {
-                    eprintln!("td-builder: daemon-request: {e}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         // A hand-written plan/lock pair would be an untyped ingress channel that could
         // stage arbitrary host paths as `seed` entries. The only plan entrance is
         // `--auto` below — locks synthesized from the recipe graph, seed paths
@@ -9738,11 +8954,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                 }
             }
         }
-        // The `check-drv DRV CLOSURE SCRATCH` reproducibility arm is DELETED
-        // (re #469 typed origins): like `build`/`realize` it manifested from the
-        // caller-writable TD_EXTRA_DBS env, and nothing invoked it — the live
-        // reproducibility oracle is the daemon's CHECK verb (`daemon_check_one`),
-        // whose two independent builds run the typed realize_drv path.
         // build-root assemble SOURCES SEED-STORE SEED-DB — place the pinned
         // Debian build root and its db. build-root pin SOURCES LOCK WORK —
         // write the assembled tree's hash into the lock. build-root path —
@@ -9798,7 +9009,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         // synthetic /proc and /dev, and its own loopback-only netns), toward
         // replacing `guix shell -C`. With
         // `--expose-cwd` it adds the full loop env (worktree + host tokens,
-        // caller PATH + TD_CHECK_*/TD_DAEMON_* preserved, chdir into the
+        // caller PATH + TD_CHECK_*/TD_DAEMON_DIR preserved, chdir into the
         // cwd) so a real rung runs as under `guix shell -C`.
         // `--job-cwd` instead maps just the job to /job with caller PATH.
         //
@@ -9810,7 +9021,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
         //                      is absent — the substrate for a VM with no guix.
         //   --no-daemon      : accepted for compatibility. /var/guix is never
         //                      bound; the build path uses td-builder's own build
-        //                      jail and shared build daemon.
+        //                      jail.
         //   --store-at DEST  : where --store-from is mounted INSIDE (default:
         //                      store_dir(), the td store /td/store — where a
         //                      td-native unpacked store's items are canonical).
@@ -9944,7 +9155,7 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                     let mut sandbox_host_runtime = None;
                     if let Ok(runtime) = std::env::var(crate::check_memory::HOST_RUNTIME_ENV) {
                         if !runtime.is_empty() && Path::new(&runtime).is_dir() {
-                            // The sandboxed gate runner and daemon clients lock
+                            // The sandboxed gate runner locks
                             // the same per-user token files as the host. Always
                             // give it a synthetic /run path: the rootless host
                             // falls back to /dev/shm when /run/user/UID is
@@ -9960,13 +9171,10 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                             sandbox_host_runtime = Some(inside);
                         }
                     }
-                    // The ONE shared build daemon's socket + output store (~/.td/build-daemon,
-                    // started on the host by the `td-builder check` prelude). The corpus build
-                    // (inside this sandbox) SUBMITS drvs to it over the socket and reads its
-                    // output back, so it must be visible at the SAME absolute path in every
-                    // check sandbox — RW (connect to the socket; read the store). Bound only
-                    // when present; a cold machine without a running daemon simply lacks it.
-                    if let Ok(bdd) = crate::build_daemon::daemon_runtime_dir() {
+                    // The shared build area (~/.td/build-daemon): the ladder's outputs and
+                    // the builder lineage records, at the SAME absolute path in every check
+                    // sandbox, RW. Bound only when present; a cold machine lacks it.
+                    if let Ok(bdd) = stage0::daemon_runtime_dir() {
                         if bdd.is_dir() {
                             binds.push(sandbox::Bind {
                                 src: bdd.to_string_lossy().into_owned(),
@@ -10007,10 +9215,9 @@ fn dispatch(args: Vec<String>) -> ExitCode {
                         });
                     }
                     for (k, v) in std::env::vars() {
-                        // TD_DAEMON_* = the shared build daemon's socket (TD_DAEMON_SOCKET) the
-                        // corpus build submits to. TD_CHECK_* includes the
+                        // TD_DAEMON_DIR names the shared build area. TD_CHECK_* includes the
                         // host-owned memory-token policy and gate controls.
-                        if (k.starts_with("TD_CHECK_") || k.starts_with("TD_DAEMON_"))
+                        if (k.starts_with("TD_CHECK_") || k == "TD_DAEMON_DIR")
                             && k != crate::check_memory::HOST_RUNTIME_ENV
                             && k != crate::check_memory::TOKEN_DIR_ENV
                         {
@@ -10247,7 +9454,6 @@ fn dispatch(args: Vec<String>) -> ExitCode {
             );
             eprintln!("       td-builder no-std [--manifest-path td-CRATE/Cargo.toml]");
             eprintln!("       td-builder engine-fingerprint          # the engine-source digest the evaluator keys its memos on");
-            eprintln!("       td-builder daemon-budget-check LOG BUDGET");
             eprintln!("       td-builder nar-hash PATH");
             eprintln!("       td-builder nar-dump PATH OUT");
             eprintln!("       td-builder nar-restore NARFILE DEST");
@@ -10427,20 +9633,6 @@ mod tests {
     }
 
     #[test]
-    fn daemon_budget_probe_is_test_only_and_cannot_name_a_build() {
-        assert_eq!(
-            daemon_budget_probe("PROBE 7", true).unwrap(),
-            Some("probe 7".to_string())
-        );
-        assert!(daemon_budget_probe("PROBE 7", false).is_err());
-        assert!(daemon_budget_probe("PROBE ../../real.drv", true).is_err());
-        assert_eq!(
-            daemon_budget_probe("/td/store/real.drv", true).unwrap(),
-            None
-        );
-    }
-
-    #[test]
     fn check_scratch_sweep_preserves_a_live_run_and_reclaims_a_crash() {
         let _parent_cleanup = crate::test_temp::TempDir::new("td-check-scratch-sweep").unwrap();
         let parent = _parent_cleanup.join("fixture");
@@ -10513,95 +9705,6 @@ mod tests {
     }
 
     #[test]
-    fn daemon_stdout_keeps_only_a_bounded_complete_tail() {
-        let mut output = vec![b'x'; DAEMON_STDOUT_TAIL_BYTES.saturating_mul(3)];
-        output.extend_from_slice(b"\nOK /td/store/result /scratch/result\n");
-        let (tail, truncated) = read_daemon_stdout_tail(output.as_slice()).unwrap();
-        assert!(truncated);
-        assert!(tail.len() <= DAEMON_STDOUT_TAIL_BYTES);
-        assert_eq!(
-            daemon_ok_line(&tail, truncated).as_deref(),
-            Some("OK /td/store/result /scratch/result")
-        );
-
-        let mut partial = vec![b'x'; DAEMON_STDOUT_TAIL_BYTES.saturating_add(32)];
-        partial.extend_from_slice(b"OK forged-without-boundary");
-        let (tail, truncated) = read_daemon_stdout_tail(partial.as_slice()).unwrap();
-        assert!(truncated);
-        assert!(daemon_ok_line(&tail, truncated).is_none());
-    }
-
-    #[test]
-    fn daemon_dedup_keys_leave_when_the_last_request_finishes() {
-        let map: DaemonKeyMap =
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
-        map.lock().unwrap().insert("key".to_string(), lock.clone());
-        let first = DaemonKeyUse {
-            map: map.clone(),
-            key: "key".to_string(),
-            lock: lock.clone(),
-        };
-        let second = DaemonKeyUse {
-            map: map.clone(),
-            key: "key".to_string(),
-            lock,
-        };
-        drop(first);
-        assert_eq!(map.lock().unwrap().len(), 1);
-        drop(second);
-        assert!(map.lock().unwrap().is_empty());
-    }
-
-    /// The daemon CHECK verb reuses the build already realized as ONE of the two
-    /// independent reproducibility builds — but ONLY when every output tree is actually
-    /// present under the build scratch; a missing output must force the fresh-rebuild
-    /// fallback (never a comparison against an absent baseline). This pins that decision.
-    #[test]
-    fn output_trees_present_gates_the_repro_build_reuse() {
-        let _dir_cleanup = crate::test_temp::TempDir::new("td-repro-baseline").unwrap();
-        let dir = _dir_cleanup.join("fixture");
-        let _ = std::fs::remove_dir_all(&dir);
-        // Canonical paths under the ACTIVE store (now the native `/td/store` default);
-        // daemon_host_path strips that prefix to place the host tree under `dir`.
-        let a = "/td/store/aaaaaaaaaaaaaaaa-hello-2.12".to_string();
-        let b = "/td/store/bbbbbbbbbbbbbbbb-hello-2.12-lib".to_string();
-        let touch = |canon: &str| {
-            let p = daemon_host_path(&dir, canon).unwrap();
-            let p = std::path::Path::new(&p);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, b"out").unwrap();
-        };
-        // Empty ⇒ false: a drv with no outputs must never reuse a vacuous baseline.
-        assert!(
-            !output_trees_present(&dir, &[]),
-            "empty canon set must not reuse"
-        );
-        // Missing ⇒ false (the fallback trigger — VERIFIED-RED for the reuse guard).
-        assert!(
-            !output_trees_present(&dir, &[a.clone()]),
-            "absent output must force a rebuild"
-        );
-        // Present ⇒ true (the loop's normal 2-build path).
-        touch(&a);
-        assert!(
-            output_trees_present(&dir, &[a.clone()]),
-            "present output must be reusable"
-        );
-        // Multi-output: reuse only when EVERY output is present.
-        assert!(
-            !output_trees_present(&dir, &[a.clone(), b.clone()]),
-            "one missing output must force a rebuild"
-        );
-        touch(&b);
-        assert!(
-            output_trees_present(&dir, &[a, b]),
-            "all outputs present must be reusable"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn cargo_test_needs_a_nonzero_passing_count() {
         assert!(cargo_test_reported_nonzero_tests(
             b"test result: ok. 12 passed; 0 failed"
@@ -10629,34 +9732,6 @@ kept-input /gnu/store/cccccccccccccccccccccccccccccccc-kept-input-1.0
         assert!(out.contains("glibc-2.41 /td/store/gggg-glibc-2.41 seed\n"));
         assert!(!out.contains("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gcc-toolchain"));
         assert_eq!(out.matches("gcc-toolchain ").count(), 1);
-    }
-
-    #[test]
-    fn daemon_budget_parser_preserves_peak_and_min_start_assertions() {
-        let log = "\
-daemon: budget 2 concurrent builds
-daemon build START (1/2 active)
-daemon build START (2/2 active)
-daemon build START (2/2 active)
-";
-        assert_eq!(daemon_budget_stats(log, 2).unwrap(), (2, 3));
-        let _d_cleanup =
-            crate::test_temp::TempDir::new(&format!("td-daemon-budget-{}.log", std::process::id()))
-                .unwrap();
-        let d = _d_cleanup.join("fixture");
-        std::fs::write(&d, log).unwrap();
-        assert_eq!(
-            daemon_budget_check(d.to_str().unwrap(), "2").unwrap(),
-            (2, 3)
-        );
-        std::fs::write(
-            &d,
-            "daemon: budget 2 concurrent builds\ndaemon build START (2/2 active)\n",
-        )
-        .unwrap();
-        let err = daemon_budget_check(d.to_str().unwrap(), "2").unwrap_err();
-        assert!(err.contains("expected at least 3"), "got: {err}");
-        let _ = std::fs::remove_file(&d);
     }
 
     // ---- persistent accumulating store DB (merge_regs) ----------------------
@@ -12196,7 +11271,7 @@ daemon build START (2/2 active)
 
     // re #469: the closure-vouching leg. Every staged input must carry a typed
     // td-owned record; an item the manifest does not vouch for reds at the choke
-    // point (the daemon realizes drvs a planner never saw, so a crafted drv could
+    // point (it may be handed a drv a planner never saw, so a crafted drv could
     // name an unvouched store path as an input).
     #[test]
     fn an_unvouched_closure_item_is_rejected() {

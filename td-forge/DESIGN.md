@@ -2150,10 +2150,10 @@ vendor directory. Before warming and before copying, require real
 directories and regular files in existing native vendor sets.
 Copy the source archives and vendor cache
 into a fresh private destination beside a new bare main clone.
-Keep the installed sysroot stable. No other checkout, previous verdict
-or running build daemon enters a job. A setup failure leaves any
-previous configuration selected. Keep the separate manual enrollment
-form for other suites, offline farms and optional build snapshots.
+Keep the installed sysroot stable. No other checkout or previous verdict
+enters a job. A setup failure leaves any previous configuration selected.
+Keep the separate manual enrollment form for other suites, offline farms
+and optional build snapshots.
 
 `worker settings` prints the diagnostics response below. While disabled
 it holds a shared enrollment lock for the snapshot. Only for a drained

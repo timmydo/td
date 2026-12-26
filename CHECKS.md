@@ -63,7 +63,7 @@ other grant.
 
 The hosted sandbox portions of `stage0-cold-start` and `recipe-rs`
 each request one 1 GiB memory token. These gates are blocking.
-The `build-recipes` prelude, `daemon-budget`, `sandbox-hardening` and
+The `build-recipes` prelude, `sandbox-hardening` and
 the current store checks each use one token too. They exercise prepared
 tools and small fixtures. The process and descendant tree limits both
 respect that smaller grant. The runner names these gates individually
@@ -1152,7 +1152,7 @@ Every signal td-builder sends to another process is recorded in one place:
 td-builder and its verb, the signal, the target pid or process group, the
 reason the sender had, whether the kernel accepted the signal, and the
 target's command line as it stood just before. The gate-run watchdog, the
-build watchdog, the build daemon, the per-user check host, the check-loop
+build watchdog, the per-user check host, the check-loop
 warm step and the sandbox-reaping gate all write it, so a gate, build or
 check that died looks there first. The same line goes to the sender's stderr,
 which for the check host is `check-host-v2.log` in its runtime directory,

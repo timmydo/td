@@ -686,8 +686,6 @@ impl Drop for ScratchCleanup {
 pub(crate) enum ScratchReclaim {
     /// No tree there to reclaim.
     Absent,
-    /// No lease beside the tree.
-    NoLease,
     /// The lease is held.
     Leased,
     /// The lease could not be opened or probed, so its owner is unknown.
@@ -697,15 +695,7 @@ pub(crate) enum ScratchReclaim {
     Failed(io::Error),
 }
 
-/// Whether a tree with no lease beside it is a crash to reclaim or an older
-/// concurrent builder's to preserve.
-#[derive(Clone, Copy)]
-pub(crate) enum MissingLease {
-    Preserve,
-    Reclaim,
-}
-
-/// Probe `lease` and reclaim `tree` when nothing holds it.
+/// Probe `lease` and reclaim `tree` when nothing holds it or none is there.
 ///
 /// A held lease is NOT proof of a live owner. `Command`'s fork duplicates every
 /// open descriptor into the child until it execs, and an flock lives on the
@@ -716,11 +706,7 @@ pub(crate) enum MissingLease {
 /// `Leased` as an error. The duplicate only ever ADDS a holder, so the
 /// direction that would matter — a live tree reclaimed under its owner — is not
 /// reachable this way.
-pub(crate) fn reclaim_leased_tree(
-    lease_path: &Path,
-    tree: &Path,
-    missing: MissingLease,
-) -> ScratchReclaim {
+pub(crate) fn reclaim_leased_tree(lease_path: &Path, tree: &Path) -> ScratchReclaim {
     match fs::symlink_metadata(tree) {
         Ok(metadata) if metadata.is_dir() => {}
         // Only a path that is NOT THERE is absent. A file or a symlink wearing
@@ -742,19 +728,17 @@ pub(crate) fn reclaim_leased_tree(
             Err(fs::TryLockError::WouldBlock) => return ScratchReclaim::Leased,
             Err(fs::TryLockError::Error(e)) => return ScratchReclaim::Unreadable(e),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => match missing {
-            MissingLease::Preserve => return ScratchReclaim::NoLease,
-            MissingLease::Reclaim => None,
-        },
+        // A run that crashed before it published a lease.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return ScratchReclaim::Unreadable(e),
     };
     // The lease is HELD across the removal, so nothing can claim the name and
     // recreate the tree under a walk already inside it. A lease that lives IN
     // the tree is the exception: it goes with the tree, so holding it protects
     // nothing, and an unlinked-but-open file defeats the final rmdir on a
-    // filesystem that renames it aside instead (NFS). The caller shaped that
-    // way brackets its whole sweep with the parent coordination lock, so it
-    // has no claimer to race.
+    // filesystem that renames it aside instead (NFS). The caller brackets its
+    // whole sweep with the parent coordination lock, so it has no claimer to
+    // race.
     if lease_path.starts_with(tree) {
         drop(lease);
     }
@@ -775,7 +759,6 @@ pub(crate) fn reclaim_leased_tree(
 pub(crate) struct ScratchSweep {
     pub(crate) reclaimed: usize,
     pub(crate) leased: usize,
-    pub(crate) no_lease: usize,
     pub(crate) unreadable: usize,
     pub(crate) failed: usize,
     /// A sweep that stopped at its own bound has not looked at everything, so
@@ -793,7 +776,6 @@ impl ScratchSweep {
     pub(crate) fn record(&mut self, tree: &Path, outcome: ScratchReclaim) {
         match outcome {
             ScratchReclaim::Absent => {}
-            ScratchReclaim::NoLease => self.no_lease = self.no_lease.saturating_add(1),
             ScratchReclaim::Leased => self.leased = self.leased.saturating_add(1),
             ScratchReclaim::Reclaimed => self.reclaimed = self.reclaimed.saturating_add(1),
             ScratchReclaim::Unreadable(e) => {
@@ -834,108 +816,6 @@ impl ScratchSweep {
 /// keeps failing, so a device erroring under the walk would otherwise spin with
 /// nothing advancing.
 pub(crate) const READDIR_ERROR_LIMIT: usize = 64;
-
-/// Reclaim disk-backed build trees whose builder no longer holds the sibling
-/// lease. The walk follows only the daemon scratch layout and never descends
-/// into output `newstore` trees. A missing lease is preserved for compatibility
-/// with an older concurrently running builder; only scratch created by this
-/// version is eligible for automatic crash recovery.
-///
-/// Crash recovery is best-effort and must never become global daemon
-/// admission: a pathological tree may remain on disk, but it cannot poison
-/// unrelated future requests. Nothing here is an error to a caller, then —
-/// the report is how one says what it left behind rather than discarding the
-/// reason.
-pub(crate) fn sweep_abandoned_build_temps(root: &Path) -> ScratchSweep {
-    struct Frame {
-        depth: usize,
-        errors: usize,
-        /// The directory being enumerated. A `ReadDir` error names no path, and
-        /// a directory the walk cannot finish reading may hide a whole tree —
-        /// so the report needs to say which one. Two frames live at most, so
-        /// this stays constant with directory width.
-        dir: PathBuf,
-        entries: fs::ReadDir,
-    }
-
-    fn reclaim_one(dir: &Path, report: &mut ScratchSweep) {
-        let build_tmp = dir.join("build-tmp");
-        let outcome = reclaim_leased_tree(
-            &dir.join(".build-tmp.lock"),
-            &build_tmp,
-            MissingLease::Preserve,
-        );
-        report.record(&build_tmp, outcome);
-    }
-
-    let mut report = ScratchSweep::default();
-    reclaim_one(root, &mut report);
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(e) => {
-            report.note_unreachable(root, e);
-            return report;
-        }
-    };
-    // The daemon layout is at most two levels below `root`, so at most two
-    // iterators are live at once — the root's and one child's; a depth-2 entry
-    // is reclaimed without being descended into. Both memory and
-    // file-descriptor use therefore stay constant with directory width while
-    // every entry is eventually visited.
-    let mut stack = vec![Frame {
-        depth: 0,
-        errors: 0,
-        dir: root.to_path_buf(),
-        entries,
-    }];
-    while let Some(frame) = stack.last_mut() {
-        let Some(entry) = frame.entries.next() else {
-            stack.pop();
-            continue;
-        };
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => {
-                report.note_unreachable(&frame.dir, e);
-                frame.errors = frame.errors.saturating_add(1);
-                if frame.errors > READDIR_ERROR_LIMIT {
-                    report.truncated = true;
-                    stack.pop();
-                }
-                continue;
-            }
-        };
-        let name = entry.file_name();
-        if matches!(name.to_str(), Some("newstore" | "buildroot" | "build-tmp")) {
-            continue;
-        }
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(e) => {
-                report.note_unreachable(&entry.path(), e);
-                continue;
-            }
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        let depth = frame.depth.saturating_add(1);
-        let path = entry.path();
-        reclaim_one(&path, &mut report);
-        if depth < 2 {
-            match fs::read_dir(&path) {
-                Ok(entries) => stack.push(Frame {
-                    depth,
-                    errors: 0,
-                    dir: path,
-                    entries,
-                }),
-                Err(e) => report.note_unreachable(&path, e),
-            }
-        }
-    }
-    report
-}
 
 /// How long a test waits out the fork-duplicated lease `reclaim_leased_tree`
 /// describes, and how often it re-probes. Orders of magnitude above the window
@@ -3522,157 +3402,6 @@ mod tests {
         fs::set_permissions(root.join("readonly"), fs::Permissions::from_mode(0o500)).unwrap();
         remove_scratch_tree(&root).unwrap();
         assert!(!root.exists());
-    }
-
-    #[test]
-    fn build_scratch_sweep_reclaims_only_unleased_trees() {
-        // Nest this test fixture below the production walk's depth bound. A
-        // daemon-request exercised concurrently by another test may sweep its
-        // own broad scratch root; that must not make this lock-lifetime test
-        // race an unrelated sweeper.
-        let _fixture_root_cleanup =
-            crate::test_temp::TempDir::new("td-build-scratch-sweep").unwrap();
-        let fixture_root = _fixture_root_cleanup.join("fixture");
-        let fixture = fixture_root.join("fixture/a");
-        let root = fixture.join("root");
-        let _ = fs::remove_dir_all(&fixture_root);
-        let stale = root.join("stale");
-        let active = root.join("active");
-        for dir in [&stale, &active] {
-            fs::create_dir_all(dir.join("build-tmp/objects")).unwrap();
-            fs::write(dir.join("build-tmp/objects/file"), b"large tree").unwrap();
-            fs::File::create(dir.join(".build-tmp.lock")).unwrap();
-        }
-        let active_lease = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(active.join(".build-tmp.lock"))
-            .unwrap();
-        active_lease.lock().unwrap();
-
-        // Each wait settles on the ONE thing the fork window can perturb: a
-        // lease that should be free reading as held. Every other outcome is
-        // terminal, so a sweep that fails or half-finishes is judged on its own
-        // report rather than retried until a later sweep tidies up after it —
-        // production sweeps once per request and would never get that chance.
-        // Here one lease is legitimately held, so `leased == 1` is the answer
-        // and `2` is the duplicate.
-        let report = retry_briefly(
-            || sweep_abandoned_build_temps(&root),
-            |report| report.leased == 1,
-        );
-        assert!(
-            !stale.join("build-tmp").exists(),
-            "unleased build tree not reclaimed by one sweep: {report:?}"
-        );
-        assert!(
-            active.join("build-tmp").exists(),
-            "leased build tree reclaimed under its holder: {report:?}"
-        );
-        assert_eq!(report.reclaimed, 1, "one sweep did it: {report:?}");
-        assert_eq!(report.failed, 0, "{report:?}");
-
-        drop(active_lease);
-        let report = retry_briefly(
-            || sweep_abandoned_build_temps(&root),
-            |report| report.leased == 0,
-        );
-        assert!(
-            !active.join("build-tmp").exists(),
-            "released build tree not reclaimed by one sweep: {report:?}"
-        );
-        assert_eq!(report.reclaimed, 1, "one sweep did it: {report:?}");
-        assert_eq!(report.failed, 0, "{report:?}");
-        let _ = fs::remove_dir_all(fixture_root);
-    }
-
-    #[test]
-    fn scratch_sweep_names_a_layout_it_cannot_reclaim() {
-        // A FILE wearing a build tree's name is not a tree, so the sweep does
-        // not remove it — but a corrupt layout left in silence is the thing
-        // this report exists to prevent, so it is counted and named.
-        let _root_cleanup = crate::test_temp::TempDir::new("td-build-scratch-foreign").unwrap();
-        let root = _root_cleanup.join("fixture");
-        let _ = fs::remove_dir_all(&root);
-        let odd = root.join("odd");
-        fs::create_dir_all(&odd).unwrap();
-        fs::write(odd.join("build-tmp"), b"not a tree").unwrap();
-        // No lease file: the layout is refused before one would be opened.
-
-        let report = sweep_abandoned_build_temps(&root);
-
-        assert!(odd.join("build-tmp").is_file(), "{report:?}");
-        assert_eq!(report.reclaimed, 0, "{report:?}");
-        assert_eq!(report.unreadable, 1, "{report:?}");
-        assert!(report.incomplete(), "{report:?}");
-        assert_eq!(
-            report
-                .first_unreadable
-                .as_ref()
-                .map(|(path, _)| path.clone()),
-            Some(odd.join("build-tmp")),
-            "the report names the path it could not reclaim: {report:?}"
-        );
-        assert!(
-            report.first_failure.is_none(),
-            "nothing was removed: {report:?}"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn overdeep_scratch_cannot_poison_unrelated_recovery() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let _root_cleanup = crate::test_temp::TempDir::new("td-build-scratch-depth").unwrap();
-        let root = _root_cleanup.join("fixture");
-        let _ = fs::remove_dir_all(&root);
-        let poison = root.join("poison");
-        let mut deep = poison.join("build-tmp");
-        let mut created = Vec::new();
-        for _ in 0..(128 + 2) {
-            deep = deep.join("d");
-            created.push(deep.clone());
-        }
-        fs::create_dir_all(&deep).unwrap();
-        fs::write(deep.join("artifact"), b"bytes").unwrap();
-        fs::File::create(poison.join(".build-tmp.lock")).unwrap();
-        if let Some(blocked) = created.last() {
-            fs::set_permissions(blocked, fs::Permissions::from_mode(0o000)).unwrap();
-        }
-        let healthy = root.join("healthy");
-        fs::create_dir_all(healthy.join("build-tmp")).unwrap();
-        fs::File::create(healthy.join(".build-tmp.lock")).unwrap();
-        let opaque = root.join("opaque");
-        fs::create_dir_all(opaque.join("nested/build-tmp")).unwrap();
-        fs::set_permissions(&opaque, fs::Permissions::from_mode(0o000)).unwrap();
-
-        let report = sweep_abandoned_build_temps(&root);
-
-        assert!(
-            !healthy.join("build-tmp").exists(),
-            "an unreachable tree must not block an unrelated reclaim: {report:?}"
-        );
-        assert!(!poison.join("build-tmp").exists(), "{report:?}");
-        // `opaque` denies the stat of its own `build-tmp`, and a directory the
-        // sweep cannot even look into is the case the report exists for: it is
-        // counted and named, never folded into "nothing there". Root ignores
-        // the mode bits, so the claim is only made where the denial is real.
-        let denied = matches!(
-            fs::symlink_metadata(opaque.join("build-tmp")),
-            Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied
-        );
-        if denied {
-            assert!(
-                report.unreadable > 0 && report.first_unreadable.is_some(),
-                "an unreadable scratch is reported, not silently skipped: {report:?}"
-            );
-        }
-        for dir in created.iter().rev() {
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        }
-        let _ = fs::set_permissions(&opaque, fs::Permissions::from_mode(0o700));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

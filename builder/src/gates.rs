@@ -635,7 +635,7 @@ fn gate_timeout_budget(
 // ---------------------------------------------------------------------------
 // The per-user memory-token pool.
 
-/// Every hosted check, gate, and persistent-daemon build contends on the same
+/// Every hosted check and gate contends on the same
 /// rootless token files created by the user's lazy check host.
 struct SlotPool {
     standard: usize,
@@ -658,7 +658,6 @@ impl SlotPool {
             || matches!(
                 name,
                 BUILD_RECIPES
-                    | "daemon-budget"
                     | "sandbox-hardening"
                     | "store-add"
                     | "store-add-referenced"
@@ -990,7 +989,6 @@ fn run_gate(
     tree_mem_mib: u64,
     timeout_secs: u64,
     job_budget_bytes: u64,
-    grant_held: bool,
 ) -> Outcome {
     let mut logf = match std::fs::File::create(log_path) {
         Ok(f) => f,
@@ -1023,22 +1021,6 @@ fn run_gate(
         }
     };
     let borrowed_file = log_path.with_extension("borrowed");
-    let gate_request_lock = if grant_held {
-        match crate::check_memory::create_gate_request_lock() {
-            Ok(path) => Some(path),
-            Err(e) => {
-                let _ = writeln!(
-                    logf,
-                    "gate-run: FAIL: gate {}: cannot create daemon-request lease: {e}",
-                    g.name
-                );
-                timing_event(timing, &g.name, "END");
-                return Outcome::Failed;
-            }
-        }
-    } else {
-        None
-    };
     let outcome = (|| {
         let (out, err) = match (logf.try_clone(), logf.try_clone()) {
             (Ok(o), Ok(e)) => (o, e),
@@ -1111,15 +1093,6 @@ fn run_gate(
             )
             .stdout(std::process::Stdio::from(out))
             .stderr(std::process::Stdio::from(err));
-        if grant_held {
-            cmd.env(crate::check_memory::GATE_GRANT_HELD_ENV, "1");
-            if let Some(path) = &gate_request_lock {
-                cmd.env(crate::check_memory::GATE_REQUEST_LOCK_ENV, path);
-            }
-        } else {
-            cmd.env_remove(crate::check_memory::GATE_GRANT_HELD_ENV);
-            cmd.env_remove(crate::check_memory::GATE_REQUEST_LOCK_ENV);
-        }
         if !g.specs.is_empty() {
             cmd.env("TD_GATE_SPECS", g.specs.join(" "));
         }
@@ -1479,9 +1452,6 @@ fn run_gate(
             }
         }
     })();
-    if let Some(path) = gate_request_lock {
-        let _ = std::fs::remove_file(path);
-    }
     let _ = std::fs::remove_file(&borrowed_file);
     let _ = std::fs::remove_file(borrowed_file.with_extension("borrowed.tmp"));
     timing_event(timing, &g.name, "END");
@@ -1672,8 +1642,7 @@ impl RunCfg {
 }
 
 /// True when a node takes a per-user memory grant. Only sub-five-second cheap
-/// gates bypass the pool. A daemon request launched by a granted gate reuses
-/// this grant, so build gates remain accounted without double-counting.
+/// gates bypass the pool.
 fn takes_slot(g: &Gate) -> bool {
     !g.pools.contains(&Pool::Cheap)
 }
@@ -1880,7 +1849,6 @@ fn run_selected(set: &GateSet, selected: &HashSet<usize>, cfg: &RunCfg) -> Resul
                         durations.get(&g.name).copied(),
                     ),
                     job_budget_bytes,
-                    slot_hold.is_some(),
                 );
                 print_gate_output(
                     &g.name,
@@ -2580,7 +2548,7 @@ mod tests {
         // too) — these guard against ACCIDENTAL loss, so slack beyond the deliberate
         // retirement just lets a future PR silently drop more gates unnoticed.
         assert!(
-            heavy.len() >= 16,
+            heavy.len() >= 15,
             "heavy pool shrank below the retirement floor: {}",
             heavy.len()
         );

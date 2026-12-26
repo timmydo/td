@@ -19,7 +19,7 @@
 //! engine-crate or builder engine source spells a hyphenated verb or applet
 //! in `no_recipe_or_engine_source_spells_a_host_only_verb`.
 //! A helper both sides need lives on the engine side and the host imports it:
-//! the repo root in `repo.rs`, the daemon dir in `build_daemon.rs`, the lock
+//! the repo root in `repo.rs`, the shared build area in `stage0.rs`, the lock
 //! checksums in `cargo_lock.rs`, the CPU count in `check_memory.rs`, the host
 //! cargo build in `host_bin.rs`, the unprovisioned signal in the engine
 //! crate's `exit`.
