@@ -62,9 +62,8 @@ command s6_noticed(account bytes(16), completed time?, notification u8,
                 'me@example.org', 0, 99999999999, 1, $completed,
                 $notification,
                 case when $notification = 2 then x else null end, 5);
-        insert submission_routes (account, submission_id, route_name, destination)
-            values ($account, x, 'smtp',
-                x'd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0');
+        insert submission_routes (account, submission_id, route_name)
+            values ($account, x, 'smtp');
     }
 }
 command s6_replies(account bytes(16), submission bytes(16), ordinal u32,
@@ -128,7 +127,6 @@ fn with_world(
 type Call = (&'static str, Vec<A>);
 
 const ROUTE: &str = "smtp";
-const DEST: u8 = 0xD0;
 const BOOT: u8 = 0xA1;
 const OPER: u8 = 0xA2;
 const SUB: u8 = 0x90;
@@ -139,10 +137,6 @@ const BODY: &[u8] = b"body";
 
 fn acct() -> A {
     a(id(ACCOUNT))
-}
-
-fn dest(n: u8) -> V {
-    bytes(n, 32)
 }
 
 fn digest(n: u8) -> V {
@@ -219,7 +213,6 @@ fn begin_reserved(old: u64, at: i64, reserved: Option<u8>) -> Call {
             acct(),
             u(old),
             s(ROUTE),
-            a(dest(DEST)),
             u(1),
             a(id(VERSION)),
             u(1),
@@ -237,7 +230,6 @@ fn relay_hold(at: i64) -> Call {
         vec![
             acct(),
             s(ROUTE),
-            a(dest(DEST)),
             u(1),
             a(id(VERSION)),
             u(1),
@@ -258,7 +250,6 @@ fn seed_owner(m: &mut Mta<'_>, e: &mut Eng<'_>, last: i64) {
             vec![
                 acct(),
                 s(ROUTE),
-                a(dest(DEST)),
                 u(1),
                 a(id(BOOT)),
                 a(id(OPER)),
@@ -269,7 +260,7 @@ fn seed_owner(m: &mut Mta<'_>, e: &mut Eng<'_>, last: i64) {
     ));
 }
 
-/// s5_submission: `count` recipients, routed to ROUTE and DEST.
+/// s5_submission: `count` recipients, routed to ROUTE.
 fn submission(n: V, count: u64, expires: i64, completed: Option<i64>, notification: u64) -> Call {
     (
         "s5_submission",
@@ -726,7 +717,6 @@ fn expire_call(next: u64, sub: V, at: i64, attempt: Option<u8>, os: &[u32]) -> C
             u(next),
             a(sub),
             s(ROUTE),
-            a(dest(DEST)),
             t(at),
             attempt.map_or(null(), |x| a(id(x))),
             ordinals(os),
@@ -1059,14 +1049,14 @@ fn an_expiry_s_guards_refuse_and_apply_nothing() {
         let other = |n: u8, os: &[u32]| expiry_txn(10, 0x61, id(n), at, os);
         let cases = vec![
             (
-                "another destination",
+                "another route",
                 with(
                     base(),
                     1,
                     arg(
                         expire_call(11, sub.clone(), at, None, &[0, 3]),
-                        4,
-                        a(dest(0xD1)),
+                        3,
+                        s("other"),
                     ),
                 ),
                 call1(m, "missing"),
@@ -1724,15 +1714,8 @@ fn expiry_receipts_and_the_token_are_postgres_s() {
 }
 
 /// One expiry candidate's seed: its id, expires_at, completion, route,
-/// destination and recipients' (state, next) pairs.
-type Seeded = (
-    V,
-    i64,
-    Option<i64>,
-    &'static str,
-    u8,
-    Vec<(u64, Option<i64>)>,
-);
+/// and recipients' (state, next) pairs.
+type Seeded = (V, i64, Option<i64>, &'static str, Vec<(u64, Option<i64>)>);
 
 /// A recipient of `sub` at `ordinal` in `state`, `next` its retry.
 fn in_state(sub: V, ordinal: u64, state: u64, next: Option<i64>) -> Call {
@@ -1775,7 +1758,7 @@ fn td_page(
     at: i64,
     cursor: Option<&(i64, V)>,
 ) -> (Vec<(i64, V)>, usize) {
-    let route = [acct(), s(ROUTE), a(dest(DEST))];
+    let route = [acct(), s(ROUTE)];
     let mut rows = vec![];
     let mut cuts = 0;
     let lower = match cursor {
@@ -1820,35 +1803,25 @@ fn expiry_candidates_are_postgres_s() {
                 NOW - 1_000 + i64::from(i / 3),
                 None,
                 ROUTE,
-                DEST,
                 rs,
             ));
         }
         // The least id, due first; one due exactly at the cutoff and one a
-        // millisecond after; completed; another route and destination.
+        // millisecond after; completed; another route.
         seeds.push((
             V::By(vec![0; 16]),
             NOW - 2_000,
             None,
             ROUTE,
-            DEST,
             vec![(1, Some(NOW))],
         ));
-        seeds.push((nid(200, 0x51), at, None, ROUTE, DEST, vec![(1, Some(NOW))]));
-        seeds.push((
-            nid(201, 0x51),
-            at + 1,
-            None,
-            ROUTE,
-            DEST,
-            vec![(1, Some(NOW))],
-        ));
+        seeds.push((nid(200, 0x51), at, None, ROUTE, vec![(1, Some(NOW))]));
+        seeds.push((nid(201, 0x51), at + 1, None, ROUTE, vec![(1, Some(NOW))]));
         seeds.push((
             nid(202, 0x51),
             NOW - 900,
             Some(NOW - 1),
             ROUTE,
-            DEST,
             vec![(1, Some(NOW))],
         ));
         seeds.push((
@@ -1856,18 +1829,9 @@ fn expiry_candidates_are_postgres_s() {
             NOW - 900,
             None,
             "other",
-            DEST,
             vec![(1, Some(NOW))],
         ));
-        seeds.push((
-            nid(204, 0x51),
-            NOW - 900,
-            None,
-            ROUTE,
-            0xD1,
-            vec![(1, Some(NOW))],
-        ));
-        for (n, expires, completed, route, d, rs) in &seeds {
+        for (n, expires, completed, route, rs) in &seeds {
             let mut calls = vec![(
                 "s2_submissions",
                 vec![
@@ -1877,7 +1841,6 @@ fn expiry_candidates_are_postgres_s() {
                     t(*expires),
                     completed.map_or(null(), t),
                     s(route),
-                    a(dest(*d)),
                     ids_of(std::slice::from_ref(n)),
                 ],
             )];
@@ -1903,7 +1866,6 @@ fn expiry_candidates_are_postgres_s() {
                         t(NOW - 5_000),
                         null(),
                         s("other"),
-                        a(dest(DEST)),
                         nids(lo..lo + 950, 0x4F),
                     ],
                 )],
@@ -1913,11 +1875,10 @@ fn expiry_candidates_are_postgres_s() {
         // The model: scan's WHERE over the seeds, ORDER BY expires_at, id.
         let mut all: Vec<(i64, V)> = seeds
             .iter()
-            .filter(|(_, expires, completed, route, d, rs)| {
+            .filter(|(_, expires, completed, route, rs)| {
                 completed.is_none()
                     && *expires <= at
                     && *route == ROUTE
-                    && *d == DEST
                     && rs
                         .iter()
                         .any(|(st, next)| matches!(st, 1..=3) || (*st == 7 && next.is_some()))
@@ -2100,7 +2061,6 @@ fn a_cancel_writes_what_postgres_writes() {
                 V::N,
                 V::U(5),
                 txt(ROUTE),
-                dest(DEST),
             ]]
         );
         let before = recipients_of(m, e, sub.clone());
@@ -2578,7 +2538,6 @@ fn a_retirement_writes_what_postgres_writes() {
                     t(LATE),
                     t(NOW - 5),
                     s(ROUTE),
-                    a(dest(DEST)),
                     ids(&[n]),
                 ],
             )
@@ -2706,7 +2665,6 @@ fn a_retirement_passes_an_attempt_reclaimed_since_its_snapshot() {
                         t(LATE),
                         t(NOW - 5),
                         s(ROUTE),
-                        a(dest(DEST)),
                         ids(&[0x80]),
                     ],
                 ),
@@ -2757,7 +2715,6 @@ fn a_retirement_s_guards_refuse_and_apply_nothing() {
                     t(LATE),
                     t(NOW - 5),
                     s(ROUTE),
-                    a(dest(DEST)),
                     ids(&[n]),
                 ],
             )

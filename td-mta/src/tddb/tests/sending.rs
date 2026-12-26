@@ -48,16 +48,13 @@ fn queued(site: &Site, submission: &str) -> Queued {
     let mut db = connect(&site.mail, &site.run, Role::Owner, &site.budget);
     let (blob, from, count) = td_mta_schema::snapshot::service(&mut db, 5000, &site.epoch, |db| {
         td_mta_schema::snapshot::singleton(db, "cancel_submission", &args, |row| {
-            match (row.get(3), row.get(4), row.get(7), row.get(12), row.get(13)) {
+            match (row.get(3), row.get(4), row.get(7), row.get(12)) {
                 (
                     Some(Value::Bytes(blob)),
                     Some(Value::Text(from)),
                     Some(Value::Uint(count)),
                     Some(Value::Text("smarthost")),
-                    Some(Value::Bytes(to)),
-                ) if to == crate::tddb::service::DESTINATION => {
-                    Ok((blob.to_vec(), from.to_owned(), count))
-                }
+                ) => Ok((blob.to_vec(), from.to_owned(), count)),
                 other => panic!("{other:?}"),
             }
         })

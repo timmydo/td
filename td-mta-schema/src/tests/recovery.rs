@@ -35,10 +35,9 @@ command s8_rebarrier() for owner {
 }
 command s8_held_owners(account bytes(16), routes [text(64); 1024]) for owner {
     for route in $routes {
-        insert route_owners (account, route_name, destination, generation,
+        insert route_owners (account, route_name, generation,
                 owner_boot, operation, last_clock, expires_at)
             values ($account, route,
-                x'6666666666666666666666666666666666666666666666666666666666666666',
                 1, x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
                 x'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2', 10, 99999999);
     }
@@ -87,10 +86,9 @@ command s8_recipients(account bytes(16), submission bytes(16), state u8,
     }
 }
 command s8_owner(account bytes(16), route text(64), boot bool) for owner {
-    insert route_owners (account, route_name, destination, generation,
+    insert route_owners (account, route_name, generation,
             owner_boot, operation, last_clock, expires_at)
         values ($account, $route,
-            x'6666666666666666666666666666666666666666666666666666666666666666',
             1, case when $boot then x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1' else null end,
             case when $boot then x'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2' else null end,
             10, case when $boot then 99999999 else null end);
@@ -99,12 +97,12 @@ command s8_attempts(account bytes(16), active bool, route text(64),
                     ids [bytes(16); 1024]) for owner {
     for x in $ids {
         insert submission_attempts (account, attempt_id, request_digest,
-                submission_id, route_name, destination, owner_boot,
+                submission_id, route_name, owner_boot,
                 owner_operation, generation, prepared_at, ordinals,
                 old_sequence, new_sequence, active)
             values ($account, x,
                 x'9999999999999999999999999999999999999999999999999999999999999999',
-                x, $route, x'd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0',
+                x, $route,
                 x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
                 x'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2', 1, 5, x'00000000', 1, 2,
                 $active);

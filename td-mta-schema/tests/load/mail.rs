@@ -20,10 +20,6 @@ pub const ROUTE: &str = "default";
 const TIME_MIN: i64 = i64::MIN;
 const TIME_MAX: i64 = i64::MAX;
 
-pub fn destination() -> [u8; 32] {
-    td_db::checksum::sha256(b"smtp.example.com")
-}
-
 /// What every client shares: the plan new messages are drawn from and
 /// the counters that keep ids fresh across crashes.
 pub struct Shared {
@@ -1212,7 +1208,6 @@ pub fn send(c: &mut Conn<'_>, sh: &Shared, r: &mut Rng, stats: &Stats) -> Result
                     by(&digest),
                     s("me@example.net"),
                     s(ROUTE),
-                    by(&destination()),
                     u(1 << 40),
                     u(1 << 32),
                     u(1 << 40),
@@ -1239,9 +1234,9 @@ fn own_route(c: &mut Conn<'_>, sh: &Shared, mut rotate: bool) -> Result<Option<u
             Some(r) => {
                 let g = r[0].u();
                 let mine = r[1] == V::By(boot.to_vec()) && r[2] == V::By(op.to_vec());
-                let live = matches!(r[5], V::T(x) if x > now);
+                let live = matches!(r[4], V::T(x) if x > now);
                 if mine && live && !rotate {
-                    if matches!(r[5], V::T(x) if x > now + 10_000) {
+                    if matches!(r[4], V::T(x) if x > now + 10_000) {
                         return Ok(Some(g));
                     }
                     Txn::new(Role::Relay).call(
@@ -1249,7 +1244,6 @@ fn own_route(c: &mut Conn<'_>, sh: &Shared, mut rotate: bool) -> Result<Option<u
                         vec![
                             acct(),
                             s(ROUTE),
-                            by(&destination()),
                             u(g),
                             by(&boot),
                             by(&op),
@@ -1260,14 +1254,7 @@ fn own_route(c: &mut Conn<'_>, sh: &Shared, mut rotate: bool) -> Result<Option<u
                 } else if mine && live {
                     Txn::new(Role::Relay).call(
                         "route_release",
-                        vec![
-                            acct(),
-                            s(ROUTE),
-                            by(&destination()),
-                            u(g),
-                            by(&boot),
-                            by(&op),
-                        ],
+                        vec![acct(), s(ROUTE), u(g), by(&boot), by(&op)],
                     )
                 } else if live {
                     // Another incarnation's lease: wait it out.
@@ -1313,7 +1300,6 @@ fn claim_txn(old: u64, boot: [u8; 16], op: [u8; 16]) -> Txn {
         vec![
             acct(),
             s(ROUTE),
-            by(&destination()),
             u(old),
             by(&boot),
             by(&op),
@@ -1335,7 +1321,6 @@ fn relay_begin(
         acct(),
         u(seq),
         s(ROUTE),
-        by(&destination()),
         u(1),
         by(&VERSION),
         u(g),
@@ -1408,7 +1393,6 @@ pub fn relay(c: &mut Conn<'_>, sh: &Shared, stats: &Stats) -> Result<bool, Fail>
             &[
                 acct(),
                 s(ROUTE),
-                by(&destination()),
                 t(now),
                 A::Arr(vec![V::U(1), V::U(3)]),
                 t(now),
@@ -1440,7 +1424,6 @@ pub fn relay(c: &mut Conn<'_>, sh: &Shared, stats: &Stats) -> Result<bool, Fail>
                 u(1),
                 by(&VERSION),
                 s(ROUTE),
-                by(&destination()),
                 u(g),
                 by(&owner.0),
                 by(&owner.1),
@@ -1535,7 +1518,6 @@ fn advance(
                     by(&sub),
                     by(&attempt),
                     s(ROUTE),
-                    by(&destination()),
                     u(g),
                     by(&boot),
                     by(&op),
@@ -1627,7 +1609,6 @@ fn recover(
                 by(&sub),
                 by(&attempt),
                 s(ROUTE),
-                by(&destination()),
                 A::V(row[9].clone()),
                 A::V(row[7].clone()),
                 A::V(row[8].clone()),

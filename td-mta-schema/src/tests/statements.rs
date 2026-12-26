@@ -136,20 +136,19 @@ command seed_usage(account bytes(16), body u64, blobs u64, queue u64,
             queue_bytes, queue_submissions)
         values ($account, $body, $blobs, 0, $queue, $submissions);
 }
-command seed_owner(account bytes(16), route text(64), destination bytes(32),
+command seed_owner(account bytes(16), route text(64),
                    generation u64, boot bytes(16)?, operation bytes(16)?,
                    last time, expires time?) for owner {
-    insert route_owners (account, route_name, destination, generation,
+    insert route_owners (account, route_name, generation,
             owner_boot, operation, last_clock, expires_at)
-        values ($account, $route, $destination, $generation, $boot,
+        values ($account, $route, $generation, $boot,
             $operation, $last, $expires);
 }
 command seed_owners(account bytes(16), routes [text(64); 1024]) for owner {
     for route in $routes {
-        insert route_owners (account, route_name, destination, generation,
+        insert route_owners (account, route_name, generation,
                 last_clock)
             values ($account, route,
-                x'6666666666666666666666666666666666666666666666666666666666666666',
                 1, 0);
     }
 }
@@ -246,7 +245,7 @@ query dump_submission(account bytes(16), id bytes(16)) for owner {
     from submissions where account = $account and id = $id
 }
 query dump_route(account bytes(16), id bytes(16)) for owner {
-    select route_name, destination from submission_routes
+    select route_name from submission_routes
     where account = $account and submission_id = $id
 }
 query dump_recipients(account bytes(16), id bytes(16)) for owner {
@@ -275,7 +274,7 @@ query attempt_reservation(account bytes(16), attempt bytes(16))
     where account = $account and attempt_id = $attempt
 }
 query expiry_candidates_tie(account bytes(16), route text(64),
-                            destination bytes(32), expires time,
+                            expires time,
                             after bytes(16))
         for owner {
     select s.id, s.expires_at from submissions as s using submissions_expiry
@@ -283,7 +282,7 @@ query expiry_candidates_tie(account bytes(16), route text(64),
         and s.completed_at is null
         and exists(select submission_id from submission_routes as r
             where r.account = $account and r.submission_id = s.id
-                and r.route_name = $route and r.destination = $destination)
+                and r.route_name = $route)
         and exists(select ordinal from recipients as p using recipients_pending
             where p.account = $account and p.submission_id = s.id
                 and (state in (1, 2, 3)
@@ -1745,10 +1744,6 @@ fn a_publication_s_guards_refuse_and_apply_nothing() {
 
 const ROUTE: &str = "smtp";
 
-fn dest() -> V {
-    bytes(0xD0, 32)
-}
-
 /// A claimant's identity: boot and claim operation.
 #[derive(Clone, Copy)]
 struct Claimant {
@@ -1778,7 +1773,6 @@ fn claim(route: &str, old: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
         vec![
             a(id(ACCOUNT)),
             s(route),
-            a(dest()),
             u(old),
             a(id(c.boot)),
             a(id(c.op)),
@@ -1794,7 +1788,6 @@ fn renew(generation: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
         vec![
             a(id(ACCOUNT)),
             s(ROUTE),
-            a(dest()),
             u(generation),
             a(id(c.boot)),
             a(id(c.op)),
@@ -1810,7 +1803,6 @@ fn release(generation: u64, c: Claimant) -> Vec<(&'static str, Vec<A>)> {
         vec![
             a(id(ACCOUNT)),
             s(ROUTE),
-            a(dest()),
             u(generation),
             a(id(c.boot)),
             a(id(c.op)),
@@ -1833,7 +1825,7 @@ fn repeated_route_claims_need_no_mail_receipt_slots() {
         let request = |generation: u64| {
             let mut calls = claim(ROUTE, generation - 1, A_);
             let operation = receipt_op(generation as u16);
-            calls[0].1[5] = a(operation.clone());
+            calls[0].1[4] = a(operation.clone());
             let op: [u8; 16] = operation.by().try_into().unwrap();
             (op, calls)
         };
@@ -1844,7 +1836,7 @@ fn repeated_route_claims_need_no_mail_receipt_slots() {
                 grant(generation, NOW)
             );
             let mut done = release(generation, A_);
-            done[0].1[5] = a(V::By(op.to_vec()));
+            done[0].1[4] = a(V::By(op.to_vec()));
             ok(m.txn(e, RELAY, &done));
         }
         for generation in [1, 1100] {
@@ -2082,7 +2074,6 @@ fn route_claims_check_the_clock_and_the_policy() {
                 vec![
                     a(id(ACCOUNT)),
                     s(route),
-                    a(dest()),
                     u(4),
                     lease(0xC1),
                     lease(0xC2),
@@ -2157,7 +2148,6 @@ fn publish_call(
             a(bytes(0x77, 32)),
             s("me@example.org"),
             s(ROUTE),
-            a(dest()),
             u(body_cap),
             u(100),
             u(1 << 30),
@@ -2254,10 +2244,7 @@ fn a_submission_publishes_its_rows_and_wakes_the_relay() {
                 V::U(11),
             ]]
         );
-        assert_eq!(
-            m.query(e, OWNER, "dump_route", &sub),
-            [vec![txt(ROUTE), dest()]]
-        );
+        assert_eq!(m.query(e, OWNER, "dump_route", &sub), [vec![txt(ROUTE)]]);
         let rcpt = |n: u64, addr: &str| {
             vec![
                 V::U(n),

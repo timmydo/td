@@ -62,7 +62,7 @@ impl Owner<'_> {
                 let args = [Arg::Value(Value::Bytes(account.as_bytes()))];
                 let mut held = false;
                 rows(db, "route_health_keys", &args, |row| {
-                    held |= row.get(4) != Some(Value::Null) && uint(row, 4)? >= selected;
+                    held |= row.get(3) != Some(Value::Null) && uint(row, 3)? >= selected;
                     Ok(())
                 })?;
                 queue.held += usize::from(held);

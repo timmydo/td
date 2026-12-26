@@ -15,7 +15,6 @@ pub(crate) struct Owner {
     pub generation: u64,
     pub boot: Option<BootId>,
     pub operation: Option<RouteClaimId>,
-    pub destination: [u8; 32],
     pub last_clock: i64,
     pub expires_at: Option<i64>,
 }
@@ -43,7 +42,6 @@ impl Owner {
         &self,
         boot: BootId,
         operation: RouteClaimId,
-        destination: &[u8; 32],
         generation: u64,
         now: i64,
         unexpired: bool,
@@ -54,7 +52,6 @@ impl Owner {
         if self.generation != generation
             || self.boot != Some(boot)
             || self.operation != Some(operation)
-            || self.destination != *destination
             || (unexpired && self.expires_at.is_none_or(|expiry| expiry <= now))
         {
             return Err(Refusal::Stale);
@@ -74,7 +71,6 @@ mod tests {
             generation: 7,
             boot: Some(boot),
             operation: Some(operation),
-            destination: [3; 32],
             last_clock: 10,
             expires_at: Some(20),
         };
@@ -83,17 +79,17 @@ mod tests {
         assert_eq!(Owner::successor(Some(&owner), 9), Err(Refusal::Clock));
         assert_eq!(Owner::successor(Some(&owner), 19), Err(Refusal::Busy));
         assert_eq!(Owner::successor(Some(&owner), 20), Ok(8));
-        let check = |now, unexpired| owner.current(boot, operation, &[3; 32], 7, now, unexpired);
+        let check = |now, unexpired| owner.current(boot, operation, 7, now, unexpired);
         assert_eq!(check(9, false), Err(Refusal::Clock));
         assert_eq!(check(19, true), Ok(()));
         assert_eq!(check(20, true), Err(Refusal::Stale));
         assert_eq!(check(20, false), Ok(()));
         assert_eq!(
-            owner.current(boot, operation, &[4; 32], 7, 19, true),
+            owner.current(boot, RouteClaimId::from_bytes([3; 16]), 7, 19, true),
             Err(Refusal::Stale)
         );
         assert_eq!(
-            owner.current(boot, operation, &[3; 32], 8, 19, true),
+            owner.current(boot, operation, 8, 19, true),
             Err(Refusal::Stale)
         );
         owner.boot = None;

@@ -84,7 +84,7 @@ command s2_change(account bytes(16), sequence u64, operation u32, kind u8,
 }
 command s2_submissions(account bytes(16), blob bytes(16), send time,
                        expires time, completed time?, route text(64),
-                       destination bytes(32), ids [bytes(16); 1024])
+                       ids [bytes(16); 1024])
         for owner {
     for x in $ids {
         insert submissions (account, id, email_id, thread_id, identity_id,
@@ -92,8 +92,8 @@ command s2_submissions(account bytes(16), blob bytes(16), send time,
                 recipient_count, completed_at, notification, changed)
             values ($account, x, x, x, x, $blob, 'me@example.org', $send,
                 $expires, 1, $completed, 0, 5);
-        insert submission_routes (account, submission_id, route_name, destination)
-            values ($account, x, $route, $destination);
+        insert submission_routes (account, submission_id, route_name)
+            values ($account, x, $route);
     }
 }
 command s2_recipient(account bytes(16), submission bytes(16), ordinal u32,
@@ -134,13 +134,12 @@ command s2_attempts(account bytes(16), submission bytes(16), route text(64),
                     active bool, ids [bytes(16); 1024]) for owner {
     for x in $ids {
         insert submission_attempts (account, attempt_id, request_digest,
-                submission_id, route_name, destination, owner_boot,
+                submission_id, route_name, owner_boot,
                 owner_operation, generation, prepared_at, ordinals,
                 old_sequence, new_sequence, active)
             values ($account, x,
                 x'9999999999999999999999999999999999999999999999999999999999999999',
                 $submission, $route,
-                x'd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0',
                 x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
                 x'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2', 1, 0, x'00000000', 1, 2,
                 $active);
@@ -294,7 +293,7 @@ query d2_recipients(account bytes(16)) for owner {
 }
 query d2_attempts(account bytes(16)) for owner {
     select attempt_id, request_digest, submission_id, route_name,
-        destination, owner_boot, owner_operation, generation, prepared_at,
+        owner_boot, owner_operation, generation, prepared_at,
         ordinals, old_sequence, new_sequence, active
     from submission_attempts where account = $account
     order by key limit 4096
@@ -1709,15 +1708,11 @@ const FRESH: [u64; 2] = [1, 1];
 const RETRY: [u64; 2] = [3, 7];
 const LATE: i64 = NOW + 10_000_000;
 
-fn dest(n: u8) -> V {
-    bytes(n, 32)
-}
-
 fn states(st: [u64; 2]) -> A {
     A::Arr(st.iter().map(|&x| V::U(x)).collect())
 }
 
-/// Submissions `ids` on `route` to `dest`, each with one recipient
+/// Submissions `ids` on `route`, each with one recipient
 /// unless `bare`.
 #[allow(clippy::too_many_arguments)]
 fn submissions(
@@ -1728,7 +1723,6 @@ fn submissions(
     expires: i64,
     completed: Option<i64>,
     route: &str,
-    to: u8,
 ) {
     for chunk in ids.chunks(512) {
         ok(m.txn(
@@ -1743,7 +1737,6 @@ fn submissions(
                     t(expires),
                     completed.map_or(null(), t),
                     s(route),
-                    a(dest(to)),
                     arr(chunk),
                 ],
             )],
@@ -1779,12 +1772,11 @@ fn recipient(
     ));
 }
 
-/// A submission of the due model: its id, route, destination, send and
+/// A submission of the due model: its id, route, send and
 /// expiry times, completion, and recipients (state, next).
 struct Sub {
     id: V,
     route: &'static str,
-    to: u8,
     send: i64,
     expires: i64,
     completed: bool,
@@ -1797,7 +1789,7 @@ struct Sub {
 fn pg_due(subs: &[Sub], now: i64, st: [u64; 2], after: Option<(i64, V)>) -> Vec<(i64, V)> {
     let mut out: Vec<(i64, V)> = subs
         .iter()
-        .filter(|x| x.route == ROUTE && x.to == 0xD0 && !x.completed)
+        .filter(|x| x.route == ROUTE && !x.completed)
         .filter(|x| x.send <= now && x.expires > now)
         .filter_map(|x| {
             x.rcpts
@@ -1829,7 +1821,6 @@ fn tdb_due(
         let args = vec![
             a(id(ACCOUNT)),
             s(ROUTE),
-            a(dest(0xD0)),
             t(now),
             states(st),
             t(from.0),
@@ -1878,7 +1869,6 @@ fn the_due_scan_is_postgres_s_grouped_query() {
                 sub.expires,
                 sub.completed.then_some(now - 1),
                 sub.route,
-                sub.to,
             );
             for (n, (state, next)) in sub.rcpts.iter().enumerate() {
                 recipient(m, e, &sub.id, n as u64, *state, *next);
@@ -1888,7 +1878,6 @@ fn the_due_scan_is_postgres_s_grouped_query() {
         let sub = |n: u8, rcpts: Vec<(u64, Option<i64>)>| Sub {
             id: id(0x80 + n),
             route: ROUTE,
-            to: 0xD0,
             send: 0,
             expires: LATE,
             completed: false,
@@ -1961,21 +1950,13 @@ fn the_due_scan_is_postgres_s_grouped_query() {
                 ..sub(9, vec![(1, Some(now - 5))])
             },
         );
-        // Another route; the route at another destination.
+        // Another route.
         add(
             m,
             e,
             Sub {
                 route: "other",
                 ..sub(10, vec![(1, Some(now - 5))])
-            },
-        );
-        add(
-            m,
-            e,
-            Sub {
-                to: 0xD1,
-                ..sub(11, vec![(1, Some(now - 5))])
             },
         );
         // A hundred retry rows ahead of a fresh one in the index: the
@@ -2015,7 +1996,7 @@ fn the_due_scan_is_postgres_s_grouped_query() {
         // due ones: the scan cuts pages, and a page of 256 continues
         // from its last id.
         let done: Vec<V> = (0..300).map(|n| nid(n, 0x10)).collect();
-        submissions(m, e, &done, 0, LATE, Some(now - 1), ROUTE, 0xD0);
+        submissions(m, e, &done, 0, LATE, Some(now - 1), ROUTE);
         for chunk in done.chunks(150) {
             ok(m.txn(
                 e,
@@ -2024,7 +2005,7 @@ fn the_due_scan_is_postgres_s_grouped_query() {
             ));
         }
         let due: Vec<V> = (0..300).map(|n| nid(300 + n, 0x11)).collect();
-        submissions(m, e, &due, 0, LATE, None, ROUTE, 0xD0);
+        submissions(m, e, &due, 0, LATE, None, ROUTE);
         ok(m.txn(
             e,
             OWNER,
@@ -2045,7 +2026,6 @@ fn the_due_scan_is_postgres_s_grouped_query() {
             subs.push(Sub {
                 id: x.clone(),
                 route: ROUTE,
-                to: 0xD0,
                 send: 0,
                 expires: LATE,
                 completed: i < 300,
@@ -2092,7 +2072,6 @@ fn claim_world(m: &mut Mta<'_>, e: &mut Eng<'_>) {
             vec![
                 a(id(ACCOUNT)),
                 s(ROUTE),
-                a(dest(0xD0)),
                 u(1),
                 a(id(0xA1)),
                 a(id(0xA2)),
@@ -2101,10 +2080,10 @@ fn claim_world(m: &mut Mta<'_>, e: &mut Eng<'_>) {
             ],
         )],
     ));
-    submissions(m, e, &[id(SUB)], 0, LATE, None, ROUTE, 0xD0);
-    submissions(m, e, &[id(SUB + 1)], 0, LATE, None, "other", 0xD0);
-    submissions(m, e, &[id(SUB + 2)], 0, LATE, Some(NOW - 1), ROUTE, 0xD0);
-    submissions(m, e, &[id(SUB + 3)], NOW + 1, LATE, None, ROUTE, 0xD0);
+    submissions(m, e, &[id(SUB)], 0, LATE, None, ROUTE);
+    submissions(m, e, &[id(SUB + 1)], 0, LATE, None, "other");
+    submissions(m, e, &[id(SUB + 2)], 0, LATE, Some(NOW - 1), ROUTE);
+    submissions(m, e, &[id(SUB + 3)], NOW + 1, LATE, None, ROUTE);
     for o in 0..5 {
         recipient(m, e, &id(SUB), o, 1, Some(NOW - 50 + o as i64));
     }
@@ -2160,7 +2139,6 @@ impl Claim {
                 u(self.selection),
                 a(id(VERSION)),
                 s(self.route),
-                a(dest(0xD0)),
                 u(self.generation),
                 a(id(self.boot)),
                 a(id(0xA2)),
@@ -2239,7 +2217,6 @@ fn a_claim_writes_what_postgres_writes() {
                 digest(0x99),
                 id(SUB),
                 txt(ROUTE),
-                dest(0xD0),
                 id(0xA1),
                 id(0xA2),
                 V::U(1),
@@ -2433,7 +2410,7 @@ fn a_claim_s_guards_refuse_and_apply_nothing() {
         // `encoded` not four bytes an ordinal: short, then long.
         for len in [8usize, 24] {
             let mut wrong = c.call();
-            wrong.1[15] = a(V::By(vec![0; len]));
+            wrong.1[14] = a(V::By(vec![0; len]));
             assert_eq!(
                 m.txn(e, RELAY, &[wrong]),
                 End::Refused(0, code(m, "integrity")),
@@ -2522,7 +2499,7 @@ fn destroy_world(m: &mut Mta<'_>, db: &SDb<'_>, e: &mut Eng<'_>) {
             ("seed_usage", vec![acct(), u(24), u(6), u(0), u(0)]),
         ],
     ));
-    submissions(m, e, &[id(0x60)], 0, LATE, None, ROUTE, 0xD0);
+    submissions(m, e, &[id(0x60)], 0, LATE, None, ROUTE);
     // submissions() transmits blob 1; the submission here holds blob 6.
     ok(m.txn(
         e,

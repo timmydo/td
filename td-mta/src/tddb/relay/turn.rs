@@ -9,10 +9,7 @@ use super::{
 use crate::{
     ports::Error,
     route_health::{Failure, State},
-    tddb::{
-        change::{Calls, Id, Plan},
-        service::DESTINATION,
-    },
+    tddb::change::{Calls, Id, Plan},
 };
 use td_db_types::Value;
 
@@ -41,7 +38,6 @@ impl Plan for Repair<'_> {
         };
         let values = [
             Value::Text(self.relay.route),
-            Value::Bytes(&DESTINATION),
             Value::Uint(revision),
             Value::Time(self.at),
         ];

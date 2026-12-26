@@ -7,7 +7,7 @@ use crate::{
     ports::Error,
     tddb::{
         change::{Calls, Id, Plan},
-        service::{capacity, id, sequence_within, uint, DESTINATION},
+        service::{capacity, id, sequence_within, uint},
         RoleSocket,
     },
 };
@@ -41,13 +41,7 @@ impl Plan for Expired<'_> {
         }
         calls.add(
             "submission_expire",
-            &[
-                submission,
-                Value::Text(self.relay.route),
-                Value::Bytes(&DESTINATION),
-                at,
-                Value::Null,
-            ],
+            &[submission, Value::Text(self.relay.route), at, Value::Null],
         )?;
         calls.add(
             "expiry_receipt_stage",
@@ -122,7 +116,6 @@ pub(super) fn first(
     let args = [
         Value::Bytes(relay.account.as_bytes()),
         Value::Text(relay.route),
-        Value::Bytes(&DESTINATION),
         Value::Time(at),
         Value::Time(i64::MIN),
     ]

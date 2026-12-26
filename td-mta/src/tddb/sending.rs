@@ -4,7 +4,7 @@ use super::{
     change::{Calls, Changes, Id, Plan},
     emails::{memberships, with_capacity, Ids, Pair},
     publish::Content,
-    service::{capacity, id, sequence_within, DESTINATION},
+    service::{capacity, id, sequence_within},
     view::Body,
     RoleSocket,
 };
@@ -88,7 +88,6 @@ impl Plan for Submit<'_> {
                 Value::Bytes(&self.content.digest),
                 Value::Text(&self.message.reverse_path),
                 Value::Text(self.sending.route),
-                Value::Bytes(&DESTINATION),
                 body,
                 count,
                 queue,

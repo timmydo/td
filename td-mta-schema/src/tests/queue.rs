@@ -27,9 +27,8 @@ command s5_submission(account bytes(16), id bytes(16), count u32,
         values ($account, $id, $id, $id, $id, x'01010101010101010101010101010101',
             'me@example.org', 0, $expires, $count, $completed, $notification,
             case when $notification = 2 then $id else null end, false, 5);
-    insert submission_routes (account, submission_id, route_name, destination)
-        values ($account, $id, 'smtp',
-            x'd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0');
+    insert submission_routes (account, submission_id, route_name)
+        values ($account, $id, 'smtp');
 }
 command s5_charge(account bytes(16), submission bytes(16)) for owner {
     update submissions set charged = true
@@ -58,13 +57,12 @@ command s5_attempt(account bytes(16), attempt bytes(16), submission bytes(16),
                    route text(64), generation u64, prepared time,
                    ordinals bytes(..400), active bool) for owner {
     insert submission_attempts (account, attempt_id, request_digest,
-            submission_id, route_name, destination, owner_boot,
+            submission_id, route_name, owner_boot,
             owner_operation, generation, prepared_at, ordinals,
             old_sequence, new_sequence, active)
         values ($account, $attempt,
             x'9999999999999999999999999999999999999999999999999999999999999999',
             $submission, $route,
-            x'd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0',
             x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
             x'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2', $generation, $prepared,
             $ordinals, 1, 2, $active);
@@ -73,13 +71,12 @@ command s5_attempts(account bytes(16), route text(64), prepared time,
                     ids [bytes(16); 1024]) for owner {
     for x in $ids {
         insert submission_attempts (account, attempt_id, request_digest,
-                submission_id, route_name, destination, owner_boot,
+                submission_id, route_name, owner_boot,
                 owner_operation, generation, prepared_at, ordinals,
                 old_sequence, new_sequence, active)
             values ($account, x,
                 x'9999999999999999999999999999999999999999999999999999999999999999',
                 x, $route,
-                x'd0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0',
                 x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
                 x'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2', 9, $prepared,
                 x'00000000', 1, 2, false);
@@ -101,20 +98,19 @@ command s5_expiry_receipts(account bytes(16), published time,
                 x, 1, 0, $published, 1, 2);
     }
 }
-command s5_health(account bytes(16), route text(64), destination bytes(32),
+command s5_health(account bytes(16), route text(64),
                   revision u64, count u32, reason u8, failed time?, next time?,
                   repair u64?) for owner {
-    insert route_health (account, route_name, destination, revision,
+    insert route_health (account, route_name, revision,
             failure_count, reason, failed_at, next_at, repair_generation)
-        values ($account, $route, $destination, $revision, $count, $reason,
+        values ($account, $route, $revision, $count, $reason,
             $failed, $next, $repair);
 }
 command s5_healths(account bytes(16), routes [text(64); 1024]) for owner {
     for r in $routes {
-        insert route_health (account, route_name, destination, revision,
+        insert route_health (account, route_name, revision,
                 failure_count, reason)
             values ($account, r,
-                x'6666666666666666666666666666666666666666666666666666666666666666',
                 1, 0, 0);
     }
 }
@@ -133,7 +129,7 @@ command s5_inflight(account bytes(16), submission bytes(16),
                 $attempt, 1, 900000, 1, 0, '', 5);
     }
 }
-command s5_routed(account bytes(16), route text(64), destination bytes(32),
+command s5_routed(account bytes(16), route text(64),
                   completed time?, ids [bytes(16); 1024]) for owner {
     for x in $ids {
         insert submissions (account, id, email_id, thread_id, identity_id,
@@ -141,8 +137,8 @@ command s5_routed(account bytes(16), route text(64), destination bytes(32),
                 recipient_count, completed_at, notification, changed)
             values ($account, x, x, x, x, x'01010101010101010101010101010101',
                 'me@example.org', 0, 99999999999, 1, $completed, 0, 5);
-        insert submission_routes (account, submission_id, route_name, destination)
-            values ($account, x, $route, $destination);
+        insert submission_routes (account, submission_id, route_name)
+            values ($account, x, $route);
     }
 }
 query d5_owners(account bytes(16)) for owner {
@@ -181,7 +177,7 @@ query d5_expiry_receipts(account bytes(16)) for owner {
     order by key limit 4096
 }
 query d5_health(account bytes(16)) for owner {
-    select route_name, destination, revision, failure_count, reason,
+    select route_name, revision, failure_count, reason,
         failed_at, next_at, repair_generation
     from route_health where account = $account order by key limit 4096
 }
@@ -220,7 +216,6 @@ type Other = (u64, bool, Option<i64>);
 type ReleaseCase<'a> = (&'a str, Option<&'a str>, bool, u64, u64, bool, bool, bool);
 
 const ROUTE: &str = "smtp";
-const DEST: u8 = 0xD0;
 const BOOT: u8 = 0xA1;
 const OPER: u8 = 0xA2;
 const SUB: u8 = 0x90;
@@ -230,10 +225,6 @@ const MAX: u64 = u64::MAX;
 
 fn acct() -> A {
     a(id(ACCOUNT))
-}
-
-fn dest(n: u8) -> V {
-    bytes(n, 32)
 }
 
 fn digest(n: u8) -> V {
@@ -326,7 +317,6 @@ fn seed_owner(m: &mut Mta<'_>, e: &mut Eng<'_>) {
             vec![
                 acct(),
                 s(ROUTE),
-                a(dest(DEST)),
                 u(1),
                 a(id(BOOT)),
                 a(id(OPER)),
@@ -382,7 +372,6 @@ fn claimed(m: &mut Mta<'_>, e: &mut Eng<'_>, count: u32) {
                 u(1),
                 a(id(VERSION)),
                 s(ROUTE),
-                a(dest(DEST)),
                 u(1),
                 a(id(BOOT)),
                 a(id(OPER)),
@@ -405,7 +394,6 @@ fn begin(old: u64, at: i64) -> (&'static str, Vec<A>) {
             acct(),
             u(old),
             s(ROUTE),
-            a(dest(DEST)),
             u(1),
             a(id(VERSION)),
             u(1),
@@ -423,7 +411,6 @@ fn hold(at: i64) -> (&'static str, Vec<A>) {
         vec![
             acct(),
             s(ROUTE),
-            a(dest(DEST)),
             u(1),
             a(id(VERSION)),
             u(1),
@@ -478,7 +465,6 @@ fn finish(next: u64, at: i64, mode: u64, hold: bool) -> (&'static str, Vec<A>) {
             a(id(SUB)),
             a(id(ATT)),
             s(ROUTE),
-            a(dest(DEST)),
             u(1),
             a(id(BOOT)),
             a(id(OPER)),
@@ -830,7 +816,7 @@ fn a_phase_publication_s_guards_refuse_and_apply_nothing() {
         let mut cases: Vec<(&str, Vec<Call>, End)> = vec![
             (
                 "policy",
-                begin_args(&|b| b[4] = u(2)),
+                begin_args(&|b| b[3] = u(2)),
                 End::Refused(0, code(m, "policy")),
             ),
             (
@@ -840,27 +826,22 @@ fn a_phase_publication_s_guards_refuse_and_apply_nothing() {
             ),
             (
                 "a superseded generation",
-                begin_args(&|b| b[6] = u(2)),
+                begin_args(&|b| b[5] = u(2)),
                 End::Refused(0, code(m, "stale")),
             ),
             (
                 "another operation",
-                begin_args(&|b| b[8] = a(id(0xEE))),
-                End::Refused(0, code(m, "stale")),
-            ),
-            (
-                "another destination",
-                begin_args(&|b| b[3] = a(dest(0xD1))),
+                begin_args(&|b| b[7] = a(id(0xEE))),
                 End::Refused(0, code(m, "stale")),
             ),
             (
                 "the publication's time behind the owner's clock",
-                begin_args(&|b| b[9] = t(NOW - 11)),
+                begin_args(&|b| b[8] = t(NOW - 11)),
                 End::Refused(0, code(m, "clock")),
             ),
             (
                 "the publication's time ahead of the commit's",
-                begin_args(&|b| b[9] = t(NOW + 1)),
+                begin_args(&|b| b[8] = t(NOW + 1)),
                 End::Refused(0, code(m, "clock")),
             ),
             (
@@ -895,7 +876,7 @@ fn a_phase_publication_s_guards_refuse_and_apply_nothing() {
                 "the attempt of another identity",
                 with(base(11, NOW), 2, {
                     let mut f = finish(12, NOW, 0, true);
-                    f.1[7] = a(id(0xEE));
+                    f.1[6] = a(id(0xEE));
                     f
                 }),
                 End::Refused(2, code(m, "missing")),
@@ -945,7 +926,7 @@ fn a_phase_publication_s_guards_refuse_and_apply_nothing() {
             End::Refused(1, m.code("expiry_hold"))
         );
         assert_eq!(world_state(m, e), before);
-        held[1].1[11] = a(V::B(false));
+        held[1].1[10] = a(V::B(false));
         ok(m.txn(e, RELAY, &held));
         // The lease: live a millisecond before expires_at, stale at it.
         clock.advance_ms(29_997);
@@ -1142,7 +1123,6 @@ fn the_sequence_keeps_headroom_for_final_claims() {
                     u(1),
                     a(id(VERSION)),
                     s(ROUTE),
-                    a(dest(DEST)),
                     u(1),
                     a(id(BOOT)),
                     a(id(OPER)),
@@ -1282,9 +1262,9 @@ fn recovery_settles_as_postgres_recovers() {
             )],
         ));
         let mut b = begin(11, at);
-        b.1[6] = u(2);
-        b.1[7] = a(id(0xB1));
-        b.1[8] = a(id(0xB2));
+        b.1[5] = u(2);
+        b.1[6] = a(id(0xB1));
+        b.1[7] = a(id(0xB2));
         let calls = vec![
             b.clone(),
             ("attempt_consume", vec![acct(), u(12), a(id(ATT)), null()]),
@@ -1293,9 +1273,9 @@ fn recovery_settles_as_postgres_recovers() {
         ];
         // The attempt named by the claimant's own identity is not found.
         let mut wrong = calls.clone();
-        wrong[3].1[6] = u(2);
-        wrong[3].1[7] = a(id(0xB1));
-        wrong[3].1[8] = a(id(0xB2));
+        wrong[3].1[5] = u(2);
+        wrong[3].1[6] = a(id(0xB1));
+        wrong[3].1[7] = a(id(0xB2));
         let before = world_state(m, e);
         assert_eq!(m.txn(e, RELAY, &wrong), End::Refused(3, m.code("missing")));
         assert_eq!(world_state(m, e), before);
@@ -1699,17 +1679,17 @@ fn the_attempt_s_reads_return_postgres_s_rows() {
         assert_eq!(ords, want.iter().map(|&o| V::U(o)).collect::<Vec<_>>());
         assert_eq!(got[2][3], id(ATT));
         assert_eq!(got[1][3], V::N);
-        // envelope_submission: the route and destination must match.
-        let env = |m: &mut Mta<'_>, route: &str, d: u8| {
+        // envelope_submission: the route must match.
+        let env = |m: &mut Mta<'_>, route: &str| {
             m.query(
                 e,
                 RELAY,
                 "envelope_submission",
-                &[acct(), a(id(SUB)), s(route), a(dest(d))],
+                &[acct(), a(id(SUB)), s(route)],
             )
         };
         assert_eq!(
-            env(m, ROUTE, DEST),
+            env(m, ROUTE),
             [vec![
                 txt("me@example.org"),
                 V::U(1000),
@@ -1719,18 +1699,12 @@ fn the_attempt_s_reads_return_postgres_s_rows() {
                 V::U(5)
             ]]
         );
-        assert!(env(m, "r2", DEST).is_empty());
-        assert!(env(m, ROUTE, 0xD1).is_empty());
+        assert!(env(m, "r2").is_empty());
         // attempt_body: the transmitted blob of an uncompleted submission.
         let blobs = m.query(e, OWNER, "d2_blobs", &[acct()]);
         let blob = blobs.iter().find(|r| r[0] == id(1)).cloned().unwrap();
         let body = |m: &mut Mta<'_>, route: &str| {
-            m.query(
-                e,
-                RELAY,
-                "attempt_body",
-                &[acct(), a(id(SUB)), s(route), a(dest(DEST))],
-            )
+            m.query(e, RELAY, "attempt_body", &[acct(), a(id(SUB)), s(route)])
         };
         assert_eq!(
             body(m, ROUTE),
@@ -1754,12 +1728,7 @@ fn the_attempt_s_reads_return_postgres_s_rows() {
             )],
         ));
         assert!(m
-            .query(
-                e,
-                RELAY,
-                "attempt_body",
-                &[acct(), a(id(0x95)), s(ROUTE), a(dest(DEST))]
-            )
+            .query(e, RELAY, "attempt_body", &[acct(), a(id(0x95)), s(ROUTE)])
             .is_empty());
     });
 }
@@ -1907,7 +1876,6 @@ fn route_health_is_written_as_postgres_writes_it() {
                 vec![
                     acct(),
                     s(ROUTE),
-                    a(dest(DEST)),
                     u(1),
                     a(id(BOOT)),
                     a(id(OPER)),
@@ -1928,7 +1896,6 @@ fn route_health_is_written_as_postgres_writes_it() {
             dump(m, e, "d5_health"),
             [vec![
                 txt(ROUTE),
-                dest(DEST),
                 V::U(1),
                 V::U(1),
                 V::U(3),
@@ -2010,8 +1977,8 @@ fn route_health_is_written_as_postgres_writes_it() {
         }
         // Prepared after `at`: Clock.
         let mut early = fail(0xAC, 1, 3, NOW + 1000, None);
-        early.1[9] = t(NOW - 1);
-        early.1[10] = t(NOW + 999);
+        early.1[8] = t(NOW - 1);
+        early.1[9] = t(NOW + 999);
         assert_eq!(
             m.txn(e, RELAY, &[hold(NOW), early]),
             End::Refused(1, code(m, "clock"))
@@ -2026,7 +1993,6 @@ fn route_health_is_written_as_postgres_writes_it() {
             dump(m, e, "d5_health"),
             [vec![
                 txt(ROUTE),
-                dest(DEST),
                 V::U(2),
                 V::U(2),
                 V::U(4),
@@ -2036,12 +2002,8 @@ fn route_health_is_written_as_postgres_writes_it() {
             ]]
         );
         // A repair: revision + 1, the latch cleared, the failures kept.
-        let repair = |old: u64, at: i64| {
-            (
-                "route_health_repair",
-                vec![acct(), s(ROUTE), a(dest(DEST)), u(old), t(at)],
-            )
-        };
+        let repair =
+            |old: u64, at: i64| ("route_health_repair", vec![acct(), s(ROUTE), u(old), t(at)]);
         let before = world_state(m, e);
         for (what, call, want) in [
             ("stale", repair(1, NOW), End::Refused(1, code(m, "stale"))),
@@ -2059,7 +2021,6 @@ fn route_health_is_written_as_postgres_writes_it() {
             dump(m, e, "d5_health"),
             [vec![
                 txt(ROUTE),
-                dest(DEST),
                 V::U(3),
                 V::U(2),
                 V::U(4),
@@ -2082,7 +2043,6 @@ fn route_health_is_written_as_postgres_writes_it() {
                 vec![
                     acct(),
                     s(ROUTE),
-                    a(dest(DEST)),
                     u(1),
                     a(id(BOOT)),
                     a(id(OPER)),
@@ -2118,7 +2078,6 @@ fn route_health_is_written_as_postgres_writes_it() {
             dump(m, e, "d5_health"),
             [vec![
                 txt(ROUTE),
-                dest(DEST),
                 V::U(4),
                 V::U(0),
                 V::U(0),
@@ -2128,28 +2087,17 @@ fn route_health_is_written_as_postgres_writes_it() {
             ]]
         );
         // route_health_hold: the revision as read.
-        let hold_rev = |rev: u64, d: u8| {
-            (
-                "route_health_hold",
-                vec![acct(), s(ROUTE), a(dest(d)), u(rev)],
-            )
-        };
-        ok(m.txn(e, RELAY, &[hold(NOW), hold_rev(4, DEST)]));
-        ok(m.txn(e, RELAY, &[hold(NOW), hold_rev(0, 0xD1)]));
-        for (rev, d) in [(3, DEST), (0, DEST), (1, 0xD1)] {
+        let hold_rev = |rev: u64| ("route_health_hold", vec![acct(), s(ROUTE), u(rev)]);
+        ok(m.txn(e, RELAY, &[hold(NOW), hold_rev(4)]));
+        for rev in [3, 0] {
             assert_eq!(
-                m.txn(e, RELAY, &[hold(NOW), hold_rev(rev, d)]),
+                m.txn(e, RELAY, &[hold(NOW), hold_rev(rev)]),
                 End::Refused(1, code(m, "stale")),
-                "{rev} {d}"
+                "{rev}"
             );
         }
         assert_eq!(
-            m.query(
-                e,
-                RELAY,
-                "route_health_state",
-                &[acct(), s(ROUTE), a(dest(DEST))]
-            ),
+            m.query(e, RELAY, "route_health_state", &[acct(), s(ROUTE)]),
             [vec![V::U(4), V::U(0), V::U(0), V::N, V::N, V::N]]
         );
     });
@@ -2186,7 +2134,7 @@ fn relay_hold_holds_what_relay_begin_does() {
         for (what, call, want) in [
             (
                 "another selection",
-                with(3, u(2)),
+                with(2, u(2)),
                 End::Refused(0, code(m, "policy")),
             ),
             (
@@ -2196,27 +2144,22 @@ fn relay_hold_holds_what_relay_begin_does() {
             ),
             (
                 "behind the owner's clock",
-                with(8, t(NOW - 11)),
+                with(7, t(NOW - 11)),
                 End::Refused(0, code(m, "clock")),
             ),
             (
                 "ahead of the commit's",
-                with(8, t(NOW + 1)),
+                with(7, t(NOW + 1)),
                 End::Refused(0, code(m, "clock")),
             ),
             (
                 "another generation",
-                with(5, u(2)),
+                with(4, u(2)),
                 End::Refused(0, code(m, "stale")),
             ),
             (
                 "another boot",
-                with(6, a(id(0xEE))),
-                End::Refused(0, code(m, "stale")),
-            ),
-            (
-                "another destination",
-                with(2, a(dest(0xD1))),
+                with(5, a(id(0xEE))),
                 End::Refused(0, code(m, "stale")),
             ),
         ] {
@@ -2240,7 +2183,7 @@ fn relay_hold_holds_what_relay_begin_does() {
 /// relay_begin for a Txn that consumes `reserved`'s final reservation.
 fn begin_reserved(old: u64, at: i64, reserved: u8) -> Call {
     let mut b = begin(old, at);
-    b.1[10] = a(id(reserved));
+    b.1[9] = a(id(reserved));
     b
 }
 
@@ -2350,7 +2293,6 @@ fn a_failure_names_one_of_td_mta_s_reasons() {
                 vec![
                     acct(),
                     s(ROUTE),
-                    a(dest(DEST)),
                     u(1),
                     a(id(BOOT)),
                     a(id(OPER)),
@@ -2376,23 +2318,12 @@ fn a_failure_names_one_of_td_mta_s_reasons() {
 fn the_attempt_discovery_reads_are_postgres_s() {
     with_world(64, |m, _, e, _| {
         claimed(m, e, 1);
-        // The route's one active attempt, whatever its destination.
+        // The route's one active attempt.
         let route = |m: &mut Mta<'_>, e: &Eng<'_>, route: &str| {
             m.query(e, RELAY, "route_active_attempt", &[acct(), s(route)])
         };
-        assert_eq!(route(m, e, ROUTE), [vec![id(ATT), V::U(1), dest(DEST)]]);
-        // active's `.. route_name=$2 AND destination=$3 AND active`:
-        // td-mta compares the row's destination with the binding's.
-        let active = |m: &mut Mta<'_>, e: &Eng<'_>, r: &str, d: u8| -> Vec<Vec<V>> {
-            route(m, e, r)
-                .into_iter()
-                .filter(|row| row.get(2) == Some(&dest(d)))
-                .map(|row| row[..2].to_vec())
-                .collect()
-        };
-        assert_eq!(active(m, e, ROUTE, DEST), [vec![id(ATT), V::U(1)]]);
-        assert!(active(m, e, ROUTE, 0xD1).is_empty());
-        assert!(active(m, e, "r2", DEST).is_empty());
+        assert_eq!(route(m, e, ROUTE), [vec![id(ATT), V::U(1)]]);
+        assert!(route(m, e, "r2").is_empty());
         // Three more active attempts: one of a current owner (r3's,
         // generation 1 as seeded), one whose owner moved on (r4's at 2),
         // one with no owner row (r5); and an inactive one of no owner.
@@ -2417,7 +2348,6 @@ fn the_attempt_discovery_reads_are_postgres_s() {
                 vec![
                     acct(),
                     s(route),
-                    a(dest(DEST)),
                     u(generation),
                     a(id(BOOT)),
                     a(id(OPER)),
@@ -2438,14 +2368,7 @@ fn the_attempt_discovery_reads_are_postgres_s() {
                 att(0xC6, "r6", false),
             ],
         ));
-        // scan's route-level check, `.. route_name=$2 AND active` with
-        // no destination: an attempt left active under a destination
-        // the route has since changed (C3's is DEST) keeps it busy,
-        // though recovery's active sees nothing under the new one.
-        let busy = |m: &mut Mta<'_>, e: &Eng<'_>, r: &str| !route(m, e, r).is_empty();
-        assert!(busy(m, e, "r3"));
-        assert!(active(m, e, "r3", 0xD1).is_empty());
-        assert_eq!(active(m, e, "r3", DEST), [vec![id(0xC3), V::U(1)]]);
-        assert!(!busy(m, e, "r6"));
+        assert_eq!(route(m, e, "r3"), [vec![id(0xC3), V::U(1)]]);
+        assert!(route(m, e, "r6").is_empty());
     });
 }

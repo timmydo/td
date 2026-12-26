@@ -9,7 +9,7 @@ use crate::{
     route_health::Failure,
     tddb::{
         change::{Calls, Id, Plan},
-        service::{capacity, sequence_within, uint, DESTINATION},
+        service::{capacity, sequence_within, uint},
         RoleSocket,
     },
 };
@@ -142,7 +142,7 @@ impl Plan for Settlement<'_> {
         }
         let attempt = Value::Bytes(&self.attempt.id);
         let submission = Value::Bytes(&self.attempt.submission);
-        let [route, destination] = [Value::Text(self.route), Value::Bytes(&DESTINATION)];
+        let route = Value::Text(self.route);
         let [generation, boot, operation] = [
             Value::Uint(self.attempt.lease.generation),
             Value::Bytes(self.attempt.boot.as_bytes()),
@@ -165,7 +165,6 @@ impl Plan for Settlement<'_> {
                 "route_health_fail",
                 &[
                     route,
-                    destination,
                     generation,
                     boot,
                     operation,
@@ -210,7 +209,6 @@ impl Plan for Settlement<'_> {
                 submission,
                 attempt,
                 route,
-                destination,
                 generation,
                 boot,
                 operation,
@@ -228,7 +226,6 @@ impl Plan for Settlement<'_> {
                 "route_health_reset",
                 &[
                     route,
-                    destination,
                     generation,
                     boot,
                     operation,
@@ -385,7 +382,6 @@ pub(super) fn expires(
         Value::Bytes(relay.account.as_bytes()),
         Value::Bytes(&attempt.submission),
         Value::Text(relay.route),
-        Value::Bytes(&DESTINATION),
     ]
     .map(Arg::Value);
     let expires = singleton(db, "envelope_submission", &args, |row| {

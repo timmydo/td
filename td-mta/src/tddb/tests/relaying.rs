@@ -235,7 +235,6 @@ fn lapse(site: &Site) {
     let release = [
         route[0],
         route[1],
-        Value::Bytes(&crate::tddb::service::DESTINATION),
         Value::Uint(generation),
         Value::Bytes(&boot),
         Value::Bytes(&operation),
@@ -1117,7 +1116,6 @@ fn a_smart_host_that_somebody_else_opened_is_used_at_once() {
         let open = [
             Value::Bytes(ALICE.as_bytes()),
             Value::Text("smarthost"),
-            Value::Bytes(&crate::tddb::service::DESTINATION),
             Value::Uint(1),
             Value::Time(same().unwrap()),
         ];
@@ -1277,13 +1275,12 @@ command attempts_made(account bytes(16), submission bytes(16), prepared time,
                       ids [bytes(16); 64]) for owner {
     for x in $ids {
         insert submission_attempts (account, attempt_id, request_digest,
-                submission_id, route_name, destination, owner_boot,
+                submission_id, route_name, owner_boot,
                 owner_operation, generation, prepared_at, ordinals,
                 old_sequence, new_sequence, active)
             values ($account, x,
                 x'9999999999999999999999999999999999999999999999999999999999999999',
                 $submission, 'before',
-                x'0101010101010101010101010101010101010101010101010101010101010101',
                 x'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1',
                 x'a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2', 9, $prepared,
                 x'00000000', 1, 2, false);

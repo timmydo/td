@@ -23,7 +23,7 @@ use crate::{
     smtp_wire::LINE_BYTES,
     tddb::{
         change::{Calls, Id},
-        service::{capacity, id, sequence_within, uint, DESTINATION},
+        service::{capacity, id, sequence_within, uint},
         view::{digest, read_body, successor, time},
         RoleSocket,
     },
@@ -345,7 +345,6 @@ impl Worker<'_, '_> {
                 value(Value::Uint(selection.generation)),
                 value(Value::Bytes(&selection.version)),
                 value(Value::Text(relay.route)),
-                value(Value::Bytes(&DESTINATION)),
                 value(Value::Uint(attempt.lease.generation)),
                 value(Value::Bytes(relay.boot.as_bytes())),
                 value(Value::Bytes(&attempt.lease.operation)),
@@ -358,11 +357,7 @@ impl Worker<'_, '_> {
                 value(Value::Bytes(&encoded)),
             ];
             let mut calls = Calls::new(budget, None)?;
-            let health = [
-                Value::Text(relay.route),
-                Value::Bytes(&DESTINATION),
-                Value::Uint(revision),
-            ];
+            let health = [Value::Text(relay.route), Value::Uint(revision)];
             calls.add_unnumbered("route_health_hold", &health)?;
             match self.publish(("attempt_claim", &head), &calls, 0, end) {
                 Ok(Made::Yes) => return Ok(Some(Taken { attempt, from, to })),
@@ -422,12 +417,11 @@ fn scratch(cells: &mut [u8]) -> Option<Scratch<'_>> {
 }
 
 /// The arguments of the statements that read a submission on this route.
-fn route_args<'a>(relay: &'a Relay<'_>, submission: &'a Id) -> [Arg<'a>; 4] {
+fn route_args<'a>(relay: &'a Relay<'_>, submission: &'a Id) -> [Arg<'a>; 3] {
     [
         Value::Bytes(relay.account.as_bytes()),
         Value::Bytes(submission),
         Value::Text(relay.route),
-        Value::Bytes(&DESTINATION),
     ]
     .map(Arg::Value)
 }
@@ -471,7 +465,6 @@ pub(super) fn first_due(
         let args = [
             Arg::Value(Value::Bytes(relay.account.as_bytes())),
             Arg::Value(Value::Text(relay.route)),
-            Arg::Value(Value::Bytes(&DESTINATION)),
             Arg::Value(Value::Time(at)),
             Arg::Array(states),
             Arg::Value(Value::Time(lower)),
