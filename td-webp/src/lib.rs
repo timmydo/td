@@ -1,12 +1,13 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
-//! Bounded WebP decoding into straight-alpha RGBA.
+//! Bounded WebP and VP8 decoding into straight-alpha RGBA.
 
 use core::fmt;
 use td_std::prelude::*;
 mod lossless;
 mod vp8;
 mod vp8_tables;
+pub use vp8::{vp8_header, Vp8Decoder};
 
 pub const MAX_AXIS: usize = 16384;
 pub const MAX_IMAGE_PIXELS: usize = 16 << 20;
@@ -139,18 +140,10 @@ fn coded_header(id: &[u8], data: &[u8]) -> Result<Header, Error> {
             dimensions((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1)
         }
         b"VP8 " => {
-            let tag = le(take(data, 0, 3)?);
-            if tag & 1 != 0
-                || tag & 16 == 0
-                || (tag >> 1) & 7 > 3
-                || take(data, 3, 3)? != [0x9d, 1, 0x2a]
-            {
+            if le(take(data, 0, 3)?) & 16 == 0 {
                 return Err(Error::Bitstream);
             }
-            dimensions(
-                le(take(data, 6, 2)?) & 0x3fff,
-                le(take(data, 8, 2)?) & 0x3fff,
-            )
+            vp8_header(data)
         }
         _ => Err(Error::Unsupported),
     }

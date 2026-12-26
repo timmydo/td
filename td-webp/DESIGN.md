@@ -1,6 +1,6 @@
 # td-webp
 
-Normative contract for the shared WebP decoder. The crate is standalone,
+Normative contract for the shared WebP and VP8 decoder. The crate is standalone,
 `no_std` (`td-std/DESIGN.md`) and forbids unsafe code. It takes borrowed
 bytes and returns owned pixels or a typed error; it opens no files,
 creates no threads and reads no ambient state.
@@ -18,8 +18,33 @@ reversible transforms, palette packing, color caches, spatial prefix
 groups, literal pixels and overlapping backward references. Lossy decoding
 supports the four VP8 versions, segmentation, one to eight coefficient
 partitions, every key-frame prediction mode, inverse transforms and simple
-or normal filtering. VP8 dimension scaling hints are ignored. Interframes
-and reserved versions/color spaces are refused.
+or normal filtering. VP8 dimension scaling hints are ignored. WebP refuses
+interframes and invisible pictures. Both APIs refuse reserved versions
+and reserved key-frame color spaces.
+
+## Raw VP8 video
+
+`vp8_header(bytes)` reads bounded dimensions from a raw VP8 key frame.
+`Vp8Decoder::default()` starts an empty stream. Supply one complete raw
+VP8 packet per `decode(admission, bytes)` in decode order, starting at a
+key frame. Container parsing, frame timing and playback are the caller's
+responsibility. A displayed packet returns `Some(Rgba8)` with opaque
+alpha and the same color conversion as lossy WebP. An invisible packet
+returns `None` while still updating the stream. A new key frame resets
+stream state and can change dimensions. A failed packet leaves state
+unchanged, allowing retry. Resume at a key frame after a lost packet.
+
+The decoder retains last, golden and alternate reference pictures as
+indices into a four-slot pool. A new picture and its state become
+visible only after successful reconstruction and output admission.
+Reference updates can share a picture. Unreferenced pictures are
+released immediately. The stream carries segmentation, filter deltas
+and entropy probabilities between frames according to refresh flags.
+Inter prediction includes intra-coded blocks, neighboring and explicit
+vectors, all four split partitions, border extension, chroma vector
+averaging and six-tap or bilinear subpixel prediction.
+
+## WebP containers and alpha
 
 Lossy alpha can be raw or VP8L-compressed, with all four alpha filters.
 Alpha preprocessing hints are not applied. Lossy color uses bounded integer
@@ -53,7 +78,7 @@ compressed bits are ignored.
   prefix symbol, copied pixel and inverse-transform pixel, and sixteen
   units per alphabet entry when reading a prefix code. A symbol takes at
   most fifteen input bits.
-- A VP8 stream permits at most 256 Mi Boolean symbols across its header,
+- A VP8 packet permits at most 256 Mi Boolean symbols across its header,
   macroblock modes and coefficient partitions. Prediction, transformation,
   filtering and conversion run fixed work per admitted macroblock/pixel.
   A separate compressed alpha stream has its own lossless work budget;
@@ -70,8 +95,16 @@ retain their existing errors. Dimensions bound every pixel allocation,
 including auxiliary images. At most two full image buffers coexist during
 palette expansion, RGBA conversion or animation placement. Each predictor, color or entropy map has at most
 `ceil(width / 4) * ceil(height / 4)` pixels (including rounding at thin
-image edges). Prefix tables add less than 2 MiB at the group limit. Decoder
+image edges). Prefix tables add less than 2 MiB at the group limit. WebP
 working allocations stay below 145 MiB, excluding the caller's input.
+
+Video applies the same input, dimension and symbol limits per packet.
+At most three filtered reference pictures coexist with the current
+reconstruction, each with one luma plane padded to 16-pixel multiples
+and two half-size chroma planes. Each picture takes less than 25 MiB
+under the dimension limits. Per-macroblock storage is released before
+allocating the displayed RGBA output. Decoder allocations stay below
+170 MiB, excluding the caller's packet and previously returned frames.
 
 The format references are Google's WebP RIFF container and lossless
 bitstream specifications and RFC 6386 for VP8. Algorithm arithmetic uses explicit wrapping

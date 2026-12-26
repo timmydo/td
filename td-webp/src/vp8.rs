@@ -1,7 +1,9 @@
-//! VP8 key-frame decoding, as specified by RFC 6386.
+//! VP8 decoding, as specified by RFC 6386.
 use super::vp8_tables::{AC_Q, BMODE_PROBS, COEFF_PROBS, DC_Q, UPDATE_PROBS};
 use crate::{Error, Header, Rgba8};
 use td_std::prelude::*;
+mod inter;
+use inter::{Motion, MotionProbs};
 
 fn at<T: Copy>(s: &[T], i: usize) -> Result<T, Error> {
     s.get(i).copied().ok_or(Error::Bitstream)
@@ -104,56 +106,85 @@ impl<'a> Bool<'a> {
         Err(Error::Bitstream)
     }
 }
-struct Params {
-    segment_map: bool,
+#[derive(Clone, Copy)]
+struct Entropy {
+    probs: [u8; 1056],
+    y_mode: [u8; 4],
+    uv_mode: [u8; 3],
+    motion: MotionProbs,
+}
+
+impl Default for Entropy {
+    fn default() -> Self {
+        Self {
+            probs: COEFF_PROBS,
+            y_mode: [112, 86, 140, 37],
+            uv_mode: [162, 101, 204],
+            motion: MotionProbs::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct State {
+    entropy: Entropy,
     segment_absolute: bool,
     segment_quant: [i32; 4],
     segment_filter: [i32; 4],
+    ref_delta: [i32; 4],
+    mode_delta: [i32; 4],
+}
+
+#[derive(Default)]
+struct Params {
+    state: State,
+    key: bool,
+    version: usize,
+    segment_map: bool,
     segment_probs: [u8; 3],
     segmented: bool,
     simple: bool,
     filter: i32,
     sharpness: i32,
-    ref_delta: i32,
-    mode_delta: i32,
+    adjust_filter: bool,
     quant: i32,
     deltas: [i32; 5],
-    probs: [u8; 1056],
     skip: Option<u8>,
     partitions: usize,
+    refresh: [bool; 3],
+    copy_gold: i32,
+    copy_alt: i32,
+    sign: [bool; 4],
+    refresh_entropy: bool,
+    intra: u8,
+    last: u8,
+    gold: u8,
 }
 impl Params {
-    fn read(bits: &mut Bool<'_>) -> Result<Self, Error> {
-        if bits.bit(128)? {
-            return Err(Error::Unsupported);
+    fn read(bits: &mut Bool<'_>, tag: usize, previous: &State) -> Result<Self, Error> {
+        let key = tag & 1 == 0;
+        if key {
+            if bits.bit(128)? {
+                return Err(Error::Unsupported);
+            }
+            let _clamp = bits.bit(128)?;
         }
-        let _clamp = bits.bit(128)?;
         let mut p = Self {
-            segment_map: false,
-            segment_absolute: false,
-            segment_quant: [0; 4],
-            segment_filter: [0; 4],
+            state: if key { State::default() } else { *previous },
+            key,
+            version: (tag >> 1) & 7,
             segment_probs: [255; 3],
             segmented: bits.bit(128)?,
-            simple: false,
-            filter: 0,
-            sharpness: 0,
-            ref_delta: 0,
-            mode_delta: 0,
-            quant: 0,
-            deltas: [0; 5],
-            probs: COEFF_PROBS,
-            skip: None,
-            partitions: 1,
+            ..Self::default()
         };
         if p.segmented {
             p.segment_map = bits.bit(128)?;
             if bits.bit(128)? {
-                p.segment_absolute = bits.bit(128)?;
-                for q in &mut p.segment_quant {
+                p.state.segment_absolute = bits.bit(128)?;
+                for q in &mut p.state.segment_quant {
                     *q = bits.optional(7)?;
                 }
-                for f in &mut p.segment_filter {
+                for f in &mut p.state.segment_filter {
                     *f = bits.optional(6)?;
                 }
             }
@@ -168,17 +199,11 @@ impl Params {
         p.simple = bits.bit(128)?;
         p.filter = bits.literal(6)?;
         p.sharpness = bits.literal(3)?;
-        if bits.bit(128)? && bits.bit(128)? {
-            for i in 0..4 {
-                let d = bits.optional(6)?;
-                if i == 0 {
-                    p.ref_delta = d;
-                }
-            }
-            for i in 0..4 {
-                let d = bits.optional(6)?;
-                if i == 0 {
-                    p.mode_delta = d;
+        p.adjust_filter = bits.bit(128)?;
+        if p.adjust_filter && bits.bit(128)? {
+            for delta in p.state.ref_delta.iter_mut().chain(&mut p.state.mode_delta) {
+                if bits.bit(128)? {
+                    *delta = bits.signed(6)?;
                 }
             }
         }
@@ -187,8 +212,20 @@ impl Params {
         for delta in &mut p.deltas {
             *delta = bits.optional(4)?;
         }
-        let _refresh_entropy = bits.bit(128)?;
-        for (prob, update) in p.probs.iter_mut().zip(UPDATE_PROBS) {
+        let refresh_gold = key || bits.bit(128)?;
+        let refresh_alt = key || bits.bit(128)?;
+        if !refresh_gold {
+            p.copy_gold = bits.literal(2)?;
+        }
+        if !refresh_alt {
+            p.copy_alt = bits.literal(2)?;
+        }
+        if !key {
+            p.sign = [false, false, bits.bit(128)?, bits.bit(128)?];
+        }
+        p.refresh_entropy = bits.bit(128)?;
+        p.refresh = [key || bits.bit(128)?, refresh_gold, refresh_alt];
+        for (prob, update) in p.state.entropy.probs.iter_mut().zip(UPDATE_PROBS) {
             if bits.bit(update)? {
                 *prob = bits.literal(8)? as u8;
             }
@@ -196,12 +233,53 @@ impl Params {
         if bits.bit(128)? {
             p.skip = Some(bits.literal(8)? as u8);
         }
+        if !key {
+            p.intra = bits.literal(8)? as u8;
+            p.last = bits.literal(8)? as u8;
+            p.gold = bits.literal(8)? as u8;
+            let entropy = &mut p.state.entropy;
+            for probs in [
+                entropy.y_mode.as_mut_slice(),
+                entropy.uv_mode.as_mut_slice(),
+            ] {
+                if bits.bit(128)? {
+                    for prob in probs {
+                        *prob = bits.literal(8)? as u8;
+                    }
+                }
+            }
+            entropy.motion.update(bits)?;
+        }
         Ok(p)
+    }
+
+    fn references(&self, [last, gold, alt]: [usize; 3], new: usize) -> Result<[usize; 3], Error> {
+        // Copy alternate first, then golden, before installing the new frame.
+        let alt = match self.copy_alt {
+            0 => alt,
+            1 => last,
+            2 => gold,
+            _ => return Err(Error::Bitstream),
+        };
+        let gold = match self.copy_gold {
+            0 => gold,
+            1 => last,
+            2 => alt,
+            _ => return Err(Error::Bitstream),
+        };
+        let mut refs = [last, gold, alt];
+        for (slot, update) in refs.iter_mut().zip(self.refresh) {
+            if update {
+                *slot = new;
+            }
+        }
+        Ok(refs)
     }
     fn quantizers(&self, segment: usize) -> Result<[[i32; 2]; 3], Error> {
         let mut q = self.quant;
         if self.segmented {
-            q = at(&self.segment_quant, segment)? + if self.segment_absolute { 0 } else { q };
+            q = at(&self.state.segment_quant, segment)?
+                + if self.state.segment_absolute { 0 } else { q };
         }
         q = q.clamp(0, 127);
         let dc = |delta: i32| at(&DC_Q, (q + delta).clamp(0, 127) as usize);
@@ -218,24 +296,32 @@ impl Params {
             ],
         ])
     }
-    fn strength(&self, segment: usize, small: bool) -> Result<i32, Error> {
+    fn strength(&self, mb: &Macroblock) -> Result<i32, Error> {
         let mut f = self.filter;
         if self.segmented {
-            f = at(&self.segment_filter, segment)? + if self.segment_absolute { 0 } else { f };
+            f = at(&self.state.segment_filter, mb.segment)?
+                + if self.state.segment_absolute { 0 } else { f };
         }
-        Ok(
-            (f.clamp(0, 63) + self.ref_delta + if small { self.mode_delta } else { 0 })
-                .clamp(0, 63),
-        )
+        if !self.adjust_filter {
+            return Ok(f.clamp(0, 63));
+        }
+        let delta = if mb.motion.reference != 0 || mb.y == 4 {
+            at(&self.state.mode_delta, mb.motion.mode)?
+        } else {
+            0
+        };
+        Ok((f.clamp(0, 63) + at(&self.state.ref_delta, mb.motion.reference)? + delta).clamp(0, 63))
     }
 }
 #[derive(Clone)]
 struct Macroblock {
     segment: usize,
     skip: bool,
+    // Both 4x4 intra prediction and split motion omit the Y2 transform.
     y: usize,
     uv: usize,
-    modes: [usize; 16],
+    modes: [u8; 16],
+    motion: Motion,
     nonzero: bool,
 }
 fn modes(
@@ -244,15 +330,18 @@ fn modes(
     params: &Params,
     mw: usize,
     mh: usize,
+    map: &[u8],
 ) -> Result<Vec<Macroblock>, Error> {
     let mut above = zeros(admission, mw * 4, 0usize)?;
     let mut output = Vec::new();
     td_alloc::reserve_vec_exact(admission, &mut output, mw * mh).map_err(|_| Error::Allocation)?;
-    for _y in 0..mh {
+    for row in 0..mh {
         let mut left = [0usize; 4];
         for x in 0..mw {
             let segment = if params.segment_map {
                 bits.tree(&[2, 4, 0, -1, -2, -3], &params.segment_probs, 0)?
+            } else if !params.key && !map.is_empty() {
+                usize::from(at(map, output.len())?)
             } else {
                 0
             };
@@ -261,7 +350,28 @@ fn modes(
             } else {
                 false
             };
-            let y = bits.tree(&[-4, 2, 4, 6, 0, -1, -2, -3], &[145, 156, 163, 128], 0)?;
+            if !params.key && bits.bit(params.intra)? {
+                let motion = Motion::read(bits, params, &output, (x, row), (mw, mh))?;
+                output.push(Macroblock {
+                    segment,
+                    skip,
+                    y: if motion.split() { 4 } else { 0 },
+                    uv: 0,
+                    modes: [0; 16],
+                    motion,
+                    nonzero: false,
+                });
+                continue;
+            }
+            let y = if params.key {
+                bits.tree(&[-4, 2, 4, 6, 0, -1, -2, -3], &[145, 156, 163, 128], 0)?
+            } else {
+                bits.tree(
+                    &[0, 2, 4, 6, -1, -2, -3, -4],
+                    &params.state.entropy.y_mode,
+                    0,
+                )?
+            };
             let mut modes = [0; 16];
             for by in 0..4 {
                 for bx in 0..4 {
@@ -271,26 +381,39 @@ fn modes(
                             &[
                                 0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9,
                             ],
-                            BMODE_PROBS
-                                .get(context..context + 9)
-                                .ok_or(Error::Bitstream)?,
+                            if params.key {
+                                BMODE_PROBS
+                                    .get(context..context + 9)
+                                    .ok_or(Error::Bitstream)?
+                            } else {
+                                &[120, 90, 79, 133, 87, 85, 80, 111, 151]
+                            },
                             0,
                         )?
                     } else {
                         at(&[0, 2, 3, 1], y)?
                     };
-                    put(&mut modes, by * 4 + bx, mode)?;
+                    put(&mut modes, by * 4 + bx, mode as u8)?;
                     put(&mut above, x * 4 + bx, mode)?;
                     put(&mut left, by, mode)?;
                 }
             }
-            let uv = bits.tree(&[0, 2, -1, 4, -2, -3], &[142, 114, 183], 0)?;
+            let uv = bits.tree(
+                &[0, 2, -1, 4, -2, -3],
+                if params.key {
+                    &[142, 114, 183]
+                } else {
+                    &params.state.entropy.uv_mode
+                },
+                0,
+            )?;
             output.push(Macroblock {
                 segment,
                 skip,
                 y,
                 uv,
                 modes,
+                motion: Motion::default(),
                 nonzero: false,
             });
         }
@@ -459,6 +582,9 @@ impl Plane {
         Ok(())
     }
     fn add(&mut self, x: usize, y: usize, coeffs: [i32; 16]) -> Result<(), Error> {
+        if coeffs == [0; 16] {
+            return Ok(());
+        }
         let residual = transform(coeffs, false)?;
         for (i, p) in residual.into_iter().enumerate() {
             let x = x + i % 4;
@@ -587,7 +713,8 @@ fn coefficients(
     let q = params.quantizers(mb.segment)?;
     if mb.y != 4 {
         let context = usize::from(at(above, 8)? + at(left, 8)?);
-        let (coeffs, nz) = coefficient_block(bits, &params.probs, 1, context, at(&q, 1)?)?;
+        let (coeffs, nz) =
+            coefficient_block(bits, &params.state.entropy.probs, 1, context, at(&q, 1)?)?;
         mb.nonzero |= nz;
         put(above, 8, u8::from(nz))?;
         put(left, 8, u8::from(nz))?;
@@ -604,7 +731,13 @@ fn coefficients(
             (2, base + i % 2, base + (i % 4) / 2, 2)
         };
         let context = usize::from(at(above, ax)? + at(left, ly)?);
-        let (mut coeffs, nz) = coefficient_block(bits, &params.probs, plane, context, at(&q, qi)?)?;
+        let (mut coeffs, nz) = coefficient_block(
+            bits,
+            &params.state.entropy.probs,
+            plane,
+            context,
+            at(&q, qi)?,
+        )?;
         if plane == 0 {
             put(&mut coeffs, 0, at(block, 0)?)?;
         }
@@ -621,6 +754,7 @@ fn filter_segment(
     macroblock: bool,
     level: i32,
     sharpness: i32,
+    key: bool,
 ) -> [i32; 8] {
     let [p3, p2, p1, p0, q0, q1, q2, q3] = p;
     let mut interior = level;
@@ -646,7 +780,9 @@ fn filter_segment(
     {
         return p;
     }
-    let threshold = if level >= 40 {
+    let threshold = if !key && level >= 40 {
+        3
+    } else if level >= 40 || (!key && level >= 20) {
         2
     } else if level >= 15 {
         1
@@ -699,18 +835,42 @@ impl Plane {
         level: i32,
     ) -> Result<(), Error> {
         let (x, y) = origin;
+        let (stride, step) = if vertical {
+            (1, self.width)
+        } else {
+            (self.width, 1)
+        };
         for i in 0..size {
-            let mut segment = [0; 8];
-            for (j, v) in segment.iter_mut().enumerate() {
-                let px = x as isize + if vertical { j as isize - 4 } else { i as isize };
-                let py = y as isize + if vertical { i as isize } else { j as isize - 4 };
-                *v = self.get(px, py)?;
+            let edge = y * self.width + x + i * step;
+            let start = edge.checked_sub(4 * stride).ok_or(Error::Bitstream)?;
+            let sample = |j: usize| at(&self.data, start + j * stride).map(i32::from);
+            let (p1, p0, q0, q1) = (sample(2)?, sample(3)?, sample(4)?, sample(5)?);
+            // Both filters give a zero correction across a symmetric edge.
+            if p0 == q0 && p1 == q1 {
+                continue;
             }
-            let out = filter_segment(segment, params.simple, macroblock, level, params.sharpness);
-            for (j, v) in out.into_iter().enumerate().take(7).skip(1) {
-                let px = if vertical { x + j - 4 } else { x + i };
-                let py = if vertical { y + i } else { y + j - 4 };
-                self.set(px, py, v)?;
+            let segment = [
+                sample(0)?,
+                sample(1)?,
+                p1,
+                p0,
+                q0,
+                q1,
+                sample(6)?,
+                sample(7)?,
+            ];
+            let out = filter_segment(
+                segment,
+                params.simple,
+                macroblock,
+                level,
+                params.sharpness,
+                params.key,
+            );
+            if out != segment {
+                for (j, v) in out.into_iter().enumerate().take(7).skip(1) {
+                    put(&mut self.data, start + j * stride, v as u8)?;
+                }
             }
         }
         Ok(())
@@ -723,7 +883,7 @@ impl Plane {
         mb: &Macroblock,
         params: &Params,
     ) -> Result<(), Error> {
-        let level = params.strength(mb.segment, mb.y == 4)?;
+        let level = params.strength(mb)?;
         if level == 0 {
             return Ok(());
         }
@@ -752,13 +912,29 @@ fn reconstruct(
     data: &[u8],
     header: Header,
 ) -> Result<(Plane, Plane, Plane), Error> {
+    Ok(reconstruct_packet(admission, data, header, &Vp8Decoder::default())?.picture)
+}
+
+struct Packet {
+    picture: Picture,
+    params: Params,
+    map: Option<Vec<u8>>,
+}
+
+fn reconstruct_packet(
+    admission: &impl td_alloc::Reservations,
+    data: &[u8],
+    header: Header,
+    decoder: &Vp8Decoder,
+) -> Result<Packet, Error> {
     let tag = crate::le(crate::take(data, 0, 3)?);
+    let start = if tag & 1 == 0 { 10 } else { 3 };
     let first_size = tag >> 5;
-    let mut first = Bool::new(crate::take(data, 10, first_size)?);
-    let params = Params::read(&mut first)?;
+    let mut first = Bool::new(crate::take(data, start, first_size)?);
+    let params = Params::read(&mut first, tag, &decoder.state)?;
     let (mw, mh) = (header.width.div_ceil(16), header.height.div_ceil(16));
-    let mut macroblocks = modes(admission, &mut first, &params, mw, mh)?;
-    let sizes_at = 10 + first_size;
+    let mut macroblocks = modes(admission, &mut first, &params, mw, mh, &decoder.map)?;
+    let sizes_at = start + first_size;
     let mut pos = sizes_at + 3 * (params.partitions - 1);
     let mut partitions = Vec::new();
     td_alloc::reserve_vec_exact(admission, &mut partitions, params.partitions)
@@ -794,18 +970,28 @@ fn reconstruct(
                 &mut left,
             )?;
             work += bits.work - before;
-            if mb.y != 4 {
+            let intra = mb.motion.reference == 0;
+            if !intra {
+                let reference = decoder.reference(mb.motion.reference)?;
+                mb.motion
+                    .predict(reference, (&mut y, &mut u, &mut v), mx, my, params.version)?;
+                if !mb.nonzero {
+                    continue;
+                }
+            } else if mb.y != 4 {
                 y.predict(mx * 16, my * 16, 16, mb.y)?;
             }
             for i in 0..16 {
                 let (x, py) = (mx * 16 + (i % 4) * 4, my * 16 + (i / 4) * 4);
-                if mb.y == 4 {
-                    y.small_prediction(x, py, at(&mb.modes, i)?)?;
+                if intra && mb.y == 4 {
+                    y.small_prediction(x, py, usize::from(at(&mb.modes, i)?))?;
                 }
                 y.add(x, py, at(&coeffs, i)?)?;
             }
             for (plane, offset) in [(&mut u, 16), (&mut v, 20)] {
-                plane.predict(mx * 8, my * 8, 8, mb.uv)?;
+                if intra {
+                    plane.predict(mx * 8, my * 8, 8, mb.uv)?;
+                }
                 for i in 0..4 {
                     plane.add(
                         mx * 8 + (i % 2) * 4,
@@ -816,38 +1002,156 @@ fn reconstruct(
             }
         }
     }
-    for my in 0..mh {
-        for mx in 0..mw {
-            let mb = macroblocks.get(my * mw + mx).ok_or(Error::Bitstream)?;
-            y.filter(mx, my, 16, mb, &params)?;
-            if !params.simple {
-                u.filter(mx, my, 8, mb, &params)?;
-                v.filter(mx, my, 8, mb, &params)?;
+    if params.filter != 0 {
+        for my in 0..mh {
+            for mx in 0..mw {
+                let mb = macroblocks.get(my * mw + mx).ok_or(Error::Bitstream)?;
+                y.filter(mx, my, 16, mb, &params)?;
+                if !params.simple {
+                    u.filter(mx, my, 8, mb, &params)?;
+                    v.filter(mx, my, 8, mb, &params)?;
+                }
             }
         }
     }
-    Ok((y, u, v))
+    let map = if params.segment_map {
+        let mut map = zeros(admission, macroblocks.len(), 0u8)?;
+        for (id, mb) in map.iter_mut().zip(macroblocks) {
+            *id = mb.segment as u8;
+        }
+        Some(map)
+    } else if params.key {
+        Some(Vec::new())
+    } else {
+        None
+    };
+    Ok(Packet {
+        picture: (y, u, v),
+        params,
+        map,
+    })
+}
+type Picture = (Plane, Plane, Plane);
+
+/// Read a raw VP8 key frame's coded dimensions without decompressing it.
+pub fn vp8_header(data: &[u8]) -> Result<Header, Error> {
+    if data.len() > crate::MAX_INPUT_BYTES {
+        return Err(Error::Limit);
+    }
+    let tag = crate::le(crate::take(data, 0, 3)?);
+    if tag & 1 != 0 || (tag >> 1) & 7 > 3 || crate::take(data, 3, 3)? != [0x9d, 1, 0x2a] {
+        return Err(Error::Bitstream);
+    }
+    crate::dimensions(
+        crate::le(crate::take(data, 6, 2)?) & 0x3fff,
+        crate::le(crate::take(data, 8, 2)?) & 0x3fff,
+    )
+}
+
+/// Decoder for one VP8 stream in decode order. Start on a key frame.
+#[derive(Default)]
+pub struct Vp8Decoder {
+    header: Option<Header>,
+    pictures: [Option<Picture>; 4],
+    refs: [usize; 3],
+    map: Vec<u8>,
+    state: State,
+}
+
+impl Vp8Decoder {
+    fn reference(&self, id: usize) -> Result<&Picture, Error> {
+        let slot = at(&self.refs, id.checked_sub(1).ok_or(Error::Bitstream)?)?;
+        self.pictures
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or(Error::Bitstream)
+    }
+    /// Decode a complete raw VP8 packet. Invisible frames update references
+    /// and return None. Errors leave the prior references intact.
+    pub fn decode(
+        &mut self,
+        admission: &impl td_alloc::Reservations,
+        data: &[u8],
+    ) -> Result<Option<Rgba8>, Error> {
+        if data.len() > crate::MAX_INPUT_BYTES {
+            return Err(Error::Limit);
+        }
+        let tag = crate::le(crate::take(data, 0, 3)?);
+        let header = if tag & 1 == 0 {
+            vp8_header(data)?
+        } else {
+            if (tag >> 1) & 7 > 3 {
+                return Err(Error::Unsupported);
+            }
+            self.header.ok_or(Error::Bitstream)?
+        };
+        let Packet {
+            picture,
+            mut params,
+            map,
+        } = reconstruct_packet(admission, data, header, self)?;
+        let image = if tag & 16 != 0 {
+            Some(rgba(admission, &picture, header)?)
+        } else {
+            None
+        };
+        let slot = (0..4)
+            .find(|i| !self.refs.contains(i))
+            .ok_or(Error::Bitstream)?;
+        let refs = params.references(self.refs, slot)?;
+        put(&mut self.pictures, slot, Some(picture))?;
+        if !params.refresh_entropy {
+            params.state.entropy = if params.key {
+                Entropy::default()
+            } else {
+                self.state.entropy
+            };
+        }
+        self.state = params.state;
+        if let Some(map) = map {
+            self.map = map;
+        }
+        self.header = Some(header);
+        self.refs = refs;
+        for (i, frame) in self.pictures.iter_mut().enumerate() {
+            if !self.refs.contains(&i) {
+                *frame = None;
+            }
+        }
+        Ok(image)
+    }
 }
 pub(super) fn decode(
     admission: &impl td_alloc::Reservations,
     data: &[u8],
     header: Header,
 ) -> Result<Rgba8, Error> {
-    let (y, u, v) = reconstruct(admission, data, header)?;
-    let mut rgba = Vec::new();
-    td_alloc::reserve_vec_exact(admission, &mut rgba, header.width * header.height * 4)
-        .map_err(|_| Error::Allocation)?;
-    for py in 0..header.height {
-        for px in 0..header.width {
-            let l = y.get(px as isize, py as isize)? - 16;
-            let cb = u.get((px / 2) as isize, (py / 2) as isize)? - 128;
-            let cr = v.get((px / 2) as isize, (py / 2) as isize)? - 128;
-            rgba.extend_from_slice(&[
-                ((298 * l + 409 * cr + 128) >> 8).clamp(0, 255) as u8,
-                ((298 * l - 100 * cb - 208 * cr + 128) >> 8).clamp(0, 255) as u8,
-                ((298 * l + 516 * cb + 128) >> 8).clamp(0, 255) as u8,
-                255,
-            ]);
+    rgba(admission, &reconstruct(admission, data, header)?, header)
+}
+
+fn rgba(
+    admission: &impl td_alloc::Reservations,
+    (y, u, v): &Picture,
+    header: Header,
+) -> Result<Rgba8, Error> {
+    let mut rgba = zeros(admission, header.width * header.height * 4, 0u8)?;
+    for (py, row) in rgba.chunks_exact_mut(header.width * 4).enumerate() {
+        let luma = crate::take(&y.data, py * y.width, header.width)?;
+        let cb = crate::take(&u.data, py / 2 * u.width, header.width.div_ceil(2))?;
+        let cr = crate::take(&v.data, py / 2 * v.width, header.width.div_ceil(2))?;
+        for ((pixels, levels), (&u, &v)) in
+            row.chunks_mut(8).zip(luma.chunks(2)).zip(cb.iter().zip(cr))
+        {
+            let (u, v) = (i32::from(u) - 128, i32::from(v) - 128);
+            for (out, &sample) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(levels) {
+                let l = 298 * (i32::from(sample) - 16) + 128;
+                out.copy_from_slice(&[
+                    ((l + 409 * v) >> 8).clamp(0, 255) as u8,
+                    ((l - 100 * u - 208 * v) >> 8).clamp(0, 255) as u8,
+                    ((l + 516 * u) >> 8).clamp(0, 255) as u8,
+                    255,
+                ]);
+            }
         }
     }
     Ok(Rgba8 {

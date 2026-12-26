@@ -1,4 +1,4 @@
-# Synthetic lossless WebP fixtures
+# Synthetic WebP and VP8 fixtures
 
 These images were generated for td's tests. libwebp 1.3.2's
 `WebPEncodeLosslessRGBA` encoded the source pixels; its `WebPDecodeRGBA`
@@ -31,3 +31,23 @@ with eight coefficient partitions, method 0, quality 75 and input RGBA
 (120, 50, 18, 255). Only partition 0 is used. The seven unused partition
 bodies were removed and their declared lengths and RIFF/VP8 lengths
 updated. Independent libwebp accepts it; it pins lazy partition admission.
+
+## Moving-square VP8 stream
+
+`slide.ivf` is an original synthetic 64 × 48 YUV420p stream with a
+moving striped square on a gradient. For frame t in 0..36, use luma
+coordinates x, y, doubled from sample coordinates for chroma. Where
+`(x + 64 - t) % 64 < 20` and
+`(y + 48 - (3*t/2) % 48) % 48 < 20`, use
+`(200 - 40*(x%4), 50, 180)`. Elsewhere use
+`(16 + (3*x + 2*y)%220, 48 + (2*x + y)%144, 96 + 2*y)`.
+All arithmetic uses integers.
+
+FFmpeg 7.0.2 encoded the frames in two passes at 12 fps using libvpx
+with `-threads 1 -b:v 30k -g 36 -auto-alt-ref 1 -lag-in-frames 16
+-arnr-maxframes 7`. The independent native FFmpeg VP8 decoder produced
+the expected YUV using `-fps_mode passthrough -pix_fmt yuv420p`, omitting
+both invisible alternate references. The test keeps one FNV-1a checksum
+per displayed frame after nearest-chroma BT.601 conversion to opaque
+RGBA. The small IVF reader is test-only. Tests need no encoder or
+external decoder.

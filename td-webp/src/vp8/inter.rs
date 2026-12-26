@@ -1,0 +1,451 @@
+//! VP8 inter prediction and motion probabilities (RFC 6386 §§16–18).
+use super::{at, put, Bool, Error, Macroblock, Params, Picture, Plane};
+
+#[derive(Clone, Copy)]
+pub(super) struct MotionProbs([[u8; 19]; 2]);
+
+impl Default for MotionProbs {
+    fn default() -> Self {
+        Self([
+            [
+                162, 128, 225, 146, 172, 147, 214, 39, 156, 128, 129, 132, 75, 145, 178, 206, 239,
+                254, 254,
+            ],
+            [
+                164, 128, 204, 170, 119, 235, 140, 230, 228, 128, 130, 130, 74, 148, 180, 203, 236,
+                254, 254,
+            ],
+        ])
+    }
+}
+impl MotionProbs {
+    pub(super) fn update(&mut self, bits: &mut Bool<'_>) -> Result<(), Error> {
+        const UPDATE: [[u8; 19]; 2] = [
+            [
+                237, 246, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250, 250,
+                252, 254, 254,
+            ],
+            [
+                231, 243, 245, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 251, 251,
+                254, 254, 254,
+            ],
+        ];
+        for (component, update) in self.0.iter_mut().zip(UPDATE) {
+            for (prob, flag) in component.iter_mut().zip(update) {
+                if bits.bit(flag)? {
+                    *prob = (bits.literal(7)? as u8 * 2).max(1);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn component(bits: &mut Bool<'_>, probs: &[u8; 19]) -> Result<i32, Error> {
+    let mut magnitude = 0;
+    if bits.bit(at(probs, 0)?)? {
+        for i in [0, 1, 2, 9, 8, 7, 6, 5, 4] {
+            magnitude |= i32::from(bits.bit(at(probs, i + 9)?)?) << i;
+        }
+        if magnitude < 16 || bits.bit(at(probs, 12)?)? {
+            magnitude |= 8;
+        }
+    } else {
+        magnitude = bits.tree(
+            &[2, 8, 4, 6, 0, -1, -2, -3, 10, 12, -4, -5, -6, -7],
+            probs.get(2..).ok_or(Error::Bitstream)?,
+            0,
+        )? as i32;
+    }
+    if magnitude != 0 && bits.bit(at(probs, 1)?)? {
+        magnitude = -magnitude;
+    }
+    Ok(magnitude * 2)
+}
+
+// Eighth-pixel units. Keep sums wide until checking the VP8 range.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Vector {
+    x: i32,
+    y: i32,
+}
+
+impl Vector {
+    const ZERO: Self = Self { x: 0, y: 0 };
+
+    fn offset(self, bits: &mut Bool<'_>, probs: &MotionProbs) -> Result<Self, Error> {
+        let [row, col] = &probs.0;
+        let y = self.y + component(bits, row)?;
+        let x = self.x + component(bits, col)?;
+        if i16::try_from(x).is_err() || i16::try_from(y).is_err() {
+            return Err(Error::Bitstream);
+        }
+        Ok(Self { x, y })
+    }
+
+    fn clamped(self, (x, y): (usize, usize), (w, h): (usize, usize)) -> Self {
+        let limit = |v: i32, at: usize, size: usize| {
+            v.clamp(-(at as i32 + 1) * 128, (size - at) as i32 * 128)
+        };
+        Self {
+            x: limit(self.x, x, w),
+            y: limit(self.y, y, h),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Motion {
+    pub(super) reference: usize,
+    pub(super) mode: usize,
+    vectors: [Vector; 16],
+}
+
+#[derive(Default)]
+struct Candidates {
+    vectors: [Vector; 4],
+    count: [usize; 4],
+}
+
+impl Candidates {
+    fn from_neighbors(
+        neighbors: [&Motion; 3],
+        reference: usize,
+        sign: &[bool; 4],
+    ) -> Result<Self, Error> {
+        let mut candidates = Self::default();
+        let mut next = 0;
+        let mut split = 0;
+        for (neighbor, weight) in neighbors.into_iter().zip([2, 2, 1]) {
+            if neighbor.reference == 0 {
+                continue;
+            }
+            if neighbor.split() {
+                split += weight;
+            }
+            let mut vector = at(&neighbor.vectors, 15)?;
+            let i = if vector == Vector::ZERO {
+                0
+            } else {
+                if at(sign, reference)? != at(sign, neighbor.reference)? {
+                    vector.x = -vector.x;
+                    vector.y = -vector.y;
+                }
+                if vector != at(&candidates.vectors, next)? {
+                    next += 1;
+                    put(&mut candidates.vectors, next, vector)?;
+                }
+                next
+            };
+            *candidates.count.get_mut(i).ok_or(Error::Bitstream)? += weight;
+        }
+        let [_, nearest, near, corner] = &mut candidates.vectors;
+        let [_, first, second, third] = &mut candidates.count;
+        if corner == nearest {
+            *first += *third;
+        }
+        *third = split;
+        if *second > *first {
+            core::mem::swap(first, second);
+            core::mem::swap(nearest, near);
+        }
+        Ok(candidates)
+    }
+
+    fn mode(&self, bits: &mut Bool<'_>) -> Result<usize, Error> {
+        const CONTEXT: [[u8; 4]; 6] = [
+            [7, 1, 1, 143],
+            [14, 18, 14, 107],
+            [135, 64, 57, 68],
+            [60, 56, 128, 65],
+            [159, 134, 128, 34],
+            [234, 188, 128, 28],
+        ];
+        for (i, count) in self.count.into_iter().enumerate() {
+            if !bits.bit(at(&at(&CONTEXT, count)?, i)?)? {
+                return Ok(i);
+            }
+        }
+        Ok(4)
+    }
+}
+
+impl Motion {
+    pub(super) fn split(&self) -> bool {
+        self.mode == 3
+    }
+
+    pub(super) fn read(
+        bits: &mut Bool<'_>,
+        p: &Params,
+        prior: &[Macroblock],
+        pos: (usize, usize),
+        size: (usize, usize),
+    ) -> Result<Self, Error> {
+        let reference = if !bits.bit(p.last)? {
+            1
+        } else if !bits.bit(p.gold)? {
+            2
+        } else {
+            3
+        };
+        let (x, y) = pos;
+        let empty = Self::default();
+        let get = |dx: usize, dy: usize| -> Result<&Self, Error> {
+            if dx > x || dy > y {
+                return Ok(&empty);
+            }
+            Ok(&prior
+                .get((y - dy) * size.0 + x - dx)
+                .ok_or(Error::Bitstream)?
+                .motion)
+        };
+        let above = get(0, 1)?;
+        let left = get(1, 0)?;
+        let candidates = Candidates::from_neighbors([above, left, get(1, 1)?], reference, &p.sign)?;
+        let [_, nearest, near, _] = candidates.vectors;
+        let [zeros, first, _, _] = candidates.count;
+        let best = if first >= zeros {
+            nearest.clamped(pos, size)
+        } else {
+            Vector::ZERO
+        };
+        let probs = &p.state.entropy.motion;
+        let mut motion = Self {
+            reference,
+            ..Self::default()
+        };
+        let mode = candidates.mode(bits)?;
+        let vector = match mode {
+            0 => Vector::ZERO,
+            1 => nearest.clamped(pos, size),
+            2 => near.clamped(pos, size),
+            3 => best.offset(bits, probs)?,
+            _ => {
+                motion.mode = 3;
+                motion.partition(bits, probs, best, left, above)?;
+                return Ok(motion);
+            }
+        };
+        motion.mode = if mode == 0 { 1 } else { 2 };
+        motion.vectors.fill(vector);
+        Ok(motion)
+    }
+
+    fn partition(
+        &mut self,
+        bits: &mut Bool<'_>,
+        probs: &MotionProbs,
+        best: Vector,
+        left: &Self,
+        above: &Self,
+    ) -> Result<(), Error> {
+        let (w, h) = if !bits.bit(110)? {
+            (1, 1)
+        } else if !bits.bit(111)? {
+            (2, 2)
+        } else if !bits.bit(150)? {
+            (4, 2)
+        } else {
+            (2, 4)
+        };
+        for y in (0..4).step_by(h) {
+            for x in (0..4).step_by(w) {
+                let i = y * 4 + x;
+                let l = if x == 0 {
+                    at(&left.vectors, i + 3)?
+                } else {
+                    at(&self.vectors, i - 1)?
+                };
+                let a = if y == 0 {
+                    at(&above.vectors, i + 12)?
+                } else {
+                    at(&self.vectors, i - 4)?
+                };
+                let context = match (l == Vector::ZERO, a == Vector::ZERO, l == a) {
+                    (true, true, _) => [208, 1, 1],
+                    (_, _, true) => [223, 1, 34],
+                    (_, true, _) => [179, 121, 1],
+                    (true, _, _) => [106, 145, 1],
+                    _ => [147, 136, 18],
+                };
+                let vector = match bits.tree(&[0, 2, -1, 4, -2, -3], &context, 0)? {
+                    0 => l,
+                    1 => a,
+                    2 => Vector::ZERO,
+                    _ => best.offset(bits, probs)?,
+                };
+                for row in y..y + h {
+                    let start = row * 4 + x;
+                    self.vectors
+                        .get_mut(start..start + w)
+                        .ok_or(Error::Bitstream)?
+                        .fill(vector);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn chroma(&self, i: usize, version: usize) -> Result<Vector, Error> {
+        let start = (i / 2) * 8 + (i % 2) * 2;
+        let mut sum = Vector::ZERO;
+        for index in [start, start + 1, start + 4, start + 5] {
+            let v = at(&self.vectors, index)?;
+            sum.x += v.x;
+            sum.y += v.y;
+        }
+        let round = |v: i32| {
+            let avg = (v + 4 * v.signum()) / 8;
+            if version == 3 {
+                avg & !7
+            } else {
+                avg
+            }
+        };
+        Ok(Vector {
+            x: round(sum.x),
+            y: round(sum.y),
+        })
+    }
+
+    pub(super) fn predict(
+        &self,
+        (ry, ru, rv): &Picture,
+        (y, u, v): (&mut Plane, &mut Plane, &mut Plane),
+        mx: usize,
+        my: usize,
+        version: usize,
+    ) -> Result<(), Error> {
+        // A zero-motion macroblock is a common exact copy on static backgrounds.
+        if self.mode == 1 {
+            y.copy_macroblock(ry, mx, my, 16)?;
+            u.copy_macroblock(ru, mx, my, 8)?;
+            return v.copy_macroblock(rv, mx, my, 8);
+        }
+        for (i, mv) in self.vectors.iter().enumerate() {
+            y.project(
+                ry,
+                mx * 16 + (i % 4) * 4,
+                my * 16 + (i / 4) * 4,
+                *mv,
+                version,
+            )?;
+        }
+        for i in 0..4 {
+            let vector = self.chroma(i, version)?;
+            let x = mx * 8 + (i % 2) * 4;
+            let row = my * 8 + (i / 2) * 4;
+            u.project(ru, x, row, vector, version)?;
+            v.project(rv, x, row, vector, version)?;
+        }
+        Ok(())
+    }
+}
+
+fn taps(fraction: i32, version: usize) -> Result<[i32; 6], Error> {
+    const SIX_TAP: [[i32; 6]; 8] = [
+        [0, 0, 128, 0, 0, 0],
+        [0, -6, 123, 12, -1, 0],
+        [2, -11, 108, 36, -8, 1],
+        [0, -9, 93, 50, -6, 0],
+        [3, -16, 77, 77, -16, 3],
+        [0, -6, 50, 93, -9, 0],
+        [1, -8, 36, 108, -11, 2],
+        [0, -1, 12, 123, -6, 0],
+    ];
+    if version == 0 {
+        at(&SIX_TAP, fraction as usize)
+    } else {
+        Ok([0, 0, 128 - fraction * 16, fraction * 16, 0, 0])
+    }
+}
+
+impl Plane {
+    fn copy_macroblock(
+        &mut self,
+        reference: &Self,
+        mx: usize,
+        my: usize,
+        size: usize,
+    ) -> Result<(), Error> {
+        for row in 0..size {
+            let start = (my * size + row) * self.width + mx * size;
+            let end = start + size;
+            self.data
+                .get_mut(start..end)
+                .ok_or(Error::Bitstream)?
+                .copy_from_slice(reference.data.get(start..end).ok_or(Error::Bitstream)?);
+        }
+        Ok(())
+    }
+
+    fn padded(&self, x: i32, y: i32) -> Result<i32, Error> {
+        let x = x.clamp(0, self.width as i32 - 1) as usize;
+        let y = y.clamp(0, self.height as i32 - 1) as usize;
+        Ok(i32::from(at(&self.data, y * self.width + x)?))
+    }
+
+    fn project(
+        &mut self,
+        reference: &Self,
+        x: usize,
+        y: usize,
+        mv: Vector,
+        version: usize,
+    ) -> Result<(), Error> {
+        let sx = x as i32 + (mv.x >> 3);
+        let sy = y as i32 + (mv.y >> 3);
+        let fx = mv.x & 7;
+        let fy = mv.y & 7;
+        if fx == 0 && fy == 0 {
+            for j in 0..4 {
+                if sx >= 0 && sx + 4 <= reference.width as i32 {
+                    let row = (sy + j as i32).clamp(0, reference.height as i32 - 1) as usize;
+                    let src = row * reference.width + sx as usize;
+                    let dst = (y + j) * self.width + x;
+                    self.data
+                        .get_mut(dst..dst + 4)
+                        .ok_or(Error::Bitstream)?
+                        .copy_from_slice(reference.data.get(src..src + 4).ok_or(Error::Bitstream)?);
+                } else {
+                    for i in 0..4 {
+                        self.set(
+                            x + i,
+                            y + j,
+                            reference.padded(sx + i as i32, sy + j as i32)?,
+                        )?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let horizontal = taps(fx, version)?;
+        let vertical = taps(fy, version)?;
+        let clip = |sum: i32| ((sum + 64) >> 7).clamp(0, 255);
+        // Horizontal interpolation includes the five extra vertical tap rows.
+        let mut rows = [[0; 4]; 9];
+        for (j, row) in rows.iter_mut().enumerate() {
+            for (i, value) in row.iter_mut().enumerate() {
+                let mut sum = 0;
+                for (k, weight) in horizontal.into_iter().enumerate() {
+                    if weight != 0 {
+                        sum += weight
+                            * reference.padded(sx + i as i32 + k as i32 - 2, sy + j as i32 - 2)?;
+                    }
+                }
+                *value = clip(sum);
+            }
+        }
+        for j in 0..4 {
+            for i in 0..4 {
+                let mut sum = 0;
+                for (row, weight) in rows.iter().skip(j).zip(vertical) {
+                    sum += weight * at(row, i)?;
+                }
+                self.set(x + i, y + j, clip(sum))?;
+            }
+        }
+        Ok(())
+    }
+}
