@@ -6551,7 +6551,11 @@ window attaches: a header,
 a repository's are written, an `allow` among them only under a
 workspace's header; blank lines and `#` comments are skipped, and a
 control character other than a tab, in a comment too, refuses the file;
-at most 256 KiB and 4,096 rules. A workspace's key, and so its header,
+at most 256 KiB and 4,096 rules. Both bound a cost and are no safety
+rule: each call is judged by looking at every rule, some 4 ms at 4,096 of
+them and a tenth of one at a hundred, and the file is read, some 7 ms, and
+sent whole to every conversation in one frame at each change. A file past
+them is an error, never read in part. A workspace's key, and so its header,
 is `workspace <name>` for a repository workspace, whose forks share its
 name, `directory <path>` for a directory, each byte of its path but
 printable ASCII other than `%`, `[` and `]` written `%XX`, and
